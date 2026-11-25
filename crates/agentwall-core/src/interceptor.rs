@@ -1,0 +1,1267 @@
+use crate::nat_table::{rewrite_ipv4_tcp_packet, NatFlowEntry, NatKey, NatTable, PacketRewriteOutcome};
+use crate::process_tree::ProcessTreeTracker;
+use crate::proxy_client::{connect_via_proxy, Socks5UdpRelay, TargetAddr};
+use crate::sniffer::sniff_domain;
+use crate::windivert_ffi::{
+    recalc_ipv4_checksums_in_place, WinDivertAddress, WinDivertApi, WinDivertHandle,
+    WINDIVERT_EVENT_SOCKET_BIND, WINDIVERT_EVENT_SOCKET_CLOSE, WINDIVERT_EVENT_SOCKET_CONNECT,
+    WINDIVERT_FLAG_RECV_ONLY, WINDIVERT_FLAG_SNIFF, WINDIVERT_LAYER_NETWORK,
+    WINDIVERT_LAYER_SOCKET, WINDIVERT_MTU_MAX, WINDIVERT_PARAM_QUEUE_LENGTH,
+    WINDIVERT_PARAM_QUEUE_SIZE, WINDIVERT_PARAM_QUEUE_TIME,
+};
+use agentwall_common::{
+    AppConfig, ConnectionEvent, ProxyHealthStatus, ProxyProtocol, ProxyServerConfig, RuleAction,
+};
+use anyhow::{anyhow, Result};
+use dashmap::DashMap;
+use std::ffi::c_void;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
+use tracing::{debug, info, warn};
+use uuid::Uuid;
+use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
+use windows_sys::Win32::NetworkManagement::IpHelper::{
+    GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID,
+    MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID, MIB_UDP6ROW_OWNER_PID, MIB_UDP6TABLE_OWNER_PID,
+    MIB_UDPROW_OWNER_PID, MIB_UDPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_ALL, UDP_TABLE_OWNER_PID,
+};
+use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+
+pub const SOCKET_LAYER_FILTER: &str = "!loopback and (tcp or udp)";
+pub const NETWORK_LAYER_FILTER: &str =
+    "!loopback and ((ip and (tcp or udp)) or (ipv6 and outbound and (tcp or udp)))";
+
+#[derive(Debug, Clone)]
+pub struct UdpBindPolicy {
+    pub pid: u32,
+    pub process_name: String,
+    pub process_path: String,
+    pub root_process_name: Option<String>,
+    #[allow(dead_code)]
+    pub rule_id: Uuid,
+    pub rule_name: String,
+    pub action: RuleAction,
+    pub kill_switch: bool,
+    pub event_logged: bool,
+    #[allow(dead_code)]
+    pub created_at: Instant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct UdpSessionKey {
+    client_ip: Ipv4Addr,
+    client_port: u16,
+}
+
+struct UdpRelayChannel {
+    tx: mpsc::Sender<(Ipv4Addr, u16, Vec<u8>)>,
+    last_active: Instant,
+}
+
+pub trait EventSink: Send + Sync + 'static {
+    fn emit(&self, event: ConnectionEvent);
+}
+
+pub struct InterceptorCounters {
+    pub total_connections: AtomicU64,
+    pub total_blocked: AtomicU64,
+    pub total_proxied: AtomicU64,
+}
+
+impl Default for InterceptorCounters {
+    fn default() -> Self {
+        Self {
+            total_connections: AtomicU64::new(0),
+            total_blocked: AtomicU64::new(0),
+            total_proxied: AtomicU64::new(0),
+        }
+    }
+}
+
+pub struct SharedInterceptorState {
+    pub config: RwLock<AppConfig>,
+    pub health: RwLock<std::collections::HashMap<Uuid, ProxyHealthStatus>>,
+    pub process_tree: Arc<ProcessTreeTracker>,
+    pub nat_table: Arc<NatTable>,
+    pub socket_pids: DashMap<(u8, u16), u32>,
+    pub tcp_bypass: DashMap<(u16, IpAddr, u16), Instant>,
+    pub udp_policies: DashMap<u16, UdpBindPolicy>,
+    pub counters: InterceptorCounters,
+    pub event_sink: Arc<dyn EventSink>,
+    pub next_event_id: AtomicU64,
+    pub self_pid: u32,
+}
+
+impl SharedInterceptorState {
+    #[allow(clippy::too_many_arguments)]
+    pub fn emit_event(
+        &self,
+        pid: u32,
+        process_name: String,
+        process_path: String,
+        root_process_name: Option<String>,
+        protocol: &str,
+        dst_ip: String,
+        dst_port: u16,
+        domain_sni: Option<String>,
+        decision: &str,
+        rule_name: Option<String>,
+        error: Option<String>,
+    ) {
+        let id = self.next_event_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let timestamp_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        self.event_sink.emit(ConnectionEvent {
+            id,
+            timestamp_ms,
+            pid,
+            process_name,
+            process_path,
+            root_process_name,
+            protocol: protocol.to_string(),
+            dst_ip,
+            dst_port,
+            domain_sni,
+            decision: decision.to_string(),
+            rule_name,
+            error,
+        });
+    }
+}
+
+pub struct WinDivertInterceptor {
+    relay_port: u16,
+    running: Arc<AtomicBool>,
+    socket_handle: Arc<WinDivertHandle>,
+    network_handle: Arc<WinDivertHandle>,
+    socket_thread: Option<JoinHandle<()>>,
+    network_thread: Option<JoinHandle<()>>,
+    relay_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl WinDivertInterceptor {
+    pub async fn start(
+        api: Arc<WinDivertApi>,
+        state: Arc<SharedInterceptorState>,
+    ) -> Result<Self> {
+        let listener = match TcpListener::bind("0.0.0.0:19081").await {
+            Ok(l) => l,
+            Err(_) => TcpListener::bind("0.0.0.0:0").await?,
+        };
+        let relay_port = listener.local_addr()?.port();
+
+        // WINDIVERT_LAYER_SOCKET requires WINDIVERT_FLAG_RECV_ONLY; we open with SNIFF | RECV_ONLY
+        // to track (protocol, local_port) -> PID in real time while NETWORK layer enforces blocking & NAT.
+        let socket_handle = Arc::new(api.open(
+            SOCKET_LAYER_FILTER,
+            WINDIVERT_LAYER_SOCKET,
+            100,
+            WINDIVERT_FLAG_SNIFF | WINDIVERT_FLAG_RECV_ONLY,
+        )?);
+        let _ = socket_handle.set_param(WINDIVERT_PARAM_QUEUE_LENGTH, 8192);
+        let _ = socket_handle.set_param(WINDIVERT_PARAM_QUEUE_TIME, 2000);
+
+        let network_handle = Arc::new(api.open(
+            NETWORK_LAYER_FILTER,
+            WINDIVERT_LAYER_NETWORK,
+            90,
+            0,
+        )?);
+        let _ = network_handle.set_param(WINDIVERT_PARAM_QUEUE_LENGTH, 16384);
+        let _ = network_handle.set_param(WINDIVERT_PARAM_QUEUE_SIZE, 16 * 1024 * 1024);
+
+        let running = Arc::new(AtomicBool::new(true));
+        let rt_handle = tokio::runtime::Handle::current();
+        let udp_relays: Arc<DashMap<UdpSessionKey, UdpRelayChannel>> = Arc::new(DashMap::new());
+
+        let relay_state = Arc::clone(&state);
+        let relay_running = Arc::clone(&running);
+        let relay_task = tokio::spawn(async move {
+            run_tcp_relay_acceptor(listener, relay_port, relay_state, relay_running).await;
+        });
+
+        let s_handle = Arc::clone(&socket_handle);
+        let s_state = Arc::clone(&state);
+        let s_running = Arc::clone(&running);
+        let socket_thread = std::thread::Builder::new()
+            .name("agentwall-wd-socket".into())
+            .spawn(move || {
+                run_socket_loop(s_handle, s_state, s_running);
+            })?;
+
+        let n_api = Arc::clone(&api);
+        let n_handle = Arc::clone(&network_handle);
+        let n_state = Arc::clone(&state);
+        let n_running = Arc::clone(&running);
+        let n_udp_relays = Arc::clone(&udp_relays);
+        let n_rt = rt_handle.clone();
+        let network_thread = std::thread::Builder::new()
+            .name("agentwall-wd-network".into())
+            .spawn(move || {
+                run_network_loop(
+                    n_api,
+                    n_handle,
+                    relay_port,
+                    n_state,
+                    n_running,
+                    n_udp_relays,
+                    n_rt,
+                );
+            })?;
+
+        info!(
+            "WinDivert dual-layer interceptor started (TCP relay port {})",
+            relay_port
+        );
+        Ok(Self {
+            relay_port,
+            running,
+            socket_handle,
+            network_handle,
+            socket_thread: Some(socket_thread),
+            network_thread: Some(network_thread),
+            relay_task: Some(relay_task),
+        })
+    }
+
+    pub fn relay_port(&self) -> u16 {
+        self.relay_port
+    }
+
+    pub fn stop(&mut self) {
+        self.running.store(false, Ordering::SeqCst);
+        self.socket_handle.shutdown_both();
+        self.network_handle.shutdown_both();
+        if let Some(task) = self.relay_task.take() {
+            task.abort();
+        }
+        if let Some(t) = self.socket_thread.take() {
+            let _ = t.join();
+        }
+        if let Some(t) = self.network_thread.take() {
+            let _ = t.join();
+        }
+        info!("WinDivert interceptor stopped");
+    }
+}
+
+impl Drop for WinDivertInterceptor {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn run_socket_loop(
+    handle: Arc<WinDivertHandle>,
+    state: Arc<SharedInterceptorState>,
+    running: Arc<AtomicBool>,
+) {
+    let mut addr = WinDivertAddress::default();
+    while running.load(Ordering::Relaxed) {
+        match handle.recv(&mut [], &mut addr) {
+            Ok(_) => {}
+            Err(e) => {
+                if running.load(Ordering::Relaxed) {
+                    warn!("WinDivert SOCKET recv exited: {}", e);
+                }
+                break;
+            }
+        }
+
+        let sock = addr.socket();
+        let event = addr.event();
+        let pid = sock.process_id;
+        if pid <= 4 || pid == state.self_pid {
+            continue;
+        }
+        if event == WINDIVERT_EVENT_SOCKET_BIND || event == WINDIVERT_EVENT_SOCKET_CONNECT {
+            if sock.local_port != 0 {
+                state
+                    .socket_pids
+                    .insert((sock.protocol, sock.local_port), pid);
+            }
+        } else if event == WINDIVERT_EVENT_SOCKET_CLOSE && sock.local_port != 0 {
+            state.socket_pids.remove(&(sock.protocol, sock.local_port));
+            if sock.protocol == 17 {
+                state.udp_policies.remove(&sock.local_port);
+            }
+        }
+    }
+}
+
+fn run_network_loop(
+    api: Arc<WinDivertApi>,
+    handle: Arc<WinDivertHandle>,
+    relay_port: u16,
+    state: Arc<SharedInterceptorState>,
+    running: Arc<AtomicBool>,
+    udp_relays: Arc<DashMap<UdpSessionKey, UdpRelayChannel>>,
+    rt: tokio::runtime::Handle,
+) {
+    let mut packet = vec![0u8; WINDIVERT_MTU_MAX];
+    let mut addr = WinDivertAddress::default();
+
+    while running.load(Ordering::Relaxed) {
+        let len = match handle.recv(&mut packet, &mut addr) {
+            Ok(n) => n,
+            Err(e) => {
+                if running.load(Ordering::Relaxed) {
+                    warn!("WinDivert NETWORK recv exited: {}", e);
+                }
+                break;
+            }
+        };
+
+        let pkt_slice = &mut packet[..len];
+        if pkt_slice.len() >= 20 {
+            let version = pkt_slice[0] >> 4;
+            if version == 4 {
+                let proto = pkt_slice[9];
+                if proto == 6 {
+                    if handle_ipv4_tcp_packet(
+                        pkt_slice,
+                        &mut addr,
+                        relay_port,
+                        &api,
+                        &handle,
+                        &state,
+                    ) {
+                        continue;
+                    }
+                } else if proto == 17 && addr.outbound() {
+                    if handle_outbound_ipv4_udp(
+                        pkt_slice,
+                        &addr,
+                        &handle,
+                        &api,
+                        &state,
+                        &udp_relays,
+                        &rt,
+                    ) {
+                        continue;
+                    }
+                }
+            } else if version == 6 && addr.outbound() && handle_outbound_ipv6_packet(pkt_slice, &state) {
+                continue;
+            }
+        }
+
+        let _ = handle.send(pkt_slice, &addr);
+    }
+}
+
+/// Returns `true` if the packet was already handled (dropped or reflected+reinjected),
+/// or `false` if the caller should pass it through untouched.
+fn handle_ipv4_tcp_packet(
+    pkt_slice: &mut [u8],
+    addr: &mut WinDivertAddress,
+    relay_port: u16,
+    api: &Arc<WinDivertApi>,
+    handle: &Arc<WinDivertHandle>,
+    state: &SharedInterceptorState,
+) -> bool {
+    match rewrite_ipv4_tcp_packet(pkt_slice, addr.outbound(), relay_port, &state.nat_table) {
+        PacketRewriteOutcome::DropInboundToRelay => return true,
+        PacketRewriteOutcome::ReflectedToRelay | PacketRewriteOutcome::ReflectedToClient => {
+            addr.set_outbound(false);
+            addr.set_impostor(false);
+            addr.set_ip_checksum(true);
+            addr.set_tcp_checksum(true);
+            let _ = api.calc_checksums(pkt_slice, Some(addr), 0);
+            let _ = handle.send(pkt_slice, addr);
+            return true;
+        }
+        PacketRewriteOutcome::Untouched => {}
+    }
+
+    if !addr.outbound() {
+        return false;
+    }
+
+    let ihl = ((pkt_slice[0] & 0x0F) as usize) * 4;
+    if ihl < 20 || pkt_slice.len() < ihl + 20 {
+        return false;
+    }
+
+    let src_ip = Ipv4Addr::new(pkt_slice[12], pkt_slice[13], pkt_slice[14], pkt_slice[15]);
+    let dst_ip = Ipv4Addr::new(pkt_slice[16], pkt_slice[17], pkt_slice[18], pkt_slice[19]);
+    let src_port = u16::from_be_bytes([pkt_slice[ihl], pkt_slice[ihl + 1]]);
+    let dst_port = u16::from_be_bytes([pkt_slice[ihl + 2], pkt_slice[ihl + 3]]);
+
+    if dst_ip.is_loopback() || dst_ip.is_unspecified() {
+        return false;
+    }
+
+    let bypass_key = (src_port, IpAddr::V4(dst_ip), dst_port);
+    if state.tcp_bypass.contains_key(&bypass_key) {
+        return false;
+    }
+
+    // Gate new TCP connections on pure SYN (SYN=1, ACK=0)
+    let tcp_flags = pkt_slice[ihl + 13];
+    let is_syn = (tcp_flags & 0x02) != 0 && (tcp_flags & 0x10) == 0;
+    if !is_syn {
+        return false;
+    }
+
+    let cfg = state.config.read().unwrap().clone();
+    if !cfg.engine_enabled {
+        return false;
+    }
+
+    let Some(pid) = state
+        .socket_pids
+        .get(&(6, src_port))
+        .map(|v| *v)
+        .or_else(|| lookup_tcp_pid_v4(src_ip, src_port, dst_ip, dst_port))
+    else {
+        return false;
+    };
+
+    if pid <= 4 || pid == state.self_pid {
+        return false;
+    }
+
+    let Some(resolved) = state.process_tree.resolve_pid(pid) else {
+        return false;
+    };
+
+    state.counters.total_connections.fetch_add(1, Ordering::Relaxed);
+
+    match &resolved.rule.action {
+        RuleAction::Direct => {
+            state.tcp_bypass.insert(bypass_key, Instant::now());
+            state.emit_event(
+                pid,
+                resolved.exe_name,
+                resolved.exe_path,
+                resolved.root_process_name,
+                "TCP",
+                dst_ip.to_string(),
+                dst_port,
+                None,
+                "DIRECT",
+                Some(resolved.rule.name),
+                None,
+            );
+            false
+        }
+        RuleAction::Block => {
+            state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
+            state.emit_event(
+                pid,
+                resolved.exe_name,
+                resolved.exe_path,
+                resolved.root_process_name,
+                "TCP",
+                dst_ip.to_string(),
+                dst_port,
+                None,
+                "BLOCK",
+                Some(resolved.rule.name),
+                None,
+            );
+            inject_ipv4_tcp_rst_to_client(pkt_slice, addr, api, handle);
+            true
+        }
+        RuleAction::Proxy { proxy_id } => {
+            let proxy_cfg = cfg.find_proxy(*proxy_id).cloned();
+            let is_healthy = state
+                .health
+                .read()
+                .unwrap()
+                .get(proxy_id)
+                .map(|h| h.healthy)
+                .unwrap_or(true);
+
+            if proxy_cfg.is_none() || (!is_healthy && resolved.rule.kill_switch) {
+                state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
+                state.emit_event(
+                    pid,
+                    resolved.exe_name,
+                    resolved.exe_path,
+                    resolved.root_process_name,
+                    "TCP",
+                    dst_ip.to_string(),
+                    dst_port,
+                    None,
+                    "KILL_SWITCH_DROP",
+                    Some(resolved.rule.name),
+                    Some("Upstream proxy missing or unhealthy with Kill Switch enabled".into()),
+                );
+                inject_ipv4_tcp_rst_to_client(pkt_slice, addr, api, handle);
+                return true;
+            }
+
+            let proxy = proxy_cfg.unwrap();
+            if dst_ip.to_string() == proxy.host && dst_port == proxy.port {
+                state.tcp_bypass.insert(bypass_key, Instant::now());
+                return false;
+            }
+
+            state.nat_table.insert(
+                NatKey {
+                    client_ip: src_ip,
+                    client_port: src_port,
+                    orig_dst_ip: dst_ip,
+                },
+                NatFlowEntry {
+                    orig_dst_port: dst_port,
+                    proxy_id: proxy.id,
+                    rule_id: resolved.rule.id,
+                    rule_name: resolved.rule.name,
+                    pid,
+                    process_name: resolved.exe_name,
+                    process_path: resolved.exe_path,
+                    root_process_name: resolved.root_process_name,
+                    created_at: Instant::now(),
+                },
+            );
+            state.counters.total_proxied.fetch_add(1, Ordering::Relaxed);
+
+            match rewrite_ipv4_tcp_packet(pkt_slice, true, relay_port, &state.nat_table) {
+                PacketRewriteOutcome::ReflectedToRelay => {
+                    addr.set_outbound(false);
+                    addr.set_impostor(false);
+                    addr.set_ip_checksum(true);
+                    addr.set_tcp_checksum(true);
+                    let _ = api.calc_checksums(pkt_slice, Some(addr), 0);
+                    let _ = handle.send(pkt_slice, addr);
+                    true
+                }
+                _ => false,
+            }
+        }
+    }
+}
+
+fn inject_ipv4_tcp_rst_to_client(
+    syn_pkt: &[u8],
+    orig_addr: &WinDivertAddress,
+    api: &WinDivertApi,
+    handle: &WinDivertHandle,
+) {
+    let ihl = ((syn_pkt[0] & 0x0F) as usize) * 4;
+    if ihl < 20 || syn_pkt.len() < ihl + 20 {
+        return;
+    }
+    let client_seq = u32::from_be_bytes([
+        syn_pkt[ihl + 4],
+        syn_pkt[ihl + 5],
+        syn_pkt[ihl + 6],
+        syn_pkt[ihl + 7],
+    ]);
+    let mut rst = vec![0u8; 40];
+    rst[0] = 0x45;
+    rst[2..4].copy_from_slice(&40u16.to_be_bytes());
+    rst[8] = 64;
+    rst[9] = 6;
+    // Swap src <-> dst
+    rst[12..16].copy_from_slice(&syn_pkt[16..20]);
+    rst[16..20].copy_from_slice(&syn_pkt[12..16]);
+    rst[20..22].copy_from_slice(&syn_pkt[ihl + 2..ihl + 4]);
+    rst[22..24].copy_from_slice(&syn_pkt[ihl..ihl + 2]);
+    // Seq = 0, Ack = client_seq + 1
+    rst[28..32].copy_from_slice(&client_seq.wrapping_add(1).to_be_bytes());
+    rst[32] = 0x50;
+    rst[33] = 0x14; // RST | ACK
+    let mut reply_addr = *orig_addr;
+    reply_addr.set_outbound(false);
+    reply_addr.set_impostor(true);
+    recalc_ipv4_checksums_in_place(&mut rst);
+    api.calc_checksums(&mut rst, Some(&mut reply_addr), 0);
+    let _ = handle.send(&rst, &reply_addr);
+}
+
+fn handle_outbound_ipv6_packet(pkt_slice: &[u8], state: &SharedInterceptorState) -> bool {
+    if pkt_slice.len() < 48 {
+        return false;
+    }
+    let next_hdr = pkt_slice[6];
+    if next_hdr != 6 && next_hdr != 17 {
+        return false;
+    }
+    let src_port = u16::from_be_bytes([pkt_slice[40], pkt_slice[41]]);
+    let dst_port = u16::from_be_bytes([pkt_slice[42], pkt_slice[43]]);
+
+    let cfg = state.config.read().unwrap().clone();
+    if !cfg.engine_enabled {
+        return false;
+    }
+
+    let pid = state
+        .socket_pids
+        .get(&(next_hdr, src_port))
+        .map(|v| *v)
+        .or_else(|| {
+            if next_hdr == 6 {
+                lookup_tcp_pid_v6(src_port, dst_port)
+            } else {
+                lookup_udp_pid_v6(src_port)
+            }
+        });
+
+    let Some(pid) = pid else {
+        return false;
+    };
+    if pid <= 4 || pid == state.self_pid {
+        return false;
+    }
+
+    let Some(resolved) = state.process_tree.resolve_pid(pid) else {
+        return false;
+    };
+
+    match &resolved.rule.action {
+        RuleAction::Direct => false,
+        RuleAction::Block => {
+            state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
+            true
+        }
+        RuleAction::Proxy { proxy_id } => {
+            let healthy = state
+                .health
+                .read()
+                .unwrap()
+                .get(proxy_id)
+                .map(|h| h.healthy)
+                .unwrap_or(true);
+            if !healthy && resolved.rule.kill_switch {
+                state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
+                return true;
+            }
+            // Drop IPv6 when configured so apps fall back via Happy Eyeballs to IPv4 transparent proxy
+            cfg.block_ipv6_on_proxy
+        }
+    }
+}
+
+fn handle_outbound_ipv4_udp(
+    packet: &[u8],
+    addr: &WinDivertAddress,
+    net_handle: &Arc<WinDivertHandle>,
+    api: &Arc<WinDivertApi>,
+    state: &Arc<SharedInterceptorState>,
+    udp_relays: &Arc<DashMap<UdpSessionKey, UdpRelayChannel>>,
+    rt: &tokio::runtime::Handle,
+) -> bool {
+    let ihl = ((packet[0] & 0x0F) as usize) * 4;
+    if ihl < 20 || packet.len() < ihl + 8 {
+        return false;
+    }
+    let src_ip = Ipv4Addr::new(packet[12], packet[13], packet[14], packet[15]);
+    let dst_ip = Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]);
+    let src_port = u16::from_be_bytes([packet[ihl], packet[ihl + 1]]);
+    let dst_port = u16::from_be_bytes([packet[ihl + 2], packet[ihl + 3]]);
+
+    if dst_ip.is_loopback()
+        || dst_ip.is_multicast()
+        || dst_ip.is_broadcast()
+        || dst_port == 67
+        || dst_port == 68
+    {
+        return false;
+    }
+
+    let cfg = state.config.read().unwrap().clone();
+    if !cfg.engine_enabled {
+        return false;
+    }
+
+    let policy_opt = if let Some(existing) = state.udp_policies.get(&src_port) {
+        Some(existing.clone())
+    } else {
+        let pid_opt = state
+            .socket_pids
+            .get(&(17, src_port))
+            .map(|v| *v)
+            .or_else(|| lookup_udp_pid_v4(src_ip, src_port));
+        let Some(pid) = pid_opt else {
+            return false;
+        };
+        if pid <= 4 || pid == state.self_pid {
+            return false;
+        }
+        let Some(resolved) = state.process_tree.resolve_pid(pid) else {
+            return false;
+        };
+        let new_policy = UdpBindPolicy {
+            pid,
+            process_name: resolved.exe_name,
+            process_path: resolved.exe_path,
+            root_process_name: resolved.root_process_name,
+            rule_id: resolved.rule.id,
+            rule_name: resolved.rule.name,
+            action: resolved.rule.action,
+            kill_switch: resolved.rule.kill_switch,
+            event_logged: false,
+            created_at: Instant::now(),
+        };
+        state.udp_policies.insert(src_port, new_policy.clone());
+        Some(new_policy)
+    };
+
+    let Some(policy) = policy_opt else {
+        return false;
+    };
+
+    match &policy.action {
+        RuleAction::Direct => false,
+        RuleAction::Block => {
+            state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
+            if !policy.event_logged {
+                if let Some(mut entry) = state.udp_policies.get_mut(&src_port) {
+                    entry.event_logged = true;
+                }
+                state.emit_event(
+                    policy.pid,
+                    policy.process_name,
+                    policy.process_path,
+                    policy.root_process_name,
+                    "UDP",
+                    dst_ip.to_string(),
+                    dst_port,
+                    None,
+                    "BLOCK",
+                    Some(policy.rule_name),
+                    None,
+                );
+            }
+            true
+        }
+        RuleAction::Proxy { proxy_id } => {
+            let proxy_opt = cfg.find_proxy(*proxy_id).cloned();
+            let healthy = state
+                .health
+                .read()
+                .unwrap()
+                .get(proxy_id)
+                .map(|h| h.healthy)
+                .unwrap_or(true);
+            let Some(proxy) = proxy_opt else {
+                return policy.kill_switch;
+            };
+            if !healthy && policy.kill_switch {
+                state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
+                if !policy.event_logged {
+                    if let Some(mut entry) = state.udp_policies.get_mut(&src_port) {
+                        entry.event_logged = true;
+                    }
+                    state.emit_event(
+                        policy.pid,
+                        policy.process_name,
+                        policy.process_path,
+                        policy.root_process_name,
+                        "UDP",
+                        dst_ip.to_string(),
+                        dst_port,
+                        None,
+                        "KILL_SWITCH_DROP",
+                        Some(policy.rule_name),
+                        Some("Upstream proxy unhealthy with Kill Switch enabled".into()),
+                    );
+                }
+                return true;
+            }
+            if proxy.protocol == ProxyProtocol::Http || !proxy.udp_enabled {
+                state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
+                if !policy.event_logged {
+                    if let Some(mut entry) = state.udp_policies.get_mut(&src_port) {
+                        entry.event_logged = true;
+                    }
+                    state.emit_event(
+                        policy.pid,
+                        policy.process_name,
+                        policy.process_path,
+                        policy.root_process_name,
+                        "UDP",
+                        dst_ip.to_string(),
+                        dst_port,
+                        None,
+                        "QUIC_FALLBACK_DROP",
+                        Some(policy.rule_name),
+                        Some("UDP blocked to enforce TCP fallback over proxy".into()),
+                    );
+                }
+                return true;
+            }
+
+            let payload = packet[ihl + 8..].to_vec();
+            let key = UdpSessionKey {
+                client_ip: src_ip,
+                client_port: src_port,
+            };
+
+            if let Some(mut existing) = udp_relays.get_mut(&key) {
+                existing.last_active = Instant::now();
+                let _ = existing.tx.try_send((dst_ip, dst_port, payload));
+                return true;
+            }
+
+            let (tx, mut rx) = mpsc::channel::<(Ipv4Addr, u16, Vec<u8>)>(128);
+            let _ = tx.try_send((dst_ip, dst_port, payload));
+            udp_relays.insert(
+                key,
+                UdpRelayChannel {
+                    tx,
+                    last_active: Instant::now(),
+                },
+            );
+
+            let relays_ref = Arc::clone(udp_relays);
+            let handle_ref = Arc::clone(net_handle);
+            let api_ref = Arc::clone(api);
+            let state_ref = Arc::clone(state);
+            let base_addr = *addr;
+            let if_idx = addr.network().if_idx;
+            let sub_if_idx = addr.network().sub_if_idx;
+
+            state.emit_event(
+                policy.pid,
+                policy.process_name.clone(),
+                policy.process_path.clone(),
+                policy.root_process_name.clone(),
+                "UDP",
+                dst_ip.to_string(),
+                dst_port,
+                None,
+                "PROXY",
+                Some(policy.rule_name.clone()),
+                None,
+            );
+
+            rt.spawn(async move {
+                let relay = match Socks5UdpRelay::establish(&proxy, Duration::from_secs(4)).await {
+                    Ok(r) => r,
+                    Err(e) => {
+                        debug!("SOCKS5 UDP ASSOCIATE failed: {}", e);
+                        relays_ref.remove(&key);
+                        return;
+                    }
+                };
+                let mut recv_buf = vec![0u8; 65535];
+                loop {
+                    tokio::select! {
+                        biased;
+                        maybe_pkt = rx.recv() => {
+                            match maybe_pkt {
+                                Some((d_ip, d_port, data)) => {
+                                    let _ = relay.send_to(&TargetAddr::Ip(IpAddr::V4(d_ip), d_port), &data).await;
+                                }
+                                None => break,
+                            }
+                        }
+                        res = tokio::time::timeout(Duration::from_secs(60), relay.recv_from(&mut recv_buf)) => {
+                            match res {
+                                Ok(Ok((TargetAddr::Ip(IpAddr::V4(remote_ip), remote_port), n))) => {
+                                    let mut raw = build_ipv4_udp_packet(
+                                        remote_ip,
+                                        remote_port,
+                                        key.client_ip,
+                                        key.client_port,
+                                        &recv_buf[..n],
+                                    );
+                                    let mut inject_addr = base_addr;
+                                    inject_addr.set_outbound(false);
+                                    inject_addr.set_impostor(false);
+                                    inject_addr.network_mut().if_idx = if_idx;
+                                    inject_addr.network_mut().sub_if_idx = sub_if_idx;
+                                    api_ref.calc_checksums(&mut raw, Some(&mut inject_addr), 0);
+                                    let _ = handle_ref.send(&raw, &inject_addr);
+                                }
+                                Ok(Ok(_)) => {}
+                                Ok(Err(_)) | Err(_) => break,
+                            }
+                        }
+                    }
+                }
+                relays_ref.remove(&key);
+                let _ = state_ref;
+            });
+
+            true
+        }
+    }
+}
+
+fn lookup_tcp_pid_v4(
+    src_ip: Ipv4Addr,
+    src_port: u16,
+    dst_ip: Ipv4Addr,
+    dst_port: u16,
+) -> Option<u32> {
+    let mut size: u32 = 0;
+    unsafe {
+        let res = GetExtendedTcpTable(
+            std::ptr::null_mut(),
+            &mut size,
+            0,
+            AF_INET as u32,
+            TCP_TABLE_OWNER_PID_ALL,
+            0,
+        );
+        if res != ERROR_INSUFFICIENT_BUFFER || size == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; size as usize + 1024];
+        let mut buf_size = buf.len() as u32;
+        if GetExtendedTcpTable(
+            buf.as_mut_ptr() as *mut c_void,
+            &mut buf_size,
+            0,
+            AF_INET as u32,
+            TCP_TABLE_OWNER_PID_ALL,
+            0,
+        ) != NO_ERROR
+        {
+            return None;
+        }
+        if buf.len() < std::mem::size_of::<MIB_TCPTABLE_OWNER_PID>() {
+            return None;
+        }
+        let table = &*(buf.as_ptr() as *const MIB_TCPTABLE_OWNER_PID);
+        let count = table.dwNumEntries as usize;
+        let max_rows = (buf.len() - std::mem::size_of::<u32>())
+            / std::mem::size_of::<MIB_TCPROW_OWNER_PID>();
+        let rows = std::slice::from_raw_parts(table.table.as_ptr(), count.min(max_rows));
+
+        let mut port_fallback = None;
+        for row in rows {
+            let l_port = u16::from_be(row.dwLocalPort as u16);
+            if l_port != src_port {
+                continue;
+            }
+            let l_ip = Ipv4Addr::from(row.dwLocalAddr.to_ne_bytes());
+            let r_ip = Ipv4Addr::from(row.dwRemoteAddr.to_ne_bytes());
+            let r_port = u16::from_be(row.dwRemotePort as u16);
+            if (l_ip == src_ip || l_ip.is_unspecified()) && r_ip == dst_ip && r_port == dst_port {
+                return Some(row.dwOwningPid);
+            }
+            if l_ip == src_ip || l_ip.is_unspecified() {
+                port_fallback = Some(row.dwOwningPid);
+            }
+        }
+        port_fallback
+    }
+}
+
+fn lookup_tcp_pid_v6(src_port: u16, dst_port: u16) -> Option<u32> {
+    let mut size: u32 = 0;
+    unsafe {
+        let res = GetExtendedTcpTable(
+            std::ptr::null_mut(),
+            &mut size,
+            0,
+            AF_INET6 as u32,
+            TCP_TABLE_OWNER_PID_ALL,
+            0,
+        );
+        if res != ERROR_INSUFFICIENT_BUFFER || size == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; size as usize + 1024];
+        let mut buf_size = buf.len() as u32;
+        if GetExtendedTcpTable(
+            buf.as_mut_ptr() as *mut c_void,
+            &mut buf_size,
+            0,
+            AF_INET6 as u32,
+            TCP_TABLE_OWNER_PID_ALL,
+            0,
+        ) != NO_ERROR
+        {
+            return None;
+        }
+        if buf.len() < std::mem::size_of::<MIB_TCP6TABLE_OWNER_PID>() {
+            return None;
+        }
+        let table = &*(buf.as_ptr() as *const MIB_TCP6TABLE_OWNER_PID);
+        let count = table.dwNumEntries as usize;
+        let max_rows = (buf.len() - std::mem::size_of::<u32>())
+            / std::mem::size_of::<MIB_TCP6ROW_OWNER_PID>();
+        let rows = std::slice::from_raw_parts(table.table.as_ptr(), count.min(max_rows));
+
+        let mut port_fallback = None;
+        for row in rows {
+            let l_port = u16::from_be(row.dwLocalPort as u16);
+            if l_port != src_port {
+                continue;
+            }
+            let r_port = u16::from_be(row.dwRemotePort as u16);
+            if r_port == dst_port {
+                return Some(row.dwOwningPid);
+            }
+            port_fallback = Some(row.dwOwningPid);
+        }
+        port_fallback
+    }
+}
+
+fn lookup_udp_pid_v4(src_ip: Ipv4Addr, src_port: u16) -> Option<u32> {
+    let mut size: u32 = 0;
+    unsafe {
+        let res = GetExtendedUdpTable(
+            std::ptr::null_mut(),
+            &mut size,
+            0,
+            AF_INET as u32,
+            UDP_TABLE_OWNER_PID,
+            0,
+        );
+        if res != ERROR_INSUFFICIENT_BUFFER || size == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; size as usize + 1024];
+        let mut buf_size = buf.len() as u32;
+        if GetExtendedUdpTable(
+            buf.as_mut_ptr() as *mut c_void,
+            &mut buf_size,
+            0,
+            AF_INET as u32,
+            UDP_TABLE_OWNER_PID,
+            0,
+        ) != NO_ERROR
+        {
+            return None;
+        }
+        if buf.len() < std::mem::size_of::<MIB_UDPTABLE_OWNER_PID>() {
+            return None;
+        }
+        let table = &*(buf.as_ptr() as *const MIB_UDPTABLE_OWNER_PID);
+        let count = table.dwNumEntries as usize;
+        let max_rows = (buf.len() - std::mem::size_of::<u32>())
+            / std::mem::size_of::<MIB_UDPROW_OWNER_PID>();
+        let rows = std::slice::from_raw_parts(table.table.as_ptr(), count.min(max_rows));
+
+        let mut wildcard = None;
+        for row in rows {
+            let l_port = u16::from_be(row.dwLocalPort as u16);
+            if l_port != src_port {
+                continue;
+            }
+            let l_ip = Ipv4Addr::from(row.dwLocalAddr.to_ne_bytes());
+            if l_ip == src_ip {
+                return Some(row.dwOwningPid);
+            }
+            if l_ip.is_unspecified() {
+                wildcard = Some(row.dwOwningPid);
+            }
+        }
+        wildcard
+    }
+}
+
+fn lookup_udp_pid_v6(src_port: u16) -> Option<u32> {
+    let mut size: u32 = 0;
+    unsafe {
+        let res = GetExtendedUdpTable(
+            std::ptr::null_mut(),
+            &mut size,
+            0,
+            AF_INET6 as u32,
+            UDP_TABLE_OWNER_PID,
+            0,
+        );
+        if res != ERROR_INSUFFICIENT_BUFFER || size == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; size as usize + 1024];
+        let mut buf_size = buf.len() as u32;
+        if GetExtendedUdpTable(
+            buf.as_mut_ptr() as *mut c_void,
+            &mut buf_size,
+            0,
+            AF_INET6 as u32,
+            UDP_TABLE_OWNER_PID,
+            0,
+        ) != NO_ERROR
+        {
+            return None;
+        }
+        if buf.len() < std::mem::size_of::<MIB_UDP6TABLE_OWNER_PID>() {
+            return None;
+        }
+        let table = &*(buf.as_ptr() as *const MIB_UDP6TABLE_OWNER_PID);
+        let count = table.dwNumEntries as usize;
+        let max_rows = (buf.len() - std::mem::size_of::<u32>())
+            / std::mem::size_of::<MIB_UDP6ROW_OWNER_PID>();
+        let rows = std::slice::from_raw_parts(table.table.as_ptr(), count.min(max_rows));
+
+        for row in rows {
+            let l_port = u16::from_be(row.dwLocalPort as u16);
+            if l_port == src_port {
+                return Some(row.dwOwningPid);
+            }
+        }
+        None
+    }
+}
+
+fn build_ipv4_udp_packet(
+    src_ip: Ipv4Addr,
+    src_port: u16,
+    dst_ip: Ipv4Addr,
+    dst_port: u16,
+    payload: &[u8],
+) -> Vec<u8> {
+    let udp_len = 8 + payload.len();
+    let total_len = 20 + udp_len;
+    let mut pkt = vec![0u8; total_len];
+    pkt[0] = 0x45;
+    pkt[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+    pkt[8] = 64;
+    pkt[9] = 17;
+    pkt[12..16].copy_from_slice(&src_ip.octets());
+    pkt[16..20].copy_from_slice(&dst_ip.octets());
+    pkt[20..22].copy_from_slice(&src_port.to_be_bytes());
+    pkt[22..24].copy_from_slice(&dst_port.to_be_bytes());
+    pkt[24..26].copy_from_slice(&(udp_len as u16).to_be_bytes());
+    pkt[28..].copy_from_slice(payload);
+    recalc_ipv4_checksums_in_place(&mut pkt);
+    pkt
+}
+
+async fn run_tcp_relay_acceptor(
+    listener: TcpListener,
+    relay_port: u16,
+    state: Arc<SharedInterceptorState>,
+    running: Arc<AtomicBool>,
+) {
+    while running.load(Ordering::Relaxed) {
+        let Ok((stream, peer)) = listener.accept().await else {
+            break;
+        };
+        let state_ref = Arc::clone(&state);
+        tokio::spawn(async move {
+            if let Err(e) = handle_relayed_tcp(stream, peer, relay_port, state_ref).await {
+                debug!("Relayed TCP flow ended with error: {}", e);
+            }
+        });
+    }
+}
+
+async fn handle_relayed_tcp(
+    mut client_stream: TcpStream,
+    peer_addr: SocketAddr,
+    _relay_port: u16,
+    state: Arc<SharedInterceptorState>,
+) -> Result<()> {
+    let _ = client_stream.set_nodelay(true);
+    let local_addr = client_stream.local_addr()?;
+
+    let (IpAddr::V4(client_ip), IpAddr::V4(orig_dst_ip)) = (local_addr.ip(), peer_addr.ip())
+    else {
+        return Err(anyhow!("Unexpected non-IPv4 address in TCP relay"));
+    };
+    let key = NatKey {
+        client_ip,
+        client_port: peer_addr.port(),
+        orig_dst_ip,
+    };
+
+    let flow = state
+        .nat_table
+        .get(&key)
+        .ok_or_else(|| anyhow!("No NAT flow found for {:?}", key))?;
+
+    let proxy: ProxyServerConfig = {
+        let cfg = state.config.read().unwrap();
+        cfg.find_proxy(flow.proxy_id)
+            .cloned()
+            .ok_or_else(|| anyhow!("Configured proxy {} not found", flow.proxy_id))?
+    };
+
+    let mut first_buf = vec![0u8; 4096];
+    let first_read =
+        tokio::time::timeout(Duration::from_millis(80), client_stream.read(&mut first_buf)).await;
+
+    let (first_len, sniffed_domain) = match first_read {
+        Ok(Ok(0)) => {
+            state.nat_table.remove(&key);
+            return Ok(());
+        }
+        Ok(Ok(n)) => {
+            let domain = sniff_domain(&first_buf[..n]);
+            (n, domain)
+        }
+        Ok(Err(e)) => {
+            state.nat_table.remove(&key);
+            return Err(e.into());
+        }
+        Err(_timeout) => (0, None),
+    };
+
+    let target = match &sniffed_domain {
+        Some(domain) => TargetAddr::Domain(domain.clone(), flow.orig_dst_port),
+        None => TargetAddr::Ip(IpAddr::V4(orig_dst_ip), flow.orig_dst_port),
+    };
+
+    match connect_via_proxy(&proxy, &target, Duration::from_secs(10)).await {
+        Ok(mut upstream) => {
+            state.emit_event(
+                flow.pid,
+                flow.process_name.clone(),
+                flow.process_path.clone(),
+                flow.root_process_name.clone(),
+                "TCP",
+                orig_dst_ip.to_string(),
+                flow.orig_dst_port,
+                sniffed_domain,
+                "PROXY",
+                Some(flow.rule_name.clone()),
+                None,
+            );
+            if first_len > 0 {
+                upstream.write_all(&first_buf[..first_len]).await?;
+            }
+            let _ = tokio::io::copy_bidirectional(&mut client_stream, &mut upstream).await;
+        }
+        Err(e) => {
+            state.emit_event(
+                flow.pid,
+                flow.process_name.clone(),
+                flow.process_path.clone(),
+                flow.root_process_name.clone(),
+                "TCP",
+                orig_dst_ip.to_string(),
+                flow.orig_dst_port,
+                sniffed_domain,
+                "PROXY_ERROR",
+                Some(flow.rule_name.clone()),
+                Some(e.to_string()),
+            );
+            return Err(e);
+        }
+    }
+
+    let nat_ref = Arc::clone(&state.nat_table);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        nat_ref.remove(&key);
+    });
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verify_interceptor_filters_compile_in_windivert_dll() {
+        let Ok(api) = WinDivertApi::load() else {
+            return;
+        };
+        api.compile_filter(SOCKET_LAYER_FILTER, WINDIVERT_LAYER_SOCKET)
+            .expect("SOCKET_LAYER_FILTER must compile cleanly");
+        api.compile_filter(NETWORK_LAYER_FILTER, WINDIVERT_LAYER_NETWORK)
+            .expect("NETWORK_LAYER_FILTER must compile cleanly");
+    }
+}

@@ -1,0 +1,28 @@
+import { invoke } from "@tauri-apps/api/core";
+import type {
+  AppRule,
+  ConnectionEvent,
+  EngineStatus,
+  ProxyHealthStatus,
+  ProxyServerConfig,
+} from "./types";
+
+export const api = {
+  getStatus: () => invoke<EngineStatus>("get_status"),
+  getRecentEvents: (sinceId: number, limit = 200) =>
+    invoke<ConnectionEvent[]>("get_recent_events", { sinceId, limit }),
+  clearEvents: () => invoke<void>("clear_events"),
+  setEngineEnabled: (enabled: boolean) =>
+    invoke<void>("set_engine_enabled", { enabled }),
+  saveProxy: (proxy: ProxyServerConfig) => invoke<void>("save_proxy", { proxy }),
+  deleteProxy: (proxyId: string) => invoke<void>("delete_proxy", { proxyId }),
+  testProxy: (proxy: ProxyServerConfig) =>
+    invoke<ProxyHealthStatus>("test_proxy", { proxy }),
+  saveRule: (rule: AppRule) => invoke<void>("save_rule", { rule }),
+  deleteRule: (ruleId: string) => invoke<void>("delete_rule", { ruleId }),
+  emergencyUnlock: () => invoke<void>("emergency_unlock"),
+  pickExecutable: () => invoke<string | null>("pick_executable"),
+  pickDirectory: () => invoke<string | null>("pick_directory"),
+  startDaemonElevated: () => invoke<void>("start_daemon_elevated"),
+  installServiceElevated: () => invoke<void>("install_service_elevated"),
+};

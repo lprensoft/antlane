@@ -1,0 +1,547 @@
+use agentwall_common::{ProxyHealthStatus, ProxyProtocol, ProxyServerConfig};
+use anyhow::{anyhow, Context, Result};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpStream, UdpSocket};
+use tokio::time::timeout;
+
+#[derive(Debug, Clone)]
+pub enum TargetAddr {
+    Domain(String, u16),
+    Ip(IpAddr, u16),
+}
+
+impl TargetAddr {
+    pub fn port(&self) -> u16 {
+        match self {
+            TargetAddr::Domain(_, p) | TargetAddr::Ip(_, p) => *p,
+        }
+    }
+
+    pub fn format_host_port(&self) -> String {
+        match self {
+            TargetAddr::Domain(d, p) => format!("{d}:{p}"),
+            TargetAddr::Ip(IpAddr::V4(ip), p) => format!("{ip}:{p}"),
+            TargetAddr::Ip(IpAddr::V6(ip), p) => format!("[{ip}]:{p}"),
+        }
+    }
+}
+
+pub async fn connect_via_proxy(
+    proxy: &ProxyServerConfig,
+    target: &TargetAddr,
+    connect_timeout: Duration,
+) -> Result<TcpStream> {
+    let proxy_addr = format!("{}:{}", proxy.host, proxy.port);
+    let mut stream = timeout(connect_timeout, TcpStream::connect(&proxy_addr))
+        .await
+        .with_context(|| format!("Timed out connecting to proxy {proxy_addr}"))?
+        .with_context(|| format!("Failed connecting to proxy {proxy_addr}"))?;
+    let _ = stream.set_nodelay(true);
+
+    match proxy.protocol {
+        ProxyProtocol::Socks5 => {
+            timeout(
+                connect_timeout,
+                socks5_handshake_and_connect(&mut stream, proxy, target),
+            )
+            .await
+            .context("SOCKS5 handshake timed out")??;
+        }
+        ProxyProtocol::Http => {
+            timeout(
+                connect_timeout,
+                http_connect_handshake(&mut stream, proxy, target),
+            )
+            .await
+            .context("HTTP CONNECT handshake timed out")??;
+        }
+    }
+
+    Ok(stream)
+}
+
+async fn socks5_handshake_and_connect<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    proxy: &ProxyServerConfig,
+    target: &TargetAddr,
+) -> Result<()> {
+    socks5_auth_negotiate(stream, proxy).await?;
+
+    // CONNECT request: VER(5), CMD(1=CONNECT), RSV(0), ATYP, DST.ADDR, DST.PORT
+    let mut req = Vec::with_capacity(64);
+    req.push(0x05);
+    req.push(0x01);
+    req.push(0x00);
+    encode_socks5_addr(&mut req, target)?;
+    stream.write_all(&req).await?;
+
+    let _bound = read_socks5_reply(stream).await?;
+    Ok(())
+}
+
+async fn socks5_auth_negotiate<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    proxy: &ProxyServerConfig,
+) -> Result<()> {
+    let has_auth = proxy
+        .username
+        .as_deref()
+        .map(|u| !u.is_empty())
+        .unwrap_or(false);
+
+    if has_auth {
+        stream.write_all(&[0x05, 0x02, 0x00, 0x02]).await?;
+    } else {
+        stream.write_all(&[0x05, 0x01, 0x00]).await?;
+    }
+
+    let mut method_resp = [0u8; 2];
+    stream.read_exact(&mut method_resp).await?;
+    if method_resp[0] != 0x05 {
+        return Err(anyhow!("Invalid SOCKS5 version {}", method_resp[0]));
+    }
+    match method_resp[1] {
+        0x00 => Ok(()),
+        0x02 => {
+            let user = proxy.username.as_deref().unwrap_or("");
+            let pass = proxy.password.as_deref().unwrap_or("");
+            let u_bytes = user.as_bytes();
+            let p_bytes = pass.as_bytes();
+            if u_bytes.len() > 255 || p_bytes.len() > 255 {
+                return Err(anyhow!("SOCKS5 credentials exceed 255 bytes"));
+            }
+            let mut auth_buf = Vec::with_capacity(3 + u_bytes.len() + p_bytes.len());
+            auth_buf.push(0x01);
+            auth_buf.push(u_bytes.len() as u8);
+            auth_buf.extend_from_slice(u_bytes);
+            auth_buf.push(p_bytes.len() as u8);
+            auth_buf.extend_from_slice(p_bytes);
+            stream.write_all(&auth_buf).await?;
+
+            let mut auth_resp = [0u8; 2];
+            stream.read_exact(&mut auth_resp).await?;
+            if auth_resp[1] != 0x00 {
+                return Err(anyhow!(
+                    "SOCKS5 username/password authentication rejected (status {})",
+                    auth_resp[1]
+                ));
+            }
+            Ok(())
+        }
+        0xFF => Err(anyhow!("SOCKS5 server rejected all authentication methods")),
+        other => Err(anyhow!("Unsupported SOCKS5 auth method 0x{:02x}", other)),
+    }
+}
+
+async fn read_socks5_reply<S: AsyncRead + Unpin>(stream: &mut S) -> Result<SocketAddr> {
+    let mut head = [0u8; 4];
+    stream.read_exact(&mut head).await?;
+    if head[0] != 0x05 {
+        return Err(anyhow!("Invalid SOCKS5 reply version {}", head[0]));
+    }
+    if head[1] != 0x00 {
+        return Err(anyhow!("SOCKS5 request failed with reply code 0x{:02x}", head[1]));
+    }
+    let ip = match head[3] {
+        0x01 => {
+            let mut addr = [0u8; 4];
+            stream.read_exact(&mut addr).await?;
+            IpAddr::V4(Ipv4Addr::from(addr))
+        }
+        0x04 => {
+            let mut addr = [0u8; 16];
+            stream.read_exact(&mut addr).await?;
+            IpAddr::V6(Ipv6Addr::from(addr))
+        }
+        0x03 => {
+            let mut len = [0u8; 1];
+            stream.read_exact(&mut len).await?;
+            let mut domain = vec![0u8; len[0] as usize];
+            stream.read_exact(&mut domain).await?;
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+        }
+        atyp => return Err(anyhow!("Unsupported SOCKS5 ATYP 0x{:02x}", atyp)),
+    };
+    let mut port_buf = [0u8; 2];
+    stream.read_exact(&mut port_buf).await?;
+    let port = u16::from_be_bytes(port_buf);
+    Ok(SocketAddr::new(ip, port))
+}
+
+fn encode_socks5_addr(buf: &mut Vec<u8>, target: &TargetAddr) -> Result<()> {
+    match target {
+        TargetAddr::Domain(domain, port) => {
+            let bytes = domain.as_bytes();
+            if bytes.is_empty() || bytes.len() > 255 {
+                return Err(anyhow!("Invalid SOCKS5 domain length"));
+            }
+            buf.push(0x03);
+            buf.push(bytes.len() as u8);
+            buf.extend_from_slice(bytes);
+            buf.extend_from_slice(&port.to_be_bytes());
+        }
+        TargetAddr::Ip(IpAddr::V4(ip), port) => {
+            buf.push(0x01);
+            buf.extend_from_slice(&ip.octets());
+            buf.extend_from_slice(&port.to_be_bytes());
+        }
+        TargetAddr::Ip(IpAddr::V6(ip), port) => {
+            buf.push(0x04);
+            buf.extend_from_slice(&ip.octets());
+            buf.extend_from_slice(&port.to_be_bytes());
+        }
+    }
+    Ok(())
+}
+
+async fn http_connect_handshake<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    proxy: &ProxyServerConfig,
+    target: &TargetAddr,
+) -> Result<()> {
+    let authority = target.format_host_port();
+    let mut req = format!(
+        "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Connection: keep-alive\r\n"
+    );
+    if let Some(user) = proxy.username.as_deref().filter(|u| !u.is_empty()) {
+        let pass = proxy.password.as_deref().unwrap_or("");
+        let encoded = base64_encode(format!("{user}:{pass}").as_bytes());
+        req.push_str(&format!("Proxy-Authorization: Basic {encoded}\r\n"));
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes()).await?;
+
+    let mut resp_buf = Vec::with_capacity(1024);
+    let mut byte = [0u8; 1];
+    while resp_buf.len() < 8192 {
+        let n = stream.read(&mut byte).await?;
+        if n == 0 {
+            return Err(anyhow!("HTTP proxy closed connection during CONNECT"));
+        }
+        resp_buf.push(byte[0]);
+        if resp_buf.ends_with(b"\r\n\r\n") {
+            break;
+        }
+    }
+    let header_str = String::from_utf8_lossy(&resp_buf);
+    let status_line = header_str.lines().next().unwrap_or("");
+    let code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    if !(200..300).contains(&code) {
+        return Err(anyhow!("HTTP CONNECT rejected: {status_line}"));
+    }
+    Ok(())
+}
+
+pub struct Socks5UdpRelay {
+    _control_tcp: TcpStream,
+    udp_socket: UdpSocket,
+    relay_addr: SocketAddr,
+}
+
+impl Socks5UdpRelay {
+    pub async fn establish(proxy: &ProxyServerConfig, connect_timeout: Duration) -> Result<Self> {
+        let proxy_addr = format!("{}:{}", proxy.host, proxy.port);
+        let mut control = timeout(connect_timeout, TcpStream::connect(&proxy_addr))
+            .await
+            .context("Timed out connecting SOCKS5 UDP control")??;
+        let _ = control.set_nodelay(true);
+
+        timeout(connect_timeout, socks5_auth_negotiate(&mut control, proxy))
+            .await
+            .context("SOCKS5 UDP auth timed out")??;
+
+        // CMD = 0x03 (UDP ASSOCIATE) with 0.0.0.0:0
+        control
+            .write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .await?;
+
+        let mut relay_addr = timeout(connect_timeout, read_socks5_reply(&mut control))
+            .await
+            .context("SOCKS5 UDP ASSOCIATE reply timed out")??;
+        if relay_addr.ip().is_unspecified() {
+            relay_addr.set_ip(control.peer_addr()?.ip());
+        }
+
+        let bind_ip = if relay_addr.is_ipv4() {
+            "0.0.0.0:0"
+        } else {
+            "[::]:0"
+        };
+        let udp_socket = UdpSocket::bind(bind_ip).await?;
+        udp_socket.connect(relay_addr).await?;
+
+        Ok(Self {
+            _control_tcp: control,
+            udp_socket,
+            relay_addr,
+        })
+    }
+
+    pub fn relay_addr(&self) -> SocketAddr {
+        self.relay_addr
+    }
+
+    pub async fn send_to(&self, target: &TargetAddr, payload: &[u8]) -> Result<usize> {
+        let mut packet = Vec::with_capacity(32 + payload.len());
+        packet.extend_from_slice(&[0x00, 0x00, 0x00]); // RSV=0, FRAG=0
+        encode_socks5_addr(&mut packet, target)?;
+        packet.extend_from_slice(payload);
+        Ok(self.udp_socket.send(&packet).await?)
+    }
+
+    pub async fn recv_from(&self, out_buf: &mut [u8]) -> Result<(TargetAddr, usize)> {
+        let mut raw = vec![0u8; out_buf.len() + 264];
+        let n = self.udp_socket.recv(&mut raw).await?;
+        if n < 10 {
+            return Err(anyhow!("SOCKS5 UDP datagram too short"));
+        }
+        let (target, header_len) = decode_socks5_udp_header(&raw[..n])?;
+        let payload_len = n - header_len;
+        out_buf[..payload_len].copy_from_slice(&raw[header_len..n]);
+        Ok((target, payload_len))
+    }
+}
+
+fn decode_socks5_udp_header(pkt: &[u8]) -> Result<(TargetAddr, usize)> {
+    if pkt.len() < 4 || pkt[2] != 0x00 {
+        return Err(anyhow!("Unsupported or fragmented SOCKS5 UDP packet"));
+    }
+    match pkt[3] {
+        0x01 => {
+            if pkt.len() < 10 {
+                return Err(anyhow!("Truncated IPv4 SOCKS5 UDP header"));
+            }
+            let ip = Ipv4Addr::new(pkt[4], pkt[5], pkt[6], pkt[7]);
+            let port = u16::from_be_bytes([pkt[8], pkt[9]]);
+            Ok((TargetAddr::Ip(IpAddr::V4(ip), port), 10))
+        }
+        0x04 => {
+            if pkt.len() < 22 {
+                return Err(anyhow!("Truncated IPv6 SOCKS5 UDP header"));
+            }
+            let mut arr = [0u8; 16];
+            arr.copy_from_slice(&pkt[4..20]);
+            let port = u16::from_be_bytes([pkt[20], pkt[21]]);
+            Ok((TargetAddr::Ip(IpAddr::V6(Ipv6Addr::from(arr)), port), 22))
+        }
+        0x03 => {
+            if pkt.len() < 5 {
+                return Err(anyhow!("Truncated domain SOCKS5 UDP header"));
+            }
+            let dlen = pkt[4] as usize;
+            if pkt.len() < 7 + dlen {
+                return Err(anyhow!("Truncated domain SOCKS5 UDP header"));
+            }
+            let domain = String::from_utf8_lossy(&pkt[5..5 + dlen]).into_owned();
+            let port = u16::from_be_bytes([pkt[5 + dlen], pkt[6 + dlen]]);
+            Ok((TargetAddr::Domain(domain, port), 7 + dlen))
+        }
+        atyp => Err(anyhow!("Unsupported SOCKS5 UDP ATYP 0x{:02x}", atyp)),
+    }
+}
+
+pub async fn probe_proxy(proxy: &ProxyServerConfig) -> ProxyHealthStatus {
+    let started = Instant::now();
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+
+    let proxy_addr = format!("{}:{}", proxy.host, proxy.port);
+    let res: Result<()> = async {
+        let mut stream = timeout(Duration::from_secs(3), TcpStream::connect(&proxy_addr))
+            .await
+            .context("Connect timeout")?
+            .context("TCP connect failed")?;
+        match proxy.protocol {
+            ProxyProtocol::Socks5 => {
+                timeout(Duration::from_secs(3), socks5_auth_negotiate(&mut stream, proxy))
+                    .await
+                    .context("SOCKS5 auth timeout")??;
+            }
+            ProxyProtocol::Http => {
+                // TCP + banner probe is non-intrusive; sending an invalid CONNECT isn't needed
+                // when TCP reachability succeeds, or send lightweight OPTIONS * HTTP/1.1.
+                stream
+                    .write_all(b"OPTIONS * HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+    .await;
+
+    match res {
+        Ok(()) => ProxyHealthStatus {
+            proxy_id: proxy.id,
+            healthy: true,
+            latency_ms: Some(started.elapsed().as_millis() as u64),
+            last_checked_ms: now_ms,
+            last_error: None,
+        },
+        Err(e) => ProxyHealthStatus {
+            proxy_id: proxy.id,
+            healthy: false,
+            latency_ms: None,
+            last_checked_ms: now_ms,
+            last_error: Some(e.to_string()),
+        },
+    }
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uuid::Uuid;
+
+    #[tokio::test]
+    async fn socks5_auth_domain_connect_and_udp_framing() {
+        let (mut client_stream, mut server_stream) = tokio::io::duplex(4096);
+
+        let srv = tokio::spawn(async move {
+            let mut greet = [0u8; 4];
+            server_stream.read_exact(&mut greet).await.unwrap();
+            assert_eq!(greet[0], 0x05);
+            server_stream.write_all(&[0x05, 0x02]).await.unwrap();
+
+            let mut ver = [0u8; 2];
+            server_stream.read_exact(&mut ver).await.unwrap();
+            let mut u = vec![0u8; ver[1] as usize];
+            server_stream.read_exact(&mut u).await.unwrap();
+            let mut plen = [0u8; 1];
+            server_stream.read_exact(&mut plen).await.unwrap();
+            let mut p = vec![0u8; plen[0] as usize];
+            server_stream.read_exact(&mut p).await.unwrap();
+            assert_eq!(u, b"cursor_rule");
+            assert_eq!(p, b"secret");
+            server_stream.write_all(&[0x01, 0x00]).await.unwrap();
+
+            let mut req_head = [0u8; 4];
+            server_stream.read_exact(&mut req_head).await.unwrap();
+            assert_eq!(req_head[1], 0x01);
+            assert_eq!(req_head[3], 0x03);
+            let mut dlen = [0u8; 1];
+            server_stream.read_exact(&mut dlen).await.unwrap();
+            let mut d = vec![0u8; dlen[0] as usize];
+            server_stream.read_exact(&mut d).await.unwrap();
+            let mut port = [0u8; 2];
+            server_stream.read_exact(&mut port).await.unwrap();
+            assert_eq!(d, b"api.anthropic.com");
+            assert_eq!(u16::from_be_bytes(port), 443);
+
+            server_stream
+                .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+                .await
+                .unwrap();
+
+            let mut payload = [0u8; 4];
+            server_stream.read_exact(&mut payload).await.unwrap();
+            assert_eq!(&payload, b"ping");
+            server_stream.write_all(b"pong").await.unwrap();
+        });
+
+        let proxy = ProxyServerConfig {
+            id: Uuid::new_v4(),
+            name: "test-socks5".into(),
+            protocol: ProxyProtocol::Socks5,
+            host: "127.0.0.1".into(),
+            port: 1080,
+            username: Some("cursor_rule".into()),
+            password: Some("secret".into()),
+            udp_enabled: true,
+        };
+
+        socks5_handshake_and_connect(
+            &mut client_stream,
+            &proxy,
+            &TargetAddr::Domain("api.anthropic.com".into(), 443),
+        )
+        .await
+        .unwrap();
+
+        client_stream.write_all(b"ping").await.unwrap();
+        let mut resp = [0u8; 4];
+        client_stream.read_exact(&mut resp).await.unwrap();
+        assert_eq!(&resp, b"pong");
+        srv.await.unwrap();
+
+        // Verify SOCKS5 UDP header encode/decode roundtrip
+        let mut udp_pkt = vec![0x00, 0x00, 0x00];
+        encode_socks5_addr(
+            &mut udp_pkt,
+            &TargetAddr::Ip(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53),
+        )
+        .unwrap();
+        udp_pkt.extend_from_slice(b"hello-udp");
+
+        let (target, hdr_len) = decode_socks5_udp_header(&udp_pkt).unwrap();
+        assert_eq!(target.format_host_port(), "1.1.1.1:53");
+        assert_eq!(&udp_pkt[hdr_len..], b"hello-udp");
+    }
+
+    #[tokio::test]
+    async fn http_connect_with_basic_auth() {
+        let (mut client_stream, mut server_stream) = tokio::io::duplex(4096);
+        let srv = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let n = server_stream.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(req.contains("CONNECT example.com:443 HTTP/1.1"));
+            assert!(req.contains("Proxy-Authorization: Basic dXNlcjpwYXNz"));
+            server_stream
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await
+                .unwrap();
+        });
+
+        let proxy = ProxyServerConfig {
+            id: Uuid::new_v4(),
+            name: "test-http".into(),
+            protocol: ProxyProtocol::Http,
+            host: "127.0.0.1".into(),
+            port: 8080,
+            username: Some("user".into()),
+            password: Some("pass".into()),
+            udp_enabled: false,
+        };
+
+        http_connect_handshake(
+            &mut client_stream,
+            &proxy,
+            &TargetAddr::Domain("example.com".into(), 443),
+        )
+        .await
+        .unwrap();
+        srv.await.unwrap();
+    }
+}

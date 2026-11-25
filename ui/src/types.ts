@@ -1,0 +1,87 @@
+export type ProxyProtocol = "socks5" | "http";
+
+export interface ProxyServerConfig {
+  id: string;
+  name: string;
+  protocol: ProxyProtocol;
+  host: string;
+  port: number;
+  username?: string | null;
+  password?: string | null;
+  udp_enabled: boolean;
+}
+
+export type MatchMode = "executable_path" | "directory_prefix" | "process_name";
+
+export type RuleAction =
+  | { type: "proxy"; proxy_id: string }
+  | { type: "direct" }
+  | { type: "block" };
+
+export interface AppRule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  match_mode: MatchMode;
+  pattern: string;
+  include_children: boolean;
+  kill_switch: boolean;
+  action: RuleAction;
+}
+
+export interface AppConfig {
+  engine_enabled: boolean;
+  default_proxy_id?: string | null;
+  proxies: ProxyServerConfig[];
+  rules: AppRule[];
+  block_ipv6_on_proxy: boolean;
+  scan_app_dir_for_kill_switch: boolean;
+}
+
+export interface ProxyHealthStatus {
+  proxy_id: string;
+  healthy: boolean;
+  latency_ms?: number | null;
+  last_checked_ms: number;
+  last_error?: string | null;
+}
+
+export interface DiagnosticsSnapshot {
+  relay_port: number;
+  nat_entries: number;
+  udp_flows: number;
+  cached_processes: number;
+  active_jobs: number;
+  total_connections: number;
+  total_blocked: number;
+  total_proxied: number;
+}
+
+export interface EngineStatus {
+  service_running: boolean;
+  engine_enabled: boolean;
+  windivert_loaded: boolean;
+  windivert_error?: string | null;
+  wfp_active: boolean;
+  persistent_kill_switch_rules: number;
+  upstream_health: Record<string, ProxyHealthStatus>;
+  active_tracked_pids: number;
+  config: AppConfig;
+  diagnostics?: DiagnosticsSnapshot | null;
+}
+
+export interface ConnectionEvent {
+  id: number;
+  timestamp_ms: number;
+  pid: number;
+  process_name: string;
+  process_path: string;
+  root_process_name?: string | null;
+  protocol: string;
+  dst_ip: string;
+  dst_port: number;
+  domain_sni?: string | null;
+  decision: string;
+  rule_name?: string | null;
+  error?: string | null;
+}

@@ -1,0 +1,19 @@
+[package]
+name = "agentwall-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+agentwall-common = { path = "../crates/agentwall-common" }
+anyhow.workspace = true
+rfd = "0.15"
+serde.workspace = true
+serde_json.workspace = true
+tauri = { version = "2", features = ["custom-protocol"] }
+tokio.workspace = true
+uuid.workspace = true
+windows-sys.workspace = true

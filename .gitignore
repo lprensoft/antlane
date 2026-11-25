@@ -1,0 +1,29 @@
+# Rust build outputs
+/target/
+**/target/
+*.pdb
+
+# Frontend dependencies & build outputs
+/ui/node_modules/
+**/node_modules/
+/ui/dist/
+/ui/.vite/
+
+# Tauri auto-generated schemas
+/src-tauri/gen/
+
+# Downloaded third-party runtime binaries (fetched via scripts/fetch-windivert.ps1)
+/runtime/
+
+# Local runtime configuration & logs
+/config/
+*.log
+*.tmp
+
+# Environment, IDE & OS files
+.env
+.env.*
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
