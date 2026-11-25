@@ -1,5 +1,11 @@
 use anyhow::{anyhow, Context, Result};
+use sha2::{Digest, Sha256};
 use std::ffi::{c_char, c_void, CStr, CString};
+
+const WINDIVERT_DLL_SHA256: &str =
+    "c1e060ee19444a259b2162f8af0f3fe8c4428a1c6f694dce20de194ac8d7d9a2";
+const WINDIVERT64_SYS_SHA256: &str =
+    "8da085332782708d8767bcace5327a6ec7283c17cfb85e40b03cd2323a90ddc2";
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -286,11 +292,9 @@ impl WinDivertApi {
                 Err(e) => last_err = Some(e),
             }
         }
-        // Try standard application/system DLL search order as last resort
-        match Self::load_from_path(Path::new("WinDivert.dll")) {
-            Ok(api) => Ok(Arc::new(api)),
-            Err(e) => Err(last_err.unwrap_or(e)),
-        }
+        Err(last_err.unwrap_or_else(|| {
+            anyhow!("WinDivert.dll not found next to executable (never loaded from CWD or PATH)")
+        }))
     }
 
     pub fn candidate_dll_paths() -> Vec<PathBuf> {
@@ -298,25 +302,39 @@ impl WinDivertApi {
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {
                 out.push(dir.join("WinDivert.dll"));
-                out.push(dir.join("windivert").join("WinDivert.dll"));
             }
         }
-        if let Ok(cwd) = std::env::current_dir() {
-            out.push(cwd.join("runtime").join("windivert").join("x64").join("WinDivert.dll"));
-            out.push(cwd.join("WinDivert.dll"));
+        #[cfg(test)]
+        {
+            let manifest_candidate = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("..")
+                .join("..")
+                .join("runtime")
+                .join("windivert")
+                .join("x64")
+                .join("WinDivert.dll");
+            out.push(manifest_candidate);
         }
-        let manifest_candidate = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("runtime")
-            .join("windivert")
-            .join("x64")
-            .join("WinDivert.dll");
-        out.push(manifest_candidate);
         out
     }
 
     pub fn load_from_path(path: &Path) -> Result<Self> {
+        verify_file_sha256(path, WINDIVERT_DLL_SHA256)?;
+        #[cfg(not(test))]
+        {
+            let sys_path = path
+                .parent()
+                .map(|p| p.join("WinDivert64.sys"))
+                .ok_or_else(|| anyhow!("Missing WinDivert.dll parent directory"))?;
+            if !sys_path.exists() {
+                return Err(anyhow!(
+                    "Missing sibling WinDivert64.sys at {}",
+                    sys_path.display()
+                ));
+            }
+            verify_file_sha256(&sys_path, WINDIVERT64_SYS_SHA256)?;
+        }
+
         let wide: Vec<u16> = path
             .as_os_str()
             .to_string_lossy()
@@ -476,6 +494,26 @@ impl WinDivertApi {
         }
         Ok(())
     }
+}
+
+fn verify_file_sha256(path: &Path, expected_hex: &str) -> Result<()> {
+    let bytes = std::fs::read(path)
+        .with_context(|| format!("Failed reading {} for SHA-256 verification", path.display()))?;
+    let digest = Sha256::digest(&bytes);
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{:02x}", b);
+    }
+    if hex != expected_hex {
+        return Err(anyhow!(
+            "SHA-256 verification failed for {}: expected {}, got {}",
+            path.display(),
+            expected_hex,
+            hex
+        ));
+    }
+    Ok(())
 }
 
 unsafe fn load_proc<T>(module: HMODULE, name: &[u8]) -> Result<T> {

@@ -12,7 +12,9 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
+    AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, SetInformationJobObject,
+    JobObjectExtendedLimitInformation, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JOB_OBJECT_LIMIT_BREAKAWAY_OK,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress, LoadLibraryA};
 use windows_sys::Win32::System::Threading::{
@@ -411,9 +413,10 @@ impl ProcessTreeTracker {
     }
 
     fn lookup_process_for_parent(&self, ppid: u32, child_creation: u64) -> Option<ProcessRecord> {
-        // Prefer live process query if PID still exists and started before child
+        // Prefer live process query if PID still exists and started before child (require valid creation_time)
         if let Some(live) = query_live_process(ppid) {
-            if live.creation_time == 0 || child_creation == 0 || live.creation_time <= child_creation
+            if live.creation_time != 0
+                && (child_creation == 0 || live.creation_time <= child_creation)
             {
                 return Some(live);
             }
@@ -519,6 +522,17 @@ fn create_nested_job() -> Option<OwnedJobHandle> {
         if handle.is_null() {
             warn!("CreateJobObjectW failed");
             return None;
+        }
+        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+        let ok = SetInformationJobObject(
+            handle,
+            JobObjectExtendedLimitInformation,
+            &limits as *const _ as *const c_void,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        );
+        if ok == 0 {
+            warn!("SetInformationJobObject(BREAKAWAY_OK) failed");
         }
         Some(OwnedJobHandle(handle))
     }

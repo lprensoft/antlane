@@ -209,6 +209,54 @@ fn pick_directory() -> Option<String> {
 }
 
 #[tauri::command]
+fn resolve_preset_executable(preset: String) -> Option<String> {
+    let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    let program_files = std::env::var_os("ProgramFiles").map(PathBuf::from);
+    let program_files_x86 = std::env::var_os("ProgramFiles(x86)").map(PathBuf::from);
+    let system_root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    match preset.as_str() {
+        "Cursor" => {
+            if let Some(d) = &local_app_data {
+                candidates.push(d.join("Programs").join("cursor").join("Cursor.exe"));
+            }
+            if let Some(d) = &program_files {
+                candidates.push(d.join("cursor").join("Cursor.exe"));
+            }
+        }
+        "Claude" => {
+            if let Some(d) = &local_app_data {
+                candidates.push(d.join("AnthropicClaude").join("claude.exe"));
+                candidates.push(d.join("Programs").join("claude").join("Claude.exe"));
+            }
+        }
+        "VS Code" => {
+            if let Some(d) = &local_app_data {
+                candidates.push(d.join("Programs").join("Microsoft VS Code").join("Code.exe"));
+            }
+            if let Some(d) = &program_files {
+                candidates.push(d.join("Microsoft VS Code").join("Code.exe"));
+            }
+            if let Some(d) = &program_files_x86 {
+                candidates.push(d.join("Microsoft VS Code").join("Code.exe"));
+            }
+        }
+        "Curl" => {
+            candidates.push(system_root.join("System32").join("curl.exe"));
+        }
+        _ => {}
+    }
+
+    candidates
+        .into_iter()
+        .find(|p| p.is_file())
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
 fn start_daemon_elevated() -> Result<(), String> {
     run_elevated_service_cmd("daemon")
 }
@@ -234,6 +282,7 @@ pub fn run() {
             emergency_unlock,
             pick_executable,
             pick_directory,
+            resolve_preset_executable,
             start_daemon_elevated,
             install_service_elevated,
         ])

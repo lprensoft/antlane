@@ -285,12 +285,14 @@ th {
 }
 
 .badge.block,
-.badge.kill_switch_drop {
+.badge.kill_switch_drop,
+.badge.proxy_error {
   background: rgba(239, 68, 68, 0.18);
   color: #f87171;
 }
 
-.badge.quic_fallback_drop {
+.badge.quic_fallback_drop,
+.badge.reset_stale_direct {
   background: rgba(245, 158, 11, 0.18);
   color: #fbbf24;
 }

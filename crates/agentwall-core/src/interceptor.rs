@@ -1,7 +1,7 @@
 use crate::nat_table::{rewrite_ipv4_tcp_packet, NatFlowEntry, NatKey, NatTable, PacketRewriteOutcome};
 use crate::process_tree::ProcessTreeTracker;
 use crate::proxy_client::{connect_via_proxy, Socks5UdpRelay, TargetAddr};
-use crate::sniffer::sniff_domain;
+use crate::sniffer::{sniff_domain, tls_client_hello_expected_len};
 use crate::windivert_ffi::{
     recalc_ipv4_checksums_in_place, WinDivertAddress, WinDivertApi, WinDivertHandle,
     WINDIVERT_EVENT_SOCKET_BIND, WINDIVERT_EVENT_SOCKET_CLOSE, WINDIVERT_EVENT_SOCKET_CONNECT,
@@ -89,16 +89,21 @@ pub struct SharedInterceptorState {
     pub health: RwLock<std::collections::HashMap<Uuid, ProxyHealthStatus>>,
     pub process_tree: Arc<ProcessTreeTracker>,
     pub nat_table: Arc<NatTable>,
-    pub socket_pids: DashMap<(u8, u16), u32>,
+    pub socket_pids: DashMap<(bool, u8, u16), u32>,
     pub tcp_bypass: DashMap<(u16, IpAddr, u16), Instant>,
     pub udp_policies: DashMap<u16, UdpBindPolicy>,
     pub counters: InterceptorCounters,
     pub event_sink: Arc<dyn EventSink>,
     pub next_event_id: AtomicU64,
+    pub next_flow_id: AtomicU64,
     pub self_pid: u32,
 }
 
 impl SharedInterceptorState {
+    pub fn clear_caches(&self) {
+        self.tcp_bypass.clear();
+        self.udp_policies.clear();
+    }
     #[allow(clippy::too_many_arguments)]
     pub fn emit_event(
         &self,
@@ -286,11 +291,13 @@ fn run_socket_loop(
             if sock.local_port != 0 {
                 state
                     .socket_pids
-                    .insert((sock.protocol, sock.local_port), pid);
+                    .insert((addr.ipv6(), sock.protocol, sock.local_port), pid);
             }
         } else if event == WINDIVERT_EVENT_SOCKET_CLOSE && sock.local_port != 0 {
-            state.socket_pids.remove(&(sock.protocol, sock.local_port));
-            if sock.protocol == 17 {
+            state
+                .socket_pids
+                .remove(&(addr.ipv6(), sock.protocol, sock.local_port));
+            if !addr.ipv6() && sock.protocol == 17 {
                 state.udp_policies.remove(&sock.local_port);
             }
         }
@@ -370,11 +377,22 @@ fn handle_ipv4_tcp_packet(
 ) -> bool {
     match rewrite_ipv4_tcp_packet(pkt_slice, addr.outbound(), relay_port, &state.nat_table) {
         PacketRewriteOutcome::DropInboundToRelay => return true,
-        PacketRewriteOutcome::ReflectedToRelay | PacketRewriteOutcome::ReflectedToClient => {
+        PacketRewriteOutcome::ReflectedToRelay => {
             addr.set_outbound(false);
             addr.set_impostor(false);
             addr.set_ip_checksum(true);
             addr.set_tcp_checksum(true);
+            let _ = api.calc_checksums(pkt_slice, Some(addr), 0);
+            let _ = handle.send(pkt_slice, addr);
+            return true;
+        }
+        PacketRewriteOutcome::ReflectedToClient { if_idx, sub_if_idx } => {
+            addr.set_outbound(false);
+            addr.set_impostor(false);
+            addr.set_ip_checksum(true);
+            addr.set_tcp_checksum(true);
+            addr.network_mut().if_idx = if_idx;
+            addr.network_mut().sub_if_idx = sub_if_idx;
             let _ = api.calc_checksums(pkt_slice, Some(addr), 0);
             let _ = handle.send(pkt_slice, addr);
             return true;
@@ -405,21 +423,17 @@ fn handle_ipv4_tcp_packet(
         return false;
     }
 
-    // Gate new TCP connections on pure SYN (SYN=1, ACK=0)
-    let tcp_flags = pkt_slice[ihl + 13];
-    let is_syn = (tcp_flags & 0x02) != 0 && (tcp_flags & 0x10) == 0;
-    if !is_syn {
-        return false;
-    }
-
     let cfg = state.config.read().unwrap().clone();
     if !cfg.engine_enabled {
         return false;
     }
 
+    let tcp_flags = pkt_slice[ihl + 13];
+    let is_syn = (tcp_flags & 0x02) != 0 && (tcp_flags & 0x10) == 0;
+
     let Some(pid) = state
         .socket_pids
-        .get(&(6, src_port))
+        .get(&(false, 6, src_port))
         .map(|v| *v)
         .or_else(|| lookup_tcp_pid_v4(src_ip, src_port, dst_ip, dst_port))
     else {
@@ -431,8 +445,48 @@ fn handle_ipv4_tcp_packet(
     }
 
     let Some(resolved) = state.process_tree.resolve_pid(pid) else {
+        if !is_syn {
+            state.tcp_bypass.insert(bypass_key, Instant::now());
+        }
         return false;
     };
+
+    // For pre-existing established connections (non-SYN) belonging to Proxy/Block rules,
+    // send RST to the local socket and drop the packet so it cannot bypass via old flows.
+    if !is_syn {
+        match resolved.rule.action {
+            RuleAction::Direct => {
+                state.tcp_bypass.insert(bypass_key, Instant::now());
+                return false;
+            }
+            RuleAction::Block | RuleAction::Proxy { .. } => {
+                if let RuleAction::Proxy { proxy_id } = resolved.rule.action {
+                    if let Some(proxy) = cfg.find_proxy(proxy_id) {
+                        if dst_ip.to_string() == proxy.host && dst_port == proxy.port {
+                            state.tcp_bypass.insert(bypass_key, Instant::now());
+                            return false;
+                        }
+                    }
+                }
+                state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
+                state.emit_event(
+                    pid,
+                    resolved.exe_name,
+                    resolved.exe_path,
+                    resolved.root_process_name,
+                    "TCP",
+                    dst_ip.to_string(),
+                    dst_port,
+                    None,
+                    "RESET_STALE_DIRECT",
+                    Some(resolved.rule.name),
+                    Some("Reset pre-existing direct connection to enforce rule".into()),
+                );
+                inject_ipv4_tcp_rst_to_client(pkt_slice, addr, api, handle);
+                return true;
+            }
+        }
+    }
 
     state.counters.total_connections.fetch_add(1, Ordering::Relaxed);
 
@@ -480,7 +534,7 @@ fn handle_ipv4_tcp_packet(
                 .unwrap()
                 .get(proxy_id)
                 .map(|h| h.healthy)
-                .unwrap_or(true);
+                .unwrap_or(false);
 
             if proxy_cfg.is_none() || (!is_healthy && resolved.rule.kill_switch) {
                 state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
@@ -507,6 +561,9 @@ fn handle_ipv4_tcp_packet(
                 return false;
             }
 
+            let flow_id = state.next_flow_id.fetch_add(1, Ordering::Relaxed) + 1;
+            let orig_net = *addr.network();
+
             state.nat_table.insert(
                 NatKey {
                     client_ip: src_ip,
@@ -514,7 +571,10 @@ fn handle_ipv4_tcp_packet(
                     orig_dst_ip: dst_ip,
                 },
                 NatFlowEntry {
+                    flow_id,
                     orig_dst_port: dst_port,
+                    if_idx: orig_net.if_idx,
+                    sub_if_idx: orig_net.sub_if_idx,
                     proxy_id: proxy.id,
                     rule_id: resolved.rule.id,
                     rule_name: resolved.rule.name,
@@ -544,35 +604,42 @@ fn handle_ipv4_tcp_packet(
 }
 
 fn inject_ipv4_tcp_rst_to_client(
-    syn_pkt: &[u8],
+    pkt: &[u8],
     orig_addr: &WinDivertAddress,
     api: &WinDivertApi,
     handle: &WinDivertHandle,
 ) {
-    let ihl = ((syn_pkt[0] & 0x0F) as usize) * 4;
-    if ihl < 20 || syn_pkt.len() < ihl + 20 {
+    let ihl = ((pkt[0] & 0x0F) as usize) * 4;
+    if ihl < 20 || pkt.len() < ihl + 20 {
         return;
     }
-    let client_seq = u32::from_be_bytes([
-        syn_pkt[ihl + 4],
-        syn_pkt[ihl + 5],
-        syn_pkt[ihl + 6],
-        syn_pkt[ihl + 7],
-    ]);
+    let tcp_flags = pkt[ihl + 13];
+    let is_ack = (tcp_flags & 0x10) != 0;
+
     let mut rst = vec![0u8; 40];
     rst[0] = 0x45;
     rst[2..4].copy_from_slice(&40u16.to_be_bytes());
     rst[8] = 64;
     rst[9] = 6;
     // Swap src <-> dst
-    rst[12..16].copy_from_slice(&syn_pkt[16..20]);
-    rst[16..20].copy_from_slice(&syn_pkt[12..16]);
-    rst[20..22].copy_from_slice(&syn_pkt[ihl + 2..ihl + 4]);
-    rst[22..24].copy_from_slice(&syn_pkt[ihl..ihl + 2]);
-    // Seq = 0, Ack = client_seq + 1
-    rst[28..32].copy_from_slice(&client_seq.wrapping_add(1).to_be_bytes());
+    rst[12..16].copy_from_slice(&pkt[16..20]);
+    rst[16..20].copy_from_slice(&pkt[12..16]);
+    rst[20..22].copy_from_slice(&pkt[ihl + 2..ihl + 4]);
+    rst[22..24].copy_from_slice(&pkt[ihl..ihl + 2]);
     rst[32] = 0x50;
-    rst[33] = 0x14; // RST | ACK
+
+    if is_ack {
+        // Established connection reset: Seq = client's AckNum, Flags = RST (0x04)
+        rst[24..28].copy_from_slice(&pkt[ihl + 8..ihl + 12]);
+        rst[33] = 0x04;
+    } else {
+        // SYN reset: Seq = 0, Ack = client_seq + 1, Flags = RST | ACK (0x14)
+        let client_seq =
+            u32::from_be_bytes([pkt[ihl + 4], pkt[ihl + 5], pkt[ihl + 6], pkt[ihl + 7]]);
+        rst[28..32].copy_from_slice(&client_seq.wrapping_add(1).to_be_bytes());
+        rst[33] = 0x14;
+    }
+
     let mut reply_addr = *orig_addr;
     reply_addr.set_outbound(false);
     reply_addr.set_impostor(true);
@@ -581,16 +648,63 @@ fn inject_ipv4_tcp_rst_to_client(
     let _ = handle.send(&rst, &reply_addr);
 }
 
+fn parse_ipv6_transport(pkt: &[u8]) -> Option<(u8, u16, u16)> {
+    if pkt.len() < 40 || (pkt[0] >> 4) != 6 {
+        return None;
+    }
+    let mut next_hdr = pkt[6];
+    let mut offset = 40usize;
+
+    for _ in 0..8 {
+        match next_hdr {
+            6 | 17 => {
+                if pkt.len() < offset + 4 {
+                    return None;
+                }
+                let src_port = u16::from_be_bytes([pkt[offset], pkt[offset + 1]]);
+                let dst_port = u16::from_be_bytes([pkt[offset + 2], pkt[offset + 3]]);
+                return Some((next_hdr, src_port, dst_port));
+            }
+            // Hop-by-Hop (0), Routing (43), Destination Options (60)
+            0 | 43 | 60 => {
+                if pkt.len() < offset + 8 {
+                    return None;
+                }
+                next_hdr = pkt[offset];
+                let hdr_len = (pkt[offset + 1] as usize + 1) * 8;
+                offset += hdr_len;
+            }
+            // Fragment (44): 8 bytes fixed
+            44 => {
+                if pkt.len() < offset + 8 {
+                    return None;
+                }
+                let frag_off = u16::from_be_bytes([pkt[offset + 2], pkt[offset + 3]]) & 0xFFF8;
+                next_hdr = pkt[offset];
+                offset += 8;
+                if frag_off != 0 {
+                    return None;
+                }
+            }
+            // Authentication Header (51)
+            51 => {
+                if pkt.len() < offset + 8 {
+                    return None;
+                }
+                next_hdr = pkt[offset];
+                let hdr_len = (pkt[offset + 1] as usize + 2) * 4;
+                offset += hdr_len;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
 fn handle_outbound_ipv6_packet(pkt_slice: &[u8], state: &SharedInterceptorState) -> bool {
-    if pkt_slice.len() < 48 {
+    let Some((next_hdr, src_port, dst_port)) = parse_ipv6_transport(pkt_slice) else {
         return false;
-    }
-    let next_hdr = pkt_slice[6];
-    if next_hdr != 6 && next_hdr != 17 {
-        return false;
-    }
-    let src_port = u16::from_be_bytes([pkt_slice[40], pkt_slice[41]]);
-    let dst_port = u16::from_be_bytes([pkt_slice[42], pkt_slice[43]]);
+    };
 
     let cfg = state.config.read().unwrap().clone();
     if !cfg.engine_enabled {
@@ -599,7 +713,7 @@ fn handle_outbound_ipv6_packet(pkt_slice: &[u8], state: &SharedInterceptorState)
 
     let pid = state
         .socket_pids
-        .get(&(next_hdr, src_port))
+        .get(&(true, next_hdr, src_port))
         .map(|v| *v)
         .or_else(|| {
             if next_hdr == 6 {
@@ -633,7 +747,7 @@ fn handle_outbound_ipv6_packet(pkt_slice: &[u8], state: &SharedInterceptorState)
                 .unwrap()
                 .get(proxy_id)
                 .map(|h| h.healthy)
-                .unwrap_or(true);
+                .unwrap_or(false);
             if !healthy && resolved.rule.kill_switch {
                 state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
                 return true;
@@ -676,14 +790,17 @@ fn handle_outbound_ipv4_udp(
         return false;
     }
 
-    let policy_opt = if let Some(existing) = state.udp_policies.get(&src_port) {
-        Some(existing.clone())
+    let live_udp_pid = state.socket_pids.get(&(false, 17, src_port)).map(|v| *v);
+    let cached_valid = state
+        .udp_policies
+        .get(&src_port)
+        .filter(|existing| live_udp_pid.map(|p| p == existing.pid).unwrap_or(true))
+        .map(|existing| existing.clone());
+
+    let policy_opt = if let Some(existing) = cached_valid {
+        Some(existing)
     } else {
-        let pid_opt = state
-            .socket_pids
-            .get(&(17, src_port))
-            .map(|v| *v)
-            .or_else(|| lookup_udp_pid_v4(src_ip, src_port));
+        let pid_opt = live_udp_pid.or_else(|| lookup_udp_pid_v4(src_ip, src_port));
         let Some(pid) = pid_opt else {
             return false;
         };
@@ -745,7 +862,7 @@ fn handle_outbound_ipv4_udp(
                 .unwrap()
                 .get(proxy_id)
                 .map(|h| h.healthy)
-                .unwrap_or(true);
+                .unwrap_or(false);
             let Some(proxy) = proxy_opt else {
                 return policy.kill_switch;
             };
@@ -839,7 +956,7 @@ fn handle_outbound_ipv4_udp(
             );
 
             rt.spawn(async move {
-                let relay = match Socks5UdpRelay::establish(&proxy, Duration::from_secs(4)).await {
+                let mut relay = match Socks5UdpRelay::establish(&proxy, Duration::from_secs(4)).await {
                     Ok(r) => r,
                     Err(e) => {
                         debug!("SOCKS5 UDP ASSOCIATE failed: {}", e);
@@ -851,6 +968,9 @@ fn handle_outbound_ipv4_udp(
                 loop {
                     tokio::select! {
                         biased;
+                        _ = relay.wait_control_closed() => {
+                            break;
+                        }
                         maybe_pkt = rx.recv() => {
                             match maybe_pkt {
                                 Some((d_ip, d_port, data)) => {
@@ -1179,25 +1299,53 @@ async fn handle_relayed_tcp(
             .ok_or_else(|| anyhow!("Configured proxy {} not found", flow.proxy_id))?
     };
 
-    let mut first_buf = vec![0u8; 4096];
-    let first_read =
-        tokio::time::timeout(Duration::from_millis(80), client_stream.read(&mut first_buf)).await;
+    // Read initial bytes (looping if TLS ClientHello is split across TCP segments, e.g., MLKEM768)
+    let mut first_buf = vec![0u8; 8192];
+    let mut first_len = 0usize;
+    let mut sniffed_domain = None;
 
-    let (first_len, sniffed_domain) = match first_read {
-        Ok(Ok(0)) => {
-            state.nat_table.remove(&key);
+    let read_res = tokio::time::timeout(Duration::from_millis(120), async {
+        loop {
+            if first_len >= first_buf.len() {
+                break;
+            }
+            match client_stream.read(&mut first_buf[first_len..]).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    first_len += n;
+                    sniffed_domain = sniff_domain(&first_buf[..first_len]);
+                    if sniffed_domain.is_some() {
+                        break;
+                    }
+                    if let Some(expected) = tls_client_hello_expected_len(&first_buf[..first_len]) {
+                        if first_len < expected {
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                Err(e) => return Err::<(), anyhow::Error>(e.into()),
+            }
+        }
+        Ok(())
+    })
+    .await;
+
+    match read_res {
+        Ok(Err(e)) => {
+            state.nat_table.remove_if_flow_id(&key, flow.flow_id);
+            return Err(e);
+        }
+        Ok(Ok(())) if first_len == 0 => {
+            state.nat_table.remove_if_flow_id(&key, flow.flow_id);
             return Ok(());
         }
-        Ok(Ok(n)) => {
-            let domain = sniff_domain(&first_buf[..n]);
-            (n, domain)
+        Ok(Ok(())) | Err(_) => {
+            if first_len > 0 && sniffed_domain.is_none() {
+                sniffed_domain = sniff_domain(&first_buf[..first_len]);
+            }
         }
-        Ok(Err(e)) => {
-            state.nat_table.remove(&key);
-            return Err(e.into());
-        }
-        Err(_timeout) => (0, None),
-    };
+    }
 
     let target = match &sniffed_domain {
         Some(domain) => TargetAddr::Domain(domain.clone(), flow.orig_dst_port),
@@ -1238,14 +1386,16 @@ async fn handle_relayed_tcp(
                 Some(flow.rule_name.clone()),
                 Some(e.to_string()),
             );
+            state.nat_table.remove_if_flow_id(&key, flow.flow_id);
             return Err(e);
         }
     }
 
     let nat_ref = Arc::clone(&state.nat_table);
+    let flow_id = flow.flow_id;
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(3)).await;
-        nat_ref.remove(&key);
+        nat_ref.remove_if_flow_id(&key, flow_id);
     });
     Ok(())
 }
@@ -1263,5 +1413,17 @@ mod tests {
             .expect("SOCKET_LAYER_FILTER must compile cleanly");
         api.compile_filter(NETWORK_LAYER_FILTER, WINDIVERT_LAYER_NETWORK)
             .expect("NETWORK_LAYER_FILTER must compile cleanly");
+    }
+
+    #[test]
+    fn parses_ipv6_hop_by_hop_extension_header() {
+        let mut pkt = vec![0u8; 40 + 8 + 20];
+        pkt[0] = 0x60; // IPv6
+        pkt[6] = 0; // Hop-by-Hop Options next header
+        pkt[40] = 6; // Next header = TCP
+        pkt[41] = 0; // Length = (0 + 1) * 8 = 8 bytes
+        pkt[48..50].copy_from_slice(&51234u16.to_be_bytes());
+        pkt[50..52].copy_from_slice(&443u16.to_be_bytes());
+        assert_eq!(parse_ipv6_transport(&pkt), Some((6, 51234, 443)));
     }
 }

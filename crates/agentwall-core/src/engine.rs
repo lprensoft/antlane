@@ -6,10 +6,11 @@ use crate::wfp::WfpManager;
 use crate::windivert_ffi::WinDivertApi;
 use agentwall_common::{
     AppConfig, AppRule, ConnectionEvent, DiagnosticsSnapshot, EngineStatus, MatchMode,
-    ProxyHealthStatus, ProxyServerConfig,
+    ProxyHealthStatus, ProxyServerConfig, RuleAction,
 };
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use std::collections::{HashMap, VecDeque};
+use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, RwLock};
@@ -17,6 +18,10 @@ use std::time::Duration;
 use tokio::sync::Mutex as AsyncMutex;
 use tracing::{error, info, warn};
 use uuid::Uuid;
+use windows_sys::Win32::Foundation::{GetLastError, LocalFree};
+use windows_sys::Win32::Security::Cryptography::{
+    CryptProtectData, CryptUnprotectData, CRYPTPROTECT_LOCAL_MACHINE, CRYPT_INTEGER_BLOB,
+};
 
 struct RingEventSink {
     events: Mutex<VecDeque<ConnectionEvent>>,
@@ -92,9 +97,15 @@ impl AgentWallEngine {
         let events = Arc::new(RingEventSink::new(1000));
         let event_sink: Arc<dyn EventSink> = events.clone();
 
+        let mut initial_health = HashMap::new();
+        for p in &config.proxies {
+            let status = probe_proxy(p).await;
+            initial_health.insert(p.id, status);
+        }
+
         let state = Arc::new(SharedInterceptorState {
             config: RwLock::new(config.clone()),
-            health: RwLock::new(HashMap::new()),
+            health: RwLock::new(initial_health),
             process_tree,
             nat_table: Arc::new(NatTable::new()),
             socket_pids: dashmap::DashMap::new(),
@@ -103,6 +114,7 @@ impl AgentWallEngine {
             counters: InterceptorCounters::default(),
             event_sink,
             next_event_id: std::sync::atomic::AtomicU64::new(0),
+            next_flow_id: std::sync::atomic::AtomicU64::new(0),
             self_pid: std::process::id(),
         });
 
@@ -224,14 +236,40 @@ impl AgentWallEngine {
         }
 
         if changed {
+            self.state.clear_caches();
             self.sync_wfp_state().await;
         }
+    }
+
+    pub fn is_pid_controlled(&self, pid: u32) -> bool {
+        pid > 4 && self.state.process_tree.resolve_pid(pid).is_some()
     }
 
     async fn sync_wfp_state(&self) {
         let cfg = self.state.config.read().unwrap().clone();
         let health = self.state.health.read().unwrap().clone();
+        let needs_wfp = cfg
+            .rules
+            .iter()
+            .any(|r| r.enabled && (r.kill_switch || matches!(r.action, RuleAction::Block)));
+        let relay_port = self
+            .interceptor
+            .lock()
+            .await
+            .as_ref()
+            .map(|i| i.relay_port())
+            .unwrap_or(19081);
+
         let mut wfp_guard = self.wfp.lock().await;
+        if wfp_guard.is_none() && needs_wfp {
+            match WfpManager::initialize(relay_port) {
+                Ok(mgr) => {
+                    *wfp_guard = Some(mgr);
+                    self.wfp_active.store(true, Ordering::Relaxed);
+                }
+                Err(e) => warn!("Failed re-initializing WFP Kill Switch: {}", e),
+            }
+        }
         if let Some(wfp) = wfp_guard.as_mut() {
             match wfp.sync_rules(&cfg, self.windivert_loaded, &health) {
                 Ok(cnt) => {
@@ -290,6 +328,7 @@ impl AgentWallEngine {
             cfg.engine_enabled = enabled;
             save_config(&self.config_path, &cfg)?;
         }
+        self.state.clear_caches();
         self.sync_wfp_state().await;
         Ok(())
     }
@@ -297,6 +336,12 @@ impl AgentWallEngine {
     pub async fn save_proxy(&self, mut proxy: ProxyServerConfig) -> Result<()> {
         proxy.host = proxy.host.trim().to_string();
         proxy.name = proxy.name.trim().to_string();
+        if proxy.host.is_empty() {
+            return Err(anyhow!("代理服务器地址不能为空"));
+        }
+        if proxy.port == 0 {
+            return Err(anyhow!("代理端口必须在 1..=65535 之间"));
+        }
         {
             let mut cfg = self.state.config.write().unwrap();
             if let Some(existing) = cfg.proxies.iter_mut().find(|p| p.id == proxy.id) {
@@ -311,6 +356,7 @@ impl AgentWallEngine {
         }
         let status = probe_proxy(&proxy).await;
         self.state.health.write().unwrap().insert(proxy.id, status);
+        self.state.clear_caches();
         self.sync_wfp_state().await;
         Ok(())
     }
@@ -325,6 +371,7 @@ impl AgentWallEngine {
             save_config(&self.config_path, &cfg)?;
         }
         self.state.health.write().unwrap().remove(&proxy_id);
+        self.state.clear_caches();
         self.sync_wfp_state().await;
         Ok(())
     }
@@ -341,6 +388,10 @@ impl AgentWallEngine {
 
     pub async fn save_rule(&self, mut rule: AppRule) -> Result<()> {
         rule.pattern = AppConfig::normalize_pattern(rule.match_mode, &rule.pattern);
+        if rule.pattern.is_empty() {
+            return Err(anyhow!("规则目标路径或进程名不能为空"));
+        }
+        validate_rule_target(rule.match_mode, &rule.pattern)?;
         if rule.name.trim().is_empty() {
             rule.name = match rule.match_mode {
                 MatchMode::ExecutablePath | MatchMode::ProcessName => Path::new(&rule.pattern)
@@ -363,6 +414,7 @@ impl AgentWallEngine {
             cfg.rules.clone()
         };
 
+        self.state.clear_caches();
         self.state.process_tree.update_rules(&rules_snapshot);
         self.sync_wfp_state().await;
         Ok(())
@@ -375,6 +427,7 @@ impl AgentWallEngine {
             save_config(&self.config_path, &cfg)?;
             cfg.rules.clone()
         };
+        self.state.clear_caches();
         self.state.process_tree.update_rules(&rules_snapshot);
         self.sync_wfp_state().await;
         Ok(())
@@ -392,6 +445,7 @@ impl AgentWallEngine {
             let mut wfp_guard = self.wfp.lock().await;
             *wfp_guard = None;
         }
+        self.state.clear_caches();
         WfpManager::unlock_all_persistent()?;
         self.persistent_rules.store(0, Ordering::Relaxed);
         self.wfp_active.store(false, Ordering::Relaxed);
@@ -411,11 +465,52 @@ impl AgentWallEngine {
     }
 }
 
+fn validate_rule_target(mode: MatchMode, norm_pattern: &str) -> Result<()> {
+    const PROTECTED_PROCS: &[&str] = &[
+        "agentwall-service.exe",
+        "agentwall-gui.exe",
+        "svchost.exe",
+        "lsass.exe",
+        "services.exe",
+        "csrss.exe",
+        "wininit.exe",
+    ];
+    let file_name = Path::new(norm_pattern)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(norm_pattern);
+    if PROTECTED_PROCS.contains(&file_name) {
+        return Err(anyhow!(
+            "为防止系统或代理自身断网死锁，禁止对关键进程 '{}' 添加规则",
+            file_name
+        ));
+    }
+    if matches!(mode, MatchMode::DirectoryPrefix) {
+        let p = norm_pattern.trim_end_matches('\\');
+        if p == "c:" || p == "c:\\windows" || p == "c:\\windows\\system32" {
+            return Err(anyhow!(
+                "禁止对系统根目录 '{}' 设置目录前缀规则，请指定具体应用子目录",
+                norm_pattern
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn load_or_init_config(path: &Path) -> AppConfig {
     if path.exists() {
         match std::fs::read_to_string(path) {
             Ok(text) => match serde_json::from_str::<AppConfig>(&text) {
-                Ok(cfg) => return cfg,
+                Ok(mut cfg) => {
+                    for proxy in &mut cfg.proxies {
+                        if let Some(stored) = proxy.password.as_deref() {
+                            if stored.starts_with("dpapi:") {
+                                proxy.password = dpapi_decrypt_local_machine(stored);
+                            }
+                        }
+                    }
+                    return cfg;
+                }
                 Err(e) => warn!("Failed parsing config {}: {}", path.display(), e),
             },
             Err(e) => warn!("Failed reading config {}: {}", path.display(), e),
@@ -428,9 +523,152 @@ fn save_config(path: &Path, config: &AppConfig) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    let mut disk_cfg = config.clone();
+    for proxy in &mut disk_cfg.proxies {
+        if let Some(plain) = proxy.password.as_deref().filter(|p| !p.is_empty()) {
+            if !plain.starts_with("dpapi:") {
+                proxy.password = Some(dpapi_encrypt_local_machine(plain)?);
+            }
+        }
+    }
     let tmp = path.with_extension("json.tmp");
-    let json = serde_json::to_string_pretty(config)?;
+    let json = serde_json::to_string_pretty(&disk_cfg)?;
     std::fs::write(&tmp, json)?;
     std::fs::rename(&tmp, path)?;
     Ok(())
+}
+
+fn dpapi_encrypt_local_machine(plain: &str) -> Result<String> {
+    let bytes = plain.as_bytes();
+    let in_blob = CRYPT_INTEGER_BLOB {
+        cbData: bytes.len() as u32,
+        pbData: bytes.as_ptr() as *mut u8,
+    };
+    let mut out_blob = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: std::ptr::null_mut(),
+    };
+    let ok = unsafe {
+        CryptProtectData(
+            &in_blob,
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            CRYPTPROTECT_LOCAL_MACHINE,
+            &mut out_blob,
+        )
+    };
+    if ok == 0 || out_blob.pbData.is_null() {
+        let err = unsafe { GetLastError() };
+        return Err(anyhow!("CryptProtectData failed (win32 error {})", err));
+    }
+    let encrypted = unsafe {
+        let slice = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);
+        let copy = slice.to_vec();
+        LocalFree(out_blob.pbData as *mut c_void);
+        copy
+    };
+    Ok(format!("dpapi:{}", base64_encode(&encrypted)))
+}
+
+fn dpapi_decrypt_local_machine(stored: &str) -> Option<String> {
+    let b64 = stored.strip_prefix("dpapi:")?;
+    let cipher = base64_decode(b64)?;
+    let in_blob = CRYPT_INTEGER_BLOB {
+        cbData: cipher.len() as u32,
+        pbData: cipher.as_ptr() as *mut u8,
+    };
+    let mut out_blob = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: std::ptr::null_mut(),
+    };
+    let ok = unsafe {
+        CryptUnprotectData(
+            &in_blob,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+            &mut out_blob,
+        )
+    };
+    if ok == 0 || out_blob.pbData.is_null() {
+        warn!("CryptUnprotectData failed for stored proxy password");
+        return None;
+    }
+    let plain_bytes = unsafe {
+        let slice = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);
+        let copy = slice.to_vec();
+        LocalFree(out_blob.pbData as *mut c_void);
+        copy
+    };
+    String::from_utf8(plain_bytes).ok()
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn base64_decode(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u32;
+    for b in input.bytes() {
+        if b == b'=' {
+            break;
+        }
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'\r' | b'\n' | b' ' => continue,
+            _ => return None,
+        };
+        buf = (buf << 6) | (val as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dpapi_encrypt_decrypt_roundtrip() {
+        let secret = "mihomo-in-user-pass-!@#";
+        let encrypted = dpapi_encrypt_local_machine(secret).expect("dpapi encrypt");
+        assert!(encrypted.starts_with("dpapi:"));
+        assert!(!encrypted.contains(secret));
+        let decrypted = dpapi_decrypt_local_machine(&encrypted).expect("dpapi decrypt");
+        assert_eq!(decrypted, secret);
+    }
 }

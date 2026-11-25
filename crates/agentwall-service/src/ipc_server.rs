@@ -2,19 +2,20 @@ use agentwall_common::{IpcRequest, IpcResponse, CONTROL_PIPE_NAME};
 use agentwall_core::AgentWallEngine;
 use anyhow::{anyhow, Result};
 use std::ffi::c_void;
-use std::os::windows::io::RawHandle;
+use std::os::windows::io::{AsRawHandle, RawHandle};
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::windows::named_pipe::NamedPipeServer;
 use tracing::{debug, error, info, warn};
 use windows_sys::Win32::Foundation::{GetLastError, LocalFree, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
 use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
+    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
 };
 use windows_sys::Win32::System::Pipes::{
-    CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    CreateNamedPipeW, GetNamedPipeClientProcessId, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
+    PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
 
 // SDDL: Allow full control to SYSTEM (SY) and Built-in Admins (BA),
@@ -22,10 +23,13 @@ use windows_sys::Win32::System::Pipes::{
 // and explicitly deny Network Logon (NU).
 const PIPE_SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)(D;;GA;;;NU)";
 
+const MAX_IPC_LINE_BYTES: usize = 65536;
+
 pub trait RequestHandler: Send + Sync + 'static {
     fn handle<'a>(
         &'a self,
         req: IpcRequest,
+        client_pid: u32,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = IpcResponse> + Send + 'a>>;
 }
 
@@ -38,23 +42,54 @@ impl RequestHandler for ServiceIpcHandler {
     fn handle<'a>(
         &'a self,
         req: IpcRequest,
+        client_pid: u32,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = IpcResponse> + Send + 'a>> {
         Box::pin(async move {
             if matches!(req, IpcRequest::Shutdown) {
+                if self.engine.is_pid_controlled(client_pid) {
+                    return IpcResponse::Error {
+                        message: "拒绝访问：受控进程或其子进程无权修改 AgentWall 策略或解除网络锁"
+                            .into(),
+                    };
+                }
                 let _ = self.shutdown_tx.send(true);
                 return IpcResponse::Ok;
             }
-            self.engine.handle(req).await
+            self.engine.handle(req, client_pid).await
         })
     }
+}
+
+fn is_mutating_request(req: &IpcRequest) -> bool {
+    matches!(
+        req,
+        IpcRequest::SetEngineEnabled { .. }
+            | IpcRequest::SaveProxy { .. }
+            | IpcRequest::DeleteProxy { .. }
+            | IpcRequest::SaveRule { .. }
+            | IpcRequest::DeleteRule { .. }
+            | IpcRequest::EmergencyUnlock
+            | IpcRequest::Shutdown
+    )
 }
 
 impl RequestHandler for AgentWallEngine {
     fn handle<'a>(
         &'a self,
         req: IpcRequest,
+        client_pid: u32,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = IpcResponse> + Send + 'a>> {
         Box::pin(async move {
+            if is_mutating_request(&req) && self.is_pid_controlled(client_pid) {
+                warn!(
+                    "Blocked mutating IPC request from controlled PID {}: {:?}",
+                    client_pid, req
+                );
+                return IpcResponse::Error {
+                    message: "拒绝访问：受控进程或其子进程无权修改 AgentWall 策略或解除网络锁"
+                        .into(),
+                };
+            }
             match req {
                 IpcRequest::Ping => IpcResponse::Pong,
                 IpcRequest::Shutdown => IpcResponse::Ok,
@@ -114,7 +149,11 @@ impl RequestHandler for AgentWallEngine {
     }
 }
 
-pub fn create_pipe_server(pipe_name: &str, use_sddl: bool) -> Result<NamedPipeServer> {
+pub fn create_pipe_server(
+    pipe_name: &str,
+    use_sddl: bool,
+    first_instance: bool,
+) -> Result<NamedPipeServer> {
     let wide_name: Vec<u16> = pipe_name.encode_utf16().chain(std::iter::once(0)).collect();
     let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
     let mut sa = SECURITY_ATTRIBUTES {
@@ -146,10 +185,15 @@ pub fn create_pipe_server(pipe_name: &str, use_sddl: bool) -> Result<NamedPipeSe
         std::ptr::null_mut()
     };
 
+    let mut open_mode = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED;
+    if first_instance {
+        open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
+    }
+
     let handle: HANDLE = unsafe {
         CreateNamedPipeW(
             wide_name.as_ptr(),
-            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+            open_mode,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
             PIPE_UNLIMITED_INSTANCES,
             65536,
@@ -180,7 +224,7 @@ pub async fn run_ipc_server<H: RequestHandler>(
     use_sddl: bool,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
-    let mut server = create_pipe_server(&pipe_name, use_sddl)?;
+    let mut server = create_pipe_server(&pipe_name, use_sddl, true)?;
     info!("Named Pipe IPC listening on {}", pipe_name);
 
     loop {
@@ -195,7 +239,7 @@ pub async fn run_ipc_server<H: RequestHandler>(
                 match res {
                     Ok(()) => {
                         let connected = server;
-                        server = match create_pipe_server(&pipe_name, use_sddl) {
+                        server = match create_pipe_server(&pipe_name, use_sddl, false) {
                             Ok(s) => s,
                             Err(e) => {
                                 error!("Failed creating next pipe instance: {}", e);
@@ -219,20 +263,44 @@ pub async fn run_ipc_server<H: RequestHandler>(
     Ok(())
 }
 
+async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Option<String>> {
+    let mut buf = Vec::with_capacity(512);
+    let n = reader
+        .take((max_bytes + 1) as u64)
+        .read_until(b'\n', &mut buf)
+        .await?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > max_bytes {
+        return Err(anyhow!("IPC request exceeded {} byte limit", max_bytes));
+    }
+    Ok(Some(String::from_utf8(buf)?))
+}
+
 async fn handle_pipe_client<H: RequestHandler>(
     stream: NamedPipeServer,
     handler: Arc<H>,
 ) -> Result<()> {
-    let (reader, mut writer) = tokio::io::split(stream);
-    let mut lines = BufReader::new(reader).lines();
+    let mut client_pid: u32 = 0;
+    let raw = stream.as_raw_handle() as HANDLE;
+    unsafe {
+        let _ = GetNamedPipeClientProcessId(raw, &mut client_pid);
+    }
 
-    while let Some(line) = lines.next_line().await? {
+    let (reader, mut writer) = tokio::io::split(stream);
+    let mut buf_reader = BufReader::new(reader);
+
+    while let Some(line) = read_bounded_line(&mut buf_reader, MAX_IPC_LINE_BYTES).await? {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
         let resp = match serde_json::from_str::<IpcRequest>(trimmed) {
-            Ok(req) => handler.handle(req).await,
+            Ok(req) => handler.handle(req, client_pid).await,
             Err(e) => IpcResponse::Error {
                 message: format!("Invalid IPC request: {e}"),
             },
@@ -273,14 +341,22 @@ pub fn default_pipe_name() -> &'static str {
 mod tests {
     use super::*;
 
-    struct MockHandler;
+    struct MockHandler {
+        blocked_pid: u32,
+    }
     impl RequestHandler for MockHandler {
         fn handle<'a>(
             &'a self,
             req: IpcRequest,
+            client_pid: u32,
         ) -> std::pin::Pin<Box<dyn std::future::Future<Output = IpcResponse> + Send + 'a>>
         {
             Box::pin(async move {
+                if is_mutating_request(&req) && client_pid == self.blocked_pid {
+                    return IpcResponse::Error {
+                        message: "blocked controlled pid".into(),
+                    };
+                }
                 match req {
                     IpcRequest::Ping => IpcResponse::Pong,
                     _ => IpcResponse::Ok,
@@ -290,12 +366,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn named_pipe_roundtrip_works_in_usermode() {
+    async fn named_pipe_roundtrip_and_controlled_pid_rejection() {
         let pipe_name = format!(r"\\.\pipe\AgentWallTest_{}", std::process::id());
         let (tx, rx) = tokio::sync::watch::channel(false);
         let p_clone = pipe_name.clone();
+        let handler = Arc::new(MockHandler {
+            blocked_pid: std::process::id(),
+        });
         let srv = tokio::spawn(async move {
-            let _ = run_ipc_server(Arc::new(MockHandler), p_clone, false, rx).await;
+            let _ = run_ipc_server(handler, p_clone, false, rx).await;
         });
 
         tokio::time::sleep(std::time::Duration::from_millis(80)).await;
@@ -303,6 +382,11 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(resp, IpcResponse::Pong));
+
+        let blocked = send_single_ipc_request(&pipe_name, &IpcRequest::EmergencyUnlock)
+            .await
+            .unwrap();
+        assert!(matches!(blocked, IpcResponse::Error { .. }));
 
         let _ = tx.send(true);
         let _ = srv.await;

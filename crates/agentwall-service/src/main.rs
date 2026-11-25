@@ -125,6 +125,7 @@ fn windows_service_main(_arguments: Vec<OsString>) {
 
 fn run_windows_service() -> Result<()> {
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+    let ipc_shutdown_tx = shutdown_tx.clone();
 
     let event_handler = move |control_event| -> ServiceControlHandlerResult {
         match control_event {
@@ -151,11 +152,14 @@ fn run_windows_service() -> Result<()> {
     let rt = tokio::runtime::Runtime::new()?;
     let result = rt.block_on(async {
         let engine = AgentWallEngine::start(None).await?;
-        let ipc_engine = engine.clone();
+        let handler = std::sync::Arc::new(ServiceIpcHandler {
+            engine: engine.clone(),
+            shutdown_tx: ipc_shutdown_tx,
+        });
         let ipc_shutdown = shutdown_rx.clone();
         let ipc_task = tokio::spawn(async move {
             if let Err(e) =
-                run_ipc_server(ipc_engine, CONTROL_PIPE_NAME.to_string(), true, ipc_shutdown).await
+                run_ipc_server(handler, CONTROL_PIPE_NAME.to_string(), true, ipc_shutdown).await
             {
                 error!("Service IPC server error: {}", e);
             }
@@ -233,8 +237,13 @@ fn install_windows_service() -> Result<()> {
         "Provides kernel-enforced per-app transparent proxy, subprocess inheritance, and persistent Kill Switch for AgentWall.",
     );
 
-    // Configure automatic restart on failure
-    let _ = std::process::Command::new("sc.exe")
+    // Configure automatic restart on failure using absolute SystemRoot path
+    let sc_path = std::env::var_os("SystemRoot")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"))
+        .join("System32")
+        .join("sc.exe");
+    let _ = std::process::Command::new(sc_path)
         .args([
             "failure",
             SERVICE_NAME,
@@ -257,7 +266,14 @@ fn uninstall_windows_service() -> Result<()> {
         ServiceAccess::STOP | ServiceAccess::DELETE | ServiceAccess::QUERY_STATUS,
     )?;
     let _ = service.stop();
-    std::thread::sleep(Duration::from_millis(500));
+    for _ in 0..15 {
+        if let Ok(st) = service.query_status() {
+            if st.current_state == ServiceState::Stopped {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
     service.delete()?;
     println!("Service '{SERVICE_NAME}' stopped and uninstalled.");
     Ok(())

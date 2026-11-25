@@ -322,8 +322,8 @@ impl WfpManager {
                 let RuleAction::Proxy { proxy_id } = rule.action else {
                     continue;
                 };
-                // Only lift the kernel block if the upstream proxy is healthy!
-                let is_healthy = health.get(&proxy_id).map(|h| h.healthy).unwrap_or(true);
+                // Only lift the kernel block if the upstream proxy is explicitly confirmed healthy (Fail-Closed)!
+                let is_healthy = health.get(&proxy_id).map(|h| h.healthy).unwrap_or(false);
                 if !is_healthy {
                     continue;
                 }

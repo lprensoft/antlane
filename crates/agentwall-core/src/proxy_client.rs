@@ -287,6 +287,21 @@ impl Socks5UdpRelay {
         self.relay_addr
     }
 
+    pub async fn wait_control_closed(&self) {
+        let mut buf = [0u8; 1];
+        loop {
+            if self._control_tcp.readable().await.is_err() {
+                break;
+            }
+            match self._control_tcp.try_read(&mut buf) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(_) => break,
+            }
+        }
+    }
+
     pub async fn send_to(&self, target: &TargetAddr, payload: &[u8]) -> Result<usize> {
         let mut packet = Vec::with_capacity(32 + payload.len());
         packet.extend_from_slice(&[0x00, 0x00, 0x00]); // RSV=0, FRAG=0
@@ -366,11 +381,17 @@ pub async fn probe_proxy(proxy: &ProxyServerConfig) -> ProxyHealthStatus {
                     .context("SOCKS5 auth timeout")??;
             }
             ProxyProtocol::Http => {
-                // TCP + banner probe is non-intrusive; sending an invalid CONNECT isn't needed
-                // when TCP reachability succeeds, or send lightweight OPTIONS * HTTP/1.1.
                 stream
-                    .write_all(b"OPTIONS * HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                    .write_all(b"OPTIONS * HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
                     .await?;
+                let mut resp = [0u8; 64];
+                let n = timeout(Duration::from_secs(3), stream.read(&mut resp))
+                    .await
+                    .context("HTTP proxy response timeout")?
+                    .context("HTTP proxy read failed")?;
+                if n < 8 || !resp[..n].starts_with(b"HTTP/1.") {
+                    return Err(anyhow!("Invalid HTTP proxy response banner"));
+                }
             }
         }
         Ok(())

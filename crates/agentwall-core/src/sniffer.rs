@@ -3,6 +3,17 @@ pub fn sniff_domain(buf: &[u8]) -> Option<String> {
     extract_tls_sni(buf).or_else(|| extract_http_host(buf))
 }
 
+pub fn tls_client_hello_expected_len(buf: &[u8]) -> Option<usize> {
+    if buf.len() < 5 || buf[0] != 0x16 {
+        return None;
+    }
+    if buf.len() >= 6 && buf[5] != 0x01 {
+        return None;
+    }
+    let record_len = u16::from_be_bytes([buf[3], buf[4]]) as usize;
+    Some((5 + record_len).min(8192))
+}
+
 pub fn extract_tls_sni(buf: &[u8]) -> Option<String> {
     // TLS record header: ContentType (1B = 0x16 Handshake), Version (2B), Length (2B)
     if buf.len() < 5 || buf[0] != 0x16 {
@@ -151,6 +162,11 @@ mod tests {
         sni_ext_data.extend_from_slice(name_bytes);
 
         let mut extensions = Vec::new();
+        // Prepend a large dummy post-quantum key_share extension (1600B) to verify >1800B ClientHello
+        extensions.extend_from_slice(&0x0033u16.to_be_bytes());
+        extensions.extend_from_slice(&1600u16.to_be_bytes());
+        extensions.extend_from_slice(&vec![0x55u8; 1600]);
+
         extensions.extend_from_slice(&0x0000u16.to_be_bytes());
         extensions.extend_from_slice(&(sni_ext_data.len() as u16).to_be_bytes());
         extensions.extend_from_slice(&sni_ext_data);
@@ -185,6 +201,8 @@ mod tests {
     #[test]
     fn extracts_tls_sni_reliably() {
         let pkt = build_tls_client_hello("api.Anthropic.com");
+        assert!(pkt.len() > 1650);
+        assert_eq!(tls_client_hello_expected_len(&pkt), Some(pkt.len()));
         assert_eq!(sniff_domain(&pkt), Some("api.anthropic.com".to_string()));
     }
 

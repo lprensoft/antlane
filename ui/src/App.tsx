@@ -30,6 +30,7 @@ export default function App() {
 
   // Rule form state
   const [ruleId, setRuleId] = useState<string>(() => crypto.randomUUID());
+  const [editingRule, setEditingRule] = useState(false);
   const [ruleName, setRuleName] = useState("");
   const [matchMode, setMatchMode] = useState<MatchMode>("executable_path");
   const [pattern, setPattern] = useState("");
@@ -40,6 +41,7 @@ export default function App() {
 
   // Proxy form state
   const [proxyId, setProxyId] = useState<string>(() => crypto.randomUUID());
+  const [editingProxy, setEditingProxy] = useState(false);
   const [proxyName, setProxyName] = useState("本地代理");
   const [proxyProto, setProxyProto] = useState<ProxyProtocol>("socks5");
   const [proxyHost, setProxyHost] = useState("127.0.0.1");
@@ -48,6 +50,29 @@ export default function App() {
   const [proxyPass, setProxyPass] = useState("");
   const [proxyUdp, setProxyUdp] = useState(true);
   const [probeResult, setProbeResult] = useState<ProxyHealthStatus | null>(null);
+
+  const resetRuleForm = () => {
+    setRuleId(crypto.randomUUID());
+    setEditingRule(false);
+    setRuleName("");
+    setMatchMode("executable_path");
+    setPattern("");
+    setActionType("proxy");
+    setIncludeChildren(true);
+    setKillSwitch(true);
+  };
+
+  const resetProxyForm = () => {
+    setProxyId(crypto.randomUUID());
+    setEditingProxy(false);
+    setProxyName("本地代理");
+    setProxyProto("socks5");
+    setProxyHost("127.0.0.1");
+    setProxyPort(7890);
+    setProxyUser("");
+    setProxyPass("");
+    setProxyUdp(true);
+  };
 
   const refreshStatus = async () => {
     try {
@@ -164,12 +189,26 @@ export default function App() {
     };
     try {
       await api.saveRule(rule);
-      setRuleId(crypto.randomUUID());
-      setRuleName("");
-      setPattern("");
+      resetRuleForm();
       await refreshStatus();
     } catch (err) {
       setErrorMsg(String(err));
+    }
+  };
+
+  const handleEditRule = (rule: AppRule) => {
+    setRuleId(rule.id);
+    setEditingRule(true);
+    setRuleName(rule.name);
+    setMatchMode(rule.match_mode);
+    setPattern(rule.pattern);
+    setIncludeChildren(rule.include_children);
+    setKillSwitch(rule.kill_switch);
+    if (rule.action.type === "proxy") {
+      setActionType("proxy");
+      setSelectedProxyId(rule.action.proxy_id);
+    } else {
+      setActionType(rule.action.type);
     }
   };
 
@@ -180,29 +219,53 @@ export default function App() {
 
   const handleDeleteRule = async (id: string) => {
     await api.deleteRule(id);
+    if (editingRule && ruleId === id) {
+      resetRuleForm();
+    }
     await refreshStatus();
   };
 
   const handleSaveProxy = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
+    const portNum = Number(proxyPort);
+    if (!proxyHost.trim()) {
+      setErrorMsg("请填写代理服务器地址");
+      return;
+    }
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+      setErrorMsg("代理端口必须是 1 到 65535 之间的整数");
+      return;
+    }
     const proxy: ProxyServerConfig = {
       id: proxyId,
-      name: proxyName.trim() || `${proxyHost}:${proxyPort}`,
+      name: proxyName.trim() || `${proxyHost}:${portNum}`,
       protocol: proxyProto,
       host: proxyHost.trim(),
-      port: Number(proxyPort),
+      port: portNum,
       username: proxyUser.trim() || null,
       password: proxyPass || null,
       udp_enabled: proxyProto === "socks5" ? proxyUdp : false,
     };
     try {
       await api.saveProxy(proxy);
-      setProxyId(crypto.randomUUID());
+      resetProxyForm();
       await refreshStatus();
     } catch (err) {
       setErrorMsg(String(err));
     }
+  };
+
+  const handleEditProxy = (proxy: ProxyServerConfig) => {
+    setProxyId(proxy.id);
+    setEditingProxy(true);
+    setProxyName(proxy.name);
+    setProxyProto(proxy.protocol);
+    setProxyHost(proxy.host);
+    setProxyPort(proxy.port);
+    setProxyUser(proxy.username ?? "");
+    setProxyPass(proxy.password ?? "");
+    setProxyUdp(proxy.udp_enabled);
   };
 
   const handleTestProxy = async () => {
@@ -333,16 +396,29 @@ export default function App() {
         {tab === "rules" && (
           <div className="grid-2">
             <form className="card" onSubmit={handleSaveRule}>
-              <h2>新建 / 编辑应用规则</h2>
+              <div className="row-inline" style={{ justifyContent: "space-between", marginBottom: 10 }}>
+                <h2 style={{ margin: 0 }}>{editingRule ? "编辑应用规则" : "新建应用规则"}</h2>
+                {editingRule && (
+                  <button type="button" onClick={resetRuleForm}>
+                    取消编辑
+                  </button>
+                )}
+              </div>
               <div className="presets">
                 {PRESETS.map((p) => (
                   <button
                     key={p.label}
                     type="button"
-                    onClick={() => {
+                    onClick={async () => {
                       setRuleName(p.name);
-                      setMatchMode(p.mode);
-                      setPattern(p.pattern);
+                      const resolved = await api.resolvePresetExecutable(p.label).catch(() => null);
+                      if (resolved) {
+                        setMatchMode("executable_path");
+                        setPattern(resolved);
+                      } else {
+                        setMatchMode(p.mode);
+                        setPattern(p.pattern);
+                      }
                     }}
                   >
                     + {p.label}
@@ -431,14 +507,29 @@ export default function App() {
               </label>
 
               {actionType !== "direct" && (
-                <label className="check-row">
-                  <input
-                    type="checkbox"
-                    checked={killSwitch}
-                    onChange={(e) => setKillSwitch(e.target.checked)}
-                  />
-                  <span>开启内核网络锁 (Kill Switch — 断代理/退出/崩溃强制断网)</span>
-                </label>
+                <>
+                  <label className="check-row">
+                    <input
+                      type="checkbox"
+                      checked={killSwitch}
+                      onChange={(e) => setKillSwitch(e.target.checked)}
+                    />
+                    <span>开启内核网络锁 (Kill Switch — 断代理/退出/崩溃强制断网)</span>
+                  </label>
+                  {killSwitch && matchMode === "process_name" && (
+                    <div
+                      className="muted"
+                      style={{
+                        fontSize: 11,
+                        color: "#fbbf24",
+                        marginBottom: 8,
+                        lineHeight: 1.4,
+                      }}
+                    >
+                      提示：当前为「进程名」匹配，仅在守护服务运行时生效（动态网络锁）。如需服务关闭或重启后仍由内核持久锁死，请点击「选程序」绑定具体 .exe 路径。
+                    </div>
+                  )}
+                </>
               )}
 
               <button className="primary" type="submit" style={{ width: "100%", marginTop: 8 }}>
@@ -491,12 +582,21 @@ export default function App() {
                         </td>
                         <td className="muted">
                           {r.include_children ? "含子进程 " : "仅自身 "}
-                          {r.kill_switch ? "· 内核网络锁" : ""}
+                          {r.kill_switch
+                            ? r.match_mode === "process_name"
+                              ? "· 仅动态锁"
+                              : "· 持久内核锁"
+                            : ""}
                         </td>
                         <td>
-                          <button className="danger" onClick={() => handleDeleteRule(r.id)}>
-                            删除
-                          </button>
+                          <div className="row-inline">
+                            <button type="button" onClick={() => handleEditRule(r)}>
+                              编辑
+                            </button>
+                            <button className="danger" onClick={() => handleDeleteRule(r.id)}>
+                              删除
+                            </button>
+                          </div>
                         </td>
                       </tr>
                     );
@@ -510,7 +610,14 @@ export default function App() {
         {tab === "proxies" && (
           <div className="grid-2">
             <form className="card" onSubmit={handleSaveProxy}>
-              <h2>添加上游代理服务器</h2>
+              <div className="row-inline" style={{ justifyContent: "space-between", marginBottom: 10 }}>
+                <h2 style={{ margin: 0 }}>{editingProxy ? "编辑代理服务器" : "添加上游代理服务器"}</h2>
+                {editingProxy && (
+                  <button type="button" onClick={resetProxyForm}>
+                    取消编辑
+                  </button>
+                )}
+              </div>
               <div className="field">
                 <label>名称</label>
                 <input
@@ -539,9 +646,11 @@ export default function App() {
                   />
                 </div>
                 <div className="field" style={{ flex: 1 }}>
-                  <label>端口</label>
+                  <label>端口 (1-65535)</label>
                   <input
                     type="number"
+                    min={1}
+                    max={65535}
                     value={proxyPort}
                     onChange={(e) => setProxyPort(Number(e.target.value))}
                   />
@@ -634,15 +743,23 @@ export default function App() {
                           )}
                         </td>
                         <td>
-                          <button
-                            className="danger"
-                            onClick={async () => {
-                              await api.deleteProxy(p.id);
-                              await refreshStatus();
-                            }}
-                          >
-                            删除
-                          </button>
+                          <div className="row-inline">
+                            <button type="button" onClick={() => handleEditProxy(p)}>
+                              编辑
+                            </button>
+                            <button
+                              className="danger"
+                              onClick={async () => {
+                                await api.deleteProxy(p.id);
+                                if (editingProxy && proxyId === p.id) {
+                                  resetProxyForm();
+                                }
+                                await refreshStatus();
+                              }}
+                            >
+                              删除
+                            </button>
+                          </div>
                         </td>
                       </tr>
                     );

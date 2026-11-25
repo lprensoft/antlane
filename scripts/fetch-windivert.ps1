@@ -28,8 +28,15 @@ if ($DownloadOnly) {
     exit 0
 }
 
+$ExpectedZipSha256 = "63CB41763BB4B20F600B6DE04E991A9C2BE73279E317D4D82F237B150C5F3F15"
+
 if (-not (Test-Path $ZipPath)) {
     throw "Archive not found at $ZipPath"
+}
+
+$actualHash = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToUpperInvariant()
+if ($actualHash -ne $ExpectedZipSha256) {
+    throw "WinDivert archive SHA-256 mismatch! Expected $ExpectedZipSha256, got $actualHash"
 }
 
 $ExtractTemp = Join-Path $RuntimeDir "_extract"

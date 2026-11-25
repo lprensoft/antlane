@@ -13,7 +13,10 @@ pub struct NatKey {
 
 #[derive(Debug, Clone)]
 pub struct NatFlowEntry {
+    pub flow_id: u64,
     pub orig_dst_port: u16,
+    pub if_idx: u32,
+    pub sub_if_idx: u32,
     pub proxy_id: Uuid,
     pub rule_id: Uuid,
     pub rule_name: String,
@@ -62,6 +65,18 @@ impl NatTable {
         None
     }
 
+    pub fn remove_if_flow_id(&self, key: &NatKey, flow_id: u64) {
+        self.flows.remove_if(key, |_, v| v.flow_id == flow_id);
+        if !key.client_ip.is_unspecified() {
+            let fallback = NatKey {
+                client_ip: Ipv4Addr::UNSPECIFIED,
+                client_port: key.client_port,
+                orig_dst_ip: key.orig_dst_ip,
+            };
+            self.flows.remove_if(&fallback, |_, v| v.flow_id == flow_id);
+        }
+    }
+
     pub fn remove(&self, key: &NatKey) {
         self.flows.remove(key);
         if !key.client_ip.is_unspecified() {
@@ -89,7 +104,7 @@ impl NatTable {
 pub enum PacketRewriteOutcome {
     Untouched,
     ReflectedToRelay,
-    ReflectedToClient,
+    ReflectedToClient { if_idx: u32, sub_if_idx: u32 },
     DropInboundToRelay,
 }
 
@@ -139,7 +154,10 @@ pub fn rewrite_ipv4_tcp_packet(
             packet[16..20].copy_from_slice(&src_ip.octets());
             packet[ihl..ihl + 2].copy_from_slice(&entry.orig_dst_port.to_be_bytes());
             recalc_ipv4_checksums_in_place(packet);
-            return PacketRewriteOutcome::ReflectedToClient;
+            return PacketRewriteOutcome::ReflectedToClient {
+                if_idx: entry.if_idx,
+                sub_if_idx: entry.sub_if_idx,
+            };
         }
         return PacketRewriteOutcome::Untouched;
     }
@@ -198,7 +216,10 @@ mod tests {
                 orig_dst_ip,
             },
             NatFlowEntry {
+                flow_id: 42,
                 orig_dst_port,
+                if_idx: 7,
+                sub_if_idx: 0,
                 proxy_id: Uuid::new_v4(),
                 rule_id: Uuid::new_v4(),
                 rule_name: "Cursor".into(),
@@ -222,11 +243,28 @@ mod tests {
         // Outbound relay SYN-ACK -> reflected back to client with orig_dst_port
         let mut syn_ack = make_ipv4_tcp_syn([192, 168, 1, 50], [104, 18, 1, 1], relay_port, client_port);
         let outcome2 = rewrite_ipv4_tcp_packet(&mut syn_ack, true, relay_port, &nat);
-        assert_eq!(outcome2, PacketRewriteOutcome::ReflectedToClient);
+        assert_eq!(
+            outcome2,
+            PacketRewriteOutcome::ReflectedToClient {
+                if_idx: 7,
+                sub_if_idx: 0
+            }
+        );
         assert_eq!(&syn_ack[12..16], &[104, 18, 1, 1]);
         assert_eq!(&syn_ack[16..20], &[192, 168, 1, 50]);
         assert_eq!(u16::from_be_bytes([syn_ack[20], syn_ack[21]]), orig_dst_port);
         assert_eq!(u16::from_be_bytes([syn_ack[22], syn_ack[23]]), client_port);
+
+        // Generation-safe removal must ignore mismatched flow_id
+        let key = NatKey {
+            client_ip,
+            client_port,
+            orig_dst_ip,
+        };
+        nat.remove_if_flow_id(&key, 999);
+        assert!(nat.get(&key).is_some());
+        nat.remove_if_flow_id(&key, 42);
+        assert!(nat.get(&key).is_none());
 
         // Inbound probe to relay port from LAN must be dropped
         let mut probe = make_ipv4_tcp_syn([10, 0, 0, 9], [192, 168, 1, 50], 40000, relay_port);
