@@ -3,6 +3,7 @@ use dashmap::DashMap;
 use std::collections::HashMap;
 use std::ffi::{c_void, CString};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tracing::{debug, warn};
@@ -82,6 +83,7 @@ pub struct ProcessRecord {
     pub exe_name: String,
     pub matched_rule_id: Option<Uuid>,
     pub root_process_name: Option<String>,
+    pub evaluated_epoch: u64,
     pub last_seen: Instant,
     pub exited: bool,
 }
@@ -99,6 +101,7 @@ pub struct ProcessTreeTracker {
     records: DashMap<u32, ProcessRecord>,
     tombstones: DashMap<(u32, u64), ProcessRecord>,
     rules: Mutex<Vec<AppRule>>,
+    rules_epoch: AtomicU64,
     jobs: DashMap<Uuid, Arc<OwnedJobHandle>>,
 }
 
@@ -114,6 +117,7 @@ impl ProcessTreeTracker {
             records: DashMap::new(),
             tombstones: DashMap::new(),
             rules: Mutex::new(Vec::new()),
+            rules_epoch: AtomicU64::new(1),
             jobs: DashMap::new(),
         };
         tracker.refresh_snapshot();
@@ -142,11 +146,13 @@ impl ProcessTreeTracker {
             let mut guard = self.rules.lock().unwrap();
             *guard = enabled_rules;
         }
+        self.rules_epoch.fetch_add(1, Ordering::SeqCst);
 
         // Clear cached rule decisions so new rules apply immediately
         for mut rec in self.records.iter_mut() {
             rec.matched_rule_id = None;
             rec.root_process_name = None;
+            rec.evaluated_epoch = 0;
         }
         self.tombstones.clear();
         self.refresh_snapshot();
@@ -282,12 +288,13 @@ impl ProcessTreeTracker {
         if rules.is_empty() {
             return None;
         }
+        let epoch = self.rules_epoch.load(Ordering::Acquire);
         let rule_map: HashMap<Uuid, AppRule> = rules.iter().cloned().map(|r| (r.id, r)).collect();
         let creation_time = live.creation_time;
 
         // 1. Fast cache check ensuring no PID reuse mismatch
         if let Some(cached) = self.records.get(&pid) {
-            if cached.creation_time == creation_time {
+            if cached.creation_time == creation_time && cached.evaluated_epoch == epoch {
                 if let Some(rule_id) = cached.matched_rule_id {
                     if let Some(rule) = rule_map.get(&rule_id) {
                         return Some(ResolvedProcess {
@@ -298,6 +305,8 @@ impl ProcessTreeTracker {
                             root_process_name: cached.root_process_name.clone(),
                         });
                     }
+                } else {
+                    return None;
                 }
             }
         }
@@ -308,7 +317,7 @@ impl ProcessTreeTracker {
                 let root_name = self
                     .find_root_name_for_pid(&live)
                     .or_else(|| Some(rule.name.clone()));
-                self.save_matched_record(live.clone(), rule.id, root_name.clone());
+                self.save_matched_record(live.clone(), rule.id, root_name.clone(), epoch);
                 return Some(ResolvedProcess {
                     pid,
                     exe_path: live.exe_path,
@@ -324,7 +333,7 @@ impl ProcessTreeTracker {
             if rule.include_children {
                 self.assign_pid_to_rule_job(pid, rule.id);
             }
-            self.save_matched_record(live.clone(), rule.id, None);
+            self.save_matched_record(live.clone(), rule.id, None, epoch);
             return Some(ResolvedProcess {
                 pid,
                 exe_path: live.exe_path,
@@ -362,7 +371,7 @@ impl ProcessTreeTracker {
                         .clone()
                         .or_else(|| Some(parent_rec.exe_name.clone()));
                     self.assign_pid_to_rule_job(pid, rule.id);
-                    self.save_matched_record(live.clone(), rule.id, root_name.clone());
+                    self.save_matched_record(live.clone(), rule.id, root_name.clone(), epoch);
                     return Some(ResolvedProcess {
                         pid,
                         exe_path: live.exe_path,
@@ -380,8 +389,8 @@ impl ProcessTreeTracker {
                 let root_name = Some(parent_rec.exe_name.clone());
                 self.assign_pid_to_rule_job(parent_rec.pid, rule.id);
                 self.assign_pid_to_rule_job(pid, rule.id);
-                self.save_matched_record(parent_rec.clone(), rule.id, None);
-                self.save_matched_record(live.clone(), rule.id, root_name.clone());
+                self.save_matched_record(parent_rec.clone(), rule.id, None, epoch);
+                self.save_matched_record(live.clone(), rule.id, root_name.clone(), epoch);
                 return Some(ResolvedProcess {
                     pid,
                     exe_path: live.exe_path,
@@ -395,8 +404,10 @@ impl ProcessTreeTracker {
             cursor_pid = parent_rec.parent_pid;
         }
 
-        // Cache unmatched live process info so future snapshots have it
-        self.records.insert(pid, live);
+        // Memoize negative match at current epoch so unmanaged processes resolve in O(1)
+        let mut unmatched = live;
+        unmatched.evaluated_epoch = epoch;
+        self.records.insert(pid, unmatched);
         None
     }
 
@@ -405,9 +416,11 @@ impl ProcessTreeTracker {
         mut rec: ProcessRecord,
         rule_id: Uuid,
         root_process_name: Option<String>,
+        epoch: u64,
     ) {
         rec.matched_rule_id = Some(rule_id);
         rec.root_process_name = root_process_name;
+        rec.evaluated_epoch = epoch;
         rec.last_seen = Instant::now();
         self.records.insert(rec.pid, rec);
     }
@@ -627,6 +640,7 @@ pub fn query_live_process(pid: u32) -> Option<ProcessRecord> {
             exe_name,
             matched_rule_id: None,
             root_process_name: None,
+            evaluated_epoch: 0,
             last_seen: Instant::now(),
             exited: false,
         })
@@ -725,6 +739,7 @@ mod tests {
             exe_name: "cmd.exe".into(),
             matched_rule_id: None,
             root_process_name: None,
+            evaluated_epoch: 0,
             last_seen: Instant::now(),
             exited: true,
         });
@@ -736,6 +751,7 @@ mod tests {
             exe_name: "cursor.exe".into(),
             matched_rule_id: None,
             root_process_name: None,
+            evaluated_epoch: 0,
             last_seen: Instant::now(),
             exited: true,
         });
@@ -748,6 +764,7 @@ mod tests {
             exe_name: "curl.exe".into(),
             matched_rule_id: None,
             root_process_name: None,
+            evaluated_epoch: 0,
             last_seen: Instant::now(),
             exited: false,
         };
@@ -757,5 +774,59 @@ mod tests {
         let resolved = resolved.unwrap();
         assert_eq!(resolved.rule.id, rule_id);
         assert_eq!(resolved.root_process_name.as_deref(), Some("cursor.exe"));
+    }
+
+    #[test]
+    fn negative_match_memoized_and_invalidated_by_update_rules() {
+        let tracker = ProcessTreeTracker::new();
+        let initial_rule = AppRule {
+            id: Uuid::new_v4(),
+            name: "Other".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "other.exe".into(),
+            include_children: false,
+            kill_switch: false,
+            action: RuleAction::Direct,
+        };
+        tracker.update_rules(&[initial_rule.clone()]);
+
+        let rec = ProcessRecord {
+            pid: 888801,
+            creation_time: 777,
+            parent_pid: 4,
+            exe_path: "c:\\tools\\curl.exe".into(),
+            exe_name: "curl.exe".into(),
+            matched_rule_id: None,
+            root_process_name: None,
+            evaluated_epoch: 0,
+            last_seen: Instant::now(),
+            exited: false,
+        };
+        assert!(tracker.resolve_record(rec.clone()).is_none());
+
+        // Same (pid, creation_time) at same epoch hits O(1) negative cache even if dummy input changed
+        let mut spoofed = rec.clone();
+        spoofed.exe_name = "other.exe".into();
+        assert!(tracker.resolve_record(spoofed).is_none());
+
+        // Updating rules increments epoch and clears negative cache
+        let curl_rule_id = Uuid::new_v4();
+        let curl_rule = AppRule {
+            id: curl_rule_id,
+            name: "Curl".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "curl.exe".into(),
+            include_children: false,
+            kill_switch: true,
+            action: RuleAction::Block,
+        };
+        tracker.update_rules(&[initial_rule, curl_rule]);
+
+        let resolved = tracker
+            .resolve_record(rec)
+            .expect("rule update must invalidate negative cache");
+        assert_eq!(resolved.rule.id, curl_rule_id);
     }
 }

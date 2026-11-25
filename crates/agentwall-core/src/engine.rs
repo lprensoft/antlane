@@ -11,6 +11,7 @@ use agentwall_common::{
 use anyhow::{anyhow, Result};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, RwLock};
@@ -19,9 +20,16 @@ use tokio::sync::Mutex as AsyncMutex;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 use windows_sys::Win32::Foundation::{GetLastError, LocalFree};
+use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
 use windows_sys::Win32::Security::Cryptography::{
     CryptProtectData, CryptUnprotectData, CRYPTPROTECT_LOCAL_MACHINE, CRYPT_INTEGER_BLOB,
 };
+use windows_sys::Win32::Security::{
+    SetFileSecurityW, DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+    PSECURITY_DESCRIPTOR,
+};
+
+pub const PASSWORD_MASK: &str = "********";
 
 struct RingEventSink {
     events: Mutex<VecDeque<ConnectionEvent>>,
@@ -102,15 +110,20 @@ impl AgentWallEngine {
             let status = probe_proxy(p).await;
             initial_health.insert(p.id, status);
         }
+        let initial_proxy_ips = resolve_all_proxy_ips(&config.proxies).await;
+        let (policy_tx, _) = tokio::sync::watch::channel(0u64);
 
         let state = Arc::new(SharedInterceptorState {
             config: RwLock::new(config.clone()),
             health: RwLock::new(initial_health),
+            proxy_ips: RwLock::new(initial_proxy_ips),
             process_tree,
             nat_table: Arc::new(NatTable::new()),
             socket_pids: dashmap::DashMap::new(),
             tcp_bypass: dashmap::DashMap::new(),
             udp_policies: dashmap::DashMap::new(),
+            udp_relays: dashmap::DashMap::new(),
+            policy_tx,
             counters: InterceptorCounters::default(),
             event_sink,
             next_event_id: std::sync::atomic::AtomicU64::new(0),
@@ -196,6 +209,9 @@ impl AgentWallEngine {
                 eng1.state
                     .tcp_bypass
                     .retain(|_, ts| now.duration_since(*ts) < Duration::from_secs(300));
+                eng1.state
+                    .udp_relays
+                    .retain(|_, ch| ch.is_recent(now, Duration::from_secs(65)));
             }
         }));
 
@@ -224,6 +240,8 @@ impl AgentWallEngine {
             let status = probe_proxy(p).await;
             next_health.insert(p.id, status);
         }
+        let next_proxy_ips = resolve_all_proxy_ips(&proxies).await;
+        *self.state.proxy_ips.write().unwrap() = next_proxy_ips;
 
         {
             let mut guard = self.state.health.write().unwrap();
@@ -282,6 +300,8 @@ impl AgentWallEngine {
 
     pub async fn get_status(&self) -> EngineStatus {
         let cfg = self.state.config.read().unwrap().clone();
+        let engine_enabled = cfg.engine_enabled;
+        let redacted_cfg = redact_config_passwords(cfg);
         let health = self.state.health.read().unwrap().clone();
         let relay_port = self
             .interceptor
@@ -293,14 +313,14 @@ impl AgentWallEngine {
 
         EngineStatus {
             service_running: true,
-            engine_enabled: cfg.engine_enabled,
+            engine_enabled,
             windivert_loaded: self.windivert_loaded,
             windivert_error: self.windivert_error.clone(),
             wfp_active: self.wfp_active.load(Ordering::Relaxed),
             persistent_kill_switch_rules: self.persistent_rules.load(Ordering::Relaxed),
             upstream_health: health,
             active_tracked_pids: self.state.process_tree.tracked_count(),
-            config: cfg,
+            config: redacted_cfg,
             diagnostics: Some(DiagnosticsSnapshot {
                 relay_port,
                 nat_entries: self.state.nat_table.len(),
@@ -342,8 +362,9 @@ impl AgentWallEngine {
         if proxy.port == 0 {
             return Err(anyhow!("代理端口必须在 1..=65535 之间"));
         }
-        {
+        let all_proxies = {
             let mut cfg = self.state.config.write().unwrap();
+            resolve_masked_password(&mut proxy, &cfg.proxies);
             if let Some(existing) = cfg.proxies.iter_mut().find(|p| p.id == proxy.id) {
                 *existing = proxy.clone();
             } else {
@@ -353,7 +374,10 @@ impl AgentWallEngine {
                 cfg.default_proxy_id = Some(proxy.id);
             }
             save_config(&self.config_path, &cfg)?;
-        }
+            cfg.proxies.clone()
+        };
+        let next_ips = resolve_all_proxy_ips(&all_proxies).await;
+        *self.state.proxy_ips.write().unwrap() = next_ips;
         let status = probe_proxy(&proxy).await;
         self.state.health.write().unwrap().insert(proxy.id, status);
         self.state.clear_caches();
@@ -364,12 +388,23 @@ impl AgentWallEngine {
     pub async fn delete_proxy(&self, proxy_id: Uuid) -> Result<()> {
         {
             let mut cfg = self.state.config.write().unwrap();
+            if let Some(rule) = cfg
+                .rules
+                .iter()
+                .find(|r| matches!(r.action, RuleAction::Proxy { proxy_id: pid } if pid == proxy_id))
+            {
+                return Err(anyhow!(
+                    "无法删除该代理：规则「{}」正在引用它，请先修改或删除对应规则",
+                    rule.name
+                ));
+            }
             cfg.proxies.retain(|p| p.id != proxy_id);
             if cfg.default_proxy_id == Some(proxy_id) {
                 cfg.default_proxy_id = cfg.proxies.first().map(|p| p.id);
             }
             save_config(&self.config_path, &cfg)?;
         }
+        self.state.proxy_ips.write().unwrap().remove(&proxy_id);
         self.state.health.write().unwrap().remove(&proxy_id);
         self.state.clear_caches();
         self.sync_wfp_state().await;
@@ -377,12 +412,17 @@ impl AgentWallEngine {
     }
 
     pub async fn test_proxy(&self, proxy: &ProxyServerConfig) -> ProxyHealthStatus {
-        let status = probe_proxy(proxy).await;
+        let mut resolved = proxy.clone();
+        {
+            let cfg = self.state.config.read().unwrap();
+            resolve_masked_password(&mut resolved, &cfg.proxies);
+        }
+        let status = probe_proxy(&resolved).await;
         self.state
             .health
             .write()
             .unwrap()
-            .insert(proxy.id, status.clone());
+            .insert(resolved.id, status.clone());
         status
     }
 
@@ -405,6 +445,11 @@ impl AgentWallEngine {
 
         let rules_snapshot = {
             let mut cfg = self.state.config.write().unwrap();
+            if let RuleAction::Proxy { proxy_id } = rule.action {
+                if !cfg.proxies.iter().any(|p| p.id == proxy_id) {
+                    return Err(anyhow!("所选上游代理不存在，请先添加并保存代理服务器"));
+                }
+            }
             if let Some(existing) = cfg.rules.iter_mut().find(|r| r.id == rule.id) {
                 *existing = rule;
             } else {
@@ -414,8 +459,8 @@ impl AgentWallEngine {
             cfg.rules.clone()
         };
 
-        self.state.clear_caches();
         self.state.process_tree.update_rules(&rules_snapshot);
+        self.state.clear_caches();
         self.sync_wfp_state().await;
         Ok(())
     }
@@ -427,8 +472,8 @@ impl AgentWallEngine {
             save_config(&self.config_path, &cfg)?;
             cfg.rules.clone()
         };
-        self.state.clear_caches();
         self.state.process_tree.update_rules(&rules_snapshot);
+        self.state.clear_caches();
         self.sync_wfp_state().await;
         Ok(())
     }
@@ -519,9 +564,114 @@ fn load_or_init_config(path: &Path) -> AppConfig {
     AppConfig::default()
 }
 
+fn redact_config_passwords(mut cfg: AppConfig) -> AppConfig {
+    for proxy in &mut cfg.proxies {
+        if proxy
+            .password
+            .as_deref()
+            .map(|p| !p.is_empty())
+            .unwrap_or(false)
+        {
+            proxy.password = Some(PASSWORD_MASK.to_string());
+        }
+    }
+    cfg
+}
+
+fn resolve_masked_password(incoming: &mut ProxyServerConfig, existing: &[ProxyServerConfig]) {
+    if incoming.password.as_deref() == Some(PASSWORD_MASK) {
+        if let Some(found) = existing.iter().find(|p| p.id == incoming.id) {
+            incoming.password = found.password.clone();
+        }
+    }
+}
+
+async fn resolve_all_proxy_ips(proxies: &[ProxyServerConfig]) -> HashMap<Uuid, Vec<IpAddr>> {
+    let mut map = HashMap::new();
+    for proxy in proxies {
+        let mut ips = Vec::new();
+        if let Ok(ip) = proxy.host.parse::<IpAddr>() {
+            ips.push(ip);
+        } else if proxy.host.eq_ignore_ascii_case("localhost") {
+            ips.push(IpAddr::V4(Ipv4Addr::LOCALHOST));
+            ips.push(IpAddr::V6(Ipv6Addr::LOCALHOST));
+        } else if let Ok(Ok(addrs)) = tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::net::lookup_host((proxy.host.as_str(), proxy.port)),
+        )
+        .await
+        {
+            for addr in addrs {
+                if !ips.contains(&addr.ip()) {
+                    ips.push(addr.ip());
+                }
+            }
+        }
+        map.insert(proxy.id, ips);
+    }
+    map
+}
+
+fn is_program_data_path(path: &Path) -> bool {
+    let Ok(pd) = std::env::var("ProgramData") else {
+        return false;
+    };
+    let norm_pd = pd.trim_end_matches('\\').to_ascii_lowercase();
+    let norm_path = path.to_string_lossy().to_ascii_lowercase();
+    !norm_pd.is_empty() && norm_path.starts_with(&norm_pd)
+}
+
+fn apply_sddl_dacl(target: &Path, sddl: &str) -> Result<()> {
+    let wide_sddl: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    let ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            wide_sddl.as_ptr(),
+            1, // SDDL_REVISION_1
+            &mut sd,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 || sd.is_null() {
+        let err = unsafe { GetLastError() };
+        return Err(anyhow!(
+            "ConvertStringSecurityDescriptorToSecurityDescriptorW failed: {}",
+            err
+        ));
+    }
+
+    let wide_target: Vec<u16> = target
+        .as_os_str()
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let set_ok = unsafe {
+        SetFileSecurityW(
+            wide_target.as_ptr(),
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            sd,
+        )
+    };
+    unsafe {
+        LocalFree(sd as *mut c_void);
+    }
+    if set_ok == 0 {
+        let err = unsafe { GetLastError() };
+        return Err(anyhow!("SetFileSecurityW failed: {}", err));
+    }
+    Ok(())
+}
+
 fn save_config(path: &Path, config: &AppConfig) -> Result<()> {
+    let protect_dacl = is_program_data_path(path);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
+        if protect_dacl {
+            if let Err(e) = apply_sddl_dacl(parent, "D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)") {
+                warn!("Failed hardening ACL on {}: {}", parent.display(), e);
+            }
+        }
     }
     let mut disk_cfg = config.clone();
     for proxy in &mut disk_cfg.proxies {
@@ -535,6 +685,11 @@ fn save_config(path: &Path, config: &AppConfig) -> Result<()> {
     let json = serde_json::to_string_pretty(&disk_cfg)?;
     std::fs::write(&tmp, json)?;
     std::fs::rename(&tmp, path)?;
+    if protect_dacl {
+        if let Err(e) = apply_sddl_dacl(path, "D:PAI(A;;FA;;;SY)(A;;FA;;;BA)") {
+            warn!("Failed hardening ACL on {}: {}", path.display(), e);
+        }
+    }
     Ok(())
 }
 
@@ -661,6 +816,7 @@ fn base64_decode(input: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agentwall_common::ProxyProtocol;
 
     #[test]
     fn dpapi_encrypt_decrypt_roundtrip() {
@@ -670,5 +826,63 @@ mod tests {
         assert!(!encrypted.contains(secret));
         let decrypted = dpapi_decrypt_local_machine(&encrypted).expect("dpapi decrypt");
         assert_eq!(decrypted, secret);
+    }
+
+    #[test]
+    fn password_mask_redacts_and_restores_stored_secret() {
+        let proxy_id = Uuid::new_v4();
+        let stored = ProxyServerConfig {
+            id: proxy_id,
+            name: "Local".into(),
+            protocol: ProxyProtocol::Socks5,
+            host: "127.0.0.1".into(),
+            port: 7890,
+            username: Some("agent".into()),
+            password: Some("super-secret-password".into()),
+            udp_enabled: true,
+        };
+        let mut cfg = AppConfig::default();
+        cfg.proxies.push(stored.clone());
+
+        let redacted = redact_config_passwords(cfg.clone());
+        assert_eq!(redacted.proxies[0].password.as_deref(), Some(PASSWORD_MASK));
+
+        let mut incoming = redacted.proxies[0].clone();
+        incoming.port = 7891;
+        resolve_masked_password(&mut incoming, &cfg.proxies);
+        assert_eq!(incoming.password.as_deref(), Some("super-secret-password"));
+    }
+
+    #[test]
+    fn validate_rule_target_rejects_self_and_system_dirs() {
+        assert!(validate_rule_target(MatchMode::ProcessName, "agentwall-service.exe").is_err());
+        assert!(validate_rule_target(MatchMode::DirectoryPrefix, "c:\\windows\\system32\\").is_err());
+        assert!(validate_rule_target(MatchMode::ProcessName, "curl.exe").is_ok());
+    }
+
+    #[test]
+    fn sddl_descriptor_parses_cleanly() {
+        let temp_dir = std::env::temp_dir().join(format!("agentwall_acl_test_{}", std::process::id()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let test_file = temp_dir.join("acl_check.json");
+        std::fs::write(&test_file, b"{}").unwrap();
+        // Verify SDDL string compiles cleanly in Windows API (even if non-admin lacks WRITE_DAC on temp)
+        let wide_sddl: Vec<u16> = "D:PAI(A;;FA;;;SY)(A;;FA;;;BA)"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                wide_sddl.as_ptr(),
+                1,
+                &mut sd,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_ne!(ok, 0);
+        assert!(!sd.is_null());
+        unsafe { LocalFree(sd as *mut c_void) };
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

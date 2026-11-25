@@ -726,10 +726,11 @@ fn push_unique_exe(path: PathBuf, out: &mut Vec<PathBuf>, seen: &mut HashSet<Str
 
 fn is_protected_system_dir(dir: &Path) -> bool {
     let s = dir.to_string_lossy().to_ascii_lowercase();
-    s.starts_with("c:\\windows")
-        || s == "c:\\"
-        || s == "c:\\program files"
-        || s == "c:\\program files (x86)"
+    let trimmed = s.trim_end_matches('\\');
+    trimmed == "c:"
+        || trimmed.starts_with("c:\\windows")
+        || trimmed == "c:\\program files"
+        || trimmed == "c:\\program files (x86)"
 }
 
 fn scan_dir_exes(
@@ -749,8 +750,14 @@ fn scan_dir_exes(
         if out.len() >= limit {
             break;
         }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
         let path = entry.path();
-        if path.is_dir() {
+        if ft.is_dir() {
             let name = path
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -759,11 +766,12 @@ fn scan_dir_exes(
             if name != "node_modules" && name != ".git" {
                 scan_dir_exes(&path, limit, max_depth - 1, out, seen);
             }
-        } else if path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.eq_ignore_ascii_case("exe"))
-            .unwrap_or(false)
+        } else if ft.is_file()
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("exe"))
+                .unwrap_or(false)
         {
             push_unique_exe(path, out, seen);
         }

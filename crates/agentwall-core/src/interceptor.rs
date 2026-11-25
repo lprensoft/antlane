@@ -54,14 +54,20 @@ pub struct UdpBindPolicy {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct UdpSessionKey {
-    client_ip: Ipv4Addr,
-    client_port: u16,
+pub struct UdpSessionKey {
+    pub client_ip: Ipv4Addr,
+    pub client_port: u16,
 }
 
-struct UdpRelayChannel {
+pub struct UdpRelayChannel {
     tx: mpsc::Sender<(Ipv4Addr, u16, Vec<u8>)>,
     last_active: Instant,
+}
+
+impl UdpRelayChannel {
+    pub fn is_recent(&self, now: Instant, max_idle: Duration) -> bool {
+        now.duration_since(self.last_active) < max_idle
+    }
 }
 
 pub trait EventSink: Send + Sync + 'static {
@@ -87,11 +93,14 @@ impl Default for InterceptorCounters {
 pub struct SharedInterceptorState {
     pub config: RwLock<AppConfig>,
     pub health: RwLock<std::collections::HashMap<Uuid, ProxyHealthStatus>>,
+    pub proxy_ips: RwLock<std::collections::HashMap<Uuid, Vec<IpAddr>>>,
     pub process_tree: Arc<ProcessTreeTracker>,
     pub nat_table: Arc<NatTable>,
     pub socket_pids: DashMap<(bool, u8, u16), u32>,
     pub tcp_bypass: DashMap<(u16, IpAddr, u16), Instant>,
     pub udp_policies: DashMap<u16, UdpBindPolicy>,
+    pub udp_relays: DashMap<UdpSessionKey, UdpRelayChannel>,
+    pub policy_tx: tokio::sync::watch::Sender<u64>,
     pub counters: InterceptorCounters,
     pub event_sink: Arc<dyn EventSink>,
     pub next_event_id: AtomicU64,
@@ -103,6 +112,31 @@ impl SharedInterceptorState {
     pub fn clear_caches(&self) {
         self.tcp_bypass.clear();
         self.udp_policies.clear();
+        self.udp_relays.clear();
+        let _ = self.policy_tx.send_modify(|v| *v = v.wrapping_add(1));
+    }
+
+    pub fn is_proxy_endpoint(
+        &self,
+        proxy: &ProxyServerConfig,
+        dst_ip: Ipv4Addr,
+        dst_port: u16,
+    ) -> bool {
+        if dst_port != proxy.port {
+            return false;
+        }
+        if proxy.host.parse::<Ipv4Addr>().ok() == Some(dst_ip) {
+            return true;
+        }
+        if proxy.host.eq_ignore_ascii_case("localhost") && dst_ip.is_loopback() {
+            return true;
+        }
+        self.proxy_ips
+            .read()
+            .unwrap()
+            .get(&proxy.id)
+            .map(|ips| ips.contains(&IpAddr::V4(dst_ip)))
+            .unwrap_or(false)
     }
     #[allow(clippy::too_many_arguments)]
     pub fn emit_event(
@@ -185,7 +219,6 @@ impl WinDivertInterceptor {
 
         let running = Arc::new(AtomicBool::new(true));
         let rt_handle = tokio::runtime::Handle::current();
-        let udp_relays: Arc<DashMap<UdpSessionKey, UdpRelayChannel>> = Arc::new(DashMap::new());
 
         let relay_state = Arc::clone(&state);
         let relay_running = Arc::clone(&running);
@@ -206,7 +239,6 @@ impl WinDivertInterceptor {
         let n_handle = Arc::clone(&network_handle);
         let n_state = Arc::clone(&state);
         let n_running = Arc::clone(&running);
-        let n_udp_relays = Arc::clone(&udp_relays);
         let n_rt = rt_handle.clone();
         let network_thread = std::thread::Builder::new()
             .name("agentwall-wd-network".into())
@@ -217,7 +249,6 @@ impl WinDivertInterceptor {
                     relay_port,
                     n_state,
                     n_running,
-                    n_udp_relays,
                     n_rt,
                 );
             })?;
@@ -310,7 +341,6 @@ fn run_network_loop(
     relay_port: u16,
     state: Arc<SharedInterceptorState>,
     running: Arc<AtomicBool>,
-    udp_relays: Arc<DashMap<UdpSessionKey, UdpRelayChannel>>,
     rt: tokio::runtime::Handle,
 ) {
     let mut packet = vec![0u8; WINDIVERT_MTU_MAX];
@@ -350,7 +380,6 @@ fn run_network_loop(
                         &handle,
                         &api,
                         &state,
-                        &udp_relays,
                         &rt,
                     ) {
                         continue;
@@ -462,7 +491,7 @@ fn handle_ipv4_tcp_packet(
             RuleAction::Block | RuleAction::Proxy { .. } => {
                 if let RuleAction::Proxy { proxy_id } = resolved.rule.action {
                     if let Some(proxy) = cfg.find_proxy(proxy_id) {
-                        if dst_ip.to_string() == proxy.host && dst_port == proxy.port {
+                        if state.is_proxy_endpoint(proxy, dst_ip, dst_port) {
                             state.tcp_bypass.insert(bypass_key, Instant::now());
                             return false;
                         }
@@ -527,7 +556,24 @@ fn handle_ipv4_tcp_packet(
             true
         }
         RuleAction::Proxy { proxy_id } => {
-            let proxy_cfg = cfg.find_proxy(*proxy_id).cloned();
+            let Some(proxy) = cfg.find_proxy(*proxy_id).cloned() else {
+                state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
+                state.emit_event(
+                    pid,
+                    resolved.exe_name,
+                    resolved.exe_path,
+                    resolved.root_process_name,
+                    "TCP",
+                    dst_ip.to_string(),
+                    dst_port,
+                    None,
+                    "PROXY_ERROR",
+                    Some(resolved.rule.name),
+                    Some("Configured upstream proxy not found".into()),
+                );
+                inject_ipv4_tcp_rst_to_client(pkt_slice, addr, api, handle);
+                return true;
+            };
             let is_healthy = state
                 .health
                 .read()
@@ -536,7 +582,7 @@ fn handle_ipv4_tcp_packet(
                 .map(|h| h.healthy)
                 .unwrap_or(false);
 
-            if proxy_cfg.is_none() || (!is_healthy && resolved.rule.kill_switch) {
+            if !is_healthy && resolved.rule.kill_switch {
                 state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
                 state.emit_event(
                     pid,
@@ -549,14 +595,13 @@ fn handle_ipv4_tcp_packet(
                     None,
                     "KILL_SWITCH_DROP",
                     Some(resolved.rule.name),
-                    Some("Upstream proxy missing or unhealthy with Kill Switch enabled".into()),
+                    Some("Upstream proxy unhealthy with Kill Switch enabled".into()),
                 );
                 inject_ipv4_tcp_rst_to_client(pkt_slice, addr, api, handle);
                 return true;
             }
 
-            let proxy = proxy_cfg.unwrap();
-            if dst_ip.to_string() == proxy.host && dst_port == proxy.port {
+            if state.is_proxy_endpoint(&proxy, dst_ip, dst_port) {
                 state.tcp_bypass.insert(bypass_key, Instant::now());
                 return false;
             }
@@ -648,62 +693,90 @@ fn inject_ipv4_tcp_rst_to_client(
     let _ = handle.send(&rst, &reply_addr);
 }
 
-fn parse_ipv6_transport(pkt: &[u8]) -> Option<(u8, u16, u16)> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ipv6ParseOutcome {
+    Transport(u8, u16, u16),
+    NonInitialFragment,
+    MalformedOrExcessive,
+}
+
+fn parse_ipv6_transport(pkt: &[u8]) -> Ipv6ParseOutcome {
     if pkt.len() < 40 || (pkt[0] >> 4) != 6 {
-        return None;
+        return Ipv6ParseOutcome::MalformedOrExcessive;
     }
     let mut next_hdr = pkt[6];
     let mut offset = 40usize;
 
-    for _ in 0..8 {
+    for _ in 0..32 {
         match next_hdr {
             6 | 17 => {
                 if pkt.len() < offset + 4 {
-                    return None;
+                    return Ipv6ParseOutcome::MalformedOrExcessive;
                 }
                 let src_port = u16::from_be_bytes([pkt[offset], pkt[offset + 1]]);
                 let dst_port = u16::from_be_bytes([pkt[offset + 2], pkt[offset + 3]]);
-                return Some((next_hdr, src_port, dst_port));
+                return Ipv6ParseOutcome::Transport(next_hdr, src_port, dst_port);
             }
             // Hop-by-Hop (0), Routing (43), Destination Options (60)
             0 | 43 | 60 => {
                 if pkt.len() < offset + 8 {
-                    return None;
+                    return Ipv6ParseOutcome::MalformedOrExcessive;
                 }
                 next_hdr = pkt[offset];
                 let hdr_len = (pkt[offset + 1] as usize + 1) * 8;
-                offset += hdr_len;
+                let Some(next_off) = offset.checked_add(hdr_len) else {
+                    return Ipv6ParseOutcome::MalformedOrExcessive;
+                };
+                if next_off > pkt.len() {
+                    return Ipv6ParseOutcome::MalformedOrExcessive;
+                }
+                offset = next_off;
             }
             // Fragment (44): 8 bytes fixed
             44 => {
                 if pkt.len() < offset + 8 {
-                    return None;
+                    return Ipv6ParseOutcome::MalformedOrExcessive;
                 }
                 let frag_off = u16::from_be_bytes([pkt[offset + 2], pkt[offset + 3]]) & 0xFFF8;
                 next_hdr = pkt[offset];
                 offset += 8;
                 if frag_off != 0 {
-                    return None;
+                    return Ipv6ParseOutcome::NonInitialFragment;
                 }
             }
             // Authentication Header (51)
             51 => {
                 if pkt.len() < offset + 8 {
-                    return None;
+                    return Ipv6ParseOutcome::MalformedOrExcessive;
                 }
                 next_hdr = pkt[offset];
                 let hdr_len = (pkt[offset + 1] as usize + 2) * 4;
-                offset += hdr_len;
+                let Some(next_off) = offset.checked_add(hdr_len) else {
+                    return Ipv6ParseOutcome::MalformedOrExcessive;
+                };
+                if next_off > pkt.len() {
+                    return Ipv6ParseOutcome::MalformedOrExcessive;
+                }
+                offset = next_off;
             }
-            _ => return None,
+            _ => return Ipv6ParseOutcome::MalformedOrExcessive,
         }
     }
-    None
+    Ipv6ParseOutcome::MalformedOrExcessive
 }
 
 fn handle_outbound_ipv6_packet(pkt_slice: &[u8], state: &SharedInterceptorState) -> bool {
-    let Some((next_hdr, src_port, dst_port)) = parse_ipv6_transport(pkt_slice) else {
-        return false;
+    let (next_hdr, src_port, dst_port) = match parse_ipv6_transport(pkt_slice) {
+        Ipv6ParseOutcome::Transport(proto, s, d) => (proto, s, d),
+        Ipv6ParseOutcome::NonInitialFragment | Ipv6ParseOutcome::MalformedOrExcessive => {
+            let cfg = state.config.read().unwrap();
+            return cfg.engine_enabled
+                && cfg.block_ipv6_on_proxy
+                && cfg
+                    .rules
+                    .iter()
+                    .any(|r| r.enabled && !matches!(r.action, RuleAction::Direct));
+        }
     };
 
     let cfg = state.config.read().unwrap().clone();
@@ -764,7 +837,6 @@ fn handle_outbound_ipv4_udp(
     net_handle: &Arc<WinDivertHandle>,
     api: &Arc<WinDivertApi>,
     state: &Arc<SharedInterceptorState>,
-    udp_relays: &Arc<DashMap<UdpSessionKey, UdpRelayChannel>>,
     rt: &tokio::runtime::Handle,
 ) -> bool {
     let ihl = ((packet[0] & 0x0F) as usize) * 4;
@@ -864,7 +936,8 @@ fn handle_outbound_ipv4_udp(
                 .map(|h| h.healthy)
                 .unwrap_or(false);
             let Some(proxy) = proxy_opt else {
-                return policy.kill_switch;
+                state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
+                return true;
             };
             if !healthy && policy.kill_switch {
                 state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
@@ -917,7 +990,7 @@ fn handle_outbound_ipv4_udp(
                 client_port: src_port,
             };
 
-            if let Some(mut existing) = udp_relays.get_mut(&key) {
+            if let Some(mut existing) = state.udp_relays.get_mut(&key) {
                 existing.last_active = Instant::now();
                 let _ = existing.tx.try_send((dst_ip, dst_port, payload));
                 return true;
@@ -925,7 +998,7 @@ fn handle_outbound_ipv4_udp(
 
             let (tx, mut rx) = mpsc::channel::<(Ipv4Addr, u16, Vec<u8>)>(128);
             let _ = tx.try_send((dst_ip, dst_port, payload));
-            udp_relays.insert(
+            state.udp_relays.insert(
                 key,
                 UdpRelayChannel {
                     tx,
@@ -933,7 +1006,6 @@ fn handle_outbound_ipv4_udp(
                 },
             );
 
-            let relays_ref = Arc::clone(udp_relays);
             let handle_ref = Arc::clone(net_handle);
             let api_ref = Arc::clone(api);
             let state_ref = Arc::clone(state);
@@ -956,15 +1028,18 @@ fn handle_outbound_ipv4_udp(
             );
 
             rt.spawn(async move {
-                let mut relay = match Socks5UdpRelay::establish(&proxy, Duration::from_secs(4)).await {
+                let relay = match Socks5UdpRelay::establish(&proxy, Duration::from_secs(4)).await {
                     Ok(r) => r,
                     Err(e) => {
                         debug!("SOCKS5 UDP ASSOCIATE failed: {}", e);
-                        relays_ref.remove(&key);
+                        state_ref.udp_relays.remove(&key);
                         return;
                     }
                 };
                 let mut recv_buf = vec![0u8; 65535];
+                let mut recent_targets = std::collections::HashMap::<u16, Ipv4Addr>::new();
+                recent_targets.insert(dst_port, dst_ip);
+                let mut last_target_ip = Some(dst_ip);
                 loop {
                     tokio::select! {
                         biased;
@@ -974,6 +1049,11 @@ fn handle_outbound_ipv4_udp(
                         maybe_pkt = rx.recv() => {
                             match maybe_pkt {
                                 Some((d_ip, d_port, data)) => {
+                                    if recent_targets.len() >= 256 {
+                                        recent_targets.clear();
+                                    }
+                                    recent_targets.insert(d_port, d_ip);
+                                    last_target_ip = Some(d_ip);
                                     let _ = relay.send_to(&TargetAddr::Ip(IpAddr::V4(d_ip), d_port), &data).await;
                                 }
                                 None => break,
@@ -981,30 +1061,41 @@ fn handle_outbound_ipv4_udp(
                         }
                         res = tokio::time::timeout(Duration::from_secs(60), relay.recv_from(&mut recv_buf)) => {
                             match res {
-                                Ok(Ok((TargetAddr::Ip(IpAddr::V4(remote_ip), remote_port), n))) => {
-                                    let mut raw = build_ipv4_udp_packet(
-                                        remote_ip,
-                                        remote_port,
-                                        key.client_ip,
-                                        key.client_port,
-                                        &recv_buf[..n],
-                                    );
-                                    let mut inject_addr = base_addr;
-                                    inject_addr.set_outbound(false);
-                                    inject_addr.set_impostor(false);
-                                    inject_addr.network_mut().if_idx = if_idx;
-                                    inject_addr.network_mut().sub_if_idx = sub_if_idx;
-                                    api_ref.calc_checksums(&mut raw, Some(&mut inject_addr), 0);
-                                    let _ = handle_ref.send(&raw, &inject_addr);
+                                Ok(Ok((target_addr, n))) => {
+                                    let remote_pair = match target_addr {
+                                        TargetAddr::Ip(IpAddr::V4(remote_ip), remote_port) => {
+                                            Some((remote_ip, remote_port))
+                                        }
+                                        TargetAddr::Domain(_, remote_port) => recent_targets
+                                            .get(&remote_port)
+                                            .copied()
+                                            .or(last_target_ip)
+                                            .map(|ip| (ip, remote_port)),
+                                        _ => None,
+                                    };
+                                    if let Some((remote_ip, remote_port)) = remote_pair {
+                                        let mut raw = build_ipv4_udp_packet(
+                                            remote_ip,
+                                            remote_port,
+                                            key.client_ip,
+                                            key.client_port,
+                                            &recv_buf[..n],
+                                        );
+                                        let mut inject_addr = base_addr;
+                                        inject_addr.set_outbound(false);
+                                        inject_addr.set_impostor(false);
+                                        inject_addr.network_mut().if_idx = if_idx;
+                                        inject_addr.network_mut().sub_if_idx = sub_if_idx;
+                                        api_ref.calc_checksums(&mut raw, Some(&mut inject_addr), 0);
+                                        let _ = handle_ref.send(&raw, &inject_addr);
+                                    }
                                 }
-                                Ok(Ok(_)) => {}
                                 Ok(Err(_)) | Err(_) => break,
                             }
                         }
                     }
                 }
-                relays_ref.remove(&key);
-                let _ = state_ref;
+                state_ref.udp_relays.remove(&key);
             });
 
             true
@@ -1352,8 +1443,14 @@ async fn handle_relayed_tcp(
         None => TargetAddr::Ip(IpAddr::V4(orig_dst_ip), flow.orig_dst_port),
     };
 
+    let mut policy_rx = state.policy_tx.subscribe();
+
     match connect_via_proxy(&proxy, &target, Duration::from_secs(10)).await {
         Ok(mut upstream) => {
+            if !is_tcp_flow_still_authorized(&state, &flow) {
+                state.nat_table.remove_if_flow_id(&key, flow.flow_id);
+                return Ok(());
+            }
             state.emit_event(
                 flow.pid,
                 flow.process_name.clone(),
@@ -1370,7 +1467,19 @@ async fn handle_relayed_tcp(
             if first_len > 0 {
                 upstream.write_all(&first_buf[..first_len]).await?;
             }
-            let _ = tokio::io::copy_bidirectional(&mut client_stream, &mut upstream).await;
+            let wait_revoked = async {
+                while policy_rx.changed().await.is_ok() {
+                    if !is_tcp_flow_still_authorized(&state, &flow) {
+                        break;
+                    }
+                }
+            };
+            tokio::select! {
+                _ = tokio::io::copy_bidirectional(&mut client_stream, &mut upstream) => {}
+                _ = wait_revoked => {
+                    debug!("Revoked active relayed TCP flow {} after policy/health update", flow.flow_id);
+                }
+            }
         }
         Err(e) => {
             state.emit_event(
@@ -1400,6 +1509,51 @@ async fn handle_relayed_tcp(
     Ok(())
 }
 
+fn is_tcp_flow_still_authorized(state: &SharedInterceptorState, flow: &NatFlowEntry) -> bool {
+    let cfg = state.config.read().unwrap().clone();
+    if !cfg.engine_enabled {
+        return false;
+    }
+    if let Some(resolved) = state.process_tree.resolve_pid(flow.pid) {
+        match resolved.rule.action {
+            RuleAction::Proxy { proxy_id } if proxy_id == flow.proxy_id => {
+                if cfg.find_proxy(proxy_id).is_none() {
+                    return false;
+                }
+                let healthy = state
+                    .health
+                    .read()
+                    .unwrap()
+                    .get(&proxy_id)
+                    .map(|h| h.healthy)
+                    .unwrap_or(false);
+                healthy || !resolved.rule.kill_switch
+            }
+            _ => false,
+        }
+    } else {
+        let Some(rule) = cfg.rules.iter().find(|r| r.id == flow.rule_id && r.enabled) else {
+            return false;
+        };
+        match rule.action {
+            RuleAction::Proxy { proxy_id } if proxy_id == flow.proxy_id => {
+                if cfg.find_proxy(proxy_id).is_none() {
+                    return false;
+                }
+                let healthy = state
+                    .health
+                    .read()
+                    .unwrap()
+                    .get(&proxy_id)
+                    .map(|h| h.healthy)
+                    .unwrap_or(false);
+                healthy || !rule.kill_switch
+            }
+            _ => false,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1416,7 +1570,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_ipv6_hop_by_hop_extension_header() {
+    fn parses_ipv6_hop_by_hop_fragment_and_excessive_headers() {
         let mut pkt = vec![0u8; 40 + 8 + 20];
         pkt[0] = 0x60; // IPv6
         pkt[6] = 0; // Hop-by-Hop Options next header
@@ -1424,6 +1578,34 @@ mod tests {
         pkt[41] = 0; // Length = (0 + 1) * 8 = 8 bytes
         pkt[48..50].copy_from_slice(&51234u16.to_be_bytes());
         pkt[50..52].copy_from_slice(&443u16.to_be_bytes());
-        assert_eq!(parse_ipv6_transport(&pkt), Some((6, 51234, 443)));
+        assert_eq!(
+            parse_ipv6_transport(&pkt),
+            Ipv6ParseOutcome::Transport(6, 51234, 443)
+        );
+
+        // Non-initial IPv6 fragment must be flagged rather than treated as unknown pass-through
+        let mut frag_pkt = vec![0u8; 40 + 8 + 20];
+        frag_pkt[0] = 0x60;
+        frag_pkt[6] = 44; // Fragment header
+        frag_pkt[40] = 6; // Next header = TCP
+        frag_pkt[42..44].copy_from_slice(&0x0010u16.to_be_bytes()); // offset != 0
+        assert_eq!(
+            parse_ipv6_transport(&frag_pkt),
+            Ipv6ParseOutcome::NonInitialFragment
+        );
+
+        // Excessive (>32) extension headers must return MalformedOrExcessive
+        let mut chain_pkt = vec![0u8; 40 + 34 * 8 + 20];
+        chain_pkt[0] = 0x60;
+        chain_pkt[6] = 60;
+        for i in 0..34 {
+            let off = 40 + i * 8;
+            chain_pkt[off] = if i == 33 { 6 } else { 60 };
+            chain_pkt[off + 1] = 0;
+        }
+        assert_eq!(
+            parse_ipv6_transport(&chain_pkt),
+            Ipv6ParseOutcome::MalformedOrExcessive
+        );
     }
 }

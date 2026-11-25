@@ -117,28 +117,42 @@ pub fn extract_http_host(buf: &[u8]) -> Option<String> {
         return None;
     }
     let text = std::str::from_utf8(&buf[..buf.len().min(4096)]).ok()?;
-    for line in text.split("\r\n").skip(1) {
+    let mut lines = text.split("\r\n");
+    let first_line = lines.next().unwrap_or("");
+    for line in lines {
         if line.is_empty() {
             break;
         }
         if let Some((name, value)) = line.split_once(':') {
             if name.trim().eq_ignore_ascii_case("host") {
-                let host_raw = value.trim();
-                let host = if host_raw.starts_with('[') {
-                    // IPv6 literal, skip SNI/domain resolution
-                    return None;
-                } else if let Some((h, _port)) = host_raw.split_once(':') {
-                    h.trim()
-                } else {
-                    host_raw
-                };
-                if is_valid_hostname(host) && host.parse::<std::net::IpAddr>().is_err() {
-                    return Some(host.to_ascii_lowercase());
+                if let Some(host) = parse_host_authority(value.trim()) {
+                    return Some(host);
                 }
             }
         }
     }
+    if let Some(rest) = first_line.strip_prefix("CONNECT ") {
+        if let Some(authority) = rest.split_whitespace().next() {
+            return parse_host_authority(authority);
+        }
+    }
     None
+}
+
+fn parse_host_authority(host_raw: &str) -> Option<String> {
+    if host_raw.starts_with('[') {
+        return None;
+    }
+    let host = if let Some((h, _port)) = host_raw.split_once(':') {
+        h.trim()
+    } else {
+        host_raw.trim()
+    };
+    if is_valid_hostname(host) && host.parse::<std::net::IpAddr>().is_err() {
+        Some(host.to_ascii_lowercase())
+    } else {
+        None
+    }
 }
 
 fn is_valid_hostname(s: &str) -> bool {
@@ -210,6 +224,9 @@ mod tests {
     fn extracts_http_host_and_handles_truncated_buffers() {
         let req = b"GET /v1/models HTTP/1.1\r\nHost: api.openai.com:8080\r\nUser-Agent: curl\r\n\r\n";
         assert_eq!(sniff_domain(req), Some("api.openai.com".to_string()));
+
+        let connect_req = b"CONNECT api.anthropic.com:443 HTTP/1.1\r\nProxy-Connection: keep-alive\r\n\r\n";
+        assert_eq!(sniff_domain(connect_req), Some("api.anthropic.com".to_string()));
 
         let truncated = &build_tls_client_hello("cursor.sh")[..42];
         assert_eq!(sniff_domain(truncated), None);

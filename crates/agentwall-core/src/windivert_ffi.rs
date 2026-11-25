@@ -4,6 +4,7 @@ use std::ffi::{c_char, c_void, CStr, CString};
 
 const WINDIVERT_DLL_SHA256: &str =
     "c1e060ee19444a259b2162f8af0f3fe8c4428a1c6f694dce20de194ac8d7d9a2";
+#[cfg_attr(test, allow(dead_code))]
 const WINDIVERT64_SYS_SHA256: &str =
     "8da085332782708d8767bcace5327a6ec7283c17cfb85e40b03cd2323a90ddc2";
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};

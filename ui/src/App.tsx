@@ -31,6 +31,7 @@ export default function App() {
   // Rule form state
   const [ruleId, setRuleId] = useState<string>(() => crypto.randomUUID());
   const [editingRule, setEditingRule] = useState(false);
+  const [ruleEnabled, setRuleEnabled] = useState(true);
   const [ruleName, setRuleName] = useState("");
   const [matchMode, setMatchMode] = useState<MatchMode>("executable_path");
   const [pattern, setPattern] = useState("");
@@ -54,6 +55,7 @@ export default function App() {
   const resetRuleForm = () => {
     setRuleId(crypto.randomUUID());
     setEditingRule(false);
+    setRuleEnabled(true);
     setRuleName("");
     setMatchMode("executable_path");
     setPattern("");
@@ -72,6 +74,7 @@ export default function App() {
     setProxyUser("");
     setProxyPass("");
     setProxyUdp(true);
+    setProbeResult(null);
   };
 
   const refreshStatus = async () => {
@@ -180,7 +183,7 @@ export default function App() {
     const rule: AppRule = {
       id: ruleId,
       name: ruleName.trim() || pattern.trim(),
-      enabled: true,
+      enabled: editingRule ? ruleEnabled : true,
       match_mode: matchMode,
       pattern: pattern.trim(),
       include_children: includeChildren,
@@ -199,6 +202,7 @@ export default function App() {
   const handleEditRule = (rule: AppRule) => {
     setRuleId(rule.id);
     setEditingRule(true);
+    setRuleEnabled(rule.enabled);
     setRuleName(rule.name);
     setMatchMode(rule.match_mode);
     setPattern(rule.pattern);
@@ -213,16 +217,26 @@ export default function App() {
   };
 
   const handleToggleRule = async (rule: AppRule) => {
-    await api.saveRule({ ...rule, enabled: !rule.enabled });
-    await refreshStatus();
+    setErrorMsg(null);
+    try {
+      await api.saveRule({ ...rule, enabled: !rule.enabled });
+      await refreshStatus();
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
   };
 
   const handleDeleteRule = async (id: string) => {
-    await api.deleteRule(id);
-    if (editingRule && ruleId === id) {
-      resetRuleForm();
+    setErrorMsg(null);
+    try {
+      await api.deleteRule(id);
+      if (editingRule && ruleId === id) {
+        resetRuleForm();
+      }
+      await refreshStatus();
+    } catch (err) {
+      setErrorMsg(String(err));
     }
-    await refreshStatus();
   };
 
   const handleSaveProxy = async (e: React.FormEvent) => {
@@ -266,9 +280,11 @@ export default function App() {
     setProxyUser(proxy.username ?? "");
     setProxyPass(proxy.password ?? "");
     setProxyUdp(proxy.udp_enabled);
+    setProbeResult(null);
   };
 
   const handleTestProxy = async () => {
+    setErrorMsg(null);
     const proxy: ProxyServerConfig = {
       id: proxyId,
       name: proxyName,
@@ -279,8 +295,12 @@ export default function App() {
       password: proxyPass || null,
       udp_enabled: proxyUdp,
     };
-    const res = await api.testProxy(proxy);
-    setProbeResult(res);
+    try {
+      const res = await api.testProxy(proxy);
+      setProbeResult(res);
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
   };
 
   const handleEmergencyUnlock = async () => {
@@ -750,11 +770,16 @@ export default function App() {
                             <button
                               className="danger"
                               onClick={async () => {
-                                await api.deleteProxy(p.id);
-                                if (editingProxy && proxyId === p.id) {
-                                  resetProxyForm();
+                                setErrorMsg(null);
+                                try {
+                                  await api.deleteProxy(p.id);
+                                  if (editingProxy && proxyId === p.id) {
+                                    resetProxyForm();
+                                  }
+                                  await refreshStatus();
+                                } catch (err) {
+                                  setErrorMsg(String(err));
                                 }
-                                await refreshStatus();
                               }}
                             >
                               删除
@@ -783,8 +808,13 @@ export default function App() {
                 )}
                 <button
                   onClick={async () => {
-                    await api.clearEvents();
-                    setEvents([]);
+                    setErrorMsg(null);
+                    try {
+                      await api.clearEvents();
+                      setEvents([]);
+                    } catch (err) {
+                      setErrorMsg(String(err));
+                    }
                   }}
                 >
                   清空日志

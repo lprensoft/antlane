@@ -45,32 +45,22 @@ impl RequestHandler for ServiceIpcHandler {
         client_pid: u32,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = IpcResponse> + Send + 'a>> {
         Box::pin(async move {
+            if self.engine.is_pid_controlled(client_pid) {
+                warn!(
+                    "Blocked IPC request from controlled PID {}: {:?}",
+                    client_pid, req
+                );
+                return IpcResponse::Error {
+                    message: "拒绝访问：受控进程或其子进程无权访问 AgentWall 控制通道".into(),
+                };
+            }
             if matches!(req, IpcRequest::Shutdown) {
-                if self.engine.is_pid_controlled(client_pid) {
-                    return IpcResponse::Error {
-                        message: "拒绝访问：受控进程或其子进程无权修改 AgentWall 策略或解除网络锁"
-                            .into(),
-                    };
-                }
                 let _ = self.shutdown_tx.send(true);
                 return IpcResponse::Ok;
             }
             self.engine.handle(req, client_pid).await
         })
     }
-}
-
-fn is_mutating_request(req: &IpcRequest) -> bool {
-    matches!(
-        req,
-        IpcRequest::SetEngineEnabled { .. }
-            | IpcRequest::SaveProxy { .. }
-            | IpcRequest::DeleteProxy { .. }
-            | IpcRequest::SaveRule { .. }
-            | IpcRequest::DeleteRule { .. }
-            | IpcRequest::EmergencyUnlock
-            | IpcRequest::Shutdown
-    )
 }
 
 impl RequestHandler for AgentWallEngine {
@@ -80,14 +70,13 @@ impl RequestHandler for AgentWallEngine {
         client_pid: u32,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = IpcResponse> + Send + 'a>> {
         Box::pin(async move {
-            if is_mutating_request(&req) && self.is_pid_controlled(client_pid) {
+            if self.is_pid_controlled(client_pid) {
                 warn!(
-                    "Blocked mutating IPC request from controlled PID {}: {:?}",
+                    "Blocked IPC request from controlled PID {}: {:?}",
                     client_pid, req
                 );
                 return IpcResponse::Error {
-                    message: "拒绝访问：受控进程或其子进程无权修改 AgentWall 策略或解除网络锁"
-                        .into(),
+                    message: "拒绝访问：受控进程或其子进程无权访问 AgentWall 控制通道".into(),
                 };
             }
             match req {
@@ -287,8 +276,9 @@ async fn handle_pipe_client<H: RequestHandler>(
 ) -> Result<()> {
     let mut client_pid: u32 = 0;
     let raw = stream.as_raw_handle() as HANDLE;
-    unsafe {
-        let _ = GetNamedPipeClientProcessId(raw, &mut client_pid);
+    let ok = unsafe { GetNamedPipeClientProcessId(raw, &mut client_pid) };
+    if ok == 0 || client_pid == 0 {
+        return Err(anyhow!("Failed resolving Named Pipe client PID"));
     }
 
     let (reader, mut writer) = tokio::io::split(stream);
@@ -352,7 +342,7 @@ mod tests {
         ) -> std::pin::Pin<Box<dyn std::future::Future<Output = IpcResponse> + Send + 'a>>
         {
             Box::pin(async move {
-                if is_mutating_request(&req) && client_pid == self.blocked_pid {
+                if client_pid == self.blocked_pid {
                     return IpcResponse::Error {
                         message: "blocked controlled pid".into(),
                     };
@@ -367,28 +357,48 @@ mod tests {
 
     #[tokio::test]
     async fn named_pipe_roundtrip_and_controlled_pid_rejection() {
-        let pipe_name = format!(r"\\.\pipe\AgentWallTest_{}", std::process::id());
-        let (tx, rx) = tokio::sync::watch::channel(false);
-        let p_clone = pipe_name.clone();
-        let handler = Arc::new(MockHandler {
-            blocked_pid: std::process::id(),
+        // 1. Uncontrolled client succeeds
+        let pipe_ok = format!(r"\\.\pipe\AgentWallTestOk_{}", std::process::id());
+        let (tx1, rx1) = tokio::sync::watch::channel(false);
+        let p_ok = pipe_ok.clone();
+        let h_ok = Arc::new(MockHandler {
+            blocked_pid: u32::MAX,
         });
-        let srv = tokio::spawn(async move {
-            let _ = run_ipc_server(handler, p_clone, false, rx).await;
+        let srv1 = tokio::spawn(async move {
+            let _ = run_ipc_server(h_ok, p_ok, false, rx1).await;
         });
 
         tokio::time::sleep(std::time::Duration::from_millis(80)).await;
-        let resp = send_single_ipc_request(&pipe_name, &IpcRequest::Ping)
+        let resp = send_single_ipc_request(&pipe_ok, &IpcRequest::Ping)
             .await
             .unwrap();
         assert!(matches!(resp, IpcResponse::Pong));
+        let _ = tx1.send(true);
+        let _ = srv1.await;
 
-        let blocked = send_single_ipc_request(&pipe_name, &IpcRequest::EmergencyUnlock)
-            .await
-            .unwrap();
-        assert!(matches!(blocked, IpcResponse::Error { .. }));
+        // 2. Controlled client is rejected across all IPC commands (read, log, probe, and mutating)
+        let pipe_blk = format!(r"\\.\pipe\AgentWallTestBlk_{}", std::process::id());
+        let (tx2, rx2) = tokio::sync::watch::channel(false);
+        let p_blk = pipe_blk.clone();
+        let h_blk = Arc::new(MockHandler {
+            blocked_pid: std::process::id(),
+        });
+        let srv2 = tokio::spawn(async move {
+            let _ = run_ipc_server(h_blk, p_blk, false, rx2).await;
+        });
 
-        let _ = tx.send(true);
-        let _ = srv.await;
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        for req in [
+            IpcRequest::Ping,
+            IpcRequest::GetStatus,
+            IpcRequest::ClearEvents,
+            IpcRequest::EmergencyUnlock,
+        ] {
+            let blocked = send_single_ipc_request(&pipe_blk, &req).await.unwrap();
+            assert!(matches!(blocked, IpcResponse::Error { .. }));
+        }
+
+        let _ = tx2.send(true);
+        let _ = srv2.await;
     }
 }
