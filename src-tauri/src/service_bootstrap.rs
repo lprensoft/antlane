@@ -1,4 +1,5 @@
 use crate::ipc_client;
+use crate::tray::AppLocale;
 use serde::Serialize;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -53,6 +54,8 @@ pub enum BackendStartupPhase {
 pub struct BackendStartupStatus {
     pub seq: u64,
     pub phase: BackendStartupPhase,
+    #[serde(default)]
+    pub error_code: Option<String>,
     pub message: Option<String>,
 }
 
@@ -68,6 +71,7 @@ impl ServiceBootstrapState {
             status: Mutex::new(BackendStartupStatus {
                 seq: 0,
                 phase: BackendStartupPhase::Checking,
+                error_code: None,
                 message: None,
             }),
             next_seq: AtomicU64::new(1),
@@ -82,6 +86,7 @@ impl ServiceBootstrapState {
             .unwrap_or(BackendStartupStatus {
                 seq: 0,
                 phase: BackendStartupPhase::Checking,
+                error_code: None,
                 message: None,
             })
     }
@@ -90,12 +95,14 @@ impl ServiceBootstrapState {
         &self,
         app: &AppHandle,
         phase: BackendStartupPhase,
+        error_code: Option<&str>,
         message: Option<String>,
     ) {
         let seq = self.next_seq.fetch_add(1, Ordering::SeqCst);
         let next = BackendStartupStatus {
             seq,
             phase,
+            error_code: error_code.map(str::to_string),
             message,
         };
         if let Ok(mut guard) = self.status.lock() {
@@ -124,7 +131,37 @@ enum WindowsServiceState {
     Other(u32),
 }
 
-pub(crate) fn find_service_exe() -> Result<PathBuf, String> {
+fn localized_missing_exe_msg(locale: AppLocale) -> String {
+    match locale {
+        AppLocale::ZhCn => {
+            "未找到 agentwall-service.exe，请先确保服务程序位于应用同目录".to_string()
+        }
+        AppLocale::ZhTw => {
+            "找不到 agentwall-service.exe，請確認服務執行檔位於應用程式相同資料夾".to_string()
+        }
+        AppLocale::En => {
+            "agentwall-service.exe was not found in the application directory.".to_string()
+        }
+    }
+}
+
+fn localized_uac_cancelled_msg(locale: AppLocale, code: isize) -> String {
+    match locale {
+        AppLocale::ZhCn => format!("已取消管理员提权或权限被拒绝 (code={code})"),
+        AppLocale::ZhTw => format!("已取消系統管理員權限驗證或存取遭拒 (code={code})"),
+        AppLocale::En => format!("Administrator elevation was cancelled or denied (code={code})."),
+    }
+}
+
+fn localized_uac_failed_msg(locale: AppLocale, code: isize) -> String {
+    match locale {
+        AppLocale::ZhCn => format!("UAC 提权启动失败 (ShellExecuteW={code})"),
+        AppLocale::ZhTw => format!("UAC 提權啟動失敗 (ShellExecuteW={code})"),
+        AppLocale::En => format!("UAC elevation failed (ShellExecuteW={code})."),
+    }
+}
+
+pub(crate) fn find_service_exe(locale: AppLocale) -> Result<PathBuf, String> {
     let current = std::env::current_exe().map_err(|e| e.to_string())?;
     if let Some(dir) = current.parent() {
         let sibling = dir.join(SERVICE_EXE_NAME);
@@ -145,11 +182,14 @@ pub(crate) fn find_service_exe() -> Result<PathBuf, String> {
         }
     }
 
-    Err("未找到 agentwall-service.exe，请先确保服务程序位于应用同目录".to_string())
+    Err(localized_missing_exe_msg(locale))
 }
 
-pub(crate) fn run_elevated_service_action(action: ElevatedServiceAction) -> Result<(), String> {
-    let exe = find_service_exe()?;
+fn run_elevated_service_action(
+    action: ElevatedServiceAction,
+    locale: AppLocale,
+) -> Result<(), (&'static str, String)> {
+    let exe = find_service_exe(locale).map_err(|msg| ("service_exe_missing", msg))?;
     let dir = exe
         .parent()
         .map(|p| p.to_path_buf())
@@ -187,11 +227,18 @@ pub(crate) fn run_elevated_service_action(action: ElevatedServiceAction) -> Resu
     let code = res as isize;
     if code <= 32 {
         if code == SE_ERR_ACCESSDENIED {
-            return Err(format!("已取消管理员提权或权限被拒绝 (code={code})"));
+            return Err(("uac_cancelled", localized_uac_cancelled_msg(locale, code)));
         }
-        return Err(format!("UAC 提权启动失败 (ShellExecuteW={code})"));
+        return Err(("uac_failed", localized_uac_failed_msg(locale, code)));
     }
     Ok(())
+}
+
+pub(crate) fn run_elevated_service_action_localized(
+    action: ElevatedServiceAction,
+    locale: AppLocale,
+) -> Result<(), String> {
+    run_elevated_service_action(action, locale).map_err(|(_, msg)| msg)
 }
 
 fn query_windows_service_state() -> WindowsServiceState {
@@ -269,12 +316,13 @@ pub async fn ensure_service_running(app: AppHandle) -> Result<(), String> {
         return Ok(());
     }
     let _guard = InProgressGuard(&state.in_progress);
+    let locale = app.state::<crate::tray::AppLifecycleState>().locale();
 
-    state.update_and_emit(&app, BackendStartupPhase::Checking, None);
+    state.update_and_emit(&app, BackendStartupPhase::Checking, None, None);
 
     // 1. Fast path: IPC pipe already responds
     if ipc_client::ping().await {
-        state.update_and_emit(&app, BackendStartupPhase::Running, None);
+        state.update_and_emit(&app, BackendStartupPhase::Running, None, None);
         return Ok(());
     }
 
@@ -286,8 +334,8 @@ pub async fn ensure_service_running(app: AppHandle) -> Result<(), String> {
     {
         Ok(res) => res,
         Err(e) => {
-            let msg = format!("探测后台服务状态失败: {e}");
-            state.update_and_emit(&app, BackendStartupPhase::Failed, Some(msg.clone()));
+            let msg = format!("Service probe failed: {e}");
+            state.update_and_emit(&app, BackendStartupPhase::Failed, None, Some(msg.clone()));
             return Err(msg);
         }
     };
@@ -297,15 +345,21 @@ pub async fn ensure_service_running(app: AppHandle) -> Result<(), String> {
         WindowsServiceState::Running | WindowsServiceState::StartPending
     ) || proc_alive
     {
+        let wait_msg = match locale {
+            AppLocale::ZhCn => "检测到后台服务正在初始化，正在等待连接...",
+            AppLocale::ZhTw => "偵測到背景服務正在初始化，正在等待連線...",
+            AppLocale::En => "Background service is initializing, waiting for connection...",
+        };
         state.update_and_emit(
             &app,
             BackendStartupPhase::Starting,
-            Some("检测到后台服务正在初始化，正在等待连接...".into()),
+            None,
+            Some(wait_msg.into()),
         );
         for _ in 0..12 {
             tokio::time::sleep(Duration::from_millis(250)).await;
             if ipc_client::ping().await {
-                state.update_and_emit(&app, BackendStartupPhase::Running, None);
+                state.update_and_emit(&app, BackendStartupPhase::Running, None, None);
                 return Ok(());
             }
         }
@@ -315,8 +369,8 @@ pub async fn ensure_service_running(app: AppHandle) -> Result<(), String> {
     let latest_svc_state = match tokio::task::spawn_blocking(query_windows_service_state).await {
         Ok(res) => res,
         Err(e) => {
-            let msg = format!("重新探测后台服务状态失败: {e}");
-            state.update_and_emit(&app, BackendStartupPhase::Failed, Some(msg.clone()));
+            let msg = format!("Service state re-probe failed: {e}");
+            state.update_and_emit(&app, BackendStartupPhase::Failed, None, Some(msg.clone()));
             return Err(msg);
         }
     };
@@ -328,12 +382,24 @@ pub async fn ensure_service_running(app: AppHandle) -> Result<(), String> {
         for _ in 0..10 {
             tokio::time::sleep(Duration::from_millis(300)).await;
             if ipc_client::ping().await {
-                state.update_and_emit(&app, BackendStartupPhase::Running, None);
+                state.update_and_emit(&app, BackendStartupPhase::Running, None, None);
                 return Ok(());
             }
         }
-        let msg = "检测到 Windows 服务正在运行但 IPC 未响应，请检查服务状态或重启服务".to_string();
-        state.update_and_emit(&app, BackendStartupPhase::Failed, Some(msg.clone()));
+        let msg = match locale {
+            AppLocale::ZhCn => "检测到 Windows 服务正在运行但 IPC 未响应，请检查服务状态或重启服务",
+            AppLocale::ZhTw => "偵測到 Windows 服務正在運作但 IPC 未回應，請檢查或重新啟動服務",
+            AppLocale::En => {
+                "Windows service is running, but IPC did not respond. Please check or restart the service."
+            }
+        }
+        .to_string();
+        state.update_and_emit(
+            &app,
+            BackendStartupPhase::Failed,
+            Some("service_ipc_unresponsive"),
+            Some(msg.clone()),
+        );
         return Err(msg);
     }
 
@@ -347,47 +413,74 @@ pub async fn ensure_service_running(app: AppHandle) -> Result<(), String> {
         ElevatedServiceAction::Daemon
     };
 
+    let prompt_msg = match locale {
+        AppLocale::ZhCn => "未检测到后台服务，正在请求管理员权限启动...",
+        AppLocale::ZhTw => "未偵測到背景服務，正在要求系統管理員權限啟動...",
+        AppLocale::En => "Background service not detected. Requesting administrator elevation...",
+    };
     state.update_and_emit(
         &app,
         BackendStartupPhase::Starting,
-        Some("未检测到后台服务，正在请求管理员权限启动...".into()),
+        None,
+        Some(prompt_msg.into()),
     );
 
-    let launch_res = match tokio::task::spawn_blocking(move || run_elevated_service_action(action))
-        .await
+    let launch_res = match tokio::task::spawn_blocking(move || {
+        run_elevated_service_action(action, locale)
+    })
+    .await
     {
         Ok(res) => res,
         Err(e) => {
-            let msg = format!("执行提权启动任务失败: {e}");
-            state.update_and_emit(&app, BackendStartupPhase::Failed, Some(msg.clone()));
+            let msg = format!("Elevated launch task failed: {e}");
+            state.update_and_emit(&app, BackendStartupPhase::Failed, None, Some(msg.clone()));
             return Err(msg);
         }
     };
 
-    if let Err(err) = launch_res {
-        state.update_and_emit(&app, BackendStartupPhase::Failed, Some(err.clone()));
-        return Err(err);
+    if let Err((err_code, err_msg)) = launch_res {
+        state.update_and_emit(
+            &app,
+            BackendStartupPhase::Failed,
+            Some(err_code),
+            Some(err_msg.clone()),
+        );
+        return Err(err_msg);
     }
 
     // 4. Poll IPC until service finishes initializing
+    let connect_msg = match locale {
+        AppLocale::ZhCn => "后台服务已启动，正在等待连接...",
+        AppLocale::ZhTw => "背景服務已啟動，正在等待連線...",
+        AppLocale::En => "Background service started, waiting for IPC connection...",
+    };
     state.update_and_emit(
         &app,
         BackendStartupPhase::Starting,
-        Some("后台服务已启动，正在等待连接...".into()),
+        None,
+        Some(connect_msg.into()),
     );
 
     for _ in 0..26 {
         tokio::time::sleep(Duration::from_millis(300)).await;
         if ipc_client::ping().await {
-            state.update_and_emit(&app, BackendStartupPhase::Running, None);
+            state.update_and_emit(&app, BackendStartupPhase::Running, None, None);
             return Ok(());
         }
     }
 
-    let timeout_msg = "后台服务已提权启动但暂未响应 IPC，请稍候或手动重试".to_string();
+    let timeout_msg = match locale {
+        AppLocale::ZhCn => "后台服务已提权启动但暂未响应 IPC，请稍候或手动重试",
+        AppLocale::ZhTw => "背景服務已以管理員權限啟動，但暫時未回應 IPC，請稍候或手動重試",
+        AppLocale::En => {
+            "Background service was launched, but IPC did not respond in time. Please wait or retry."
+        }
+    }
+    .to_string();
     state.update_and_emit(
         &app,
         BackendStartupPhase::Failed,
+        Some("startup_ipc_timeout"),
         Some(timeout_msg.clone()),
     );
     Err(timeout_msg)
@@ -402,10 +495,14 @@ mod tests {
         let status = BackendStartupStatus {
             seq: 7,
             phase: BackendStartupPhase::Starting,
+            error_code: Some("uac_cancelled".to_string()),
             message: Some("启动中".to_string()),
         };
         let json = serde_json::to_string(&status).unwrap();
-        assert_eq!(json, r#"{"seq":7,"phase":"starting","message":"启动中"}"#);
+        assert_eq!(
+            json,
+            r#"{"seq":7,"phase":"starting","error_code":"uac_cancelled","message":"启动中"}"#
+        );
     }
 
     #[test]

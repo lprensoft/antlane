@@ -125,7 +125,7 @@ async fn delete_rule(rule_id: Uuid) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn emergency_unlock() -> Result<(), String> {
+async fn emergency_unlock(app: tauri::AppHandle) -> Result<(), String> {
     if let Ok(resp) = ipc_client::request(IpcRequest::EmergencyUnlock).await {
         return match resp {
             IpcResponse::Ok => Ok(()),
@@ -133,9 +133,13 @@ async fn emergency_unlock() -> Result<(), String> {
             _ => Err("Unexpected IPC response".into()),
         };
     }
+    let locale = app.state::<tray::AppLifecycleState>().locale();
     // Service offline -> run elevated unlock-all directly via UAC
-    tokio::task::spawn_blocking(|| {
-        service_bootstrap::run_elevated_service_action(ElevatedServiceAction::UnlockAll)
+    tokio::task::spawn_blocking(move || {
+        service_bootstrap::run_elevated_service_action_localized(
+            ElevatedServiceAction::UnlockAll,
+            locale,
+        )
     })
     .await
     .map_err(map_err)?
@@ -223,6 +227,11 @@ fn set_window_theme(app: tauri::AppHandle, mode: String) -> Result<String, Strin
 }
 
 #[tauri::command]
+fn set_app_locale(app: tauri::AppHandle, locale: String) -> Result<(), String> {
+    tray::apply_locale(&app, tray::AppLocale::from_tag(&locale)).map_err(map_err)
+}
+
+#[tauri::command]
 fn get_startup_state(state: tauri::State<'_, ServiceBootstrapState>) -> BackendStartupStatus {
     state.snapshot()
 }
@@ -233,9 +242,13 @@ async fn start_daemon_elevated(app: tauri::AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn install_service_elevated() -> Result<(), String> {
-    tokio::task::spawn_blocking(|| {
-        service_bootstrap::run_elevated_service_action(ElevatedServiceAction::InstallService)
+async fn install_service_elevated(app: tauri::AppHandle) -> Result<(), String> {
+    let locale = app.state::<tray::AppLifecycleState>().locale();
+    tokio::task::spawn_blocking(move || {
+        service_bootstrap::run_elevated_service_action_localized(
+            ElevatedServiceAction::InstallService,
+            locale,
+        )
     })
     .await
     .map_err(map_err)?
@@ -280,6 +293,7 @@ pub fn run() {
             start_daemon_elevated,
             install_service_elevated,
             set_window_theme,
+            set_app_locale,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

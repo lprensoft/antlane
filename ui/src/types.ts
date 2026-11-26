@@ -75,11 +75,13 @@ export type BackendStartupPhase = "checking" | "starting" | "running" | "failed"
 export interface BackendStartupStatus {
   seq: number;
   phase: BackendStartupPhase;
+  error_code?: string | null;
   message?: string | null;
 }
 
 export type ThemeMode = "system" | "light" | "dark";
 export type ResolvedTheme = "light" | "dark";
+export type Locale = "zh-CN" | "zh-TW" | "en";
 
 export interface ConnectionEvent {
   id: number;

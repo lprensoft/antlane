@@ -4,6 +4,7 @@ import type {
   BackendStartupStatus,
   ConnectionEvent,
   EngineStatus,
+  Locale,
   ProxyHealthStatus,
   ProxyServerConfig,
   ResolvedTheme,
@@ -32,4 +33,5 @@ export const api = {
   startDaemonElevated: () => invoke<void>("start_daemon_elevated"),
   installServiceElevated: () => invoke<void>("install_service_elevated"),
   setWindowTheme: (mode: ThemeMode) => invoke<ResolvedTheme>("set_window_theme", { mode }),
+  setAppLocale: (locale: Locale) => invoke<void>("set_app_locale", { locale }),
 };

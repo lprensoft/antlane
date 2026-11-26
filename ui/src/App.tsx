@@ -11,6 +11,7 @@ import {
   EditIcon,
   FileIcon,
   FolderIcon,
+  GlobeIcon,
   MonitorIcon,
   MoonIcon,
   PlusIcon,
@@ -25,12 +26,14 @@ import {
   TrashIcon,
   UnlockIcon,
 } from "./components/Icons";
+import { useI18n } from "./i18n";
 import { useTheme } from "./theme";
 import type {
   AppRule,
   BackendStartupStatus,
   ConnectionEvent,
   EngineStatus,
+  Locale,
   MatchMode,
   ProxyHealthStatus,
   ProxyProtocol,
@@ -49,20 +52,10 @@ const PRESETS: { label: string; name: string; mode: MatchMode; pattern: string }
   { label: "Curl", name: "curl CLI", mode: "process_name", pattern: "curl.exe" },
 ];
 
-function matchModeLabel(mode: MatchMode): string {
-  switch (mode) {
-    case "executable_path":
-      return "程序路径";
-    case "directory_prefix":
-      return "目录前缀";
-    case "process_name":
-      return "进程名称";
-  }
-}
-
 export default function App() {
   const [page, setPage] = useState<NavPage>("rules");
   const { themeMode, setThemeMode, cycleThemeMode } = useTheme();
+  const { locale, setLocale, t } = useI18n();
 
   const workspaceRef = useRef<HTMLElement | null>(null);
   const wasOfflineRef = useRef(false);
@@ -91,7 +84,7 @@ export default function App() {
   const [showProxyForm, setShowProxyForm] = useState(false);
   const [proxyId, setProxyId] = useState<string>(() => crypto.randomUUID());
   const [editingProxy, setEditingProxy] = useState(false);
-  const [proxyName, setProxyName] = useState("本地代理");
+  const [proxyName, setProxyName] = useState(() => t("proxies.defaultName"));
   const [proxyProto, setProxyProto] = useState<ProxyProtocol>("socks5");
   const [proxyHost, setProxyHost] = useState("127.0.0.1");
   const [proxyPort, setProxyPort] = useState("7890");
@@ -123,7 +116,7 @@ export default function App() {
   const resetProxyForm = () => {
     setProxyId(crypto.randomUUID());
     setEditingProxy(false);
-    setProxyName("本地代理");
+    setProxyName(t("proxies.defaultName"));
     setProxyProto("socks5");
     setProxyHost("127.0.0.1");
     setProxyPort("7890");
@@ -228,10 +221,10 @@ export default function App() {
         // ignore transient errors
       }
     };
-    const t = setInterval(poll, 1000);
+    const tmr = setInterval(poll, 1000);
     return () => {
       active = false;
-      clearInterval(t);
+      clearInterval(tmr);
     };
   }, [serviceOffline, lastEventId]);
 
@@ -304,14 +297,14 @@ export default function App() {
     e.preventDefault();
     setErrorMsg(null);
     if (!pattern.trim()) {
-      setErrorMsg("请填写或选择目标程序路径 / 进程名");
+      setErrorMsg(t("rules.errMissingTarget"));
       return;
     }
     let action: RuleAction;
     if (actionType === "proxy") {
       const pid = selectedProxyId || status?.config.proxies[0]?.id;
       if (!pid) {
-        setErrorMsg("请先在「代理节点」页面添加一个上游代理");
+        setErrorMsg(t("rules.errNeedProxy"));
         return;
       }
       action = { type: "proxy", proxy_id: pid };
@@ -389,11 +382,11 @@ export default function App() {
     setErrorMsg(null);
     const portNum = Number(proxyPort.trim());
     if (!proxyHost.trim()) {
-      setErrorMsg("请填写代理服务器地址");
+      setErrorMsg(t("proxies.errMissingHost"));
       return;
     }
     if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
-      setErrorMsg("代理端口必须是 1 到 65535 之间的整数");
+      setErrorMsg(t("proxies.errInvalidPort"));
       return;
     }
     const proxy: ProxyServerConfig = {
@@ -435,11 +428,11 @@ export default function App() {
     setErrorMsg(null);
     const portNum = Number(proxyPort.trim());
     if (!proxyHost.trim()) {
-      setErrorMsg("请填写代理服务器地址");
+      setErrorMsg(t("proxies.errMissingHost"));
       return;
     }
     if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
-      setErrorMsg("代理端口必须是 1 到 65535 之间的整数");
+      setErrorMsg(t("proxies.errInvalidPort"));
       return;
     }
     const proxy: ProxyServerConfig = {
@@ -501,7 +494,11 @@ export default function App() {
   const proxyEditorOpen = showProxyForm || editingProxy;
 
   const themeLabel =
-    themeMode === "system" ? "跟随系统" : themeMode === "dark" ? "深色" : "浅色";
+    themeMode === "system"
+      ? t("theme.system")
+      : themeMode === "dark"
+        ? t("theme.dark")
+        : t("theme.light");
 
   const statusDotClass = serviceOffline
     ? isStartingService
@@ -513,11 +510,29 @@ export default function App() {
 
   const statusSummaryText = serviceOffline
     ? isStartingService
-      ? "正在启动引擎..."
-      : "守护引擎未连接"
+      ? t("sidebar.statusStarting")
+      : t("sidebar.statusOffline")
     : status?.config.engine_enabled
-      ? "守护引擎运行中"
-      : "引擎已暂停 (锁生效)";
+      ? t("sidebar.statusRunning")
+      : t("sidebar.statusPaused");
+
+  const formatStartupFailureReason = (st: BackendStartupStatus | null): string => {
+    if (!st) return "";
+    switch (st.error_code) {
+      case "uac_cancelled":
+        return t("startupErr.uac_cancelled");
+      case "uac_failed":
+        return t("startupErr.uac_failed");
+      case "service_exe_missing":
+        return t("startupErr.service_exe_missing");
+      case "service_ipc_unresponsive":
+        return t("startupErr.service_ipc_unresponsive");
+      case "startup_ipc_timeout":
+        return t("startupErr.startup_ipc_timeout");
+      default:
+        return st.message ?? "";
+    }
+  };
 
   return (
     <div className="app-layout">
@@ -536,9 +551,9 @@ export default function App() {
           </div>
         </div>
 
-        <nav className="sidebar-nav" aria-label="主导航">
+        <nav className="sidebar-nav" aria-label={t("sidebar.navAria")}>
           <div>
-            <div className="nav-section-label">工作区</div>
+            <div className="nav-section-label">{t("sidebar.groupWorkspace")}</div>
             <div className="nav-list">
               <button
                 type="button"
@@ -548,7 +563,7 @@ export default function App() {
                 <span className="nav-item-icon">
                   <RulesIcon />
                 </span>
-                <span className="nav-item-label">应用规则</span>
+                <span className="nav-item-label">{t("sidebar.navRules")}</span>
                 <span className="nav-count">{rules.length}</span>
               </button>
               <button
@@ -559,7 +574,7 @@ export default function App() {
                 <span className="nav-item-icon">
                   <ServerIcon />
                 </span>
-                <span className="nav-item-label">代理节点</span>
+                <span className="nav-item-label">{t("sidebar.navProxies")}</span>
                 <span className="nav-count">{proxies.length}</span>
               </button>
               <button
@@ -570,14 +585,14 @@ export default function App() {
                 <span className="nav-item-icon">
                   <ActivityIcon />
                 </span>
-                <span className="nav-item-label">实时连接</span>
+                <span className="nav-item-label">{t("sidebar.navConnections")}</span>
                 <span className="nav-count">{events.length}</span>
               </button>
             </div>
           </div>
 
           <div>
-            <div className="nav-section-label">系统</div>
+            <div className="nav-section-label">{t("sidebar.groupSystem")}</div>
             <div className="nav-list">
               <button
                 type="button"
@@ -587,7 +602,7 @@ export default function App() {
                 <span className="nav-item-icon">
                   <SettingsIcon />
                 </span>
-                <span className="nav-item-label">引擎与设置</span>
+                <span className="nav-item-label">{t("sidebar.navSettings")}</span>
               </button>
             </div>
           </div>
@@ -598,7 +613,7 @@ export default function App() {
             <div className="sidebar-engine-top">
               <div className="sidebar-engine-label">
                 <span className={`status-dot ${statusDotClass}`} />
-                <span>代理引擎</span>
+                <span>{t("sidebar.engineLabel")}</span>
               </div>
               {serviceOffline ? (
                 <button
@@ -607,24 +622,28 @@ export default function App() {
                   disabled={isStartingService}
                   onClick={handleStartDaemon}
                 >
-                  {isStartingService ? "启动中" : "启动"}
+                  {isStartingService ? t("sidebar.startingShort") : t("sidebar.startShort")}
                 </button>
               ) : (
                 <ToggleSwitch
                   checked={Boolean(status?.config.engine_enabled)}
                   onChange={() => handleToggleEngine()}
-                  ariaLabel="切换代理引擎总开关"
+                  ariaLabel={t("sidebar.engineToggleAria")}
                 />
               )}
             </div>
             <div className="sidebar-engine-meta">
               <span>
                 {status
-                  ? `WFP 持久锁: ${status.persistent_kill_switch_rules}`
+                  ? t("sidebar.wfpCount", { count: status.persistent_kill_switch_rules })
                   : "WinDivert + WFP"}
               </span>
               <span>
-                {status ? (status.windivert_loaded ? "驱动已挂载" : "驱动未挂载") : "待连接"}
+                {status
+                  ? status.windivert_loaded
+                    ? t("sidebar.driverLoaded")
+                    : t("sidebar.driverUnloaded")
+                  : t("sidebar.driverPending")}
               </span>
             </div>
           </div>
@@ -633,7 +652,7 @@ export default function App() {
             type="button"
             className="theme-cycle-btn"
             onClick={cycleThemeMode}
-            title="点击切换主题：跟随系统 / 深色 / 浅色"
+            title={t("sidebar.themeCycleTitle")}
           >
             <span className="theme-cycle-left">
               {themeMode === "system" ? (
@@ -643,7 +662,7 @@ export default function App() {
               ) : (
                 <SunIcon />
               )}
-              <span>外观主题</span>
+              <span>{t("sidebar.themeButton")}</span>
             </span>
             <span className="theme-cycle-value">{themeLabel}</span>
           </button>
@@ -662,15 +681,18 @@ export default function App() {
                 <div>
                   <div className="banner-title">
                     {isStartingService
-                      ? "正在自动检测并提权启动后台核心引擎..."
-                      : "后台核心引擎未运行（需要管理员/SYSTEM 权限加载 WinDivert 与 WFP）"}
+                      ? t("banner.startingTitle")
+                      : t("banner.offlineTitle")}
                   </div>
                   <div className="banner-desc">
                     {isStartingService
-                      ? startupState?.message || "正在自动检测并提权启动后台引擎..."
-                      : startupState?.phase === "failed" && startupState.message
-                        ? `自动启动未完成：${startupState.message}。您可点击右侧按钮手动重试；底层 WFP 持久规则仍处于保护状态。`
-                        : "点击「立即启动引擎」通过 UAC 启动后台服务；即使之前开启过网络锁，底层 WFP 持久规则仍处于保护状态。"}
+                      ? t("banner.startingDesc")
+                      : startupState?.phase === "failed" &&
+                          (startupState.error_code || startupState.message)
+                        ? t("banner.autoStartFailedDesc", {
+                            reason: formatStartupFailureReason(startupState),
+                          })
+                        : t("banner.offlineDesc")}
                   </div>
                 </div>
               </div>
@@ -681,14 +703,14 @@ export default function App() {
                   disabled={isStartingService}
                   onClick={handleStartDaemon}
                 >
-                  {isStartingService ? "启动中..." : "立即启动引擎"}
+                  {isStartingService ? t("banner.startingBtn") : t("banner.startNow")}
                 </button>
                 <button
                   type="button"
                   className="btn is-sm"
                   onClick={handleInstallService}
                 >
-                  安装自启服务
+                  {t("banner.installService")}
                 </button>
               </div>
             </div>
@@ -701,7 +723,7 @@ export default function App() {
                   <AlertIcon />
                 </span>
                 <div>
-                  <div className="banner-title">WinDivert 加载告警</div>
+                  <div className="banner-title">{t("banner.windivertWarnTitle")}</div>
                   <div className="banner-desc mono">{status.windivert_error}</div>
                 </div>
               </div>
@@ -715,7 +737,7 @@ export default function App() {
                   <AlertIcon />
                 </span>
                 <div>
-                  <div className="banner-title">操作提示</div>
+                  <div className="banner-title">{t("banner.errorTitle")}</div>
                   <div className="banner-desc mono">{errorMsg}</div>
                 </div>
               </div>
@@ -725,7 +747,7 @@ export default function App() {
                   className="btn is-sm"
                   onClick={() => setErrorMsg(null)}
                 >
-                  关闭
+                  {t("common.close")}
                 </button>
               </div>
             </div>
@@ -736,10 +758,8 @@ export default function App() {
             <>
               <div className="page-header">
                 <div>
-                  <h1 className="page-title">应用规则</h1>
-                  <p className="page-subtitle">
-                    按可执行文件路径、应用目录或进程名称配置透明代理、子进程继承与内核网络锁。
-                  </p>
+                  <h1 className="page-title">{t("rules.title")}</h1>
+                  <p className="page-subtitle">{t("rules.subtitle")}</p>
                 </div>
                 <div className="page-actions">
                   <button
@@ -756,7 +776,11 @@ export default function App() {
                     }}
                   >
                     <PlusIcon />
-                    <span>{ruleEditorOpen && !editingRule ? "收起表单" : "新建规则"}</span>
+                    <span>
+                      {ruleEditorOpen && !editingRule
+                        ? t("rules.collapseForm")
+                        : t("rules.newRule")}
+                    </span>
                   </button>
                 </div>
               </div>
@@ -765,24 +789,22 @@ export default function App() {
                 <form className="form-card" onSubmit={handleSaveRule}>
                   <div className="form-card-header">
                     <h2 className="form-card-title">
-                      {editingRule ? "编辑应用规则" : "新建应用规则"}
+                      {editingRule ? t("rules.formEditTitle") : t("rules.formCreateTitle")}
                     </h2>
-                    {(editingRule || rules.length > 0) && (
-                      <button
-                        type="button"
-                        className="btn is-sm"
-                        onClick={() => {
-                          resetRuleForm();
-                          setShowRuleForm(false);
-                        }}
-                      >
-                        取消
-                      </button>
-                    )}
+                    <button
+                      type="button"
+                      className="btn is-sm"
+                      onClick={() => {
+                        resetRuleForm();
+                        setShowRuleForm(false);
+                      }}
+                    >
+                      {t("common.cancel")}
+                    </button>
                   </div>
 
                   <div className="presets-row">
-                    <span className="presets-label">快速填充:</span>
+                    <span className="presets-label">{t("rules.quickFill")}</span>
                     {PRESETS.map((p) => (
                       <button
                         key={p.label}
@@ -809,73 +831,73 @@ export default function App() {
 
                   <div className="form-grid">
                     <div className="field">
-                      <label>规则名称</label>
+                      <label>{t("rules.nameLabel")}</label>
                       <input
                         className="input"
                         type="text"
                         value={ruleName}
                         onChange={(e) => setRuleName(e.target.value)}
-                        placeholder="例如：Cursor IDE"
+                        placeholder={t("rules.namePlaceholder")}
                       />
                     </div>
 
                     <div className="field">
-                      <label>匹配模式</label>
+                      <label>{t("rules.matchModeLabel")}</label>
                       <select
                         value={matchMode}
                         onChange={(e) => setMatchMode(e.target.value as MatchMode)}
                       >
-                        <option value="executable_path">
-                          可执行文件路径 (.exe — 推荐，支持内核持久网络锁)
-                        </option>
-                        <option value="directory_prefix">应用目录前缀 (覆盖目录下所有组件)</option>
-                        <option value="process_name">进程名称 (例如 cursor.exe)</option>
+                        <option value="executable_path">{t("rules.matchModeExe")}</option>
+                        <option value="directory_prefix">{t("rules.matchModeDir")}</option>
+                        <option value="process_name">{t("rules.matchModeProc")}</option>
                       </select>
                     </div>
 
                     <div className="field span-2">
-                      <label>目标程序路径 / 进程名</label>
+                      <label>{t("rules.targetLabel")}</label>
                       <div className="input-row">
                         <input
                           className="input mono"
                           type="text"
                           value={pattern}
                           onChange={(e) => setPattern(e.target.value)}
-                          placeholder="C:\Users\...\Cursor.exe 或 cursor.exe"
+                          placeholder={t("rules.targetPlaceholder")}
                         />
                         <button type="button" className="btn" onClick={handlePickExe}>
                           <FileIcon />
-                          <span>选程序</span>
+                          <span>{t("rules.pickExe")}</span>
                         </button>
                         <button type="button" className="btn" onClick={handlePickDir}>
                           <FolderIcon />
-                          <span>选目录</span>
+                          <span>{t("rules.pickDir")}</span>
                         </button>
                       </div>
                     </div>
 
                     <div className="field">
-                      <label>流量动作</label>
+                      <label>{t("rules.actionLabel")}</label>
                       <select
                         value={actionType}
                         onChange={(e) =>
                           setActionType(e.target.value as "proxy" | "direct" | "block")
                         }
                       >
-                        <option value="proxy">Proxy — 透明代理（防直连 + 远端 DNS 解析）</option>
-                        <option value="block">Block — 彻底阻止联网</option>
-                        <option value="direct">Direct — 允许直连</option>
+                        <option value="proxy">{t("rules.actionProxyOpt")}</option>
+                        <option value="block">{t("rules.actionBlockOpt")}</option>
+                        <option value="direct">{t("rules.actionDirectOpt")}</option>
                       </select>
                     </div>
 
                     {actionType === "proxy" && (
                       <div className="field">
-                        <label>上游代理服务器</label>
+                        <label>{t("rules.upstreamProxyLabel")}</label>
                         <select
                           value={selectedProxyId}
                           onChange={(e) => setSelectedProxyId(e.target.value)}
                         >
-                          {proxies.length === 0 && <option value="">请先添加代理服务器</option>}
+                          {proxies.length === 0 && (
+                            <option value="">{t("rules.noProxyOption")}</option>
+                          )}
                           {proxies.map((p) => (
                             <option key={p.id} value={p.id}>
                               {p.name} ({p.protocol.toUpperCase()} {p.host}:{p.port})
@@ -890,13 +912,13 @@ export default function App() {
                     <SettingRow
                       icon={<CpuIcon />}
                       iconTone="info"
-                      title="覆盖子进程与衍生工具"
-                      description="通过 Windows Job Object 与进程树溯源自动继承到子 CLI / Helper 进程。"
+                      title={t("rules.includeChildrenTitle")}
+                      description={t("rules.includeChildrenDesc")}
                       control={
                         <ToggleSwitch
                           checked={includeChildren}
                           onChange={setIncludeChildren}
-                          ariaLabel="覆盖子进程"
+                          ariaLabel={t("rules.includeChildrenAria")}
                         />
                       }
                     />
@@ -904,13 +926,13 @@ export default function App() {
                       <SettingRow
                         icon={<ShieldIcon />}
                         iconTone="accent"
-                        title="开启内核网络锁 (Kill Switch)"
-                        description="代理不可用、服务异常退出或崩溃时由 WFP 内核直接阻断直连流量。"
+                        title={t("rules.killSwitchTitle")}
+                        description={t("rules.killSwitchDesc")}
                         control={
                           <ToggleSwitch
                             checked={killSwitch}
                             onChange={setKillSwitch}
-                            ariaLabel="开启内核网络锁"
+                            ariaLabel={t("rules.killSwitchAria")}
                           />
                         }
                       />
@@ -918,32 +940,30 @@ export default function App() {
                   </div>
 
                   {actionType !== "direct" && killSwitch && matchMode === "process_name" && (
-                    <div className="inline-hint warn">
-                      提示：当前为「进程名」匹配，仅在守护服务运行时生效（动态网络锁）。如需服务关闭或重启后仍由内核持久锁死，请点击「选程序」绑定具体 .exe 路径。
-                    </div>
+                    <div className="inline-hint warn">{t("rules.processNameHint")}</div>
                   )}
 
                   <div className="form-footer">
                     <button type="submit" className="btn is-primary">
-                      保存并立即生效
+                      {t("rules.saveAndApply")}
                     </button>
                   </div>
                 </form>
               )}
 
               <SettingGroup
-                title={`已配置规则 (${rules.length})`}
+                title={t("rules.listTitle", { count: rules.length })}
                 action={
                   status && (
                     <span className="badge neutral">
-                      追踪进程: {status.active_tracked_pids}
+                      {t("rules.trackedPids", { count: status.active_tracked_pids })}
                     </span>
                   )
                 }
               >
                 {rules.length === 0 ? (
                   <div className="empty-state">
-                    <div>暂无应用规则。点击下方按钮或右上角「新建规则」添加 Cursor.exe、Claude.exe 等受控应用。</div>
+                    <div>{t("rules.emptyText")}</div>
                     {!ruleEditorOpen && (
                       <div className="empty-state-action">
                         <button
@@ -956,7 +976,7 @@ export default function App() {
                           }}
                         >
                           <PlusIcon />
-                          <span>新建第一条规则</span>
+                          <span>{t("rules.createFirst")}</span>
                         </button>
                       </div>
                     )}
@@ -965,7 +985,7 @@ export default function App() {
                   rules.map((r) => {
                     const actionLabel =
                       r.action.type === "proxy"
-                        ? `PROXY → ${proxiesMap.get(r.action.proxy_id)?.name ?? "未知代理"}`
+                        ? `PROXY → ${proxiesMap.get(r.action.proxy_id)?.name ?? t("rules.unknownProxy")}`
                         : r.action.type === "block"
                           ? "BLOCK"
                           : "DIRECT";
@@ -984,18 +1004,22 @@ export default function App() {
                           <>
                             <span>{r.name}</span>
                             <span className={`badge ${r.action.type}`}>{actionLabel}</span>
-                            <span className="badge neutral">{matchModeLabel(r.match_mode)}</span>
+                            <span className="badge neutral">
+                              {t(`mode.${r.match_mode}`)}
+                            </span>
                           </>
                         }
                         description={
                           <div>
                             <div className="mono">{r.pattern}</div>
                             <div>
-                              {r.include_children ? "含子进程" : "仅自身"}
+                              {r.include_children
+                                ? t("rules.withChildren")
+                                : t("rules.selfOnly")}
                               {r.kill_switch
                                 ? r.match_mode === "process_name"
-                                  ? " · 动态网络锁"
-                                  : " · 持久内核锁"
+                                  ? t("rules.dynamicLock")
+                                  : t("rules.persistentLock")
                                 : ""}
                             </div>
                           </div>
@@ -1005,12 +1029,12 @@ export default function App() {
                             <ToggleSwitch
                               checked={r.enabled}
                               onChange={() => handleToggleRule(r)}
-                              ariaLabel={`启用规则 ${r.name}`}
+                              ariaLabel={t("rules.enableAria", { name: r.name })}
                             />
                             <button
                               type="button"
                               className="btn is-sm is-icon"
-                              title="编辑规则"
+                              title={t("rules.editTitle")}
                               onClick={() => handleEditRule(r)}
                             >
                               <EditIcon />
@@ -1018,7 +1042,7 @@ export default function App() {
                             <button
                               type="button"
                               className="btn is-sm is-icon is-danger"
-                              title="删除规则"
+                              title={t("rules.deleteTitle")}
                               onClick={() => handleDeleteRule(r.id)}
                             >
                               <TrashIcon />
@@ -1038,10 +1062,8 @@ export default function App() {
             <>
               <div className="page-header">
                 <div>
-                  <h1 className="page-title">代理节点</h1>
-                  <p className="page-subtitle">
-                    配置上游 SOCKS5 / HTTP CONNECT 代理节点并持续监控延迟与可用性。
-                  </p>
+                  <h1 className="page-title">{t("proxies.title")}</h1>
+                  <p className="page-subtitle">{t("proxies.subtitle")}</p>
                 </div>
                 <div className="page-actions">
                   <button
@@ -1058,7 +1080,11 @@ export default function App() {
                     }}
                   >
                     <PlusIcon />
-                    <span>{proxyEditorOpen && !editingProxy ? "收起表单" : "添加代理"}</span>
+                    <span>
+                      {proxyEditorOpen && !editingProxy
+                        ? t("proxies.collapseForm")
+                        : t("proxies.addProxy")}
+                    </span>
                   </button>
                 </div>
               </div>
@@ -1067,25 +1093,25 @@ export default function App() {
                 <form className="form-card" onSubmit={handleSaveProxy}>
                   <div className="form-card-header">
                     <h2 className="form-card-title">
-                      {editingProxy ? "编辑代理服务器" : "添加上游代理服务器"}
+                      {editingProxy
+                        ? t("proxies.formEditTitle")
+                        : t("proxies.formCreateTitle")}
                     </h2>
-                    {(editingProxy || proxies.length > 0) && (
-                      <button
-                        type="button"
-                        className="btn is-sm"
-                        onClick={() => {
-                          resetProxyForm();
-                          setShowProxyForm(false);
-                        }}
-                      >
-                        取消
-                      </button>
-                    )}
+                    <button
+                      type="button"
+                      className="btn is-sm"
+                      onClick={() => {
+                        resetProxyForm();
+                        setShowProxyForm(false);
+                      }}
+                    >
+                      {t("common.cancel")}
+                    </button>
                   </div>
 
                   <div className="form-grid">
                     <div className="field">
-                      <label>节点名称</label>
+                      <label>{t("proxies.nameLabel")}</label>
                       <input
                         className="input"
                         type="text"
@@ -1095,18 +1121,18 @@ export default function App() {
                     </div>
 
                     <div className="field">
-                      <label>协议类型</label>
+                      <label>{t("proxies.protoLabel")}</label>
                       <select
                         value={proxyProto}
                         onChange={(e) => setProxyProto(e.target.value as ProxyProtocol)}
                       >
-                        <option value="socks5">SOCKS5 (支持 TCP + UDP + 账号认证)</option>
-                        <option value="http">HTTP CONNECT (仅 TCP，自动拦截 QUIC 回退 TCP)</option>
+                        <option value="socks5">{t("proxies.protoSocks5")}</option>
+                        <option value="http">{t("proxies.protoHttp")}</option>
                       </select>
                     </div>
 
                     <div className="field">
-                      <label>服务器地址</label>
+                      <label>{t("proxies.hostLabel")}</label>
                       <input
                         className="input mono"
                         type="text"
@@ -1116,7 +1142,7 @@ export default function App() {
                     </div>
 
                     <div className="field">
-                      <label>端口 (1-65535)</label>
+                      <label>{t("proxies.portLabel")}</label>
                       <input
                         className="input mono"
                         type="number"
@@ -1128,7 +1154,7 @@ export default function App() {
                     </div>
 
                     <div className="field">
-                      <label>用户名（可选，兼容 mihomo IN-USER 分流）</label>
+                      <label>{t("proxies.userLabel")}</label>
                       <input
                         className="input"
                         type="text"
@@ -1138,7 +1164,7 @@ export default function App() {
                     </div>
 
                     <div className="field">
-                      <label>密码（可选）</label>
+                      <label>{t("proxies.passLabel")}</label>
                       <input
                         className="input"
                         type="password"
@@ -1153,13 +1179,13 @@ export default function App() {
                       <SettingRow
                         icon={<ServerIcon />}
                         iconTone="info"
-                        title="启用 SOCKS5 UDP ASSOCIATE 转发"
-                        description="关闭时将自动拦截 UDP 流量，迫使 QUIC 协议降级回退至 TCP。"
+                        title={t("proxies.udpTitle")}
+                        description={t("proxies.udpDesc")}
                         control={
                           <ToggleSwitch
                             checked={proxyUdp}
                             onChange={setProxyUdp}
-                            ariaLabel="启用 SOCKS5 UDP 转发"
+                            ariaLabel={t("proxies.udpAria")}
                           />
                         }
                       />
@@ -1171,26 +1197,28 @@ export default function App() {
                       className={`inline-hint ${probeResult.healthy ? "" : "warn"} mono`}
                     >
                       {probeResult.healthy
-                        ? `连通成功 (${probeResult.latency_ms} ms)`
-                        : `探测失败: ${probeResult.last_error}`}
+                        ? t("proxies.probeOk", { ms: probeResult.latency_ms ?? 0 })
+                        : t("proxies.probeFail", {
+                            err: probeResult.last_error ?? t("proxies.unreachable"),
+                          })}
                     </div>
                   )}
 
                   <div className="form-footer">
                     <button type="button" className="btn" onClick={handleTestProxy}>
-                      测试连通性
+                      {t("proxies.testBtn")}
                     </button>
                     <button type="submit" className="btn is-primary">
-                      保存代理
+                      {t("proxies.saveBtn")}
                     </button>
                   </div>
                 </form>
               )}
 
-              <SettingGroup title={`代理列表与健康探针 (${proxies.length})`}>
+              <SettingGroup title={t("proxies.listTitle", { count: proxies.length })}>
                 {proxies.length === 0 ? (
                   <div className="empty-state">
-                    <div>暂无代理节点。请先添加一个本地或远端 SOCKS5 / HTTP 代理（例如 127.0.0.1:7890）。</div>
+                    <div>{t("proxies.emptyText")}</div>
                     {!proxyEditorOpen && (
                       <div className="empty-state-action">
                         <button
@@ -1203,7 +1231,7 @@ export default function App() {
                           }}
                         >
                           <PlusIcon />
-                          <span>添加第一个代理节点</span>
+                          <span>{t("proxies.addFirst")}</span>
                         </button>
                       </div>
                     )}
@@ -1222,7 +1250,7 @@ export default function App() {
                             <span className="badge info">{p.protocol.toUpperCase()}</span>
                             {p.protocol === "socks5" && (
                               <span className="badge neutral">
-                                {p.udp_enabled ? "UDP 开启" : "仅 TCP"}
+                                {p.udp_enabled ? t("proxies.udpOn") : t("proxies.tcpOnly")}
                               </span>
                             )}
                           </>
@@ -1238,16 +1266,20 @@ export default function App() {
                             {h ? (
                               <span className={`badge ${h.healthy ? "ok" : "err"}`}>
                                 {h.healthy
-                                  ? `在线 ${h.latency_ms ?? 0}ms`
-                                  : `离线 (${h.last_error ?? "不可达"})`}
+                                  ? t("proxies.online", { ms: h.latency_ms ?? 0 })
+                                  : t("proxies.offline", {
+                                      err: h.last_error ?? t("proxies.unreachable"),
+                                    })}
                               </span>
                             ) : (
-                              <span className="badge neutral">待探测</span>
+                              <span className="badge neutral">
+                                {t("proxies.pendingProbe")}
+                              </span>
                             )}
                             <button
                               type="button"
                               className="btn is-sm is-icon"
-                              title="编辑代理"
+                              title={t("proxies.editTitle")}
                               onClick={() => handleEditProxy(p)}
                             >
                               <EditIcon />
@@ -1255,7 +1287,7 @@ export default function App() {
                             <button
                               type="button"
                               className="btn is-sm is-icon is-danger"
-                              title="删除代理"
+                              title={t("proxies.deleteTitle")}
                               onClick={async () => {
                                 setErrorMsg(null);
                                 try {
@@ -1287,10 +1319,8 @@ export default function App() {
             <>
               <div className="page-header">
                 <div>
-                  <h1 className="page-title">实时连接</h1>
-                  <p className="page-subtitle">
-                    监控受控进程网络流向、子进程溯源继承、SNI/Host 嗅探结果与网络锁拦截记录。
-                  </p>
+                  <h1 className="page-title">{t("conn.title")}</h1>
+                  <p className="page-subtitle">{t("conn.subtitle")}</p>
                 </div>
                 <div className="page-actions">
                   <button
@@ -1307,7 +1337,7 @@ export default function App() {
                     }}
                   >
                     <TrashIcon />
-                    <span>清空日志</span>
+                    <span>{t("conn.clearLogs")}</span>
                   </button>
                 </div>
               </div>
@@ -1342,17 +1372,17 @@ export default function App() {
                     type="text"
                     value={eventSearch}
                     onChange={(e) => setEventSearch(e.target.value)}
-                    placeholder="过滤进程名、域名/SNI、目标 IP 或规则..."
+                    placeholder={t("conn.searchPlaceholder")}
                   />
                 </div>
 
-                <div className="filter-pills" role="group" aria-label="按裁决过滤">
+                <div className="filter-pills" role="group" aria-label={t("conn.filterAria")}>
                   {(
                     [
-                      ["all", "全部"],
-                      ["proxy", "代理"],
-                      ["block", "拦截"],
-                      ["direct", "直连"],
+                      ["all", t("conn.filterAll")],
+                      ["proxy", t("conn.filterProxy")],
+                      ["block", t("conn.filterBlock")],
+                      ["direct", t("conn.filterDirect")],
                     ] as [DecisionFilter, string][]
                   ).map(([val, label]) => (
                     <button
@@ -1371,33 +1401,33 @@ export default function App() {
                 <table>
                   <thead>
                     <tr>
-                      <th>时间</th>
-                      <th>进程 (继承溯源)</th>
-                      <th>目标域名 (SNI/Host) / IP</th>
-                      <th>协议</th>
-                      <th>裁决</th>
-                      <th>命中规则</th>
+                      <th>{t("conn.colTime")}</th>
+                      <th>{t("conn.colProcess")}</th>
+                      <th>{t("conn.colTarget")}</th>
+                      <th>{t("conn.colProto")}</th>
+                      <th>{t("conn.colDecision")}</th>
+                      <th>{t("conn.colRule")}</th>
                     </tr>
                   </thead>
                   <tbody>
                     {filteredEvents.length === 0 ? (
                       <tr>
                         <td colSpan={6} className="empty-state">
-                          暂无匹配的连接记录。
+                          {t("conn.emptyText")}
                         </td>
                       </tr>
                     ) : (
                       filteredEvents.map((ev) => (
                         <tr key={ev.id}>
                           <td className="mono muted">
-                            {new Date(ev.timestamp_ms).toLocaleTimeString()}
+                            {new Date(ev.timestamp_ms).toLocaleTimeString(locale)}
                           </td>
                           <td>
                             <span className="mono">{ev.process_name}</span>{" "}
                             <span className="muted">({ev.pid})</span>
                             {ev.root_process_name && (
                               <div className="muted" style={{ fontSize: 11 }}>
-                                ↳ 继承自 {ev.root_process_name}
+                                {t("conn.inheritedFrom", { root: ev.root_process_name })}
                               </div>
                             )}
                           </td>
@@ -1433,14 +1463,12 @@ export default function App() {
             <>
               <div className="page-header">
                 <div>
-                  <h1 className="page-title">引擎与设置</h1>
-                  <p className="page-subtitle">
-                    配置界面主题外观、控制代理引擎与后台系统服务，并查看底层驱动与网络锁状态。
-                  </p>
+                  <h1 className="page-title">{t("settings.title")}</h1>
+                  <p className="page-subtitle">{t("settings.subtitle")}</p>
                 </div>
               </div>
 
-              <SettingGroup title="外观">
+              <SettingGroup title={t("settings.appearance")}>
                 <SettingRow
                   icon={
                     themeMode === "system" ? (
@@ -1452,19 +1480,42 @@ export default function App() {
                     )
                   }
                   iconTone="accent"
-                  title="主题配色方案"
-                  description="支持明亮与暗黑两套 Windows 桌面配色，默认自动适配系统明暗模式。"
+                  title={t("settings.themeTitle")}
+                  description={t("settings.themeDesc")}
                   control={
                     <div className="select-wrap">
                       <select
                         className="select-control"
-                        aria-label="选择主题模式"
+                        aria-label={t("settings.themeAria")}
                         value={themeMode}
                         onChange={(e) => setThemeMode(e.target.value as ThemeMode)}
                       >
-                        <option value="system">跟随系统 (默认)</option>
-                        <option value="light">明亮模式</option>
-                        <option value="dark">暗黑模式</option>
+                        <option value="system">{t("theme.systemDefault")}</option>
+                        <option value="light">{t("theme.lightMode")}</option>
+                        <option value="dark">{t("theme.darkMode")}</option>
+                      </select>
+                      <span className="select-chevron">
+                        <ChevronDownIcon />
+                      </span>
+                    </div>
+                  }
+                />
+                <SettingRow
+                  icon={<GlobeIcon />}
+                  iconTone="info"
+                  title={t("settings.languageTitle")}
+                  description={t("settings.languageDesc")}
+                  control={
+                    <div className="select-wrap">
+                      <select
+                        className="select-control"
+                        aria-label={t("settings.languageAria")}
+                        value={locale}
+                        onChange={(e) => setLocale(e.target.value as Locale)}
+                      >
+                        <option value="zh-CN">简体中文</option>
+                        <option value="zh-TW">繁體中文</option>
+                        <option value="en">English</option>
                       </select>
                       <span className="select-chevron">
                         <ChevronDownIcon />
@@ -1474,29 +1525,29 @@ export default function App() {
                 />
               </SettingGroup>
 
-              <SettingGroup title="核心引擎与服务">
+              <SettingGroup title={t("settings.coreGroup")}>
                 <SettingRow
                   icon={<PowerIcon />}
                   iconTone={status?.config.engine_enabled ? "accent" : "warn"}
-                  title="透明代理总开关"
-                  description="开启后按规则透明代理或拦截受控应用流量；暂停期间已配置的 WFP 网络锁仍保持阻断直连。"
+                  title={t("settings.masterSwitchTitle")}
+                  description={t("settings.masterSwitchDesc")}
                   control={
                     <ToggleSwitch
                       checked={Boolean(status?.config.engine_enabled)}
                       disabled={serviceOffline || !status}
                       onChange={() => handleToggleEngine()}
-                      ariaLabel="透明代理总开关"
+                      ariaLabel={t("settings.masterSwitchAria")}
                     />
                   }
                 />
                 <SettingRow
                   icon={<ShieldIcon />}
                   iconTone={serviceOffline ? "warn" : "accent"}
-                  title="后台守护引擎"
+                  title={t("settings.daemonTitle")}
                   description={
                     serviceOffline
-                      ? "当前未连接到后台服务，需管理员或 LocalSystem 权限加载内核驱动。"
-                      : "后台服务已通过 Named Pipe IPC 正常连接并持续运行。"
+                      ? t("settings.daemonOfflineDesc")
+                      : t("settings.daemonOnlineDesc")
                   }
                   control={
                     <>
@@ -1507,7 +1558,9 @@ export default function App() {
                           disabled={isStartingService}
                           onClick={handleStartDaemon}
                         >
-                          {isStartingService ? "正在启动..." : "提权启动守护引擎"}
+                          {isStartingService
+                            ? t("settings.startingBtn")
+                            : t("settings.startDaemonBtn")}
                         </button>
                       )}
                       <button
@@ -1515,7 +1568,7 @@ export default function App() {
                         className="btn is-sm"
                         onClick={handleInstallService}
                       >
-                        安装为开机自启服务
+                        {t("settings.installServiceBtn")}
                       </button>
                     </>
                   }
@@ -1523,59 +1576,71 @@ export default function App() {
                 <SettingRow
                   icon={<UnlockIcon />}
                   iconTone="danger"
-                  title="紧急解除所有网络锁"
-                  description="立即清除全部 AgentWall WFP 持久拦截规则，用于异常情况快速恢复受控应用联网。"
+                  title={t("settings.unlockTitle")}
+                  description={t("settings.unlockDesc")}
                   control={
                     <button
                       type="button"
                       className="btn is-danger is-sm"
                       onClick={handleEmergencyUnlock}
                     >
-                      紧急解除网络锁
+                      {t("settings.unlockBtn")}
                     </button>
                   }
                 />
               </SettingGroup>
 
-              <SettingGroup title="内核驱动与诊断状态">
+              <SettingGroup title={t("settings.diagGroup")}>
                 <SettingRow
                   icon={<CheckCircleIcon />}
                   iconTone={status?.windivert_loaded ? "accent" : "warn"}
-                  title="WinDivert 驱动状态"
+                  title={t("settings.windivertTitle")}
                   description={
                     status?.windivert_error
                       ? status.windivert_error
-                      : "用于 Socket 同步门控与网络层透明重定向。"
+                      : t("settings.windivertDesc")
                   }
                   control={
                     <span
-                      className={`badge ${
-                        status?.windivert_loaded ? "ok" : "warn"
-                      }`}
+                      className={`badge ${status?.windivert_loaded ? "ok" : "warn"}`}
                     >
-                      {status ? (status.windivert_loaded ? "已挂载" : "未挂载") : "未知"}
+                      {status
+                        ? status.windivert_loaded
+                          ? t("sidebar.driverLoaded")
+                          : t("sidebar.driverUnloaded")
+                        : t("common.unknown")}
                     </span>
                   }
                 />
                 <SettingRow
                   icon={<ShieldIcon />}
                   iconTone={status?.wfp_active ? "accent" : "neutral"}
-                  title="WFP 内核网络锁"
-                  description="服务崩溃、强制结束或上游代理断线时由内核强制执行断网保护。"
+                  title={t("settings.wfpTitle")}
+                  description={t("settings.wfpDesc")}
                   control={
                     <span className={`badge ${status?.wfp_active ? "ok" : "neutral"}`}>
-                      {status ? `${status.persistent_kill_switch_rules} 条持久规则` : "未连接"}
+                      {status
+                        ? t("settings.wfpRulesCount", {
+                            count: status.persistent_kill_switch_rules,
+                          })
+                        : t("settings.wfpOffline")}
                     </span>
                   }
                 />
                 <SettingRow
                   icon={<CpuIcon />}
                   iconTone="info"
-                  title="实时追踪与转发统计"
+                  title={t("settings.statsTitle")}
                   description={
                     status?.diagnostics
-                      ? `活跃 PID ${status.active_tracked_pids} · Jobs ${status.diagnostics.active_jobs} · NAT ${status.diagnostics.nat_entries} · 已代理 ${status.diagnostics.total_proxied} / 已拦截 ${status.diagnostics.total_blocked}`
-                      : "等待连接后台服务以获取实时内核统计数据。"
+                      ? t("settings.statsDesc", {
+                          pids: status.active_tracked_pids,
+                          jobs: status.diagnostics.active_jobs,
+                          nat: status.diagnostics.nat_entries,
+                          proxied: status.diagnostics.total_proxied,
+                          blocked: status.diagnostics.total_blocked,
+                        })
+                      : t("settings.statsOffline")
                   }
                   control={
                     <span className="badge neutral mono">
