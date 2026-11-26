@@ -36,11 +36,7 @@ impl AppLocale {
     }
 
     fn window_title(self) -> &'static str {
-        match self {
-            Self::ZhCn => "AgentWall — 按应用透明代理与网络锁",
-            Self::ZhTw => "AgentWall — 應用程式透明代理與網路鎖",
-            Self::En => "AgentWall — Per-App Transparent Proxy & Kill Switch",
-        }
+        "AgentWall"
     }
 
     fn show_label(self) -> &'static str {

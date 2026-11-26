@@ -42,7 +42,7 @@ export function getInitialLocale(): Locale {
 }
 
 const zhCN = {
-  "app.windowTitle": "AgentWall — 按应用透明代理与网络锁",
+  "app.windowTitle": "AgentWall",
   "sidebar.navAria": "主导航",
   "sidebar.groupWorkspace": "工作区",
   "sidebar.groupSystem": "系统",
@@ -246,7 +246,7 @@ const zhCN = {
 export type TranslationKey = keyof typeof zhCN;
 
 const zhTW: Record<TranslationKey, string> = {
-  "app.windowTitle": "AgentWall — 應用程式透明代理與網路鎖",
+  "app.windowTitle": "AgentWall",
   "sidebar.navAria": "主導覽",
   "sidebar.groupWorkspace": "工作區",
   "sidebar.groupSystem": "系統",
@@ -448,7 +448,7 @@ const zhTW: Record<TranslationKey, string> = {
 };
 
 const en: Record<TranslationKey, string> = {
-  "app.windowTitle": "AgentWall — Per-App Transparent Proxy & Kill Switch",
+  "app.windowTitle": "AgentWall",
   "sidebar.navAria": "Main navigation",
   "sidebar.groupWorkspace": "Workspace",
   "sidebar.groupSystem": "System",

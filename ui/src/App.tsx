@@ -81,7 +81,7 @@ export default function App() {
   const [actionType, setActionType] = useState<"proxy" | "direct" | "block">("proxy");
   const [selectedProxyId, setSelectedProxyId] = useState("");
   const [includeChildren, setIncludeChildren] = useState(true);
-  const [killSwitch, setKillSwitch] = useState(true);
+  const [killSwitch, setKillSwitch] = useState(false);
 
   // Proxy form state
   const [showProxyForm, setShowProxyForm] = useState(false);
@@ -110,7 +110,7 @@ export default function App() {
     setPattern("");
     setActionType("proxy");
     setIncludeChildren(true);
-    setKillSwitch(true);
+    setKillSwitch(false);
   };
 
   const scrollWorkspaceTop = () => {
@@ -598,7 +598,7 @@ export default function App() {
       <aside className="sidebar">
         <div className="sidebar-brand">
           <div className="brand-badge">
-            <ShieldIcon />
+            <img src="/app-icon.png" alt="AgentWall" className="brand-badge-img" />
           </div>
           <div className="brand-meta">
             <div className="brand-title">AgentWall</div>
