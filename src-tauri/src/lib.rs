@@ -205,6 +205,24 @@ fn resolve_preset_executable(preset: String) -> Option<String> {
 }
 
 #[tauri::command]
+fn set_window_theme(app: tauri::AppHandle, mode: String) -> Result<String, String> {
+    let theme = match mode.as_str() {
+        "light" => Some(tauri::Theme::Light),
+        "dark" => Some(tauri::Theme::Dark),
+        _ => None,
+    };
+    if let Some(win) = app.get_webview_window("main") {
+        win.set_theme(theme).map_err(map_err)?;
+        let actual = match win.theme() {
+            Ok(tauri::Theme::Light) => "light",
+            _ => "dark",
+        };
+        return Ok(actual.to_string());
+    }
+    Ok("dark".to_string())
+}
+
+#[tauri::command]
 fn get_startup_state(state: tauri::State<'_, ServiceBootstrapState>) -> BackendStartupStatus {
     state.snapshot()
 }
@@ -261,6 +279,7 @@ pub fn run() {
             resolve_preset_executable,
             start_daemon_elevated,
             install_service_elevated,
+            set_window_theme,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

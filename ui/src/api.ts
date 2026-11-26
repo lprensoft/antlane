@@ -6,6 +6,8 @@ import type {
   EngineStatus,
   ProxyHealthStatus,
   ProxyServerConfig,
+  ResolvedTheme,
+  ThemeMode,
 } from "./types";
 
 export const api = {
@@ -29,4 +31,5 @@ export const api = {
     invoke<string | null>("resolve_preset_executable", { preset }),
   startDaemonElevated: () => invoke<void>("start_daemon_elevated"),
   installServiceElevated: () => invoke<void>("install_service_elevated"),
+  setWindowTheme: (mode: ThemeMode) => invoke<ResolvedTheme>("set_window_theme", { mode }),
 };

@@ -78,6 +78,9 @@ export interface BackendStartupStatus {
   message?: string | null;
 }
 
+export type ThemeMode = "system" | "light" | "dark";
+export type ResolvedTheme = "light" | "dark";
+
 export interface ConnectionEvent {
   id: number;
   timestamp_ms: number;
