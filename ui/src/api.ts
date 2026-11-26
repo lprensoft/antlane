@@ -28,6 +28,7 @@ export const api = {
   emergencyUnlock: () => invoke<void>("emergency_unlock"),
   pickExecutable: () => invoke<string | null>("pick_executable"),
   pickDirectory: () => invoke<string | null>("pick_directory"),
+  getExeIcon: (path: string) => invoke<string | null>("get_exe_icon", { path }),
   resolvePresetExecutable: (preset: string) =>
     invoke<string | null>("resolve_preset_executable", { preset }),
   startDaemonElevated: () => invoke<void>("start_daemon_elevated"),

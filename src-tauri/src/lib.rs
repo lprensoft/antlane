@@ -1,3 +1,4 @@
+mod exe_icon;
 mod ipc_client;
 mod service_bootstrap;
 mod single_instance;
@@ -161,6 +162,13 @@ fn pick_directory() -> Option<String> {
 }
 
 #[tauri::command]
+async fn get_exe_icon(path: String) -> Result<Option<String>, String> {
+    tokio::task::spawn_blocking(move || exe_icon::get_exe_icon_data_url(&path))
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
 fn resolve_preset_executable(preset: String) -> Option<String> {
     let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
     let program_files = std::env::var_os("ProgramFiles").map(PathBuf::from);
@@ -289,6 +297,7 @@ pub fn run() {
             emergency_unlock,
             pick_executable,
             pick_directory,
+            get_exe_icon,
             resolve_preset_executable,
             start_daemon_elevated,
             install_service_elevated,

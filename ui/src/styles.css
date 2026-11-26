@@ -31,6 +31,8 @@
   --danger-soft: rgba(235, 106, 106, 0.14);
   --danger-border: rgba(235, 106, 106, 0.38);
   --shadow-card: none;
+  --table-stripe-bg: rgba(255, 255, 255, 0.025);
+  --table-header-sep: rgba(255, 255, 255, 0.09);
   --scrollbar-thumb: rgba(255, 255, 255, 0.14);
   --scrollbar-thumb-hover: rgba(255, 255, 255, 0.24);
 }
@@ -67,6 +69,8 @@
   --danger-soft: rgba(220, 38, 38, 0.09);
   --danger-border: rgba(220, 38, 38, 0.3);
   --shadow-card: 0 1px 2px rgba(15, 23, 19, 0.04);
+  --table-stripe-bg: rgba(15, 23, 19, 0.024);
+  --table-header-sep: rgba(15, 23, 19, 0.1);
   --scrollbar-thumb: rgba(0, 0, 0, 0.16);
   --scrollbar-thumb-hover: rgba(0, 0, 0, 0.28);
 }
@@ -617,6 +621,21 @@ body {
   transform: translateX(18px);
 }
 
+.switch.is-sm {
+  width: 36px;
+  height: 20px;
+}
+
+.switch.is-sm .switch-thumb {
+  left: 2px;
+  width: 14px;
+  height: 14px;
+}
+
+.switch.is-sm.is-on .switch-thumb {
+  transform: translateX(15px);
+}
+
 /* Buttons */
 .btn {
   display: inline-flex;
@@ -924,7 +943,8 @@ select option {
 .btn:focus-visible,
 .switch:focus-visible,
 .theme-cycle-btn:focus-visible,
-.filter-pill:focus-visible {
+.filter-pill:focus-visible,
+.rule-icon-btn:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
@@ -1045,6 +1065,273 @@ tbody tr:last-child td {
 
 tbody tr:hover td {
   background: var(--card-hover);
+}
+
+/* Antify-inspired App Rules Table */
+.rules-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+}
+
+.rules-table {
+  width: 100%;
+  min-width: 760px;
+  border-collapse: collapse;
+  table-layout: fixed;
+}
+
+.rules-table thead th {
+  position: relative;
+  padding: 10px 12px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--muted);
+  background: var(--pane-bg);
+  border-bottom: 1px solid var(--divider);
+  white-space: nowrap;
+  user-select: none;
+}
+
+.rules-table thead th + th::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 26%;
+  height: 48%;
+  width: 1px;
+  background: var(--table-header-sep);
+}
+
+.rules-table th.col-enabled,
+.rules-table td.col-enabled {
+  width: 68px;
+  text-align: center;
+  padding-left: 16px;
+}
+
+.rules-table th.col-app,
+.rules-table td.col-app {
+  width: auto;
+  text-align: left;
+}
+
+.rules-table th.col-type,
+.rules-table td.col-type {
+  width: 104px;
+  text-align: center;
+}
+
+.rules-table th.col-action,
+.rules-table td.col-action {
+  width: 84px;
+  text-align: center;
+}
+
+.rules-table th.col-proxy,
+.rules-table td.col-proxy {
+  width: 124px;
+  text-align: center;
+}
+
+.rules-table th.col-kill-switch,
+.rules-table td.col-kill-switch {
+  width: 84px;
+  text-align: center;
+}
+
+.rules-table th.col-actions,
+.rules-table td.col-actions {
+  width: 86px;
+  text-align: center;
+  padding-right: 16px;
+}
+
+.rules-table tbody td {
+  padding: 11px 12px;
+  border-bottom: 1px solid var(--divider);
+  vertical-align: middle;
+  transition: background-color 0.12s ease;
+}
+
+.rules-table tbody tr:nth-child(even) td {
+  background: var(--table-stripe-bg);
+}
+
+.rules-table tbody tr:hover td {
+  background: var(--card-hover);
+}
+
+.rules-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.rule-row.is-disabled td:not(.col-enabled):not(.col-actions) {
+  opacity: 0.55;
+}
+
+.rule-switch-cell {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.rule-app-cell {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  min-width: 0;
+}
+
+.rule-app-icon {
+  width: 34px;
+  height: 34px;
+  border-radius: 8px;
+  background: var(--icon-badge-bg);
+  border: 1px solid var(--border);
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  overflow: hidden;
+}
+
+.rule-app-icon-img {
+  width: 26px;
+  height: 26px;
+  object-fit: contain;
+  display: block;
+}
+
+.rule-app-cell .row-icon {
+  width: 34px;
+  height: 34px;
+  border-radius: 8px;
+}
+
+.rule-app-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.rule-app-name {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rule-app-pattern {
+  font-size: 11.5px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rule-type-cell {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+}
+
+.rule-type-badge {
+  padding: 2px 8px;
+  border-radius: 6px;
+}
+
+.rule-type-sub {
+  font-size: 10.5px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.rule-action-cell {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text);
+  white-space: nowrap;
+}
+
+.rule-action-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.rule-action-dot.proxy {
+  background: var(--info);
+}
+
+.rule-action-dot.block {
+  background: var(--danger);
+}
+
+.rule-action-dot.direct {
+  background: var(--accent);
+}
+
+.rule-proxy-cell {
+  display: inline-block;
+  max-width: 140px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rule-proxy-cell.is-muted {
+  color: var(--muted);
+}
+
+.rule-actions-cell {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+}
+
+.rule-icon-btn {
+  display: inline-grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.rule-icon-btn:hover {
+  background: var(--icon-badge-bg);
+  border-color: var(--border);
+  color: var(--text);
+}
+
+.rule-icon-btn.is-danger {
+  color: var(--danger);
+  opacity: 0.85;
+}
+
+.rule-icon-btn.is-danger:hover {
+  background: var(--danger-soft);
+  border-color: var(--danger-border);
+  color: var(--danger);
+  opacity: 1;
 }
 
 @media (max-width: 960px) {

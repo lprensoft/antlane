@@ -10,6 +10,8 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 agentwall-common = { path = "../crates/agentwall-common" }
 anyhow.workspace = true
+base64 = "0.23"
+png = "0.18"
 rfd = "0.15"
 serde.workspace = true
 serde_json.workspace = true

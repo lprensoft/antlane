@@ -5,6 +5,8 @@ interface ToggleSwitchProps {
   onChange: (next: boolean) => void;
   disabled?: boolean;
   ariaLabel: string;
+  title?: string;
+  size?: "default" | "sm";
 }
 
 export function ToggleSwitch({
@@ -12,6 +14,8 @@ export function ToggleSwitch({
   onChange,
   disabled,
   ariaLabel,
+  title,
+  size = "default",
 }: ToggleSwitchProps) {
   return (
     <button
@@ -19,8 +23,9 @@ export function ToggleSwitch({
       role="switch"
       aria-checked={checked}
       aria-label={ariaLabel}
+      title={title}
       disabled={disabled}
-      className={`switch ${checked ? "is-on" : ""}`}
+      className={`switch ${size === "sm" ? "is-sm" : ""} ${checked ? "is-on" : ""}`}
       onClick={() => onChange(!checked)}
     >
       <span className="switch-thumb" />

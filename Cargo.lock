@@ -40,6 +40,8 @@ version = "0.1.0"
 dependencies = [
  "agentwall-common",
  "anyhow",
+ "base64 0.23.1",
+ "png",
  "rfd",
  "serde",
  "serde_json",

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { api } from "./api";
 import { SettingGroup, SettingRow, ToggleSwitch } from "./components/Controls";
+import { RuleAppIcon } from "./components/RuleAppIcon";
 import {
   ActivityIcon,
   AlertIcon,
@@ -59,6 +60,8 @@ export default function App() {
 
   const workspaceRef = useRef<HTMLElement | null>(null);
   const wasOfflineRef = useRef(false);
+  const statusReqSeqRef = useRef(0);
+  const pendingRuleIdsRef = useRef<Set<string>>(new Set());
 
   const [status, setStatus] = useState<EngineStatus | null>(null);
   const [serviceOffline, setServiceOffline] = useState(false);
@@ -96,6 +99,7 @@ export default function App() {
   // Connections filter state
   const [eventSearch, setEventSearch] = useState("");
   const [decisionFilter, setDecisionFilter] = useState<DecisionFilter>("all");
+  const [pendingRuleOps, setPendingRuleOps] = useState<Record<string, boolean>>({});
 
   const resetRuleForm = () => {
     setRuleId(crypto.randomUUID());
@@ -126,9 +130,16 @@ export default function App() {
     setProbeResult(null);
   };
 
-  const refreshStatus = async () => {
+  const refreshStatus = async (force = false) => {
+    if (!force && pendingRuleIdsRef.current.size > 0) {
+      return;
+    }
+    const seq = ++statusReqSeqRef.current;
     try {
       const s = await api.getStatus();
+      if (seq !== statusReqSeqRef.current) {
+        return;
+      }
       setStatus(s);
       setServiceOffline(false);
       if (wasOfflineRef.current) {
@@ -148,14 +159,19 @@ export default function App() {
         return s.config.default_proxy_id || s.config.proxies[0]?.id || "";
       });
     } catch {
+      if (seq !== statusReqSeqRef.current) {
+        return;
+      }
       wasOfflineRef.current = true;
       setServiceOffline(true);
     }
   };
 
   useEffect(() => {
-    refreshStatus();
-    const timer = setInterval(refreshStatus, 2000);
+    void refreshStatus();
+    const timer = setInterval(() => {
+      void refreshStatus();
+    }, 2000);
     return () => clearInterval(timer);
   }, []);
 
@@ -321,7 +337,8 @@ export default function App() {
       match_mode: matchMode,
       pattern: pattern.trim(),
       include_children: includeChildren,
-      kill_switch: actionType === "direct" ? false : killSwitch,
+      kill_switch:
+        actionType === "direct" ? false : actionType === "block" ? true : killSwitch,
       action,
     };
     try {
@@ -353,14 +370,55 @@ export default function App() {
     scrollWorkspaceTop();
   };
 
-  const handleToggleRule = async (rule: AppRule) => {
+  const updateRuleRealtime = async (rule: AppRule, patch: Partial<AppRule>) => {
+    if (pendingRuleIdsRef.current.has(rule.id)) return;
+    pendingRuleIdsRef.current.add(rule.id);
     setErrorMsg(null);
+    setPendingRuleOps((prev) => ({ ...prev, [rule.id]: true }));
+    const updated: AppRule = { ...rule, ...patch };
+    statusReqSeqRef.current += 1;
+    setStatus((prev) =>
+      prev
+        ? {
+            ...prev,
+            config: {
+              ...prev.config,
+              rules: prev.config.rules.map((item) =>
+                item.id === rule.id ? updated : item,
+              ),
+            },
+          }
+        : prev,
+    );
+    if (editingRule && ruleId === rule.id) {
+      setRuleEnabled(updated.enabled);
+      setKillSwitch(updated.kill_switch);
+    }
     try {
-      await api.saveRule({ ...rule, enabled: !rule.enabled });
-      await refreshStatus();
+      await api.saveRule(updated);
+      pendingRuleIdsRef.current.delete(rule.id);
+      await refreshStatus(true);
     } catch (err) {
       setErrorMsg(String(err));
+      pendingRuleIdsRef.current.delete(rule.id);
+      await refreshStatus(true);
+    } finally {
+      pendingRuleIdsRef.current.delete(rule.id);
+      setPendingRuleOps((prev) => {
+        const next = { ...prev };
+        delete next[rule.id];
+        return next;
+      });
     }
+  };
+
+  const handleToggleRule = (rule: AppRule) => {
+    void updateRuleRealtime(rule, { enabled: !rule.enabled });
+  };
+
+  const handleToggleKillSwitch = (rule: AppRule) => {
+    if (rule.action.type !== "proxy") return;
+    void updateRuleRealtime(rule, { kill_switch: !rule.kill_switch });
   };
 
   const handleDeleteRule = async (id: string) => {
@@ -671,7 +729,9 @@ export default function App() {
 
       {/* Right Inset Functional Workspace */}
       <main className="workspace" ref={workspaceRef}>
-        <div className={`workspace-inner ${page === "connections" ? "is-wide" : ""}`}>
+        <div
+          className={`workspace-inner ${page === "connections" || page === "rules" ? "is-wide" : ""}`}
+        >
           {serviceOffline && (
             <div className={`banner ${isStartingService ? "is-info" : ""}`}>
               <div className="banner-body">
@@ -927,10 +987,15 @@ export default function App() {
                         icon={<ShieldIcon />}
                         iconTone="accent"
                         title={t("rules.killSwitchTitle")}
-                        description={t("rules.killSwitchDesc")}
+                        description={
+                          actionType === "block"
+                            ? t("rules.killSwitchBlockAlwaysTip")
+                            : t("rules.killSwitchDesc")
+                        }
                         control={
                           <ToggleSwitch
-                            checked={killSwitch}
+                            checked={actionType === "block" ? true : killSwitch}
+                            disabled={actionType === "block"}
                             onChange={setKillSwitch}
                             ariaLabel={t("rules.killSwitchAria")}
                           />
@@ -982,76 +1047,169 @@ export default function App() {
                     )}
                   </div>
                 ) : (
-                  rules.map((r) => {
-                    const actionLabel =
-                      r.action.type === "proxy"
-                        ? `PROXY → ${proxiesMap.get(r.action.proxy_id)?.name ?? t("rules.unknownProxy")}`
-                        : r.action.type === "block"
-                          ? "BLOCK"
-                          : "DIRECT";
-                    const iconTone =
-                      r.action.type === "proxy"
-                        ? "info"
-                        : r.action.type === "block"
-                          ? "danger"
-                          : "accent";
-                    return (
-                      <SettingRow
-                        key={r.id}
-                        icon={<RulesIcon />}
-                        iconTone={iconTone}
-                        title={
-                          <>
-                            <span>{r.name}</span>
-                            <span className={`badge ${r.action.type}`}>{actionLabel}</span>
-                            <span className="badge neutral">
-                              {t(`mode.${r.match_mode}`)}
-                            </span>
-                          </>
-                        }
-                        description={
-                          <div>
-                            <div className="mono">{r.pattern}</div>
-                            <div>
-                              {r.include_children
-                                ? t("rules.withChildren")
-                                : t("rules.selfOnly")}
-                              {r.kill_switch
-                                ? r.match_mode === "process_name"
-                                  ? t("rules.dynamicLock")
-                                  : t("rules.persistentLock")
-                                : ""}
-                            </div>
-                          </div>
-                        }
-                        control={
-                          <>
-                            <ToggleSwitch
-                              checked={r.enabled}
-                              onChange={() => handleToggleRule(r)}
-                              ariaLabel={t("rules.enableAria", { name: r.name })}
-                            />
-                            <button
-                              type="button"
-                              className="btn is-sm is-icon"
-                              title={t("rules.editTitle")}
-                              onClick={() => handleEditRule(r)}
+                  <div className="rules-table-wrap">
+                    <table className="rules-table">
+                      <thead>
+                        <tr>
+                          <th className="col-enabled">{t("rules.colEnabled")}</th>
+                          <th className="col-app">{t("rules.colApp")}</th>
+                          <th className="col-type">{t("rules.colType")}</th>
+                          <th className="col-action">{t("rules.colAction")}</th>
+                          <th className="col-proxy">{t("rules.colProxy")}</th>
+                          <th className="col-kill-switch">{t("rules.colKillSwitch")}</th>
+                          <th className="col-actions">{t("rules.colActions")}</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {rules.map((r) => {
+                          const isPending = Boolean(pendingRuleOps[r.id]);
+                          const iconTone =
+                            r.action.type === "proxy"
+                              ? "info"
+                              : r.action.type === "block"
+                                ? "danger"
+                                : "accent";
+                          const actionShortLabel =
+                            r.action.type === "proxy"
+                              ? t("rules.actionProxyShort")
+                              : r.action.type === "block"
+                                ? t("rules.actionBlockShort")
+                                : t("rules.actionDirectShort");
+                          const proxyLabel =
+                            r.action.type === "proxy"
+                              ? (proxiesMap.get(r.action.proxy_id)?.name ??
+                                t("rules.unknownProxy"))
+                              : "—";
+
+                          const killSwitchChecked =
+                            r.action.type === "block"
+                              ? true
+                              : r.action.type === "direct"
+                                ? false
+                                : r.kill_switch;
+                          const killSwitchDisabled =
+                            serviceOffline ||
+                            isPending ||
+                            r.action.type !== "proxy";
+                          const killSwitchTitle =
+                            r.action.type === "block"
+                              ? r.enabled
+                                ? t("rules.killSwitchBlockAlwaysTip")
+                                : t("rules.killSwitchRuleDisabledTip")
+                              : r.action.type === "direct"
+                                ? t("rules.killSwitchDirectNA")
+                                : !r.enabled
+                                  ? t("rules.killSwitchRuleDisabledTip")
+                                  : r.kill_switch
+                                    ? r.match_mode === "process_name"
+                                      ? t("rules.killSwitchDynamicTip")
+                                      : t("rules.killSwitchPersistentTip")
+                                    : t("rules.killSwitchOffTip");
+
+                          return (
+                            <tr
+                              key={r.id}
+                              className={`rule-row ${r.enabled ? "" : "is-disabled"}`}
                             >
-                              <EditIcon />
-                            </button>
-                            <button
-                              type="button"
-                              className="btn is-sm is-icon is-danger"
-                              title={t("rules.deleteTitle")}
-                              onClick={() => handleDeleteRule(r.id)}
-                            >
-                              <TrashIcon />
-                            </button>
-                          </>
-                        }
-                      />
-                    );
-                  })
+                              <td className="col-enabled">
+                                <div className="rule-switch-cell">
+                                  <ToggleSwitch
+                                    size="sm"
+                                    checked={r.enabled}
+                                    disabled={serviceOffline || isPending}
+                                    onChange={() => handleToggleRule(r)}
+                                    ariaLabel={t("rules.enableAria", { name: r.name })}
+                                  />
+                                </div>
+                              </td>
+                              <td className="col-app">
+                                <div className="rule-app-cell">
+                                  <RuleAppIcon
+                                    matchMode={r.match_mode}
+                                    pattern={r.pattern}
+                                    iconTone={iconTone}
+                                  />
+                                  <div className="rule-app-info">
+                                    <div className="rule-app-name" title={r.name}>
+                                      {r.name}
+                                    </div>
+                                    <div
+                                      className="rule-app-pattern mono"
+                                      title={r.pattern}
+                                    >
+                                      {r.pattern}
+                                    </div>
+                                  </div>
+                                </div>
+                              </td>
+                              <td className="col-type">
+                                <div className="rule-type-cell">
+                                  <span className="badge info rule-type-badge">
+                                    {t(`mode.${r.match_mode}`)}
+                                  </span>
+                                  <span className="rule-type-sub">
+                                    {r.include_children
+                                      ? t("rules.withChildren")
+                                      : t("rules.selfOnly")}
+                                  </span>
+                                </div>
+                              </td>
+                              <td className="col-action">
+                                <div className="rule-action-cell">
+                                  <span className={`rule-action-dot ${r.action.type}`} />
+                                  <span>{actionShortLabel}</span>
+                                </div>
+                              </td>
+                              <td className="col-proxy">
+                                <span
+                                  className={`rule-proxy-cell ${r.action.type === "proxy" ? "" : "is-muted"}`}
+                                  title={proxyLabel}
+                                >
+                                  {proxyLabel}
+                                </span>
+                              </td>
+                              <td className="col-kill-switch">
+                                <div className="rule-switch-cell">
+                                  <ToggleSwitch
+                                    size="sm"
+                                    checked={killSwitchChecked}
+                                    disabled={killSwitchDisabled}
+                                    onChange={() => handleToggleKillSwitch(r)}
+                                    ariaLabel={t("rules.killSwitchToggleAria", {
+                                      name: r.name,
+                                    })}
+                                    title={killSwitchTitle}
+                                  />
+                                </div>
+                              </td>
+                              <td className="col-actions">
+                                <div className="rule-actions-cell">
+                                  <button
+                                    type="button"
+                                    className="rule-icon-btn"
+                                    title={t("rules.editTitle")}
+                                    aria-label={t("rules.editTitle")}
+                                    onClick={() => handleEditRule(r)}
+                                  >
+                                    <SettingsIcon />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="rule-icon-btn is-danger"
+                                    title={t("rules.deleteTitle")}
+                                    aria-label={t("rules.deleteTitle")}
+                                    onClick={() => handleDeleteRule(r.id)}
+                                  >
+                                    <TrashIcon />
+                                  </button>
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
                 )}
               </SettingGroup>
             </>
