@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import { api } from "./api";
 import type {
   AppRule,
+  BackendStartupStatus,
   ConnectionEvent,
   EngineStatus,
   MatchMode,
@@ -24,6 +26,7 @@ export default function App() {
   const [tab, setTab] = useState<Tab>("rules");
   const [status, setStatus] = useState<EngineStatus | null>(null);
   const [serviceOffline, setServiceOffline] = useState(false);
+  const [startupState, setStartupState] = useState<BackendStartupStatus | null>(null);
   const [events, setEvents] = useState<ConnectionEvent[]>([]);
   const [lastEventId, setLastEventId] = useState(0);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -82,6 +85,11 @@ export default function App() {
       const s = await api.getStatus();
       setStatus(s);
       setServiceOffline(false);
+      setStartupState((prev) =>
+        prev?.phase === "running"
+          ? prev
+          : { seq: prev?.seq ?? 0, phase: "running", message: null },
+      );
       setErrorMsg(null);
       if (!selectedProxyId && s.config.proxies.length > 0) {
         setSelectedProxyId(s.config.default_proxy_id || s.config.proxies[0].id);
@@ -95,6 +103,42 @@ export default function App() {
     refreshStatus();
     const timer = setInterval(refreshStatus, 2000);
     return () => clearInterval(timer);
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | undefined;
+
+    const applyStartupState = (next: BackendStartupStatus) => {
+      setStartupState((prev) => (prev && next.seq < prev.seq ? prev : next));
+      if (next.phase === "running") {
+        refreshStatus();
+      }
+    };
+
+    listen<BackendStartupStatus>("service-startup-state", (ev) => {
+      if (!active) return;
+      applyStartupState(ev.payload);
+    })
+      .then((fn) => {
+        if (active) {
+          unlisten = fn;
+          api
+            .getStartupState()
+            .then((snap) => {
+              if (active) applyStartupState(snap);
+            })
+            .catch(() => {});
+        } else {
+          fn();
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      active = false;
+      unlisten?.();
+    };
   }, []);
 
   useEffect(() => {
@@ -312,6 +356,31 @@ export default function App() {
     }
   };
 
+  const handleStartDaemon = async () => {
+    setErrorMsg(null);
+    try {
+      await api.startDaemonElevated();
+      await refreshStatus();
+    } catch (err) {
+      if (!serviceOffline) {
+        setErrorMsg(String(err));
+      }
+    }
+  };
+
+  const handleInstallService = async () => {
+    setErrorMsg(null);
+    try {
+      await api.installServiceElevated();
+      await refreshStatus();
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
+  };
+
+  const isStartingService =
+    startupState?.phase === "checking" || startupState?.phase === "starting";
+
   return (
     <div className="app-shell">
       <header className="topbar">
@@ -341,8 +410,12 @@ export default function App() {
 
         <div className="topbar-actions">
           {serviceOffline ? (
-            <button className="primary" onClick={() => api.startDaemonElevated()}>
-              提权启动守护引擎
+            <button
+              className="primary"
+              disabled={isStartingService}
+              onClick={handleStartDaemon}
+            >
+              {isStartingService ? "正在启动守护引擎..." : "提权启动守护引擎"}
             </button>
           ) : (
             <button
@@ -383,16 +456,28 @@ export default function App() {
         {serviceOffline && (
           <div className="banner">
             <div>
-              <strong>后台核心引擎未运行（需要管理员/SYSTEM权限加载 WinDivert 与 WFP）。</strong>
+              <strong>
+                {isStartingService
+                  ? "正在自动检测并提权启动后台核心引擎..."
+                  : "后台核心引擎未运行（需要管理员/SYSTEM权限加载 WinDivert 与 WFP）。"}
+              </strong>
               <div className="muted">
-                点击右上角「提权启动守护引擎」通过 UAC 启动后台服务；即使之前开启过网络锁，底层 WFP 持久规则仍处于保护状态。
+                {isStartingService
+                  ? startupState?.message || "正在自动检测并提权启动后台引擎..."
+                  : startupState?.phase === "failed" && startupState.message
+                    ? `自动启动未完成：${startupState.message}。您可点击右侧按钮手动重试；即使之前开启过网络锁，底层 WFP 持久规则仍处于保护状态。`
+                    : "点击「提权启动守护引擎」通过 UAC 启动后台服务；即使之前开启过网络锁，底层 WFP 持久规则仍处于保护状态。"}
               </div>
             </div>
             <div className="row-inline">
-              <button className="primary" onClick={() => api.startDaemonElevated()}>
-                立即启动引擎
+              <button
+                className="primary"
+                disabled={isStartingService}
+                onClick={handleStartDaemon}
+              >
+                {isStartingService ? "启动中..." : "立即启动引擎"}
               </button>
-              <button onClick={() => api.installServiceElevated()}>安装为开机自启服务</button>
+              <button onClick={handleInstallService}>安装为开机自启服务</button>
             </div>
           </div>
         )}

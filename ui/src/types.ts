@@ -70,6 +70,14 @@ export interface EngineStatus {
   diagnostics?: DiagnosticsSnapshot | null;
 }
 
+export type BackendStartupPhase = "checking" | "starting" | "running" | "failed";
+
+export interface BackendStartupStatus {
+  seq: number;
+  phase: BackendStartupPhase;
+  message?: string | null;
+}
+
 export interface ConnectionEvent {
   id: number;
   timestamp_ms: number;

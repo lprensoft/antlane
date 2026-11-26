@@ -40,6 +40,10 @@ fn main() -> Result<()> {
             init_logging();
             install_windows_service()?;
         }
+        "start-service" => {
+            init_logging();
+            start_windows_service()?;
+        }
         "uninstall-service" => {
             init_logging();
             uninstall_windows_service()?;
@@ -67,7 +71,7 @@ fn main() -> Result<()> {
         }
         other => {
             eprintln!(
-                "Unknown subcommand '{other}'. Usage: agentwall-service.exe [daemon|service|install-service|uninstall-service|unlock-all|status|stop]"
+                "Unknown subcommand '{other}'. Usage: agentwall-service.exe [daemon|service|install-service|start-service|uninstall-service|unlock-all|status|stop]"
             );
             std::process::exit(2);
         }
@@ -257,6 +261,66 @@ fn install_windows_service() -> Result<()> {
     service.start(&[] as &[&str])?;
     println!("Service '{SERVICE_NAME}' installed and started.");
     Ok(())
+}
+
+fn start_windows_service() -> Result<()> {
+    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
+    let service = manager.open_service(
+        SERVICE_NAME,
+        ServiceAccess::START | ServiceAccess::QUERY_STATUS,
+    )?;
+
+    let mut status = service.query_status()?;
+    match status.current_state {
+        ServiceState::Running => {
+            println!("Service '{SERVICE_NAME}' is already running.");
+            return Ok(());
+        }
+        ServiceState::StopPending => {
+            for _ in 0..25 {
+                std::thread::sleep(Duration::from_millis(200));
+                status = service.query_status()?;
+                match status.current_state {
+                    ServiceState::Stopped => break,
+                    ServiceState::Running => {
+                        println!("Service '{SERVICE_NAME}' is already running.");
+                        return Ok(());
+                    }
+                    ServiceState::StopPending => {}
+                    _ => break,
+                }
+            }
+            if status.current_state == ServiceState::StopPending {
+                return Err(anyhow!(
+                    "Service '{SERVICE_NAME}' is still stopping; please retry."
+                ));
+            }
+        }
+        _ => {}
+    }
+
+    if status.current_state == ServiceState::Stopped {
+        service.start(&[] as &[&str])?;
+    }
+
+    for _ in 0..30 {
+        std::thread::sleep(Duration::from_millis(200));
+        let st = service.query_status()?;
+        match st.current_state {
+            ServiceState::Running => {
+                println!("Service '{SERVICE_NAME}' started.");
+                return Ok(());
+            }
+            ServiceState::Stopped => {
+                return Err(anyhow!(
+                    "Service '{SERVICE_NAME}' stopped unexpectedly while starting."
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    Err(anyhow!("Timed out waiting for service '{SERVICE_NAME}' to start."))
 }
 
 fn uninstall_windows_service() -> Result<()> {

@@ -1,0 +1,427 @@
+use crate::ipc_client;
+use serde::Serialize;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::Duration;
+use tauri::{AppHandle, Emitter, Manager};
+use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
+use windows_sys::Win32::System::Services::{
+    CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus, SC_MANAGER_CONNECT,
+    SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STOPPED,
+    SERVICE_STOP_PENDING,
+};
+use windows_sys::Win32::UI::Shell::ShellExecuteW;
+use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
+
+const SERVICE_NAME: &str = "AgentWallService";
+const SERVICE_EXE_NAME: &str = "agentwall-service.exe";
+const SE_ERR_ACCESSDENIED: isize = 5;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ElevatedServiceAction {
+    Daemon,
+    StartService,
+    InstallService,
+    UnlockAll,
+}
+
+impl ElevatedServiceAction {
+    pub(crate) fn as_arg(self) -> &'static str {
+        match self {
+            Self::Daemon => "daemon",
+            Self::StartService => "start-service",
+            Self::InstallService => "install-service",
+            Self::UnlockAll => "unlock-all",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackendStartupPhase {
+    Checking,
+    Starting,
+    Running,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BackendStartupStatus {
+    pub seq: u64,
+    pub phase: BackendStartupPhase,
+    pub message: Option<String>,
+}
+
+pub struct ServiceBootstrapState {
+    status: Mutex<BackendStartupStatus>,
+    next_seq: AtomicU64,
+    in_progress: AtomicBool,
+}
+
+impl ServiceBootstrapState {
+    pub fn new() -> Self {
+        Self {
+            status: Mutex::new(BackendStartupStatus {
+                seq: 0,
+                phase: BackendStartupPhase::Checking,
+                message: None,
+            }),
+            next_seq: AtomicU64::new(1),
+            in_progress: AtomicBool::new(false),
+        }
+    }
+
+    pub fn snapshot(&self) -> BackendStartupStatus {
+        self.status
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or(BackendStartupStatus {
+                seq: 0,
+                phase: BackendStartupPhase::Checking,
+                message: None,
+            })
+    }
+
+    fn update_and_emit(
+        &self,
+        app: &AppHandle,
+        phase: BackendStartupPhase,
+        message: Option<String>,
+    ) {
+        let seq = self.next_seq.fetch_add(1, Ordering::SeqCst);
+        let next = BackendStartupStatus {
+            seq,
+            phase,
+            message,
+        };
+        if let Ok(mut guard) = self.status.lock() {
+            *guard = next.clone();
+        }
+        crate::tray::update_tray_tooltip(app, &next);
+        let _ = app.emit("service-startup-state", &next);
+    }
+}
+
+struct InProgressGuard<'a>(&'a AtomicBool);
+
+impl Drop for InProgressGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowsServiceState {
+    NotInstalled,
+    Running,
+    StartPending,
+    StopPending,
+    Stopped,
+    Other(u32),
+}
+
+pub(crate) fn find_service_exe() -> Result<PathBuf, String> {
+    let current = std::env::current_exe().map_err(|e| e.to_string())?;
+    if let Some(dir) = current.parent() {
+        let sibling = dir.join(SERVICE_EXE_NAME);
+        if sibling.is_file() {
+            return Ok(sibling);
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    for profile in ["debug", "release"] {
+        let fallback = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("target")
+            .join(profile)
+            .join(SERVICE_EXE_NAME);
+        if fallback.is_file() {
+            return Ok(fallback);
+        }
+    }
+
+    Err("未找到 agentwall-service.exe，请先确保服务程序位于应用同目录".to_string())
+}
+
+pub(crate) fn run_elevated_service_action(action: ElevatedServiceAction) -> Result<(), String> {
+    let exe = find_service_exe()?;
+    let dir = exe
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    let verb: Vec<u16> = "runas\0".encode_utf16().collect();
+    let file: Vec<u16> = exe
+        .as_os_str()
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let params: Vec<u16> = action
+        .as_arg()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let workdir: Vec<u16> = dir
+        .as_os_str()
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let res = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            params.as_ptr(),
+            workdir.as_ptr(),
+            SW_HIDE,
+        )
+    };
+    let code = res as isize;
+    if code <= 32 {
+        if code == SE_ERR_ACCESSDENIED {
+            return Err(format!("已取消管理员提权或权限被拒绝 (code={code})"));
+        }
+        return Err(format!("UAC 提权启动失败 (ShellExecuteW={code})"));
+    }
+    Ok(())
+}
+
+fn query_windows_service_state() -> WindowsServiceState {
+    unsafe {
+        let scm = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
+        if scm.is_null() {
+            return WindowsServiceState::NotInstalled;
+        }
+        let service_name_w: Vec<u16> = SERVICE_NAME
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let svc = OpenServiceW(scm, service_name_w.as_ptr(), SERVICE_QUERY_STATUS);
+        if svc.is_null() {
+            CloseServiceHandle(scm);
+            return WindowsServiceState::NotInstalled;
+        }
+        let mut status: SERVICE_STATUS = std::mem::zeroed();
+        let ok = QueryServiceStatus(svc, &mut status);
+        CloseServiceHandle(svc);
+        CloseServiceHandle(scm);
+        if ok == 0 {
+            return WindowsServiceState::NotInstalled;
+        }
+        match status.dwCurrentState {
+            SERVICE_RUNNING => WindowsServiceState::Running,
+            SERVICE_START_PENDING => WindowsServiceState::StartPending,
+            SERVICE_STOP_PENDING => WindowsServiceState::StopPending,
+            SERVICE_STOPPED => WindowsServiceState::Stopped,
+            other => WindowsServiceState::Other(other),
+        }
+    }
+}
+
+fn is_service_process_alive() -> bool {
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+            return false;
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut found = false;
+        if Process32FirstW(snap, &mut entry) != 0 {
+            loop {
+                let len = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let exe_name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+                if exe_name.eq_ignore_ascii_case(SERVICE_EXE_NAME) {
+                    found = true;
+                    break;
+                }
+                if Process32NextW(snap, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snap);
+        found
+    }
+}
+
+/// Check whether the backend service is alive; if not, wait briefly for any
+/// concurrent startup or prompt for UAC elevation to start it automatically.
+pub async fn ensure_service_running(app: AppHandle) -> Result<(), String> {
+    let state = app.state::<ServiceBootstrapState>();
+    if state
+        .in_progress
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Ok(());
+    }
+    let _guard = InProgressGuard(&state.in_progress);
+
+    state.update_and_emit(&app, BackendStartupPhase::Checking, None);
+
+    // 1. Fast path: IPC pipe already responds
+    if ipc_client::ping().await {
+        state.update_and_emit(&app, BackendStartupPhase::Running, None);
+        return Ok(());
+    }
+
+    // 2. Grace wait if service/process is already starting up (avoid duplicate UAC)
+    let (svc_state, proc_alive) = match tokio::task::spawn_blocking(|| {
+        (query_windows_service_state(), is_service_process_alive())
+    })
+    .await
+    {
+        Ok(res) => res,
+        Err(e) => {
+            let msg = format!("探测后台服务状态失败: {e}");
+            state.update_and_emit(&app, BackendStartupPhase::Failed, Some(msg.clone()));
+            return Err(msg);
+        }
+    };
+
+    if matches!(
+        svc_state,
+        WindowsServiceState::Running | WindowsServiceState::StartPending
+    ) || proc_alive
+    {
+        state.update_and_emit(
+            &app,
+            BackendStartupPhase::Starting,
+            Some("检测到后台服务正在初始化，正在等待连接...".into()),
+        );
+        for _ in 0..12 {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            if ipc_client::ping().await {
+                state.update_and_emit(&app, BackendStartupPhase::Running, None);
+                return Ok(());
+            }
+        }
+    }
+
+    // Re-query Windows Service state after the grace wait before deciding whether to launch
+    let latest_svc_state = match tokio::task::spawn_blocking(query_windows_service_state).await {
+        Ok(res) => res,
+        Err(e) => {
+            let msg = format!("重新探测后台服务状态失败: {e}");
+            state.update_and_emit(&app, BackendStartupPhase::Failed, Some(msg.clone()));
+            return Err(msg);
+        }
+    };
+
+    if matches!(
+        latest_svc_state,
+        WindowsServiceState::Running | WindowsServiceState::StartPending
+    ) {
+        for _ in 0..10 {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            if ipc_client::ping().await {
+                state.update_and_emit(&app, BackendStartupPhase::Running, None);
+                return Ok(());
+            }
+        }
+        let msg = "检测到 Windows 服务正在运行但 IPC 未响应，请检查服务状态或重启服务".to_string();
+        state.update_and_emit(&app, BackendStartupPhase::Failed, Some(msg.clone()));
+        return Err(msg);
+    }
+
+    // 3. Not running -> request UAC elevation to launch either installed service or daemon
+    let action = if matches!(
+        latest_svc_state,
+        WindowsServiceState::Stopped | WindowsServiceState::StopPending
+    ) {
+        ElevatedServiceAction::StartService
+    } else {
+        ElevatedServiceAction::Daemon
+    };
+
+    state.update_and_emit(
+        &app,
+        BackendStartupPhase::Starting,
+        Some("未检测到后台服务，正在请求管理员权限启动...".into()),
+    );
+
+    let launch_res = match tokio::task::spawn_blocking(move || run_elevated_service_action(action))
+        .await
+    {
+        Ok(res) => res,
+        Err(e) => {
+            let msg = format!("执行提权启动任务失败: {e}");
+            state.update_and_emit(&app, BackendStartupPhase::Failed, Some(msg.clone()));
+            return Err(msg);
+        }
+    };
+
+    if let Err(err) = launch_res {
+        state.update_and_emit(&app, BackendStartupPhase::Failed, Some(err.clone()));
+        return Err(err);
+    }
+
+    // 4. Poll IPC until service finishes initializing
+    state.update_and_emit(
+        &app,
+        BackendStartupPhase::Starting,
+        Some("后台服务已启动，正在等待连接...".into()),
+    );
+
+    for _ in 0..26 {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        if ipc_client::ping().await {
+            state.update_and_emit(&app, BackendStartupPhase::Running, None);
+            return Ok(());
+        }
+    }
+
+    let timeout_msg = "后台服务已提权启动但暂未响应 IPC，请稍候或手动重试".to_string();
+    state.update_and_emit(
+        &app,
+        BackendStartupPhase::Failed,
+        Some(timeout_msg.clone()),
+    );
+    Err(timeout_msg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_status_serializes_as_expected() {
+        let status = BackendStartupStatus {
+            seq: 7,
+            phase: BackendStartupPhase::Starting,
+            message: Some("启动中".to_string()),
+        };
+        let json = serde_json::to_string(&status).unwrap();
+        assert_eq!(json, r#"{"seq":7,"phase":"starting","message":"启动中"}"#);
+    }
+
+    #[test]
+    fn elevated_service_action_maps_to_expected_args() {
+        assert_eq!(ElevatedServiceAction::Daemon.as_arg(), "daemon");
+        assert_eq!(ElevatedServiceAction::StartService.as_arg(), "start-service");
+        assert_eq!(
+            ElevatedServiceAction::InstallService.as_arg(),
+            "install-service"
+        );
+        assert_eq!(ElevatedServiceAction::UnlockAll.as_arg(), "unlock-all");
+    }
+
+    #[test]
+    fn read_only_service_and_process_probes_do_not_panic() {
+        let _ = query_windows_service_state();
+        let _ = is_service_process_alive();
+    }
+}

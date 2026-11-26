@@ -1,75 +1,19 @@
 mod ipc_client;
+mod service_bootstrap;
+mod single_instance;
+mod tray;
 
 use agentwall_common::{
     AppRule, ConnectionEvent, EngineStatus, IpcRequest, IpcResponse, ProxyHealthStatus,
     ProxyServerConfig,
 };
+use service_bootstrap::{BackendStartupStatus, ElevatedServiceAction, ServiceBootstrapState};
 use std::path::PathBuf;
+use tauri::Manager;
 use uuid::Uuid;
-use windows_sys::Win32::UI::Shell::ShellExecuteW;
-use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
 fn map_err<E: std::fmt::Display>(e: E) -> String {
     e.to_string()
-}
-
-fn find_service_exe() -> Result<PathBuf, String> {
-    let current = std::env::current_exe().map_err(map_err)?;
-    if let Some(dir) = current.parent() {
-        let sibling = dir.join("agentwall-service.exe");
-        if sibling.exists() {
-            return Ok(sibling);
-        }
-    }
-    for profile in ["release", "debug"] {
-        let fallback = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("target")
-            .join(profile)
-            .join("agentwall-service.exe");
-        if fallback.exists() {
-            return Ok(fallback);
-        }
-    }
-    Err("未找到 agentwall-service.exe，请先执行 cargo build --workspace".to_string())
-}
-
-fn run_elevated_service_cmd(args: &str) -> Result<(), String> {
-    let exe = find_service_exe()?;
-    let dir = exe
-        .parent()
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| PathBuf::from("."));
-
-    let verb: Vec<u16> = "runas\0".encode_utf16().collect();
-    let file: Vec<u16> = exe
-        .as_os_str()
-        .to_string_lossy()
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    let params: Vec<u16> = args.encode_utf16().chain(std::iter::once(0)).collect();
-    let workdir: Vec<u16> = dir
-        .as_os_str()
-        .to_string_lossy()
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-
-    let res = unsafe {
-        ShellExecuteW(
-            std::ptr::null_mut(),
-            verb.as_ptr(),
-            file.as_ptr(),
-            params.as_ptr(),
-            workdir.as_ptr(),
-            SW_HIDE,
-        )
-    };
-    if (res as isize) <= 32 {
-        return Err(format!("UAC 提权启动失败 (ShellExecuteW={})", res as isize));
-    }
-    Ok(())
 }
 
 #[tauri::command]
@@ -190,7 +134,11 @@ async fn emergency_unlock() -> Result<(), String> {
         };
     }
     // Service offline -> run elevated unlock-all directly via UAC
-    run_elevated_service_cmd("unlock-all")
+    tokio::task::spawn_blocking(|| {
+        service_bootstrap::run_elevated_service_action(ElevatedServiceAction::UnlockAll)
+    })
+    .await
+    .map_err(map_err)?
 }
 
 #[tauri::command]
@@ -257,20 +205,48 @@ fn resolve_preset_executable(preset: String) -> Option<String> {
 }
 
 #[tauri::command]
-fn start_daemon_elevated() -> Result<(), String> {
-    run_elevated_service_cmd("daemon")
+fn get_startup_state(state: tauri::State<'_, ServiceBootstrapState>) -> BackendStartupStatus {
+    state.snapshot()
 }
 
 #[tauri::command]
-fn install_service_elevated() -> Result<(), String> {
-    run_elevated_service_cmd("install-service")
+async fn start_daemon_elevated(app: tauri::AppHandle) -> Result<(), String> {
+    service_bootstrap::ensure_service_running(app).await
+}
+
+#[tauri::command]
+async fn install_service_elevated() -> Result<(), String> {
+    tokio::task::spawn_blocking(|| {
+        service_bootstrap::run_elevated_service_action(ElevatedServiceAction::InstallService)
+    })
+    .await
+    .map_err(map_err)?
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let Some(instance_guard) = single_instance::SingleInstanceGuard::try_acquire() else {
+        return;
+    };
+
     tauri::Builder::default()
+        .manage(instance_guard)
+        .manage(tray::AppLifecycleState::new())
+        .manage(ServiceBootstrapState::new())
+        .setup(|app| {
+            tray::setup_tray(app)?;
+            app.state::<single_instance::SingleInstanceGuard>()
+                .spawn_activation_listener(app.handle().clone());
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let _ = service_bootstrap::ensure_service_running(handle).await;
+            });
+            Ok(())
+        })
+        .on_window_event(tray::handle_window_event)
         .invoke_handler(tauri::generate_handler![
             get_status,
+            get_startup_state,
             get_recent_events,
             clear_events,
             set_engine_enabled,

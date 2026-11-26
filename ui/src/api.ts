@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   AppRule,
+  BackendStartupStatus,
   ConnectionEvent,
   EngineStatus,
   ProxyHealthStatus,
@@ -9,6 +10,7 @@ import type {
 
 export const api = {
   getStatus: () => invoke<EngineStatus>("get_status"),
+  getStartupState: () => invoke<BackendStartupStatus>("get_startup_state"),
   getRecentEvents: (sinceId: number, limit = 200) =>
     invoke<ConnectionEvent[]>("get_recent_events", { sinceId, limit }),
   clearEvents: () => invoke<void>("clear_events"),
