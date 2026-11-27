@@ -603,6 +603,12 @@ body {
   word-break: break-word;
 }
 
+.setting-hint-warn {
+  margin-top: 4px;
+  font-size: 11px;
+  color: var(--warn);
+}
+
 .row-control {
   display: flex;
   align-items: center;

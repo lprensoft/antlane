@@ -9,6 +9,7 @@ import type {
   ProxyServerConfig,
   ResolvedTheme,
   ThemeMode,
+  WindowsServiceState,
 } from "./types";
 
 export const api = {
@@ -32,7 +33,12 @@ export const api = {
   resolvePresetExecutable: (preset: string) =>
     invoke<string | null>("resolve_preset_executable", { preset }),
   startDaemonElevated: () => invoke<void>("start_daemon_elevated"),
-  installServiceElevated: () => invoke<void>("install_service_elevated"),
+  getWindowsServiceState: () =>
+    invoke<WindowsServiceState>("get_windows_service_state"),
+  installServiceElevated: () =>
+    invoke<WindowsServiceState>("install_service_elevated"),
+  uninstallServiceElevated: () =>
+    invoke<WindowsServiceState>("uninstall_service_elevated"),
   setWindowTheme: (mode: ThemeMode) => invoke<ResolvedTheme>("set_window_theme", { mode }),
   setAppLocale: (locale: Locale) => invoke<void>("set_app_locale", { locale }),
   getAppVersion: () => invoke<string>("get_app_version"),

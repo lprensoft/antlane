@@ -71,6 +71,13 @@ export interface EngineStatus {
 }
 
 export type BackendStartupPhase = "checking" | "starting" | "running" | "failed";
+export type WindowsServiceState =
+  | "not_installed"
+  | "running"
+  | "start_pending"
+  | "stop_pending"
+  | "stopped"
+  | "other";
 
 export interface BackendStartupStatus {
   seq: number;

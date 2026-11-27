@@ -3,6 +3,10 @@ name = "antlane-service"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "Antlane Background Proxy & Kill Switch Service"
+
+[build-dependencies]
+tauri-winres = "0.3"
 
 [dependencies]
 antlane-common = { path = "../antlane-common" }

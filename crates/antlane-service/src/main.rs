@@ -223,6 +223,47 @@ fn install_windows_service() -> Result<()> {
         ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE,
     )?;
 
+    if manager
+        .open_service(SERVICE_NAME, ServiceAccess::QUERY_STATUS)
+        .is_ok()
+    {
+        return start_windows_service();
+    }
+
+    // Best-effort graceful stop if a standalone `daemon` is currently holding the pipe / WinDivert
+    if let Ok(rt) = tokio::runtime::Runtime::new() {
+        let stopped = rt.block_on(async {
+            matches!(
+                tokio::time::timeout(
+                    Duration::from_millis(500),
+                    send_single_ipc_request(CONTROL_PIPE_NAME, &IpcRequest::Shutdown),
+                )
+                .await,
+                Ok(Ok(_))
+            )
+        });
+        if stopped {
+            // Wait until the daemon actually closes the Named Pipe and releases WinDivert/WFP
+            for _ in 0..20 {
+                std::thread::sleep(Duration::from_millis(150));
+                let still_alive = rt.block_on(async {
+                    matches!(
+                        tokio::time::timeout(
+                            Duration::from_millis(150),
+                            send_single_ipc_request(CONTROL_PIPE_NAME, &IpcRequest::Ping),
+                        )
+                        .await,
+                        Ok(Ok(_))
+                    )
+                });
+                if !still_alive {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+    }
+
     let service_info = ServiceInfo {
         name: OsString::from(SERVICE_NAME),
         display_name: OsString::from(SERVICE_DISPLAY_NAME),

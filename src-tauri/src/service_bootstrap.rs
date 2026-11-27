@@ -27,6 +27,7 @@ pub(crate) enum ElevatedServiceAction {
     Daemon,
     StartService,
     InstallService,
+    UninstallService,
     UnlockAll,
 }
 
@@ -36,6 +37,7 @@ impl ElevatedServiceAction {
             Self::Daemon => "daemon",
             Self::StartService => "start-service",
             Self::InstallService => "install-service",
+            Self::UninstallService => "uninstall-service",
             Self::UnlockAll => "unlock-all",
         }
     }
@@ -121,14 +123,15 @@ impl Drop for InProgressGuard<'_> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WindowsServiceState {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowsServiceState {
     NotInstalled,
     Running,
     StartPending,
     StopPending,
     Stopped,
-    Other(u32),
+    Other,
 }
 
 fn localized_missing_exe_msg(locale: AppLocale) -> String {
@@ -241,7 +244,7 @@ pub(crate) fn run_elevated_service_action_localized(
     run_elevated_service_action(action, locale).map_err(|(_, msg)| msg)
 }
 
-fn query_windows_service_state() -> WindowsServiceState {
+pub(crate) fn query_windows_service_state() -> WindowsServiceState {
     unsafe {
         let scm = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
         if scm.is_null() {
@@ -268,7 +271,7 @@ fn query_windows_service_state() -> WindowsServiceState {
             SERVICE_START_PENDING => WindowsServiceState::StartPending,
             SERVICE_STOP_PENDING => WindowsServiceState::StopPending,
             SERVICE_STOPPED => WindowsServiceState::Stopped,
-            other => WindowsServiceState::Other(other),
+            _ => WindowsServiceState::Other,
         }
     }
 }
@@ -486,6 +489,56 @@ pub async fn ensure_service_running(app: AppHandle) -> Result<(), String> {
     Err(timeout_msg)
 }
 
+pub(crate) async fn install_service_and_wait(app: AppHandle) -> Result<WindowsServiceState, String> {
+    let locale = app.state::<crate::tray::AppLifecycleState>().locale();
+    tokio::task::spawn_blocking(move || {
+        run_elevated_service_action_localized(ElevatedServiceAction::InstallService, locale)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    let mut latest = WindowsServiceState::NotInstalled;
+    for _ in 0..20 {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        latest = tokio::task::spawn_blocking(query_windows_service_state)
+            .await
+            .map_err(|e| e.to_string())?;
+        if latest == WindowsServiceState::Running && ipc_client::ping().await {
+            app.state::<ServiceBootstrapState>().update_and_emit(
+                &app,
+                BackendStartupPhase::Running,
+                None,
+                None,
+            );
+            return Ok(latest);
+        }
+    }
+    Ok(latest)
+}
+
+pub(crate) async fn uninstall_service_and_wait(
+    app: AppHandle,
+) -> Result<WindowsServiceState, String> {
+    let locale = app.state::<crate::tray::AppLifecycleState>().locale();
+    tokio::task::spawn_blocking(move || {
+        run_elevated_service_action_localized(ElevatedServiceAction::UninstallService, locale)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    let mut latest = WindowsServiceState::Other;
+    for _ in 0..20 {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        latest = tokio::task::spawn_blocking(query_windows_service_state)
+            .await
+            .map_err(|e| e.to_string())?;
+        if latest == WindowsServiceState::NotInstalled {
+            return Ok(latest);
+        }
+    }
+    Ok(latest)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -506,12 +559,32 @@ mod tests {
     }
 
     #[test]
+    fn windows_service_state_serializes_as_snake_case() {
+        assert_eq!(
+            serde_json::to_string(&WindowsServiceState::NotInstalled).unwrap(),
+            r#""not_installed""#
+        );
+        assert_eq!(
+            serde_json::to_string(&WindowsServiceState::Running).unwrap(),
+            r#""running""#
+        );
+        assert_eq!(
+            serde_json::to_string(&WindowsServiceState::Stopped).unwrap(),
+            r#""stopped""#
+        );
+    }
+
+    #[test]
     fn elevated_service_action_maps_to_expected_args() {
         assert_eq!(ElevatedServiceAction::Daemon.as_arg(), "daemon");
         assert_eq!(ElevatedServiceAction::StartService.as_arg(), "start-service");
         assert_eq!(
             ElevatedServiceAction::InstallService.as_arg(),
             "install-service"
+        );
+        assert_eq!(
+            ElevatedServiceAction::UninstallService.as_arg(),
+            "uninstall-service"
         );
         assert_eq!(ElevatedServiceAction::UnlockAll.as_arg(), "unlock-all");
     }

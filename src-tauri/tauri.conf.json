@@ -26,6 +26,9 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "publisher": "lprensoft",
+    "copyright": "Copyright (c) 2026 lprensoft",
+    "shortDescription": "Windows Per-App Transparent Proxy & Persistent Kernel Kill Switch",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

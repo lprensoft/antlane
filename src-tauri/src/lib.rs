@@ -9,7 +9,9 @@ use antlane_common::{
     AppRule, ConnectionEvent, EngineStatus, IpcRequest, IpcResponse, ProxyHealthStatus,
     ProxyServerConfig,
 };
-use service_bootstrap::{BackendStartupStatus, ElevatedServiceAction, ServiceBootstrapState};
+use service_bootstrap::{
+    BackendStartupStatus, ElevatedServiceAction, ServiceBootstrapState, WindowsServiceState,
+};
 use std::path::PathBuf;
 use tauri::Manager;
 use uuid::Uuid;
@@ -251,16 +253,20 @@ async fn start_daemon_elevated(app: tauri::AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn install_service_elevated(app: tauri::AppHandle) -> Result<(), String> {
-    let locale = app.state::<tray::AppLifecycleState>().locale();
-    tokio::task::spawn_blocking(move || {
-        service_bootstrap::run_elevated_service_action_localized(
-            ElevatedServiceAction::InstallService,
-            locale,
-        )
-    })
-    .await
-    .map_err(map_err)?
+async fn get_windows_service_state() -> Result<WindowsServiceState, String> {
+    tokio::task::spawn_blocking(service_bootstrap::query_windows_service_state)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn install_service_elevated(app: tauri::AppHandle) -> Result<WindowsServiceState, String> {
+    service_bootstrap::install_service_and_wait(app).await
+}
+
+#[tauri::command]
+async fn uninstall_service_elevated(app: tauri::AppHandle) -> Result<WindowsServiceState, String> {
+    service_bootstrap::uninstall_service_and_wait(app).await
 }
 
 #[tauri::command]
@@ -319,7 +325,9 @@ pub fn run() {
             get_exe_icon,
             resolve_preset_executable,
             start_daemon_elevated,
+            get_windows_service_state,
             install_service_elevated,
+            uninstall_service_elevated,
             set_window_theme,
             set_app_locale,
             get_app_version,

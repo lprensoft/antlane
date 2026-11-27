@@ -41,6 +41,7 @@ import type {
   ProxyServerConfig,
   RuleAction,
   ThemeMode,
+  WindowsServiceState,
 } from "./types";
 
 type NavPage = "rules" | "proxies" | "connections" | "settings";
@@ -72,6 +73,11 @@ export default function App() {
   const [appVersion, setAppVersion] = useState<string>("");
   const [autostartEnabled, setAutostartEnabled] = useState(false);
   const [autostartPending, setAutostartPending] = useState(false);
+  const [windowsServiceState, setWindowsServiceState] =
+    useState<WindowsServiceState | null>(null);
+  const [serviceOpPending, setServiceOpPending] = useState<
+    "install" | "uninstall" | null
+  >(null);
 
   // Rule form state
   const [showRuleForm, setShowRuleForm] = useState(false);
@@ -134,6 +140,10 @@ export default function App() {
   };
 
   const refreshStatus = async (force = false) => {
+    void api
+      .getWindowsServiceState()
+      .then(setWindowsServiceState)
+      .catch(() => {});
     if (!force && pendingRuleIdsRef.current.size > 0) {
       return;
     }
@@ -553,17 +563,41 @@ export default function App() {
   };
 
   const handleInstallService = async () => {
+    if (serviceOpPending) return;
     setErrorMsg(null);
+    setServiceOpPending("install");
     try {
-      await api.installServiceElevated();
-      await refreshStatus();
+      const nextState = await api.installServiceElevated();
+      setWindowsServiceState(nextState);
+      await refreshStatus(true);
     } catch (err) {
       setErrorMsg(String(err));
+    } finally {
+      setServiceOpPending(null);
+    }
+  };
+
+  const handleUninstallService = async () => {
+    if (serviceOpPending) return;
+    setErrorMsg(null);
+    setServiceOpPending("uninstall");
+    try {
+      const nextState = await api.uninstallServiceElevated();
+      setWindowsServiceState(nextState);
+      await refreshStatus(true);
+    } catch (err) {
+      setErrorMsg(String(err));
+    } finally {
+      setServiceOpPending(null);
     }
   };
 
   const isStartingService =
     startupState?.phase === "checking" || startupState?.phase === "starting";
+  const isWindowsServiceInstalled =
+    windowsServiceState !== null && windowsServiceState !== "not_installed";
+  const isWindowsServiceRunning =
+    windowsServiceState === "running" || windowsServiceState === "start_pending";
 
   const rules = status?.config.rules ?? [];
   const proxies = status?.config.proxies ?? [];
@@ -787,13 +821,18 @@ export default function App() {
                 >
                   {isStartingService ? t("banner.startingBtn") : t("banner.startNow")}
                 </button>
-                <button
-                  type="button"
-                  className="btn is-sm"
-                  onClick={handleInstallService}
-                >
-                  {t("banner.installService")}
-                </button>
+                {!isWindowsServiceInstalled && (
+                  <button
+                    type="button"
+                    className="btn is-sm"
+                    disabled={serviceOpPending !== null}
+                    onClick={handleInstallService}
+                  >
+                    {serviceOpPending === "install"
+                      ? t("settings.installingServiceBtn")
+                      : t("banner.installService")}
+                  </button>
+                )}
               </div>
             </div>
           )}
@@ -1724,7 +1763,16 @@ export default function App() {
                   icon={<MonitorIcon />}
                   iconTone={autostartEnabled ? "accent" : "neutral"}
                   title={t("settings.autostartTitle")}
-                  description={t("settings.autostartDesc")}
+                  description={
+                    <>
+                      <div>{t("settings.autostartDesc")}</div>
+                      {autostartEnabled && windowsServiceState === "not_installed" && (
+                        <div className="setting-hint-warn">
+                          {t("settings.autostartNoServiceHint")}
+                        </div>
+                      )}
+                    </>
+                  }
                   control={
                     <ToggleSwitch
                       checked={autostartEnabled}
@@ -1736,34 +1784,81 @@ export default function App() {
                 />
                 <SettingRow
                   icon={<ShieldIcon />}
-                  iconTone={serviceOffline ? "warn" : "accent"}
+                  iconTone={
+                    isWindowsServiceRunning
+                      ? "accent"
+                      : isWindowsServiceInstalled || !serviceOffline
+                        ? "info"
+                        : "warn"
+                  }
                   title={t("settings.daemonTitle")}
                   description={
-                    serviceOffline
-                      ? t("settings.daemonOfflineDesc")
-                      : t("settings.daemonOnlineDesc")
+                    isWindowsServiceRunning
+                      ? t("settings.serviceInstalledRunningDesc")
+                      : isWindowsServiceInstalled
+                        ? t("settings.serviceInstalledStoppedDesc")
+                        : !serviceOffline
+                          ? t("settings.serviceTempDaemonDesc")
+                          : t("settings.serviceNotInstalledOfflineDesc")
                   }
                   control={
                     <>
+                      <span
+                        className={`badge ${
+                          isWindowsServiceRunning
+                            ? "ok"
+                            : isWindowsServiceInstalled
+                              ? "warn"
+                              : !serviceOffline
+                                ? "proxy"
+                                : "neutral"
+                        }`}
+                      >
+                        {isWindowsServiceRunning
+                          ? t("settings.serviceBadgeRunning")
+                          : isWindowsServiceInstalled
+                            ? t("settings.serviceBadgeStopped")
+                            : !serviceOffline
+                              ? t("settings.serviceBadgeTempDaemon")
+                              : t("settings.serviceBadgeNotInstalled")}
+                      </span>
                       {serviceOffline && (
                         <button
                           type="button"
                           className="btn is-primary is-sm"
-                          disabled={isStartingService}
+                          disabled={isStartingService || serviceOpPending !== null}
                           onClick={handleStartDaemon}
                         >
                           {isStartingService
                             ? t("settings.startingBtn")
-                            : t("settings.startDaemonBtn")}
+                            : isWindowsServiceInstalled
+                              ? t("settings.startServiceBtn")
+                              : t("settings.startDaemonBtn")}
                         </button>
                       )}
-                      <button
-                        type="button"
-                        className="btn is-sm"
-                        onClick={handleInstallService}
-                      >
-                        {t("settings.installServiceBtn")}
-                      </button>
+                      {isWindowsServiceInstalled ? (
+                        <button
+                          type="button"
+                          className="btn is-sm"
+                          disabled={serviceOpPending !== null}
+                          onClick={handleUninstallService}
+                        >
+                          {serviceOpPending === "uninstall"
+                            ? t("settings.uninstallingServiceBtn")
+                            : t("settings.uninstallServiceBtn")}
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn is-sm"
+                          disabled={serviceOpPending !== null}
+                          onClick={handleInstallService}
+                        >
+                          {serviceOpPending === "install"
+                            ? t("settings.installingServiceBtn")
+                            : t("settings.installServiceBtn")}
+                        </button>
+                      )}
                     </>
                   }
                 />
