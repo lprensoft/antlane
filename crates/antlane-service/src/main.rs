@@ -1,10 +1,13 @@
 mod ipc_server;
+mod single_instance;
 
 use antlane_common::{IpcRequest, CONTROL_PIPE_NAME};
 use antlane_core::wfp::WfpManager;
 use antlane_core::AntlaneEngine;
 use anyhow::{anyhow, Result};
-use ipc_server::{run_ipc_server, send_single_ipc_request, ServiceIpcHandler};
+use ipc_server::{
+    create_pipe_server, send_single_ipc_request, serve_ipc_server, ServiceIpcHandler,
+};
 use std::ffi::OsString;
 use std::time::Duration;
 use tracing::{error, info};
@@ -90,8 +93,10 @@ fn init_logging() {
 }
 
 fn run_daemon_blocking() -> Result<()> {
+    let _instance_guard = single_instance::ServiceInstanceGuard::try_acquire()?;
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async {
+        let first_pipe = create_pipe_server(CONTROL_PIPE_NAME, true, true)?;
         let engine = AntlaneEngine::start(None).await?;
         let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
 
@@ -100,11 +105,19 @@ fn run_daemon_blocking() -> Result<()> {
             shutdown_tx: shutdown_tx.clone(),
         });
         let ipc_shutdown = shutdown_rx.clone();
+        let ipc_err_tx = shutdown_tx.clone();
         let ipc_task = tokio::spawn(async move {
-            if let Err(e) =
-                run_ipc_server(handler, CONTROL_PIPE_NAME.to_string(), true, ipc_shutdown).await
+            if let Err(e) = serve_ipc_server(
+                handler,
+                first_pipe,
+                CONTROL_PIPE_NAME.to_string(),
+                true,
+                ipc_shutdown,
+            )
+            .await
             {
                 error!("IPC server error: {}", e);
+                let _ = ipc_err_tx.send(true);
             }
         });
 
@@ -153,19 +166,47 @@ fn run_windows_service() -> Result<()> {
         process_id: None,
     })?;
 
+    let _instance_guard = match single_instance::ServiceInstanceGuard::try_acquire_with_retry(
+        15,
+        Duration::from_millis(200),
+    ) {
+        Ok(guard) => guard,
+        Err(e) => {
+            let _ = status_handle.set_service_status(ServiceStatus {
+                service_type: ServiceType::OWN_PROCESS,
+                current_state: ServiceState::Stopped,
+                controls_accepted: ServiceControlAccept::empty(),
+                exit_code: ServiceExitCode::Win32(1),
+                checkpoint: 0,
+                wait_hint: Duration::from_secs(0),
+                process_id: None,
+            });
+            return Err(e);
+        }
+    };
+
     let rt = tokio::runtime::Runtime::new()?;
     let result = rt.block_on(async {
+        let first_pipe = create_pipe_server(CONTROL_PIPE_NAME, true, true)?;
         let engine = AntlaneEngine::start(None).await?;
         let handler = std::sync::Arc::new(ServiceIpcHandler {
             engine: engine.clone(),
-            shutdown_tx: ipc_shutdown_tx,
+            shutdown_tx: ipc_shutdown_tx.clone(),
         });
         let ipc_shutdown = shutdown_rx.clone();
+        let ipc_err_tx = ipc_shutdown_tx;
         let ipc_task = tokio::spawn(async move {
-            if let Err(e) =
-                run_ipc_server(handler, CONTROL_PIPE_NAME.to_string(), true, ipc_shutdown).await
+            if let Err(e) = serve_ipc_server(
+                handler,
+                first_pipe,
+                CONTROL_PIPE_NAME.to_string(),
+                true,
+                ipc_shutdown,
+            )
+            .await
             {
                 error!("Service IPC server error: {}", e);
+                let _ = ipc_err_tx.send(true);
             }
         });
 

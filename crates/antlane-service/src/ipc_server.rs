@@ -207,13 +207,13 @@ pub fn create_pipe_server(
     Ok(server)
 }
 
-pub async fn run_ipc_server<H: RequestHandler>(
+pub async fn serve_ipc_server<H: RequestHandler>(
     handler: Arc<H>,
+    mut server: NamedPipeServer,
     pipe_name: String,
     use_sddl: bool,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
-    let mut server = create_pipe_server(&pipe_name, use_sddl, true)?;
     info!("Named Pipe IPC listening on {}", pipe_name);
 
     loop {
@@ -232,7 +232,7 @@ pub async fn run_ipc_server<H: RequestHandler>(
                             Ok(s) => s,
                             Err(e) => {
                                 error!("Failed creating next pipe instance: {}", e);
-                                break;
+                                return Err(e);
                             }
                         };
                         let h = Arc::clone(&handler);
@@ -250,6 +250,17 @@ pub async fn run_ipc_server<H: RequestHandler>(
         }
     }
     Ok(())
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub async fn run_ipc_server<H: RequestHandler>(
+    handler: Arc<H>,
+    pipe_name: String,
+    use_sddl: bool,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) -> Result<()> {
+    let server = create_pipe_server(&pipe_name, use_sddl, true)?;
+    serve_ipc_server(handler, server, pipe_name, use_sddl, shutdown_rx).await
 }
 
 async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
