@@ -1,4 +1,4 @@
-use agentwall_common::{IpcRequest, IpcResponse, CONTROL_PIPE_NAME};
+use antlane_common::{IpcRequest, IpcResponse, CONTROL_PIPE_NAME};
 use anyhow::{anyhow, Result};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};

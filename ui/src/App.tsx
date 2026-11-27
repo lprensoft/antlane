@@ -69,6 +69,9 @@ export default function App() {
   const [events, setEvents] = useState<ConnectionEvent[]>([]);
   const [lastEventId, setLastEventId] = useState(0);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [appVersion, setAppVersion] = useState<string>("");
+  const [autostartEnabled, setAutostartEnabled] = useState(false);
+  const [autostartPending, setAutostartPending] = useState(false);
 
   // Rule form state
   const [showRuleForm, setShowRuleForm] = useState(false);
@@ -168,6 +171,8 @@ export default function App() {
   };
 
   useEffect(() => {
+    api.getAppVersion().then(setAppVersion).catch(() => {});
+    api.getAutostartEnabled().then(setAutostartEnabled).catch(() => {});
     void refreshStatus();
     const timer = setInterval(() => {
       void refreshStatus();
@@ -283,6 +288,20 @@ export default function App() {
       await refreshStatus();
     } catch (e) {
       setErrorMsg(String(e));
+    }
+  };
+
+  const handleToggleAutostart = async () => {
+    if (autostartPending) return;
+    setErrorMsg(null);
+    setAutostartPending(true);
+    try {
+      const next = await api.setAutostartEnabled(!autostartEnabled);
+      setAutostartEnabled(next);
+    } catch (e) {
+      setErrorMsg(String(e));
+    } finally {
+      setAutostartPending(false);
     }
   };
 
@@ -598,10 +617,13 @@ export default function App() {
       <aside className="sidebar">
         <div className="sidebar-brand">
           <div className="brand-badge">
-            <img src="/app-icon.png" alt="AgentWall" className="brand-badge-img" />
+            <img src="/app-icon.png" alt="Antlane" className="brand-badge-img" />
           </div>
           <div className="brand-meta">
-            <div className="brand-title">AgentWall</div>
+            <div className="brand-title-row">
+              <div className="brand-title">Antlane</div>
+              {appVersion && <span className="brand-version">v{appVersion}</span>}
+            </div>
             <div className="brand-subtitle">
               <span className={`status-dot ${statusDotClass}`} />
               <span>{statusSummaryText}</span>
@@ -1695,6 +1717,20 @@ export default function App() {
                       disabled={serviceOffline || !status}
                       onChange={() => handleToggleEngine()}
                       ariaLabel={t("settings.masterSwitchAria")}
+                    />
+                  }
+                />
+                <SettingRow
+                  icon={<MonitorIcon />}
+                  iconTone={autostartEnabled ? "accent" : "neutral"}
+                  title={t("settings.autostartTitle")}
+                  description={t("settings.autostartDesc")}
+                  control={
+                    <ToggleSwitch
+                      checked={autostartEnabled}
+                      disabled={autostartPending}
+                      onChange={() => handleToggleAutostart()}
+                      ariaLabel={t("settings.autostartAria")}
                     />
                   }
                 />

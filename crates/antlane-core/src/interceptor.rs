@@ -9,7 +9,7 @@ use crate::windivert_ffi::{
     WINDIVERT_LAYER_SOCKET, WINDIVERT_MTU_MAX, WINDIVERT_PARAM_QUEUE_LENGTH,
     WINDIVERT_PARAM_QUEUE_SIZE, WINDIVERT_PARAM_QUEUE_TIME,
 };
-use agentwall_common::{
+use antlane_common::{
     AppConfig, ConnectionEvent, ProxyHealthStatus, ProxyProtocol, ProxyServerConfig, RuleAction,
 };
 use anyhow::{anyhow, Result};
@@ -230,7 +230,7 @@ impl WinDivertInterceptor {
         let s_state = Arc::clone(&state);
         let s_running = Arc::clone(&running);
         let socket_thread = std::thread::Builder::new()
-            .name("agentwall-wd-socket".into())
+            .name("antlane-wd-socket".into())
             .spawn(move || {
                 run_socket_loop(s_handle, s_state, s_running);
             })?;
@@ -241,7 +241,7 @@ impl WinDivertInterceptor {
         let n_running = Arc::clone(&running);
         let n_rt = rt_handle.clone();
         let network_thread = std::thread::Builder::new()
-            .name("agentwall-wd-network".into())
+            .name("antlane-wd-network".into())
             .spawn(move || {
                 run_network_loop(
                     n_api,

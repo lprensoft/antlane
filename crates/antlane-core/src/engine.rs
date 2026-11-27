@@ -4,7 +4,7 @@ use crate::process_tree::ProcessTreeTracker;
 use crate::proxy_client::probe_proxy;
 use crate::wfp::WfpManager;
 use crate::windivert_ffi::WinDivertApi;
-use agentwall_common::{
+use antlane_common::{
     AppConfig, AppRule, ConnectionEvent, DiagnosticsSnapshot, EngineStatus, MatchMode,
     ProxyHealthStatus, ProxyServerConfig, RuleAction,
 };
@@ -73,7 +73,7 @@ impl EventSink for RingEventSink {
     }
 }
 
-pub struct AgentWallEngine {
+pub struct AntlaneEngine {
     config_path: PathBuf,
     state: Arc<SharedInterceptorState>,
     events: Arc<RingEventSink>,
@@ -86,13 +86,13 @@ pub struct AgentWallEngine {
     bg_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
-impl AgentWallEngine {
+impl AntlaneEngine {
     pub fn default_config_path() -> PathBuf {
         if let Ok(program_data) = std::env::var("ProgramData") {
-            let p = PathBuf::from(program_data).join("AgentWall").join("config.json");
+            let p = PathBuf::from(program_data).join("Antlane").join("config.json");
             return p;
         }
-        PathBuf::from("config").join("agentwall.json")
+        PathBuf::from("config").join("antlane.json")
     }
 
     pub async fn start(config_path: Option<PathBuf>) -> Result<Arc<Self>> {
@@ -512,8 +512,8 @@ impl AgentWallEngine {
 
 fn validate_rule_target(mode: MatchMode, norm_pattern: &str) -> Result<()> {
     const PROTECTED_PROCS: &[&str] = &[
-        "agentwall-service.exe",
-        "agentwall-gui.exe",
+        "antlane-service.exe",
+        "antlane.exe",
         "svchost.exe",
         "lsass.exe",
         "services.exe",
@@ -816,7 +816,7 @@ fn base64_decode(input: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agentwall_common::ProxyProtocol;
+    use antlane_common::ProxyProtocol;
 
     #[test]
     fn dpapi_encrypt_decrypt_roundtrip() {
@@ -855,14 +855,15 @@ mod tests {
 
     #[test]
     fn validate_rule_target_rejects_self_and_system_dirs() {
-        assert!(validate_rule_target(MatchMode::ProcessName, "agentwall-service.exe").is_err());
+        assert!(validate_rule_target(MatchMode::ProcessName, "antlane-service.exe").is_err());
+        assert!(validate_rule_target(MatchMode::ProcessName, "antlane.exe").is_err());
         assert!(validate_rule_target(MatchMode::DirectoryPrefix, "c:\\windows\\system32\\").is_err());
         assert!(validate_rule_target(MatchMode::ProcessName, "curl.exe").is_ok());
     }
 
     #[test]
     fn sddl_descriptor_parses_cleanly() {
-        let temp_dir = std::env::temp_dir().join(format!("agentwall_acl_test_{}", std::process::id()));
+        let temp_dir = std::env::temp_dir().join(format!("antlane_acl_test_{}", std::process::id()));
         std::fs::create_dir_all(&temp_dir).unwrap();
         let test_file = temp_dir.join("acl_check.json");
         std::fs::write(&test_file, b"{}").unwrap();

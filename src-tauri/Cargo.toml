@@ -1,5 +1,5 @@
 [package]
-name = "agentwall-gui"
+name = "antlane"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,7 +8,7 @@ license.workspace = true
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-agentwall-common = { path = "../crates/agentwall-common" }
+antlane-common = { path = "../crates/antlane-common" }
 anyhow.workspace = true
 base64 = "0.23"
 png = "0.18"

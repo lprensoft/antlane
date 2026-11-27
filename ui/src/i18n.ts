@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { api } from "./api";
 import type { Locale } from "./types";
 
-export const LOCALE_STORAGE_KEY = "agentwall.locale";
+export const LOCALE_STORAGE_KEY = "antlane.locale";
 
 export function detectSystemLocale(rawTag?: string | null): Locale {
   const tag = (
@@ -31,7 +31,9 @@ export function detectSystemLocale(rawTag?: string | null): Locale {
 
 export function getInitialLocale(): Locale {
   try {
-    const raw = localStorage.getItem(LOCALE_STORAGE_KEY);
+    const raw =
+      localStorage.getItem(LOCALE_STORAGE_KEY) ??
+      localStorage.getItem("agentwall.locale");
     if (raw === "zh-CN" || raw === "zh-TW" || raw === "en") {
       return raw;
     }
@@ -42,7 +44,7 @@ export function getInitialLocale(): Locale {
 }
 
 const zhCN = {
-  "app.windowTitle": "AgentWall",
+  "app.windowTitle": "Antlane",
   "sidebar.navAria": "主导航",
   "sidebar.groupWorkspace": "工作区",
   "sidebar.groupSystem": "系统",
@@ -83,7 +85,7 @@ const zhCN = {
   "banner.errorTitle": "操作提示",
   "startupErr.uac_cancelled": "已取消管理员提权或权限被拒绝",
   "startupErr.uac_failed": "UAC 提权启动失败",
-  "startupErr.service_exe_missing": "未在应用目录找到 agentwall-service.exe",
+  "startupErr.service_exe_missing": "未在应用目录找到 antlane-service.exe",
   "startupErr.service_ipc_unresponsive": "Windows 服务正在运行但 IPC 未响应，请检查或重启服务",
   "startupErr.startup_ipc_timeout": "后台服务已提权启动但暂未响应 IPC，请稍候或手动重试",
   "common.close": "关闭",
@@ -222,6 +224,9 @@ const zhCN = {
   "settings.masterSwitchTitle": "透明代理总开关",
   "settings.masterSwitchDesc": "开启后按规则透明代理或拦截受控应用流量；暂停期间已配置的 WFP 网络锁仍保持阻断直连。",
   "settings.masterSwitchAria": "透明代理总开关",
+  "settings.autostartTitle": "开机自动启动",
+  "settings.autostartDesc": "登录 Windows 时自动启动 Antlane 并静默驻留系统托盘。",
+  "settings.autostartAria": "切换开机自动启动",
   "settings.daemonTitle": "后台守护引擎",
   "settings.daemonOfflineDesc": "当前未连接到后台服务，需管理员或 LocalSystem 权限加载内核驱动。",
   "settings.daemonOnlineDesc": "后台服务已通过 Named Pipe IPC 正常连接并持续运行。",
@@ -229,7 +234,7 @@ const zhCN = {
   "settings.startDaemonBtn": "提权启动守护引擎",
   "settings.installServiceBtn": "安装为开机自启服务",
   "settings.unlockTitle": "紧急解除所有网络锁",
-  "settings.unlockDesc": "立即清除全部 AgentWall WFP 持久拦截规则，用于异常情况快速恢复受控应用联网。",
+  "settings.unlockDesc": "立即清除全部 Antlane WFP 持久拦截规则，用于异常情况快速恢复受控应用联网。",
   "settings.unlockBtn": "紧急解除网络锁",
   "settings.diagGroup": "内核驱动与诊断状态",
   "settings.windivertTitle": "WinDivert 驱动状态",
@@ -246,7 +251,7 @@ const zhCN = {
 export type TranslationKey = keyof typeof zhCN;
 
 const zhTW: Record<TranslationKey, string> = {
-  "app.windowTitle": "AgentWall",
+  "app.windowTitle": "Antlane",
   "sidebar.navAria": "主導覽",
   "sidebar.groupWorkspace": "工作區",
   "sidebar.groupSystem": "系統",
@@ -287,7 +292,7 @@ const zhTW: Record<TranslationKey, string> = {
   "banner.errorTitle": "操作提示",
   "startupErr.uac_cancelled": "已取消系統管理員權限驗證或存取遭拒",
   "startupErr.uac_failed": "UAC 權限提升啟動失敗",
-  "startupErr.service_exe_missing": "在應用程式資料夾中找不到 agentwall-service.exe",
+  "startupErr.service_exe_missing": "在應用程式資料夾中找不到 antlane-service.exe",
   "startupErr.service_ipc_unresponsive": "Windows 服務正在運作但 IPC 未回應，請檢查或重新啟動服務",
   "startupErr.startup_ipc_timeout": "背景服務已啟動但暫時未回應 IPC，請稍候或手動重試",
   "common.close": "關閉",
@@ -426,6 +431,9 @@ const zhTW: Record<TranslationKey, string> = {
   "settings.masterSwitchTitle": "透明代理總開關",
   "settings.masterSwitchDesc": "開啟後依規則代理或封鎖受控應用程式流量；暫停期間已設定的 WFP 網路鎖仍會阻斷直連。",
   "settings.masterSwitchAria": "透明代理總開關",
+  "settings.autostartTitle": "開機自動啟動",
+  "settings.autostartDesc": "登入 Windows 時自動啟動 Antlane 並靜默常駐於系統匣。",
+  "settings.autostartAria": "切換開機自動啟動",
   "settings.daemonTitle": "背景服務",
   "settings.daemonOfflineDesc": "目前未連線至背景服務，需系統管理員或 LocalSystem 權限才能載入核心驅動程式。",
   "settings.daemonOnlineDesc": "背景服務已透過 Named Pipe IPC 連線並運作中。",
@@ -433,7 +441,7 @@ const zhTW: Record<TranslationKey, string> = {
   "settings.startDaemonBtn": "以管理員權限啟動服務",
   "settings.installServiceBtn": "安裝為 Windows 服務",
   "settings.unlockTitle": "緊急解除所有網路鎖",
-  "settings.unlockDesc": "立即清除所有 AgentWall WFP 常駐封鎖規則，於異常時快速恢復受控應用程式的網路連線。",
+  "settings.unlockDesc": "立即清除所有 Antlane WFP 常駐封鎖規則，於異常時快速恢復受控應用程式的網路連線。",
   "settings.unlockBtn": "緊急解除網路鎖",
   "settings.diagGroup": "核心驅動與診斷狀態",
   "settings.windivertTitle": "WinDivert 驅動程式狀態",
@@ -448,7 +456,7 @@ const zhTW: Record<TranslationKey, string> = {
 };
 
 const en: Record<TranslationKey, string> = {
-  "app.windowTitle": "AgentWall",
+  "app.windowTitle": "Antlane",
   "sidebar.navAria": "Main navigation",
   "sidebar.groupWorkspace": "Workspace",
   "sidebar.groupSystem": "System",
@@ -489,7 +497,7 @@ const en: Record<TranslationKey, string> = {
   "banner.errorTitle": "Notice",
   "startupErr.uac_cancelled": "Administrator elevation was cancelled or denied",
   "startupErr.uac_failed": "UAC elevation failed",
-  "startupErr.service_exe_missing": "agentwall-service.exe was not found in the application directory",
+  "startupErr.service_exe_missing": "antlane-service.exe was not found in the application directory",
   "startupErr.service_ipc_unresponsive": "Windows service is running, but IPC did not respond",
   "startupErr.startup_ipc_timeout": "Background service launched, but IPC did not respond in time",
   "common.close": "Dismiss",
@@ -628,6 +636,9 @@ const en: Record<TranslationKey, string> = {
   "settings.masterSwitchTitle": "Proxy Engine Master Switch",
   "settings.masterSwitchDesc": "Route or block controlled app traffic by rules. Configured WFP Kill Switch rules stay armed while paused.",
   "settings.masterSwitchAria": "Proxy engine master switch",
+  "settings.autostartTitle": "Launch at Startup",
+  "settings.autostartDesc": "Automatically start Antlane in the system tray when you sign in to Windows.",
+  "settings.autostartAria": "Toggle launch at startup",
   "settings.daemonTitle": "Background Service",
   "settings.daemonOfflineDesc": "Disconnected from background service. Administrator or LocalSystem privileges are required for WinDivert and WFP.",
   "settings.daemonOnlineDesc": "Connected to background service via Named Pipe IPC.",
@@ -635,7 +646,7 @@ const en: Record<TranslationKey, string> = {
   "settings.startDaemonBtn": "Start Service",
   "settings.installServiceBtn": "Install Windows Service",
   "settings.unlockTitle": "Emergency Unlock All Kill Switches",
-  "settings.unlockDesc": "Immediately remove all persistent AgentWall WFP block filters to restore app connectivity.",
+  "settings.unlockDesc": "Immediately remove all persistent Antlane WFP block filters to restore app connectivity.",
   "settings.unlockBtn": "Emergency Unlock",
   "settings.diagGroup": "Kernel Driver & Diagnostics",
   "settings.windivertTitle": "WinDivert Driver",

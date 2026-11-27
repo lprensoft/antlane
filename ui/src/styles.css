@@ -163,11 +163,36 @@ body {
   min-width: 0;
 }
 
+.brand-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
 .brand-title {
   font-size: 14px;
   font-weight: 600;
   color: var(--text);
   letter-spacing: -0.01em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.brand-version {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.4;
+  font-family: ui-monospace, "Cascadia Mono", "Consolas", monospace;
+  color: var(--muted);
+  background: var(--icon-badge-bg);
+  border: 1px solid var(--border);
+  flex-shrink: 0;
 }
 
 .brand-subtitle {

@@ -8,8 +8,8 @@ use windows_sys::Win32::System::Threading::{
     INFINITE,
 };
 
-const MUTEX_NAME: &str = r"Local\AgentWallGuiSingleInstance";
-const EVENT_NAME: &str = r"Local\AgentWallGuiShowWindow";
+const MUTEX_NAME: &str = r"Local\AntlaneGuiSingleInstance";
+const EVENT_NAME: &str = r"Local\AntlaneGuiShowWindow";
 
 pub struct SingleInstanceGuard {
     mutex_raw: isize,
@@ -119,8 +119,8 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let mutex_name = format!(r"Local\AgentWallTestMutex_{}_{}", std::process::id(), nonce);
-        let event_name = format!(r"Local\AgentWallTestEvent_{}_{}", std::process::id(), nonce);
+        let mutex_name = format!(r"Local\AntlaneTestMutex_{}_{}", std::process::id(), nonce);
+        let event_name = format!(r"Local\AntlaneTestEvent_{}_{}", std::process::id(), nonce);
 
         let guard1 = SingleInstanceGuard::try_acquire_with_names(&mutex_name, &event_name)
             .expect("first acquire should succeed");

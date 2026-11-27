@@ -18,8 +18,8 @@ use windows_sys::Win32::System::Services::{
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
-const SERVICE_NAME: &str = "AgentWallService";
-const SERVICE_EXE_NAME: &str = "agentwall-service.exe";
+const SERVICE_NAME: &str = "AntlaneService";
+const SERVICE_EXE_NAME: &str = "antlane-service.exe";
 const SE_ERR_ACCESSDENIED: isize = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -134,13 +134,13 @@ enum WindowsServiceState {
 fn localized_missing_exe_msg(locale: AppLocale) -> String {
     match locale {
         AppLocale::ZhCn => {
-            "未找到 agentwall-service.exe，请先确保服务程序位于应用同目录".to_string()
+            "未找到 antlane-service.exe，请先确保服务程序位于应用同目录".to_string()
         }
         AppLocale::ZhTw => {
-            "找不到 agentwall-service.exe，請確認服務執行檔位於應用程式相同資料夾".to_string()
+            "找不到 antlane-service.exe，請確認服務執行檔位於應用程式相同資料夾".to_string()
         }
         AppLocale::En => {
-            "agentwall-service.exe was not found in the application directory.".to_string()
+            "antlane-service.exe was not found in the application directory.".to_string()
         }
     }
 }

@@ -1,10 +1,11 @@
+mod autostart;
 mod exe_icon;
 mod ipc_client;
 mod service_bootstrap;
 mod single_instance;
 mod tray;
 
-use agentwall_common::{
+use antlane_common::{
     AppRule, ConnectionEvent, EngineStatus, IpcRequest, IpcResponse, ProxyHealthStatus,
     ProxyServerConfig,
 };
@@ -262,6 +263,21 @@ async fn install_service_elevated(app: tauri::AppHandle) -> Result<(), String> {
     .map_err(map_err)?
 }
 
+#[tauri::command]
+fn get_app_version(app: tauri::AppHandle) -> String {
+    app.package_info().version.to_string()
+}
+
+#[tauri::command]
+fn get_autostart_enabled() -> Result<bool, String> {
+    autostart::is_autostart_enabled()
+}
+
+#[tauri::command]
+fn set_autostart_enabled(enabled: bool) -> Result<bool, String> {
+    autostart::set_autostart_enabled(enabled)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let Some(instance_guard) = single_instance::SingleInstanceGuard::try_acquire() else {
@@ -274,6 +290,9 @@ pub fn run() {
         .manage(ServiceBootstrapState::new())
         .setup(|app| {
             tray::setup_tray(app)?;
+            if !autostart::is_launched_with_autostart() {
+                tray::show_main_window(app.handle());
+            }
             app.state::<single_instance::SingleInstanceGuard>()
                 .spawn_activation_listener(app.handle().clone());
             let handle = app.handle().clone();
@@ -303,6 +322,9 @@ pub fn run() {
             install_service_elevated,
             set_window_theme,
             set_app_locale,
+            get_app_version,
+            get_autostart_enabled,
+            set_autostart_enabled,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

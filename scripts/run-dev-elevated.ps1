@@ -6,14 +6,14 @@ param(
 $ErrorActionPreference = "Stop"
 $RootDir = Split-Path -Parent $PSScriptRoot
 
-$TargetDir = if (-not $DebugBuild -and (Test-Path (Join-Path $RootDir "target\release\agentwall-service.exe"))) {
+$TargetDir = if (-not $DebugBuild -and (Test-Path (Join-Path $RootDir "target\release\antlane-service.exe"))) {
     Join-Path $RootDir "target\release"
 } else {
     Join-Path $RootDir "target\debug"
 }
 
-$ServiceExe = Join-Path $TargetDir "agentwall-service.exe"
-$GuiExe = Join-Path $TargetDir "agentwall-gui.exe"
+$ServiceExe = Join-Path $TargetDir "antlane-service.exe"
+$GuiExe = Join-Path $TargetDir "antlane.exe"
 
 if (-not (Test-Path $ServiceExe)) {
     throw "Build workspace first: cargo build --workspace --release"

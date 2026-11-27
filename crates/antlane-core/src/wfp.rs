@@ -1,4 +1,4 @@
-use agentwall_common::{AppConfig, AppRule, MatchMode, ProxyHealthStatus, RuleAction};
+use antlane_common::{AppConfig, AppRule, MatchMode, ProxyHealthStatus, RuleAction};
 use anyhow::{anyhow, Result};
 use std::collections::HashSet;
 use std::ffi::c_void;
@@ -32,16 +32,16 @@ const WEIGHT_PERSISTENT_KILL_SWITCH: u8 = 1;
 const WEIGHT_DYNAMIC_PROXY_PERMIT: u8 = 10;
 const WEIGHT_SELF_EXEMPTION: u8 = 15;
 
-// Deterministic GUIDs for AgentWall WFP provider & sublayer
-const AGENTWALL_WFP_PROVIDER_GUID: GUID = GUID {
-    data1: 0xA8E7_9101,
+// Deterministic GUIDs for Antlane WFP provider & sublayer
+const ANTLANE_WFP_PROVIDER_GUID: GUID = GUID {
+    data1: 0xA91A_9101,
     data2: 0x4C2A,
     data3: 0x4F90,
     data4: [0x9B, 0x11, 0x7A, 0x44, 0x20, 0x26, 0xAA, 0x01],
 };
 
-const AGENTWALL_WFP_SUBLAYER_GUID: GUID = GUID {
-    data1: 0xA8E7_9102,
+const ANTLANE_WFP_SUBLAYER_GUID: GUID = GUID {
+    data1: 0xA91A_9102,
     data2: 0x4C2A,
     data3: 0x4F90,
     data4: [0x9B, 0x11, 0x7A, 0x44, 0x20, 0x26, 0xAA, 0x02],
@@ -171,12 +171,12 @@ impl WfpManager {
             }
             self.self_filter_ids.clear();
 
-            // Allow AgentWall service itself to connect outbound (v4 & v6) to upstream proxies
+            // Allow Antlane service itself to connect outbound (v4 & v6) to upstream proxies
             for layer in [FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6] {
                 let id = add_app_filter(
                     self.dynamic_engine.0,
                     &layer,
-                    "AgentWall Self Outbound",
+                    "Antlane Self Outbound",
                     FWP_ACTION_PERMIT,
                     0,
                     WEIGHT_SELF_EXEMPTION,
@@ -191,7 +191,7 @@ impl WfpManager {
             let id = add_app_filter(
                 self.dynamic_engine.0,
                 &FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
-                "AgentWall Relay RecvAccept",
+                "Antlane Relay RecvAccept",
                 FWP_ACTION_PERMIT,
                 0,
                 WEIGHT_SELF_EXEMPTION,
@@ -236,7 +236,7 @@ impl WfpManager {
                 };
                 for layer in [FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6] {
                     // Try PERSISTENT | BOOTTIME first if supported, otherwise PERSISTENT.
-                    let name = format!("AgentWall KillSwitch ({})", path.display());
+                    let name = format!("Antlane KillSwitch ({})", path.display());
                     match add_app_filter(
                         self.persistent_engine.0,
                         &layer,
@@ -335,7 +335,7 @@ impl WfpManager {
                     continue;
                 };
                 // Permit IPv4 so WinDivert SOCKET/NETWORK layer can transparently proxy it.
-                let name = format!("AgentWall Dynamic Permit ({})", path.display());
+                let name = format!("Antlane Dynamic Permit ({})", path.display());
                 let id_v4 = add_app_filter(
                     self.dynamic_engine.0,
                     &FWPM_LAYER_ALE_AUTH_CONNECT_V4,
@@ -396,11 +396,11 @@ impl WfpManager {
         let res = (|| {
             let deleted = delete_filters_in_sublayer(engine.0, None)?;
             unsafe {
-                let sub_status = FwpmSubLayerDeleteByKey0(engine.0, &AGENTWALL_WFP_SUBLAYER_GUID);
+                let sub_status = FwpmSubLayerDeleteByKey0(engine.0, &ANTLANE_WFP_SUBLAYER_GUID);
                 if sub_status != ERROR_SUCCESS && sub_status != FWP_E_SUBLAYER_NOT_FOUND {
                     warn!("FwpmSubLayerDeleteByKey0 returned 0x{:08x}", sub_status);
                 }
-                let prov_status = FwpmProviderDeleteByKey0(engine.0, &AGENTWALL_WFP_PROVIDER_GUID);
+                let prov_status = FwpmProviderDeleteByKey0(engine.0, &ANTLANE_WFP_PROVIDER_GUID);
                 if prov_status != ERROR_SUCCESS && prov_status != FWP_E_PROVIDER_NOT_FOUND {
                     warn!("FwpmProviderDeleteByKey0 returned 0x{:08x}", prov_status);
                 }
@@ -430,9 +430,9 @@ impl WfpManager {
 fn open_engine(dynamic: bool) -> Result<WfpEngineHandle> {
     let mut session: FWPM_SESSION0 = unsafe { std::mem::zeroed() };
     let mut name_w = wide_literal(if dynamic {
-        "AgentWall Dynamic Session"
+        "Antlane Dynamic Session"
     } else {
-        "AgentWall Persistent Session"
+        "Antlane Persistent Session"
     });
     session.displayData.name = name_w.as_mut_ptr();
     if dynamic {
@@ -466,10 +466,10 @@ fn ensure_provider_and_sublayer(engine: *mut c_void) -> Result<()> {
     }
 
     let res: Result<()> = (|| {
-        let mut prov_name = wide_literal("AgentWall Kill Switch Provider");
-        let mut prov_desc = wide_literal("Persistent per-app firewall provider for AgentWall");
+        let mut prov_name = wide_literal("Antlane Kill Switch Provider");
+        let mut prov_desc = wide_literal("Persistent per-app firewall provider for Antlane");
         let mut provider: FWPM_PROVIDER0 = unsafe { std::mem::zeroed() };
-        provider.providerKey = AGENTWALL_WFP_PROVIDER_GUID;
+        provider.providerKey = ANTLANE_WFP_PROVIDER_GUID;
         provider.displayData = FWPM_DISPLAY_DATA0 {
             name: prov_name.as_mut_ptr(),
             description: prov_desc.as_mut_ptr(),
@@ -481,16 +481,16 @@ fn ensure_provider_and_sublayer(engine: *mut c_void) -> Result<()> {
             return Err(anyhow!("FwpmProviderAdd0 failed: 0x{:08x}", p_res));
         }
 
-        let mut sub_name = wide_literal("AgentWall Kill Switch SubLayer");
-        let mut sub_desc = wide_literal("High-priority sublayer for AgentWall Kill Switch");
+        let mut sub_name = wide_literal("Antlane Kill Switch SubLayer");
+        let mut sub_desc = wide_literal("High-priority sublayer for Antlane Kill Switch");
         let mut sublayer: FWPM_SUBLAYER0 = unsafe { std::mem::zeroed() };
-        sublayer.subLayerKey = AGENTWALL_WFP_SUBLAYER_GUID;
+        sublayer.subLayerKey = ANTLANE_WFP_SUBLAYER_GUID;
         sublayer.displayData = FWPM_DISPLAY_DATA0 {
             name: sub_name.as_mut_ptr(),
             description: sub_desc.as_mut_ptr(),
         };
         sublayer.flags = FWPM_SUBLAYER_FLAG_PERSISTENT;
-        sublayer.providerKey = &AGENTWALL_WFP_PROVIDER_GUID as *const GUID as *mut GUID;
+        sublayer.providerKey = &ANTLANE_WFP_PROVIDER_GUID as *const GUID as *mut GUID;
         sublayer.weight = 0xFFFE;
 
         let s_res = unsafe { FwpmSubLayerAdd0(engine, &sublayer, std::ptr::null_mut()) };
@@ -564,9 +564,9 @@ fn add_app_filter(
     let mut filter: FWPM_FILTER0 = unsafe { std::mem::zeroed() };
     filter.displayData.name = name_w.as_mut_ptr();
     filter.flags = flags;
-    filter.providerKey = &AGENTWALL_WFP_PROVIDER_GUID as *const GUID as *mut GUID;
+    filter.providerKey = &ANTLANE_WFP_PROVIDER_GUID as *const GUID as *mut GUID;
     filter.layerKey = *layer_key;
-    filter.subLayerKey = AGENTWALL_WFP_SUBLAYER_GUID;
+    filter.subLayerKey = ANTLANE_WFP_SUBLAYER_GUID;
     filter.weight.r#type = FWP_UINT8;
     filter.weight.Anonymous.uint8 = weight;
     filter.numFilterConditions = conds.len() as u32;
@@ -625,11 +625,11 @@ fn delete_filters_in_sublayer(engine: *mut c_void, match_weight: Option<u8>) -> 
                 continue;
             }
             let filter = unsafe { &*filter_ptr };
-            if !guid_eq(&filter.subLayerKey, &AGENTWALL_WFP_SUBLAYER_GUID) {
+            if !guid_eq(&filter.subLayerKey, &ANTLANE_WFP_SUBLAYER_GUID) {
                 continue;
             }
             if !filter.providerKey.is_null()
-                && !guid_eq(unsafe { &*filter.providerKey }, &AGENTWALL_WFP_PROVIDER_GUID)
+                && !guid_eq(unsafe { &*filter.providerKey }, &ANTLANE_WFP_PROVIDER_GUID)
             {
                 continue;
             }

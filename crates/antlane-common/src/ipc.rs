@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use uuid::Uuid;
 
-pub const CONTROL_PIPE_NAME: &str = r"\\.\pipe\AgentWallControl";
+pub const CONTROL_PIPE_NAME: &str = r"\\.\pipe\AntlaneControl";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProxyHealthStatus {

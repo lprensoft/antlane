@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Default capabilities for AgentWall GUI",
+  "description": "Default capabilities for Antlane GUI",
   "windows": ["main"],
   "permissions": ["core:default"]
 }

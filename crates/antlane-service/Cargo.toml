@@ -1,18 +1,18 @@
 [package]
-name = "agentwall-core"
+name = "antlane-service"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
-agentwall-common = { path = "../agentwall-common" }
+antlane-common = { path = "../antlane-common" }
+antlane-core = { path = "../antlane-core" }
 anyhow.workspace = true
-dashmap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
-thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+tracing-subscriber.workspace = true
 uuid.workspace = true
+windows-service.workspace = true
 windows-sys.workspace = true

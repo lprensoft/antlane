@@ -35,4 +35,8 @@ export const api = {
   installServiceElevated: () => invoke<void>("install_service_elevated"),
   setWindowTheme: (mode: ThemeMode) => invoke<ResolvedTheme>("set_window_theme", { mode }),
   setAppLocale: (locale: Locale) => invoke<void>("set_app_locale", { locale }),
+  getAppVersion: () => invoke<string>("get_app_version"),
+  getAutostartEnabled: () => invoke<boolean>("get_autostart_enabled"),
+  setAutostartEnabled: (enabled: boolean) =>
+    invoke<boolean>("set_autostart_enabled", { enabled }),
 };

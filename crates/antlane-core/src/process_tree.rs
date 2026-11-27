@@ -1,4 +1,4 @@
-use agentwall_common::{AppConfig, AppRule, MatchMode};
+use antlane_common::{AppConfig, AppRule, MatchMode};
 use dashmap::DashMap;
 use std::collections::HashMap;
 use std::ffi::{c_void, CString};
@@ -650,7 +650,7 @@ pub fn query_live_process(pid: u32) -> Option<ProcessRecord> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agentwall_common::RuleAction;
+    use antlane_common::RuleAction;
     use std::process::{Command, Stdio};
 
     #[test]

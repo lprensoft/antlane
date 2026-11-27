@@ -8,7 +8,7 @@ use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, Window, WindowEvent, Wry};
 
-const TRAY_ID: &str = "agentwall-tray";
+const TRAY_ID: &str = "antlane-tray";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppLocale {
@@ -36,7 +36,7 @@ impl AppLocale {
     }
 
     fn window_title(self) -> &'static str {
-        "AgentWall"
+        "Antlane"
     }
 
     fn show_label(self) -> &'static str {
@@ -57,9 +57,9 @@ impl AppLocale {
 
     fn quit_label(self) -> &'static str {
         match self {
-            Self::ZhCn => "退出 AgentWall",
-            Self::ZhTw => "結束 AgentWall",
-            Self::En => "Quit AgentWall",
+            Self::ZhCn => "退出 Antlane",
+            Self::ZhTw => "結束 Antlane",
+            Self::En => "Quit Antlane",
         }
     }
 }
@@ -126,21 +126,21 @@ fn build_tray_menu(app: &AppHandle, locale: AppLocale) -> tauri::Result<Menu<Wry
 
 fn tooltip_for_status(locale: AppLocale, status: &BackendStartupStatus) -> &'static str {
     match (locale, status.phase.clone()) {
-        (AppLocale::ZhCn, BackendStartupPhase::Running) => "AgentWall — 后台引擎运行中",
+        (AppLocale::ZhCn, BackendStartupPhase::Running) => "Antlane — 后台引擎运行中",
         (AppLocale::ZhCn, BackendStartupPhase::Checking | BackendStartupPhase::Starting) => {
-            "AgentWall — 正在启动后台引擎..."
+            "Antlane — 正在启动后台引擎..."
         }
-        (AppLocale::ZhCn, BackendStartupPhase::Failed) => "AgentWall — 后台引擎未运行",
-        (AppLocale::ZhTw, BackendStartupPhase::Running) => "AgentWall — 背景服務運作中",
+        (AppLocale::ZhCn, BackendStartupPhase::Failed) => "Antlane — 后台引擎未运行",
+        (AppLocale::ZhTw, BackendStartupPhase::Running) => "Antlane — 背景服務運作中",
         (AppLocale::ZhTw, BackendStartupPhase::Checking | BackendStartupPhase::Starting) => {
-            "AgentWall — 正在啟動背景服務..."
+            "Antlane — 正在啟動背景服務..."
         }
-        (AppLocale::ZhTw, BackendStartupPhase::Failed) => "AgentWall — 背景服務未啟動",
-        (AppLocale::En, BackendStartupPhase::Running) => "AgentWall — Service Running",
+        (AppLocale::ZhTw, BackendStartupPhase::Failed) => "Antlane — 背景服務未啟動",
+        (AppLocale::En, BackendStartupPhase::Running) => "Antlane — Service Running",
         (AppLocale::En, BackendStartupPhase::Checking | BackendStartupPhase::Starting) => {
-            "AgentWall — Starting Service..."
+            "Antlane — Starting Service..."
         }
-        (AppLocale::En, BackendStartupPhase::Failed) => "AgentWall — Service Offline",
+        (AppLocale::En, BackendStartupPhase::Failed) => "Antlane — Service Offline",
     }
 }
 

@@ -1,5 +1,5 @@
-use agentwall_common::{IpcRequest, IpcResponse, CONTROL_PIPE_NAME};
-use agentwall_core::AgentWallEngine;
+use antlane_common::{IpcRequest, IpcResponse, CONTROL_PIPE_NAME};
+use antlane_core::AntlaneEngine;
 use anyhow::{anyhow, Result};
 use std::ffi::c_void;
 use std::os::windows::io::{AsRawHandle, RawHandle};
@@ -34,7 +34,7 @@ pub trait RequestHandler: Send + Sync + 'static {
 }
 
 pub struct ServiceIpcHandler {
-    pub engine: Arc<AgentWallEngine>,
+    pub engine: Arc<AntlaneEngine>,
     pub shutdown_tx: tokio::sync::watch::Sender<bool>,
 }
 
@@ -51,7 +51,7 @@ impl RequestHandler for ServiceIpcHandler {
                     client_pid, req
                 );
                 return IpcResponse::Error {
-                    message: "拒绝访问：受控进程或其子进程无权访问 AgentWall 控制通道".into(),
+                    message: "拒绝访问：受控进程或其子进程无权访问 Antlane 控制通道".into(),
                 };
             }
             if matches!(req, IpcRequest::Shutdown) {
@@ -63,7 +63,7 @@ impl RequestHandler for ServiceIpcHandler {
     }
 }
 
-impl RequestHandler for AgentWallEngine {
+impl RequestHandler for AntlaneEngine {
     fn handle<'a>(
         &'a self,
         req: IpcRequest,
@@ -76,7 +76,7 @@ impl RequestHandler for AgentWallEngine {
                     client_pid, req
                 );
                 return IpcResponse::Error {
-                    message: "拒绝访问：受控进程或其子进程无权访问 AgentWall 控制通道".into(),
+                    message: "拒绝访问：受控进程或其子进程无权访问 Antlane 控制通道".into(),
                 };
             }
             match req {
@@ -358,7 +358,7 @@ mod tests {
     #[tokio::test]
     async fn named_pipe_roundtrip_and_controlled_pid_rejection() {
         // 1. Uncontrolled client succeeds
-        let pipe_ok = format!(r"\\.\pipe\AgentWallTestOk_{}", std::process::id());
+        let pipe_ok = format!(r"\\.\pipe\AntlaneTestOk_{}", std::process::id());
         let (tx1, rx1) = tokio::sync::watch::channel(false);
         let p_ok = pipe_ok.clone();
         let h_ok = Arc::new(MockHandler {
@@ -377,7 +377,7 @@ mod tests {
         let _ = srv1.await;
 
         // 2. Controlled client is rejected across all IPC commands (read, log, probe, and mutating)
-        let pipe_blk = format!(r"\\.\pipe\AgentWallTestBlk_{}", std::process::id());
+        let pipe_blk = format!(r"\\.\pipe\AntlaneTestBlk_{}", std::process::id());
         let (tx2, rx2) = tokio::sync::watch::channel(false);
         let p_blk = pipe_blk.clone();
         let h_blk = Arc::new(MockHandler {

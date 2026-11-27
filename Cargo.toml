@@ -1,16 +1,16 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/agentwall-common",
-    "crates/agentwall-core",
-    "crates/agentwall-service",
+    "crates/antlane-common",
+    "crates/antlane-core",
+    "crates/antlane-service",
     "src-tauri",
 ]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-authors = ["AgentWall Contributors"]
+authors = ["Antlane Contributors"]
 license = "MIT"
 
 [workspace.dependencies]
@@ -39,6 +39,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
     "Win32_System_Pipes",
+    "Win32_System_Registry",
     "Win32_System_Rpc",
     "Win32_System_Services",
     "Win32_System_Threading",

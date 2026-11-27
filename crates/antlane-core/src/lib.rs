@@ -7,4 +7,4 @@ pub mod sniffer;
 pub mod wfp;
 pub mod windivert_ffi;
 
-pub use engine::AgentWallEngine;
+pub use engine::AntlaneEngine;

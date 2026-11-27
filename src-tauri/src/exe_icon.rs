@@ -302,7 +302,7 @@ mod tests {
     fn missing_and_non_exe_paths_return_none() {
         assert_eq!(get_exe_icon_data_url(""), None);
         assert_eq!(
-            get_exe_icon_data_url(r"C:\nonexistent_agentwall_path\missing.exe"),
+            get_exe_icon_data_url(r"C:\nonexistent_antlane_path\missing.exe"),
             None
         );
         assert_eq!(

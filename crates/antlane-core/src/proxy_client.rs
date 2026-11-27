@@ -1,4 +1,4 @@
-use agentwall_common::{ProxyHealthStatus, ProxyProtocol, ProxyServerConfig};
+use antlane_common::{ProxyHealthStatus, ProxyProtocol, ProxyServerConfig};
 use anyhow::{anyhow, Context, Result};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};

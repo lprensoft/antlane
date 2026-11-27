@@ -1,8 +1,8 @@
 mod ipc_server;
 
-use agentwall_common::{IpcRequest, CONTROL_PIPE_NAME};
-use agentwall_core::wfp::WfpManager;
-use agentwall_core::AgentWallEngine;
+use antlane_common::{IpcRequest, CONTROL_PIPE_NAME};
+use antlane_core::wfp::WfpManager;
+use antlane_core::AntlaneEngine;
 use anyhow::{anyhow, Result};
 use ipc_server::{run_ipc_server, send_single_ipc_request, ServiceIpcHandler};
 use std::ffi::OsString;
@@ -17,8 +17,8 @@ use windows_service::service_control_handler::{self, ServiceControlHandlerResult
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 use windows_service::{define_windows_service, service_dispatcher};
 
-const SERVICE_NAME: &str = "AgentWallService";
-const SERVICE_DISPLAY_NAME: &str = "AgentWall Per-App Proxy & Kill Switch Service";
+const SERVICE_NAME: &str = "AntlaneService";
+const SERVICE_DISPLAY_NAME: &str = "Antlane Per-App Proxy & Kill Switch Service";
 
 define_windows_service!(ffi_service_main, windows_service_main);
 
@@ -51,7 +51,7 @@ fn main() -> Result<()> {
         "unlock-all" => {
             init_logging();
             let count = WfpManager::unlock_all_persistent()?;
-            println!("Unlocked and removed {count} AgentWall WFP rules.");
+            println!("Unlocked and removed {count} Antlane WFP rules.");
         }
         "status" => {
             let rt = tokio::runtime::Runtime::new()?;
@@ -71,7 +71,7 @@ fn main() -> Result<()> {
         }
         other => {
             eprintln!(
-                "Unknown subcommand '{other}'. Usage: agentwall-service.exe [daemon|service|install-service|start-service|uninstall-service|unlock-all|status|stop]"
+                "Unknown subcommand '{other}'. Usage: antlane-service.exe [daemon|service|install-service|start-service|uninstall-service|unlock-all|status|stop]"
             );
             std::process::exit(2);
         }
@@ -82,7 +82,7 @@ fn main() -> Result<()> {
 
 fn init_logging() {
     let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("info,agentwall_core=debug"));
+        .unwrap_or_else(|_| EnvFilter::new("info,antlane_core=debug"));
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(false)
@@ -92,7 +92,7 @@ fn init_logging() {
 fn run_daemon_blocking() -> Result<()> {
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async {
-        let engine = AgentWallEngine::start(None).await?;
+        let engine = AntlaneEngine::start(None).await?;
         let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
 
         let handler = std::sync::Arc::new(ServiceIpcHandler {
@@ -108,12 +108,12 @@ fn run_daemon_blocking() -> Result<()> {
             }
         });
 
-        info!("AgentWall daemon running. Press Ctrl+C to stop (persistent Kill Switch stays armed).");
+        info!("Antlane daemon running. Press Ctrl+C to stop (persistent Kill Switch stays armed).");
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {}
             _ = shutdown_rx.changed() => {}
         }
-        info!("Shutting down AgentWall daemon...");
+        info!("Shutting down Antlane daemon...");
         let _ = shutdown_tx.send(true);
         engine.shutdown().await;
         ipc_task.abort();
@@ -123,7 +123,7 @@ fn run_daemon_blocking() -> Result<()> {
 
 fn windows_service_main(_arguments: Vec<OsString>) {
     if let Err(e) = run_windows_service() {
-        error!("AgentWall Windows Service failed: {:?}", e);
+        error!("Antlane Windows Service failed: {:?}", e);
     }
 }
 
@@ -155,7 +155,7 @@ fn run_windows_service() -> Result<()> {
 
     let rt = tokio::runtime::Runtime::new()?;
     let result = rt.block_on(async {
-        let engine = AgentWallEngine::start(None).await?;
+        let engine = AntlaneEngine::start(None).await?;
         let handler = std::sync::Arc::new(ServiceIpcHandler {
             engine: engine.clone(),
             shutdown_tx: ipc_shutdown_tx,
@@ -238,7 +238,7 @@ fn install_windows_service() -> Result<()> {
 
     let service = manager.create_service(&service_info, ServiceAccess::ALL_ACCESS)?;
     let _ = service.set_description(
-        "Provides kernel-enforced per-app transparent proxy, subprocess inheritance, and persistent Kill Switch for AgentWall.",
+        "Provides kernel-enforced per-app transparent proxy, subprocess inheritance, and persistent Kill Switch for Antlane.",
     );
 
     // Configure automatic restart on failure using absolute SystemRoot path

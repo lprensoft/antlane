@@ -9,67 +9,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
-name = "agentwall-common"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "uuid",
-]
-
-[[package]]
-name = "agentwall-core"
-version = "0.1.0"
-dependencies = [
- "agentwall-common",
- "anyhow",
- "dashmap",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "uuid",
- "windows-sys 0.59.0",
-]
-
-[[package]]
-name = "agentwall-gui"
-version = "0.1.0"
-dependencies = [
- "agentwall-common",
- "anyhow",
- "base64 0.23.1",
- "png",
- "rfd",
- "serde",
- "serde_json",
- "tauri",
- "tauri-build",
- "tokio",
- "uuid",
- "windows-sys 0.59.0",
-]
-
-[[package]]
-name = "agentwall-service"
-version = "0.1.0"
-dependencies = [
- "agentwall-common",
- "agentwall-core",
- "anyhow",
- "serde",
- "serde_json",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "uuid",
- "windows-service",
- "windows-sys 0.59.0",
-]
-
-[[package]]
 name = "aho-corasick"
 version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -100,6 +39,67 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ae221649c9976a6f6c56ae1facf410f3ddb33cc661c4b7b61020a912d4237fbc"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "antlane"
+version = "0.1.0"
+dependencies = [
+ "antlane-common",
+ "anyhow",
+ "base64 0.23.1",
+ "png",
+ "rfd",
+ "serde",
+ "serde_json",
+ "tauri",
+ "tauri-build",
+ "tokio",
+ "uuid",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "antlane-common"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
+name = "antlane-core"
+version = "0.1.0"
+dependencies = [
+ "antlane-common",
+ "anyhow",
+ "dashmap",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "uuid",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "antlane-service"
+version = "0.1.0"
+dependencies = [
+ "antlane-common",
+ "antlane-core",
+ "anyhow",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+ "windows-service",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

@@ -2,11 +2,13 @@ import { useCallback, useEffect, useState } from "react";
 import { api } from "./api";
 import type { ResolvedTheme, ThemeMode } from "./types";
 
-export const THEME_STORAGE_KEY = "agentwall.theme_mode";
+export const THEME_STORAGE_KEY = "antlane.theme_mode";
 
 export function getStoredThemeMode(): ThemeMode {
   try {
-    const raw = localStorage.getItem(THEME_STORAGE_KEY);
+    const raw =
+      localStorage.getItem(THEME_STORAGE_KEY) ??
+      localStorage.getItem("agentwall.theme_mode");
     if (raw === "light" || raw === "dark" || raw === "system") {
       return raw;
     }
