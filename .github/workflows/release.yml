@@ -121,14 +121,28 @@ jobs:
           $tag = "${{ steps.meta.outputs.tag }}"
           $zipPath = "dist\Antlane-$tag-windows-x64.zip"
           $sumsPath = "dist\SHA256SUMS.txt"
+          $isPrerelease = $tag -match "-"
 
           $null = gh release view $tag 2>$null
           if ($LASTEXITCODE -eq 0) {
             gh release upload $tag $zipPath $sumsPath --clobber
+            if ($isPrerelease) {
+              gh release edit $tag --prerelease
+            } else {
+              gh release edit $tag --prerelease=false
+            }
           } else {
-            gh release create $tag $zipPath $sumsPath `
-              --draft `
-              --generate-notes `
-              --target $env:GITHUB_SHA `
-              --title "Antlane $tag"
+            $createArgs = @(
+              $tag,
+              $zipPath,
+              $sumsPath,
+              "--draft",
+              "--generate-notes",
+              "--target", $env:GITHUB_SHA,
+              "--title", "Antlane $tag"
+            )
+            if ($isPrerelease) {
+              $createArgs += "--prerelease"
+            }
+            gh release create @createArgs
           }
