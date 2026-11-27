@@ -1,0 +1,134 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0). Leave empty to use v<Cargo.toml version>."
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows-x64:
+    name: Build & Package Windows x64 Release
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: meta
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF_TYPE -eq "tag" -and $env:GITHUB_REF_NAME) {
+            $tag = $env:GITHUB_REF_NAME
+          } elseif ("${{ inputs.tag }}".Trim()) {
+            $tag = "${{ inputs.tag }}".Trim()
+          } else {
+            $cargoToml = Get-Content Cargo.toml -Raw
+            if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
+              $tag = "v$($Matches[1])"
+            } else {
+              throw "Failed to resolve version from Cargo.toml"
+            }
+          }
+          Write-Host "Resolved release tag: $tag"
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Fetch and verify WinDivert 2.2.2
+        shell: pwsh
+        run: powershell -ExecutionPolicy Bypass -File scripts\fetch-windivert.ps1
+
+      - name: Install and build frontend UI
+        shell: pwsh
+        run: |
+          npm --prefix ui ci
+          npm --prefix ui run build
+
+      - name: Run workspace tests
+        shell: pwsh
+        run: cargo test --workspace
+
+      - name: Build release binaries
+        shell: pwsh
+        run: cargo build --workspace --release
+
+      - name: Package portable Windows x64 archive & SHA-256 checksums
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $bundleName = "Antlane-$tag-windows-x64"
+          $stageDir = Join-Path "dist" $bundleName
+          $zipPath = Join-Path "dist" "$bundleName.zip"
+          $sumsPath = Join-Path "dist" "SHA256SUMS.txt"
+
+          if (Test-Path "dist") {
+            Remove-Item -Recurse -Force "dist"
+          }
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+
+          Copy-Item "target\release\antlane.exe" $stageDir -Force
+          Copy-Item "target\release\antlane-service.exe" $stageDir -Force
+          Copy-Item "runtime\windivert\x64\WinDivert.dll" $stageDir -Force
+          Copy-Item "runtime\windivert\x64\WinDivert64.sys" $stageDir -Force
+          Copy-Item "LICENSE" $stageDir -Force
+          Copy-Item "README.md" $stageDir -Force
+          Copy-Item "README.zh-TW.md" $stageDir -Force
+          Copy-Item "README.en.md" $stageDir -Force
+
+          Compress-Archive -Path "$stageDir\*" -DestinationPath $zipPath -CompressionLevel Optimal
+
+          $hashTargets = @(
+            $zipPath,
+            "target\release\antlane.exe",
+            "target\release\antlane-service.exe",
+            "runtime\windivert\x64\WinDivert.dll",
+            "runtime\windivert\x64\WinDivert64.sys"
+          )
+          $lines = foreach ($file in $hashTargets) {
+            $h = (Get-FileHash -Path $file -Algorithm SHA256).Hash.ToLowerInvariant()
+            $name = Split-Path -Leaf $file
+            "$h  $name"
+          }
+          $lines | Set-Content -Path $sumsPath -Encoding ascii
+          Get-Content $sumsPath
+
+      - name: Create or update Draft GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $zipPath = "dist\Antlane-$tag-windows-x64.zip"
+          $sumsPath = "dist\SHA256SUMS.txt"
+
+          $null = gh release view $tag 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag $zipPath $sumsPath --clobber
+          } else {
+            gh release create $tag $zipPath $sumsPath `
+              --draft `
+              --generate-notes `
+              --target $env:GITHUB_SHA `
+              --title "Antlane $tag"
+          }

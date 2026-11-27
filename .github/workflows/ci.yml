@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: Windows x64 Build & Test
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Fetch and verify WinDivert 2.2.2
+        shell: pwsh
+        run: powershell -ExecutionPolicy Bypass -File scripts\fetch-windivert.ps1
+
+      - name: Install and build frontend UI
+        shell: pwsh
+        run: |
+          npm --prefix ui ci
+          npm --prefix ui run build
+
+      - name: Run workspace tests
+        shell: pwsh
+        run: cargo test --workspace
+
+      - name: Build release binaries
+        shell: pwsh
+        run: cargo build --workspace --release
+
+      - name: Verify release binaries and PE metadata
+        shell: pwsh
+        run: |
+          $bins = @("target\release\antlane.exe", "target\release\antlane-service.exe")
+          foreach ($bin in $bins) {
+            if (-not (Test-Path $bin)) {
+              throw "Expected release binary missing: $bin"
+            }
+          }
+          Get-Item $bins | ForEach-Object {
+            Write-Host "=== $($_.Name) ($($_.Length) bytes) ==="
+            $_.VersionInfo | Format-List ProductName, ProductVersion, FileDescription, FileVersion, LegalCopyright, CompanyName, OriginalFilename
+          }
