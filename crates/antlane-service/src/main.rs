@@ -1,5 +1,6 @@
 mod ipc_server;
 mod single_instance;
+mod updater;
 
 use antlane_common::{IpcRequest, IpcResponse, CONTROL_PIPE_NAME};
 use antlane_core::wfp::WfpManager;
@@ -28,6 +29,15 @@ const SERVICE_DISPLAY_NAME: &str = "Antlane Per-App Proxy & Kill Switch Service"
 
 define_windows_service!(ffi_service_main, windows_service_main);
 
+fn spawn_deferred_backup_cleanup() {
+    let _ = std::thread::Builder::new()
+        .name("antlane-bak-cleanup".to_string())
+        .spawn(|| {
+            std::thread::sleep(Duration::from_secs(5));
+            updater::cleanup_stale_backups_in_exe_dir();
+        });
+}
+
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let cmd = args.get(1).map(|s| s.as_str()).unwrap_or("daemon");
@@ -35,11 +45,13 @@ fn main() -> Result<()> {
     match cmd {
         "service" => {
             init_logging();
+            spawn_deferred_backup_cleanup();
             service_dispatcher::start(SERVICE_NAME, ffi_service_main)
                 .map_err(|e| anyhow!("Windows service dispatcher failed: {e}"))?;
         }
         "daemon" => {
             init_logging();
+            spawn_deferred_backup_cleanup();
             run_daemon_blocking()?;
         }
         "install-service" => {
@@ -79,9 +91,13 @@ fn main() -> Result<()> {
             ))?;
             println!("{}", serde_json::to_string_pretty(&resp)?);
         }
+        "apply-update" => {
+            init_logging();
+            updater::run_apply_update(&args[2..])?;
+        }
         other => {
             eprintln!(
-                "Unknown subcommand '{other}'. Usage: antlane-service.exe [daemon|service|install-service|start-service|uninstall-service|unlock-all|wfp-status|status|stop]"
+                "Unknown subcommand '{other}'. Usage: antlane-service.exe [daemon|service|install-service|start-service|uninstall-service|unlock-all|wfp-status|status|stop|apply-update]"
             );
             std::process::exit(2);
         }

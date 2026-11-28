@@ -5,6 +5,7 @@ mod process_picker;
 mod service_bootstrap;
 mod single_instance;
 mod tray;
+mod updater;
 
 use antlane_common::{
     AppRule, ConnectionEvent, EngineStatus, IpcRequest, IpcResponse, ProxyHealthStatus,
@@ -252,6 +253,24 @@ fn set_autostart_enabled(enabled: bool) -> Result<bool, String> {
     autostart::set_autostart_enabled(enabled)
 }
 
+#[tauri::command]
+async fn check_for_updates(
+    app: tauri::AppHandle,
+    include_prerelease: bool,
+) -> Result<updater::UpdateCheckResult, String> {
+    updater::check_for_updates(&app, include_prerelease).await
+}
+
+#[tauri::command]
+async fn download_and_install_update(app: tauri::AppHandle, tag: String) -> Result<(), String> {
+    updater::download_and_install_update(app, tag).await
+}
+
+#[tauri::command]
+fn take_last_update_error() -> Option<String> {
+    updater::take_last_update_error()
+}
+
 fn sanitize_webview_env() {
     #[cfg(all(target_os = "windows", not(debug_assertions)))]
     {
@@ -397,6 +416,7 @@ pub fn run() {
         .manage(instance_guard)
         .manage(tray::AppLifecycleState::new())
         .manage(ServiceBootstrapState::new())
+        .manage(updater::UpdaterState::new())
         .setup(|app| {
             tray::setup_tray(app)?;
             harden_main_webview(app);
@@ -405,6 +425,10 @@ pub fn run() {
             }
             app.state::<single_instance::SingleInstanceGuard>()
                 .spawn_activation_listener(app.handle().clone());
+            std::thread::spawn(|| {
+                std::thread::sleep(std::time::Duration::from_secs(3));
+                updater::cleanup_stale_update_dirs();
+            });
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let _ = service_bootstrap::ensure_service_running(handle).await;
@@ -437,6 +461,9 @@ pub fn run() {
             get_app_version,
             get_autostart_enabled,
             set_autostart_enabled,
+            check_for_updates,
+            download_and_install_update,
+            take_last_update_error,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

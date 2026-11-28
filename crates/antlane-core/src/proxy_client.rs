@@ -1,10 +1,13 @@
 use antlane_common::{ProxyHealthStatus, ProxyProtocol, ProxyServerConfig};
 use anyhow::{anyhow, Context, Result};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::{TcpStream, UdpSocket};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::sync::Semaphore;
 use tokio::time::timeout;
+use uuid::Uuid;
 
 #[derive(Debug, Clone)]
 pub enum TargetAddr {
@@ -440,6 +443,172 @@ fn base64_encode(input: &[u8]) -> String {
     out
 }
 
+const GITHUB_BRIDGE_ALLOWED_HOSTS: &[&str] = &[
+    "api.github.com",
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+];
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let max_len = a.len().max(b.len());
+    let mut diff: usize = a.len() ^ b.len();
+    for i in 0..max_len {
+        let ba = *a.get(i).unwrap_or(&0);
+        let bb = *b.get(i).unwrap_or(&0);
+        diff |= (ba ^ bb) as usize;
+    }
+    diff == 0
+}
+
+fn is_allowed_bridge_target(authority: &str) -> Option<String> {
+    let (host, port_str) = authority.trim().rsplit_once(':')?;
+    if port_str != "443" {
+        return None;
+    }
+    let lower = host.trim().to_ascii_lowercase();
+    if GITHUB_BRIDGE_ALLOWED_HOSTS.contains(&lower.as_str()) {
+        Some(lower)
+    } else {
+        None
+    }
+}
+
+async fn handle_github_bridge_conn<S: AsyncRead + AsyncWrite + Unpin>(
+    mut client: S,
+    proxy: ProxyServerConfig,
+    expected_auth: Arc<String>,
+) {
+    let read_res = timeout(Duration::from_secs(10), async {
+        let mut buf = Vec::with_capacity(1024);
+        let mut byte = [0u8; 1];
+        while buf.len() < 8192 {
+            let n = client.read(&mut byte).await?;
+            if n == 0 {
+                return Err(anyhow!("Unexpected EOF reading CONNECT request"));
+            }
+            buf.push(byte[0]);
+            if buf.ends_with(b"\r\n\r\n") {
+                return Ok(buf);
+            }
+        }
+        Err(anyhow!("CONNECT request headers exceed 8192 bytes"))
+    })
+    .await;
+
+    let Ok(Ok(raw)) = read_res else {
+        return;
+    };
+
+    let req_text = String::from_utf8_lossy(&raw);
+    let mut lines = req_text.split("\r\n");
+    let request_line = lines.next().unwrap_or("");
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let authority = parts.next().unwrap_or("");
+    let version = parts.next().unwrap_or("");
+    if !method.eq_ignore_ascii_case("CONNECT")
+        || !(version.eq_ignore_ascii_case("HTTP/1.1") || version.eq_ignore_ascii_case("HTTP/1.0"))
+        || parts.next().is_some()
+    {
+        let _ = client
+            .write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+            .await;
+        return;
+    }
+
+    let auth_header = lines.find_map(|line| {
+        let (name, val) = line.split_once(':')?;
+        if name.trim().eq_ignore_ascii_case("proxy-authorization") {
+            Some(val.trim())
+        } else {
+            None
+        }
+    });
+
+    if !auth_header
+        .is_some_and(|val| constant_time_eq(val.as_bytes(), expected_auth.as_bytes()))
+    {
+        let _ = client
+            .write_all(
+                b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"Antlane\"\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+        return;
+    }
+
+    let Some(host) = is_allowed_bridge_target(authority) else {
+        let _ = client
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
+            .await;
+        return;
+    };
+
+    let target = TargetAddr::Domain(host, 443);
+    let mut upstream = match connect_via_proxy(&proxy, &target, Duration::from_secs(10)).await {
+        Ok(s) => s,
+        Err(_) => {
+            let _ = client
+                .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
+                .await;
+            return;
+        }
+    };
+
+    if client
+        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+        .await
+        .is_err()
+    {
+        return;
+    }
+    let _ = timeout(
+        Duration::from_secs(600),
+        tokio::io::copy_bidirectional(&mut client, &mut upstream),
+    )
+    .await;
+}
+
+/// Spawn a short-lived, authenticated local HTTP CONNECT bridge scoped strictly to GitHub Release hosts.
+/// Keeps real upstream proxy passwords inside the privileged service instead of exposing them over IPC.
+pub async fn spawn_github_proxy_bridge(proxy: ProxyServerConfig) -> Result<(u16, String)> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    let expected_auth = Arc::new(format!(
+        "Basic {}",
+        base64_encode(format!("antlane:{token}").as_bytes())
+    ));
+    let semaphore = Arc::new(Semaphore::new(16));
+
+    tokio::spawn(async move {
+        let ttl = tokio::time::sleep(Duration::from_secs(300));
+        tokio::pin!(ttl);
+        loop {
+            tokio::select! {
+                _ = &mut ttl => break,
+                accepted = listener.accept() => {
+                    let Ok((stream, _)) = accepted else {
+                        break;
+                    };
+                    let Ok(permit) = semaphore.clone().try_acquire_owned() else {
+                        drop(stream);
+                        continue;
+                    };
+                    let proxy_cfg = proxy.clone();
+                    let auth = expected_auth.clone();
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        handle_github_bridge_conn(stream, proxy_cfg, auth).await;
+                    });
+                }
+            }
+        }
+    });
+
+    Ok((port, token))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -564,5 +733,67 @@ mod tests {
         .await
         .unwrap();
         srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn github_proxy_bridge_rejects_bad_auth_and_non_github_hosts() {
+        let proxy = ProxyServerConfig {
+            id: Uuid::new_v4(),
+            name: "test-http".into(),
+            protocol: ProxyProtocol::Http,
+            host: "127.0.0.1".into(),
+            port: 1,
+            username: Some("user".into()),
+            password: Some("real-secret".into()),
+            udp_enabled: false,
+        };
+        let token = "test-bridge-token".to_string();
+        let expected_auth = Arc::new(format!(
+            "Basic {}",
+            base64_encode(format!("antlane:{token}").as_bytes())
+        ));
+
+        // 1. Missing/bad auth -> 407
+        let (mut c1, s1) = tokio::io::duplex(4096);
+        let h1 = tokio::spawn(handle_github_bridge_conn(
+            s1,
+            proxy.clone(),
+            expected_auth.clone(),
+        ));
+        c1.write_all(b"CONNECT api.github.com:443 HTTP/1.1\r\nHost: api.github.com:443\r\n\r\n")
+            .await
+            .unwrap();
+        let mut buf1 = [0u8; 256];
+        let n1 = c1.read(&mut buf1).await.unwrap();
+        assert!(String::from_utf8_lossy(&buf1[..n1]).starts_with("HTTP/1.1 407"));
+        h1.await.unwrap();
+
+        // 2. Valid auth + non-GitHub host -> 403
+        let (mut c2, s2) = tokio::io::duplex(4096);
+        let h2 = tokio::spawn(handle_github_bridge_conn(
+            s2,
+            proxy,
+            expected_auth,
+        ));
+        let auth = base64_encode(format!("antlane:{token}").as_bytes());
+        let req2 = format!(
+            "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nProxy-Authorization: Basic {auth}\r\n\r\n"
+        );
+        c2.write_all(req2.as_bytes()).await.unwrap();
+        let mut buf2 = [0u8; 256];
+        let n2 = c2.read(&mut buf2).await.unwrap();
+        assert!(String::from_utf8_lossy(&buf2[..n2]).starts_with("HTTP/1.1 403"));
+        h2.await.unwrap();
+    }
+
+    #[test]
+    fn constant_time_eq_rejects_256_byte_length_difference() {
+        let short = vec![0u8; 4];
+        let long = vec![0u8; 260];
+        assert!(!constant_time_eq(&short, &long));
+        assert!(!constant_time_eq(&long, &short));
+        assert!(constant_time_eq(&long, &long));
+        assert!(constant_time_eq(b"Basic dGVzdA==", b"Basic dGVzdA=="));
+        assert!(!constant_time_eq(b"Basic dGVzdA==", b"Basic dGVzdB=="));
     }
 }

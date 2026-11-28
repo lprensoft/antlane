@@ -10,6 +10,7 @@ import type {
   ResolvedTheme,
   RunningProcessInfo,
   ThemeMode,
+  UpdateCheckResult,
   WindowsServiceState,
 } from "./types";
 
@@ -46,4 +47,9 @@ export const api = {
   getAutostartEnabled: () => invoke<boolean>("get_autostart_enabled"),
   setAutostartEnabled: (enabled: boolean) =>
     invoke<boolean>("set_autostart_enabled", { enabled }),
+  checkForUpdates: (includePrerelease: boolean) =>
+    invoke<UpdateCheckResult>("check_for_updates", { includePrerelease }),
+  downloadAndInstallUpdate: (tag: string) =>
+    invoke<void>("download_and_install_update", { tag }),
+  takeLastUpdateError: () => invoke<string | null>("take_last_update_error"),
 };

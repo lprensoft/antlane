@@ -12,14 +12,19 @@ tauri-build = { version = "2", features = [] }
 antlane-common = { path = "../crates/antlane-common" }
 anyhow.workspace = true
 base64 = "0.23"
+futures-util = "0.3"
 png = "0.18"
+reqwest = { version = "0.12", features = ["json", "stream", "socks"] }
 rfd = "0.15"
+semver = "1"
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tauri = { version = "2", features = ["custom-protocol", "tray-icon"] }
 tokio.workspace = true
 uuid.workspace = true
 windows-sys.workspace = true
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 webview2-com = "0.39"

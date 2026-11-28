@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { api } from "./api";
+import { ChangelogMarkdown } from "./components/ChangelogMarkdown";
 import { SettingGroup, SettingRow, ToggleSwitch } from "./components/Controls";
 import { RuleAppIcon } from "./components/RuleAppIcon";
 import {
@@ -9,6 +10,7 @@ import {
   CheckCircleIcon,
   ChevronDownIcon,
   CpuIcon,
+  DownloadIcon,
   EditIcon,
   FileIcon,
   FolderIcon,
@@ -39,11 +41,38 @@ import type {
   ProxyHealthStatus,
   ProxyProtocol,
   ProxyServerConfig,
+  ReleaseNoteEntry,
   RuleAction,
   RunningProcessInfo,
   ThemeMode,
+  UpdateCheckResult,
+  UpdateProgressEvent,
   WindowsServiceState,
 } from "./types";
+
+const UPDATE_PRERELEASE_STORAGE_KEY = "antlane.update_prerelease";
+
+function readStoredPrereleasePreference(): boolean | null {
+  try {
+    const raw = localStorage.getItem(UPDATE_PRERELEASE_STORAGE_KEY);
+    if (raw === "true") return true;
+    if (raw === "false") return false;
+  } catch {
+    // ignore storage access issues
+  }
+  return null;
+}
+
+function pickReleaseNotes(entry: ReleaseNoteEntry, locale: Locale): string {
+  if (locale === "zh-CN" || locale === "zh-TW") {
+    return entry.notes_zh ?? entry.notes_raw;
+  }
+  return entry.notes_en ?? entry.notes_raw;
+}
+
+function formatBytesMb(bytes: number): string {
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
 
 type NavPage = "rules" | "proxies" | "connections" | "settings";
 type DecisionFilter = "all" | "proxy" | "block" | "direct";
@@ -214,6 +243,9 @@ export default function App() {
   const wasOfflineRef = useRef(false);
   const statusReqSeqRef = useRef(0);
   const processReqSeqRef = useRef(0);
+  const updateCheckSeqRef = useRef(0);
+  const startupUpdateTimerRef = useRef<number | null>(null);
+  const updateRunningRef = useRef(false);
   const pendingRuleIdsRef = useRef<Set<string>>(new Set());
 
   const [status, setStatus] = useState<EngineStatus | null>(null);
@@ -222,6 +254,7 @@ export default function App() {
   const [events, setEvents] = useState<ConnectionEvent[]>([]);
   const [lastEventId, setLastEventId] = useState(0);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [lastUpdateError, setLastUpdateError] = useState<string | null>(null);
   const [appVersion, setAppVersion] = useState<string>("");
   const [autostartEnabled, setAutostartEnabled] = useState(false);
   const [autostartPending, setAutostartPending] = useState(false);
@@ -273,6 +306,19 @@ export default function App() {
   // Emergency unlock confirmation modal state
   const [showUnlockConfirm, setShowUnlockConfirm] = useState(false);
   const [unlockPending, setUnlockPending] = useState(false);
+
+  // Auto-update state
+  const [prereleasePref, setPrereleasePref] = useState<boolean | null>(
+    readStoredPrereleasePreference,
+  );
+  const includePrerelease = prereleasePref ?? appVersion.includes("-");
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
+  const [updateChecking, setUpdateChecking] = useState(false);
+  const [updateCheckError, setUpdateCheckError] = useState<string | null>(null);
+  const [showUpdateModal, setShowUpdateModal] = useState(false);
+  const [updateProgress, setUpdateProgress] = useState<UpdateProgressEvent | null>(null);
+  const [updateRunning, setUpdateRunning] = useState(false);
+  const [updateInstallError, setUpdateInstallError] = useState<string | null>(null);
 
   const resetRuleForm = () => {
     setRuleId(crypto.randomUUID());
@@ -349,6 +395,12 @@ export default function App() {
   useEffect(() => {
     api.getAppVersion().then(setAppVersion).catch(() => {});
     api.getAutostartEnabled().then(setAutostartEnabled).catch(() => {});
+    api
+      .takeLastUpdateError()
+      .then((msg) => {
+        if (msg) setLastUpdateError(msg);
+      })
+      .catch(() => {});
     void refreshStatus();
     const timer = setInterval(() => {
       void refreshStatus();
@@ -446,6 +498,124 @@ export default function App() {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [showUnlockConfirm, unlockPending]);
+
+  const runUpdateCheck = async (includePre: boolean, silent: boolean) => {
+    if (startupUpdateTimerRef.current !== null) {
+      window.clearTimeout(startupUpdateTimerRef.current);
+      startupUpdateTimerRef.current = null;
+    }
+    const seq = ++updateCheckSeqRef.current;
+    setUpdateChecking(true);
+    if (!silent) {
+      setUpdateCheckError(null);
+    }
+    try {
+      const res = await api.checkForUpdates(includePre);
+      if (seq !== updateCheckSeqRef.current) return;
+      setUpdateInfo(res);
+      setUpdateCheckError(null);
+    } catch (err) {
+      if (seq !== updateCheckSeqRef.current) return;
+      if (!silent) {
+        setUpdateCheckError(String(err));
+      }
+    } finally {
+      if (seq === updateCheckSeqRef.current) {
+        setUpdateChecking(false);
+      }
+    }
+  };
+
+  useEffect(() => {
+    if (!appVersion || updateCheckSeqRef.current > 0) return;
+    const includePre = prereleasePref ?? appVersion.includes("-");
+    const timer = window.setTimeout(() => {
+      startupUpdateTimerRef.current = null;
+      if (updateCheckSeqRef.current > 0) return;
+      void runUpdateCheck(includePre, true);
+    }, 2000);
+    startupUpdateTimerRef.current = timer;
+    return () => {
+      window.clearTimeout(timer);
+      if (startupUpdateTimerRef.current === timer) {
+        startupUpdateTimerRef.current = null;
+      }
+    };
+    // Intentionally only run automatic check once appVersion is resolved on startup
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [appVersion]);
+
+  useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | undefined;
+    listen<UpdateProgressEvent>("update-progress", (ev) => {
+      if (!active || !updateRunningRef.current) return;
+      setUpdateProgress(ev.payload);
+    })
+      .then((fn) => {
+        if (active) {
+          unlisten = fn;
+        } else {
+          fn();
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!showUpdateModal) return;
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape" && !updateRunning) {
+        setShowUpdateModal(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [showUpdateModal, updateRunning]);
+
+  const handleTogglePrerelease = (next: boolean) => {
+    setPrereleasePref(next);
+    setUpdateInfo(null);
+    setUpdateCheckError(null);
+    try {
+      localStorage.setItem(UPDATE_PRERELEASE_STORAGE_KEY, String(next));
+    } catch {
+      // ignore storage access issues
+    }
+    void runUpdateCheck(next, false);
+  };
+
+  const handleOpenUpdateModal = () => {
+    setUpdateInstallError(null);
+    setUpdateProgress(null);
+    setShowUpdateModal(true);
+  };
+
+  const handleStartUpdateInstall = async () => {
+    const tag = updateInfo?.latest_tag;
+    if (!tag || updateRunningRef.current || updateRunning) return;
+    updateRunningRef.current = true;
+    setUpdateInstallError(null);
+    setUpdateRunning(true);
+    setUpdateProgress({
+      phase: "downloading",
+      downloaded_bytes: 0,
+      total_bytes: updateInfo.asset_size ?? null,
+      percent: 0,
+    });
+    try {
+      await api.downloadAndInstallUpdate(tag);
+    } catch (err) {
+      updateRunningRef.current = false;
+      setUpdateProgress(null);
+      setUpdateInstallError(String(err));
+      setUpdateRunning(false);
+    }
+  };
 
   const filteredProcesses = useMemo(() => {
     const q = processSearch.trim().toLowerCase();
@@ -979,6 +1149,9 @@ export default function App() {
                   <SettingsIcon />
                 </span>
                 <span className="nav-item-label">{t("sidebar.navSettings")}</span>
+                {updateInfo?.has_update && (
+                  <span className="nav-update-dot" aria-hidden="true" />
+                )}
               </button>
             </div>
           </div>
@@ -1090,6 +1263,29 @@ export default function App() {
                   <div className="banner-title">{t("banner.windivertWarnTitle")}</div>
                   <div className="banner-desc mono">{status.windivert_error}</div>
                 </div>
+              </div>
+            </div>
+          )}
+
+          {lastUpdateError && (
+            <div className="banner is-danger">
+              <div className="banner-body">
+                <span className="banner-icon">
+                  <AlertIcon />
+                </span>
+                <div>
+                  <div className="banner-title">{t("banner.errorTitle")}</div>
+                  <div className="banner-desc mono">{lastUpdateError}</div>
+                </div>
+              </div>
+              <div className="banner-actions">
+                <button
+                  type="button"
+                  className="btn is-sm"
+                  onClick={() => setLastUpdateError(null)}
+                >
+                  {t("common.close")}
+                </button>
               </div>
             </div>
           )}
@@ -2236,6 +2432,100 @@ export default function App() {
                   }
                 />
               </SettingGroup>
+
+              <SettingGroup title={t("settings.versionGroup")}>
+                <SettingRow
+                  icon={<DownloadIcon />}
+                  iconTone={updateInfo?.has_update ? "accent" : "info"}
+                  title={
+                    <>
+                      <span>{t("settings.versionTitle")}</span>
+                      {appVersion && (
+                        <span className="badge neutral mono">v{appVersion}</span>
+                      )}
+                      {updateInfo?.has_update && updateInfo.latest_version && (
+                        <span className="badge ok mono version-arrow-badge">
+                          → v{updateInfo.latest_version}
+                        </span>
+                      )}
+                    </>
+                  }
+                  description={
+                    updateCheckError ? (
+                      <span className="text-danger selectable">{updateCheckError}</span>
+                    ) : updateChecking ? (
+                      t("settings.versionChecking")
+                    ) : updateInfo?.has_update && updateInfo.latest_version ? (
+                      <>
+                        {updateInfo.releases.length > 1
+                          ? t("settings.versionNewMulti", {
+                              version: updateInfo.latest_version,
+                              count: updateInfo.releases.length,
+                            })
+                          : t("settings.versionNewAvailable", {
+                              version: updateInfo.latest_version,
+                            })}
+                        {updateInfo.used_proxy_name &&
+                          t("settings.versionViaProxy", {
+                            proxy: updateInfo.used_proxy_name,
+                          })}
+                      </>
+                    ) : updateInfo ? (
+                      <>
+                        {t("settings.versionUpToDate")}
+                        {updateInfo.used_proxy_name &&
+                          t("settings.versionViaProxy", {
+                            proxy: updateInfo.used_proxy_name,
+                          })}
+                      </>
+                    ) : (
+                      t("settings.versionIdle")
+                    )
+                  }
+                  control={
+                    <>
+                      <button
+                        type="button"
+                        className="btn is-sm"
+                        disabled={updateChecking || updateRunning}
+                        onClick={() => void runUpdateCheck(includePrerelease, false)}
+                      >
+                        <RefreshIcon />
+                        <span>
+                          {updateChecking
+                            ? t("settings.versionCheckingBtn")
+                            : t("settings.versionCheckBtn")}
+                        </span>
+                      </button>
+                      {updateInfo?.has_update && (
+                        <button
+                          type="button"
+                          className="btn is-primary is-sm"
+                          disabled={updateChecking || updateRunning}
+                          onClick={handleOpenUpdateModal}
+                        >
+                          <DownloadIcon />
+                          <span>{t("settings.versionUpdateBtn")}</span>
+                        </button>
+                      )}
+                    </>
+                  }
+                />
+                <SettingRow
+                  icon={<RefreshIcon />}
+                  iconTone={includePrerelease ? "warn" : "neutral"}
+                  title={t("settings.prereleaseTitle")}
+                  description={t("settings.prereleaseDesc")}
+                  control={
+                    <ToggleSwitch
+                      checked={includePrerelease}
+                      disabled={updateChecking || updateRunning}
+                      onChange={handleTogglePrerelease}
+                      ariaLabel={t("settings.prereleaseAria")}
+                    />
+                  }
+                />
+              </SettingGroup>
             </>
           )}
         </div>
@@ -2399,6 +2689,179 @@ export default function App() {
                   ? t("settings.unlockingBtn")
                   : t("settings.unlockConfirmBtn")}
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {showUpdateModal && updateInfo?.has_update && updateInfo.latest_version && (
+        <div
+          className="modal-backdrop"
+          onClick={() => {
+            if (!updateRunning) setShowUpdateModal(false);
+          }}
+          role="dialog"
+          aria-modal="true"
+          aria-label={t("update.modalTitle", { version: updateInfo.latest_version })}
+        >
+          <div
+            className="modal-card update-modal-card"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="modal-header">
+              <div className="modal-header-lead">
+                <div className="row-icon tone-accent">
+                  <DownloadIcon />
+                </div>
+                <div>
+                  <h2 className="modal-title">
+                    {t("update.modalTitle", { version: updateInfo.latest_version })}
+                  </h2>
+                  <p className="modal-subtitle">
+                    {t("update.modalSubtitle", {
+                      current: appVersion || updateInfo.current_version,
+                      count: updateInfo.releases.length,
+                    })}
+                  </p>
+                </div>
+              </div>
+              <div className="modal-header-actions">
+                <button
+                  type="button"
+                  className="btn is-sm"
+                  disabled={updateRunning}
+                  onClick={() => setShowUpdateModal(false)}
+                >
+                  {t("common.close")}
+                </button>
+              </div>
+            </div>
+
+            <div className="update-changelog-list selectable">
+              {updateInfo.releases.map((rel) => {
+                const notes = pickReleaseNotes(rel, locale).trim();
+                const dateStr = rel.published_at
+                  ? rel.published_at.slice(0, 10)
+                  : null;
+                return (
+                  <div key={rel.tag} className="update-release-card">
+                    <div className="update-release-header">
+                      <div className="update-release-badges">
+                        <span className="badge info mono">v{rel.version}</span>
+                        {rel.prerelease && (
+                          <span className="badge warn">
+                            {t("update.prereleaseBadge")}
+                          </span>
+                        )}
+                      </div>
+                      {dateStr && (
+                        <span className="update-release-date mono">{dateStr}</span>
+                      )}
+                    </div>
+                    {notes ? (
+                      <ChangelogMarkdown markdown={notes} />
+                    ) : (
+                      <div className="muted" style={{ fontSize: 12 }}>
+                        {t("update.noNotes")}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+
+            {updateRunning && updateProgress && (
+              <div className="update-progress-box">
+                <div className="update-progress-row">
+                  <span className="update-progress-label">
+                    {updateProgress.phase === "verifying"
+                      ? t("update.phaseVerifying")
+                      : updateProgress.phase === "extracting"
+                        ? t("update.phaseExtracting")
+                        : updateProgress.phase === "launching_updater"
+                          ? t("update.phaseLaunching")
+                          : t("update.phaseDownloading")}
+                  </span>
+                  <span className="update-progress-meta mono">
+                    {updateProgress.downloaded_bytes > 0
+                      ? updateProgress.total_bytes
+                        ? `${formatBytesMb(updateProgress.downloaded_bytes)} / ${formatBytesMb(updateProgress.total_bytes)}${
+                            updateProgress.percent != null
+                              ? ` (${Math.round(updateProgress.percent)}%)`
+                              : ""
+                          }`
+                        : formatBytesMb(updateProgress.downloaded_bytes)
+                      : updateProgress.percent != null
+                        ? `${Math.round(updateProgress.percent)}%`
+                        : ""}
+                  </span>
+                </div>
+                <div
+                  className="update-progress-track"
+                  role="progressbar"
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-valuenow={
+                    updateProgress.phase === "downloading" && updateProgress.percent != null
+                      ? Math.round(updateProgress.percent)
+                      : undefined
+                  }
+                >
+                  <div
+                    className={`update-progress-bar ${
+                      updateProgress.phase !== "downloading" ||
+                      updateProgress.percent == null
+                        ? "is-indeterminate"
+                        : ""
+                    }`}
+                    style={
+                      updateProgress.phase === "downloading" &&
+                      updateProgress.percent != null
+                        ? { width: `${Math.min(100, Math.max(0, updateProgress.percent))}%` }
+                        : undefined
+                    }
+                  />
+                </div>
+              </div>
+            )}
+
+            {updateInstallError && (
+              <div
+                className="inline-hint danger selectable"
+                style={{ margin: "10px 18px 12px" }}
+              >
+                {updateInstallError}
+              </div>
+            )}
+
+            <div className="modal-footer update-modal-footer">
+              <div className="update-footer-hint">{t("update.serviceHint")}</div>
+              <div className="modal-header-actions">
+                <button
+                  type="button"
+                  className="btn"
+                  autoFocus
+                  disabled={updateRunning}
+                  onClick={() => setShowUpdateModal(false)}
+                >
+                  {t("update.laterBtn")}
+                </button>
+                <button
+                  type="button"
+                  className="btn is-primary"
+                  disabled={updateRunning}
+                  onClick={() => void handleStartUpdateInstall()}
+                >
+                  <DownloadIcon />
+                  <span>
+                    {updateRunning
+                      ? t("update.updatingBtn")
+                      : updateInstallError
+                        ? t("update.retryBtn")
+                        : t("update.updateAndRestartBtn")}
+                  </span>
+                </button>
+              </div>
             </div>
           </div>
         </div>

@@ -1,0 +1,1522 @@
+use crate::ipc_client;
+use antlane_common::{IpcRequest, IpcResponse, ProxyProtocol, ProxyServerConfig};
+use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tauri::{AppHandle, Emitter, Manager};
+use windows_sys::Win32::Foundation::{GetLastError, ERROR_CANCELLED};
+use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SHELLEXECUTEINFOW};
+use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
+
+const GITHUB_OWNER: &str = "lprensoft";
+const GITHUB_REPO: &str = "antlane";
+const RELEASES_API_URL: &str =
+    "https://api.github.com/repos/lprensoft/antlane/releases?per_page=100";
+const PASSWORD_MASK: &str = "********";
+const MAX_CHECKSUMS_BYTES: usize = 1024 * 1024;
+const MAX_ZIP_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_UNCOMPRESSED_FILE_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_UNCOMPRESSED_TOTAL_BYTES: u64 = 384 * 1024 * 1024;
+const LAST_ERROR_FILENAME: &str = "last-update-error.txt";
+
+const ALLOWED_STAGE_FILES: &[&str] = &[
+    "antlane.exe",
+    "antlane-service.exe",
+    "WinDivert.dll",
+    "WinDivert64.sys",
+    "LICENSE",
+    "README.md",
+    "README.zh-TW.md",
+    "README.en.md",
+];
+
+const MANDATORY_HASH_BINARIES: &[&str] = &[
+    "antlane.exe",
+    "antlane-service.exe",
+    "WinDivert.dll",
+    "WinDivert64.sys",
+];
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ReleaseNoteEntry {
+    pub version: String,
+    pub tag: String,
+    pub name: String,
+    pub published_at: Option<String>,
+    pub prerelease: bool,
+    pub html_url: String,
+    pub notes_zh: Option<String>,
+    pub notes_en: Option<String>,
+    pub notes_raw: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UpdateCheckResult {
+    pub current_version: String,
+    pub has_update: bool,
+    pub latest_version: Option<String>,
+    pub latest_tag: Option<String>,
+    pub latest_html_url: Option<String>,
+    pub asset_name: Option<String>,
+    pub asset_size: Option<u64>,
+    pub releases: Vec<ReleaseNoteEntry>,
+    pub used_proxy_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UpdateProgressEvent {
+    pub phase: String,
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub percent: Option<f64>,
+}
+
+#[derive(Debug, Clone)]
+struct CachedUpdateTarget {
+    tag: String,
+    asset_name: String,
+    asset_url: String,
+    checksums_url: String,
+    preferred_proxy: Option<ProxyServerConfig>,
+}
+
+pub struct UpdaterState {
+    in_progress: AtomicBool,
+    latest_target: Mutex<Option<CachedUpdateTarget>>,
+}
+
+impl UpdaterState {
+    pub fn new() -> Self {
+        Self {
+            in_progress: AtomicBool::new(false),
+            latest_target: Mutex::new(None),
+        }
+    }
+}
+
+struct InProgressGuard<'a>(&'a AtomicBool);
+
+impl Drop for InProgressGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+struct WorkDirGuard {
+    path: PathBuf,
+    keep: bool,
+}
+
+impl WorkDirGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, keep: false }
+    }
+
+    fn disarm(&mut self) {
+        self.keep = true;
+    }
+}
+
+impl Drop for WorkDirGuard {
+    fn drop(&mut self) {
+        if !self.keep {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct GitHubRelease {
+    tag_name: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    prerelease: bool,
+    #[serde(default)]
+    published_at: Option<String>,
+    #[serde(default)]
+    html_url: String,
+    #[serde(default)]
+    assets: Vec<GitHubAsset>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct GitHubAsset {
+    name: String,
+    #[serde(default)]
+    size: u64,
+    browser_download_url: String,
+}
+
+pub fn is_allowed_github_url(raw: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(raw.trim()) else {
+        return false;
+    };
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    if url.port().is_some_and(|p| p != 443) {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let lower_host = host.to_ascii_lowercase();
+    let path_lower = url.path().to_ascii_lowercase();
+    if path_lower.contains("%2f") || path_lower.contains("%5c") {
+        return false;
+    }
+
+    let owner = GITHUB_OWNER.to_ascii_lowercase();
+    let repo = GITHUB_REPO.to_ascii_lowercase();
+    match lower_host.as_str() {
+        "api.github.com" => {
+            let prefix = format!("/repos/{owner}/{repo}/releases");
+            path_lower == prefix || path_lower.starts_with(&format!("{prefix}/"))
+        }
+        "github.com" => path_lower.starts_with(&format!("/{owner}/{repo}/releases/")),
+        "objects.githubusercontent.com" | "release-assets.githubusercontent.com" => true,
+        _ => false,
+    }
+}
+
+pub fn validate_release_tag(
+    tag: &str,
+    current_ver: &semver::Version,
+) -> Result<semver::Version, String> {
+    if tag.is_empty()
+        || tag.contains("..")
+        || !tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+'))
+    {
+        return Err("Invalid release tag format".to_string());
+    }
+    let ver = parse_release_semver(tag)
+        .ok_or_else(|| format!("Release tag '{tag}' is not valid SemVer"))?;
+    if ver <= *current_ver {
+        return Err(format!(
+            "Refusing update to v{ver} (not newer than current v{current_ver})"
+        ));
+    }
+    Ok(ver)
+}
+
+async fn resolve_proxy_spec(
+    proxy: &ProxyServerConfig,
+) -> Result<(String, Option<(String, String)>), String> {
+    if proxy.password.as_deref() == Some(PASSWORD_MASK) {
+        let resp = tokio::time::timeout(
+            Duration::from_secs(3),
+            ipc_client::request(IpcRequest::OpenGitHubProxyBridge { proxy_id: proxy.id }),
+        )
+        .await
+        .map_err(|_| format!("Timed out opening proxy bridge for {}", proxy.name))?
+        .map_err(|e| format!("Failed opening proxy bridge for {}: {e}", proxy.name))?;
+
+        return match resp {
+            IpcResponse::GitHubProxyBridge { port, token } => Ok((
+                format!("http://127.0.0.1:{port}"),
+                Some(("antlane".to_string(), token)),
+            )),
+            IpcResponse::Error { message } => Err(message),
+            _ => Err("Unexpected IPC response when opening proxy bridge".to_string()),
+        };
+    }
+
+    let scheme = match proxy.protocol {
+        ProxyProtocol::Socks5 => "socks5h",
+        ProxyProtocol::Http => "http",
+    };
+    let host = proxy.host.trim();
+    let formatted_host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    let proxy_url = format!("{scheme}://{formatted_host}:{}", proxy.port);
+    let auth = proxy
+        .username
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .map(|u| (u.to_string(), proxy.password.clone().unwrap_or_default()));
+    Ok((proxy_url, auth))
+}
+
+async fn build_http_client(proxy: Option<&ProxyServerConfig>) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder()
+        .user_agent(format!("Antlane/{}", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 6 {
+                return attempt.error("Too many HTTP redirects");
+            }
+            if is_allowed_github_url(attempt.url().as_str()) {
+                attempt.follow()
+            } else {
+                let blocked_url = attempt.url().to_string();
+                attempt.error(format!("Blocked redirect to untrusted host: {blocked_url}"))
+            }
+        }));
+
+    if let Some(p) = proxy {
+        let (proxy_url, auth) = resolve_proxy_spec(p).await?;
+        let mut req_proxy = reqwest::Proxy::all(&proxy_url)
+            .map_err(|e| format!("Invalid proxy configuration ({proxy_url}): {e}"))?;
+        if let Some((user, pass)) = auth {
+            req_proxy = req_proxy.basic_auth(&user, &pass);
+        }
+        builder = builder.proxy(req_proxy);
+    }
+
+    builder
+        .build()
+        .map_err(|e| format!("Failed building HTTP client: {e}"))
+}
+
+async fn query_ordered_proxy_candidates() -> Vec<ProxyServerConfig> {
+    let Ok(Ok(IpcResponse::Status { data })) = tokio::time::timeout(
+        Duration::from_millis(800),
+        ipc_client::request(IpcRequest::GetStatus),
+    )
+    .await
+    else {
+        return Vec::new();
+    };
+
+    let default_id = data.config.default_proxy_id;
+    let health = data.upstream_health;
+    let mut proxies = data.config.proxies;
+    proxies.sort_by_key(|p| {
+        let is_default = default_id == Some(p.id);
+        let is_healthy = health.get(&p.id).is_some_and(|h| h.healthy);
+        match (is_healthy, is_default) {
+            (true, true) => 0u8,
+            (true, false) => 1,
+            (false, true) => 2,
+            (false, false) => 3,
+        }
+    });
+    proxies
+}
+
+async fn build_attempt_sequence(
+    preferred_proxy: Option<ProxyServerConfig>,
+) -> Vec<Option<ProxyServerConfig>> {
+    let mut attempts: Vec<Option<ProxyServerConfig>> = Vec::new();
+    if let Some(pref) = preferred_proxy {
+        attempts.push(Some(pref));
+        attempts.push(None);
+    } else {
+        attempts.push(None);
+    }
+    for p in query_ordered_proxy_candidates().await {
+        if !attempts
+            .iter()
+            .any(|existing| existing.as_ref().is_some_and(|e| e.id == p.id))
+        {
+            attempts.push(Some(p));
+        }
+    }
+    attempts
+}
+
+fn format_http_error(resp: &reqwest::Response) -> String {
+    let status = resp.status();
+    if status == reqwest::StatusCode::FORBIDDEN
+        && resp
+            .headers()
+            .get("x-ratelimit-remaining")
+            .and_then(|v| v.to_str().ok())
+            == Some("0")
+    {
+        return "GitHub API rate limit exceeded (HTTP 403). Please retry later or connect via an upstream proxy.".to_string();
+    }
+    format!("GitHub returned HTTP {status}")
+}
+
+async fn get_github_with_fallback(
+    url: &str,
+    accept: &str,
+    preferred_proxy: Option<ProxyServerConfig>,
+    request_timeout: Option<Duration>,
+) -> Result<(reqwest::Response, Option<ProxyServerConfig>), String> {
+    if !is_allowed_github_url(url) {
+        return Err(format!("Blocked non-GitHub URL: {url}"));
+    }
+
+    let attempts = build_attempt_sequence(preferred_proxy).await;
+    let mut last_err = String::new();
+
+    for proxy_opt in attempts {
+        let client = match build_http_client(proxy_opt.as_ref()).await {
+            Ok(c) => c,
+            Err(e) => {
+                last_err = e;
+                continue;
+            }
+        };
+        let mut req = client.get(url).header("Accept", accept);
+        if let Some(t) = request_timeout {
+            req = req.timeout(t);
+        }
+
+        match req.send().await {
+            Ok(resp) if resp.status().is_success() => return Ok((resp, proxy_opt)),
+            Ok(resp) => {
+                let status = resp.status();
+                last_err = format_http_error(&resp);
+                if status == reqwest::StatusCode::NOT_FOUND {
+                    break;
+                }
+            }
+            Err(e) => {
+                last_err = format!("Network request failed: {e}");
+            }
+        }
+    }
+
+    Err(if last_err.is_empty() {
+        "Failed contacting GitHub Releases".to_string()
+    } else {
+        last_err
+    })
+}
+
+fn parse_release_semver(tag: &str) -> Option<semver::Version> {
+    let trimmed = tag.trim().trim_start_matches(['v', 'V']);
+    semver::Version::parse(trimmed).ok()
+}
+
+fn pick_windows_zip_asset<'a>(tag: &str, assets: &'a [GitHubAsset]) -> Option<&'a GitHubAsset> {
+    let exact_name = format!("Antlane-{tag}-windows-x64.zip");
+    if let Some(exact) = assets.iter().find(|a| a.name.eq_ignore_ascii_case(&exact_name)) {
+        return Some(exact);
+    }
+    assets.iter().find(|a| {
+        let lower = a.name.to_ascii_lowercase();
+        lower.contains("windows-x64") && lower.ends_with(".zip")
+    })
+}
+
+fn pick_checksums_asset(assets: &[GitHubAsset]) -> Option<&GitHubAsset> {
+    assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt"))
+}
+
+pub fn split_bilingual_notes(body: &str) -> (Option<String>, Option<String>, String) {
+    let normalized = body.replace("\r\n", "\n");
+    let raw = normalized.trim().to_string();
+    if raw.is_empty() {
+        return (None, None, String::new());
+    }
+
+    let lines: Vec<&str> = normalized.lines().collect();
+    let zh_idx = lines
+        .iter()
+        .position(|line| line.trim().eq_ignore_ascii_case("### 中文说明"));
+    let en_idx = lines
+        .iter()
+        .position(|line| line.trim().eq_ignore_ascii_case("### English"));
+
+    let extract_section = |start_idx: usize, stop_at: Option<usize>| -> Option<String> {
+        let end_bound = stop_at.unwrap_or(lines.len());
+        let mut buf: Vec<&str> = Vec::new();
+        for &line in &lines[(start_idx + 1)..end_bound] {
+            let trimmed = line.trim();
+            if trimmed == "---" {
+                break;
+            }
+            if trimmed.starts_with("### ")
+                && !trimmed.eq_ignore_ascii_case("### 中文说明")
+                && !trimmed.eq_ignore_ascii_case("### English")
+            {
+                break;
+            }
+            buf.push(line);
+        }
+        let text = buf.join("\n").trim().to_string();
+        if text.is_empty() {
+            None
+        } else {
+            Some(text)
+        }
+    };
+
+    let notes_zh = zh_idx.and_then(|idx| {
+        let stop = en_idx.filter(|&e| e > idx);
+        extract_section(idx, stop)
+    });
+    let notes_en = en_idx.and_then(|idx| {
+        let stop = zh_idx.filter(|&z| z > idx);
+        extract_section(idx, stop)
+    });
+
+    (notes_zh, notes_en, raw)
+}
+
+#[derive(Debug)]
+struct SelectedUpdates {
+    latest_version: Option<String>,
+    latest_tag: Option<String>,
+    latest_html_url: Option<String>,
+    asset_name: Option<String>,
+    asset_size: Option<u64>,
+    asset_url: Option<String>,
+    checksums_url: Option<String>,
+    releases: Vec<ReleaseNoteEntry>,
+}
+
+fn select_updates(
+    current_ver: &semver::Version,
+    raw_releases: Vec<GitHubRelease>,
+    include_prerelease: bool,
+) -> SelectedUpdates {
+    struct Candidate {
+        ver: semver::Version,
+        release: GitHubRelease,
+        zip_asset: Option<GitHubAsset>,
+        checksums_asset: Option<GitHubAsset>,
+    }
+
+    let mut candidates: Vec<Candidate> = raw_releases
+        .into_iter()
+        .filter(|r| !r.draft)
+        .filter_map(|r| {
+            let ver = validate_release_tag(&r.tag_name, current_ver).ok()?;
+            let is_pre = r.prerelease || !ver.pre.is_empty();
+            if !include_prerelease && is_pre {
+                return None;
+            }
+            let zip_asset = pick_windows_zip_asset(&r.tag_name, &r.assets).cloned();
+            let checksums_asset = pick_checksums_asset(&r.assets).cloned();
+            Some(Candidate {
+                ver,
+                release: r,
+                zip_asset,
+                checksums_asset,
+            })
+        })
+        .collect();
+
+    candidates.sort_by(|a, b| b.ver.cmp(&a.ver));
+
+    let installable_pos = candidates.iter().position(|c| {
+        c.zip_asset
+            .as_ref()
+            .is_some_and(|a| is_allowed_github_url(&a.browser_download_url))
+            && c.checksums_asset
+                .as_ref()
+                .is_some_and(|a| is_allowed_github_url(&a.browser_download_url))
+    });
+
+    let Some(pos) = installable_pos else {
+        return SelectedUpdates {
+            latest_version: None,
+            latest_tag: None,
+            latest_html_url: None,
+            asset_name: None,
+            asset_size: None,
+            asset_url: None,
+            checksums_url: None,
+            releases: Vec::new(),
+        };
+    };
+
+    let target_ver = candidates[pos].ver.clone();
+    let target_tag = candidates[pos].release.tag_name.clone();
+    let target_html_url = candidates[pos].release.html_url.clone();
+    let zip = candidates[pos].zip_asset.as_ref().unwrap().clone();
+    let sums = candidates[pos].checksums_asset.as_ref().unwrap().clone();
+
+    let entries = candidates
+        .into_iter()
+        .filter(|c| c.ver <= target_ver)
+        .map(|c| {
+            let body = c.release.body.as_deref().unwrap_or("");
+            let (notes_zh, notes_en, notes_raw) = split_bilingual_notes(body);
+            let is_pre = c.release.prerelease || !c.ver.pre.is_empty();
+            ReleaseNoteEntry {
+                version: c.ver.to_string(),
+                tag: c.release.tag_name.clone(),
+                name: c
+                    .release
+                    .name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&c.release.tag_name)
+                    .to_string(),
+                published_at: c.release.published_at,
+                prerelease: is_pre,
+                html_url: c.release.html_url,
+                notes_zh,
+                notes_en,
+                notes_raw,
+            }
+        })
+        .collect();
+
+    SelectedUpdates {
+        latest_version: Some(target_ver.to_string()),
+        latest_tag: Some(target_tag),
+        latest_html_url: Some(target_html_url),
+        asset_name: Some(zip.name),
+        asset_size: Some(zip.size),
+        asset_url: Some(zip.browser_download_url),
+        checksums_url: Some(sums.browser_download_url),
+        releases: entries,
+    }
+}
+
+pub fn parse_sha256sums(content: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.splitn(2, char::is_whitespace);
+        let Some(hash) = parts.next() else {
+            continue;
+        };
+        let Some(rest) = parts.next() else {
+            continue;
+        };
+        let hash_lower = hash.trim().to_ascii_lowercase();
+        if hash_lower.len() != 64 || !hash_lower.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let filename = rest.trim().trim_start_matches('*');
+        if let Some(leaf) = Path::new(filename).file_name().and_then(|n| n.to_str()) {
+            map.insert(leaf.to_ascii_lowercase(), hash_lower);
+        }
+    }
+    map
+}
+
+fn bytes_to_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn sha256_file_hex(path: &Path) -> Result<String, String> {
+    let mut file =
+        File::open(path).map_err(|e| format!("Failed opening {}: {e}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("Failed reading {}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(bytes_to_hex(&hasher.finalize()))
+}
+
+fn extract_and_verify_zip(
+    zip_path: &Path,
+    stage_dir: &Path,
+    checksums: &HashMap<String, String>,
+) -> Result<HashMap<String, String>, String> {
+    let file = File::open(zip_path).map_err(|e| format!("Failed opening archive: {e}"))?;
+    let mut archive =
+        zip::ZipArchive::new(file).map_err(|e| format!("Invalid release zip archive: {e}"))?;
+
+    let allowed: HashSet<&str> = ALLOWED_STAGE_FILES.iter().copied().collect();
+    let mut seen_files: HashSet<String> = HashSet::new();
+    let mut verified_hashes: HashMap<String, String> = HashMap::new();
+    let mut total_uncompressed: u64 = 0;
+
+    fs::create_dir_all(stage_dir)
+        .map_err(|e| format!("Failed creating stage directory: {e}"))?;
+
+    for idx in 0..archive.len() {
+        let entry = archive
+            .by_index(idx)
+            .map_err(|e| format!("Failed reading zip entry #{idx}: {e}"))?;
+        if entry.is_symlink() {
+            return Err(format!(
+                "Refusing symlink entry in update archive: {}",
+                entry.name()
+            ));
+        }
+        if entry.is_dir() {
+            continue;
+        }
+        let Some(rel_path) = entry.enclosed_name() else {
+            return Err(format!(
+                "Refusing unsafe path in update archive: {}",
+                entry.name()
+            ));
+        };
+        let mut comps = rel_path.components();
+        let (Some(Component::Normal(file_os)), None) = (comps.next(), comps.next()) else {
+            continue;
+        };
+        let Some(file_name) = file_os.to_str() else {
+            continue;
+        };
+        let Some(&canonical_name) = allowed.iter().find(|a| a.eq_ignore_ascii_case(file_name))
+        else {
+            continue;
+        };
+
+        let lower_key = canonical_name.to_ascii_lowercase();
+        if !seen_files.insert(lower_key.clone()) {
+            return Err(format!(
+                "Duplicate entry in update archive: {canonical_name}"
+            ));
+        }
+
+        if entry.size() > MAX_UNCOMPRESSED_FILE_BYTES {
+            return Err(format!(
+                "Archive entry {canonical_name} exceeds uncompressed size limit"
+            ));
+        }
+
+        let remaining_budget = MAX_UNCOMPRESSED_TOTAL_BYTES.saturating_sub(total_uncompressed);
+        let entry_cap = MAX_UNCOMPRESSED_FILE_BYTES.min(remaining_budget);
+        let out_path = stage_dir.join(canonical_name);
+        let mut out_file = File::create(&out_path)
+            .map_err(|e| format!("Failed creating staged file {}: {e}", out_path.display()))?;
+        let copied = std::io::copy(&mut entry.take(entry_cap + 1), &mut out_file)
+            .map_err(|e| format!("Failed extracting {}: {e}", out_path.display()))?;
+        if copied > entry_cap {
+            return Err(format!(
+                "Decompressed size exceeded safety limit while extracting {canonical_name}"
+            ));
+        }
+        total_uncompressed = total_uncompressed.saturating_add(copied);
+
+        out_file
+            .flush()
+            .map_err(|e| format!("Failed flushing {}: {e}", out_path.display()))?;
+        drop(out_file);
+
+        let actual_hash = sha256_file_hex(&out_path)?;
+        let is_mandatory_bin = MANDATORY_HASH_BINARIES
+            .iter()
+            .any(|b| b.eq_ignore_ascii_case(canonical_name));
+        if let Some(expected_hash) = checksums.get(&lower_key) {
+            if &actual_hash != expected_hash {
+                return Err(format!(
+                    "Checksum mismatch for extracted {canonical_name}: expected {expected_hash}, got {actual_hash}"
+                ));
+            }
+        } else if is_mandatory_bin {
+            return Err(format!(
+                "SHA256SUMS.txt does not list expected hash for extracted binary {canonical_name}"
+            ));
+        }
+        verified_hashes.insert(lower_key, actual_hash);
+    }
+
+    for required in ["antlane.exe", "antlane-service.exe"] {
+        if !stage_dir.join(required).is_file() {
+            return Err(format!(
+                "Update archive does not contain required binary: {required}"
+            ));
+        }
+    }
+
+    Ok(verified_hashes)
+}
+
+pub fn format_windows_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
+        return arg.to_string();
+    }
+    let mut out = String::from("\"");
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            for _ in 0..(backslashes * 2 + 1) {
+                out.push('\\');
+            }
+            out.push('"');
+            backslashes = 0;
+        } else {
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+            backslashes = 0;
+            out.push(ch);
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+fn normalize_win_path_key(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('/', "\\").to_lowercase();
+    let stripped = raw
+        .strip_prefix("\\\\?\\unc\\")
+        .map(|rest| format!("\\\\{rest}"))
+        .or_else(|| raw.strip_prefix("\\\\?\\").map(str::to_string))
+        .unwrap_or(raw);
+    stripped.trim_end_matches('\\').to_string()
+}
+
+fn fallback_temp_updates_base_dir() -> PathBuf {
+    std::env::temp_dir().join("Antlane-updates")
+}
+
+fn updates_base_dir() -> Result<PathBuf, String> {
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        return Ok(PathBuf::from(local).join("Antlane").join("updates"));
+    }
+    Ok(fallback_temp_updates_base_dir())
+}
+
+fn candidate_updates_base_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut seen = HashSet::new();
+    if let Ok(primary) = updates_base_dir() {
+        let key = normalize_win_path_key(&primary);
+        if seen.insert(key) {
+            dirs.push(primary);
+        }
+    }
+    let fallback = fallback_temp_updates_base_dir();
+    if seen.insert(normalize_win_path_key(&fallback)) {
+        dirs.push(fallback);
+    }
+    dirs
+}
+
+fn resolve_updates_base_dir(target_dir: &Path) -> Result<PathBuf, String> {
+    let primary = updates_base_dir()?;
+    let primary_norm = normalize_win_path_key(&primary);
+    let target_canon = fs::canonicalize(target_dir).unwrap_or_else(|_| target_dir.to_path_buf());
+    for candidate_target in [target_dir, target_canon.as_path()] {
+        let target_norm = normalize_win_path_key(candidate_target);
+        if primary_norm == target_norm || primary_norm.starts_with(&format!("{target_norm}\\")) {
+            return Ok(fallback_temp_updates_base_dir());
+        }
+    }
+    Ok(primary)
+}
+
+pub fn cleanup_stale_update_dirs() {
+    for base in candidate_updates_base_dirs() {
+        let Ok(entries) = fs::read_dir(&base) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                let _ = fs::remove_dir_all(path);
+            }
+        }
+    }
+}
+
+pub fn take_last_update_error() -> Option<String> {
+    for base in candidate_updates_base_dirs() {
+        let err_file = base.join(LAST_ERROR_FILENAME);
+        let Ok(content) = fs::read_to_string(&err_file) else {
+            continue;
+        };
+        let _ = fs::remove_file(&err_file);
+        let trimmed = content.trim().to_string();
+        if !trimmed.is_empty() {
+            return Some(trimmed);
+        }
+    }
+    None
+}
+
+fn emit_progress(app: &AppHandle, phase: &str, downloaded_bytes: u64, total_bytes: Option<u64>) {
+    let percent = total_bytes.and_then(|total| {
+        if total == 0 {
+            None
+        } else {
+            Some(((downloaded_bytes as f64 / total as f64) * 100.0).min(100.0))
+        }
+    });
+    let _ = app.emit(
+        "update-progress",
+        UpdateProgressEvent {
+            phase: phase.to_string(),
+            downloaded_bytes,
+            total_bytes,
+            percent,
+        },
+    );
+}
+
+fn launch_elevated_updater(
+    trusted_service_exe: &Path,
+    target_dir: &Path,
+    stage_dir: &Path,
+    gui_pid: u32,
+    error_file: &Path,
+    verified_hashes: &HashMap<String, String>,
+) -> Result<(), String> {
+    let mut args = vec![
+        "apply-update".to_string(),
+        "--target-dir".to_string(),
+        format_windows_arg(&target_dir.to_string_lossy()),
+        "--stage-dir".to_string(),
+        format_windows_arg(&stage_dir.to_string_lossy()),
+        "--wait-gui-pid".to_string(),
+        gui_pid.to_string(),
+        "--restart-gui".to_string(),
+        "--error-file".to_string(),
+        format_windows_arg(&error_file.to_string_lossy()),
+    ];
+
+    let mut sorted_keys: Vec<&String> = verified_hashes.keys().collect();
+    sorted_keys.sort();
+    for key in sorted_keys {
+        if let Some(hash) = verified_hashes.get(key) {
+            args.push("--verify-sha256".to_string());
+            args.push(format_windows_arg(&format!("{key}={hash}")));
+        }
+    }
+    let params = args.join(" ");
+
+    let verb: Vec<u16> = "runas\0".encode_utf16().collect();
+    let file: Vec<u16> = trusted_service_exe
+        .as_os_str()
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let params_w: Vec<u16> = params.encode_utf16().chain(std::iter::once(0)).collect();
+    let workdir: Vec<u16> = target_dir
+        .as_os_str()
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let mut sei: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+    sei.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+    sei.fMask = 0;
+    sei.lpVerb = verb.as_ptr();
+    sei.lpFile = file.as_ptr();
+    sei.lpParameters = params_w.as_ptr();
+    sei.lpDirectory = workdir.as_ptr();
+    sei.nShow = SW_HIDE;
+
+    let ok = unsafe { ShellExecuteExW(&mut sei) };
+    if ok == 0 {
+        let err = unsafe { GetLastError() };
+        if err == ERROR_CANCELLED {
+            return Err("Administrator elevation was cancelled by user".to_string());
+        }
+        return Err(format!("Failed launching elevated updater (win32={err})"));
+    }
+    Ok(())
+}
+
+async fn download_zip_with_fallback(
+    app: &AppHandle,
+    url: &str,
+    zip_path: &Path,
+    preferred_proxy: Option<ProxyServerConfig>,
+) -> Result<(u64, Option<u64>, String), String> {
+    if !is_allowed_github_url(url) {
+        return Err(format!("Blocked non-GitHub URL: {url}"));
+    }
+
+    let attempts = build_attempt_sequence(preferred_proxy).await;
+    let mut last_err = String::new();
+
+    for proxy_opt in attempts {
+        let client = match build_http_client(proxy_opt.as_ref()).await {
+            Ok(c) => c,
+            Err(e) => {
+                last_err = e;
+                continue;
+            }
+        };
+        let resp = match client
+            .get(url)
+            .header("Accept", "application/octet-stream")
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => r,
+            Ok(r) => {
+                let status = r.status();
+                last_err = format_http_error(&r);
+                if status == reqwest::StatusCode::NOT_FOUND {
+                    break;
+                }
+                continue;
+            }
+            Err(e) => {
+                last_err = format!("Network request failed: {e}");
+                continue;
+            }
+        };
+
+        let total_bytes = resp.content_length().filter(|&len| len > 0);
+        if let Some(total) = total_bytes {
+            if total > MAX_ZIP_BYTES {
+                return Err("Update archive exceeds 256 MB safety limit".to_string());
+            }
+        }
+
+        let mut zip_file = File::create(zip_path)
+            .map_err(|e| format!("Failed creating {}: {e}", zip_path.display()))?;
+        let mut hasher = Sha256::new();
+        let mut downloaded: u64 = 0;
+        let mut last_emit = Instant::now();
+        let mut last_pct: i32 = -1;
+
+        emit_progress(app, "downloading", 0, total_bytes);
+
+        let mut stream = resp.bytes_stream();
+        let mut stream_err: Option<String> = None;
+        while let Some(chunk_res) = stream.next().await {
+            match chunk_res {
+                Ok(chunk) => {
+                    downloaded = downloaded.saturating_add(chunk.len() as u64);
+                    if downloaded > MAX_ZIP_BYTES {
+                        return Err("Downloaded archive exceeded 256 MB safety limit".to_string());
+                    }
+                    zip_file
+                        .write_all(&chunk)
+                        .map_err(|e| format!("Failed writing update package: {e}"))?;
+                    hasher.update(&chunk);
+
+                    let cur_pct = total_bytes
+                        .filter(|&t| t > 0)
+                        .map(|t| ((downloaded as f64 / t as f64) * 100.0) as i32)
+                        .unwrap_or(-1);
+                    if last_emit.elapsed() >= Duration::from_millis(80) || cur_pct != last_pct {
+                        emit_progress(app, "downloading", downloaded, total_bytes);
+                        last_emit = Instant::now();
+                        last_pct = cur_pct;
+                    }
+                }
+                Err(e) => {
+                    stream_err = Some(format!("Download interrupted: {e}"));
+                    break;
+                }
+            }
+        }
+
+        if let Some(err) = stream_err {
+            drop(zip_file);
+            let _ = fs::remove_file(zip_path);
+            last_err = err;
+            continue;
+        }
+
+        zip_file
+            .flush()
+            .map_err(|e| format!("Failed flushing update package: {e}"))?;
+        drop(zip_file);
+
+        emit_progress(
+            app,
+            "downloading",
+            downloaded,
+            total_bytes.or(Some(downloaded)),
+        );
+        return Ok((
+            downloaded,
+            total_bytes,
+            bytes_to_hex(&hasher.finalize()),
+        ));
+    }
+
+    Err(if last_err.is_empty() {
+        "Failed downloading update archive".to_string()
+    } else {
+        last_err
+    })
+}
+
+pub async fn check_for_updates(
+    app: &AppHandle,
+    include_prerelease: bool,
+) -> Result<UpdateCheckResult, String> {
+    let current_ver = app.package_info().version.clone();
+    let current_ver_str = current_ver.to_string();
+
+    let (resp, used_proxy) = get_github_with_fallback(
+        RELEASES_API_URL,
+        "application/vnd.github+json",
+        None,
+        Some(Duration::from_secs(20)),
+    )
+    .await?;
+
+    let raw_releases: Vec<GitHubRelease> = resp
+        .json()
+        .await
+        .map_err(|e| format!("Failed parsing GitHub releases response: {e}"))?;
+
+    let selected = select_updates(&current_ver, raw_releases, include_prerelease);
+    let has_update = selected.latest_tag.is_some();
+
+    if let Ok(mut guard) = app.state::<UpdaterState>().latest_target.lock() {
+        *guard = match (
+            selected.latest_tag.clone(),
+            selected.asset_name.clone(),
+            selected.asset_url.clone(),
+            selected.checksums_url.clone(),
+        ) {
+            (Some(tag), Some(asset_name), Some(asset_url), Some(checksums_url)) => {
+                Some(CachedUpdateTarget {
+                    tag,
+                    asset_name,
+                    asset_url,
+                    checksums_url,
+                    preferred_proxy: used_proxy.clone(),
+                })
+            }
+            _ => None,
+        };
+    }
+
+    Ok(UpdateCheckResult {
+        current_version: current_ver_str,
+        has_update,
+        latest_version: selected.latest_version,
+        latest_tag: selected.latest_tag,
+        latest_html_url: selected.latest_html_url,
+        asset_name: selected.asset_name,
+        asset_size: selected.asset_size,
+        releases: selected.releases,
+        used_proxy_name: used_proxy.map(|p| p.name),
+    })
+}
+
+pub async fn download_and_install_update(app: AppHandle, tag: String) -> Result<(), String> {
+    let state = app.state::<UpdaterState>();
+    if state
+        .in_progress
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("An update is already in progress".to_string());
+    }
+    let _guard = InProgressGuard(&state.in_progress);
+
+    let current_ver = app.package_info().version.clone();
+    let _validated_ver = validate_release_tag(&tag, &current_ver)?;
+
+    let cached_target = state
+        .latest_target
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .filter(|t| t.tag == tag);
+
+    let target = if let Some(t) = cached_target {
+        t
+    } else {
+        let release_url =
+            format!("https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}/releases/tags/{tag}");
+        let (resp, used_proxy) = get_github_with_fallback(
+            &release_url,
+            "application/vnd.github+json",
+            None,
+            Some(Duration::from_secs(20)),
+        )
+        .await?;
+        let rel: GitHubRelease = resp
+            .json()
+            .await
+            .map_err(|e| format!("Failed parsing release metadata: {e}"))?;
+        let _ = validate_release_tag(&rel.tag_name, &current_ver)?;
+        let zip = pick_windows_zip_asset(&rel.tag_name, &rel.assets)
+            .ok_or_else(|| format!("Release {} does not contain a Windows x64 zip asset", rel.tag_name))?;
+        let sums = pick_checksums_asset(&rel.assets)
+            .ok_or_else(|| format!("Release {} does not contain SHA256SUMS.txt", rel.tag_name))?;
+        CachedUpdateTarget {
+            tag: rel.tag_name,
+            asset_name: zip.name.clone(),
+            asset_url: zip.browser_download_url.clone(),
+            checksums_url: sums.browser_download_url.clone(),
+            preferred_proxy: used_proxy,
+        }
+    };
+
+    if !is_allowed_github_url(&target.asset_url) || !is_allowed_github_url(&target.checksums_url) {
+        return Err("Blocked update URL outside GitHub allowlist".to_string());
+    }
+
+    let current_exe =
+        std::env::current_exe().map_err(|e| format!("Failed resolving current exe path: {e}"))?;
+    let target_dir = current_exe
+        .parent()
+        .ok_or_else(|| "Unable to determine application install directory".to_string())?
+        .to_path_buf();
+
+    let base_dir = resolve_updates_base_dir(&target_dir)?;
+    for candidate in candidate_updates_base_dirs() {
+        let _ = fs::remove_file(candidate.join(LAST_ERROR_FILENAME));
+    }
+    let error_file = base_dir.join(LAST_ERROR_FILENAME);
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let safe_tag: String = target
+        .tag
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let work_dir = base_dir.join(format!("update-{safe_tag}-{nonce}"));
+    let stage_dir = work_dir.join("stage");
+    fs::create_dir_all(&stage_dir)
+        .map_err(|e| format!("Failed creating temporary update folder: {e}"))?;
+    let mut work_guard = WorkDirGuard::new(work_dir.clone());
+
+    emit_progress(&app, "downloading", 0, None);
+
+    let (sums_resp, working_proxy) = get_github_with_fallback(
+        &target.checksums_url,
+        "application/octet-stream",
+        target.preferred_proxy.clone(),
+        Some(Duration::from_secs(30)),
+    )
+    .await?;
+    let sums_bytes = sums_resp
+        .bytes()
+        .await
+        .map_err(|e| format!("Failed downloading SHA256SUMS.txt: {e}"))?;
+    if sums_bytes.len() > MAX_CHECKSUMS_BYTES {
+        return Err("SHA256SUMS.txt exceeds maximum allowed size".to_string());
+    }
+    let sums_text = String::from_utf8_lossy(&sums_bytes);
+    let checksums = parse_sha256sums(&sums_text);
+    let expected_zip_hash = checksums
+        .get(&target.asset_name.to_ascii_lowercase())
+        .cloned()
+        .ok_or_else(|| {
+            format!(
+                "SHA256SUMS.txt does not list expected hash for {}",
+                target.asset_name
+            )
+        })?;
+
+    let zip_path = work_dir.join("package.zip");
+    let (downloaded, _, actual_zip_hash) =
+        download_zip_with_fallback(&app, &target.asset_url, &zip_path, working_proxy).await?;
+
+    emit_progress(&app, "verifying", downloaded, Some(downloaded));
+    if actual_zip_hash != expected_zip_hash {
+        return Err(format!(
+            "SHA-256 verification failed for {}: expected {}, got {}",
+            target.asset_name, expected_zip_hash, actual_zip_hash
+        ));
+    }
+
+    emit_progress(&app, "extracting", downloaded, Some(downloaded));
+    let stage_dir_clone = stage_dir.clone();
+    let zip_path_clone = zip_path.clone();
+    let checksums_clone = checksums.clone();
+    let verified_hashes = tokio::task::spawn_blocking(move || {
+        extract_and_verify_zip(&zip_path_clone, &stage_dir_clone, &checksums_clone)
+    })
+    .await
+    .map_err(|e| format!("Extraction task failed: {e}"))??;
+
+    let locale = app.state::<crate::tray::AppLifecycleState>().locale();
+    let trusted_service_exe = crate::service_bootstrap::find_service_exe(locale)?;
+
+    emit_progress(&app, "launching_updater", downloaded, Some(downloaded));
+    let gui_pid = std::process::id();
+    let trusted_svc_clone = trusted_service_exe.clone();
+    let target_dir_clone = target_dir.clone();
+    let stage_dir_clone = stage_dir.clone();
+    let error_file_clone = error_file.clone();
+    let hashes_clone = verified_hashes.clone();
+    tokio::task::spawn_blocking(move || {
+        launch_elevated_updater(
+            &trusted_svc_clone,
+            &target_dir_clone,
+            &stage_dir_clone,
+            gui_pid,
+            &error_file_clone,
+            &hashes_clone,
+        )
+    })
+    .await
+    .map_err(|e| format!("Failed spawning elevated updater: {e}"))??;
+
+    // UAC approved and updater launched: keep staged files for the elevated updater process.
+    work_guard.disarm();
+
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        app_handle
+            .state::<crate::tray::AppLifecycleState>()
+            .mark_quitting();
+        if let Some(guard) = app_handle.try_state::<crate::single_instance::SingleInstanceGuard>() {
+            guard.signal_shutdown();
+        }
+        app_handle.exit(0);
+    });
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_release(tag: &str, prerelease: bool, has_zip: bool, has_sums: bool) -> GitHubRelease {
+        let mut assets = Vec::new();
+        if has_zip {
+            assets.push(GitHubAsset {
+                name: format!("Antlane-{tag}-windows-x64.zip"),
+                size: 12345,
+                browser_download_url: format!(
+                    "https://github.com/lprensoft/antlane/releases/download/{tag}/Antlane-{tag}-windows-x64.zip"
+                ),
+            });
+        }
+        if has_sums {
+            assets.push(GitHubAsset {
+                name: "SHA256SUMS.txt".to_string(),
+                size: 256,
+                browser_download_url: format!(
+                    "https://github.com/lprensoft/antlane/releases/download/{tag}/SHA256SUMS.txt"
+                ),
+            });
+        }
+        GitHubRelease {
+            tag_name: tag.to_string(),
+            name: Some(format!("Antlane {tag}")),
+            body: Some("### 中文说明\n\n#### 新增\n\n- 中文项\n\n---\n\n### English\n\n#### Added\n\n- English item".to_string()),
+            draft: false,
+            prerelease,
+            published_at: Some("2026-11-28T10:00:00Z".to_string()),
+            html_url: format!("https://github.com/lprensoft/antlane/releases/tag/{tag}"),
+            assets,
+        }
+    }
+
+    #[test]
+    fn select_updates_filters_prereleases_and_orders_cumulative_releases() {
+        let current = semver::Version::parse("0.1.0-beta.2").unwrap();
+        let raw = vec![
+            make_release("v0.1.0-beta.1", true, true, true),
+            make_release("v0.1.0-beta.2", true, true, true),
+            make_release("v0.1.0-beta.3", true, true, true),
+            make_release("v0.1.0-beta.4", true, true, true),
+            make_release("v0.1.0-beta.5", true, false, true),
+        ];
+
+        let with_pre = select_updates(&current, raw.clone(), true);
+        assert_eq!(with_pre.latest_version.as_deref(), Some("0.1.0-beta.4"));
+        let versions: Vec<&str> = with_pre.releases.iter().map(|r| r.version.as_str()).collect();
+        assert_eq!(versions, vec!["0.1.0-beta.4", "0.1.0-beta.3"]);
+
+        let stable_only = select_updates(&current, raw, false);
+        assert!(stable_only.latest_version.is_none());
+        assert!(stable_only.releases.is_empty());
+
+        let raw_with_stable = vec![
+            make_release("v0.1.0-beta.3", true, true, true),
+            make_release("v0.1.0", false, true, true),
+        ];
+        let stable_found = select_updates(&current, raw_with_stable, false);
+        assert_eq!(stable_found.latest_version.as_deref(), Some("0.1.0"));
+        assert_eq!(stable_found.releases.len(), 1);
+    }
+
+    #[test]
+    fn validate_release_tag_blocks_traversal_and_downgrades() {
+        let current = semver::Version::parse("0.1.0-beta.2").unwrap();
+        assert!(validate_release_tag("v0.1.0-beta.3", &current).is_ok());
+        assert!(validate_release_tag("v0.1.0", &current).is_ok());
+
+        assert!(validate_release_tag("v0.1.0-beta.2", &current).is_err());
+        assert!(validate_release_tag("v0.1.0-beta.1", &current).is_err());
+
+        assert!(validate_release_tag("../../evil/repo/releases/tags/v9.9.9", &current).is_err());
+        assert!(validate_release_tag("v1.0.0?foo=bar", &current).is_err());
+        assert!(validate_release_tag("v1.0.0#frag", &current).is_err());
+        assert!(validate_release_tag("v1.0.0%2f", &current).is_err());
+        assert!(validate_release_tag("v1.0.0 ", &current).is_err());
+    }
+
+    #[test]
+    fn split_bilingual_notes_extracts_zh_and_en_sections() {
+        let md = "### 中文说明\n\n#### 新增\n\n- 功能 A\n\n---\n\n### English\n\n#### Added\n\n- Feature A\n";
+        let (zh, en, raw) = split_bilingual_notes(md);
+        assert_eq!(zh.as_deref(), Some("#### 新增\n\n- 功能 A"));
+        assert_eq!(en.as_deref(), Some("#### Added\n\n- Feature A"));
+        assert!(!raw.is_empty());
+
+        let (zh2, en2, raw2) = split_bilingual_notes("- Plain release note");
+        assert!(zh2.is_none());
+        assert!(en2.is_none());
+        assert_eq!(raw2, "- Plain release note");
+    }
+
+    #[test]
+    fn parse_sha256sums_parses_standard_and_binary_formats() {
+        let h1 = "a".repeat(64);
+        let h2 = "B".repeat(64);
+        let text = format!("{h1}  Antlane-v0.1.0-windows-x64.zip\n{h2} *antlane.exe\ninvalid line\n");
+        let parsed = parse_sha256sums(&text);
+        assert_eq!(
+            parsed.get("antlane-v0.1.0-windows-x64.zip").map(String::as_str),
+            Some(h1.as_str())
+        );
+        assert_eq!(
+            parsed.get("antlane.exe").map(String::as_str),
+            Some("b".repeat(64).as_str())
+        );
+        assert_eq!(parsed.len(), 2);
+    }
+
+    #[test]
+    fn is_allowed_github_url_enforces_repo_scope_and_https() {
+        assert!(is_allowed_github_url("https://api.github.com/repos/lprensoft/antlane/releases"));
+        assert!(is_allowed_github_url("https://github.com/lprensoft/antlane/releases/download/v0.1.0/a.zip"));
+        assert!(is_allowed_github_url("https://objects.githubusercontent.com/github-production-release-asset/123"));
+        assert!(is_allowed_github_url("https://release-assets.githubusercontent.com/abc"));
+
+        assert!(!is_allowed_github_url("https://api.github.com/repos/evil/repo/releases"));
+        assert!(!is_allowed_github_url("https://api.github.com/repos/lprensoft/antlane/issues"));
+        assert!(!is_allowed_github_url("https://github.com/evil/repo/releases/download/v1.0.0/a.zip"));
+        assert!(!is_allowed_github_url("https://github.com/lprensoft/antlane/archive/refs/heads/main.zip"));
+        assert!(!is_allowed_github_url("https://github.com/lprensoft/antlane/releases/download/v0.1.0/%2f..%2fevil"));
+        assert!(!is_allowed_github_url("https://raw.githubusercontent.com/evil/repo/main/a.zip"));
+        assert!(!is_allowed_github_url("https://user:pass@github.com/lprensoft/antlane/a.zip"));
+        assert!(!is_allowed_github_url("https://github.com:8443/lprensoft/antlane/a.zip"));
+        assert!(!is_allowed_github_url("http://github.com/lprensoft/antlane"));
+        assert!(!is_allowed_github_url("https://github.com.evil.com/x"));
+        assert!(!is_allowed_github_url("file:///C:/Windows/win.ini"));
+    }
+
+    #[test]
+    fn format_windows_arg_quotes_spaces_and_trailing_backslashes() {
+        assert_eq!(format_windows_arg("apply-update"), "apply-update");
+        assert_eq!(
+            format_windows_arg(r"C:\Program Files\Antlane\"),
+            r#""C:\Program Files\Antlane\\""#
+        );
+        assert_eq!(
+            format_windows_arg(r#"say "hi""#),
+            r#""say \"hi\"""#
+        );
+    }
+
+    #[test]
+    fn extract_and_verify_zip_validates_hashes_duplicates_and_zip_slip() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("antlane_ui_upd_{}_{}", std::process::id(), nonce));
+        let stage = root.join("stage");
+        fs::create_dir_all(&root).unwrap();
+
+        let gui_bytes = b"gui-binary-data";
+        let svc_bytes = b"svc-binary-data";
+        let zip_path = root.join("ok.zip");
+        {
+            let f = File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("antlane.exe", opts).unwrap();
+            zw.write_all(gui_bytes).unwrap();
+            zw.start_file("antlane-service.exe", opts).unwrap();
+            zw.write_all(svc_bytes).unwrap();
+            zw.start_file("README.md", opts).unwrap();
+            zw.write_all(b"release readme").unwrap();
+            zw.finish().unwrap();
+        }
+
+        let mut sums = HashMap::new();
+        sums.insert(
+            "antlane.exe".to_string(),
+            bytes_to_hex(&Sha256::digest(gui_bytes)),
+        );
+        sums.insert(
+            "antlane-service.exe".to_string(),
+            bytes_to_hex(&Sha256::digest(svc_bytes)),
+        );
+
+        let verified = extract_and_verify_zip(&zip_path, &stage, &sums).unwrap();
+        assert_eq!(verified.len(), 3);
+        assert_eq!(
+            verified.get("readme.md").map(String::as_str),
+            Some(bytes_to_hex(&Sha256::digest(b"release readme")).as_str())
+        );
+
+        let mut incomplete_sums = sums.clone();
+        incomplete_sums.remove("antlane-service.exe");
+        assert!(extract_and_verify_zip(&zip_path, &root.join("stage_inc"), &incomplete_sums).is_err());
+
+        sums.insert("antlane.exe".to_string(), "0".repeat(64));
+        assert!(extract_and_verify_zip(&zip_path, &root.join("stage2"), &sums).is_err());
+
+        let dup_zip = root.join("dup.zip");
+        {
+            let f = File::create(&dup_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("antlane.exe", opts).unwrap();
+            zw.write_all(gui_bytes).unwrap();
+            zw.start_file("Antlane.exe", opts).unwrap();
+            zw.write_all(gui_bytes).unwrap();
+            zw.start_file("antlane-service.exe", opts).unwrap();
+            zw.write_all(svc_bytes).unwrap();
+            zw.finish().unwrap();
+        }
+        assert!(extract_and_verify_zip(&dup_zip, &root.join("stage_dup"), &sums).is_err());
+
+        let evil_zip = root.join("evil.zip");
+        {
+            let f = File::create(&evil_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("../antlane.exe", opts).unwrap();
+            zw.write_all(gui_bytes).unwrap();
+            zw.finish().unwrap();
+        }
+        assert!(extract_and_verify_zip(&evil_zip, &root.join("stage3"), &HashMap::new()).is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}

@@ -126,3 +126,40 @@ export interface ConnectionEvent {
   rule_name?: string | null;
   error?: string | null;
 }
+
+export interface ReleaseNoteEntry {
+  version: string;
+  tag: string;
+  name: string;
+  published_at?: string | null;
+  prerelease: boolean;
+  html_url: string;
+  notes_zh?: string | null;
+  notes_en?: string | null;
+  notes_raw: string;
+}
+
+export interface UpdateCheckResult {
+  current_version: string;
+  has_update: boolean;
+  latest_version?: string | null;
+  latest_tag?: string | null;
+  latest_html_url?: string | null;
+  asset_name?: string | null;
+  asset_size?: number | null;
+  releases: ReleaseNoteEntry[];
+  used_proxy_name?: string | null;
+}
+
+export type UpdateProgressPhase =
+  | "downloading"
+  | "verifying"
+  | "extracting"
+  | "launching_updater";
+
+export interface UpdateProgressEvent {
+  phase: UpdateProgressPhase;
+  downloaded_bytes: number;
+  total_bytes?: number | null;
+  percent?: number | null;
+}

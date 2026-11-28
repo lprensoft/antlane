@@ -136,6 +136,14 @@ impl RequestHandler for AntlaneEngine {
                 IpcRequest::ListRunningProcesses => IpcResponse::RunningProcesses {
                     items: self.list_running_processes().await,
                 },
+                IpcRequest::OpenGitHubProxyBridge { proxy_id } => {
+                    match self.open_github_proxy_bridge(proxy_id).await {
+                        Ok((port, token)) => IpcResponse::GitHubProxyBridge { port, token },
+                        Err(e) => IpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
             }
         })
     }

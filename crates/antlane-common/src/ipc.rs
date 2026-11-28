@@ -105,6 +105,7 @@ pub enum IpcRequest {
     DeleteRule { rule_id: Uuid },
     EmergencyUnlock,
     ListRunningProcesses,
+    OpenGitHubProxyBridge { proxy_id: Uuid },
     Shutdown,
     Ping,
 }
@@ -118,5 +119,6 @@ pub enum IpcResponse {
     Events { items: Vec<ConnectionEvent> },
     ProxyTested { result: ProxyHealthStatus },
     RunningProcesses { items: Vec<RunningProcessInfo> },
+    GitHubProxyBridge { port: u16, token: String },
     Error { message: String },
 }

@@ -73,6 +73,22 @@ impl EventSink for RingEventSink {
     }
 }
 
+struct CachedGitHubBridge {
+    port: u16,
+    token: String,
+    proxy: ProxyServerConfig,
+    expires_at: std::time::Instant,
+}
+
+fn proxy_bridge_config_eq(a: &ProxyServerConfig, b: &ProxyServerConfig) -> bool {
+    a.protocol == b.protocol
+        && a.host == b.host
+        && a.port == b.port
+        && a.username == b.username
+        && a.password == b.password
+        && a.udp_enabled == b.udp_enabled
+}
+
 pub struct AntlaneEngine {
     config_path: PathBuf,
     state: Arc<SharedInterceptorState>,
@@ -84,6 +100,7 @@ pub struct AntlaneEngine {
     wfp_active: Arc<std::sync::atomic::AtomicBool>,
     persistent_rules: Arc<std::sync::atomic::AtomicUsize>,
     wfp_filters: RwLock<Vec<WfpFilterRecord>>,
+    github_bridges: AsyncMutex<HashMap<Uuid, CachedGitHubBridge>>,
     bg_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
@@ -241,6 +258,7 @@ impl AntlaneEngine {
             wfp_active: Arc::new(std::sync::atomic::AtomicBool::new(wfp_active)),
             persistent_rules: Arc::new(std::sync::atomic::AtomicUsize::new(persistent_count)),
             wfp_filters: RwLock::new(initial_wfp_filters),
+            github_bridges: AsyncMutex::new(HashMap::new()),
             bg_tasks: Mutex::new(Vec::new()),
         });
 
@@ -459,6 +477,43 @@ impl AntlaneEngine {
         tokio::task::spawn_blocking(crate::process_tree::list_running_processes)
             .await
             .unwrap_or_default()
+    }
+
+    pub async fn open_github_proxy_bridge(&self, proxy_id: Uuid) -> Result<(u16, String)> {
+        let proxy = {
+            let cfg = self.state.config.read().unwrap();
+            cfg.find_proxy(proxy_id)
+                .cloned()
+                .ok_or_else(|| anyhow!("未找到 ID 为 {proxy_id} 的上游代理"))?
+        };
+        let mut bridges = self.github_bridges.lock().await;
+        let now = std::time::Instant::now();
+        bridges.retain(|_, b| b.expires_at > now);
+
+        if let Some(existing) = bridges.get(&proxy_id) {
+            if proxy_bridge_config_eq(&existing.proxy, &proxy)
+                && existing.expires_at.saturating_duration_since(now) > Duration::from_secs(60)
+            {
+                return Ok((existing.port, existing.token.clone()));
+            }
+            bridges.remove(&proxy_id);
+        }
+
+        if bridges.len() >= 4 {
+            return Err(anyhow!("当前活动的 GitHub 代理桥接数量已达上限，请稍后重试"));
+        }
+
+        let (port, token) = crate::proxy_client::spawn_github_proxy_bridge(proxy.clone()).await?;
+        bridges.insert(
+            proxy_id,
+            CachedGitHubBridge {
+                port,
+                token: token.clone(),
+                proxy,
+                expires_at: std::time::Instant::now() + Duration::from_secs(300),
+            },
+        );
+        Ok((port, token))
     }
 
     pub async fn set_engine_enabled(&self, enabled: bool) -> Result<()> {
@@ -854,6 +909,10 @@ fn apply_sddl_dacl(target: &Path, sddl: &str) -> Result<()> {
         return Err(anyhow!("SetFileSecurityW failed: {}", err));
     }
     Ok(())
+}
+
+pub fn harden_admin_only_dir(dir: &Path) -> Result<()> {
+    apply_sddl_dacl(dir, "D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")
 }
 
 pub fn harden_program_data_dir(dir: &Path) {
