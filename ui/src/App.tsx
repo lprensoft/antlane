@@ -27,7 +27,7 @@ import {
   TrashIcon,
   UnlockIcon,
 } from "./components/Icons";
-import { useI18n } from "./i18n";
+import { useI18n, type TranslationKey } from "./i18n";
 import { useTheme } from "./theme";
 import type {
   AppRule,
@@ -47,6 +47,163 @@ import type {
 
 type NavPage = "rules" | "proxies" | "connections" | "settings";
 type DecisionFilter = "all" | "proxy" | "block" | "direct";
+
+interface DecisionMeta {
+  labelKey: TranslationKey;
+  tipKey: TranslationKey;
+  badgeClass: string;
+  noteTone: "danger" | "warn";
+  filterGroup: "proxy" | "direct" | "block";
+}
+
+const KNOWN_DECISIONS = new Map<string, DecisionMeta>([
+  [
+    "proxy",
+    {
+      labelKey: "conn.decision.proxy",
+      tipKey: "conn.decisionTip.proxy",
+      badgeClass: "proxy",
+      noteTone: "danger",
+      filterGroup: "proxy",
+    },
+  ],
+  [
+    "direct",
+    {
+      labelKey: "conn.decision.direct",
+      tipKey: "conn.decisionTip.direct",
+      badgeClass: "direct",
+      noteTone: "danger",
+      filterGroup: "direct",
+    },
+  ],
+  [
+    "block",
+    {
+      labelKey: "conn.decision.block",
+      tipKey: "conn.decisionTip.block",
+      badgeClass: "block",
+      noteTone: "danger",
+      filterGroup: "block",
+    },
+  ],
+  [
+    "kill_switch_drop",
+    {
+      labelKey: "conn.decision.kill_switch_drop",
+      tipKey: "conn.decisionTip.kill_switch_drop",
+      badgeClass: "kill_switch_drop",
+      noteTone: "danger",
+      filterGroup: "block",
+    },
+  ],
+  [
+    "proxy_error",
+    {
+      labelKey: "conn.decision.proxy_error",
+      tipKey: "conn.decisionTip.proxy_error",
+      badgeClass: "proxy_error",
+      noteTone: "danger",
+      filterGroup: "block",
+    },
+  ],
+  [
+    "quic_fallback_drop",
+    {
+      labelKey: "conn.decision.quic_fallback_drop",
+      tipKey: "conn.decisionTip.quic_fallback_drop",
+      badgeClass: "quic_fallback_drop",
+      noteTone: "warn",
+      filterGroup: "block",
+    },
+  ],
+  [
+    "reset_stale_direct",
+    {
+      labelKey: "conn.decision.reset_stale_direct",
+      tipKey: "conn.decisionTip.reset_stale_direct",
+      badgeClass: "reset_stale_direct",
+      noteTone: "warn",
+      filterGroup: "block",
+    },
+  ],
+]);
+
+const KNOWN_EVENT_REASONS = new Map<string, TranslationKey>([
+  ["Reset pre-existing direct connection to enforce rule", "conn.reason.resetStaleDirect"],
+  ["Configured upstream proxy not found", "conn.reason.proxyNotFound"],
+  ["Upstream proxy unhealthy with Kill Switch enabled", "conn.reason.proxyUnhealthyKillSwitch"],
+  ["UDP blocked to enforce TCP fallback over proxy", "conn.reason.udpFallbackTcp"],
+]);
+
+const DECISION_ACRONYMS = new Set([
+  "QUIC",
+  "TCP",
+  "UDP",
+  "IP",
+  "IPV4",
+  "IPV6",
+  "TLS",
+  "RST",
+  "DNS",
+  "SNI",
+  "WFP",
+  "HTTP",
+  "HTTPS",
+  "SOCKS5",
+]);
+
+function formatFallbackDecision(raw: string): string {
+  const words = raw
+    .trim()
+    .split(/[_\s]+/)
+    .filter(Boolean);
+  if (words.length === 0) return raw;
+  return words
+    .map((word) => {
+      const upper = word.toUpperCase();
+      if (DECISION_ACRONYMS.has(upper)) return upper;
+      return upper[0] + word.slice(1).toLowerCase();
+    })
+    .join(" ");
+}
+
+function resolveDecisionDisplay(raw: string, t: (key: TranslationKey) => string) {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return {
+      label: t("common.unknown"),
+      tooltip: undefined as string | undefined,
+      badgeClass: "neutral",
+      noteTone: "danger" as const,
+      filterGroup: null as "proxy" | "direct" | "block" | null,
+    };
+  }
+  const meta = KNOWN_DECISIONS.get(trimmed.toLowerCase());
+  if (meta) {
+    return {
+      label: t(meta.labelKey),
+      tooltip: `${t(meta.tipKey)}\n[${trimmed}]`,
+      badgeClass: meta.badgeClass,
+      noteTone: meta.noteTone,
+      filterGroup: meta.filterGroup,
+    };
+  }
+  return {
+    label: formatFallbackDecision(trimmed),
+    tooltip: `[${trimmed}]`,
+    badgeClass: "neutral",
+    noteTone: "danger" as const,
+    filterGroup: null as "proxy" | "direct" | "block" | null,
+  };
+}
+
+function formatEventNote(raw: string, t: (key: TranslationKey) => string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const key = KNOWN_EVENT_REASONS.get(trimmed);
+  return key ? t(key) : trimmed;
+}
 
 export default function App() {
   const [page, setPage] = useState<NavPage>("rules");
@@ -314,25 +471,31 @@ export default function App() {
   const filteredEvents = useMemo(() => {
     const q = eventSearch.trim().toLowerCase();
     return [...events].reverse().filter((ev) => {
-      const dec = ev.decision.toLowerCase();
-      if (decisionFilter === "proxy" && dec !== "proxy") return false;
-      if (decisionFilter === "direct" && dec !== "direct") return false;
-      if (
-        decisionFilter === "block" &&
-        !["block", "kill_switch_drop", "proxy_error", "quic_fallback_drop", "reset_stale_direct"].includes(dec)
-      ) {
+      const dec = ev.decision.trim().toLowerCase();
+      const meta = KNOWN_DECISIONS.get(dec);
+      if (decisionFilter !== "all" && meta?.filterGroup !== decisionFilter) {
         return false;
       }
       if (!q) return true;
+      const decisionLabel = resolveDecisionDisplay(ev.decision, t).label.toLowerCase();
+      const rawNote = ev.error?.trim() ?? "";
+      const localizedNote = rawNote ? (formatEventNote(rawNote, t) ?? "") : "";
+      const noteMatch = rawNote
+        ? rawNote.toLowerCase().includes(q) || localizedNote.toLowerCase().includes(q)
+        : false;
       return (
         ev.process_name.toLowerCase().includes(q) ||
         (ev.root_process_name?.toLowerCase().includes(q) ?? false) ||
         (ev.domain_sni?.toLowerCase().includes(q) ?? false) ||
         ev.dst_ip.toLowerCase().includes(q) ||
-        (ev.rule_name?.toLowerCase().includes(q) ?? false)
+        (ev.rule_name?.toLowerCase().includes(q) ?? false) ||
+        dec.includes(q) ||
+        dec.replace(/_/g, " ").includes(q) ||
+        decisionLabel.includes(q) ||
+        noteMatch
       );
     });
-  }, [events, eventSearch, decisionFilter]);
+  }, [events, eventSearch, decisionFilter, t]);
 
   const handleToggleEngine = async () => {
     if (!status) return;
@@ -1715,40 +1878,55 @@ export default function App() {
                         </td>
                       </tr>
                     ) : (
-                      filteredEvents.map((ev) => (
-                        <tr key={ev.id}>
-                          <td className="mono muted">
-                            {new Date(ev.timestamp_ms).toLocaleTimeString(locale)}
-                          </td>
-                          <td>
-                            <span className="mono">{ev.process_name}</span>{" "}
-                            <span className="muted">({ev.pid})</span>
-                            {ev.root_process_name && (
-                              <div className="muted" style={{ fontSize: 11 }}>
-                                {t("conn.inheritedFrom", { root: ev.root_process_name })}
-                              </div>
-                            )}
-                          </td>
-                          <td className="mono">
-                            {ev.domain_sni ? (
-                              <>
-                                <strong>{ev.domain_sni}</strong>:{ev.dst_port}{" "}
-                                <span className="muted">({ev.dst_ip})</span>
-                              </>
-                            ) : (
-                              `${ev.dst_ip}:${ev.dst_port}`
-                            )}
-                            {ev.error && <div className="text-danger">{ev.error}</div>}
-                          </td>
-                          <td className="mono">{ev.protocol}</td>
-                          <td>
-                            <span className={`badge ${ev.decision.toLowerCase()}`}>
-                              {ev.decision}
-                            </span>
-                          </td>
-                          <td className="muted">{ev.rule_name ?? "-"}</td>
-                        </tr>
-                      ))
+                      filteredEvents.map((ev) => {
+                        const decision = resolveDecisionDisplay(ev.decision, t);
+                        const rawError = ev.error?.trim() ?? "";
+                        const note = rawError ? formatEventNote(rawError, t) : null;
+                        return (
+                          <tr key={ev.id}>
+                            <td className="mono muted">
+                              {new Date(ev.timestamp_ms).toLocaleTimeString(locale)}
+                            </td>
+                            <td>
+                              <span className="mono">{ev.process_name}</span>{" "}
+                              <span className="muted">({ev.pid})</span>
+                              {ev.root_process_name && (
+                                <div className="muted" style={{ fontSize: 11 }}>
+                                  {t("conn.inheritedFrom", { root: ev.root_process_name })}
+                                </div>
+                              )}
+                            </td>
+                            <td className="mono">
+                              {ev.domain_sni ? (
+                                <>
+                                  <strong>{ev.domain_sni}</strong>:{ev.dst_port}{" "}
+                                  <span className="muted">({ev.dst_ip})</span>
+                                </>
+                              ) : (
+                                `${ev.dst_ip}:${ev.dst_port}`
+                              )}
+                              {note && (
+                                <div
+                                  className={`conn-note ${decision.noteTone === "warn" ? "text-warn" : "text-danger"}`}
+                                  title={note !== rawError ? rawError : undefined}
+                                >
+                                  {note}
+                                </div>
+                              )}
+                            </td>
+                            <td className="mono">{ev.protocol}</td>
+                            <td>
+                              <span
+                                className={`badge decision-badge ${decision.badgeClass}`}
+                                title={decision.tooltip}
+                              >
+                                {decision.label}
+                              </span>
+                            </td>
+                            <td className="muted">{ev.rule_name ?? "-"}</td>
+                          </tr>
+                        );
+                      })
                     )}
                   </tbody>
                 </table>

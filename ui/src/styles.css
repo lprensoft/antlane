@@ -901,6 +901,11 @@ body {
   font-weight: 600;
 }
 
+.decision-badge {
+  white-space: nowrap;
+  cursor: help;
+}
+
 .badge.proxy,
 .badge.info {
   background: var(--info-soft);
@@ -946,8 +951,20 @@ body {
   color: var(--danger);
 }
 
+.text-warn {
+  color: var(--warn);
+}
+
 .text-accent {
   color: var(--accent);
+}
+
+.conn-note {
+  margin-top: 2px;
+  font-family: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+  font-size: 11.5px;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
 }
 
 .empty-state {
