@@ -2,8 +2,8 @@ use crate::engine::{harden_program_data_dir, harden_program_data_path};
 use crate::mihomo_profiles::{
     delete_profile_yaml_by_id, fetch_remote_subscription, load_or_migrate_registry, now_unix_ms,
     read_profile_yaml_by_id, redact_profile_for_ipc, redact_url_for_display, redact_url_for_log,
-    sanitize_profile_name, save_registry, validate_http_url, validate_user_agent,
-    write_profile_yaml, MihomoProfileRegistry, MAX_PROFILES,
+    registry_path, sanitize_error_message_urls, sanitize_profile_name, save_registry,
+    validate_http_url, validate_user_agent, write_profile_yaml, MihomoProfileRegistry, MAX_PROFILES,
 };
 use antlane_common::{
     MihomoConfig, MihomoMode, MihomoProfile, MihomoProxiesSnapshot, MihomoProxyGroup,
@@ -327,13 +327,37 @@ fn allocate_loopback_port() -> Result<u16> {
 }
 
 fn allocate_loopback_tcp_udp_port(used: &HashSet<u16>) -> Result<u16> {
+    // Phase 1: ask OS for an ephemeral UDP port first (avoids Windows UDP excluded port ranges),
+    // holding rejected UDP sockets open so Windows advances instead of returning the same port.
+    let mut held_udp = Vec::with_capacity(64);
     for _ in 0..64 {
-        let tcp = std::net::TcpListener::bind("127.0.0.1:0")?;
-        let port = tcp.local_addr()?.port();
-        if port == 0 || used.contains(&port) {
+        if let Ok(udp) = std::net::UdpSocket::bind("127.0.0.1:0") {
+            if let Ok(addr) = udp.local_addr() {
+                let port = addr.port();
+                if port != 0
+                    && !used.contains(&port)
+                    && std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
+                {
+                    return Ok(port);
+                }
+            }
+            held_udp.push(udp);
+        }
+    }
+    drop(held_udp);
+
+    // Phase 2: stride-probe across [20000, 60000) to escape contiguous UDP excluded ranges.
+    const RANGE_START: u16 = 20_000;
+    const RANGE_LEN: u16 = 40_000;
+    let seed = (Uuid::new_v4().as_u128() % u128::from(RANGE_LEN)) as u16;
+    for i in 0..128u16 {
+        let port = RANGE_START + ((seed.wrapping_add(i.wrapping_mul(997))) % RANGE_LEN);
+        if used.contains(&port) {
             continue;
         }
-        if std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok() {
+        if std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok()
+            && std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
+        {
             return Ok(port);
         }
     }
@@ -713,8 +737,13 @@ fn parse_and_harden_profile_mapping(
     controller_secret: &str,
 ) -> Result<Mapping> {
     let source = match profile_yaml {
-        Some(raw) if !raw.trim().is_empty() => raw,
-        _ => minimal_skeleton_yaml(),
+        Some(raw) => {
+            if raw.trim().is_empty() {
+                bail!("YAML 配置内容不能为空");
+            }
+            raw
+        }
+        None => minimal_skeleton_yaml(),
     };
 
     let parsed: Value = serde_yaml::from_str(source)
@@ -1483,6 +1512,7 @@ pub struct MihomoManager {
     home_dir: PathBuf,
     config: RwLock<MihomoConfig>,
     profiles: RwLock<MihomoProfileRegistry>,
+    registry_error: RwLock<Option<String>>,
     auto_update_cooldowns: Mutex<HashMap<Uuid, (u32, Instant)>>,
     lifecycle_lock: AsyncMutex<()>,
     runtime: AsyncMutex<Option<MihomoRuntime>>,
@@ -1506,18 +1536,47 @@ impl MihomoManager {
         let cfg_file = mihomo_config_path(config_path);
         let home_dir = mihomo_home_dir(config_path);
         let mut cfg = load_mihomo_config(&cfg_file);
-        let reg = load_or_migrate_registry(&home_dir, cfg.active_profile_name.as_deref());
-        if let Some(active_id) = reg.active_profile_id {
-            cfg.active_profile_id = Some(active_id);
-            if let Some(p) = reg.profiles.iter().find(|p| p.id == active_id) {
-                cfg.active_profile_name = Some(p.name.clone());
+        let (reg, registry_error) = match load_or_migrate_registry(
+            &home_dir,
+            cfg.active_profile_name.as_deref(),
+        ) {
+            Ok(reg) => {
+                if let Some(active_id) = reg.active_profile_id {
+                    cfg.active_profile_id = Some(active_id);
+                    if let Some(p) = reg.profiles.iter().find(|p| p.id == active_id) {
+                        cfg.active_profile_name = Some(p.name.clone());
+                    }
+                    (reg, None)
+                } else if cfg.active_profile_id.is_some()
+                    || cfg
+                        .active_profile_name
+                        .as_deref()
+                        .map(|s| !s.trim().is_empty())
+                        .unwrap_or(false)
+                {
+                    let name = cfg.active_profile_name.as_deref().unwrap_or("unknown");
+                    (
+                        reg,
+                        Some(format!(
+                            "订阅索引 profiles.json 缺失或为空，但配置仍记录活动订阅 ({name})，已阻止直连回退"
+                        )),
+                    )
+                } else {
+                    (reg, None)
+                }
             }
-        }
+            Err(e) => {
+                let msg = format!("{e}，已阻止直连回退");
+                warn!("{}", msg);
+                (MihomoProfileRegistry::default(), Some(msg))
+            }
+        };
         let mgr = Arc::new(Self {
             config_file_path: cfg_file,
             home_dir,
             config: RwLock::new(cfg),
             profiles: RwLock::new(reg),
+            registry_error: RwLock::new(registry_error.clone()),
             auto_update_cooldowns: Mutex::new(HashMap::new()),
             lifecycle_lock: AsyncMutex::new(()),
             runtime: AsyncMutex::new(None),
@@ -1527,7 +1586,7 @@ impl MihomoManager {
             published_controller: RwLock::new(None),
             published_version: RwLock::new(None),
             published_ports: RwLock::new((None, None, None)),
-            last_error: RwLock::new(None),
+            last_error: RwLock::new(registry_error),
             logs: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_LOG_LINES))),
             reload_grace_until: Mutex::new(None),
             consecutive_failures: Mutex::new(0),
@@ -1645,8 +1704,38 @@ impl MihomoManager {
         *self.published_ports.write().unwrap() = (None, None, None);
     }
 
+    fn backup_corrupt_registry_if_needed(&self) {
+        if self.registry_error.read().unwrap().is_none() {
+            return;
+        }
+        let reg_file = registry_path(&self.home_dir);
+        if reg_file.exists() {
+            let bak = self
+                .home_dir
+                .join(format!("profiles.json.corrupt.{}.bak", now_unix_ms()));
+            if let Err(e) = fs::copy(&reg_file, &bak) {
+                warn!(
+                    "Failed backing up corrupt profiles registry {} to {}: {}",
+                    reg_file.display(),
+                    bak.display(),
+                    e
+                );
+            } else {
+                harden_program_data_path(&bak);
+            }
+        }
+    }
+
     fn read_profile_yaml(&self) -> Result<Option<String>> {
-        let Some(active_id) = self.profiles.read().unwrap().active_profile_id else {
+        if let Some(err) = self.registry_error.read().unwrap().clone() {
+            bail!("{err}");
+        }
+        let reg_active = self.profiles.read().unwrap().active_profile_id;
+        let Some(active_id) = reg_active else {
+            let cfg_guard = self.config.read().unwrap();
+            if let Some(cfg_id) = cfg_guard.active_profile_id {
+                bail!("订阅索引缺少已记录的活动订阅 ({cfg_id})，已阻止直连回退");
+            }
             return Ok(None);
         };
         let path = crate::mihomo_profiles::profile_file_path(&self.home_dir, active_id);
@@ -1796,7 +1885,8 @@ impl MihomoManager {
         }
 
         let controller_port = allocate_loopback_port()?;
-        let internal_socks_port = allocate_loopback_port()?;
+        let internal_socks_port =
+            allocate_loopback_tcp_udp_port(&HashSet::from([controller_port]))?;
         let controller_secret = generate_high_entropy_secret();
         let internal_socks_pass = generate_high_entropy_secret();
 
@@ -2102,8 +2192,12 @@ impl MihomoManager {
         new_cfg.delay_test_timeout_ms = new_cfg.delay_test_timeout_ms.clamp(500, 15000);
 
         let existing_cfg = self.config.read().unwrap().clone();
-        // Keep active profile metadata synced with registry as source of truth
-        {
+        // Keep active profile metadata synced with registry as source of truth,
+        // unless registry loading failed (preserve stored active evidence so restart stays fail-closed).
+        if self.registry_error.read().unwrap().is_some() {
+            new_cfg.active_profile_id = existing_cfg.active_profile_id;
+            new_cfg.active_profile_name = existing_cfg.active_profile_name.clone();
+        } else {
             let reg = self.profiles.read().unwrap();
             new_cfg.active_profile_id = reg.active_profile_id;
             new_cfg.active_profile_name = reg
@@ -2216,8 +2310,12 @@ impl MihomoManager {
         yaml_content: &str,
         block_ipv6_on_proxy: bool,
     ) -> Result<()> {
-        let test_socks = allocate_loopback_port().unwrap_or(19091);
+        if yaml_content.trim().is_empty() {
+            bail!("YAML 配置内容不能为空");
+        }
         let test_ctrl = allocate_loopback_port().unwrap_or(19092);
+        let test_socks =
+            allocate_loopback_tcp_udp_port(&HashSet::from([test_ctrl])).unwrap_or(19091);
         let bindings = self.rule_bindings.read().unwrap().clone();
         let candidate_yaml = build_runtime_yaml_with_bindings(
             Some(yaml_content),
@@ -2281,6 +2379,9 @@ impl MihomoManager {
     ) -> Result<MihomoProfile> {
         let _life = self.lifecycle_lock.lock().await;
 
+        if yaml_content.trim().is_empty() {
+            bail!("YAML 配置内容不能为空");
+        }
         if yaml_content.len() > MAX_LOCAL_YAML_BYTES {
             bail!("YAML 配置文件体积超过 6 MB 上限");
         }
@@ -2320,12 +2421,14 @@ impl MihomoManager {
             last_error: None,
         };
 
+        self.backup_corrupt_registry_if_needed();
         {
             let mut reg = self.profiles.write().unwrap();
             reg.profiles.push(profile.clone());
             reg.active_profile_id = Some(id);
             save_registry(&self.home_dir, &reg)?;
         }
+        *self.registry_error.write().unwrap() = None;
 
         {
             let mut guard = self.config.write().unwrap();
@@ -2420,6 +2523,7 @@ impl MihomoManager {
             last_error: None,
         };
 
+        self.backup_corrupt_registry_if_needed();
         let should_activate = {
             let mut reg = self.profiles.write().unwrap();
             let become_active = activate || reg.active_profile_id.is_none();
@@ -2430,6 +2534,7 @@ impl MihomoManager {
             save_registry(&self.home_dir, &reg)?;
             become_active
         };
+        *self.registry_error.write().unwrap() = None;
 
         if should_activate {
             let mut guard = self.config.write().unwrap();
@@ -2624,7 +2729,7 @@ impl MihomoManager {
     fn record_profile_error(&self, id: Uuid, err: Option<String>) {
         let mut reg = self.profiles.write().unwrap();
         if let Some(p) = reg.profiles.iter_mut().find(|p| p.id == id) {
-            p.last_error = err;
+            p.last_error = err.map(|msg| sanitize_error_message_urls(&msg, p.url.as_deref()));
             let _ = save_registry(&self.home_dir, &reg);
         }
     }
@@ -3494,8 +3599,9 @@ rules:
         }
 
         let ctrl_port = allocate_loopback_port().unwrap();
-        let default_socks_port = allocate_loopback_port().unwrap();
-        let used = HashSet::from([ctrl_port, default_socks_port]);
+        let mut used = HashSet::from([ctrl_port]);
+        let default_socks_port = allocate_loopback_tcp_udp_port(&used).unwrap();
+        used.insert(default_socks_port);
         let direct_target_port = allocate_loopback_tcp_udp_port(&used).unwrap();
         let pass = "live-test-pass";
         let secret = "live-test-secret";
@@ -3664,7 +3770,24 @@ rules:
         let reject_res =
             tokio::time::timeout(Duration::from_millis(500), reject_relay.recv_from(&mut udp_buf))
                 .await;
-        assert!(reject_res.is_err(), "Default MATCH,REJECT listener must block UDP");
+        match reject_res {
+            Err(_) => {}
+            Ok(Ok((from, n))) => {
+                let dumped: Vec<String> = logs.lock().unwrap().iter().cloned().collect();
+                panic!(
+                    "Default MATCH,REJECT listener unexpectedly forwarded UDP from {from:?} payload={:?} logs={}",
+                    String::from_utf8_lossy(&udp_buf[..n]),
+                    dumped.join(" | ")
+                );
+            }
+            Ok(Err(e)) => {
+                let dumped: Vec<String> = logs.lock().unwrap().iter().cloned().collect();
+                panic!(
+                    "Default MATCH,REJECT listener UDP recv_from returned unexpected socket error: {e} logs={}",
+                    dumped.join(" | ")
+                );
+            }
+        }
 
         println!("REAL_MIHOMO_TCP_UDP_IN_NAME_VERIFIED port={direct_target_port}");
 
@@ -4209,6 +4332,92 @@ rules:
         mgr.delete_profile(imported.id, true).await.unwrap();
         mgr.delete_profile(remote_id, true).await.unwrap();
         assert!(!mgr.status().await.has_profile);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn allocate_loopback_tcp_udp_port_succeeds_repeatedly_and_skips_used() {
+        let mut used = HashSet::new();
+        for _ in 0..16 {
+            let port = allocate_loopback_tcp_udp_port(&used)
+                .expect("UDP-first dual-protocol allocator should succeed repeatedly");
+            assert!(!used.contains(&port));
+            assert!(
+                std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok(),
+                "allocated port {port} should be bindable on UDP"
+            );
+            assert!(
+                std::net::TcpListener::bind(("127.0.0.1", port)).is_ok(),
+                "allocated port {port} should be bindable on TCP"
+            );
+            used.insert(port);
+        }
+    }
+
+    #[test]
+    fn corrupted_or_missing_registry_fails_closed_when_active_profile_recorded() {
+        let dir = std::env::temp_dir().join(format!("antlane_mihomo_reg_fail_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let home_dir = mihomo_home_dir(&cfg_path);
+        fs::create_dir_all(&home_dir).unwrap();
+
+        // 1. Fresh empty directory with no active profile recorded -> Ok(None) allowed
+        let clean_mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+        assert!(matches!(clean_mgr.read_profile_yaml(), Ok(None)));
+
+        // Record an active profile in mihomo.json
+        let active_id = Uuid::new_v4();
+        let persisted_cfg = MihomoConfig {
+            active_profile_id: Some(active_id),
+            active_profile_name: Some("RecordedSub".into()),
+            ..MihomoConfig::default()
+        };
+        save_mihomo_config_file(&mihomo_config_path(&cfg_path), &persisted_cfg).unwrap();
+
+        // 2. Deleted/missing profiles.json with active_profile_id recorded in mihomo.json -> must fail closed
+        let missing_reg_mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+        assert!(missing_reg_mgr.read_profile_yaml().is_err());
+
+        // 3. Corrupted profiles.json -> must fail closed
+        fs::write(registry_path(&home_dir), "{corrupt json").unwrap();
+        let corrupt_reg_mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+        assert!(corrupt_reg_mgr.read_profile_yaml().is_err());
+
+        // Clear active_profile_id from mihomo.json while leaving corrupt profiles.json -> still Err!
+        save_mihomo_config_file(&mihomo_config_path(&cfg_path), &MihomoConfig::default()).unwrap();
+        let corrupt_only_mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+        assert!(corrupt_only_mgr.read_profile_yaml().is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn import_blank_yaml_rejected_without_clobbering_active_profile() {
+        let dir = std::env::temp_dir().join(format!("antlane_mihomo_blank_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+
+        let initial_yaml = "proxies: []\nproxy-groups: []\nrules:\n  - MATCH,REJECT\n";
+        let first = mgr
+            .import_local_yaml("valid.yaml".into(), initial_yaml.into(), true)
+            .await
+            .expect("valid YAML import should succeed");
+
+        assert!(build_runtime_yaml(Some("   \n\t "), &MihomoConfig::default(), true, 24000, "p", 24001, "s").is_err());
+
+        assert!(mgr
+            .import_local_yaml("blank.yaml".into(), "   \n\t  ".into(), true)
+            .await
+            .is_err());
+
+        assert_eq!(mgr.profiles.read().unwrap().active_profile_id, Some(first.id));
+        assert_eq!(mgr.profiles.read().unwrap().profiles.len(), 1);
+        assert_eq!(mgr.read_profile_yaml().unwrap().as_deref(), Some(initial_yaml));
 
         let _ = fs::remove_dir_all(&dir);
     }

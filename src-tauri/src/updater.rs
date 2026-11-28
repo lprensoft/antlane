@@ -48,6 +48,8 @@ const MANDATORY_HASH_BINARIES: &[&str] = &[
     "geoip.metadb",
 ];
 
+const REQUIRED_MIHOMO_REPAIR_FILES: &[&str] = &["mihomo.exe", "geoip.metadb"];
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ReleaseNoteEntry {
     pub version: String,
@@ -654,10 +656,34 @@ fn sha256_file_hex(path: &Path) -> Result<String, String> {
     Ok(bytes_to_hex(&hasher.finalize()))
 }
 
+fn validate_repair_checksums(
+    tag: &str,
+    checksums: &HashMap<String, String>,
+) -> Result<(), String> {
+    for required in REQUIRED_MIHOMO_REPAIR_FILES {
+        if !checksums.contains_key(&required.to_ascii_lowercase()) {
+            return Err(format!(
+                "Release {tag} SHA256SUMS.txt does not list required built-in core file: {required}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 fn extract_and_verify_zip(
     zip_path: &Path,
     stage_dir: &Path,
     checksums: &HashMap<String, String>,
+) -> Result<HashMap<String, String>, String> {
+    extract_and_verify_zip_with_requirements(zip_path, stage_dir, checksums, false)
+}
+
+fn extract_and_verify_zip_with_requirements(
+    zip_path: &Path,
+    stage_dir: &Path,
+    checksums: &HashMap<String, String>,
+    require_bundled_mihomo: bool,
 ) -> Result<HashMap<String, String>, String> {
     let file = File::open(zip_path).map_err(|e| format!("Failed opening archive: {e}"))?;
     let mut archive =
@@ -757,6 +783,22 @@ fn extract_and_verify_zip(
             return Err(format!(
                 "Update archive does not contain required binary: {required}"
             ));
+        }
+    }
+
+    if require_bundled_mihomo {
+        for required in REQUIRED_MIHOMO_REPAIR_FILES {
+            let lower = required.to_ascii_lowercase();
+            if !stage_dir.join(required).is_file() {
+                return Err(format!(
+                    "Built-in core repair archive does not contain required file: {required}"
+                ));
+            }
+            if !checksums.contains_key(&lower) || !verified_hashes.contains_key(&lower) {
+                return Err(format!(
+                    "Built-in core repair archive failed hash verification coverage for: {required}"
+                ));
+            }
         }
     }
 
@@ -1136,17 +1178,18 @@ pub async fn check_for_updates(
 
 pub async fn repair_bundled_mihomo(app: AppHandle) -> Result<(), String> {
     let tag = format!("v{}", app.package_info().version);
-    install_release_tag(app, tag, true).await
+    install_release_tag(app, tag, true, true).await
 }
 
 pub async fn download_and_install_update(app: AppHandle, tag: String) -> Result<(), String> {
-    install_release_tag(app, tag, false).await
+    install_release_tag(app, tag, false, false).await
 }
 
 async fn install_release_tag(
     app: AppHandle,
     tag: String,
     allow_same_version: bool,
+    require_bundled_mihomo: bool,
 ) -> Result<(), String> {
     let state = app.state::<UpdaterState>();
     if state
@@ -1258,6 +1301,9 @@ async fn install_release_tag(
     }
     let sums_text = String::from_utf8_lossy(&sums_bytes);
     let checksums = parse_sha256sums(&sums_text);
+    if require_bundled_mihomo {
+        validate_repair_checksums(&target.tag, &checksums)?;
+    }
     let expected_zip_hash = checksums
         .get(&target.asset_name.to_ascii_lowercase())
         .cloned()
@@ -1285,7 +1331,12 @@ async fn install_release_tag(
     let zip_path_clone = zip_path.clone();
     let checksums_clone = checksums.clone();
     let verified_hashes = tokio::task::spawn_blocking(move || {
-        extract_and_verify_zip(&zip_path_clone, &stage_dir_clone, &checksums_clone)
+        extract_and_verify_zip_with_requirements(
+            &zip_path_clone,
+            &stage_dir_clone,
+            &checksums_clone,
+            require_bundled_mihomo,
+        )
     })
     .await
     .map_err(|e| format!("Extraction task failed: {e}"))??;
@@ -1556,6 +1607,60 @@ mod tests {
             zw.finish().unwrap();
         }
         assert!(extract_and_verify_zip(&evil_zip, &root.join("stage3"), &HashMap::new()).is_err());
+
+        // Repair mode checksum & zip requirements reject legacy v0.1.0 packages without mihomo.exe / geoip.metadb
+        assert!(validate_repair_checksums("v0.1.0", &sums).is_err());
+        let mut repair_sums = HashMap::new();
+        repair_sums.insert("antlane.exe".to_string(), bytes_to_hex(&Sha256::digest(gui_bytes)));
+        repair_sums.insert(
+            "antlane-service.exe".to_string(),
+            bytes_to_hex(&Sha256::digest(svc_bytes)),
+        );
+        let mihomo_bytes = b"mihomo-core-binary";
+        let geoip_bytes = b"geoip-metadb-data";
+        repair_sums.insert(
+            "mihomo.exe".to_string(),
+            bytes_to_hex(&Sha256::digest(mihomo_bytes)),
+        );
+        repair_sums.insert(
+            "geoip.metadb".to_string(),
+            bytes_to_hex(&Sha256::digest(geoip_bytes)),
+        );
+        assert!(validate_repair_checksums("v0.2.0", &repair_sums).is_ok());
+
+        // Zip without mihomo.exe & geoip.metadb must fail when require_bundled_mihomo = true
+        assert!(extract_and_verify_zip_with_requirements(
+            &zip_path,
+            &root.join("stage_repair_missing"),
+            &repair_sums,
+            true,
+        )
+        .is_err());
+
+        let repair_zip = root.join("repair_ok.zip");
+        {
+            let f = File::create(&repair_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("antlane.exe", opts).unwrap();
+            zw.write_all(gui_bytes).unwrap();
+            zw.start_file("antlane-service.exe", opts).unwrap();
+            zw.write_all(svc_bytes).unwrap();
+            zw.start_file("mihomo.exe", opts).unwrap();
+            zw.write_all(mihomo_bytes).unwrap();
+            zw.start_file("geoip.metadb", opts).unwrap();
+            zw.write_all(geoip_bytes).unwrap();
+            zw.finish().unwrap();
+        }
+        let repair_verified = extract_and_verify_zip_with_requirements(
+            &repair_zip,
+            &root.join("stage_repair_ok"),
+            &repair_sums,
+            true,
+        )
+        .expect("complete package with mihomo.exe + geoip.metadb should pass repair verification");
+        assert!(repair_verified.contains_key("mihomo.exe"));
+        assert!(repair_verified.contains_key("geoip.metadb"));
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -93,16 +93,31 @@ pub fn save_registry(home_dir: &Path, registry: &MihomoProfileRegistry) -> Resul
 pub fn load_or_migrate_registry(
     home_dir: &Path,
     legacy_profile_name: Option<&str>,
-) -> MihomoProfileRegistry {
+) -> Result<MihomoProfileRegistry> {
     let reg_file = registry_path(home_dir);
-    if reg_file.is_file() {
-        match fs::read_to_string(&reg_file) {
-            Ok(text) => match serde_json::from_str::<MihomoProfileRegistry>(&text) {
-                Ok(reg) => return reg,
-                Err(e) => warn!("Failed parsing mihomo profile registry {}: {}", reg_file.display(), e),
-            },
-            Err(e) => warn!("Failed reading mihomo profile registry {}: {}", reg_file.display(), e),
+    if reg_file.exists() {
+        let text = fs::read_to_string(&reg_file).with_context(|| {
+            format!("订阅索引 {} 损坏或无法读取", reg_file.display())
+        })?;
+        let mut reg: MihomoProfileRegistry = serde_json::from_str(&text).with_context(|| {
+            format!("订阅索引 {} 解析失败", reg_file.display())
+        })?;
+        let mut sanitized_any = false;
+        for profile in &mut reg.profiles {
+            if let Some(err) = profile.last_error.take() {
+                let cleaned = sanitize_error_message_urls(&err, profile.url.as_deref());
+                if cleaned != err {
+                    sanitized_any = true;
+                }
+                profile.last_error = Some(cleaned);
+            }
         }
+        if sanitized_any {
+            if let Err(e) = save_registry(home_dir, &reg) {
+                warn!("Failed persisting sanitized legacy errors in {}: {}", reg_file.display(), e);
+            }
+        }
+        return Ok(reg);
     }
 
     // One-time migration from Stage 1 single `profile.yaml`
@@ -137,13 +152,13 @@ pub fn load_or_migrate_registry(
                     if save_registry(home_dir, &reg).is_ok() {
                         let _ = fs::remove_file(&legacy_yaml_path);
                     }
-                    return reg;
+                    return Ok(reg);
                 }
             }
         }
     }
 
-    MihomoProfileRegistry::default()
+    Ok(MihomoProfileRegistry::default())
 }
 
 pub fn sanitize_profile_name(raw: &str) -> Result<String> {
@@ -263,8 +278,107 @@ pub fn redact_url_for_display(raw: &str) -> String {
     }
 }
 
+fn redact_malformed_http_token(token: &str) -> String {
+    let Some(scheme_pos) = token.find("://") else {
+        return "<invalid-url>".to_string();
+    };
+    let scheme = &token[..scheme_pos];
+    let after_scheme = &token[scheme_pos + 3..];
+    let cut = after_scheme
+        .find(['/', '?', '#', '@'])
+        .unwrap_or(after_scheme.len());
+    let host_part = &after_scheme[..cut];
+    if host_part.is_empty() || after_scheme.starts_with('@') {
+        if let Some(at_pos) = after_scheme.find('@') {
+            let rest = &after_scheme[at_pos + 1..];
+            let host_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+            let host = &rest[..host_end];
+            if !host.is_empty() {
+                return format!("{scheme}://{host}/********");
+            }
+        }
+        return "<invalid-url>".to_string();
+    }
+    format!("{scheme}://{host_part}/********")
+}
+
+fn should_redact_parsed_url(u: &reqwest::Url) -> bool {
+    !u.username().is_empty()
+        || u.password().is_some()
+        || u.query().is_some()
+        || u.fragment().is_some()
+        || (!u.path().is_empty() && u.path() != "/")
+}
+
+pub fn sanitize_error_message_urls(msg: &str, known_url: Option<&str>) -> String {
+    let mut out = msg.to_string();
+    if let Some(raw_known) = known_url.map(str::trim).filter(|s| !s.is_empty()) {
+        let masked_known = redact_url_for_display(raw_known);
+        if out.contains(raw_known) {
+            out = out.replace(raw_known, &masked_known);
+        }
+    }
+
+    let mut result = String::with_capacity(out.len());
+    let mut cursor = 0usize;
+    while cursor < out.len() {
+        let rest = &out[cursor..];
+        let next_http = rest.find("http://");
+        let next_https = rest.find("https://");
+        let rel_start = match (next_http, next_https) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => {
+                result.push_str(rest);
+                break;
+            }
+        };
+        let abs_start = cursor + rel_start;
+        result.push_str(&out[cursor..abs_start]);
+
+        let url_slice = &out[abs_start..];
+        let mut rel_end = url_slice
+            .find(|c: char| {
+                c.is_whitespace()
+                    || matches!(
+                        c,
+                        ')' | ']' | '}' | '"' | '\'' | ',' | ';' | '>' | '<' | '）' | '，' | '；'
+                    )
+            })
+            .unwrap_or(url_slice.len());
+        while rel_end > 0 {
+            let trimmed_tail = &url_slice[..rel_end];
+            if trimmed_tail.ends_with('.') || trimmed_tail.ends_with(':') {
+                rel_end -= 1;
+            } else {
+                break;
+            }
+        }
+
+        let token = &url_slice[..rel_end];
+        if let Ok(parsed) = reqwest::Url::parse(token) {
+            if should_redact_parsed_url(&parsed) {
+                result.push_str(&redact_url_for_display(token));
+            } else {
+                result.push_str(token);
+            }
+        } else {
+            result.push_str(&redact_malformed_http_token(token));
+        }
+        cursor = abs_start + rel_end;
+    }
+
+    out = result;
+    out
+}
+
 pub fn redact_profile_for_ipc(profile: &MihomoProfile) -> MihomoProfile {
     let mut out = profile.clone();
+    out.last_error = out
+        .last_error
+        .as_deref()
+        .map(|err| sanitize_error_message_urls(err, out.url.as_deref()));
     if let Some(ref u) = out.url {
         out.url = Some(redact_url_for_display(u));
     }
@@ -672,6 +786,67 @@ mod tests {
     }
 
     #[test]
+    fn legacy_last_error_urls_are_sanitized_on_ipc_and_registry_load() {
+        let id = Uuid::new_v4();
+        let secret_url = "https://sub.example.com:8443/api/v1/client?token=LEGACY_TOP_SECRET";
+        let raw_err = format!(
+            "下载订阅失败: error sending request for url ({secret_url}): operation timed out; alt https://backup.example.org/sub?key=SECOND_SECRET."
+        );
+        let prof = MihomoProfile {
+            id,
+            name: "LegacySub".into(),
+            source_type: ProfileSourceType::Remote,
+            url: Some(secret_url.into()),
+            user_agent: None,
+            update_interval_minutes: 60,
+            use_proxy_for_update: false,
+            updated_at_ms: 1000,
+            subscription_info: None,
+            home_page: None,
+            last_error: Some(raw_err.clone()),
+        };
+
+        let ipc_prof = redact_profile_for_ipc(&prof);
+        let ipc_err = ipc_prof.last_error.as_deref().unwrap();
+        assert!(!ipc_err.contains("LEGACY_TOP_SECRET"));
+        assert!(!ipc_err.contains("SECOND_SECRET"));
+        assert!(ipc_err.contains("https://sub.example.com:8443/********"));
+        assert!(ipc_err.contains("https://backup.example.org/********"));
+
+        let dir = std::env::temp_dir().join(format!("antlane_profiles_legacy_err_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let reg = MihomoProfileRegistry {
+            active_profile_id: Some(id),
+            profiles: vec![prof],
+        };
+        save_registry(&dir, &reg).unwrap();
+        let raw_on_disk = fs::read_to_string(registry_path(&dir)).unwrap();
+        assert!(raw_on_disk.contains("LEGACY_TOP_SECRET"));
+
+        let loaded = load_or_migrate_registry(&dir, None).unwrap();
+        let loaded_err = loaded.profiles[0].last_error.as_deref().unwrap();
+        assert!(!loaded_err.contains("LEGACY_TOP_SECRET"));
+        assert!(!loaded_err.contains("SECOND_SECRET"));
+
+        // Re-reading profiles.json on disk must also confirm legacy error was purged
+        let cleaned_on_disk: MihomoProfileRegistry =
+            serde_json::from_str(&fs::read_to_string(registry_path(&dir)).unwrap()).unwrap();
+        assert!(!cleaned_on_disk.profiles[0]
+            .last_error
+            .as_deref()
+            .unwrap()
+            .contains("LEGACY_TOP_SECRET"));
+
+        // Corrupt profiles.json must fail closed with Err instead of silent empty registry
+        fs::write(registry_path(&dir), "{broken json").unwrap();
+        assert!(load_or_migrate_registry(&dir, None).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn registry_crud_and_legacy_profile_migration() {
         let dir = std::env::temp_dir().join(format!("antlane_profiles_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -681,7 +856,7 @@ mod tests {
         let legacy_yaml = "proxies:\n  - name: p1\n    type: socks5\n    server: 1.1.1.1\n    port: 1080\n";
         fs::write(dir.join("profile.yaml"), legacy_yaml).unwrap();
 
-        let reg = load_or_migrate_registry(&dir, Some("legacy.yaml"));
+        let reg = load_or_migrate_registry(&dir, Some("legacy.yaml")).unwrap();
         assert_eq!(reg.profiles.len(), 1);
         assert_eq!(reg.profiles[0].name, "legacy.yaml");
         assert_eq!(reg.profiles[0].source_type, ProfileSourceType::Local);
