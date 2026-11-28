@@ -252,8 +252,143 @@ fn set_autostart_enabled(enabled: bool) -> Result<bool, String> {
     autostart::set_autostart_enabled(enabled)
 }
 
+fn sanitize_webview_env() {
+    #[cfg(all(target_os = "windows", not(debug_assertions)))]
+    {
+        for key in [
+            "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
+            "WEBVIEW2_BROWSER_EXECUTABLE_FOLDER",
+            "WEBVIEW2_RELEASE_CHANNEL_PREFERENCE",
+        ] {
+            std::env::remove_var(key);
+        }
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn matches_origin(uri: &str, origin: &str) -> bool {
+    if uri.len() < origin.len() || !uri[..origin.len()].eq_ignore_ascii_case(origin) {
+        return false;
+    }
+    matches!(uri.as_bytes().get(origin.len()), None | Some(b'/' | b'?' | b'#'))
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn is_allowed_webview_uri(uri: &str) -> bool {
+    let trimmed = uri.trim();
+    if trimmed.eq_ignore_ascii_case("about:blank") {
+        return true;
+    }
+    const PROD_ORIGINS: &[&str] = &[
+        "http://tauri.localhost",
+        "https://tauri.localhost",
+        "tauri://localhost",
+    ];
+    if PROD_ORIGINS
+        .iter()
+        .any(|origin| matches_origin(trimmed, origin))
+    {
+        return true;
+    }
+    #[cfg(debug_assertions)]
+    {
+        const DEV_ORIGINS: &[&str] = &["http://localhost:1420", "http://127.0.0.1:1420"];
+        if DEV_ORIGINS
+            .iter()
+            .any(|origin| matches_origin(trimmed, origin))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn harden_main_webview(app: &tauri::App) {
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    let _ = window.with_webview(|webview| {
+        #[cfg(target_os = "windows")]
+        {
+            use webview2_com::Microsoft::Web::WebView2::Win32::{
+                ICoreWebView2Settings4, ICoreWebView2Settings5, ICoreWebView2Settings6,
+            };
+            use webview2_com::{
+                take_pwstr, NavigationStartingEventHandler, NewWindowRequestedEventHandler,
+            };
+            use windows_core::{Interface, PWSTR};
+
+            unsafe {
+                if let Ok(core) = webview.controller().CoreWebView2() {
+                    if let Ok(settings) = core.Settings() {
+                        // Disable WebView2 native context menu, status bar, zoom control, and built-in error page
+                        let _ = settings.SetAreDefaultContextMenusEnabled(false);
+                        let _ = settings.SetIsStatusBarEnabled(false);
+                        let _ = settings.SetIsZoomControlEnabled(false);
+                        let _ = settings.SetIsBuiltInErrorPageEnabled(false);
+                        if let Ok(settings4) = settings.cast::<ICoreWebView2Settings4>() {
+                            let _ = settings4.SetIsGeneralAutofillEnabled(false);
+                            let _ = settings4.SetIsPasswordAutosaveEnabled(false);
+                        }
+                        if let Ok(settings5) = settings.cast::<ICoreWebView2Settings5>() {
+                            let _ = settings5.SetIsPinchZoomEnabled(false);
+                        }
+                        if let Ok(settings6) = settings.cast::<ICoreWebView2Settings6>() {
+                            let _ = settings6.SetIsSwipeNavigationEnabled(false);
+                        }
+                        // Release builds: disable DevTools and browser accelerator keys (F12, Ctrl+Shift+I, F5, Ctrl+R, Ctrl+P, etc.)
+                        // Standard text editing & clipboard shortcuts (Ctrl+C/V/X/A/Z) remain enabled by WebView2.
+                        #[cfg(not(debug_assertions))]
+                        {
+                            use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings3;
+                            let _ = settings.SetAreDevToolsEnabled(false);
+                            if let Ok(settings3) = settings.cast::<ICoreWebView2Settings3>() {
+                                let _ = settings3.SetAreBrowserAcceleratorKeysEnabled(false);
+                            }
+                        }
+                    }
+
+                    // Prevent opening popups or spawning secondary windows
+                    let new_window_handler = NewWindowRequestedEventHandler::create(Box::new(
+                        |_, args| {
+                            if let Some(args) = args {
+                                let _ = args.SetHandled(true);
+                            }
+                            Ok(())
+                        },
+                    ));
+                    let mut new_window_token = Default::default();
+                    let _ = core.add_NewWindowRequested(&new_window_handler, &mut new_window_token);
+
+                    // Enforce strict navigation URI allowlist (blocks devtools://, edge://, view-source:, file://, external URLs)
+                    let nav_handler = NavigationStartingEventHandler::create(Box::new(|_, args| {
+                        if let Some(args) = args {
+                            let mut uri_pwstr = PWSTR::null();
+                            if args.Uri(&mut uri_pwstr).is_ok() {
+                                let uri = take_pwstr(uri_pwstr);
+                                if !is_allowed_webview_uri(&uri) {
+                                    let _ = args.SetCancel(true);
+                                }
+                            }
+                        }
+                        Ok(())
+                    }));
+                    let mut nav_token = Default::default();
+                    let _ = core.add_NavigationStarting(&nav_handler, &mut nav_token);
+                }
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = webview;
+        }
+    });
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    sanitize_webview_env();
+
     let Some(instance_guard) = single_instance::SingleInstanceGuard::try_acquire() else {
         return;
     };
@@ -264,6 +399,7 @@ pub fn run() {
         .manage(ServiceBootstrapState::new())
         .setup(|app| {
             tray::setup_tray(app)?;
+            harden_main_webview(app);
             if !autostart::is_launched_with_autostart() {
                 tray::show_main_window(app.handle());
             }
@@ -304,4 +440,37 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_allowed_webview_uri;
+
+    #[test]
+    fn webview_uri_allowlist_blocks_devtools_and_untrusted_origins() {
+        assert!(is_allowed_webview_uri("about:blank"));
+        assert!(is_allowed_webview_uri("http://tauri.localhost"));
+        assert!(is_allowed_webview_uri("http://tauri.localhost/"));
+        assert!(is_allowed_webview_uri(
+            "http://tauri.localhost/index.html?x=1"
+        ));
+        assert!(is_allowed_webview_uri("https://tauri.localhost/#settings"));
+        assert!(is_allowed_webview_uri("tauri://localhost/"));
+
+        assert!(!is_allowed_webview_uri("http://tauri.localhost.evil.com/"));
+        assert!(!is_allowed_webview_uri("https://example.com"));
+        assert!(!is_allowed_webview_uri("file:///C:/Windows/win.ini"));
+        assert!(!is_allowed_webview_uri(
+            "devtools://devtools/bundled/inspector.html"
+        ));
+        assert!(!is_allowed_webview_uri("edge://settings"));
+        assert!(!is_allowed_webview_uri(
+            "view-source:http://tauri.localhost/"
+        ));
+        assert!(!is_allowed_webview_uri("javascript:alert(1)"));
+        assert!(!is_allowed_webview_uri(
+            "data:text/html,<script></script>"
+        ));
+        assert!(!is_allowed_webview_uri(""));
+    }
 }
