@@ -12,6 +12,9 @@
 # Tauri auto-generated schemas
 /src-tauri/gen/
 
+# Release packaging outputs
+/dist/
+
 # Downloaded third-party runtime binaries (fetched via scripts/fetch-windivert.ps1)
 /runtime/
 
