@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 > **Format Convention / 格式约定**：严格遵循 Keep a Changelog 1.1.0 规范与项目约定（见 `AGENTS.md`）。每个版本章节（`## [version] - YYYY-MM-DD`）均采用「中文在上（`### 中文说明`）、英文在下（`### English`）」的独立分栏排版，避免行内中英混编；版本内仅按顺序使用标准分类 `新增 / 变更 / 弃用 / 移除 / 修复 / 安全`（对应 `Added / Changed / Deprecated / Removed / Fixed / Security`），且禁止使用 `## [` 级标题，以便 GitHub Release 工作流自动提取完整双语发布说明。
 
+## [0.1.0] - 2026-11-28
+
+### 中文说明
+
+#### 新增
+
+- **首个正式版本发布**：在 `0.1.0-beta.1` 与 `0.1.0-beta.2` 基础上完成全面打磨，正式晋升为 `v0.1.0` 稳定版。
+- **内置 GitHub Releases 自动更新与安全热替换**：在「设置 → 版本与更新」中新增「自动检查更新」开关（默认开启，发现新版本时在侧边栏「设置」旁显示红点）、「接收测试版更新 (Beta)」通道开关（默认关闭），以及跨版本更新日志汇总与下载进度条；支持通过受控本地 GitHub 代理桥接优先借道上游代理检查与下载（不向前端暴露代理密码），安装前校验 `SHA256SUMS.txt` 与 WinDivert 驱动哈希，并在不中断 WFP 持久网络锁的情况下平滑重启服务与界面。
+- **连接日志增强筛选与详情查看**：新增搜索框「包含 / 排除」匹配模式、「记录中 / 已暂停」开关、连续重复记录自动合并折叠（`×N`），以及点击 `ⓘ` 查看完整 PID、可执行文件路径、父进程溯源、目标 IP 与原始原因的详情弹窗。
+
+#### 变更
+
+- **连接日志紧凑单行流**：将左侧导航及页面标题由「实时连接」调整为「连接日志」并移除侧边栏条数角标，列表由宽表格重构为紧凑单行流布局（展示时间、TCP/UDP 协议标签、原生进程图标与父子进程名、目标域名/IP、裁决与命中规则）。
+- **窗口与分栏布局优化**：主窗口启动自动居中，左右分栏改为直线分隔并移除右侧顶部间隔；移除侧边栏快捷主题切换（统一在「设置」中管理），并收敛界面文本可选范围至输入框与日志/诊断数据区。
+- **文档与截图同步**：更新三语 `README` 截图与功能说明，反映进程查找器、紧凑连接日志与内置自动更新等正式版特性。
+
+---
+
+### English
+
+#### Added
+
+- **First Stable Release (`v0.1.0`)**: Promoted from `0.1.0-beta.1` and `0.1.0-beta.2` to the first stable release.
+- **Built-in GitHub Releases Auto-Updater & Safe Swap**: Added an **Automatically Check for Updates** toggle (enabled by default, surfacing a sidebar red dot on Settings when a new release is found), a **Receive Pre-release Updates (Beta)** opt-in toggle (disabled by default), cumulative multi-release changelog viewer, and download progress tracking in **Settings → Version & Updates**; supports checking/downloading via configured upstream proxies through a scoped local GitHub bridge (keeping proxy credentials inside the privileged service), verifies `SHA256SUMS.txt` and WinDivert hashes before install, and swaps/restarts the service and UI without dropping persistent WFP Kill Switch rules.
+- **Connection Logs Filtering & Detail Inspector**: Added **Include / Exclude** search mode, a **Recording / Paused** toggle, consecutive duplicate folding (`×N`), and a click-to-inspect **Connection Details** modal displaying full PID, executable path, parent lineage, destination IP, verdict explanation, and raw error details.
+
+#### Changed
+
+- **Compact Single-Line Connection Logs**: Renamed the sidebar item and page title from **Connections** to **Connection Logs**, removed the sidebar count badge, and redesigned the list from a multi-line table into a compact single-line stream (timestamp, TCP/UDP pill, native process icon & parent/child lineage, target host/IP, verdict, and matched rule).
+- **Window & Split-Pane Polish**: Centered the main window on launch, straightened the left/right split-pane divider with no top gap, removed the redundant sidebar theme toggle (managed in **Settings**), and scoped text selection to inputs and copyable log/diagnostic fields.
+- **Documentation & Screenshots**: Updated screenshots and feature descriptions across all three READMEs to reflect the live process picker, compact connection logs, and built-in auto-updater.
+
 ## [0.1.0-beta.2] - 2026-11-28
 
 ### 中文说明

@@ -39,7 +39,7 @@ Running AI IDEs, Coding Agents (such as Cursor, Claude Desktop, VS Code, or CLI 
 
 ## Screenshots
 
-| App Rules (Per-App Policy & WFP Kill Switch) | Connections (Subprocess Lineage & SNI Sniffing) |
+| App Rules (Per-App Policy & WFP Kill Switch) | Connection Logs (Compact Single-Line Stream & SNI Sniffing) |
 | :---: | :---: |
 | ![Antlane App Rules](docs/screenshots/rules.png) | ![Antlane Connections](docs/screenshots/connections.png) |
 
@@ -51,7 +51,7 @@ Running AI IDEs, Coding Agents (such as Cursor, Claude Desktop, VS Code, or CLI 
 - **Dual-Layer WinDivert 2.2 Interception**: Combines `SOCKET` synchronous gating with `NETWORK` packet reflection across both TCP and UDP without modifying the target app.
 - **Zero-MITM First-Packet Sniffing & Remote DNS**: Extracts TLS `SNI` and HTTP `Host` from the initial packet without decrypting TLS or installing root CAs, forwarding hostnames over `SOCKS5 (ATYP=0x03)` or `HTTP CONNECT` so DNS resolution happens remotely on your upstream proxy.
 - **Automatic IPv6 & QUIC Fallback Blocking**: Automatically drops IPv6 and QUIC (UDP 443) traffic when using TCP-only proxies or when UDP ASSOCIATE is disabled, forcing a clean fallback to TCP.
-- **Flexible Matching & Quick Presets**: Match by **Executable Path (`.exe` — recommended, supports persistent kernel lock)**, **Folder Prefix (covers all binaries inside a folder)**, or **Process Name**; assign `Proxy`, `Block`, or `Direct` actions, with one-click presets for `Cursor`, `Claude`, `VS Code`, and `curl`.
+- **Flexible Matching & Live Process Picker**: Match by **Executable Path (`.exe` — recommended, supports persistent kernel lock)**, **Folder Prefix (covers all binaries inside a folder)**, or **Process Name**; assign `Proxy`, `Block`, or `Direct` actions, and pick any live app via the built-in **Find Process** picker to bind its exact executable path.
 
 ### 2. Full-Chain Subprocess & Helper Inheritance
 - **Synchronous Lineage Resolution**: Verifies `(PID, CreationTime)` ancestry synchronously at socket `connect()` / `bind()` time to trace spawned tools back to their root rule.
@@ -71,7 +71,8 @@ Running AI IDEs, Coding Agents (such as Cursor, Claude Desktop, VS Code, or CLI 
 ### 5. Modern Native Windows Desktop Experience
 - **Lightweight Native Stack**: Built with **Rust + Tauri v2 + React 19** in a clean split-pane desktop UI supporting **Light / Dark / System** themes and a live sidebar version badge.
 - **Built-in Multilingual UI**: Ships with **简体中文 / 繁體中文 / English** translations and automatic OS locale detection.
-- **Real-Time Connections Inspector**: Stream live traffic events showing process lineage (`↳ Inherited from ...`), sniffed `SNI / Host` domains, protocol, verdict (`Proxy` / `Blocked` / `Direct`), and matched rule, with instant search and decision filters.
+- **Compact Single-Line Connection Logs**: Stream traffic in a compact single-line view showing native process icons, parent/child lineage, sniffed `SNI / Host` domains, TCP/UDP pills, localized verdicts, and matched rules — complete with **Include / Exclude** search, verdict filters, **Recording / Paused** toggle, consecutive duplicate folding (`×N`), and a detail modal.
+- **Built-in Safe Auto-Updater**: Silently checks GitHub Releases on startup (with an opt-in Beta channel toggle), displays cumulative multi-release notes and download progress, routes checks/downloads via configured upstream proxies when available, verifies `SHA256SUMS.txt` and driver hashes, and swaps binaries without dropping persistent WFP Kill Switch rules.
 - **Auto-Start, App Icons & Tray Lifecycle**: Automatically extracts native `.exe` icons for the rules table; supports a one-click **Launch at Startup** toggle (starts silently in the system tray), one-click UAC elevation or auto-start Windows Service installation (`AntlaneService` under `LocalSystem` with automatic crash recovery), and single-instance window wake.
 
 ---
@@ -97,9 +98,9 @@ flowchart LR
 | :--- | :--- |
 | [`crates/antlane-common`](./crates/antlane-common) | Shared config schema (`AppConfig`, `AppRule`, `ProxyServerConfig`), IPC protocol, and diagnostics models |
 | [`crates/antlane-core`](./crates/antlane-core) | Core engine: WinDivert FFI & interceptor, NAT table, ProcessTree & Job Object lineage, Zero-MITM SNI/Host sniffer, SOCKS5/HTTP client, WFP Kill Switch manager, DPAPI config persistence |
-| [`crates/antlane-service`](./crates/antlane-service) | Elevated daemon & Windows Service (`AntlaneService`), Named Pipe IPC server, and CLI subcommands |
-| [`src-tauri`](./src-tauri) | Tauri v2 desktop shell (`antlane.exe`): UAC service bootstrap, Windows startup registration, persistent system tray, single-instance guard, native `.exe` icon extractor |
-| [`ui`](./ui) | React 19 + TypeScript + Vite frontend (App Rules, Proxies, Connections, Settings) |
+| [`crates/antlane-service`](./crates/antlane-service) | Elevated daemon & Windows Service (`AntlaneService`), Named Pipe IPC server, safe self-update swap, and CLI subcommands |
+| [`src-tauri`](./src-tauri) | Tauri v2 desktop shell (`antlane.exe`): UAC service bootstrap, Windows startup registration, persistent system tray, single-instance guard, native `.exe` icon extractor, and GitHub Releases auto-updater |
+| [`ui`](./ui) | React 19 + TypeScript + Vite frontend (App Rules, Proxies, Connection Logs, Settings) |
 | [`scripts`](./scripts) | Helper scripts: `fetch-windivert.ps1` (downloads & SHA-256 verifies WinDivert 2.2.2) and `run-dev-elevated.ps1` (elevated launcher) |
 
 ---

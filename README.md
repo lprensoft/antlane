@@ -39,7 +39,7 @@
 
 ## 界面预览
 
-| 应用规则（规则配置与 WFP 网络锁） | 实时连接（子进程继承溯源与 SNI 嗅探） |
+| 应用规则（规则配置与 WFP 网络锁） | 连接日志（紧凑单行流、子进程溯源与 SNI 嗅探） |
 | :---: | :---: |
 | ![Antlane App Rules](docs/screenshots/rules.png) | ![Antlane Connections](docs/screenshots/connections.png) |
 
@@ -51,7 +51,7 @@
 - **双层 WinDivert 2.2 拦截**：结合 `SOCKET` 层同步门控与 `NETWORK` 层数据包重定向，覆盖 TCP 与 UDP 流量，应用无感知透明转发。
 - **零 MITM 首包嗅探与远端 DNS 解析**：在不解密 HTTPS、不安装根证书的前提下，通过首包嗅探提取 TLS `SNI` 与 HTTP `Host`，并通过 `SOCKS5 (ATYP=0x03)` 或 `HTTP CONNECT` 将域名交由上游代理进行远端 DNS 解析，杜绝本地 DNS 泄漏。
 - **IPv6 与 QUIC 自动兜底阻断**：在使用仅支持 TCP 的上游代理或关闭 UDP 转发时，自动拦截 IPv6 及 QUIC（UDP 443）流量，迫使连接安全回退至 TCP 代理通道。
-- **灵活的规则匹配与快速预设**：支持 **程序路径（`.exe`，推荐，支持内核持久网络锁）**、**目录前缀（覆盖目录下全部组件）** 与 **进程名称** 三种匹配模式；支持 `Proxy`（代理）/ `Block`（拦截）/ `Direct`（直连）动作，并内置 `Cursor`、`Claude`、`VS Code`、`curl` 一键预设。
+- **灵活的规则匹配与进程查找**：支持 **程序路径（`.exe`，推荐，支持内核持久网络锁）**、**目录前缀（覆盖目录下全部组件）** 与 **进程名称** 三种匹配模式；支持 `Proxy`（代理）/ `Block`（拦截）/ `Direct`（直连）动作，并提供「按进程查找」选择器实时搜索运行中进程并一键绑定其绝对路径。
 
 ### 2. 全链路子进程与衍生工具继承
 - **同步祖先溯源**：在 socket `connect()` / `bind()` 发生瞬间，基于 `(PID, CreationTime)` 精确校验进程血缘并向上溯源至规则根进程。
@@ -71,7 +71,8 @@
 ### 5. 原生 Windows 桌面体验
 - **轻量高性能技术栈**：基于 **Rust + Tauri v2 + React 19** 构建，流畅的分栏式 Windows 桌面界面，支持**浅色 / 深色 / 跟随系统**外观主题与标题版本展示。
 - **原生多语言支持**：内置**简体中文 / 繁體中文 / English** 三语切换，首次启动自动匹配系统语言。
-- **实时连接监控台**：实时展示受控连接流向，清晰呈现子进程继承溯源（`↳ 继承自 ...`）、嗅探到的 `SNI / Host` 域名、协议类型、裁决结果（代理 / 拦截 / 直连）与命中规则，支持关键词搜索与裁决筛选。
+- **紧凑连接日志流**：以紧凑单行流实时展示受控连接，呈现原生进程图标、父子进程继承关系、嗅探到的 `SNI / Host` 域名、TCP/UDP 协议标签、三语裁决与命中规则；支持「包含 / 排除」搜索、裁决筛选、暂停记录、连续重复折叠（`×N`）与详情弹窗查看。
+- **内置安全自动更新**：支持启动静默检查 GitHub Releases（可选是否接收 Beta 测试版）、跨版本更新日志汇总与下载进度展示；可优先借道已配置的上游代理检查下载，安装前严格校验 `SHA256SUMS.txt` 与驱动哈希，并在不中断 WFP 持久网络锁的前提下平滑重启更新。
 - **开机自启与后台托盘驻留**：规则列表自动提取本地 `.exe` 原生图标；支持设置中一键开启**开机自动启动**（静默驻留系统托盘）、一键 UAC 提权或注册为开机自启 Windows 系统服务（`AntlaneService`，内置崩溃自动重启），以及单实例窗口唤醒。
 
 ---
@@ -97,9 +98,9 @@ flowchart LR
 | :--- | :--- |
 | [`crates/antlane-common`](./crates/antlane-common) | 共享配置模型（`AppConfig`、`AppRule`、`ProxyServerConfig`）、IPC 协议与诊断数据结构 |
 | [`crates/antlane-core`](./crates/antlane-core) | 核心引擎：WinDivert FFI 与流量拦截器、NAT 表、进程树与 Job Object 溯源、Zero-MITM SNI/Host 嗅探器、SOCKS5/HTTP 代理客户端、WFP 网络锁管理器、DPAPI 配置持久化 |
-| [`crates/antlane-service`](./crates/antlane-service) | 提权后台守护进程与 Windows 服务（`AntlaneService`）、Named Pipe IPC 服务端及 CLI 管理命令 |
-| [`src-tauri`](./src-tauri) | Tauri v2 桌面外壳（`antlane.exe`）：UAC 服务引导、开机自动启动注册表管理、系统托盘生命周期、单实例唤醒、Windows `.exe` 图标提取 |
-| [`ui`](./ui) | React 19 + TypeScript + Vite 前端界面（应用规则、代理节点、实时连接、设置） |
+| [`crates/antlane-service`](./crates/antlane-service) | 提权后台守护进程与 Windows 服务（`AntlaneService`）、Named Pipe IPC 服务端、受控更新替换与 CLI 管理命令 |
+| [`src-tauri`](./src-tauri) | Tauri v2 桌面外壳（`antlane.exe`）：UAC 服务引导、开机自动启动注册表管理、系统托盘生命周期、单实例唤醒、Windows `.exe` 图标提取、GitHub Releases 自动更新检查与下载 |
+| [`ui`](./ui) | React 19 + TypeScript + Vite 前端界面（应用规则、代理节点、连接日志、设置） |
 | [`scripts`](./scripts) | 辅助脚本：`fetch-windivert.ps1`（自动下载并校验 WinDivert 2.2.2）与 `run-dev-elevated.ps1`（一键提权启动） |
 
 ---

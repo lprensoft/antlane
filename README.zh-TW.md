@@ -39,7 +39,7 @@
 
 ## 介面預覽
 
-| 應用規則（規則設定與 WFP 網路鎖） | 即時連線（子程序繼承追蹤與 SNI 嗅探） |
+| 應用規則（規則設定與 WFP 網路鎖） | 連線日誌（精簡單行流、子程序追蹤與 SNI 嗅探） |
 | :---: | :---: |
 | ![Antlane App Rules](docs/screenshots/rules.png) | ![Antlane Connections](docs/screenshots/connections.png) |
 
@@ -51,7 +51,7 @@
 - **雙層 WinDivert 2.2 攔截**：結合 `SOCKET` 層同步閘控與 `NETWORK` 層封包重新導向，完整涵蓋 TCP 與 UDP 流量，應用程式無感知透明轉發。
 - **零 MITM 首封包嗅探與遠端 DNS 解析**：在不解密 HTTPS、不安裝根憑證的前提下，透過首封包嗅探擷取 TLS `SNI` 與 HTTP `Host`，並藉由 `SOCKS5 (ATYP=0x03)` 或 `HTTP CONNECT` 將網域交由上游代理進行遠端 DNS 解析，杜絕本地 DNS 外洩。
 - **IPv6 與 QUIC 自動封鎖降級**：在使用僅支援 TCP 的上游代理或停用 UDP 轉發時，自動阻斷 IPv6 與 QUIC（UDP 443）流量，迫使連線安全改用 TCP 代理通道。
-- **彈性比對模式與快速套用預設**：支援 **執行檔路徑（`.exe`，建議，支援系統核心常駐網路鎖）**、**資料夾路徑（涵蓋資料夾內所有執行檔）** 與 **處理程序名稱** 三種比對方式；支援 `Proxy`（代理）/ `Block`（封鎖）/ `Direct`（直連）動作，並內建 `Cursor`、`Claude`、`VS Code`、`curl` 快速預設。
+- **彈性比對模式與程序尋找**：支援 **執行檔路徑（`.exe`，建議，支援系統核心常駐網路鎖）**、**資料夾路徑（涵蓋資料夾內所有執行檔）** 與 **處理程序名稱** 三種比對方式；支援 `Proxy`（代理）/ `Block`（封鎖）/ `Direct`（直連）動作，並提供「依程序尋找」選擇器即時搜尋執行中程序並一鍵綁定其絕對路徑。
 
 ### 2. 全鏈路子程序與衍生工具繼承
 - **同步祖先溯源**：在 socket `connect()` / `bind()` 發生當下，依據 `(PID, CreationTime)` 精確驗證程序血緣並向上追溯至規則根程序。
@@ -71,7 +71,8 @@
 ### 5. 原生 Windows 桌面體驗
 - **輕量高效能架構**：採用 **Rust + Tauri v2 + React 19** 開發，流暢的分欄式 Windows 桌面介面，支援**淺色 / 深色 / 依系統設定**三種外觀主題與側邊欄版本標籤。
 - **內建三語介面**：原生支援**简体中文 / 繁體中文 / English** 切換，首次啟動自動偵測作業系統語言。
-- **即時連線監控台**：即時呈現受控應用程式的網路連線、子程序繼承追蹤（`↳ 繼承自 ...`）、SNI/Host 解析網域、協定、處置結果（代理 / 封鎖 / 直連）與符合規則，支援關鍵字搜尋與處置篩選。
+- **精簡連線日誌流**：以精簡單行流即時呈現受控連線，顯示原生程序圖示、父子程序繼承關係、SNI/Host 解析網域、TCP/UDP 協定標籤、三語處置結果與符合規則；支援「包含 / 排除」搜尋、處置篩選、暫停記錄、連續重複摺疊（`×N`）與詳情彈窗檢視。
+- **內建安全自動更新**：支援啟動時靜默檢查 GitHub Releases（可選是否接收 Beta 測試版）、跨版本更新日誌彙整與下載進度顯示；可優先透過已設定的上游代理檢查與下載，安裝前嚴格驗證 `SHA256SUMS.txt` 與驅動程式雜湊，並在不中斷 WFP 常駐網路鎖的前提下平滑重啟更新。
 - **開機自啟與系統匣常駐**：規則清單自動擷取本地 `.exe` 原生圖示；支援於設定中一鍵開啟**開機自動啟動**（靜默常駐系統匣）、一鍵 UAC 權限提升或安裝為開機自啟 Windows 服務（`AntlaneService`，內建異常自動重啟），並支援單一執行個體喚醒。
 
 ---
@@ -97,9 +98,9 @@ flowchart LR
 | :--- | :--- |
 | [`crates/antlane-common`](./crates/antlane-common) | 共用設定結構（`AppConfig`、`AppRule`、`ProxyServerConfig`）、IPC 通訊協定與診斷資料模型 |
 | [`crates/antlane-core`](./crates/antlane-core) | 核心引擎：WinDivert FFI 與攔截器、NAT 表、程序樹與 Job Object 溯源、Zero-MITM SNI/Host 嗅探器、SOCKS5/HTTP 代理用戶端、WFP 網路鎖管理模組、DPAPI 設定持久化 |
-| [`crates/antlane-service`](./crates/antlane-service) | 高權限背景服務與 Windows 服務（`AntlaneService`）、Named Pipe IPC 伺服器與 CLI 管理命令 |
-| [`src-tauri`](./src-tauri) | Tauri v2 桌面外殼（`antlane.exe`）：UAC 服務啟動引導、開機自動啟動登錄檔管理、系統匣生命週期、單一執行個體鎖、Windows `.exe` 圖示擷取 |
-| [`ui`](./ui) | React 19 + TypeScript + Vite 前端介面（應用規則、代理節點、即時連線、設定） |
+| [`crates/antlane-service`](./crates/antlane-service) | 高權限背景服務與 Windows 服務（`AntlaneService`）、Named Pipe IPC 伺服器、受控更新替換與 CLI 管理命令 |
+| [`src-tauri`](./src-tauri) | Tauri v2 桌面外殼（`antlane.exe`）：UAC 服務啟動引導、開機自動啟動登錄檔管理、系統匣生命週期、單一執行個體鎖、Windows `.exe` 圖示擷取、GitHub Releases 自動更新檢查與下載 |
+| [`ui`](./ui) | React 19 + TypeScript + Vite 前端介面（應用規則、代理節點、連線日誌、設定） |
 | [`scripts`](./scripts) | 開發與執行腳本：`fetch-windivert.ps1`（自動下載並驗證 WinDivert 2.2.2）與 `run-dev-elevated.ps1`（一鍵提權啟動） |
 
 ---
