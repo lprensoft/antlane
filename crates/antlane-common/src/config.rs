@@ -4,6 +4,12 @@ use uuid::Uuid;
 pub const BUILTIN_MIHOMO_PROXY_ID: Uuid =
     Uuid::from_u128(0x0000_0000_0000_4000_8000_6d69_686f_6d6f);
 
+/// Deterministic internal SOCKS5 username identifying traffic matched to a specific `AppRule`
+/// so built-in mihomo can route that application via `IN-USER,<username>,<target>`.
+pub fn mihomo_rule_username(rule_id: Uuid) -> String {
+    format!("antlane-r-{}", rule_id.simple())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum MihomoMode {
@@ -168,6 +174,8 @@ pub struct AppRule {
     #[serde(default = "default_true")]
     pub kill_switch: bool,
     pub action: RuleAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mihomo_target: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

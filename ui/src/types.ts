@@ -92,6 +92,7 @@ export interface MihomoStatus {
   controller_port?: number | null;
   mixed_port?: number | null;
   last_error?: string | null;
+  stale_rule_bindings?: string[];
   config: MihomoConfig;
 }
 
@@ -122,6 +123,7 @@ export interface AppRule {
   include_children: boolean;
   kill_switch: boolean;
   action: RuleAction;
+  mihomo_target?: string | null;
 }
 
 export interface AppConfig {

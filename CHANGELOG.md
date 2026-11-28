@@ -19,6 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **全新仪表盘与 Mixed 端口默认路由（阶段二）**：新增仪表盘首页，集成服务总开关状态横幅、Mixed 端口快捷启停与默认规则一键切换（直连 / 代理 / 按规则）、内核与 WFP 状态卡片、实时运行时长与统计卡片，以及代理/规则/配置快捷入口。
 - **远程订阅与多配置管理**：新增「订阅配置」页面，支持远程 HTTP/HTTPS Clash 订阅导入与一键刷新、`Subscription-Userinfo` 流量与到期时间解析、`Profile-Update-Interval` 定时后台自动更新、本地 YAML 多配置共存与切换、`mihomo -t` 校验失败自动回滚保留原配置，以及手动节点选择持久化。
 - **策略组切换与节点延迟测速**：在「代理节点」页面新增内置 mihomo 策略组与节点网格视图，支持 `Rule / Global / Direct` 模式秒切、搜索与按延迟/名称排序、单节点与整组并发测速及策略组节点热切换，同时完整保留原有外部 SOCKS5/HTTP 上游代理管理。
+- **按应用固定策略组 / 节点分流（阶段三）**：支持为关联内置内核的应用规则指定专属 mihomo 策略组或节点，自动生成独立内部 SOCKS5 凭证与前置 `IN-USER` 规则，兼容 TCP、UDP 及子进程继承；切换订阅后若原绑定目标缺失则优雅回退并在列表展示预警徽标。
+- **三层联动 IPv6 防泄漏与快速回退（阶段三）**：在「设置 → 核心引擎与服务」新增 IPv6 泄漏阻断总开关（同步展示于仪表盘「内核与防护」卡片），实时联动 WFP 内核放行状态、WinDivert IPv6 TCP RST 毫秒级回退注入（附带限流 `IPV6_BLOCK` 连接日志）及内置 mihomo 的 `ipv6` / `dns.ipv6` 配置热重载。
 
 #### 变更
 
@@ -36,6 +38,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Dashboard & Mixed Port Default Routing (Stage 2)**: Added a new **Dashboard** landing view with a status/toggle hero banner, Mixed port quick toggle with 1-click default routing policy (**Direct / Proxy / Rules**), core & WFP protection overview, live service uptime and connection stats, and quick-jump metric cards.
 - **Remote Subscriptions & Multi-Profile Management**: Added a **Profiles** view supporting remote HTTP/HTTPS Clash subscription import, manual and scheduled auto-updates (`Profile-Update-Interval`), traffic quota & expiry parsing (`Subscription-Userinfo`), multi-profile switching across remote and local YAML files, `mihomo -t` validation with automatic rollback on failure, and persistent selected-node state (`store-selected`).
 - **Proxy Group Selection & Latency Testing**: Added an interactive built-in mihomo proxy groups and nodes view inside **Proxies** with `Rule / Global / Direct` mode switching, search and latency/name sorting, single-node and whole-group delay testing, and hot node switching alongside existing manual SOCKS5/HTTP server management.
+- **Per-App Pinned Proxy Group / Node Routing (Stage 3)**: App rules bound to the built-in core can now pin a specific mihomo proxy group or node via per-rule SOCKS5 credentials (`antlane-r-<rule>`) and prepended `IN-USER` rules across TCP, UDP, and inherited child processes, with automatic fallback and stale-binding warning badges if a target disappears after switching profiles.
+- **3-Layer IPv6 Leak Prevention & Fast Fallback (Stage 3)**: Added a live IPv6 leak prevention toggle in **Settings → Core Engine & Service** (mirrored on the Dashboard's Core & Protection card) that synchronizes WFP kernel IPv6 filters, instant WinDivert IPv6 TCP RST injection with rate-limited `IPV6_BLOCK` logs, and hot-reloaded `ipv6` / `dns.ipv6` settings in the built-in mihomo sidecar.
 
 #### Changed
 

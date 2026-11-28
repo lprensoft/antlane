@@ -196,6 +196,16 @@ const KNOWN_DECISIONS = new Map<string, DecisionMeta>([
       filterGroup: "block",
     },
   ],
+  [
+    "ipv6_block",
+    {
+      labelKey: "conn.decision.ipv6_block",
+      tipKey: "conn.decisionTip.ipv6_block",
+      badgeClass: "ipv6_block",
+      noteTone: "warn",
+      filterGroup: "block",
+    },
+  ],
 ]);
 
 const KNOWN_EVENT_REASONS = new Map<string, TranslationKey>([
@@ -203,6 +213,7 @@ const KNOWN_EVENT_REASONS = new Map<string, TranslationKey>([
   ["Configured upstream proxy not found", "conn.reason.proxyNotFound"],
   ["Upstream proxy unhealthy with Kill Switch enabled", "conn.reason.proxyUnhealthyKillSwitch"],
   ["UDP blocked to enforce TCP fallback over proxy", "conn.reason.udpFallbackTcp"],
+  ["IPv6 blocked to force IPv4 proxy fallback", "conn.reason.ipv6FallbackBlock"],
 ]);
 
 const DECISION_ACRONYMS = new Set([
@@ -314,6 +325,7 @@ export default function App() {
   const [pattern, setPattern] = useState("");
   const [actionType, setActionType] = useState<"proxy" | "direct" | "block">("proxy");
   const [selectedProxyId, setSelectedProxyId] = useState("");
+  const [ruleMihomoTarget, setRuleMihomoTarget] = useState("");
   const [includeChildren, setIncludeChildren] = useState(true);
   const [killSwitch, setKillSwitch] = useState(false);
 
@@ -343,6 +355,7 @@ export default function App() {
   const mihomoPortDirtyRef = useRef(false);
   const [mihomoMixedPortInput, setMihomoMixedPortInput] = useState("7897");
   const [mihomoPending, setMihomoPending] = useState(false);
+  const [ipv6Pending, setIpv6Pending] = useState(false);
   const [showMihomoLogs, setShowMihomoLogs] = useState(false);
   const [mihomoLogs, setMihomoLogs] = useState<string[]>([]);
   const [mihomoProfiles, setMihomoProfiles] = useState<MihomoProfile[]>([]);
@@ -387,6 +400,7 @@ export default function App() {
     setMatchMode("executable_path");
     setPattern("");
     setActionType("proxy");
+    setRuleMihomoTarget("");
     setIncludeChildren(true);
     setKillSwitch(false);
     processReqSeqRef.current += 1;
@@ -1068,16 +1082,18 @@ export default function App() {
     }
     let action: RuleAction;
     if (actionType === "proxy") {
-      const pid =
-        selectedProxyId ||
-        status?.config.proxies[0]?.id ||
-        BUILTIN_MIHOMO_PROXY_ID;
+      const pid = selectedProxyId || BUILTIN_MIHOMO_PROXY_ID;
       action = { type: "proxy", proxy_id: pid };
     } else if (actionType === "direct") {
       action = { type: "direct" };
     } else {
       action = { type: "block" };
     }
+
+    const mihomoTarget =
+      action.type === "proxy" && action.proxy_id === BUILTIN_MIHOMO_PROXY_ID
+        ? ruleMihomoTarget.trim() || null
+        : null;
 
     const rule: AppRule = {
       id: ruleId,
@@ -1089,6 +1105,7 @@ export default function App() {
       kill_switch:
         actionType === "direct" ? false : actionType === "block" ? true : killSwitch,
       action,
+      mihomo_target: mihomoTarget,
     };
     try {
       await api.saveRule(rule);
@@ -1113,8 +1130,10 @@ export default function App() {
     if (rule.action.type === "proxy") {
       setActionType("proxy");
       setSelectedProxyId(rule.action.proxy_id);
+      setRuleMihomoTarget(rule.mihomo_target ?? "");
     } else {
       setActionType(rule.action.type);
+      setRuleMihomoTarget("");
     }
     scrollWorkspaceTop();
   };
@@ -1811,6 +1830,51 @@ export default function App() {
                         </select>
                       </div>
                     )}
+
+                    {actionType === "proxy" &&
+                      (selectedProxyId || BUILTIN_MIHOMO_PROXY_ID) ===
+                        BUILTIN_MIHOMO_PROXY_ID && (() => {
+                        const groups = (mihomoProxiesSnap?.groups ?? []).filter(
+                          (g) => !g.hidden && g.name !== "GLOBAL",
+                        );
+                        const knownNames = new Set<string>([
+                          ...groups.map((g) => g.name),
+                          "GLOBAL",
+                          "DIRECT",
+                          "REJECT",
+                        ]);
+                        const savedTarget = ruleMihomoTarget.trim();
+                        const hasMissingSaved =
+                          savedTarget.length > 0 && !knownNames.has(savedTarget);
+
+                        return (
+                          <div className="field span-2">
+                            <label>{t("rules.mihomoTargetLabel")}</label>
+                            <select
+                              value={ruleMihomoTarget}
+                              onChange={(e) => setRuleMihomoTarget(e.target.value)}
+                            >
+                              <option value="">{t("rules.mihomoTargetAuto")}</option>
+                              {groups.map((g) => (
+                                <option key={g.name} value={g.name}>
+                                  {g.name} ({g.now || g.group_type})
+                                </option>
+                              ))}
+                              <option value="GLOBAL">GLOBAL</option>
+                              <option value="DIRECT">DIRECT</option>
+                              <option value="REJECT">REJECT</option>
+                              {hasMissingSaved && (
+                                <option value={savedTarget}>
+                                  {mihomoProxiesSnap !== null ||
+                                  status?.mihomo?.stale_rule_bindings?.includes(ruleId)
+                                    ? t("rules.mihomoTargetStaleOpt", { name: savedTarget })
+                                    : savedTarget}
+                                </option>
+                              )}
+                            </select>
+                          </div>
+                        );
+                      })()}
                   </div>
 
                   <div className="form-toggles">
@@ -2008,12 +2072,38 @@ export default function App() {
                                 </div>
                               </td>
                               <td className="col-proxy">
-                                <span
-                                  className={`rule-proxy-cell ${r.action.type === "proxy" ? "" : "is-muted"}`}
-                                  title={proxyLabel}
-                                >
-                                  {proxyLabel}
-                                </span>
+                                {(() => {
+                                  const isBuiltinMihomo =
+                                    r.action.type === "proxy" &&
+                                    r.action.proxy_id === BUILTIN_MIHOMO_PROXY_ID;
+                                  const targetText =
+                                    isBuiltinMihomo && r.mihomo_target
+                                      ? `${proxyLabel} · ${r.mihomo_target}`
+                                      : proxyLabel;
+                                  const isStaleBinding = Boolean(
+                                    isBuiltinMihomo &&
+                                      r.mihomo_target &&
+                                      status?.mihomo?.stale_rule_bindings?.includes(r.id),
+                                  );
+                                  return (
+                                    <div className="rule-proxy-cell-wrap">
+                                      <span
+                                        className={`rule-proxy-cell ${r.action.type === "proxy" ? "" : "is-muted"}`}
+                                        title={targetText}
+                                      >
+                                        {targetText}
+                                      </span>
+                                      {isStaleBinding && (
+                                        <span
+                                          className="badge warn rule-stale-badge"
+                                          title={t("rules.mihomoTargetStaleTip")}
+                                        >
+                                          {t("rules.mihomoTargetStaleBadge")}
+                                        </span>
+                                      )}
+                                    </div>
+                                  );
+                                })()}
                               </td>
                               <td className="col-kill-switch">
                                 <div className="rule-switch-cell">
@@ -2699,6 +2789,29 @@ export default function App() {
                       disabled={serviceOffline || !status}
                       onChange={() => handleToggleEngine()}
                       ariaLabel={t("settings.masterSwitchAria")}
+                    />
+                  }
+                />
+                <SettingRow
+                  icon={<ShieldIcon />}
+                  iconTone={status?.config.block_ipv6_on_proxy ? "accent" : "neutral"}
+                  title={t("settings.blockIpv6Title")}
+                  description={t("settings.blockIpv6Desc")}
+                  control={
+                    <ToggleSwitch
+                      checked={Boolean(status?.config.block_ipv6_on_proxy)}
+                      disabled={serviceOffline || !status || ipv6Pending}
+                      onChange={(next) => {
+                        if (ipv6Pending) return;
+                        setErrorMsg(null);
+                        setIpv6Pending(true);
+                        void api
+                          .setBlockIpv6OnProxy(next)
+                          .then(() => refreshStatus(true))
+                          .catch((err) => setErrorMsg(String(err)))
+                          .finally(() => setIpv6Pending(false));
+                      }}
+                      ariaLabel={t("settings.blockIpv6Aria")}
                     />
                   }
                 />

@@ -687,6 +687,31 @@ fn sum_words(data: &[u8]) -> u32 {
     sum
 }
 
+/// Pure-Rust RFC 8200 / RFC 1071 IPv6 TCP checksum recalculation (for injected packets & unit tests).
+pub fn recalc_ipv6_tcp_checksum_in_place(packet: &mut [u8]) -> bool {
+    if packet.len() < 60 || (packet[0] >> 4) != 6 || packet[6] != 6 {
+        return false;
+    }
+    let payload_len = u16::from_be_bytes([packet[4], packet[5]]) as usize;
+    if payload_len < 20 || packet.len() < 40 + payload_len {
+        return false;
+    }
+    let (ip_hdr, tcp) = packet[..40 + payload_len].split_at_mut(40);
+    tcp[16] = 0;
+    tcp[17] = 0;
+    let mut sum = sum_words(&ip_hdr[8..24]);
+    sum += sum_words(&ip_hdr[24..40]);
+    sum += 6u32;
+    sum += tcp.len() as u32;
+    sum += sum_words(tcp);
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    let csum = !(sum as u16);
+    tcp[16..18].copy_from_slice(&csum.to_be_bytes());
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

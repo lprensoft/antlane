@@ -1,5 +1,5 @@
 use crate::interceptor::{EventSink, InterceptorCounters, SharedInterceptorState, WinDivertInterceptor};
-use crate::mihomo::MihomoManager;
+use crate::mihomo::{is_valid_rule_target_input, MihomoManager, RuleTargetBinding};
 use crate::mihomo_profiles::now_unix_ms;
 use crate::nat_table::NatTable;
 use crate::process_tree::ProcessTreeTracker;
@@ -7,8 +7,8 @@ use crate::proxy_client::probe_proxy;
 use crate::wfp::{write_wfp_audit_manifest, WfpManager};
 use crate::windivert_ffi::WinDivertApi;
 use antlane_common::{
-    AppConfig, AppRule, ConnectionEvent, DiagnosticsSnapshot, EngineStatus, MatchMode,
-    MihomoConfig, MihomoMode, MihomoProfile, MihomoProxiesSnapshot, ProxyHealthStatus,
+    mihomo_rule_username, AppConfig, AppRule, ConnectionEvent, DiagnosticsSnapshot, EngineStatus,
+    MatchMode, MihomoConfig, MihomoMode, MihomoProfile, MihomoProxiesSnapshot, ProxyHealthStatus,
     ProxyProtocol, ProxyServerConfig, RuleAction, RunningProcessInfo, WfpFilterRecord,
     BUILTIN_MIHOMO_PROXY_ID,
 };
@@ -93,6 +93,27 @@ fn proxy_bridge_config_eq(a: &ProxyServerConfig, b: &ProxyServerConfig) -> bool 
         && a.udp_enabled == b.udp_enabled
 }
 
+pub fn extract_mihomo_rule_bindings(rules: &[AppRule]) -> Vec<RuleTargetBinding> {
+    rules
+        .iter()
+        .filter(|r| r.enabled)
+        .filter(|r| {
+            matches!(
+                r.action,
+                RuleAction::Proxy { proxy_id } if proxy_id == BUILTIN_MIHOMO_PROXY_ID
+            )
+        })
+        .filter_map(|r| {
+            let target = r.mihomo_target.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
+            Some(RuleTargetBinding {
+                rule_id: r.id,
+                username: mihomo_rule_username(r.id),
+                target: target.to_string(),
+            })
+        })
+        .collect()
+}
+
 pub struct AntlaneEngine {
     config_path: PathBuf,
     state: Arc<SharedInterceptorState>,
@@ -158,6 +179,7 @@ impl AntlaneEngine {
             self_pid: std::process::id(),
             mihomo_pid,
             mihomo_proxy: RwLock::new(None),
+            ipv6_log_last: dashmap::DashMap::new(),
         });
 
         let mut windivert_loaded = false;
@@ -235,6 +257,7 @@ impl AntlaneEngine {
             }
         }
 
+        mihomo.set_initial_rule_bindings(extract_mihomo_rule_bindings(&config.rules));
         if mihomo.config().enabled {
             if let Err(e) = mihomo.start(config.block_ipv6_on_proxy).await {
                 warn!("Failed starting built-in mihomo sidecar: {}", e);
@@ -317,6 +340,9 @@ impl AntlaneEngine {
                 eng1.state
                     .udp_relays
                     .retain(|_, ch| ch.is_recent(now, Duration::from_secs(65)));
+                eng1.state
+                    .ipv6_log_last
+                    .retain(|_, ts| now.duration_since(*ts) < Duration::from_secs(30));
             }
         }));
 
@@ -644,6 +670,21 @@ impl AntlaneEngine {
         Ok(())
     }
 
+    pub async fn set_block_ipv6_on_proxy(&self, enabled: bool) -> Result<()> {
+        {
+            let mut cfg = self.state.config.write().unwrap();
+            cfg.block_ipv6_on_proxy = enabled;
+            save_config(&self.config_path, &cfg)?;
+        }
+        self.state.ipv6_log_last.clear();
+        self.state.clear_caches();
+        self.sync_wfp_state().await;
+        if self.mihomo.reload_if_running(enabled).await? {
+            self.sync_mihomo_runtime_to_state().await;
+        }
+        Ok(())
+    }
+
     pub async fn save_proxy(&self, mut proxy: ProxyServerConfig) -> Result<()> {
         proxy.host = proxy.host.trim().to_string();
         proxy.name = proxy.name.trim().to_string();
@@ -738,8 +779,28 @@ impl AntlaneEngine {
             };
         }
 
-        let rules_snapshot = {
-            let mut cfg = self.state.config.write().unwrap();
+        let uses_builtin_mihomo = matches!(
+            rule.action,
+            RuleAction::Proxy { proxy_id } if proxy_id == BUILTIN_MIHOMO_PROXY_ID
+        );
+        if uses_builtin_mihomo {
+            rule.mihomo_target = rule
+                .mihomo_target
+                .take()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            if let Some(ref target) = rule.mihomo_target {
+                if !is_valid_rule_target_input(target) {
+                    return Err(anyhow!("所选 mihomo 策略组或节点名称包含非法字符"));
+                }
+            }
+        } else {
+            rule.mihomo_target = None;
+        }
+
+        let activates_binding = rule.enabled && uses_builtin_mihomo && rule.mihomo_target.is_some();
+        let (next_rules_preview, block_ipv6) = {
+            let cfg = self.state.config.read().unwrap();
             if let RuleAction::Proxy { proxy_id } = rule.action {
                 if proxy_id != BUILTIN_MIHOMO_PROXY_ID
                     && !cfg.proxies.iter().any(|p| p.id == proxy_id)
@@ -747,6 +808,27 @@ impl AntlaneEngine {
                     return Err(anyhow!("所选上游代理不存在，请先添加并保存代理服务器"));
                 }
             }
+            let mut preview = cfg.rules.clone();
+            if let Some(existing) = preview.iter_mut().find(|r| r.id == rule.id) {
+                *existing = rule.clone();
+            } else {
+                preview.push(rule.clone());
+            }
+            (preview, cfg.block_ipv6_on_proxy)
+        };
+        let next_bindings = extract_mihomo_rule_bindings(&next_rules_preview);
+
+        // Register new IN-USER credential inside mihomo BEFORE routing traffic with it
+        let mut pre_reloaded = false;
+        if activates_binding {
+            pre_reloaded = self
+                .mihomo
+                .set_rule_bindings(next_bindings.clone(), block_ipv6)
+                .await?;
+        }
+
+        let rules_snapshot = {
+            let mut cfg = self.state.config.write().unwrap();
             if let Some(existing) = cfg.rules.iter_mut().find(|r| r.id == rule.id) {
                 *existing = rule;
             } else {
@@ -759,19 +841,40 @@ impl AntlaneEngine {
         self.state.process_tree.update_rules(&rules_snapshot);
         self.state.clear_caches();
         self.sync_wfp_state().await;
+        if pre_reloaded {
+            self.sync_mihomo_runtime_to_state().await;
+        } else if !activates_binding {
+            match self.mihomo.set_rule_bindings(next_bindings, block_ipv6).await {
+                Ok(true) => self.sync_mihomo_runtime_to_state().await,
+                Ok(false) => {}
+                Err(e) => warn!("Failed updating mihomo rule bindings after rule save: {}", e),
+            }
+        }
         Ok(())
     }
 
     pub async fn delete_rule(&self, rule_id: Uuid) -> Result<()> {
-        let rules_snapshot = {
+        let (rules_snapshot, block_ipv6) = {
             let mut cfg = self.state.config.write().unwrap();
             cfg.rules.retain(|r| r.id != rule_id);
             save_config(&self.config_path, &cfg)?;
-            cfg.rules.clone()
+            (cfg.rules.clone(), cfg.block_ipv6_on_proxy)
         };
         self.state.process_tree.update_rules(&rules_snapshot);
         self.state.clear_caches();
         self.sync_wfp_state().await;
+        match self
+            .mihomo
+            .set_rule_bindings(extract_mihomo_rule_bindings(&rules_snapshot), block_ipv6)
+            .await
+        {
+            Ok(true) => self.sync_mihomo_runtime_to_state().await,
+            Ok(false) => {}
+            Err(e) => warn!(
+                "Failed updating mihomo rule bindings after rule deletion: {}",
+                e
+            ),
+        }
         Ok(())
     }
 
@@ -1499,6 +1602,7 @@ mod tests {
             include_children: true,
             kill_switch: true,
             action: RuleAction::Proxy { proxy_id },
+            mihomo_target: None,
         });
         assert!(!config_needs_wfp(&cfg, None));
 
@@ -1517,6 +1621,7 @@ mod tests {
             include_children: false,
             kill_switch: true,
             action: RuleAction::Proxy { proxy_id },
+            mihomo_target: None,
         });
         assert!(config_needs_wfp(&cfg, None));
         assert!(!config_needs_wfp(&cfg, Some(&exe)));
@@ -1552,6 +1657,7 @@ mod tests {
             include_children: true,
             kill_switch: true,
             action: RuleAction::Proxy { proxy_id },
+            mihomo_target: None,
         });
         cfg.rules.push(AppRule {
             id: Uuid::new_v4(),
@@ -1562,6 +1668,7 @@ mod tests {
             include_children: false,
             kill_switch: true,
             action: RuleAction::Block,
+            mihomo_target: None,
         });
         cfg.rules.push(AppRule {
             id: Uuid::new_v4(),
@@ -1572,6 +1679,7 @@ mod tests {
             include_children: false,
             kill_switch: false,
             action: RuleAction::Direct,
+            mihomo_target: None,
         });
 
         save_config(&cfg_path, &cfg).unwrap();
@@ -1640,13 +1748,50 @@ mod tests {
             action: RuleAction::Proxy {
                 proxy_id: BUILTIN_MIHOMO_PROXY_ID,
             },
+            mihomo_target: None,
         });
         assert!(config_references_builtin_mihomo(&cfg));
         let json = serde_json::to_string(&cfg).unwrap();
+        assert!(!json.contains("mihomo_target"));
         let parsed: AppConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, cfg);
         assert!(crate::wfp::is_protected_executable(Path::new(
             r"C:\Program Files\Antlane\mihomo.exe"
         )));
+
+        let bound_id = Uuid::new_v4();
+        let rules = vec![
+            AppRule {
+                id: bound_id,
+                name: "Claude".into(),
+                enabled: true,
+                match_mode: MatchMode::ExecutablePath,
+                pattern: r"d:\apps\claude\claude.exe".into(),
+                include_children: true,
+                kill_switch: true,
+                action: RuleAction::Proxy {
+                    proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                },
+                mihomo_target: Some("🇺🇸 美国节点".into()),
+            },
+            AppRule {
+                id: Uuid::new_v4(),
+                name: "Disabled".into(),
+                enabled: false,
+                match_mode: MatchMode::ProcessName,
+                pattern: "disabled.exe".into(),
+                include_children: false,
+                kill_switch: true,
+                action: RuleAction::Proxy {
+                    proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                },
+                mihomo_target: Some("DIRECT".into()),
+            },
+        ];
+        let bindings = extract_mihomo_rule_bindings(&rules);
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(bindings[0].rule_id, bound_id);
+        assert_eq!(bindings[0].username, mihomo_rule_username(bound_id));
+        assert_eq!(bindings[0].target, "🇺🇸 美国节点");
     }
 }

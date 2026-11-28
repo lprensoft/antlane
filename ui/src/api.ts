@@ -28,6 +28,8 @@ export const api = {
   clearEvents: () => invoke<void>("clear_events"),
   setEngineEnabled: (enabled: boolean) =>
     invoke<void>("set_engine_enabled", { enabled }),
+  setBlockIpv6OnProxy: (enabled: boolean) =>
+    invoke<void>("set_block_ipv6_on_proxy", { enabled }),
   saveProxy: (proxy: ProxyServerConfig) => invoke<void>("save_proxy", { proxy }),
   deleteProxy: (proxyId: string) => invoke<void>("delete_proxy", { proxyId }),
   testProxy: (proxy: ProxyServerConfig) =>

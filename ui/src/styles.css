@@ -920,6 +920,7 @@ textarea,
 .badge.block,
 .badge.kill_switch_drop,
 .badge.proxy_error,
+.badge.ipv6_block,
 .badge.err {
   background: var(--danger-soft);
   color: var(--danger);
@@ -1639,15 +1640,28 @@ tbody tr:hover td {
   background: var(--accent);
 }
 
+.rule-proxy-cell-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 190px;
+}
+
 .rule-proxy-cell {
   display: inline-block;
-  max-width: 140px;
+  max-width: 150px;
   font-size: 12.5px;
   font-weight: 500;
   color: var(--text-secondary);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.rule-stale-badge {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  font-size: 10.5px;
 }
 
 .rule-proxy-cell.is-muted {

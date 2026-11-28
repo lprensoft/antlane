@@ -306,6 +306,20 @@ export function DashboardPage({
                 {status ? status.persistent_kill_switch_rules : "-"}
               </span>
             </div>
+            <div className="dash-kv-row">
+              <span className="dash-kv-key">{t("dash.ipv6GuardLabel")}</span>
+              <span
+                className={`badge ${
+                  status?.config.block_ipv6_on_proxy ? "ok" : "neutral"
+                }`}
+              >
+                {status
+                  ? status.config.block_ipv6_on_proxy
+                    ? t("dash.ipv6GuardOn")
+                    : t("dash.ipv6GuardOff")
+                  : "-"}
+              </span>
+            </div>
             <div
               className="dash-kv-row is-clickable"
               onClick={() => onNavigate("profiles")}

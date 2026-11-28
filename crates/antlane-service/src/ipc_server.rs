@@ -314,6 +314,14 @@ impl RequestHandler for AntlaneEngine {
                         message: e.to_string(),
                     },
                 },
+                IpcRequest::SetBlockIpv6OnProxy { enabled } => {
+                    match self.set_block_ipv6_on_proxy(enabled).await {
+                        Ok(()) => IpcResponse::Ok,
+                        Err(e) => IpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
             }
         })
     }

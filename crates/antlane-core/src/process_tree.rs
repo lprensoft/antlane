@@ -815,6 +815,7 @@ mod tests {
             action: RuleAction::Proxy {
                 proxy_id: Uuid::new_v4(),
             },
+            mihomo_target: None,
         };
 
         let tracker = ProcessTreeTracker::new();
@@ -863,6 +864,7 @@ mod tests {
             action: RuleAction::Proxy {
                 proxy_id: fake_proxy,
             },
+            mihomo_target: None,
         };
         tracker.update_rules(&[rule]);
 
@@ -924,6 +926,7 @@ mod tests {
             include_children: false,
             kill_switch: false,
             action: RuleAction::Direct,
+            mihomo_target: None,
         };
         tracker.update_rules(&[initial_rule.clone()]);
 
@@ -957,6 +960,7 @@ mod tests {
             include_children: false,
             kill_switch: true,
             action: RuleAction::Block,
+            mihomo_target: None,
         };
         tracker.update_rules(&[initial_rule, curl_rule]);
 

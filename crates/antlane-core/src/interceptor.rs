@@ -3,20 +3,20 @@ use crate::process_tree::ProcessTreeTracker;
 use crate::proxy_client::{connect_via_proxy, Socks5UdpRelay, TargetAddr};
 use crate::sniffer::{sniff_domain, tls_client_hello_expected_len};
 use crate::windivert_ffi::{
-    recalc_ipv4_checksums_in_place, WinDivertAddress, WinDivertApi, WinDivertHandle,
-    WINDIVERT_EVENT_SOCKET_BIND, WINDIVERT_EVENT_SOCKET_CLOSE, WINDIVERT_EVENT_SOCKET_CONNECT,
-    WINDIVERT_FLAG_RECV_ONLY, WINDIVERT_FLAG_SNIFF, WINDIVERT_LAYER_NETWORK,
-    WINDIVERT_LAYER_SOCKET, WINDIVERT_MTU_MAX, WINDIVERT_PARAM_QUEUE_LENGTH,
-    WINDIVERT_PARAM_QUEUE_SIZE, WINDIVERT_PARAM_QUEUE_TIME,
+    recalc_ipv4_checksums_in_place, recalc_ipv6_tcp_checksum_in_place, WinDivertAddress,
+    WinDivertApi, WinDivertHandle, WINDIVERT_EVENT_SOCKET_BIND, WINDIVERT_EVENT_SOCKET_CLOSE,
+    WINDIVERT_EVENT_SOCKET_CONNECT, WINDIVERT_FLAG_RECV_ONLY, WINDIVERT_FLAG_SNIFF,
+    WINDIVERT_LAYER_NETWORK, WINDIVERT_LAYER_SOCKET, WINDIVERT_MTU_MAX,
+    WINDIVERT_PARAM_QUEUE_LENGTH, WINDIVERT_PARAM_QUEUE_SIZE, WINDIVERT_PARAM_QUEUE_TIME,
 };
 use antlane_common::{
-    AppConfig, ConnectionEvent, ProxyHealthStatus, ProxyProtocol, ProxyServerConfig, RuleAction,
-    BUILTIN_MIHOMO_PROXY_ID,
+    mihomo_rule_username, AppConfig, ConnectionEvent, ProxyHealthStatus, ProxyProtocol,
+    ProxyServerConfig, RuleAction, BUILTIN_MIHOMO_PROXY_ID,
 };
 use anyhow::{anyhow, Result};
 use dashmap::DashMap;
 use std::ffi::c_void;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread::JoinHandle;
@@ -47,6 +47,7 @@ pub struct UdpBindPolicy {
     #[allow(dead_code)]
     pub rule_id: Uuid,
     pub rule_name: String,
+    pub mihomo_target: Option<String>,
     pub action: RuleAction,
     pub kill_switch: bool,
     pub event_logged: bool,
@@ -109,6 +110,7 @@ pub struct SharedInterceptorState {
     pub self_pid: u32,
     pub mihomo_pid: Arc<AtomicU32>,
     pub mihomo_proxy: RwLock<Option<ProxyServerConfig>>,
+    pub ipv6_log_last: DashMap<u32, Instant>,
 }
 
 impl SharedInterceptorState {
@@ -123,6 +125,23 @@ impl SharedInterceptorState {
     pub fn resolve_proxy(&self, proxy_id: Uuid, cfg: &AppConfig) -> Option<ProxyServerConfig> {
         if proxy_id == BUILTIN_MIHOMO_PROXY_ID {
             return self.mihomo_proxy.read().unwrap().clone();
+        }
+        cfg.find_proxy(proxy_id).cloned()
+    }
+
+    pub fn resolve_proxy_for_rule(
+        &self,
+        proxy_id: Uuid,
+        mihomo_target: Option<&str>,
+        rule_id: Uuid,
+        cfg: &AppConfig,
+    ) -> Option<ProxyServerConfig> {
+        if proxy_id == BUILTIN_MIHOMO_PROXY_ID {
+            let mut proxy = self.mihomo_proxy.read().unwrap().clone()?;
+            if mihomo_target.is_some_and(|t| !t.trim().is_empty()) {
+                proxy.username = Some(mihomo_rule_username(rule_id));
+            }
+            return Some(proxy);
         }
         cfg.find_proxy(proxy_id).cloned()
     }
@@ -403,7 +422,10 @@ fn run_network_loop(
                         continue;
                     }
                 }
-            } else if version == 6 && addr.outbound() && handle_outbound_ipv6_packet(pkt_slice, &state) {
+            } else if version == 6
+                && addr.outbound()
+                && handle_outbound_ipv6_packet(pkt_slice, &addr, &api, &handle, &state)
+            {
                 continue;
             }
         }
@@ -641,6 +663,7 @@ fn handle_ipv4_tcp_packet(
                     proxy_id: proxy.id,
                     rule_id: resolved.rule.id,
                     rule_name: resolved.rule.name,
+                    mihomo_target: resolved.rule.mihomo_target.clone(),
                     pid,
                     process_name: resolved.exe_name,
                     process_path: resolved.exe_path,
@@ -713,7 +736,12 @@ fn inject_ipv4_tcp_rst_to_client(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Ipv6ParseOutcome {
-    Transport(u8, u16, u16),
+    Transport {
+        proto: u8,
+        src_port: u16,
+        dst_port: u16,
+        transport_offset: usize,
+    },
     NonInitialFragment,
     MalformedOrExcessive,
 }
@@ -733,7 +761,12 @@ fn parse_ipv6_transport(pkt: &[u8]) -> Ipv6ParseOutcome {
                 }
                 let src_port = u16::from_be_bytes([pkt[offset], pkt[offset + 1]]);
                 let dst_port = u16::from_be_bytes([pkt[offset + 2], pkt[offset + 3]]);
-                return Ipv6ParseOutcome::Transport(next_hdr, src_port, dst_port);
+                return Ipv6ParseOutcome::Transport {
+                    proto: next_hdr,
+                    src_port,
+                    dst_port,
+                    transport_offset: offset,
+                };
             }
             // Hop-by-Hop (0), Routing (43), Destination Options (60)
             0 | 43 | 60 => {
@@ -783,17 +816,124 @@ fn parse_ipv6_transport(pkt: &[u8]) -> Ipv6ParseOutcome {
     Ipv6ParseOutcome::MalformedOrExcessive
 }
 
-fn handle_outbound_ipv6_packet(pkt_slice: &[u8], state: &SharedInterceptorState) -> bool {
-    let (next_hdr, src_port, dst_port) = match parse_ipv6_transport(pkt_slice) {
-        Ipv6ParseOutcome::Transport(proto, s, d) => (proto, s, d),
+pub fn build_ipv6_tcp_rst_packet(pkt: &[u8], transport_offset: usize) -> Option<Vec<u8>> {
+    if pkt.len() < 40 || (pkt[0] >> 4) != 6 || pkt.len() < transport_offset + 20 {
+        return None;
+    }
+    let tcp_flags = pkt[transport_offset + 13];
+    if (tcp_flags & 0x04) != 0 {
+        return None;
+    }
+    let is_ack = (tcp_flags & 0x10) != 0;
+
+    let mut rst = vec![0u8; 60];
+    rst[0] = 0x60;
+    rst[4..6].copy_from_slice(&20u16.to_be_bytes());
+    rst[6] = 6; // Next Header = TCP
+    rst[7] = 64; // Hop Limit
+    // Swap Src <-> Dst IPv6
+    rst[8..24].copy_from_slice(&pkt[24..40]);
+    rst[24..40].copy_from_slice(&pkt[8..24]);
+    // Swap Src <-> Dst TCP ports
+    rst[40..42].copy_from_slice(&pkt[transport_offset + 2..transport_offset + 4]);
+    rst[42..44].copy_from_slice(&pkt[transport_offset..transport_offset + 2]);
+    // Data offset = 5 (20 bytes)
+    rst[52] = 0x50;
+
+    if is_ack {
+        rst[44..48].copy_from_slice(&pkt[transport_offset + 8..transport_offset + 12]);
+        rst[53] = 0x04; // RST
+    } else {
+        let client_seq = u32::from_be_bytes([
+            pkt[transport_offset + 4],
+            pkt[transport_offset + 5],
+            pkt[transport_offset + 6],
+            pkt[transport_offset + 7],
+        ]);
+        rst[48..52].copy_from_slice(&client_seq.wrapping_add(1).to_be_bytes());
+        rst[53] = 0x14; // RST | ACK
+    }
+
+    recalc_ipv6_tcp_checksum_in_place(&mut rst);
+    Some(rst)
+}
+
+fn inject_ipv6_tcp_rst_to_client(
+    pkt: &[u8],
+    transport_offset: usize,
+    orig_addr: &WinDivertAddress,
+    api: &WinDivertApi,
+    handle: &WinDivertHandle,
+) {
+    let Some(mut rst) = build_ipv6_tcp_rst_packet(pkt, transport_offset) else {
+        return;
+    };
+    let mut reply_addr = *orig_addr;
+    reply_addr.set_outbound(false);
+    reply_addr.set_impostor(true);
+    api.calc_checksums(&mut rst, Some(&mut reply_addr), 0);
+    let _ = handle.send(&rst, &reply_addr);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_ipv6_block_event_rate_limited(
+    state: &SharedInterceptorState,
+    pid: u32,
+    exe_name: String,
+    exe_path: String,
+    root_process_name: Option<String>,
+    proto: &str,
+    dst_ip: Ipv6Addr,
+    dst_port: u16,
+    decision: &str,
+    rule_name: String,
+    reason: Option<String>,
+) {
+    let now = Instant::now();
+    let should_emit = match state.ipv6_log_last.get(&pid) {
+        Some(ts) => now.duration_since(*ts) >= Duration::from_secs(5),
+        None => true,
+    };
+    if should_emit {
+        state.ipv6_log_last.insert(pid, now);
+        state.emit_event(
+            pid,
+            exe_name,
+            exe_path,
+            root_process_name,
+            proto,
+            dst_ip.to_string(),
+            dst_port,
+            None,
+            decision,
+            Some(rule_name),
+            reason,
+        );
+    }
+}
+
+fn handle_outbound_ipv6_packet(
+    pkt_slice: &[u8],
+    addr: &WinDivertAddress,
+    api: &WinDivertApi,
+    handle: &WinDivertHandle,
+    state: &SharedInterceptorState,
+) -> bool {
+    let (next_hdr, src_port, dst_port, transport_offset) = match parse_ipv6_transport(pkt_slice) {
+        Ipv6ParseOutcome::Transport {
+            proto,
+            src_port,
+            dst_port,
+            transport_offset,
+        } => (proto, src_port, dst_port, transport_offset),
         Ipv6ParseOutcome::NonInitialFragment | Ipv6ParseOutcome::MalformedOrExcessive => {
             let cfg = state.config.read().unwrap();
             return cfg.engine_enabled
-                && cfg.block_ipv6_on_proxy
-                && cfg
-                    .rules
-                    .iter()
-                    .any(|r| r.enabled && !matches!(r.action, RuleAction::Direct));
+                && cfg.rules.iter().any(|r| {
+                    r.enabled
+                        && (matches!(r.action, RuleAction::Block)
+                            || (cfg.block_ipv6_on_proxy && matches!(r.action, RuleAction::Proxy { .. })))
+                });
         }
     };
 
@@ -825,10 +965,32 @@ fn handle_outbound_ipv6_packet(pkt_slice: &[u8], state: &SharedInterceptorState)
         return false;
     };
 
+    let dst_ip = Ipv6Addr::from(<[u8; 16]>::try_from(&pkt_slice[24..40]).unwrap_or([0; 16]));
+    if dst_ip.is_loopback() || dst_ip.is_unspecified() {
+        return false;
+    }
+    let proto_label = if next_hdr == 6 { "TCP" } else { "UDP" };
+
     match &resolved.rule.action {
         RuleAction::Direct => false,
         RuleAction::Block => {
             state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
+            if next_hdr == 6 {
+                inject_ipv6_tcp_rst_to_client(pkt_slice, transport_offset, addr, api, handle);
+            }
+            emit_ipv6_block_event_rate_limited(
+                state,
+                pid,
+                resolved.exe_name,
+                resolved.exe_path,
+                resolved.root_process_name,
+                proto_label,
+                dst_ip,
+                dst_port,
+                "BLOCK",
+                resolved.rule.name,
+                None,
+            );
             true
         }
         RuleAction::Proxy { proxy_id } => {
@@ -841,10 +1003,46 @@ fn handle_outbound_ipv6_packet(pkt_slice: &[u8], state: &SharedInterceptorState)
                 .unwrap_or(false);
             if !healthy && resolved.rule.kill_switch {
                 state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
+                if next_hdr == 6 {
+                    inject_ipv6_tcp_rst_to_client(pkt_slice, transport_offset, addr, api, handle);
+                }
+                emit_ipv6_block_event_rate_limited(
+                    state,
+                    pid,
+                    resolved.exe_name,
+                    resolved.exe_path,
+                    resolved.root_process_name,
+                    proto_label,
+                    dst_ip,
+                    dst_port,
+                    "KILL_SWITCH_DROP",
+                    resolved.rule.name,
+                    Some("Upstream proxy unhealthy with Kill Switch enabled".into()),
+                );
                 return true;
             }
-            // Drop IPv6 when configured so apps fall back via Happy Eyeballs to IPv4 transparent proxy
-            cfg.block_ipv6_on_proxy
+            if cfg.block_ipv6_on_proxy {
+                state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
+                // Fast RST so Happy Eyeballs falls back immediately to IPv4 transparent proxy
+                if next_hdr == 6 {
+                    inject_ipv6_tcp_rst_to_client(pkt_slice, transport_offset, addr, api, handle);
+                }
+                emit_ipv6_block_event_rate_limited(
+                    state,
+                    pid,
+                    resolved.exe_name,
+                    resolved.exe_path,
+                    resolved.root_process_name,
+                    proto_label,
+                    dst_ip,
+                    dst_port,
+                    "IPV6_BLOCK",
+                    resolved.rule.name,
+                    Some("IPv6 blocked to force IPv4 proxy fallback".into()),
+                );
+                return true;
+            }
+            false
         }
     }
 }
@@ -907,6 +1105,7 @@ fn handle_outbound_ipv4_udp(
             root_process_name: resolved.root_process_name,
             rule_id: resolved.rule.id,
             rule_name: resolved.rule.name,
+            mihomo_target: resolved.rule.mihomo_target,
             action: resolved.rule.action,
             kill_switch: resolved.rule.kill_switch,
             event_logged: false,
@@ -945,7 +1144,12 @@ fn handle_outbound_ipv4_udp(
             true
         }
         RuleAction::Proxy { proxy_id } => {
-            let proxy_opt = state.resolve_proxy(*proxy_id, &cfg);
+            let proxy_opt = state.resolve_proxy_for_rule(
+                *proxy_id,
+                policy.mihomo_target.as_deref(),
+                policy.rule_id,
+                &cfg,
+            );
             let healthy = state
                 .health
                 .read()
@@ -1404,7 +1608,12 @@ async fn handle_relayed_tcp(
     let proxy: ProxyServerConfig = {
         let cfg = state.config.read().unwrap();
         state
-            .resolve_proxy(flow.proxy_id, &cfg)
+            .resolve_proxy_for_rule(
+                flow.proxy_id,
+                flow.mihomo_target.as_deref(),
+                flow.rule_id,
+                &cfg,
+            )
             .ok_or_else(|| anyhow!("Configured proxy {} not found", flow.proxy_id))?
     };
 
@@ -1534,7 +1743,11 @@ fn is_tcp_flow_still_authorized(state: &SharedInterceptorState, flow: &NatFlowEn
     }
     if let Some(resolved) = state.process_tree.resolve_pid(flow.pid) {
         match resolved.rule.action {
-            RuleAction::Proxy { proxy_id } if proxy_id == flow.proxy_id => {
+            RuleAction::Proxy { proxy_id }
+                if proxy_id == flow.proxy_id
+                    && resolved.rule.id == flow.rule_id
+                    && resolved.rule.mihomo_target == flow.mihomo_target =>
+            {
                 if state.resolve_proxy(proxy_id, &cfg).is_none() {
                     return false;
                 }
@@ -1554,7 +1767,9 @@ fn is_tcp_flow_still_authorized(state: &SharedInterceptorState, flow: &NatFlowEn
             return false;
         };
         match rule.action {
-            RuleAction::Proxy { proxy_id } if proxy_id == flow.proxy_id => {
+            RuleAction::Proxy { proxy_id }
+                if proxy_id == flow.proxy_id && rule.mihomo_target == flow.mihomo_target =>
+            {
                 if state.resolve_proxy(proxy_id, &cfg).is_none() {
                     return false;
                 }
@@ -1598,8 +1813,44 @@ mod tests {
         pkt[50..52].copy_from_slice(&443u16.to_be_bytes());
         assert_eq!(
             parse_ipv6_transport(&pkt),
-            Ipv6ParseOutcome::Transport(6, 51234, 443)
+            Ipv6ParseOutcome::Transport {
+                proto: 6,
+                src_port: 51234,
+                dst_port: 443,
+                transport_offset: 48,
+            }
         );
+
+        // Build RST|ACK for SYN packet preceded by Hop-by-Hop extension header
+        pkt[48 + 4..48 + 8].copy_from_slice(&0x12345678u32.to_be_bytes());
+        pkt[48 + 13] = 0x02; // SYN
+        pkt[8..24].copy_from_slice(&[0x20, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        pkt[24..40].copy_from_slice(&[0x26, 0x06, 0x47, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+        let rst_syn = build_ipv6_tcp_rst_packet(&pkt, 48).expect("valid IPv6 SYN RST");
+        assert_eq!(rst_syn.len(), 60);
+        assert_eq!(&rst_syn[8..24], &pkt[24..40]);
+        assert_eq!(&rst_syn[24..40], &pkt[8..24]);
+        assert_eq!(u16::from_be_bytes([rst_syn[40], rst_syn[41]]), 443);
+        assert_eq!(u16::from_be_bytes([rst_syn[42], rst_syn[43]]), 51234);
+        assert_eq!(rst_syn[53], 0x14); // RST | ACK
+        assert_eq!(
+            u32::from_be_bytes([rst_syn[48], rst_syn[49], rst_syn[50], rst_syn[51]]),
+            0x12345679
+        );
+
+        // Build plain RST for ACK packet
+        pkt[48 + 13] = 0x10; // ACK
+        pkt[48 + 8..48 + 12].copy_from_slice(&0x0badc0deu32.to_be_bytes());
+        let rst_ack = build_ipv6_tcp_rst_packet(&pkt, 48).expect("valid IPv6 ACK RST");
+        assert_eq!(rst_ack[53], 0x04); // RST
+        assert_eq!(
+            u32::from_be_bytes([rst_ack[44], rst_ack[45], rst_ack[46], rst_ack[47]]),
+            0x0badc0de
+        );
+
+        // RFC 9293: never respond to an outbound RST with another RST
+        pkt[48 + 13] = 0x04;
+        assert!(build_ipv6_tcp_rst_packet(&pkt, 48).is_none());
 
         // Non-initial IPv6 fragment must be flagged rather than treated as unknown pass-through
         let mut frag_pkt = vec![0u8; 40 + 8 + 20];

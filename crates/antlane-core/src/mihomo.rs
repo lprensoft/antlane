@@ -354,6 +354,51 @@ fn is_safe_rule_target(name: &str) -> bool {
     !name.is_empty() && !name.contains(',') && !name.chars().any(|c| c.is_control())
 }
 
+pub fn is_valid_rule_target_input(name: &str) -> bool {
+    let trimmed = name.trim();
+    is_safe_rule_target(trimmed) && trimmed.chars().count() <= 512
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleTargetBinding {
+    pub rule_id: Uuid,
+    pub username: String,
+    pub target: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuiltRuntimeYaml {
+    pub yaml: String,
+    pub stale_rule_ids: Vec<Uuid>,
+}
+
+fn is_available_rule_target(root: &Mapping, target: &str) -> bool {
+    if matches!(target, "DIRECT" | "REJECT" | "GLOBAL" | "PASS" | "COMPATIBLE") {
+        return true;
+    }
+    if let Some(Value::Sequence(groups)) = mapping_get_ci(root, "proxy-groups") {
+        if groups.iter().any(|item| {
+            item.as_mapping()
+                .and_then(|m| mapping_get_ci(m, "name"))
+                .and_then(|v| v.as_str())
+                == Some(target)
+        }) {
+            return true;
+        }
+    }
+    if let Some(Value::Sequence(proxies)) = mapping_get_ci(root, "proxies") {
+        if proxies.iter().any(|item| {
+            item.as_mapping()
+                .and_then(|m| mapping_get_ci(m, "name"))
+                .and_then(|v| v.as_str())
+                == Some(target)
+        }) {
+            return true;
+        }
+    }
+    false
+}
+
 fn is_safe_relative_provider_path(raw: &str) -> bool {
     let trimmed = raw.trim();
     if trimmed.is_empty()
@@ -467,13 +512,13 @@ fn resolve_primary_proxy_target(root: &Mapping) -> String {
             if let Some(m) = item.as_mapping() {
                 let name = mapping_get_ci(m, "name")
                     .and_then(|v| v.as_str())
-                    .map(str::trim)
                     .unwrap_or("");
                 let gtype = mapping_get_ci(m, "type")
                     .and_then(|v| v.as_str())
                     .map(str::trim)
                     .unwrap_or("");
                 if is_safe_rule_target(name)
+                    && !name.trim().is_empty()
                     && !name.eq_ignore_ascii_case("GLOBAL")
                     && gtype.eq_ignore_ascii_case("select")
                 {
@@ -486,8 +531,11 @@ fn resolve_primary_proxy_target(root: &Mapping) -> String {
             if let Some(m) = item.as_mapping() {
                 if let Some(name) = mapping_get_ci(m, "name")
                     .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| is_safe_rule_target(s) && !s.eq_ignore_ascii_case("GLOBAL"))
+                    .filter(|s| {
+                        is_safe_rule_target(s)
+                            && !s.trim().is_empty()
+                            && !s.eq_ignore_ascii_case("GLOBAL")
+                    })
                 {
                     return name.to_string();
                 }
@@ -500,8 +548,7 @@ fn resolve_primary_proxy_target(root: &Mapping) -> String {
             if let Some(m) = item.as_mapping() {
                 if let Some(name) = mapping_get_ci(m, "name")
                     .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| is_safe_rule_target(s))
+                    .filter(|s| is_safe_rule_target(s) && !s.trim().is_empty())
                 {
                     return name.to_string();
                 }
@@ -511,21 +558,24 @@ fn resolve_primary_proxy_target(root: &Mapping) -> String {
     "DIRECT".to_string()
 }
 
-fn prepend_mixed_default_rule(root: &mut Mapping, rule_line: String) {
+fn prepend_rules(root: &mut Mapping, mut new_rules: Vec<String>) {
+    if new_rules.is_empty() {
+        return;
+    }
     let existing_rules_key = mapping_find_key_ci(root, "rules");
     if let Some(key) = existing_rules_key {
         if let Some(Value::Sequence(seq)) = root.get_mut(&key) {
-            seq.insert(0, Value::String(rule_line));
+            for (idx, rule_line) in new_rules.into_iter().enumerate() {
+                seq.insert(idx, Value::String(rule_line));
+            }
             return;
         }
         root.remove(&key);
     }
+    new_rules.push("MATCH,DIRECT".into());
     root.insert(
         Value::String("rules".into()),
-        Value::Sequence(vec![
-            Value::String(rule_line),
-            Value::String("MATCH,DIRECT".into()),
-        ]),
+        Value::Sequence(new_rules.into_iter().map(Value::String).collect()),
     );
 }
 
@@ -533,10 +583,11 @@ fn prepend_mixed_default_rule(root: &mut Mapping, rule_line: String) {
 /// - Forces `tun.enable: false` and strips conflicting/unsafe keys case-insensitively
 /// - Discards any untrusted `listeners` and injects only Antlane's authenticated loopback listeners
 /// - Enforces `profile.store-selected: true` for sticky node selection across reloads
+/// - Prepends per-app `IN-USER,antlane-r-<rule>,<target>` rules and skips/records stale bindings
 /// - Prepends `IN-NAME,antlane-mixed,...` when `mixed_default_policy` is Direct or Proxy
 /// - Strips `dns.listen` and enforces `dns.ipv6` aligned with `block_ipv6_on_proxy`
 /// - Synchronizes `mode`, `ipv6`, `external-controller`, and `secret`
-pub fn build_runtime_yaml(
+pub fn build_runtime_yaml_with_bindings(
     profile_yaml: Option<&str>,
     cfg: &MihomoConfig,
     block_ipv6_on_proxy: bool,
@@ -544,7 +595,8 @@ pub fn build_runtime_yaml(
     internal_socks_pass: &str,
     controller_port: u16,
     controller_secret: &str,
-) -> Result<String> {
+    rule_bindings: &[RuleTargetBinding],
+) -> Result<BuiltRuntimeYaml> {
     let source = match profile_yaml {
         Some(raw) if !raw.trim().is_empty() => raw,
         _ => minimal_skeleton_yaml(),
@@ -627,13 +679,43 @@ pub fn build_runtime_yaml(
     root.insert(Value::String("tun".into()), Value::Mapping(tun_map));
 
     let mut listeners: Vec<Value> = Vec::new();
-
-    let mut internal_user = Mapping::new();
-    internal_user.insert(Value::String("username".into()), Value::String("antlane".into()));
-    internal_user.insert(
+    let mut users: Vec<Value> = Vec::new();
+    let mut default_user = Mapping::new();
+    default_user.insert(Value::String("username".into()), Value::String("antlane".into()));
+    default_user.insert(
         Value::String("password".into()),
         Value::String(internal_socks_pass.to_string()),
     );
+    users.push(Value::Mapping(default_user));
+
+    let mut seen_usernames: HashSet<String> = HashSet::new();
+    seen_usernames.insert("antlane".to_string());
+    let mut prepended_rules: Vec<String> = Vec::new();
+    let mut stale_rule_ids: Vec<Uuid> = Vec::new();
+
+    for binding in rule_bindings {
+        let user = binding.username.trim();
+        let target = binding.target.trim();
+        if user.is_empty() || !is_safe_rule_target(user) || !seen_usernames.insert(user.to_string()) {
+            continue;
+        }
+        // Always register the rule user in SOCKS5 `users:` so auth never fails even if the
+        // target group/node is absent in the currently active profile.
+        let mut rule_user = Mapping::new();
+        rule_user.insert(Value::String("username".into()), Value::String(user.to_string()));
+        rule_user.insert(
+            Value::String("password".into()),
+            Value::String(internal_socks_pass.to_string()),
+        );
+        users.push(Value::Mapping(rule_user));
+
+        if is_valid_rule_target_input(target) && is_available_rule_target(&root, target) {
+            prepended_rules.push(format!("IN-USER,{user},{target}"));
+        } else {
+            stale_rule_ids.push(binding.rule_id);
+        }
+    }
+
     let mut internal_socks = Mapping::new();
     internal_socks.insert(
         Value::String("name".into()),
@@ -649,10 +731,7 @@ pub fn build_runtime_yaml(
         Value::String("127.0.0.1".into()),
     );
     internal_socks.insert(Value::String("udp".into()), Value::Bool(true));
-    internal_socks.insert(
-        Value::String("users".into()),
-        Value::Sequence(vec![Value::Mapping(internal_user)]),
-    );
+    internal_socks.insert(Value::String("users".into()), Value::Sequence(users));
     listeners.push(Value::Mapping(internal_socks));
 
     if cfg.mixed_port_enabled && cfg.mixed_port > 0 {
@@ -676,20 +755,46 @@ pub fn build_runtime_yaml(
         match cfg.mixed_default_policy {
             MixedDefaultPolicy::Rule => {}
             MixedDefaultPolicy::Direct => {
-                prepend_mixed_default_rule(&mut root, "IN-NAME,antlane-mixed,DIRECT".into());
+                prepended_rules.push("IN-NAME,antlane-mixed,DIRECT".into());
             }
             MixedDefaultPolicy::Proxy => {
                 let target = resolve_primary_proxy_target(&root);
-                prepend_mixed_default_rule(&mut root, format!("IN-NAME,antlane-mixed,{target}"));
+                prepended_rules.push(format!("IN-NAME,antlane-mixed,{target}"));
             }
         }
     }
 
+    prepend_rules(&mut root, prepended_rules);
     root.insert(Value::String("listeners".into()), Value::Sequence(listeners));
 
-    let out = serde_yaml::to_string(&Value::Mapping(root))
+    let yaml = serde_yaml::to_string(&Value::Mapping(root))
         .map_err(|e| anyhow!("序列化运行时 YAML 失败: {e}"))?;
-    Ok(out)
+    Ok(BuiltRuntimeYaml {
+        yaml,
+        stale_rule_ids,
+    })
+}
+
+pub fn build_runtime_yaml(
+    profile_yaml: Option<&str>,
+    cfg: &MihomoConfig,
+    block_ipv6_on_proxy: bool,
+    internal_socks_port: u16,
+    internal_socks_pass: &str,
+    controller_port: u16,
+    controller_secret: &str,
+) -> Result<String> {
+    Ok(build_runtime_yaml_with_bindings(
+        profile_yaml,
+        cfg,
+        block_ipv6_on_proxy,
+        internal_socks_port,
+        internal_socks_pass,
+        controller_port,
+        controller_secret,
+        &[],
+    )?
+    .yaml)
 }
 
 async fn validate_yaml_with_binary(
@@ -1250,6 +1355,8 @@ pub struct MihomoManager {
     reload_grace_until: Mutex<Option<Instant>>,
     consecutive_failures: Mutex<u32>,
     next_restart_at: Mutex<Option<Instant>>,
+    rule_bindings: RwLock<Vec<RuleTargetBinding>>,
+    stale_rule_bindings: RwLock<Vec<Uuid>>,
 }
 
 impl MihomoManager {
@@ -1282,6 +1389,8 @@ impl MihomoManager {
             reload_grace_until: Mutex::new(None),
             consecutive_failures: Mutex::new(0),
             next_restart_at: Mutex::new(None),
+            rule_bindings: RwLock::new(Vec::new()),
+            stale_rule_bindings: RwLock::new(Vec::new()),
         });
         mgr.prepare_home_dir_and_geoip();
         mgr
@@ -1406,7 +1515,8 @@ impl MihomoManager {
         endpoints: RuntimeEndpointParams<'_>,
     ) -> Result<PathBuf> {
         let profile = self.read_profile_yaml();
-        let yaml_text = build_runtime_yaml(
+        let bindings = self.rule_bindings.read().unwrap().clone();
+        let built = build_runtime_yaml_with_bindings(
             profile.as_deref(),
             cfg,
             block_ipv6_on_proxy,
@@ -1414,18 +1524,78 @@ impl MihomoManager {
             endpoints.internal_socks_pass,
             endpoints.controller_port,
             endpoints.controller_secret,
+            &bindings,
         )?;
         let candidate = self
             .home_dir
             .join(format!("runtime.candidate.{}.yaml", Uuid::new_v4().simple()));
-        validate_yaml_with_binary(binary_path, &self.home_dir, &candidate, &yaml_text).await?;
+        validate_yaml_with_binary(binary_path, &self.home_dir, &candidate, &built.yaml).await?;
         let final_path = self.runtime_yaml_path();
         if let Err(e) = fs::rename(&candidate, &final_path) {
             let _ = fs::remove_file(&candidate);
             return Err(e.into());
         }
         harden_program_data_path(&final_path);
+        *self.stale_rule_bindings.write().unwrap() = built.stale_rule_ids;
         Ok(final_path)
+    }
+
+    pub fn set_initial_rule_bindings(&self, bindings: Vec<RuleTargetBinding>) {
+        *self.rule_bindings.write().unwrap() = bindings;
+    }
+
+    async fn is_sidecar_running_locked(&self) -> bool {
+        let mut rt_guard = self.runtime.lock().await;
+        matches!(
+            rt_guard.as_mut().map(|rt| rt.child.try_wait()),
+            Some(Ok(None))
+        )
+    }
+
+    pub async fn set_rule_bindings(
+        &self,
+        bindings: Vec<RuleTargetBinding>,
+        block_ipv6_on_proxy: bool,
+    ) -> Result<bool> {
+        let _life = self.lifecycle_lock.lock().await;
+        let prev = {
+            let mut guard = self.rule_bindings.write().unwrap();
+            if *guard == bindings {
+                return Ok(false);
+            }
+            let prev = guard.clone();
+            *guard = bindings.clone();
+            prev
+        };
+        let enabled = self.config.read().unwrap().enabled;
+        let is_running = self.is_sidecar_running_locked().await;
+        if enabled && is_running {
+            if let Err(e) = self.reload_locked(block_ipv6_on_proxy).await {
+                *self.rule_bindings.write().unwrap() = prev;
+                return Err(e);
+            }
+            return Ok(true);
+        }
+        if !enabled {
+            self.stale_rule_bindings.write().unwrap().clear();
+        } else {
+            let valid_ids: HashSet<Uuid> = bindings.iter().map(|b| b.rule_id).collect();
+            self.stale_rule_bindings
+                .write()
+                .unwrap()
+                .retain(|id| valid_ids.contains(id));
+        }
+        Ok(false)
+    }
+
+    pub async fn reload_if_running(&self, block_ipv6_on_proxy: bool) -> Result<bool> {
+        let _life = self.lifecycle_lock.lock().await;
+        let enabled = self.config.read().unwrap().enabled;
+        if enabled && self.is_sidecar_running_locked().await {
+            self.reload_locked(block_ipv6_on_proxy).await?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     pub async fn start(&self, block_ipv6_on_proxy: bool) -> Result<()> {
@@ -1859,6 +2029,7 @@ impl MihomoManager {
             self.reload_locked(block_ipv6_on_proxy).await?;
         } else {
             self.stop_locked().await;
+            self.stale_rule_bindings.write().unwrap().clear();
             *self.last_error.write().unwrap() = None;
         }
         Ok(())
@@ -1872,7 +2043,8 @@ impl MihomoManager {
     ) -> Result<()> {
         let test_socks = allocate_loopback_port().unwrap_or(19091);
         let test_ctrl = allocate_loopback_port().unwrap_or(19092);
-        let candidate_yaml = build_runtime_yaml(
+        let bindings = self.rule_bindings.read().unwrap().clone();
+        let candidate_yaml = build_runtime_yaml_with_bindings(
             Some(yaml_content),
             cfg,
             block_ipv6_on_proxy,
@@ -1880,7 +2052,9 @@ impl MihomoManager {
             "validate-pass",
             test_ctrl,
             "validate-secret",
-        )?;
+            &bindings,
+        )?
+        .yaml;
 
         if let Ok(bin) = resolve_binary_path(cfg) {
             if bin.is_file() {
@@ -2646,6 +2820,8 @@ impl MihomoManager {
             .map(|id| crate::mihomo_profiles::profile_file_path(&self.home_dir, id).is_file())
             .unwrap_or(false);
 
+        let stale_rule_bindings = self.stale_rule_bindings.read().unwrap().clone();
+
         MihomoStatus {
             enabled: cfg.enabled,
             running,
@@ -2661,6 +2837,7 @@ impl MihomoManager {
             controller_port,
             mixed_port,
             last_error,
+            stale_rule_bindings,
             config: cfg,
         }
     }
@@ -3366,6 +3543,111 @@ rules:
         assert!(!confined_path.contains(':'));
         let rules = parsed.get("rules").and_then(|v| v.as_sequence()).unwrap();
         assert_eq!(rules[0].as_str(), Some("IN-NAME,antlane-mixed,SafeSelect"));
+    }
+
+    #[test]
+    fn runtime_yaml_binds_per_app_in_user_and_reports_stale_targets() {
+        let yaml = r#"
+proxies:
+  - name: "🇯🇵 东京 01"
+    type: socks5
+    server: 127.0.0.1
+    port: 1080
+proxy-groups:
+  - name: "🚀 节点选择"
+    type: select
+    proxies:
+      - "🇯🇵 东京 01"
+rules:
+  - MATCH,🚀 节点选择
+"#;
+        let cfg = MihomoConfig::default();
+        let valid_rule_id = Uuid::new_v4();
+        let stale_rule_id = Uuid::new_v4();
+        let bindings = vec![
+            RuleTargetBinding {
+                rule_id: valid_rule_id,
+                username: antlane_common::mihomo_rule_username(valid_rule_id),
+                target: "🇯🇵 东京 01".into(),
+            },
+            RuleTargetBinding {
+                rule_id: stale_rule_id,
+                username: antlane_common::mihomo_rule_username(stale_rule_id),
+                target: "MissingGroupAfterSubSwitch".into(),
+            },
+        ];
+
+        let built = build_runtime_yaml_with_bindings(
+            Some(yaml),
+            &cfg,
+            true,
+            24002,
+            "pass123",
+            24003,
+            "sec123",
+            &bindings,
+        )
+        .expect("build runtime yaml with valid + stale bindings");
+
+        assert_eq!(built.stale_rule_ids, vec![stale_rule_id]);
+        let parsed: Value = serde_yaml::from_str(&built.yaml).unwrap();
+        let users = parsed["listeners"][0]["users"].as_sequence().unwrap();
+        assert_eq!(users.len(), 3);
+        let rules = parsed["rules"].as_sequence().unwrap();
+        assert_eq!(
+            rules[0].as_str(),
+            Some(format!("IN-USER,{},🇯🇵 东京 01", bindings[0].username).as_str())
+        );
+        assert_eq!(rules[1].as_str(), Some("MATCH,🚀 节点选择"));
+    }
+
+    #[tokio::test]
+    async fn set_rule_bindings_while_stopped_prunes_stale_and_matches_exact_names() {
+        let yaml = r#"
+proxies: []
+proxy-groups:
+  - name: "ExactGroup"
+    type: select
+    proxies:
+      - DIRECT
+  - name: "PaddedGroup "
+    type: select
+    proxies:
+      - DIRECT
+rules:
+  - MATCH,DIRECT
+"#;
+        let root = match serde_yaml::from_str::<Value>(yaml).unwrap() {
+            Value::Mapping(m) => m,
+            _ => unreachable!(),
+        };
+        assert!(is_available_rule_target(&root, "ExactGroup"));
+        assert!(!is_available_rule_target(&root, "PaddedGroup"));
+        assert!(is_available_rule_target(&root, "PaddedGroup "));
+
+        let dir = std::env::temp_dir().join(format!("antlane_mihomo_bind_stopped_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+        {
+            let mut guard = mgr.config.write().unwrap();
+            guard.enabled = true;
+        }
+        let keep_id = Uuid::new_v4();
+        let drop_id = Uuid::new_v4();
+        *mgr.stale_rule_bindings.write().unwrap() = vec![keep_id, drop_id];
+
+        let bindings = vec![RuleTargetBinding {
+            rule_id: keep_id,
+            username: antlane_common::mihomo_rule_username(keep_id),
+            target: "ExactGroup".into(),
+        }];
+        let reloaded = mgr.set_rule_bindings(bindings, true).await.unwrap();
+        assert!(!reloaded);
+        assert_eq!(*mgr.stale_rule_bindings.read().unwrap(), vec![keep_id]);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

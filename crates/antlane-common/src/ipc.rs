@@ -130,6 +130,8 @@ pub struct MihomoStatus {
     pub controller_port: Option<u16>,
     pub mixed_port: Option<u16>,
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub stale_rule_bindings: Vec<Uuid>,
     pub config: MihomoConfig,
 }
 
@@ -207,6 +209,7 @@ pub enum IpcRequest {
         url: Option<String>,
         timeout_ms: Option<u32>,
     },
+    SetBlockIpv6OnProxy { enabled: bool },
     Shutdown,
     Ping,
 }
