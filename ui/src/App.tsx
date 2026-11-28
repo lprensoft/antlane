@@ -207,7 +207,7 @@ function formatEventNote(raw: string, t: (key: TranslationKey) => string): strin
 
 export default function App() {
   const [page, setPage] = useState<NavPage>("rules");
-  const { themeMode, setThemeMode, cycleThemeMode } = useTheme();
+  const { themeMode, setThemeMode } = useTheme();
   const { locale, setLocale, t } = useI18n();
 
   const workspaceRef = useRef<HTMLElement | null>(null);
@@ -868,13 +868,6 @@ export default function App() {
   const ruleEditorOpen = showRuleForm || editingRule;
   const proxyEditorOpen = showProxyForm || editingProxy;
 
-  const themeLabel =
-    themeMode === "system"
-      ? t("theme.system")
-      : themeMode === "dark"
-        ? t("theme.dark")
-        : t("theme.light");
-
   const statusDotClass = serviceOffline
     ? isStartingService
       ? "warn"
@@ -915,7 +908,12 @@ export default function App() {
       <aside className="sidebar">
         <div className="sidebar-brand">
           <div className="brand-badge">
-            <img src="/app-icon.png" alt="Antlane" className="brand-badge-img" />
+            <img
+              src="/app-icon.png"
+              alt="Antlane"
+              className="brand-badge-img"
+              draggable={false}
+            />
           </div>
           <div className="brand-meta">
             <div className="brand-title-row">
@@ -1025,25 +1023,6 @@ export default function App() {
               </span>
             </div>
           </div>
-
-          <button
-            type="button"
-            className="theme-cycle-btn"
-            onClick={cycleThemeMode}
-            title={t("sidebar.themeCycleTitle")}
-          >
-            <span className="theme-cycle-left">
-              {themeMode === "system" ? (
-                <MonitorIcon />
-              ) : themeMode === "dark" ? (
-                <MoonIcon />
-              ) : (
-                <SunIcon />
-              )}
-              <span>{t("sidebar.themeButton")}</span>
-            </span>
-            <span className="theme-cycle-value">{themeLabel}</span>
-          </button>
         </div>
       </aside>
 
@@ -1725,7 +1704,9 @@ export default function App() {
                         control={
                           <>
                             {h ? (
-                              <span className={`badge ${h.healthy ? "ok" : "err"}`}>
+                              <span
+                                className={`badge ${h.healthy ? "ok" : "err selectable"}`}
+                              >
                                 {h.healthy
                                   ? t("proxies.online", { ms: h.latency_ms ?? 0 })
                                   : t("proxies.offline", {
@@ -2143,9 +2124,11 @@ export default function App() {
                   iconTone={status?.windivert_loaded ? "accent" : "warn"}
                   title={t("settings.windivertTitle")}
                   description={
-                    status?.windivert_error
-                      ? status.windivert_error
-                      : t("settings.windivertDesc")
+                    status?.windivert_error ? (
+                      <span className="selectable">{status.windivert_error}</span>
+                    ) : (
+                      t("settings.windivertDesc")
+                    )
                   }
                   control={
                     <span
@@ -2247,7 +2230,7 @@ export default function App() {
                       : t("settings.statsOffline")
                   }
                   control={
-                    <span className="badge neutral mono">
+                    <span className="badge neutral mono selectable">
                       {status?.diagnostics ? `Port ${status.diagnostics.relay_port}` : "-"}
                     </span>
                   }
@@ -2309,7 +2292,7 @@ export default function App() {
             </div>
 
             {processPickerError && (
-              <div className="inline-hint warn" style={{ margin: "0 18px 10px" }}>
+              <div className="inline-hint warn selectable" style={{ margin: "0 18px 10px" }}>
                 {processPickerError}
               </div>
             )}

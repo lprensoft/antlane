@@ -13,6 +13,7 @@
         "label": "main",
         "title": "Antlane",
         "visible": false,
+        "center": true,
         "width": 1120,
         "height": 740,
         "minWidth": 900,

@@ -94,6 +94,24 @@ body {
   font-size: 13px;
   line-height: 1.45;
   -webkit-font-smoothing: antialiased;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+/* Re-enable selection only on inputs and copyable diagnostic/data regions.
+ * Keep .mono off this global list because interactive buttons (e.g. .process-picker-item) contain .mono children. */
+input,
+textarea,
+.selectable,
+.banner-desc,
+.inline-hint.mono,
+.rule-app-pattern,
+.row-desc .mono,
+.diag-strip,
+.wfp-filter-main,
+.table-card tbody td:not(.empty-state) {
+  -webkit-user-select: text;
+  user-select: text;
 }
 
 /* Custom thin scrollbars */
@@ -132,7 +150,6 @@ body {
   flex-direction: column;
   padding: 14px 10px 12px;
   background: var(--shell-bg);
-  user-select: none;
 }
 
 .sidebar-brand {
@@ -349,39 +366,6 @@ body {
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  font-size: 11px;
-  color: var(--muted);
-}
-
-.theme-cycle-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  width: 100%;
-  padding: 7px 10px;
-  border-radius: 8px;
-  border: 1px solid var(--border);
-  background: var(--card-bg);
-  color: var(--text-secondary);
-  font-size: 12px;
-  cursor: pointer;
-  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
-}
-
-.theme-cycle-btn:hover {
-  background: var(--card-hover);
-  border-color: var(--border-strong);
-  color: var(--text);
-}
-
-.theme-cycle-left {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.theme-cycle-value {
   font-size: 11px;
   color: var(--muted);
 }
@@ -988,7 +972,6 @@ select option {
 .nav-item:focus-visible,
 .btn:focus-visible,
 .switch:focus-visible,
-.theme-cycle-btn:focus-visible,
 .filter-pill:focus-visible,
 .rule-icon-btn:focus-visible,
 .process-picker-item:focus-visible {
@@ -1137,7 +1120,6 @@ tbody tr:hover td {
   background: var(--pane-bg);
   border-bottom: 1px solid var(--divider);
   white-space: nowrap;
-  user-select: none;
 }
 
 .rules-table thead th + th::before {

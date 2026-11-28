@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import { api } from "./api";
 import type { ResolvedTheme, ThemeMode } from "./types";
 
@@ -74,16 +74,9 @@ export function useTheme() {
     return () => mql.removeEventListener("change", onChange);
   }, [themeMode]);
 
-  const cycleThemeMode = useCallback(() => {
-    setThemeMode((prev) =>
-      prev === "system" ? "dark" : prev === "dark" ? "light" : "system",
-    );
-  }, []);
-
   return {
     themeMode,
     resolvedTheme,
     setThemeMode,
-    cycleThemeMode,
   };
 }
