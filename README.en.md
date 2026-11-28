@@ -99,7 +99,7 @@ flowchart LR
 | [`crates/antlane-core`](./crates/antlane-core) | Core engine: WinDivert FFI & interceptor, NAT table, ProcessTree & Job Object lineage, Zero-MITM SNI/Host sniffer, SOCKS5/HTTP client, WFP Kill Switch manager, DPAPI config persistence |
 | [`crates/antlane-service`](./crates/antlane-service) | Elevated daemon & Windows Service (`AntlaneService`), Named Pipe IPC server, and CLI subcommands |
 | [`src-tauri`](./src-tauri) | Tauri v2 desktop shell (`antlane.exe`): UAC service bootstrap, Windows startup registration, persistent system tray, single-instance guard, native `.exe` icon extractor |
-| [`ui`](./ui) | React 19 + TypeScript + Vite frontend (App Rules, Proxies, Connections, Engine & Settings) |
+| [`ui`](./ui) | React 19 + TypeScript + Vite frontend (App Rules, Proxies, Connections, Settings) |
 | [`scripts`](./scripts) | Helper scripts: `fetch-windivert.ps1` (downloads & SHA-256 verifies WinDivert 2.2.2) and `run-dev-elevated.ps1` (elevated launcher) |
 
 ---
@@ -110,7 +110,7 @@ If you do not want to build from source, download the portable package from [Git
 
 1. Download `Antlane-<version>-windows-x64.zip` and `SHA256SUMS.txt` from the latest release.
 2. Extract the archive into a dedicated **non-system folder** (e.g. `D:\Tools\Antlane\`) and verify that `antlane.exe`, `antlane-service.exe`, `WinDivert.dll`, and `WinDivert64.sys` sit side by side.
-3. Launch `antlane.exe`, approve the UAC prompt to start the engine, add an upstream proxy in **Proxies**, and configure rules in **App Rules**. For UAC-free startup on boot, install the **Windows System Service** in **Engine & Settings**.
+3. Launch `antlane.exe`, approve the UAC prompt to start the engine, add an upstream proxy in **Proxies**, and configure rules in **App Rules**. For UAC-free startup on boot, install the **Windows System Service** in **Settings**.
 
 > [!NOTE]
 > **Windows SmartScreen & Integrity Verification**: Because Antlane is an open-source project without a commercial Authenticode certificate yet, Windows SmartScreen may show an unrecognized publisher warning on first launch. Always verify the archive against `SHA256SUMS.txt` (`Get-FileHash .\Antlane-*.zip -Algorithm SHA256`) before running. The bundled `WinDivert64.sys` driver comes directly from the officially signed WinDivert 2.2.2 release and is SHA-256 verified during build.
@@ -173,7 +173,7 @@ powershell -ExecutionPolicy Bypass -File scripts\run-dev-elevated.ps1
 
 > [!WARNING]
 > **Emergency Unlock**: If a target app has Kill Switch armed and cannot connect while the background service is offline or stopped, restore connectivity immediately using either method:
-> 1. Open **Engine & Settings** in the GUI and click **Emergency Unlock**;
+> 1. Open **Settings** in the GUI and click **Emergency Unlock**;
 > 2. Run in an **elevated Administrator PowerShell**:
 >    ```powershell
 >    .\target\release\antlane-service.exe unlock-all

@@ -99,7 +99,7 @@ flowchart LR
 | [`crates/antlane-core`](./crates/antlane-core) | 核心引擎：WinDivert FFI 与流量拦截器、NAT 表、进程树与 Job Object 溯源、Zero-MITM SNI/Host 嗅探器、SOCKS5/HTTP 代理客户端、WFP 网络锁管理器、DPAPI 配置持久化 |
 | [`crates/antlane-service`](./crates/antlane-service) | 提权后台守护进程与 Windows 服务（`AntlaneService`）、Named Pipe IPC 服务端及 CLI 管理命令 |
 | [`src-tauri`](./src-tauri) | Tauri v2 桌面外壳（`antlane.exe`）：UAC 服务引导、开机自动启动注册表管理、系统托盘生命周期、单实例唤醒、Windows `.exe` 图标提取 |
-| [`ui`](./ui) | React 19 + TypeScript + Vite 前端界面（应用规则、代理节点、实时连接、引擎与设置） |
+| [`ui`](./ui) | React 19 + TypeScript + Vite 前端界面（应用规则、代理节点、实时连接、设置） |
 | [`scripts`](./scripts) | 辅助脚本：`fetch-windivert.ps1`（自动下载并校验 WinDivert 2.2.2）与 `run-dev-elevated.ps1`（一键提权启动） |
 
 ---
@@ -110,7 +110,7 @@ flowchart LR
 
 1. 下载最新版本的 `Antlane-<version>-windows-x64.zip`（与 `SHA256SUMS.txt`）。
 2. 解压到**非系统目录**的独立文件夹（例如 `D:\Tools\Antlane\`），确认目录内同时包含 `antlane.exe`、`antlane-service.exe`、`WinDivert.dll` 与 `WinDivert64.sys`。
-3. 双击运行 `antlane.exe`（按 UAC 提示授权启动引擎），在「代理节点」中添加您的上游代理，再在「应用规则」中添加需要接管的应用即可；如需开机免 UAC 自动启动，可在 **「引擎与设置」** 中安装 **Windows 系统服务**。
+3. 双击运行 `antlane.exe`（按 UAC 提示授权启动引擎），在「代理节点」中添加您的上游代理，再在「应用规则」中添加需要接管的应用即可；如需开机免 UAC 自动启动，可在 **「设置」** 中安装 **Windows 系统服务**。
 
 > [!NOTE]
 > **SmartScreen 提示与校验说明**：Antlane 当前尚未购置商业代码签名证书，首次运行未签名的 `antlane.exe` 时可能会触发 Windows SmartScreen 提示，可点击「仍要运行」继续。建议在运行前使用 PowerShell 对照发布页附带的 `SHA256SUMS.txt` 校验压缩包与可执行文件哈希（`Get-FileHash .\Antlane-*.zip -Algorithm SHA256`）。内置驱动 `WinDivert64.sys` 来自官方签名的 WinDivert 2.2.2 发行版，并已在构建阶段完成 SHA-256 校验。
@@ -173,7 +173,7 @@ powershell -ExecutionPolicy Bypass -File scripts\run-dev-elevated.ps1
 
 > [!WARNING]
 > **紧急解除网络锁**：当目标应用因开启了「内核网络锁」且服务处于离线/异常状态而无法联网时，您可以通过以下任一方式立即恢复联网：
-> 1. 在桌面端进入 **「引擎与设置」** → 点击 **「紧急解除网络锁」**；
+> 1. 在桌面端进入 **「设置」** → 点击 **「紧急解除网络锁」**；
 > 2. 在**管理员权限**的 PowerShell 中执行：
 >    ```powershell
 >    .\target\release\antlane-service.exe unlock-all
