@@ -10,8 +10,8 @@ use crate::windivert_ffi::{
     WINDIVERT_PARAM_QUEUE_LENGTH, WINDIVERT_PARAM_QUEUE_SIZE, WINDIVERT_PARAM_QUEUE_TIME,
 };
 use antlane_common::{
-    mihomo_rule_username, AppConfig, ConnectionEvent, ProxyHealthStatus, ProxyProtocol,
-    ProxyServerConfig, RuleAction, BUILTIN_MIHOMO_PROXY_ID,
+    AppConfig, ConnectionEvent, ProxyHealthStatus, ProxyProtocol, ProxyServerConfig, RuleAction,
+    BUILTIN_MIHOMO_PROXY_ID,
 };
 use anyhow::{anyhow, Result};
 use dashmap::DashMap;
@@ -110,6 +110,7 @@ pub struct SharedInterceptorState {
     pub self_pid: u32,
     pub mihomo_pid: Arc<AtomicU32>,
     pub mihomo_proxy: RwLock<Option<ProxyServerConfig>>,
+    pub mihomo_target_ports: RwLock<std::collections::HashMap<String, u16>>,
     pub ipv6_log_last: DashMap<u32, Instant>,
 }
 
@@ -133,13 +134,15 @@ impl SharedInterceptorState {
         &self,
         proxy_id: Uuid,
         mihomo_target: Option<&str>,
-        rule_id: Uuid,
+        _rule_id: Uuid,
         cfg: &AppConfig,
     ) -> Option<ProxyServerConfig> {
         if proxy_id == BUILTIN_MIHOMO_PROXY_ID {
             let mut proxy = self.mihomo_proxy.read().unwrap().clone()?;
-            if mihomo_target.is_some_and(|t| !t.trim().is_empty()) {
-                proxy.username = Some(mihomo_rule_username(rule_id));
+            if let Some(target) = mihomo_target.map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some(&port) = self.mihomo_target_ports.read().unwrap().get(target) {
+                    proxy.port = port;
+                }
             }
             return Some(proxy);
         }

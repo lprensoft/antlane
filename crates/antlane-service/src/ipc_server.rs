@@ -541,13 +541,11 @@ async fn handle_pipe_client<H: RequestHandler>(
     handler: Arc<H>,
 ) -> Result<()> {
     let mut client_pid: u32 = 0;
-    let raw = stream.as_raw_handle() as HANDLE;
-    let ok = unsafe { GetNamedPipeClientProcessId(raw, &mut client_pid) };
+    let raw_handle_val = stream.as_raw_handle() as isize;
+    let ok = unsafe { GetNamedPipeClientProcessId(raw_handle_val as HANDLE, &mut client_pid) };
     if ok == 0 || client_pid == 0 {
         return Err(anyhow!("Failed resolving Named Pipe client PID"));
     }
-    let client_elevated = is_pipe_client_elevated(raw);
-
     let (reader, mut writer) = tokio::io::split(stream);
     let mut buf_reader = BufReader::new(reader);
 
@@ -556,6 +554,9 @@ async fn handle_pipe_client<H: RequestHandler>(
         if trimmed.is_empty() {
             continue;
         }
+        // Check elevation AFTER reading at least one message so Named Pipe impersonation
+        // uses the security context of the latest message rather than failing before read.
+        let client_elevated = is_pipe_client_elevated(raw_handle_val as HANDLE);
         let resp = match serde_json::from_str::<IpcRequest>(trimmed) {
             Ok(req) => handler.handle(req, client_pid, client_elevated).await,
             Err(e) => IpcResponse::Error {
@@ -683,5 +684,10 @@ mod tests {
 
         let _ = tx2.send(true);
         let _ = srv2.await;
+    }
+
+    #[test]
+    fn elevation_probe_fails_safely_on_null_pipe_handle() {
+        assert!(!is_pipe_client_elevated(std::ptr::null_mut()));
     }
 }

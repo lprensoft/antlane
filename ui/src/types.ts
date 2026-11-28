@@ -56,6 +56,7 @@ export interface MihomoProxiesSnapshot {
   mode: MihomoMode;
   groups: MihomoProxyGroup[];
   nodes: Record<string, MihomoProxyNode>;
+  bindable_nodes?: string[];
 }
 
 export interface MihomoDelayResult {

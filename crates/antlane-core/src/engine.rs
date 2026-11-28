@@ -7,8 +7,8 @@ use crate::proxy_client::probe_proxy;
 use crate::wfp::{write_wfp_audit_manifest, WfpManager};
 use crate::windivert_ffi::WinDivertApi;
 use antlane_common::{
-    mihomo_rule_username, AppConfig, AppRule, ConnectionEvent, DiagnosticsSnapshot, EngineStatus,
-    MatchMode, MihomoConfig, MihomoMode, MihomoProfile, MihomoProxiesSnapshot, ProxyHealthStatus,
+    AppConfig, AppRule, ConnectionEvent, DiagnosticsSnapshot, EngineStatus, MatchMode,
+    MihomoConfig, MihomoMode, MihomoProfile, MihomoProxiesSnapshot, ProxyHealthStatus,
     ProxyProtocol, ProxyServerConfig, RuleAction, RunningProcessInfo, WfpFilterRecord,
     BUILTIN_MIHOMO_PROXY_ID,
 };
@@ -107,7 +107,6 @@ pub fn extract_mihomo_rule_bindings(rules: &[AppRule]) -> Vec<RuleTargetBinding>
             let target = r.mihomo_target.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
             Some(RuleTargetBinding {
                 rule_id: r.id,
-                username: mihomo_rule_username(r.id),
                 target: target.to_string(),
             })
         })
@@ -127,6 +126,7 @@ pub struct AntlaneEngine {
     persistent_rules: Arc<std::sync::atomic::AtomicUsize>,
     wfp_filters: RwLock<Vec<WfpFilterRecord>>,
     github_bridges: AsyncMutex<HashMap<Uuid, CachedGitHubBridge>>,
+    rule_mutation_lock: AsyncMutex<()>,
     started_at_ms: u64,
     bg_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
@@ -179,6 +179,7 @@ impl AntlaneEngine {
             self_pid: std::process::id(),
             mihomo_pid,
             mihomo_proxy: RwLock::new(None),
+            mihomo_target_ports: RwLock::new(HashMap::new()),
             ipv6_log_last: dashmap::DashMap::new(),
         });
 
@@ -263,6 +264,7 @@ impl AntlaneEngine {
                 warn!("Failed starting built-in mihomo sidecar: {}", e);
             }
             *state.mihomo_proxy.write().unwrap() = mihomo.runtime_proxy();
+            *state.mihomo_target_ports.write().unwrap() = mihomo.runtime_target_ports();
         }
         if mihomo.config().enabled || config_references_builtin_mihomo(&config) {
             let mihomo_health = mihomo.probe_health().await;
@@ -313,6 +315,7 @@ impl AntlaneEngine {
             persistent_rules: Arc::new(std::sync::atomic::AtomicUsize::new(persistent_count)),
             wfp_filters: RwLock::new(initial_wfp_filters),
             github_bridges: AsyncMutex::new(HashMap::new()),
+            rule_mutation_lock: AsyncMutex::new(()),
             started_at_ms: now_unix_ms(),
             bg_tasks: Mutex::new(Vec::new()),
         });
@@ -393,6 +396,7 @@ impl AntlaneEngine {
 
     async fn sync_mihomo_runtime_to_state(&self) {
         *self.state.mihomo_proxy.write().unwrap() = self.mihomo.runtime_proxy();
+        *self.state.mihomo_target_ports.write().unwrap() = self.mihomo.runtime_target_ports();
 
         let mihomo_exe = self.mihomo.active_binary_path().filter(|p| p.is_file());
         {
@@ -762,6 +766,7 @@ impl AntlaneEngine {
     }
 
     pub async fn save_rule(&self, mut rule: AppRule) -> Result<()> {
+        let _rule_guard = self.rule_mutation_lock.lock().await;
         rule.pattern = AppConfig::normalize_pattern(rule.match_mode, &rule.pattern);
         if rule.pattern.is_empty() {
             return Err(anyhow!("规则目标路径或进程名不能为空"));
@@ -818,13 +823,14 @@ impl AntlaneEngine {
         };
         let next_bindings = extract_mihomo_rule_bindings(&next_rules_preview);
 
-        // Register new IN-USER credential inside mihomo BEFORE routing traffic with it
+        // Create dedicated IN-NAME listener inside mihomo and publish port map BEFORE routing traffic to it
         let mut pre_reloaded = false;
         if activates_binding {
             pre_reloaded = self
                 .mihomo
                 .set_rule_bindings(next_bindings.clone(), block_ipv6)
                 .await?;
+            *self.state.mihomo_target_ports.write().unwrap() = self.mihomo.runtime_target_ports();
         }
 
         let rules_snapshot = {
@@ -846,7 +852,10 @@ impl AntlaneEngine {
         } else if !activates_binding {
             match self.mihomo.set_rule_bindings(next_bindings, block_ipv6).await {
                 Ok(true) => self.sync_mihomo_runtime_to_state().await,
-                Ok(false) => {}
+                Ok(false) => {
+                    *self.state.mihomo_target_ports.write().unwrap() =
+                        self.mihomo.runtime_target_ports();
+                }
                 Err(e) => warn!("Failed updating mihomo rule bindings after rule save: {}", e),
             }
         }
@@ -854,6 +863,7 @@ impl AntlaneEngine {
     }
 
     pub async fn delete_rule(&self, rule_id: Uuid) -> Result<()> {
+        let _rule_guard = self.rule_mutation_lock.lock().await;
         let (rules_snapshot, block_ipv6) = {
             let mut cfg = self.state.config.write().unwrap();
             cfg.rules.retain(|r| r.id != rule_id);
@@ -879,6 +889,7 @@ impl AntlaneEngine {
     }
 
     pub async fn emergency_unlock(&self) -> Result<()> {
+        let _rule_guard = self.rule_mutation_lock.lock().await;
         let mut wfp_guard = self.wfp.lock().await;
         let (rules_snapshot, save_err) = {
             let mut cfg = self.state.config.write().unwrap();
@@ -1791,7 +1802,6 @@ mod tests {
         let bindings = extract_mihomo_rule_bindings(&rules);
         assert_eq!(bindings.len(), 1);
         assert_eq!(bindings[0].rule_id, bound_id);
-        assert_eq!(bindings[0].username, mihomo_rule_username(bound_id));
         assert_eq!(bindings[0].target, "🇺🇸 美国节点");
     }
 }

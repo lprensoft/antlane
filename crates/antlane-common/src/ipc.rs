@@ -110,6 +110,8 @@ pub struct MihomoProxiesSnapshot {
     pub groups: Vec<MihomoProxyGroup>,
     #[serde(default)]
     pub nodes: HashMap<String, MihomoProxyNode>,
+    #[serde(default)]
+    pub bindable_nodes: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]

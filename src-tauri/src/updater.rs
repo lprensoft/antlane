@@ -195,9 +195,10 @@ pub fn is_allowed_github_url(raw: &str) -> bool {
     }
 }
 
-pub fn validate_release_tag(
+fn validate_release_tag_inner(
     tag: &str,
     current_ver: &semver::Version,
+    allow_same_version: bool,
 ) -> Result<semver::Version, String> {
     if tag.is_empty()
         || tag.contains("..")
@@ -209,12 +210,25 @@ pub fn validate_release_tag(
     }
     let ver = parse_release_semver(tag)
         .ok_or_else(|| format!("Release tag '{tag}' is not valid SemVer"))?;
-    if ver <= *current_ver {
+    if allow_same_version {
+        if ver != *current_ver {
+            return Err(format!(
+                "Core repair requires matching release tag v{current_ver}, got v{ver}"
+            ));
+        }
+    } else if ver <= *current_ver {
         return Err(format!(
             "Refusing update to v{ver} (not newer than current v{current_ver})"
         ));
     }
     Ok(ver)
+}
+
+pub fn validate_release_tag(
+    tag: &str,
+    current_ver: &semver::Version,
+) -> Result<semver::Version, String> {
+    validate_release_tag_inner(tag, current_ver, false)
 }
 
 async fn resolve_proxy_spec(
@@ -1120,7 +1134,20 @@ pub async fn check_for_updates(
     })
 }
 
+pub async fn repair_bundled_mihomo(app: AppHandle) -> Result<(), String> {
+    let tag = format!("v{}", app.package_info().version);
+    install_release_tag(app, tag, true).await
+}
+
 pub async fn download_and_install_update(app: AppHandle, tag: String) -> Result<(), String> {
+    install_release_tag(app, tag, false).await
+}
+
+async fn install_release_tag(
+    app: AppHandle,
+    tag: String,
+    allow_same_version: bool,
+) -> Result<(), String> {
     let state = app.state::<UpdaterState>();
     if state
         .in_progress
@@ -1132,14 +1159,18 @@ pub async fn download_and_install_update(app: AppHandle, tag: String) -> Result<
     let _guard = InProgressGuard(&state.in_progress);
 
     let current_ver = app.package_info().version.clone();
-    let _validated_ver = validate_release_tag(&tag, &current_ver)?;
+    let _validated_ver = validate_release_tag_inner(&tag, &current_ver, allow_same_version)?;
 
-    let cached_target = state
-        .latest_target
-        .lock()
-        .ok()
-        .and_then(|g| g.clone())
-        .filter(|t| t.tag == tag);
+    let cached_target = if allow_same_version {
+        None
+    } else {
+        state
+            .latest_target
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .filter(|t| t.tag == tag)
+    };
 
     let target = if let Some(t) = cached_target {
         t
@@ -1157,7 +1188,7 @@ pub async fn download_and_install_update(app: AppHandle, tag: String) -> Result<
             .json()
             .await
             .map_err(|e| format!("Failed parsing release metadata: {e}"))?;
-        let _ = validate_release_tag(&rel.tag_name, &current_ver)?;
+        let _ = validate_release_tag_inner(&rel.tag_name, &current_ver, allow_same_version)?;
         let zip = pick_windows_zip_asset(&rel.tag_name, &rel.assets)
             .ok_or_else(|| format!("Release {} does not contain a Windows x64 zip asset", rel.tag_name))?;
         let sums = pick_checksums_asset(&rel.assets)
@@ -1379,6 +1410,11 @@ mod tests {
         assert!(validate_release_tag("v1.0.0#frag", &current).is_err());
         assert!(validate_release_tag("v1.0.0%2f", &current).is_err());
         assert!(validate_release_tag("v1.0.0 ", &current).is_err());
+
+        // Same-version repair mode accepts only exact current version
+        assert!(validate_release_tag_inner("v0.1.0-beta.2", &current, true).is_ok());
+        assert!(validate_release_tag_inner("v0.1.0", &current, true).is_err());
+        assert!(validate_release_tag_inner("v0.1.0-beta.1", &current, true).is_err());
     }
 
     #[test]

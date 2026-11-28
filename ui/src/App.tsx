@@ -994,6 +994,18 @@ export default function App() {
     }
   };
 
+  const handleRepairBundledMihomo = async () => {
+    if (mihomoPending) return;
+    setErrorMsg(null);
+    setMihomoPending(true);
+    try {
+      await api.repairBundledMihomo();
+    } catch (e) {
+      setErrorMsg(String(e));
+      setMihomoPending(false);
+    }
+  };
+
   const handleRefreshMihomoLogs = async () => {
     try {
       const lines = await api.getMihomoLogs(100);
@@ -1837,8 +1849,10 @@ export default function App() {
                         const groups = (mihomoProxiesSnap?.groups ?? []).filter(
                           (g) => !g.hidden && g.name !== "GLOBAL",
                         );
+                        const bindableNodes = mihomoProxiesSnap?.bindable_nodes ?? [];
                         const knownNames = new Set<string>([
                           ...groups.map((g) => g.name),
+                          ...bindableNodes,
                           "GLOBAL",
                           "DIRECT",
                           "REJECT",
@@ -1855,14 +1869,36 @@ export default function App() {
                               onChange={(e) => setRuleMihomoTarget(e.target.value)}
                             >
                               <option value="">{t("rules.mihomoTargetAuto")}</option>
-                              {groups.map((g) => (
-                                <option key={g.name} value={g.name}>
-                                  {g.name} ({g.now || g.group_type})
-                                </option>
-                              ))}
-                              <option value="GLOBAL">GLOBAL</option>
-                              <option value="DIRECT">DIRECT</option>
-                              <option value="REJECT">REJECT</option>
+                              <optgroup label={t("rules.mihomoGroupOptGroup")}>
+                                {groups.map((g) => (
+                                  <option key={`grp:${g.name}`} value={g.name}>
+                                    {g.name} ({g.now || g.group_type})
+                                  </option>
+                                ))}
+                                <option value="GLOBAL">GLOBAL</option>
+                                <option value="DIRECT">DIRECT</option>
+                                <option value="REJECT">REJECT</option>
+                              </optgroup>
+                              {bindableNodes.length > 0 && (
+                                <optgroup label={t("rules.mihomoNodeOptGroup")}>
+                                  {bindableNodes.map((nodeName) => {
+                                    const node = mihomoProxiesSnap?.nodes[nodeName];
+                                    const suffix = node
+                                      ? ` (${node.proxy_type}${
+                                          typeof node.delay_ms === "number" &&
+                                          node.delay_ms > 0
+                                            ? ` · ${node.delay_ms}ms`
+                                            : ""
+                                        })`
+                                      : "";
+                                    return (
+                                      <option key={`node:${nodeName}`} value={nodeName}>
+                                        {`${nodeName}${suffix}`}
+                                      </option>
+                                    );
+                                  })}
+                                </optgroup>
+                              )}
                               {hasMissingSaved && (
                                 <option value={savedTarget}>
                                   {mihomoProxiesSnap !== null ||
@@ -3055,18 +3091,40 @@ export default function App() {
                   iconTone={status?.mihomo?.binary_exists ? "info" : "warn"}
                   title={t("settings.mihomoBinaryTitle")}
                   description={
-                    <span className="mono selectable">
-                      {status?.mihomo?.config.custom_binary_path
-                        ? t("settings.mihomoBinaryCustom", {
-                            path: status.mihomo.config.custom_binary_path,
-                          })
-                        : t("settings.mihomoBinaryBundled", {
-                            path: status?.mihomo?.binary_path ?? "mihomo.exe",
-                          })}
-                    </span>
+                    <>
+                      <span className="mono selectable">
+                        {status?.mihomo?.config.custom_binary_path
+                          ? t("settings.mihomoBinaryCustom", {
+                              path: status.mihomo.config.custom_binary_path,
+                            })
+                          : t("settings.mihomoBinaryBundled", {
+                              path: status?.mihomo?.binary_path ?? "mihomo.exe",
+                            })}
+                      </span>
+                      {status?.mihomo &&
+                        !status.mihomo.binary_exists &&
+                        !status.mihomo.config.custom_binary_path && (
+                          <div className="setting-hint-warn">
+                            {t("settings.mihomoMissingUpgradeHint")}
+                          </div>
+                        )}
+                    </>
                   }
                   control={
                     <>
+                      {status?.mihomo &&
+                        !status.mihomo.binary_exists &&
+                        !status.mihomo.config.custom_binary_path && (
+                          <button
+                            type="button"
+                            className="btn is-primary is-sm"
+                            disabled={mihomoPending || updateRunning}
+                            onClick={() => void handleRepairBundledMihomo()}
+                          >
+                            <DownloadIcon />
+                            <span>{t("settings.mihomoRepairBtn")}</span>
+                          </button>
+                        )}
                       {status?.mihomo?.config.custom_binary_path && (
                         <button
                           type="button"

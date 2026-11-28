@@ -128,7 +128,7 @@ export function ProfilesPage({
   const openEditModal = (p: MihomoProfile) => {
     setEditingProfile(p);
     setNameInput(p.name);
-    setUrlInput(p.url ?? "");
+    setUrlInput("");
     const existingUa = p.user_agent?.trim() ?? "";
     if (!existingUa || UA_PRESETS.includes(existingUa)) {
       setUaPreset(existingUa || UA_PRESETS[0]);
@@ -584,10 +584,16 @@ export function ProfilesPage({
                       <input
                         className="input mono"
                         type="url"
-                        required
+                        required={!editingProfile}
                         value={urlInput}
                         onChange={(e) => setUrlInput(e.target.value)}
-                        placeholder={t("profiles.urlPlaceholder")}
+                        placeholder={
+                          editingProfile && editingProfile.url
+                            ? t("profiles.urlKeepPlaceholder", {
+                                masked: editingProfile.url,
+                              })
+                            : t("profiles.urlPlaceholder")
+                        }
                       />
                     </div>
 

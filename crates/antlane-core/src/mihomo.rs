@@ -1,9 +1,9 @@
 use crate::engine::{harden_program_data_dir, harden_program_data_path};
 use crate::mihomo_profiles::{
     delete_profile_yaml_by_id, fetch_remote_subscription, load_or_migrate_registry, now_unix_ms,
-    read_profile_yaml_by_id, redact_url_for_log, sanitize_profile_name, save_registry,
-    validate_http_url, validate_user_agent, write_profile_yaml, MihomoProfileRegistry,
-    MAX_PROFILES,
+    read_profile_yaml_by_id, redact_profile_for_ipc, redact_url_for_display, redact_url_for_log,
+    sanitize_profile_name, save_registry, validate_http_url, validate_user_agent,
+    write_profile_yaml, MihomoProfileRegistry, MAX_PROFILES,
 };
 use antlane_common::{
     MihomoConfig, MihomoMode, MihomoProfile, MihomoProxiesSnapshot, MihomoProxyGroup,
@@ -62,6 +62,8 @@ const CONFLICTING_YAML_KEYS: &[&str] = &[
     "tproxy-port",
     "mixed-port",
     "listeners",
+    "tunnels",
+    "tunnels-port",
     "external-controller",
     "external-controller-tls",
     "external-controller-unix",
@@ -324,6 +326,29 @@ fn allocate_loopback_port() -> Result<u16> {
     Ok(listener.local_addr()?.port())
 }
 
+fn allocate_loopback_tcp_udp_port(used: &HashSet<u16>) -> Result<u16> {
+    for _ in 0..64 {
+        let tcp = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let port = tcp.local_addr()?.port();
+        if port == 0 || used.contains(&port) {
+            continue;
+        }
+        if std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok() {
+            return Ok(port);
+        }
+    }
+    bail!("无法在 127.0.0.1 上分配可用的 TCP/UDP 空闲端口")
+}
+
+pub fn mihomo_target_listener_name(target: &str) -> String {
+    let digest = Sha256::digest(target.as_bytes());
+    let mut hex16 = String::with_capacity(16);
+    for b in &digest[..8] {
+        let _ = write!(hex16, "{b:02x}");
+    }
+    format!("antlane-t-{hex16}")
+}
+
 fn mode_as_str(mode: MihomoMode) -> &'static str {
     match mode {
         MihomoMode::Rule => "rule",
@@ -362,7 +387,6 @@ pub fn is_valid_rule_target_input(name: &str) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuleTargetBinding {
     pub rule_id: Uuid,
-    pub username: String,
     pub target: String,
 }
 
@@ -370,6 +394,31 @@ pub struct RuleTargetBinding {
 pub struct BuiltRuntimeYaml {
     pub yaml: String,
     pub stale_rule_ids: Vec<Uuid>,
+    pub target_ports: HashMap<String, u16>,
+}
+
+pub fn extract_yaml_bindable_nodes(yaml: &str) -> Vec<String> {
+    let Ok(Value::Mapping(root)) = serde_yaml::from_str::<Value>(yaml) else {
+        return Vec::new();
+    };
+    let Some(Value::Sequence(proxies)) = mapping_get_ci(&root, "proxies") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for item in proxies {
+        if let Some(name) = item
+            .as_mapping()
+            .and_then(|m| mapping_get_ci(m, "name"))
+            .and_then(|v| v.as_str())
+        {
+            if !name.trim().is_empty() && is_safe_rule_target(name) && seen.insert(name.to_string())
+            {
+                out.push(name.to_string());
+            }
+        }
+    }
+    out
 }
 
 fn is_available_rule_target(root: &Mapping, target: &str) -> bool {
@@ -580,13 +629,15 @@ fn prepend_rules(root: &mut Mapping, mut new_rules: Vec<String>) {
 }
 
 /// Parses a Clash/mihomo profile YAML and produces a hardened `runtime.yaml` string:
-/// - Forces `tun.enable: false` and strips conflicting/unsafe keys case-insensitively
+/// - Forces `tun.enable: false` and strips conflicting/unsafe keys (including `tunnels` / `listeners`) case-insensitively
 /// - Discards any untrusted `listeners` and injects only Antlane's authenticated loopback listeners
 /// - Enforces `profile.store-selected: true` for sticky node selection across reloads
-/// - Prepends per-app `IN-USER,antlane-r-<rule>,<target>` rules and skips/records stale bindings
+/// - Spawns dedicated authenticated loopback SOCKS5 listeners (`IN-NAME,antlane-t-<hash>,<target>`)
+///   per bound strategy group/node so both TCP and UDP honor per-app routing
 /// - Prepends `IN-NAME,antlane-mixed,...` when `mixed_default_policy` is Direct or Proxy
 /// - Strips `dns.listen` and enforces `dns.ipv6` aligned with `block_ipv6_on_proxy`
 /// - Synchronizes `mode`, `ipv6`, `external-controller`, and `secret`
+#[allow(clippy::too_many_arguments)]
 pub fn build_runtime_yaml_with_bindings(
     profile_yaml: Option<&str>,
     cfg: &MihomoConfig,
@@ -597,6 +648,70 @@ pub fn build_runtime_yaml_with_bindings(
     controller_secret: &str,
     rule_bindings: &[RuleTargetBinding],
 ) -> Result<BuiltRuntimeYaml> {
+    let mut used_ports: HashSet<u16> = HashSet::from([internal_socks_port, controller_port]);
+    if cfg.mixed_port_enabled && cfg.mixed_port > 0 {
+        used_ports.insert(cfg.mixed_port);
+    }
+    let mut root = parse_and_harden_profile_mapping(profile_yaml, cfg, block_ipv6_on_proxy, controller_port, controller_secret)?;
+    build_runtime_yaml_inner(
+        &mut root,
+        cfg,
+        block_ipv6_on_proxy,
+        internal_socks_port,
+        internal_socks_pass,
+        controller_port,
+        controller_secret,
+        rule_bindings,
+        &HashMap::new(),
+        &mut used_ports,
+        |used| {
+            let mut candidate = 31000u16;
+            while candidate == 0 || used.contains(&candidate) {
+                candidate = candidate.wrapping_add(1);
+            }
+            Ok(candidate)
+        },
+    )
+}
+
+fn build_runtime_yaml_with_os_ports(
+    profile_yaml: Option<&str>,
+    cfg: &MihomoConfig,
+    block_ipv6_on_proxy: bool,
+    internal_socks_port: u16,
+    internal_socks_pass: &str,
+    controller_port: u16,
+    controller_secret: &str,
+    rule_bindings: &[RuleTargetBinding],
+    existing_target_ports: &HashMap<String, u16>,
+) -> Result<BuiltRuntimeYaml> {
+    let mut used_ports: HashSet<u16> = HashSet::from([internal_socks_port, controller_port]);
+    if cfg.mixed_port_enabled && cfg.mixed_port > 0 {
+        used_ports.insert(cfg.mixed_port);
+    }
+    let mut root = parse_and_harden_profile_mapping(profile_yaml, cfg, block_ipv6_on_proxy, controller_port, controller_secret)?;
+    build_runtime_yaml_inner(
+        &mut root,
+        cfg,
+        block_ipv6_on_proxy,
+        internal_socks_port,
+        internal_socks_pass,
+        controller_port,
+        controller_secret,
+        rule_bindings,
+        existing_target_ports,
+        &mut used_ports,
+        allocate_loopback_tcp_udp_port,
+    )
+}
+
+fn parse_and_harden_profile_mapping(
+    profile_yaml: Option<&str>,
+    cfg: &MihomoConfig,
+    block_ipv6_on_proxy: bool,
+    controller_port: u16,
+    controller_secret: &str,
+) -> Result<Mapping> {
     let source = match profile_yaml {
         Some(raw) if !raw.trim().is_empty() => raw,
         _ => minimal_skeleton_yaml(),
@@ -678,61 +793,84 @@ pub fn build_runtime_yaml_with_bindings(
     tun_map.insert(Value::String("enable".into()), Value::Bool(false));
     root.insert(Value::String("tun".into()), Value::Mapping(tun_map));
 
-    let mut listeners: Vec<Value> = Vec::new();
-    let mut users: Vec<Value> = Vec::new();
-    let mut default_user = Mapping::new();
-    default_user.insert(Value::String("username".into()), Value::String("antlane".into()));
-    default_user.insert(
+    Ok(root)
+}
+
+fn build_authenticated_socks_listener(
+    name: &str,
+    port: u16,
+    internal_socks_pass: &str,
+) -> Value {
+    let mut auth_user = Mapping::new();
+    auth_user.insert(Value::String("username".into()), Value::String("antlane".into()));
+    auth_user.insert(
         Value::String("password".into()),
         Value::String(internal_socks_pass.to_string()),
     );
-    users.push(Value::Mapping(default_user));
-
-    let mut seen_usernames: HashSet<String> = HashSet::new();
-    seen_usernames.insert("antlane".to_string());
-    let mut prepended_rules: Vec<String> = Vec::new();
-    let mut stale_rule_ids: Vec<Uuid> = Vec::new();
-
-    for binding in rule_bindings {
-        let user = binding.username.trim();
-        let target = binding.target.trim();
-        if user.is_empty() || !is_safe_rule_target(user) || !seen_usernames.insert(user.to_string()) {
-            continue;
-        }
-        // Always register the rule user in SOCKS5 `users:` so auth never fails even if the
-        // target group/node is absent in the currently active profile.
-        let mut rule_user = Mapping::new();
-        rule_user.insert(Value::String("username".into()), Value::String(user.to_string()));
-        rule_user.insert(
-            Value::String("password".into()),
-            Value::String(internal_socks_pass.to_string()),
-        );
-        users.push(Value::Mapping(rule_user));
-
-        if is_valid_rule_target_input(target) && is_available_rule_target(&root, target) {
-            prepended_rules.push(format!("IN-USER,{user},{target}"));
-        } else {
-            stale_rule_ids.push(binding.rule_id);
-        }
-    }
-
-    let mut internal_socks = Mapping::new();
-    internal_socks.insert(
-        Value::String("name".into()),
-        Value::String("antlane-internal-socks".into()),
-    );
-    internal_socks.insert(Value::String("type".into()), Value::String("socks".into()));
-    internal_socks.insert(
-        Value::String("port".into()),
-        Value::Number(internal_socks_port.into()),
-    );
-    internal_socks.insert(
+    let mut listener = Mapping::new();
+    listener.insert(Value::String("name".into()), Value::String(name.into()));
+    listener.insert(Value::String("type".into()), Value::String("socks".into()));
+    listener.insert(Value::String("port".into()), Value::Number(port.into()));
+    listener.insert(
         Value::String("listen".into()),
         Value::String("127.0.0.1".into()),
     );
-    internal_socks.insert(Value::String("udp".into()), Value::Bool(true));
-    internal_socks.insert(Value::String("users".into()), Value::Sequence(users));
-    listeners.push(Value::Mapping(internal_socks));
+    listener.insert(Value::String("udp".into()), Value::Bool(true));
+    listener.insert(
+        Value::String("users".into()),
+        Value::Sequence(vec![Value::Mapping(auth_user)]),
+    );
+    Value::Mapping(listener)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_runtime_yaml_inner(
+    root: &mut Mapping,
+    cfg: &MihomoConfig,
+    _block_ipv6_on_proxy: bool,
+    internal_socks_port: u16,
+    internal_socks_pass: &str,
+    _controller_port: u16,
+    _controller_secret: &str,
+    rule_bindings: &[RuleTargetBinding],
+    existing_target_ports: &HashMap<String, u16>,
+    used_ports: &mut HashSet<u16>,
+    mut alloc_port: impl FnMut(&HashSet<u16>) -> Result<u16>,
+) -> Result<BuiltRuntimeYaml> {
+    let mut listeners: Vec<Value> = vec![build_authenticated_socks_listener(
+        "antlane-internal-socks",
+        internal_socks_port,
+        internal_socks_pass,
+    )];
+
+    let mut prepended_rules: Vec<String> = Vec::new();
+    let mut stale_rule_ids: Vec<Uuid> = Vec::new();
+    let mut target_ports: HashMap<String, u16> = HashMap::new();
+
+    for binding in rule_bindings {
+        let target = binding.target.trim();
+        if !is_valid_rule_target_input(target) || !is_available_rule_target(root, target) {
+            stale_rule_ids.push(binding.rule_id);
+            continue;
+        }
+        if target_ports.contains_key(target) {
+            continue;
+        }
+        let port = match existing_target_ports.get(target).copied() {
+            Some(existing) if existing != 0 && !used_ports.contains(&existing) => existing,
+            _ => alloc_port(used_ports)?,
+        };
+        used_ports.insert(port);
+        target_ports.insert(target.to_string(), port);
+
+        let listener_name = mihomo_target_listener_name(target);
+        listeners.push(build_authenticated_socks_listener(
+            &listener_name,
+            port,
+            internal_socks_pass,
+        ));
+        prepended_rules.push(format!("IN-NAME,{listener_name},{target}"));
+    }
 
     if cfg.mixed_port_enabled && cfg.mixed_port > 0 {
         let mut mixed = Mapping::new();
@@ -758,20 +896,21 @@ pub fn build_runtime_yaml_with_bindings(
                 prepended_rules.push("IN-NAME,antlane-mixed,DIRECT".into());
             }
             MixedDefaultPolicy::Proxy => {
-                let target = resolve_primary_proxy_target(&root);
+                let target = resolve_primary_proxy_target(root);
                 prepended_rules.push(format!("IN-NAME,antlane-mixed,{target}"));
             }
         }
     }
 
-    prepend_rules(&mut root, prepended_rules);
+    prepend_rules(root, prepended_rules);
     root.insert(Value::String("listeners".into()), Value::Sequence(listeners));
 
-    let yaml = serde_yaml::to_string(&Value::Mapping(root))
+    let yaml = serde_yaml::to_string(&Value::Mapping(root.clone()))
         .map_err(|e| anyhow!("序列化运行时 YAML 失败: {e}"))?;
     Ok(BuiltRuntimeYaml {
         yaml,
         stale_rule_ids,
+        target_ports,
     })
 }
 
@@ -1213,6 +1352,7 @@ fn parse_proxies_response(
         mode: current_mode,
         groups,
         nodes,
+        bindable_nodes: Vec::new(),
     })
 }
 
@@ -1335,6 +1475,7 @@ struct MihomoRuntime {
     internal_socks_port: u16,
     internal_socks_pass: String,
     mixed_port: Option<u16>,
+    target_ports: HashMap<String, u16>,
 }
 
 pub struct MihomoManager {
@@ -1347,6 +1488,7 @@ pub struct MihomoManager {
     runtime: AsyncMutex<Option<MihomoRuntime>>,
     published_pid: Arc<AtomicU32>,
     published_proxy: RwLock<Option<ProxyServerConfig>>,
+    published_target_ports: RwLock<HashMap<String, u16>>,
     published_controller: RwLock<Option<(u16, String)>>,
     published_version: RwLock<Option<String>>,
     published_ports: RwLock<(Option<u16>, Option<u16>, Option<u16>)>,
@@ -1381,6 +1523,7 @@ impl MihomoManager {
             runtime: AsyncMutex::new(None),
             published_pid,
             published_proxy: RwLock::new(None),
+            published_target_ports: RwLock::new(HashMap::new()),
             published_controller: RwLock::new(None),
             published_version: RwLock::new(None),
             published_ports: RwLock::new((None, None, None)),
@@ -1427,6 +1570,10 @@ impl MihomoManager {
 
     pub fn runtime_proxy(&self) -> Option<ProxyServerConfig> {
         self.published_proxy.read().unwrap().clone()
+    }
+
+    pub fn runtime_target_ports(&self) -> HashMap<String, u16> {
+        self.published_target_ports.read().unwrap().clone()
     }
 
     pub fn is_in_reload_grace(&self) -> bool {
@@ -1492,19 +1639,37 @@ impl MihomoManager {
     fn clear_published_state(&self) {
         self.published_pid.store(0, Ordering::SeqCst);
         *self.published_proxy.write().unwrap() = None;
+        self.published_target_ports.write().unwrap().clear();
         *self.published_controller.write().unwrap() = None;
         *self.published_version.write().unwrap() = None;
         *self.published_ports.write().unwrap() = (None, None, None);
     }
 
-    fn read_profile_yaml(&self) -> Option<String> {
-        let active_id = self.profiles.read().unwrap().active_profile_id?;
-        read_profile_yaml_by_id(&self.home_dir, active_id)
+    fn read_profile_yaml(&self) -> Result<Option<String>> {
+        let Some(active_id) = self.profiles.read().unwrap().active_profile_id else {
+            return Ok(None);
+        };
+        let path = crate::mihomo_profiles::profile_file_path(&self.home_dir, active_id);
+        let content = fs::read_to_string(&path).map_err(|e| {
+            anyhow!(
+                "无法读取已激活的订阅配置文件 ({})，已阻止直连回退: {e}",
+                path.display()
+            )
+        })?;
+        if content.trim().is_empty() {
+            bail!(
+                "已激活的订阅配置文件 ({}) 为空，已阻止直连回退",
+                path.display()
+            );
+        }
+        Ok(Some(content))
     }
 
     fn blocked_loopback_ports(&self) -> Vec<u16> {
         let (socks, ctrl, mixed) = *self.published_ports.read().unwrap();
-        [socks, ctrl, mixed].into_iter().flatten().collect()
+        let mut ports: Vec<u16> = [socks, ctrl, mixed].into_iter().flatten().collect();
+        ports.extend(self.published_target_ports.read().unwrap().values().copied());
+        ports
     }
 
     async fn generate_and_validate_runtime_yaml(
@@ -1513,10 +1678,11 @@ impl MihomoManager {
         cfg: &MihomoConfig,
         block_ipv6_on_proxy: bool,
         endpoints: RuntimeEndpointParams<'_>,
-    ) -> Result<PathBuf> {
-        let profile = self.read_profile_yaml();
+        existing_target_ports: &HashMap<String, u16>,
+    ) -> Result<(PathBuf, HashMap<String, u16>)> {
+        let profile = self.read_profile_yaml()?;
         let bindings = self.rule_bindings.read().unwrap().clone();
-        let built = build_runtime_yaml_with_bindings(
+        let built = build_runtime_yaml_with_os_ports(
             profile.as_deref(),
             cfg,
             block_ipv6_on_proxy,
@@ -1525,6 +1691,7 @@ impl MihomoManager {
             endpoints.controller_port,
             endpoints.controller_secret,
             &bindings,
+            existing_target_ports,
         )?;
         let candidate = self
             .home_dir
@@ -1537,7 +1704,7 @@ impl MihomoManager {
         }
         harden_program_data_path(&final_path);
         *self.stale_rule_bindings.write().unwrap() = built.stale_rule_ids;
-        Ok(final_path)
+        Ok((final_path, built.target_ports))
     }
 
     pub fn set_initial_rule_bindings(&self, bindings: Vec<RuleTargetBinding>) {
@@ -1633,7 +1800,8 @@ impl MihomoManager {
         let controller_secret = generate_high_entropy_secret();
         let internal_socks_pass = generate_high_entropy_secret();
 
-        let runtime_yaml = match self
+        let empty_ports = HashMap::new();
+        let (runtime_yaml, target_ports) = match self
             .generate_and_validate_runtime_yaml(
                 &binary_path,
                 &cfg,
@@ -1644,10 +1812,11 @@ impl MihomoManager {
                     controller_port,
                     controller_secret: &controller_secret,
                 },
+                &empty_ports,
             )
             .await
         {
-            Ok(p) => p,
+            Ok(res) => res,
             Err(e) => {
                 *self.last_error.write().unwrap() = Some(e.to_string());
                 return Err(e);
@@ -1714,6 +1883,7 @@ impl MihomoManager {
             udp_enabled: true,
         };
         *self.published_proxy.write().unwrap() = Some(internal_proxy);
+        *self.published_target_ports.write().unwrap() = target_ports.clone();
         *self.published_controller.write().unwrap() =
             Some((controller_port, controller_secret.clone()));
         let mixed_effective = if cfg.mixed_port_enabled && cfg.mixed_port > 0 {
@@ -1791,6 +1961,7 @@ impl MihomoManager {
             internal_socks_port,
             internal_socks_pass,
             mixed_port: mixed_effective,
+            target_ports,
         });
 
         Ok(())
@@ -1851,7 +2022,7 @@ impl MihomoManager {
             *grace = Some(Instant::now() + Duration::from_secs(6));
         }
 
-        let (binary_path, ctrl_port, ctrl_secret, socks_port, socks_pass) = {
+        let (binary_path, ctrl_port, ctrl_secret, socks_port, socks_pass, prev_target_ports) = {
             let rt_guard = self.runtime.lock().await;
             let rt = rt_guard
                 .as_ref()
@@ -1862,10 +2033,11 @@ impl MihomoManager {
                 rt.controller_secret.clone(),
                 rt.internal_socks_port,
                 rt.internal_socks_pass.clone(),
+                rt.target_ports.clone(),
             )
         };
 
-        let runtime_yaml = self
+        let (runtime_yaml, target_ports) = self
             .generate_and_validate_runtime_yaml(
                 &binary_path,
                 &cfg,
@@ -1876,6 +2048,7 @@ impl MihomoManager {
                     controller_port: ctrl_port,
                     controller_secret: &ctrl_secret,
                 },
+                &prev_target_ports,
             )
             .await
             .inspect_err(|e| {
@@ -1897,8 +2070,10 @@ impl MihomoManager {
             let mut rt_guard = self.runtime.lock().await;
             if let Some(rt) = rt_guard.as_mut() {
                 rt.mixed_port = mixed_effective;
+                rt.target_ports = target_ports.clone();
             }
         }
+        *self.published_target_ports.write().unwrap() = target_ports;
         *self.published_ports.write().unwrap() =
             (Some(socks_port), Some(ctrl_port), mixed_effective);
         *self.last_error.write().unwrap() = None;
@@ -2094,7 +2269,8 @@ impl MihomoManager {
 
     pub fn list_profiles(&self) -> (Vec<MihomoProfile>, Option<Uuid>) {
         let reg = self.profiles.read().unwrap();
-        (reg.profiles.clone(), reg.active_profile_id)
+        let redacted = reg.profiles.iter().map(redact_profile_for_ipc).collect();
+        (redacted, reg.active_profile_id)
     }
 
     pub async fn import_local_yaml(
@@ -2163,7 +2339,7 @@ impl MihomoManager {
         if cfg.enabled {
             self.reload_locked(block_ipv6_on_proxy).await?;
         }
-        Ok(profile)
+        Ok(redact_profile_for_ipc(&profile))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2275,7 +2451,7 @@ impl MihomoManager {
             self.reload_locked(block_ipv6_on_proxy).await?;
         }
 
-        Ok(profile)
+        Ok(redact_profile_for_ipc(&profile))
     }
 
     pub async fn update_profile_meta(
@@ -2302,8 +2478,13 @@ impl MihomoManager {
             profile.name = clean_name.clone();
             if profile.source_type == ProfileSourceType::Remote {
                 if let Some(raw_url) = url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                    let parsed = validate_http_url(raw_url)?;
-                    profile.url = Some(parsed.to_string());
+                    let existing_redacted = profile.url.as_deref().map(redact_url_for_display);
+                    let is_redacted_echo = existing_redacted.as_deref() == Some(raw_url)
+                        || raw_url.ends_with("/********");
+                    if !is_redacted_echo {
+                        let parsed = validate_http_url(raw_url)?;
+                        profile.url = Some(parsed.to_string());
+                    }
                 }
                 profile.user_agent = clean_ua;
                 profile.update_interval_minutes = update_interval_minutes.min(720 * 60);
@@ -2426,7 +2607,7 @@ impl MihomoManager {
             self.reload_locked(block_ipv6_on_proxy).await?;
         }
 
-        Ok(updated_profile)
+        Ok(redact_profile_for_ipc(&updated_profile))
     }
 
     fn bump_auto_update_cooldown(&self, id: Uuid) {
@@ -2602,7 +2783,14 @@ impl MihomoManager {
     pub async fn get_proxies(&self) -> Result<MihomoProxiesSnapshot> {
         let (port, secret) = self.active_controller()?;
         let mode = self.config.read().unwrap().mode;
-        fetch_controller_proxies(port, &secret, mode).await
+        let mut snap = fetch_controller_proxies(port, &secret, mode).await?;
+        snap.bindable_nodes = self
+            .read_profile_yaml()
+            .ok()
+            .flatten()
+            .map(|y| extract_yaml_bindable_nodes(&y))
+            .unwrap_or_default();
+        Ok(snap)
     }
 
     pub async fn select_proxy(&self, group: &str, proxy: &str) -> Result<()> {
@@ -3136,6 +3324,9 @@ rules:
             .join("x64")
             .join("mihomo.exe");
         if !bin.is_file() {
+            if std::env::var_os("CI").is_some() {
+                panic!("Expected runtime mihomo.exe in CI at {}", bin.display());
+            }
             return;
         }
 
@@ -3174,8 +3365,10 @@ rules:
             .await
             .expect("mihomo -t should accept Antlane generated runtime.yaml");
 
-        // Also validate MixedDefaultPolicy::Proxy with a real `select` group against mihomo -t
+        // Also validate MixedDefaultPolicy::Proxy with tunnels stripped + per-app IN-NAME listener against mihomo -t
         let sample_profile = r#"
+tunnels:
+  - tcp/udp,0.0.0.0:18888,1.1.1.1:53,DIRECT
 proxies:
   - name: "香港 01"
     type: socks5
@@ -3194,7 +3387,11 @@ rules:
             mixed_default_policy: MixedDefaultPolicy::Proxy,
             ..cfg
         };
-        let yaml_proxy = build_runtime_yaml(
+        let bindings = vec![RuleTargetBinding {
+            rule_id: Uuid::new_v4(),
+            target: "香港 01".into(),
+        }];
+        let built_proxy = build_runtime_yaml_with_bindings(
             Some(sample_profile),
             &cfg_proxy,
             true,
@@ -3202,15 +3399,22 @@ rules:
             "schema-test-pass",
             27899,
             "schema-test-secret",
+            &bindings,
         )
-        .expect("build_runtime_yaml proxy policy should succeed");
-        let parsed_proxy: Value = serde_yaml::from_str(&yaml_proxy).unwrap();
+        .expect("build_runtime_yaml_with_bindings proxy policy should succeed");
+        let parsed_proxy: Value = serde_yaml::from_str(&built_proxy.yaml).unwrap();
+        assert!(mapping_get_ci(parsed_proxy.as_mapping().unwrap(), "tunnels").is_none());
+        let expected_lname = mihomo_target_listener_name("香港 01");
         let rules = parsed_proxy
             .get("rules")
             .and_then(|v| v.as_sequence())
             .unwrap();
         assert_eq!(
             rules[0].as_str(),
+            Some(format!("IN-NAME,{expected_lname},香港 01").as_str())
+        );
+        assert_eq!(
+            rules[1].as_str(),
             Some("IN-NAME,antlane-mixed,🚀 节点选择")
         );
         assert_eq!(
@@ -3221,10 +3425,251 @@ rules:
             Some(true)
         );
         let candidate_proxy = dir.join("runtime.proxy.candidate.yaml");
-        validate_yaml_with_binary(&bin, &dir, &candidate_proxy, &yaml_proxy)
+        validate_yaml_with_binary(&bin, &dir, &candidate_proxy, &built_proxy.yaml)
             .await
-            .expect("mihomo -t should accept MixedDefaultPolicy::Proxy runtime.yaml");
+            .expect("mihomo -t should accept per-target IN-NAME and stripped tunnels");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn verify_real_mihomo_udp_and_tcp_in_name_routing() {
+        let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("runtime")
+            .join("mihomo")
+            .join("x64")
+            .join("mihomo.exe");
+        let in_ci = std::env::var_os("CI").is_some();
+        if !bin.is_file() {
+            if in_ci {
+                panic!("Expected runtime mihomo.exe in CI at {}", bin.display());
+            }
+            return;
+        }
+
+        // Probe whether loopback socket binding is allowed in this environment (blocked in CI-less Windows sandbox)
+        let tcp_echo = match tokio::net::TcpListener::bind("127.0.0.1:0").await {
+            Ok(l) => l,
+            Err(e) if !in_ci && e.kind() == std::io::ErrorKind::PermissionDenied => return,
+            Err(e) => panic!("Unexpected error binding loopback TCP echo: {e}"),
+        };
+        let tcp_echo_port = tcp_echo.local_addr().unwrap().port();
+        let udp_echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_echo_port = udp_echo.local_addr().unwrap().port();
+
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = tcp_echo.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 64];
+                    if let Ok(n) = s.read(&mut buf).await {
+                        let _ = s.write_all(&buf[..n]).await;
+                    }
+                });
+            }
+        });
+        tokio::spawn(async move {
+            let mut buf = [0u8; 256];
+            while let Ok((n, peer)) = udp_echo.recv_from(&mut buf).await {
+                let _ = udp_echo.send_to(&buf[..n], peer).await;
+            }
+        });
+
+        // Probe whether loopback TCP connect works in this environment
+        match TcpStream::connect(("127.0.0.1", tcp_echo_port)).await {
+            Ok(mut probe) => {
+                let _ = probe.shutdown().await;
+            }
+            Err(e) if !in_ci && e.kind() == std::io::ErrorKind::PermissionDenied => return,
+            Err(e) => panic!("Unexpected error connecting loopback TCP echo: {e}"),
+        }
+
+        let dir = std::env::temp_dir().join(format!("antlane_mihomo_live_udp_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let geoip_src = bin.parent().unwrap().join("geoip.metadb");
+        if geoip_src.is_file() {
+            fs::copy(&geoip_src, dir.join("geoip.metadb")).unwrap();
+        }
+
+        let ctrl_port = allocate_loopback_port().unwrap();
+        let default_socks_port = allocate_loopback_port().unwrap();
+        let used = HashSet::from([ctrl_port, default_socks_port]);
+        let direct_target_port = allocate_loopback_tcp_udp_port(&used).unwrap();
+        let pass = "live-test-pass";
+        let secret = "live-test-secret";
+
+        let profile_yaml = "proxies: []\nproxy-groups: []\nrules:\n  - MATCH,REJECT\n";
+        let cfg = MihomoConfig {
+            enabled: true,
+            mode: MihomoMode::Rule,
+            mixed_port_enabled: false,
+            ..MihomoConfig::default()
+        };
+        let bindings = vec![RuleTargetBinding {
+            rule_id: Uuid::new_v4(),
+            target: "DIRECT".into(),
+        }];
+        let mut preset_ports = HashMap::new();
+        preset_ports.insert("DIRECT".to_string(), direct_target_port);
+
+        let built = build_runtime_yaml_with_os_ports(
+            Some(profile_yaml),
+            &cfg,
+            true,
+            default_socks_port,
+            pass,
+            ctrl_port,
+            secret,
+            &bindings,
+            &preset_ports,
+        )
+        .unwrap();
+        assert_eq!(built.target_ports.get("DIRECT").copied(), Some(direct_target_port));
+
+        let runtime_path = dir.join("runtime.yaml");
+        fs::write(&runtime_path, &built.yaml).unwrap();
+
+        let job = create_kill_on_close_job().unwrap();
+        let mut child = Command::new(&bin)
+            .arg("-d")
+            .arg(&dir)
+            .arg("-f")
+            .arg(&runtime_path)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .unwrap();
+        assign_child_to_job(&job, &child).unwrap();
+
+        let logs = Arc::new(Mutex::new(VecDeque::<String>::with_capacity(64)));
+        if let Some(stdout) = child.stdout.take() {
+            let l = Arc::clone(&logs);
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stdout).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    MihomoManager::push_log(&l, &line);
+                }
+            });
+        }
+        if let Some(stderr) = child.stderr.take() {
+            let l = Arc::clone(&logs);
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    MihomoManager::push_log(&l, &line);
+                }
+            });
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let mut ready = false;
+        while Instant::now() < deadline {
+            if fetch_controller_version(ctrl_port, secret).await.is_ok() {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
+        if !ready {
+            let dumped: Vec<String> = logs.lock().unwrap().iter().cloned().collect();
+            let log_text = dumped.join(" | ");
+            if !in_ci
+                && (log_text.contains("Access is denied")
+                    || log_text.contains("forbidden by its access permissions"))
+            {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                let _ = fs::remove_dir_all(&dir);
+                return;
+            }
+            panic!("Live mihomo controller failed to become ready. logs={log_text}");
+        }
+
+        let direct_proxy = ProxyServerConfig {
+            id: Uuid::new_v4(),
+            name: "per-rule-direct".into(),
+            protocol: ProxyProtocol::Socks5,
+            host: "127.0.0.1".into(),
+            port: direct_target_port,
+            username: Some("antlane".into()),
+            password: Some(pass.into()),
+            udp_enabled: true,
+        };
+        let default_proxy = ProxyServerConfig {
+            port: default_socks_port,
+            ..direct_proxy.clone()
+        };
+
+        // 1. Per-target listener must allow TCP via IN-NAME -> DIRECT
+        let mut tcp_stream = crate::proxy_client::connect_via_proxy(
+            &direct_proxy,
+            &crate::proxy_client::TargetAddr::Ip(
+                std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                tcp_echo_port,
+            ),
+            Duration::from_secs(3),
+        )
+        .await
+        .expect("TCP via per-target IN-NAME listener should succeed");
+        tcp_stream.write_all(b"ping-tcp-in-name").await.unwrap();
+        let mut tcp_buf = [0u8; 32];
+        let tn = tcp_stream.read(&mut tcp_buf).await.unwrap();
+        assert_eq!(&tcp_buf[..tn], b"ping-tcp-in-name");
+
+        // 2. Per-target listener must allow UDP ASSOCIATE via IN-NAME -> DIRECT
+        let udp_relay = crate::proxy_client::Socks5UdpRelay::establish(
+            &direct_proxy,
+            Duration::from_secs(3),
+        )
+        .await
+        .expect("UDP relay on per-target listener should establish");
+        udp_relay
+            .send_to(
+                &crate::proxy_client::TargetAddr::Ip(
+                    std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                    udp_echo_port,
+                ),
+                b"ping-udp-in-name",
+            )
+            .await
+            .unwrap();
+        let mut udp_buf = [0u8; 128];
+        let (_, un) = tokio::time::timeout(Duration::from_secs(3), udp_relay.recv_from(&mut udp_buf))
+            .await
+            .expect("UDP echo via IN-NAME DIRECT should not time out")
+            .unwrap();
+        assert_eq!(&udp_buf[..un], b"ping-udp-in-name");
+
+        // 3. Default listener uses MATCH,REJECT and must block UDP datagrams
+        let reject_relay = crate::proxy_client::Socks5UdpRelay::establish(
+            &default_proxy,
+            Duration::from_secs(3),
+        )
+        .await
+        .expect("Default SOCKS5 UDP relay establishes before mihomo rule drops datagram");
+        reject_relay
+            .send_to(
+                &crate::proxy_client::TargetAddr::Ip(
+                    std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                    udp_echo_port,
+                ),
+                b"should-reject",
+            )
+            .await
+            .unwrap();
+        let reject_res =
+            tokio::time::timeout(Duration::from_millis(500), reject_relay.recv_from(&mut udp_buf))
+                .await;
+        assert!(reject_res.is_err(), "Default MATCH,REJECT listener must block UDP");
+
+        println!("REAL_MIHOMO_TCP_UDP_IN_NAME_VERIFIED port={direct_target_port}");
+
+        let _ = child.kill().await;
+        let _ = child.wait().await;
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -3546,8 +3991,12 @@ rules:
     }
 
     #[test]
-    fn runtime_yaml_binds_per_app_in_user_and_reports_stale_targets() {
+    fn runtime_yaml_binds_per_app_in_name_and_strips_tunnels() {
         let yaml = r#"
+tunnels:
+  - tcp,0.0.0.0:19999,1.1.1.1:443,DIRECT
+Tunnels:
+  - udp,0.0.0.0:19998,8.8.8.8:53,DIRECT
 proxies:
   - name: "🇯🇵 东京 01"
     type: socks5
@@ -3567,12 +4016,10 @@ rules:
         let bindings = vec![
             RuleTargetBinding {
                 rule_id: valid_rule_id,
-                username: antlane_common::mihomo_rule_username(valid_rule_id),
                 target: "🇯🇵 东京 01".into(),
             },
             RuleTargetBinding {
                 rule_id: stale_rule_id,
-                username: antlane_common::mihomo_rule_username(stale_rule_id),
                 target: "MissingGroupAfterSubSwitch".into(),
             },
         ];
@@ -3590,15 +4037,80 @@ rules:
         .expect("build runtime yaml with valid + stale bindings");
 
         assert_eq!(built.stale_rule_ids, vec![stale_rule_id]);
+        assert_eq!(built.target_ports.get("🇯🇵 东京 01").copied(), Some(31000));
         let parsed: Value = serde_yaml::from_str(&built.yaml).unwrap();
-        let users = parsed["listeners"][0]["users"].as_sequence().unwrap();
-        assert_eq!(users.len(), 3);
+        assert!(mapping_get_ci(parsed.as_mapping().unwrap(), "tunnels").is_none());
+        let listeners = parsed["listeners"].as_sequence().unwrap();
+        assert_eq!(listeners.len(), 2);
+        let listener_name = mihomo_target_listener_name("🇯🇵 东京 01");
+        assert_eq!(listeners[1]["name"].as_str(), Some(listener_name.as_str()));
+        assert_eq!(listeners[1]["port"].as_u64(), Some(31000));
+        assert_eq!(listeners[1]["udp"].as_bool(), Some(true));
         let rules = parsed["rules"].as_sequence().unwrap();
         assert_eq!(
             rules[0].as_str(),
-            Some(format!("IN-USER,{},🇯🇵 东京 01", bindings[0].username).as_str())
+            Some(format!("IN-NAME,{listener_name},🇯🇵 东京 01").as_str())
         );
         assert_eq!(rules[1].as_str(), Some("MATCH,🚀 节点选择"));
+        assert_eq!(extract_yaml_bindable_nodes(yaml), vec!["🇯🇵 东京 01".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn active_profile_read_failure_fails_closed_and_urls_redact_over_ipc() {
+        let dir = std::env::temp_dir().join(format!("antlane_mihomo_p1_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+
+        // No active profile -> Ok(None) (first-run skeleton allowed)
+        assert!(matches!(mgr.read_profile_yaml(), Ok(None)));
+
+        // Active profile missing its YAML file -> Err (never silently fall back to MATCH,DIRECT)
+        let missing_id = Uuid::new_v4();
+        {
+            let mut reg = mgr.profiles.write().unwrap();
+            reg.profiles.push(MihomoProfile {
+                id: missing_id,
+                name: "SecretSub".into(),
+                source_type: ProfileSourceType::Remote,
+                url: Some("https://sub.example.com:8443/sub?token=SECRET123".into()),
+                user_agent: None,
+                update_interval_minutes: 60,
+                use_proxy_for_update: false,
+                updated_at_ms: 1000,
+                subscription_info: None,
+                home_page: None,
+                last_error: None,
+            });
+            reg.active_profile_id = Some(missing_id);
+        }
+        assert!(mgr.read_profile_yaml().is_err());
+
+        // Listed profile must redact token URL, and editing without a new URL keeps the stored secret URL
+        let (listed, _) = mgr.list_profiles();
+        assert_eq!(listed.len(), 1);
+        let listed_url = listed[0].url.as_deref().unwrap();
+        assert!(!listed_url.contains("SECRET123"));
+        assert!(listed_url.ends_with("/********"));
+
+        mgr.update_profile_meta(
+            missing_id,
+            "SecretSubRenamed".into(),
+            Some(listed_url.to_string()),
+            None,
+            120,
+            true,
+        )
+        .await
+        .unwrap();
+        let stored_after = mgr.profiles.read().unwrap().profiles[0].url.clone();
+        assert_eq!(
+            stored_after.as_deref(),
+            Some("https://sub.example.com:8443/sub?token=SECRET123")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -3640,7 +4152,6 @@ rules:
 
         let bindings = vec![RuleTargetBinding {
             rule_id: keep_id,
-            username: antlane_common::mihomo_rule_username(keep_id),
             target: "ExactGroup".into(),
         }];
         let reloaded = mgr.set_rule_bindings(bindings, true).await.unwrap();

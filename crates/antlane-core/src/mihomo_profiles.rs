@@ -245,6 +245,41 @@ pub fn redact_url_for_log(raw: &str) -> String {
     }
 }
 
+pub fn redact_url_for_display(raw: &str) -> String {
+    match reqwest::Url::parse(raw.trim()) {
+        Ok(u) => {
+            let host = u.host_str().unwrap_or("unknown");
+            let host_fmt = if host.contains(':') && !host.starts_with('[') {
+                format!("[{host}]")
+            } else {
+                host.to_string()
+            };
+            match u.port() {
+                Some(p) => format!("{}://{host_fmt}:{p}/********", u.scheme()),
+                None => format!("{}://{host_fmt}/********", u.scheme()),
+            }
+        }
+        Err(_) => "<invalid-url>".to_string(),
+    }
+}
+
+pub fn redact_profile_for_ipc(profile: &MihomoProfile) -> MihomoProfile {
+    let mut out = profile.clone();
+    if let Some(ref u) = out.url {
+        out.url = Some(redact_url_for_display(u));
+    }
+    out
+}
+
+pub fn format_reqwest_error_sanitized(
+    context: &str,
+    url: &str,
+    err: reqwest::Error,
+) -> anyhow::Error {
+    let clean = err.without_url();
+    anyhow!("{context} ({}): {clean}", redact_url_for_log(url))
+}
+
 fn parse_nonneg_u64(raw: &str) -> Option<u64> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -460,7 +495,8 @@ pub async fn fetch_remote_subscription(
         .user_agent(ua);
 
     if let Some(px) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
-        let proxy = reqwest::Proxy::all(px).map_err(|e| anyhow!("构建订阅代理配置失败: {e}"))?;
+        let proxy = reqwest::Proxy::all(px)
+            .map_err(|e| anyhow!("构建订阅代理配置失败: {}", e.without_url()))?;
         builder = builder.proxy(proxy);
     } else {
         builder = builder.no_proxy();
@@ -471,7 +507,7 @@ pub async fn fetch_remote_subscription(
         .get(parsed_url.clone())
         .send()
         .await
-        .map_err(|e| anyhow!("下载订阅失败 ({}): {e}", redact_url_for_log(url)))?;
+        .map_err(|e| format_reqwest_error_sanitized("下载订阅失败", url, e))?;
 
     if !resp.status().is_success() {
         bail!(
@@ -501,7 +537,7 @@ pub async fn fetch_remote_subscription(
     while let Some(chunk) = resp
         .chunk()
         .await
-        .map_err(|e| anyhow!("读取订阅响应体失败 ({}): {e}", redact_url_for_log(url)))?
+        .map_err(|e| format_reqwest_error_sanitized("读取订阅响应体失败", url, e))?
     {
         if buf.len().saturating_add(chunk.len()) > MAX_SUBSCRIPTION_YAML_BYTES {
             bail!("订阅配置体积超过 6 MB 安全上限");
@@ -599,6 +635,40 @@ mod tests {
             redact_url_for_log("https://sub.example.com/api/v1/client?token=topsecret"),
             "https://sub.example.com"
         );
+        assert_eq!(
+            redact_url_for_display("https://user:pass@sub.example.com:8443/api/v1/client?token=topsecret"),
+            "https://sub.example.com:8443/********"
+        );
+        let red_prof = redact_profile_for_ipc(&MihomoProfile {
+            id: Uuid::new_v4(),
+            name: "Sub".into(),
+            source_type: ProfileSourceType::Remote,
+            url: Some("https://sub.example.com/sub?token=topsecret".into()),
+            user_agent: None,
+            update_interval_minutes: 60,
+            use_proxy_for_update: false,
+            updated_at_ms: 0,
+            subscription_info: None,
+            home_page: None,
+            last_error: None,
+        });
+        let masked = red_prof.url.unwrap();
+        assert!(!masked.contains("topsecret"));
+        assert!(masked.ends_with("/********"));
+    }
+
+    #[tokio::test]
+    async fn reqwest_error_sanitizer_strips_secret_query_url() {
+        let secret_url = "https://sub.example.com/api/sub?token=SUPER_SECRET_TOKEN";
+        let err = reqwest::Client::new()
+            .get("http://[")
+            .send()
+            .await
+            .unwrap_err();
+        let clean = format_reqwest_error_sanitized("下载订阅失败", secret_url, err);
+        let msg = clean.to_string();
+        assert!(msg.contains("https://sub.example.com"));
+        assert!(!msg.contains("SUPER_SECRET_TOKEN"));
     }
 
     #[test]

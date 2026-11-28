@@ -102,5 +102,6 @@ export const api = {
     invoke<UpdateCheckResult>("check_for_updates", { includePrerelease }),
   downloadAndInstallUpdate: (tag: string) =>
     invoke<void>("download_and_install_update", { tag }),
+  repairBundledMihomo: () => invoke<void>("repair_bundled_mihomo"),
   takeLastUpdateError: () => invoke<string | null>("take_last_update_error"),
 };

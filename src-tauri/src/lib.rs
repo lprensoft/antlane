@@ -644,6 +644,11 @@ async fn download_and_install_update(app: tauri::AppHandle, tag: String) -> Resu
 }
 
 #[tauri::command]
+async fn repair_bundled_mihomo(app: tauri::AppHandle) -> Result<(), String> {
+    updater::repair_bundled_mihomo(app).await
+}
+
+#[tauri::command]
 fn take_last_update_error() -> Option<String> {
     updater::take_last_update_error()
 }
@@ -858,6 +863,7 @@ pub fn run() {
             set_autostart_enabled,
             check_for_updates,
             download_and_install_update,
+            repair_bundled_mihomo,
             take_last_update_error,
         ])
         .run(tauri::generate_context!())
