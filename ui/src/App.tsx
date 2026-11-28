@@ -52,16 +52,24 @@ import type {
 } from "./types";
 
 const UPDATE_PRERELEASE_STORAGE_KEY = "antlane.update_prerelease";
+const UPDATE_AUTO_CHECK_STORAGE_KEY = "antlane.update_auto_check";
 
-function readStoredPrereleasePreference(): boolean | null {
+function readStoredPrereleasePreference(): boolean {
   try {
-    const raw = localStorage.getItem(UPDATE_PRERELEASE_STORAGE_KEY);
-    if (raw === "true") return true;
-    if (raw === "false") return false;
+    return localStorage.getItem(UPDATE_PRERELEASE_STORAGE_KEY) === "true";
   } catch {
     // ignore storage access issues
   }
-  return null;
+  return false;
+}
+
+function readStoredAutoCheckPreference(): boolean {
+  try {
+    return localStorage.getItem(UPDATE_AUTO_CHECK_STORAGE_KEY) !== "false";
+  } catch {
+    // ignore storage access issues
+  }
+  return true;
 }
 
 function pickReleaseNotes(entry: ReleaseNoteEntry, locale: Locale): string {
@@ -327,10 +335,12 @@ export default function App() {
   const [unlockPending, setUnlockPending] = useState(false);
 
   // Auto-update state
-  const [prereleasePref, setPrereleasePref] = useState<boolean | null>(
+  const [autoCheckUpdate, setAutoCheckUpdate] = useState<boolean>(
+    readStoredAutoCheckPreference,
+  );
+  const [includePrerelease, setIncludePrerelease] = useState<boolean>(
     readStoredPrereleasePreference,
   );
-  const includePrerelease = prereleasePref ?? appVersion.includes("-");
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
   const [updateChecking, setUpdateChecking] = useState(false);
   const [updateCheckError, setUpdateCheckError] = useState<string | null>(null);
@@ -565,12 +575,11 @@ export default function App() {
   };
 
   useEffect(() => {
-    if (!appVersion || updateCheckSeqRef.current > 0) return;
-    const includePre = prereleasePref ?? appVersion.includes("-");
+    if (!autoCheckUpdate || !appVersion || updateCheckSeqRef.current > 0) return;
     const timer = window.setTimeout(() => {
       startupUpdateTimerRef.current = null;
       if (updateCheckSeqRef.current > 0) return;
-      void runUpdateCheck(includePre, true);
+      void runUpdateCheck(includePrerelease, true);
     }, 2000);
     startupUpdateTimerRef.current = timer;
     return () => {
@@ -615,8 +624,21 @@ export default function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [showUpdateModal, updateRunning]);
 
+  const handleToggleAutoCheckUpdate = (next: boolean) => {
+    setAutoCheckUpdate(next);
+    try {
+      localStorage.setItem(UPDATE_AUTO_CHECK_STORAGE_KEY, String(next));
+    } catch {
+      // ignore storage access issues
+    }
+    if (!next && startupUpdateTimerRef.current !== null) {
+      window.clearTimeout(startupUpdateTimerRef.current);
+      startupUpdateTimerRef.current = null;
+    }
+  };
+
   const handleTogglePrerelease = (next: boolean) => {
-    setPrereleasePref(next);
+    setIncludePrerelease(next);
     setUpdateInfo(null);
     setUpdateCheckError(null);
     try {
@@ -2670,6 +2692,20 @@ export default function App() {
                         </button>
                       )}
                     </>
+                  }
+                />
+                <SettingRow
+                  icon={<CheckCircleIcon />}
+                  iconTone={autoCheckUpdate ? "accent" : "neutral"}
+                  title={t("settings.autoCheckUpdateTitle")}
+                  description={t("settings.autoCheckUpdateDesc")}
+                  control={
+                    <ToggleSwitch
+                      checked={autoCheckUpdate}
+                      disabled={updateRunning}
+                      onChange={handleToggleAutoCheckUpdate}
+                      ariaLabel={t("settings.autoCheckUpdateAria")}
+                    />
                   }
                 />
                 <SettingRow
