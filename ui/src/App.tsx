@@ -40,19 +40,13 @@ import type {
   ProxyProtocol,
   ProxyServerConfig,
   RuleAction,
+  RunningProcessInfo,
   ThemeMode,
   WindowsServiceState,
 } from "./types";
 
 type NavPage = "rules" | "proxies" | "connections" | "settings";
 type DecisionFilter = "all" | "proxy" | "block" | "direct";
-
-const PRESETS: { label: string; name: string; mode: MatchMode; pattern: string }[] = [
-  { label: "Cursor", name: "Cursor IDE", mode: "process_name", pattern: "cursor.exe" },
-  { label: "Claude", name: "Claude Desktop", mode: "process_name", pattern: "claude.exe" },
-  { label: "VS Code", name: "VS Code", mode: "process_name", pattern: "code.exe" },
-  { label: "Curl", name: "curl CLI", mode: "process_name", pattern: "curl.exe" },
-];
 
 export default function App() {
   const [page, setPage] = useState<NavPage>("rules");
@@ -62,6 +56,7 @@ export default function App() {
   const workspaceRef = useRef<HTMLElement | null>(null);
   const wasOfflineRef = useRef(false);
   const statusReqSeqRef = useRef(0);
+  const processReqSeqRef = useRef(0);
   const pendingRuleIdsRef = useRef<Set<string>>(new Set());
 
   const [status, setStatus] = useState<EngineStatus | null>(null);
@@ -111,6 +106,13 @@ export default function App() {
   const [pendingRuleOps, setPendingRuleOps] = useState<Record<string, boolean>>({});
   const [showWfpDetails, setShowWfpDetails] = useState(false);
 
+  // Process picker modal state
+  const [showProcessPicker, setShowProcessPicker] = useState(false);
+  const [processList, setProcessList] = useState<RunningProcessInfo[]>([]);
+  const [processPickerLoading, setProcessPickerLoading] = useState(false);
+  const [processPickerError, setProcessPickerError] = useState<string | null>(null);
+  const [processSearch, setProcessSearch] = useState("");
+
   const resetRuleForm = () => {
     setRuleId(crypto.randomUUID());
     setEditingRule(false);
@@ -121,6 +123,8 @@ export default function App() {
     setActionType("proxy");
     setIncludeChildren(true);
     setKillSwitch(false);
+    processReqSeqRef.current += 1;
+    setShowProcessPicker(false);
   };
 
   const scrollWorkspaceTop = () => {
@@ -260,6 +264,30 @@ export default function App() {
     };
   }, [serviceOffline, lastEventId]);
 
+  useEffect(() => {
+    if (!showProcessPicker) return;
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") {
+        setShowProcessPicker(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [showProcessPicker]);
+
+  const filteredProcesses = useMemo(() => {
+    const q = processSearch.trim().toLowerCase();
+    if (!q) return processList;
+    return processList.filter(
+      (p) =>
+        p.name.toLowerCase().includes(q) ||
+        p.exe_path.toLowerCase().includes(q) ||
+        (p.pids && p.pids.length > 0
+          ? p.pids.some((id) => String(id).includes(q))
+          : String(p.pid).includes(q)),
+    );
+  }, [processList, processSearch]);
+
   const proxiesMap = useMemo(() => {
     const map = new Map<string, ProxyServerConfig>();
     for (const p of status?.config.proxies ?? []) {
@@ -337,6 +365,53 @@ export default function App() {
         setRuleName(dir.split(/[/\\]/).filter(Boolean).pop() || "AppDir");
       }
     }
+  };
+
+  const closeProcessPicker = () => {
+    processReqSeqRef.current += 1;
+    setShowProcessPicker(false);
+  };
+
+  const refreshProcessList = async () => {
+    const seq = ++processReqSeqRef.current;
+    setProcessPickerLoading(true);
+    setProcessPickerError(null);
+    try {
+      const items = await api.listRunningProcesses();
+      if (seq !== processReqSeqRef.current) return;
+      setProcessList(items);
+    } catch (err) {
+      if (seq !== processReqSeqRef.current) return;
+      setProcessPickerError(String(err));
+    } finally {
+      if (seq === processReqSeqRef.current) {
+        setProcessPickerLoading(false);
+      }
+    }
+  };
+
+  const handleOpenProcessPicker = () => {
+    setProcessSearch("");
+    setShowProcessPicker(true);
+    void refreshProcessList();
+  };
+
+  const handleSelectProcess = (proc: RunningProcessInfo) => {
+    const prevBase =
+      pattern
+        .trim()
+        .split(/[/\\]/)
+        .pop()
+        ?.replace(/\.exe$/i, "") ?? "";
+    setMatchMode("executable_path");
+    setPattern(proc.exe_path);
+    if (
+      !ruleName.trim() ||
+      (prevBase && ruleName.trim().toLowerCase() === prevBase.toLowerCase())
+    ) {
+      setRuleName(proc.name.replace(/\.exe$/i, ""));
+    }
+    closeProcessPicker();
   };
 
   const handleSaveRule = async (e: React.FormEvent) => {
@@ -925,32 +1000,6 @@ export default function App() {
                     </button>
                   </div>
 
-                  <div className="presets-row">
-                    <span className="presets-label">{t("rules.quickFill")}</span>
-                    {PRESETS.map((p) => (
-                      <button
-                        key={p.label}
-                        type="button"
-                        className="btn is-sm"
-                        onClick={async () => {
-                          setRuleName(p.name);
-                          const resolved = await api
-                            .resolvePresetExecutable(p.label)
-                            .catch(() => null);
-                          if (resolved) {
-                            setMatchMode("executable_path");
-                            setPattern(resolved);
-                          } else {
-                            setMatchMode(p.mode);
-                            setPattern(p.pattern);
-                          }
-                        }}
-                      >
-                        + {p.label}
-                      </button>
-                    ))}
-                  </div>
-
                   <div className="form-grid">
                     <div className="field">
                       <label>{t("rules.nameLabel")}</label>
@@ -992,6 +1041,10 @@ export default function App() {
                         <button type="button" className="btn" onClick={handlePickDir}>
                           <FolderIcon />
                           <span>{t("rules.pickDir")}</span>
+                        </button>
+                        <button type="button" className="btn" onClick={handleOpenProcessPicker}>
+                          <CpuIcon />
+                          <span>{t("rules.pickProcess")}</span>
                         </button>
                       </div>
                     </div>
@@ -2000,6 +2053,110 @@ export default function App() {
           )}
         </div>
       </main>
+
+      {showProcessPicker && (
+        <div
+          className="modal-backdrop"
+          onClick={closeProcessPicker}
+          role="dialog"
+          aria-modal="true"
+          aria-label={t("rules.procPickerTitle")}
+        >
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <div>
+                <h2 className="modal-title">{t("rules.procPickerTitle")}</h2>
+                <p className="modal-subtitle">{t("rules.procPickerSubtitle")}</p>
+              </div>
+              <div className="modal-header-actions">
+                <button
+                  type="button"
+                  className="btn is-sm"
+                  disabled={processPickerLoading}
+                  onClick={() => void refreshProcessList()}
+                >
+                  <RefreshIcon />
+                  <span>{t("rules.procPickerRefresh")}</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn is-sm"
+                  onClick={closeProcessPicker}
+                >
+                  {t("common.close")}
+                </button>
+              </div>
+            </div>
+
+            <div className="modal-toolbar">
+              <div className="search-box modal-search-box">
+                <span className="search-box-icon">
+                  <SearchIcon />
+                </span>
+                <input
+                  className="search-input"
+                  type="text"
+                  autoFocus
+                  value={processSearch}
+                  onChange={(e) => setProcessSearch(e.target.value)}
+                  placeholder={t("rules.procPickerSearch")}
+                />
+              </div>
+            </div>
+
+            {processPickerError && (
+              <div className="inline-hint warn" style={{ margin: "0 18px 10px" }}>
+                {processPickerError}
+              </div>
+            )}
+
+            <div className="process-picker-list">
+              {processPickerLoading ? (
+                <div className="empty-state">{t("rules.procPickerLoading")}</div>
+              ) : filteredProcesses.length === 0 ? (
+                <div className="empty-state">{t("rules.procPickerEmpty")}</div>
+              ) : (
+                filteredProcesses.map((proc) => {
+                  const trimmedSearch = processSearch.trim();
+                  const isNumericSearch = /^\d+$/.test(trimmedSearch);
+                  const matchedPid = isNumericSearch
+                    ? proc.pids?.find((id) => String(id).includes(trimmedSearch))
+                    : undefined;
+                  const displayPid = matchedPid ?? proc.pid;
+                  return (
+                    <button
+                      key={proc.exe_path}
+                      type="button"
+                      className="process-picker-item"
+                      onClick={() => handleSelectProcess(proc)}
+                    >
+                      <RuleAppIcon
+                        matchMode="executable_path"
+                        pattern={proc.exe_path}
+                        iconTone="info"
+                      />
+                      <div className="process-picker-main">
+                        <div className="process-picker-head">
+                          <span className="process-picker-name">{proc.name}</span>
+                          <span className="badge neutral mono">PID {displayPid}</span>
+                          {proc.instance_count > 1 && (
+                            <span className="badge info">
+                              {t("rules.procPickerInstances", { count: proc.instance_count })}
+                            </span>
+                          )}
+                        </div>
+                        <div className="process-picker-path mono" title={proc.exe_path}>
+                          {proc.exe_path}
+                        </div>
+                      </div>
+                    </button>
+                  );
+                })
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

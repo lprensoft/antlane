@@ -133,6 +133,9 @@ impl RequestHandler for AntlaneEngine {
                         message: e.to_string(),
                     },
                 },
+                IpcRequest::ListRunningProcesses => IpcResponse::RunningProcesses {
+                    items: self.list_running_processes().await,
+                },
             }
         })
     }

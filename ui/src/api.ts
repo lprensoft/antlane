@@ -8,6 +8,7 @@ import type {
   ProxyHealthStatus,
   ProxyServerConfig,
   ResolvedTheme,
+  RunningProcessInfo,
   ThemeMode,
   WindowsServiceState,
 } from "./types";
@@ -30,8 +31,8 @@ export const api = {
   pickExecutable: () => invoke<string | null>("pick_executable"),
   pickDirectory: () => invoke<string | null>("pick_directory"),
   getExeIcon: (path: string) => invoke<string | null>("get_exe_icon", { path }),
-  resolvePresetExecutable: (preset: string) =>
-    invoke<string | null>("resolve_preset_executable", { preset }),
+  listRunningProcesses: () =>
+    invoke<RunningProcessInfo[]>("list_running_processes"),
   startDaemonElevated: () => invoke<void>("start_daemon_elevated"),
   getWindowsServiceState: () =>
     invoke<WindowsServiceState>("get_windows_service_state"),

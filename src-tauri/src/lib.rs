@@ -1,18 +1,18 @@
 mod autostart;
 mod exe_icon;
 mod ipc_client;
+mod process_picker;
 mod service_bootstrap;
 mod single_instance;
 mod tray;
 
 use antlane_common::{
     AppRule, ConnectionEvent, EngineStatus, IpcRequest, IpcResponse, ProxyHealthStatus,
-    ProxyServerConfig,
+    ProxyServerConfig, RunningProcessInfo,
 };
 use service_bootstrap::{
     BackendStartupStatus, ElevatedServiceAction, ServiceBootstrapState, WindowsServiceState,
 };
-use std::path::PathBuf;
 use tauri::Manager;
 use uuid::Uuid;
 
@@ -173,51 +173,18 @@ async fn get_exe_icon(path: String) -> Result<Option<String>, String> {
 }
 
 #[tauri::command]
-fn resolve_preset_executable(preset: String) -> Option<String> {
-    let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
-    let program_files = std::env::var_os("ProgramFiles").map(PathBuf::from);
-    let program_files_x86 = std::env::var_os("ProgramFiles(x86)").map(PathBuf::from);
-    let system_root = std::env::var_os("SystemRoot")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    match preset.as_str() {
-        "Cursor" => {
-            if let Some(d) = &local_app_data {
-                candidates.push(d.join("Programs").join("cursor").join("Cursor.exe"));
-            }
-            if let Some(d) = &program_files {
-                candidates.push(d.join("cursor").join("Cursor.exe"));
-            }
-        }
-        "Claude" => {
-            if let Some(d) = &local_app_data {
-                candidates.push(d.join("AnthropicClaude").join("claude.exe"));
-                candidates.push(d.join("Programs").join("claude").join("Claude.exe"));
-            }
-        }
-        "VS Code" => {
-            if let Some(d) = &local_app_data {
-                candidates.push(d.join("Programs").join("Microsoft VS Code").join("Code.exe"));
-            }
-            if let Some(d) = &program_files {
-                candidates.push(d.join("Microsoft VS Code").join("Code.exe"));
-            }
-            if let Some(d) = &program_files_x86 {
-                candidates.push(d.join("Microsoft VS Code").join("Code.exe"));
-            }
-        }
-        "Curl" => {
-            candidates.push(system_root.join("System32").join("curl.exe"));
-        }
-        _ => {}
+async fn list_running_processes() -> Result<Vec<RunningProcessInfo>, String> {
+    if let Ok(Ok(IpcResponse::RunningProcesses { items })) = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        ipc_client::request(IpcRequest::ListRunningProcesses),
+    )
+    .await
+    {
+        return Ok(items);
     }
-
-    candidates
-        .into_iter()
-        .find(|p| p.is_file())
-        .map(|p| p.to_string_lossy().into_owned())
+    tokio::task::spawn_blocking(process_picker::list_running_processes_local)
+        .await
+        .map_err(map_err)
 }
 
 #[tauri::command]
@@ -324,7 +291,7 @@ pub fn run() {
             pick_executable,
             pick_directory,
             get_exe_icon,
-            resolve_preset_executable,
+            list_running_processes,
             start_daemon_elevated,
             get_windows_service_state,
             install_service_elevated,

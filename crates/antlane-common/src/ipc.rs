@@ -64,6 +64,16 @@ pub struct WfpFilterRecord {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunningProcessInfo {
+    pub pid: u32,
+    #[serde(default)]
+    pub pids: Vec<u32>,
+    pub name: String,
+    pub exe_path: String,
+    pub instance_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EngineStatus {
     pub service_running: bool,
     pub engine_enabled: bool,
@@ -94,6 +104,7 @@ pub enum IpcRequest {
     SaveRule { rule: AppRule },
     DeleteRule { rule_id: Uuid },
     EmergencyUnlock,
+    ListRunningProcesses,
     Shutdown,
     Ping,
 }
@@ -106,5 +117,6 @@ pub enum IpcResponse {
     Status { data: EngineStatus },
     Events { items: Vec<ConnectionEvent> },
     ProxyTested { result: ProxyHealthStatus },
+    RunningProcesses { items: Vec<RunningProcessInfo> },
     Error { message: String },
 }

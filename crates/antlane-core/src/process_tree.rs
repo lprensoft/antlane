@@ -1,4 +1,4 @@
-use antlane_common::{AppConfig, AppRule, MatchMode};
+use antlane_common::{AppConfig, AppRule, MatchMode, RunningProcessInfo};
 use dashmap::DashMap;
 use std::collections::HashMap;
 use std::ffi::{c_void, CString};
@@ -8,7 +8,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tracing::{debug, warn};
 use uuid::Uuid;
-use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_INSUFFICIENT_BUFFER, FILETIME, HANDLE, INVALID_HANDLE_VALUE,
+};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
@@ -647,6 +649,140 @@ pub fn query_live_process(pid: u32) -> Option<ProcessRecord> {
     }
 }
 
+fn is_windows_system_exe(path: &str) -> bool {
+    let norm = crate::wfp::normalize_win_path(Path::new(path));
+    if let Some((_, rest)) = norm.split_once(':') {
+        if rest == "\\windows" || rest.starts_with("\\windows\\") {
+            return true;
+        }
+    }
+    if let Some(sr) = std::env::var_os("SystemRoot") {
+        let sr_norm = crate::wfp::normalize_win_path(Path::new(&sr));
+        if !sr_norm.is_empty() && (norm == sr_norm || norm.starts_with(&format!("{sr_norm}\\"))) {
+            return true;
+        }
+    }
+    false
+}
+
+fn strip_verbatim_prefix(path: &str) -> String {
+    if let Some(rest) = path
+        .strip_prefix("\\\\?\\UNC\\")
+        .or_else(|| path.strip_prefix("\\\\?\\unc\\"))
+    {
+        format!("\\\\{rest}")
+    } else if let Some(rest) = path.strip_prefix("\\\\?\\") {
+        rest.to_string()
+    } else {
+        path.to_string()
+    }
+}
+
+fn query_full_image_name(handle: HANDLE) -> Option<String> {
+    let mut stack_buf = [0u16; 1024];
+    let mut size = stack_buf.len() as u32;
+    let ok = unsafe { QueryFullProcessImageNameW(handle, 0, stack_buf.as_mut_ptr(), &mut size) };
+    if ok != 0 && size > 0 {
+        let raw = String::from_utf16_lossy(&stack_buf[..size as usize]);
+        return Some(strip_verbatim_prefix(&raw));
+    }
+    if unsafe { GetLastError() } == ERROR_INSUFFICIENT_BUFFER {
+        let mut heap_buf = vec![0u16; 32768];
+        let mut heap_size = heap_buf.len() as u32;
+        let ok2 =
+            unsafe { QueryFullProcessImageNameW(handle, 0, heap_buf.as_mut_ptr(), &mut heap_size) };
+        if ok2 != 0 && heap_size > 0 {
+            let raw = String::from_utf16_lossy(&heap_buf[..heap_size as usize]);
+            return Some(strip_verbatim_prefix(&raw));
+        }
+    }
+    None
+}
+
+pub fn list_running_processes() -> Vec<RunningProcessInfo> {
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+        return Vec::new();
+    }
+
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+    let mut by_exe: HashMap<String, RunningProcessInfo> = HashMap::new();
+
+    unsafe {
+        if Process32FirstW(snap, &mut entry) != 0 {
+            loop {
+                let pid = entry.th32ProcessID;
+                if pid > 4 {
+                    let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+                    if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+                        let image_opt = query_full_image_name(handle);
+                        CloseHandle(handle);
+
+                        if let Some(exe_path) = image_opt {
+                            let path_obj = Path::new(&exe_path);
+                            if !exe_path.is_empty()
+                                && crate::wfp::is_absolute_win_path(path_obj)
+                                && !crate::wfp::has_parent_traversal(path_obj)
+                            {
+                                let key = crate::wfp::normalize_win_path(path_obj);
+                                let name = path_obj
+                                    .file_name()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                if !name.is_empty() {
+                                    by_exe
+                                        .entry(key)
+                                        .and_modify(|info| {
+                                            info.pids.push(pid);
+                                        })
+                                        .or_insert_with(|| RunningProcessInfo {
+                                            pid,
+                                            pids: vec![pid],
+                                            name,
+                                            exe_path,
+                                            instance_count: 1,
+                                        });
+                                }
+                            }
+                        }
+                    }
+                }
+                if Process32NextW(snap, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snap);
+    }
+
+    let mut items: Vec<RunningProcessInfo> = by_exe
+        .into_values()
+        .filter(|info| !crate::wfp::is_protected_executable(Path::new(&info.exe_path)))
+        .map(|mut info| {
+            info.pids.sort_unstable();
+            info.pids.dedup();
+            info.pid = info.pids[0];
+            info.instance_count = info.pids.len();
+            info
+        })
+        .collect();
+    items.sort_by(|a, b| {
+        let a_sys = is_windows_system_exe(&a.exe_path);
+        let b_sys = is_windows_system_exe(&b.exe_path);
+        a_sys
+            .cmp(&b_sys)
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+            .then_with(|| {
+                a.exe_path
+                    .to_ascii_lowercase()
+                    .cmp(&b.exe_path.to_ascii_lowercase())
+            })
+    });
+    items
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -828,5 +964,21 @@ mod tests {
             .resolve_record(rec)
             .expect("rule update must invalidate negative cache");
         assert_eq!(resolved.rule.id, curl_rule_id);
+    }
+
+    #[test]
+    fn list_running_processes_returns_unique_absolute_paths_without_protected_exes() {
+        let items = list_running_processes();
+        let mut seen = std::collections::HashSet::new();
+        for item in &items {
+            let p = Path::new(&item.exe_path);
+            assert!(crate::wfp::is_absolute_win_path(p));
+            assert!(!crate::wfp::has_parent_traversal(p));
+            assert!(!crate::wfp::is_protected_executable(p));
+            assert!(!item.pids.is_empty());
+            assert_eq!(item.pids.len(), item.instance_count);
+            assert_eq!(item.pids[0], item.pid);
+            assert!(seen.insert(crate::wfp::normalize_win_path(p)));
+        }
     }
 }

@@ -6,7 +6,7 @@ use crate::wfp::{write_wfp_audit_manifest, WfpManager};
 use crate::windivert_ffi::WinDivertApi;
 use antlane_common::{
     AppConfig, AppRule, ConnectionEvent, DiagnosticsSnapshot, EngineStatus, MatchMode,
-    ProxyHealthStatus, ProxyServerConfig, RuleAction, WfpFilterRecord,
+    ProxyHealthStatus, ProxyServerConfig, RuleAction, RunningProcessInfo, WfpFilterRecord,
 };
 use anyhow::{anyhow, Result};
 use std::collections::{HashMap, VecDeque};
@@ -453,6 +453,12 @@ impl AntlaneEngine {
 
     pub fn clear_events(&self) {
         self.events.clear();
+    }
+
+    pub async fn list_running_processes(&self) -> Vec<RunningProcessInfo> {
+        tokio::task::spawn_blocking(crate::process_tree::list_running_processes)
+            .await
+            .unwrap_or_default()
     }
 
     pub async fn set_engine_enabled(&self, enabled: bool) -> Result<()> {

@@ -69,6 +69,14 @@ export interface WfpFilterRecord {
   legacy: boolean;
 }
 
+export interface RunningProcessInfo {
+  pid: number;
+  pids?: number[];
+  name: string;
+  exe_path: string;
+  instance_count: number;
+}
+
 export interface EngineStatus {
   service_running: boolean;
   engine_enabled: boolean;
