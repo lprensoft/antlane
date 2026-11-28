@@ -35,6 +35,7 @@
   --table-header-sep: rgba(255, 255, 255, 0.09);
   --scrollbar-thumb: rgba(255, 255, 255, 0.14);
   --scrollbar-thumb-hover: rgba(255, 255, 255, 0.24);
+  --target-host: #e89c55;
 }
 
 [data-theme="light"] {
@@ -73,6 +74,7 @@
   --table-header-sep: rgba(15, 23, 19, 0.1);
   --scrollbar-thumb: rgba(0, 0, 0, 0.16);
   --scrollbar-thumb-hover: rgba(0, 0, 0, 0.28);
+  --target-host: #b45309;
 }
 
 * {
@@ -109,7 +111,10 @@ textarea,
 .row-desc .mono,
 .diag-strip,
 .wfp-filter-main,
-.table-card tbody td:not(.empty-state) {
+.table-card tbody td:not(.empty-state),
+.conn-log-target,
+.conn-log-app,
+.conn-detail-value {
   -webkit-user-select: text;
   user-select: text;
 }
@@ -383,15 +388,12 @@ textarea,
   color: var(--muted);
 }
 
-/* Right Inset Functional Workspace */
+/* Right Functional Workspace */
 .workspace {
   flex: 1;
   min-width: 0;
-  margin-top: 6px;
   background: var(--pane-bg);
-  border-top: 1px solid var(--border);
   border-left: 1px solid var(--border);
-  border-top-left-radius: 12px;
   overflow-y: auto;
 }
 
@@ -987,7 +989,9 @@ select option {
 .switch:focus-visible,
 .filter-pill:focus-visible,
 .rule-icon-btn:focus-visible,
-.process-picker-item:focus-visible {
+.process-picker-item:focus-visible,
+.conn-info-btn:focus-visible,
+.conn-match-select:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
@@ -1080,6 +1084,318 @@ select option {
   border-radius: 11px;
   box-shadow: var(--shadow-card);
   overflow-x: auto;
+}
+
+/* Compact Single-Line Connection Logs */
+.conn-search-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  min-width: 240px;
+  max-width: 460px;
+}
+
+.conn-search-group .search-box {
+  max-width: none;
+  min-width: 0;
+}
+
+.conn-match-wrap {
+  flex-shrink: 0;
+}
+
+.conn-match-select {
+  appearance: none;
+  height: 33px;
+  padding: 0 28px 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--card-bg);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  outline: none;
+  cursor: pointer;
+}
+
+.conn-match-select:hover,
+.conn-match-select:focus {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.conn-toolbar-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.conn-recording-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 33px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--card-bg);
+}
+
+.conn-recording-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.conn-log-card {
+  background: var(--card-bg);
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  box-shadow: var(--shadow-card);
+  overflow: hidden;
+}
+
+.conn-log-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.conn-log-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 36px;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--divider);
+  transition: background-color 0.1s ease;
+}
+
+.conn-log-row:last-child {
+  border-bottom: none;
+}
+
+.conn-log-row:hover {
+  background: var(--card-hover);
+}
+
+.conn-log-time {
+  min-width: 58px;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.conn-proto-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 34px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1.4;
+  flex-shrink: 0;
+}
+
+.conn-proto-pill.is-tcp {
+  background: var(--info-soft);
+  color: var(--info);
+}
+
+.conn-proto-pill.is-udp {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+.conn-proto-pill.is-other {
+  background: var(--icon-badge-bg);
+  color: var(--text-secondary);
+}
+
+.conn-log-app {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 200px;
+  flex: 0 1 auto;
+}
+
+.conn-app-icon {
+  width: 18px;
+  height: 18px;
+  border-radius: 4px;
+  background: var(--icon-badge-bg);
+  border: 1px solid var(--border);
+  display: inline-grid;
+  place-items: center;
+  flex-shrink: 0;
+  overflow: hidden;
+  color: var(--muted);
+}
+
+.conn-app-icon-img {
+  width: 14px;
+  height: 14px;
+  object-fit: contain;
+  display: block;
+}
+
+.conn-app-primary {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+  min-width: 0;
+  flex-shrink: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.conn-app-sep {
+  color: var(--muted);
+  font-size: 11.5px;
+  flex-shrink: 0;
+}
+
+.conn-app-child {
+  font-size: 12px;
+  color: var(--muted);
+  min-width: 0;
+  flex-shrink: 2;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.conn-log-arrow {
+  color: var(--muted);
+  font-size: 11px;
+  flex-shrink: 0;
+}
+
+.conn-log-target {
+  flex: 1;
+  min-width: 110px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow: hidden;
+}
+
+.conn-target-host {
+  color: var(--target-host);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.conn-target-host.is-ip {
+  color: var(--text-secondary);
+}
+
+.conn-repeat-badge {
+  padding: 0 5px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  line-height: 1.5;
+  background: var(--icon-badge-bg);
+  border: 1px solid var(--border);
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+
+.conn-log-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  margin-left: 6px;
+}
+
+.conn-decision-pill {
+  padding: 1px 7px;
+  font-size: 10.5px;
+  border-radius: 5px;
+}
+
+.conn-rule-pill {
+  max-width: 118px;
+  padding: 1px 7px;
+  border-radius: 5px;
+  font-size: 10.5px;
+  font-weight: 500;
+  background: var(--icon-badge-bg);
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.conn-info-btn {
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.conn-info-btn:hover {
+  background: var(--icon-badge-bg);
+  color: var(--text);
+}
+
+.conn-info-btn.has-warn {
+  color: var(--warn);
+}
+
+.conn-info-btn.has-note {
+  color: var(--danger);
+}
+
+/* Connection Detail Modal Grid */
+.conn-detail-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.conn-detail-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.conn-detail-row {
+  display: grid;
+  grid-template-columns: 96px 1fr;
+  align-items: start;
+  gap: 12px;
+  font-size: 12.5px;
+}
+
+.conn-detail-label {
+  color: var(--muted);
+  font-weight: 500;
+}
+
+.conn-detail-value {
+  min-width: 0;
+  color: var(--text);
+  overflow-wrap: anywhere;
 }
 
 table {
@@ -1787,6 +2103,14 @@ tbody tr:hover td {
 @media (max-width: 960px) {
   .workspace-inner {
     padding: 20px 20px 32px;
+  }
+
+  .conn-log-app {
+    max-width: 150px;
+  }
+
+  .conn-rule-pill {
+    max-width: 84px;
   }
 
   .form-grid {

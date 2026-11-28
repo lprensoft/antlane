@@ -3,7 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { api } from "./api";
 import { ChangelogMarkdown } from "./components/ChangelogMarkdown";
 import { SettingGroup, SettingRow, ToggleSwitch } from "./components/Controls";
-import { RuleAppIcon } from "./components/RuleAppIcon";
+import { CompactProcessIcon, RuleAppIcon } from "./components/RuleAppIcon";
 import {
   ActivityIcon,
   AlertIcon,
@@ -15,6 +15,7 @@ import {
   FileIcon,
   FolderIcon,
   GlobeIcon,
+  InfoIcon,
   MonitorIcon,
   MoonIcon,
   PlusIcon,
@@ -76,6 +77,21 @@ function formatBytesMb(bytes: number): string {
 
 type NavPage = "rules" | "proxies" | "connections" | "settings";
 type DecisionFilter = "all" | "proxy" | "block" | "direct";
+type SearchMatchMode = "include" | "exclude";
+
+interface CompactConnectionRow {
+  event: ConnectionEvent;
+  count: number;
+}
+
+function formatLogTime(timestampMs: number, locale: Locale): string {
+  return new Date(timestampMs).toLocaleTimeString(locale, {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hourCycle: "h23",
+  });
+}
 
 interface DecisionMeta {
   labelKey: TranslationKey;
@@ -247,12 +263,12 @@ export default function App() {
   const startupUpdateTimerRef = useRef<number | null>(null);
   const updateRunningRef = useRef(false);
   const pendingRuleIdsRef = useRef<Set<string>>(new Set());
+  const lastEventIdRef = useRef(0);
 
   const [status, setStatus] = useState<EngineStatus | null>(null);
   const [serviceOffline, setServiceOffline] = useState(false);
   const [startupState, setStartupState] = useState<BackendStartupStatus | null>(null);
   const [events, setEvents] = useState<ConnectionEvent[]>([]);
-  const [lastEventId, setLastEventId] = useState(0);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [lastUpdateError, setLastUpdateError] = useState<string | null>(null);
   const [appVersion, setAppVersion] = useState<string>("");
@@ -292,7 +308,10 @@ export default function App() {
 
   // Connections filter state
   const [eventSearch, setEventSearch] = useState("");
+  const [eventMatchMode, setEventMatchMode] = useState<SearchMatchMode>("include");
   const [decisionFilter, setDecisionFilter] = useState<DecisionFilter>("all");
+  const [recordingLogs, setRecordingLogs] = useState(true);
+  const [selectedLogRow, setSelectedLogRow] = useState<CompactConnectionRow | null>(null);
   const [pendingRuleOps, setPendingRuleOps] = useState<Record<string, boolean>>({});
   const [showWfpDetails, setShowWfpDetails] = useState(false);
 
@@ -370,7 +389,7 @@ export default function App() {
       if (wasOfflineRef.current) {
         wasOfflineRef.current = false;
         setErrorMsg(null);
-        setLastEventId(0);
+        lastEventIdRef.current = 0;
       }
       setStartupState((prev) =>
         prev?.phase === "running"
@@ -445,11 +464,14 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (serviceOffline) return;
+    if (serviceOffline || !recordingLogs) return;
     let active = true;
+    let inFlight = false;
     const poll = async () => {
+      if (!active || inFlight) return;
+      inFlight = true;
       try {
-        const items = await api.getRecentEvents(lastEventId, 200);
+        const items = await api.getRecentEvents(lastEventIdRef.current, 200);
         if (active && items.length > 0) {
           setEvents((prev) => {
             if (prev.length === 0) return items.slice(-400);
@@ -464,18 +486,34 @@ export default function App() {
             }
             return [...prev, ...items].slice(-400);
           });
-          setLastEventId(items[items.length - 1].id);
+          lastEventIdRef.current = items[items.length - 1].id;
         }
       } catch {
         // ignore transient errors
+      } finally {
+        inFlight = false;
       }
     };
-    const tmr = setInterval(poll, 1000);
+    void poll();
+    const tmr = setInterval(() => {
+      void poll();
+    }, 1000);
     return () => {
       active = false;
       clearInterval(tmr);
     };
-  }, [serviceOffline, lastEventId]);
+  }, [serviceOffline, recordingLogs]);
+
+  useEffect(() => {
+    if (!selectedLogRow) return;
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") {
+        setSelectedLogRow(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [selectedLogRow]);
 
   useEffect(() => {
     if (!showProcessPicker) return;
@@ -638,6 +676,16 @@ export default function App() {
     return map;
   }, [status]);
 
+  const ruleExePathByName = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const r of status?.config.rules ?? []) {
+      if (r.match_mode === "executable_path" && !map.has(r.name)) {
+        map.set(r.name, r.pattern);
+      }
+    }
+    return map;
+  }, [status]);
+
   const filteredEvents = useMemo(() => {
     const q = eventSearch.trim().toLowerCase();
     return [...events].reverse().filter((ev) => {
@@ -653,19 +701,50 @@ export default function App() {
       const noteMatch = rawNote
         ? rawNote.toLowerCase().includes(q) || localizedNote.toLowerCase().includes(q)
         : false;
-      return (
+      const matched =
         ev.process_name.toLowerCase().includes(q) ||
+        ev.process_path.toLowerCase().includes(q) ||
+        String(ev.pid).includes(q) ||
         (ev.root_process_name?.toLowerCase().includes(q) ?? false) ||
-        (ev.domain_sni?.toLowerCase().includes(q) ?? false) ||
-        ev.dst_ip.toLowerCase().includes(q) ||
+        (ev.domain_sni
+          ? `${ev.domain_sni}:${ev.dst_port}`.toLowerCase().includes(q)
+          : false) ||
+        `${ev.dst_ip}:${ev.dst_port}`.toLowerCase().includes(q) ||
+        ev.protocol.toLowerCase().includes(q) ||
         (ev.rule_name?.toLowerCase().includes(q) ?? false) ||
         dec.includes(q) ||
         dec.replace(/_/g, " ").includes(q) ||
         decisionLabel.includes(q) ||
-        noteMatch
-      );
+        noteMatch;
+      return eventMatchMode === "include" ? matched : !matched;
     });
-  }, [events, eventSearch, decisionFilter, t]);
+  }, [events, eventSearch, eventMatchMode, decisionFilter, t]);
+
+  const compactEvents = useMemo(() => {
+    const rows: CompactConnectionRow[] = [];
+    let prevKey = "";
+    for (const ev of filteredEvents) {
+      const key = [
+        ev.process_name,
+        ev.process_path,
+        ev.root_process_name ?? "",
+        ev.protocol,
+        ev.domain_sni ?? "",
+        ev.dst_ip,
+        ev.dst_port,
+        ev.decision,
+        ev.rule_name ?? "",
+        ev.error ?? "",
+      ].join("\0");
+      if (rows.length > 0 && key === prevKey) {
+        rows[rows.length - 1].count += 1;
+      } else {
+        rows.push({ event: ev, count: 1 });
+        prevKey = key;
+      }
+    }
+    return rows;
+  }, [filteredEvents]);
 
   const handleToggleEngine = async () => {
     if (!status) return;
@@ -1132,7 +1211,6 @@ export default function App() {
                   <ActivityIcon />
                 </span>
                 <span className="nav-item-label">{t("sidebar.navConnections")}</span>
-                <span className="nav-count">{events.length}</span>
               </button>
             </div>
           </div>
@@ -1969,6 +2047,7 @@ export default function App() {
                       try {
                         await api.clearEvents();
                         setEvents([]);
+                        setSelectedLogRow(null);
                       } catch (err) {
                         setErrorMsg(String(err));
                       }
@@ -2001,112 +2080,194 @@ export default function App() {
               )}
 
               <div className="toolbar">
-                <div className="search-box">
-                  <span className="search-box-icon">
-                    <SearchIcon />
-                  </span>
-                  <input
-                    className="search-input"
-                    type="text"
-                    value={eventSearch}
-                    onChange={(e) => setEventSearch(e.target.value)}
-                    placeholder={t("conn.searchPlaceholder")}
-                  />
+                <div className="conn-search-group">
+                  <div className="select-wrap conn-match-wrap">
+                    <select
+                      className="conn-match-select"
+                      aria-label={t("conn.matchModeAria")}
+                      value={eventMatchMode}
+                      onChange={(e) => setEventMatchMode(e.target.value as SearchMatchMode)}
+                    >
+                      <option value="include">{t("conn.matchInclude")}</option>
+                      <option value="exclude">{t("conn.matchExclude")}</option>
+                    </select>
+                    <span className="select-chevron">
+                      <ChevronDownIcon width={14} height={14} />
+                    </span>
+                  </div>
+                  <div className="search-box">
+                    <span className="search-box-icon">
+                      <SearchIcon />
+                    </span>
+                    <input
+                      className="search-input"
+                      type="text"
+                      value={eventSearch}
+                      onChange={(e) => setEventSearch(e.target.value)}
+                      placeholder={t("conn.searchPlaceholder")}
+                    />
+                  </div>
                 </div>
 
-                <div className="filter-pills" role="group" aria-label={t("conn.filterAria")}>
-                  {(
-                    [
-                      ["all", t("conn.filterAll")],
-                      ["proxy", t("conn.filterProxy")],
-                      ["block", t("conn.filterBlock")],
-                      ["direct", t("conn.filterDirect")],
-                    ] as [DecisionFilter, string][]
-                  ).map(([val, label]) => (
-                    <button
-                      key={val}
-                      type="button"
-                      className={`filter-pill ${decisionFilter === val ? "active" : ""}`}
-                      onClick={() => setDecisionFilter(val)}
-                    >
-                      {label}
-                    </button>
-                  ))}
+                <div className="conn-toolbar-right">
+                  <div className="filter-pills" role="group" aria-label={t("conn.filterAria")}>
+                    {(
+                      [
+                        ["all", t("conn.filterAll")],
+                        ["proxy", t("conn.filterProxy")],
+                        ["block", t("conn.filterBlock")],
+                        ["direct", t("conn.filterDirect")],
+                      ] as [DecisionFilter, string][]
+                    ).map(([val, label]) => (
+                      <button
+                        key={val}
+                        type="button"
+                        className={`filter-pill ${decisionFilter === val ? "active" : ""}`}
+                        onClick={() => setDecisionFilter(val)}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="conn-recording-toggle">
+                    <span className={`status-dot ${recordingLogs ? "ok" : "warn"}`} />
+                    <span className="conn-recording-label">
+                      {recordingLogs ? t("conn.recording") : t("conn.paused")}
+                    </span>
+                    <ToggleSwitch
+                      size="sm"
+                      checked={recordingLogs}
+                      onChange={setRecordingLogs}
+                      ariaLabel={t("conn.recordingAria")}
+                    />
+                  </div>
                 </div>
               </div>
 
-              <div className="table-card">
-                <table>
-                  <thead>
-                    <tr>
-                      <th>{t("conn.colTime")}</th>
-                      <th>{t("conn.colProcess")}</th>
-                      <th>{t("conn.colTarget")}</th>
-                      <th>{t("conn.colProto")}</th>
-                      <th>{t("conn.colDecision")}</th>
-                      <th>{t("conn.colRule")}</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {filteredEvents.length === 0 ? (
-                      <tr>
-                        <td colSpan={6} className="empty-state">
-                          {t("conn.emptyText")}
-                        </td>
-                      </tr>
-                    ) : (
-                      filteredEvents.map((ev) => {
-                        const decision = resolveDecisionDisplay(ev.decision, t);
-                        const rawError = ev.error?.trim() ?? "";
-                        const note = rawError ? formatEventNote(rawError, t) : null;
-                        return (
-                          <tr key={ev.id}>
-                            <td className="mono muted">
-                              {new Date(ev.timestamp_ms).toLocaleTimeString(locale)}
-                            </td>
-                            <td>
-                              <span className="mono">{ev.process_name}</span>{" "}
-                              <span className="muted">({ev.pid})</span>
-                              {ev.root_process_name && (
-                                <div className="muted" style={{ fontSize: 11 }}>
-                                  {t("conn.inheritedFrom", { root: ev.root_process_name })}
-                                </div>
-                              )}
-                            </td>
-                            <td className="mono">
-                              {ev.domain_sni ? (
-                                <>
-                                  <strong>{ev.domain_sni}</strong>:{ev.dst_port}{" "}
-                                  <span className="muted">({ev.dst_ip})</span>
-                                </>
-                              ) : (
-                                `${ev.dst_ip}:${ev.dst_port}`
-                              )}
-                              {note && (
-                                <div
-                                  className={`conn-note ${decision.noteTone === "warn" ? "text-warn" : "text-danger"}`}
-                                  title={note !== rawError ? rawError : undefined}
-                                >
-                                  {note}
-                                </div>
-                              )}
-                            </td>
-                            <td className="mono">{ev.protocol}</td>
-                            <td>
-                              <span
-                                className={`badge decision-badge ${decision.badgeClass}`}
-                                title={decision.tooltip}
-                              >
-                                {decision.label}
+              <div className="conn-log-card">
+                {compactEvents.length === 0 ? (
+                  <div className="empty-state">{t("conn.emptyText")}</div>
+                ) : (
+                  <div className="conn-log-list" role="list">
+                    {compactEvents.map((row) => {
+                      const ev = row.event;
+                      const decision = resolveDecisionDisplay(ev.decision, t);
+                      const rawError = ev.error?.trim() ?? "";
+                      const note = rawError ? formatEventNote(rawError, t) : null;
+                      const protoUpper = ev.protocol.toUpperCase();
+                      const protoClass =
+                        protoUpper === "TCP"
+                          ? "is-tcp"
+                          : protoUpper === "UDP"
+                            ? "is-udp"
+                            : "is-other";
+                      const hasDistinctRoot = Boolean(
+                        ev.root_process_name &&
+                          ev.root_process_name.toLowerCase() !==
+                            ev.process_name.toLowerCase(),
+                      );
+                      const iconExePath =
+                        (hasDistinctRoot && ev.rule_name
+                          ? ruleExePathByName.get(ev.rule_name)
+                          : undefined) ?? ev.process_path;
+                      const targetDisplay = ev.domain_sni
+                        ? `${ev.domain_sni}:${ev.dst_port}`
+                        : `${ev.dst_ip}:${ev.dst_port}`;
+                      const targetTitle = ev.domain_sni
+                        ? `${ev.domain_sni}:${ev.dst_port} (${ev.dst_ip})`
+                        : `${ev.dst_ip}:${ev.dst_port}`;
+                      const processTitle = hasDistinctRoot
+                        ? `${ev.root_process_name} · ${ev.process_name} (PID ${ev.pid})\n${ev.process_path}`
+                        : `${ev.process_name} (PID ${ev.pid})\n${ev.process_path}`;
+
+                      return (
+                        <div
+                          key={ev.id}
+                          role="listitem"
+                          className="conn-log-row"
+                          onDoubleClick={(e) => {
+                            if (
+                              (e.target as HTMLElement).closest(
+                                "button, .conn-log-target, .conn-log-app",
+                              ) ||
+                              Boolean(window.getSelection()?.toString().trim())
+                            ) {
+                              return;
+                            }
+                            setSelectedLogRow(row);
+                          }}
+                        >
+                          <span className="conn-log-time mono">
+                            {formatLogTime(ev.timestamp_ms, locale)}
+                          </span>
+                          <span className={`conn-proto-pill mono ${protoClass}`}>
+                            {protoUpper}
+                          </span>
+                          <span className="conn-log-app" title={processTitle}>
+                            <CompactProcessIcon exePath={iconExePath} />
+                            {hasDistinctRoot ? (
+                              <>
+                                <span className="conn-app-primary">
+                                  {ev.root_process_name}
+                                </span>
+                                <span className="conn-app-sep">·</span>
+                                <span className="conn-app-child">{ev.process_name}</span>
+                              </>
+                            ) : (
+                              <span className="conn-app-primary">{ev.process_name}</span>
+                            )}
+                          </span>
+                          <span className="conn-log-arrow" aria-hidden="true">
+                            →
+                          </span>
+                          <span className="conn-log-target mono" title={targetTitle}>
+                            <span
+                              className={`conn-target-host ${ev.domain_sni ? "" : "is-ip"}`}
+                            >
+                              {targetDisplay}
+                            </span>
+                            {row.count > 1 && (
+                              <span className="conn-repeat-badge mono">×{row.count}</span>
+                            )}
+                          </span>
+                          <span className="conn-log-meta">
+                            <span
+                              className={`badge decision-badge conn-decision-pill ${decision.badgeClass}`}
+                              title={decision.tooltip}
+                            >
+                              {decision.label}
+                            </span>
+                            {ev.rule_name && (
+                              <span className="conn-rule-pill" title={ev.rule_name}>
+                                {ev.rule_name}
                               </span>
-                            </td>
-                            <td className="muted">{ev.rule_name ?? "-"}</td>
-                          </tr>
-                        );
-                      })
-                    )}
-                  </tbody>
-                </table>
+                            )}
+                            <button
+                              type="button"
+                              className={`conn-info-btn ${
+                                note
+                                  ? decision.noteTone === "warn"
+                                    ? "has-warn"
+                                    : "has-note"
+                                  : ""
+                              }`}
+                              title={
+                                note
+                                  ? `${t("conn.detailBtnTitle")}\n${note}`
+                                  : t("conn.detailBtnTitle")
+                              }
+                              aria-label={t("conn.detailBtnTitle")}
+                              onClick={() => setSelectedLogRow(row)}
+                            >
+                              <InfoIcon width={14} height={14} />
+                            </button>
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
             </>
           )}
@@ -2866,6 +3027,142 @@ export default function App() {
           </div>
         </div>
       )}
+      {selectedLogRow && (() => {
+        const ev = selectedLogRow.event;
+        const decision = resolveDecisionDisplay(ev.decision, t);
+        const rawError = ev.error?.trim() ?? "";
+        const note = rawError ? formatEventNote(rawError, t) : null;
+        return (
+          <div
+            className="modal-backdrop"
+            onClick={() => setSelectedLogRow(null)}
+            role="dialog"
+            aria-modal="true"
+            aria-label={t("conn.detailTitle")}
+          >
+            <div className="modal-card is-compact" onClick={(e) => e.stopPropagation()}>
+              <div className="modal-header">
+                <div className="modal-header-lead">
+                  <RuleAppIcon
+                    matchMode="executable_path"
+                    pattern={ev.process_path}
+                    iconTone="info"
+                  />
+                  <div>
+                    <h2 className="modal-title">{t("conn.detailTitle")}</h2>
+                    <p className="modal-subtitle mono">
+                      {ev.process_name} (PID {ev.pid})
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="btn is-sm"
+                  onClick={() => setSelectedLogRow(null)}
+                >
+                  {t("common.close")}
+                </button>
+              </div>
+
+              <div className="modal-body conn-detail-body">
+                <div className="conn-detail-grid">
+                  <div className="conn-detail-row">
+                    <span className="conn-detail-label">{t("conn.detailTime")}</span>
+                    <span className="conn-detail-value mono">
+                      {new Date(ev.timestamp_ms).toLocaleString(locale, {
+                        hourCycle: "h23",
+                      })}
+                    </span>
+                  </div>
+                  <div className="conn-detail-row">
+                    <span className="conn-detail-label">{t("conn.detailProto")}</span>
+                    <span className="conn-detail-value mono">{ev.protocol.toUpperCase()}</span>
+                  </div>
+                  <div className="conn-detail-row">
+                    <span className="conn-detail-label">{t("conn.detailProcess")}</span>
+                    <span className="conn-detail-value mono">
+                      {ev.process_name} (PID {ev.pid})
+                    </span>
+                  </div>
+                  {ev.root_process_name && (
+                    <div className="conn-detail-row">
+                      <span className="conn-detail-label">{t("conn.detailInherited")}</span>
+                      <span className="conn-detail-value mono">{ev.root_process_name}</span>
+                    </div>
+                  )}
+                  <div className="conn-detail-row">
+                    <span className="conn-detail-label">{t("conn.detailPath")}</span>
+                    <span className="conn-detail-value mono">{ev.process_path}</span>
+                  </div>
+                  <div className="conn-detail-row">
+                    <span className="conn-detail-label">{t("conn.detailTarget")}</span>
+                    <span className="conn-detail-value mono">
+                      {ev.domain_sni
+                        ? `${ev.domain_sni}:${ev.dst_port}`
+                        : `${ev.dst_ip}:${ev.dst_port}`}
+                    </span>
+                  </div>
+                  <div className="conn-detail-row">
+                    <span className="conn-detail-label">{t("conn.detailIp")}</span>
+                    <span className="conn-detail-value mono">
+                      {ev.dst_ip}:{ev.dst_port}
+                    </span>
+                  </div>
+                  <div className="conn-detail-row">
+                    <span className="conn-detail-label">{t("conn.detailDecision")}</span>
+                    <div className="conn-detail-value">
+                      <span
+                        className={`badge decision-badge ${decision.badgeClass}`}
+                        title={decision.tooltip}
+                      >
+                        {decision.label}
+                      </span>
+                      {decision.tooltip && (
+                        <div className="muted" style={{ fontSize: 11.5, marginTop: 4 }}>
+                          {decision.tooltip}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                  <div className="conn-detail-row">
+                    <span className="conn-detail-label">{t("conn.detailRule")}</span>
+                    <span className="conn-detail-value">{ev.rule_name ?? "-"}</span>
+                  </div>
+                  {selectedLogRow.count > 1 && (
+                    <div className="conn-detail-row">
+                      <span className="conn-detail-label">{t("conn.detailCount")}</span>
+                      <span className="conn-detail-value mono">×{selectedLogRow.count}</span>
+                    </div>
+                  )}
+                  {note && (
+                    <div className="conn-detail-row">
+                      <span className="conn-detail-label">{t("conn.detailNote")}</span>
+                      <div className="conn-detail-value">
+                        <div
+                          className={
+                            decision.noteTone === "warn" ? "text-warn" : "text-danger"
+                          }
+                          title={note !== rawError ? rawError : undefined}
+                        >
+                          {note}
+                        </div>
+                        {note !== rawError && (
+                          <div
+                            className="muted mono"
+                            style={{ fontSize: 11, marginTop: 3 }}
+                          >
+                            {rawError}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 }

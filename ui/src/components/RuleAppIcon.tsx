@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { api } from "../api";
 import type { MatchMode } from "../types";
 import type { IconTone } from "./Controls";
-import { RulesIcon } from "./Icons";
+import { CpuIcon, RulesIcon } from "./Icons";
 
 interface IconCacheEntry {
   url: string | null;
@@ -77,10 +77,9 @@ interface RuleAppIconProps {
   iconTone: IconTone;
 }
 
-export function RuleAppIcon({ matchMode, pattern, iconTone }: RuleAppIconProps) {
-  const trimmed = pattern.trim();
-  const isExeTarget =
-    matchMode === "executable_path" && trimmed.toLowerCase().endsWith(".exe");
+function useExeIcon(exePath: string | null | undefined, enabled: boolean) {
+  const trimmed = exePath?.trim() ?? "";
+  const isExeTarget = enabled && trimmed.toLowerCase().endsWith(".exe");
   const cacheKey = isExeTarget ? getCacheKey(trimmed) : "";
 
   const [iconUrl, setIconUrl] = useState<string | null>(() => {
@@ -113,7 +112,16 @@ export function RuleAppIcon({ matchMode, pattern, iconTone }: RuleAppIconProps) 
     };
   }, [isExeTarget, cacheKey, trimmed]);
 
-  if (iconUrl && !imgError) {
+  return {
+    iconUrl: iconUrl && !imgError ? iconUrl : null,
+    onError: () => setImgError(true),
+  };
+}
+
+export function RuleAppIcon({ matchMode, pattern, iconTone }: RuleAppIconProps) {
+  const { iconUrl, onError } = useExeIcon(pattern, matchMode === "executable_path");
+
+  if (iconUrl) {
     return (
       <div className="rule-app-icon has-image">
         <img
@@ -121,7 +129,7 @@ export function RuleAppIcon({ matchMode, pattern, iconTone }: RuleAppIconProps) 
           alt=""
           className="rule-app-icon-img"
           draggable={false}
-          onError={() => setImgError(true)}
+          onError={onError}
         />
       </div>
     );
@@ -131,5 +139,29 @@ export function RuleAppIcon({ matchMode, pattern, iconTone }: RuleAppIconProps) 
     <div className={`row-icon tone-${iconTone}`}>
       <RulesIcon />
     </div>
+  );
+}
+
+export function CompactProcessIcon({ exePath }: { exePath?: string | null }) {
+  const { iconUrl, onError } = useExeIcon(exePath, true);
+
+  if (iconUrl) {
+    return (
+      <span className="conn-app-icon has-image">
+        <img
+          src={iconUrl}
+          alt=""
+          className="conn-app-icon-img"
+          draggable={false}
+          onError={onError}
+        />
+      </span>
+    );
+  }
+
+  return (
+    <span className="conn-app-icon is-fallback">
+      <CpuIcon width={12} height={12} />
+    </span>
   );
 }
