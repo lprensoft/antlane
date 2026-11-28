@@ -7,25 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 > **Format Convention / 格式约定**：严格遵循 Keep a Changelog 1.1.0 规范与项目约定（见 `AGENTS.md`）。每个版本章节（`## [version] - YYYY-MM-DD`）均采用「中文在上（`### 中文说明`）、英文在下（`### English`）」的独立分栏排版，避免行内中英混编；版本内仅按顺序使用标准分类 `新增 / 变更 / 弃用 / 移除 / 修复 / 安全`（对应 `Added / Changed / Deprecated / Removed / Fixed / Security`），且禁止使用 `## [` 级标题，以便 GitHub Release 工作流自动提取完整双语发布说明。
 
-## [Unreleased]
+## [0.2.0-alpha.1] - 2026-11-29
 
 ### 中文说明
 
 #### 新增
 
-- **内置 mihomo 内核托管与底层安全打通（阶段一）**：在后台服务 `antlane-service` 中集成 `mihomo.exe` Sidecar 生命周期托管（绑定 Windows Job Object 防止僵尸进程残留、崩溃退避自重启），通过 `127.0.0.1` 随机空闲端口与高熵 `secret` 提供受控管理通道。
-- **防死锁自豁免与内核联动**：将内置及自定义 `mihomo.exe` 纳入 WinDivert 拦截豁免、WFP 自豁免放行与受保护进程列表；内核状态与 WFP 网络锁实时联动，异常离线时维持 Fail-Closed 阻断保护。
-- **内置打包与校验脚本**：新增 `scripts/fetch-mihomo.ps1` 自动拉取并校验 `mihomo.exe` 与 `geoip.metadb`，并同步接入 CI 构建、Release 打包及自动更新白名单。
-- **全新仪表盘与 Mixed 端口默认路由（阶段二）**：新增仪表盘首页，集成服务总开关状态横幅、Mixed 端口快捷启停与默认规则一键切换（直连 / 代理 / 按规则）、内核与 WFP 状态卡片、实时运行时长与统计卡片，以及代理/规则/配置快捷入口。
-- **远程订阅与多配置管理**：新增「订阅配置」页面，支持远程 HTTP/HTTPS Clash 订阅导入与一键刷新、`Subscription-Userinfo` 流量与到期时间解析、`Profile-Update-Interval` 定时后台自动更新、本地 YAML 多配置共存与切换、`mihomo -t` 校验失败自动回滚保留原配置，以及手动节点选择持久化。
-- **策略组切换与节点延迟测速**：在「代理节点」页面新增内置 mihomo 策略组与节点网格视图，支持 `Rule / Global / Direct` 模式秒切、搜索与按延迟/名称排序、单节点与整组并发测速及策略组节点热切换，同时完整保留原有外部 SOCKS5/HTTP 上游代理管理。
-- **按应用固定策略组 / 节点分流（阶段三）**：支持为关联内置内核的应用规则指定专属 mihomo 策略组或具名节点，为每个目标分配独立回环 SOCKS5 监听端口与前置 `IN-NAME` 规则，确保 TCP、UDP 及子进程继承均按对应分流出口转发；切换订阅后若原绑定目标缺失则优雅回退并在列表展示预警徽标。
-- **三层联动 IPv6 防泄漏与快速回退（阶段三）**：在「设置 → 核心引擎与服务」新增 IPv6 泄漏阻断总开关（同步展示于仪表盘「内核与防护」卡片），实时联动 WFP 内核放行状态、WinDivert IPv6 TCP RST 毫秒级回退注入（附带限流 `IPV6_BLOCK` 连接日志）及内置 mihomo 的 `ipv6` / `dns.ipv6` 配置热重载。
+- **内置 mihomo 内核托管与防死锁循环**：在后台服务 `antlane-service` 中集成 `mihomo.exe` 进程托管（绑定作业对象防止僵尸进程残留、崩溃退避自重启），通过独立回环端口与高熵鉴权密钥提供控制接口，并将内置及自定义内核自动纳入 `WinDivert` 拦截豁免、WFP 自豁免放行与受保护进程列表。
+- **内置构建与校验脚本**：新增 `scripts/fetch-mihomo.ps1` 自动下载并校验 `mihomo.exe` 与 `geoip.metadb`，同步接入 CI、Release 打包与自动更新白名单。
+- **全新仪表盘与 Mixed 端口默认路由**：新增仪表盘首页，集成服务总开关状态横幅、`Mixed` 端口快捷启停与默认规则切换（直连 / 代理 / 按规则）、内核与 WFP 防护状态卡片、实时运行时长统计及代理/规则/配置快捷入口。
+- **远程订阅与多配置管理**：新增「订阅配置」页面，支持远程订阅导入与一键刷新、流量与到期信息解析、按更新间隔定时自动刷新、多份本地 YAML 共存与切换、`mihomo -t` 校验失败自动回滚保留原配置，以及手动节点选择持久化。
+- **策略组切换与节点延迟测速**：在「代理节点」页面新增内置策略组与节点网格视图，支持 `Rule / Global / Direct` 模式秒切、搜索与延迟/名称排序、单节点与整组并发测速及热切换，同时完整保留原有外部上游代理管理。
+- **按应用固定策略组或单节点分流**：关联内置内核的应用规则支持固定指定策略组或单个代理节点，通过每目标独立回环 SOCKS5 监听端口与前置 `IN-NAME` 规则统一接管 TCP、UDP 及子进程流量；若切换订阅后原目标失效则平滑回退并在列表展示预警徽标。
+- **三层联动 IPv6 防泄漏开关**：在设置页与仪表盘新增 IPv6 泄漏阻断总开关，实时联动 WFP 内核放行规则、`WinDivert` IPv6 TCP RST 快速回退注入与限流连接日志，以及内核 `ipv6` 与 DNS 解析策略热重载。
 
 #### 变更
 
-- **侧边栏导航重组**：重构左侧导航为「仪表盘」与「配置 / 监控 / 系统」分组结构，并将原「设置」中的本地 YAML 导入整合至多配置管理体系。
-- **升级说明与核心自愈路径**：若从 `v0.1.0` 通过旧版应用内更新器升级至 `0.2.x`，旧版白名单不会首次解压 `mihomo.exe` 与 `geoip.metadb`；新版本已提供「设置 → 内建内核 → 下载并补全内置内核」校验补齐入口（亦可使用完整便携压缩包升级），并剥离订阅中的 `tunnels` 与脱敏订阅凭证展示。
+- **侧边栏导航重组**：重构左侧导航为「仪表盘」与「配置 / 监控 / 系统」分组结构，并将单文件 YAML 导入整合至多配置管理体系。
+- **旧版应用内升级补全内置内核入口**：从 `v0.1.0` 通过旧版更新器升级至 `0.2.0-alpha.1` 时，旧白名单不会首次释放 `mihomo.exe` 与 `geoip.metadb`；新版在「设置 → 内建内核」提供「下载并补全内置内核」校验补齐操作（也可直接下载完整便携压缩包覆盖升级）。
+
+#### 修复
+
+- **双协议回环端口分配可靠性**：改用优先绑定 UDP 的端口分配与跨区间步进探测策略，避免命中 Windows UDP 保留端口区间导致默认入口或按应用分流规则保存失败。
+- **订阅索引与异常 YAML 容错**：修复订阅索引损坏或缺失但已记录活动配置时可能误退回直连或误迁移残留旧配置的问题；从列表重新激活有效配置时自动清除阻断错误并恢复运行；导入空白 YAML 时提前拒绝并保留原活动配置。
+- **并发保存规则、提权检测与节点列表**：为规则变更与热重载增加串行互斥锁防止并发覆盖；将命名管道客户端提权检测移至首条请求读取之后；为应用规则目标下拉框补齐单个具名代理节点选项与一致的缺失判定。
+
+#### 安全
+
+- **订阅 `tunnels` 与隧道端口剥离**：生成运行时配置前强制剥离导入订阅中的 `tunnels` 与 `tunnels-port` 字段，杜绝订阅私自开启额外转发端口。
+- **订阅凭据全链路脱敏与 Fail-Closed 校验**：通过命名管道返回列表或详情时对订阅 URL 进行掩码脱敏，并清理请求异常及历史错误记录中携带完整令牌的链接（含国际化域名、IPv6 重定向、点段路径规范化与独立凭据字段）；内核修复模式要求解包后的 `mihomo.exe` 与 `geoip.metadb` 均通过 `SHA256SUMS.txt` 哈希校验。
 
 ---
 
@@ -33,19 +43,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### Added
 
-- **Built-in mihomo Sidecar Supervision & Security Loop (Stage 1)**: Integrated `mihomo.exe` process supervision into `antlane-service` using a Windows Job Object (`KILL_ON_JOB_CLOSE`), crash backoff recovery, and a loopback-only controller protected by an ephemeral port and high-entropy bearer secret.
-- **Anti-Deadlock Exemptions & Fail-Closed Integration**: Exempted bundled and custom `mihomo.exe` binaries from WinDivert interception and WFP Kill Switch blocking, while keeping controlled apps Fail-Closed whenever the sidecar is stopped or unhealthy.
-- **Packaging & Checksum Scripts**: Added `scripts/fetch-mihomo.ps1` to download and SHA-256 verify `mihomo.exe` and `geoip.metadb`, integrated into CI, Release packaging, and the auto-updater allowlist.
-- **Dashboard & Mixed Port Default Routing (Stage 2)**: Added a new **Dashboard** landing view with a status/toggle hero banner, Mixed port quick toggle with 1-click default routing policy (**Direct / Proxy / Rules**), core & WFP protection overview, live service uptime and connection stats, and quick-jump metric cards.
-- **Remote Subscriptions & Multi-Profile Management**: Added a **Profiles** view supporting remote HTTP/HTTPS Clash subscription import, manual and scheduled auto-updates (`Profile-Update-Interval`), traffic quota & expiry parsing (`Subscription-Userinfo`), multi-profile switching across remote and local YAML files, `mihomo -t` validation with automatic rollback on failure, and persistent selected-node state (`store-selected`).
-- **Proxy Group Selection & Latency Testing**: Added an interactive built-in mihomo proxy groups and nodes view inside **Proxies** with `Rule / Global / Direct` mode switching, search and latency/name sorting, single-node and whole-group delay testing, and hot node switching alongside existing manual SOCKS5/HTTP server management.
-- **Per-App Pinned Proxy Group / Node Routing (Stage 3)**: App rules bound to the built-in core can now pin a specific mihomo proxy group or named node via dedicated per-target loopback SOCKS5 listeners (`IN-NAME`) across TCP, UDP, and inherited child processes, with automatic fallback and stale-binding warning badges if a target disappears after switching profiles.
-- **3-Layer IPv6 Leak Prevention & Fast Fallback (Stage 3)**: Added a live IPv6 leak prevention toggle in **Settings → Core Engine & Service** (mirrored on the Dashboard's Core & Protection card) that synchronizes WFP kernel IPv6 filters, instant WinDivert IPv6 TCP RST injection with rate-limited `IPV6_BLOCK` logs, and hot-reloaded `ipv6` / `dns.ipv6` settings in the built-in mihomo sidecar.
+- **Built-in mihomo Sidecar Supervision & Anti-Deadlock Loop**: Integrated `mihomo.exe` supervision into `antlane-service` with Windows Job Object lifecycle isolation, crash backoff recovery, ephemeral loopback controller authentication, and automatic exemptions in `WinDivert`, WFP filters, and the protected process guard.
+- **Bundled Core Packaging & Verification Script**: Added `scripts/fetch-mihomo.ps1` to download and SHA-256 verify `mihomo.exe` and `geoip.metadb`, integrated across CI builds, Release packaging, and the updater allowlist.
+- **Dashboard & Mixed Port Default Routing**: Added a new **Dashboard** landing view with a status/toggle banner, quick `Mixed` port control with 1-click default routing policies (**Direct / Proxy / Rules**), core & WFP protection overview, live runtime statistics, and quick navigation cards.
+- **Remote Subscriptions & Multi-Profile Management**: Added a **Profiles** view supporting remote subscription import, manual and scheduled updates, traffic quota & expiry parsing, multi-profile YAML switching, `mihomo -t` validation with rollback on error, and persistent selected-node state.
+- **Proxy Group Selection & Latency Testing**: Added an interactive proxy groups and nodes view inside **Proxies** with `Rule / Global / Direct` mode switching, search, latency/name sorting, single-node and whole-group delay testing, and hot switching alongside manual upstream servers.
+- **Per-App Pinned Proxy Group or Node Routing**: App rules bound to the built-in core can now pin a proxy group or individual proxy node across TCP, UDP, and inherited child processes via per-target loopback SOCKS5 listeners (`IN-NAME`), displaying stale-binding badges and falling back cleanly if a target disappears across profile switches.
+- **3-Layer IPv6 Leak Prevention Toggle**: Added an IPv6 leak guard switch synchronized across WFP kernel rules, fast `WinDivert` IPv6 TCP RST injection with rate-limited connection logs, and hot-reloaded sidecar `ipv6` and DNS IPv6 settings.
 
 #### Changed
 
-- **Sidebar Navigation Structure**: Reorganized navigation into **Dashboard** plus **Configuration / Monitor / System** sections, unifying Stage 1 local YAML import into the multi-profile manager.
-- **v0.1.0 In-App Upgrade Notice & Built-in Core Repair**: Upgrading directly from `v0.1.0` via the legacy in-app updater skips `mihomo.exe` and `geoip.metadb`; `0.2.x` adds a SHA-256 verified **Download Built-in Core** repair action in **Settings → Built-in Core** (or use the full portable zip), strips `tunnels` from imported profiles, and redacts subscription URLs returned over IPC.
+- **Sidebar Navigation Structure**: Reorganized navigation into **Dashboard** plus **Configuration / Monitor / System** sections and unified local YAML import into multi-profile management.
+- **Built-in Core Repair Path for v0.1.0 In-App Upgrades**: Upgrading in-app from `v0.1.0` via the legacy updater skips `mihomo.exe` and `geoip.metadb`; `0.2.0-alpha.1` adds a **Download Built-in Core** repair button in **Settings → Built-in Core** (or install from the full portable archive).
+
+#### Fixed
+
+- **Dual-Protocol Loopback Port Allocation**: Switched to UDP-first dual-protocol port allocation with stride probing across `[20000, 60000)` so Windows UDP excluded port ranges do not break default SOCKS5 startup or per-app rule saves.
+- **Fail-Closed Registry Loading & Recovery**: Prevented falling back to direct skeleton mode or migrating stale legacy files when `profiles.json` is missing or corrupt while an active profile is recorded, cleared blocking registry errors upon valid profile re-activation, and rejected blank YAML imports before altering active state.
+- **Concurrent Rule Saves, Pipe Elevation & Node Options**: Serialized rule saves and reloads to prevent lost bindings, evaluated Named Pipe elevation after reading requests, and surfaced individual proxy nodes in the rule target selector.
+
+#### Security
+
+- **Subscription `tunnels` Stripping**: Stripped top-level `tunnels` and `tunnels-port` keys when building runtime YAML so imported profiles cannot open unintended forwarding listeners.
+- **Subscription Credential Redaction & Verified Core Repair**: Masked subscription URLs across IPC responses, scrubbed secret tokens and standalone credentials from download and historical `last_error` messages (including IDN, IPv6 redirect, and dot-segment URL variants), and enforced SHA-256 verification of `mihomo.exe` and `geoip.metadb` before built-in core repair installs.
 
 ## [0.1.0] - 2026-11-28
 
