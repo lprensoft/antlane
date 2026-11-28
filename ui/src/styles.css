@@ -875,6 +875,13 @@ body {
   color: var(--warn);
 }
 
+.inline-hint.danger {
+  margin-top: 0;
+  border-color: var(--danger-border);
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
 .form-footer {
   display: flex;
   align-items: center;
@@ -1435,6 +1442,35 @@ tbody tr:hover td {
   display: flex;
   flex-direction: column;
   overflow: hidden;
+}
+
+.modal-card.is-compact {
+  width: min(480px, 100%);
+}
+
+.modal-header-lead {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.modal-body {
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--text-secondary);
+}
+
+.modal-footer {
+  padding: 12px 18px 16px;
+  border-top: 1px solid var(--divider);
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
 }
 
 .modal-header {

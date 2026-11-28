@@ -113,6 +113,10 @@ export default function App() {
   const [processPickerError, setProcessPickerError] = useState<string | null>(null);
   const [processSearch, setProcessSearch] = useState("");
 
+  // Emergency unlock confirmation modal state
+  const [showUnlockConfirm, setShowUnlockConfirm] = useState(false);
+  const [unlockPending, setUnlockPending] = useState(false);
+
   const resetRuleForm = () => {
     setRuleId(crypto.randomUUID());
     setEditingRule(false);
@@ -274,6 +278,17 @@ export default function App() {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [showProcessPicker]);
+
+  useEffect(() => {
+    if (!showUnlockConfirm) return;
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape" && !unlockPending) {
+        setShowUnlockConfirm(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [showUnlockConfirm, unlockPending]);
 
   const filteredProcesses = useMemo(() => {
     const q = processSearch.trim().toLowerCase();
@@ -616,13 +631,23 @@ export default function App() {
     }
   };
 
-  const handleEmergencyUnlock = async () => {
+  const handleEmergencyUnlock = () => {
+    setShowUnlockConfirm(true);
+  };
+
+  const handleConfirmEmergencyUnlock = async () => {
+    if (unlockPending) return;
     setErrorMsg(null);
+    setUnlockPending(true);
     try {
       await api.emergencyUnlock();
-      await refreshStatus();
+      setShowUnlockConfirm(false);
+      await refreshStatus(true);
     } catch (err) {
+      setShowUnlockConfirm(false);
       setErrorMsg(String(err));
+    } finally {
+      setUnlockPending(false);
     }
   };
 
@@ -1925,6 +1950,7 @@ export default function App() {
                     <button
                       type="button"
                       className="btn is-danger is-sm"
+                      disabled={unlockPending}
                       onClick={handleEmergencyUnlock}
                     >
                       {t("settings.unlockBtn")}
@@ -2153,6 +2179,65 @@ export default function App() {
                   );
                 })
               )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {showUnlockConfirm && (
+        <div
+          className="modal-backdrop"
+          onClick={() => {
+            if (!unlockPending) setShowUnlockConfirm(false);
+          }}
+          role="dialog"
+          aria-modal="true"
+          aria-label={t("settings.unlockConfirmTitle")}
+        >
+          <div className="modal-card is-compact" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <div className="modal-header-lead">
+                <div className="row-icon tone-danger">
+                  <AlertIcon />
+                </div>
+                <h2 className="modal-title">{t("settings.unlockConfirmTitle")}</h2>
+              </div>
+            </div>
+
+            <div className="modal-body">
+              <div>{t("settings.unlockConfirmBody")}</div>
+              {status && status.persistent_kill_switch_rules > 0 && (
+                <div>
+                  <span className="badge warn">
+                    {t("settings.wfpRulesCount", {
+                      count: status.persistent_kill_switch_rules,
+                    })}
+                  </span>
+                </div>
+              )}
+              <div className="inline-hint danger">{t("settings.unlockConfirmRisk")}</div>
+            </div>
+
+            <div className="modal-footer">
+              <button
+                type="button"
+                className="btn"
+                autoFocus
+                disabled={unlockPending}
+                onClick={() => setShowUnlockConfirm(false)}
+              >
+                {t("common.cancel")}
+              </button>
+              <button
+                type="button"
+                className="btn is-danger"
+                disabled={unlockPending}
+                onClick={() => void handleConfirmEmergencyUnlock()}
+              >
+                {unlockPending
+                  ? t("settings.unlockingBtn")
+                  : t("settings.unlockConfirmBtn")}
+              </button>
             </div>
           </div>
         </div>
