@@ -1,32 +1,38 @@
-use antlane_common::{AppConfig, AppRule, MatchMode, ProxyHealthStatus, RuleAction};
+use antlane_common::{AppConfig, AppRule, MatchMode, ProxyHealthStatus, RuleAction, WfpFilterRecord};
 use anyhow::{anyhow, Result};
-use std::collections::HashSet;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
-use tracing::{info, warn};
+use std::time::{SystemTime, UNIX_EPOCH};
+use tracing::{debug, info, warn};
 use uuid::Uuid;
 use windows_sys::core::GUID;
 use windows_sys::Win32::Foundation::ERROR_SUCCESS;
 use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::{
     FwpmEngineClose0, FwpmEngineOpen0, FwpmFilterAdd0, FwpmFilterCreateEnumHandle0,
     FwpmFilterDeleteById0, FwpmFilterDestroyEnumHandle0, FwpmFilterEnum0, FwpmFreeMemory0,
-    FwpmGetAppIdFromFileName0, FwpmProviderAdd0, FwpmProviderDeleteByKey0, FwpmSubLayerAdd0,
-    FwpmSubLayerDeleteByKey0, FwpmTransactionAbort0, FwpmTransactionBegin0,
-    FwpmTransactionCommit0, FWPM_DISPLAY_DATA0, FWPM_FILTER0, FWPM_FILTER_CONDITION0,
-    FWPM_FILTER_FLAG_BOOTTIME, FWPM_FILTER_FLAG_PERSISTENT,
-    FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+    FwpmGetAppIdFromFileName0, FwpmProviderAdd0, FwpmProviderDeleteByKey0, FwpmProviderGetByKey0,
+    FwpmSubLayerAdd0, FwpmSubLayerDeleteByKey0, FwpmSubLayerGetByKey0, FwpmTransactionAbort0,
+    FwpmTransactionBegin0, FwpmTransactionCommit0, FWPM_CONDITION_ALE_APP_ID,
+    FWPM_CONDITION_FLAGS, FWPM_CONDITION_IP_LOCAL_PORT, FWPM_DISPLAY_DATA0, FWPM_FILTER0,
+    FWPM_FILTER_CONDITION0, FWPM_FILTER_ENUM_TEMPLATE0, FWPM_FILTER_FLAG_BOOTTIME,
+    FWPM_FILTER_FLAG_PERSISTENT, FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6,
     FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, FWPM_PROVIDER0, FWPM_PROVIDER_FLAG_PERSISTENT,
     FWPM_SESSION0, FWPM_SESSION_FLAG_DYNAMIC, FWPM_SUBLAYER0, FWPM_SUBLAYER_FLAG_PERSISTENT,
     FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_BYTE_BLOB, FWP_BYTE_BLOB_TYPE,
-    FWP_CONDITION_FLAG_IS_LOOPBACK, FWP_MATCH_EQUAL, FWP_MATCH_FLAGS_NONE_SET, FWP_UINT16,
-    FWP_UINT32, FWP_UINT8,
+    FWP_CONDITION_FLAG_IS_LOOPBACK, FWP_FILTER_ENUM_FLAG_INCLUDE_BOOTTIME,
+    FWP_FILTER_ENUM_FLAG_INCLUDE_DISABLED, FWP_FILTER_ENUM_OVERLAPPING, FWP_MATCH_EQUAL,
+    FWP_MATCH_FLAGS_NONE_SET, FWP_UINT16, FWP_UINT32, FWP_UINT8,
 };
 use windows_sys::Win32::System::Rpc::RPC_C_AUTHN_WINNT;
 
-const FWP_E_ALREADY_EXISTS: u32 = 0x80320009;
 const FWP_E_FILTER_NOT_FOUND: u32 = 0x80320003;
 const FWP_E_PROVIDER_NOT_FOUND: u32 = 0x80320005;
 const FWP_E_SUBLAYER_NOT_FOUND: u32 = 0x80320007;
+const FWP_E_ALREADY_EXISTS: u32 = 0x80320009;
+const FWP_E_IN_USE: u32 = 0x8032000A;
+const FWP_E_WRONG_SESSION: u32 = 0x8032000C;
 
 const WEIGHT_PERSISTENT_KILL_SWITCH: u8 = 1;
 const WEIGHT_DYNAMIC_PROXY_PERMIT: u8 = 10;
@@ -47,10 +53,62 @@ const ANTLANE_WFP_SUBLAYER_GUID: GUID = GUID {
     data4: [0x9B, 0x11, 0x7A, 0x44, 0x20, 0x26, 0xAA, 0x02],
 };
 
-// WFP Condition GUIDs from fwpmu.h / windows-sys
-use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::{
-    FWPM_CONDITION_ALE_APP_ID, FWPM_CONDITION_FLAGS, FWPM_CONDITION_IP_LOCAL_PORT,
+// Legacy GUIDs from pre-rename AgentWall builds so emergency/uninstall cleanup sweeps old rules too
+const LEGACY_AGENTWALL_WFP_PROVIDER_GUID: GUID = GUID {
+    data1: 0xA8E7_9101,
+    data2: 0x4C2A,
+    data3: 0x4F90,
+    data4: [0x9B, 0x11, 0x7A, 0x44, 0x20, 0x26, 0xAA, 0x01],
 };
+
+const LEGACY_AGENTWALL_WFP_SUBLAYER_GUID: GUID = GUID {
+    data1: 0xA8E7_9102,
+    data2: 0x4C2A,
+    data3: 0x4F90,
+    data4: [0x9B, 0x11, 0x7A, 0x44, 0x20, 0x26, 0xAA, 0x02],
+};
+
+const PROTECTED_EXE_NAMES: &[&str] = &[
+    "antlane.exe",
+    "antlane-service.exe",
+    "agentwall.exe",
+    "agentwall-service.exe",
+    "svchost.exe",
+    "lsass.exe",
+    "services.exe",
+    "csrss.exe",
+    "wininit.exe",
+    "smss.exe",
+    "winlogon.exe",
+    "system",
+];
+
+#[derive(Debug, Clone, Default)]
+pub struct WfpCleanupReport {
+    pub deleted_filters: usize,
+    pub deleted_legacy_filters: usize,
+    pub remaining_filters: Vec<WfpFilterRecord>,
+    pub sublayer_removed: bool,
+    pub provider_removed: bool,
+    pub legacy_sublayer_removed: bool,
+    pub legacy_provider_removed: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct WfpSyncReport {
+    pub persistent_count: usize,
+    pub filters: Vec<WfpFilterRecord>,
+    pub target_executables: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WfpAuditManifest {
+    pub updated_at_ms: u64,
+    pub provider_guid: String,
+    pub sublayer_guid: String,
+    pub target_executables: Vec<String>,
+    pub filters: Vec<WfpFilterRecord>,
+}
 
 struct WfpEngineHandle(*mut c_void);
 
@@ -64,6 +122,22 @@ impl Drop for WfpEngineHandle {
                 FwpmEngineClose0(self.0);
             }
             self.0 = std::ptr::null_mut();
+        }
+    }
+}
+
+struct WfpEnumHandle {
+    engine: *mut c_void,
+    handle: *mut c_void,
+}
+
+impl Drop for WfpEnumHandle {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe {
+                FwpmFilterDestroyEnumHandle0(self.engine, self.handle);
+            }
+            self.handle = std::ptr::null_mut();
         }
     }
 }
@@ -100,6 +174,48 @@ fn get_app_id_blob(path: &Path) -> Result<AppIdBlob> {
 
 fn wide_literal(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn decode_wide_ptr(ptr: *const u16) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    let mut len = 0usize;
+    unsafe {
+        while len < 4096 && *ptr.add(len) != 0 {
+            len += 1;
+        }
+        String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
+    }
+}
+
+fn guid_to_string(g: &GUID) -> String {
+    format!(
+        "{{{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}}}",
+        g.data1,
+        g.data2,
+        g.data3,
+        g.data4[0],
+        g.data4[1],
+        g.data4[2],
+        g.data4[3],
+        g.data4[4],
+        g.data4[5],
+        g.data4[6],
+        g.data4[7],
+    )
+}
+
+fn layer_name(layer: &GUID) -> String {
+    if guid_eq(layer, &FWPM_LAYER_ALE_AUTH_CONNECT_V4) {
+        "ALE_AUTH_CONNECT_V4".to_string()
+    } else if guid_eq(layer, &FWPM_LAYER_ALE_AUTH_CONNECT_V6) {
+        "ALE_AUTH_CONNECT_V6".to_string()
+    } else if guid_eq(layer, &FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4) {
+        "ALE_AUTH_RECV_ACCEPT_V4".to_string()
+    } else {
+        guid_to_string(layer)
+    }
 }
 
 /// Manages Windows Filtering Platform (WFP) Kill Switch rules:
@@ -142,12 +258,28 @@ impl WfpManager {
         &mut self,
         config: &AppConfig,
         windivert_active: bool,
-        health: &std::collections::HashMap<Uuid, ProxyHealthStatus>,
-    ) -> Result<usize> {
+        health: &HashMap<Uuid, ProxyHealthStatus>,
+    ) -> Result<WfpSyncReport> {
         let targets = collect_kill_switch_executables(config);
         self.sync_persistent_blocks(&targets)?;
         self.sync_dynamic_permits(config, windivert_active, health)?;
-        Ok(self.persistent_count)
+
+        let filters = enumerate_managed_filters(self.persistent_engine.0, true)?;
+        let persistent_count = filters
+            .iter()
+            .filter(|f| f.persistent || f.boottime)
+            .count();
+        self.persistent_count = persistent_count;
+        let target_executables = targets
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+
+        Ok(WfpSyncReport {
+            persistent_count,
+            filters,
+            target_executables,
+        })
     }
 
     fn install_self_exemptions(&mut self) -> Result<()> {
@@ -163,14 +295,19 @@ impl WfpManager {
             return Err(anyhow!("FwpmTransactionBegin0 failed: 0x{:08x}", tx_res));
         }
 
-        let result: Result<()> = (|| {
+        let result: Result<Vec<u64>> = (|| {
             for &id in &self.self_filter_ids {
-                unsafe {
-                    FwpmFilterDeleteById0(self.dynamic_engine.0, id);
+                let del = unsafe { FwpmFilterDeleteById0(self.dynamic_engine.0, id) };
+                if del != ERROR_SUCCESS && del != FWP_E_FILTER_NOT_FOUND {
+                    return Err(anyhow!(
+                        "FwpmFilterDeleteById0 (self exemption id={}) failed: 0x{:08x}",
+                        id,
+                        del
+                    ));
                 }
             }
-            self.self_filter_ids.clear();
 
+            let mut new_ids = Vec::with_capacity(3);
             // Allow Antlane service itself to connect outbound (v4 & v6) to upstream proxies
             for layer in [FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6] {
                 let id = add_app_filter(
@@ -184,7 +321,7 @@ impl WfpManager {
                     false,
                     None,
                 )?;
-                self.self_filter_ids.push(id);
+                new_ids.push(id);
             }
 
             // Allow reflected NAT packets inbound on our local transparent relay port
@@ -199,24 +336,30 @@ impl WfpManager {
                 false,
                 Some(self.relay_port),
             )?;
-            self.self_filter_ids.push(id);
-            Ok(())
+            new_ids.push(id);
+            Ok(new_ids)
         })();
 
         unsafe {
-            if result.is_ok() {
-                let c = FwpmTransactionCommit0(self.dynamic_engine.0);
-                if c != ERROR_SUCCESS {
-                    return Err(anyhow!("FwpmTransactionCommit0 failed: 0x{:08x}", c));
+            match result {
+                Ok(new_ids) => {
+                    let c = FwpmTransactionCommit0(self.dynamic_engine.0);
+                    if c != ERROR_SUCCESS {
+                        return Err(anyhow!("FwpmTransactionCommit0 failed: 0x{:08x}", c));
+                    }
+                    self.self_filter_ids = new_ids;
+                    Ok(())
                 }
-            } else {
-                FwpmTransactionAbort0(self.dynamic_engine.0);
+                Err(e) => {
+                    FwpmTransactionAbort0(self.dynamic_engine.0);
+                    Err(e)
+                }
             }
         }
-        result
     }
 
-    fn sync_persistent_blocks(&mut self, targets: &[PathBuf]) -> Result<()> {
+    fn sync_persistent_blocks(&mut self, targets: &[PathBuf]) -> Result<usize> {
+        ensure_provider_and_sublayer(self.persistent_engine.0)?;
         let tx = unsafe { FwpmTransactionBegin0(self.persistent_engine.0, 0) };
         if tx != ERROR_SUCCESS {
             return Err(anyhow!(
@@ -225,91 +368,112 @@ impl WfpManager {
             ));
         }
 
-        let res: Result<usize> = (|| {
-            delete_filters_in_sublayer(self.persistent_engine.0, Some(WEIGHT_PERSISTENT_KILL_SWITCH))?;
+        let res: Result<()> = (|| {
+            let existing = enumerate_managed_filters(self.persistent_engine.0, true)?;
+            for rec in existing.iter().filter(|r| r.persistent || r.boottime) {
+                let del = unsafe { FwpmFilterDeleteById0(self.persistent_engine.0, rec.filter_id) };
+                if del != ERROR_SUCCESS && del != FWP_E_FILTER_NOT_FOUND {
+                    return Err(anyhow!(
+                        "FwpmFilterDeleteById0 (persistent id={}, name='{}') failed: 0x{:08x}",
+                        rec.filter_id,
+                        rec.name,
+                        del
+                    ));
+                }
+            }
 
-            let mut count = 0usize;
+            // Clean up any leftover legacy AgentWall sublayer/provider objects
+            unsafe {
+                let sub = FwpmSubLayerDeleteByKey0(
+                    self.persistent_engine.0,
+                    &LEGACY_AGENTWALL_WFP_SUBLAYER_GUID,
+                );
+                if sub != ERROR_SUCCESS && sub != FWP_E_SUBLAYER_NOT_FOUND {
+                    warn!("Legacy sublayer delete during sync returned 0x{:08x}", sub);
+                }
+                let prov = FwpmProviderDeleteByKey0(
+                    self.persistent_engine.0,
+                    &LEGACY_AGENTWALL_WFP_PROVIDER_GUID,
+                );
+                if prov != ERROR_SUCCESS && prov != FWP_E_PROVIDER_NOT_FOUND {
+                    warn!("Legacy provider delete during sync returned 0x{:08x}", prov);
+                }
+            }
+
             for path in targets {
                 let Ok(blob) = get_app_id_blob(path) else {
                     warn!("Skipping WFP persistent block for missing path {}", path.display());
                     continue;
                 };
+                let name = format!("Antlane KillSwitch ({})", path.display());
                 for layer in [FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6] {
-                    // Try PERSISTENT | BOOTTIME first if supported, otherwise PERSISTENT.
-                    let name = format!("Antlane KillSwitch ({})", path.display());
-                    match add_app_filter(
+                    // FWPM_FILTER_FLAG_PERSISTENT and FWPM_FILTER_FLAG_BOOTTIME are mutually exclusive in WFP.
+                    add_app_filter(
                         self.persistent_engine.0,
                         &layer,
                         &name,
                         FWP_ACTION_BLOCK,
-                        FWPM_FILTER_FLAG_PERSISTENT | FWPM_FILTER_FLAG_BOOTTIME,
+                        FWPM_FILTER_FLAG_PERSISTENT,
                         WEIGHT_PERSISTENT_KILL_SWITCH,
                         blob.0,
                         true,
                         None,
-                    ) {
-                        Ok(_) => count += 1,
-                        Err(_) => {
-                            add_app_filter(
-                                self.persistent_engine.0,
-                                &layer,
-                                &name,
-                                FWP_ACTION_BLOCK,
-                                FWPM_FILTER_FLAG_PERSISTENT,
-                                WEIGHT_PERSISTENT_KILL_SWITCH,
-                                blob.0,
-                                true,
-                                None,
-                            )?;
-                            count += 1;
-                        }
-                    }
+                    )?;
                 }
+                debug!("Added persistent WFP Kill Switch filters for {}", path.display());
             }
-            Ok(count)
+            Ok(())
         })();
 
         unsafe {
             match res {
-                Ok(count) => {
+                Ok(()) => {
                     let c = FwpmTransactionCommit0(self.persistent_engine.0);
                     if c != ERROR_SUCCESS {
                         return Err(anyhow!("FwpmTransactionCommit0 failed: 0x{:08x}", c));
                     }
-                    self.persistent_count = count;
-                    info!("Synced {} persistent WFP Kill Switch filters", count);
-                    Ok(())
                 }
                 Err(e) => {
                     FwpmTransactionAbort0(self.persistent_engine.0);
-                    Err(e)
+                    return Err(e);
                 }
             }
         }
+
+        let after = enumerate_managed_filters(self.persistent_engine.0, true)?;
+        let count = after.iter().filter(|f| f.persistent || f.boottime).count();
+        self.persistent_count = count;
+        info!("Synced {} persistent WFP Kill Switch filters", count);
+        Ok(count)
     }
 
     fn sync_dynamic_permits(
         &mut self,
         config: &AppConfig,
         windivert_active: bool,
-        health: &std::collections::HashMap<Uuid, ProxyHealthStatus>,
+        health: &HashMap<Uuid, ProxyHealthStatus>,
     ) -> Result<()> {
         let tx = unsafe { FwpmTransactionBegin0(self.dynamic_engine.0, 0) };
         if tx != ERROR_SUCCESS {
             return Err(anyhow!("FwpmTransactionBegin0 (dynamic) failed: 0x{:08x}", tx));
         }
 
-        let res: Result<()> = (|| {
+        let res: Result<Vec<u64>> = (|| {
             for &id in &self.dynamic_permit_ids {
-                unsafe {
-                    let _ = FwpmFilterDeleteById0(self.dynamic_engine.0, id);
+                let del = unsafe { FwpmFilterDeleteById0(self.dynamic_engine.0, id) };
+                if del != ERROR_SUCCESS && del != FWP_E_FILTER_NOT_FOUND {
+                    return Err(anyhow!(
+                        "FwpmFilterDeleteById0 (dynamic permit id={}) failed: 0x{:08x}",
+                        id,
+                        del
+                    ));
                 }
             }
-            self.dynamic_permit_ids.clear();
 
+            let mut new_ids = Vec::new();
             if !config.engine_enabled || !windivert_active {
                 // Engine paused or WinDivert not active -> leave persistent BLOCK filters exposed!
-                return Ok(());
+                return Ok(new_ids);
             }
 
             let mut permit_paths = Vec::new();
@@ -347,7 +511,7 @@ impl WfpManager {
                     true,
                     None,
                 )?;
-                self.dynamic_permit_ids.push(id_v4);
+                new_ids.push(id_v4);
 
                 // If IPv6 is not blocked by policy, permit v6 too; otherwise keep v6 blocked so Happy Eyeballs uses v4.
                 if !config.block_ipv6_on_proxy {
@@ -362,20 +526,21 @@ impl WfpManager {
                         true,
                         None,
                     )?;
-                    self.dynamic_permit_ids.push(id_v6);
+                    new_ids.push(id_v6);
                 }
             }
 
-            Ok(())
+            Ok(new_ids)
         })();
 
         unsafe {
             match res {
-                Ok(()) => {
+                Ok(new_ids) => {
                     let c = FwpmTransactionCommit0(self.dynamic_engine.0);
                     if c != ERROR_SUCCESS {
                         return Err(anyhow!("FwpmTransactionCommit0 (dynamic) failed: 0x{:08x}", c));
                     }
+                    self.dynamic_permit_ids = new_ids;
                     Ok(())
                 }
                 Err(e) => {
@@ -386,44 +551,212 @@ impl WfpManager {
         }
     }
 
-    pub fn unlock_all_persistent() -> Result<usize> {
+    pub fn list_active_filters() -> Result<Vec<WfpFilterRecord>> {
         let engine = open_engine(false)?;
+        enumerate_managed_filters(engine.0, true)
+    }
+
+    pub fn has_any_managed_objects() -> Result<bool> {
+        let engine = open_engine(false)?;
+        if !enumerate_managed_filters(engine.0, true)?.is_empty() {
+            return Ok(true);
+        }
+        Ok(sublayer_exists(engine.0, &ANTLANE_WFP_SUBLAYER_GUID)?
+            || provider_exists(engine.0, &ANTLANE_WFP_PROVIDER_GUID)?
+            || sublayer_exists(engine.0, &LEGACY_AGENTWALL_WFP_SUBLAYER_GUID)?
+            || provider_exists(engine.0, &LEGACY_AGENTWALL_WFP_PROVIDER_GUID)?)
+    }
+
+    pub fn unlock_all_persistent() -> Result<WfpCleanupReport> {
+        let engine = open_engine(false)?;
+        let existing = enumerate_managed_filters(engine.0, true)?;
+
         let tx = unsafe { FwpmTransactionBegin0(engine.0, 0) };
         if tx != ERROR_SUCCESS {
             return Err(anyhow!("FwpmTransactionBegin0 failed: 0x{:08x}", tx));
         }
 
-        let res = (|| {
-            let deleted = delete_filters_in_sublayer(engine.0, None)?;
-            unsafe {
-                let sub_status = FwpmSubLayerDeleteByKey0(engine.0, &ANTLANE_WFP_SUBLAYER_GUID);
-                if sub_status != ERROR_SUCCESS && sub_status != FWP_E_SUBLAYER_NOT_FOUND {
-                    warn!("FwpmSubLayerDeleteByKey0 returned 0x{:08x}", sub_status);
-                }
-                let prov_status = FwpmProviderDeleteByKey0(engine.0, &ANTLANE_WFP_PROVIDER_GUID);
-                if prov_status != ERROR_SUCCESS && prov_status != FWP_E_PROVIDER_NOT_FOUND {
-                    warn!("FwpmProviderDeleteByKey0 returned 0x{:08x}", prov_status);
+        let mut deleted_filters = 0usize;
+        let mut deleted_legacy_filters = 0usize;
+        let mut dynamic_session_errors: Vec<String> = Vec::new();
+        let mut object_delete_errors: Vec<String> = Vec::new();
+        let mut sublayer_removed = false;
+        let mut provider_removed = false;
+        let mut legacy_sublayer_removed = false;
+        let mut legacy_provider_removed = false;
+
+        let res: Result<()> = (|| {
+            // Phase A: Delete all persistent and boottime filters first (guaranteed removal).
+            for rec in existing.iter().filter(|r| r.persistent || r.boottime) {
+                let del = unsafe { FwpmFilterDeleteById0(engine.0, rec.filter_id) };
+                if del == ERROR_SUCCESS || del == FWP_E_FILTER_NOT_FOUND {
+                    if rec.legacy {
+                        deleted_legacy_filters += 1;
+                    } else {
+                        deleted_filters += 1;
+                    }
+                } else {
+                    return Err(anyhow!(
+                        "Failed deleting persistent WFP filter id={} ('{}'): 0x{:08x}",
+                        rec.filter_id,
+                        rec.name,
+                        del
+                    ));
                 }
             }
-            Ok(deleted)
+
+            // Phase B: Attempt to delete any remaining non-persistent (dynamic) managed filters.
+            for rec in existing.iter().filter(|r| !r.persistent && !r.boottime) {
+                let del = unsafe { FwpmFilterDeleteById0(engine.0, rec.filter_id) };
+                if del == ERROR_SUCCESS || del == FWP_E_FILTER_NOT_FOUND {
+                    if rec.legacy {
+                        deleted_legacy_filters += 1;
+                    } else {
+                        deleted_filters += 1;
+                    }
+                } else if del == FWP_E_WRONG_SESSION {
+                    dynamic_session_errors.push(format!(
+                        "id={} '{}' (FWP_E_WRONG_SESSION: owned by an active dynamic WFP session)",
+                        rec.filter_id, rec.name
+                    ));
+                } else {
+                    return Err(anyhow!(
+                        "Failed deleting dynamic WFP filter id={} ('{}'): 0x{:08x}",
+                        rec.filter_id,
+                        rec.name,
+                        del
+                    ));
+                }
+            }
+
+            // Phase C: Delete current and legacy SubLayer & Provider definitions.
+            unsafe {
+                let s1 = FwpmSubLayerDeleteByKey0(engine.0, &ANTLANE_WFP_SUBLAYER_GUID);
+                if s1 == ERROR_SUCCESS {
+                    sublayer_removed = true;
+                } else if s1 == FWP_E_IN_USE {
+                    object_delete_errors
+                        .push("Antlane sublayer in use (FWP_E_IN_USE: active session or filter remains)".into());
+                } else if s1 != FWP_E_SUBLAYER_NOT_FOUND {
+                    object_delete_errors.push(format!("Antlane sublayer delete error 0x{:08x}", s1));
+                }
+
+                let p1 = FwpmProviderDeleteByKey0(engine.0, &ANTLANE_WFP_PROVIDER_GUID);
+                if p1 == ERROR_SUCCESS {
+                    provider_removed = true;
+                } else if p1 == FWP_E_IN_USE {
+                    object_delete_errors
+                        .push("Antlane provider in use (FWP_E_IN_USE: active session or sublayer remains)".into());
+                } else if p1 != FWP_E_PROVIDER_NOT_FOUND {
+                    object_delete_errors.push(format!("Antlane provider delete error 0x{:08x}", p1));
+                }
+
+                let s2 = FwpmSubLayerDeleteByKey0(engine.0, &LEGACY_AGENTWALL_WFP_SUBLAYER_GUID);
+                if s2 == ERROR_SUCCESS {
+                    legacy_sublayer_removed = true;
+                } else if s2 == FWP_E_IN_USE {
+                    object_delete_errors.push(
+                        "Legacy AgentWall sublayer in use (FWP_E_IN_USE: active session or filter remains)".into(),
+                    );
+                } else if s2 != FWP_E_SUBLAYER_NOT_FOUND {
+                    object_delete_errors
+                        .push(format!("Legacy AgentWall sublayer delete error 0x{:08x}", s2));
+                }
+
+                let p2 = FwpmProviderDeleteByKey0(engine.0, &LEGACY_AGENTWALL_WFP_PROVIDER_GUID);
+                if p2 == ERROR_SUCCESS {
+                    legacy_provider_removed = true;
+                } else if p2 == FWP_E_IN_USE {
+                    object_delete_errors.push(
+                        "Legacy AgentWall provider in use (FWP_E_IN_USE: active session or sublayer remains)".into(),
+                    );
+                } else if p2 != FWP_E_PROVIDER_NOT_FOUND {
+                    object_delete_errors
+                        .push(format!("Legacy AgentWall provider delete error 0x{:08x}", p2));
+                }
+            }
+
+            Ok(())
         })();
 
         unsafe {
             match res {
-                Ok(n) => {
+                Ok(()) => {
                     let c = FwpmTransactionCommit0(engine.0);
                     if c != ERROR_SUCCESS {
                         return Err(anyhow!("FwpmTransactionCommit0 failed: 0x{:08x}", c));
                     }
-                    info!("Emergency unlock removed {} WFP filters", n);
-                    Ok(n)
                 }
                 Err(e) => {
                     FwpmTransactionAbort0(engine.0);
-                    Err(e)
+                    return Err(e);
                 }
             }
         }
+
+        // Post-commit BFE verification
+        let remaining_filters = enumerate_managed_filters(engine.0, true)?;
+        let antlane_sub_left = sublayer_exists(engine.0, &ANTLANE_WFP_SUBLAYER_GUID)?;
+        let antlane_prov_left = provider_exists(engine.0, &ANTLANE_WFP_PROVIDER_GUID)?;
+        let legacy_sub_left = sublayer_exists(engine.0, &LEGACY_AGENTWALL_WFP_SUBLAYER_GUID)?;
+        let legacy_prov_left = provider_exists(engine.0, &LEGACY_AGENTWALL_WFP_PROVIDER_GUID)?;
+
+        if !remaining_filters.is_empty()
+            || antlane_sub_left
+            || antlane_prov_left
+            || legacy_sub_left
+            || legacy_prov_left
+            || !dynamic_session_errors.is_empty()
+            || !object_delete_errors.is_empty()
+        {
+            let mut details = Vec::new();
+            if !remaining_filters.is_empty() {
+                let summary: Vec<String> = remaining_filters
+                    .iter()
+                    .take(10)
+                    .map(|f| format!("id={} '{}' [{}]", f.filter_id, f.name, f.layer))
+                    .collect();
+                details.push(format!(
+                    "{} WFP filters still remain in BFE ({})",
+                    remaining_filters.len(),
+                    summary.join(", ")
+                ));
+            }
+            if !dynamic_session_errors.is_empty() {
+                details.push(format!(
+                    "dynamic session locks: {} (stop AntlaneService / antlane-service.exe first)",
+                    dynamic_session_errors.join("; ")
+                ));
+            }
+            if antlane_sub_left || antlane_prov_left || legacy_sub_left || legacy_prov_left {
+                details.push(format!(
+                    "remaining BFE definitions: sublayer={}, provider={}, legacy_sublayer={}, legacy_provider={}",
+                    antlane_sub_left, antlane_prov_left, legacy_sub_left, legacy_prov_left
+                ));
+            }
+            if !object_delete_errors.is_empty() {
+                details.push(object_delete_errors.join("; "));
+            }
+            return Err(anyhow!(
+                "WFP cleanup incomplete after commit: {}",
+                details.join(" | ")
+            ));
+        }
+
+        info!(
+            "Emergency unlock removed {} Antlane + {} legacy AgentWall WFP filters (verified 0 remaining)",
+            deleted_filters, deleted_legacy_filters
+        );
+
+        Ok(WfpCleanupReport {
+            deleted_filters,
+            deleted_legacy_filters,
+            remaining_filters,
+            sublayer_removed,
+            provider_removed,
+            legacy_sublayer_removed,
+            legacy_provider_removed,
+        })
     }
 }
 
@@ -589,22 +922,108 @@ fn guid_eq(a: &GUID, b: &GUID) -> bool {
     a.data1 == b.data1 && a.data2 == b.data2 && a.data3 == b.data3 && a.data4 == b.data4
 }
 
-fn delete_filters_in_sublayer(engine: *mut c_void, match_weight: Option<u8>) -> Result<usize> {
+fn classify_managed_guids(
+    sublayer_key: &GUID,
+    provider_key: Option<&GUID>,
+    include_legacy: bool,
+) -> Option<bool> {
+    if guid_eq(sublayer_key, &ANTLANE_WFP_SUBLAYER_GUID)
+        || provider_key
+            .map(|p| guid_eq(p, &ANTLANE_WFP_PROVIDER_GUID))
+            .unwrap_or(false)
+    {
+        return Some(false);
+    }
+    if include_legacy
+        && (guid_eq(sublayer_key, &LEGACY_AGENTWALL_WFP_SUBLAYER_GUID)
+            || provider_key
+                .map(|p| guid_eq(p, &LEGACY_AGENTWALL_WFP_PROVIDER_GUID))
+                .unwrap_or(false))
+    {
+        return Some(true);
+    }
+    None
+}
+
+fn sublayer_exists(engine: *mut c_void, key: &GUID) -> Result<bool> {
+    let mut sublayer: *mut FWPM_SUBLAYER0 = std::ptr::null_mut();
+    let status = unsafe { FwpmSubLayerGetByKey0(engine, key, &mut sublayer) };
+    if !sublayer.is_null() {
+        unsafe {
+            let mut raw = sublayer as *mut c_void;
+            FwpmFreeMemory0(&mut raw);
+        }
+    }
+    match status {
+        ERROR_SUCCESS => Ok(true),
+        FWP_E_SUBLAYER_NOT_FOUND => Ok(false),
+        other => Err(anyhow!("FwpmSubLayerGetByKey0 failed: 0x{:08x}", other)),
+    }
+}
+
+fn provider_exists(engine: *mut c_void, key: &GUID) -> Result<bool> {
+    let mut provider: *mut FWPM_PROVIDER0 = std::ptr::null_mut();
+    let status = unsafe { FwpmProviderGetByKey0(engine, key, &mut provider) };
+    if !provider.is_null() {
+        unsafe {
+            let mut raw = provider as *mut c_void;
+            FwpmFreeMemory0(&mut raw);
+        }
+    }
+    match status {
+        ERROR_SUCCESS => Ok(true),
+        FWP_E_PROVIDER_NOT_FOUND => Ok(false),
+        other => Err(anyhow!("FwpmProviderGetByKey0 failed: 0x{:08x}", other)),
+    }
+}
+
+fn enumerate_managed_filters(
+    engine: *mut c_void,
+    include_legacy: bool,
+) -> Result<Vec<WfpFilterRecord>> {
+    let mut template: FWPM_FILTER_ENUM_TEMPLATE0 = unsafe { std::mem::zeroed() };
+    template.enumType = FWP_FILTER_ENUM_OVERLAPPING;
+    template.flags = FWP_FILTER_ENUM_FLAG_INCLUDE_BOOTTIME | FWP_FILTER_ENUM_FLAG_INCLUDE_DISABLED;
+    template.actionMask = 0xFFFF_FFFF;
+
     let mut enum_handle: *mut c_void = std::ptr::null_mut();
-    let status = unsafe { FwpmFilterCreateEnumHandle0(engine, std::ptr::null(), &mut enum_handle) };
+    let mut status = unsafe { FwpmFilterCreateEnumHandle0(engine, &template, &mut enum_handle) };
     if status != ERROR_SUCCESS {
+        warn!(
+            "FwpmFilterCreateEnumHandle0 with template failed (0x{:08x}), retrying with null template",
+            status
+        );
+        enum_handle = std::ptr::null_mut();
+        status = unsafe { FwpmFilterCreateEnumHandle0(engine, std::ptr::null(), &mut enum_handle) };
+    }
+    if status != ERROR_SUCCESS || enum_handle.is_null() {
         return Err(anyhow!("FwpmFilterCreateEnumHandle0 failed: 0x{:08x}", status));
     }
 
-    let mut deleted = 0usize;
+    let enum_guard = WfpEnumHandle {
+        engine,
+        handle: enum_handle,
+    };
+
+    let mut records = Vec::new();
     loop {
         let mut entries: *mut *mut FWPM_FILTER0 = std::ptr::null_mut();
         let mut num_returned: u32 = 0;
-        let enum_status =
-            unsafe { FwpmFilterEnum0(engine, enum_handle, 128, &mut entries, &mut num_returned) };
+        let enum_status = unsafe {
+            FwpmFilterEnum0(
+                engine,
+                enum_guard.handle,
+                256,
+                &mut entries,
+                &mut num_returned,
+            )
+        };
         if enum_status != ERROR_SUCCESS {
-            unsafe {
-                FwpmFilterDestroyEnumHandle0(engine, enum_handle);
+            if !entries.is_null() {
+                unsafe {
+                    let mut raw = entries as *mut c_void;
+                    FwpmFreeMemory0(&mut raw);
+                }
             }
             return Err(anyhow!("FwpmFilterEnum0 failed: 0x{:08x}", enum_status));
         }
@@ -625,28 +1044,41 @@ fn delete_filters_in_sublayer(engine: *mut c_void, match_weight: Option<u8>) -> 
                 continue;
             }
             let filter = unsafe { &*filter_ptr };
-            if !guid_eq(&filter.subLayerKey, &ANTLANE_WFP_SUBLAYER_GUID) {
+            let provider_key = if filter.providerKey.is_null() {
+                None
+            } else {
+                Some(unsafe { &*filter.providerKey })
+            };
+            let Some(legacy) =
+                classify_managed_guids(&filter.subLayerKey, provider_key, include_legacy)
+            else {
                 continue;
-            }
-            if !filter.providerKey.is_null()
-                && !guid_eq(unsafe { &*filter.providerKey }, &ANTLANE_WFP_PROVIDER_GUID)
-            {
-                continue;
-            }
-            if let Some(w) = match_weight {
-                let fw = if filter.weight.r#type == FWP_UINT8 {
-                    Some(unsafe { filter.weight.Anonymous.uint8 })
-                } else {
-                    None
-                };
-                if fw != Some(w) {
-                    continue;
-                }
-            }
-            let del = unsafe { FwpmFilterDeleteById0(engine, filter.filterId) };
-            if del == ERROR_SUCCESS || del == FWP_E_FILTER_NOT_FOUND {
-                deleted += 1;
-            }
+            };
+
+            let persistent = (filter.flags & FWPM_FILTER_FLAG_PERSISTENT) != 0;
+            let boottime = (filter.flags & FWPM_FILTER_FLAG_BOOTTIME) != 0;
+            let dynamic = !persistent && !boottime;
+            let weight = if filter.weight.r#type == FWP_UINT8 {
+                Some(unsafe { filter.weight.Anonymous.uint8 })
+            } else {
+                None
+            };
+            let action = match filter.action.r#type {
+                FWP_ACTION_BLOCK => "block".to_string(),
+                FWP_ACTION_PERMIT => "permit".to_string(),
+                other => format!("0x{:x}", other),
+            };
+            records.push(WfpFilterRecord {
+                filter_id: filter.filterId,
+                name: decode_wide_ptr(filter.displayData.name),
+                layer: layer_name(&filter.layerKey),
+                action,
+                persistent,
+                boottime,
+                dynamic,
+                weight,
+                legacy,
+            });
         }
 
         unsafe {
@@ -654,18 +1086,58 @@ fn delete_filters_in_sublayer(engine: *mut c_void, match_weight: Option<u8>) -> 
             FwpmFreeMemory0(&mut raw);
         }
 
-        if num_returned < 128 {
+        if num_returned < 256 {
             break;
         }
     }
 
-    unsafe {
-        FwpmFilterDestroyEnumHandle0(engine, enum_handle);
-    }
-    Ok(deleted)
+    records.sort_by(|a, b| {
+        a.legacy
+            .cmp(&b.legacy)
+            .then_with(|| (!a.persistent).cmp(&(!b.persistent)))
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.layer.cmp(&b.layer))
+            .then_with(|| a.filter_id.cmp(&b.filter_id))
+    });
+    Ok(records)
 }
 
-fn collect_kill_switch_executables(config: &AppConfig) -> Vec<PathBuf> {
+pub fn write_wfp_audit_manifest(
+    config_path: &Path,
+    target_executables: &[String],
+    filters: &[WfpFilterRecord],
+) -> Result<()> {
+    let manifest_path = config_path
+        .parent()
+        .map(|p| p.join("wfp-state.json"))
+        .unwrap_or_else(|| PathBuf::from("wfp-state.json"));
+    if let Some(parent) = manifest_path.parent() {
+        std::fs::create_dir_all(parent)?;
+        crate::engine::harden_program_data_dir(parent);
+    }
+    let updated_at_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let manifest = WfpAuditManifest {
+        updated_at_ms,
+        provider_guid: guid_to_string(&ANTLANE_WFP_PROVIDER_GUID),
+        sublayer_guid: guid_to_string(&ANTLANE_WFP_SUBLAYER_GUID),
+        target_executables: target_executables.to_vec(),
+        filters: filters.to_vec(),
+    };
+    let tmp = manifest_path.with_extension(format!("{}.json.tmp", std::process::id()));
+    let json = serde_json::to_string_pretty(&manifest)?;
+    std::fs::write(&tmp, json)?;
+    if let Err(e) = std::fs::rename(&tmp, &manifest_path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    crate::engine::harden_program_data_path(&manifest_path);
+    Ok(())
+}
+
+pub fn collect_kill_switch_executables(config: &AppConfig) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
 
@@ -691,12 +1163,24 @@ fn collect_rule_executables(
     match rule.match_mode {
         MatchMode::ExecutablePath => {
             let path = PathBuf::from(&rule.pattern);
+            if is_protected_executable(&path) {
+                warn!(
+                    "Skipping WFP kill switch for protected executable {}",
+                    path.display()
+                );
+                return;
+            }
             if path.is_file() {
                 push_unique_exe(path.clone(), out, seen);
             }
             if config.scan_app_dir_for_kill_switch && rule.include_children {
                 if let Some(parent) = path.parent() {
-                    if !is_protected_system_dir(parent) {
+                    if is_unsafe_scan_dir(parent) {
+                        warn!(
+                            "Skipping sibling directory WFP scan for shared/system folder {}",
+                            parent.display()
+                        );
+                    } else {
                         let cap = out.len() + 64;
                         scan_dir_exes(parent, cap, 3, out, seen);
                     }
@@ -705,7 +1189,12 @@ fn collect_rule_executables(
         }
         MatchMode::DirectoryPrefix => {
             let dir = PathBuf::from(&rule.pattern);
-            if dir.is_dir() && !is_protected_system_dir(&dir) {
+            if is_unsafe_scan_dir(&dir) {
+                warn!(
+                    "Skipping WFP directory scan for unsafe shared/system directory {}",
+                    dir.display()
+                );
+            } else if dir.is_dir() {
                 let cap = out.len() + 64;
                 scan_dir_exes(&dir, cap, 4, out, seen);
             }
@@ -718,19 +1207,252 @@ fn collect_rule_executables(
 }
 
 fn push_unique_exe(path: PathBuf, out: &mut Vec<PathBuf>, seen: &mut HashSet<String>) {
-    let key = path.to_string_lossy().to_ascii_lowercase();
+    let key = normalize_win_path(&path);
     if seen.insert(key) {
         out.push(path);
     }
 }
 
-fn is_protected_system_dir(dir: &Path) -> bool {
-    let s = dir.to_string_lossy().to_ascii_lowercase();
-    let trimmed = s.trim_end_matches('\\');
-    trimmed == "c:"
-        || trimmed.starts_with("c:\\windows")
-        || trimmed == "c:\\program files"
-        || trimmed == "c:\\program files (x86)"
+pub fn normalize_win_path(path: &Path) -> String {
+    let mut raw = path.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+    if let Some(rest) = raw.strip_prefix("\\\\?\\unc\\") {
+        raw = format!("\\\\{rest}");
+    } else if let Some(rest) = raw.strip_prefix("\\\\?\\") {
+        raw = rest.to_string();
+    } else if let Some(rest) = raw.strip_prefix("\\\\.\\") {
+        raw = rest.to_string();
+    }
+
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes.len() == 2 || bytes[2] == b'\\')
+    {
+        let drive = &raw[..2];
+        let rest = &raw[2..];
+        let mut stack: Vec<&str> = Vec::new();
+        for seg in rest.split('\\') {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    stack.pop();
+                }
+                s => stack.push(s),
+            }
+        }
+        if stack.is_empty() {
+            drive.to_string()
+        } else {
+            format!("{drive}\\{}", stack.join("\\"))
+        }
+    } else if let Some(unc_body) = raw.strip_prefix("\\\\") {
+        let mut parts = unc_body.split('\\').filter(|p| !p.is_empty());
+        let Some(server) = parts.next() else {
+            return "\\\\".to_string();
+        };
+        let Some(share) = parts.next() else {
+            return format!("\\\\{server}");
+        };
+        let mut stack: Vec<&str> = Vec::new();
+        for seg in parts {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    stack.pop();
+                }
+                s => stack.push(s),
+            }
+        }
+        if stack.is_empty() {
+            format!("\\\\{server}\\{share}")
+        } else {
+            format!("\\\\{server}\\{share}\\{}", stack.join("\\"))
+        }
+    } else {
+        let mut stack: Vec<&str> = Vec::new();
+        for seg in raw.split('\\') {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    if stack.last().copied() == Some("..") || stack.is_empty() {
+                        stack.push("..");
+                    } else {
+                        stack.pop();
+                    }
+                }
+                s => stack.push(s),
+            }
+        }
+        stack.join("\\")
+    }
+}
+
+pub fn is_absolute_win_path(path: &Path) -> bool {
+    let norm = normalize_win_path(path);
+    let b = norm.as_bytes();
+    if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' {
+        return true;
+    }
+    if let Some(unc_body) = norm.strip_prefix("\\\\") {
+        let parts: Vec<&str> = unc_body.split('\\').filter(|p| !p.is_empty()).collect();
+        return parts.len() >= 2;
+    }
+    false
+}
+
+pub fn has_parent_traversal(path: &Path) -> bool {
+    let raw = path.to_string_lossy().replace('/', "\\");
+    raw.split('\\').any(|seg| seg == "..")
+}
+
+fn is_protected_executable_lexical(path: &Path) -> bool {
+    if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+        let lower = name.to_ascii_lowercase();
+        if PROTECTED_EXE_NAMES.contains(&lower.as_str()) {
+            return true;
+        }
+    }
+    let norm_target = normalize_win_path(path);
+    if let Some(name) = norm_target.rsplit('\\').next() {
+        if PROTECTED_EXE_NAMES.contains(&name) {
+            return true;
+        }
+    }
+    if let Ok(self_exe) = std::env::current_exe() {
+        if norm_target == normalize_win_path(&self_exe) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn is_protected_executable(path: &Path) -> bool {
+    if is_protected_executable_lexical(path) {
+        return true;
+    }
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        if is_protected_executable_lexical(&canon) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn is_unsafe_scan_dir(dir: &Path) -> bool {
+    if is_unsafe_scan_dir_lexical(dir) {
+        return true;
+    }
+    if let Ok(canon) = std::fs::canonicalize(dir) {
+        if is_unsafe_scan_dir_lexical(&canon) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_unsafe_scan_dir_lexical(dir: &Path) -> bool {
+    let trimmed = normalize_win_path(dir);
+    if trimmed.is_empty() {
+        return true;
+    }
+
+    let bytes = trimmed.as_bytes();
+    let is_drive_abs = bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes.len() == 2 || bytes[2] == b'\\');
+    let is_unc = trimmed.starts_with("\\\\");
+    if !is_drive_abs && !is_unc {
+        // Reject relative paths (e.g. ".", "..", "foo") so CWD (such as C:\Windows\System32) is never scanned.
+        return true;
+    }
+
+    // Drive roots like "c:" or "d:"
+    if trimmed.len() == 2 && trimmed.ends_with(':') {
+        return true;
+    }
+    // UNC root like "\\server" or "\\server\share"
+    if let Some(unc_body) = trimmed.strip_prefix("\\\\") {
+        let parts: Vec<&str> = unc_body.split('\\').filter(|p| !p.is_empty()).collect();
+        if parts.len() <= 2 {
+            return true;
+        }
+    }
+
+    // Any Windows directory or subdirectory (<drive>:\windows...)
+    if let Some((_, rest)) = trimmed.split_once(':') {
+        if rest == "\\windows"
+            || rest.starts_with("\\windows\\")
+            || rest == "\\program files"
+            || rest == "\\program files (x86)"
+            || rest == "\\programdata"
+            || rest == "\\users"
+        {
+            return true;
+        }
+        if let Some(user_rel) = rest.strip_prefix("\\users\\") {
+            let parts: Vec<&str> = user_rel.split('\\').filter(|p| !p.is_empty()).collect();
+            if parts.len() <= 1 {
+                // C:\Users\<username>
+                return true;
+            }
+            let sub = parts[1..].join("\\");
+            if matches!(
+                sub.as_str(),
+                "desktop"
+                    | "downloads"
+                    | "documents"
+                    | "appdata"
+                    | "appdata\\local"
+                    | "appdata\\local\\programs"
+                    | "appdata\\local\\temp"
+                    | "appdata\\roaming"
+            ) {
+                return true;
+            }
+        }
+    }
+
+    // Check against environment-resolved system / shared roots
+    if let Some(sys_root) = std::env::var_os("SystemRoot") {
+        let sr = normalize_win_path(Path::new(&sys_root));
+        if !sr.is_empty() && (trimmed == sr || trimmed.starts_with(&format!("{sr}\\"))) {
+            return true;
+        }
+    }
+
+    for var in [
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramData",
+        "USERPROFILE",
+        "LOCALAPPDATA",
+        "APPDATA",
+        "TEMP",
+        "TMP",
+    ] {
+        if let Some(val) = std::env::var_os(var) {
+            let norm = normalize_win_path(Path::new(&val));
+            if !norm.is_empty() && trimmed == norm {
+                return true;
+            }
+            if var == "LOCALAPPDATA" && !norm.is_empty() {
+                if trimmed == format!("{norm}\\programs") || trimmed == format!("{norm}\\temp") {
+                    return true;
+                }
+            }
+            if var == "USERPROFILE" && !norm.is_empty() {
+                for shared in ["desktop", "downloads", "documents", "appdata"] {
+                    if trimmed == format!("{norm}\\{shared}") {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    false
 }
 
 fn scan_dir_exes(
@@ -746,8 +1468,17 @@ fn scan_dir_exes(
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
-    for entry in entries.flatten() {
+
+    let mut items: Vec<_> = entries.flatten().collect();
+    items.sort_by_key(|e| e.file_name().to_string_lossy().to_ascii_lowercase());
+
+    for entry in items {
         if out.len() >= limit {
+            warn!(
+                "Reached WFP directory scan cap ({}) while scanning {}; remaining executables will not get persistent WFP blocks",
+                limit,
+                dir.display()
+            );
             break;
         }
         let Ok(ft) = entry.file_type() else {
@@ -763,7 +1494,7 @@ fn scan_dir_exes(
                 .and_then(|s| s.to_str())
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            if name != "node_modules" && name != ".git" {
+            if name != "node_modules" && name != ".git" && !is_unsafe_scan_dir(&path) {
                 scan_dir_exes(&path, limit, max_depth - 1, out, seen);
             }
         } else if ft.is_file()
@@ -772,8 +1503,115 @@ fn scan_dir_exes(
                 .and_then(|e| e.to_str())
                 .map(|e| e.eq_ignore_ascii_case("exe"))
                 .unwrap_or(false)
+            && !is_protected_executable(&path)
         {
             push_unique_exe(path, out, seen);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unsafe_scan_dir_rejects_roots_system_and_shared_folders() {
+        assert!(is_unsafe_scan_dir(Path::new(r"C:\")));
+        assert!(is_unsafe_scan_dir(Path::new(r"D:\")));
+        assert!(is_unsafe_scan_dir(Path::new(r"C:\Windows")));
+        assert!(is_unsafe_scan_dir(Path::new(r"C:\Windows\System32")));
+        assert!(is_unsafe_scan_dir(Path::new(r"C:\Program Files")));
+        assert!(is_unsafe_scan_dir(Path::new(r"C:\Program Files (x86)")));
+        assert!(is_unsafe_scan_dir(Path::new(r"C:\ProgramData")));
+        assert!(is_unsafe_scan_dir(Path::new(r"C:\Users\alice")));
+        assert!(is_unsafe_scan_dir(Path::new(r"C:\Users\alice\Desktop")));
+        assert!(is_unsafe_scan_dir(Path::new(r"C:\Users\alice\Downloads")));
+        assert!(is_unsafe_scan_dir(Path::new(r"C:\Users\alice\AppData\Local\Programs")));
+
+        // Relative, drive-relative, verbatim prefixes, and traversal into system/shared folders must be rejected
+        assert!(is_unsafe_scan_dir(Path::new(".")));
+        assert!(is_unsafe_scan_dir(Path::new("..")));
+        assert!(is_unsafe_scan_dir(Path::new(r"relative\dir")));
+        assert!(is_unsafe_scan_dir(Path::new("c:foo")));
+        assert!(is_unsafe_scan_dir(Path::new("c:.")));
+        assert!(is_unsafe_scan_dir(Path::new("c:windows")));
+        assert!(is_unsafe_scan_dir(Path::new("c:")));
+        assert!(is_unsafe_scan_dir(Path::new(r"\\?\C:\")));
+        assert!(is_unsafe_scan_dir(Path::new(r"\\?\D:\")));
+        assert!(is_unsafe_scan_dir(Path::new(r"\\?\C:\Windows\System32")));
+        assert!(is_unsafe_scan_dir(Path::new(r"C:\Apps\..\Windows\System32")));
+        assert!(is_unsafe_scan_dir(Path::new(r"C:\Users\alice\Desktop\foo\..")));
+
+        // Absolute path checks
+        assert!(!is_absolute_win_path(Path::new("c:foo")));
+        assert!(!is_absolute_win_path(Path::new("c:")));
+        assert!(!is_absolute_win_path(Path::new("foo.exe")));
+        assert!(!is_absolute_win_path(Path::new(r"\\server")));
+        assert!(is_absolute_win_path(Path::new(r"c:\app\tool.exe")));
+        assert!(is_absolute_win_path(Path::new(r"\\?\d:\app\tool.exe")));
+        assert!(is_absolute_win_path(Path::new(r"\\server\share\app.exe")));
+
+        // Dedicated app folders inside Program Files or AppData\Local\Programs must be allowed
+        assert!(!is_unsafe_scan_dir(Path::new(
+            r"C:\Users\alice\AppData\Local\Programs\cursor"
+        )));
+        assert!(!is_unsafe_scan_dir(Path::new(r"C:\Program Files\MyAgent")));
+        assert!(!is_unsafe_scan_dir(Path::new(r"D:\Apps\Claude")));
+        assert!(!is_unsafe_scan_dir(Path::new(r"\\?\D:\Apps\Claude")));
+        assert!(!is_unsafe_scan_dir(Path::new(r"D:\Apps\Claude\sub\..\bin")));
+    }
+
+    #[test]
+    fn scan_dir_exes_is_deterministic_and_excludes_protected_and_ignored_dirs() {
+        let root = std::env::temp_dir().join(format!("antlane_wfp_scan_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::create_dir_all(root.join("node_modules")).unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+
+        std::fs::write(root.join("z_tool.exe"), b"").unwrap();
+        std::fs::write(root.join("a_tool.exe"), b"").unwrap();
+        std::fs::write(root.join("antlane.exe"), b"").unwrap();
+        std::fs::write(root.join("antlane-service.exe"), b"").unwrap();
+        std::fs::write(root.join("svchost.exe"), b"").unwrap();
+        std::fs::write(root.join("sub").join("helper.exe"), b"").unwrap();
+        std::fs::write(root.join("node_modules").join("ignored.exe"), b"").unwrap();
+        std::fs::write(root.join(".git").join("ignored2.exe"), b"").unwrap();
+
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        scan_dir_exes(&root, 64, 3, &mut out, &mut seen);
+
+        let names: Vec<String> = out
+            .iter()
+            .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_string))
+            .collect();
+        assert_eq!(names, vec!["a_tool.exe", "helper.exe", "z_tool.exe"]);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn classify_managed_guids_recognizes_current_and_legacy() {
+        assert_eq!(
+            classify_managed_guids(&ANTLANE_WFP_SUBLAYER_GUID, None, true),
+            Some(false)
+        );
+        assert_eq!(
+            classify_managed_guids(&GUID { data1: 1, data2: 2, data3: 3, data4: [0; 8] }, Some(&ANTLANE_WFP_PROVIDER_GUID), false),
+            Some(false)
+        );
+        assert_eq!(
+            classify_managed_guids(&LEGACY_AGENTWALL_WFP_SUBLAYER_GUID, None, true),
+            Some(true)
+        );
+        assert_eq!(
+            classify_managed_guids(&LEGACY_AGENTWALL_WFP_SUBLAYER_GUID, None, false),
+            None
+        );
+        assert_eq!(
+            classify_managed_guids(&GUID { data1: 1, data2: 2, data3: 3, data4: [0; 8] }, Some(&LEGACY_AGENTWALL_WFP_PROVIDER_GUID), true),
+            Some(true)
+        );
     }
 }

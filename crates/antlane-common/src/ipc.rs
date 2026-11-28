@@ -49,6 +49,21 @@ pub struct DiagnosticsSnapshot {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WfpFilterRecord {
+    pub filter_id: u64,
+    pub name: String,
+    pub layer: String,
+    pub action: String,
+    pub persistent: bool,
+    pub boottime: bool,
+    pub dynamic: bool,
+    #[serde(default)]
+    pub weight: Option<u8>,
+    #[serde(default)]
+    pub legacy: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EngineStatus {
     pub service_running: bool,
     pub engine_enabled: bool,
@@ -57,6 +72,8 @@ pub struct EngineStatus {
     pub windivert_error: Option<String>,
     pub wfp_active: bool,
     pub persistent_kill_switch_rules: usize,
+    #[serde(default)]
+    pub wfp_filters: Vec<WfpFilterRecord>,
     pub upstream_health: HashMap<Uuid, ProxyHealthStatus>,
     pub active_tracked_pids: usize,
     pub config: AppConfig,

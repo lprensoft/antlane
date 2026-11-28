@@ -57,6 +57,18 @@ export interface DiagnosticsSnapshot {
   total_proxied: number;
 }
 
+export interface WfpFilterRecord {
+  filter_id: number;
+  name: string;
+  layer: string;
+  action: string;
+  persistent: boolean;
+  boottime: boolean;
+  dynamic: boolean;
+  weight?: number | null;
+  legacy: boolean;
+}
+
 export interface EngineStatus {
   service_running: boolean;
   engine_enabled: boolean;
@@ -64,6 +76,7 @@ export interface EngineStatus {
   windivert_error?: string | null;
   wfp_active: boolean;
   persistent_kill_switch_rules: number;
+  wfp_filters?: WfpFilterRecord[];
   upstream_health: Record<string, ProxyHealthStatus>;
   active_tracked_pids: number;
   config: AppConfig;

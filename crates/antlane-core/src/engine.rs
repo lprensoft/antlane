@@ -2,11 +2,11 @@ use crate::interceptor::{EventSink, InterceptorCounters, SharedInterceptorState,
 use crate::nat_table::NatTable;
 use crate::process_tree::ProcessTreeTracker;
 use crate::proxy_client::probe_proxy;
-use crate::wfp::WfpManager;
+use crate::wfp::{write_wfp_audit_manifest, WfpManager};
 use crate::windivert_ffi::WinDivertApi;
 use antlane_common::{
     AppConfig, AppRule, ConnectionEvent, DiagnosticsSnapshot, EngineStatus, MatchMode,
-    ProxyHealthStatus, ProxyServerConfig, RuleAction,
+    ProxyHealthStatus, ProxyServerConfig, RuleAction, WfpFilterRecord,
 };
 use anyhow::{anyhow, Result};
 use std::collections::{HashMap, VecDeque};
@@ -83,6 +83,7 @@ pub struct AntlaneEngine {
     wfp: AsyncMutex<Option<WfpManager>>,
     wfp_active: Arc<std::sync::atomic::AtomicBool>,
     persistent_rules: Arc<std::sync::atomic::AtomicUsize>,
+    wfp_filters: RwLock<Vec<WfpFilterRecord>>,
     bg_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
@@ -157,23 +158,76 @@ impl AntlaneEngine {
 
         let relay_port = interceptor_opt.as_ref().map(|i| i.relay_port()).unwrap_or(19081);
 
+        let needs_wfp = config_needs_wfp(&config);
         let mut wfp_opt = None;
         let mut wfp_active = false;
         let mut persistent_count = 0usize;
+        let mut initial_wfp_filters = Vec::new();
+        let mut target_executables = Vec::new();
 
-        match WfpManager::initialize(relay_port) {
-            Ok(mut wfp_mgr) => {
-                wfp_active = true;
-                let health_snapshot = state.health.read().unwrap().clone();
-                match wfp_mgr.sync_rules(&config, windivert_loaded, &health_snapshot) {
-                    Ok(cnt) => persistent_count = cnt,
-                    Err(e) => warn!("Initial WFP rule sync failed: {}", e),
+        if needs_wfp {
+            match WfpManager::initialize(relay_port) {
+                Ok(mut wfp_mgr) => {
+                    wfp_active = true;
+                    let health_snapshot = state.health.read().unwrap().clone();
+                    match wfp_mgr.sync_rules(&config, windivert_loaded, &health_snapshot) {
+                        Ok(report) => {
+                            persistent_count = report.persistent_count;
+                            initial_wfp_filters = report.filters;
+                            target_executables = report.target_executables;
+                        }
+                        Err(e) => {
+                            warn!("Initial WFP rule sync failed: {}", e);
+                            if let Ok(existing) = WfpManager::list_active_filters() {
+                                persistent_count = existing
+                                    .iter()
+                                    .filter(|f| f.persistent || f.boottime)
+                                    .count();
+                                initial_wfp_filters = existing;
+                            }
+                        }
+                    }
+                    wfp_opt = Some(wfp_mgr);
                 }
-                wfp_opt = Some(wfp_mgr);
+                Err(e) => {
+                    warn!("WFP Kill Switch initialization failed (requires elevated Admin/SYSTEM): {}", e);
+                    if let Ok(existing) = WfpManager::list_active_filters() {
+                        persistent_count = existing
+                            .iter()
+                            .filter(|f| f.persistent || f.boottime)
+                            .count();
+                        wfp_active = !existing.is_empty();
+                        initial_wfp_filters = existing;
+                    }
+                }
             }
-            Err(e) => {
-                warn!("WFP Kill Switch initialization failed (requires elevated Admin/SYSTEM): {}", e);
+        } else {
+            match WfpManager::has_any_managed_objects() {
+                Ok(true) => {
+                    info!("No active Kill Switch or Block rules configured; sweeping leftover Antlane/AgentWall WFP objects.");
+                    if let Err(e) = WfpManager::unlock_all_persistent() {
+                        warn!("Startup WFP sweep failed: {}", e);
+                    }
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    warn!("Skipping startup WFP check (requires elevated Admin/SYSTEM): {}", e);
+                }
             }
+            if let Ok(existing) = WfpManager::list_active_filters() {
+                persistent_count = existing
+                    .iter()
+                    .filter(|f| f.persistent || f.boottime)
+                    .count();
+                wfp_active = !existing.is_empty();
+                initial_wfp_filters = existing;
+            }
+        }
+
+        if let Err(e) =
+            write_wfp_audit_manifest(&config_path, &target_executables, &initial_wfp_filters)
+        {
+            warn!("Failed writing WFP audit manifest: {}", e);
         }
 
         let engine = Arc::new(Self {
@@ -186,6 +240,7 @@ impl AntlaneEngine {
             wfp: AsyncMutex::new(wfp_opt),
             wfp_active: Arc::new(std::sync::atomic::AtomicBool::new(wfp_active)),
             persistent_rules: Arc::new(std::sync::atomic::AtomicUsize::new(persistent_count)),
+            wfp_filters: RwLock::new(initial_wfp_filters),
             bg_tasks: Mutex::new(Vec::new()),
         });
 
@@ -263,13 +318,22 @@ impl AntlaneEngine {
         pid > 4 && self.state.process_tree.resolve_pid(pid).is_some()
     }
 
+    fn refresh_wfp_state_from_bfe(&self, target_executables: &[String]) {
+        if let Ok(filters) = WfpManager::list_active_filters() {
+            let persistent_count = filters
+                .iter()
+                .filter(|f| f.persistent || f.boottime)
+                .count();
+            self.persistent_rules
+                .store(persistent_count, Ordering::Relaxed);
+            self.wfp_active
+                .store(!filters.is_empty(), Ordering::Relaxed);
+            *self.wfp_filters.write().unwrap() = filters.clone();
+            let _ = write_wfp_audit_manifest(&self.config_path, target_executables, &filters);
+        }
+    }
+
     async fn sync_wfp_state(&self) {
-        let cfg = self.state.config.read().unwrap().clone();
-        let health = self.state.health.read().unwrap().clone();
-        let needs_wfp = cfg
-            .rules
-            .iter()
-            .any(|r| r.enabled && (r.kill_switch || matches!(r.action, RuleAction::Block)));
         let relay_port = self
             .interceptor
             .lock()
@@ -279,21 +343,68 @@ impl AntlaneEngine {
             .unwrap_or(19081);
 
         let mut wfp_guard = self.wfp.lock().await;
-        if wfp_guard.is_none() && needs_wfp {
+        let cfg = self.state.config.read().unwrap().clone();
+        let health = self.state.health.read().unwrap().clone();
+        let needs_wfp = config_needs_wfp(&cfg);
+        if !needs_wfp {
+            *wfp_guard = None;
+            let should_clean = WfpManager::has_any_managed_objects().unwrap_or(true);
+            if should_clean {
+                match WfpManager::unlock_all_persistent() {
+                    Ok(_) => {
+                        self.persistent_rules.store(0, Ordering::Relaxed);
+                        self.wfp_active.store(false, Ordering::Relaxed);
+                        self.wfp_filters.write().unwrap().clear();
+                        if let Err(e) = write_wfp_audit_manifest(&self.config_path, &[], &[]) {
+                            warn!("Failed writing WFP audit manifest: {}", e);
+                        }
+                    }
+                    Err(e) => {
+                        warn!("WFP cleanup during sync failed: {}", e);
+                        self.refresh_wfp_state_from_bfe(&[]);
+                    }
+                }
+            } else {
+                self.persistent_rules.store(0, Ordering::Relaxed);
+                self.wfp_active.store(false, Ordering::Relaxed);
+                self.wfp_filters.write().unwrap().clear();
+                let _ = write_wfp_audit_manifest(&self.config_path, &[], &[]);
+            }
+            return;
+        }
+
+        if wfp_guard.is_none() {
             match WfpManager::initialize(relay_port) {
                 Ok(mgr) => {
                     *wfp_guard = Some(mgr);
                     self.wfp_active.store(true, Ordering::Relaxed);
                 }
-                Err(e) => warn!("Failed re-initializing WFP Kill Switch: {}", e),
+                Err(e) => {
+                    warn!("Failed re-initializing WFP Kill Switch: {}", e);
+                    self.refresh_wfp_state_from_bfe(&[]);
+                    return;
+                }
             }
         }
         if let Some(wfp) = wfp_guard.as_mut() {
             match wfp.sync_rules(&cfg, self.windivert_loaded, &health) {
-                Ok(cnt) => {
-                    self.persistent_rules.store(cnt, Ordering::Relaxed);
+                Ok(report) => {
+                    self.persistent_rules
+                        .store(report.persistent_count, Ordering::Relaxed);
+                    self.wfp_active.store(true, Ordering::Relaxed);
+                    *self.wfp_filters.write().unwrap() = report.filters.clone();
+                    if let Err(e) = write_wfp_audit_manifest(
+                        &self.config_path,
+                        &report.target_executables,
+                        &report.filters,
+                    ) {
+                        warn!("Failed writing WFP audit manifest: {}", e);
+                    }
                 }
-                Err(e) => warn!("WFP sync_rules failed: {}", e),
+                Err(e) => {
+                    warn!("WFP sync_rules failed: {}", e);
+                    self.refresh_wfp_state_from_bfe(&[]);
+                }
             }
         }
     }
@@ -303,6 +414,7 @@ impl AntlaneEngine {
         let engine_enabled = cfg.engine_enabled;
         let redacted_cfg = redact_config_passwords(cfg);
         let health = self.state.health.read().unwrap().clone();
+        let wfp_filters = self.wfp_filters.read().unwrap().clone();
         let relay_port = self
             .interceptor
             .lock()
@@ -318,6 +430,7 @@ impl AntlaneEngine {
             windivert_error: self.windivert_error.clone(),
             wfp_active: self.wfp_active.load(Ordering::Relaxed),
             persistent_kill_switch_rules: self.persistent_rules.load(Ordering::Relaxed),
+            wfp_filters,
             upstream_health: health,
             active_tracked_pids: self.state.process_tree.tracked_count(),
             config: redacted_cfg,
@@ -479,22 +592,73 @@ impl AntlaneEngine {
     }
 
     pub async fn emergency_unlock(&self) -> Result<()> {
-        {
+        let mut wfp_guard = self.wfp.lock().await;
+        let (rules_snapshot, save_err) = {
             let mut cfg = self.state.config.write().unwrap();
             for rule in &mut cfg.rules {
                 rule.kill_switch = false;
+                if matches!(rule.action, RuleAction::Block) {
+                    rule.enabled = false;
+                }
             }
-            save_config(&self.config_path, &cfg)?;
-        }
-        {
-            let mut wfp_guard = self.wfp.lock().await;
-            *wfp_guard = None;
-        }
+            let save_err = save_config(&self.config_path, &cfg).err();
+            (cfg.rules.clone(), save_err)
+        };
+        self.state.process_tree.update_rules(&rules_snapshot);
         self.state.clear_caches();
-        WfpManager::unlock_all_persistent()?;
-        self.persistent_rules.store(0, Ordering::Relaxed);
-        self.wfp_active.store(false, Ordering::Relaxed);
-        Ok(())
+        *wfp_guard = None;
+
+        match WfpManager::unlock_all_persistent() {
+            Ok(_) => {
+                self.persistent_rules.store(0, Ordering::Relaxed);
+                self.wfp_active.store(false, Ordering::Relaxed);
+                self.wfp_filters.write().unwrap().clear();
+                if let Err(e) = write_wfp_audit_manifest(&self.config_path, &[], &[]) {
+                    warn!("Failed writing WFP audit manifest: {}", e);
+                }
+                if let Some(e) = save_err {
+                    return Err(anyhow!("WFP 规则已全部清除，但保存配置文件失败: {e}"));
+                }
+                Ok(())
+            }
+            Err(e) => {
+                self.refresh_wfp_state_from_bfe(&[]);
+                Err(e)
+            }
+        }
+    }
+
+    pub fn disable_all_kill_switches_in_config(config_path: Option<PathBuf>) -> Result<usize> {
+        let path = config_path.unwrap_or_else(Self::default_config_path);
+        if !path.exists() {
+            return Ok(0);
+        }
+        let text = std::fs::read_to_string(&path)?;
+        let mut cfg: AppConfig = serde_json::from_str(&text)?;
+        let mut changed = 0usize;
+        for rule in &mut cfg.rules {
+            let mut rule_changed = false;
+            if rule.kill_switch {
+                rule.kill_switch = false;
+                rule_changed = true;
+            }
+            if matches!(rule.action, RuleAction::Block) && rule.enabled {
+                rule.enabled = false;
+                rule_changed = true;
+            }
+            if rule_changed {
+                changed += 1;
+            }
+        }
+        if changed > 0 {
+            save_config(&path, &cfg)?;
+        }
+        Ok(changed)
+    }
+
+    pub fn clear_wfp_audit_manifest(config_path: Option<PathBuf>) -> Result<()> {
+        let path = config_path.unwrap_or_else(Self::default_config_path);
+        write_wfp_audit_manifest(&path, &[], &[])
     }
 
     pub async fn shutdown(&self) {
@@ -510,34 +674,57 @@ impl AntlaneEngine {
     }
 }
 
+fn config_needs_wfp(cfg: &AppConfig) -> bool {
+    !crate::wfp::collect_kill_switch_executables(cfg).is_empty()
+}
+
 fn validate_rule_target(mode: MatchMode, norm_pattern: &str) -> Result<()> {
     const PROTECTED_PROCS: &[&str] = &[
         "antlane-service.exe",
         "antlane.exe",
+        "agentwall-service.exe",
+        "agentwall.exe",
         "svchost.exe",
         "lsass.exe",
         "services.exe",
         "csrss.exe",
         "wininit.exe",
     ];
-    let file_name = Path::new(norm_pattern)
+    let target_path = Path::new(norm_pattern);
+    let file_name = target_path
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or(norm_pattern);
-    if PROTECTED_PROCS.contains(&file_name) {
+    if PROTECTED_PROCS.contains(&file_name)
+        || (!matches!(mode, MatchMode::ProcessName) && crate::wfp::is_protected_executable(target_path))
+    {
         return Err(anyhow!(
             "为防止系统或代理自身断网死锁，禁止对关键进程 '{}' 添加规则",
             file_name
         ));
     }
-    if matches!(mode, MatchMode::DirectoryPrefix) {
-        let p = norm_pattern.trim_end_matches('\\');
-        if p == "c:" || p == "c:\\windows" || p == "c:\\windows\\system32" {
-            return Err(anyhow!(
-                "禁止对系统根目录 '{}' 设置目录前缀规则，请指定具体应用子目录",
-                norm_pattern
-            ));
+    match mode {
+        MatchMode::ExecutablePath => {
+            if !crate::wfp::is_absolute_win_path(target_path)
+                || crate::wfp::has_parent_traversal(target_path)
+            {
+                return Err(anyhow!(
+                    "程序路径规则 '{}' 必须是无 '..' 的完整绝对路径",
+                    norm_pattern
+                ));
+            }
         }
+        MatchMode::DirectoryPrefix => {
+            if crate::wfp::is_unsafe_scan_dir(target_path)
+                || crate::wfp::has_parent_traversal(target_path)
+            {
+                return Err(anyhow!(
+                    "禁止对系统目录、磁盘根目录或公共文件夹 '{}' 设置目录前缀规则，请指定具体应用子目录",
+                    norm_pattern
+                ));
+            }
+        }
+        MatchMode::ProcessName => {}
     }
     Ok(())
 }
@@ -616,9 +803,9 @@ fn is_program_data_path(path: &Path) -> bool {
     let Ok(pd) = std::env::var("ProgramData") else {
         return false;
     };
-    let norm_pd = pd.trim_end_matches('\\').to_ascii_lowercase();
-    let norm_path = path.to_string_lossy().to_ascii_lowercase();
-    !norm_pd.is_empty() && norm_path.starts_with(&norm_pd)
+    let norm_pd = crate::wfp::normalize_win_path(Path::new(&pd));
+    let norm_path = crate::wfp::normalize_win_path(path);
+    !norm_pd.is_empty() && (norm_path == norm_pd || norm_path.starts_with(&format!("{norm_pd}\\")))
 }
 
 fn apply_sddl_dacl(target: &Path, sddl: &str) -> Result<()> {
@@ -663,15 +850,26 @@ fn apply_sddl_dacl(target: &Path, sddl: &str) -> Result<()> {
     Ok(())
 }
 
+pub fn harden_program_data_dir(dir: &Path) {
+    if is_program_data_path(dir) {
+        if let Err(e) = apply_sddl_dacl(dir, "D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)") {
+            warn!("Failed hardening ACL on {}: {}", dir.display(), e);
+        }
+    }
+}
+
+pub fn harden_program_data_path(file: &Path) {
+    if is_program_data_path(file) {
+        if let Err(e) = apply_sddl_dacl(file, "D:PAI(A;;FA;;;SY)(A;;FA;;;BA)") {
+            warn!("Failed hardening ACL on {}: {}", file.display(), e);
+        }
+    }
+}
+
 fn save_config(path: &Path, config: &AppConfig) -> Result<()> {
-    let protect_dacl = is_program_data_path(path);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
-        if protect_dacl {
-            if let Err(e) = apply_sddl_dacl(parent, "D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)") {
-                warn!("Failed hardening ACL on {}: {}", parent.display(), e);
-            }
-        }
+        harden_program_data_dir(parent);
     }
     let mut disk_cfg = config.clone();
     for proxy in &mut disk_cfg.proxies {
@@ -681,15 +879,14 @@ fn save_config(path: &Path, config: &AppConfig) -> Result<()> {
             }
         }
     }
-    let tmp = path.with_extension("json.tmp");
+    let tmp = path.with_extension(format!("{}.json.tmp", std::process::id()));
     let json = serde_json::to_string_pretty(&disk_cfg)?;
     std::fs::write(&tmp, json)?;
-    std::fs::rename(&tmp, path)?;
-    if protect_dacl {
-        if let Err(e) = apply_sddl_dacl(path, "D:PAI(A;;FA;;;SY)(A;;FA;;;BA)") {
-            warn!("Failed hardening ACL on {}: {}", path.display(), e);
-        }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
     }
+    harden_program_data_path(path);
     Ok(())
 }
 
@@ -857,8 +1054,123 @@ mod tests {
     fn validate_rule_target_rejects_self_and_system_dirs() {
         assert!(validate_rule_target(MatchMode::ProcessName, "antlane-service.exe").is_err());
         assert!(validate_rule_target(MatchMode::ProcessName, "antlane.exe").is_err());
+        assert!(validate_rule_target(MatchMode::ExecutablePath, "foo.exe").is_err());
+        assert!(validate_rule_target(MatchMode::ExecutablePath, "c:foo.exe").is_err());
+        assert!(validate_rule_target(MatchMode::ExecutablePath, r"c:\apps\..\antlane.exe").is_err());
+        assert!(validate_rule_target(MatchMode::ExecutablePath, r"d:\apps\cursor\cursor.exe").is_ok());
         assert!(validate_rule_target(MatchMode::DirectoryPrefix, "c:\\windows\\system32\\").is_err());
+        assert!(validate_rule_target(MatchMode::DirectoryPrefix, "d:\\").is_err());
+        assert!(validate_rule_target(MatchMode::DirectoryPrefix, ".").is_err());
+        assert!(validate_rule_target(MatchMode::DirectoryPrefix, r"relative\dir\").is_err());
+        assert!(validate_rule_target(MatchMode::DirectoryPrefix, r"c:foo\").is_err());
+        assert!(validate_rule_target(MatchMode::DirectoryPrefix, r"\\?\c:\").is_err());
+        assert!(validate_rule_target(MatchMode::DirectoryPrefix, r"c:\apps\..\windows\system32\").is_err());
+        assert!(validate_rule_target(MatchMode::DirectoryPrefix, "c:\\users\\alice\\desktop\\").is_err());
+        assert!(validate_rule_target(MatchMode::DirectoryPrefix, "d:\\apps\\cursor\\").is_ok());
         assert!(validate_rule_target(MatchMode::ProcessName, "curl.exe").is_ok());
+    }
+
+    #[test]
+    fn config_needs_wfp_tracks_resolvable_targets_only() {
+        let proxy_id = Uuid::new_v4();
+        let mut cfg = AppConfig::default();
+        cfg.rules.push(AppRule {
+            id: Uuid::new_v4(),
+            name: "ProcOnly".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "curl.exe".into(),
+            include_children: true,
+            kill_switch: true,
+            action: RuleAction::Proxy { proxy_id },
+        });
+        assert!(!config_needs_wfp(&cfg));
+
+        let dir = std::env::temp_dir().join(format!("antlane_needs_wfp_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("app.exe");
+        std::fs::write(&exe, b"").unwrap();
+
+        cfg.rules.push(AppRule {
+            id: Uuid::new_v4(),
+            name: "ExeRule".into(),
+            enabled: true,
+            match_mode: MatchMode::ExecutablePath,
+            pattern: exe.to_string_lossy().into_owned(),
+            include_children: false,
+            kill_switch: true,
+            action: RuleAction::Proxy { proxy_id },
+        });
+        assert!(config_needs_wfp(&cfg));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disable_all_kill_switches_in_config_disables_locks_and_blocks_preserving_dpapi() {
+        let dir = std::env::temp_dir().join(format!("antlane_cfg_unlock_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+
+        let proxy_id = Uuid::new_v4();
+        let mut cfg = AppConfig::default();
+        cfg.proxies.push(ProxyServerConfig {
+            id: proxy_id,
+            name: "Local".into(),
+            protocol: ProxyProtocol::Socks5,
+            host: "127.0.0.1".into(),
+            port: 7890,
+            username: None,
+            password: Some("dpapi:ZmFrZWNpcGhlcg==".into()),
+            udp_enabled: true,
+        });
+        cfg.rules.push(AppRule {
+            id: Uuid::new_v4(),
+            name: "ProxyLocked".into(),
+            enabled: true,
+            match_mode: MatchMode::ExecutablePath,
+            pattern: r"d:\apps\tool.exe".into(),
+            include_children: true,
+            kill_switch: true,
+            action: RuleAction::Proxy { proxy_id },
+        });
+        cfg.rules.push(AppRule {
+            id: Uuid::new_v4(),
+            name: "HardBlock".into(),
+            enabled: true,
+            match_mode: MatchMode::ExecutablePath,
+            pattern: r"d:\apps\blocked.exe".into(),
+            include_children: false,
+            kill_switch: true,
+            action: RuleAction::Block,
+        });
+        cfg.rules.push(AppRule {
+            id: Uuid::new_v4(),
+            name: "DirectRule".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "curl.exe".into(),
+            include_children: false,
+            kill_switch: false,
+            action: RuleAction::Direct,
+        });
+
+        save_config(&cfg_path, &cfg).unwrap();
+        let modified = AntlaneEngine::disable_all_kill_switches_in_config(Some(cfg_path.clone())).unwrap();
+        assert_eq!(modified, 2);
+
+        let updated: AppConfig =
+            serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(updated.proxies[0].password.as_deref(), Some("dpapi:ZmFrZWNpcGhlcg=="));
+        assert!(updated.rules[0].enabled);
+        assert!(!updated.rules[0].kill_switch);
+        assert!(!updated.rules[1].enabled);
+        assert!(!updated.rules[1].kill_switch);
+        assert!(updated.rules[2].enabled);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -885,5 +1197,15 @@ mod tests {
         assert!(!sd.is_null());
         unsafe { LocalFree(sd as *mut c_void) };
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn program_data_path_enforces_directory_boundary() {
+        if let Ok(pd) = std::env::var("ProgramData") {
+            let inside = PathBuf::from(&pd).join("Antlane").join("config.json");
+            let sibling = PathBuf::from(format!("{pd}Backup")).join("config.json");
+            assert!(is_program_data_path(&inside));
+            assert!(!is_program_data_path(&sibling));
+        }
     }
 }

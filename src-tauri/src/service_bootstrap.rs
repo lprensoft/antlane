@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
-use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_CANCELLED, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
@@ -15,7 +17,10 @@ use windows_sys::Win32::System::Services::{
     SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STOPPED,
     SERVICE_STOP_PENDING,
 };
-use windows_sys::Win32::UI::Shell::ShellExecuteW;
+use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+use windows_sys::Win32::UI::Shell::{
+    ShellExecuteExW, ShellExecuteW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
 const SERVICE_NAME: &str = "AntlaneService";
@@ -237,11 +242,103 @@ fn run_elevated_service_action(
     Ok(())
 }
 
-pub(crate) fn run_elevated_service_action_localized(
+pub(crate) fn run_elevated_service_action_and_wait(
     action: ElevatedServiceAction,
     locale: AppLocale,
+    timeout: Duration,
 ) -> Result<(), String> {
-    run_elevated_service_action(action, locale).map_err(|(_, msg)| msg)
+    let exe = find_service_exe(locale)?;
+    let dir = exe
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    let verb: Vec<u16> = "runas\0".encode_utf16().collect();
+    let file: Vec<u16> = exe
+        .as_os_str()
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let params: Vec<u16> = action
+        .as_arg()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let workdir: Vec<u16> = dir
+        .as_os_str()
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let mut sei: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+    sei.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+    sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+    sei.lpVerb = verb.as_ptr();
+    sei.lpFile = file.as_ptr();
+    sei.lpParameters = params.as_ptr();
+    sei.lpDirectory = workdir.as_ptr();
+    sei.nShow = SW_HIDE;
+
+    let ok = unsafe { ShellExecuteExW(&mut sei) };
+    if ok == 0 {
+        let err = unsafe { GetLastError() };
+        if err == ERROR_CANCELLED {
+            return Err(localized_uac_cancelled_msg(locale, err as isize));
+        }
+        return Err(localized_uac_failed_msg(locale, err as isize));
+    }
+
+    if sei.hProcess.is_null() {
+        return Err(match locale {
+            AppLocale::ZhCn => "无法获取提权进程句柄以确认执行结果".to_string(),
+            AppLocale::ZhTw => "無法取得權限提升程序控制代碼以確認執行結果".to_string(),
+            AppLocale::En => "Unable to obtain elevated process handle to verify completion.".to_string(),
+        });
+    }
+
+    let wait_ms = timeout.as_millis().min(u32::MAX as u128) as u32;
+    let wait_res = unsafe { WaitForSingleObject(sei.hProcess, wait_ms) };
+    let mut exit_code: u32 = 1;
+    let got_code = unsafe { GetExitCodeProcess(sei.hProcess, &mut exit_code) };
+    unsafe { CloseHandle(sei.hProcess) };
+
+    if wait_res == WAIT_TIMEOUT {
+        return Err(match locale {
+            AppLocale::ZhCn => "提权操作超时，请检查或手动运行管理员命令".to_string(),
+            AppLocale::ZhTw => "權限提升操作逾時，請檢查或手動執行系統管理員命令".to_string(),
+            AppLocale::En => "Elevated operation timed out.".to_string(),
+        });
+    }
+    if wait_res != WAIT_OBJECT_0 {
+        return Err(format!(
+            "Failed waiting for elevated process (wait_res=0x{:08x})",
+            wait_res
+        ));
+    }
+    if got_code == 0 {
+        return Err(match locale {
+            AppLocale::ZhCn => "无法读取提权命令的退出状态码".to_string(),
+            AppLocale::ZhTw => "無法讀取權限提升命令的結束狀態碼".to_string(),
+            AppLocale::En => "Failed reading elevated process exit code.".to_string(),
+        });
+    }
+    if exit_code != 0 {
+        return Err(match locale {
+            AppLocale::ZhCn => {
+                format!("提权命令执行失败 (exit_code={exit_code})，请查看服务日志或以管理员身份运行命令行排查")
+            }
+            AppLocale::ZhTw => {
+                format!("權限提升命令執行失敗 (exit_code={exit_code})，請檢視服務紀錄檔或以系統管理員身分排查")
+            }
+            AppLocale::En => {
+                format!("Elevated command failed with exit code {exit_code}.")
+            }
+        });
+    }
+
+    Ok(())
 }
 
 pub(crate) fn query_windows_service_state() -> WindowsServiceState {
@@ -492,7 +589,11 @@ pub async fn ensure_service_running(app: AppHandle) -> Result<(), String> {
 pub(crate) async fn install_service_and_wait(app: AppHandle) -> Result<WindowsServiceState, String> {
     let locale = app.state::<crate::tray::AppLifecycleState>().locale();
     tokio::task::spawn_blocking(move || {
-        run_elevated_service_action_localized(ElevatedServiceAction::InstallService, locale)
+        run_elevated_service_action_and_wait(
+            ElevatedServiceAction::InstallService,
+            locale,
+            Duration::from_secs(30),
+        )
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -521,7 +622,11 @@ pub(crate) async fn uninstall_service_and_wait(
 ) -> Result<WindowsServiceState, String> {
     let locale = app.state::<crate::tray::AppLifecycleState>().locale();
     tokio::task::spawn_blocking(move || {
-        run_elevated_service_action_localized(ElevatedServiceAction::UninstallService, locale)
+        run_elevated_service_action_and_wait(
+            ElevatedServiceAction::UninstallService,
+            locale,
+            Duration::from_secs(30),
+        )
     })
     .await
     .map_err(|e| e.to_string())??;

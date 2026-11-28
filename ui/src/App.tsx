@@ -109,6 +109,7 @@ export default function App() {
   const [eventSearch, setEventSearch] = useState("");
   const [decisionFilter, setDecisionFilter] = useState<DecisionFilter>("all");
   const [pendingRuleOps, setPendingRuleOps] = useState<Record<string, boolean>>({});
+  const [showWfpDetails, setShowWfpDetails] = useState(false);
 
   const resetRuleForm = () => {
     setRuleId(crypto.randomUUID());
@@ -1907,15 +1908,72 @@ export default function App() {
                   title={t("settings.wfpTitle")}
                   description={t("settings.wfpDesc")}
                   control={
-                    <span className={`badge ${status?.wfp_active ? "ok" : "neutral"}`}>
-                      {status
-                        ? t("settings.wfpRulesCount", {
-                            count: status.persistent_kill_switch_rules,
-                          })
-                        : t("settings.wfpOffline")}
-                    </span>
+                    <>
+                      <span className={`badge ${status?.wfp_active ? "ok" : "neutral"}`}>
+                        {status
+                          ? t("settings.wfpRulesCount", {
+                              count: status.persistent_kill_switch_rules,
+                            })
+                          : t("settings.wfpOffline")}
+                      </span>
+                      {(status?.wfp_filters?.length ?? 0) > 0 && (
+                        <button
+                          type="button"
+                          className="btn is-sm"
+                          onClick={() => setShowWfpDetails((prev) => !prev)}
+                        >
+                          {showWfpDetails
+                            ? t("settings.wfpHideDetails")
+                            : t("settings.wfpShowDetails")}
+                        </button>
+                      )}
+                    </>
                   }
                 />
+                {showWfpDetails && status?.wfp_filters && status.wfp_filters.length > 0 && (
+                  <div className="wfp-filter-list">
+                    {status.wfp_filters.map((f) => (
+                      <div key={`${f.filter_id}-${f.layer}`} className="wfp-filter-item">
+                        <div className="wfp-filter-main">
+                          <span className="wfp-filter-name mono" title={f.name}>
+                            {f.name || `#${f.filter_id}`}
+                          </span>
+                          <div className="wfp-filter-meta mono">
+                            <span>{f.layer}</span>
+                            <span>#{f.filter_id}</span>
+                          </div>
+                        </div>
+                        <div className="wfp-filter-badges">
+                          <span
+                            className={`badge ${
+                              f.action === "block"
+                                ? "err"
+                                : f.action === "permit"
+                                  ? "ok"
+                                  : "neutral"
+                            }`}
+                          >
+                            {f.action.toUpperCase()}
+                          </span>
+                          <span
+                            className={`badge ${
+                              f.persistent || f.boottime ? "warn" : "info"
+                            }`}
+                          >
+                            {f.persistent || f.boottime
+                              ? t("settings.wfpFilterPersistent")
+                              : t("settings.wfpFilterDynamic")}
+                          </span>
+                          {f.legacy && (
+                            <span className="badge err">
+                              {t("settings.wfpFilterLegacy")}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
                 <SettingRow
                   icon={<CpuIcon />}
                   iconTone="info"

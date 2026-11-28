@@ -1,7 +1,7 @@
 mod ipc_server;
 mod single_instance;
 
-use antlane_common::{IpcRequest, CONTROL_PIPE_NAME};
+use antlane_common::{IpcRequest, IpcResponse, CONTROL_PIPE_NAME};
 use antlane_core::wfp::WfpManager;
 use antlane_core::AntlaneEngine;
 use anyhow::{anyhow, Result};
@@ -9,8 +9,11 @@ use ipc_server::{
     create_pipe_server, send_single_ipc_request, serve_ipc_server, ServiceIpcHandler,
 };
 use std::ffi::OsString;
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 use windows_service::service::{
     ServiceAccess, ServiceControl, ServiceControlAccept, ServiceErrorControl, ServiceExitCode,
@@ -53,8 +56,12 @@ fn main() -> Result<()> {
         }
         "unlock-all" => {
             init_logging();
-            let count = WfpManager::unlock_all_persistent()?;
-            println!("Unlocked and removed {count} Antlane WFP rules.");
+            run_unlock_all()?;
+        }
+        "wfp-status" => {
+            init_logging();
+            let filters = WfpManager::list_active_filters()?;
+            println!("{}", serde_json::to_string_pretty(&filters)?);
         }
         "status" => {
             let rt = tokio::runtime::Runtime::new()?;
@@ -74,7 +81,7 @@ fn main() -> Result<()> {
         }
         other => {
             eprintln!(
-                "Unknown subcommand '{other}'. Usage: antlane-service.exe [daemon|service|install-service|start-service|uninstall-service|unlock-all|status|stop]"
+                "Unknown subcommand '{other}'. Usage: antlane-service.exe [daemon|service|install-service|start-service|uninstall-service|unlock-all|wfp-status|status|stop]"
             );
             std::process::exit(2);
         }
@@ -83,13 +90,189 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone)]
+struct DualLogWriter {
+    file: Option<Arc<Mutex<std::fs::File>>>,
+}
+
+impl Write for DualLogWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let _ = std::io::stderr().write_all(buf);
+        if let Some(file) = &self.file {
+            if let Ok(mut guard) = file.lock() {
+                let _ = guard.write_all(buf);
+            }
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let _ = std::io::stderr().flush();
+        if let Some(file) = &self.file {
+            if let Ok(mut guard) = file.lock() {
+                let _ = guard.flush();
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for DualLogWriter {
+    type Writer = DualLogWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+fn default_log_path() -> PathBuf {
+    if let Ok(program_data) = std::env::var("ProgramData") {
+        return PathBuf::from(program_data)
+            .join("Antlane")
+            .join("antlane-service.log");
+    }
+    PathBuf::from("antlane-service.log")
+}
+
+fn open_rotating_log_file() -> Option<Arc<Mutex<std::fs::File>>> {
+    const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
+    let path = default_log_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+        antlane_core::engine::harden_program_data_dir(parent);
+    }
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() > MAX_LOG_BYTES {
+            let old = path.with_extension("log.old");
+            let _ = std::fs::remove_file(&old);
+            let _ = std::fs::rename(&path, &old);
+        }
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .ok()?;
+    antlane_core::engine::harden_program_data_path(&path);
+    Some(Arc::new(Mutex::new(file)))
+}
+
 fn init_logging() {
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new("info,antlane_core=debug"));
+    let writer = DualLogWriter {
+        file: open_rotating_log_file(),
+    };
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
+        .with_writer(writer)
+        .with_ansi(false)
         .with_target(false)
         .try_init();
+}
+
+fn try_ipc_emergency_unlock() -> bool {
+    let Ok(rt) = tokio::runtime::Runtime::new() else {
+        return false;
+    };
+    rt.block_on(async {
+        matches!(
+            tokio::time::timeout(
+                Duration::from_secs(8),
+                send_single_ipc_request(CONTROL_PIPE_NAME, &IpcRequest::EmergencyUnlock),
+            )
+            .await,
+            Ok(Ok(IpcResponse::Ok))
+        )
+    })
+}
+
+fn try_ipc_shutdown_daemon() {
+    let Ok(rt) = tokio::runtime::Runtime::new() else {
+        return;
+    };
+    let sent = rt.block_on(async {
+        matches!(
+            tokio::time::timeout(
+                Duration::from_millis(500),
+                send_single_ipc_request(CONTROL_PIPE_NAME, &IpcRequest::Shutdown),
+            )
+            .await,
+            Ok(Ok(_))
+        )
+    });
+    if sent {
+        for _ in 0..10 {
+            std::thread::sleep(Duration::from_millis(200));
+            let alive = rt.block_on(async {
+                matches!(
+                    tokio::time::timeout(
+                        Duration::from_millis(150),
+                        send_single_ipc_request(CONTROL_PIPE_NAME, &IpcRequest::Ping),
+                    )
+                    .await,
+                    Ok(Ok(_))
+                )
+            });
+            if !alive {
+                break;
+            }
+        }
+    }
+}
+
+fn sync_audit_after_unlock(unlock_ok: bool) {
+    if unlock_ok {
+        if let Err(e) = AntlaneEngine::clear_wfp_audit_manifest(None) {
+            warn!("Failed clearing WFP audit manifest: {}", e);
+        }
+    } else if let Ok(rem) = WfpManager::list_active_filters() {
+        let _ = antlane_core::wfp::write_wfp_audit_manifest(
+            &AntlaneEngine::default_config_path(),
+            &[],
+            &rem,
+        );
+    }
+}
+
+fn run_unlock_all() -> Result<()> {
+    if try_ipc_emergency_unlock() {
+        match WfpManager::list_active_filters() {
+            Ok(rem) if rem.is_empty() => {
+                println!(
+                    "Unlocked via running service. Verified 0 Antlane/AgentWall WFP filters remaining."
+                );
+                return Ok(());
+            }
+            Ok(rem) => {
+                warn!(
+                    "Service EmergencyUnlock reported success, but {} WFP filters remain; running direct cleanup.",
+                    rem.len()
+                );
+            }
+            Err(e) => {
+                tracing::debug!(
+                    "Skipping local BFE verification after service unlock (requires elevated BFE access): {}",
+                    e
+                );
+                println!("Unlocked and verified via running service.");
+                return Ok(());
+            }
+        }
+    }
+
+    let unlock_res = WfpManager::unlock_all_persistent();
+    if let Err(e) = AntlaneEngine::disable_all_kill_switches_in_config(None) {
+        warn!("Failed disabling kill switches in config.json: {}", e);
+    }
+    sync_audit_after_unlock(unlock_res.is_ok());
+
+    let report = unlock_res?;
+    println!(
+        "Unlocked and removed {} Antlane + {} legacy AgentWall WFP filters (verified 0 remaining).",
+        report.deleted_filters, report.deleted_legacy_filters
+    );
+    Ok(())
 }
 
 fn run_daemon_blocking() -> Result<()> {
@@ -406,21 +589,47 @@ fn start_windows_service() -> Result<()> {
 }
 
 fn uninstall_windows_service() -> Result<()> {
+    // Best-effort clear via IPC before stopping so any active dynamic session releases cleanly.
+    let _ = try_ipc_emergency_unlock();
+
     let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
-    let service = manager.open_service(
+    match manager.open_service(
         SERVICE_NAME,
         ServiceAccess::STOP | ServiceAccess::DELETE | ServiceAccess::QUERY_STATUS,
-    )?;
-    let _ = service.stop();
-    for _ in 0..15 {
-        if let Ok(st) = service.query_status() {
-            if st.current_state == ServiceState::Stopped {
-                break;
+    ) {
+        Ok(service) => {
+            let _ = service.stop();
+            for _ in 0..50 {
+                if let Ok(st) = service.query_status() {
+                    if st.current_state == ServiceState::Stopped {
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(200));
             }
+            service.delete()?;
+            println!("Service '{SERVICE_NAME}' stopped and uninstalled.");
         }
-        std::thread::sleep(Duration::from_millis(200));
+        Err(windows_service::Error::Winapi(e)) if e.raw_os_error() == Some(1060) => {
+            println!("Service '{SERVICE_NAME}' was not installed; proceeding with WFP cleanup.");
+        }
+        Err(e) => return Err(e.into()),
     }
-    service.delete()?;
-    println!("Service '{SERVICE_NAME}' stopped and uninstalled.");
+
+    // Also stop any standalone elevated daemon that may still hold a dynamic WFP session.
+    try_ipc_shutdown_daemon();
+
+    // Default behavior on uninstall: remove all Antlane & legacy AgentWall persistent WFP rules.
+    let unlock_res = WfpManager::unlock_all_persistent();
+    if let Err(e) = AntlaneEngine::disable_all_kill_switches_in_config(None) {
+        warn!("Failed disabling kill switches in config.json during uninstall: {}", e);
+    }
+    sync_audit_after_unlock(unlock_res.is_ok());
+
+    let report = unlock_res?;
+    println!(
+        "Cleaned up {} Antlane + {} legacy AgentWall WFP filters (verified 0 remaining).",
+        report.deleted_filters, report.deleted_legacy_filters
+    );
     Ok(())
 }

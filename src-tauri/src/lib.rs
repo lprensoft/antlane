@@ -138,11 +138,12 @@ async fn emergency_unlock(app: tauri::AppHandle) -> Result<(), String> {
         };
     }
     let locale = app.state::<tray::AppLifecycleState>().locale();
-    // Service offline -> run elevated unlock-all directly via UAC
+    // Service offline -> run elevated unlock-all directly via UAC and wait for exit code
     tokio::task::spawn_blocking(move || {
-        service_bootstrap::run_elevated_service_action_localized(
+        service_bootstrap::run_elevated_service_action_and_wait(
             ElevatedServiceAction::UnlockAll,
             locale,
+            std::time::Duration::from_secs(30),
         )
     })
     .await
