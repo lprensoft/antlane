@@ -1536,9 +1536,11 @@ impl MihomoManager {
         let cfg_file = mihomo_config_path(config_path);
         let home_dir = mihomo_home_dir(config_path);
         let mut cfg = load_mihomo_config(&cfg_file);
+        let allow_legacy_migration = cfg.active_profile_id.is_none();
         let (reg, registry_error) = match load_or_migrate_registry(
             &home_dir,
             cfg.active_profile_name.as_deref(),
+            allow_legacy_migration,
         ) {
             Ok(reg) => {
                 if let Some(active_id) = reg.active_profile_id {
@@ -2441,6 +2443,8 @@ impl MihomoManager {
 
         if cfg.enabled {
             self.reload_locked(block_ipv6_on_proxy).await?;
+        } else {
+            *self.last_error.write().unwrap() = None;
         }
         Ok(redact_profile_for_ipc(&profile))
     }
@@ -2534,9 +2538,8 @@ impl MihomoManager {
             save_registry(&self.home_dir, &reg)?;
             become_active
         };
-        *self.registry_error.write().unwrap() = None;
-
         if should_activate {
+            *self.registry_error.write().unwrap() = None;
             let mut guard = self.config.write().unwrap();
             guard.active_profile_id = Some(id);
             guard.active_profile_name = Some(resolved_name.clone());
@@ -2550,10 +2553,14 @@ impl MihomoManager {
             should_activate
         );
 
-        if should_activate && cfg.enabled {
-            *self.consecutive_failures.lock().unwrap() = 0;
-            *self.next_restart_at.lock().unwrap() = None;
-            self.reload_locked(block_ipv6_on_proxy).await?;
+        if should_activate {
+            if cfg.enabled {
+                *self.consecutive_failures.lock().unwrap() = 0;
+                *self.next_restart_at.lock().unwrap() = None;
+                self.reload_locked(block_ipv6_on_proxy).await?;
+            } else {
+                *self.last_error.write().unwrap() = None;
+            }
         }
 
         Ok(redact_profile_for_ipc(&profile))
@@ -2762,11 +2769,14 @@ impl MihomoManager {
             guard.active_profile_name = Some(name);
             save_mihomo_config_file(&self.config_file_path, &guard)?;
         }
+        *self.registry_error.write().unwrap() = None;
         *self.consecutive_failures.lock().unwrap() = 0;
         *self.next_restart_at.lock().unwrap() = None;
 
         if cfg.enabled {
             self.reload_locked(block_ipv6_on_proxy).await?;
+        } else {
+            *self.last_error.write().unwrap() = None;
         }
         Ok(())
     }
@@ -4418,6 +4428,90 @@ rules:
         assert_eq!(mgr.profiles.read().unwrap().active_profile_id, Some(first.id));
         assert_eq!(mgr.profiles.read().unwrap().profiles.len(), 1);
         assert_eq!(mgr.read_profile_yaml().unwrap().as_deref(), Some(initial_yaml));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_registry_with_recorded_active_id_does_not_migrate_leftover_legacy_yaml() {
+        let dir = std::env::temp_dir().join(format!("antlane_mihomo_no_legacy_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let home_dir = mihomo_home_dir(&cfg_path);
+        fs::create_dir_all(&home_dir).unwrap();
+
+        let recorded_id = Uuid::new_v4();
+        let persisted_cfg = MihomoConfig {
+            active_profile_id: Some(recorded_id),
+            active_profile_name: Some("CurrentSub".into()),
+            ..MihomoConfig::default()
+        };
+        save_mihomo_config_file(&mihomo_config_path(&cfg_path), &persisted_cfg).unwrap();
+
+        // Simulate profiles.json deleted while an old unremoved Stage 1 profile.yaml remains on disk
+        let legacy_yaml = "proxies: []\nproxy-groups: []\nrules:\n  - MATCH,DIRECT\n";
+        fs::write(home_dir.join("profile.yaml"), legacy_yaml).unwrap();
+
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+        assert!(mgr.read_profile_yaml().is_err());
+        assert_eq!(mgr.config().active_profile_id, Some(recorded_id));
+        assert!(!registry_path(&home_dir).exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn activate_profile_clears_registry_error_and_recovers_profile_reads() {
+        let dir = std::env::temp_dir().join(format!("antlane_mihomo_activate_rec_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let home_dir = mihomo_home_dir(&cfg_path);
+        fs::create_dir_all(&home_dir).unwrap();
+
+        let valid_id = Uuid::new_v4();
+        let valid_yaml = "proxies: []\nproxy-groups: []\nrules:\n  - MATCH,REJECT\n";
+        write_profile_yaml(&home_dir, valid_id, valid_yaml).unwrap();
+        let reg = MihomoProfileRegistry {
+            active_profile_id: None,
+            profiles: vec![MihomoProfile {
+                id: valid_id,
+                name: "ValidSub".into(),
+                source_type: ProfileSourceType::Local,
+                url: None,
+                user_agent: None,
+                update_interval_minutes: 0,
+                use_proxy_for_update: false,
+                updated_at_ms: 1000,
+                subscription_info: None,
+                home_page: None,
+                last_error: None,
+            }],
+        };
+        save_registry(&home_dir, &reg).unwrap();
+
+        let stale_recorded_id = Uuid::new_v4();
+        save_mihomo_config_file(
+            &mihomo_config_path(&cfg_path),
+            &MihomoConfig {
+                enabled: false,
+                active_profile_id: Some(stale_recorded_id),
+                active_profile_name: Some("MissingActive".into()),
+                ..MihomoConfig::default()
+            },
+        )
+        .unwrap();
+
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+        assert!(mgr.read_profile_yaml().is_err());
+        assert!(mgr.last_error.read().unwrap().is_some());
+
+        mgr.activate_profile(valid_id, true)
+            .await
+            .expect("activating a valid existing profile should succeed");
+        assert_eq!(mgr.read_profile_yaml().unwrap().as_deref(), Some(valid_yaml));
+        assert!(mgr.last_error.read().unwrap().is_none());
 
         let _ = fs::remove_dir_all(&dir);
     }

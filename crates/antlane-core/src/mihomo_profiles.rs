@@ -93,6 +93,7 @@ pub fn save_registry(home_dir: &Path, registry: &MihomoProfileRegistry) -> Resul
 pub fn load_or_migrate_registry(
     home_dir: &Path,
     legacy_profile_name: Option<&str>,
+    allow_legacy_migration: bool,
 ) -> Result<MihomoProfileRegistry> {
     let reg_file = registry_path(home_dir);
     if reg_file.exists() {
@@ -120,7 +121,11 @@ pub fn load_or_migrate_registry(
         return Ok(reg);
     }
 
-    // One-time migration from Stage 1 single `profile.yaml`
+    if !allow_legacy_migration {
+        return Ok(MihomoProfileRegistry::default());
+    }
+
+    // One-time migration from Stage 1 single `profile.yaml` (only on clean first migration)
     let legacy_yaml_path = home_dir.join("profile.yaml");
     if legacy_yaml_path.is_file() {
         if let Ok(yaml_content) = fs::read_to_string(&legacy_yaml_path) {
@@ -278,36 +283,116 @@ pub fn redact_url_for_display(raw: &str) -> String {
     }
 }
 
-fn redact_malformed_http_token(token: &str) -> String {
-    let Some(scheme_pos) = token.find("://") else {
-        return "<invalid-url>".to_string();
-    };
-    let scheme = &token[..scheme_pos];
-    let after_scheme = &token[scheme_pos + 3..];
-    let cut = after_scheme
-        .find(['/', '?', '#', '@'])
-        .unwrap_or(after_scheme.len());
-    let host_part = &after_scheme[..cut];
-    if host_part.is_empty() || after_scheme.starts_with('@') {
-        if let Some(at_pos) = after_scheme.find('@') {
-            let rest = &after_scheme[at_pos + 1..];
-            let host_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-            let host = &rest[..host_end];
-            if !host.is_empty() {
-                return format!("{scheme}://{host}/********");
-            }
-        }
-        return "<invalid-url>".to_string();
-    }
-    format!("{scheme}://{host_part}/********")
-}
-
 fn should_redact_parsed_url(u: &reqwest::Url) -> bool {
     !u.username().is_empty()
         || u.password().is_some()
         || u.query().is_some()
         || u.fragment().is_some()
         || (!u.path().is_empty() && u.path() != "/")
+}
+
+fn generic_redacted_error_message(known_url: Option<&str>) -> String {
+    match known_url.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(u) => format!(
+            "订阅请求失败 ({})（已隐藏可能包含敏感链接的历史错误详情，请重新刷新）",
+            redact_url_for_log(u)
+        ),
+        None => "订阅请求失败（已隐藏可能包含敏感链接的历史错误详情，请重新刷新）".to_string(),
+    }
+}
+
+fn scan_http_token_end(url_slice: &str) -> Option<usize> {
+    let scheme_len = if url_slice.len() >= 8 && url_slice[..8].eq_ignore_ascii_case("https://") {
+        8
+    } else if url_slice.len() >= 7 && url_slice[..7].eq_ignore_ascii_case("http://") {
+        7
+    } else {
+        return None;
+    };
+
+    let mut in_authority = true;
+    let mut in_ipv6_bracket = false;
+    let mut end = url_slice.len();
+
+    for (rel_idx, ch) in url_slice[scheme_len..].char_indices() {
+        let idx = scheme_len + rel_idx;
+        if ch.is_whitespace()
+            || matches!(
+                ch,
+                ')' | '}' | '"' | '\'' | ',' | ';' | '>' | '<' | '）' | '，' | '；'
+            )
+        {
+            end = idx;
+            break;
+        }
+        if in_authority {
+            if ch == '[' {
+                if in_ipv6_bracket {
+                    return None;
+                }
+                in_ipv6_bracket = true;
+                continue;
+            }
+            if ch == ']' {
+                if in_ipv6_bracket {
+                    in_ipv6_bracket = false;
+                    continue;
+                }
+                end = idx;
+                break;
+            }
+            if matches!(ch, '/' | '?' | '#') {
+                if in_ipv6_bracket {
+                    return None;
+                }
+                in_authority = false;
+            }
+        } else if ch == ']' {
+            end = idx;
+            break;
+        }
+    }
+
+    if in_ipv6_bracket {
+        return None;
+    }
+
+    while end > scheme_len {
+        let trimmed_tail = &url_slice[..end];
+        if trimmed_tail.ends_with('.') || trimmed_tail.ends_with(':') {
+            end -= 1;
+        } else {
+            break;
+        }
+    }
+    Some(end)
+}
+
+fn has_suspicious_secret_leftover(sanitized: &str) -> bool {
+    let lower = sanitized.to_ascii_lowercase();
+    const SECRET_PARAMS: &[&str] = &[
+        "token=",
+        "secret=",
+        "password=",
+        "passwd=",
+        "apikey=",
+        "api_key=",
+        "access_token=",
+    ];
+    if SECRET_PARAMS.iter().any(|needle| lower.contains(needle)) {
+        return true;
+    }
+    let mut search_from = 0usize;
+    while let Some(pos) = sanitized[search_from..].find("/********") {
+        let after_idx = search_from + pos + "/********".len();
+        if let Some(next_ch) = sanitized[after_idx..].chars().next() {
+            if matches!(next_ch, '?' | '&' | '=' | ']' | ':') {
+                return true;
+            }
+        }
+        search_from = after_idx;
+    }
+    false
 }
 
 pub fn sanitize_error_message_urls(msg: &str, known_url: Option<&str>) -> String {
@@ -323,8 +408,9 @@ pub fn sanitize_error_message_urls(msg: &str, known_url: Option<&str>) -> String
     let mut cursor = 0usize;
     while cursor < out.len() {
         let rest = &out[cursor..];
-        let next_http = rest.find("http://");
-        let next_https = rest.find("https://");
+        let rest_lower = rest.to_ascii_lowercase();
+        let next_http = rest_lower.find("http://");
+        let next_https = rest_lower.find("https://");
         let rel_start = match (next_http, next_https) {
             (Some(a), Some(b)) => a.min(b),
             (Some(a), None) => a,
@@ -338,39 +424,26 @@ pub fn sanitize_error_message_urls(msg: &str, known_url: Option<&str>) -> String
         result.push_str(&out[cursor..abs_start]);
 
         let url_slice = &out[abs_start..];
-        let mut rel_end = url_slice
-            .find(|c: char| {
-                c.is_whitespace()
-                    || matches!(
-                        c,
-                        ')' | ']' | '}' | '"' | '\'' | ',' | ';' | '>' | '<' | '）' | '，' | '；'
-                    )
-            })
-            .unwrap_or(url_slice.len());
-        while rel_end > 0 {
-            let trimmed_tail = &url_slice[..rel_end];
-            if trimmed_tail.ends_with('.') || trimmed_tail.ends_with(':') {
-                rel_end -= 1;
-            } else {
-                break;
-            }
-        }
+        let Some(rel_end) = scan_http_token_end(url_slice) else {
+            return generic_redacted_error_message(known_url);
+        };
 
         let token = &url_slice[..rel_end];
-        if let Ok(parsed) = reqwest::Url::parse(token) {
-            if should_redact_parsed_url(&parsed) {
-                result.push_str(&redact_url_for_display(token));
-            } else {
-                result.push_str(token);
-            }
+        let Ok(parsed) = reqwest::Url::parse(token) else {
+            return generic_redacted_error_message(known_url);
+        };
+        if should_redact_parsed_url(&parsed) {
+            result.push_str(&redact_url_for_display(token));
         } else {
-            result.push_str(&redact_malformed_http_token(token));
+            result.push_str(token);
         }
         cursor = abs_start + rel_end;
     }
 
-    out = result;
-    out
+    if has_suspicious_secret_leftover(&result) {
+        return generic_redacted_error_message(known_url);
+    }
+    result
 }
 
 pub fn redact_profile_for_ipc(profile: &MihomoProfile) -> MihomoProfile {
@@ -825,7 +898,7 @@ mod tests {
         let raw_on_disk = fs::read_to_string(registry_path(&dir)).unwrap();
         assert!(raw_on_disk.contains("LEGACY_TOP_SECRET"));
 
-        let loaded = load_or_migrate_registry(&dir, None).unwrap();
+        let loaded = load_or_migrate_registry(&dir, None, true).unwrap();
         let loaded_err = loaded.profiles[0].last_error.as_deref().unwrap();
         assert!(!loaded_err.contains("LEGACY_TOP_SECRET"));
         assert!(!loaded_err.contains("SECOND_SECRET"));
@@ -839,9 +912,26 @@ mod tests {
             .unwrap()
             .contains("LEGACY_TOP_SECRET"));
 
+        // IPv6 redirect URL with brackets & port must have query token redacted
+        let ipv6_err = "重定向超时: error sending request for url (https://[2001:db8::1]:8443/redirect/sub?token=IPV6_REDIRECT_SECRET): timed out";
+        let sanitized_ipv6 = sanitize_error_message_urls(ipv6_err, Some(secret_url));
+        assert!(!sanitized_ipv6.contains("IPV6_REDIRECT_SECRET"));
+        assert!(sanitized_ipv6.contains("https://[2001:db8::1]:8443/********"));
+
+        // Ambiguously delimited or unbalanced URL must fall back to generic URL-free notice
+        let unbalanced_err = "请求异常: https://[2001:db8::1/sub?token=UNBALANCED_SECRET";
+        let sanitized_unbalanced = sanitize_error_message_urls(unbalanced_err, Some(secret_url));
+        assert!(!sanitized_unbalanced.contains("UNBALANCED_SECRET"));
+        assert!(!sanitized_unbalanced.contains("token="));
+
+        let paren_err = "redirect (https://cdn.example.com/sub?a=1)&token=PAREN_SECRET)";
+        let sanitized_paren = sanitize_error_message_urls(paren_err, Some(secret_url));
+        assert!(!sanitized_paren.contains("PAREN_SECRET"));
+        assert!(!sanitized_paren.contains("token="));
+
         // Corrupt profiles.json must fail closed with Err instead of silent empty registry
         fs::write(registry_path(&dir), "{broken json").unwrap();
-        assert!(load_or_migrate_registry(&dir, None).is_err());
+        assert!(load_or_migrate_registry(&dir, None, true).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -856,7 +946,7 @@ mod tests {
         let legacy_yaml = "proxies:\n  - name: p1\n    type: socks5\n    server: 1.1.1.1\n    port: 1080\n";
         fs::write(dir.join("profile.yaml"), legacy_yaml).unwrap();
 
-        let reg = load_or_migrate_registry(&dir, Some("legacy.yaml")).unwrap();
+        let reg = load_or_migrate_registry(&dir, Some("legacy.yaml"), true).unwrap();
         assert_eq!(reg.profiles.len(), 1);
         assert_eq!(reg.profiles[0].name, "legacy.yaml");
         assert_eq!(reg.profiles[0].source_type, ProfileSourceType::Local);
