@@ -1,4 +1,6 @@
-use crate::config::{AppConfig, AppRule, MihomoConfig, ProxyServerConfig};
+use crate::config::{
+    AppConfig, AppRule, MihomoConfig, MihomoMode, MihomoProfile, ProxyServerConfig,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use uuid::Uuid;
@@ -74,6 +76,43 @@ pub struct RunningProcessInfo {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct MihomoProxyNode {
+    pub name: String,
+    pub proxy_type: String,
+    #[serde(default)]
+    pub udp: bool,
+    #[serde(default)]
+    pub delay_ms: Option<u64>,
+    #[serde(default)]
+    pub now: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct MihomoProxyGroup {
+    pub name: String,
+    pub group_type: String,
+    #[serde(default)]
+    pub now: String,
+    #[serde(default)]
+    pub all: Vec<String>,
+    #[serde(default)]
+    pub udp: bool,
+    #[serde(default)]
+    pub hidden: bool,
+    #[serde(default)]
+    pub icon: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct MihomoProxiesSnapshot {
+    pub mode: MihomoMode,
+    #[serde(default)]
+    pub groups: Vec<MihomoProxyGroup>,
+    #[serde(default)]
+    pub nodes: HashMap<String, MihomoProxyNode>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct MihomoStatus {
     pub enabled: bool,
     pub running: bool,
@@ -82,7 +121,11 @@ pub struct MihomoStatus {
     pub binary_path: Option<String>,
     pub binary_exists: bool,
     pub has_profile: bool,
+    #[serde(default)]
+    pub active_profile_id: Option<Uuid>,
     pub active_profile_name: Option<String>,
+    #[serde(default)]
+    pub profiles_count: usize,
     pub internal_socks_port: Option<u16>,
     pub controller_port: Option<u16>,
     pub mixed_port: Option<u16>,
@@ -107,6 +150,8 @@ pub struct EngineStatus {
     #[serde(default)]
     pub diagnostics: Option<DiagnosticsSnapshot>,
     #[serde(default)]
+    pub started_at_ms: u64,
+    #[serde(default)]
     pub mihomo: MihomoStatus,
 }
 
@@ -129,6 +174,39 @@ pub enum IpcRequest {
     ImportMihomoLocalYaml { name: String, yaml_content: String },
     ReloadMihomo,
     GetMihomoLogs { limit: usize },
+    ListMihomoProfiles,
+    AddRemoteMihomoProfile {
+        name: Option<String>,
+        url: String,
+        user_agent: Option<String>,
+        update_interval_minutes: u32,
+        use_proxy_for_update: bool,
+        activate: bool,
+    },
+    UpdateMihomoProfileMeta {
+        id: Uuid,
+        name: String,
+        url: Option<String>,
+        user_agent: Option<String>,
+        update_interval_minutes: u32,
+        use_proxy_for_update: bool,
+    },
+    RefreshMihomoProfile { id: Uuid },
+    ActivateMihomoProfile { id: Uuid },
+    DeleteMihomoProfile { id: Uuid },
+    SetMihomoMode { mode: MihomoMode },
+    GetMihomoProxies,
+    SelectMihomoProxy { group: String, proxy: String },
+    TestMihomoProxyDelay {
+        proxy: String,
+        url: Option<String>,
+        timeout_ms: Option<u32>,
+    },
+    TestMihomoGroupDelay {
+        group: String,
+        url: Option<String>,
+        timeout_ms: Option<u32>,
+    },
     Shutdown,
     Ping,
 }
@@ -144,5 +222,20 @@ pub enum IpcResponse {
     RunningProcesses { items: Vec<RunningProcessInfo> },
     GitHubProxyBridge { port: u16, token: String },
     MihomoLogs { lines: Vec<String> },
+    MihomoProfiles {
+        items: Vec<MihomoProfile>,
+        active_profile_id: Option<Uuid>,
+    },
+    MihomoProfileSaved { profile: Box<MihomoProfile> },
+    MihomoProxies { data: Box<MihomoProxiesSnapshot> },
+    MihomoDelayResult {
+        name: String,
+        delay_ms: Option<u64>,
+        error: Option<String>,
+    },
+    MihomoGroupDelayResult {
+        group: String,
+        delays: HashMap<String, u64>,
+    },
     Error { message: String },
 }

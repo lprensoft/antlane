@@ -1,0 +1,627 @@
+use crate::engine::{harden_program_data_dir, harden_program_data_path};
+use antlane_common::{MihomoProfile, ProfileSourceType, SubscriptionUserInfo};
+use anyhow::{anyhow, bail, Context, Result};
+use reqwest::header::HeaderMap;
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tracing::warn;
+use uuid::Uuid;
+
+pub const DEFAULT_SUBSCRIPTION_UA: &str = "clash.meta/v1.19.34";
+pub const MAX_SUBSCRIPTION_YAML_BYTES: usize = 6 * 1024 * 1024;
+pub const MAX_PROFILES: usize = 64;
+pub const MAX_PROFILE_NAME_CHARS: usize = 120;
+pub const MAX_PROFILE_URL_CHARS: usize = 4096;
+pub const MAX_USER_AGENT_CHARS: usize = 256;
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct MihomoProfileRegistry {
+    #[serde(default)]
+    pub active_profile_id: Option<Uuid>,
+    #[serde(default)]
+    pub profiles: Vec<MihomoProfile>,
+}
+
+#[derive(Debug, Clone)]
+pub struct FetchedSubscription {
+    pub yaml_content: String,
+    pub suggested_name: Option<String>,
+    pub subscription_info: Option<SubscriptionUserInfo>,
+    pub update_interval_minutes: Option<u32>,
+    pub home_page: Option<String>,
+}
+
+pub fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+pub fn registry_path(home_dir: &Path) -> PathBuf {
+    home_dir.join("profiles.json")
+}
+
+pub fn profiles_dir(home_dir: &Path) -> PathBuf {
+    home_dir.join("profiles")
+}
+
+pub fn profile_file_path(home_dir: &Path, id: Uuid) -> PathBuf {
+    profiles_dir(home_dir).join(format!("{id}.yaml"))
+}
+
+pub fn read_profile_yaml_by_id(home_dir: &Path, id: Uuid) -> Option<String> {
+    fs::read_to_string(profile_file_path(home_dir, id)).ok()
+}
+
+pub fn write_profile_yaml(home_dir: &Path, id: Uuid, yaml_content: &str) -> Result<()> {
+    let dir = profiles_dir(home_dir);
+    fs::create_dir_all(&dir)?;
+    harden_program_data_dir(&dir);
+    let target = profile_file_path(home_dir, id);
+    let tmp = dir.join(format!("{id}.{}.yaml.tmp", Uuid::new_v4().simple()));
+    fs::write(&tmp, yaml_content.as_bytes())?;
+    if let Err(e) = fs::rename(&tmp, &target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    harden_program_data_path(&target);
+    Ok(())
+}
+
+pub fn delete_profile_yaml_by_id(home_dir: &Path, id: Uuid) {
+    let _ = fs::remove_file(profile_file_path(home_dir, id));
+}
+
+pub fn save_registry(home_dir: &Path, registry: &MihomoProfileRegistry) -> Result<()> {
+    fs::create_dir_all(home_dir)?;
+    harden_program_data_dir(home_dir);
+    let target = registry_path(home_dir);
+    let tmp = home_dir.join(format!("profiles.{}.json.tmp", Uuid::new_v4().simple()));
+    let json = serde_json::to_string_pretty(registry)?;
+    fs::write(&tmp, json.as_bytes())?;
+    if let Err(e) = fs::rename(&tmp, &target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    harden_program_data_path(&target);
+    Ok(())
+}
+
+pub fn load_or_migrate_registry(
+    home_dir: &Path,
+    legacy_profile_name: Option<&str>,
+) -> MihomoProfileRegistry {
+    let reg_file = registry_path(home_dir);
+    if reg_file.is_file() {
+        match fs::read_to_string(&reg_file) {
+            Ok(text) => match serde_json::from_str::<MihomoProfileRegistry>(&text) {
+                Ok(reg) => return reg,
+                Err(e) => warn!("Failed parsing mihomo profile registry {}: {}", reg_file.display(), e),
+            },
+            Err(e) => warn!("Failed reading mihomo profile registry {}: {}", reg_file.display(), e),
+        }
+    }
+
+    // One-time migration from Stage 1 single `profile.yaml`
+    let legacy_yaml_path = home_dir.join("profile.yaml");
+    if legacy_yaml_path.is_file() {
+        if let Ok(yaml_content) = fs::read_to_string(&legacy_yaml_path) {
+            if !yaml_content.trim().is_empty() {
+                let id = Uuid::new_v4();
+                let name = legacy_profile_name
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("profile.yaml")
+                    .to_string();
+                if write_profile_yaml(home_dir, id, &yaml_content).is_ok() {
+                    let profile = MihomoProfile {
+                        id,
+                        name,
+                        source_type: ProfileSourceType::Local,
+                        url: None,
+                        user_agent: None,
+                        update_interval_minutes: 0,
+                        use_proxy_for_update: false,
+                        updated_at_ms: now_unix_ms(),
+                        subscription_info: None,
+                        home_page: None,
+                        last_error: None,
+                    };
+                    let reg = MihomoProfileRegistry {
+                        active_profile_id: Some(id),
+                        profiles: vec![profile],
+                    };
+                    if save_registry(home_dir, &reg).is_ok() {
+                        let _ = fs::remove_file(&legacy_yaml_path);
+                    }
+                    return reg;
+                }
+            }
+        }
+    }
+
+    MihomoProfileRegistry::default()
+}
+
+pub fn sanitize_profile_name(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("配置名称不能为空");
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        bail!("配置名称不能包含控制字符");
+    }
+    Ok(trimmed.chars().take(MAX_PROFILE_NAME_CHARS).collect())
+}
+
+pub fn validate_user_agent(raw: Option<&str>) -> Result<Option<String>> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if trimmed.chars().any(|c| c.is_control()) {
+        bail!("User-Agent 不能包含控制字符");
+    }
+    if trimmed.chars().count() > MAX_USER_AGENT_CHARS {
+        bail!("User-Agent 长度不能超过 {MAX_USER_AGENT_CHARS} 个字符");
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+fn parse_host_ip(url: &reqwest::Url) -> Option<std::net::IpAddr> {
+    let host = url.host_str()?;
+    let inner = host.trim_start_matches('[').trim_end_matches(']');
+    inner.parse::<std::net::IpAddr>().ok()
+}
+
+pub fn is_forbidden_metadata_or_unspecified(url: &reqwest::Url) -> bool {
+    let Some(ip) = parse_host_ip(url) else {
+        return false;
+    };
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_unspecified() || v4.is_link_local(),
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return mapped.is_unspecified() || mapped.is_link_local();
+            }
+            v6.is_unspecified() || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+pub fn is_loopback_host(url: &reqwest::Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if host.eq_ignore_ascii_case("localhost")
+        || host.to_ascii_lowercase().ends_with(".localhost")
+    {
+        return true;
+    }
+    match parse_host_ip(url) {
+        Some(std::net::IpAddr::V4(v4)) => v4.is_loopback(),
+        Some(std::net::IpAddr::V6(v6)) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().map(|m| m.is_loopback()).unwrap_or(false)
+        }
+        None => false,
+    }
+}
+
+pub fn validate_http_url(raw: &str) -> Result<reqwest::Url> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("订阅 URL 不能为空");
+    }
+    if trimmed.chars().count() > MAX_PROFILE_URL_CHARS {
+        bail!("订阅 URL 长度超过 {MAX_PROFILE_URL_CHARS} 字符限制");
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        bail!("订阅 URL 不能包含空白或控制字符");
+    }
+    let parsed = reqwest::Url::parse(trimmed).map_err(|e| anyhow!("订阅 URL 格式无效: {e}"))?;
+    let scheme = parsed.scheme();
+    if scheme != "http" && scheme != "https" {
+        bail!("出于安全限制，仅支持 http:// 或 https:// 订阅链接");
+    }
+    if parsed.host_str().map(|h| h.is_empty()).unwrap_or(true) {
+        bail!("订阅 URL 缺少有效主机名");
+    }
+    if is_forbidden_metadata_or_unspecified(&parsed) {
+        bail!("出于安全限制，禁止访问未指定地址或链路本地保留地址");
+    }
+    Ok(parsed)
+}
+
+pub fn redact_url_for_log(raw: &str) -> String {
+    match reqwest::Url::parse(raw.trim()) {
+        Ok(u) => format!(
+            "{}://{}",
+            u.scheme(),
+            u.host_str().unwrap_or("unknown")
+        ),
+        Err(_) => "<invalid-url>".to_string(),
+    }
+}
+
+fn parse_nonneg_u64(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(v) = trimmed.parse::<u64>() {
+        return Some(v);
+    }
+    if let Ok(f) = trimmed.parse::<f64>() {
+        if f.is_finite() && f >= 0.0 && f <= (u64::MAX as f64) {
+            return Some(f as u64);
+        }
+    }
+    None
+}
+
+pub fn parse_subscription_userinfo(header: &str) -> Option<SubscriptionUserInfo> {
+    let mut info = SubscriptionUserInfo::default();
+    let mut any = false;
+    for part in header.split(';') {
+        let Some((k, v)) = part.split_once('=') else {
+            continue;
+        };
+        let key = k.trim().to_ascii_lowercase();
+        let Some(num) = parse_nonneg_u64(v) else {
+            continue;
+        };
+        match key.as_str() {
+            "upload" => {
+                info.upload = num;
+                any = true;
+            }
+            "download" => {
+                info.download = num;
+                any = true;
+            }
+            "total" => {
+                info.total = num;
+                any = true;
+            }
+            "expire" => {
+                if num > 0 {
+                    info.expire = Some(num);
+                }
+                any = true;
+            }
+            _ => {}
+        }
+    }
+    if any {
+        Some(info)
+    } else {
+        None
+    }
+}
+
+pub fn parse_profile_update_interval_minutes(header: &str) -> Option<u32> {
+    let hours = header.trim().parse::<i64>().ok()?;
+    if hours <= 0 {
+        return None;
+    }
+    let clamped_hours = hours.clamp(1, 720) as u32;
+    Some(clamped_hours.saturating_mul(60))
+}
+
+fn percent_decode_utf8(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn sanitize_profile_filename(raw: &str) -> Option<String> {
+    let trimmed = raw
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'')
+        .trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let base = trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    if base.is_empty() || base == "." || base == ".." {
+        return None;
+    }
+    Some(base.chars().take(120).collect())
+}
+
+pub fn parse_content_disposition_filename(header: &str) -> Option<String> {
+    // Prefer RFC 5987 `filename*=`
+    for part in header.split(';') {
+        let trimmed = part.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("filename*=") {
+            let raw_val = &trimmed["filename*=".len()..];
+            let encoded = if let Some((_, after)) = raw_val.split_once("''") {
+                after
+            } else {
+                raw_val
+            };
+            let decoded = percent_decode_utf8(encoded.trim());
+            if let Some(clean) = sanitize_profile_filename(&decoded) {
+                return Some(clean);
+            }
+        }
+    }
+    for part in header.split(';') {
+        let trimmed = part.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("filename=") {
+            let raw_val = &trimmed["filename=".len()..];
+            let decoded = percent_decode_utf8(raw_val);
+            if let Some(clean) = sanitize_profile_filename(&decoded) {
+                return Some(clean);
+            }
+        }
+    }
+    None
+}
+
+pub fn sanitize_home_page_url(header: &str) -> Option<String> {
+    validate_http_url(header).ok().map(|u| u.to_string())
+}
+
+fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers.get(name).and_then(|v| v.to_str().ok())
+}
+
+fn check_loopback_port_allowed(url: &reqwest::Url, blocked_ports: &[u16]) -> Result<()> {
+    if is_loopback_host(url) {
+        if let Some(port) = url.port_or_known_default() {
+            if blocked_ports.contains(&port) {
+                bail!("出于安全限制，禁止向 Antlane 内部受控端口 ({port}) 发起订阅请求");
+            }
+        }
+    }
+    Ok(())
+}
+
+pub async fn fetch_remote_subscription(
+    url: &str,
+    user_agent: Option<&str>,
+    proxy_url: Option<&str>,
+    blocked_loopback_ports: &[u16],
+) -> Result<FetchedSubscription> {
+    let parsed_url = validate_http_url(url)?;
+    check_loopback_port_allowed(&parsed_url, blocked_loopback_ports)?;
+    let initial_was_loopback = is_loopback_host(&parsed_url);
+    let validated_ua = validate_user_agent(user_agent)?;
+    let ua = validated_ua.as_deref().unwrap_or(DEFAULT_SUBSCRIPTION_UA);
+
+    let blocked_ports_owned: Vec<u16> = blocked_loopback_ports.to_vec();
+    let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.stop();
+        }
+        let next = attempt.url();
+        let scheme = next.scheme();
+        if scheme != "http" && scheme != "https" {
+            return attempt.error(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "redirect to non-http(s) scheme blocked",
+            ));
+        }
+        if is_forbidden_metadata_or_unspecified(next) {
+            return attempt.error(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "redirect to link-local or unspecified IP blocked",
+            ));
+        }
+        let next_is_loopback = is_loopback_host(next);
+        if next_is_loopback && !initial_was_loopback {
+            return attempt.error(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "redirect from remote host to loopback blocked",
+            ));
+        }
+        if next_is_loopback {
+            if let Some(port) = next.port_or_known_default() {
+                if blocked_ports_owned.contains(&port) {
+                    return attempt.error(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "redirect to internal controlled port blocked",
+                    ));
+                }
+            }
+        }
+        attempt.follow()
+    });
+
+    let mut builder = reqwest::Client::builder()
+        .redirect(redirect_policy)
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(25))
+        .user_agent(ua);
+
+    if let Some(px) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
+        let proxy = reqwest::Proxy::all(px).map_err(|e| anyhow!("构建订阅代理配置失败: {e}"))?;
+        builder = builder.proxy(proxy);
+    } else {
+        builder = builder.no_proxy();
+    }
+
+    let client = builder.build().context("创建订阅 HTTP 客户端失败")?;
+    let mut resp = client
+        .get(parsed_url.clone())
+        .send()
+        .await
+        .map_err(|e| anyhow!("下载订阅失败 ({}): {e}", redact_url_for_log(url)))?;
+
+    if !resp.status().is_success() {
+        bail!(
+            "订阅服务器返回异常状态 HTTP {} ({})",
+            resp.status().as_u16(),
+            redact_url_for_log(url)
+        );
+    }
+
+    if let Some(len) = resp.content_length() {
+        if len as usize > MAX_SUBSCRIPTION_YAML_BYTES {
+            bail!("订阅配置体积 ({len} bytes) 超过 6 MB 安全上限");
+        }
+    }
+
+    let headers = resp.headers().clone();
+    let subscription_info = header_str(&headers, "subscription-userinfo")
+        .and_then(parse_subscription_userinfo);
+    let update_interval_minutes = header_str(&headers, "profile-update-interval")
+        .and_then(parse_profile_update_interval_minutes);
+    let home_page = header_str(&headers, "profile-web-page-url")
+        .and_then(sanitize_home_page_url);
+    let suggested_name = header_str(&headers, "content-disposition")
+        .and_then(parse_content_disposition_filename);
+
+    let mut buf = Vec::with_capacity(64 * 1024);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| anyhow!("读取订阅响应体失败 ({}): {e}", redact_url_for_log(url)))?
+    {
+        if buf.len().saturating_add(chunk.len()) > MAX_SUBSCRIPTION_YAML_BYTES {
+            bail!("订阅配置体积超过 6 MB 安全上限");
+        }
+        buf.extend_from_slice(&chunk);
+    }
+
+    let yaml_content =
+        String::from_utf8(buf).map_err(|_| anyhow!("订阅响应内容不是有效的 UTF-8 文本"))?;
+    let parsed_yaml: serde_yaml::Value = serde_yaml::from_str(&yaml_content).map_err(|e| {
+        anyhow!("订阅内容不是有效的 Clash/mihomo YAML（暂不支持纯 Base64 节点列表，请提供 Clash 订阅格式）: {e}")
+    })?;
+    if !matches!(parsed_yaml, serde_yaml::Value::Mapping(_)) {
+        bail!("订阅配置文件顶层必须是 YAML Mapping 对象（暂不支持纯 Base64 节点列表）");
+    }
+
+    Ok(FetchedSubscription {
+        yaml_content,
+        suggested_name,
+        subscription_info,
+        update_interval_minutes,
+        home_page,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subscription_userinfo_parser_handles_standard_and_edge_cases() {
+        let h1 = "upload=1048576; download=2147483648; total=107374182400; expire=1798761600";
+        let p1 = parse_subscription_userinfo(h1).expect("should parse standard header");
+        assert_eq!(p1.upload, 1_048_576);
+        assert_eq!(p1.download, 2_147_483_648);
+        assert_eq!(p1.total, 107_374_182_400);
+        assert_eq!(p1.expire, Some(1_798_761_600));
+
+        let h2 = "Upload=0; Download=500.5; Total=1e6; expire=0";
+        let p2 = parse_subscription_userinfo(h2).expect("should parse floats & case");
+        assert_eq!(p2.upload, 0);
+        assert_eq!(p2.download, 500);
+        assert_eq!(p2.total, 1_000_000);
+        assert_eq!(p2.expire, None);
+
+        assert!(parse_subscription_userinfo("invalid-header").is_none());
+    }
+
+    #[test]
+    fn content_disposition_and_update_interval_parsers() {
+        assert_eq!(
+            parse_content_disposition_filename(r#"attachment; filename="My Airport.yaml""#).as_deref(),
+            Some("My Airport.yaml")
+        );
+        assert_eq!(
+            parse_content_disposition_filename(
+                "attachment; filename=fallback.yaml; filename*=UTF-8''%E6%B5%8B%E8%AF%95%E8%AE%A2%E9%98%85.yaml"
+            )
+            .as_deref(),
+            Some("测试订阅.yaml")
+        );
+        assert_eq!(
+            parse_content_disposition_filename(r#"attachment; filename="../../evil.yaml""#)
+                .as_deref(),
+            Some("evil.yaml")
+        );
+
+        assert_eq!(parse_profile_update_interval_minutes("24"), Some(1440));
+        assert_eq!(parse_profile_update_interval_minutes("2000"), Some(720 * 60));
+        assert_eq!(parse_profile_update_interval_minutes("0"), None);
+        assert_eq!(parse_profile_update_interval_minutes("-5"), None);
+    }
+
+    #[test]
+    fn url_validation_and_redaction() {
+        assert!(validate_http_url("https://sub.example.com/api/v1/client?token=secret123").is_ok());
+        assert!(validate_http_url("http://192.168.1.2:8080/clash.yaml").is_ok());
+        assert!(validate_http_url("file:///C:/Windows/win.ini").is_err());
+        assert!(validate_http_url("ftp://example.com/a.yaml").is_err());
+        assert!(validate_http_url("https://").is_err());
+        assert!(validate_http_url("").is_err());
+        // Metadata & unspecified IPs must be rejected
+        assert!(validate_http_url("http://169.254.169.254/latest/meta-data/").is_err());
+        assert!(validate_http_url("http://0.0.0.0:8080/sub.yaml").is_err());
+        assert!(validate_http_url("http://[::]:8080/sub.yaml").is_err());
+        assert!(validate_http_url("http://[fe80::1]/sub.yaml").is_err());
+        // Overly long URL must be rejected
+        let long_url = format!("https://example.com/{}", "a".repeat(MAX_PROFILE_URL_CHARS));
+        assert!(validate_http_url(&long_url).is_err());
+        // UA control characters must be rejected
+        assert!(validate_user_agent(Some("clash\r\nX-Injected: 1")).is_err());
+        assert!(validate_user_agent(Some("clash.meta/v1.19.34")).unwrap().as_deref() == Some("clash.meta/v1.19.34"));
+
+        assert_eq!(
+            redact_url_for_log("https://sub.example.com/api/v1/client?token=topsecret"),
+            "https://sub.example.com"
+        );
+    }
+
+    #[test]
+    fn registry_crud_and_legacy_profile_migration() {
+        let dir = std::env::temp_dir().join(format!("antlane_profiles_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Create legacy Stage 1 profile.yaml
+        let legacy_yaml = "proxies:\n  - name: p1\n    type: socks5\n    server: 1.1.1.1\n    port: 1080\n";
+        fs::write(dir.join("profile.yaml"), legacy_yaml).unwrap();
+
+        let reg = load_or_migrate_registry(&dir, Some("legacy.yaml"));
+        assert_eq!(reg.profiles.len(), 1);
+        assert_eq!(reg.profiles[0].name, "legacy.yaml");
+        assert_eq!(reg.profiles[0].source_type, ProfileSourceType::Local);
+        assert_eq!(reg.active_profile_id, Some(reg.profiles[0].id));
+        // Legacy profile.yaml must be removed after migration so deletion never resurrects it
+        assert!(!dir.join("profile.yaml").exists());
+
+        let migrated = read_profile_yaml_by_id(&dir, reg.profiles[0].id).unwrap();
+        assert_eq!(migrated, legacy_yaml);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

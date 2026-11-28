@@ -4,13 +4,77 @@ export type ProxyProtocol = "socks5" | "http";
 
 export type MihomoMode = "rule" | "global" | "direct";
 
+export type MixedDefaultPolicy = "rule" | "direct" | "proxy";
+
+export type ProfileSourceType = "remote" | "local";
+
+export interface SubscriptionUserInfo {
+  upload: number;
+  download: number;
+  total: number;
+  expire?: number | null;
+}
+
+export interface MihomoProfile {
+  id: string;
+  name: string;
+  source_type: ProfileSourceType;
+  url?: string | null;
+  user_agent?: string | null;
+  update_interval_minutes: number;
+  use_proxy_for_update: boolean;
+  updated_at_ms: number;
+  subscription_info?: SubscriptionUserInfo | null;
+  home_page?: string | null;
+  last_error?: string | null;
+}
+
+export interface MihomoProfilesResult {
+  items: MihomoProfile[];
+  active_profile_id?: string | null;
+}
+
+export interface MihomoProxyNode {
+  name: string;
+  proxy_type: string;
+  udp: boolean;
+  delay_ms?: number | null;
+  now?: string | null;
+}
+
+export interface MihomoProxyGroup {
+  name: string;
+  group_type: string;
+  now: string;
+  all: string[];
+  udp: boolean;
+  hidden: boolean;
+  icon?: string | null;
+}
+
+export interface MihomoProxiesSnapshot {
+  mode: MihomoMode;
+  groups: MihomoProxyGroup[];
+  nodes: Record<string, MihomoProxyNode>;
+}
+
+export interface MihomoDelayResult {
+  name: string;
+  delay_ms?: number | null;
+  error?: string | null;
+}
+
 export interface MihomoConfig {
   enabled: boolean;
   custom_binary_path?: string | null;
   mode: MihomoMode;
   mixed_port_enabled: boolean;
   mixed_port: number;
+  mixed_default_policy: MixedDefaultPolicy;
+  active_profile_id?: string | null;
   active_profile_name?: string | null;
+  delay_test_url: string;
+  delay_test_timeout_ms: number;
 }
 
 export interface MihomoStatus {
@@ -21,7 +85,9 @@ export interface MihomoStatus {
   binary_path?: string | null;
   binary_exists: boolean;
   has_profile: boolean;
+  active_profile_id?: string | null;
   active_profile_name?: string | null;
+  profiles_count: number;
   internal_socks_port?: number | null;
   controller_port?: number | null;
   mixed_port?: number | null;
@@ -118,6 +184,7 @@ export interface EngineStatus {
   active_tracked_pids: number;
   config: AppConfig;
   diagnostics?: DiagnosticsSnapshot | null;
+  started_at_ms?: number;
   mihomo?: MihomoStatus;
 }
 

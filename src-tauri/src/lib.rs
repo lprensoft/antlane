@@ -8,9 +8,11 @@ mod tray;
 mod updater;
 
 use antlane_common::{
-    AppRule, ConnectionEvent, EngineStatus, IpcRequest, IpcResponse, MihomoConfig,
-    ProxyHealthStatus, ProxyServerConfig, RunningProcessInfo,
+    AppRule, ConnectionEvent, EngineStatus, IpcRequest, IpcResponse, MihomoConfig, MihomoMode,
+    MihomoProfile, MihomoProxiesSnapshot, ProxyHealthStatus, ProxyServerConfig, RunningProcessInfo,
 };
+use serde::Serialize;
+use std::collections::HashMap;
 use service_bootstrap::{
     BackendStartupStatus, ElevatedServiceAction, ServiceBootstrapState, WindowsServiceState,
 };
@@ -178,8 +180,21 @@ async fn save_mihomo_config(config: MihomoConfig) -> Result<(), String> {
     }
 }
 
+#[derive(Serialize)]
+struct MihomoProfilesResult {
+    items: Vec<MihomoProfile>,
+    active_profile_id: Option<Uuid>,
+}
+
+#[derive(Serialize)]
+struct MihomoDelayResultDto {
+    name: String,
+    delay_ms: Option<u64>,
+    error: Option<String>,
+}
+
 #[tauri::command]
-async fn pick_and_import_mihomo_yaml() -> Result<Option<String>, String> {
+async fn pick_and_import_mihomo_yaml() -> Result<Option<MihomoProfile>, String> {
     const MAX_YAML_BYTES: u64 = 6 * 1024 * 1024;
     let picked = tokio::task::spawn_blocking(|| {
         rfd::FileDialog::new()
@@ -220,17 +235,244 @@ async fn pick_and_import_mihomo_yaml() -> Result<Option<String>, String> {
         .unwrap_or("profile.yaml")
         .to_string();
 
-    match ipc_client::request(IpcRequest::ImportMihomoLocalYaml {
-        name: name.clone(),
-        yaml_content,
+    match ipc_client::request(IpcRequest::ImportMihomoLocalYaml { name, yaml_content })
+        .await
+        .map_err(map_err)?
+    {
+        IpcResponse::MihomoProfileSaved { profile } => Ok(Some(*profile)),
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected IPC response".into()),
+    }
+}
+
+#[tauri::command]
+async fn list_mihomo_profiles() -> Result<MihomoProfilesResult, String> {
+    match ipc_client::request(IpcRequest::ListMihomoProfiles)
+        .await
+        .map_err(map_err)?
+    {
+        IpcResponse::MihomoProfiles {
+            items,
+            active_profile_id,
+        } => Ok(MihomoProfilesResult {
+            items,
+            active_profile_id,
+        }),
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected IPC response".into()),
+    }
+}
+
+#[tauri::command]
+async fn add_remote_mihomo_profile(
+    name: Option<String>,
+    url: String,
+    user_agent: Option<String>,
+    update_interval_minutes: u32,
+    use_proxy_for_update: bool,
+    activate: bool,
+) -> Result<MihomoProfile, String> {
+    match ipc_client::request(IpcRequest::AddRemoteMihomoProfile {
+        name,
+        url,
+        user_agent,
+        update_interval_minutes,
+        use_proxy_for_update,
+        activate,
     })
     .await
     .map_err(map_err)?
     {
-        IpcResponse::Ok => Ok(Some(name)),
+        IpcResponse::MihomoProfileSaved { profile } => Ok(*profile),
         IpcResponse::Error { message } => Err(message),
         _ => Err("Unexpected IPC response".into()),
     }
+}
+
+#[tauri::command]
+async fn update_mihomo_profile_meta(
+    id: Uuid,
+    name: String,
+    url: Option<String>,
+    user_agent: Option<String>,
+    update_interval_minutes: u32,
+    use_proxy_for_update: bool,
+) -> Result<(), String> {
+    match ipc_client::request(IpcRequest::UpdateMihomoProfileMeta {
+        id,
+        name,
+        url,
+        user_agent,
+        update_interval_minutes,
+        use_proxy_for_update,
+    })
+    .await
+    .map_err(map_err)?
+    {
+        IpcResponse::Ok => Ok(()),
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected IPC response".into()),
+    }
+}
+
+#[tauri::command]
+async fn refresh_mihomo_profile(id: Uuid) -> Result<MihomoProfile, String> {
+    match ipc_client::request(IpcRequest::RefreshMihomoProfile { id })
+        .await
+        .map_err(map_err)?
+    {
+        IpcResponse::MihomoProfileSaved { profile } => Ok(*profile),
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected IPC response".into()),
+    }
+}
+
+#[tauri::command]
+async fn activate_mihomo_profile(id: Uuid) -> Result<(), String> {
+    match ipc_client::request(IpcRequest::ActivateMihomoProfile { id })
+        .await
+        .map_err(map_err)?
+    {
+        IpcResponse::Ok => Ok(()),
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected IPC response".into()),
+    }
+}
+
+#[tauri::command]
+async fn delete_mihomo_profile(id: Uuid) -> Result<(), String> {
+    match ipc_client::request(IpcRequest::DeleteMihomoProfile { id })
+        .await
+        .map_err(map_err)?
+    {
+        IpcResponse::Ok => Ok(()),
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected IPC response".into()),
+    }
+}
+
+#[tauri::command]
+async fn set_mihomo_mode(mode: MihomoMode) -> Result<(), String> {
+    match ipc_client::request(IpcRequest::SetMihomoMode { mode })
+        .await
+        .map_err(map_err)?
+    {
+        IpcResponse::Ok => Ok(()),
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected IPC response".into()),
+    }
+}
+
+#[tauri::command]
+async fn get_mihomo_proxies() -> Result<MihomoProxiesSnapshot, String> {
+    match ipc_client::request(IpcRequest::GetMihomoProxies)
+        .await
+        .map_err(map_err)?
+    {
+        IpcResponse::MihomoProxies { data } => Ok(*data),
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected IPC response".into()),
+    }
+}
+
+#[tauri::command]
+async fn select_mihomo_proxy(group: String, proxy: String) -> Result<(), String> {
+    match ipc_client::request(IpcRequest::SelectMihomoProxy { group, proxy })
+        .await
+        .map_err(map_err)?
+    {
+        IpcResponse::Ok => Ok(()),
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected IPC response".into()),
+    }
+}
+
+#[tauri::command]
+async fn test_mihomo_proxy_delay(
+    proxy: String,
+    url: Option<String>,
+    timeout_ms: Option<u32>,
+) -> Result<MihomoDelayResultDto, String> {
+    match ipc_client::request(IpcRequest::TestMihomoProxyDelay {
+        proxy,
+        url,
+        timeout_ms,
+    })
+    .await
+    .map_err(map_err)?
+    {
+        IpcResponse::MihomoDelayResult {
+            name,
+            delay_ms,
+            error,
+        } => Ok(MihomoDelayResultDto {
+            name,
+            delay_ms,
+            error,
+        }),
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected IPC response".into()),
+    }
+}
+
+#[tauri::command]
+async fn test_mihomo_group_delay(
+    group: String,
+    url: Option<String>,
+    timeout_ms: Option<u32>,
+) -> Result<HashMap<String, u64>, String> {
+    match ipc_client::request(IpcRequest::TestMihomoGroupDelay {
+        group,
+        url,
+        timeout_ms,
+    })
+    .await
+    .map_err(map_err)?
+    {
+        IpcResponse::MihomoGroupDelayResult { delays, .. } => Ok(delays),
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected IPC response".into()),
+    }
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 4096
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("Invalid external URL".into());
+    }
+    let parsed = reqwest::Url::parse(trimmed).map_err(|e| format!("Invalid URL: {e}"))?;
+    let scheme = parsed.scheme();
+    if scheme != "http" && scheme != "https" {
+        return Err("Only http:// or https:// URLs are allowed".into());
+    }
+    if parsed.host_str().map(|h| h.is_empty()).unwrap_or(true) {
+        return Err("URL missing host".into());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        let op: Vec<u16> = "open\0".encode_utf16().collect();
+        let file: Vec<u16> = parsed.as_str().encode_utf16().chain(std::iter::once(0)).collect();
+        let rc = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                op.as_ptr(),
+                file.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        } as isize;
+        if rc <= 32 {
+            return Err(format!("Failed opening URL in browser (code {rc})"));
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -578,6 +820,18 @@ pub fn run() {
             pick_and_set_custom_mihomo_binary,
             reload_mihomo,
             get_mihomo_logs,
+            list_mihomo_profiles,
+            add_remote_mihomo_profile,
+            update_mihomo_profile_meta,
+            refresh_mihomo_profile,
+            activate_mihomo_profile,
+            delete_mihomo_profile,
+            set_mihomo_mode,
+            get_mihomo_proxies,
+            select_mihomo_proxy,
+            test_mihomo_proxy_delay,
+            test_mihomo_group_delay,
+            open_external_url,
             get_exe_icon,
             list_running_processes,
             start_daemon_elevated,

@@ -162,7 +162,9 @@ impl RequestHandler for AntlaneEngine {
                 }
                 IpcRequest::ImportMihomoLocalYaml { name, yaml_content } => {
                     match self.import_mihomo_local_yaml(name, yaml_content).await {
-                        Ok(()) => IpcResponse::Ok,
+                        Ok(profile) => IpcResponse::MihomoProfileSaved {
+                            profile: Box::new(profile),
+                        },
                         Err(e) => IpcResponse::Error {
                             message: e.to_string(),
                         },
@@ -176,6 +178,141 @@ impl RequestHandler for AntlaneEngine {
                 },
                 IpcRequest::GetMihomoLogs { limit } => IpcResponse::MihomoLogs {
                     lines: self.get_mihomo_logs(limit),
+                },
+                IpcRequest::ListMihomoProfiles => {
+                    let (items, active_profile_id) = self.list_mihomo_profiles();
+                    IpcResponse::MihomoProfiles {
+                        items,
+                        active_profile_id,
+                    }
+                }
+                IpcRequest::AddRemoteMihomoProfile {
+                    name,
+                    url,
+                    user_agent,
+                    update_interval_minutes,
+                    use_proxy_for_update,
+                    activate,
+                } => match self
+                    .add_remote_mihomo_profile(
+                        name,
+                        url,
+                        user_agent,
+                        update_interval_minutes,
+                        use_proxy_for_update,
+                        activate,
+                    )
+                    .await
+                {
+                    Ok(profile) => IpcResponse::MihomoProfileSaved {
+                        profile: Box::new(profile),
+                    },
+                    Err(e) => IpcResponse::Error {
+                        message: e.to_string(),
+                    },
+                },
+                IpcRequest::UpdateMihomoProfileMeta {
+                    id,
+                    name,
+                    url,
+                    user_agent,
+                    update_interval_minutes,
+                    use_proxy_for_update,
+                } => match self
+                    .update_mihomo_profile_meta(
+                        id,
+                        name,
+                        url,
+                        user_agent,
+                        update_interval_minutes,
+                        use_proxy_for_update,
+                    )
+                    .await
+                {
+                    Ok(()) => IpcResponse::Ok,
+                    Err(e) => IpcResponse::Error {
+                        message: e.to_string(),
+                    },
+                },
+                IpcRequest::RefreshMihomoProfile { id } => {
+                    match self.refresh_mihomo_profile(id).await {
+                        Ok(profile) => IpcResponse::MihomoProfileSaved {
+                            profile: Box::new(profile),
+                        },
+                        Err(e) => IpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
+                IpcRequest::ActivateMihomoProfile { id } => {
+                    match self.activate_mihomo_profile(id).await {
+                        Ok(()) => IpcResponse::Ok,
+                        Err(e) => IpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
+                IpcRequest::DeleteMihomoProfile { id } => {
+                    match self.delete_mihomo_profile(id).await {
+                        Ok(()) => IpcResponse::Ok,
+                        Err(e) => IpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
+                IpcRequest::SetMihomoMode { mode } => match self.set_mihomo_mode(mode).await {
+                    Ok(()) => IpcResponse::Ok,
+                    Err(e) => IpcResponse::Error {
+                        message: e.to_string(),
+                    },
+                },
+                IpcRequest::GetMihomoProxies => match self.get_mihomo_proxies().await {
+                    Ok(data) => IpcResponse::MihomoProxies {
+                        data: Box::new(data),
+                    },
+                    Err(e) => IpcResponse::Error {
+                        message: e.to_string(),
+                    },
+                },
+                IpcRequest::SelectMihomoProxy { group, proxy } => {
+                    match self.select_mihomo_proxy(&group, &proxy).await {
+                        Ok(()) => IpcResponse::Ok,
+                        Err(e) => IpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
+                IpcRequest::TestMihomoProxyDelay {
+                    proxy,
+                    url,
+                    timeout_ms,
+                } => match self
+                    .test_mihomo_proxy_delay(&proxy, url.as_deref(), timeout_ms)
+                    .await
+                {
+                    Ok(ms) => IpcResponse::MihomoDelayResult {
+                        name: proxy,
+                        delay_ms: Some(ms),
+                        error: None,
+                    },
+                    Err(e) => IpcResponse::MihomoDelayResult {
+                        name: proxy,
+                        delay_ms: None,
+                        error: Some(e.to_string()),
+                    },
+                },
+                IpcRequest::TestMihomoGroupDelay {
+                    group,
+                    url,
+                    timeout_ms,
+                } => match self
+                    .test_mihomo_group_delay(&group, url.as_deref(), timeout_ms)
+                    .await
+                {
+                    Ok(delays) => IpcResponse::MihomoGroupDelayResult { group, delays },
+                    Err(e) => IpcResponse::Error {
+                        message: e.to_string(),
+                    },
                 },
             }
         })

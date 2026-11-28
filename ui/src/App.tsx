@@ -3,6 +3,9 @@ import { listen } from "@tauri-apps/api/event";
 import { api } from "./api";
 import { ChangelogMarkdown } from "./components/ChangelogMarkdown";
 import { SettingGroup, SettingRow, ToggleSwitch } from "./components/Controls";
+import { DashboardPage, countRealMihomoNodes } from "./components/DashboardPage";
+import { MihomoProxiesPanel } from "./components/MihomoProxiesPanel";
+import { ProfilesPage } from "./components/ProfilesPage";
 import { CompactProcessIcon, RuleAppIcon } from "./components/RuleAppIcon";
 import {
   ActivityIcon,
@@ -10,12 +13,14 @@ import {
   CheckCircleIcon,
   ChevronDownIcon,
   CpuIcon,
+  DashboardIcon,
   DownloadIcon,
   EditIcon,
   FileIcon,
   FolderIcon,
   GlobeIcon,
   InfoIcon,
+  LayersIcon,
   MonitorIcon,
   MoonIcon,
   PlusIcon,
@@ -42,6 +47,8 @@ import {
   type MatchMode,
   type MihomoConfig,
   type MihomoMode,
+  type MihomoProfile,
+  type MihomoProxiesSnapshot,
   type ProxyHealthStatus,
   type ProxyProtocol,
   type ProxyServerConfig,
@@ -86,7 +93,13 @@ function formatBytesMb(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-type NavPage = "rules" | "proxies" | "connections" | "settings";
+type NavPage =
+  | "dashboard"
+  | "proxies"
+  | "rules"
+  | "profiles"
+  | "connections"
+  | "settings";
 type DecisionFilter = "all" | "proxy" | "block" | "direct";
 type SearchMatchMode = "include" | "exclude";
 
@@ -262,7 +275,7 @@ function formatEventNote(raw: string, t: (key: TranslationKey) => string): strin
 }
 
 export default function App() {
-  const [page, setPage] = useState<NavPage>("rules");
+  const [page, setPage] = useState<NavPage>("dashboard");
   const { themeMode, setThemeMode } = useTheme();
   const { locale, setLocale, t } = useI18n();
 
@@ -332,6 +345,13 @@ export default function App() {
   const [mihomoPending, setMihomoPending] = useState(false);
   const [showMihomoLogs, setShowMihomoLogs] = useState(false);
   const [mihomoLogs, setMihomoLogs] = useState<string[]>([]);
+  const [mihomoProfiles, setMihomoProfiles] = useState<MihomoProfile[]>([]);
+  const [activeProfileId, setActiveProfileId] = useState<string | null>(null);
+  const [mihomoProxiesSnap, setMihomoProxiesSnap] =
+    useState<MihomoProxiesSnapshot | null>(null);
+  const [mihomoProxiesLoading, setMihomoProxiesLoading] = useState(false);
+  const [proxySubTab, setProxySubTab] = useState<"mihomo" | "external">("mihomo");
+  const [openAddProfileSignal, setOpenAddProfileSignal] = useState(0);
 
   // Process picker modal state
   const [showProcessPicker, setShowProcessPicker] = useState(false);
@@ -390,6 +410,32 @@ export default function App() {
     setProbeResult(null);
   };
 
+  const refreshMihomoProfiles = async () => {
+    try {
+      const res = await api.listMihomoProfiles();
+      setMihomoProfiles(res.items);
+      setActiveProfileId(res.active_profile_id ?? null);
+    } catch {
+      // ignore if service offline
+    }
+  };
+
+  const refreshMihomoProxies = async (silent = false) => {
+    if (!silent) {
+      setMihomoProxiesLoading(true);
+    }
+    try {
+      const snap = await api.getMihomoProxies();
+      setMihomoProxiesSnap(snap);
+    } catch {
+      setMihomoProxiesSnap(null);
+    } finally {
+      if (!silent) {
+        setMihomoProxiesLoading(false);
+      }
+    }
+  };
+
   const refreshStatus = async (force = false) => {
     void api
       .getWindowsServiceState()
@@ -440,6 +486,28 @@ export default function App() {
       setServiceOffline(true);
     }
   };
+
+  useEffect(() => {
+    if (serviceOffline || !status) {
+      if (serviceOffline) {
+        setMihomoProxiesSnap(null);
+      }
+      return;
+    }
+    void refreshMihomoProfiles();
+    if (status.mihomo?.running) {
+      void refreshMihomoProxies(true);
+    } else {
+      setMihomoProxiesSnap(null);
+    }
+  }, [
+    serviceOffline,
+    page,
+    status?.mihomo?.running,
+    status?.mihomo?.active_profile_id,
+    status?.mihomo?.profiles_count,
+    status?.mihomo?.config.mode,
+  ]);
 
   useEffect(() => {
     api.getAppVersion().then(setAppVersion).catch(() => {});
@@ -820,7 +888,11 @@ export default function App() {
       mode: "rule",
       mixed_port_enabled: false,
       mixed_port: 7897,
+      mixed_default_policy: "rule",
+      active_profile_id: null,
       active_profile_name: null,
+      delay_test_url: "https://www.gstatic.com/generate_204",
+      delay_test_timeout_ms: 5000,
     };
 
   const saveMihomoConfigPatch = async (patch: Partial<MihomoConfig>) => {
@@ -832,6 +904,20 @@ export default function App() {
         ...currentMihomoConfig(),
         ...patch,
       });
+      await refreshStatus(true);
+    } catch (e) {
+      setErrorMsg(String(e));
+    } finally {
+      setMihomoPending(false);
+    }
+  };
+
+  const handleSetMihomoMode = async (mode: MihomoMode) => {
+    if (mihomoPending) return;
+    setErrorMsg(null);
+    setMihomoPending(true);
+    try {
+      await api.setMihomoMode(mode);
       await refreshStatus(true);
     } catch (e) {
       setErrorMsg(String(e));
@@ -1309,8 +1395,38 @@ export default function App() {
 
         <nav className="sidebar-nav" aria-label={t("sidebar.navAria")}>
           <div>
-            <div className="nav-section-label">{t("sidebar.groupWorkspace")}</div>
             <div className="nav-list">
+              <button
+                type="button"
+                className={`nav-item ${page === "dashboard" ? "active" : ""}`}
+                onClick={() => setPage("dashboard")}
+              >
+                <span className="nav-item-icon">
+                  <DashboardIcon />
+                </span>
+                <span className="nav-item-label">{t("sidebar.navDashboard")}</span>
+              </button>
+            </div>
+          </div>
+
+          <div>
+            <div className="nav-section-label">{t("sidebar.groupConfig")}</div>
+            <div className="nav-list">
+              <button
+                type="button"
+                className={`nav-item ${page === "proxies" ? "active" : ""}`}
+                onClick={() => setPage("proxies")}
+              >
+                <span className="nav-item-icon">
+                  <ServerIcon />
+                </span>
+                <span className="nav-item-label">{t("sidebar.navProxies")}</span>
+                <span className="nav-count">
+                  {mihomoProxiesSnap
+                    ? countRealMihomoNodes(mihomoProxiesSnap)
+                    : proxies.length}
+                </span>
+              </button>
               <button
                 type="button"
                 className={`nav-item ${page === "rules" ? "active" : ""}`}
@@ -1324,15 +1440,21 @@ export default function App() {
               </button>
               <button
                 type="button"
-                className={`nav-item ${page === "proxies" ? "active" : ""}`}
-                onClick={() => setPage("proxies")}
+                className={`nav-item ${page === "profiles" ? "active" : ""}`}
+                onClick={() => setPage("profiles")}
               >
                 <span className="nav-item-icon">
-                  <ServerIcon />
+                  <LayersIcon />
                 </span>
-                <span className="nav-item-label">{t("sidebar.navProxies")}</span>
-                <span className="nav-count">{proxies.length}</span>
+                <span className="nav-item-label">{t("sidebar.navProfiles")}</span>
+                <span className="nav-count">{mihomoProfiles.length}</span>
               </button>
+            </div>
+          </div>
+
+          <div>
+            <div className="nav-section-label">{t("sidebar.groupMonitor")}</div>
+            <div className="nav-list">
               <button
                 type="button"
                 className={`nav-item ${page === "connections" ? "active" : ""}`}
@@ -1520,6 +1642,34 @@ export default function App() {
                 </button>
               </div>
             </div>
+          )}
+
+          {/* PAGE 0: DASHBOARD */}
+          {page === "dashboard" && (
+            <DashboardPage
+              status={status}
+              serviceOffline={serviceOffline}
+              isStartingService={isStartingService}
+              profiles={mihomoProfiles}
+              proxiesSnapshot={mihomoProxiesSnap}
+              mihomoPending={mihomoPending}
+              t={t}
+              onToggleEngine={() => void handleToggleEngine()}
+              onStartDaemon={() => void handleStartDaemon()}
+              onSaveMihomoPatch={(patch) => void saveMihomoConfigPatch(patch)}
+              onSetMihomoMode={(mode) => void handleSetMihomoMode(mode)}
+              onNavigate={(targetPage, opts) => {
+                setPage(targetPage);
+                if (opts?.openNewRule) {
+                  resetRuleForm();
+                  setShowRuleForm(true);
+                  scrollWorkspaceTop();
+                }
+                if (opts?.openAddSub) {
+                  setOpenAddProfileSignal((prev) => prev + 1);
+                }
+              }}
+            />
           )}
 
           {/* PAGE 1: APP RULES */}
@@ -1920,31 +2070,71 @@ export default function App() {
                   <h1 className="page-title">{t("proxies.title")}</h1>
                   <p className="page-subtitle">{t("proxies.subtitle")}</p>
                 </div>
-                <div className="page-actions">
-                  <button
-                    type="button"
-                    className="btn is-primary"
-                    onClick={() => {
-                      if (proxyEditorOpen && !editingProxy) {
-                        setShowProxyForm(false);
-                      } else {
-                        resetProxyForm();
-                        setShowProxyForm(true);
-                        scrollWorkspaceTop();
-                      }
-                    }}
-                  >
-                    <PlusIcon />
-                    <span>
-                      {proxyEditorOpen && !editingProxy
-                        ? t("proxies.collapseForm")
-                        : t("proxies.addProxy")}
-                    </span>
-                  </button>
-                </div>
+                {proxySubTab === "external" && (
+                  <div className="page-actions">
+                    <button
+                      type="button"
+                      className="btn is-primary"
+                      onClick={() => {
+                        if (proxyEditorOpen && !editingProxy) {
+                          setShowProxyForm(false);
+                        } else {
+                          resetProxyForm();
+                          setShowProxyForm(true);
+                          scrollWorkspaceTop();
+                        }
+                      }}
+                    >
+                      <PlusIcon />
+                      <span>
+                        {proxyEditorOpen && !editingProxy
+                          ? t("proxies.collapseForm")
+                          : t("proxies.addProxy")}
+                      </span>
+                    </button>
+                  </div>
+                )}
               </div>
 
-              {proxyEditorOpen && (
+              <div className="subtab-bar" role="tablist">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={proxySubTab === "mihomo"}
+                  className={`subtab-btn ${proxySubTab === "mihomo" ? "active" : ""}`}
+                  onClick={() => setProxySubTab("mihomo")}
+                >
+                  {t("proxies.tabMihomo")}
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={proxySubTab === "external"}
+                  className={`subtab-btn ${proxySubTab === "external" ? "active" : ""}`}
+                  onClick={() => setProxySubTab("external")}
+                >
+                  {t("proxies.tabExternal", { count: proxies.length })}
+                </button>
+              </div>
+
+              {proxySubTab === "mihomo" && (
+                <MihomoProxiesPanel
+                  mihomoStatus={status?.mihomo}
+                  snapshot={mihomoProxiesSnap}
+                  loading={mihomoProxiesLoading}
+                  serviceOffline={serviceOffline}
+                  t={t}
+                  onRefreshSnapshot={refreshMihomoProxies}
+                  onEnableMihomo={saveMihomoConfigPatch}
+                  onSetMode={handleSetMihomoMode}
+                  onGoProfiles={() => setPage("profiles")}
+                  onError={setErrorMsg}
+                />
+              )}
+
+              {proxySubTab === "external" && (
+                <>
+                  {proxyEditorOpen && (
                 <form className="form-card" onSubmit={handleSaveProxy}>
                   <div className="form-card-header">
                     <h2 className="form-card-title">
@@ -2168,7 +2358,24 @@ export default function App() {
                   })
                 )}
               </SettingGroup>
+                </>
+              )}
             </>
+          )}
+
+          {/* PAGE 2.5: PROFILES */}
+          {page === "profiles" && (
+            <ProfilesPage
+              profiles={mihomoProfiles}
+              activeProfileId={activeProfileId}
+              serviceOffline={serviceOffline}
+              locale={locale}
+              openAddSignal={openAddProfileSignal}
+              t={t}
+              onRefreshProfiles={refreshMihomoProfiles}
+              onStatusRefresh={() => refreshStatus(true)}
+              onError={setErrorMsg}
+            />
           )}
 
           {/* PAGE 3: CONNECTIONS */}
@@ -2695,9 +2902,7 @@ export default function App() {
                         disabled={serviceOffline || !status || mihomoPending}
                         value={status?.mihomo?.config.mode ?? "rule"}
                         onChange={(e) =>
-                          void saveMihomoConfigPatch({
-                            mode: e.target.value as MihomoMode,
-                          })
+                          void handleSetMihomoMode(e.target.value as MihomoMode)
                         }
                       >
                         <option value="rule">{t("settings.mihomoModeRule")}</option>

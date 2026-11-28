@@ -6,6 +6,11 @@ import type {
   EngineStatus,
   Locale,
   MihomoConfig,
+  MihomoDelayResult,
+  MihomoMode,
+  MihomoProfile,
+  MihomoProfilesResult,
+  MihomoProxiesSnapshot,
   ProxyHealthStatus,
   ProxyServerConfig,
   ResolvedTheme,
@@ -35,11 +40,46 @@ export const api = {
   saveMihomoConfig: (config: MihomoConfig) =>
     invoke<void>("save_mihomo_config", { config }),
   pickAndImportMihomoYaml: () =>
-    invoke<string | null>("pick_and_import_mihomo_yaml"),
+    invoke<MihomoProfile | null>("pick_and_import_mihomo_yaml"),
   pickAndSetCustomMihomoBinary: () =>
     invoke<string | null>("pick_and_set_custom_mihomo_binary"),
   reloadMihomo: () => invoke<void>("reload_mihomo"),
   getMihomoLogs: (limit = 100) => invoke<string[]>("get_mihomo_logs", { limit }),
+  listMihomoProfiles: () =>
+    invoke<MihomoProfilesResult>("list_mihomo_profiles"),
+  addRemoteMihomoProfile: (params: {
+    name: string | null;
+    url: string;
+    userAgent: string | null;
+    updateIntervalMinutes: number;
+    useProxyForUpdate: boolean;
+    activate: boolean;
+  }) => invoke<MihomoProfile>("add_remote_mihomo_profile", params),
+  updateMihomoProfileMeta: (params: {
+    id: string;
+    name: string;
+    url: string | null;
+    userAgent: string | null;
+    updateIntervalMinutes: number;
+    useProxyForUpdate: boolean;
+  }) => invoke<void>("update_mihomo_profile_meta", params),
+  refreshMihomoProfile: (id: string) =>
+    invoke<MihomoProfile>("refresh_mihomo_profile", { id }),
+  activateMihomoProfile: (id: string) =>
+    invoke<void>("activate_mihomo_profile", { id }),
+  deleteMihomoProfile: (id: string) =>
+    invoke<void>("delete_mihomo_profile", { id }),
+  setMihomoMode: (mode: MihomoMode) =>
+    invoke<void>("set_mihomo_mode", { mode }),
+  getMihomoProxies: () =>
+    invoke<MihomoProxiesSnapshot>("get_mihomo_proxies"),
+  selectMihomoProxy: (group: string, proxy: string) =>
+    invoke<void>("select_mihomo_proxy", { group, proxy }),
+  testMihomoProxyDelay: (proxy: string, url?: string | null, timeoutMs?: number | null) =>
+    invoke<MihomoDelayResult>("test_mihomo_proxy_delay", { proxy, url: url ?? null, timeoutMs: timeoutMs ?? null }),
+  testMihomoGroupDelay: (group: string, url?: string | null, timeoutMs?: number | null) =>
+    invoke<Record<string, number>>("test_mihomo_group_delay", { group, url: url ?? null, timeoutMs: timeoutMs ?? null }),
+  openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
   getExeIcon: (path: string) => invoke<string | null>("get_exe_icon", { path }),
   listRunningProcesses: () =>
     invoke<RunningProcessInfo[]>("list_running_processes"),

@@ -8,6 +8,7 @@ license.workspace = true
 antlane-common = { path = "../antlane-common" }
 anyhow.workspace = true
 dashmap.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml.workspace = true

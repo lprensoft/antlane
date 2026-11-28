@@ -1,10 +1,44 @@
 use antlane_common::{IpcRequest, IpcResponse, CONTROL_PIPE_NAME};
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Result};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::windows::named_pipe::ClientOptions;
 
 const ERROR_PIPE_BUSY: i32 = 231;
+const MAX_IPC_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+const IPC_REQUEST_TIMEOUT: Duration = Duration::from_secs(45);
+
+async fn read_bounded_response_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Option<String>> {
+    let mut buf = Vec::with_capacity(1024);
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            if buf.len() + pos + 1 > max_bytes {
+                bail!("IPC response exceeded {max_bytes} byte limit");
+            }
+            buf.extend_from_slice(&available[..=pos]);
+            reader.consume(pos + 1);
+            break;
+        }
+        if buf.len() + available.len() > max_bytes {
+            bail!("IPC response exceeded {max_bytes} byte limit");
+        }
+        let len = available.len();
+        buf.extend_from_slice(available);
+        reader.consume(len);
+    }
+    let text = String::from_utf8(buf).map_err(|_| anyhow!("Invalid UTF-8 in IPC response"))?;
+    Ok(Some(text))
+}
 
 pub async fn request(req: IpcRequest) -> Result<IpcResponse> {
     let mut attempts = 0;
@@ -19,19 +53,22 @@ pub async fn request(req: IpcRequest) -> Result<IpcResponse> {
         }
     };
 
-    let (reader, mut writer) = tokio::io::split(client);
-    let mut payload = serde_json::to_string(&req)?;
-    payload.push('\n');
-    writer.write_all(payload.as_bytes()).await?;
-    writer.flush().await?;
+    tokio::time::timeout(IPC_REQUEST_TIMEOUT, async move {
+        let (reader, mut writer) = tokio::io::split(client);
+        let mut payload = serde_json::to_string(&req)?;
+        payload.push('\n');
+        writer.write_all(payload.as_bytes()).await?;
+        writer.flush().await?;
 
-    let mut lines = BufReader::new(reader).lines();
-    let line = lines
-        .next_line()
-        .await?
-        .ok_or_else(|| anyhow!("Empty IPC response from service"))?;
-    let resp: IpcResponse = serde_json::from_str(&line)?;
-    Ok(resp)
+        let mut buf_reader = BufReader::new(reader);
+        let line = read_bounded_response_line(&mut buf_reader, MAX_IPC_RESPONSE_BYTES)
+            .await?
+            .ok_or_else(|| anyhow!("Empty IPC response from service"))?;
+        let resp: IpcResponse = serde_json::from_str(&line)?;
+        Ok(resp)
+    })
+    .await
+    .map_err(|_| anyhow!("IPC request timed out"))?
 }
 
 pub async fn ping() -> bool {

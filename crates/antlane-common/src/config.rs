@@ -13,6 +13,57 @@ pub enum MihomoMode {
     Direct,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MixedDefaultPolicy {
+    #[default]
+    Rule,
+    Direct,
+    Proxy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProfileSourceType {
+    Remote,
+    Local,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SubscriptionUserInfo {
+    #[serde(default)]
+    pub upload: u64,
+    #[serde(default)]
+    pub download: u64,
+    #[serde(default)]
+    pub total: u64,
+    #[serde(default)]
+    pub expire: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MihomoProfile {
+    pub id: Uuid,
+    pub name: String,
+    pub source_type: ProfileSourceType,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub user_agent: Option<String>,
+    #[serde(default)]
+    pub update_interval_minutes: u32,
+    #[serde(default)]
+    pub use_proxy_for_update: bool,
+    #[serde(default)]
+    pub updated_at_ms: u64,
+    #[serde(default)]
+    pub subscription_info: Option<SubscriptionUserInfo>,
+    #[serde(default)]
+    pub home_page: Option<String>,
+    #[serde(default)]
+    pub last_error: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MihomoConfig {
     #[serde(default)]
@@ -26,7 +77,15 @@ pub struct MihomoConfig {
     #[serde(default = "default_mixed_port")]
     pub mixed_port: u16,
     #[serde(default)]
+    pub mixed_default_policy: MixedDefaultPolicy,
+    #[serde(default)]
+    pub active_profile_id: Option<Uuid>,
+    #[serde(default)]
     pub active_profile_name: Option<String>,
+    #[serde(default = "default_delay_test_url")]
+    pub delay_test_url: String,
+    #[serde(default = "default_delay_test_timeout_ms")]
+    pub delay_test_timeout_ms: u32,
 }
 
 impl Default for MihomoConfig {
@@ -37,13 +96,25 @@ impl Default for MihomoConfig {
             mode: MihomoMode::Rule,
             mixed_port_enabled: false,
             mixed_port: default_mixed_port(),
+            mixed_default_policy: MixedDefaultPolicy::Rule,
+            active_profile_id: None,
             active_profile_name: None,
+            delay_test_url: default_delay_test_url(),
+            delay_test_timeout_ms: default_delay_test_timeout_ms(),
         }
     }
 }
 
 fn default_mixed_port() -> u16 {
     7897
+}
+
+fn default_delay_test_url() -> String {
+    "https://www.gstatic.com/generate_204".to_string()
+}
+
+fn default_delay_test_timeout_ms() -> u32 {
+    5000
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

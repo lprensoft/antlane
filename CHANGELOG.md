@@ -15,8 +15,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **内置 mihomo 内核托管与底层安全打通（阶段一）**：在后台服务 `antlane-service` 中集成 `mihomo.exe` Sidecar 生命周期托管（绑定 Windows Job Object 防止僵尸进程残留、崩溃退避自重启），通过 `127.0.0.1` 随机空闲端口与高熵 `secret` 提供受控管理通道。
 - **防死锁自豁免与内核联动**：将内置及自定义 `mihomo.exe` 纳入 WinDivert 拦截豁免、WFP 自豁免放行与受保护进程列表；内核状态与 WFP 网络锁实时联动，异常离线时维持 Fail-Closed 阻断保护。
-- **本地 YAML 导入与基础内核设置**：在「设置」中新增内置 mihomo 启停、运行模式切换（`Rule` / `Global` / `Direct`）、本地 YAML 配置导入与校验（强制关闭 `tun` 并注入内部认证 SOCKS5 监听）、自定义内核路径、可选固定 Mixed 端口及运行日志查看；「应用规则」支持直接选择内置 mihomo 作为上游通道并保留与现有外部代理的兼容。
 - **内置打包与校验脚本**：新增 `scripts/fetch-mihomo.ps1` 自动拉取并校验 `mihomo.exe` 与 `geoip.metadb`，并同步接入 CI 构建、Release 打包及自动更新白名单。
+- **全新仪表盘与 Mixed 端口默认路由（阶段二）**：新增仪表盘首页，集成服务总开关状态横幅、Mixed 端口快捷启停与默认规则一键切换（直连 / 代理 / 按规则）、内核与 WFP 状态卡片、实时运行时长与统计卡片，以及代理/规则/配置快捷入口。
+- **远程订阅与多配置管理**：新增「订阅配置」页面，支持远程 HTTP/HTTPS Clash 订阅导入与一键刷新、`Subscription-Userinfo` 流量与到期时间解析、`Profile-Update-Interval` 定时后台自动更新、本地 YAML 多配置共存与切换、`mihomo -t` 校验失败自动回滚保留原配置，以及手动节点选择持久化。
+- **策略组切换与节点延迟测速**：在「代理节点」页面新增内置 mihomo 策略组与节点网格视图，支持 `Rule / Global / Direct` 模式秒切、搜索与按延迟/名称排序、单节点与整组并发测速及策略组节点热切换，同时完整保留原有外部 SOCKS5/HTTP 上游代理管理。
+
+#### 变更
+
+- **侧边栏导航重组**：重构左侧导航为「仪表盘」与「配置 / 监控 / 系统」分组结构，并将原「设置」中的本地 YAML 导入整合至多配置管理体系。
 
 ---
 
@@ -26,8 +32,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Built-in mihomo Sidecar Supervision & Security Loop (Stage 1)**: Integrated `mihomo.exe` process supervision into `antlane-service` using a Windows Job Object (`KILL_ON_JOB_CLOSE`), crash backoff recovery, and a loopback-only controller protected by an ephemeral port and high-entropy bearer secret.
 - **Anti-Deadlock Exemptions & Fail-Closed Integration**: Exempted bundled and custom `mihomo.exe` binaries from WinDivert interception and WFP Kill Switch blocking, while keeping controlled apps Fail-Closed whenever the sidecar is stopped or unhealthy.
-- **Local YAML Import & Core Settings**: Added built-in mihomo controls in **Settings** (enable/disable, `Rule` / `Global` / `Direct` mode, local YAML import with `mihomo -t` validation and forced `tun.enable: false`, custom `mihomo.exe` path, optional fixed local Mixed port, and core log viewer), and allowed **App Rules** to route directly through the built-in mihomo core alongside existing external proxies.
 - **Packaging & Checksum Scripts**: Added `scripts/fetch-mihomo.ps1` to download and SHA-256 verify `mihomo.exe` and `geoip.metadb`, integrated into CI, Release packaging, and the auto-updater allowlist.
+- **Dashboard & Mixed Port Default Routing (Stage 2)**: Added a new **Dashboard** landing view with a status/toggle hero banner, Mixed port quick toggle with 1-click default routing policy (**Direct / Proxy / Rules**), core & WFP protection overview, live service uptime and connection stats, and quick-jump metric cards.
+- **Remote Subscriptions & Multi-Profile Management**: Added a **Profiles** view supporting remote HTTP/HTTPS Clash subscription import, manual and scheduled auto-updates (`Profile-Update-Interval`), traffic quota & expiry parsing (`Subscription-Userinfo`), multi-profile switching across remote and local YAML files, `mihomo -t` validation with automatic rollback on failure, and persistent selected-node state (`store-selected`).
+- **Proxy Group Selection & Latency Testing**: Added an interactive built-in mihomo proxy groups and nodes view inside **Proxies** with `Rule / Global / Direct` mode switching, search and latency/name sorting, single-node and whole-group delay testing, and hot node switching alongside existing manual SOCKS5/HTTP server management.
+
+#### Changed
+
+- **Sidebar Navigation Structure**: Reorganized navigation into **Dashboard** plus **Configuration / Monitor / System** sections, unifying Stage 1 local YAML import into the multi-profile manager.
 
 ## [0.1.0] - 2026-11-28
 

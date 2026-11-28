@@ -1,5 +1,6 @@
 use crate::interceptor::{EventSink, InterceptorCounters, SharedInterceptorState, WinDivertInterceptor};
 use crate::mihomo::MihomoManager;
+use crate::mihomo_profiles::now_unix_ms;
 use crate::nat_table::NatTable;
 use crate::process_tree::ProcessTreeTracker;
 use crate::proxy_client::probe_proxy;
@@ -7,8 +8,9 @@ use crate::wfp::{write_wfp_audit_manifest, WfpManager};
 use crate::windivert_ffi::WinDivertApi;
 use antlane_common::{
     AppConfig, AppRule, ConnectionEvent, DiagnosticsSnapshot, EngineStatus, MatchMode,
-    MihomoConfig, ProxyHealthStatus, ProxyServerConfig, RuleAction, RunningProcessInfo,
-    WfpFilterRecord, BUILTIN_MIHOMO_PROXY_ID,
+    MihomoConfig, MihomoMode, MihomoProfile, MihomoProxiesSnapshot, ProxyHealthStatus,
+    ProxyProtocol, ProxyServerConfig, RuleAction, RunningProcessInfo, WfpFilterRecord,
+    BUILTIN_MIHOMO_PROXY_ID,
 };
 use anyhow::{anyhow, Result};
 use std::collections::{HashMap, VecDeque};
@@ -104,6 +106,7 @@ pub struct AntlaneEngine {
     persistent_rules: Arc<std::sync::atomic::AtomicUsize>,
     wfp_filters: RwLock<Vec<WfpFilterRecord>>,
     github_bridges: AsyncMutex<HashMap<Uuid, CachedGitHubBridge>>,
+    started_at_ms: u64,
     bg_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
@@ -287,6 +290,7 @@ impl AntlaneEngine {
             persistent_rules: Arc::new(std::sync::atomic::AtomicUsize::new(persistent_count)),
             wfp_filters: RwLock::new(initial_wfp_filters),
             github_bridges: AsyncMutex::new(HashMap::new()),
+            started_at_ms: now_unix_ms(),
             bg_tasks: Mutex::new(Vec::new()),
         });
 
@@ -339,6 +343,23 @@ impl AntlaneEngine {
                 if changed || cur_pid != last_pid {
                     last_pid = cur_pid;
                     eng3.sync_mihomo_runtime_to_state().await;
+                }
+            }
+        }));
+
+        // 4. Remote subscription auto-updater check every 60 seconds
+        let eng4 = Arc::clone(self);
+        tasks.push(tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(60));
+            // Skip immediate trigger right at boot
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                let due_ids = eng4.mihomo.due_auto_update_profile_ids();
+                for id in due_ids {
+                    if let Err(e) = eng4.refresh_mihomo_profile(id).await {
+                        warn!("Scheduled mihomo profile refresh failed ({}): {}", id, e);
+                    }
                 }
             }
         }));
@@ -556,6 +577,7 @@ impl AntlaneEngine {
                 total_blocked: self.state.counters.total_blocked.load(Ordering::Relaxed),
                 total_proxied: self.state.counters.total_proxied.load(Ordering::Relaxed),
             }),
+            started_at_ms: self.started_at_ms,
             mihomo,
         }
     }
@@ -844,7 +866,11 @@ impl AntlaneEngine {
         res
     }
 
-    pub async fn import_mihomo_local_yaml(&self, name: String, yaml_content: String) -> Result<()> {
+    pub async fn import_mihomo_local_yaml(
+        &self,
+        name: String,
+        yaml_content: String,
+    ) -> Result<MihomoProfile> {
         let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
         let res = self
             .mihomo
@@ -863,6 +889,159 @@ impl AntlaneEngine {
 
     pub fn get_mihomo_logs(&self, limit: usize) -> Vec<String> {
         self.mihomo.recent_logs(limit)
+    }
+
+    fn resolve_subscription_proxy_url(&self) -> Option<String> {
+        if let Some(p) = self.mihomo.runtime_proxy() {
+            if let (Some(u), Some(pass)) = (p.username.as_deref(), p.password.as_deref()) {
+                return Some(format!("socks5h://{u}:{pass}@{}:{}", p.host, p.port));
+            }
+            return Some(format!("socks5h://{}:{}", p.host, p.port));
+        }
+        let cfg = self.state.config.read().unwrap();
+        let health = self.state.health.read().unwrap();
+        let healthy_proxy = cfg.proxies.iter().find(|p| {
+            health
+                .get(&p.id)
+                .map(|h| h.healthy)
+                .unwrap_or(false)
+        })?;
+        let scheme = match healthy_proxy.protocol {
+            ProxyProtocol::Socks5 => "socks5h",
+            ProxyProtocol::Http => "http",
+        };
+        if let (Some(u), Some(pass)) = (
+            healthy_proxy.username.as_deref().filter(|s| !s.is_empty()),
+            healthy_proxy.password.as_deref().filter(|s| !s.is_empty()),
+        ) {
+            Some(format!(
+                "{scheme}://{}:{}@{}:{}",
+                crate::mihomo::percent_encode_component(u),
+                crate::mihomo::percent_encode_component(pass),
+                healthy_proxy.host,
+                healthy_proxy.port
+            ))
+        } else {
+            Some(format!(
+                "{scheme}://{}:{}",
+                healthy_proxy.host, healthy_proxy.port
+            ))
+        }
+    }
+
+    pub fn list_mihomo_profiles(&self) -> (Vec<MihomoProfile>, Option<Uuid>) {
+        self.mihomo.list_profiles()
+    }
+
+    pub async fn add_remote_mihomo_profile(
+        &self,
+        name: Option<String>,
+        url: String,
+        user_agent: Option<String>,
+        update_interval_minutes: u32,
+        use_proxy_for_update: bool,
+        activate: bool,
+    ) -> Result<MihomoProfile> {
+        let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
+        let fallback_proxy = if use_proxy_for_update {
+            self.resolve_subscription_proxy_url()
+        } else {
+            None
+        };
+        let res = self
+            .mihomo
+            .add_remote_profile(
+                name,
+                url,
+                user_agent,
+                update_interval_minutes,
+                use_proxy_for_update,
+                activate,
+                fallback_proxy,
+                block_ipv6,
+            )
+            .await;
+        self.sync_mihomo_runtime_to_state().await;
+        res
+    }
+
+    pub async fn update_mihomo_profile_meta(
+        &self,
+        id: Uuid,
+        name: String,
+        url: Option<String>,
+        user_agent: Option<String>,
+        update_interval_minutes: u32,
+        use_proxy_for_update: bool,
+    ) -> Result<()> {
+        self.mihomo
+            .update_profile_meta(
+                id,
+                name,
+                url,
+                user_agent,
+                update_interval_minutes,
+                use_proxy_for_update,
+            )
+            .await
+    }
+
+    pub async fn refresh_mihomo_profile(&self, id: Uuid) -> Result<MihomoProfile> {
+        let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
+        let fallback_proxy = self.resolve_subscription_proxy_url();
+        let res = self
+            .mihomo
+            .refresh_remote_profile(id, fallback_proxy, block_ipv6)
+            .await;
+        self.sync_mihomo_runtime_to_state().await;
+        res
+    }
+
+    pub async fn activate_mihomo_profile(&self, id: Uuid) -> Result<()> {
+        let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
+        let res = self.mihomo.activate_profile(id, block_ipv6).await;
+        self.sync_mihomo_runtime_to_state().await;
+        res
+    }
+
+    pub async fn delete_mihomo_profile(&self, id: Uuid) -> Result<()> {
+        let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
+        let res = self.mihomo.delete_profile(id, block_ipv6).await;
+        self.sync_mihomo_runtime_to_state().await;
+        res
+    }
+
+    pub async fn set_mihomo_mode(&self, mode: MihomoMode) -> Result<()> {
+        let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
+        let res = self.mihomo.set_mode(mode, block_ipv6).await;
+        self.sync_mihomo_runtime_to_state().await;
+        res
+    }
+
+    pub async fn get_mihomo_proxies(&self) -> Result<MihomoProxiesSnapshot> {
+        self.mihomo.get_proxies().await
+    }
+
+    pub async fn select_mihomo_proxy(&self, group: &str, proxy: &str) -> Result<()> {
+        self.mihomo.select_proxy(group, proxy).await
+    }
+
+    pub async fn test_mihomo_proxy_delay(
+        &self,
+        proxy: &str,
+        url: Option<&str>,
+        timeout_ms: Option<u32>,
+    ) -> Result<u64> {
+        self.mihomo.test_proxy_delay(proxy, url, timeout_ms).await
+    }
+
+    pub async fn test_mihomo_group_delay(
+        &self,
+        group: &str,
+        url: Option<&str>,
+        timeout_ms: Option<u32>,
+    ) -> Result<HashMap<String, u64>> {
+        self.mihomo.test_group_delay(group, url, timeout_ms).await
     }
 
     pub async fn shutdown(&self) {

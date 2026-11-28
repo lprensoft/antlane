@@ -1,11 +1,20 @@
 use crate::engine::{harden_program_data_dir, harden_program_data_path};
+use crate::mihomo_profiles::{
+    delete_profile_yaml_by_id, fetch_remote_subscription, load_or_migrate_registry, now_unix_ms,
+    read_profile_yaml_by_id, redact_url_for_log, sanitize_profile_name, save_registry,
+    validate_http_url, validate_user_agent, write_profile_yaml, MihomoProfileRegistry,
+    MAX_PROFILES,
+};
 use antlane_common::{
-    MihomoConfig, MihomoMode, MihomoStatus, ProxyHealthStatus, ProxyProtocol, ProxyServerConfig,
-    BUILTIN_MIHOMO_PROXY_ID,
+    MihomoConfig, MihomoMode, MihomoProfile, MihomoProxiesSnapshot, MihomoProxyGroup,
+    MihomoProxyNode, MihomoStatus, MixedDefaultPolicy, ProfileSourceType, ProxyHealthStatus,
+    ProxyProtocol, ProxyServerConfig, BUILTIN_MIHOMO_PROXY_ID,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use serde_yaml::{Mapping, Value};
-use std::collections::VecDeque;
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt::Write as _;
 use std::fs;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -28,7 +37,7 @@ use windows_sys::Win32::System::JobObjects::{
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 const MAX_LOG_LINES: usize = 500;
-const MAX_CONTROLLER_RESP_BYTES: usize = 1024 * 1024;
+const MAX_CONTROLLER_RESP_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_LOCAL_YAML_BYTES: usize = 6 * 1024 * 1024;
 
 const SYSTEM_FORBIDDEN_EXES: &[&str] = &[
@@ -327,9 +336,204 @@ fn minimal_skeleton_yaml() -> &'static str {
     "proxies: []\nproxy-groups: []\nrules:\n  - MATCH,DIRECT\n"
 }
 
+fn mapping_get_ci<'a>(map: &'a Mapping, target: &str) -> Option<&'a Value> {
+    map.iter().find_map(|(k, v)| {
+        k.as_str()
+            .filter(|s| s.eq_ignore_ascii_case(target))
+            .map(|_| v)
+    })
+}
+
+fn mapping_find_key_ci(map: &Mapping, target: &str) -> Option<Value> {
+    map.keys()
+        .find(|k| k.as_str().map(|s| s.eq_ignore_ascii_case(target)).unwrap_or(false))
+        .cloned()
+}
+
+fn is_safe_rule_target(name: &str) -> bool {
+    !name.is_empty() && !name.contains(',') && !name.chars().any(|c| c.is_control())
+}
+
+fn is_safe_relative_provider_path(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains(':')
+        || trimmed.starts_with(['/', '\\'])
+        || trimmed.chars().any(|c| c.is_control())
+    {
+        return false;
+    }
+    !trimmed
+        .split(['/', '\\'])
+        .any(|seg| seg == "..")
+}
+
+fn safe_http_provider_cache_path(section: &str, provider_name: &str) -> String {
+    let digest = Sha256::digest(provider_name.as_bytes());
+    let mut hex8 = String::with_capacity(8);
+    for b in &digest[..4] {
+        let _ = write!(hex8, "{b:02x}");
+    }
+    let clean: String = provider_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(32)
+        .collect();
+    let trimmed = clean.trim_matches('_');
+    let stem = if trimmed.is_empty() {
+        "provider"
+    } else {
+        trimmed
+    };
+    format!("./providers/{section}/{stem}_{hex8}.yaml")
+}
+
+fn sanitize_providers_section(root: &mut Mapping, section: &str) -> Result<()> {
+    let Some(sec_key) = mapping_find_key_ci(root, section) else {
+        return Ok(());
+    };
+    if matches!(root.get(&sec_key), Some(Value::Null)) {
+        root.remove(&sec_key);
+        return Ok(());
+    }
+    let Some(Value::Mapping(providers_map)) = root.get_mut(&sec_key) else {
+        bail!("{section} 必须是 YAML Mapping 对象");
+    };
+
+    for (k, v) in providers_map.iter_mut() {
+        let entry_name = k.as_str().unwrap_or("provider").to_string();
+        let Value::Mapping(entry_map) = v else {
+            continue;
+        };
+        let ptype = mapping_get_ci(entry_map, "type")
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        match ptype.as_str() {
+            "http" => {
+                let raw_url = mapping_get_ci(entry_map, "url")
+                    .and_then(|x| x.as_str())
+                    .ok_or_else(|| anyhow!("{section}.{entry_name} (type: http) 缺少有效 url"))?;
+                validate_http_url(raw_url).with_context(|| {
+                    format!("{section}.{entry_name} 包含不安全的订阅/规则源 URL")
+                })?;
+                if let Some(old_path_key) = mapping_find_key_ci(entry_map, "path") {
+                    entry_map.remove(&old_path_key);
+                }
+                entry_map.insert(
+                    Value::String("path".into()),
+                    Value::String(safe_http_provider_cache_path(section, &entry_name)),
+                );
+            }
+            "file" => {
+                let raw_path = mapping_get_ci(entry_map, "path")
+                    .and_then(|x| x.as_str())
+                    .ok_or_else(|| {
+                        anyhow!("{section}.{entry_name} (type: file) 缺少 path 字段")
+                    })?;
+                if !is_safe_relative_provider_path(raw_path) {
+                    bail!(
+                        "出于安全限制，{section}.{entry_name} 中的本地路径不允许包含 '..'、盘符或绝对路径"
+                    );
+                }
+            }
+            _ => {
+                if let Some(path_val) = mapping_get_ci(entry_map, "path").and_then(|x| x.as_str()) {
+                    if !is_safe_relative_provider_path(path_val) {
+                        bail!(
+                            "出于安全限制，{section}.{entry_name} 中的 path 不允许包含 '..'、盘符或绝对路径"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn resolve_primary_proxy_target(root: &Mapping) -> String {
+    if let Some(Value::Sequence(groups)) = mapping_get_ci(root, "proxy-groups") {
+        // 1. Prefer the first `select` group other than GLOBAL
+        for item in groups {
+            if let Some(m) = item.as_mapping() {
+                let name = mapping_get_ci(m, "name")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                let gtype = mapping_get_ci(m, "type")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                if is_safe_rule_target(name)
+                    && !name.eq_ignore_ascii_case("GLOBAL")
+                    && gtype.eq_ignore_ascii_case("select")
+                {
+                    return name.to_string();
+                }
+            }
+        }
+        // 2. Fall back to the first named proxy group
+        for item in groups {
+            if let Some(m) = item.as_mapping() {
+                if let Some(name) = mapping_get_ci(m, "name")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| is_safe_rule_target(s) && !s.eq_ignore_ascii_case("GLOBAL"))
+                {
+                    return name.to_string();
+                }
+            }
+        }
+    }
+    // 3. Fall back to the first named standalone proxy node
+    if let Some(Value::Sequence(proxies)) = mapping_get_ci(root, "proxies") {
+        for item in proxies {
+            if let Some(m) = item.as_mapping() {
+                if let Some(name) = mapping_get_ci(m, "name")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| is_safe_rule_target(s))
+                {
+                    return name.to_string();
+                }
+            }
+        }
+    }
+    "DIRECT".to_string()
+}
+
+fn prepend_mixed_default_rule(root: &mut Mapping, rule_line: String) {
+    let existing_rules_key = mapping_find_key_ci(root, "rules");
+    if let Some(key) = existing_rules_key {
+        if let Some(Value::Sequence(seq)) = root.get_mut(&key) {
+            seq.insert(0, Value::String(rule_line));
+            return;
+        }
+        root.remove(&key);
+    }
+    root.insert(
+        Value::String("rules".into()),
+        Value::Sequence(vec![
+            Value::String(rule_line),
+            Value::String("MATCH,DIRECT".into()),
+        ]),
+    );
+}
+
 /// Parses a Clash/mihomo profile YAML and produces a hardened `runtime.yaml` string:
 /// - Forces `tun.enable: false` and strips conflicting/unsafe keys case-insensitively
 /// - Discards any untrusted `listeners` and injects only Antlane's authenticated loopback listeners
+/// - Enforces `profile.store-selected: true` for sticky node selection across reloads
+/// - Prepends `IN-NAME,antlane-mixed,...` when `mixed_default_policy` is Direct or Proxy
 /// - Strips `dns.listen` and enforces `dns.ipv6` aligned with `block_ipv6_on_proxy`
 /// - Synchronizes `mode`, `ipv6`, `external-controller`, and `secret`
 pub fn build_runtime_yaml(
@@ -362,15 +566,13 @@ pub fn build_runtime_yaml(
                     || s.eq_ignore_ascii_case("mode")
                     || s.eq_ignore_ascii_case("log-level")
                     || s.eq_ignore_ascii_case("ipv6")
+                    || s.eq_ignore_ascii_case("profile")
             })
             .unwrap_or(false)
     });
 
     // Harden nested `dns` block if present in imported YAML: remove `listen` and force `ipv6`
-    let dns_key_existing = root
-        .keys()
-        .find(|k| k.as_str().map(|s| s.eq_ignore_ascii_case("dns")).unwrap_or(false))
-        .cloned();
+    let dns_key_existing = mapping_find_key_ci(&root, "dns");
     if let Some(dns_key) = dns_key_existing {
         if let Some(Value::Mapping(dns_map)) = root.get_mut(&dns_key) {
             dns_map.retain(|k, _| {
@@ -384,6 +586,15 @@ pub fn build_runtime_yaml(
             );
         }
     }
+
+    // Confine `proxy-providers` & `rule-providers` paths inside mihomo home_dir
+    sanitize_providers_section(&mut root, "proxy-providers")?;
+    sanitize_providers_section(&mut root, "rule-providers")?;
+
+    let mut profile_map = Mapping::new();
+    profile_map.insert(Value::String("store-selected".into()), Value::Bool(true));
+    profile_map.insert(Value::String("store-fake-ip".into()), Value::Bool(false));
+    root.insert(Value::String("profile".into()), Value::Mapping(profile_map));
 
     root.insert(
         Value::String("mode".into()),
@@ -461,6 +672,17 @@ pub fn build_runtime_yaml(
         );
         mixed.insert(Value::String("udp".into()), Value::Bool(true));
         listeners.push(Value::Mapping(mixed));
+
+        match cfg.mixed_default_policy {
+            MixedDefaultPolicy::Rule => {}
+            MixedDefaultPolicy::Direct => {
+                prepend_mixed_default_rule(&mut root, "IN-NAME,antlane-mixed,DIRECT".into());
+            }
+            MixedDefaultPolicy::Proxy => {
+                let target = resolve_primary_proxy_target(&root);
+                prepend_mixed_default_rule(&mut root, format!("IN-NAME,antlane-mixed,{target}"));
+            }
+        }
     }
 
     root.insert(Value::String("listeners".into()), Value::Sequence(listeners));
@@ -536,12 +758,43 @@ async fn validate_yaml_with_binary(
     Ok(())
 }
 
+pub fn percent_encode_component(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for b in input.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(*b as char);
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
 async fn controller_http_request(
     port: u16,
     secret: &str,
     method: &str,
     path: &str,
     json_body: Option<&str>,
+) -> Result<(u16, Vec<u8>)> {
+    controller_http_request_with_timeout(
+        port,
+        secret,
+        method,
+        path,
+        json_body,
+        Duration::from_secs(5),
+    )
+    .await
+}
+
+async fn controller_http_request_with_timeout(
+    port: u16,
+    secret: &str,
+    method: &str,
+    path: &str,
+    json_body: Option<&str>,
+    read_timeout: Duration,
 ) -> Result<(u16, Vec<u8>)> {
     let addr = format!("127.0.0.1:{port}");
     let mut stream = tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(&addr))
@@ -550,9 +803,19 @@ async fn controller_http_request(
         .with_context(|| format!("无法连接 mihomo 控制接口 ({addr})"))?;
     let _ = stream.set_nodelay(true);
 
-    controller_http_request_on_stream(&mut stream, port, secret, method, path, json_body).await
+    controller_http_request_on_stream_with_timeout(
+        &mut stream,
+        port,
+        secret,
+        method,
+        path,
+        json_body,
+        read_timeout,
+    )
+    .await
 }
 
+#[cfg(test)]
 async fn controller_http_request_on_stream<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     port: u16,
@@ -560,6 +823,27 @@ async fn controller_http_request_on_stream<S: AsyncRead + AsyncWrite + Unpin>(
     method: &str,
     path: &str,
     json_body: Option<&str>,
+) -> Result<(u16, Vec<u8>)> {
+    controller_http_request_on_stream_with_timeout(
+        stream,
+        port,
+        secret,
+        method,
+        path,
+        json_body,
+        Duration::from_secs(5),
+    )
+    .await
+}
+
+async fn controller_http_request_on_stream_with_timeout<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    port: u16,
+    secret: &str,
+    method: &str,
+    path: &str,
+    json_body: Option<&str>,
+    read_timeout: Duration,
 ) -> Result<(u16, Vec<u8>)> {
     let body_bytes = json_body.map(|s| s.as_bytes()).unwrap_or(&[]);
     let mut req = format!(
@@ -579,11 +863,11 @@ async fn controller_http_request_on_stream<S: AsyncRead + AsyncWrite + Unpin>(
 
     let mut raw = Vec::with_capacity(2048);
     let mut limited = stream.take((MAX_CONTROLLER_RESP_BYTES as u64) + 1);
-    tokio::time::timeout(Duration::from_secs(5), limited.read_to_end(&mut raw))
+    tokio::time::timeout(read_timeout, limited.read_to_end(&mut raw))
         .await
         .map_err(|_| anyhow!("读取 mihomo 控制接口响应超时"))??;
     if raw.len() > MAX_CONTROLLER_RESP_BYTES {
-        bail!("mihomo 控制接口响应体积超过 1 MiB 安全上限");
+        bail!("mihomo 控制接口响应体积超过 4 MiB 安全上限");
     }
 
     let Some(header_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
@@ -678,6 +962,257 @@ fn parse_reload_response(status: u16, body: &[u8]) -> Result<()> {
     Ok(())
 }
 
+pub async fn patch_controller_mode(port: u16, secret: &str, mode: MihomoMode) -> Result<()> {
+    let payload = serde_json::json!({
+        "mode": mode_as_str(mode),
+    })
+    .to_string();
+    let (status, body) =
+        controller_http_request(port, secret, "PATCH", "/configs", Some(&payload)).await?;
+    parse_patch_mode_response(status, &body)
+}
+
+fn parse_patch_mode_response(status: u16, body: &[u8]) -> Result<()> {
+    if !(200..300).contains(&status) {
+        bail!(
+            "切换 mihomo 运行模式失败 (HTTP {}): {}",
+            status,
+            String::from_utf8_lossy(body).trim()
+        );
+    }
+    Ok(())
+}
+
+pub async fn fetch_controller_proxies(
+    port: u16,
+    secret: &str,
+    current_mode: MihomoMode,
+) -> Result<MihomoProxiesSnapshot> {
+    let (status, body) = controller_http_request(port, secret, "GET", "/proxies", None).await?;
+    parse_proxies_response(status, &body, current_mode)
+}
+
+fn parse_proxies_response(
+    status: u16,
+    body: &[u8],
+    current_mode: MihomoMode,
+) -> Result<MihomoProxiesSnapshot> {
+    if !(200..300).contains(&status) {
+        bail!(
+            "读取 mihomo 代理列表失败 (HTTP {}): {}",
+            status,
+            String::from_utf8_lossy(body).trim()
+        );
+    }
+    let root: serde_json::Value =
+        serde_json::from_slice(body).context("解析 mihomo /proxies JSON 失败")?;
+    let proxies_obj = root
+        .get("proxies")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| anyhow!("mihomo /proxies 响应缺少 proxies 字段"))?;
+
+    let mut nodes: HashMap<String, MihomoProxyNode> = HashMap::new();
+    let mut group_map: HashMap<String, MihomoProxyGroup> = HashMap::new();
+
+    for (name, val) in proxies_obj {
+        let proxy_type = val
+            .get("type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Unknown")
+            .to_string();
+        let udp = val.get("udp").and_then(|v| v.as_bool()).unwrap_or(false);
+        let now = val
+            .get("now")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let delay_ms = val
+            .get("history")
+            .and_then(|v| v.as_array())
+            .and_then(|arr| arr.last())
+            .and_then(|item| item.get("delay"))
+            .and_then(|d| d.as_u64())
+            .filter(|&d| d > 0);
+
+        nodes.insert(
+            name.clone(),
+            MihomoProxyNode {
+                name: name.clone(),
+                proxy_type: proxy_type.clone(),
+                udp,
+                delay_ms,
+                now: now.clone(),
+            },
+        );
+
+        if let Some(all_arr) = val.get("all").and_then(|v| v.as_array()) {
+            let all: Vec<String> = all_arr
+                .iter()
+                .filter_map(|item| item.as_str().map(str::to_string))
+                .collect();
+            let hidden = val.get("hidden").and_then(|v| v.as_bool()).unwrap_or(false);
+            let icon = val
+                .get("icon")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            group_map.insert(
+                name.clone(),
+                MihomoProxyGroup {
+                    name: name.clone(),
+                    group_type: proxy_type,
+                    now: now.unwrap_or_default(),
+                    all,
+                    udp,
+                    hidden,
+                    icon,
+                },
+            );
+        }
+    }
+
+    let mut groups: Vec<MihomoProxyGroup> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    if current_mode == MihomoMode::Global {
+        if let Some(global_grp) = group_map.get("GLOBAL") {
+            seen.insert("GLOBAL".to_string());
+            groups.push(global_grp.clone());
+        }
+    }
+
+    if let Some(global_grp) = group_map.get("GLOBAL") {
+        for member_name in &global_grp.all {
+            if member_name != "GLOBAL" && !seen.contains(member_name) {
+                if let Some(grp) = group_map.get(member_name) {
+                    seen.insert(member_name.clone());
+                    groups.push(grp.clone());
+                }
+            }
+        }
+    }
+
+    let mut remaining: Vec<String> = group_map
+        .keys()
+        .filter(|name| name.as_str() != "GLOBAL" && !seen.contains(name.as_str()))
+        .cloned()
+        .collect();
+    remaining.sort_by_key(|s| s.to_ascii_lowercase());
+    for name in remaining {
+        if let Some(grp) = group_map.get(&name) {
+            groups.push(grp.clone());
+        }
+    }
+
+    Ok(MihomoProxiesSnapshot {
+        mode: current_mode,
+        groups,
+        nodes,
+    })
+}
+
+pub async fn select_controller_proxy(
+    port: u16,
+    secret: &str,
+    group: &str,
+    proxy: &str,
+) -> Result<()> {
+    let path = format!("/proxies/{}", percent_encode_component(group));
+    let payload = serde_json::json!({ "name": proxy }).to_string();
+    let (status, body) =
+        controller_http_request(port, secret, "PUT", &path, Some(&payload)).await?;
+    parse_select_proxy_response(status, &body)
+}
+
+fn parse_select_proxy_response(status: u16, body: &[u8]) -> Result<()> {
+    if !(200..300).contains(&status) {
+        bail!(
+            "切换代理节点失败 (HTTP {}): {}",
+            status,
+            String::from_utf8_lossy(body).trim()
+        );
+    }
+    Ok(())
+}
+
+pub async fn test_controller_proxy_delay(
+    port: u16,
+    secret: &str,
+    proxy: &str,
+    url: &str,
+    timeout_ms: u32,
+) -> Result<u64> {
+    let clamped = timeout_ms.clamp(500, 15000);
+    let path = format!(
+        "/proxies/{}/delay?url={}&timeout={}",
+        percent_encode_component(proxy),
+        percent_encode_component(url),
+        clamped
+    );
+    let read_timeout = Duration::from_millis(u64::from(clamped) + 4000);
+    let (status, body) =
+        controller_http_request_with_timeout(port, secret, "GET", &path, None, read_timeout)
+            .await?;
+    parse_proxy_delay_response(status, &body)
+}
+
+fn parse_proxy_delay_response(status: u16, body: &[u8]) -> Result<u64> {
+    if !(200..300).contains(&status) {
+        let msg = serde_json::from_slice::<serde_json::Value>(body)
+            .ok()
+            .and_then(|v| v.get("message").and_then(|m| m.as_str()).map(str::to_string))
+            .unwrap_or_else(|| String::from_utf8_lossy(body).trim().to_string());
+        bail!(
+            "测速失败 (HTTP {}){}",
+            status,
+            if msg.is_empty() {
+                String::new()
+            } else {
+                format!(": {msg}")
+            }
+        );
+    }
+    let val: serde_json::Value =
+        serde_json::from_slice(body).context("解析节点测速 JSON 失败")?;
+    val.get("delay")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| anyhow!("测速响应缺少 delay 字段"))
+}
+
+pub async fn test_controller_group_delay(
+    port: u16,
+    secret: &str,
+    group: &str,
+    url: &str,
+    timeout_ms: u32,
+) -> Result<HashMap<String, u64>> {
+    let clamped = timeout_ms.clamp(500, 15000);
+    let path = format!(
+        "/group/{}/delay?url={}&timeout={}",
+        percent_encode_component(group),
+        percent_encode_component(url),
+        clamped
+    );
+    let read_timeout = Duration::from_millis(u64::from(clamped) + 8000);
+    let (status, body) =
+        controller_http_request_with_timeout(port, secret, "GET", &path, None, read_timeout)
+            .await?;
+    parse_group_delay_response(status, &body)
+}
+
+fn parse_group_delay_response(status: u16, body: &[u8]) -> Result<HashMap<String, u64>> {
+    if !(200..300).contains(&status) {
+        bail!(
+            "分组批量测速失败 (HTTP {}): {}",
+            status,
+            String::from_utf8_lossy(body).trim()
+        );
+    }
+    let map: HashMap<String, u64> =
+        serde_json::from_slice(body).context("解析分组测速 JSON 失败")?;
+    Ok(map)
+}
+
 struct RuntimeEndpointParams<'a> {
     internal_socks_port: u16,
     internal_socks_pass: &'a str,
@@ -701,6 +1236,8 @@ pub struct MihomoManager {
     config_file_path: PathBuf,
     home_dir: PathBuf,
     config: RwLock<MihomoConfig>,
+    profiles: RwLock<MihomoProfileRegistry>,
+    auto_update_cooldowns: Mutex<HashMap<Uuid, (u32, Instant)>>,
     lifecycle_lock: AsyncMutex<()>,
     runtime: AsyncMutex<Option<MihomoRuntime>>,
     published_pid: Arc<AtomicU32>,
@@ -719,11 +1256,20 @@ impl MihomoManager {
     pub fn new(config_path: &Path, published_pid: Arc<AtomicU32>) -> Arc<Self> {
         let cfg_file = mihomo_config_path(config_path);
         let home_dir = mihomo_home_dir(config_path);
-        let cfg = load_mihomo_config(&cfg_file);
+        let mut cfg = load_mihomo_config(&cfg_file);
+        let reg = load_or_migrate_registry(&home_dir, cfg.active_profile_name.as_deref());
+        if let Some(active_id) = reg.active_profile_id {
+            cfg.active_profile_id = Some(active_id);
+            if let Some(p) = reg.profiles.iter().find(|p| p.id == active_id) {
+                cfg.active_profile_name = Some(p.name.clone());
+            }
+        }
         let mgr = Arc::new(Self {
             config_file_path: cfg_file,
             home_dir,
             config: RwLock::new(cfg),
+            profiles: RwLock::new(reg),
+            auto_update_cooldowns: Mutex::new(HashMap::new()),
             lifecycle_lock: AsyncMutex::new(()),
             runtime: AsyncMutex::new(None),
             published_pid,
@@ -843,8 +1389,13 @@ impl MihomoManager {
     }
 
     fn read_profile_yaml(&self) -> Option<String> {
-        let p = self.profile_yaml_path();
-        fs::read_to_string(p).ok()
+        let active_id = self.profiles.read().unwrap().active_profile_id?;
+        read_profile_yaml_by_id(&self.home_dir, active_id)
+    }
+
+    fn blocked_loopback_ports(&self) -> Vec<u16> {
+        let (socks, ctrl, mixed) = *self.published_ports.read().unwrap();
+        [socks, ctrl, mixed].into_iter().flatten().collect()
     }
 
     async fn generate_and_validate_runtime_yaml(
@@ -1196,11 +1747,24 @@ impl MihomoManager {
         if new_cfg.mixed_port_enabled && new_cfg.mixed_port == 0 {
             bail!("Mixed 端口必须在 1..=65535 之间");
         }
+        let trimmed_url = new_cfg.delay_test_url.trim().to_string();
+        if trimmed_url.is_empty() {
+            new_cfg.delay_test_url = "https://www.gstatic.com/generate_204".to_string();
+        } else {
+            validate_http_url(&trimmed_url)?;
+            new_cfg.delay_test_url = trimmed_url;
+        }
+        new_cfg.delay_test_timeout_ms = new_cfg.delay_test_timeout_ms.clamp(500, 15000);
 
         let existing_cfg = self.config.read().unwrap().clone();
-        // Preserve active_profile_name managed by import_local_yaml if caller sent empty
-        if new_cfg.active_profile_name.is_none() {
-            new_cfg.active_profile_name = existing_cfg.active_profile_name.clone();
+        // Keep active profile metadata synced with registry as source of truth
+        {
+            let reg = self.profiles.read().unwrap();
+            new_cfg.active_profile_id = reg.active_profile_id;
+            new_cfg.active_profile_name = reg
+                .active_profile_id
+                .and_then(|aid| reg.profiles.iter().find(|p| p.id == aid))
+                .map(|p| p.name.clone());
         }
 
         let incoming_custom = new_cfg
@@ -1300,31 +1864,17 @@ impl MihomoManager {
         Ok(())
     }
 
-    pub async fn import_local_yaml(
+    async fn validate_candidate_profile_yaml(
         &self,
-        name: String,
-        yaml_content: String,
+        cfg: &MihomoConfig,
+        yaml_content: &str,
         block_ipv6_on_proxy: bool,
     ) -> Result<()> {
-        let _life = self.lifecycle_lock.lock().await;
-
-        if yaml_content.len() > MAX_LOCAL_YAML_BYTES {
-            bail!("YAML 配置文件体积超过 6 MB 上限");
-        }
-        let clean_name = Path::new(name.trim())
-            .file_name()
-            .and_then(|s| s.to_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("profile.yaml")
-            .to_string();
-
-        let cfg = self.config.read().unwrap().clone();
         let test_socks = allocate_loopback_port().unwrap_or(19091);
         let test_ctrl = allocate_loopback_port().unwrap_or(19092);
         let candidate_yaml = build_runtime_yaml(
-            Some(&yaml_content),
-            &cfg,
+            Some(yaml_content),
+            cfg,
             block_ipv6_on_proxy,
             test_socks,
             "validate-pass",
@@ -1332,33 +1882,104 @@ impl MihomoManager {
             "validate-secret",
         )?;
 
-        if let Ok(bin) = resolve_binary_path(&cfg) {
+        if let Ok(bin) = resolve_binary_path(cfg) {
             if bin.is_file() {
                 let candidate_path = self
                     .home_dir
                     .join(format!("import.candidate.{}.yaml", Uuid::new_v4().simple()));
-                let res =
-                    validate_yaml_with_binary(&bin, &self.home_dir, &candidate_path, &candidate_yaml)
-                        .await;
+                let res = validate_yaml_with_binary(
+                    &bin,
+                    &self.home_dir,
+                    &candidate_path,
+                    &candidate_yaml,
+                )
+                .await;
                 let _ = fs::remove_file(&candidate_path);
                 res?;
             }
         }
+        Ok(())
+    }
+
+    fn resolve_effective_proxy_url(
+        &self,
+        use_proxy: bool,
+        fallback_proxy: Option<&str>,
+    ) -> Option<String> {
+        if !use_proxy {
+            return None;
+        }
+        if let Some(proxy) = self.published_proxy.read().unwrap().clone() {
+            if let (Some(u), Some(p)) = (proxy.username.as_deref(), proxy.password.as_deref()) {
+                return Some(format!("socks5h://{u}:{p}@{}:{}", proxy.host, proxy.port));
+            }
+            return Some(format!("socks5h://{}:{}", proxy.host, proxy.port));
+        }
+        fallback_proxy.map(str::to_string)
+    }
+
+    pub fn list_profiles(&self) -> (Vec<MihomoProfile>, Option<Uuid>) {
+        let reg = self.profiles.read().unwrap();
+        (reg.profiles.clone(), reg.active_profile_id)
+    }
+
+    pub async fn import_local_yaml(
+        &self,
+        name: String,
+        yaml_content: String,
+        block_ipv6_on_proxy: bool,
+    ) -> Result<MihomoProfile> {
+        let _life = self.lifecycle_lock.lock().await;
+
+        if yaml_content.len() > MAX_LOCAL_YAML_BYTES {
+            bail!("YAML 配置文件体积超过 6 MB 上限");
+        }
+        {
+            let reg = self.profiles.read().unwrap();
+            if reg.profiles.len() >= MAX_PROFILES {
+                bail!("已达到最大配置数量上限 ({MAX_PROFILES})，请先删除旧配置");
+            }
+        }
+        let raw_name = Path::new(name.trim())
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("profile.yaml");
+        let clean_name = sanitize_profile_name(raw_name)?;
+
+        let cfg = self.config.read().unwrap().clone();
+        self.validate_candidate_profile_yaml(&cfg, &yaml_content, block_ipv6_on_proxy)
+            .await?;
 
         self.prepare_home_dir_and_geoip();
-        let profile_path = self.profile_yaml_path();
-        let tmp_path = self
-            .home_dir
-            .join(format!("profile.{}.yaml.tmp", Uuid::new_v4().simple()));
-        fs::write(&tmp_path, yaml_content.as_bytes())?;
-        if let Err(e) = fs::rename(&tmp_path, &profile_path) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(e.into());
+        let id = Uuid::new_v4();
+        write_profile_yaml(&self.home_dir, id, &yaml_content)?;
+
+        let profile = MihomoProfile {
+            id,
+            name: clean_name.clone(),
+            source_type: ProfileSourceType::Local,
+            url: None,
+            user_agent: None,
+            update_interval_minutes: 0,
+            use_proxy_for_update: false,
+            updated_at_ms: now_unix_ms(),
+            subscription_info: None,
+            home_page: None,
+            last_error: None,
+        };
+
+        {
+            let mut reg = self.profiles.write().unwrap();
+            reg.profiles.push(profile.clone());
+            reg.active_profile_id = Some(id);
+            save_registry(&self.home_dir, &reg)?;
         }
-        harden_program_data_path(&profile_path);
 
         {
             let mut guard = self.config.write().unwrap();
+            guard.active_profile_id = Some(id);
             guard.active_profile_name = Some(clean_name);
             save_mihomo_config_file(&self.config_file_path, &guard)?;
         }
@@ -1368,7 +1989,495 @@ impl MihomoManager {
         if cfg.enabled {
             self.reload_locked(block_ipv6_on_proxy).await?;
         }
+        Ok(profile)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn add_remote_profile(
+        &self,
+        name: Option<String>,
+        url: String,
+        user_agent: Option<String>,
+        update_interval_minutes: u32,
+        use_proxy_for_update: bool,
+        activate: bool,
+        fallback_proxy_url: Option<String>,
+        block_ipv6_on_proxy: bool,
+    ) -> Result<MihomoProfile> {
+        {
+            let reg = self.profiles.read().unwrap();
+            if reg.profiles.len() >= MAX_PROFILES {
+                bail!("已达到最大配置数量上限 ({MAX_PROFILES})，请先删除旧配置");
+            }
+        }
+        let parsed = validate_http_url(&url)?;
+        let clean_url = parsed.to_string();
+        let clean_ua = validate_user_agent(user_agent.as_deref())?;
+        let explicit_name = match name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(n) => Some(sanitize_profile_name(n)?),
+            None => None,
+        };
+
+        let proxy_url =
+            self.resolve_effective_proxy_url(use_proxy_for_update, fallback_proxy_url.as_deref());
+        let blocked_ports = self.blocked_loopback_ports();
+        let fetched = fetch_remote_subscription(
+            &clean_url,
+            clean_ua.as_deref(),
+            proxy_url.as_deref(),
+            &blocked_ports,
+        )
+        .await?;
+
+        let _life = self.lifecycle_lock.lock().await;
+        {
+            let reg = self.profiles.read().unwrap();
+            if reg.profiles.len() >= MAX_PROFILES {
+                bail!("已达到最大配置数量上限 ({MAX_PROFILES})，请先删除旧配置");
+            }
+        }
+        let cfg = self.config.read().unwrap().clone();
+        self.validate_candidate_profile_yaml(&cfg, &fetched.yaml_content, block_ipv6_on_proxy)
+            .await?;
+
+        let raw_resolved_name = explicit_name
+            .or(fetched.suggested_name)
+            .unwrap_or_else(|| parsed.host_str().unwrap_or("subscription").to_string());
+        let resolved_name = sanitize_profile_name(&raw_resolved_name)
+            .unwrap_or_else(|_| "subscription".to_string());
+
+        self.prepare_home_dir_and_geoip();
+        let id = Uuid::new_v4();
+        write_profile_yaml(&self.home_dir, id, &fetched.yaml_content)?;
+
+        let effective_interval = if update_interval_minutes > 0 {
+            update_interval_minutes.min(720 * 60)
+        } else {
+            fetched.update_interval_minutes.unwrap_or(0)
+        };
+
+        let profile = MihomoProfile {
+            id,
+            name: resolved_name.clone(),
+            source_type: ProfileSourceType::Remote,
+            url: Some(clean_url.clone()),
+            user_agent: clean_ua,
+            update_interval_minutes: effective_interval,
+            use_proxy_for_update,
+            updated_at_ms: now_unix_ms(),
+            subscription_info: fetched.subscription_info,
+            home_page: fetched.home_page,
+            last_error: None,
+        };
+
+        let should_activate = {
+            let mut reg = self.profiles.write().unwrap();
+            let become_active = activate || reg.active_profile_id.is_none();
+            reg.profiles.push(profile.clone());
+            if become_active {
+                reg.active_profile_id = Some(id);
+            }
+            save_registry(&self.home_dir, &reg)?;
+            become_active
+        };
+
+        if should_activate {
+            let mut guard = self.config.write().unwrap();
+            guard.active_profile_id = Some(id);
+            guard.active_profile_name = Some(resolved_name.clone());
+            save_mihomo_config_file(&self.config_file_path, &guard)?;
+        }
+
+        info!(
+            "Added remote mihomo profile '{}' ({}, active={})",
+            resolved_name,
+            redact_url_for_log(&clean_url),
+            should_activate
+        );
+
+        if should_activate && cfg.enabled {
+            *self.consecutive_failures.lock().unwrap() = 0;
+            *self.next_restart_at.lock().unwrap() = None;
+            self.reload_locked(block_ipv6_on_proxy).await?;
+        }
+
+        Ok(profile)
+    }
+
+    pub async fn update_profile_meta(
+        &self,
+        id: Uuid,
+        name: String,
+        url: Option<String>,
+        user_agent: Option<String>,
+        update_interval_minutes: u32,
+        use_proxy_for_update: bool,
+    ) -> Result<()> {
+        let _life = self.lifecycle_lock.lock().await;
+        let clean_name = sanitize_profile_name(&name)?;
+        let clean_ua = validate_user_agent(user_agent.as_deref())?;
+
+        let is_active = {
+            let mut reg = self.profiles.write().unwrap();
+            let active_id = reg.active_profile_id;
+            let profile = reg
+                .profiles
+                .iter_mut()
+                .find(|p| p.id == id)
+                .ok_or_else(|| anyhow!("找不到指定的配置项"))?;
+            profile.name = clean_name.clone();
+            if profile.source_type == ProfileSourceType::Remote {
+                if let Some(raw_url) = url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    let parsed = validate_http_url(raw_url)?;
+                    profile.url = Some(parsed.to_string());
+                }
+                profile.user_agent = clean_ua;
+                profile.update_interval_minutes = update_interval_minutes.min(720 * 60);
+                profile.use_proxy_for_update = use_proxy_for_update;
+            }
+            save_registry(&self.home_dir, &reg)?;
+            active_id == Some(id)
+        };
+        self.auto_update_cooldowns.lock().unwrap().remove(&id);
+
+        if is_active {
+            let mut guard = self.config.write().unwrap();
+            guard.active_profile_name = Some(clean_name);
+            save_mihomo_config_file(&self.config_file_path, &guard)?;
+        }
         Ok(())
+    }
+
+    pub async fn refresh_remote_profile(
+        &self,
+        id: Uuid,
+        fallback_proxy_url: Option<String>,
+        block_ipv6_on_proxy: bool,
+    ) -> Result<MihomoProfile> {
+        let (url, user_agent, use_proxy, name) = {
+            let reg = self.profiles.read().unwrap();
+            let p = reg
+                .profiles
+                .iter()
+                .find(|p| p.id == id)
+                .ok_or_else(|| anyhow!("找不到指定的配置项"))?;
+            if p.source_type != ProfileSourceType::Remote {
+                bail!("本地文件配置不支持远程更新");
+            }
+            let u = p
+                .url
+                .clone()
+                .ok_or_else(|| anyhow!("订阅配置缺少 URL"))?;
+            (u, p.user_agent.clone(), p.use_proxy_for_update, p.name.clone())
+        };
+
+        let proxy_url = self.resolve_effective_proxy_url(use_proxy, fallback_proxy_url.as_deref());
+        let blocked_ports = self.blocked_loopback_ports();
+        let fetched = match fetch_remote_subscription(
+            &url,
+            user_agent.as_deref(),
+            proxy_url.as_deref(),
+            &blocked_ports,
+        )
+        .await
+        {
+            Ok(f) => f,
+            Err(e) => {
+                let err_msg = e.to_string();
+                self.record_profile_error(id, Some(err_msg));
+                self.bump_auto_update_cooldown(id);
+                return Err(e);
+            }
+        };
+
+        let _life = self.lifecycle_lock.lock().await;
+        // Guard against TOCTOU if the profile was deleted while downloading
+        if !self
+            .profiles
+            .read()
+            .unwrap()
+            .profiles
+            .iter()
+            .any(|p| p.id == id)
+        {
+            bail!("配置已被删除，取消刷新");
+        }
+
+        let cfg = self.config.read().unwrap().clone();
+        if let Err(e) = self
+            .validate_candidate_profile_yaml(&cfg, &fetched.yaml_content, block_ipv6_on_proxy)
+            .await
+        {
+            self.record_profile_error(id, Some(e.to_string()));
+            self.bump_auto_update_cooldown(id);
+            return Err(e);
+        }
+
+        // Only replace stored YAML after validation passes and existence is verified
+        self.prepare_home_dir_and_geoip();
+        write_profile_yaml(&self.home_dir, id, &fetched.yaml_content)?;
+
+        let (updated_profile, is_active) = {
+            let mut reg = self.profiles.write().unwrap();
+            let active_id = reg.active_profile_id;
+            let p = reg
+                .profiles
+                .iter_mut()
+                .find(|p| p.id == id)
+                .ok_or_else(|| anyhow!("找不到指定的配置项"))?;
+            p.updated_at_ms = now_unix_ms();
+            if fetched.subscription_info.is_some() {
+                p.subscription_info = fetched.subscription_info;
+            }
+            if fetched.home_page.is_some() {
+                p.home_page = fetched.home_page;
+            }
+            p.last_error = None;
+            let cloned = p.clone();
+            save_registry(&self.home_dir, &reg)?;
+            (cloned, active_id == Some(id))
+        };
+        self.auto_update_cooldowns.lock().unwrap().remove(&id);
+
+        info!(
+            "Refreshed remote mihomo profile '{}' ({}, active={})",
+            name,
+            redact_url_for_log(&url),
+            is_active
+        );
+
+        if is_active && cfg.enabled {
+            *self.consecutive_failures.lock().unwrap() = 0;
+            *self.next_restart_at.lock().unwrap() = None;
+            self.reload_locked(block_ipv6_on_proxy).await?;
+        }
+
+        Ok(updated_profile)
+    }
+
+    fn bump_auto_update_cooldown(&self, id: Uuid) {
+        let mut guard = self.auto_update_cooldowns.lock().unwrap();
+        let next_fails = guard.get(&id).map(|(c, _)| c.saturating_add(1)).unwrap_or(1);
+        let mins: u64 = match next_fails {
+            1 => 15,
+            2 => 30,
+            _ => 60,
+        };
+        guard.insert(id, (next_fails, Instant::now() + Duration::from_secs(mins * 60)));
+    }
+
+    fn record_profile_error(&self, id: Uuid, err: Option<String>) {
+        let mut reg = self.profiles.write().unwrap();
+        if let Some(p) = reg.profiles.iter_mut().find(|p| p.id == id) {
+            p.last_error = err;
+            let _ = save_registry(&self.home_dir, &reg);
+        }
+    }
+
+    pub async fn activate_profile(&self, id: Uuid, block_ipv6_on_proxy: bool) -> Result<()> {
+        let _life = self.lifecycle_lock.lock().await;
+        let yaml_content = read_profile_yaml_by_id(&self.home_dir, id)
+            .ok_or_else(|| anyhow!("找不到该配置对应的 YAML 文件"))?;
+
+        let cfg = self.config.read().unwrap().clone();
+        self.validate_candidate_profile_yaml(&cfg, &yaml_content, block_ipv6_on_proxy)
+            .await?;
+
+        let name = {
+            let mut reg = self.profiles.write().unwrap();
+            let found_name = reg
+                .profiles
+                .iter()
+                .find(|p| p.id == id)
+                .map(|p| p.name.clone())
+                .ok_or_else(|| anyhow!("找不到指定的配置项"))?;
+            reg.active_profile_id = Some(id);
+            save_registry(&self.home_dir, &reg)?;
+            found_name
+        };
+
+        {
+            let mut guard = self.config.write().unwrap();
+            guard.active_profile_id = Some(id);
+            guard.active_profile_name = Some(name);
+            save_mihomo_config_file(&self.config_file_path, &guard)?;
+        }
+        *self.consecutive_failures.lock().unwrap() = 0;
+        *self.next_restart_at.lock().unwrap() = None;
+
+        if cfg.enabled {
+            self.reload_locked(block_ipv6_on_proxy).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn delete_profile(&self, id: Uuid, block_ipv6_on_proxy: bool) -> Result<()> {
+        let _life = self.lifecycle_lock.lock().await;
+        let (was_active, next_active_id, next_active_name) = {
+            let mut reg = self.profiles.write().unwrap();
+            let prev_len = reg.profiles.len();
+            reg.profiles.retain(|p| p.id != id);
+            if reg.profiles.len() == prev_len {
+                bail!("找不到指定的配置项");
+            }
+            let was_active = reg.active_profile_id == Some(id);
+            if was_active {
+                let next = reg.profiles.first();
+                reg.active_profile_id = next.map(|p| p.id);
+            }
+            let next_id = reg.active_profile_id;
+            let next_name = next_id.and_then(|nid| {
+                reg.profiles
+                    .iter()
+                    .find(|p| p.id == nid)
+                    .map(|p| p.name.clone())
+            });
+            save_registry(&self.home_dir, &reg)?;
+            (was_active, next_id, next_name)
+        };
+
+        delete_profile_yaml_by_id(&self.home_dir, id);
+        self.auto_update_cooldowns.lock().unwrap().remove(&id);
+
+        if was_active {
+            let cfg_enabled = {
+                let mut guard = self.config.write().unwrap();
+                guard.active_profile_id = next_active_id;
+                guard.active_profile_name = next_active_name;
+                save_mihomo_config_file(&self.config_file_path, &guard)?;
+                guard.enabled
+            };
+            if cfg_enabled {
+                self.reload_locked(block_ipv6_on_proxy).await?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn due_auto_update_profile_ids(&self) -> Vec<Uuid> {
+        let now_ms = now_unix_ms();
+        let now_inst = Instant::now();
+        let reg = self.profiles.read().unwrap();
+        let cooldowns = self.auto_update_cooldowns.lock().unwrap();
+        reg.profiles
+            .iter()
+            .filter(|p| {
+                if p.source_type != ProfileSourceType::Remote
+                    || p.update_interval_minutes == 0
+                    || p.url.is_none()
+                {
+                    return false;
+                }
+                if let Some((_, until)) = cooldowns.get(&p.id) {
+                    if now_inst < *until {
+                        return false;
+                    }
+                }
+                now_ms.saturating_sub(p.updated_at_ms)
+                    >= u64::from(p.update_interval_minutes) * 60_000
+            })
+            .map(|p| p.id)
+            .collect()
+    }
+
+    fn validate_controller_selector_input(label: &str, value: &str) -> Result<()> {
+        if value.trim().is_empty() {
+            bail!("{label} 不能为空");
+        }
+        if value.chars().count() > 512 {
+            bail!("{label} 长度超出限制");
+        }
+        if value.chars().any(|c| c.is_control()) {
+            bail!("{label} 不能包含控制字符");
+        }
+        Ok(())
+    }
+
+    fn active_controller(&self) -> Result<(u16, String)> {
+        let cfg = self.config.read().unwrap().clone();
+        if !cfg.enabled {
+            bail!("内置 mihomo 未启用");
+        }
+        self.published_controller
+            .read()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| anyhow!("内置 mihomo 控制接口尚未就绪"))
+    }
+
+    pub async fn set_mode(&self, mode: MihomoMode, block_ipv6_on_proxy: bool) -> Result<()> {
+        let _life = self.lifecycle_lock.lock().await;
+        let enabled = {
+            let mut guard = self.config.write().unwrap();
+            guard.mode = mode;
+            save_mihomo_config_file(&self.config_file_path, &guard)?;
+            guard.enabled
+        };
+        if !enabled {
+            return Ok(());
+        }
+        let ctrl_opt = self.published_controller.read().unwrap().clone();
+        if let Some((port, secret)) = ctrl_opt {
+            if patch_controller_mode(port, &secret, mode).await.is_ok() {
+                return Ok(());
+            }
+        }
+        self.reload_locked(block_ipv6_on_proxy).await
+    }
+
+    pub async fn get_proxies(&self) -> Result<MihomoProxiesSnapshot> {
+        let (port, secret) = self.active_controller()?;
+        let mode = self.config.read().unwrap().mode;
+        fetch_controller_proxies(port, &secret, mode).await
+    }
+
+    pub async fn select_proxy(&self, group: &str, proxy: &str) -> Result<()> {
+        Self::validate_controller_selector_input("策略组名称", group)?;
+        Self::validate_controller_selector_input("节点名称", proxy)?;
+        let (port, secret) = self.active_controller()?;
+        select_controller_proxy(port, &secret, group, proxy).await
+    }
+
+    pub async fn test_proxy_delay(
+        &self,
+        proxy: &str,
+        url: Option<&str>,
+        timeout_ms: Option<u32>,
+    ) -> Result<u64> {
+        Self::validate_controller_selector_input("节点名称", proxy)?;
+        let (port, secret) = self.active_controller()?;
+        let (default_url, default_timeout) = {
+            let cfg = self.config.read().unwrap();
+            (cfg.delay_test_url.clone(), cfg.delay_test_timeout_ms)
+        };
+        let target_url = url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&default_url);
+        validate_http_url(target_url)?;
+        let timeout = timeout_ms.unwrap_or(default_timeout).clamp(500, 15000);
+        test_controller_proxy_delay(port, &secret, proxy, target_url, timeout).await
+    }
+
+    pub async fn test_group_delay(
+        &self,
+        group: &str,
+        url: Option<&str>,
+        timeout_ms: Option<u32>,
+    ) -> Result<HashMap<String, u64>> {
+        Self::validate_controller_selector_input("策略组名称", group)?;
+        let (port, secret) = self.active_controller()?;
+        let (default_url, default_timeout) = {
+            let cfg = self.config.read().unwrap();
+            (cfg.delay_test_url.clone(), cfg.delay_test_timeout_ms)
+        };
+        let target_url = url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&default_url);
+        validate_http_url(target_url)?;
+        let timeout = timeout_ms.unwrap_or(default_timeout).clamp(500, 15000);
+        test_controller_group_delay(port, &secret, group, target_url, timeout).await
     }
 
     pub async fn probe_health(&self) -> ProxyHealthStatus {
@@ -1524,6 +2633,18 @@ impl MihomoManager {
             *self.published_ports.read().unwrap();
         let version = self.published_version.read().unwrap().clone();
         let last_error = self.last_error.read().unwrap().clone();
+        let (active_profile_id, profiles_count, active_profile_name) = {
+            let reg = self.profiles.read().unwrap();
+            let active_name = reg
+                .active_profile_id
+                .and_then(|aid| reg.profiles.iter().find(|p| p.id == aid))
+                .map(|p| p.name.clone())
+                .or_else(|| cfg.active_profile_name.clone());
+            (reg.active_profile_id, reg.profiles.len(), active_name)
+        };
+        let has_profile = active_profile_id
+            .map(|id| crate::mihomo_profiles::profile_file_path(&self.home_dir, id).is_file())
+            .unwrap_or(false);
 
         MihomoStatus {
             enabled: cfg.enabled,
@@ -1532,8 +2653,10 @@ impl MihomoManager {
             version,
             binary_path: resolved_bin.map(|p| p.to_string_lossy().into_owned()),
             binary_exists,
-            has_profile: self.profile_yaml_path().is_file(),
-            active_profile_name: cfg.active_profile_name.clone(),
+            has_profile,
+            active_profile_id,
+            active_profile_name,
+            profiles_count,
             internal_socks_port,
             controller_port,
             mixed_port,
@@ -1606,6 +2729,7 @@ rules:
             mixed_port_enabled: true,
             mixed_port: 7897,
             active_profile_name: Some("test.yaml".into()),
+            ..MihomoConfig::default()
         };
 
         let out = build_runtime_yaml(
@@ -1750,6 +2874,7 @@ rules:
             mixed_port_enabled: true,
             mixed_port: 17897,
             active_profile_name: Some("airport.yaml".into()),
+            ..MihomoConfig::default()
         };
         save_mihomo_config_file(&cfg_path, &cfg).unwrap();
         let loaded = load_mihomo_config(&cfg_path);
@@ -1852,7 +2977,9 @@ rules:
             mode: MihomoMode::Rule,
             mixed_port_enabled: true,
             mixed_port: 27897,
+            mixed_default_policy: MixedDefaultPolicy::Direct,
             active_profile_name: Some("schema-check.yaml".into()),
+            ..MihomoConfig::default()
         };
         let yaml = build_runtime_yaml(
             None,
@@ -1869,6 +2996,57 @@ rules:
         validate_yaml_with_binary(&bin, &dir, &candidate, &yaml)
             .await
             .expect("mihomo -t should accept Antlane generated runtime.yaml");
+
+        // Also validate MixedDefaultPolicy::Proxy with a real `select` group against mihomo -t
+        let sample_profile = r#"
+proxies:
+  - name: "香港 01"
+    type: socks5
+    server: 127.0.0.1
+    port: 1080
+proxy-groups:
+  - name: "🚀 节点选择"
+    type: select
+    proxies:
+      - "香港 01"
+      - DIRECT
+rules:
+  - MATCH,🚀 节点选择
+"#;
+        let cfg_proxy = MihomoConfig {
+            mixed_default_policy: MixedDefaultPolicy::Proxy,
+            ..cfg
+        };
+        let yaml_proxy = build_runtime_yaml(
+            Some(sample_profile),
+            &cfg_proxy,
+            true,
+            27898,
+            "schema-test-pass",
+            27899,
+            "schema-test-secret",
+        )
+        .expect("build_runtime_yaml proxy policy should succeed");
+        let parsed_proxy: Value = serde_yaml::from_str(&yaml_proxy).unwrap();
+        let rules = parsed_proxy
+            .get("rules")
+            .and_then(|v| v.as_sequence())
+            .unwrap();
+        assert_eq!(
+            rules[0].as_str(),
+            Some("IN-NAME,antlane-mixed,🚀 节点选择")
+        );
+        assert_eq!(
+            parsed_proxy
+                .get("profile")
+                .and_then(|v| v.get("store-selected"))
+                .and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        let candidate_proxy = dir.join("runtime.proxy.candidate.yaml");
+        validate_yaml_with_binary(&bin, &dir, &candidate_proxy, &yaml_proxy)
+            .await
+            .expect("mihomo -t should accept MixedDefaultPolicy::Proxy runtime.yaml");
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1891,6 +3069,7 @@ rules:
             mixed_port_enabled: false,
             mixed_port: 7897,
             active_profile_name: None,
+            ..MihomoConfig::default()
         };
         assert!(mgr.save_config(cfg_custom, true, false).await.is_err());
 
@@ -1901,7 +3080,9 @@ rules:
             mode: MihomoMode::Direct,
             mixed_port_enabled: true,
             mixed_port: 17897,
+            mixed_default_policy: MixedDefaultPolicy::Direct,
             active_profile_name: None,
+            ..MihomoConfig::default()
         };
         mgr.save_config(cfg_clear.clone(), true, false)
             .await
@@ -1909,6 +3090,116 @@ rules:
         assert_eq!(mgr.config(), cfg_clear);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn percent_encoding_handles_unicode_and_reserved_chars() {
+        assert_eq!(percent_encode_component("PROXY"), "PROXY");
+        assert_eq!(
+            percent_encode_component("香港 01/VIP"),
+            "%E9%A6%99%E6%B8%AF%2001%2FVIP"
+        );
+        assert_eq!(
+            percent_encode_component("https://www.gstatic.com/generate_204"),
+            "https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204"
+        );
+    }
+
+    #[tokio::test]
+    async fn controller_proxy_api_parsers_and_requests_over_duplex() {
+        let sample_json = serde_json::json!({
+            "proxies": {
+                "DIRECT": { "type": "Direct", "udp": true },
+                "GLOBAL": {
+                    "type": "Selector",
+                    "all": ["PROXY", "Auto", "Streaming", "DIRECT"],
+                    "now": "PROXY",
+                    "udp": true
+                },
+                "PROXY": {
+                    "type": "Selector",
+                    "all": ["Auto", "香港 01", "日本 01", "DIRECT"],
+                    "now": "香港 01",
+                    "udp": true
+                },
+                "Auto": {
+                    "type": "URLTest",
+                    "all": ["香港 01", "日本 01"],
+                    "now": "日本 01",
+                    "udp": true
+                },
+                "Streaming": {
+                    "type": "Fallback",
+                    "all": ["香港 01"],
+                    "now": "香港 01",
+                    "udp": true,
+                    "hidden": false
+                },
+                "HiddenGroup": {
+                    "type": "Selector",
+                    "all": ["DIRECT"],
+                    "now": "DIRECT",
+                    "hidden": true
+                },
+                "香港 01": {
+                    "type": "Vless",
+                    "udp": true,
+                    "history": [{ "delay": 120 }, { "delay": 68 }]
+                },
+                "日本 01": {
+                    "type": "Trojan",
+                    "udp": true,
+                    "history": [{ "delay": 0 }]
+                }
+            }
+        })
+        .to_string();
+
+        // GET /proxies in Rule mode should follow GLOBAL order without GLOBAL itself
+        let (mut client, mut server) = tokio::io::duplex(8192);
+        let body_clone = sample_json.clone();
+        let srv1 = tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            let n = server.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(req.starts_with("GET /proxies HTTP/1.1"));
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                body_clone.len(),
+                body_clone
+            );
+            server.write_all(resp.as_bytes()).await.unwrap();
+            server.shutdown().await.unwrap();
+        });
+        let (st1, b1) = controller_http_request_on_stream(
+            &mut client,
+            19090,
+            "sec",
+            "GET",
+            "/proxies",
+            None,
+        )
+        .await
+        .unwrap();
+        let snap = parse_proxies_response(st1, &b1, MihomoMode::Rule).unwrap();
+        let group_names: Vec<&str> = snap.groups.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(group_names, vec!["PROXY", "Auto", "Streaming", "HiddenGroup"]);
+        assert_eq!(snap.nodes.get("香港 01").and_then(|n| n.delay_ms), Some(68));
+        assert_eq!(snap.nodes.get("日本 01").and_then(|n| n.delay_ms), None);
+        srv1.await.unwrap();
+
+        // PUT /proxies/{group} & GET /proxies/{name}/delay & GET /group/{group}/delay & PATCH /configs
+        assert!(parse_select_proxy_response(204, b"").is_ok());
+        assert!(parse_patch_mode_response(204, b"").is_ok());
+        assert_eq!(
+            parse_proxy_delay_response(200, br#"{"delay":84}"#).unwrap(),
+            84
+        );
+        assert!(parse_proxy_delay_response(504, br#"{"message":"Timeout"}"#).is_err());
+        let group_delays =
+            parse_group_delay_response(200, br#"{"HK":55,"JP":120}"#).unwrap();
+        assert_eq!(group_delays.get("HK"), Some(&55));
+        assert_eq!(group_delays.get("JP"), Some(&120));
     }
 
     #[tokio::test]
@@ -1966,5 +3257,166 @@ rules:
                 .expect("bundled mihomo.exe should pass -v check");
             assert!(banner.to_ascii_lowercase().contains("mihomo"));
         }
+    }
+
+    #[test]
+    fn runtime_yaml_sanitizes_providers_and_skips_comma_targets() {
+        let cfg = MihomoConfig {
+            enabled: true,
+            mixed_port_enabled: true,
+            mixed_port: 7897,
+            mixed_default_policy: MixedDefaultPolicy::Proxy,
+            ..MihomoConfig::default()
+        };
+
+        // 1. Path traversal in file provider must be rejected
+        let traversal_file_provider = r#"
+proxy-providers:
+  evil:
+    type: file
+    path: ..\..\Windows\System32\drivers\etc\hosts
+rules:
+  - MATCH,DIRECT
+"#;
+        assert!(build_runtime_yaml(
+            Some(traversal_file_provider),
+            &cfg,
+            true,
+            24000,
+            "p",
+            24001,
+            "s",
+        )
+        .is_err());
+
+        // 2. Drive letter in rule-providers must be rejected
+        let drive_rule_provider = r#"
+rule-providers:
+  evil:
+    type: file
+    path: C:\Users\victim\secret.txt
+rules:
+  - MATCH,DIRECT
+"#;
+        assert!(build_runtime_yaml(
+            Some(drive_rule_provider),
+            &cfg,
+            true,
+            24000,
+            "p",
+            24001,
+            "s",
+        )
+        .is_err());
+
+        // 3. HTTP provider with file:// or metadata URL must be rejected
+        let bad_http_provider = r#"
+proxy-providers:
+  evil:
+    type: http
+    url: http://169.254.169.254/latest/meta-data/
+    path: C:\ProgramData\evil.yaml
+"#;
+        assert!(build_runtime_yaml(
+            Some(bad_http_provider),
+            &cfg,
+            true,
+            24000,
+            "p",
+            24001,
+            "s",
+        )
+        .is_err());
+
+        // 4. Valid HTTP provider gets confined under ./providers/, and comma group names are skipped
+        let valid_yaml = r#"
+proxy-providers:
+  机场订阅:
+    type: http
+    url: https://sub.example.com/provider.yaml
+    path: C:\Windows\Temp\escape.yaml
+proxy-groups:
+  - name: "Bad,Group"
+    type: select
+    proxies: [DIRECT]
+  - name: "SafeSelect"
+    type: select
+    proxies: [DIRECT]
+rules:
+  - MATCH,DIRECT
+"#;
+        let out = build_runtime_yaml(
+            Some(valid_yaml),
+            &cfg,
+            true,
+            24000,
+            "p",
+            24001,
+            "s",
+        )
+        .expect("valid provider & safe group should succeed");
+        let parsed: Value = serde_yaml::from_str(&out).unwrap();
+        let confined_path = parsed
+            .get("proxy-providers")
+            .and_then(|v| v.get("机场订阅"))
+            .and_then(|v| v.get("path"))
+            .and_then(|v| v.as_str())
+            .unwrap();
+        assert!(confined_path.starts_with("./providers/proxy-providers/"));
+        assert!(!confined_path.contains(':'));
+        let rules = parsed.get("rules").and_then(|v| v.as_sequence()).unwrap();
+        assert_eq!(rules[0].as_str(), Some("IN-NAME,antlane-mixed,SafeSelect"));
+    }
+
+    #[tokio::test]
+    async fn auto_update_cooldown_and_no_legacy_ghost_after_delete() {
+        let dir = std::env::temp_dir().join(format!("antlane_mihomo_adv_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+
+        // Seed a due remote profile and verify cooldown backoff skips it after failure
+        let remote_id = Uuid::new_v4();
+        {
+            let mut reg = mgr.profiles.write().unwrap();
+            reg.profiles.push(MihomoProfile {
+                id: remote_id,
+                name: "Sub".into(),
+                source_type: ProfileSourceType::Remote,
+                url: Some("https://example.com/sub.yaml".into()),
+                user_agent: None,
+                update_interval_minutes: 60,
+                use_proxy_for_update: false,
+                updated_at_ms: 1000, // very old -> due
+                subscription_info: None,
+                home_page: None,
+                last_error: None,
+            });
+            reg.active_profile_id = Some(remote_id);
+        }
+        assert_eq!(mgr.due_auto_update_profile_ids(), vec![remote_id]);
+        mgr.bump_auto_update_cooldown(remote_id);
+        assert!(mgr.due_auto_update_profile_ids().is_empty());
+
+        // Import a local profile, delete it, and ensure legacy profile.yaml cannot resurrect
+        fs::write(
+            mgr.profile_yaml_path(),
+            "proxies: []\nproxy-groups: []\nrules:\n  - MATCH,DIRECT\n",
+        )
+        .unwrap();
+        let imported = mgr
+            .import_local_yaml(
+                "clean.yaml".into(),
+                "proxies: []\nproxy-groups: []\nrules:\n  - MATCH,DIRECT\n".into(),
+                true,
+            )
+            .await
+            .unwrap();
+        mgr.delete_profile(imported.id, true).await.unwrap();
+        mgr.delete_profile(remote_id, true).await.unwrap();
+        assert!(!mgr.status().await.has_profile);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
