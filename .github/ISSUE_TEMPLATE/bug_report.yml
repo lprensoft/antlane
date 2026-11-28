@@ -1,0 +1,54 @@
+name: Bug Report
+description: Report a bug or unexpected behavior in Antlane
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: Thanks for helping improve **Antlane**! Please fill in the details below so we can reproduce and fix the issue quickly.
+  - type: input
+    id: version
+    attributes:
+      label: Antlane Version
+      description: Shown in the sidebar badge next to "Antlane" (e.g. v0.1.0-beta.1).
+      placeholder: v0.1.0-beta.1
+    validations:
+      required: true
+  - type: input
+    id: windows_version
+    attributes:
+      label: Windows Version
+      description: Run `winver` or check System > About (e.g. Windows 11 24H2 x64).
+      placeholder: Windows 11 24H2 x64
+    validations:
+      required: true
+  - type: dropdown
+    id: service_mode
+    attributes:
+      label: Background Service Mode
+      options:
+        - Windows System Service (AntlaneService)
+        - Temporary UAC Daemon (antlane-service.exe daemon)
+        - Service Offline / Unable to Start
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug, affected app, and proxy protocol (SOCKS5 / HTTP CONNECT).
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Configure proxy ...
+        2. Add app rule ...
+        3. Launch target app ...
+  - type: textarea
+    id: logs
+    attributes:
+      label: Connections Log / Error Output / Screenshots
+      description: Paste any error banner text, Connections tab rows, or drag screenshots here.

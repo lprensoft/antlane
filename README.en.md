@@ -18,7 +18,7 @@
 </p>
 
 <p>
-  <a href="./README.md">简体中文</a> · <a href="./README.zh-TW.md">繁體中文</a> · <strong>English</strong>
+  <a href="./README.md">简体中文</a> · <a href="./README.zh-TW.md">繁體中文</a> · <strong>English</strong> · <a href="./CHANGELOG.md">Changelog</a>
 </p>
 
 </div>
@@ -34,6 +34,14 @@ Running AI IDEs, Coding Agents (such as Cursor, Claude Desktop, VS Code, or CLI 
 3. **Fail-Open Leaks When Things Break**: If a proxy client crashes, a background daemon is killed, or Windows restarts, target applications can silently fall back to direct connections and expose your real IP. Meanwhile, global TUN/VPN drivers often conflict with existing tools and lack per-app fail-closed kernel guarantees.
 
 **Antlane** combines **dual-layer WinDivert 2.2 interception + Windows process-tree & nested Job Object lineage + Windows Filtering Platform (WFP) persistent Kill Switch** to enforce strict per-app transparent proxying and fail-closed leak protection — **without touching Windows system proxy settings, creating TUN adapters, or installing MITM root certificates**.
+
+---
+
+## Screenshots
+
+| App Rules (Per-App Policy & WFP Kill Switch) | Connections (Subprocess Lineage & SNI Sniffing) |
+| :---: | :---: |
+| ![Antlane App Rules](docs/screenshots/rules.png) | ![Antlane Connections](docs/screenshots/connections.png) |
 
 ---
 
@@ -93,6 +101,19 @@ flowchart LR
 | [`src-tauri`](./src-tauri) | Tauri v2 desktop shell (`antlane.exe`): UAC service bootstrap, Windows startup registration, persistent system tray, single-instance guard, native `.exe` icon extractor |
 | [`ui`](./ui) | React 19 + TypeScript + Vite frontend (App Rules, Proxies, Connections, Engine & Settings) |
 | [`scripts`](./scripts) | Helper scripts: `fetch-windivert.ps1` (downloads & SHA-256 verifies WinDivert 2.2.2) and `run-dev-elevated.ps1` (elevated launcher) |
+
+---
+
+## Download & Quick Start
+
+If you do not want to build from source, download the portable package from [GitHub Releases](https://github.com/lprensoft/antlane/releases):
+
+1. Download `Antlane-<version>-windows-x64.zip` and `SHA256SUMS.txt` from the latest release.
+2. Extract the archive into a dedicated **non-system folder** (e.g. `D:\Tools\Antlane\`) and verify that `antlane.exe`, `antlane-service.exe`, `WinDivert.dll`, and `WinDivert64.sys` sit side by side.
+3. Launch `antlane.exe`, approve the UAC prompt to start the engine, add an upstream proxy in **Proxies**, and configure rules in **App Rules**. For UAC-free startup on boot, install the **Windows System Service** in **Engine & Settings**.
+
+> [!NOTE]
+> **Windows SmartScreen & Integrity Verification**: Because Antlane is an open-source project without a commercial Authenticode certificate yet, Windows SmartScreen may show an unrecognized publisher warning on first launch. Always verify the archive against `SHA256SUMS.txt` (`Get-FileHash .\Antlane-*.zip -Algorithm SHA256`) before running. The bundled `WinDivert64.sys` driver comes directly from the officially signed WinDivert 2.2.2 release and is SHA-256 verified during build.
 
 ---
 

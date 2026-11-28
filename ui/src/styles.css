@@ -1093,6 +1093,7 @@ th {
   font-weight: 600;
   color: var(--muted);
   background: var(--pane-bg);
+  white-space: nowrap;
 }
 
 tbody tr:last-child td {

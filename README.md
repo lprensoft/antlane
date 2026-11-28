@@ -18,7 +18,7 @@
 </p>
 
 <p>
-  <strong>简体中文</strong> · <a href="./README.zh-TW.md">繁體中文</a> · <a href="./README.en.md">English</a>
+  <strong>简体中文</strong> · <a href="./README.zh-TW.md">繁體中文</a> · <a href="./README.en.md">English</a> · <a href="./CHANGELOG.md">更新日志</a>
 </p>
 
 </div>
@@ -34,6 +34,14 @@
 3. **异常断线时发生直连泄漏**：当代理客户端崩溃、守护服务被强杀或系统重启恢复的瞬间，目标应用仍可能以直连方式把真实 IP 和流量暴露出去；而全局 TUN/VPN 模式又容易与其他网络工具冲突，且无法做到精细的内核级断网保护。
 
 **Antlane** 通过 **WinDivert 2.2 双层拦截 + Windows 进程树与嵌套 Job Object 溯源 + WFP 内核持久网络锁（Kill Switch）**，在内核与传输层实现严格的分应用透明代理与 Fail-Closed（失效即阻断）防护——**无需修改系统代理、无需虚拟 TUN 网卡、无需安装任何 MITM 根证书**。
+
+---
+
+## 界面预览
+
+| 应用规则（规则配置与 WFP 网络锁） | 实时连接（子进程继承溯源与 SNI 嗅探） |
+| :---: | :---: |
+| ![Antlane App Rules](docs/screenshots/rules.png) | ![Antlane Connections](docs/screenshots/connections.png) |
 
 ---
 
@@ -93,6 +101,19 @@ flowchart LR
 | [`src-tauri`](./src-tauri) | Tauri v2 桌面外壳（`antlane.exe`）：UAC 服务引导、开机自动启动注册表管理、系统托盘生命周期、单实例唤醒、Windows `.exe` 图标提取 |
 | [`ui`](./ui) | React 19 + TypeScript + Vite 前端界面（应用规则、代理节点、实时连接、引擎与设置） |
 | [`scripts`](./scripts) | 辅助脚本：`fetch-windivert.ps1`（自动下载并校验 WinDivert 2.2.2）与 `run-dev-elevated.ps1`（一键提权启动） |
+
+---
+
+## 下载与快速开始
+
+如果您不需要从源码编译，可直接前往 [GitHub Releases](https://github.com/lprensoft/antlane/releases) 下载绿色便携版：
+
+1. 下载最新版本的 `Antlane-<version>-windows-x64.zip`（与 `SHA256SUMS.txt`）。
+2. 解压到**非系统目录**的独立文件夹（例如 `D:\Tools\Antlane\`），确认目录内同时包含 `antlane.exe`、`antlane-service.exe`、`WinDivert.dll` 与 `WinDivert64.sys`。
+3. 双击运行 `antlane.exe`（按 UAC 提示授权启动引擎），在「代理节点」中添加您的上游代理，再在「应用规则」中添加需要接管的应用即可；如需开机免 UAC 自动启动，可在 **「引擎与设置」** 中安装 **Windows 系统服务**。
+
+> [!NOTE]
+> **SmartScreen 提示与校验说明**：Antlane 当前尚未购置商业代码签名证书，首次运行未签名的 `antlane.exe` 时可能会触发 Windows SmartScreen 提示，可点击「仍要运行」继续。建议在运行前使用 PowerShell 对照发布页附带的 `SHA256SUMS.txt` 校验压缩包与可执行文件哈希（`Get-FileHash .\Antlane-*.zip -Algorithm SHA256`）。内置驱动 `WinDivert64.sys` 来自官方签名的 WinDivert 2.2.2 发行版，并已在构建阶段完成 SHA-256 校验。
 
 ---
 
