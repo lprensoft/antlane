@@ -1,4 +1,33 @@
+export const BUILTIN_MIHOMO_PROXY_ID = "00000000-0000-4000-8000-6d69686f6d6f";
+
 export type ProxyProtocol = "socks5" | "http";
+
+export type MihomoMode = "rule" | "global" | "direct";
+
+export interface MihomoConfig {
+  enabled: boolean;
+  custom_binary_path?: string | null;
+  mode: MihomoMode;
+  mixed_port_enabled: boolean;
+  mixed_port: number;
+  active_profile_name?: string | null;
+}
+
+export interface MihomoStatus {
+  enabled: boolean;
+  running: boolean;
+  pid?: number | null;
+  version?: string | null;
+  binary_path?: string | null;
+  binary_exists: boolean;
+  has_profile: boolean;
+  active_profile_name?: string | null;
+  internal_socks_port?: number | null;
+  controller_port?: number | null;
+  mixed_port?: number | null;
+  last_error?: string | null;
+  config: MihomoConfig;
+}
 
 export interface ProxyServerConfig {
   id: string;
@@ -89,6 +118,7 @@ export interface EngineStatus {
   active_tracked_pids: number;
   config: AppConfig;
   diagnostics?: DiagnosticsSnapshot | null;
+  mihomo?: MihomoStatus;
 }
 
 export type BackendStartupPhase = "checking" | "starting" | "running" | "failed";

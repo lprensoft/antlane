@@ -1,6 +1,51 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub const BUILTIN_MIHOMO_PROXY_ID: Uuid =
+    Uuid::from_u128(0x0000_0000_0000_4000_8000_6d69_686f_6d6f);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MihomoMode {
+    #[default]
+    Rule,
+    Global,
+    Direct,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MihomoConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub custom_binary_path: Option<String>,
+    #[serde(default)]
+    pub mode: MihomoMode,
+    #[serde(default)]
+    pub mixed_port_enabled: bool,
+    #[serde(default = "default_mixed_port")]
+    pub mixed_port: u16,
+    #[serde(default)]
+    pub active_profile_name: Option<String>,
+}
+
+impl Default for MihomoConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            custom_binary_path: None,
+            mode: MihomoMode::Rule,
+            mixed_port_enabled: false,
+            mixed_port: default_mixed_port(),
+            active_profile_name: None,
+        }
+    }
+}
+
+fn default_mixed_port() -> u16 {
+    7897
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProxyProtocol {
@@ -89,9 +134,7 @@ impl AppConfig {
         let lowered = trimmed.to_ascii_lowercase();
         match mode {
             MatchMode::DirectoryPrefix => {
-                if lowered.ends_with('\\') {
-                    lowered
-                } else if lowered.is_empty() {
+                if lowered.ends_with('\\') || lowered.is_empty() {
                     lowered
                 } else {
                     format!("{lowered}\\")

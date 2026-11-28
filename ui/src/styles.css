@@ -1747,6 +1747,31 @@ tbody tr:hover td {
   flex-shrink: 0;
 }
 
+.mihomo-mixed-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.mihomo-port-input {
+  width: 88px;
+  padding: 5px 8px;
+  font-size: 12px;
+}
+
+.mihomo-log-box {
+  border-top: 1px solid var(--divider);
+  background: var(--pane-bg);
+  max-height: 220px;
+  overflow-y: auto;
+  padding: 10px 14px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
 /* Process Picker Modal */
 .modal-backdrop {
   position: fixed;

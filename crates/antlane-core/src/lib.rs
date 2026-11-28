@@ -1,5 +1,6 @@
 pub mod engine;
 pub mod interceptor;
+pub mod mihomo;
 pub mod nat_table;
 pub mod process_tree;
 pub mod proxy_client;

@@ -95,9 +95,13 @@ fn main() -> Result<()> {
             init_logging();
             updater::run_apply_update(&args[2..])?;
         }
+        "set-mihomo-binary" => {
+            init_logging();
+            run_set_mihomo_binary(&args[2..])?;
+        }
         other => {
             eprintln!(
-                "Unknown subcommand '{other}'. Usage: antlane-service.exe [daemon|service|install-service|start-service|uninstall-service|unlock-all|wfp-status|status|stop|apply-update]"
+                "Unknown subcommand '{other}'. Usage: antlane-service.exe [daemon|service|install-service|start-service|uninstall-service|unlock-all|wfp-status|status|stop|apply-update|set-mihomo-binary]"
             );
             std::process::exit(2);
         }
@@ -249,6 +253,60 @@ fn sync_audit_after_unlock(unlock_ok: bool) {
             &rem,
         );
     }
+}
+
+fn run_set_mihomo_binary(args: &[String]) -> Result<()> {
+    let mut source_path: Option<String> = None;
+    let mut clear = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--path" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| anyhow!("Missing value for --path"))?;
+                source_path = Some(val.clone());
+            }
+            "--clear" => {
+                clear = true;
+            }
+            other => {
+                return Err(anyhow!("Unknown argument for set-mihomo-binary: {other}"));
+            }
+        }
+        i += 1;
+    }
+    if !clear && source_path.as_deref().map(str::trim).unwrap_or("").is_empty() {
+        return Err(anyhow!("Usage: antlane-service.exe set-mihomo-binary --path <exe> | --clear"));
+    }
+    let next_opt = if clear { None } else { source_path };
+
+    let rt = tokio::runtime::Runtime::new()?;
+    rt.block_on(async {
+        if let Ok(IpcResponse::Status { data }) =
+            send_single_ipc_request(CONTROL_PIPE_NAME, &IpcRequest::GetStatus).await
+        {
+            let mut cfg = data.mihomo.config;
+            cfg.custom_binary_path = next_opt;
+            return match send_single_ipc_request(
+                CONTROL_PIPE_NAME,
+                &IpcRequest::SaveMihomoConfig { config: cfg },
+            )
+            .await?
+            {
+                IpcResponse::Ok => Ok(()),
+                IpcResponse::Error { message } => Err(anyhow!(message)),
+                _ => Err(anyhow!("Unexpected IPC response")),
+            };
+        }
+
+        antlane_core::mihomo::install_custom_mihomo_binary_offline(
+            &AntlaneEngine::default_config_path(),
+            next_opt.as_deref(),
+        )
+        .await
+    })
 }
 
 fn run_unlock_all() -> Result<()> {

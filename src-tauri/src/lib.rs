@@ -8,8 +8,8 @@ mod tray;
 mod updater;
 
 use antlane_common::{
-    AppRule, ConnectionEvent, EngineStatus, IpcRequest, IpcResponse, ProxyHealthStatus,
-    ProxyServerConfig, RunningProcessInfo,
+    AppRule, ConnectionEvent, EngineStatus, IpcRequest, IpcResponse, MihomoConfig,
+    ProxyHealthStatus, ProxyServerConfig, RunningProcessInfo,
 };
 use service_bootstrap::{
     BackendStartupStatus, ElevatedServiceAction, ServiceBootstrapState, WindowsServiceState,
@@ -27,7 +27,7 @@ async fn get_status() -> Result<EngineStatus, String> {
         .await
         .map_err(map_err)?
     {
-        IpcResponse::Status { data } => Ok(data),
+        IpcResponse::Status { data } => Ok(*data),
         IpcResponse::Error { message } => Err(message),
         _ => Err("Unexpected IPC response".into()),
     }
@@ -164,6 +164,129 @@ fn pick_directory() -> Option<String> {
     rfd::FileDialog::new()
         .pick_folder()
         .map(|p| p.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+async fn save_mihomo_config(config: MihomoConfig) -> Result<(), String> {
+    match ipc_client::request(IpcRequest::SaveMihomoConfig { config })
+        .await
+        .map_err(map_err)?
+    {
+        IpcResponse::Ok => Ok(()),
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected IPC response".into()),
+    }
+}
+
+#[tauri::command]
+async fn pick_and_import_mihomo_yaml() -> Result<Option<String>, String> {
+    const MAX_YAML_BYTES: u64 = 6 * 1024 * 1024;
+    let picked = tokio::task::spawn_blocking(|| {
+        rfd::FileDialog::new()
+            .add_filter("Clash YAML Config", &["yaml", "yml"])
+            .pick_file()
+    })
+    .await
+    .map_err(map_err)?;
+
+    let Some(path_buf) = picked else {
+        return Ok(None);
+    };
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        let meta = tokio::fs::symlink_metadata(&path_buf)
+            .await
+            .map_err(|e| format!("Failed reading YAML file metadata: {e}"))?;
+        if meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            || !meta.is_file()
+        {
+            return Err("Selected path must be a regular non-symlink YAML file".into());
+        }
+        if meta.len() > MAX_YAML_BYTES {
+            return Err("YAML file exceeds 6 MB size limit".into());
+        }
+    }
+
+    let yaml_content = tokio::fs::read_to_string(&path_buf)
+        .await
+        .map_err(|e| format!("Failed reading YAML file as UTF-8: {e}"))?;
+    let name = path_buf
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("profile.yaml")
+        .to_string();
+
+    match ipc_client::request(IpcRequest::ImportMihomoLocalYaml {
+        name: name.clone(),
+        yaml_content,
+    })
+    .await
+    .map_err(map_err)?
+    {
+        IpcResponse::Ok => Ok(Some(name)),
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected IPC response".into()),
+    }
+}
+
+#[tauri::command]
+async fn pick_and_set_custom_mihomo_binary(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    let picked = tokio::task::spawn_blocking(|| {
+        rfd::FileDialog::new()
+            .add_filter("Windows Executable", &["exe"])
+            .pick_file()
+    })
+    .await
+    .map_err(map_err)?;
+
+    let Some(path_buf) = picked else {
+        return Ok(None);
+    };
+    let exe_str = path_buf.to_string_lossy().into_owned();
+    let args = format!(
+        "set-mihomo-binary --path {}",
+        updater::format_windows_arg(&exe_str)
+    );
+    let locale = app.state::<tray::AppLifecycleState>().locale();
+    tokio::task::spawn_blocking(move || {
+        service_bootstrap::run_elevated_service_args_and_wait(
+            &args,
+            locale,
+            std::time::Duration::from_secs(20),
+        )
+    })
+    .await
+    .map_err(map_err)??;
+
+    Ok(Some(exe_str))
+}
+
+#[tauri::command]
+async fn reload_mihomo() -> Result<(), String> {
+    match ipc_client::request(IpcRequest::ReloadMihomo)
+        .await
+        .map_err(map_err)?
+    {
+        IpcResponse::Ok => Ok(()),
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected IPC response".into()),
+    }
+}
+
+#[tauri::command]
+async fn get_mihomo_logs(limit: usize) -> Result<Vec<String>, String> {
+    match ipc_client::request(IpcRequest::GetMihomoLogs { limit })
+        .await
+        .map_err(map_err)?
+    {
+        IpcResponse::MihomoLogs { lines } => Ok(lines),
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected IPC response".into()),
+    }
 }
 
 #[tauri::command]
@@ -450,6 +573,11 @@ pub fn run() {
             emergency_unlock,
             pick_executable,
             pick_directory,
+            save_mihomo_config,
+            pick_and_import_mihomo_yaml,
+            pick_and_set_custom_mihomo_binary,
+            reload_mihomo,
+            get_mihomo_logs,
             get_exe_icon,
             list_running_processes,
             start_daemon_elevated,

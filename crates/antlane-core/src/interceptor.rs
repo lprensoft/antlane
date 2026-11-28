@@ -11,12 +11,13 @@ use crate::windivert_ffi::{
 };
 use antlane_common::{
     AppConfig, ConnectionEvent, ProxyHealthStatus, ProxyProtocol, ProxyServerConfig, RuleAction,
+    BUILTIN_MIHOMO_PROXY_ID,
 };
 use anyhow::{anyhow, Result};
 use dashmap::DashMap;
 use std::ffi::c_void;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -106,9 +107,26 @@ pub struct SharedInterceptorState {
     pub next_event_id: AtomicU64,
     pub next_flow_id: AtomicU64,
     pub self_pid: u32,
+    pub mihomo_pid: Arc<AtomicU32>,
+    pub mihomo_proxy: RwLock<Option<ProxyServerConfig>>,
 }
 
 impl SharedInterceptorState {
+    pub fn is_ignored_pid(&self, pid: u32) -> bool {
+        if pid <= 4 || pid == self.self_pid {
+            return true;
+        }
+        let m_pid = self.mihomo_pid.load(Ordering::Relaxed);
+        m_pid != 0 && pid == m_pid
+    }
+
+    pub fn resolve_proxy(&self, proxy_id: Uuid, cfg: &AppConfig) -> Option<ProxyServerConfig> {
+        if proxy_id == BUILTIN_MIHOMO_PROXY_ID {
+            return self.mihomo_proxy.read().unwrap().clone();
+        }
+        cfg.find_proxy(proxy_id).cloned()
+    }
+
     pub fn clear_caches(&self) {
         self.tcp_bypass.clear();
         self.udp_policies.clear();
@@ -315,7 +333,7 @@ fn run_socket_loop(
         let sock = addr.socket();
         let event = addr.event();
         let pid = sock.process_id;
-        if pid <= 4 || pid == state.self_pid {
+        if state.is_ignored_pid(pid) {
             continue;
         }
         if event == WINDIVERT_EVENT_SOCKET_BIND || event == WINDIVERT_EVENT_SOCKET_CONNECT {
@@ -469,7 +487,7 @@ fn handle_ipv4_tcp_packet(
         return false;
     };
 
-    if pid <= 4 || pid == state.self_pid {
+    if state.is_ignored_pid(pid) {
         return false;
     }
 
@@ -490,8 +508,8 @@ fn handle_ipv4_tcp_packet(
             }
             RuleAction::Block | RuleAction::Proxy { .. } => {
                 if let RuleAction::Proxy { proxy_id } = resolved.rule.action {
-                    if let Some(proxy) = cfg.find_proxy(proxy_id) {
-                        if state.is_proxy_endpoint(proxy, dst_ip, dst_port) {
+                    if let Some(proxy) = state.resolve_proxy(proxy_id, &cfg) {
+                        if state.is_proxy_endpoint(&proxy, dst_ip, dst_port) {
                             state.tcp_bypass.insert(bypass_key, Instant::now());
                             return false;
                         }
@@ -556,7 +574,7 @@ fn handle_ipv4_tcp_packet(
             true
         }
         RuleAction::Proxy { proxy_id } => {
-            let Some(proxy) = cfg.find_proxy(*proxy_id).cloned() else {
+            let Some(proxy) = state.resolve_proxy(*proxy_id, &cfg) else {
                 state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
                 state.emit_event(
                     pid,
@@ -799,7 +817,7 @@ fn handle_outbound_ipv6_packet(pkt_slice: &[u8], state: &SharedInterceptorState)
     let Some(pid) = pid else {
         return false;
     };
-    if pid <= 4 || pid == state.self_pid {
+    if state.is_ignored_pid(pid) {
         return false;
     }
 
@@ -876,7 +894,7 @@ fn handle_outbound_ipv4_udp(
         let Some(pid) = pid_opt else {
             return false;
         };
-        if pid <= 4 || pid == state.self_pid {
+        if state.is_ignored_pid(pid) {
             return false;
         }
         let Some(resolved) = state.process_tree.resolve_pid(pid) else {
@@ -927,7 +945,7 @@ fn handle_outbound_ipv4_udp(
             true
         }
         RuleAction::Proxy { proxy_id } => {
-            let proxy_opt = cfg.find_proxy(*proxy_id).cloned();
+            let proxy_opt = state.resolve_proxy(*proxy_id, &cfg);
             let healthy = state
                 .health
                 .read()
@@ -1385,8 +1403,8 @@ async fn handle_relayed_tcp(
 
     let proxy: ProxyServerConfig = {
         let cfg = state.config.read().unwrap();
-        cfg.find_proxy(flow.proxy_id)
-            .cloned()
+        state
+            .resolve_proxy(flow.proxy_id, &cfg)
             .ok_or_else(|| anyhow!("Configured proxy {} not found", flow.proxy_id))?
     };
 
@@ -1517,7 +1535,7 @@ fn is_tcp_flow_still_authorized(state: &SharedInterceptorState, flow: &NatFlowEn
     if let Some(resolved) = state.process_tree.resolve_pid(flow.pid) {
         match resolved.rule.action {
             RuleAction::Proxy { proxy_id } if proxy_id == flow.proxy_id => {
-                if cfg.find_proxy(proxy_id).is_none() {
+                if state.resolve_proxy(proxy_id, &cfg).is_none() {
                     return false;
                 }
                 let healthy = state
@@ -1537,7 +1555,7 @@ fn is_tcp_flow_still_authorized(state: &SharedInterceptorState, flow: &NatFlowEn
         };
         match rule.action {
             RuleAction::Proxy { proxy_id } if proxy_id == flow.proxy_id => {
-                if cfg.find_proxy(proxy_id).is_none() {
+                if state.resolve_proxy(proxy_id, &cfg).is_none() {
                     return false;
                 }
                 let healthy = state

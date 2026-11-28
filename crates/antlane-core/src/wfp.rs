@@ -71,6 +71,7 @@ const LEGACY_AGENTWALL_WFP_SUBLAYER_GUID: GUID = GUID {
 const PROTECTED_EXE_NAMES: &[&str] = &[
     "antlane.exe",
     "antlane-service.exe",
+    "mihomo.exe",
     "agentwall.exe",
     "agentwall-service.exe",
     "svchost.exe",
@@ -230,10 +231,11 @@ pub struct WfpManager {
     self_filter_ids: Vec<u64>,
     persistent_count: usize,
     relay_port: u16,
+    extra_exempt_exe: Option<PathBuf>,
 }
 
 impl WfpManager {
-    pub fn initialize(relay_port: u16) -> Result<Self> {
+    pub fn initialize(relay_port: u16, extra_exempt_exe: Option<PathBuf>) -> Result<Self> {
         let persistent_engine = open_engine(false)?;
         ensure_provider_and_sublayer(persistent_engine.0)?;
 
@@ -245,9 +247,18 @@ impl WfpManager {
             self_filter_ids: Vec::new(),
             persistent_count: 0,
             relay_port,
+            extra_exempt_exe,
         };
         mgr.install_self_exemptions()?;
         Ok(mgr)
+    }
+
+    pub fn set_extra_exempt_executable(&mut self, exe: Option<PathBuf>) -> Result<()> {
+        if self.extra_exempt_exe == exe {
+            return Ok(());
+        }
+        self.extra_exempt_exe = exe;
+        self.install_self_exemptions()
     }
 
     pub fn persistent_rule_count(&self) -> usize {
@@ -260,7 +271,8 @@ impl WfpManager {
         windivert_active: bool,
         health: &HashMap<Uuid, ProxyHealthStatus>,
     ) -> Result<WfpSyncReport> {
-        let targets = collect_kill_switch_executables(config);
+        let targets =
+            collect_kill_switch_executables_with_extra(config, self.extra_exempt_exe.as_deref());
         self.sync_persistent_blocks(&targets)?;
         self.sync_dynamic_permits(config, windivert_active, health)?;
 
@@ -337,6 +349,27 @@ impl WfpManager {
                 Some(self.relay_port),
             )?;
             new_ids.push(id);
+
+            if let Some(extra_path) = self.extra_exempt_exe.as_deref() {
+                if extra_path.is_file() {
+                    if let Ok(extra_blob) = get_app_id_blob(extra_path) {
+                        for layer in [FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6] {
+                            let id = add_app_filter(
+                                self.dynamic_engine.0,
+                                &layer,
+                                "Antlane Mihomo Outbound",
+                                FWP_ACTION_PERMIT,
+                                0,
+                                WEIGHT_SELF_EXEMPTION,
+                                extra_blob.0,
+                                false,
+                                None,
+                            )?;
+                            new_ids.push(id);
+                        }
+                    }
+                }
+            }
             Ok(new_ids)
         })();
 
@@ -491,7 +524,13 @@ impl WfpManager {
                 if !is_healthy {
                     continue;
                 }
-                collect_rule_executables(config, rule, &mut permit_paths, &mut seen);
+                collect_rule_executables(
+                    config,
+                    rule,
+                    self.extra_exempt_exe.as_deref(),
+                    &mut permit_paths,
+                    &mut seen,
+                );
             }
 
             for path in permit_paths {
@@ -1138,6 +1177,13 @@ pub fn write_wfp_audit_manifest(
 }
 
 pub fn collect_kill_switch_executables(config: &AppConfig) -> Vec<PathBuf> {
+    collect_kill_switch_executables_with_extra(config, None)
+}
+
+pub fn collect_kill_switch_executables_with_extra(
+    config: &AppConfig,
+    extra_protected_exe: Option<&Path>,
+) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
 
@@ -1149,7 +1195,7 @@ pub fn collect_kill_switch_executables(config: &AppConfig) -> Vec<PathBuf> {
         if !rule.kill_switch && !is_block {
             continue;
         }
-        collect_rule_executables(config, rule, &mut out, &mut seen);
+        collect_rule_executables(config, rule, extra_protected_exe, &mut out, &mut seen);
     }
     out
 }
@@ -1157,13 +1203,14 @@ pub fn collect_kill_switch_executables(config: &AppConfig) -> Vec<PathBuf> {
 fn collect_rule_executables(
     config: &AppConfig,
     rule: &AppRule,
+    extra_protected_exe: Option<&Path>,
     out: &mut Vec<PathBuf>,
     seen: &mut HashSet<String>,
 ) {
     match rule.match_mode {
         MatchMode::ExecutablePath => {
             let path = PathBuf::from(&rule.pattern);
-            if is_protected_executable(&path) {
+            if is_protected_executable_with_extra(&path, extra_protected_exe) {
                 warn!(
                     "Skipping WFP kill switch for protected executable {}",
                     path.display()
@@ -1182,7 +1229,7 @@ fn collect_rule_executables(
                         );
                     } else {
                         let cap = out.len() + 64;
-                        scan_dir_exes(parent, cap, 3, out, seen);
+                        scan_dir_exes(parent, cap, 3, extra_protected_exe, out, seen);
                     }
                 }
             }
@@ -1196,7 +1243,7 @@ fn collect_rule_executables(
                 );
             } else if dir.is_dir() {
                 let cap = out.len() + 64;
-                scan_dir_exes(&dir, cap, 4, out, seen);
+                scan_dir_exes(&dir, cap, 4, extra_protected_exe, out, seen);
             }
         }
         MatchMode::ProcessName => {
@@ -1339,6 +1386,24 @@ pub fn is_protected_executable(path: &Path) -> bool {
     false
 }
 
+pub fn is_protected_executable_with_extra(path: &Path, extra_protected_exe: Option<&Path>) -> bool {
+    if is_protected_executable(path) {
+        return true;
+    }
+    if let Some(extra) = extra_protected_exe {
+        let extra_norm = normalize_win_path(extra);
+        if !extra_norm.is_empty() && normalize_win_path(path) == extra_norm {
+            return true;
+        }
+        if let (Ok(c1), Ok(c2)) = (std::fs::canonicalize(path), std::fs::canonicalize(extra)) {
+            if normalize_win_path(&c1) == normalize_win_path(&c2) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub fn is_unsafe_scan_dir(dir: &Path) -> bool {
     if is_unsafe_scan_dir_lexical(dir) {
         return true;
@@ -1459,6 +1524,7 @@ fn scan_dir_exes(
     dir: &Path,
     limit: usize,
     max_depth: usize,
+    extra_protected_exe: Option<&Path>,
     out: &mut Vec<PathBuf>,
     seen: &mut HashSet<String>,
 ) {
@@ -1495,7 +1561,7 @@ fn scan_dir_exes(
                 .unwrap_or("")
                 .to_ascii_lowercase();
             if name != "node_modules" && name != ".git" && !is_unsafe_scan_dir(&path) {
-                scan_dir_exes(&path, limit, max_depth - 1, out, seen);
+                scan_dir_exes(&path, limit, max_depth - 1, extra_protected_exe, out, seen);
             }
         } else if ft.is_file()
             && path
@@ -1503,7 +1569,7 @@ fn scan_dir_exes(
                 .and_then(|e| e.to_str())
                 .map(|e| e.eq_ignore_ascii_case("exe"))
                 .unwrap_or(false)
-            && !is_protected_executable(&path)
+            && !is_protected_executable_with_extra(&path, extra_protected_exe)
         {
             push_unique_exe(path, out, seen);
         }
@@ -1580,13 +1646,23 @@ mod tests {
 
         let mut out = Vec::new();
         let mut seen = HashSet::new();
-        scan_dir_exes(&root, 64, 3, &mut out, &mut seen);
+        scan_dir_exes(&root, 64, 3, None, &mut out, &mut seen);
 
         let names: Vec<String> = out
             .iter()
             .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_string))
             .collect();
         assert_eq!(names, vec!["a_tool.exe", "helper.exe", "z_tool.exe"]);
+
+        let mut out_extra = Vec::new();
+        let mut seen_extra = HashSet::new();
+        let custom_core = root.join("sub").join("helper.exe");
+        scan_dir_exes(&root, 64, 3, Some(&custom_core), &mut out_extra, &mut seen_extra);
+        let names_extra: Vec<String> = out_extra
+            .iter()
+            .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_string))
+            .collect();
+        assert_eq!(names_extra, vec!["a_tool.exe", "z_tool.exe"]);
 
         let _ = std::fs::remove_dir_all(&root);
     }

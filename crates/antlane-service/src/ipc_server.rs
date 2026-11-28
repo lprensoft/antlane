@@ -7,29 +7,35 @@ use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::windows::named_pipe::NamedPipeServer;
 use tracing::{debug, error, info, warn};
-use windows_sys::Win32::Foundation::{GetLastError, LocalFree, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, LocalFree, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
-use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+use windows_sys::Win32::Security::{
+    CheckTokenMembership, CreateWellKnownSid, GetTokenInformation, RevertToSelf, TokenElevation,
+    WinBuiltinAdministratorsSid, WinLocalSystemSid, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
+    TOKEN_ELEVATION, TOKEN_QUERY,
+};
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
 };
 use windows_sys::Win32::System::Pipes::{
-    CreateNamedPipeW, GetNamedPipeClientProcessId, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
-    PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    CreateNamedPipeW, GetNamedPipeClientProcessId, ImpersonateNamedPipeClient, PIPE_READMODE_BYTE,
+    PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
+use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
 
 // SDDL: Allow full control to SYSTEM (SY) and Built-in Admins (BA),
 // read+write to Authenticated Users (AU) so standard-user GUI can talk to SYSTEM/Admin service,
 // and explicitly deny Network Logon (NU).
 const PIPE_SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)(D;;GA;;;NU)";
 
-const MAX_IPC_LINE_BYTES: usize = 65536;
+const MAX_IPC_LINE_BYTES: usize = 8 * 1024 * 1024;
 
 pub trait RequestHandler: Send + Sync + 'static {
     fn handle<'a>(
         &'a self,
         req: IpcRequest,
         client_pid: u32,
+        client_elevated: bool,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = IpcResponse> + Send + 'a>>;
 }
 
@@ -43,6 +49,7 @@ impl RequestHandler for ServiceIpcHandler {
         &'a self,
         req: IpcRequest,
         client_pid: u32,
+        client_elevated: bool,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = IpcResponse> + Send + 'a>> {
         Box::pin(async move {
             if self.engine.is_pid_controlled(client_pid) {
@@ -58,7 +65,7 @@ impl RequestHandler for ServiceIpcHandler {
                 let _ = self.shutdown_tx.send(true);
                 return IpcResponse::Ok;
             }
-            self.engine.handle(req, client_pid).await
+            self.engine.handle(req, client_pid, client_elevated).await
         })
     }
 }
@@ -68,6 +75,7 @@ impl RequestHandler for AntlaneEngine {
         &'a self,
         req: IpcRequest,
         client_pid: u32,
+        client_elevated: bool,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = IpcResponse> + Send + 'a>> {
         Box::pin(async move {
             if self.is_pid_controlled(client_pid) {
@@ -83,7 +91,7 @@ impl RequestHandler for AntlaneEngine {
                 IpcRequest::Ping => IpcResponse::Pong,
                 IpcRequest::Shutdown => IpcResponse::Ok,
                 IpcRequest::GetStatus => IpcResponse::Status {
-                    data: self.get_status().await,
+                    data: Box::new(self.get_status().await),
                 },
                 IpcRequest::GetRecentEvents { since_id, limit } => IpcResponse::Events {
                     items: self.get_recent_events(since_id, limit),
@@ -144,6 +152,31 @@ impl RequestHandler for AntlaneEngine {
                         },
                     }
                 }
+                IpcRequest::SaveMihomoConfig { config } => {
+                    match self.save_mihomo_config(config, client_elevated).await {
+                        Ok(()) => IpcResponse::Ok,
+                        Err(e) => IpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
+                IpcRequest::ImportMihomoLocalYaml { name, yaml_content } => {
+                    match self.import_mihomo_local_yaml(name, yaml_content).await {
+                        Ok(()) => IpcResponse::Ok,
+                        Err(e) => IpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
+                IpcRequest::ReloadMihomo => match self.reload_mihomo().await {
+                    Ok(()) => IpcResponse::Ok,
+                    Err(e) => IpcResponse::Error {
+                        message: e.to_string(),
+                    },
+                },
+                IpcRequest::GetMihomoLogs { limit } => IpcResponse::MihomoLogs {
+                    lines: self.get_mihomo_logs(limit),
+                },
             }
         })
     }
@@ -292,6 +325,72 @@ async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
     Ok(Some(String::from_utf8(buf)?))
 }
 
+struct PipeImpersonationGuard;
+
+impl Drop for PipeImpersonationGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = RevertToSelf();
+        }
+    }
+}
+
+fn check_well_known_sid_membership(token: HANDLE, sid_type: i32) -> bool {
+    let mut sid_buf = [0u8; 68];
+    let mut sid_len = sid_buf.len() as u32;
+    let ok_sid = unsafe {
+        CreateWellKnownSid(
+            sid_type,
+            std::ptr::null_mut(),
+            sid_buf.as_mut_ptr() as *mut c_void,
+            &mut sid_len,
+        )
+    };
+    if ok_sid == 0 {
+        return false;
+    }
+    let mut is_member: i32 = 0;
+    let ok_chk = unsafe {
+        CheckTokenMembership(token, sid_buf.as_ptr() as *mut c_void, &mut is_member)
+    };
+    ok_chk != 0 && is_member != 0
+}
+
+/// Synchronously inspects the connected Named Pipe client's impersonated token
+/// (without crossing any `.await` boundary) to determine if the caller is SYSTEM or an elevated Administrator.
+fn is_pipe_client_elevated(pipe_handle: HANDLE) -> bool {
+    unsafe {
+        if ImpersonateNamedPipeClient(pipe_handle) == 0 {
+            return false;
+        }
+        let _revert_guard = PipeImpersonationGuard;
+
+        let mut token: HANDLE = std::ptr::null_mut();
+        if OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut token) == 0
+            || token.is_null()
+            || token == INVALID_HANDLE_VALUE
+        {
+            return false;
+        }
+
+        let is_system = check_well_known_sid_membership(token, WinLocalSystemSid);
+        let is_admin = check_well_known_sid_membership(token, WinBuiltinAdministratorsSid);
+
+        let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+        let mut ret_len: u32 = 0;
+        let ok_elev = GetTokenInformation(
+            token,
+            TokenElevation,
+            &mut elevation as *mut _ as *mut c_void,
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret_len,
+        );
+        CloseHandle(token);
+
+        is_system || (is_admin && ok_elev != 0 && elevation.TokenIsElevated != 0)
+    }
+}
+
 async fn handle_pipe_client<H: RequestHandler>(
     stream: NamedPipeServer,
     handler: Arc<H>,
@@ -302,6 +401,7 @@ async fn handle_pipe_client<H: RequestHandler>(
     if ok == 0 || client_pid == 0 {
         return Err(anyhow!("Failed resolving Named Pipe client PID"));
     }
+    let client_elevated = is_pipe_client_elevated(raw);
 
     let (reader, mut writer) = tokio::io::split(stream);
     let mut buf_reader = BufReader::new(reader);
@@ -312,7 +412,7 @@ async fn handle_pipe_client<H: RequestHandler>(
             continue;
         }
         let resp = match serde_json::from_str::<IpcRequest>(trimmed) {
-            Ok(req) => handler.handle(req, client_pid).await,
+            Ok(req) => handler.handle(req, client_pid, client_elevated).await,
             Err(e) => IpcResponse::Error {
                 message: format!("Invalid IPC request: {e}"),
             },
@@ -361,6 +461,7 @@ mod tests {
             &'a self,
             req: IpcRequest,
             client_pid: u32,
+            _client_elevated: bool,
         ) -> std::pin::Pin<Box<dyn std::future::Future<Output = IpcResponse> + Send + 'a>>
         {
             Box::pin(async move {
@@ -395,6 +496,21 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(resp, IpcResponse::Pong));
+
+        // Large YAML payload (> 64 KiB, within 8 MiB limit) succeeds for uncontrolled client
+        let large_yaml = "proxies:\n".to_string() + &"  - name: n\n".repeat(8000);
+        assert!(large_yaml.len() > 65536);
+        let resp_large = send_single_ipc_request(
+            &pipe_ok,
+            &IpcRequest::ImportMihomoLocalYaml {
+                name: "large.yaml".into(),
+                yaml_content: large_yaml,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(resp_large, IpcResponse::Ok));
+
         let _ = tx1.send(true);
         let _ = srv1.await;
 

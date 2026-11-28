@@ -1,4 +1,4 @@
-use crate::config::{AppConfig, AppRule, ProxyServerConfig};
+use crate::config::{AppConfig, AppRule, MihomoConfig, ProxyServerConfig};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use uuid::Uuid;
@@ -73,6 +73,23 @@ pub struct RunningProcessInfo {
     pub instance_count: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct MihomoStatus {
+    pub enabled: bool,
+    pub running: bool,
+    pub pid: Option<u32>,
+    pub version: Option<String>,
+    pub binary_path: Option<String>,
+    pub binary_exists: bool,
+    pub has_profile: bool,
+    pub active_profile_name: Option<String>,
+    pub internal_socks_port: Option<u16>,
+    pub controller_port: Option<u16>,
+    pub mixed_port: Option<u16>,
+    pub last_error: Option<String>,
+    pub config: MihomoConfig,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EngineStatus {
     pub service_running: bool,
@@ -89,6 +106,8 @@ pub struct EngineStatus {
     pub config: AppConfig,
     #[serde(default)]
     pub diagnostics: Option<DiagnosticsSnapshot>,
+    #[serde(default)]
+    pub mihomo: MihomoStatus,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -106,6 +125,10 @@ pub enum IpcRequest {
     EmergencyUnlock,
     ListRunningProcesses,
     OpenGitHubProxyBridge { proxy_id: Uuid },
+    SaveMihomoConfig { config: MihomoConfig },
+    ImportMihomoLocalYaml { name: String, yaml_content: String },
+    ReloadMihomo,
+    GetMihomoLogs { limit: usize },
     Shutdown,
     Ping,
 }
@@ -115,10 +138,11 @@ pub enum IpcRequest {
 pub enum IpcResponse {
     Ok,
     Pong,
-    Status { data: EngineStatus },
+    Status { data: Box<EngineStatus> },
     Events { items: Vec<ConnectionEvent> },
     ProxyTested { result: ProxyHealthStatus },
     RunningProcesses { items: Vec<RunningProcessInfo> },
     GitHubProxyBridge { port: u16, token: String },
+    MihomoLogs { lines: Vec<String> },
     Error { message: String },
 }

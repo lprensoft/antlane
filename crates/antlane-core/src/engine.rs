@@ -1,4 +1,5 @@
 use crate::interceptor::{EventSink, InterceptorCounters, SharedInterceptorState, WinDivertInterceptor};
+use crate::mihomo::MihomoManager;
 use crate::nat_table::NatTable;
 use crate::process_tree::ProcessTreeTracker;
 use crate::proxy_client::probe_proxy;
@@ -6,14 +7,15 @@ use crate::wfp::{write_wfp_audit_manifest, WfpManager};
 use crate::windivert_ffi::WinDivertApi;
 use antlane_common::{
     AppConfig, AppRule, ConnectionEvent, DiagnosticsSnapshot, EngineStatus, MatchMode,
-    ProxyHealthStatus, ProxyServerConfig, RuleAction, RunningProcessInfo, WfpFilterRecord,
+    MihomoConfig, ProxyHealthStatus, ProxyServerConfig, RuleAction, RunningProcessInfo,
+    WfpFilterRecord, BUILTIN_MIHOMO_PROXY_ID,
 };
 use anyhow::{anyhow, Result};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::sync::Mutex as AsyncMutex;
@@ -92,6 +94,7 @@ fn proxy_bridge_config_eq(a: &ProxyServerConfig, b: &ProxyServerConfig) -> bool 
 pub struct AntlaneEngine {
     config_path: PathBuf,
     state: Arc<SharedInterceptorState>,
+    mihomo: Arc<MihomoManager>,
     events: Arc<RingEventSink>,
     windivert_loaded: bool,
     windivert_error: Option<String>,
@@ -116,6 +119,9 @@ impl AntlaneEngine {
     pub async fn start(config_path: Option<PathBuf>) -> Result<Arc<Self>> {
         let config_path = config_path.unwrap_or_else(Self::default_config_path);
         let config = load_or_init_config(&config_path);
+        let mihomo_pid = Arc::new(AtomicU32::new(0));
+        let mihomo = MihomoManager::new(&config_path, Arc::clone(&mihomo_pid));
+        let mihomo_exe = mihomo.active_binary_path().filter(|p| p.is_file());
 
         let process_tree = Arc::new(ProcessTreeTracker::new());
         process_tree.update_rules(&config.rules);
@@ -147,6 +153,8 @@ impl AntlaneEngine {
             next_event_id: std::sync::atomic::AtomicU64::new(0),
             next_flow_id: std::sync::atomic::AtomicU64::new(0),
             self_pid: std::process::id(),
+            mihomo_pid,
+            mihomo_proxy: RwLock::new(None),
         });
 
         let mut windivert_loaded = false;
@@ -175,35 +183,18 @@ impl AntlaneEngine {
 
         let relay_port = interceptor_opt.as_ref().map(|i| i.relay_port()).unwrap_or(19081);
 
-        let needs_wfp = config_needs_wfp(&config);
+        let needs_wfp = config_needs_wfp(&config, mihomo_exe.as_deref());
         let mut wfp_opt = None;
         let mut wfp_active = false;
         let mut persistent_count = 0usize;
         let mut initial_wfp_filters = Vec::new();
         let mut target_executables = Vec::new();
 
+        // Initialize WFP self-exemptions (including mihomo.exe) BEFORE starting the mihomo sidecar
         if needs_wfp {
-            match WfpManager::initialize(relay_port) {
-                Ok(mut wfp_mgr) => {
+            match WfpManager::initialize(relay_port, mihomo_exe.clone()) {
+                Ok(wfp_mgr) => {
                     wfp_active = true;
-                    let health_snapshot = state.health.read().unwrap().clone();
-                    match wfp_mgr.sync_rules(&config, windivert_loaded, &health_snapshot) {
-                        Ok(report) => {
-                            persistent_count = report.persistent_count;
-                            initial_wfp_filters = report.filters;
-                            target_executables = report.target_executables;
-                        }
-                        Err(e) => {
-                            warn!("Initial WFP rule sync failed: {}", e);
-                            if let Ok(existing) = WfpManager::list_active_filters() {
-                                persistent_count = existing
-                                    .iter()
-                                    .filter(|f| f.persistent || f.boottime)
-                                    .count();
-                                initial_wfp_filters = existing;
-                            }
-                        }
-                    }
                     wfp_opt = Some(wfp_mgr);
                 }
                 Err(e) => {
@@ -241,6 +232,42 @@ impl AntlaneEngine {
             }
         }
 
+        if mihomo.config().enabled {
+            if let Err(e) = mihomo.start(config.block_ipv6_on_proxy).await {
+                warn!("Failed starting built-in mihomo sidecar: {}", e);
+            }
+            *state.mihomo_proxy.write().unwrap() = mihomo.runtime_proxy();
+        }
+        if mihomo.config().enabled || config_references_builtin_mihomo(&config) {
+            let mihomo_health = mihomo.probe_health().await;
+            state
+                .health
+                .write()
+                .unwrap()
+                .insert(BUILTIN_MIHOMO_PROXY_ID, mihomo_health);
+        }
+
+        if let Some(wfp_mgr) = wfp_opt.as_mut() {
+            let health_snapshot = state.health.read().unwrap().clone();
+            match wfp_mgr.sync_rules(&config, windivert_loaded, &health_snapshot) {
+                Ok(report) => {
+                    persistent_count = report.persistent_count;
+                    initial_wfp_filters = report.filters;
+                    target_executables = report.target_executables;
+                }
+                Err(e) => {
+                    warn!("Initial WFP rule sync failed: {}", e);
+                    if let Ok(existing) = WfpManager::list_active_filters() {
+                        persistent_count = existing
+                            .iter()
+                            .filter(|f| f.persistent || f.boottime)
+                            .count();
+                        initial_wfp_filters = existing;
+                    }
+                }
+            }
+        }
+
         if let Err(e) =
             write_wfp_audit_manifest(&config_path, &target_executables, &initial_wfp_filters)
         {
@@ -250,6 +277,7 @@ impl AntlaneEngine {
         let engine = Arc::new(Self {
             config_path,
             state,
+            mihomo,
             events,
             windivert_loaded,
             windivert_error,
@@ -297,14 +325,51 @@ impl AntlaneEngine {
                 eng2.check_all_proxies_and_sync_wfp().await;
             }
         }));
+
+        // 3. Built-in mihomo sidecar watchdog every 2 seconds
+        let eng3 = Arc::clone(self);
+        tasks.push(tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(2));
+            let mut last_pid = eng3.mihomo.runtime_pid();
+            loop {
+                ticker.tick().await;
+                let block_ipv6 = eng3.state.config.read().unwrap().block_ipv6_on_proxy;
+                let changed = eng3.mihomo.reconcile_watchdog(block_ipv6).await;
+                let cur_pid = eng3.mihomo.runtime_pid();
+                if changed || cur_pid != last_pid {
+                    last_pid = cur_pid;
+                    eng3.sync_mihomo_runtime_to_state().await;
+                }
+            }
+        }));
+    }
+
+    async fn sync_mihomo_runtime_to_state(&self) {
+        *self.state.mihomo_proxy.write().unwrap() = self.mihomo.runtime_proxy();
+
+        let mihomo_exe = self.mihomo.active_binary_path().filter(|p| p.is_file());
+        {
+            let mut wfp_guard = self.wfp.lock().await;
+            if let Some(wfp) = wfp_guard.as_mut() {
+                if let Err(e) = wfp.set_extra_exempt_executable(mihomo_exe) {
+                    warn!("Failed updating WFP mihomo exemption: {}", e);
+                }
+            }
+        }
+
+        self.check_all_proxies_and_sync_wfp().await;
     }
 
     async fn check_all_proxies_and_sync_wfp(&self) {
-        let proxies = {
+        let (proxies, has_builtin_rule) = {
             let cfg = self.state.config.read().unwrap();
-            cfg.proxies.clone()
+            (
+                cfg.proxies.clone(),
+                config_references_builtin_mihomo(&cfg),
+            )
         };
-        if proxies.is_empty() {
+        let mihomo_enabled = self.mihomo.config().enabled;
+        if proxies.is_empty() && !mihomo_enabled && !has_builtin_rule {
             return;
         }
         let mut changed = false;
@@ -313,6 +378,26 @@ impl AntlaneEngine {
             let status = probe_proxy(p).await;
             next_health.insert(p.id, status);
         }
+
+        if mihomo_enabled || has_builtin_rule {
+            let mut mh = self.mihomo.probe_health().await;
+            if !mh.healthy && self.mihomo.is_in_reload_grace() {
+                let was_healthy = self
+                    .state
+                    .health
+                    .read()
+                    .unwrap()
+                    .get(&BUILTIN_MIHOMO_PROXY_ID)
+                    .map(|h| h.healthy)
+                    .unwrap_or(false);
+                if was_healthy {
+                    mh.healthy = true;
+                    mh.last_error = None;
+                }
+            }
+            next_health.insert(BUILTIN_MIHOMO_PROXY_ID, mh);
+        }
+
         let next_proxy_ips = resolve_all_proxy_ips(&proxies).await;
         *self.state.proxy_ips.write().unwrap() = next_proxy_ips;
 
@@ -320,6 +405,11 @@ impl AntlaneEngine {
             let mut guard = self.state.health.write().unwrap();
             for (id, new_st) in &next_health {
                 if guard.get(id).map(|old| old.healthy) != Some(new_st.healthy) {
+                    changed = true;
+                }
+            }
+            for id in guard.keys() {
+                if !next_health.contains_key(id) {
                     changed = true;
                 }
             }
@@ -363,7 +453,8 @@ impl AntlaneEngine {
         let mut wfp_guard = self.wfp.lock().await;
         let cfg = self.state.config.read().unwrap().clone();
         let health = self.state.health.read().unwrap().clone();
-        let needs_wfp = config_needs_wfp(&cfg);
+        let mihomo_exe = self.mihomo.active_binary_path().filter(|p| p.is_file());
+        let needs_wfp = config_needs_wfp(&cfg, mihomo_exe.as_deref());
         if !needs_wfp {
             *wfp_guard = None;
             let should_clean = WfpManager::has_any_managed_objects().unwrap_or(true);
@@ -392,7 +483,8 @@ impl AntlaneEngine {
         }
 
         if wfp_guard.is_none() {
-            match WfpManager::initialize(relay_port) {
+            let mihomo_exe = self.mihomo.active_binary_path().filter(|p| p.is_file());
+            match WfpManager::initialize(relay_port, mihomo_exe) {
                 Ok(mgr) => {
                     *wfp_guard = Some(mgr);
                     self.wfp_active.store(true, Ordering::Relaxed);
@@ -441,6 +533,8 @@ impl AntlaneEngine {
             .map(|i| i.relay_port())
             .unwrap_or(0);
 
+        let mihomo = self.mihomo.status().await;
+
         EngineStatus {
             service_running: true,
             engine_enabled,
@@ -462,6 +556,7 @@ impl AntlaneEngine {
                 total_blocked: self.state.counters.total_blocked.load(Ordering::Relaxed),
                 total_proxied: self.state.counters.total_proxied.load(Ordering::Relaxed),
             }),
+            mihomo,
         }
     }
 
@@ -482,8 +577,8 @@ impl AntlaneEngine {
     pub async fn open_github_proxy_bridge(&self, proxy_id: Uuid) -> Result<(u16, String)> {
         let proxy = {
             let cfg = self.state.config.read().unwrap();
-            cfg.find_proxy(proxy_id)
-                .cloned()
+            self.state
+                .resolve_proxy(proxy_id, &cfg)
                 .ok_or_else(|| anyhow!("未找到 ID 为 {proxy_id} 的上游代理"))?
         };
         let mut bridges = self.github_bridges.lock().await;
@@ -560,6 +655,9 @@ impl AntlaneEngine {
     }
 
     pub async fn delete_proxy(&self, proxy_id: Uuid) -> Result<()> {
+        if proxy_id == BUILTIN_MIHOMO_PROXY_ID {
+            return Err(anyhow!("内置 mihomo 代理通道不可删除，可在设置中停用"));
+        }
         {
             let mut cfg = self.state.config.write().unwrap();
             if let Some(rule) = cfg
@@ -605,7 +703,8 @@ impl AntlaneEngine {
         if rule.pattern.is_empty() {
             return Err(anyhow!("规则目标路径或进程名不能为空"));
         }
-        validate_rule_target(rule.match_mode, &rule.pattern)?;
+        let mihomo_exe = self.mihomo.active_binary_path();
+        validate_rule_target(rule.match_mode, &rule.pattern, mihomo_exe.as_deref())?;
         if rule.name.trim().is_empty() {
             rule.name = match rule.match_mode {
                 MatchMode::ExecutablePath | MatchMode::ProcessName => Path::new(&rule.pattern)
@@ -620,7 +719,9 @@ impl AntlaneEngine {
         let rules_snapshot = {
             let mut cfg = self.state.config.write().unwrap();
             if let RuleAction::Proxy { proxy_id } = rule.action {
-                if !cfg.proxies.iter().any(|p| p.id == proxy_id) {
+                if proxy_id != BUILTIN_MIHOMO_PROXY_ID
+                    && !cfg.proxies.iter().any(|p| p.id == proxy_id)
+                {
                     return Err(anyhow!("所选上游代理不存在，请先添加并保存代理服务器"));
                 }
             }
@@ -722,10 +823,55 @@ impl AntlaneEngine {
         write_wfp_audit_manifest(&path, &[], &[])
     }
 
+    pub async fn save_mihomo_config(
+        &self,
+        config: MihomoConfig,
+        caller_elevated: bool,
+    ) -> Result<()> {
+        let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
+        if config.custom_binary_path.is_some() && caller_elevated {
+            let staged = self.mihomo.staged_custom_binary_path();
+            let mut wfp_guard = self.wfp.lock().await;
+            if let Some(wfp) = wfp_guard.as_mut() {
+                let _ = wfp.set_extra_exempt_executable(Some(staged));
+            }
+        }
+        let res = self
+            .mihomo
+            .save_config(config, block_ipv6, caller_elevated)
+            .await;
+        self.sync_mihomo_runtime_to_state().await;
+        res
+    }
+
+    pub async fn import_mihomo_local_yaml(&self, name: String, yaml_content: String) -> Result<()> {
+        let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
+        let res = self
+            .mihomo
+            .import_local_yaml(name, yaml_content, block_ipv6)
+            .await;
+        self.sync_mihomo_runtime_to_state().await;
+        res
+    }
+
+    pub async fn reload_mihomo(&self) -> Result<()> {
+        let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
+        let res = self.mihomo.reload(block_ipv6).await;
+        self.sync_mihomo_runtime_to_state().await;
+        res
+    }
+
+    pub fn get_mihomo_logs(&self, limit: usize) -> Vec<String> {
+        self.mihomo.recent_logs(limit)
+    }
+
     pub async fn shutdown(&self) {
         for task in self.bg_tasks.lock().unwrap().drain(..) {
             task.abort();
         }
+        self.mihomo.stop().await;
+        self.state.mihomo_pid.store(0, Ordering::SeqCst);
+        *self.state.mihomo_proxy.write().unwrap() = None;
         if let Some(mut interceptor) = self.interceptor.lock().await.take() {
             interceptor.stop();
         }
@@ -735,14 +881,29 @@ impl AntlaneEngine {
     }
 }
 
-fn config_needs_wfp(cfg: &AppConfig) -> bool {
-    !crate::wfp::collect_kill_switch_executables(cfg).is_empty()
+fn config_references_builtin_mihomo(cfg: &AppConfig) -> bool {
+    cfg.rules.iter().any(|r| {
+        r.enabled
+            && matches!(
+                r.action,
+                RuleAction::Proxy { proxy_id } if proxy_id == BUILTIN_MIHOMO_PROXY_ID
+            )
+    })
 }
 
-fn validate_rule_target(mode: MatchMode, norm_pattern: &str) -> Result<()> {
+fn config_needs_wfp(cfg: &AppConfig, extra_protected_exe: Option<&Path>) -> bool {
+    !crate::wfp::collect_kill_switch_executables_with_extra(cfg, extra_protected_exe).is_empty()
+}
+
+fn validate_rule_target(
+    mode: MatchMode,
+    norm_pattern: &str,
+    extra_protected_exe: Option<&Path>,
+) -> Result<()> {
     const PROTECTED_PROCS: &[&str] = &[
         "antlane-service.exe",
         "antlane.exe",
+        "mihomo.exe",
         "agentwall-service.exe",
         "agentwall.exe",
         "svchost.exe",
@@ -756,7 +917,11 @@ fn validate_rule_target(mode: MatchMode, norm_pattern: &str) -> Result<()> {
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or(norm_pattern);
+    let matches_custom_mihomo = extra_protected_exe
+        .map(|p| crate::wfp::normalize_win_path(p) == crate::wfp::normalize_win_path(target_path))
+        .unwrap_or(false);
     if PROTECTED_PROCS.contains(&file_name)
+        || matches_custom_mihomo
         || (!matches!(mode, MatchMode::ProcessName) && crate::wfp::is_protected_executable(target_path))
     {
         return Err(anyhow!(
@@ -1117,22 +1282,29 @@ mod tests {
 
     #[test]
     fn validate_rule_target_rejects_self_and_system_dirs() {
-        assert!(validate_rule_target(MatchMode::ProcessName, "antlane-service.exe").is_err());
-        assert!(validate_rule_target(MatchMode::ProcessName, "antlane.exe").is_err());
-        assert!(validate_rule_target(MatchMode::ExecutablePath, "foo.exe").is_err());
-        assert!(validate_rule_target(MatchMode::ExecutablePath, "c:foo.exe").is_err());
-        assert!(validate_rule_target(MatchMode::ExecutablePath, r"c:\apps\..\antlane.exe").is_err());
-        assert!(validate_rule_target(MatchMode::ExecutablePath, r"d:\apps\cursor\cursor.exe").is_ok());
-        assert!(validate_rule_target(MatchMode::DirectoryPrefix, "c:\\windows\\system32\\").is_err());
-        assert!(validate_rule_target(MatchMode::DirectoryPrefix, "d:\\").is_err());
-        assert!(validate_rule_target(MatchMode::DirectoryPrefix, ".").is_err());
-        assert!(validate_rule_target(MatchMode::DirectoryPrefix, r"relative\dir\").is_err());
-        assert!(validate_rule_target(MatchMode::DirectoryPrefix, r"c:foo\").is_err());
-        assert!(validate_rule_target(MatchMode::DirectoryPrefix, r"\\?\c:\").is_err());
-        assert!(validate_rule_target(MatchMode::DirectoryPrefix, r"c:\apps\..\windows\system32\").is_err());
-        assert!(validate_rule_target(MatchMode::DirectoryPrefix, "c:\\users\\alice\\desktop\\").is_err());
-        assert!(validate_rule_target(MatchMode::DirectoryPrefix, "d:\\apps\\cursor\\").is_ok());
-        assert!(validate_rule_target(MatchMode::ProcessName, "curl.exe").is_ok());
+        assert!(validate_rule_target(MatchMode::ProcessName, "antlane-service.exe", None).is_err());
+        assert!(validate_rule_target(MatchMode::ProcessName, "antlane.exe", None).is_err());
+        assert!(validate_rule_target(MatchMode::ProcessName, "mihomo.exe", None).is_err());
+        assert!(validate_rule_target(
+            MatchMode::ExecutablePath,
+            r"d:\tools\custom-core.exe",
+            Some(Path::new(r"D:\Tools\custom-core.exe"))
+        )
+        .is_err());
+        assert!(validate_rule_target(MatchMode::ExecutablePath, "foo.exe", None).is_err());
+        assert!(validate_rule_target(MatchMode::ExecutablePath, "c:foo.exe", None).is_err());
+        assert!(validate_rule_target(MatchMode::ExecutablePath, r"c:\apps\..\antlane.exe", None).is_err());
+        assert!(validate_rule_target(MatchMode::ExecutablePath, r"d:\apps\cursor\cursor.exe", None).is_ok());
+        assert!(validate_rule_target(MatchMode::DirectoryPrefix, "c:\\windows\\system32\\", None).is_err());
+        assert!(validate_rule_target(MatchMode::DirectoryPrefix, "d:\\", None).is_err());
+        assert!(validate_rule_target(MatchMode::DirectoryPrefix, ".", None).is_err());
+        assert!(validate_rule_target(MatchMode::DirectoryPrefix, r"relative\dir\", None).is_err());
+        assert!(validate_rule_target(MatchMode::DirectoryPrefix, r"c:foo\", None).is_err());
+        assert!(validate_rule_target(MatchMode::DirectoryPrefix, r"\\?\c:\", None).is_err());
+        assert!(validate_rule_target(MatchMode::DirectoryPrefix, r"c:\apps\..\windows\system32\", None).is_err());
+        assert!(validate_rule_target(MatchMode::DirectoryPrefix, "c:\\users\\alice\\desktop\\", None).is_err());
+        assert!(validate_rule_target(MatchMode::DirectoryPrefix, "d:\\apps\\cursor\\", None).is_ok());
+        assert!(validate_rule_target(MatchMode::ProcessName, "curl.exe", None).is_ok());
     }
 
     #[test]
@@ -1149,7 +1321,7 @@ mod tests {
             kill_switch: true,
             action: RuleAction::Proxy { proxy_id },
         });
-        assert!(!config_needs_wfp(&cfg));
+        assert!(!config_needs_wfp(&cfg, None));
 
         let dir = std::env::temp_dir().join(format!("antlane_needs_wfp_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1167,7 +1339,8 @@ mod tests {
             kill_switch: true,
             action: RuleAction::Proxy { proxy_id },
         });
-        assert!(config_needs_wfp(&cfg));
+        assert!(config_needs_wfp(&cfg, None));
+        assert!(!config_needs_wfp(&cfg, Some(&exe)));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1272,5 +1445,29 @@ mod tests {
             assert!(is_program_data_path(&inside));
             assert!(!is_program_data_path(&sibling));
         }
+    }
+
+    #[test]
+    fn builtin_mihomo_rule_keeps_v01_app_config_schema_compatible() {
+        let mut cfg = AppConfig::default();
+        cfg.rules.push(AppRule {
+            id: Uuid::new_v4(),
+            name: "Cursor".into(),
+            enabled: true,
+            match_mode: MatchMode::ExecutablePath,
+            pattern: r"d:\apps\cursor\cursor.exe".into(),
+            include_children: true,
+            kill_switch: true,
+            action: RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+        });
+        assert!(config_references_builtin_mihomo(&cfg));
+        let json = serde_json::to_string(&cfg).unwrap();
+        let parsed: AppConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, cfg);
+        assert!(crate::wfp::is_protected_executable(Path::new(
+            r"C:\Program Files\Antlane\mihomo.exe"
+        )));
     }
 }

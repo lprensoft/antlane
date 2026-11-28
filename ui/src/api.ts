@@ -5,6 +5,7 @@ import type {
   ConnectionEvent,
   EngineStatus,
   Locale,
+  MihomoConfig,
   ProxyHealthStatus,
   ProxyServerConfig,
   ResolvedTheme,
@@ -31,6 +32,14 @@ export const api = {
   emergencyUnlock: () => invoke<void>("emergency_unlock"),
   pickExecutable: () => invoke<string | null>("pick_executable"),
   pickDirectory: () => invoke<string | null>("pick_directory"),
+  saveMihomoConfig: (config: MihomoConfig) =>
+    invoke<void>("save_mihomo_config", { config }),
+  pickAndImportMihomoYaml: () =>
+    invoke<string | null>("pick_and_import_mihomo_yaml"),
+  pickAndSetCustomMihomoBinary: () =>
+    invoke<string | null>("pick_and_set_custom_mihomo_binary"),
+  reloadMihomo: () => invoke<void>("reload_mihomo"),
+  getMihomoLogs: (limit = 100) => invoke<string[]>("get_mihomo_logs", { limit }),
   getExeIcon: (path: string) => invoke<string | null>("get_exe_icon", { path }),
   listRunningProcesses: () =>
     invoke<RunningProcessInfo[]>("list_running_processes"),

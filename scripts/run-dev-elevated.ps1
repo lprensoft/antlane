@@ -30,6 +30,14 @@ $WdSrc = Join-Path $RootDir "runtime\windivert\x64"
 Copy-Item (Join-Path $WdSrc "WinDivert.dll") -Destination $TargetDir -Force
 Copy-Item (Join-Path $WdSrc "WinDivert64.sys") -Destination $TargetDir -Force
 
+$MihomoSrc = Join-Path $RootDir "runtime\mihomo\x64"
+if (Test-Path (Join-Path $MihomoSrc "mihomo.exe")) {
+    Copy-Item (Join-Path $MihomoSrc "mihomo.exe") -Destination $TargetDir -Force
+}
+if (Test-Path (Join-Path $MihomoSrc "geoip.metadb")) {
+    Copy-Item (Join-Path $MihomoSrc "geoip.metadb") -Destination $TargetDir -Force
+}
+
 $Arg = if ($InstallService) { "install-service" } else { "daemon" }
 Start-Process -FilePath $ServiceExe -ArgumentList $Arg -Verb RunAs -WorkingDirectory $TargetDir
 

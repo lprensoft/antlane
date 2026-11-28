@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 > **Format Convention / 格式约定**：严格遵循 Keep a Changelog 1.1.0 规范与项目约定（见 `AGENTS.md`）。每个版本章节（`## [version] - YYYY-MM-DD`）均采用「中文在上（`### 中文说明`）、英文在下（`### English`）」的独立分栏排版，避免行内中英混编；版本内仅按顺序使用标准分类 `新增 / 变更 / 弃用 / 移除 / 修复 / 安全`（对应 `Added / Changed / Deprecated / Removed / Fixed / Security`），且禁止使用 `## [` 级标题，以便 GitHub Release 工作流自动提取完整双语发布说明。
 
+## [Unreleased]
+
+### 中文说明
+
+#### 新增
+
+- **内置 mihomo 内核托管与底层安全打通（阶段一）**：在后台服务 `antlane-service` 中集成 `mihomo.exe` Sidecar 生命周期托管（绑定 Windows Job Object 防止僵尸进程残留、崩溃退避自重启），通过 `127.0.0.1` 随机空闲端口与高熵 `secret` 提供受控管理通道。
+- **防死锁自豁免与内核联动**：将内置及自定义 `mihomo.exe` 纳入 WinDivert 拦截豁免、WFP 自豁免放行与受保护进程列表；内核状态与 WFP 网络锁实时联动，异常离线时维持 Fail-Closed 阻断保护。
+- **本地 YAML 导入与基础内核设置**：在「设置」中新增内置 mihomo 启停、运行模式切换（`Rule` / `Global` / `Direct`）、本地 YAML 配置导入与校验（强制关闭 `tun` 并注入内部认证 SOCKS5 监听）、自定义内核路径、可选固定 Mixed 端口及运行日志查看；「应用规则」支持直接选择内置 mihomo 作为上游通道并保留与现有外部代理的兼容。
+- **内置打包与校验脚本**：新增 `scripts/fetch-mihomo.ps1` 自动拉取并校验 `mihomo.exe` 与 `geoip.metadb`，并同步接入 CI 构建、Release 打包及自动更新白名单。
+
+---
+
+### English
+
+#### Added
+
+- **Built-in mihomo Sidecar Supervision & Security Loop (Stage 1)**: Integrated `mihomo.exe` process supervision into `antlane-service` using a Windows Job Object (`KILL_ON_JOB_CLOSE`), crash backoff recovery, and a loopback-only controller protected by an ephemeral port and high-entropy bearer secret.
+- **Anti-Deadlock Exemptions & Fail-Closed Integration**: Exempted bundled and custom `mihomo.exe` binaries from WinDivert interception and WFP Kill Switch blocking, while keeping controlled apps Fail-Closed whenever the sidecar is stopped or unhealthy.
+- **Local YAML Import & Core Settings**: Added built-in mihomo controls in **Settings** (enable/disable, `Rule` / `Global` / `Direct` mode, local YAML import with `mihomo -t` validation and forced `tun.enable: false`, custom `mihomo.exe` path, optional fixed local Mixed port, and core log viewer), and allowed **App Rules** to route directly through the built-in mihomo core alongside existing external proxies.
+- **Packaging & Checksum Scripts**: Added `scripts/fetch-mihomo.ps1` to download and SHA-256 verify `mihomo.exe` and `geoip.metadb`, integrated into CI, Release packaging, and the auto-updater allowlist.
+
 ## [0.1.0] - 2026-11-28
 
 ### 中文说明

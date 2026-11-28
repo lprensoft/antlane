@@ -32,23 +32,26 @@ import {
 } from "./components/Icons";
 import { useI18n, type TranslationKey } from "./i18n";
 import { useTheme } from "./theme";
-import type {
-  AppRule,
-  BackendStartupStatus,
-  ConnectionEvent,
-  EngineStatus,
-  Locale,
-  MatchMode,
-  ProxyHealthStatus,
-  ProxyProtocol,
-  ProxyServerConfig,
-  ReleaseNoteEntry,
-  RuleAction,
-  RunningProcessInfo,
-  ThemeMode,
-  UpdateCheckResult,
-  UpdateProgressEvent,
-  WindowsServiceState,
+import {
+  BUILTIN_MIHOMO_PROXY_ID,
+  type AppRule,
+  type BackendStartupStatus,
+  type ConnectionEvent,
+  type EngineStatus,
+  type Locale,
+  type MatchMode,
+  type MihomoConfig,
+  type MihomoMode,
+  type ProxyHealthStatus,
+  type ProxyProtocol,
+  type ProxyServerConfig,
+  type ReleaseNoteEntry,
+  type RuleAction,
+  type RunningProcessInfo,
+  type ThemeMode,
+  type UpdateCheckResult,
+  type UpdateProgressEvent,
+  type WindowsServiceState,
 } from "./types";
 
 const UPDATE_PRERELEASE_STORAGE_KEY = "antlane.update_prerelease";
@@ -323,6 +326,13 @@ export default function App() {
   const [pendingRuleOps, setPendingRuleOps] = useState<Record<string, boolean>>({});
   const [showWfpDetails, setShowWfpDetails] = useState(false);
 
+  // Built-in mihomo UI state
+  const mihomoPortDirtyRef = useRef(false);
+  const [mihomoMixedPortInput, setMihomoMixedPortInput] = useState("7897");
+  const [mihomoPending, setMihomoPending] = useState(false);
+  const [showMihomoLogs, setShowMihomoLogs] = useState(false);
+  const [mihomoLogs, setMihomoLogs] = useState<string[]>([]);
+
   // Process picker modal state
   const [showProcessPicker, setShowProcessPicker] = useState(false);
   const [processList, setProcessList] = useState<RunningProcessInfo[]>([]);
@@ -407,11 +417,21 @@ export default function App() {
           : { seq: prev?.seq ?? 0, phase: "running", message: null },
       );
       setSelectedProxyId((prev) => {
-        if (prev && s.config.proxies.some((p) => p.id === prev)) {
+        if (
+          prev === BUILTIN_MIHOMO_PROXY_ID ||
+          (prev && s.config.proxies.some((p) => p.id === prev))
+        ) {
           return prev;
         }
-        return s.config.default_proxy_id || s.config.proxies[0]?.id || "";
+        return (
+          s.config.default_proxy_id ||
+          s.config.proxies[0]?.id ||
+          BUILTIN_MIHOMO_PROXY_ID
+        );
       });
+      if (!mihomoPortDirtyRef.current && s.mihomo?.config.mixed_port) {
+        setMihomoMixedPortInput(String(s.mihomo.config.mixed_port));
+      }
     } catch {
       if (seq !== statusReqSeqRef.current) {
         return;
@@ -793,6 +813,96 @@ export default function App() {
     }
   };
 
+  const currentMihomoConfig = (): MihomoConfig =>
+    status?.mihomo?.config ?? {
+      enabled: false,
+      custom_binary_path: null,
+      mode: "rule",
+      mixed_port_enabled: false,
+      mixed_port: 7897,
+      active_profile_name: null,
+    };
+
+  const saveMihomoConfigPatch = async (patch: Partial<MihomoConfig>) => {
+    if (mihomoPending) return;
+    setErrorMsg(null);
+    setMihomoPending(true);
+    try {
+      await api.saveMihomoConfig({
+        ...currentMihomoConfig(),
+        ...patch,
+      });
+      await refreshStatus(true);
+    } catch (e) {
+      setErrorMsg(String(e));
+    } finally {
+      setMihomoPending(false);
+    }
+  };
+
+  const handleImportMihomoYaml = async () => {
+    setErrorMsg(null);
+    setMihomoPending(true);
+    try {
+      const imported = await api.pickAndImportMihomoYaml();
+      if (imported) {
+        await refreshStatus(true);
+      }
+    } catch (e) {
+      setErrorMsg(String(e));
+    } finally {
+      setMihomoPending(false);
+    }
+  };
+
+  const handlePickCustomMihomoBinary = async () => {
+    setErrorMsg(null);
+    setMihomoPending(true);
+    try {
+      const chosen = await api.pickAndSetCustomMihomoBinary();
+      if (chosen) {
+        await refreshStatus(true);
+      }
+    } catch (e) {
+      setErrorMsg(String(e));
+    } finally {
+      setMihomoPending(false);
+    }
+  };
+
+  const handleApplyMihomoMixedPort = async () => {
+    const parsed = Number(mihomoMixedPortInput.trim());
+    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535) {
+      setErrorMsg(t("settings.mihomoErrInvalidMixedPort"));
+      return;
+    }
+    mihomoPortDirtyRef.current = false;
+    await saveMihomoConfigPatch({ mixed_port: parsed });
+  };
+
+  const handleReloadMihomo = async () => {
+    if (mihomoPending) return;
+    setErrorMsg(null);
+    setMihomoPending(true);
+    try {
+      await api.reloadMihomo();
+      await refreshStatus(true);
+    } catch (e) {
+      setErrorMsg(String(e));
+    } finally {
+      setMihomoPending(false);
+    }
+  };
+
+  const handleRefreshMihomoLogs = async () => {
+    try {
+      const lines = await api.getMihomoLogs(100);
+      setMihomoLogs(lines);
+    } catch (e) {
+      setErrorMsg(String(e));
+    }
+  };
+
   const handlePickExe = async () => {
     const path = await api.pickExecutable();
     if (path) {
@@ -872,11 +982,10 @@ export default function App() {
     }
     let action: RuleAction;
     if (actionType === "proxy") {
-      const pid = selectedProxyId || status?.config.proxies[0]?.id;
-      if (!pid) {
-        setErrorMsg(t("rules.errNeedProxy"));
-        return;
-      }
+      const pid =
+        selectedProxyId ||
+        status?.config.proxies[0]?.id ||
+        BUILTIN_MIHOMO_PROXY_ID;
       action = { type: "proxy", proxy_id: pid };
     } else if (actionType === "direct") {
       action = { type: "direct" };
@@ -1530,12 +1639,20 @@ export default function App() {
                       <div className="field">
                         <label>{t("rules.upstreamProxyLabel")}</label>
                         <select
-                          value={selectedProxyId}
+                          value={selectedProxyId || BUILTIN_MIHOMO_PROXY_ID}
                           onChange={(e) => setSelectedProxyId(e.target.value)}
                         >
-                          {proxies.length === 0 && (
-                            <option value="">{t("rules.noProxyOption")}</option>
-                          )}
+                          <option value={BUILTIN_MIHOMO_PROXY_ID}>
+                            {t("rules.builtinMihomoName")} (
+                            {status?.mihomo?.running
+                              ? t("settings.mihomoStatusRunning")
+                              : !status?.mihomo?.binary_exists
+                                ? t("settings.mihomoStatusMissing")
+                                : status?.mihomo?.enabled
+                                  ? t("settings.mihomoStatusStopped")
+                                  : t("settings.mihomoStatusDisabled")}
+                            )
+                          </option>
                           {proxies.map((p) => (
                             <option key={p.id} value={p.id}>
                               {p.name} ({p.protocol.toUpperCase()} {p.host}:{p.port})
@@ -1655,8 +1772,10 @@ export default function App() {
                                 : t("rules.actionDirectShort");
                           const proxyLabel =
                             r.action.type === "proxy"
-                              ? (proxiesMap.get(r.action.proxy_id)?.name ??
-                                t("rules.unknownProxy"))
+                              ? r.action.proxy_id === BUILTIN_MIHOMO_PROXY_ID
+                                ? t("rules.builtinMihomoName")
+                                : (proxiesMap.get(r.action.proxy_id)?.name ??
+                                  t("rules.unknownProxy"))
                               : "—";
 
                           const killSwitchChecked =
@@ -2495,6 +2614,255 @@ export default function App() {
                     </button>
                   }
                 />
+              </SettingGroup>
+
+              <SettingGroup title={t("settings.mihomoGroup")}>
+                <SettingRow
+                  icon={<ServerIcon />}
+                  iconTone={
+                    status?.mihomo?.running
+                      ? "accent"
+                      : status?.mihomo?.last_error
+                        ? "danger"
+                        : "neutral"
+                  }
+                  title={
+                    <>
+                      <span>{t("settings.mihomoEnableTitle")}</span>
+                      {status?.mihomo && (
+                        <span
+                          className={`badge ${
+                            status.mihomo.running
+                              ? "ok"
+                              : !status.mihomo.binary_exists
+                                ? "err"
+                                : "neutral"
+                          }`}
+                        >
+                          {status.mihomo.running
+                            ? `${t("settings.mihomoStatusRunning")}${
+                                status.mihomo.version ? ` · ${status.mihomo.version}` : ""
+                              }`
+                            : !status.mihomo.binary_exists
+                              ? t("settings.mihomoStatusMissing")
+                              : t("settings.mihomoStatusStopped")}
+                        </span>
+                      )}
+                    </>
+                  }
+                  description={
+                    <>
+                      <div>{t("settings.mihomoEnableDesc")}</div>
+                      {status?.mihomo?.last_error && (
+                        <div className="setting-hint-warn selectable mono">
+                          {status.mihomo.last_error}
+                        </div>
+                      )}
+                    </>
+                  }
+                  control={
+                    <>
+                      {status?.mihomo?.enabled && (
+                        <button
+                          type="button"
+                          className="btn is-sm"
+                          disabled={serviceOffline || mihomoPending}
+                          onClick={() => void handleReloadMihomo()}
+                        >
+                          <RefreshIcon />
+                          <span>{t("settings.mihomoReloadBtn")}</span>
+                        </button>
+                      )}
+                      <ToggleSwitch
+                        checked={Boolean(status?.mihomo?.enabled)}
+                        disabled={serviceOffline || !status || mihomoPending}
+                        onChange={(next) => void saveMihomoConfigPatch({ enabled: next })}
+                        ariaLabel={t("settings.mihomoEnableAria")}
+                      />
+                    </>
+                  }
+                />
+                <SettingRow
+                  icon={<RulesIcon />}
+                  iconTone="info"
+                  title={t("settings.mihomoModeTitle")}
+                  description={t("settings.mihomoModeDesc")}
+                  control={
+                    <div className="select-wrap">
+                      <select
+                        className="select-control"
+                        aria-label={t("settings.mihomoModeAria")}
+                        disabled={serviceOffline || !status || mihomoPending}
+                        value={status?.mihomo?.config.mode ?? "rule"}
+                        onChange={(e) =>
+                          void saveMihomoConfigPatch({
+                            mode: e.target.value as MihomoMode,
+                          })
+                        }
+                      >
+                        <option value="rule">{t("settings.mihomoModeRule")}</option>
+                        <option value="global">{t("settings.mihomoModeGlobal")}</option>
+                        <option value="direct">{t("settings.mihomoModeDirect")}</option>
+                      </select>
+                      <span className="select-chevron">
+                        <ChevronDownIcon />
+                      </span>
+                    </div>
+                  }
+                />
+                <SettingRow
+                  icon={<FileIcon />}
+                  iconTone={status?.mihomo?.has_profile ? "accent" : "neutral"}
+                  title={t("settings.mihomoProfileTitle")}
+                  description={
+                    status?.mihomo?.active_profile_name
+                      ? t("settings.mihomoProfileActive", {
+                          name: status.mihomo.active_profile_name,
+                        })
+                      : t("settings.mihomoProfileNone")
+                  }
+                  control={
+                    <button
+                      type="button"
+                      className="btn is-sm"
+                      disabled={serviceOffline || mihomoPending}
+                      onClick={() => void handleImportMihomoYaml()}
+                    >
+                      <span>{t("settings.mihomoImportYamlBtn")}</span>
+                    </button>
+                  }
+                />
+                <SettingRow
+                  icon={<CpuIcon />}
+                  iconTone={status?.mihomo?.binary_exists ? "info" : "warn"}
+                  title={t("settings.mihomoBinaryTitle")}
+                  description={
+                    <span className="mono selectable">
+                      {status?.mihomo?.config.custom_binary_path
+                        ? t("settings.mihomoBinaryCustom", {
+                            path: status.mihomo.config.custom_binary_path,
+                          })
+                        : t("settings.mihomoBinaryBundled", {
+                            path: status?.mihomo?.binary_path ?? "mihomo.exe",
+                          })}
+                    </span>
+                  }
+                  control={
+                    <>
+                      {status?.mihomo?.config.custom_binary_path && (
+                        <button
+                          type="button"
+                          className="btn is-sm"
+                          disabled={serviceOffline || mihomoPending}
+                          onClick={() =>
+                            void saveMihomoConfigPatch({ custom_binary_path: null })
+                          }
+                        >
+                          <span>{t("settings.mihomoResetBinaryBtn")}</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="btn is-sm"
+                        disabled={serviceOffline || mihomoPending}
+                        onClick={() => void handlePickCustomMihomoBinary()}
+                      >
+                        <span>{t("settings.mihomoPickBinaryBtn")}</span>
+                      </button>
+                    </>
+                  }
+                />
+                <SettingRow
+                  icon={<GlobeIcon />}
+                  iconTone={status?.mihomo?.config.mixed_port_enabled ? "accent" : "neutral"}
+                  title={t("settings.mihomoMixedTitle")}
+                  description={t("settings.mihomoMixedDesc")}
+                  control={
+                    <div className="mihomo-mixed-controls">
+                      <input
+                        type="number"
+                        min={1}
+                        max={65535}
+                        className="input mono mihomo-port-input"
+                        disabled={serviceOffline || mihomoPending}
+                        value={mihomoMixedPortInput}
+                        onChange={(e) => {
+                          mihomoPortDirtyRef.current = true;
+                          setMihomoMixedPortInput(e.target.value);
+                        }}
+                      />
+                      <button
+                        type="button"
+                        className="btn is-sm"
+                        disabled={serviceOffline || mihomoPending}
+                        onClick={() => void handleApplyMihomoMixedPort()}
+                      >
+                        <span>{t("settings.mihomoMixedSaveBtn")}</span>
+                      </button>
+                      <ToggleSwitch
+                        checked={Boolean(status?.mihomo?.config.mixed_port_enabled)}
+                        disabled={serviceOffline || !status || mihomoPending}
+                        onChange={(next) => {
+                          const parsed = Number(mihomoMixedPortInput.trim());
+                          const port =
+                            Number.isInteger(parsed) && parsed >= 1 && parsed <= 65535
+                              ? parsed
+                              : 7897;
+                          mihomoPortDirtyRef.current = false;
+                          void saveMihomoConfigPatch({
+                            mixed_port_enabled: next,
+                            mixed_port: port,
+                          });
+                        }}
+                        ariaLabel={t("settings.mihomoMixedAria")}
+                      />
+                    </div>
+                  }
+                />
+                <SettingRow
+                  icon={<ActivityIcon />}
+                  iconTone="neutral"
+                  title={t("settings.mihomoLogsTitle")}
+                  description={t("settings.mihomoLogsDesc")}
+                  control={
+                    <>
+                      {showMihomoLogs && (
+                        <button
+                          type="button"
+                          className="btn is-sm"
+                          disabled={serviceOffline}
+                          onClick={() => void handleRefreshMihomoLogs()}
+                        >
+                          <RefreshIcon />
+                          <span>{t("settings.mihomoLogsRefresh")}</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="btn is-sm"
+                        disabled={serviceOffline}
+                        onClick={() => {
+                          const next = !showMihomoLogs;
+                          setShowMihomoLogs(next);
+                          if (next) {
+                            void handleRefreshMihomoLogs();
+                          }
+                        }}
+                      >
+                        {showMihomoLogs
+                          ? t("settings.mihomoLogsHide")
+                          : t("settings.mihomoLogsShow")}
+                      </button>
+                    </>
+                  }
+                />
+                {showMihomoLogs && (
+                  <div className="mihomo-log-box mono selectable">
+                    {mihomoLogs.length === 0
+                      ? t("settings.mihomoLogsEmpty")
+                      : mihomoLogs.join("\n")}
+                  </div>
+                )}
               </SettingGroup>
 
               <SettingGroup title={t("settings.diagGroup")}>

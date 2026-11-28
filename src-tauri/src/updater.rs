@@ -31,6 +31,8 @@ const ALLOWED_STAGE_FILES: &[&str] = &[
     "antlane-service.exe",
     "WinDivert.dll",
     "WinDivert64.sys",
+    "mihomo.exe",
+    "geoip.metadb",
     "LICENSE",
     "README.md",
     "README.zh-TW.md",
@@ -42,6 +44,8 @@ const MANDATORY_HASH_BINARIES: &[&str] = &[
     "antlane-service.exe",
     "WinDivert.dll",
     "WinDivert64.sys",
+    "mihomo.exe",
+    "geoip.metadb",
 ];
 
 #[derive(Debug, Clone, Serialize)]

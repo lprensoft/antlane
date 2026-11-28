@@ -247,6 +247,14 @@ pub(crate) fn run_elevated_service_action_and_wait(
     locale: AppLocale,
     timeout: Duration,
 ) -> Result<(), String> {
+    run_elevated_service_args_and_wait(action.as_arg(), locale, timeout)
+}
+
+pub(crate) fn run_elevated_service_args_and_wait(
+    args: &str,
+    locale: AppLocale,
+    timeout: Duration,
+) -> Result<(), String> {
     let exe = find_service_exe(locale)?;
     let dir = exe
         .parent()
@@ -260,8 +268,7 @@ pub(crate) fn run_elevated_service_action_and_wait(
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
-    let params: Vec<u16> = action
-        .as_arg()
+    let params: Vec<u16> = args
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
