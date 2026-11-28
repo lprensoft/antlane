@@ -284,6 +284,17 @@ pub fn redact_url_for_display(raw: &str) -> String {
 }
 
 fn is_safe_origin_only_url(token: &str) -> bool {
+    let Some((_, after_scheme)) = token.split_once("://") else {
+        return false;
+    };
+    if after_scheme.contains(['?', '#', '@', '\\']) {
+        return false;
+    }
+    let host_port = after_scheme.strip_suffix('/').unwrap_or(after_scheme);
+    if host_port.is_empty() || host_port.contains('/') {
+        return false;
+    }
+
     let Ok(u) = reqwest::Url::parse(token) else {
         return false;
     };
@@ -293,6 +304,25 @@ fn is_safe_origin_only_url(token: &str) -> bool {
         && u.query().is_none()
         && u.fragment().is_none()
         && (u.path().is_empty() || u.path() == "/")
+}
+
+fn contains_standalone_credential_pattern(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    const CRED_MARKERS: &[&str] = &[
+        "token=",
+        "secret=",
+        "password=",
+        "passwd=",
+        "apikey=",
+        "api_key=",
+        "access_token=",
+        "auth=",
+        "authorization:",
+        "bearer ",
+        "password:",
+        "secret:",
+    ];
+    CRED_MARKERS.iter().any(|marker| lower.contains(marker))
 }
 
 fn generic_redacted_error_message(known_url: Option<&str>) -> String {
@@ -343,6 +373,10 @@ pub fn sanitize_error_message_urls(msg: &str, known_url: Option<&str>) -> String
             return generic_redacted_error_message(known_url);
         }
         cursor = abs_start + word_len;
+    }
+
+    if contains_standalone_credential_pattern(msg) {
+        return generic_redacted_error_message(known_url);
     }
 
     msg.to_string()
@@ -855,6 +889,28 @@ mod tests {
         let sanitized_paren = sanitize_error_message_urls(paren_err, Some(secret_url));
         assert!(!sanitized_paren.contains("PAREN_SECRET"));
         assert!(!sanitized_paren.contains("token="));
+
+        // Dot-segment path normalization must NOT mask sensitive raw path segments
+        for dot_err in [
+            "下载订阅失败: https://sub.example.com/my-secret-path/..",
+            "下载订阅失败: https://sub.example.com/my-secret-path/../",
+        ] {
+            let sanitized_dot = sanitize_error_message_urls(dot_err, Some(secret_url));
+            assert!(!sanitized_dot.contains("my-secret-path"));
+            assert!(sanitized_dot.contains("已隐藏可能包含敏感链接的历史错误详情"));
+        }
+
+        // Standalone credentials after origin-only URL or inside mihomo -t stderr must be stripped
+        let origin_plus_tok =
+            "下载订阅失败 (https://sub.example.com): upstream rejected token=DIAG_SECRET_123";
+        let sanitized_origin_tok = sanitize_error_message_urls(origin_plus_tok, Some(secret_url));
+        assert!(!sanitized_origin_tok.contains("DIAG_SECRET_123"));
+        assert!(!sanitized_origin_tok.contains("token="));
+
+        let stderr_cred = "mihomo -t 校验失败: proxy line invalid password: MY_YAML_PASSWORD";
+        let sanitized_stderr_cred = sanitize_error_message_urls(stderr_cred, Some(secret_url));
+        assert!(!sanitized_stderr_cred.contains("MY_YAML_PASSWORD"));
+        assert!(!sanitized_stderr_cred.contains("password:"));
 
         // Corrupt profiles.json must fail closed with Err instead of silent empty registry
         fs::write(registry_path(&dir), "{broken json").unwrap();
