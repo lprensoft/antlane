@@ -283,167 +283,69 @@ pub fn redact_url_for_display(raw: &str) -> String {
     }
 }
 
-fn should_redact_parsed_url(u: &reqwest::Url) -> bool {
-    !u.username().is_empty()
-        || u.password().is_some()
-        || u.query().is_some()
-        || u.fragment().is_some()
-        || (!u.path().is_empty() && u.path() != "/")
+fn is_safe_origin_only_url(token: &str) -> bool {
+    let Ok(u) = reqwest::Url::parse(token) else {
+        return false;
+    };
+    matches!(u.scheme(), "http" | "https")
+        && u.username().is_empty()
+        && u.password().is_none()
+        && u.query().is_none()
+        && u.fragment().is_none()
+        && (u.path().is_empty() || u.path() == "/")
 }
 
 fn generic_redacted_error_message(known_url: Option<&str>) -> String {
     match known_url.map(str::trim).filter(|s| !s.is_empty()) {
         Some(u) => format!(
-            "订阅请求失败 ({})（已隐藏可能包含敏感链接的历史错误详情，请重新刷新）",
+            "订阅请求失败 ({}): 已隐藏可能包含敏感链接的历史错误详情，请重新刷新",
             redact_url_for_log(u)
         ),
-        None => "订阅请求失败（已隐藏可能包含敏感链接的历史错误详情，请重新刷新）".to_string(),
+        None => "订阅请求失败: 已隐藏可能包含敏感链接的历史错误详情，请重新刷新".to_string(),
     }
 }
 
-fn scan_http_token_end(url_slice: &str) -> Option<usize> {
-    let scheme_len = if url_slice.len() >= 8 && url_slice[..8].eq_ignore_ascii_case("https://") {
-        8
-    } else if url_slice.len() >= 7 && url_slice[..7].eq_ignore_ascii_case("http://") {
-        7
-    } else {
-        return None;
-    };
-
-    let mut in_authority = true;
-    let mut in_ipv6_bracket = false;
-    let mut end = url_slice.len();
-
-    for (rel_idx, ch) in url_slice[scheme_len..].char_indices() {
-        let idx = scheme_len + rel_idx;
-        if ch.is_whitespace()
-            || matches!(
-                ch,
-                ')' | '}' | '"' | '\'' | ',' | ';' | '>' | '<' | '）' | '，' | '；'
-            )
+fn find_next_http_scheme_offset(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    for i in 0..bytes.len() {
+        if !s.is_char_boundary(i) {
+            continue;
+        }
+        let tail = &bytes[i..];
+        if (tail.len() >= 8 && tail[..8].eq_ignore_ascii_case(b"https://"))
+            || (tail.len() >= 7 && tail[..7].eq_ignore_ascii_case(b"http://"))
         {
-            end = idx;
-            break;
-        }
-        if in_authority {
-            if ch == '[' {
-                if in_ipv6_bracket {
-                    return None;
-                }
-                in_ipv6_bracket = true;
-                continue;
-            }
-            if ch == ']' {
-                if in_ipv6_bracket {
-                    in_ipv6_bracket = false;
-                    continue;
-                }
-                end = idx;
-                break;
-            }
-            if matches!(ch, '/' | '?' | '#') {
-                if in_ipv6_bracket {
-                    return None;
-                }
-                in_authority = false;
-            }
-        } else if ch == ']' {
-            end = idx;
-            break;
+            return Some(i);
         }
     }
-
-    if in_ipv6_bracket {
-        return None;
-    }
-
-    while end > scheme_len {
-        let trimmed_tail = &url_slice[..end];
-        if trimmed_tail.ends_with('.') || trimmed_tail.ends_with(':') {
-            end -= 1;
-        } else {
-            break;
-        }
-    }
-    Some(end)
-}
-
-fn has_suspicious_secret_leftover(sanitized: &str) -> bool {
-    let lower = sanitized.to_ascii_lowercase();
-    const SECRET_PARAMS: &[&str] = &[
-        "token=",
-        "secret=",
-        "password=",
-        "passwd=",
-        "apikey=",
-        "api_key=",
-        "access_token=",
-    ];
-    if SECRET_PARAMS.iter().any(|needle| lower.contains(needle)) {
-        return true;
-    }
-    let mut search_from = 0usize;
-    while let Some(pos) = sanitized[search_from..].find("/********") {
-        let after_idx = search_from + pos + "/********".len();
-        if let Some(next_ch) = sanitized[after_idx..].chars().next() {
-            if matches!(next_ch, '?' | '&' | '=' | ']' | ':') {
-                return true;
-            }
-        }
-        search_from = after_idx;
-    }
-    false
+    None
 }
 
 pub fn sanitize_error_message_urls(msg: &str, known_url: Option<&str>) -> String {
-    let mut out = msg.to_string();
     if let Some(raw_known) = known_url.map(str::trim).filter(|s| !s.is_empty()) {
-        let masked_known = redact_url_for_display(raw_known);
-        if out.contains(raw_known) {
-            out = out.replace(raw_known, &masked_known);
+        if !is_safe_origin_only_url(raw_known) && msg.contains(raw_known) {
+            return generic_redacted_error_message(known_url);
         }
     }
 
-    let mut result = String::with_capacity(out.len());
     let mut cursor = 0usize;
-    while cursor < out.len() {
-        let rest = &out[cursor..];
-        let rest_lower = rest.to_ascii_lowercase();
-        let next_http = rest_lower.find("http://");
-        let next_https = rest_lower.find("https://");
-        let rel_start = match (next_http, next_https) {
-            (Some(a), Some(b)) => a.min(b),
-            (Some(a), None) => a,
-            (None, Some(b)) => b,
-            (None, None) => {
-                result.push_str(rest);
-                break;
-            }
+    while cursor < msg.len() {
+        let rest = &msg[cursor..];
+        let Some(rel_start) = find_next_http_scheme_offset(rest) else {
+            break;
         };
         let abs_start = cursor + rel_start;
-        result.push_str(&out[cursor..abs_start]);
-
-        let url_slice = &out[abs_start..];
-        let Some(rel_end) = scan_http_token_end(url_slice) else {
+        let tail = &msg[abs_start..];
+        let word_len = tail.find(char::is_whitespace).unwrap_or(tail.len());
+        let raw_word = &tail[..word_len];
+        let candidate = raw_word.trim_end_matches([')', '）', ':', '：', '.']);
+        if !is_safe_origin_only_url(candidate) {
             return generic_redacted_error_message(known_url);
-        };
-
-        let token = &url_slice[..rel_end];
-        let Ok(parsed) = reqwest::Url::parse(token) else {
-            return generic_redacted_error_message(known_url);
-        };
-        if should_redact_parsed_url(&parsed) {
-            result.push_str(&redact_url_for_display(token));
-        } else {
-            result.push_str(token);
         }
-        cursor = abs_start + rel_end;
+        cursor = abs_start + word_len;
     }
 
-    if has_suspicious_secret_leftover(&result) {
-        return generic_redacted_error_message(known_url);
-    }
-    result
+    msg.to_string()
 }
 
 pub fn redact_profile_for_ipc(profile: &MihomoProfile) -> MihomoProfile {
@@ -883,8 +785,26 @@ mod tests {
         let ipc_err = ipc_prof.last_error.as_deref().unwrap();
         assert!(!ipc_err.contains("LEGACY_TOP_SECRET"));
         assert!(!ipc_err.contains("SECOND_SECRET"));
-        assert!(ipc_err.contains("https://sub.example.com:8443/********"));
-        assert!(ipc_err.contains("https://backup.example.org/********"));
+        assert!(ipc_err.contains("https://sub.example.com"));
+        // Redacted notice itself must be idempotent
+        assert_eq!(sanitize_error_message_urls(ipc_err, Some(secret_url)), ipc_err);
+
+        // Clean origin-only messages (including IDN HTTP origins) are preserved without panic
+        let clean_err = "下载订阅失败 (https://sub.example.com): operation timed out";
+        assert_eq!(sanitize_error_message_urls(clean_err, Some(secret_url)), clean_err);
+        let clean_idn_err = "订阅服务器返回异常状态 HTTP 403 (http://中文.example)";
+        assert_eq!(sanitize_error_message_urls(clean_idn_err, None), clean_idn_err);
+
+        // Legacy HTTP Chinese IDN URL with path/query must never panic on UTF-8 boundary and must strip secret
+        for cn_idn_err in [
+            "http://中文.example/sub?sig=CN_SECRET_999",
+            "下载订阅失败: http://中文.example/sub?sig=CN_SECRET_999",
+        ] {
+            let sanitized_cn = sanitize_error_message_urls(cn_idn_err, Some(secret_url));
+            assert!(!sanitized_cn.contains("CN_SECRET_999"));
+            assert!(!sanitized_cn.contains("中文.example"));
+            assert!(sanitized_cn.contains("已隐藏可能包含敏感链接的历史错误详情"));
+        }
 
         let dir = std::env::temp_dir().join(format!("antlane_profiles_legacy_err_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -912,11 +832,18 @@ mod tests {
             .unwrap()
             .contains("LEGACY_TOP_SECRET"));
 
-        // IPv6 redirect URL with brackets & port must have query token redacted
+        // IPv6 redirect URL with brackets & port must fail closed to URL-free generic message
         let ipv6_err = "重定向超时: error sending request for url (https://[2001:db8::1]:8443/redirect/sub?token=IPV6_REDIRECT_SECRET): timed out";
         let sanitized_ipv6 = sanitize_error_message_urls(ipv6_err, Some(secret_url));
         assert!(!sanitized_ipv6.contains("IPV6_REDIRECT_SECRET"));
-        assert!(sanitized_ipv6.contains("https://[2001:db8::1]:8443/********"));
+        assert!(!sanitized_ipv6.contains("2001:db8::1"));
+
+        // Redirected URL containing commas, semicolons, parentheses & arbitrary signature param must fall back cleanly
+        let punct_redirect_err =
+            "error sending request for url (https://cdn.example.org/v1/a,b;c)/sub?sig=SIG_XYZ_9876): timeout";
+        let sanitized_punct = sanitize_error_message_urls(punct_redirect_err, Some(secret_url));
+        assert!(!sanitized_punct.contains("SIG_XYZ_9876"));
+        assert!(!sanitized_punct.contains("cdn.example.org"));
 
         // Ambiguously delimited or unbalanced URL must fall back to generic URL-free notice
         let unbalanced_err = "请求异常: https://[2001:db8::1/sub?token=UNBALANCED_SECRET";
