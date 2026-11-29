@@ -1666,7 +1666,7 @@ tbody tr:hover td {
 
 .rules-table th.col-proxy,
 .rules-table td.col-proxy {
-  width: 124px;
+  width: 140px;
   text-align: center;
 }
 
@@ -1818,18 +1818,40 @@ tbody tr:hover td {
 }
 
 .rule-proxy-cell-wrap {
-  display: inline-flex;
+  display: flex;
+  flex-direction: column;
   align-items: center;
-  gap: 6px;
-  max-width: 190px;
+  justify-content: center;
+  gap: 3px;
+  width: 100%;
+  min-width: 0;
 }
 
 .rule-proxy-cell {
-  display: inline-block;
-  max-width: 150px;
+  display: block;
+  max-width: 100%;
   font-size: 12.5px;
   font-weight: 500;
   color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rule-proxy-sub-row {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.rule-proxy-sub {
+  min-width: 0;
+  font-size: 10.5px;
+  line-height: 1.3;
+  color: var(--muted);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;

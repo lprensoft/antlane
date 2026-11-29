@@ -774,31 +774,41 @@ export function RulesPage({
                           const isBuiltinMihomo =
                             r.action.type === "proxy" &&
                             r.action.proxy_id === BUILTIN_MIHOMO_PROXY_ID;
-                          const targetText =
+                          const boundTarget =
                             isBuiltinMihomo && r.mihomo_target
-                              ? `${proxyLabel} · ${r.mihomo_target}`
-                              : proxyLabel;
+                              ? r.mihomo_target
+                              : null;
+                          const targetTitle = boundTarget
+                            ? `${proxyLabel} · ${boundTarget}`
+                            : proxyLabel;
                           const isStaleBinding = Boolean(
                             isBuiltinMihomo &&
-                              r.mihomo_target &&
+                              boundTarget &&
                               status?.mihomo?.stale_rule_bindings?.includes(r.id),
                           );
                           return (
                             <div className="rule-proxy-cell-wrap">
                               <span
                                 className={`rule-proxy-cell ${r.action.type === "proxy" ? "" : "is-muted"}`}
-                                title={targetText}
+                                title={targetTitle}
                               >
-                                {targetText}
+                                {proxyLabel}
                               </span>
-                              {isStaleBinding && (
-                                <Badge
-                                  tone="warn"
-                                  className="rule-stale-badge"
-                                  title={t("rules.mihomoTargetStaleTip")}
-                                >
-                                  {t("rules.mihomoTargetStaleBadge")}
-                                </Badge>
+                              {boundTarget && (
+                                <div className="rule-proxy-sub-row">
+                                  <span className="rule-proxy-sub" title={boundTarget}>
+                                    {boundTarget}
+                                  </span>
+                                  {isStaleBinding && (
+                                    <Badge
+                                      tone="warn"
+                                      className="rule-stale-badge"
+                                      title={t("rules.mihomoTargetStaleTip")}
+                                    >
+                                      {t("rules.mihomoTargetStaleBadge")}
+                                    </Badge>
+                                  )}
+                                </div>
                               )}
                             </div>
                           );
