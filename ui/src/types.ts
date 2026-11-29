@@ -9,6 +9,7 @@ export interface ProxyServerConfig {
   username?: string | null;
   password?: string | null;
   udp_enabled: boolean;
+  probe_target?: string | null;
 }
 
 export type MatchMode = "executable_path" | "directory_prefix" | "process_name";
@@ -82,8 +83,10 @@ export interface EngineStatus {
   engine_enabled: boolean;
   windivert_loaded: boolean;
   windivert_error?: string | null;
+  config_error?: string | null;
   wfp_active: boolean;
   persistent_kill_switch_rules: number;
+  wfp_error?: string | null;
   wfp_filters?: WfpFilterRecord[];
   upstream_health: Record<string, ProxyHealthStatus>;
   active_tracked_pids: number;

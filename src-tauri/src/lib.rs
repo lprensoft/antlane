@@ -152,6 +152,18 @@ async fn emergency_unlock(app: tauri::AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn sync_wfp() -> Result<(), String> {
+    match ipc_client::request(IpcRequest::SyncWfp)
+        .await
+        .map_err(map_err)?
+    {
+        IpcResponse::Ok => Ok(()),
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected IPC response".into()),
+    }
+}
+
+#[tauri::command]
 fn pick_executable() -> Option<String> {
     rfd::FileDialog::new()
         .add_filter("Windows Executable", &["exe"])
@@ -448,6 +460,7 @@ pub fn run() {
             save_rule,
             delete_rule,
             emergency_unlock,
+            sync_wfp,
             pick_executable,
             pick_directory,
             get_exe_icon,

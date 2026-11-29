@@ -1,5 +1,5 @@
 use antlane_common::{AppConfig, AppRule, MatchMode, ProxyHealthStatus, RuleAction, WfpFilterRecord};
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
@@ -260,9 +260,22 @@ impl WfpManager {
         windivert_active: bool,
         health: &HashMap<Uuid, ProxyHealthStatus>,
     ) -> Result<WfpSyncReport> {
-        let targets = collect_kill_switch_executables(config);
-        self.sync_persistent_blocks(&targets)?;
-        self.sync_dynamic_permits(config, windivert_active, health)?;
+        let collection = collect_wfp_sync_targets(config, health);
+        let inaccessible = collection.inaccessible_descriptions();
+        run_wfp_sync_plan(
+            self,
+            config.engine_enabled,
+            windivert_active,
+            &inaccessible,
+            |mgr| mgr.revoke_dynamic_permits(),
+            |mgr| mgr.sync_persistent_blocks(&collection.executables).map(|_| ()),
+            |mgr| {
+                mgr.sync_dynamic_permits_for_targets(
+                    &collection.healthy_permit_executables,
+                    config.block_ipv6_on_proxy,
+                )
+            },
+        )?;
 
         let filters = enumerate_managed_filters(self.persistent_engine.0, true)?;
         let persistent_count = filters
@@ -270,7 +283,8 @@ impl WfpManager {
             .filter(|f| f.persistent || f.boottime)
             .count();
         self.persistent_count = persistent_count;
-        let target_executables = targets
+        let target_executables = collection
+            .executables
             .iter()
             .map(|p| p.to_string_lossy().into_owned())
             .collect();
@@ -359,6 +373,7 @@ impl WfpManager {
     }
 
     fn sync_persistent_blocks(&mut self, targets: &[PathBuf]) -> Result<usize> {
+        let target_blobs = resolve_target_app_ids(targets, get_app_id_blob)?;
         ensure_provider_and_sublayer(self.persistent_engine.0)?;
         let tx = unsafe { FwpmTransactionBegin0(self.persistent_engine.0, 0) };
         if tx != ERROR_SUCCESS {
@@ -400,11 +415,7 @@ impl WfpManager {
                 }
             }
 
-            for path in targets {
-                let Ok(blob) = get_app_id_blob(path) else {
-                    warn!("Skipping WFP persistent block for missing path {}", path.display());
-                    continue;
-                };
+            for (path, blob) in &target_blobs {
                 let name = format!("Antlane KillSwitch ({})", path.display());
                 for layer in [FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6] {
                     // FWPM_FILTER_FLAG_PERSISTENT and FWPM_FILTER_FLAG_BOOTTIME are mutually exclusive in WFP.
@@ -447,11 +458,23 @@ impl WfpManager {
         Ok(count)
     }
 
-    fn sync_dynamic_permits(
+    pub fn revoke_dynamic_permits(&mut self) -> Result<()> {
+        self.sync_dynamic_permits_with_blobs(None, true)
+    }
+
+    fn sync_dynamic_permits_for_targets(
         &mut self,
-        config: &AppConfig,
-        windivert_active: bool,
-        health: &HashMap<Uuid, ProxyHealthStatus>,
+        permit_paths: &[PathBuf],
+        block_ipv6_on_proxy: bool,
+    ) -> Result<()> {
+        let permit_blobs = resolve_target_app_ids(permit_paths, get_app_id_blob)?;
+        self.sync_dynamic_permits_with_blobs(Some(&permit_blobs), block_ipv6_on_proxy)
+    }
+
+    fn sync_dynamic_permits_with_blobs(
+        &mut self,
+        permit_blobs: Option<&[(&Path, AppIdBlob)]>,
+        block_ipv6_on_proxy: bool,
     ) -> Result<()> {
         let tx = unsafe { FwpmTransactionBegin0(self.dynamic_engine.0, 0) };
         if tx != ERROR_SUCCESS {
@@ -471,33 +494,12 @@ impl WfpManager {
             }
 
             let mut new_ids = Vec::new();
-            if !config.engine_enabled || !windivert_active {
+            let Some(permit_blobs) = permit_blobs else {
                 // Engine paused or WinDivert not active -> leave persistent BLOCK filters exposed!
                 return Ok(new_ids);
-            }
+            };
 
-            let mut permit_paths = Vec::new();
-            let mut seen = HashSet::new();
-
-            for rule in &config.rules {
-                if !rule.enabled || !rule.kill_switch {
-                    continue;
-                }
-                let RuleAction::Proxy { proxy_id } = rule.action else {
-                    continue;
-                };
-                // Only lift the kernel block if the upstream proxy is explicitly confirmed healthy (Fail-Closed)!
-                let is_healthy = health.get(&proxy_id).map(|h| h.healthy).unwrap_or(false);
-                if !is_healthy {
-                    continue;
-                }
-                collect_rule_executables(config, rule, &mut permit_paths, &mut seen);
-            }
-
-            for path in permit_paths {
-                let Ok(blob) = get_app_id_blob(&path) else {
-                    continue;
-                };
+            for (path, blob) in permit_blobs {
                 // Permit IPv4 so WinDivert SOCKET/NETWORK layer can transparently proxy it.
                 let name = format!("Antlane Dynamic Permit ({})", path.display());
                 let id_v4 = add_app_filter(
@@ -514,7 +516,7 @@ impl WfpManager {
                 new_ids.push(id_v4);
 
                 // If IPv6 is not blocked by policy, permit v6 too; otherwise keep v6 blocked so Happy Eyeballs uses v4.
-                if !config.block_ipv6_on_proxy {
+                if !block_ipv6_on_proxy {
                     let id_v6 = add_app_filter(
                         self.dynamic_engine.0,
                         &FWPM_LAYER_ALE_AUTH_CONNECT_V6,
@@ -1137,9 +1139,123 @@ pub fn write_wfp_audit_manifest(
     Ok(())
 }
 
-pub fn collect_kill_switch_executables(config: &AppConfig) -> Vec<PathBuf> {
-    let mut out = Vec::new();
+fn resolve_target_app_ids<T, F>(targets: &[PathBuf], mut resolver: F) -> Result<Vec<(&Path, T)>>
+where
+    F: FnMut(&Path) -> Result<T>,
+{
+    let mut resolved = Vec::with_capacity(targets.len());
+    for path in targets {
+        let blob = resolver(path)
+            .with_context(|| format!("无法为目标程序 {} 获取 WFP App ID", path.display()))?;
+        resolved.push((path.as_path(), blob));
+    }
+    Ok(resolved)
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct WfpTargetsCollection {
+    pub executables: Vec<PathBuf>,
+    pub healthy_permit_executables: Vec<PathBuf>,
+    pub missing_targets: Vec<PathBuf>,
+    pub unreadable_dirs: Vec<(PathBuf, String)>,
+}
+
+impl WfpTargetsCollection {
+    pub fn has_targets_or_failures(&self) -> bool {
+        !self.executables.is_empty()
+            || !self.missing_targets.is_empty()
+            || !self.unreadable_dirs.is_empty()
+    }
+
+    pub fn inaccessible_descriptions(&self) -> Vec<String> {
+        let mut items: Vec<String> = self
+            .missing_targets
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        for (dir, err) in &self.unreadable_dirs {
+            items.push(format!("{}（目录枚举失败: {}）", dir.display(), err));
+        }
+        items
+    }
+}
+
+fn format_inaccessible_wfp_targets_error(entries: &[String]) -> anyhow::Error {
+    anyhow!(
+        "以下受保护目标当前不可访问或目录枚举失败，已保留现有 WFP 持久规则以防保护失效: {}",
+        entries.join(", ")
+    )
+}
+
+fn run_wfp_sync_plan<C, FRevoke, FPersist, FPermits>(
+    ctx: &mut C,
+    engine_enabled: bool,
+    windivert_active: bool,
+    inaccessible_entries: &[String],
+    revoke_dynamic_permits: FRevoke,
+    sync_persistent: FPersist,
+    sync_dynamic_permits: FPermits,
+) -> Result<()>
+where
+    FRevoke: FnOnce(&mut C) -> Result<()>,
+    FPersist: FnOnce(&mut C) -> Result<()>,
+    FPermits: FnOnce(&mut C) -> Result<()>,
+{
+    let pause_mode = !engine_enabled || !windivert_active;
+    if pause_mode {
+        // Pause / WinDivert-inactive fail-closed invariant:
+        // always revoke runtime dynamic permits BEFORE persistent target checks or App ID resolution,
+        // so even if a persistent update fails on a missing/unresolvable EXE, permitted apps cannot bypass direct.
+        revoke_dynamic_permits(ctx)?;
+    }
+    if !inaccessible_entries.is_empty() {
+        return Err(format_inaccessible_wfp_targets_error(inaccessible_entries));
+    }
+    sync_persistent(ctx)?;
+    if !pause_mode {
+        sync_dynamic_permits(ctx)?;
+    }
+    Ok(())
+}
+
+pub fn collect_kill_switch_targets(config: &AppConfig) -> WfpTargetsCollection {
+    collect_wfp_sync_targets_with(config, None, &mut read_dir_entries_std)
+}
+
+pub fn collect_wfp_sync_targets(
+    config: &AppConfig,
+    health: &HashMap<Uuid, ProxyHealthStatus>,
+) -> WfpTargetsCollection {
+    collect_wfp_sync_targets_with(config, Some(health), &mut read_dir_entries_std)
+}
+
+#[cfg(test)]
+fn collect_kill_switch_targets_with<FRead>(
+    config: &AppConfig,
+    read_dir_fn: &mut FRead,
+) -> WfpTargetsCollection
+where
+    FRead: FnMut(&Path) -> std::io::Result<Vec<std::io::Result<ScannedDirEntry>>>,
+{
+    collect_wfp_sync_targets_with(config, None, read_dir_fn)
+}
+
+fn collect_wfp_sync_targets_with<FRead>(
+    config: &AppConfig,
+    health: Option<&HashMap<Uuid, ProxyHealthStatus>>,
+    read_dir_fn: &mut FRead,
+) -> WfpTargetsCollection
+where
+    FRead: FnMut(&Path) -> std::io::Result<Vec<std::io::Result<ScannedDirEntry>>>,
+{
+    let mut executables = Vec::new();
     let mut seen = HashSet::new();
+    let mut healthy_permit_executables = Vec::new();
+    let mut seen_permits = HashSet::new();
+    let mut missing_targets = Vec::new();
+    let mut seen_missing = HashSet::new();
+    let mut unreadable_dirs = Vec::new();
+    let mut seen_unreadable = HashSet::new();
 
     for rule in &config.rules {
         if !rule.enabled {
@@ -1149,17 +1265,66 @@ pub fn collect_kill_switch_executables(config: &AppConfig) -> Vec<PathBuf> {
         if !rule.kill_switch && !is_block {
             continue;
         }
-        collect_rule_executables(config, rule, &mut out, &mut seen);
+        let mut rule_exes = Vec::new();
+        let mut rule_seen = HashSet::new();
+        collect_rule_executables_detailed(
+            config,
+            rule,
+            &mut rule_exes,
+            &mut rule_seen,
+            &mut missing_targets,
+            &mut seen_missing,
+            &mut unreadable_dirs,
+            &mut seen_unreadable,
+            read_dir_fn,
+        );
+
+        let permit_healthy_proxy = rule.kill_switch
+            && matches!(
+                rule.action,
+                RuleAction::Proxy { proxy_id }
+                    if health
+                        .and_then(|h| h.get(&proxy_id))
+                        .map(|s| s.healthy)
+                        .unwrap_or(false)
+            );
+
+        for exe in rule_exes {
+            if permit_healthy_proxy {
+                push_unique_exe(exe.clone(), &mut healthy_permit_executables, &mut seen_permits);
+            }
+            push_unique_exe(exe, &mut executables, &mut seen);
+        }
     }
-    out
+    WfpTargetsCollection {
+        executables,
+        healthy_permit_executables,
+        missing_targets,
+        unreadable_dirs,
+    }
 }
 
-fn collect_rule_executables(
+pub fn collect_kill_switch_executables(config: &AppConfig) -> Vec<PathBuf> {
+    collect_kill_switch_targets(config).executables
+}
+
+pub fn config_has_persistent_wfp_targets(config: &AppConfig) -> bool {
+    collect_kill_switch_targets(config).has_targets_or_failures()
+}
+
+fn collect_rule_executables_detailed<FRead>(
     config: &AppConfig,
     rule: &AppRule,
     out: &mut Vec<PathBuf>,
     seen: &mut HashSet<String>,
-) {
+    missing: &mut Vec<PathBuf>,
+    seen_missing: &mut HashSet<String>,
+    unreadable_dirs: &mut Vec<(PathBuf, String)>,
+    seen_unreadable: &mut HashSet<String>,
+    read_dir_fn: &mut FRead,
+) where
+    FRead: FnMut(&Path) -> std::io::Result<Vec<std::io::Result<ScannedDirEntry>>>,
+{
     match rule.match_mode {
         MatchMode::ExecutablePath => {
             let path = PathBuf::from(&rule.pattern);
@@ -1172,6 +1337,8 @@ fn collect_rule_executables(
             }
             if path.is_file() {
                 push_unique_exe(path.clone(), out, seen);
+            } else {
+                push_unique_exe(path.clone(), missing, seen_missing);
             }
             if config.scan_app_dir_for_kill_switch && rule.include_children {
                 if let Some(parent) = path.parent() {
@@ -1180,9 +1347,18 @@ fn collect_rule_executables(
                             "Skipping sibling directory WFP scan for shared/system folder {}",
                             parent.display()
                         );
-                    } else {
+                    } else if parent.is_dir() {
                         let cap = out.len() + 64;
-                        scan_dir_exes(parent, cap, 3, out, seen);
+                        scan_dir_exes_with(
+                            parent,
+                            cap,
+                            3,
+                            out,
+                            seen,
+                            unreadable_dirs,
+                            seen_unreadable,
+                            read_dir_fn,
+                        );
                     }
                 }
             }
@@ -1196,7 +1372,18 @@ fn collect_rule_executables(
                 );
             } else if dir.is_dir() {
                 let cap = out.len() + 64;
-                scan_dir_exes(&dir, cap, 4, out, seen);
+                scan_dir_exes_with(
+                    &dir,
+                    cap,
+                    4,
+                    out,
+                    seen,
+                    unreadable_dirs,
+                    seen_unreadable,
+                    read_dir_fn,
+                );
+            } else {
+                push_unique_exe(dir, missing, seen_missing);
             }
         }
         MatchMode::ProcessName => {
@@ -1455,22 +1642,86 @@ fn is_unsafe_scan_dir_lexical(dir: &Path) -> bool {
     false
 }
 
-fn scan_dir_exes(
+struct ScannedDirEntry {
+    path: PathBuf,
+    is_dir: bool,
+    is_file: bool,
+    is_symlink: bool,
+}
+
+fn read_dir_entries_std(dir: &Path) -> std::io::Result<Vec<std::io::Result<ScannedDirEntry>>> {
+    let entries = std::fs::read_dir(dir)?;
+    let mut collected = Vec::new();
+    for item in entries {
+        match item {
+            Ok(entry) => match entry.file_type() {
+                Ok(ft) => collected.push(Ok(ScannedDirEntry {
+                    path: entry.path(),
+                    is_dir: ft.is_dir(),
+                    is_file: ft.is_file(),
+                    is_symlink: ft.is_symlink(),
+                })),
+                Err(e) => collected.push(Err(e)),
+            },
+            Err(e) => collected.push(Err(e)),
+        }
+    }
+    Ok(collected)
+}
+
+fn record_unreadable_dir(
+    dir: &Path,
+    err: &std::io::Error,
+    unreadable_dirs: &mut Vec<(PathBuf, String)>,
+    seen_unreadable: &mut HashSet<String>,
+) {
+    warn!(
+        "Failed enumerating WFP target directory {}: {}",
+        dir.display(),
+        err
+    );
+    let key = normalize_win_path(dir);
+    if seen_unreadable.insert(key) {
+        unreadable_dirs.push((dir.to_path_buf(), err.to_string()));
+    }
+}
+
+fn scan_dir_exes_with<FRead>(
     dir: &Path,
     limit: usize,
     max_depth: usize,
     out: &mut Vec<PathBuf>,
     seen: &mut HashSet<String>,
-) {
+    unreadable_dirs: &mut Vec<(PathBuf, String)>,
+    seen_unreadable: &mut HashSet<String>,
+    read_dir_fn: &mut FRead,
+) where
+    FRead: FnMut(&Path) -> std::io::Result<Vec<std::io::Result<ScannedDirEntry>>>,
+{
     if max_depth == 0 || out.len() >= limit {
         return;
     }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
+    let entries = match read_dir_fn(dir) {
+        Ok(entries) => entries,
+        Err(e) => {
+            record_unreadable_dir(dir, &e, unreadable_dirs, seen_unreadable);
+            return;
+        }
     };
 
-    let mut items: Vec<_> = entries.flatten().collect();
-    items.sort_by_key(|e| e.file_name().to_string_lossy().to_ascii_lowercase());
+    let mut items = Vec::new();
+    for item in entries {
+        match item {
+            Ok(entry) => items.push(entry),
+            Err(e) => record_unreadable_dir(dir, &e, unreadable_dirs, seen_unreadable),
+        }
+    }
+    items.sort_by_key(|e| {
+        e.path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default()
+    });
 
     for entry in items {
         if out.len() >= limit {
@@ -1481,23 +1732,29 @@ fn scan_dir_exes(
             );
             break;
         }
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
-        if ft.is_symlink() {
+        if entry.is_symlink {
             continue;
         }
-        let path = entry.path();
-        if ft.is_dir() {
+        let path = entry.path;
+        if entry.is_dir {
             let name = path
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or("")
                 .to_ascii_lowercase();
             if name != "node_modules" && name != ".git" && !is_unsafe_scan_dir(&path) {
-                scan_dir_exes(&path, limit, max_depth - 1, out, seen);
+                scan_dir_exes_with(
+                    &path,
+                    limit,
+                    max_depth - 1,
+                    out,
+                    seen,
+                    unreadable_dirs,
+                    seen_unreadable,
+                    read_dir_fn,
+                );
             }
-        } else if ft.is_file()
+        } else if entry.is_file
             && path
                 .extension()
                 .and_then(|e| e.to_str())
@@ -1508,6 +1765,28 @@ fn scan_dir_exes(
             push_unique_exe(path, out, seen);
         }
     }
+}
+
+#[cfg(test)]
+fn scan_dir_exes(
+    dir: &Path,
+    limit: usize,
+    max_depth: usize,
+    out: &mut Vec<PathBuf>,
+    seen: &mut HashSet<String>,
+    unreadable_dirs: &mut Vec<(PathBuf, String)>,
+    seen_unreadable: &mut HashSet<String>,
+) {
+    scan_dir_exes_with(
+        dir,
+        limit,
+        max_depth,
+        out,
+        seen,
+        unreadable_dirs,
+        seen_unreadable,
+        &mut read_dir_entries_std,
+    );
 }
 
 #[cfg(test)]
@@ -1580,7 +1859,10 @@ mod tests {
 
         let mut out = Vec::new();
         let mut seen = HashSet::new();
-        scan_dir_exes(&root, 64, 3, &mut out, &mut seen);
+        let mut unreadable = Vec::new();
+        let mut seen_unreadable = HashSet::new();
+        scan_dir_exes(&root, 64, 3, &mut out, &mut seen, &mut unreadable, &mut seen_unreadable);
+        assert!(unreadable.is_empty());
 
         let names: Vec<String> = out
             .iter()
@@ -1613,5 +1895,363 @@ mod tests {
             classify_managed_guids(&GUID { data1: 1, data2: 2, data3: 3, data4: [0; 8] }, Some(&LEGACY_AGENTWALL_WFP_PROVIDER_GUID), true),
             Some(true)
         );
+    }
+
+    #[test]
+    fn resolve_target_app_ids_aborts_on_single_missing_target() {
+        let targets = vec![
+            PathBuf::from(r"D:\Apps\valid.exe"),
+            PathBuf::from(r"D:\Apps\missing.exe"),
+        ];
+        let err = resolve_target_app_ids(&targets, |p| {
+            if p.ends_with("missing.exe") {
+                Err(anyhow!("file not found"))
+            } else {
+                Ok(1u64)
+            }
+        })
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("missing.exe"));
+    }
+
+    #[test]
+    fn collect_kill_switch_targets_reports_missing_configured_exe_and_dir() {
+        let dir = std::env::temp_dir().join(format!("antlane_wfp_missing_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let existing_exe = dir.join("present.exe");
+        std::fs::write(&existing_exe, b"").unwrap();
+        let missing_exe = dir.join("temporarily_absent.exe");
+        let missing_dir = dir.join("missing_app_dir");
+
+        let proxy_id = Uuid::new_v4();
+        let mut cfg = AppConfig::default();
+        cfg.scan_app_dir_for_kill_switch = false;
+        cfg.rules.push(AppRule {
+            id: Uuid::new_v4(),
+            name: "PresentExe".into(),
+            enabled: true,
+            match_mode: MatchMode::ExecutablePath,
+            pattern: existing_exe.to_string_lossy().into_owned(),
+            include_children: false,
+            kill_switch: true,
+            action: RuleAction::Proxy { proxy_id },
+        });
+        cfg.rules.push(AppRule {
+            id: Uuid::new_v4(),
+            name: "MissingExe".into(),
+            enabled: true,
+            match_mode: MatchMode::ExecutablePath,
+            pattern: missing_exe.to_string_lossy().into_owned(),
+            include_children: false,
+            kill_switch: true,
+            action: RuleAction::Proxy { proxy_id },
+        });
+        cfg.rules.push(AppRule {
+            id: Uuid::new_v4(),
+            name: "MissingDir".into(),
+            enabled: true,
+            match_mode: MatchMode::DirectoryPrefix,
+            pattern: missing_dir.to_string_lossy().into_owned(),
+            include_children: true,
+            kill_switch: false,
+            action: RuleAction::Block,
+        });
+
+        let collected = collect_kill_switch_targets(&cfg);
+        assert_eq!(collected.executables.len(), 1);
+        assert_eq!(collected.missing_targets.len(), 2);
+        assert!(config_has_persistent_wfp_targets(&cfg));
+
+        // Removing the present EXE while leaving MissingExe still keeps config_has_persistent_wfp_targets == true
+        std::fs::remove_file(&existing_exe).unwrap();
+        let collected2 = collect_kill_switch_targets(&cfg);
+        assert!(collected2.executables.is_empty());
+        assert_eq!(collected2.missing_targets.len(), 3);
+        assert!(config_has_persistent_wfp_targets(&cfg));
+
+        // Only ProcessName rule -> no persistent WFP targets
+        cfg.rules.retain(|r| r.match_mode == MatchMode::ProcessName);
+        assert!(!config_has_persistent_wfp_targets(&cfg));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_wfp_sync_plan_revokes_dynamic_permits_before_persistent_failure_when_paused() {
+        let missing = vec![r"D:\Apps\updating.exe".to_string()];
+
+        // 1. Paused engine + missing target -> must revoke dynamic permits FIRST, skip persistent sync, and report missing target
+        let mut order = Vec::new();
+        let err1 = run_wfp_sync_plan(
+            &mut order,
+            false,
+            true,
+            &missing,
+            |log| {
+                log.push("revoke");
+                Ok(())
+            },
+            |log| {
+                log.push("persist");
+                Ok(())
+            },
+            |log| {
+                log.push("permits");
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(order, vec!["revoke"]);
+        assert!(err1.to_string().contains("updating.exe"));
+
+        // 2. Paused engine + App ID lookup error in persistent sync -> revoke ran BEFORE persist failed
+        let mut order2 = Vec::new();
+        let err2 = run_wfp_sync_plan(
+            &mut order2,
+            false,
+            true,
+            &[],
+            |log| {
+                log.push("revoke");
+                Ok(())
+            },
+            |log| {
+                log.push("persist");
+                Err(anyhow!("App ID failed"))
+            },
+            |log| {
+                log.push("permits");
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(order2, vec!["revoke", "persist"]);
+        assert!(err2.to_string().contains("App ID failed"));
+
+        // 3. Enabled engine + missing target -> must abort before deleting persistent filters or granting dynamic permits
+        let mut order3 = Vec::new();
+        let err3 = run_wfp_sync_plan(
+            &mut order3,
+            true,
+            true,
+            &missing,
+            |log| {
+                log.push("revoke");
+                Ok(())
+            },
+            |log| {
+                log.push("persist");
+                Ok(())
+            },
+            |log| {
+                log.push("permits");
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(order3.is_empty());
+        assert!(err3.to_string().contains("updating.exe"));
+    }
+
+    #[test]
+    fn collect_kill_switch_targets_reports_unreadable_root_and_subdir_preserving_old_rules() {
+        let root = std::env::temp_dir().join(format!("antlane_wfp_unreadable_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let sub_locked = root.join("sub_locked");
+        std::fs::create_dir_all(&sub_locked).unwrap();
+        let root_app = root.join("app.exe");
+        std::fs::write(&root_app, b"").unwrap();
+
+        let proxy_id = Uuid::new_v4();
+        let mut cfg = AppConfig::default();
+        cfg.rules.push(AppRule {
+            id: Uuid::new_v4(),
+            name: "DirRule".into(),
+            enabled: true,
+            match_mode: MatchMode::DirectoryPrefix,
+            pattern: root.to_string_lossy().into_owned(),
+            include_children: true,
+            kill_switch: true,
+            action: RuleAction::Proxy { proxy_id },
+        });
+
+        // Case A: Directory metadata exists (root.is_dir() == true), but enumerating root fails (e.g. ACL denied).
+        let collected_root_err = collect_kill_switch_targets_with(&cfg, &mut |dir| {
+            if dir == root {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "access denied on root",
+                ))
+            } else {
+                read_dir_entries_std(dir)
+            }
+        });
+        assert!(collected_root_err.executables.is_empty());
+        assert_eq!(collected_root_err.unreadable_dirs.len(), 1);
+        assert!(collected_root_err.has_targets_or_failures());
+
+        let mut log_a = Vec::new();
+        let err_a = run_wfp_sync_plan(
+            &mut log_a,
+            true,
+            true,
+            &collected_root_err.inaccessible_descriptions(),
+            |l| {
+                l.push("revoke");
+                Ok(())
+            },
+            |l| {
+                l.push("persist");
+                Ok(())
+            },
+            |l| {
+                l.push("permits");
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(log_a.is_empty());
+        assert!(err_a.to_string().contains("access denied on root"));
+
+        // Case B: Root is readable and yields app.exe, but child subdirectory sub_locked fails enumeration.
+        let collected_sub_err = collect_kill_switch_targets_with(&cfg, &mut |dir| {
+            if dir == sub_locked {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "access denied on sub_locked",
+                ))
+            } else {
+                read_dir_entries_std(dir)
+            }
+        });
+        assert_eq!(collected_sub_err.executables, vec![root_app.clone()]);
+        assert_eq!(collected_sub_err.unreadable_dirs.len(), 1);
+
+        let mut log_b = Vec::new();
+        let err_b = run_wfp_sync_plan(
+            &mut log_b,
+            true,
+            true,
+            &collected_sub_err.inaccessible_descriptions(),
+            |l| {
+                l.push("revoke");
+                Ok(())
+            },
+            |l| {
+                l.push("persist");
+                Ok(())
+            },
+            |l| {
+                l.push("permits");
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(log_b.is_empty());
+        assert!(err_b.to_string().contains("access denied on sub_locked"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn collect_wfp_sync_targets_scans_once_and_separates_healthy_permits() {
+        let root = std::env::temp_dir().join(format!("antlane_wfp_once_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let healthy_dir = root.join("healthy_app");
+        let blocked_dir = root.join("blocked_app");
+        std::fs::create_dir_all(&healthy_dir).unwrap();
+        std::fs::create_dir_all(&blocked_dir).unwrap();
+        let healthy_exe = healthy_dir.join("agent.exe");
+        let blocked_exe = blocked_dir.join("locked.exe");
+        std::fs::write(&healthy_exe, b"").unwrap();
+        std::fs::write(&blocked_exe, b"").unwrap();
+
+        let healthy_proxy_id = Uuid::new_v4();
+        let mut health = HashMap::new();
+        health.insert(
+            healthy_proxy_id,
+            ProxyHealthStatus {
+                proxy_id: healthy_proxy_id,
+                healthy: true,
+                latency_ms: Some(5),
+                last_checked_ms: 1,
+                last_error: None,
+            },
+        );
+
+        let mut cfg = AppConfig::default();
+        cfg.rules.push(AppRule {
+            id: Uuid::new_v4(),
+            name: "HealthyProxyDir".into(),
+            enabled: true,
+            match_mode: MatchMode::DirectoryPrefix,
+            pattern: healthy_dir.to_string_lossy().into_owned(),
+            include_children: true,
+            kill_switch: true,
+            action: RuleAction::Proxy {
+                proxy_id: healthy_proxy_id,
+            },
+        });
+        cfg.rules.push(AppRule {
+            id: Uuid::new_v4(),
+            name: "BlockedDir".into(),
+            enabled: true,
+            match_mode: MatchMode::DirectoryPrefix,
+            pattern: blocked_dir.to_string_lossy().into_owned(),
+            include_children: true,
+            kill_switch: true,
+            action: RuleAction::Block,
+        });
+
+        let mut read_counts: HashMap<PathBuf, usize> = HashMap::new();
+        let collected = collect_wfp_sync_targets_with(&cfg, Some(&health), &mut |dir| {
+            *read_counts.entry(dir.to_path_buf()).or_insert(0) += 1;
+            read_dir_entries_std(dir)
+        });
+
+        assert_eq!(read_counts.get(&healthy_dir).copied(), Some(1));
+        assert_eq!(read_counts.get(&blocked_dir).copied(), Some(1));
+        assert_eq!(collected.executables, vec![healthy_exe.clone(), blocked_exe]);
+        assert_eq!(collected.healthy_permit_executables, vec![healthy_exe]);
+        assert!(collected.unreadable_dirs.is_empty());
+
+        // If the single scan hits PermissionDenied on healthy_dir, sync aborts before modifying permits or persistent blocks.
+        let failed = collect_wfp_sync_targets_with(&cfg, Some(&health), &mut |dir| {
+            if dir == healthy_dir {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "late permission denied",
+                ))
+            } else {
+                read_dir_entries_std(dir)
+            }
+        });
+        assert!(!failed.unreadable_dirs.is_empty());
+        let mut plan_log = Vec::new();
+        let err = run_wfp_sync_plan(
+            &mut plan_log,
+            true,
+            true,
+            &failed.inaccessible_descriptions(),
+            |l| {
+                l.push("revoke");
+                Ok(())
+            },
+            |l| {
+                l.push("persist");
+                Ok(())
+            },
+            |l| {
+                l.push("permits");
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(plan_log.is_empty());
+        assert!(err.to_string().contains("late permission denied"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

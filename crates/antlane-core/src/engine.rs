@@ -6,7 +6,8 @@ use crate::wfp::{write_wfp_audit_manifest, WfpManager};
 use crate::windivert_ffi::WinDivertApi;
 use antlane_common::{
     AppConfig, AppRule, ConnectionEvent, DiagnosticsSnapshot, EngineStatus, MatchMode,
-    ProxyHealthStatus, ProxyServerConfig, RuleAction, RunningProcessInfo, WfpFilterRecord,
+    ProxyHealthStatus, ProxyProtocol, ProxyServerConfig, RuleAction, RunningProcessInfo,
+    WfpFilterRecord,
 };
 use anyhow::{anyhow, Result};
 use std::collections::{HashMap, VecDeque};
@@ -95,10 +96,12 @@ pub struct AntlaneEngine {
     events: Arc<RingEventSink>,
     windivert_loaded: bool,
     windivert_error: Option<String>,
+    config_error: RwLock<Option<String>>,
     interceptor: AsyncMutex<Option<WinDivertInterceptor>>,
     wfp: AsyncMutex<Option<WfpManager>>,
     wfp_active: Arc<std::sync::atomic::AtomicBool>,
     persistent_rules: Arc<std::sync::atomic::AtomicUsize>,
+    wfp_error: RwLock<Option<String>>,
     wfp_filters: RwLock<Vec<WfpFilterRecord>>,
     github_bridges: AsyncMutex<HashMap<Uuid, CachedGitHubBridge>>,
     bg_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
@@ -115,7 +118,15 @@ impl AntlaneEngine {
 
     pub async fn start(config_path: Option<PathBuf>) -> Result<Arc<Self>> {
         let config_path = config_path.unwrap_or_else(Self::default_config_path);
-        let config = load_or_init_config(&config_path);
+        let (config, config_error) = match load_config_state(&config_path) {
+            ConfigLoadState::NotFound => (AppConfig::default(), None),
+            ConfigLoadState::Loaded(cfg) => (cfg, None),
+            ConfigLoadState::Failed(err) => {
+                error!("{err}");
+                (AppConfig::default(), Some(err))
+            }
+        };
+        let config_load_failed = config_error.is_some();
 
         let process_tree = Arc::new(ProcessTreeTracker::new());
         process_tree.update_rules(&config.rules);
@@ -179,10 +190,21 @@ impl AntlaneEngine {
         let mut wfp_opt = None;
         let mut wfp_active = false;
         let mut persistent_count = 0usize;
+        let mut initial_wfp_error = None;
         let mut initial_wfp_filters = Vec::new();
         let mut target_executables = Vec::new();
 
-        if needs_wfp {
+        if config_load_failed {
+            warn!("Config load failed; preserving existing WFP rules without startup sweep.");
+            if let Ok(existing) = WfpManager::list_active_filters() {
+                persistent_count = existing
+                    .iter()
+                    .filter(|f| f.persistent || f.boottime)
+                    .count();
+                wfp_active = !existing.is_empty();
+                initial_wfp_filters = existing;
+            }
+        } else if needs_wfp {
             match WfpManager::initialize(relay_port) {
                 Ok(mut wfp_mgr) => {
                     wfp_active = true;
@@ -194,7 +216,9 @@ impl AntlaneEngine {
                             target_executables = report.target_executables;
                         }
                         Err(e) => {
-                            warn!("Initial WFP rule sync failed: {}", e);
+                            let err_msg = e.to_string();
+                            warn!("Initial WFP rule sync failed: {}", err_msg);
+                            initial_wfp_error = Some(err_msg);
                             if let Ok(existing) = WfpManager::list_active_filters() {
                                 persistent_count = existing
                                     .iter()
@@ -207,7 +231,12 @@ impl AntlaneEngine {
                     wfp_opt = Some(wfp_mgr);
                 }
                 Err(e) => {
-                    warn!("WFP Kill Switch initialization failed (requires elevated Admin/SYSTEM): {}", e);
+                    let err_msg = e.to_string();
+                    warn!(
+                        "WFP Kill Switch initialization failed (requires elevated Admin/SYSTEM): {}",
+                        err_msg
+                    );
+                    initial_wfp_error = Some(err_msg);
                     if let Ok(existing) = WfpManager::list_active_filters() {
                         persistent_count = existing
                             .iter()
@@ -218,12 +247,14 @@ impl AntlaneEngine {
                     }
                 }
             }
-        } else {
+        } else if should_sweep_wfp_on_startup(config_load_failed, needs_wfp) {
             match WfpManager::has_any_managed_objects() {
                 Ok(true) => {
                     info!("No active Kill Switch or Block rules configured; sweeping leftover Antlane/AgentWall WFP objects.");
                     if let Err(e) = WfpManager::unlock_all_persistent() {
-                        warn!("Startup WFP sweep failed: {}", e);
+                        let err_msg = e.to_string();
+                        warn!("Startup WFP sweep failed: {}", err_msg);
+                        initial_wfp_error = Some(err_msg);
                     }
                 }
                 Ok(false) => {}
@@ -241,10 +272,12 @@ impl AntlaneEngine {
             }
         }
 
-        if let Err(e) =
-            write_wfp_audit_manifest(&config_path, &target_executables, &initial_wfp_filters)
-        {
-            warn!("Failed writing WFP audit manifest: {}", e);
+        if !config_load_failed {
+            if let Err(e) =
+                write_wfp_audit_manifest(&config_path, &target_executables, &initial_wfp_filters)
+            {
+                warn!("Failed writing WFP audit manifest: {}", e);
+            }
         }
 
         let engine = Arc::new(Self {
@@ -253,10 +286,12 @@ impl AntlaneEngine {
             events,
             windivert_loaded,
             windivert_error,
+            config_error: RwLock::new(config_error),
             interceptor: AsyncMutex::new(interceptor_opt),
             wfp: AsyncMutex::new(wfp_opt),
             wfp_active: Arc::new(std::sync::atomic::AtomicBool::new(wfp_active)),
             persistent_rules: Arc::new(std::sync::atomic::AtomicUsize::new(persistent_count)),
+            wfp_error: RwLock::new(initial_wfp_error),
             wfp_filters: RwLock::new(initial_wfp_filters),
             github_bridges: AsyncMutex::new(HashMap::new()),
             bg_tasks: Mutex::new(Vec::new()),
@@ -277,7 +312,7 @@ impl AntlaneEngine {
                 ticker.tick().await;
                 eng1.state.process_tree.refresh_snapshot();
                 eng1.state.process_tree.attach_matching_running_roots();
-                eng1.state.nat_table.prune_expired(Duration::from_secs(600));
+                eng1.state.nat_table.prune_expired(Duration::from_secs(60));
                 let now = std::time::Instant::now();
                 eng1.state
                     .tcp_bypass
@@ -328,8 +363,17 @@ impl AntlaneEngine {
 
         if changed {
             self.state.clear_caches();
-            self.sync_wfp_state().await;
+            let _ = self.sync_wfp_state().await;
         }
+    }
+
+    fn ensure_config_writable(&self) -> Result<()> {
+        if let Some(err) = self.config_error.read().unwrap().as_ref() {
+            return Err(anyhow!(
+                "配置文件加载失败，已暂停保存以防止覆盖原配置（请先修复配置文件或执行紧急解锁）: {err}"
+            ));
+        }
+        Ok(())
     }
 
     pub fn is_pid_controlled(&self, pid: u32) -> bool {
@@ -347,11 +391,17 @@ impl AntlaneEngine {
             self.wfp_active
                 .store(!filters.is_empty(), Ordering::Relaxed);
             *self.wfp_filters.write().unwrap() = filters.clone();
-            let _ = write_wfp_audit_manifest(&self.config_path, target_executables, &filters);
+            if self.config_error.read().unwrap().is_none() {
+                let _ = write_wfp_audit_manifest(&self.config_path, target_executables, &filters);
+            }
         }
     }
 
-    async fn sync_wfp_state(&self) {
+    pub async fn sync_wfp_state(&self) -> Result<()> {
+        if self.config_error.read().unwrap().is_some() {
+            return Err(anyhow!("配置文件加载失败，已跳过 WFP 同步以保留现有内核规则"));
+        }
+
         let relay_port = self
             .interceptor
             .lock()
@@ -361,6 +411,14 @@ impl AntlaneEngine {
             .unwrap_or(19081);
 
         let mut wfp_guard = self.wfp.lock().await;
+        self.sync_wfp_state_locked(&mut wfp_guard, relay_port)
+    }
+
+    fn sync_wfp_state_locked(&self, wfp_guard: &mut Option<WfpManager>, relay_port: u16) -> Result<()> {
+        if self.config_error.read().unwrap().is_some() {
+            return Err(anyhow!("配置文件加载失败，已跳过 WFP 同步以保留现有内核规则"));
+        }
+
         let cfg = self.state.config.read().unwrap().clone();
         let health = self.state.health.read().unwrap().clone();
         let needs_wfp = config_needs_wfp(&cfg);
@@ -373,22 +431,28 @@ impl AntlaneEngine {
                         self.persistent_rules.store(0, Ordering::Relaxed);
                         self.wfp_active.store(false, Ordering::Relaxed);
                         self.wfp_filters.write().unwrap().clear();
+                        *self.wfp_error.write().unwrap() = None;
                         if let Err(e) = write_wfp_audit_manifest(&self.config_path, &[], &[]) {
                             warn!("Failed writing WFP audit manifest: {}", e);
                         }
+                        return Ok(());
                     }
                     Err(e) => {
-                        warn!("WFP cleanup during sync failed: {}", e);
+                        let msg = e.to_string();
+                        warn!("WFP cleanup during sync failed: {}", msg);
+                        *self.wfp_error.write().unwrap() = Some(msg);
                         self.refresh_wfp_state_from_bfe(&[]);
+                        return Err(e);
                     }
                 }
             } else {
                 self.persistent_rules.store(0, Ordering::Relaxed);
                 self.wfp_active.store(false, Ordering::Relaxed);
                 self.wfp_filters.write().unwrap().clear();
+                *self.wfp_error.write().unwrap() = None;
                 let _ = write_wfp_audit_manifest(&self.config_path, &[], &[]);
+                return Ok(());
             }
-            return;
         }
 
         if wfp_guard.is_none() {
@@ -398,9 +462,11 @@ impl AntlaneEngine {
                     self.wfp_active.store(true, Ordering::Relaxed);
                 }
                 Err(e) => {
-                    warn!("Failed re-initializing WFP Kill Switch: {}", e);
+                    let msg = e.to_string();
+                    warn!("Failed re-initializing WFP Kill Switch: {}", msg);
+                    *self.wfp_error.write().unwrap() = Some(msg);
                     self.refresh_wfp_state_from_bfe(&[]);
-                    return;
+                    return Err(e);
                 }
             }
         }
@@ -411,6 +477,7 @@ impl AntlaneEngine {
                         .store(report.persistent_count, Ordering::Relaxed);
                     self.wfp_active.store(true, Ordering::Relaxed);
                     *self.wfp_filters.write().unwrap() = report.filters.clone();
+                    *self.wfp_error.write().unwrap() = None;
                     if let Err(e) = write_wfp_audit_manifest(
                         &self.config_path,
                         &report.target_executables,
@@ -418,13 +485,18 @@ impl AntlaneEngine {
                     ) {
                         warn!("Failed writing WFP audit manifest: {}", e);
                     }
+                    return Ok(());
                 }
                 Err(e) => {
-                    warn!("WFP sync_rules failed: {}", e);
+                    let msg = e.to_string();
+                    warn!("WFP sync_rules failed: {}", msg);
+                    *self.wfp_error.write().unwrap() = Some(msg);
                     self.refresh_wfp_state_from_bfe(&[]);
+                    return Err(e);
                 }
             }
         }
+        Ok(())
     }
 
     pub async fn get_status(&self) -> EngineStatus {
@@ -433,6 +505,8 @@ impl AntlaneEngine {
         let redacted_cfg = redact_config_passwords(cfg);
         let health = self.state.health.read().unwrap().clone();
         let wfp_filters = self.wfp_filters.read().unwrap().clone();
+        let config_error = self.config_error.read().unwrap().clone();
+        let wfp_error = self.wfp_error.read().unwrap().clone();
         let relay_port = self
             .interceptor
             .lock()
@@ -446,8 +520,10 @@ impl AntlaneEngine {
             engine_enabled,
             windivert_loaded: self.windivert_loaded,
             windivert_error: self.windivert_error.clone(),
+            config_error,
             wfp_active: self.wfp_active.load(Ordering::Relaxed),
             persistent_kill_switch_rules: self.persistent_rules.load(Ordering::Relaxed),
+            wfp_error,
             wfp_filters,
             upstream_health: health,
             active_tracked_pids: self.state.process_tree.tracked_count(),
@@ -517,17 +593,60 @@ impl AntlaneEngine {
     }
 
     pub async fn set_engine_enabled(&self, enabled: bool) -> Result<()> {
-        {
-            let mut cfg = self.state.config.write().unwrap();
-            cfg.engine_enabled = enabled;
-            save_config(&self.config_path, &cfg)?;
-        }
-        self.state.clear_caches();
-        self.sync_wfp_state().await;
-        Ok(())
+        self.ensure_config_writable()?;
+        let relay_port = self
+            .interceptor
+            .lock()
+            .await
+            .as_ref()
+            .map(|i| i.relay_port())
+            .unwrap_or(19081);
+
+        run_engine_toggle_in_wfp_critical_section(
+            &self.wfp,
+            |wfp_guard| {
+                if !enabled {
+                    if let Some(wfp) = wfp_guard.as_mut() {
+                        if let Err(e) = wfp.revoke_dynamic_permits() {
+                            let msg = e.to_string();
+                            *self.wfp_error.write().unwrap() = Some(msg);
+                            return Err(anyhow!(
+                                "撤销 WFP 动态放行失败，已保持引擎启用以防直连泄漏: {e}"
+                            ));
+                        }
+                    }
+                }
+                Ok(())
+            },
+            || {
+                {
+                    let mut cfg = self.state.config.write().unwrap();
+                    let mut next_cfg = cfg.clone();
+                    next_cfg.engine_enabled = enabled;
+                    save_config(&self.config_path, &next_cfg)?;
+                    cfg.engine_enabled = enabled;
+                }
+                self.state.clear_caches();
+                Ok(())
+            },
+            |wfp_guard| {
+                if !enabled {
+                    // save_config failed after permits were revoked; restore permits under the same
+                    // critical section so kernel enforcement matches the unchanged engine_enabled=true state.
+                    self.sync_wfp_state_locked(wfp_guard, relay_port)?;
+                }
+                Ok(())
+            },
+            |wfp_guard| {
+                self.sync_wfp_state_locked(wfp_guard, relay_port)
+                    .map_err(|e| anyhow!("配置已保存，但 WFP 内核同步失败: {e}"))
+            },
+        )
+        .await
     }
 
     pub async fn save_proxy(&self, mut proxy: ProxyServerConfig) -> Result<()> {
+        self.ensure_config_writable()?;
         proxy.host = proxy.host.trim().to_string();
         proxy.name = proxy.name.trim().to_string();
         if proxy.host.is_empty() {
@@ -536,9 +655,14 @@ impl AntlaneEngine {
         if proxy.port == 0 {
             return Err(anyhow!("代理端口必须在 1..=65535 之间"));
         }
+        proxy.probe_target = if proxy.protocol == ProxyProtocol::Http {
+            crate::proxy_client::normalize_and_validate_probe_target(proxy.probe_target.as_deref())?
+        } else {
+            None
+        };
         let all_proxies = {
             let mut cfg = self.state.config.write().unwrap();
-            resolve_masked_password(&mut proxy, &cfg.proxies);
+            resolve_masked_password(&mut proxy, &cfg.proxies)?;
             if let Some(existing) = cfg.proxies.iter_mut().find(|p| p.id == proxy.id) {
                 *existing = proxy.clone();
             } else {
@@ -555,11 +679,12 @@ impl AntlaneEngine {
         let status = probe_proxy(&proxy).await;
         self.state.health.write().unwrap().insert(proxy.id, status);
         self.state.clear_caches();
-        self.sync_wfp_state().await;
+        let _ = self.sync_wfp_state().await;
         Ok(())
     }
 
     pub async fn delete_proxy(&self, proxy_id: Uuid) -> Result<()> {
+        self.ensure_config_writable()?;
         {
             let mut cfg = self.state.config.write().unwrap();
             if let Some(rule) = cfg
@@ -581,26 +706,34 @@ impl AntlaneEngine {
         self.state.proxy_ips.write().unwrap().remove(&proxy_id);
         self.state.health.write().unwrap().remove(&proxy_id);
         self.state.clear_caches();
-        self.sync_wfp_state().await;
+        let _ = self.sync_wfp_state().await;
         Ok(())
     }
 
-    pub async fn test_proxy(&self, proxy: &ProxyServerConfig) -> ProxyHealthStatus {
+    pub async fn test_proxy(&self, proxy: &ProxyServerConfig) -> Result<ProxyHealthStatus> {
         let mut resolved = proxy.clone();
+        resolved.host = resolved.host.trim().to_string();
+        resolved.name = resolved.name.trim().to_string();
+        if resolved.host.is_empty() {
+            return Err(anyhow!("代理服务器地址不能为空"));
+        }
+        if resolved.port == 0 {
+            return Err(anyhow!("代理端口必须在 1..=65535 之间"));
+        }
+        resolved.probe_target = if resolved.protocol == ProxyProtocol::Http {
+            crate::proxy_client::normalize_and_validate_probe_target(resolved.probe_target.as_deref())?
+        } else {
+            None
+        };
         {
             let cfg = self.state.config.read().unwrap();
-            resolve_masked_password(&mut resolved, &cfg.proxies);
+            resolve_masked_password(&mut resolved, &cfg.proxies)?;
         }
-        let status = probe_proxy(&resolved).await;
-        self.state
-            .health
-            .write()
-            .unwrap()
-            .insert(resolved.id, status.clone());
-        status
+        Ok(probe_proxy(&resolved).await)
     }
 
     pub async fn save_rule(&self, mut rule: AppRule) -> Result<()> {
+        self.ensure_config_writable()?;
         rule.pattern = AppConfig::normalize_pattern(rule.match_mode, &rule.pattern);
         if rule.pattern.is_empty() {
             return Err(anyhow!("规则目标路径或进程名不能为空"));
@@ -635,11 +768,14 @@ impl AntlaneEngine {
 
         self.state.process_tree.update_rules(&rules_snapshot);
         self.state.clear_caches();
-        self.sync_wfp_state().await;
+        if let Err(e) = self.sync_wfp_state().await {
+            return Err(anyhow!("规则已保存，但 WFP 内核网络锁应用失败: {e}"));
+        }
         Ok(())
     }
 
     pub async fn delete_rule(&self, rule_id: Uuid) -> Result<()> {
+        self.ensure_config_writable()?;
         let rules_snapshot = {
             let mut cfg = self.state.config.write().unwrap();
             cfg.rules.retain(|r| r.id != rule_id);
@@ -648,12 +784,15 @@ impl AntlaneEngine {
         };
         self.state.process_tree.update_rules(&rules_snapshot);
         self.state.clear_caches();
-        self.sync_wfp_state().await;
+        if let Err(e) = self.sync_wfp_state().await {
+            return Err(anyhow!("规则已删除，但 WFP 内核同步失败: {e}"));
+        }
         Ok(())
     }
 
     pub async fn emergency_unlock(&self) -> Result<()> {
         let mut wfp_guard = self.wfp.lock().await;
+        let config_load_failed = self.config_error.read().unwrap().is_some();
         let (rules_snapshot, save_err) = {
             let mut cfg = self.state.config.write().unwrap();
             for rule in &mut cfg.rules {
@@ -662,7 +801,11 @@ impl AntlaneEngine {
                     rule.enabled = false;
                 }
             }
-            let save_err = save_config(&self.config_path, &cfg).err();
+            let save_err = if config_load_failed {
+                None
+            } else {
+                save_config(&self.config_path, &cfg).err()
+            };
             (cfg.rules.clone(), save_err)
         };
         self.state.process_tree.update_rules(&rules_snapshot);
@@ -674,6 +817,7 @@ impl AntlaneEngine {
                 self.persistent_rules.store(0, Ordering::Relaxed);
                 self.wfp_active.store(false, Ordering::Relaxed);
                 self.wfp_filters.write().unwrap().clear();
+                *self.wfp_error.write().unwrap() = None;
                 if let Err(e) = write_wfp_audit_manifest(&self.config_path, &[], &[]) {
                     warn!("Failed writing WFP audit manifest: {}", e);
                 }
@@ -683,6 +827,7 @@ impl AntlaneEngine {
                 Ok(())
             }
             Err(e) => {
+                *self.wfp_error.write().unwrap() = Some(e.to_string());
                 self.refresh_wfp_state_from_bfe(&[]);
                 Err(e)
             }
@@ -735,8 +880,34 @@ impl AntlaneEngine {
     }
 }
 
+async fn run_engine_toggle_in_wfp_critical_section<W, FPre, FCommit, FRollback, FSync>(
+    wfp_lock: &AsyncMutex<W>,
+    pre_commit: FPre,
+    commit_state: FCommit,
+    rollback_on_commit_err: FRollback,
+    sync_after_commit: FSync,
+) -> Result<()>
+where
+    FPre: FnOnce(&mut W) -> Result<()>,
+    FCommit: FnOnce() -> Result<()>,
+    FRollback: FnOnce(&mut W) -> Result<()>,
+    FSync: FnOnce(&mut W) -> Result<()>,
+{
+    let mut guard = wfp_lock.lock().await;
+    pre_commit(&mut guard)?;
+    if let Err(commit_err) = commit_state() {
+        if let Err(rb_err) = rollback_on_commit_err(&mut guard) {
+            return Err(anyhow!(
+                "{commit_err}；且恢复原有 WFP 放行规则失败: {rb_err}"
+            ));
+        }
+        return Err(commit_err);
+    }
+    sync_after_commit(&mut guard)
+}
+
 fn config_needs_wfp(cfg: &AppConfig) -> bool {
-    !crate::wfp::collect_kill_switch_executables(cfg).is_empty()
+    crate::wfp::config_has_persistent_wfp_targets(cfg)
 }
 
 fn validate_rule_target(mode: MatchMode, norm_pattern: &str) -> Result<()> {
@@ -790,26 +961,35 @@ fn validate_rule_target(mode: MatchMode, norm_pattern: &str) -> Result<()> {
     Ok(())
 }
 
-fn load_or_init_config(path: &Path) -> AppConfig {
-    if path.exists() {
-        match std::fs::read_to_string(path) {
-            Ok(text) => match serde_json::from_str::<AppConfig>(&text) {
-                Ok(mut cfg) => {
-                    for proxy in &mut cfg.proxies {
-                        if let Some(stored) = proxy.password.as_deref() {
-                            if stored.starts_with("dpapi:") {
-                                proxy.password = dpapi_decrypt_local_machine(stored);
-                            }
+#[derive(Debug)]
+enum ConfigLoadState {
+    NotFound,
+    Loaded(AppConfig),
+    Failed(String),
+}
+
+fn should_sweep_wfp_on_startup(config_load_failed: bool, needs_wfp: bool) -> bool {
+    !config_load_failed && !needs_wfp
+}
+
+fn load_config_state(path: &Path) -> ConfigLoadState {
+    match std::fs::read_to_string(path) {
+        Ok(text) => match serde_json::from_str::<AppConfig>(&text) {
+            Ok(mut cfg) => {
+                for proxy in &mut cfg.proxies {
+                    if let Some(stored) = proxy.password.as_deref() {
+                        if stored.starts_with("dpapi:") {
+                            proxy.password = dpapi_decrypt_local_machine(stored);
                         }
                     }
-                    return cfg;
                 }
-                Err(e) => warn!("Failed parsing config {}: {}", path.display(), e),
-            },
-            Err(e) => warn!("Failed reading config {}: {}", path.display(), e),
-        }
+                ConfigLoadState::Loaded(cfg)
+            }
+            Err(e) => ConfigLoadState::Failed(format!("解析配置文件 {} 失败: {}", path.display(), e)),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => ConfigLoadState::NotFound,
+        Err(e) => ConfigLoadState::Failed(format!("读取配置文件 {} 失败: {}", path.display(), e)),
     }
-    AppConfig::default()
 }
 
 fn redact_config_passwords(mut cfg: AppConfig) -> AppConfig {
@@ -826,12 +1006,36 @@ fn redact_config_passwords(mut cfg: AppConfig) -> AppConfig {
     cfg
 }
 
-fn resolve_masked_password(incoming: &mut ProxyServerConfig, existing: &[ProxyServerConfig]) {
+fn proxy_credential_identity_matches(a: &ProxyServerConfig, b: &ProxyServerConfig) -> bool {
+    let norm_user = |u: &Option<String>| {
+        u.as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    a.protocol == b.protocol
+        && a.host.trim().eq_ignore_ascii_case(b.host.trim())
+        && a.port == b.port
+        && norm_user(&a.username) == norm_user(&b.username)
+}
+
+fn resolve_masked_password(
+    incoming: &mut ProxyServerConfig,
+    existing: &[ProxyServerConfig],
+) -> Result<()> {
     if incoming.password.as_deref() == Some(PASSWORD_MASK) {
-        if let Some(found) = existing.iter().find(|p| p.id == incoming.id) {
-            incoming.password = found.password.clone();
+        let found = existing
+            .iter()
+            .find(|p| p.id == incoming.id)
+            .ok_or_else(|| anyhow!("未找到原有代理凭据，请重新输入密码"))?;
+        if !proxy_credential_identity_matches(incoming, found) {
+            return Err(anyhow!(
+                "代理协议、地址、端口或用户名已变更，为防止旧凭据发送到新节点，请重新输入密码"
+            ));
         }
+        incoming.password = found.password.clone();
     }
+    Ok(())
 }
 
 async fn resolve_all_proxy_ips(proxies: &[ProxyServerConfig]) -> HashMap<Uuid, Vec<IpAddr>> {
@@ -1102,6 +1306,7 @@ mod tests {
             username: Some("agent".into()),
             password: Some("super-secret-password".into()),
             udp_enabled: true,
+            probe_target: None,
         };
         let mut cfg = AppConfig::default();
         cfg.proxies.push(stored.clone());
@@ -1109,10 +1314,158 @@ mod tests {
         let redacted = redact_config_passwords(cfg.clone());
         assert_eq!(redacted.proxies[0].password.as_deref(), Some(PASSWORD_MASK));
 
-        let mut incoming = redacted.proxies[0].clone();
-        incoming.port = 7891;
-        resolve_masked_password(&mut incoming, &cfg.proxies);
-        assert_eq!(incoming.password.as_deref(), Some("super-secret-password"));
+        // Same identity (changing non-credential fields like name/udp_enabled) restores password
+        let mut same_identity = redacted.proxies[0].clone();
+        same_identity.name = "Renamed".into();
+        same_identity.udp_enabled = false;
+        resolve_masked_password(&mut same_identity, &cfg.proxies).unwrap();
+        assert_eq!(
+            same_identity.password.as_deref(),
+            Some("super-secret-password")
+        );
+
+        // Changing host, port, protocol, or username must reject mask reuse
+        let mut diff_host = redacted.proxies[0].clone();
+        diff_host.host = "10.0.0.2".into();
+        assert!(resolve_masked_password(&mut diff_host, &cfg.proxies).is_err());
+
+        let mut diff_port = redacted.proxies[0].clone();
+        diff_port.port = 7891;
+        assert!(resolve_masked_password(&mut diff_port, &cfg.proxies).is_err());
+
+        let mut diff_proto = redacted.proxies[0].clone();
+        diff_proto.protocol = ProxyProtocol::Http;
+        assert!(resolve_masked_password(&mut diff_proto, &cfg.proxies).is_err());
+
+        let mut diff_user = redacted.proxies[0].clone();
+        diff_user.username = Some("other".into());
+        assert!(resolve_masked_password(&mut diff_user, &cfg.proxies).is_err());
+
+        // Unknown proxy ID with mask must also reject
+        let mut unknown_id = redacted.proxies[0].clone();
+        unknown_id.id = Uuid::new_v4();
+        assert!(resolve_masked_password(&mut unknown_id, &cfg.proxies).is_err());
+    }
+
+    #[test]
+    fn load_config_distinguishes_not_found_valid_empty_and_corrupted() {
+        let dir = std::env::temp_dir().join(format!("antlane_cfg_state_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let missing = dir.join("missing.json");
+        assert!(matches!(
+            load_config_state(&missing),
+            ConfigLoadState::NotFound
+        ));
+
+        let empty_valid = dir.join("empty.json");
+        std::fs::write(&empty_valid, "{}").unwrap();
+        assert!(matches!(
+            load_config_state(&empty_valid),
+            ConfigLoadState::Loaded(_)
+        ));
+
+        let corrupted = dir.join("corrupted.json");
+        std::fs::write(&corrupted, "{not valid json").unwrap();
+        assert!(matches!(
+            load_config_state(&corrupted),
+            ConfigLoadState::Failed(_)
+        ));
+
+        assert!(!should_sweep_wfp_on_startup(true, false));
+        assert!(!should_sweep_wfp_on_startup(true, true));
+        assert!(!should_sweep_wfp_on_startup(false, true));
+        assert!(should_sweep_wfp_on_startup(false, false));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_proxy_does_not_mutate_production_health() {
+        let dir = std::env::temp_dir().join(format!("antlane_test_proxy_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+
+        let proxy_id = Uuid::new_v4();
+        let stored_proxy = ProxyServerConfig {
+            id: proxy_id,
+            name: "Prod".into(),
+            protocol: ProxyProtocol::Socks5,
+            host: "127.0.0.1".into(),
+            port: 1,
+            username: None,
+            password: None,
+            udp_enabled: false,
+            probe_target: None,
+        };
+        let mut cfg = AppConfig::default();
+        cfg.proxies.push(stored_proxy.clone());
+        save_config(&cfg_path, &cfg).unwrap();
+
+        let process_tree = Arc::new(ProcessTreeTracker::new());
+        let events = Arc::new(RingEventSink::new(10));
+        let mut initial_health = HashMap::new();
+        initial_health.insert(
+            proxy_id,
+            ProxyHealthStatus {
+                proxy_id,
+                healthy: true,
+                latency_ms: Some(12),
+                last_checked_ms: 100,
+                last_error: None,
+            },
+        );
+        let (policy_tx, _) = tokio::sync::watch::channel(0u64);
+        let state = Arc::new(SharedInterceptorState {
+            config: RwLock::new(cfg),
+            health: RwLock::new(initial_health),
+            proxy_ips: RwLock::new(HashMap::new()),
+            process_tree,
+            nat_table: Arc::new(NatTable::new()),
+            socket_pids: dashmap::DashMap::new(),
+            tcp_bypass: dashmap::DashMap::new(),
+            udp_policies: dashmap::DashMap::new(),
+            udp_relays: dashmap::DashMap::new(),
+            policy_tx,
+            counters: InterceptorCounters::default(),
+            event_sink: events.clone(),
+            next_event_id: std::sync::atomic::AtomicU64::new(0),
+            next_flow_id: std::sync::atomic::AtomicU64::new(0),
+            self_pid: std::process::id(),
+        });
+        let engine = AntlaneEngine {
+            config_path: cfg_path,
+            state: Arc::clone(&state),
+            events,
+            windivert_loaded: false,
+            windivert_error: None,
+            config_error: RwLock::new(None),
+            interceptor: AsyncMutex::new(None),
+            wfp: AsyncMutex::new(None),
+            wfp_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            persistent_rules: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            wfp_error: RwLock::new(None),
+            wfp_filters: RwLock::new(Vec::new()),
+            github_bridges: AsyncMutex::new(HashMap::new()),
+            bg_tasks: Mutex::new(Vec::new()),
+        };
+
+        let probe = engine.test_proxy(&stored_proxy).await.unwrap();
+        assert!(!probe.healthy);
+
+        let prod_health = engine.state.health.read().unwrap().get(&proxy_id).cloned().unwrap();
+        assert!(prod_health.healthy);
+        assert_eq!(prod_health.latency_ms, Some(12));
+        assert_eq!(prod_health.last_error, None);
+
+        let mut bad_http = stored_proxy.clone();
+        bad_http.protocol = ProxyProtocol::Http;
+        bad_http.probe_target = Some("invalid-no-port".into());
+        assert!(engine.test_proxy(&bad_http).await.is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1136,7 +1489,7 @@ mod tests {
     }
 
     #[test]
-    fn config_needs_wfp_tracks_resolvable_targets_only() {
+    fn config_needs_wfp_keeps_missing_configured_targets_protected() {
         let proxy_id = Uuid::new_v4();
         let mut cfg = AppConfig::default();
         cfg.rules.push(AppRule {
@@ -1169,6 +1522,11 @@ mod tests {
         });
         assert!(config_needs_wfp(&cfg));
 
+        // Even when the configured EXE temporarily disappears (e.g. during an app upgrade),
+        // config_needs_wfp must stay true so startup/sync preserves old persistent WFP filters.
+        std::fs::remove_file(&exe).unwrap();
+        assert!(config_needs_wfp(&cfg));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1190,6 +1548,7 @@ mod tests {
             username: None,
             password: Some("dpapi:ZmFrZWNpcGhlcg==".into()),
             udp_enabled: true,
+            probe_target: None,
         });
         cfg.rules.push(AppRule {
             id: Uuid::new_v4(),
@@ -1272,5 +1631,159 @@ mod tests {
             assert!(is_program_data_path(&inside));
             assert!(!is_program_data_path(&sibling));
         }
+    }
+
+    #[tokio::test]
+    async fn pause_transition_holds_wfp_lock_blocking_concurrent_sync_from_repermitting() {
+        #[derive(Default)]
+        struct FakeWfp {
+            permits_installed: bool,
+            fail_revoke: bool,
+        }
+
+        let wfp_lock = Arc::new(AsyncMutex::new(FakeWfp {
+            permits_installed: true,
+            fail_revoke: false,
+        }));
+        let engine_enabled = Arc::new(RwLock::new(true));
+        let (start_tx, start_rx) = std::sync::mpsc::channel::<()>();
+        let (contending_tx, contending_rx) = std::sync::mpsc::channel::<()>();
+        let observed_permits_history = Arc::new(Mutex::new(Vec::new()));
+
+        let sync_wfp = Arc::clone(&wfp_lock);
+        let sync_enabled = Arc::clone(&engine_enabled);
+        let sync_history = Arc::clone(&observed_permits_history);
+
+        // Real OS thread contending on the same AsyncMutex so an early unlock fails deterministically
+        // regardless of Tokio runtime flavor.
+        let concurrent_sync = std::thread::spawn(move || {
+            start_rx.recv().unwrap();
+            assert!(
+                sync_wfp.try_lock().is_err(),
+                "wfp_lock must still be held while pause commits state"
+            );
+            contending_tx.send(()).unwrap();
+            let mut guard = sync_wfp.blocking_lock();
+            let enabled_seen = *sync_enabled.read().unwrap();
+            guard.permits_installed = enabled_seen;
+            sync_history.lock().unwrap().push((enabled_seen, guard.permits_installed));
+        });
+
+        let commit_enabled = Arc::clone(&engine_enabled);
+        let commit_wfp_check = Arc::clone(&wfp_lock);
+        run_engine_toggle_in_wfp_critical_section(
+            &wfp_lock,
+            |wfp| {
+                wfp.permits_installed = false;
+                start_tx.send(()).unwrap();
+                Ok(())
+            },
+            || {
+                contending_rx.recv().unwrap();
+                std::thread::sleep(Duration::from_millis(20));
+                assert!(
+                    commit_wfp_check.try_lock().is_err(),
+                    "wfp_lock must not be released before engine_enabled=false is committed"
+                );
+                *commit_enabled.write().unwrap() = false;
+                Ok(())
+            },
+            |_| Ok(()),
+            |wfp| {
+                wfp.permits_installed = *commit_enabled.read().unwrap();
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+
+        concurrent_sync.join().unwrap();
+
+        let history = observed_permits_history.lock().unwrap();
+        assert_eq!(history.as_slice(), &[(false, false)]);
+        assert!(!wfp_lock.lock().await.permits_installed);
+
+        // If pre_commit revocation fails, engine_enabled must stay true (fail-closed).
+        *engine_enabled.write().unwrap() = true;
+        wfp_lock.lock().await.permits_installed = true;
+        wfp_lock.lock().await.fail_revoke = true;
+        let commit_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let commit_flag = Arc::clone(&commit_called);
+        let err = run_engine_toggle_in_wfp_critical_section(
+            &wfp_lock,
+            |wfp| {
+                if wfp.fail_revoke {
+                    Err(anyhow!("simulated revoke failure"))
+                } else {
+                    Ok(())
+                }
+            },
+            || {
+                commit_flag.store(true, Ordering::SeqCst);
+                *engine_enabled.write().unwrap() = false;
+                Ok(())
+            },
+            |_| Ok(()),
+            |_| Ok(()),
+        )
+        .await;
+        assert!(err.is_err());
+        assert!(!commit_called.load(Ordering::SeqCst));
+        assert!(*engine_enabled.read().unwrap());
+    }
+
+    #[tokio::test]
+    async fn pause_save_failure_restores_dynamic_permits_and_surfaces_recovery_error() {
+        #[derive(Default)]
+        struct FakeWfp {
+            permits_installed: bool,
+        }
+
+        let wfp_lock = Arc::new(AsyncMutex::new(FakeWfp {
+            permits_installed: true,
+        }));
+        let engine_enabled = Arc::new(RwLock::new(true));
+
+        // 1. save_config fails after permits are revoked -> rollback_on_commit_err restores permits inside same critical section
+        let check_lock = Arc::clone(&wfp_lock);
+        let err1 = run_engine_toggle_in_wfp_critical_section(
+            &wfp_lock,
+            |wfp| {
+                wfp.permits_installed = false;
+                Ok(())
+            },
+            || Err(anyhow!("disk full saving config")),
+            |wfp| {
+                assert!(
+                    check_lock.try_lock().is_err(),
+                    "wfp_lock must still be held while restoring permits"
+                );
+                wfp.permits_installed = *engine_enabled.read().unwrap();
+                Ok(())
+            },
+            |_| panic!("sync_after_commit must not run when commit failed"),
+        )
+        .await
+        .unwrap_err();
+        assert!(err1.to_string().contains("disk full saving config"));
+        assert!(*engine_enabled.read().unwrap());
+        assert!(wfp_lock.lock().await.permits_installed);
+
+        // 2. Both save_config AND permit restoration fail -> error carries both failures so UI shows WFP mismatch
+        let err2 = run_engine_toggle_in_wfp_critical_section(
+            &wfp_lock,
+            |wfp| {
+                wfp.permits_installed = false;
+                Ok(())
+            },
+            || Err(anyhow!("disk full saving config")),
+            |_| Err(anyhow!("BFE busy restoring permits")),
+            |_| Ok(()),
+        )
+        .await
+        .unwrap_err();
+        let msg2 = err2.to_string();
+        assert!(msg2.contains("disk full saving config"));
+        assert!(msg2.contains("BFE busy restoring permits"));
     }
 }

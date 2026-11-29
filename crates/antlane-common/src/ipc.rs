@@ -80,8 +80,12 @@ pub struct EngineStatus {
     pub windivert_loaded: bool,
     #[serde(default)]
     pub windivert_error: Option<String>,
+    #[serde(default)]
+    pub config_error: Option<String>,
     pub wfp_active: bool,
     pub persistent_kill_switch_rules: usize,
+    #[serde(default)]
+    pub wfp_error: Option<String>,
     #[serde(default)]
     pub wfp_filters: Vec<WfpFilterRecord>,
     pub upstream_health: HashMap<Uuid, ProxyHealthStatus>,
@@ -104,6 +108,7 @@ pub enum IpcRequest {
     SaveRule { rule: AppRule },
     DeleteRule { rule_id: Uuid },
     EmergencyUnlock,
+    SyncWfp,
     ListRunningProcesses,
     OpenGitHubProxyBridge { proxy_id: Uuid },
     Shutdown,

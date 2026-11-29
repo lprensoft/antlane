@@ -287,6 +287,7 @@ export default function App() {
   const [serviceOpPending, setServiceOpPending] = useState<
     "install" | "uninstall" | null
   >(null);
+  const [wfpSyncPending, setWfpSyncPending] = useState(false);
 
   // Rule form state
   const [showRuleForm, setShowRuleForm] = useState(false);
@@ -312,6 +313,7 @@ export default function App() {
   const [proxyUser, setProxyUser] = useState("");
   const [proxyPass, setProxyPass] = useState("");
   const [proxyUdp, setProxyUdp] = useState(true);
+  const [proxyProbeTarget, setProxyProbeTarget] = useState("");
   const [probeResult, setProbeResult] = useState<ProxyHealthStatus | null>(null);
 
   // Connections filter state
@@ -377,6 +379,7 @@ export default function App() {
     setProxyUser("");
     setProxyPass("");
     setProxyUdp(true);
+    setProxyProbeTarget("");
     setProbeResult(null);
   };
 
@@ -899,9 +902,10 @@ export default function App() {
       await api.saveRule(rule);
       resetRuleForm();
       setShowRuleForm(false);
-      await refreshStatus();
+      await refreshStatus(true);
     } catch (err) {
       setErrorMsg(String(err));
+      await refreshStatus(true);
     }
   };
 
@@ -1010,6 +1014,7 @@ export default function App() {
       username: proxyUser.trim() || null,
       password: proxyPass || null,
       udp_enabled: proxyProto === "socks5" ? proxyUdp : false,
+      probe_target: proxyProto === "http" ? (proxyProbeTarget.trim() || null) : null,
     };
     try {
       await api.saveProxy(proxy);
@@ -1032,6 +1037,7 @@ export default function App() {
     setProxyUser(proxy.username ?? "");
     setProxyPass(proxy.password ?? "");
     setProxyUdp(proxy.udp_enabled);
+    setProxyProbeTarget(proxy.probe_target ?? "");
     setProbeResult(null);
     scrollWorkspaceTop();
   };
@@ -1056,12 +1062,34 @@ export default function App() {
       username: proxyUser.trim() || null,
       password: proxyPass || null,
       udp_enabled: proxyUdp,
+      probe_target: proxyProto === "http" ? (proxyProbeTarget.trim() || null) : null,
     };
     try {
       const res = await api.testProxy(proxy);
       setProbeResult(res);
     } catch (err) {
       setErrorMsg(String(err));
+    }
+  };
+
+  const clearMaskedPasswordOnIdentityChange = () => {
+    if (editingProxy && proxyPass === "********") {
+      setProxyPass("");
+    }
+  };
+
+  const handleRetryWfpSync = async () => {
+    if (wfpSyncPending) return;
+    setErrorMsg(null);
+    setWfpSyncPending(true);
+    try {
+      await api.syncWfp();
+      await refreshStatus(true);
+    } catch (err) {
+      setErrorMsg(String(err));
+      await refreshStatus(true);
+    } finally {
+      setWfpSyncPending(false);
     }
   };
 
@@ -1363,6 +1391,44 @@ export default function App() {
                   <div className="banner-title">{t("banner.windivertWarnTitle")}</div>
                   <div className="banner-desc mono">{status.windivert_error}</div>
                 </div>
+              </div>
+            </div>
+          )}
+
+          {status?.config_error && (
+            <div className="banner is-danger">
+              <div className="banner-body">
+                <span className="banner-icon">
+                  <AlertIcon />
+                </span>
+                <div>
+                  <div className="banner-title">{t("banner.configErrTitle")}</div>
+                  <div className="banner-desc mono">{status.config_error}</div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {status?.wfp_error && (
+            <div className="banner is-danger">
+              <div className="banner-body">
+                <span className="banner-icon">
+                  <AlertIcon />
+                </span>
+                <div>
+                  <div className="banner-title">{t("banner.wfpErrTitle")}</div>
+                  <div className="banner-desc mono">{status.wfp_error}</div>
+                </div>
+              </div>
+              <div className="banner-actions">
+                <button
+                  type="button"
+                  className="btn is-sm is-primary"
+                  disabled={wfpSyncPending}
+                  onClick={handleRetryWfpSync}
+                >
+                  {t("banner.wfpRetryBtn")}
+                </button>
               </div>
             </div>
           )}
@@ -1758,6 +1824,17 @@ export default function App() {
                                     })}
                                     title={killSwitchTitle}
                                   />
+                                  {status?.wfp_error &&
+                                    r.enabled &&
+                                    r.match_mode !== "process_name" &&
+                                    (r.kill_switch || r.action.type === "block") && (
+                                      <span
+                                        className="badge err"
+                                        title={status.wfp_error}
+                                      >
+                                        {t("rules.wfpUnsynced")}
+                                      </span>
+                                    )}
                                 </div>
                               </td>
                               <td className="col-actions">
@@ -1860,7 +1937,10 @@ export default function App() {
                       <label>{t("proxies.protoLabel")}</label>
                       <select
                         value={proxyProto}
-                        onChange={(e) => setProxyProto(e.target.value as ProxyProtocol)}
+                        onChange={(e) => {
+                          clearMaskedPasswordOnIdentityChange();
+                          setProxyProto(e.target.value as ProxyProtocol);
+                        }}
                       >
                         <option value="socks5">{t("proxies.protoSocks5")}</option>
                         <option value="http">{t("proxies.protoHttp")}</option>
@@ -1873,7 +1953,10 @@ export default function App() {
                         className="input mono"
                         type="text"
                         value={proxyHost}
-                        onChange={(e) => setProxyHost(e.target.value)}
+                        onChange={(e) => {
+                          clearMaskedPasswordOnIdentityChange();
+                          setProxyHost(e.target.value);
+                        }}
                       />
                     </div>
 
@@ -1885,7 +1968,10 @@ export default function App() {
                         min={1}
                         max={65535}
                         value={proxyPort}
-                        onChange={(e) => setProxyPort(e.target.value)}
+                        onChange={(e) => {
+                          clearMaskedPasswordOnIdentityChange();
+                          setProxyPort(e.target.value);
+                        }}
                       />
                     </div>
 
@@ -1895,7 +1981,10 @@ export default function App() {
                         className="input"
                         type="text"
                         value={proxyUser}
-                        onChange={(e) => setProxyUser(e.target.value)}
+                        onChange={(e) => {
+                          clearMaskedPasswordOnIdentityChange();
+                          setProxyUser(e.target.value);
+                        }}
                       />
                     </div>
 
@@ -1925,6 +2014,20 @@ export default function App() {
                           />
                         }
                       />
+                    </div>
+                  )}
+
+                  {proxyProto === "http" && (
+                    <div className="field">
+                      <label>{t("proxies.probeTargetLabel")}</label>
+                      <input
+                        className="input mono"
+                        type="text"
+                        placeholder="cp.cloudflare.com:443"
+                        value={proxyProbeTarget}
+                        onChange={(e) => setProxyProbeTarget(e.target.value)}
+                      />
+                      <div className="inline-hint">{t("proxies.probeTargetHint")}</div>
                     </div>
                   )}
 

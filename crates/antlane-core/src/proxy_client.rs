@@ -9,7 +9,7 @@ use tokio::sync::Semaphore;
 use tokio::time::timeout;
 use uuid::Uuid;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TargetAddr {
     Domain(String, u16),
     Ip(IpAddr, u16),
@@ -138,7 +138,7 @@ async fn socks5_auth_negotiate<S: AsyncRead + AsyncWrite + Unpin>(
     }
 }
 
-async fn read_socks5_reply<S: AsyncRead + Unpin>(stream: &mut S) -> Result<SocketAddr> {
+async fn read_socks5_reply<S: AsyncRead + Unpin>(stream: &mut S) -> Result<TargetAddr> {
     let mut head = [0u8; 4];
     stream.read_exact(&mut head).await?;
     if head[0] != 0x05 {
@@ -147,30 +147,42 @@ async fn read_socks5_reply<S: AsyncRead + Unpin>(stream: &mut S) -> Result<Socke
     if head[1] != 0x00 {
         return Err(anyhow!("SOCKS5 request failed with reply code 0x{:02x}", head[1]));
     }
-    let ip = match head[3] {
+    enum BoundHost {
+        Ip(IpAddr),
+        Domain(String),
+    }
+    let host = match head[3] {
         0x01 => {
             let mut addr = [0u8; 4];
             stream.read_exact(&mut addr).await?;
-            IpAddr::V4(Ipv4Addr::from(addr))
+            BoundHost::Ip(IpAddr::V4(Ipv4Addr::from(addr)))
         }
         0x04 => {
             let mut addr = [0u8; 16];
             stream.read_exact(&mut addr).await?;
-            IpAddr::V6(Ipv6Addr::from(addr))
+            BoundHost::Ip(IpAddr::V6(Ipv6Addr::from(addr)))
         }
         0x03 => {
             let mut len = [0u8; 1];
             stream.read_exact(&mut len).await?;
             let mut domain = vec![0u8; len[0] as usize];
             stream.read_exact(&mut domain).await?;
-            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+            let domain = String::from_utf8(domain)
+                .map_err(|_| anyhow!("Invalid UTF-8 in SOCKS5 reply domain"))?;
+            if domain.is_empty() {
+                return Err(anyhow!("Empty domain in SOCKS5 reply"));
+            }
+            BoundHost::Domain(domain)
         }
         atyp => return Err(anyhow!("Unsupported SOCKS5 ATYP 0x{:02x}", atyp)),
     };
     let mut port_buf = [0u8; 2];
     stream.read_exact(&mut port_buf).await?;
     let port = u16::from_be_bytes(port_buf);
-    Ok(SocketAddr::new(ip, port))
+    Ok(match host {
+        BoundHost::Ip(ip) => TargetAddr::Ip(ip, port),
+        BoundHost::Domain(domain) => TargetAddr::Domain(domain, port),
+    })
 }
 
 fn encode_socks5_addr(buf: &mut Vec<u8>, target: &TargetAddr) -> Result<()> {
@@ -199,6 +211,13 @@ fn encode_socks5_addr(buf: &mut Vec<u8>, target: &TargetAddr) -> Result<()> {
     Ok(())
 }
 
+fn format_proxy_auth_header(proxy: &ProxyServerConfig) -> Option<String> {
+    let user = proxy.username.as_deref().filter(|u| !u.is_empty())?;
+    let pass = proxy.password.as_deref().unwrap_or("");
+    let encoded = base64_encode(format!("{user}:{pass}").as_bytes());
+    Some(format!("Proxy-Authorization: Basic {encoded}\r\n"))
+}
+
 async fn http_connect_handshake<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     proxy: &ProxyServerConfig,
@@ -208,10 +227,8 @@ async fn http_connect_handshake<S: AsyncRead + AsyncWrite + Unpin>(
     let mut req = format!(
         "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Connection: keep-alive\r\n"
     );
-    if let Some(user) = proxy.username.as_deref().filter(|u| !u.is_empty()) {
-        let pass = proxy.password.as_deref().unwrap_or("");
-        let encoded = base64_encode(format!("{user}:{pass}").as_bytes());
-        req.push_str(&format!("Proxy-Authorization: Basic {encoded}\r\n"));
+    if let Some(auth_hdr) = format_proxy_auth_header(proxy) {
+        req.push_str(&auth_hdr);
     }
     req.push_str("\r\n");
     stream.write_all(req.as_bytes()).await?;
@@ -241,6 +258,42 @@ async fn http_connect_handshake<S: AsyncRead + AsyncWrite + Unpin>(
     Ok(())
 }
 
+async fn resolve_socks5_udp_relay_addr(
+    bound: TargetAddr,
+    control_peer: SocketAddr,
+    connect_timeout: Duration,
+) -> Result<SocketAddr> {
+    if bound.port() == 0 {
+        return Err(anyhow!("SOCKS5 UDP ASSOCIATE returned port 0"));
+    }
+    match bound {
+        TargetAddr::Ip(ip, port) => {
+            let resolved_ip = if ip.is_unspecified() {
+                control_peer.ip()
+            } else {
+                ip
+            };
+            Ok(SocketAddr::new(resolved_ip, port))
+        }
+        TargetAddr::Domain(domain, port) => {
+            let addrs: Vec<SocketAddr> = timeout(
+                connect_timeout,
+                tokio::net::lookup_host((domain.as_str(), port)),
+            )
+            .await
+            .context("Timed out resolving SOCKS5 UDP relay domain")??
+            .collect();
+            addrs
+                .iter()
+                .copied()
+                .find(|a| a.is_ipv4() == control_peer.is_ipv4())
+                .or_else(|| addrs.iter().copied().find(|a| a.is_ipv4()))
+                .or_else(|| addrs.into_iter().next())
+                .ok_or_else(|| anyhow!("Failed resolving SOCKS5 UDP relay domain {domain}:{port}"))
+        }
+    }
+}
+
 pub struct Socks5UdpRelay {
     _control_tcp: TcpStream,
     udp_socket: UdpSocket,
@@ -264,12 +317,12 @@ impl Socks5UdpRelay {
             .write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
             .await?;
 
-        let mut relay_addr = timeout(connect_timeout, read_socks5_reply(&mut control))
+        let bound_relay = timeout(connect_timeout, read_socks5_reply(&mut control))
             .await
             .context("SOCKS5 UDP ASSOCIATE reply timed out")??;
-        if relay_addr.ip().is_unspecified() {
-            relay_addr.set_ip(control.peer_addr()?.ip());
-        }
+        let relay_addr =
+            resolve_socks5_udp_relay_addr(bound_relay, control.peer_addr()?, connect_timeout)
+                .await?;
 
         let bind_ip = if relay_addr.is_ipv4() {
             "0.0.0.0:0"
@@ -364,6 +417,136 @@ fn decode_socks5_udp_header(pkt: &[u8]) -> Result<(TargetAddr, usize)> {
     }
 }
 
+async fn read_http_status_line<S: AsyncRead + Unpin>(stream: &mut S) -> Result<(u16, String)> {
+    let mut line_buf = Vec::with_capacity(128);
+    let mut byte = [0u8; 1];
+    while line_buf.len() < 1024 {
+        let n = stream
+            .read(&mut byte)
+            .await
+            .context("HTTP proxy read failed")?;
+        if n == 0 {
+            if line_buf.is_empty() {
+                return Err(anyhow!("HTTP proxy closed connection without status line"));
+            }
+            break;
+        }
+        line_buf.push(byte[0]);
+        if byte[0] == b'\n' {
+            break;
+        }
+    }
+    let line = String::from_utf8_lossy(&line_buf)
+        .trim_end_matches(['\r', '\n'])
+        .to_string();
+    if !(line.starts_with("HTTP/1.0 ") || line.starts_with("HTTP/1.1 ")) {
+        return Err(anyhow!("Invalid HTTP proxy response banner: {line}"));
+    }
+    let code = line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .filter(|c| (100..=599).contains(c))
+        .ok_or_else(|| anyhow!("Invalid HTTP proxy status code: {line}"))?;
+    Ok((code, line))
+}
+
+pub const DEFAULT_HTTP_PROBE_TARGET: &str = "cp.cloudflare.com:443";
+
+fn is_valid_probe_hostname(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    if host.parse::<Ipv4Addr>().is_ok() {
+        return true;
+    }
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
+pub fn normalize_and_validate_probe_target(raw: Option<&str>) -> Result<Option<String>> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if trimmed
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '\\' | '@' | '?' | '#'))
+    {
+        return Err(anyhow!(
+            "HTTP 探测目标 \"{}\" 包含非法字符，请仅填写 host:port（如 internal.corp.example:443）",
+            trimmed
+        ));
+    }
+    let Some((host, port_str)) = trimmed.rsplit_once(':') else {
+        return Err(anyhow!(
+            "HTTP 探测目标 \"{}\" 必须包含端口号（格式：host:port，例如 cp.cloudflare.com:443）",
+            trimmed
+        ));
+    };
+    let port: u16 = port_str
+        .parse()
+        .ok()
+        .filter(|&p| p > 0)
+        .ok_or_else(|| anyhow!("HTTP 探测目标端口 \"{}\" 无效，必须在 1..=65535 之间", port_str))?;
+
+    let valid_host = if let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        inner.parse::<Ipv6Addr>().is_ok()
+    } else if host.contains('[') || host.contains(']') || host.contains(':') {
+        false
+    } else {
+        is_valid_probe_hostname(host)
+    };
+
+    if !valid_host {
+        return Err(anyhow!("HTTP 探测目标主机 \"{}\" 格式无效", host));
+    }
+    Ok(Some(format!("{host}:{port}")))
+}
+
+pub fn resolve_http_probe_target(proxy: &ProxyServerConfig) -> Result<String> {
+    Ok(normalize_and_validate_probe_target(proxy.probe_target.as_deref())?
+        .unwrap_or_else(|| DEFAULT_HTTP_PROBE_TARGET.to_string()))
+}
+
+async fn probe_http_connect_stream<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    proxy: &ProxyServerConfig,
+) -> Result<()> {
+    let target = resolve_http_probe_target(proxy)?;
+    let mut conn_req = format!(
+        "CONNECT {target} HTTP/1.1\r\nHost: {target}\r\nProxy-Connection: close\r\n"
+    );
+    if let Some(hdr) = format_proxy_auth_header(proxy) {
+        conn_req.push_str(&hdr);
+    }
+    conn_req.push_str("\r\n");
+    stream.write_all(conn_req.as_bytes()).await?;
+
+    let (conn_code, conn_line) = timeout(Duration::from_secs(3), read_http_status_line(stream))
+        .await
+        .context("HTTP CONNECT probe response timeout")??;
+    if conn_code == 401 || conn_code == 407 {
+        return Err(anyhow!(
+            "HTTP proxy authentication rejected: {conn_line}"
+        ));
+    }
+    if (200..300).contains(&conn_code) {
+        return Ok(());
+    }
+    Err(anyhow!("HTTP proxy CONNECT rejected: {conn_line}"))
+}
+
+async fn probe_http_proxy(proxy: &ProxyServerConfig, mut stream: TcpStream) -> Result<()> {
+    probe_http_connect_stream(&mut stream, proxy).await
+}
+
 pub async fn probe_proxy(proxy: &ProxyServerConfig) -> ProxyHealthStatus {
     let started = Instant::now();
     let now_ms = SystemTime::now()
@@ -384,17 +567,7 @@ pub async fn probe_proxy(proxy: &ProxyServerConfig) -> ProxyHealthStatus {
                     .context("SOCKS5 auth timeout")??;
             }
             ProxyProtocol::Http => {
-                stream
-                    .write_all(b"OPTIONS * HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-                    .await?;
-                let mut resp = [0u8; 64];
-                let n = timeout(Duration::from_secs(3), stream.read(&mut resp))
-                    .await
-                    .context("HTTP proxy response timeout")?
-                    .context("HTTP proxy read failed")?;
-                if n < 8 || !resp[..n].starts_with(b"HTTP/1.") {
-                    return Err(anyhow!("Invalid HTTP proxy response banner"));
-                }
+                probe_http_proxy(proxy, stream).await?;
             }
         }
         Ok(())
@@ -669,6 +842,7 @@ mod tests {
             username: Some("cursor_rule".into()),
             password: Some("secret".into()),
             udp_enabled: true,
+            probe_target: None,
         };
 
         socks5_handshake_and_connect(
@@ -723,6 +897,7 @@ mod tests {
             username: Some("user".into()),
             password: Some("pass".into()),
             udp_enabled: false,
+            probe_target: None,
         };
 
         http_connect_handshake(
@@ -746,6 +921,7 @@ mod tests {
             username: Some("user".into()),
             password: Some("real-secret".into()),
             udp_enabled: false,
+            probe_target: None,
         };
         let token = "test-bridge-token".to_string();
         let expected_auth = Arc::new(format!(
@@ -795,5 +971,157 @@ mod tests {
         assert!(constant_time_eq(&long, &long));
         assert!(constant_time_eq(b"Basic dGVzdA==", b"Basic dGVzdA=="));
         assert!(!constant_time_eq(b"Basic dGVzdA==", b"Basic dGVzdB=="));
+    }
+
+    #[tokio::test]
+    async fn read_socks5_reply_preserves_domain_address() {
+        let (mut client, mut server) = tokio::io::duplex(256);
+        let srv = tokio::spawn(async move {
+            let mut reply = vec![0x05, 0x00, 0x00, 0x03];
+            let host = b"udp-relay.example.net";
+            reply.push(host.len() as u8);
+            reply.extend_from_slice(host);
+            reply.extend_from_slice(&45678u16.to_be_bytes());
+            server.write_all(&reply).await.unwrap();
+        });
+
+        let target = read_socks5_reply(&mut client).await.unwrap();
+        assert_eq!(
+            target,
+            TargetAddr::Domain("udp-relay.example.net".to_string(), 45678)
+        );
+        srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn resolve_socks5_udp_relay_addr_resolves_domain_and_falls_back_for_unspecified_ip() {
+        let control_peer: SocketAddr = "127.0.0.1:1080".parse().unwrap();
+
+        let unspecified = resolve_socks5_udp_relay_addr(
+            TargetAddr::Ip(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 12000),
+            control_peer,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        assert_eq!(unspecified, "127.0.0.1:12000".parse::<SocketAddr>().unwrap());
+
+        let domain_resolved = resolve_socks5_udp_relay_addr(
+            TargetAddr::Domain("localhost".to_string(), 13000),
+            control_peer,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        assert_eq!(domain_resolved.port(), 13000);
+        assert!(domain_resolved.ip().is_loopback());
+    }
+
+    #[tokio::test]
+    async fn http_probe_rejects_407_503_and_non_connect_servers_and_verifies_auth() {
+        let mk_proxy = |user: Option<&str>, pass: Option<&str>, probe_target: Option<&str>| {
+            ProxyServerConfig {
+                id: Uuid::new_v4(),
+                name: "http-probe".into(),
+                protocol: ProxyProtocol::Http,
+                host: "127.0.0.1".into(),
+                port: 8080,
+                username: user.map(str::to_string),
+                password: pass.map(str::to_string),
+                udp_enabled: false,
+                probe_target: probe_target.map(str::to_string),
+            }
+        };
+
+        for bad_resp in [
+            "HTTP/1.1 407 Proxy Authentication Required\r\n\r\n",
+            "HTTP/1.1 503 Service Unavailable\r\n\r\n",
+            "HTTP/1.1 502 Bad Gateway\r\n\r\n",
+            "HTTP/1.1 403 Forbidden\r\n\r\n",
+            "HTTP/1.1 405 Method Not Allowed\r\n\r\n",
+        ] {
+            let (mut c, mut s) = tokio::io::duplex(4096);
+            let h = tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                let n = s.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                assert!(req.starts_with(&format!("CONNECT {DEFAULT_HTTP_PROBE_TARGET} HTTP/1.1")));
+                s.write_all(bad_resp.as_bytes()).await.unwrap();
+            });
+            let proxy = mk_proxy(Some("user"), Some("wrong"), None);
+            assert!(probe_http_connect_stream(&mut c, &proxy).await.is_err());
+            h.await.unwrap();
+        }
+
+        // Valid Basic auth with direct 200 Connection Established (no OPTIONS pre-flight) -> healthy
+        let (mut c_ok, mut s_ok) = tokio::io::duplex(4096);
+        let h_ok = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let n = s_ok.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(req.starts_with(&format!("CONNECT {DEFAULT_HTTP_PROBE_TARGET} HTTP/1.1")));
+            assert!(req.contains("Proxy-Authorization: Basic dXNlcjpwYXNz"));
+            assert!(!req.starts_with("OPTIONS "));
+            s_ok.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        let valid_proxy = mk_proxy(Some("user"), Some("pass"), None);
+        probe_http_connect_stream(&mut c_ok, &valid_proxy)
+            .await
+            .unwrap();
+        h_ok.await.unwrap();
+
+        // Allowlist enterprise proxy with custom per-proxy probe_target -> uses configured CONNECT target
+        let (mut c_custom, mut s_custom) = tokio::io::duplex(4096);
+        let h_custom = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let n = s_custom.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(req.starts_with("CONNECT corp-api.internal:8443 HTTP/1.1"));
+            assert!(req.contains("Host: corp-api.internal:8443"));
+            s_custom
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        let corp_proxy = mk_proxy(None, None, Some("  corp-api.internal:8443  "));
+        probe_http_connect_stream(&mut c_custom, &corp_proxy)
+            .await
+            .unwrap();
+        h_custom.await.unwrap();
+    }
+
+    #[test]
+    fn normalize_and_validate_probe_target_validates_host_port_and_rejects_injection() {
+        assert_eq!(normalize_and_validate_probe_target(None).unwrap(), None);
+        assert_eq!(normalize_and_validate_probe_target(Some("   ")).unwrap(), None);
+        assert_eq!(
+            normalize_and_validate_probe_target(Some("  corp.internal:443 ")).unwrap(),
+            Some("corp.internal:443".into())
+        );
+        assert_eq!(
+            normalize_and_validate_probe_target(Some("10.0.0.5:8443")).unwrap(),
+            Some("10.0.0.5:8443".into())
+        );
+        assert_eq!(
+            normalize_and_validate_probe_target(Some("[::1]:443")).unwrap(),
+            Some("[::1]:443".into())
+        );
+
+        for invalid in [
+            "corp.internal",
+            "corp.internal:0",
+            "corp.internal:abc",
+            "https://corp.internal:443",
+            "corp.internal:443\r\nInjected: 1",
+            "corp internal:443",
+            ":443",
+        ] {
+            assert!(
+                normalize_and_validate_probe_target(Some(invalid)).is_err(),
+                "expected {invalid:?} to fail validation"
+            );
+        }
     }
 }

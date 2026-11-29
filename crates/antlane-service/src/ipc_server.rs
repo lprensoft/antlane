@@ -112,8 +112,11 @@ impl RequestHandler for AntlaneEngine {
                         message: e.to_string(),
                     },
                 },
-                IpcRequest::TestProxy { proxy } => IpcResponse::ProxyTested {
-                    result: self.test_proxy(&proxy).await,
+                IpcRequest::TestProxy { proxy } => match self.test_proxy(&proxy).await {
+                    Ok(result) => IpcResponse::ProxyTested { result },
+                    Err(e) => IpcResponse::Error {
+                        message: e.to_string(),
+                    },
                 },
                 IpcRequest::SaveRule { rule } => match self.save_rule(rule).await {
                     Ok(()) => IpcResponse::Ok,
@@ -128,6 +131,12 @@ impl RequestHandler for AntlaneEngine {
                     },
                 },
                 IpcRequest::EmergencyUnlock => match self.emergency_unlock().await {
+                    Ok(()) => IpcResponse::Ok,
+                    Err(e) => IpcResponse::Error {
+                        message: e.to_string(),
+                    },
+                },
+                IpcRequest::SyncWfp => match self.sync_wfp_state().await {
                     Ok(()) => IpcResponse::Ok,
                     Err(e) => IpcResponse::Error {
                         message: e.to_string(),

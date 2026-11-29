@@ -21,6 +21,8 @@ pub struct ProxyServerConfig {
     pub password: Option<String>,
     #[serde(default = "default_true")]
     pub udp_enabled: bool,
+    #[serde(default)]
+    pub probe_target: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
