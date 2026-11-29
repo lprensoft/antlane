@@ -308,21 +308,45 @@ fn is_safe_origin_only_url(token: &str) -> bool {
 
 fn contains_standalone_credential_pattern(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
-    const CRED_MARKERS: &[&str] = &[
-        "token=",
-        "secret=",
-        "password=",
-        "passwd=",
-        "apikey=",
-        "api_key=",
-        "access_token=",
-        "auth=",
-        "authorization:",
-        "bearer ",
-        "password:",
-        "secret:",
+    if lower.contains("bearer ") {
+        return true;
+    }
+    let bytes = lower.as_bytes();
+    const CRED_KEYS: &[&str] = &[
+        "token",
+        "secret",
+        "password",
+        "passwd",
+        "apikey",
+        "api_key",
+        "access_token",
+        "auth",
+        "authorization",
+        "private-key",
+        "private_key",
     ];
-    CRED_MARKERS.iter().any(|marker| lower.contains(marker))
+    for key in CRED_KEYS {
+        let mut search_from = 0usize;
+        while let Some(rel) = lower[search_from..].find(key) {
+            let start = search_from + rel;
+            let prev_is_alpha = start > 0 && bytes[start - 1].is_ascii_alphabetic();
+            let mut after = start + key.len();
+            if !prev_is_alpha {
+                // Allow closing quote right after key name (e.g. "password": "..." or 'secret' : '...')
+                if after < bytes.len() && matches!(bytes[after], b'"' | b'\'') {
+                    after += 1;
+                }
+                while after < bytes.len() && matches!(bytes[after], b' ' | b'\t') {
+                    after += 1;
+                }
+                if after < bytes.len() && matches!(bytes[after], b':' | b'=') {
+                    return true;
+                }
+            }
+            search_from = start + 1;
+        }
+    }
+    false
 }
 
 fn generic_redacted_error_message(known_url: Option<&str>) -> String {
@@ -911,6 +935,54 @@ mod tests {
         let sanitized_stderr_cred = sanitize_error_message_urls(stderr_cred, Some(secret_url));
         assert!(!sanitized_stderr_cred.contains("MY_YAML_PASSWORD"));
         assert!(!sanitized_stderr_cred.contains("password:"));
+
+        // JSON/quoted credential fields without URLs must also be sanitized
+        for quoted_cred in [
+            r#"proxy failed: {"password": "JSON_SECRET_PASS"}"#,
+            r#"config error: 'secret' : 'QUOTED_SECRET_123'"#,
+            r#"config error: {"token": "JSON_TOK_456"}"#,
+            r#"config error: {"private-key": "WG_PRIV_KEY"}"#,
+        ] {
+            let cleaned_quoted = sanitize_error_message_urls(quoted_cred, Some(secret_url));
+            assert!(!cleaned_quoted.contains("JSON_SECRET_PASS"));
+            assert!(!cleaned_quoted.contains("QUOTED_SECRET_123"));
+            assert!(!cleaned_quoted.contains("JSON_TOK_456"));
+            assert!(!cleaned_quoted.contains("WG_PRIV_KEY"));
+            assert!(cleaned_quoted.contains("已隐藏可能包含敏感链接的历史错误详情"));
+        }
+        // Quoted historical last_error persisted on disk must be redacted over IPC and purged on load
+        let quoted_id = Uuid::new_v4();
+        let quoted_prof = MihomoProfile {
+            id: quoted_id,
+            name: "QuotedErrSub".into(),
+            source_type: ProfileSourceType::Remote,
+            url: Some(secret_url.into()),
+            user_agent: None,
+            update_interval_minutes: 60,
+            use_proxy_for_update: false,
+            updated_at_ms: 1000,
+            subscription_info: None,
+            home_page: None,
+            last_error: Some(r#"mihomo -t: {"password": "DISK_JSON_PASS"}"#.into()),
+        };
+        assert!(!redact_profile_for_ipc(&quoted_prof)
+            .last_error
+            .unwrap()
+            .contains("DISK_JSON_PASS"));
+        save_registry(
+            &dir,
+            &MihomoProfileRegistry {
+                active_profile_id: Some(quoted_id),
+                profiles: vec![quoted_prof],
+            },
+        )
+        .unwrap();
+        let reloaded_quoted = load_or_migrate_registry(&dir, None, true).unwrap();
+        assert!(!reloaded_quoted.profiles[0]
+            .last_error
+            .as_deref()
+            .unwrap()
+            .contains("DISK_JSON_PASS"));
 
         // Corrupt profiles.json must fail closed with Err instead of silent empty registry
         fs::write(registry_path(&dir), "{broken json").unwrap();

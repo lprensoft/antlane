@@ -965,6 +965,15 @@ pub fn build_runtime_yaml(
     .yaml)
 }
 
+fn format_mihomo_validation_failure(exit_code: Option<i32>) -> anyhow::Error {
+    let code_text = exit_code
+        .map(|c| c.to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+    anyhow!(
+        "mihomo 配置校验失败 (exit {code_text})：订阅 YAML 语法或节点/规则配置无效，请检查配置内容"
+    )
+}
+
 async fn validate_yaml_with_binary(
     binary_path: &Path,
     home_dir: &Path,
@@ -1012,20 +1021,7 @@ async fn validate_yaml_with_binary(
 
     if !output.status.success() {
         let _ = fs::remove_file(candidate_path);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let detail = format!("{} {}", stdout.trim(), stderr.trim())
-            .trim()
-            .to_string();
-        bail!(
-            "mihomo 配置校验失败 (exit {:?}): {}",
-            output.status.code(),
-            if detail.is_empty() {
-                "未知错误".to_string()
-            } else {
-                detail
-            }
-        );
+        return Err(format_mihomo_validation_failure(output.status.code()));
     }
 
     Ok(())
@@ -2650,10 +2646,10 @@ impl MihomoManager {
         {
             Ok(f) => f,
             Err(e) => {
-                let err_msg = e.to_string();
-                self.record_profile_error(id, Some(err_msg));
+                let safe_msg = sanitize_error_message_urls(&e.to_string(), Some(&url));
+                self.record_profile_error(id, Some(safe_msg.clone()));
                 self.bump_auto_update_cooldown(id);
-                return Err(e);
+                return Err(anyhow!(safe_msg));
             }
         };
 
@@ -2675,9 +2671,10 @@ impl MihomoManager {
             .validate_candidate_profile_yaml(&cfg, &fetched.yaml_content, block_ipv6_on_proxy)
             .await
         {
-            self.record_profile_error(id, Some(e.to_string()));
+            let safe_msg = sanitize_error_message_urls(&e.to_string(), Some(&url));
+            self.record_profile_error(id, Some(safe_msg.clone()));
             self.bump_auto_update_cooldown(id);
-            return Err(e);
+            return Err(anyhow!(safe_msg));
         }
 
         // Only replace stored YAML after validation passes and existence is verified
@@ -4513,6 +4510,154 @@ rules:
         assert_eq!(mgr.read_profile_yaml().unwrap().as_deref(), Some(valid_yaml));
         assert!(mgr.last_error.read().unwrap().is_none());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn validate_yaml_with_binary_hides_raw_credentials_from_mihomo_output() {
+        let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("runtime")
+            .join("mihomo")
+            .join("x64")
+            .join("mihomo.exe");
+        let in_ci = std::env::var_os("CI").is_some();
+        if !bin.is_file() {
+            if in_ci {
+                panic!("Expected runtime mihomo.exe in CI at {}", bin.display());
+            }
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!("antlane_mihomo_val_redact_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let candidate = dir.join("invalid.yaml");
+
+        // Invalid proxy definition embedding a quoted password secret; `mihomo -t` output must never leak into Err
+        let bad_yaml = r#"
+proxies:
+  - name: "bad-node"
+    type: vmess
+    server: 127.0.0.1
+    port: 0
+    password: "MIHOMO_T_SECRET_PASS"
+"#;
+        let err = validate_yaml_with_binary(&bin, &dir, &candidate, bad_yaml)
+            .await
+            .expect_err("invalid YAML should fail mihomo -t validation");
+        let msg = err.to_string();
+        assert!(msg.contains("exit"));
+        assert!(!msg.contains("MIHOMO_T_SECRET_PASS"));
+        assert!(!msg.contains("bad-node"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn refresh_remote_profile_returns_and_records_sanitized_error() {
+        let dir = std::env::temp_dir().join(format!("antlane_mihomo_refresh_err_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+
+        // 1. Metadata/SSRF-blocked URL failure: both returned Err and stored last_error must omit secret token
+        let id1 = Uuid::new_v4();
+        {
+            let mut reg = mgr.profiles.write().unwrap();
+            reg.profiles.push(MihomoProfile {
+                id: id1,
+                name: "BadHostSub".into(),
+                source_type: ProfileSourceType::Remote,
+                url: Some("http://169.254.169.254/sub?token=REFRESH_RETURN_SECRET".into()),
+                user_agent: None,
+                update_interval_minutes: 60,
+                use_proxy_for_update: false,
+                updated_at_ms: 1000,
+                subscription_info: None,
+                home_page: None,
+                last_error: None,
+            });
+        }
+        let err1 = mgr
+            .refresh_remote_profile(id1, None, true)
+            .await
+            .expect_err("metadata IP subscription refresh must fail");
+        assert!(!err1.to_string().contains("REFRESH_RETURN_SECRET"));
+        let (listed1, _) = mgr.list_profiles();
+        assert!(!listed1[0]
+            .last_error
+            .as_deref()
+            .unwrap()
+            .contains("REFRESH_RETURN_SECRET"));
+
+        // 2. Live HTTP invalid-YAML validation failure (runs whenever loopback connect is allowed)
+        let listener = match tokio::net::TcpListener::bind("127.0.0.1:0").await {
+            Ok(l) => l,
+            Err(e) if std::env::var_os("CI").is_none() && e.kind() == std::io::ErrorKind::PermissionDenied => {
+                let _ = fs::remove_dir_all(&dir);
+                return;
+            }
+            Err(e) => panic!("Unexpected error binding test HTTP server: {e}"),
+        };
+        let port = listener.local_addr().unwrap().port();
+        if let Err(e) = TcpStream::connect(("127.0.0.1", port)).await {
+            if std::env::var_os("CI").is_none() && e.kind() == std::io::ErrorKind::PermissionDenied {
+                let _ = fs::remove_dir_all(&dir);
+                return;
+            }
+        }
+
+        let srv = tokio::spawn(async move {
+            let bad_yaml = "proxies:\n  - name: bad\n    type: vmess\n    server: 127.0.0.1\n    port: 0\n    password: \"HTTP_REFRESH_PASS_999\"\n";
+            if let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/yaml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    bad_yaml.len(),
+                    bad_yaml
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+                let _ = s.shutdown().await;
+            }
+        });
+
+        let id2 = Uuid::new_v4();
+        {
+            let mut reg = mgr.profiles.write().unwrap();
+            reg.profiles.push(MihomoProfile {
+                id: id2,
+                name: "InvalidYamlHttpSub".into(),
+                source_type: ProfileSourceType::Remote,
+                url: Some(format!("http://127.0.0.1:{port}/sub?token=HTTP_URL_TOKEN_999")),
+                user_agent: None,
+                update_interval_minutes: 60,
+                use_proxy_for_update: false,
+                updated_at_ms: 1000,
+                subscription_info: None,
+                home_page: None,
+                last_error: None,
+            });
+        }
+        let err2 = mgr
+            .refresh_remote_profile(id2, None, true)
+            .await
+            .expect_err("invalid YAML returned from HTTP server must fail validation");
+        let err2_msg = err2.to_string();
+        assert!(!err2_msg.contains("HTTP_REFRESH_PASS_999"));
+        assert!(!err2_msg.contains("HTTP_URL_TOKEN_999"));
+        let (listed2, _) = mgr.list_profiles();
+        let stored_err2 = listed2
+            .iter()
+            .find(|p| p.id == id2)
+            .and_then(|p| p.last_error.as_deref())
+            .unwrap();
+        assert_eq!(stored_err2, err2_msg);
+
+        let _ = srv.await;
         let _ = fs::remove_dir_all(&dir);
     }
 }
