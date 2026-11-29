@@ -1557,7 +1557,7 @@ pub async fn fetch_controller_rules(port: u16, secret: &str) -> Result<Vec<Mihom
         .with_context(|| "解析 mihomo /rules JSON 失败")?;
     let mut items = Vec::new();
     if let Some(arr) = val.get("rules").and_then(|v| v.as_array()) {
-        for raw in arr.iter().take(2000) {
+        for raw in arr.iter().take(20_000) {
             let rule_type = raw
                 .get("type")
                 .and_then(|v| v.as_str())
@@ -3869,7 +3869,14 @@ impl MihomoManager {
             let enabled = self.config.read().unwrap().enabled;
             let was_running = self.is_sidecar_running_locked().await;
             let has_backup = if target_path.is_file() {
-                fs::copy(&target_path, &bak_path).is_ok()
+                if let Err(e) = fs::copy(&target_path, &bak_path) {
+                    let _ = fs::remove_file(&tmp_path);
+                    let _ = fs::remove_file(&bak_path);
+                    return Err(anyhow!(
+                        "备份旧 {canonical_name} 失败，已中止更新以保护原文件: {e}"
+                    ));
+                }
+                true
             } else {
                 false
             };
@@ -3910,25 +3917,47 @@ impl MihomoManager {
                         "Reload after updating {} failed, rolling back: {}",
                         canonical_name, apply_err
                     );
+                    let mut restored_ok = false;
+                    let mut removed_ok = false;
                     if has_backup {
                         if fs::rename(&bak_path, &target_path).is_err() {
                             self.stop_locked().await;
-                            let _ = fs::rename(&bak_path, &target_path);
+                            restored_ok = fs::rename(&bak_path, &target_path).is_ok();
+                        } else {
+                            restored_ok = true;
                         }
-                        harden_program_data_path(&target_path);
+                        if restored_ok {
+                            harden_program_data_path(&target_path);
+                        }
+                    } else if fs::remove_file(&target_path).is_err() {
+                        self.stop_locked().await;
+                        removed_ok = fs::remove_file(&target_path).is_ok() || !target_path.exists();
                     } else {
-                        let _ = fs::remove_file(&target_path);
+                        removed_ok = true;
                     }
                     if self.is_sidecar_running_locked().await {
                         let _ = self.reload_locked(block_ipv6_on_proxy).await;
                     } else {
                         let _ = self.start_locked(block_ipv6_on_proxy).await;
                     }
-                    return Err(anyhow!(
-                        "更新 {} 后重载内核失败，已自动回滚旧文件: {}",
-                        canonical_name,
-                        apply_err
-                    ));
+                    let rollback_msg = if has_backup && restored_ok {
+                        format!(
+                            "更新 {canonical_name} 后重载内核失败，已自动回滚旧文件: {apply_err}"
+                        )
+                    } else if has_backup {
+                        format!(
+                            "更新 {canonical_name} 后重载内核失败，且旧文件恢复失败，请重新下载或重启服务: {apply_err}"
+                        )
+                    } else if removed_ok {
+                        format!(
+                            "更新 {canonical_name} 后重载内核失败，已移除新下载的文件: {apply_err}"
+                        )
+                    } else {
+                        format!(
+                            "更新 {canonical_name} 后重载内核失败，且清理新下载的文件失败: {apply_err}"
+                        )
+                    };
+                    return Err(anyhow!(rollback_msg));
                 }
             }
 

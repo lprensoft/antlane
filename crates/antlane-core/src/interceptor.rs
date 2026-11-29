@@ -14,7 +14,7 @@ use antlane_common::{
     ProxyServerConfig, RuleAction, BUILTIN_MIHOMO_PROXY_ID,
 };
 use anyhow::{anyhow, Result};
-use dashmap::DashMap;
+use dashmap::{mapref::entry::Entry, DashMap};
 use std::ffi::c_void;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
@@ -510,13 +510,9 @@ async fn run_dns_udp_task(
                 match recv_res {
                     Ok((n, peer)) if n >= 12 && (recv_buf[2] & 0x80) != 0 => {
                         let proxy_tx_id = u16::from_be_bytes([recv_buf[0], recv_buf[1]]);
-                        let matched_entry = state
-                            .dns_inflight
-                            .get(&proxy_tx_id)
-                            .filter(|e| is_valid_dns_udp_reply(&recv_buf[..n], peer, e.expected_dns_port))
-                            .map(|e| *e);
-                        if let Some(entry) = matched_entry {
-                            state.dns_inflight.remove(&proxy_tx_id);
+                        if let Some((_, entry)) = state.dns_inflight.remove_if(&proxy_tx_id, |_, e| {
+                            is_valid_dns_udp_reply(&recv_buf[..n], peer, e.expected_dns_port)
+                        }) {
                             let mut resp_payload = recv_buf[..n].to_vec();
                             resp_payload[0..2].copy_from_slice(&entry.orig_tx_id.to_be_bytes());
                             let mut raw = build_ipv4_udp_packet(
@@ -1333,6 +1329,35 @@ fn emit_ipv6_block_event_rate_limited(
     }
 }
 
+fn should_block_ipv6_dns_53(dns_state: &RuntimeDnsState, action: Option<&RuleAction>) -> bool {
+    if dns_state.scope == DnsProxyScope::Off
+        || !dns_state.mihomo_healthy
+        || dns_state.dns_port.is_none()
+    {
+        return false;
+    }
+    match action {
+        Some(RuleAction::Direct) | Some(RuleAction::Block) => false,
+        Some(RuleAction::Proxy { proxy_id }) => !(dns_state.scope == DnsProxyScope::ControlledApps
+            && dns_state.enhanced_mode == DnsEnhancedMode::FakeIp
+            && *proxy_id != BUILTIN_MIHOMO_PROXY_ID),
+        None => dns_state.scope == DnsProxyScope::SystemTransparent,
+    }
+}
+
+fn should_reject_fake_ip_external_tcp(
+    dns_state: &RuntimeDnsState,
+    sniffed_domain: Option<&str>,
+    orig_dst_ip: Ipv4Addr,
+    proxy_id: Uuid,
+) -> bool {
+    dns_state.scope != DnsProxyScope::Off
+        && dns_state.enhanced_mode == DnsEnhancedMode::FakeIp
+        && sniffed_domain.is_none()
+        && is_fake_ip_v4(orig_dst_ip)
+        && proxy_id != BUILTIN_MIHOMO_PROXY_ID
+}
+
 fn handle_outbound_ipv6_packet(
     pkt_slice: &[u8],
     addr: &WinDivertAddress,
@@ -1390,8 +1415,11 @@ fn handle_outbound_ipv6_packet(
     let dns_state = state.dns_state.read().unwrap().clone();
     let resolved_opt = state.process_tree.resolve_pid(pid);
 
-    // Block IPv6 DoT (853) or IPv6 DNS (53) in SystemTransparent mode so Windows/browsers fall back to IPv4 DNS proxy
-    if dns_state.scope != DnsProxyScope::Off && dns_state.mihomo_healthy {
+    // Block IPv6 DoT (853) or IPv6 DNS (53) for managed traffic so Windows/browsers fall back to IPv4 DNS proxy
+    if dns_state.scope != DnsProxyScope::Off
+        && dns_state.mihomo_healthy
+        && dns_state.dns_port.is_some()
+    {
         let is_direct_or_block = resolved_opt
             .as_ref()
             .map(|r| matches!(r.rule.action, RuleAction::Direct | RuleAction::Block))
@@ -1427,7 +1455,12 @@ fn handle_outbound_ipv6_packet(
                 );
                 return true;
             }
-            if dst_port == 53 && dns_state.scope == DnsProxyScope::SystemTransparent {
+            if dst_port == 53
+                && should_block_ipv6_dns_53(
+                    &dns_state,
+                    resolved_opt.as_ref().map(|r| &r.rule.action),
+                )
+            {
                 state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
                 if next_hdr == 6 {
                     inject_ipv6_tcp_rst_to_client(pkt_slice, transport_offset, addr, api, handle);
@@ -1948,32 +1981,72 @@ fn try_handle_ipv4_udp_dns(
         }
     }
 
+    let drop_managed_dns = |detail: &str| -> Option<bool> {
+        state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
+        let (proc_name, proc_path, root_proc, rule_name) = match resolved_opt.as_ref() {
+            Some(r) => (
+                r.exe_name.clone(),
+                r.exe_path.clone(),
+                r.root_process_name.clone(),
+                Some(r.rule.name.clone()),
+            ),
+            None => (
+                "system".to_string(),
+                String::new(),
+                None,
+                Some("System DNS".to_string()),
+            ),
+        };
+        state.emit_dns_event_rate_limited(
+            pid,
+            proc_name,
+            proc_path,
+            root_proc,
+            "UDP",
+            dst_ip.to_string(),
+            dst_port,
+            parse_dns_query_name(payload),
+            "PROXY_ERROR",
+            rule_name,
+            Some(detail.to_string()),
+        );
+        Some(true)
+    };
+
     if state.dns_inflight.len() >= 4096 {
-        return Some(false);
+        return drop_managed_dns("Managed UDP/53 DNS query dropped: inflight table full");
     }
 
     let tx_guard = state.dns_forward_tx.read().unwrap();
     let Some(sender) = tx_guard.as_ref() else {
-        return Some(false);
+        return drop_managed_dns("Managed UDP/53 DNS query dropped: DNS forwarder unavailable");
     };
 
     let orig_tx_id = u16::from_be_bytes([payload[0], payload[1]]);
-    let proxy_tx_id = state.next_dns_tx_id.fetch_add(1, Ordering::Relaxed);
     let net = addr.network();
-    state.dns_inflight.insert(
-        proxy_tx_id,
-        DnsInflightEntry {
-            orig_tx_id,
-            expected_dns_port: dns_port,
-            client_ip: src_ip,
-            client_port: src_port,
-            orig_dns_ip: dst_ip,
-            orig_dns_port: dst_port,
-            if_idx: net.if_idx,
-            sub_if_idx: net.sub_if_idx,
-            created_at: Instant::now(),
-        },
-    );
+    let entry_data = DnsInflightEntry {
+        orig_tx_id,
+        expected_dns_port: dns_port,
+        client_ip: src_ip,
+        client_port: src_port,
+        orig_dns_ip: dst_ip,
+        orig_dns_port: dst_port,
+        if_idx: net.if_idx,
+        sub_if_idx: net.sub_if_idx,
+        created_at: Instant::now(),
+    };
+    let mut allocated_tx_id = None;
+    for _ in 0..64 {
+        let candidate = state.next_dns_tx_id.fetch_add(1, Ordering::Relaxed);
+        if let Entry::Vacant(vacant) = state.dns_inflight.entry(candidate) {
+            vacant.insert(entry_data);
+            allocated_tx_id = Some(candidate);
+            break;
+        }
+    }
+    let Some(proxy_tx_id) = allocated_tx_id else {
+        return drop_managed_dns("Managed UDP/53 DNS query dropped: no vacant DNS transaction ID");
+    };
 
     if sender
         .try_send(PendingDnsUdpQuery {
@@ -1984,7 +2057,9 @@ fn try_handle_ipv4_udp_dns(
         .is_err()
     {
         state.dns_inflight.remove(&proxy_tx_id);
-        return Some(false);
+        return drop_managed_dns(
+            "Managed UDP/53 DNS query dropped: DNS forwarding queue full or closed",
+        );
     }
 
     state.counters.total_connections.fetch_add(1, Ordering::Relaxed);
@@ -2512,10 +2587,16 @@ async fn handle_relayed_tcp(
         }
     }
 
-    if sniffed_domain.is_none()
-        && is_fake_ip_v4(orig_dst_ip)
-        && flow.proxy_id != BUILTIN_MIHOMO_PROXY_ID
-    {
+    let fake_ip_rejected = {
+        let dns_state = state.dns_state.read().unwrap();
+        should_reject_fake_ip_external_tcp(
+            &dns_state,
+            sniffed_domain.as_deref(),
+            orig_dst_ip,
+            flow.proxy_id,
+        )
+    };
+    if fake_ip_rejected {
         let err_msg =
             "Fake-IP (198.18.x.x) requires Built-in Core or Redir-Host mode for non-TLS traffic";
         state.emit_event(
@@ -2825,6 +2906,65 @@ mod tests {
             &reply,
             SocketAddr::from(([127, 0, 0, 1], 49999)), // wrong local port
             19053
+        ));
+    }
+
+    #[test]
+    fn ipv6_dns_53_and_fake_ip_tcp_gating_respect_mode() {
+        let controlled_redir = RuntimeDnsState {
+            scope: DnsProxyScope::ControlledApps,
+            enhanced_mode: DnsEnhancedMode::RedirHost,
+            dns_port: Some(19053),
+            mihomo_healthy: true,
+            block_dot_853: true,
+        };
+        let controlled_fakeip = RuntimeDnsState {
+            enhanced_mode: DnsEnhancedMode::FakeIp,
+            ..controlled_redir.clone()
+        };
+        let off_state = RuntimeDnsState {
+            scope: DnsProxyScope::Off,
+            ..controlled_fakeip.clone()
+        };
+        let no_port_state = RuntimeDnsState {
+            dns_port: None,
+            ..controlled_redir.clone()
+        };
+        let external_id = Uuid::new_v4();
+        let builtin_action = RuleAction::Proxy {
+            proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+        };
+        let external_action = RuleAction::Proxy {
+            proxy_id: external_id,
+        };
+
+        // ControlledApps must block IPv6 DNS 53 for managed built-in apps (and external in RedirHost)
+        assert!(should_block_ipv6_dns_53(&controlled_redir, Some(&builtin_action)));
+        assert!(should_block_ipv6_dns_53(&controlled_redir, Some(&external_action)));
+        assert!(should_block_ipv6_dns_53(&controlled_fakeip, Some(&builtin_action)));
+        assert!(!should_block_ipv6_dns_53(&controlled_fakeip, Some(&external_action)));
+        assert!(!should_block_ipv6_dns_53(&controlled_fakeip, None));
+        assert!(!should_block_ipv6_dns_53(&controlled_redir, Some(&RuleAction::Direct)));
+        assert!(!should_block_ipv6_dns_53(&no_port_state, Some(&builtin_action)));
+
+        // External TCP to 198.18.0.0/16 without sniffed domain is rejected ONLY when Fake-IP is active
+        assert!(should_reject_fake_ip_external_tcp(
+            &controlled_fakeip,
+            None,
+            Ipv4Addr::new(198, 18, 0, 10),
+            external_id
+        ));
+        assert!(!should_reject_fake_ip_external_tcp(
+            &controlled_redir,
+            None,
+            Ipv4Addr::new(198, 18, 0, 10),
+            external_id
+        ));
+        assert!(!should_reject_fake_ip_external_tcp(
+            &off_state,
+            None,
+            Ipv4Addr::new(198, 18, 0, 10),
+            external_id
         ));
     }
 }

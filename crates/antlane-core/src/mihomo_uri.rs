@@ -414,7 +414,10 @@ fn parse_vmess_uri(body: &str) -> Result<(String, Mapping)> {
 }
 
 fn parse_ss_uri(body: &str) -> Result<(String, Mapping)> {
-    let (userinfo, hostport, _q, frag) = split_uri_authority_tail(body)?;
+    let (userinfo, hostport, q, frag) = split_uri_authority_tail(body)?;
+    if q.get("plugin").map(|s| !s.trim().is_empty()).unwrap_or(false) {
+        bail!("暂不支持带 plugin 插件参数的 Shadowsocks 分享链接，请直接导入 Clash YAML 配置");
+    }
     let (cipher, password, server, port) = if let Some(raw_creds) = userinfo {
         let unescaped = percent_decode(raw_creds);
         let decoded_creds = if unescaped.contains(':') {
@@ -878,6 +881,19 @@ mod tests {
             "vless://11111111-1111-1111-1111-111111111111@1.0.0.1:443?security=reality#NoPbk"
         )
         .is_err());
+
+        // Shadowsocks with plugin= query param must fail explicitly instead of silently dropping it
+        let ss_plugin = format!(
+            "ss://{}@ss.example.com:8388?plugin=obfs-local%3Bobfs%3Dhttp#SSPlugin",
+            encode_test_b64(b"aes-256-gcm:pass")
+        );
+        let plugin_err = parse_share_links_to_yaml(&ss_plugin)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            plugin_err.contains("plugin"),
+            "expected explicit plugin error, got: {plugin_err}"
+        );
     }
 
     #[test]

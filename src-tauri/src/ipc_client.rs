@@ -40,7 +40,7 @@ async fn read_bounded_response_line<R: AsyncBufRead + Unpin>(
     Ok(Some(text))
 }
 
-pub async fn request(req: IpcRequest) -> Result<IpcResponse> {
+pub async fn request_with_timeout(req: IpcRequest, timeout: Duration) -> Result<IpcResponse> {
     let mut attempts = 0;
     let client = loop {
         match ClientOptions::new().open(CONTROL_PIPE_NAME) {
@@ -53,7 +53,7 @@ pub async fn request(req: IpcRequest) -> Result<IpcResponse> {
         }
     };
 
-    tokio::time::timeout(IPC_REQUEST_TIMEOUT, async move {
+    tokio::time::timeout(timeout, async move {
         let (reader, mut writer) = tokio::io::split(client);
         let mut payload = serde_json::to_string(&req)?;
         payload.push('\n');
@@ -69,6 +69,10 @@ pub async fn request(req: IpcRequest) -> Result<IpcResponse> {
     })
     .await
     .map_err(|_| anyhow!("IPC request timed out"))?
+}
+
+pub async fn request(req: IpcRequest) -> Result<IpcResponse> {
+    request_with_timeout(req, IPC_REQUEST_TIMEOUT).await
 }
 
 pub async fn ping() -> bool {

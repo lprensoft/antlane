@@ -506,9 +506,12 @@ async fn list_geo_assets() -> Result<Vec<GeoAssetInfo>, String> {
 
 #[tauri::command]
 async fn update_geo_asset(name: String, use_proxy: bool) -> Result<Vec<GeoAssetInfo>, String> {
-    match ipc_client::request(IpcRequest::UpdateGeoAsset { name, use_proxy })
-        .await
-        .map_err(map_err)?
+    match ipc_client::request_with_timeout(
+        IpcRequest::UpdateGeoAsset { name, use_proxy },
+        std::time::Duration::from_secs(90),
+    )
+    .await
+    .map_err(map_err)?
     {
         IpcResponse::GeoAssets { assets } => Ok(assets),
         IpcResponse::Error { message } => Err(message),
