@@ -4,6 +4,8 @@ export type ProxyProtocol = "socks5" | "http";
 
 export type MihomoMode = "rule" | "global" | "direct";
 
+export type MihomoLogLevel = "silent" | "error" | "warning" | "info" | "debug";
+
 export type MixedDefaultPolicy = "rule" | "direct" | "proxy";
 
 export type ProfileSourceType = "remote" | "local";
@@ -82,6 +84,7 @@ export interface MihomoConfig {
   enabled: boolean;
   custom_binary_path?: string | null;
   mode: MihomoMode;
+  log_level?: MihomoLogLevel;
   mixed_port_enabled: boolean;
   mixed_port: number;
   mixed_default_policy: MixedDefaultPolicy;

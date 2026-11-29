@@ -1,5 +1,5 @@
 use crate::config::{
-    AppConfig, AppRule, MihomoConfig, MihomoMode, MihomoProfile, ProxyServerConfig,
+    AppConfig, AppRule, MihomoConfig, MihomoLogLevel, MihomoMode, MihomoProfile, ProxyServerConfig,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -214,6 +214,10 @@ pub enum IpcRequest {
     ImportMihomoLocalYaml { name: String, yaml_content: String },
     ReloadMihomo,
     GetMihomoLogs { limit: usize },
+    ClearMihomoLogs,
+    SetMihomoLogLevel { log_level: MihomoLogLevel },
+    GetServiceLogs { limit: usize },
+    ClearServiceLogs,
     ListMihomoProfiles,
     AddRemoteMihomoProfile {
         name: Option<String>,
@@ -275,6 +279,7 @@ pub enum IpcResponse {
     RunningProcesses { items: Vec<RunningProcessInfo> },
     GitHubProxyBridge { port: u16, token: String },
     MihomoLogs { lines: Vec<String> },
+    ServiceLogs { lines: Vec<String> },
     MihomoProfiles {
         items: Vec<MihomoProfile>,
         active_profile_id: Option<Uuid>,

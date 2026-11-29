@@ -8,6 +8,7 @@ import type {
   Locale,
   MihomoConfig,
   MihomoDelayResult,
+  MihomoLogLevel,
   MihomoMode,
   MihomoProfile,
   MihomoProfilesResult,
@@ -49,7 +50,16 @@ export const api = {
   pickAndSetCustomMihomoBinary: () =>
     invoke<string | null>("pick_and_set_custom_mihomo_binary"),
   reloadMihomo: () => invoke<void>("reload_mihomo"),
-  getMihomoLogs: (limit = 100) => invoke<string[]>("get_mihomo_logs", { limit }),
+  getMihomoLogs: (limit = 1000) => invoke<string[]>("get_mihomo_logs", { limit }),
+  clearMihomoLogs: () => invoke<void>("clear_mihomo_logs"),
+  setMihomoLogLevel: (logLevel: MihomoLogLevel) =>
+    invoke<void>("set_mihomo_log_level", { logLevel }),
+  getServiceLogs: (limit = 1000) => invoke<string[]>("get_service_logs", { limit }),
+  clearServiceLogs: () => invoke<void>("clear_service_logs"),
+  getAppLogs: (limit = 500) => invoke<string[]>("get_app_logs", { limit }),
+  clearAppLogs: () => invoke<void>("clear_app_logs"),
+  exportDiagnosticLogs: (content: string, defaultName: string) =>
+    invoke<string | null>("export_diagnostic_logs", { content, defaultName }),
   listMihomoProfiles: () =>
     invoke<MihomoProfilesResult>("list_mihomo_profiles"),
   addRemoteMihomoProfile: (params: {

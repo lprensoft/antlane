@@ -2,16 +2,20 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { api } from "./api";
 import { ChangelogMarkdown } from "./components/ChangelogMarkdown";
-import { SettingGroup, SettingRow, ToggleSwitch } from "./components/Controls";
-import { DashboardPage, countRealMihomoNodes } from "./components/DashboardPage";
+import { SettingGroup, SettingRow, ToggleSwitch, CustomSelect, type SelectOption } from "./components/Controls";
+import {
+  DashboardPage,
+  countRealMihomoNodes,
+  type TrafficPoint,
+} from "./components/DashboardPage";
 import { MihomoProxiesPanel } from "./components/MihomoProxiesPanel";
 import { ProfilesPage } from "./components/ProfilesPage";
 import { CompactProcessIcon, RuleAppIcon } from "./components/RuleAppIcon";
+import { SystemLogsPage, type SystemLogsTab } from "./components/SystemLogsPage";
 import {
   ActivityIcon,
   AlertIcon,
   CheckCircleIcon,
-  ChevronDownIcon,
   CpuIcon,
   DashboardIcon,
   DownloadIcon,
@@ -32,6 +36,7 @@ import {
   SettingsIcon,
   ShieldIcon,
   SunIcon,
+  TerminalIcon,
   TrashIcon,
   UnlockIcon,
 } from "./components/Icons";
@@ -50,6 +55,7 @@ import {
   type MatchMode,
   type MihomoConfig,
   type MihomoDnsConfig,
+  type MihomoLogLevel,
   type MihomoMode,
   type MihomoProfile,
   type MihomoProxiesSnapshot,
@@ -104,6 +110,7 @@ type NavPage =
   | "rules"
   | "profiles"
   | "connections"
+  | "logs"
   | "settings";
 type DecisionFilter = "all" | "proxy" | "block" | "direct";
 type SearchMatchMode = "include" | "exclude";
@@ -383,8 +390,10 @@ export default function App() {
   const [mihomoMixedPortInput, setMihomoMixedPortInput] = useState("7897");
   const [mihomoPending, setMihomoPending] = useState(false);
   const [ipv6Pending, setIpv6Pending] = useState(false);
-  const [showMihomoLogs, setShowMihomoLogs] = useState(false);
-  const [mihomoLogs, setMihomoLogs] = useState<string[]>([]);
+  const [systemLogsTab, setSystemLogsTab] = useState<SystemLogsTab>("antlane");
+  const [trafficHistory, setTrafficHistory] = useState<TrafficPoint[]>(() =>
+    Array.from({ length: 30 }, () => ({ up: 0, down: 0 })),
+  );
   const [showDnsAdvanced, setShowDnsAdvanced] = useState(false);
   const [dnsFlushPending, setDnsFlushPending] = useState(false);
   const [dnsActionNotice, setDnsActionNotice] = useState<string | null>(null);
@@ -568,6 +577,9 @@ export default function App() {
       }
       setStatus(s);
       setServiceOffline(false);
+      const nextUp = s.mihomo?.running ? (s.mihomo.telemetry?.up_bytes_per_sec ?? 0) : 0;
+      const nextDown = s.mihomo?.running ? (s.mihomo.telemetry?.down_bytes_per_sec ?? 0) : 0;
+      setTrafficHistory((prev) => [...prev.slice(-29), { up: nextUp, down: nextDown }]);
       if (wasOfflineRef.current) {
         wasOfflineRef.current = false;
         setErrorMsg(null);
@@ -600,6 +612,7 @@ export default function App() {
       }
       wasOfflineRef.current = true;
       setServiceOffline(true);
+      setTrafficHistory((prev) => [...prev.slice(-29), { up: 0, down: 0 }]);
     }
   };
 
@@ -635,11 +648,15 @@ export default function App() {
       })
       .catch(() => {});
     void refreshStatus();
+  }, []);
+
+  useEffect(() => {
+    const intervalMs = page === "dashboard" ? 1000 : 2000;
     const timer = setInterval(() => {
       void refreshStatus();
-    }, 2000);
+    }, intervalMs);
     return () => clearInterval(timer);
-  }, []);
+  }, [page]);
 
   useEffect(() => {
     let active = true;
@@ -1050,6 +1067,7 @@ export default function App() {
       enabled: false,
       custom_binary_path: null,
       mode: "rule",
+      log_level: "info",
       mixed_port_enabled: false,
       mixed_port: 7897,
       mixed_default_policy: "rule",
@@ -1302,12 +1320,17 @@ export default function App() {
     }
   };
 
-  const handleRefreshMihomoLogs = async () => {
+  const handleChangeMihomoLogLevel = async (logLevel: MihomoLogLevel) => {
+    if (mihomoPending) return;
+    setErrorMsg(null);
+    setMihomoPending(true);
     try {
-      const lines = await api.getMihomoLogs(100);
-      setMihomoLogs(lines);
+      await api.setMihomoLogLevel(logLevel);
+      await refreshStatus(true);
     } catch (e) {
       setErrorMsg(String(e));
+    } finally {
+      setMihomoPending(false);
     }
   };
 
@@ -1818,6 +1841,16 @@ export default function App() {
                 </span>
                 <span className="nav-item-label">{t("sidebar.navConnections")}</span>
               </button>
+              <button
+                type="button"
+                className={`nav-item ${page === "logs" ? "active" : ""}`}
+                onClick={() => setPage("logs")}
+              >
+                <span className="nav-item-icon">
+                  <TerminalIcon />
+                </span>
+                <span className="nav-item-label">{t("sidebar.navSystemLogs")}</span>
+              </button>
             </div>
           </div>
 
@@ -1843,9 +1876,14 @@ export default function App() {
       </aside>
 
       {/* Right Inset Functional Workspace */}
-      <main className="workspace" ref={workspaceRef}>
+      <main
+        className={`workspace ${page === "logs" ? "is-locked-scroll" : ""}`}
+        ref={workspaceRef}
+      >
         <div
-          className={`workspace-inner ${page === "connections" || page === "rules" ? "is-wide" : ""}`}
+          className={`workspace-inner ${
+            page === "connections" || page === "rules" || page === "logs" ? "is-wide" : ""
+          } ${page === "logs" ? "is-fill-height" : ""}`}
         >
           {serviceOffline && (
             <div className={`banner ${isStartingService ? "is-info" : ""}`}>
@@ -2002,6 +2040,7 @@ export default function App() {
               isStartingService={isStartingService}
               profiles={mihomoProfiles}
               proxiesSnapshot={mihomoProxiesSnap}
+              trafficHistory={trafficHistory}
               mihomoPending={mihomoPending}
               t={t}
               onToggleEngine={() => void handleToggleEngine()}
@@ -2086,14 +2125,16 @@ export default function App() {
 
                     <div className="field">
                       <label>{t("rules.matchModeLabel")}</label>
-                      <select
+                      <CustomSelect<MatchMode>
+                        fullWidth
                         value={matchMode}
-                        onChange={(e) => setMatchMode(e.target.value as MatchMode)}
-                      >
-                        <option value="executable_path">{t("rules.matchModeExe")}</option>
-                        <option value="directory_prefix">{t("rules.matchModeDir")}</option>
-                        <option value="process_name">{t("rules.matchModeProc")}</option>
-                      </select>
+                        onChange={setMatchMode}
+                        options={[
+                          { value: "executable_path", label: t("rules.matchModeExe") },
+                          { value: "directory_prefix", label: t("rules.matchModeDir") },
+                          { value: "process_name", label: t("rules.matchModeProc") },
+                        ]}
+                      />
                     </div>
 
                     <div className="field span-2">
@@ -2123,42 +2164,44 @@ export default function App() {
 
                     <div className="field">
                       <label>{t("rules.actionLabel")}</label>
-                      <select
+                      <CustomSelect<"proxy" | "direct" | "block">
+                        fullWidth
                         value={actionType}
-                        onChange={(e) =>
-                          setActionType(e.target.value as "proxy" | "direct" | "block")
-                        }
-                      >
-                        <option value="proxy">{t("rules.actionProxyOpt")}</option>
-                        <option value="block">{t("rules.actionBlockOpt")}</option>
-                        <option value="direct">{t("rules.actionDirectOpt")}</option>
-                      </select>
+                        onChange={setActionType}
+                        options={[
+                          { value: "proxy", label: t("rules.actionProxyOpt") },
+                          { value: "block", label: t("rules.actionBlockOpt") },
+                          { value: "direct", label: t("rules.actionDirectOpt") },
+                        ]}
+                      />
                     </div>
 
                     {actionType === "proxy" && (
                       <div className="field">
                         <label>{t("rules.upstreamProxyLabel")}</label>
-                        <select
+                        <CustomSelect
+                          fullWidth
                           value={selectedProxyId || BUILTIN_MIHOMO_PROXY_ID}
-                          onChange={(e) => setSelectedProxyId(e.target.value)}
-                        >
-                          <option value={BUILTIN_MIHOMO_PROXY_ID}>
-                            {t("rules.builtinMihomoName")} (
-                            {status?.mihomo?.running
-                              ? t("settings.mihomoStatusRunning")
-                              : !status?.mihomo?.binary_exists
-                                ? t("settings.mihomoStatusMissing")
-                                : status?.mihomo?.enabled
-                                  ? t("settings.mihomoStatusStopped")
-                                  : t("settings.mihomoStatusDisabled")}
-                            )
-                          </option>
-                          {proxies.map((p) => (
-                            <option key={p.id} value={p.id}>
-                              {p.name} ({p.protocol.toUpperCase()} {p.host}:{p.port})
-                            </option>
-                          ))}
-                        </select>
+                          onChange={setSelectedProxyId}
+                          options={[
+                            {
+                              value: BUILTIN_MIHOMO_PROXY_ID,
+                              label: `${t("rules.builtinMihomoName")} (${
+                                status?.mihomo?.running
+                                  ? t("settings.mihomoStatusRunning")
+                                  : !status?.mihomo?.binary_exists
+                                    ? t("settings.mihomoStatusMissing")
+                                    : status?.mihomo?.enabled
+                                      ? t("settings.mihomoStatusStopped")
+                                      : t("settings.mihomoStatusDisabled")
+                              })`,
+                            },
+                            ...proxies.map((p) => ({
+                              value: p.id,
+                              label: `${p.name} (${p.protocol.toUpperCase()} ${p.host}:${p.port})`,
+                            })),
+                          ]}
+                        />
                       </div>
                     )}
 
@@ -2180,53 +2223,68 @@ export default function App() {
                         const hasMissingSaved =
                           savedTarget.length > 0 && !knownNames.has(savedTarget);
 
+                        const targetOptions: SelectOption[] = [
+                          { value: "", label: t("rules.mihomoTargetAuto") },
+                          ...groups.map((g) => ({
+                            value: g.name,
+                            group: t("rules.mihomoGroupOptGroup"),
+                            label: `${g.name} (${g.now || g.group_type})`,
+                          })),
+                          {
+                            value: "GLOBAL",
+                            group: t("rules.mihomoGroupOptGroup"),
+                            label: "GLOBAL",
+                          },
+                          {
+                            value: "DIRECT",
+                            group: t("rules.mihomoGroupOptGroup"),
+                            label: "DIRECT",
+                          },
+                          {
+                            value: "REJECT",
+                            group: t("rules.mihomoGroupOptGroup"),
+                            label: "REJECT",
+                          },
+                          ...bindableNodes.map((nodeName) => {
+                            const node = mihomoProxiesSnap?.nodes[nodeName];
+                            const suffix = node
+                              ? ` (${node.proxy_type}${
+                                  typeof node.delay_ms === "number" && node.delay_ms > 0
+                                    ? ` · ${node.delay_ms}ms`
+                                    : ""
+                                })`
+                              : "";
+                            return {
+                              value: nodeName,
+                              group: t("rules.mihomoNodeOptGroup"),
+                              label: `${nodeName}${suffix}`,
+                            };
+                          }),
+                          ...(hasMissingSaved
+                            ? [
+                                {
+                                  value: savedTarget,
+                                  label:
+                                    mihomoProxiesSnap !== null ||
+                                    status?.mihomo?.stale_rule_bindings?.includes(ruleId)
+                                      ? t("rules.mihomoTargetStaleOpt", {
+                                          name: savedTarget,
+                                        })
+                                      : savedTarget,
+                                },
+                              ]
+                            : []),
+                        ];
+
                         return (
                           <div className="field span-2">
                             <label>{t("rules.mihomoTargetLabel")}</label>
-                            <select
+                            <CustomSelect
+                              fullWidth
                               value={ruleMihomoTarget}
-                              onChange={(e) => setRuleMihomoTarget(e.target.value)}
-                            >
-                              <option value="">{t("rules.mihomoTargetAuto")}</option>
-                              <optgroup label={t("rules.mihomoGroupOptGroup")}>
-                                {groups.map((g) => (
-                                  <option key={`grp:${g.name}`} value={g.name}>
-                                    {g.name} ({g.now || g.group_type})
-                                  </option>
-                                ))}
-                                <option value="GLOBAL">GLOBAL</option>
-                                <option value="DIRECT">DIRECT</option>
-                                <option value="REJECT">REJECT</option>
-                              </optgroup>
-                              {bindableNodes.length > 0 && (
-                                <optgroup label={t("rules.mihomoNodeOptGroup")}>
-                                  {bindableNodes.map((nodeName) => {
-                                    const node = mihomoProxiesSnap?.nodes[nodeName];
-                                    const suffix = node
-                                      ? ` (${node.proxy_type}${
-                                          typeof node.delay_ms === "number" &&
-                                          node.delay_ms > 0
-                                            ? ` · ${node.delay_ms}ms`
-                                            : ""
-                                        })`
-                                      : "";
-                                    return (
-                                      <option key={`node:${nodeName}`} value={nodeName}>
-                                        {`${nodeName}${suffix}`}
-                                      </option>
-                                    );
-                                  })}
-                                </optgroup>
-                              )}
-                              {hasMissingSaved && (
-                                <option value={savedTarget}>
-                                  {mihomoProxiesSnap !== null ||
-                                  status?.mihomo?.stale_rule_bindings?.includes(ruleId)
-                                    ? t("rules.mihomoTargetStaleOpt", { name: savedTarget })
-                                    : savedTarget}
-                                </option>
-                              )}
-                            </select>
+                              onChange={setRuleMihomoTarget}
+                              options={targetOptions}
+                            />
                           </div>
                         );
                       })()}
@@ -2625,16 +2683,18 @@ export default function App() {
 
                     <div className="field">
                       <label>{t("proxies.protoLabel")}</label>
-                      <select
+                      <CustomSelect<ProxyProtocol>
+                        fullWidth
                         value={proxyProto}
-                        onChange={(e) => {
+                        onChange={(next) => {
                           clearMaskedPasswordOnIdentityChange();
-                          setProxyProto(e.target.value as ProxyProtocol);
+                          setProxyProto(next);
                         }}
-                      >
-                        <option value="socks5">{t("proxies.protoSocks5")}</option>
-                        <option value="http">{t("proxies.protoHttp")}</option>
-                      </select>
+                        options={[
+                          { value: "socks5", label: t("proxies.protoSocks5") },
+                          { value: "http", label: t("proxies.protoHttp") },
+                        ]}
+                      />
                     </div>
 
                     <div className="field">
@@ -2913,20 +2973,17 @@ export default function App() {
 
               <div className="toolbar">
                 <div className="conn-search-group">
-                  <div className="select-wrap conn-match-wrap">
-                    <select
-                      className="conn-match-select"
-                      aria-label={t("conn.matchModeAria")}
-                      value={eventMatchMode}
-                      onChange={(e) => setEventMatchMode(e.target.value as SearchMatchMode)}
-                    >
-                      <option value="include">{t("conn.matchInclude")}</option>
-                      <option value="exclude">{t("conn.matchExclude")}</option>
-                    </select>
-                    <span className="select-chevron">
-                      <ChevronDownIcon width={14} height={14} />
-                    </span>
-                  </div>
+                  <CustomSelect<SearchMatchMode>
+                    size="sm"
+                    className="conn-match-select-box"
+                    ariaLabel={t("conn.matchModeAria")}
+                    value={eventMatchMode}
+                    onChange={setEventMatchMode}
+                    options={[
+                      { value: "include", label: t("conn.matchInclude") },
+                      { value: "exclude", label: t("conn.matchExclude") },
+                    ]}
+                  />
                   <div className="search-box">
                     <span className="search-box-icon">
                       <SearchIcon />
@@ -3104,6 +3161,22 @@ export default function App() {
             </>
           )}
 
+          {/* PAGE 3B: SYSTEM LOGS */}
+          {page === "logs" && (
+            <SystemLogsPage
+              activeSubTab={systemLogsTab}
+              onSubTabChange={setSystemLogsTab}
+              status={status}
+              serviceOffline={serviceOffline}
+              windowsServiceState={windowsServiceState}
+              appVersion={appVersion}
+              locale={locale}
+              t={t}
+              onOpenSettings={() => setPage("settings")}
+              onError={setErrorMsg}
+            />
+          )}
+
           {/* PAGE 4: ENGINE & SETTINGS */}
           {page === "settings" && (
             <>
@@ -3129,21 +3202,16 @@ export default function App() {
                   title={t("settings.themeTitle")}
                   description={t("settings.themeDesc")}
                   control={
-                    <div className="select-wrap">
-                      <select
-                        className="select-control"
-                        aria-label={t("settings.themeAria")}
-                        value={themeMode}
-                        onChange={(e) => setThemeMode(e.target.value as ThemeMode)}
-                      >
-                        <option value="system">{t("theme.systemDefault")}</option>
-                        <option value="light">{t("theme.lightMode")}</option>
-                        <option value="dark">{t("theme.darkMode")}</option>
-                      </select>
-                      <span className="select-chevron">
-                        <ChevronDownIcon />
-                      </span>
-                    </div>
+                    <CustomSelect<ThemeMode>
+                      ariaLabel={t("settings.themeAria")}
+                      value={themeMode}
+                      onChange={setThemeMode}
+                      options={[
+                        { value: "system", label: t("theme.systemDefault") },
+                        { value: "light", label: t("theme.lightMode") },
+                        { value: "dark", label: t("theme.darkMode") },
+                      ]}
+                    />
                   }
                 />
                 <SettingRow
@@ -3152,21 +3220,16 @@ export default function App() {
                   title={t("settings.languageTitle")}
                   description={t("settings.languageDesc")}
                   control={
-                    <div className="select-wrap">
-                      <select
-                        className="select-control"
-                        aria-label={t("settings.languageAria")}
-                        value={locale}
-                        onChange={(e) => setLocale(e.target.value as Locale)}
-                      >
-                        <option value="zh-CN">简体中文</option>
-                        <option value="zh-TW">繁體中文</option>
-                        <option value="en">English</option>
-                      </select>
-                      <span className="select-chevron">
-                        <ChevronDownIcon />
-                      </span>
-                    </div>
+                    <CustomSelect<Locale>
+                      ariaLabel={t("settings.languageAria")}
+                      value={locale}
+                      onChange={setLocale}
+                      options={[
+                        { value: "zh-CN", label: "简体中文" },
+                        { value: "zh-TW", label: "繁體中文" },
+                        { value: "en", label: "English" },
+                      ]}
+                    />
                   }
                 />
               </SettingGroup>
@@ -3405,24 +3468,17 @@ export default function App() {
                   title={t("settings.mihomoModeTitle")}
                   description={t("settings.mihomoModeDesc")}
                   control={
-                    <div className="select-wrap">
-                      <select
-                        className="select-control"
-                        aria-label={t("settings.mihomoModeAria")}
-                        disabled={serviceOffline || !status || mihomoPending}
-                        value={status?.mihomo?.config.mode ?? "rule"}
-                        onChange={(e) =>
-                          void handleSetMihomoMode(e.target.value as MihomoMode)
-                        }
-                      >
-                        <option value="rule">{t("settings.mihomoModeRule")}</option>
-                        <option value="global">{t("settings.mihomoModeGlobal")}</option>
-                        <option value="direct">{t("settings.mihomoModeDirect")}</option>
-                      </select>
-                      <span className="select-chevron">
-                        <ChevronDownIcon />
-                      </span>
-                    </div>
+                    <CustomSelect<MihomoMode>
+                      ariaLabel={t("settings.mihomoModeAria")}
+                      disabled={serviceOffline || !status || mihomoPending}
+                      value={status?.mihomo?.config.mode ?? "rule"}
+                      onChange={(mode) => void handleSetMihomoMode(mode)}
+                      options={[
+                        { value: "rule", label: t("settings.mihomoModeRule") },
+                        { value: "global", label: t("settings.mihomoModeGlobal") },
+                        { value: "direct", label: t("settings.mihomoModeDirect") },
+                      ]}
+                    />
                   }
                 />
                 <SettingRow
@@ -3557,49 +3613,26 @@ export default function App() {
                   }
                 />
                 <SettingRow
-                  icon={<ActivityIcon />}
+                  icon={<TerminalIcon />}
                   iconTone="neutral"
-                  title={t("settings.mihomoLogsTitle")}
-                  description={t("settings.mihomoLogsDesc")}
+                  title={t("settings.mihomoLogLevelTitle")}
+                  description={t("settings.mihomoLogLevelDesc")}
                   control={
-                    <>
-                      {showMihomoLogs && (
-                        <button
-                          type="button"
-                          className="btn is-sm"
-                          disabled={serviceOffline}
-                          onClick={() => void handleRefreshMihomoLogs()}
-                        >
-                          <RefreshIcon />
-                          <span>{t("settings.mihomoLogsRefresh")}</span>
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        className="btn is-sm"
-                        disabled={serviceOffline}
-                        onClick={() => {
-                          const next = !showMihomoLogs;
-                          setShowMihomoLogs(next);
-                          if (next) {
-                            void handleRefreshMihomoLogs();
-                          }
-                        }}
-                      >
-                        {showMihomoLogs
-                          ? t("settings.mihomoLogsHide")
-                          : t("settings.mihomoLogsShow")}
-                      </button>
-                    </>
+                    <CustomSelect<MihomoLogLevel>
+                      ariaLabel={t("settings.mihomoLogLevelAria")}
+                      disabled={serviceOffline || mihomoPending}
+                      value={status?.mihomo?.config.log_level ?? "info"}
+                      onChange={(level) => void handleChangeMihomoLogLevel(level)}
+                      options={[
+                        { value: "silent", label: t("settings.mihomoLogLevelSilent") },
+                        { value: "error", label: t("settings.mihomoLogLevelError") },
+                        { value: "warning", label: t("settings.mihomoLogLevelWarning") },
+                        { value: "info", label: t("settings.mihomoLogLevelInfo") },
+                        { value: "debug", label: t("settings.mihomoLogLevelDebug") },
+                      ]}
+                    />
                   }
                 />
-                {showMihomoLogs && (
-                  <div className="mihomo-log-box mono selectable">
-                    {mihomoLogs.length === 0
-                      ? t("settings.mihomoLogsEmpty")
-                      : mihomoLogs.join("\n")}
-                  </div>
-                )}
               </SettingGroup>
 
               <SettingGroup title={t("settings.dnsGroup")}>
@@ -3845,20 +3878,21 @@ export default function App() {
                 />
                 <div className="stage5-rules-panel">
                   <div className="stage5-rule-add-row">
-                    <select
-                      className="select"
+                    <CustomSelect
+                      fullWidth
                       value={newCustomRuleType}
                       disabled={serviceOffline || mihomoPending}
-                      onChange={(e) => setNewCustomRuleType(e.target.value)}
-                    >
-                      <option value="DOMAIN-SUFFIX">DOMAIN-SUFFIX</option>
-                      <option value="DOMAIN">DOMAIN</option>
-                      <option value="DOMAIN-KEYWORD">DOMAIN-KEYWORD</option>
-                      <option value="IP-CIDR">IP-CIDR</option>
-                      <option value="IP-CIDR6">IP-CIDR6</option>
-                      <option value="GEOSITE">GEOSITE</option>
-                      <option value="GEOIP">GEOIP</option>
-                    </select>
+                      onChange={setNewCustomRuleType}
+                      options={[
+                        { value: "DOMAIN-SUFFIX", label: "DOMAIN-SUFFIX" },
+                        { value: "DOMAIN", label: "DOMAIN" },
+                        { value: "DOMAIN-KEYWORD", label: "DOMAIN-KEYWORD" },
+                        { value: "IP-CIDR", label: "IP-CIDR" },
+                        { value: "IP-CIDR6", label: "IP-CIDR6" },
+                        { value: "GEOSITE", label: "GEOSITE" },
+                        { value: "GEOIP", label: "GEOIP" },
+                      ]}
+                    />
                     <input
                       className="input mono"
                       type="text"

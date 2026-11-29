@@ -105,6 +105,25 @@ impl ServiceBootstrapState {
         error_code: Option<&str>,
         message: Option<String>,
     ) {
+        let phase_label = match phase {
+            BackendStartupPhase::Checking => "checking",
+            BackendStartupPhase::Starting => "starting",
+            BackendStartupPhase::Running => "running",
+            BackendStartupPhase::Failed => "failed",
+        };
+        let log_msg = match (error_code, message.as_deref()) {
+            (Some(code), Some(msg)) => format!("Service bootstrap -> {phase_label} ({code}): {msg}"),
+            (Some(code), None) => format!("Service bootstrap -> {phase_label} ({code})"),
+            (None, Some(msg)) => format!("Service bootstrap -> {phase_label}: {msg}"),
+            (None, None) => format!("Service bootstrap -> {phase_label}"),
+        };
+        match phase {
+            BackendStartupPhase::Failed => crate::app_log::error(&log_msg),
+            BackendStartupPhase::Starting => crate::app_log::info(&log_msg),
+            BackendStartupPhase::Running => crate::app_log::info(&log_msg),
+            BackendStartupPhase::Checking => crate::app_log::info(&log_msg),
+        }
+
         let seq = self.next_seq.fetch_add(1, Ordering::SeqCst);
         let next = BackendStartupStatus {
             seq,
@@ -197,6 +216,10 @@ fn run_elevated_service_action(
     action: ElevatedServiceAction,
     locale: AppLocale,
 ) -> Result<(), (&'static str, String)> {
+    crate::app_log::info(&format!(
+        "Launching elevated service action '{}'",
+        action.as_arg()
+    ));
     let exe = find_service_exe(locale).map_err(|msg| ("service_exe_missing", msg))?;
     let dir = exe
         .parent()
@@ -255,6 +278,7 @@ pub(crate) fn run_elevated_service_args_and_wait(
     locale: AppLocale,
     timeout: Duration,
 ) -> Result<(), String> {
+    crate::app_log::info(&format!("Running elevated service command: {args}"));
     let exe = find_service_exe(locale)?;
     let dir = exe
         .parent()

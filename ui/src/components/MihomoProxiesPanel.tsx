@@ -8,6 +8,7 @@ import type {
   MihomoProxyGroup,
   MihomoStatus,
 } from "../types";
+import { CustomSelect } from "./Controls";
 import {
   CheckCircleIcon,
   ChevronDownIcon,
@@ -258,15 +259,17 @@ export function MihomoProxiesPanel({
             />
           </div>
 
-          <select
-            className="select mihomo-sort-select"
+          <CustomSelect<NodeSortMode>
+            size="sm"
+            className="mihomo-sort-select"
             value={sortMode}
-            onChange={(e) => setSortMode(e.target.value as NodeSortMode)}
-          >
-            <option value="default">{t("mihomoProxies.sortDefault")}</option>
-            <option value="delay">{t("mihomoProxies.sortDelay")}</option>
-            <option value="name">{t("mihomoProxies.sortName")}</option>
-          </select>
+            onChange={setSortMode}
+            options={[
+              { value: "default", label: t("mihomoProxies.sortDefault") },
+              { value: "delay", label: t("mihomoProxies.sortDelay") },
+              { value: "name", label: t("mihomoProxies.sortName") },
+            ]}
+          />
 
           <button
             type="button"

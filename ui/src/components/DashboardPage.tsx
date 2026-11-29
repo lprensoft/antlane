@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useMemo, useState } from "react";
 import type { TranslationKey } from "../i18n";
 import type {
   EngineStatus,
@@ -8,8 +8,10 @@ import type {
   MihomoProxiesSnapshot,
   MixedDefaultPolicy,
 } from "../types";
+import { ToggleSwitch } from "./Controls";
 import {
   ActivityIcon,
+  AlertCircleIcon,
   CheckCircleIcon,
   GlobeIcon,
   LayersIcon,
@@ -22,12 +24,18 @@ import {
   StopIcon,
 } from "./Icons";
 
+export interface TrafficPoint {
+  up: number;
+  down: number;
+}
+
 interface DashboardPageProps {
   status: EngineStatus | null;
   serviceOffline: boolean;
   isStartingService: boolean;
   profiles: MihomoProfile[];
   proxiesSnapshot: MihomoProxiesSnapshot | null;
+  trafficHistory: TrafficPoint[];
   mihomoPending: boolean;
   t: (key: TranslationKey, params?: Record<string, string | number>) => string;
   onToggleEngine: () => void;
@@ -100,12 +108,57 @@ function formatUptime(
   return t("dash.uptimeMins", { m: mins });
 }
 
+function clampVal(v: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, v));
+}
+
+function buildSmoothTrafficPaths(
+  values: number[],
+  width: number,
+  height: number,
+  padTop: number,
+  padBottom: number,
+  scaleMax: number,
+): { line: string; area: string } {
+  const n = values.length;
+  const baselineY = height - padBottom;
+  const plotHeight = Math.max(1, baselineY - padTop);
+  if (n === 0) {
+    return { line: "", area: "" };
+  }
+  const coords = values.map((val, idx) => {
+    const x = n === 1 ? width : (idx / (n - 1)) * width;
+    const ratio = clampVal(val / scaleMax, 0, 1);
+    const y = baselineY - ratio * plotHeight;
+    return { x, y };
+  });
+
+  let line = `M ${coords[0].x.toFixed(2)} ${coords[0].y.toFixed(2)}`;
+  for (let i = 0; i < coords.length - 1; i += 1) {
+    const p0 = coords[Math.max(0, i - 1)];
+    const p1 = coords[i];
+    const p2 = coords[i + 1];
+    const p3 = coords[Math.min(coords.length - 1, i + 2)];
+    const cp1x = p1.x + (p2.x - p0.x) / 6;
+    const cp1y = clampVal(p1.y + (p2.y - p0.y) / 6, padTop, baselineY);
+    const cp2x = p2.x - (p3.x - p1.x) / 6;
+    const cp2y = clampVal(p2.y - (p3.y - p1.y) / 6, padTop, baselineY);
+    line += ` C ${cp1x.toFixed(2)} ${cp1y.toFixed(2)}, ${cp2x.toFixed(2)} ${cp2y.toFixed(2)}, ${p2.x.toFixed(2)} ${p2.y.toFixed(2)}`;
+  }
+
+  const first = coords[0];
+  const last = coords[coords.length - 1];
+  const area = `${line} L ${last.x.toFixed(2)} ${baselineY.toFixed(2)} L ${first.x.toFixed(2)} ${baselineY.toFixed(2)} Z`;
+  return { line, area };
+}
+
 export function DashboardPage({
   status,
   serviceOffline,
   isStartingService,
   profiles,
   proxiesSnapshot,
+  trafficHistory,
   mihomoPending,
   t,
   onToggleEngine,
@@ -115,6 +168,7 @@ export function DashboardPage({
   onNavigate,
 }: DashboardPageProps) {
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const gradUid = useId().replace(/:/g, "");
 
   useEffect(() => {
     const id = window.setInterval(() => setNowMs(Date.now()), 30000);
@@ -164,6 +218,44 @@ export function DashboardPage({
         time: formatUptime(status?.started_at_ms, nowMs, t),
       });
 
+  const upBps = mihomo?.running ? (mihomo.telemetry?.up_bytes_per_sec ?? 0) : 0;
+  const downBps = mihomo?.running ? (mihomo.telemetry?.down_bytes_per_sec ?? 0) : 0;
+
+  const chartPaths = useMemo(() => {
+    const points =
+      trafficHistory.length >= 2
+        ? trafficHistory
+        : [
+            { up: 0, down: 0 },
+            { up: 0, down: 0 },
+          ];
+    let peak = 0;
+    for (const p of points) {
+      if (p.up > peak) peak = p.up;
+      if (p.down > peak) peak = p.down;
+    }
+    const scaleMax = Math.max(1024, peak * 1.15);
+    const W = 300;
+    const H = 72;
+    const up = buildSmoothTrafficPaths(
+      points.map((p) => p.up),
+      W,
+      H,
+      6,
+      4,
+      scaleMax,
+    );
+    const down = buildSmoothTrafficPaths(
+      points.map((p) => p.down),
+      W,
+      H,
+      6,
+      4,
+      scaleMax,
+    );
+    return { up, down };
+  }, [trafficHistory]);
+
   return (
     <>
       <div className="page-header">
@@ -181,7 +273,7 @@ export function DashboardPage({
             ) : engineEnabled ? (
               <CheckCircleIcon width={22} height={22} />
             ) : (
-              <ShieldIcon width={22} height={22} />
+              <AlertCircleIcon width={22} height={22} />
             )}
           </div>
           <div className="dash-hero-copy">
@@ -205,20 +297,16 @@ export function DashboardPage({
               className={`btn ${engineEnabled ? "dash-stop-btn" : "is-primary"}`}
               onClick={onToggleEngine}
             >
-              {engineEnabled ? (
-                <StopIcon width={12} height={12} />
-              ) : (
-                <PlayIcon width={12} height={12} />
-              )}
+              {engineEnabled ? <StopIcon /> : <PlayIcon />}
               <span>{engineEnabled ? t("dash.stopBtn") : t("dash.startBtn")}</span>
             </button>
           )}
         </div>
       </section>
 
-      {/* Middle 3-Card Bento Grid */}
+      {/* Row 1 + Row 2 (2 Columns) */}
       <section className="dash-bento-grid">
-        {/* Card 1: Mixed Port & Default Routing Policy */}
+        {/* Card 1: Routing & Mixed Port */}
         <div className="dash-card">
           <div className="dash-card-head">
             <div className="dash-card-title-wrap">
@@ -227,17 +315,6 @@ export function DashboardPage({
               </span>
               <span className="dash-card-title">{t("dash.generalTitle")}</span>
             </div>
-            <button
-              type="button"
-              className={`dash-chip-toggle ${mixedEnabled ? "is-on" : ""}`}
-              disabled={serviceOffline || !mihomoCfg || mihomoPending}
-              onClick={() =>
-                onSaveMihomoPatch({ mixed_port_enabled: !mixedEnabled })
-              }
-              title={mixedHintText}
-            >
-              <span className="mono">:{mixedPort}</span>
-            </button>
           </div>
 
           <div className="dash-pill-row">
@@ -264,9 +341,12 @@ export function DashboardPage({
           </div>
 
           <div
-            className={`dash-pill-row ${
-              !mixedEnabled || mihomoMode !== "rule" ? "is-muted" : ""
-            }`}
+            className={`dash-pill-row ${!mixedEnabled ? "is-muted" : ""}`}
+            title={
+              mixedEnabled && mihomoMode !== "rule"
+                ? t("dash.mixedRuleOnlyHint")
+                : undefined
+            }
           >
             <span className="dash-pill-label">{t("dash.mixedDefaultLabel")}</span>
             <div className="dash-seg-group">
@@ -274,7 +354,7 @@ export function DashboardPage({
                 [
                   ["direct", t("dash.policyDirect")],
                   ["proxy", t("dash.policyProxy")],
-                  ["rule", t("dash.policyRule")],
+                  ["rule", t("mihomo.modeRuleShort")],
                 ] as [MixedDefaultPolicy, string][]
               ).map(([val, label]) => (
                 <button
@@ -284,8 +364,7 @@ export function DashboardPage({
                     serviceOffline ||
                     !mihomoCfg ||
                     mihomoPending ||
-                    !mixedEnabled ||
-                    mihomoMode !== "rule"
+                    !mixedEnabled
                   }
                   className={`dash-seg-btn ${mixedPolicy === val ? "active" : ""}`}
                   onClick={() => onSaveMihomoPatch({ mixed_default_policy: val })}
@@ -296,10 +375,25 @@ export function DashboardPage({
             </div>
           </div>
 
-          <div className="dash-sub-hint mono">
-            {mixedEnabled && mihomoMode !== "rule"
-              ? t("dash.mixedRuleOnlyHint")
-              : mixedHintText}
+          <div
+            className="dash-pill-row"
+            title={
+              mixedEnabled && mihomoMode !== "rule"
+                ? t("dash.mixedRuleOnlyHint")
+                : mixedHintText
+            }
+          >
+            <span className="dash-pill-label">
+              {t("dash.mixedPortSwitchLabel", { port: mixedPort })}
+            </span>
+            <ToggleSwitch
+              size="sm"
+              checked={mixedEnabled}
+              disabled={serviceOffline || !mihomoCfg || mihomoPending}
+              onChange={(next) => onSaveMihomoPatch({ mixed_port_enabled: next })}
+              ariaLabel={t("settings.mihomoMixedAria")}
+              title={mixedHintText}
+            />
           </div>
         </div>
 
@@ -414,7 +508,7 @@ export function DashboardPage({
           </div>
         </div>
 
-        {/* Card 3: Live Stats & Uptime */}
+        {/* Row 2 Left: Live Stats, Traffic Chart & Telemetry */}
         <div className="dash-card">
           <div className="dash-card-head">
             <div className="dash-card-title-wrap">
@@ -442,106 +536,186 @@ export function DashboardPage({
               </div>
             </div>
           </div>
-          {mihomo?.running && (
-            <div className="dash-telemetry-row mono">
-              <span>
-                {`↑ ${formatRate(mihomo.telemetry?.up_bytes_per_sec ?? 0)} · ↓ ${formatRate(mihomo.telemetry?.down_bytes_per_sec ?? 0)}`}
+
+          <div className="dash-traffic-chart" aria-hidden="true">
+            <svg
+              className="dash-traffic-svg"
+              viewBox="0 0 300 72"
+              preserveAspectRatio="none"
+            >
+              <defs>
+                <linearGradient id={`${gradUid}-up`} x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="0%" stopColor="var(--traffic-up)" stopOpacity="0.24" />
+                  <stop offset="100%" stopColor="var(--traffic-up)" stopOpacity="0.02" />
+                </linearGradient>
+                <linearGradient id={`${gradUid}-down`} x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="0%" stopColor="var(--traffic-down)" stopOpacity="0.26" />
+                  <stop offset="100%" stopColor="var(--traffic-down)" stopOpacity="0.02" />
+                </linearGradient>
+              </defs>
+              <line
+                x1="0"
+                y1="6"
+                x2="300"
+                y2="6"
+                stroke="var(--divider)"
+                strokeWidth="1"
+              />
+              <line
+                x1="0"
+                y1="37"
+                x2="300"
+                y2="37"
+                stroke="var(--divider)"
+                strokeWidth="1"
+              />
+              <line
+                x1="0"
+                y1="68"
+                x2="300"
+                y2="68"
+                stroke="var(--divider)"
+                strokeWidth="1"
+              />
+              {chartPaths.up.area && (
+                <path d={chartPaths.up.area} fill={`url(#${gradUid}-up)`} />
+              )}
+              {chartPaths.down.area && (
+                <path d={chartPaths.down.area} fill={`url(#${gradUid}-down)`} />
+              )}
+              {chartPaths.up.line && (
+                <path
+                  d={chartPaths.up.line}
+                  fill="none"
+                  stroke="var(--traffic-up)"
+                  strokeWidth="1.8"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  vectorEffect="non-scaling-stroke"
+                />
+              )}
+              {chartPaths.down.line && (
+                <path
+                  d={chartPaths.down.line}
+                  fill="none"
+                  stroke="var(--traffic-down)"
+                  strokeWidth="1.8"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  vectorEffect="non-scaling-stroke"
+                />
+              )}
+            </svg>
+          </div>
+
+          <div className="dash-telemetry-row mono">
+            <span>
+              <span className="dash-speed-up">{`↑ ${formatRate(upBps)}`}</span>
+              <span className="dash-speed-sep">·</span>
+              <span className="dash-speed-down">{`↓ ${formatRate(downBps)}`}</span>
+            </span>
+            <span className="dash-mem-val">
+              {`${t("dash.coreMemLabel")} ${
+                mihomo?.running ? formatMemMb(mihomo.telemetry?.memory_bytes ?? 0) : "-"
+              }`}
+            </span>
+          </div>
+        </div>
+
+        {/* Row 2 Right: 3 Stacked Metric Cards */}
+        <div className="dash-metrics-stack">
+          <div
+            className="dash-metric-card is-stacked"
+            onClick={() => onNavigate("proxies")}
+            role="button"
+            tabIndex={0}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" || e.key === " ") onNavigate("proxies");
+            }}
+          >
+            <div className="dash-metric-left">
+              <span className="dash-tile-icon is-blue">
+                <ServerIcon width={16} height={16} />
               </span>
-              <span>
-                {`${t("dash.coreMemLabel")} ${formatMemMb(mihomo.telemetry?.memory_bytes ?? 0)}`}
-              </span>
+              <span className="dash-metric-label">{t("dash.metricProxies")}</span>
             </div>
-          )}
-        </div>
-      </section>
-
-      {/* Bottom 3 Quick-Jump Metric Cards */}
-      <section className="dash-metrics-grid">
-        <div
-          className="dash-metric-card"
-          onClick={() => onNavigate("proxies")}
-          role="button"
-          tabIndex={0}
-          onKeyDown={(e) => {
-            if (e.key === "Enter" || e.key === " ") onNavigate("proxies");
-          }}
-        >
-          <div className="dash-metric-top">
-            <span className="dash-tile-icon is-blue">
-              <ServerIcon width={16} height={16} />
-            </span>
-            <button
-              type="button"
-              className="dash-plus-btn"
-              aria-label={t("dash.metricProxies")}
-              onClick={(e) => {
-                e.stopPropagation();
-                onNavigate("proxies");
-              }}
-            >
-              <PlusIcon width={14} height={14} />
-            </button>
+            <div className="dash-metric-right">
+              <span className="dash-metric-value mono">{totalProxiesMetric}</span>
+              <button
+                type="button"
+                className="dash-plus-btn"
+                aria-label={t("dash.metricProxies")}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onNavigate("proxies");
+                }}
+              >
+                <PlusIcon width={14} height={14} />
+              </button>
+            </div>
           </div>
-          <div className="dash-metric-value mono">{totalProxiesMetric}</div>
-          <div className="dash-metric-label">{t("dash.metricProxies")}</div>
-        </div>
 
-        <div
-          className="dash-metric-card"
-          onClick={() => onNavigate("rules")}
-          role="button"
-          tabIndex={0}
-          onKeyDown={(e) => {
-            if (e.key === "Enter" || e.key === " ") onNavigate("rules");
-          }}
-        >
-          <div className="dash-metric-top">
-            <span className="dash-tile-icon is-magenta">
-              <RulesIcon width={16} height={16} />
-            </span>
-            <button
-              type="button"
-              className="dash-plus-btn"
-              aria-label={t("rules.newRule")}
-              onClick={(e) => {
-                e.stopPropagation();
-                onNavigate("rules", { openNewRule: true });
-              }}
-            >
-              <PlusIcon width={14} height={14} />
-            </button>
+          <div
+            className="dash-metric-card is-stacked"
+            onClick={() => onNavigate("rules")}
+            role="button"
+            tabIndex={0}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" || e.key === " ") onNavigate("rules");
+            }}
+          >
+            <div className="dash-metric-left">
+              <span className="dash-tile-icon is-magenta">
+                <RulesIcon width={16} height={16} />
+              </span>
+              <span className="dash-metric-label">{t("dash.metricRules")}</span>
+            </div>
+            <div className="dash-metric-right">
+              <span className="dash-metric-value mono">{rulesCount}</span>
+              <button
+                type="button"
+                className="dash-plus-btn"
+                aria-label={t("rules.newRule")}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onNavigate("rules", { openNewRule: true });
+                }}
+              >
+                <PlusIcon width={14} height={14} />
+              </button>
+            </div>
           </div>
-          <div className="dash-metric-value mono">{rulesCount}</div>
-          <div className="dash-metric-label">{t("dash.metricRules")}</div>
-        </div>
 
-        <div
-          className="dash-metric-card"
-          onClick={() => onNavigate("profiles")}
-          role="button"
-          tabIndex={0}
-          onKeyDown={(e) => {
-            if (e.key === "Enter" || e.key === " ") onNavigate("profiles");
-          }}
-        >
-          <div className="dash-metric-top">
-            <span className="dash-tile-icon is-amber">
-              <LayersIcon width={16} height={16} />
-            </span>
-            <button
-              type="button"
-              className="dash-plus-btn"
-              aria-label={t("profiles.addRemoteBtn")}
-              onClick={(e) => {
-                e.stopPropagation();
-                onNavigate("profiles", { openAddSub: true });
-              }}
-            >
-              <PlusIcon width={14} height={14} />
-            </button>
+          <div
+            className="dash-metric-card is-stacked"
+            onClick={() => onNavigate("profiles")}
+            role="button"
+            tabIndex={0}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" || e.key === " ") onNavigate("profiles");
+            }}
+          >
+            <div className="dash-metric-left">
+              <span className="dash-tile-icon is-amber">
+                <LayersIcon width={16} height={16} />
+              </span>
+              <span className="dash-metric-label">{t("dash.metricProfiles")}</span>
+            </div>
+            <div className="dash-metric-right">
+              <span className="dash-metric-value mono">{profiles.length}</span>
+              <button
+                type="button"
+                className="dash-plus-btn"
+                aria-label={t("profiles.addRemoteBtn")}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onNavigate("profiles", { openAddSub: true });
+                }}
+              >
+                <PlusIcon width={14} height={14} />
+              </button>
+            </div>
           </div>
-          <div className="dash-metric-value mono">{profiles.length}</div>
-          <div className="dash-metric-label">{t("dash.metricProfiles")}</div>
         </div>
       </section>
     </>

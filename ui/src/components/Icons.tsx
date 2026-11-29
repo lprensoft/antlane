@@ -293,32 +293,52 @@ export function ExternalLinkIcon(props: IconProps) {
 
 export function PlayIcon(props: IconProps) {
   return (
-    <svg
-      width="16"
-      height="16"
-      viewBox="0 0 24 24"
-      fill="currentColor"
-      stroke="none"
-      aria-hidden="true"
-      {...props}
-    >
-      <path d="M7.5 5.6c0-1.05 1.15-1.68 2.04-1.12l9.56 6.4c.78.52.78 1.72 0 2.24l-9.56 6.4c-.89.56-2.04-.07-2.04-1.12V5.6z" />
-    </svg>
+    <IconBase {...props}>
+      <polygon points="7 5 19 12 7 19 7 5" />
+    </IconBase>
   );
 }
 
 export function StopIcon(props: IconProps) {
   return (
-    <svg
-      width="16"
-      height="16"
-      viewBox="0 0 24 24"
-      fill="currentColor"
-      stroke="none"
-      aria-hidden="true"
-      {...props}
-    >
-      <rect x="6" y="6" width="12" height="12" rx="2.2" />
-    </svg>
+    <IconBase {...props}>
+      <rect x="5" y="5" width="14" height="14" rx="2.5" />
+    </IconBase>
+  );
+}
+
+export function CheckIcon(props: IconProps) {
+  return (
+    <IconBase {...props}>
+      <path d="M5 12.5l4.5 4.5L19 7.5" />
+    </IconBase>
+  );
+}
+
+export function AlertCircleIcon(props: IconProps) {
+  return (
+    <IconBase {...props}>
+      <circle cx="12" cy="12" r="9" />
+      <path d="M12 8v4.5M12 16h.01" />
+    </IconBase>
+  );
+}
+
+export function TerminalIcon(props: IconProps) {
+  return (
+    <IconBase {...props}>
+      <rect x="3" y="4" width="18" height="16" rx="2" />
+      <path d="M7 9l3 3-3 3" />
+      <path d="M13 15h4" />
+    </IconBase>
+  );
+}
+
+export function CopyIcon(props: IconProps) {
+  return (
+    <IconBase {...props}>
+      <rect x="9" y="9" width="12" height="12" rx="2" />
+      <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+    </IconBase>
   );
 }

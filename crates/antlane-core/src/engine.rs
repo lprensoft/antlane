@@ -1216,6 +1216,20 @@ impl AntlaneEngine {
         self.mihomo.recent_logs(limit)
     }
 
+    pub fn clear_mihomo_logs(&self) {
+        self.mihomo.clear_logs();
+    }
+
+    pub async fn set_mihomo_log_level(
+        &self,
+        log_level: antlane_common::MihomoLogLevel,
+    ) -> Result<()> {
+        let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
+        let res = self.mihomo.set_log_level(log_level, block_ipv6).await;
+        self.sync_mihomo_runtime_to_state().await;
+        res
+    }
+
     fn resolve_subscription_proxy_url(&self) -> Option<String> {
         if let Some(p) = self.mihomo.runtime_proxy() {
             if let (Some(u), Some(pass)) = (p.username.as_deref(), p.password.as_deref()) {

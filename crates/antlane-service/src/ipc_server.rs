@@ -65,7 +65,16 @@ impl RequestHandler for ServiceIpcHandler {
                 let _ = self.shutdown_tx.send(true);
                 return IpcResponse::Ok;
             }
-            self.engine.handle(req, client_pid, client_elevated).await
+            match req {
+                IpcRequest::GetServiceLogs { limit } => IpcResponse::ServiceLogs {
+                    lines: crate::log_store::recent_service_logs(limit),
+                },
+                IpcRequest::ClearServiceLogs => {
+                    crate::log_store::clear_service_logs();
+                    IpcResponse::Ok
+                }
+                other => self.engine.handle(other, client_pid, client_elevated).await,
+            }
         })
     }
 }
@@ -188,6 +197,22 @@ impl RequestHandler for AntlaneEngine {
                 IpcRequest::GetMihomoLogs { limit } => IpcResponse::MihomoLogs {
                     lines: self.get_mihomo_logs(limit),
                 },
+                IpcRequest::ClearMihomoLogs => {
+                    self.clear_mihomo_logs();
+                    IpcResponse::Ok
+                }
+                IpcRequest::SetMihomoLogLevel { log_level } => {
+                    match self.set_mihomo_log_level(log_level).await {
+                        Ok(()) => IpcResponse::Ok,
+                        Err(e) => IpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
+                IpcRequest::GetServiceLogs { .. } => IpcResponse::ServiceLogs {
+                    lines: Vec::new(),
+                },
+                IpcRequest::ClearServiceLogs => IpcResponse::Ok,
                 IpcRequest::ListMihomoProfiles => {
                     let (items, active_profile_id) = self.list_mihomo_profiles();
                     IpcResponse::MihomoProfiles {

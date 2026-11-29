@@ -1,4 +1,5 @@
 mod ipc_server;
+mod log_store;
 mod single_instance;
 mod updater;
 
@@ -10,9 +11,7 @@ use ipc_server::{
     create_pipe_server, send_single_ipc_request, serve_ipc_server, ServiceIpcHandler,
 };
 use std::ffi::OsString;
-use std::io::Write;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
@@ -110,41 +109,6 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-#[derive(Clone)]
-struct DualLogWriter {
-    file: Option<Arc<Mutex<std::fs::File>>>,
-}
-
-impl Write for DualLogWriter {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let _ = std::io::stderr().write_all(buf);
-        if let Some(file) = &self.file {
-            if let Ok(mut guard) = file.lock() {
-                let _ = guard.write_all(buf);
-            }
-        }
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        let _ = std::io::stderr().flush();
-        if let Some(file) = &self.file {
-            if let Ok(mut guard) = file.lock() {
-                let _ = guard.flush();
-            }
-        }
-        Ok(())
-    }
-}
-
-impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for DualLogWriter {
-    type Writer = DualLogWriter;
-
-    fn make_writer(&'a self) -> Self::Writer {
-        self.clone()
-    }
-}
-
 fn default_log_path() -> PathBuf {
     if let Ok(program_data) = std::env::var("ProgramData") {
         return PathBuf::from(program_data)
@@ -154,35 +118,11 @@ fn default_log_path() -> PathBuf {
     PathBuf::from("antlane-service.log")
 }
 
-fn open_rotating_log_file() -> Option<Arc<Mutex<std::fs::File>>> {
-    const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
-    let path = default_log_path();
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-        antlane_core::engine::harden_program_data_dir(parent);
-    }
-    if let Ok(meta) = std::fs::metadata(&path) {
-        if meta.len() > MAX_LOG_BYTES {
-            let old = path.with_extension("log.old");
-            let _ = std::fs::remove_file(&old);
-            let _ = std::fs::rename(&path, &old);
-        }
-    }
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .ok()?;
-    antlane_core::engine::harden_program_data_path(&path);
-    Some(Arc::new(Mutex::new(file)))
-}
-
 fn init_logging() {
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new("info,antlane_core=debug"));
-    let writer = DualLogWriter {
-        file: open_rotating_log_file(),
-    };
+    let store = log_store::init_global_log_store(default_log_path());
+    let writer = store.make_writer();
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(writer)

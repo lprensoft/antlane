@@ -1,3 +1,4 @@
+mod app_log;
 mod autostart;
 mod exe_icon;
 mod ipc_client;
@@ -9,8 +10,8 @@ mod updater;
 
 use antlane_common::{
     AppRule, ConnectionEvent, EngineStatus, GeoAssetInfo, IpcRequest, IpcResponse, MihomoConfig,
-    MihomoMode, MihomoProfile, MihomoProxiesSnapshot, MihomoRuleItem, ProxyHealthStatus,
-    ProxyServerConfig, RunningProcessInfo,
+    MihomoLogLevel, MihomoMode, MihomoProfile, MihomoProxiesSnapshot, MihomoRuleItem,
+    ProxyHealthStatus, ProxyServerConfig, RunningProcessInfo,
 };
 use serde::Serialize;
 use std::collections::HashMap;
@@ -166,8 +167,9 @@ async fn emergency_unlock(app: tauri::AppHandle) -> Result<(), String> {
         };
     }
     let locale = app.state::<tray::AppLifecycleState>().locale();
+    app_log::warn("Service IPC unreachable during emergency_unlock; falling back to elevated unlock-all");
     // Service offline -> run elevated unlock-all directly via UAC and wait for exit code
-    tokio::task::spawn_blocking(move || {
+    let res = tokio::task::spawn_blocking(move || {
         service_bootstrap::run_elevated_service_action_and_wait(
             ElevatedServiceAction::UnlockAll,
             locale,
@@ -175,7 +177,13 @@ async fn emergency_unlock(app: tauri::AppHandle) -> Result<(), String> {
         )
     })
     .await
-    .map_err(map_err)?
+    .map_err(map_err)?;
+    if let Err(ref e) = res {
+        app_log::error(&format!("Elevated emergency_unlock failed: {e}"));
+    } else {
+        app_log::info("Elevated emergency_unlock succeeded");
+    }
+    res
 }
 
 #[tauri::command]
@@ -590,7 +598,7 @@ async fn pick_and_set_custom_mihomo_binary(app: tauri::AppHandle) -> Result<Opti
         updater::format_windows_arg(&exe_str)
     );
     let locale = app.state::<tray::AppLifecycleState>().locale();
-    tokio::task::spawn_blocking(move || {
+    let res = tokio::task::spawn_blocking(move || {
         service_bootstrap::run_elevated_service_args_and_wait(
             &args,
             locale,
@@ -598,7 +606,12 @@ async fn pick_and_set_custom_mihomo_binary(app: tauri::AppHandle) -> Result<Opti
         )
     })
     .await
-    .map_err(map_err)??;
+    .map_err(map_err)?;
+    if let Err(e) = res {
+        app_log::error(&format!("Setting custom mihomo binary failed: {e}"));
+        return Err(e);
+    }
+    app_log::info(&format!("Custom mihomo binary updated: {exe_str}"));
 
     Ok(Some(exe_str))
 }
@@ -625,6 +638,110 @@ async fn get_mihomo_logs(limit: usize) -> Result<Vec<String>, String> {
         IpcResponse::Error { message } => Err(message),
         _ => Err("Unexpected IPC response".into()),
     }
+}
+
+#[tauri::command]
+async fn clear_mihomo_logs() -> Result<(), String> {
+    match ipc_client::request(IpcRequest::ClearMihomoLogs)
+        .await
+        .map_err(map_err)?
+    {
+        IpcResponse::Ok => Ok(()),
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected IPC response".into()),
+    }
+}
+
+#[tauri::command]
+async fn set_mihomo_log_level(log_level: MihomoLogLevel) -> Result<(), String> {
+    match ipc_client::request(IpcRequest::SetMihomoLogLevel { log_level })
+        .await
+        .map_err(map_err)?
+    {
+        IpcResponse::Ok => {
+            app_log::info(&format!(
+                "Mihomo log level changed to '{}'",
+                log_level.as_mihomo_str()
+            ));
+            Ok(())
+        }
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected IPC response".into()),
+    }
+}
+
+#[tauri::command]
+async fn get_service_logs(limit: usize) -> Result<Vec<String>, String> {
+    match ipc_client::request(IpcRequest::GetServiceLogs { limit })
+        .await
+        .map_err(map_err)?
+    {
+        IpcResponse::ServiceLogs { lines } => Ok(lines),
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected IPC response".into()),
+    }
+}
+
+#[tauri::command]
+async fn clear_service_logs() -> Result<(), String> {
+    match ipc_client::request(IpcRequest::ClearServiceLogs)
+        .await
+        .map_err(map_err)?
+    {
+        IpcResponse::Ok => Ok(()),
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected IPC response".into()),
+    }
+}
+
+#[tauri::command]
+fn get_app_logs(limit: usize) -> Vec<String> {
+    app_log::recent_lines(limit)
+}
+
+#[tauri::command]
+fn clear_app_logs() {
+    app_log::clear_memory();
+}
+
+#[tauri::command]
+async fn export_diagnostic_logs(
+    content: String,
+    default_name: String,
+) -> Result<Option<String>, String> {
+    const MAX_EXPORT_BYTES: usize = 16 * 1024 * 1024;
+    if content.len() > MAX_EXPORT_BYTES {
+        return Err("Diagnostic log payload exceeds 16 MB limit".into());
+    }
+
+    let safe_name: String = default_name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .collect();
+    let file_name = if safe_name.is_empty() || safe_name.starts_with('.') {
+        "antlane-diagnostic.log".to_string()
+    } else {
+        safe_name
+    };
+
+    let result = tokio::task::spawn_blocking(move || -> Result<Option<String>, String> {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Log File", &["log", "txt"])
+            .set_file_name(&file_name)
+            .save_file()
+        else {
+            return Ok(None);
+        };
+        std::fs::write(&path, content.as_bytes()).map_err(map_err)?;
+        Ok(Some(path.to_string_lossy().into_owned()))
+    })
+    .await
+    .map_err(map_err)??;
+
+    if let Some(ref path_str) = result {
+        app_log::info(&format!("Diagnostic logs exported to {path_str}"));
+    }
+    Ok(result)
 }
 
 #[tauri::command]
@@ -729,7 +846,13 @@ async fn download_and_install_update(app: tauri::AppHandle, tag: String) -> Resu
 
 #[tauri::command]
 async fn repair_bundled_mihomo(app: tauri::AppHandle) -> Result<(), String> {
-    updater::repair_bundled_mihomo(app).await
+    app_log::info("Starting bundled mihomo repair");
+    let res = updater::repair_bundled_mihomo(app).await;
+    match &res {
+        Ok(()) => app_log::info("Bundled mihomo repair launched updater"),
+        Err(e) => app_log::error(&format!("Bundled mihomo repair failed: {e}")),
+    }
+    res
 }
 
 #[tauri::command]
@@ -878,6 +1001,12 @@ pub fn run() {
         return;
     };
 
+    app_log::init();
+    app_log::info(&format!(
+        "Antlane desktop v{} started",
+        env!("CARGO_PKG_VERSION")
+    ));
+
     tauri::Builder::default()
         .manage(instance_guard)
         .manage(tray::AppLifecycleState::new())
@@ -924,6 +1053,13 @@ pub fn run() {
             pick_and_set_custom_mihomo_binary,
             reload_mihomo,
             get_mihomo_logs,
+            clear_mihomo_logs,
+            set_mihomo_log_level,
+            get_service_logs,
+            clear_service_logs,
+            get_app_logs,
+            clear_app_logs,
+            export_diagnostic_logs,
             list_mihomo_profiles,
             add_remote_mihomo_profile,
             update_mihomo_profile_meta,

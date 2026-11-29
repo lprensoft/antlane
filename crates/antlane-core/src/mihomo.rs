@@ -8,10 +8,10 @@ use crate::mihomo_profiles::{
 };
 use antlane_common::{
     default_dns_default_nameservers, default_dns_fake_ip_filter, default_dns_nameservers,
-    DnsEnhancedMode, DnsProxyScope, GeoAssetInfo, MihomoConfig, MihomoDnsConfig, MihomoMode,
-    MihomoProfile, MihomoProxiesSnapshot, MihomoProxyGroup, MihomoProxyNode, MihomoRuleItem,
-    MihomoStatus, MihomoTelemetry, MixedDefaultPolicy, ProfileSourceType, ProxyHealthStatus,
-    ProxyProtocol, ProxyServerConfig, BUILTIN_MIHOMO_PROXY_ID,
+    DnsEnhancedMode, DnsProxyScope, GeoAssetInfo, MihomoConfig, MihomoDnsConfig, MihomoLogLevel,
+    MihomoMode, MihomoProfile, MihomoProxiesSnapshot, MihomoProxyGroup, MihomoProxyNode,
+    MihomoRuleItem, MihomoStatus, MihomoTelemetry, MixedDefaultPolicy, ProfileSourceType,
+    ProxyHealthStatus, ProxyProtocol, ProxyServerConfig, BUILTIN_MIHOMO_PROXY_ID,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use serde_yaml::{Mapping, Value};
@@ -39,7 +39,13 @@ use windows_sys::Win32::System::JobObjects::{
 };
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
-const MAX_LOG_LINES: usize = 500;
+const MAX_LOG_LINES: usize = 2000;
+const MAX_MIHOMO_LOG_BYTES: u64 = 2 * 1024 * 1024;
+const SEED_TAIL_BYTES: u64 = 64 * 1024;
+const SEED_TAIL_MAX_LINES: usize = 300;
+const MAX_STORED_LOG_LINE_BYTES: usize = 4096;
+const MAX_RETURN_LOG_BYTES: usize = 2 * 1024 * 1024;
+const ROTATE_RETRY_BACKOFF_BYTES: u64 = 64 * 1024;
 const MAX_CONTROLLER_RESP_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_LOCAL_YAML_BYTES: usize = 6 * 1024 * 1024;
 const MAX_GEO_ASSET_BYTES: u64 = 64 * 1024 * 1024;
@@ -1120,7 +1126,7 @@ fn parse_and_harden_profile_mapping(
     );
     root.insert(
         Value::String("log-level".into()),
-        Value::String("info".into()),
+        Value::String(cfg.log_level.as_mihomo_str().into()),
     );
     root.insert(
         Value::String("ipv6".into()),
@@ -1738,6 +1744,31 @@ pub async fn patch_controller_mode(port: u16, secret: &str, mode: MihomoMode) ->
     parse_patch_mode_response(status, &body)
 }
 
+pub async fn patch_controller_log_level(
+    port: u16,
+    secret: &str,
+    log_level: MihomoLogLevel,
+) -> Result<()> {
+    let payload = serde_json::json!({
+        "log-level": log_level.as_mihomo_str(),
+    })
+    .to_string();
+    let (status, body) =
+        controller_http_request(port, secret, "PATCH", "/configs", Some(&payload)).await?;
+    parse_patch_log_level_response(status, &body)
+}
+
+fn parse_patch_log_level_response(status: u16, body: &[u8]) -> Result<()> {
+    if !(200..300).contains(&status) {
+        bail!(
+            "切换 mihomo 日志级别失败 (HTTP {}): {}",
+            status,
+            String::from_utf8_lossy(body).trim()
+        );
+    }
+    Ok(())
+}
+
 fn parse_patch_mode_response(status: u16, body: &[u8]) -> Result<()> {
     if !(200..300).contains(&status) {
         bail!(
@@ -2002,6 +2033,166 @@ struct MihomoRuntime {
     target_ports: HashMap<String, u16>,
 }
 
+struct MihomoLogSink {
+    path: PathBuf,
+    lines: VecDeque<String>,
+    file: Option<fs::File>,
+    current_bytes: u64,
+    max_bytes: u64,
+    next_rotate_at: u64,
+}
+
+impl MihomoLogSink {
+    fn new(path: PathBuf) -> Self {
+        Self::with_max_bytes(path, MAX_MIHOMO_LOG_BYTES)
+    }
+
+    fn with_max_bytes(path: PathBuf, max_bytes: u64) -> Self {
+        let mut lines = VecDeque::with_capacity(MAX_LOG_LINES);
+        let mut current_bytes = 0u64;
+        if let Ok(meta) = fs::metadata(&path) {
+            current_bytes = meta.len();
+            if let Some(seeded) = read_tail_lines(&path, SEED_TAIL_BYTES, SEED_TAIL_MAX_LINES) {
+                for line in seeded {
+                    if lines.len() >= MAX_LOG_LINES {
+                        lines.pop_front();
+                    }
+                    lines.push_back(truncate_log_line_utf8(&line, MAX_STORED_LOG_LINE_BYTES));
+                }
+            }
+        }
+        Self {
+            path,
+            lines,
+            file: None,
+            current_bytes,
+            max_bytes,
+            next_rotate_at: max_bytes.max(current_bytes),
+        }
+    }
+
+    fn push_line(&mut self, line: &str) -> Option<PathBuf> {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let bounded = truncate_log_line_utf8(trimmed, MAX_STORED_LOG_LINE_BYTES);
+        if self.lines.len() >= MAX_LOG_LINES {
+            self.lines.pop_front();
+        }
+        self.lines.push_back(bounded.clone());
+
+        use std::io::Write;
+        let mut needs_harden = None;
+        if self.current_bytes >= self.next_rotate_at && self.path.exists() {
+            if let Some(mut f) = self.file.take() {
+                let _ = f.flush();
+            }
+            let old = self.path.with_extension("log.old");
+            let _ = fs::remove_file(&old);
+            if fs::rename(&self.path, &old).is_ok() {
+                self.current_bytes = 0;
+                self.next_rotate_at = self.max_bytes;
+            } else {
+                self.current_bytes = fs::metadata(&self.path)
+                    .map(|m| m.len())
+                    .unwrap_or(self.current_bytes);
+                self.next_rotate_at = self.current_bytes.saturating_add(ROTATE_RETRY_BACKOFF_BYTES);
+            }
+        }
+
+        if self.file.is_none() {
+            if let Some(parent) = self.path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            if let Ok(file) = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.path)
+            {
+                if let Ok(meta) = file.metadata() {
+                    self.current_bytes = meta.len();
+                }
+                self.file = Some(file);
+                needs_harden = Some(self.path.clone());
+            }
+        }
+
+        if let Some(file) = self.file.as_mut() {
+            let entry = format!("{bounded}\n");
+            if file.write_all(entry.as_bytes()).is_ok() {
+                self.current_bytes = self.current_bytes.saturating_add(entry.len() as u64);
+            } else {
+                self.file = None;
+            }
+        }
+        needs_harden
+    }
+
+    fn recent_lines(&self, limit: usize) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut total_bytes = 0usize;
+        for line in self.lines.iter().rev().take(limit) {
+            let next_bytes = total_bytes.saturating_add(line.len());
+            if !out.is_empty() && next_bytes > MAX_RETURN_LOG_BYTES {
+                break;
+            }
+            total_bytes = next_bytes;
+            out.push(line.clone());
+        }
+        out.reverse();
+        out
+    }
+
+    fn clear_memory(&mut self) {
+        self.lines.clear();
+    }
+}
+
+fn truncate_log_line_utf8(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    const SUFFIX: &str = "... [truncated]";
+    let budget = max_bytes.saturating_sub(SUFFIX.len());
+    let mut end = budget.min(s.len());
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{SUFFIX}", &s[..end])
+}
+
+fn read_tail_lines(path: &Path, tail_bytes: u64, max_lines: usize) -> Option<Vec<String>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let seeked = len > tail_bytes;
+    if seeked {
+        file.seek(SeekFrom::Start(len - tail_bytes)).ok()?;
+    }
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf);
+    let slice = if seeked {
+        match text.find('\n') {
+            Some(idx) => &text[idx + 1..],
+            None => "",
+        }
+    } else {
+        text.as_ref()
+    };
+    let mut out: Vec<String> = slice
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect();
+    if out.len() > max_lines {
+        out.drain(0..(out.len() - max_lines));
+    }
+    Some(out)
+}
+
 pub struct MihomoManager {
     config_file_path: PathBuf,
     home_dir: PathBuf,
@@ -2021,7 +2212,7 @@ pub struct MihomoManager {
     published_telemetry: Arc<RwLock<MihomoTelemetry>>,
     telemetry_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     last_error: RwLock<Option<String>>,
-    logs: Arc<Mutex<VecDeque<String>>>,
+    logs: Arc<Mutex<MihomoLogSink>>,
     reload_grace_until: Mutex<Option<Instant>>,
     consecutive_failures: Mutex<u32>,
     next_restart_at: Mutex<Option<Instant>>,
@@ -2120,6 +2311,7 @@ impl MihomoManager {
                 (MihomoProfileRegistry::default(), Some(msg))
             }
         };
+        let mihomo_log_path = home_dir.join("mihomo.log");
         let mgr = Arc::new(Self {
             config_file_path: cfg_file,
             home_dir,
@@ -2139,7 +2331,7 @@ impl MihomoManager {
             published_telemetry: Arc::new(RwLock::new(MihomoTelemetry::default())),
             telemetry_tasks: Mutex::new(Vec::new()),
             last_error: RwLock::new(registry_error),
-            logs: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_LOG_LINES))),
+            logs: Arc::new(Mutex::new(MihomoLogSink::new(mihomo_log_path))),
             reload_grace_until: Mutex::new(None),
             consecutive_failures: Mutex::new(0),
             next_restart_at: Mutex::new(None),
@@ -2200,21 +2392,22 @@ impl MihomoManager {
 
     pub fn recent_logs(&self, limit: usize) -> Vec<String> {
         let guard = self.logs.lock().unwrap();
-        let take_n = limit.min(guard.len());
-        let skip = guard.len().saturating_sub(take_n);
-        guard.iter().skip(skip).cloned().collect()
+        guard.recent_lines(limit)
     }
 
-    fn push_log(logs: &Mutex<VecDeque<String>>, line: &str) {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            return;
+    pub fn clear_logs(&self) {
+        let mut guard = self.logs.lock().unwrap();
+        guard.clear_memory();
+    }
+
+    fn push_log(logs: &Mutex<MihomoLogSink>, line: &str) {
+        let path_to_harden = {
+            let mut guard = logs.lock().unwrap();
+            guard.push_line(line)
+        };
+        if let Some(path) = path_to_harden {
+            harden_program_data_path(&path);
         }
-        let mut guard = logs.lock().unwrap();
-        if guard.len() >= MAX_LOG_LINES {
-            guard.pop_front();
-        }
-        guard.push_back(trimmed.to_string());
     }
 
     fn prepare_home_dir_and_geoip(&self) {
@@ -3669,6 +3862,36 @@ impl MihomoManager {
         self.reload_locked(block_ipv6_on_proxy).await
     }
 
+    pub async fn set_log_level(
+        &self,
+        log_level: MihomoLogLevel,
+        block_ipv6_on_proxy: bool,
+    ) -> Result<()> {
+        let _life = self.lifecycle_lock.lock().await;
+        let enabled = {
+            let mut guard = self.config.write().unwrap();
+            let mut next = guard.clone();
+            next.log_level = log_level;
+            save_mihomo_config_file(&self.config_file_path, &next)?;
+            *guard = next;
+            guard.enabled
+        };
+        if !enabled {
+            return Ok(());
+        }
+        let ctrl_opt = self.published_controller.read().unwrap().clone();
+        if let Some((port, secret)) = ctrl_opt {
+            if patch_controller_log_level(port, &secret, log_level)
+                .await
+                .is_ok()
+            {
+                return Ok(());
+            }
+            return self.reload_locked(block_ipv6_on_proxy).await;
+        }
+        Ok(())
+    }
+
     pub async fn get_proxies(&self) -> Result<MihomoProxiesSnapshot> {
         let (port, secret) = self.active_controller()?;
         let mode = self.config.read().unwrap().mode;
@@ -4684,12 +4907,23 @@ rules:
         assign_child_to_job(&job, &child).unwrap();
 
         let logs = Arc::new(Mutex::new(VecDeque::<String>::with_capacity(64)));
+        fn push_validation_log(logs: &Mutex<VecDeque<String>>, line: &str) {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            let mut guard = logs.lock().unwrap();
+            if guard.len() >= 256 {
+                guard.pop_front();
+            }
+            guard.push_back(trimmed.to_string());
+        }
         if let Some(stdout) = child.stdout.take() {
             let l = Arc::clone(&logs);
             tokio::spawn(async move {
                 let mut lines = BufReader::new(stdout).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
-                    MihomoManager::push_log(&l, &line);
+                    push_validation_log(&l, &line);
                 }
             });
         }
@@ -4698,7 +4932,7 @@ rules:
             tokio::spawn(async move {
                 let mut lines = BufReader::new(stderr).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
-                    MihomoManager::push_log(&l, &line);
+                    push_validation_log(&l, &line);
                 }
             });
         }
@@ -6369,6 +6603,125 @@ rules:
         );
 
         mgr.stop().await;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn generated_runtime_yaml_reflects_configured_log_level() {
+        let profile = "proxies: []\nproxy-groups: []\nrules:\n  - MATCH,DIRECT\n";
+        for (level, expected) in [
+            (MihomoLogLevel::Info, "log-level: info"),
+            (MihomoLogLevel::Warning, "log-level: warning"),
+            (MihomoLogLevel::Silent, "log-level: silent"),
+            (MihomoLogLevel::Error, "log-level: error"),
+            (MihomoLogLevel::Debug, "log-level: debug"),
+        ] {
+            let mut cfg = MihomoConfig::default();
+            cfg.log_level = level;
+            let built = build_runtime_yaml(Some(profile), &cfg, true, 19080, "pass", 19090, "sec")
+                .unwrap();
+            assert!(
+                built.contains(expected),
+                "expected '{expected}' in generated yaml:\n{built}"
+            );
+        }
+    }
+
+    #[test]
+    fn mihomo_log_sink_persists_rotates_and_seeds_tail() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_mihomo_log_sink_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("mihomo.log");
+
+        {
+            let mut sink = MihomoLogSink::with_max_bytes(log_path.clone(), 120);
+            for idx in 0..8 {
+                let _ = sink.push_line(&format!("line-{idx:02}-payload-0123456789abcdef"));
+            }
+            assert_eq!(sink.recent_lines(3).len(), 3);
+            assert!(log_path.exists());
+            assert!(
+                log_path.with_extension("log.old").exists(),
+                "expected rotated mihomo.log.old"
+            );
+
+            sink.clear_memory();
+            assert!(sink.recent_lines(10).is_empty());
+            assert!(log_path.exists(), "clear_memory must preserve disk log file");
+        }
+
+        let reopened = MihomoLogSink::new(log_path.clone());
+        let seeded = reopened.recent_lines(50);
+        assert!(
+            !seeded.is_empty(),
+            "reopening MihomoLogSink should pre-seed trailing lines from disk"
+        );
+        assert!(seeded.last().unwrap().contains("line-07-payload"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mihomo_log_sink_truncates_multibyte_utf8_and_caps_return_bytes() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_mihomo_log_cap_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("mihomo.log");
+
+        let mut sink = MihomoLogSink::with_max_bytes(log_path, 1024 * 1024);
+        let cjk_line = "核心日志".repeat(2000);
+        let _ = sink.push_line(&cjk_line);
+        let lines = sink.recent_lines(10);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].len() <= MAX_STORED_LOG_LINE_BYTES);
+        assert!(lines[0].ends_with("... [truncated]"));
+
+        let big = "a".repeat(5000);
+        for _ in 0..700 {
+            let _ = sink.push_line(&big);
+        }
+        let fetched = sink.recent_lines(1000);
+        let total: usize = fetched.iter().map(String::len).sum();
+        assert!(total <= MAX_RETURN_LOG_BYTES);
+        assert!(fetched.len() < 700);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn set_log_level_persists_cleanly_when_enabled_without_active_runtime() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_mihomo_loglevel_stopped_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+
+        let mut cfg = mgr.config();
+        cfg.enabled = true;
+        save_mihomo_config_file(&mgr.config_file_path, &cfg).unwrap();
+        *mgr.config.write().unwrap() = cfg;
+
+        mgr.set_log_level(MihomoLogLevel::Warning, true)
+            .await
+            .expect("set_log_level should succeed even if mihomo runtime is not started");
+        assert_eq!(mgr.config().log_level, MihomoLogLevel::Warning);
+
+        let reloaded = load_mihomo_config(&mgr.config_file_path);
+        assert_eq!(reloaded.log_level, MihomoLogLevel::Warning);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -2,7 +2,7 @@ import { useEffect, useState, type FormEvent } from "react";
 import { api } from "../api";
 import type { TranslationKey } from "../i18n";
 import type { Locale, MihomoProfile } from "../types";
-import { ToggleSwitch } from "./Controls";
+import { CustomSelect, ToggleSwitch } from "./Controls";
 import {
   CheckCircleIcon,
   ClockIcon,
@@ -650,43 +650,45 @@ export function ProfilesPage({
 
                     <div className="field">
                       <label className="field-label">{t("profiles.uaLabel")}</label>
-                      <select
-                        className="select"
+                      <CustomSelect
+                        fullWidth
                         value={uaPreset}
-                        onChange={(e) => setUaPreset(e.target.value)}
-                      >
-                        {UA_PRESETS.map((ua) => (
-                          <option key={ua} value={ua}>
-                            {ua}
-                          </option>
-                        ))}
-                        <option value="__custom__">{t("profiles.uaCustom")}</option>
-                      </select>
+                        onChange={setUaPreset}
+                        options={[
+                          ...UA_PRESETS.map((ua) => ({ value: ua, label: ua })),
+                          { value: "__custom__", label: t("profiles.uaCustom") },
+                        ]}
+                      />
                     </div>
 
                     <div className="field">
                       <label className="field-label">
                         {t("profiles.intervalLabel")}
                       </label>
-                      <select
-                        className="select"
-                        value={intervalMinutes}
-                        onChange={(e) => setIntervalMinutes(Number(e.target.value))}
-                      >
-                        <option value={0}>{t("profiles.intervalManual")}</option>
-                        <option value={60}>
-                          {t("profiles.intervalHours", { hours: 1 })}
-                        </option>
-                        <option value={360}>
-                          {t("profiles.intervalHours", { hours: 6 })}
-                        </option>
-                        <option value={720}>
-                          {t("profiles.intervalHours", { hours: 12 })}
-                        </option>
-                        <option value={1440}>
-                          {t("profiles.intervalHours", { hours: 24 })}
-                        </option>
-                      </select>
+                      <CustomSelect
+                        fullWidth
+                        value={String(intervalMinutes)}
+                        onChange={(val) => setIntervalMinutes(Number(val))}
+                        options={[
+                          { value: "0", label: t("profiles.intervalManual") },
+                          {
+                            value: "60",
+                            label: t("profiles.intervalHours", { hours: 1 }),
+                          },
+                          {
+                            value: "360",
+                            label: t("profiles.intervalHours", { hours: 6 }),
+                          },
+                          {
+                            value: "720",
+                            label: t("profiles.intervalHours", { hours: 12 }),
+                          },
+                          {
+                            value: "1440",
+                            label: t("profiles.intervalHours", { hours: 24 }),
+                          },
+                        ]}
+                      />
                     </div>
 
                     {uaPreset === "__custom__" && (

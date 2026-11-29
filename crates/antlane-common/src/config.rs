@@ -21,6 +21,29 @@ pub enum MihomoMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
+pub enum MihomoLogLevel {
+    Silent,
+    Error,
+    Warning,
+    #[default]
+    Info,
+    Debug,
+}
+
+impl MihomoLogLevel {
+    pub fn as_mihomo_str(self) -> &'static str {
+        match self {
+            Self::Silent => "silent",
+            Self::Error => "error",
+            Self::Warning => "warning",
+            Self::Info => "info",
+            Self::Debug => "debug",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
 pub enum MixedDefaultPolicy {
     #[default]
     Rule,
@@ -171,6 +194,8 @@ pub struct MihomoConfig {
     #[serde(default)]
     pub mode: MihomoMode,
     #[serde(default)]
+    pub log_level: MihomoLogLevel,
+    #[serde(default)]
     pub mixed_port_enabled: bool,
     #[serde(default = "default_mixed_port")]
     pub mixed_port: u16,
@@ -196,6 +221,7 @@ impl Default for MihomoConfig {
             enabled: false,
             custom_binary_path: None,
             mode: MihomoMode::Rule,
+            log_level: MihomoLogLevel::Info,
             mixed_port_enabled: false,
             mixed_port: default_mixed_port(),
             mixed_default_policy: MixedDefaultPolicy::Rule,
@@ -330,4 +356,30 @@ impl AppConfig {
 
 fn default_true() -> bool {
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mihomo_config_defaults_legacy_log_level_to_info_and_round_trips() {
+        let legacy: MihomoConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.log_level, MihomoLogLevel::Info);
+
+        for (level, expected_str) in [
+            (MihomoLogLevel::Silent, "silent"),
+            (MihomoLogLevel::Error, "error"),
+            (MihomoLogLevel::Warning, "warning"),
+            (MihomoLogLevel::Info, "info"),
+            (MihomoLogLevel::Debug, "debug"),
+        ] {
+            assert_eq!(level.as_mihomo_str(), expected_str);
+            let mut cfg = MihomoConfig::default();
+            cfg.log_level = level;
+            let json = serde_json::to_string(&cfg).unwrap();
+            let parsed: MihomoConfig = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed.log_level, level);
+        }
+    }
 }

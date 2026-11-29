@@ -1130,24 +1130,39 @@ pub async fn check_for_updates(
     app: &AppHandle,
     include_prerelease: bool,
 ) -> Result<UpdateCheckResult, String> {
+    crate::app_log::info(&format!(
+        "Checking for updates (include_prerelease={include_prerelease})"
+    ));
     let current_ver = app.package_info().version.clone();
     let current_ver_str = current_ver.to_string();
 
-    let (resp, used_proxy) = get_github_with_fallback(
+    let (resp, used_proxy) = match get_github_with_fallback(
         RELEASES_API_URL,
         "application/vnd.github+json",
         None,
         Some(Duration::from_secs(20)),
     )
-    .await?;
+    .await
+    {
+        Ok(res) => res,
+        Err(err) => {
+            crate::app_log::warn(&format!("Update check failed: {err}"));
+            return Err(err);
+        }
+    };
 
-    let raw_releases: Vec<GitHubRelease> = resp
-        .json()
-        .await
-        .map_err(|e| format!("Failed parsing GitHub releases response: {e}"))?;
+    let raw_releases: Vec<GitHubRelease> = resp.json().await.map_err(|e| {
+        let msg = format!("Failed parsing GitHub releases response: {e}");
+        crate::app_log::warn(&msg);
+        msg
+    })?;
 
     let selected = select_updates(&current_ver, raw_releases, include_prerelease);
     let has_update = selected.latest_tag.is_some();
+    crate::app_log::info(&format!(
+        "Update check finished: current={current_ver_str}, has_update={has_update}, latest={:?}",
+        selected.latest_tag
+    ));
 
     if let Ok(mut guard) = app.state::<UpdaterState>().latest_target.lock() {
         *guard = match (
@@ -1188,7 +1203,14 @@ pub async fn repair_bundled_mihomo(app: AppHandle) -> Result<(), String> {
 }
 
 pub async fn download_and_install_update(app: AppHandle, tag: String) -> Result<(), String> {
-    install_release_tag(app, tag, false, false).await
+    crate::app_log::info(&format!("Starting update download and install for tag {tag}"));
+    let res = install_release_tag(app, tag.clone(), false, false).await;
+    if let Err(ref e) = res {
+        crate::app_log::error(&format!("Update install for {tag} failed: {e}"));
+    } else {
+        crate::app_log::info(&format!("Update install for {tag} handed off to updater"));
+    }
+    res
 }
 
 async fn install_release_tag(
