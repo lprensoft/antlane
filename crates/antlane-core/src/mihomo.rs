@@ -4637,7 +4637,7 @@ proxies:
         let received_sub_req = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let received_flag = Arc::clone(&received_sub_req);
 
-        let srv = tokio::spawn(async move {
+        let mut srv = tokio::spawn(async move {
             let bad_yaml = "proxies:\n  - name: bad\n    type: vmess\n    server: 127.0.0.1\n    port: 0\n    password: \"HTTP_REFRESH_PASS_999\"\n";
             if let Ok((mut s, _)) = listener.accept().await {
                 let mut buf = [0u8; 1024];
@@ -4678,7 +4678,15 @@ proxies:
             .refresh_remote_profile(id2, None, true)
             .await
             .expect_err("invalid YAML returned from HTTP server must fail validation");
-        let _ = srv.await;
+        if tokio::time::timeout(Duration::from_secs(3), &mut srv)
+            .await
+            .is_err()
+        {
+            srv.abort();
+            panic!(
+                "test HTTP server timed out waiting for GET /sub (refresh failed early: {err2})"
+            );
+        }
         assert!(
             received_sub_req.load(Ordering::SeqCst),
             "test HTTP server must actually receive the GET /sub request"
