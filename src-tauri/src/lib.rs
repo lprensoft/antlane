@@ -84,6 +84,18 @@ async fn set_block_ipv6_on_proxy(enabled: bool) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn flush_dns_cache() -> Result<(), String> {
+    match ipc_client::request(IpcRequest::FlushDnsCache)
+        .await
+        .map_err(map_err)?
+    {
+        IpcResponse::Ok => Ok(()),
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected IPC response".into()),
+    }
+}
+
+#[tauri::command]
 async fn save_proxy(proxy: ProxyServerConfig) -> Result<(), String> {
     match ipc_client::request(IpcRequest::SaveProxy { proxy })
         .await
@@ -825,6 +837,7 @@ pub fn run() {
             clear_events,
             set_engine_enabled,
             set_block_ipv6_on_proxy,
+            flush_dns_cache,
             save_proxy,
             delete_proxy,
             test_proxy,

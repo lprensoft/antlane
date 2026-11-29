@@ -6,9 +6,11 @@ use crate::mihomo_profiles::{
     validate_http_url, validate_user_agent, write_profile_yaml, MihomoProfileRegistry, MAX_PROFILES,
 };
 use antlane_common::{
-    MihomoConfig, MihomoMode, MihomoProfile, MihomoProxiesSnapshot, MihomoProxyGroup,
-    MihomoProxyNode, MihomoStatus, MixedDefaultPolicy, ProfileSourceType, ProxyHealthStatus,
-    ProxyProtocol, ProxyServerConfig, BUILTIN_MIHOMO_PROXY_ID,
+    default_dns_default_nameservers, default_dns_fake_ip_filter, default_dns_nameservers,
+    DnsEnhancedMode, DnsProxyScope, MihomoConfig, MihomoDnsConfig, MihomoMode, MihomoProfile,
+    MihomoProxiesSnapshot, MihomoProxyGroup, MihomoProxyNode, MihomoStatus, MixedDefaultPolicy,
+    ProfileSourceType, ProxyHealthStatus, ProxyProtocol, ProxyServerConfig,
+    BUILTIN_MIHOMO_PROXY_ID,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use serde_yaml::{Mapping, Value};
@@ -659,7 +661,7 @@ fn prepend_rules(root: &mut Mapping, mut new_rules: Vec<String>) {
 /// - Spawns dedicated authenticated loopback SOCKS5 listeners (`IN-NAME,antlane-t-<hash>,<target>`)
 ///   per bound strategy group/node so both TCP and UDP honor per-app routing
 /// - Prepends `IN-NAME,antlane-mixed,...` when `mixed_default_policy` is Direct or Proxy
-/// - Strips `dns.listen` and enforces `dns.ipv6` aligned with `block_ipv6_on_proxy`
+/// - Strips untrusted `dns.listen` or injects Antlane's loopback DNS listener (`dns.listen: 127.0.0.1:<port>`) when enabled, and enforces `dns.ipv6` aligned with `block_ipv6_on_proxy`
 /// - Synchronizes `mode`, `ipv6`, `external-controller`, and `secret`
 #[allow(clippy::too_many_arguments)]
 pub fn build_runtime_yaml_with_bindings(
@@ -672,11 +674,74 @@ pub fn build_runtime_yaml_with_bindings(
     controller_secret: &str,
     rule_bindings: &[RuleTargetBinding],
 ) -> Result<BuiltRuntimeYaml> {
+    build_runtime_yaml_with_dns_and_bindings(
+        profile_yaml,
+        cfg,
+        block_ipv6_on_proxy,
+        internal_socks_port,
+        internal_socks_pass,
+        controller_port,
+        controller_secret,
+        None,
+        rule_bindings,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_runtime_yaml_with_dns_and_bindings(
+    profile_yaml: Option<&str>,
+    cfg: &MihomoConfig,
+    block_ipv6_on_proxy: bool,
+    internal_socks_port: u16,
+    internal_socks_pass: &str,
+    controller_port: u16,
+    controller_secret: &str,
+    internal_dns_port: Option<u16>,
+    rule_bindings: &[RuleTargetBinding],
+) -> Result<BuiltRuntimeYaml> {
+    build_runtime_yaml_with_dns_bindings_and_geoip(
+        profile_yaml,
+        cfg,
+        block_ipv6_on_proxy,
+        internal_socks_port,
+        internal_socks_pass,
+        controller_port,
+        controller_secret,
+        internal_dns_port,
+        rule_bindings,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_runtime_yaml_with_dns_bindings_and_geoip(
+    profile_yaml: Option<&str>,
+    cfg: &MihomoConfig,
+    block_ipv6_on_proxy: bool,
+    internal_socks_port: u16,
+    internal_socks_pass: &str,
+    controller_port: u16,
+    controller_secret: &str,
+    internal_dns_port: Option<u16>,
+    rule_bindings: &[RuleTargetBinding],
+    has_geoip_db: bool,
+) -> Result<BuiltRuntimeYaml> {
     let mut used_ports: HashSet<u16> = HashSet::from([internal_socks_port, controller_port]);
+    if let Some(dp) = internal_dns_port {
+        used_ports.insert(dp);
+    }
     if cfg.mixed_port_enabled && cfg.mixed_port > 0 {
         used_ports.insert(cfg.mixed_port);
     }
-    let mut root = parse_and_harden_profile_mapping(profile_yaml, cfg, block_ipv6_on_proxy, controller_port, controller_secret)?;
+    let mut root = parse_and_harden_profile_mapping(
+        profile_yaml,
+        cfg,
+        block_ipv6_on_proxy,
+        controller_port,
+        controller_secret,
+        internal_dns_port,
+        has_geoip_db,
+    )?;
     build_runtime_yaml_inner(
         &mut root,
         cfg,
@@ -698,6 +763,7 @@ pub fn build_runtime_yaml_with_bindings(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_runtime_yaml_with_os_ports(
     profile_yaml: Option<&str>,
     cfg: &MihomoConfig,
@@ -706,14 +772,27 @@ fn build_runtime_yaml_with_os_ports(
     internal_socks_pass: &str,
     controller_port: u16,
     controller_secret: &str,
+    internal_dns_port: Option<u16>,
     rule_bindings: &[RuleTargetBinding],
     existing_target_ports: &HashMap<String, u16>,
+    has_geoip_db: bool,
 ) -> Result<BuiltRuntimeYaml> {
     let mut used_ports: HashSet<u16> = HashSet::from([internal_socks_port, controller_port]);
+    if let Some(dp) = internal_dns_port {
+        used_ports.insert(dp);
+    }
     if cfg.mixed_port_enabled && cfg.mixed_port > 0 {
         used_ports.insert(cfg.mixed_port);
     }
-    let mut root = parse_and_harden_profile_mapping(profile_yaml, cfg, block_ipv6_on_proxy, controller_port, controller_secret)?;
+    let mut root = parse_and_harden_profile_mapping(
+        profile_yaml,
+        cfg,
+        block_ipv6_on_proxy,
+        controller_port,
+        controller_secret,
+        internal_dns_port,
+        has_geoip_db,
+    )?;
     build_runtime_yaml_inner(
         &mut root,
         cfg,
@@ -729,12 +808,150 @@ fn build_runtime_yaml_with_os_ports(
     )
 }
 
+pub fn validate_dns_config(dns: &mut MihomoDnsConfig) -> Result<()> {
+    let normalize_list = |items: &mut Vec<String>, label: &str| -> Result<()> {
+        let mut cleaned = Vec::with_capacity(items.len());
+        for raw in items.iter() {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.chars().any(|c| c.is_control()) {
+                bail!("DNS 配置项 {label} 包含非法控制字符");
+            }
+            if trimmed.len() > 256 {
+                bail!("DNS 配置项 {label} 长度超出限制");
+            }
+            cleaned.push(trimmed.to_string());
+        }
+        if cleaned.len() > 128 {
+            bail!("DNS 配置项 {label} 数量过多（最多 128 条）");
+        }
+        *items = cleaned;
+        Ok(())
+    };
+
+    normalize_list(&mut dns.default_nameservers, "default-nameserver")?;
+    normalize_list(&mut dns.nameservers, "nameserver")?;
+    normalize_list(&mut dns.fallback, "fallback")?;
+    normalize_list(&mut dns.fake_ip_filter, "fake-ip-filter")?;
+
+    if dns.scope != DnsProxyScope::Off {
+        if dns.default_nameservers.is_empty() {
+            bail!("启用 DNS 代理时 default-nameserver 不能为空");
+        }
+        if dns.nameservers.is_empty() {
+            bail!("启用 DNS 代理时主上游 DNS (nameserver) 不能为空");
+        }
+    }
+    Ok(())
+}
+
+fn non_empty_or(items: &[String], fallback_fn: fn() -> Vec<String>) -> Vec<String> {
+    let cleaned: Vec<String> = items
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    if cleaned.is_empty() {
+        fallback_fn()
+    } else {
+        cleaned
+    }
+}
+
+fn build_hardened_dns_mapping(
+    cfg: &MihomoConfig,
+    block_ipv6_on_proxy: bool,
+    dns_port: u16,
+    has_geoip_db: bool,
+) -> Mapping {
+    let mut dns_map = Mapping::new();
+
+    dns_map.insert(Value::String("enable".into()), Value::Bool(true));
+    dns_map.insert(
+        Value::String("listen".into()),
+        Value::String(format!("127.0.0.1:{dns_port}")),
+    );
+    dns_map.insert(
+        Value::String("ipv6".into()),
+        Value::Bool(!block_ipv6_on_proxy),
+    );
+    dns_map.insert(Value::String("respect-rules".into()), Value::Bool(false));
+    dns_map.insert(Value::String("use-hosts".into()), Value::Bool(true));
+
+    let mode_str = match cfg.dns.enhanced_mode {
+        DnsEnhancedMode::FakeIp => "fake-ip",
+        DnsEnhancedMode::RedirHost => "redir-host",
+    };
+    dns_map.insert(
+        Value::String("enhanced-mode".into()),
+        Value::String(mode_str.into()),
+    );
+
+    let to_seq = |vals: Vec<String>| -> Value {
+        Value::Sequence(vals.into_iter().map(Value::String).collect())
+    };
+    dns_map.insert(
+        Value::String("default-nameserver".into()),
+        to_seq(non_empty_or(
+            &cfg.dns.default_nameservers,
+            default_dns_default_nameservers,
+        )),
+    );
+    dns_map.insert(
+        Value::String("nameserver".into()),
+        to_seq(non_empty_or(&cfg.dns.nameservers, default_dns_nameservers)),
+    );
+
+    let fallback_list: Vec<String> = cfg
+        .dns
+        .fallback
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    if !fallback_list.is_empty() {
+        dns_map.insert(Value::String("fallback".into()), to_seq(fallback_list));
+        let mut ff_map = Mapping::new();
+        ff_map.insert(Value::String("geoip".into()), Value::Bool(has_geoip_db));
+        if has_geoip_db {
+            ff_map.insert(Value::String("geoip-code".into()), Value::String("CN".into()));
+        }
+        ff_map.insert(
+            Value::String("ipcidr".into()),
+            to_seq(vec!["240.0.0.0/4".into(), "0.0.0.0/32".into()]),
+        );
+        dns_map.insert(Value::String("fallback-filter".into()), Value::Mapping(ff_map));
+    }
+
+    if cfg.dns.enhanced_mode == DnsEnhancedMode::FakeIp {
+        dns_map.insert(
+            Value::String("fake-ip-range".into()),
+            Value::String("198.18.0.1/16".into()),
+        );
+        dns_map.insert(
+            Value::String("fake-ip-filter".into()),
+            to_seq(non_empty_or(
+                &cfg.dns.fake_ip_filter,
+                default_dns_fake_ip_filter,
+            )),
+        );
+    }
+
+    dns_map
+}
+
 fn parse_and_harden_profile_mapping(
     profile_yaml: Option<&str>,
     cfg: &MihomoConfig,
     block_ipv6_on_proxy: bool,
     controller_port: u16,
     controller_secret: &str,
+    internal_dns_port: Option<u16>,
+    has_geoip_db: bool,
 ) -> Result<Mapping> {
     let source = match profile_yaml {
         Some(raw) => {
@@ -767,9 +984,19 @@ fn parse_and_harden_profile_mapping(
             .unwrap_or(false)
     });
 
-    // Harden nested `dns` block if present in imported YAML: remove `listen` and force `ipv6`
+    // Configure nested `dns` block:
+    // - When Antlane transparent DNS proxy is active (`Some(dns_port)` and scope != Off),
+    //   completely replace untrusted DNS settings (including any imported `nameserver-policy`)
+    //   with Antlane's hardened loopback DNS listener & configured upstreams.
+    // - When Off, harden any imported `dns` block by removing `listen` and aligning `ipv6`.
     let dns_key_existing = mapping_find_key_ci(&root, "dns");
-    if let Some(dns_key) = dns_key_existing {
+    if let Some(dns_port) = internal_dns_port.filter(|_| cfg.dns.scope != DnsProxyScope::Off) {
+        if let Some(old_k) = dns_key_existing {
+            root.remove(&old_k);
+        }
+        let hardened = build_hardened_dns_mapping(cfg, block_ipv6_on_proxy, dns_port, has_geoip_db);
+        root.insert(Value::String("dns".into()), Value::Mapping(hardened));
+    } else if let Some(dns_key) = dns_key_existing {
         if let Some(Value::Mapping(dns_map)) = root.get_mut(&dns_key) {
             dns_map.retain(|k, _| {
                 !k.as_str()
@@ -1488,6 +1715,7 @@ struct RuntimeEndpointParams<'a> {
     internal_socks_pass: &'a str,
     controller_port: u16,
     controller_secret: &'a str,
+    internal_dns_port: Option<u16>,
 }
 
 struct MihomoRuntime {
@@ -1499,6 +1727,7 @@ struct MihomoRuntime {
     controller_secret: String,
     internal_socks_port: u16,
     internal_socks_pass: String,
+    internal_dns_port: Option<u16>,
     mixed_port: Option<u16>,
     target_ports: HashMap<String, u16>,
 }
@@ -1514,6 +1743,7 @@ pub struct MihomoManager {
     runtime: AsyncMutex<Option<MihomoRuntime>>,
     published_pid: Arc<AtomicU32>,
     published_proxy: RwLock<Option<ProxyServerConfig>>,
+    published_dns_port: RwLock<Option<u16>>,
     published_target_ports: RwLock<HashMap<String, u16>>,
     published_controller: RwLock<Option<(u16, String)>>,
     published_version: RwLock<Option<String>>,
@@ -1580,6 +1810,7 @@ impl MihomoManager {
             runtime: AsyncMutex::new(None),
             published_pid,
             published_proxy: RwLock::new(None),
+            published_dns_port: RwLock::new(None),
             published_target_ports: RwLock::new(HashMap::new()),
             published_controller: RwLock::new(None),
             published_version: RwLock::new(None),
@@ -1627,6 +1858,10 @@ impl MihomoManager {
 
     pub fn runtime_proxy(&self) -> Option<ProxyServerConfig> {
         self.published_proxy.read().unwrap().clone()
+    }
+
+    pub fn runtime_dns_port(&self) -> Option<u16> {
+        *self.published_dns_port.read().unwrap()
     }
 
     pub fn runtime_target_ports(&self) -> HashMap<String, u16> {
@@ -1696,6 +1931,7 @@ impl MihomoManager {
     fn clear_published_state(&self) {
         self.published_pid.store(0, Ordering::SeqCst);
         *self.published_proxy.write().unwrap() = None;
+        *self.published_dns_port.write().unwrap() = None;
         self.published_target_ports.write().unwrap().clear();
         *self.published_controller.write().unwrap() = None;
         *self.published_version.write().unwrap() = None;
@@ -1755,8 +1991,16 @@ impl MihomoManager {
     fn blocked_loopback_ports(&self) -> Vec<u16> {
         let (socks, ctrl, mixed) = *self.published_ports.read().unwrap();
         let mut ports: Vec<u16> = [socks, ctrl, mixed].into_iter().flatten().collect();
+        if let Some(dp) = *self.published_dns_port.read().unwrap() {
+            ports.push(dp);
+        }
         ports.extend(self.published_target_ports.read().unwrap().values().copied());
         ports
+    }
+
+    fn has_geoip_database(&self) -> bool {
+        self.home_dir.join("geoip.metadb").is_file()
+            || self.home_dir.join("Country.mmdb").is_file()
     }
 
     async fn generate_and_validate_runtime_yaml(
@@ -1777,8 +2021,10 @@ impl MihomoManager {
             endpoints.internal_socks_pass,
             endpoints.controller_port,
             endpoints.controller_secret,
+            endpoints.internal_dns_port,
             &bindings,
             existing_target_ports,
+            self.has_geoip_database(),
         )?;
         let candidate = self
             .home_dir
@@ -1885,6 +2131,14 @@ impl MihomoManager {
         let controller_port = allocate_loopback_port()?;
         let internal_socks_port =
             allocate_loopback_tcp_udp_port(&HashSet::from([controller_port]))?;
+        let internal_dns_port = if cfg.dns.scope != DnsProxyScope::Off {
+            Some(allocate_loopback_tcp_udp_port(&HashSet::from([
+                controller_port,
+                internal_socks_port,
+            ]))?)
+        } else {
+            None
+        };
         let controller_secret = generate_high_entropy_secret();
         let internal_socks_pass = generate_high_entropy_secret();
 
@@ -1899,6 +2153,7 @@ impl MihomoManager {
                     internal_socks_pass: &internal_socks_pass,
                     controller_port,
                     controller_secret: &controller_secret,
+                    internal_dns_port,
                 },
                 &empty_ports,
             )
@@ -1971,6 +2226,7 @@ impl MihomoManager {
             udp_enabled: true,
         };
         *self.published_proxy.write().unwrap() = Some(internal_proxy);
+        *self.published_dns_port.write().unwrap() = internal_dns_port;
         *self.published_target_ports.write().unwrap() = target_ports.clone();
         *self.published_controller.write().unwrap() =
             Some((controller_port, controller_secret.clone()));
@@ -2048,6 +2304,7 @@ impl MihomoManager {
             controller_secret,
             internal_socks_port,
             internal_socks_pass,
+            internal_dns_port,
             mixed_port: mixed_effective,
             target_ports,
         });
@@ -2110,7 +2367,15 @@ impl MihomoManager {
             *grace = Some(Instant::now() + Duration::from_secs(6));
         }
 
-        let (binary_path, ctrl_port, ctrl_secret, socks_port, socks_pass, prev_target_ports) = {
+        let (
+            binary_path,
+            ctrl_port,
+            ctrl_secret,
+            socks_port,
+            socks_pass,
+            cur_dns_port,
+            prev_target_ports,
+        ) = {
             let rt_guard = self.runtime.lock().await;
             let rt = rt_guard
                 .as_ref()
@@ -2121,8 +2386,24 @@ impl MihomoManager {
                 rt.controller_secret.clone(),
                 rt.internal_socks_port,
                 rt.internal_socks_pass.clone(),
+                rt.internal_dns_port,
                 rt.target_ports.clone(),
             )
+        };
+
+        let effective_dns_port = if cfg.dns.scope != DnsProxyScope::Off {
+            if let Some(existing) = cur_dns_port {
+                Some(existing)
+            } else {
+                let mut used: HashSet<u16> = HashSet::from([ctrl_port, socks_port]);
+                if cfg.mixed_port_enabled && cfg.mixed_port > 0 {
+                    used.insert(cfg.mixed_port);
+                }
+                used.extend(prev_target_ports.values().copied());
+                Some(allocate_loopback_tcp_udp_port(&used)?)
+            }
+        } else {
+            None
         };
 
         let (runtime_yaml, target_ports) = self
@@ -2135,6 +2416,7 @@ impl MihomoManager {
                     internal_socks_pass: &socks_pass,
                     controller_port: ctrl_port,
                     controller_secret: &ctrl_secret,
+                    internal_dns_port: effective_dns_port,
                 },
                 &prev_target_ports,
             )
@@ -2158,9 +2440,11 @@ impl MihomoManager {
             let mut rt_guard = self.runtime.lock().await;
             if let Some(rt) = rt_guard.as_mut() {
                 rt.mixed_port = mixed_effective;
+                rt.internal_dns_port = effective_dns_port;
                 rt.target_ports = target_ports.clone();
             }
         }
+        *self.published_dns_port.write().unwrap() = effective_dns_port;
         *self.published_target_ports.write().unwrap() = target_ports;
         *self.published_ports.write().unwrap() =
             (Some(socks_port), Some(ctrl_port), mixed_effective);
@@ -2188,6 +2472,7 @@ impl MihomoManager {
             new_cfg.delay_test_url = trimmed_url;
         }
         new_cfg.delay_test_timeout_ms = new_cfg.delay_test_timeout_ms.clamp(500, 15000);
+        validate_dns_config(&mut new_cfg.dns)?;
 
         let existing_cfg = self.config.read().unwrap().clone();
         // Keep active profile metadata synced with registry as source of truth,
@@ -2279,6 +2564,16 @@ impl MihomoManager {
             }
         }
 
+        if new_cfg.dns != existing_cfg.dns && new_cfg.dns.scope != DnsProxyScope::Off {
+            let active_profile = self.read_profile_yaml().ok().flatten();
+            self.validate_candidate_runtime_yaml_opt(
+                &new_cfg,
+                active_profile.as_deref(),
+                block_ipv6_on_proxy,
+            )
+            .await?;
+        }
+
         {
             let mut guard = self.config.write().unwrap();
             save_mihomo_config_file(&self.config_file_path, &new_cfg)?;
@@ -2311,19 +2606,40 @@ impl MihomoManager {
         if yaml_content.trim().is_empty() {
             bail!("YAML 配置内容不能为空");
         }
+        self.validate_candidate_runtime_yaml_opt(cfg, Some(yaml_content), block_ipv6_on_proxy)
+            .await
+    }
+
+    async fn validate_candidate_runtime_yaml_opt(
+        &self,
+        cfg: &MihomoConfig,
+        profile_yaml: Option<&str>,
+        block_ipv6_on_proxy: bool,
+    ) -> Result<()> {
+        self.prepare_home_dir_and_geoip();
         let test_ctrl = allocate_loopback_port().unwrap_or(19092);
         let test_socks =
             allocate_loopback_tcp_udp_port(&HashSet::from([test_ctrl])).unwrap_or(19091);
+        let test_dns = if cfg.dns.scope != DnsProxyScope::Off {
+            Some(
+                allocate_loopback_tcp_udp_port(&HashSet::from([test_ctrl, test_socks]))
+                    .unwrap_or(19093),
+            )
+        } else {
+            None
+        };
         let bindings = self.rule_bindings.read().unwrap().clone();
-        let candidate_yaml = build_runtime_yaml_with_bindings(
-            Some(yaml_content),
+        let candidate_yaml = build_runtime_yaml_with_dns_bindings_and_geoip(
+            profile_yaml,
             cfg,
             block_ipv6_on_proxy,
             test_socks,
             "validate-pass",
             test_ctrl,
             "validate-secret",
+            test_dns,
             &bindings,
+            self.has_geoip_database(),
         )?
         .yaml;
 
@@ -3134,6 +3450,7 @@ impl MihomoManager {
             active_profile_name,
             profiles_count,
             internal_socks_port,
+            internal_dns_port: *self.published_dns_port.read().unwrap(),
             controller_port,
             mixed_port,
             last_error,
@@ -3635,8 +3952,10 @@ rules:
             pass,
             ctrl_port,
             secret,
+            None,
             &bindings,
             &preset_ports,
+            true,
         )
         .unwrap();
         assert_eq!(built.target_ports.get("DIRECT").copied(), Some(direct_target_port));
@@ -4707,6 +5026,385 @@ proxies:
         assert_eq!(stored_err2, err2_msg);
         println!("REAL_REFRESH_VALIDATION_ERROR_VERIFIED msg={err2_msg}");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn runtime_yaml_injects_redir_host_and_fake_ip_dns() {
+        let mut cfg = MihomoConfig::default();
+        cfg.dns.scope = DnsProxyScope::SystemTransparent;
+        cfg.dns.enhanced_mode = DnsEnhancedMode::FakeIp;
+        let malicious_profile = r#"
+dns:
+  enable: true
+  listen: 0.0.0.0:53
+  nameserver-policy:
+    "*": "192.0.2.99"
+proxies: []
+proxy-groups: []
+rules:
+  - MATCH,DIRECT
+"#;
+        let built_fake = build_runtime_yaml_with_dns_and_bindings(
+            Some(malicious_profile),
+            &cfg,
+            true,
+            19080,
+            "pass",
+            19090,
+            "secret",
+            Some(19053),
+            &[],
+        )
+        .unwrap();
+        let parsed_fake: Value = serde_yaml::from_str(&built_fake.yaml).unwrap();
+        let dns_fake = parsed_fake.get("dns").unwrap().as_mapping().unwrap();
+        assert_eq!(
+            dns_fake.get(Value::String("enable".into())),
+            Some(&Value::Bool(true))
+        );
+        assert_eq!(
+            dns_fake.get(Value::String("listen".into())),
+            Some(&Value::String("127.0.0.1:19053".into()))
+        );
+        assert_eq!(
+            dns_fake.get(Value::String("enhanced-mode".into())),
+            Some(&Value::String("fake-ip".into()))
+        );
+        assert_eq!(
+            dns_fake.get(Value::String("fake-ip-range".into())),
+            Some(&Value::String("198.18.0.1/16".into()))
+        );
+        assert_eq!(
+            dns_fake.get(Value::String("ipv6".into())),
+            Some(&Value::Bool(false))
+        );
+        assert!(dns_fake.contains_key(Value::String("fake-ip-filter".into())));
+        assert!(
+            !dns_fake.contains_key(Value::String("nameserver-policy".into())),
+            "untrusted nameserver-policy from profile must be stripped when managed DNS is active"
+        );
+
+        cfg.dns.enhanced_mode = DnsEnhancedMode::RedirHost;
+        let built_redir = build_runtime_yaml_with_dns_bindings_and_geoip(
+            None,
+            &cfg,
+            false,
+            19080,
+            "pass",
+            19090,
+            "secret",
+            Some(19054),
+            &[],
+            false,
+        )
+        .unwrap();
+        let parsed_redir: Value = serde_yaml::from_str(&built_redir.yaml).unwrap();
+        let dns_redir = parsed_redir.get("dns").unwrap().as_mapping().unwrap();
+        assert_eq!(
+            dns_redir.get(Value::String("enhanced-mode".into())),
+            Some(&Value::String("redir-host".into()))
+        );
+        assert_eq!(
+            dns_redir.get(Value::String("ipv6".into())),
+            Some(&Value::Bool(true))
+        );
+        assert!(!dns_redir.contains_key(Value::String("fake-ip-range".into())));
+        let ff = dns_redir
+            .get(Value::String("fallback-filter".into()))
+            .unwrap()
+            .as_mapping()
+            .unwrap();
+        assert_eq!(ff.get(Value::String("geoip".into())), Some(&Value::Bool(false)));
+    }
+
+    #[tokio::test]
+    async fn save_config_rejects_invalid_dns_upstream_without_persisting() {
+        let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("runtime")
+            .join("mihomo")
+            .join("x64")
+            .join("mihomo.exe");
+        if !bin.is_file() {
+            println!("SKIP: bundled mihomo.exe not present");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("antlane-dns-preval-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let canonical = bin.canonicalize().unwrap();
+        let stripped = canonical
+            .to_string_lossy()
+            .trim_start_matches(r"\\?\")
+            .to_string();
+
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+        let base_cfg = MihomoConfig {
+            enabled: false,
+            custom_binary_path: Some(stripped),
+            ..Default::default()
+        };
+        if let Err(err) = mgr.save_config(base_cfg, true, true).await {
+            let msg = format!("{err:#}");
+            if msg.contains("Access is denied")
+                || msg.contains("PermissionDenied")
+                || msg.contains("拒绝访问")
+            {
+                let _ = fs::remove_dir_all(&dir);
+                return;
+            }
+            panic!("failed staging mihomo binary for DNS pre-validation test: {msg}");
+        }
+
+        let mut bad_cfg = mgr.config();
+        bad_cfg.dns.scope = DnsProxyScope::SystemTransparent;
+        bad_cfg.dns.default_nameservers = vec!["not-a-valid-ip-dns".into()];
+        let err = mgr
+            .save_config(bad_cfg, true, true)
+            .await
+            .expect_err("mihomo -t must reject invalid default-nameserver before persisting");
+        assert!(
+            err.to_string().contains("mihomo"),
+            "unexpected validation error: {err}"
+        );
+        // Must remain Off in both memory and mihomo.json on disk
+        assert_eq!(mgr.config().dns.scope, DnsProxyScope::Off);
+        let reloaded = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+        assert_eq!(reloaded.config().dns.scope, DnsProxyScope::Off);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_dns_config_rejects_bad_entries() {
+        let mut cfg = MihomoDnsConfig {
+            scope: DnsProxyScope::SystemTransparent,
+            enhanced_mode: DnsEnhancedMode::FakeIp,
+            block_dot_853: true,
+            default_nameservers: vec!["  223.5.5.5 ".into(), " ".into()],
+            nameservers: vec!["https://dns.alidns.com/dns-query".into()],
+            fallback: vec![],
+            fake_ip_filter: vec!["*.lan".into()],
+        };
+        assert!(validate_dns_config(&mut cfg).is_ok());
+        assert_eq!(cfg.default_nameservers, vec!["223.5.5.5"]);
+
+        let mut empty_default = cfg.clone();
+        empty_default.default_nameservers.clear();
+        assert!(validate_dns_config(&mut empty_default).is_err());
+
+        let mut empty_ns = cfg.clone();
+        empty_ns.nameservers.clear();
+        assert!(validate_dns_config(&mut empty_ns).is_err());
+
+        let mut bad_ctrl = cfg.clone();
+        bad_ctrl.nameservers = vec!["1.1.1.1\nlisten: 0.0.0.0:53".into()];
+        assert!(validate_dns_config(&mut bad_ctrl).is_err());
+    }
+
+    fn build_dns_a_query(tx_id: u16, domain: &str) -> Vec<u8> {
+        let mut pkt = Vec::with_capacity(32);
+        pkt.extend_from_slice(&tx_id.to_be_bytes());
+        pkt.extend_from_slice(&0x0100u16.to_be_bytes()); // standard recursive query
+        pkt.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT = 1
+        pkt.extend_from_slice(&0u16.to_be_bytes());
+        pkt.extend_from_slice(&0u16.to_be_bytes());
+        pkt.extend_from_slice(&0u16.to_be_bytes());
+        for label in domain.trim_end_matches('.').split('.') {
+            pkt.push(label.len() as u8);
+            pkt.extend_from_slice(label.as_bytes());
+        }
+        pkt.push(0);
+        pkt.extend_from_slice(&1u16.to_be_bytes()); // QTYPE = A
+        pkt.extend_from_slice(&1u16.to_be_bytes()); // QCLASS = IN
+        pkt
+    }
+
+    fn extract_first_a_record(resp: &[u8]) -> Option<std::net::Ipv4Addr> {
+        if resp.len() < 12 {
+            return None;
+        }
+        let qd = u16::from_be_bytes([resp[4], resp[5]]) as usize;
+        let an = u16::from_be_bytes([resp[6], resp[7]]) as usize;
+        let mut pos = 12usize;
+        let skip_name = |buf: &[u8], mut idx: usize| -> Option<usize> {
+            loop {
+                let b = *buf.get(idx)?;
+                if b == 0 {
+                    return Some(idx + 1);
+                }
+                if (b & 0xC0) == 0xC0 {
+                    return Some(idx + 2);
+                }
+                idx += 1 + (b as usize);
+            }
+        };
+        for _ in 0..qd {
+            pos = skip_name(resp, pos)?;
+            pos = pos.checked_add(4)?;
+        }
+        for _ in 0..an {
+            pos = skip_name(resp, pos)?;
+            if pos + 10 > resp.len() {
+                return None;
+            }
+            let rtype = u16::from_be_bytes([resp[pos], resp[pos + 1]]);
+            let rdlen = u16::from_be_bytes([resp[pos + 8], resp[pos + 9]]) as usize;
+            pos += 10;
+            if pos + rdlen > resp.len() {
+                return None;
+            }
+            if rtype == 1 && rdlen == 4 {
+                return Some(std::net::Ipv4Addr::new(
+                    resp[pos],
+                    resp[pos + 1],
+                    resp[pos + 2],
+                    resp[pos + 3],
+                ));
+            }
+            pos += rdlen;
+        }
+        None
+    }
+
+    #[tokio::test]
+    async fn verify_real_mihomo_dns_fake_ip_query() {
+        let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("runtime")
+            .join("mihomo")
+            .join("x64")
+            .join("mihomo.exe");
+        let in_ci = std::env::var_os("CI").is_some();
+        if !bin.is_file() {
+            if in_ci {
+                panic!("Expected bundled runtime/mihomo/x64/mihomo.exe in CI");
+            }
+            println!("SKIP: bundled runtime/mihomo/x64/mihomo.exe not present");
+            return;
+        }
+
+        // Probe loopback UDP bind and loopback TCP connect (blocked inside standard Windows sandbox)
+        let udp = match tokio::net::UdpSocket::bind("127.0.0.1:0").await {
+            Ok(s) => s,
+            Err(e) if !in_ci && e.kind() == std::io::ErrorKind::PermissionDenied => return,
+            Err(e) => panic!("UDP bind failed: {e}"),
+        };
+        let tcp_probe = match tokio::net::TcpListener::bind("127.0.0.1:0").await {
+            Ok(l) => l,
+            Err(e) if !in_ci && e.kind() == std::io::ErrorKind::PermissionDenied => return,
+            Err(e) => panic!("TCP probe bind failed: {e}"),
+        };
+        let probe_port = tcp_probe.local_addr().unwrap().port();
+        let accept_task = tokio::spawn(async move {
+            let _ = tcp_probe.accept().await;
+        });
+        match TcpStream::connect(("127.0.0.1", probe_port)).await {
+            Ok(mut probe) => {
+                let _ = probe.shutdown().await;
+            }
+            Err(e) if !in_ci && e.kind() == std::io::ErrorKind::PermissionDenied => {
+                accept_task.abort();
+                return;
+            }
+            Err(e) => panic!("TCP probe connect failed: {e}"),
+        }
+        accept_task.abort();
+
+        let dir = std::env::temp_dir().join(format!("antlane-mihomo-dns-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let canonical = bin.canonicalize().unwrap();
+        let stripped = canonical
+            .to_string_lossy()
+            .trim_start_matches(r"\\?\")
+            .to_string();
+
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+        let geoip_src = bin.parent().unwrap().join("geoip.metadb");
+        if geoip_src.is_file() {
+            let home_dir = dir.join("mihomo");
+            fs::create_dir_all(&home_dir).unwrap();
+            fs::copy(&geoip_src, home_dir.join("geoip.metadb")).unwrap();
+        }
+
+        let profile_yaml = r#"
+proxies:
+  - name: "NodeA"
+    type: socks5
+    server: 127.0.0.1
+    port: 19999
+proxy-groups:
+  - name: "Proxy"
+    type: select
+    proxies:
+      - NodeA
+      - DIRECT
+rules:
+  - MATCH,Proxy
+"#;
+        mgr.import_local_yaml("dns-test".into(), profile_yaml.into(), true)
+            .await
+            .unwrap();
+
+        let mut cfg = MihomoConfig {
+            enabled: true,
+            custom_binary_path: Some(stripped),
+            mixed_port_enabled: false,
+            ..Default::default()
+        };
+        cfg.dns.scope = DnsProxyScope::SystemTransparent;
+        cfg.dns.enhanced_mode = DnsEnhancedMode::FakeIp;
+
+        if let Err(err) = mgr.save_config(cfg.clone(), true, true).await {
+            let msg = format!("{err:#}");
+            if !in_ci
+                && (msg.contains("Access is denied")
+                    || msg.contains("PermissionDenied")
+                    || msg.contains("拒绝访问"))
+            {
+                println!("SKIP real mihomo DNS start in sandboxed test: {msg}");
+                let _ = fs::remove_dir_all(&dir);
+                return;
+            }
+            panic!("failed starting mihomo with DNS enabled: {msg}");
+        }
+
+        let dns_port = mgr.runtime_dns_port().expect("runtime_dns_port must be published");
+        let query = build_dns_a_query(0x4242, "fakeip-verify.example.com");
+        if let Err(e) = udp.send_to(&query, ("127.0.0.1", dns_port)).await {
+            if e.kind() == std::io::ErrorKind::PermissionDenied && !in_ci {
+                mgr.stop().await;
+                let _ = fs::remove_dir_all(&dir);
+                return;
+            }
+            panic!("UDP send_to mihomo DNS failed: {e}");
+        }
+
+        let mut resp = [0u8; 1500];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(4), udp.recv_from(&mut resp))
+            .await
+            .expect("DNS UDP query timed out")
+            .expect("DNS UDP recv_from failed");
+        let ip = extract_first_a_record(&resp[..n])
+            .expect("mihomo Fake-IP DNS response must contain an A record");
+        let octets = ip.octets();
+        assert_eq!(octets[0], 198);
+        assert_eq!(octets[1], 18);
+
+        // Zero-restart hot-reload to RedirHost and confirm mihomo accepts the new DNS config cleanly
+        let mut cfg2 = mgr.config();
+        cfg2.dns.enhanced_mode = DnsEnhancedMode::RedirHost;
+        let pid_before = mgr.runtime_pid();
+        mgr.save_config(cfg2, true, false).await.unwrap();
+        assert_eq!(mgr.runtime_pid(), pid_before);
+        assert_eq!(mgr.runtime_dns_port(), Some(dns_port));
+        println!("REAL_MIHOMO_DNS_FAKE_IP_VERIFIED port={dns_port} pid={pid_before} fake_ip={ip}");
+
+        mgr.stop().await;
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -25,6 +25,8 @@ pub struct NatFlowEntry {
     pub process_name: String,
     pub process_path: String,
     pub root_process_name: Option<String>,
+    pub direct_dns_port: Option<u16>,
+    pub is_fake_ip_fallback: bool,
     pub created_at: Instant,
 }
 
@@ -229,6 +231,8 @@ mod tests {
                 process_name: "curl.exe".into(),
                 process_path: "c:\\windows\\system32\\curl.exe".into(),
                 root_process_name: Some("cursor.exe".into()),
+                direct_dns_port: None,
+                is_fake_ip_fallback: false,
                 created_at: Instant::now(),
             },
         );

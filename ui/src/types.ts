@@ -65,6 +65,19 @@ export interface MihomoDelayResult {
   error?: string | null;
 }
 
+export type DnsProxyScope = "off" | "controlled_apps" | "system_transparent";
+export type DnsEnhancedMode = "redir_host" | "fake_ip";
+
+export interface MihomoDnsConfig {
+  scope: DnsProxyScope;
+  enhanced_mode: DnsEnhancedMode;
+  block_dot_853: boolean;
+  default_nameservers: string[];
+  nameservers: string[];
+  fallback: string[];
+  fake_ip_filter: string[];
+}
+
 export interface MihomoConfig {
   enabled: boolean;
   custom_binary_path?: string | null;
@@ -76,6 +89,7 @@ export interface MihomoConfig {
   active_profile_name?: string | null;
   delay_test_url: string;
   delay_test_timeout_ms: number;
+  dns?: MihomoDnsConfig;
 }
 
 export interface MihomoStatus {
@@ -90,6 +104,7 @@ export interface MihomoStatus {
   active_profile_name?: string | null;
   profiles_count: number;
   internal_socks_port?: number | null;
+  internal_dns_port?: number | null;
   controller_port?: number | null;
   mixed_port?: number | null;
   last_error?: string | null;

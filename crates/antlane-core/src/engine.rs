@@ -1,4 +1,6 @@
-use crate::interceptor::{EventSink, InterceptorCounters, SharedInterceptorState, WinDivertInterceptor};
+use crate::interceptor::{
+    EventSink, InterceptorCounters, RuntimeDnsState, SharedInterceptorState, WinDivertInterceptor,
+};
 use crate::mihomo::{is_valid_rule_target_input, MihomoManager, RuleTargetBinding};
 use crate::mihomo_profiles::now_unix_ms;
 use crate::nat_table::NatTable;
@@ -7,8 +9,8 @@ use crate::proxy_client::probe_proxy;
 use crate::wfp::{write_wfp_audit_manifest, WfpManager};
 use crate::windivert_ffi::WinDivertApi;
 use antlane_common::{
-    AppConfig, AppRule, ConnectionEvent, DiagnosticsSnapshot, EngineStatus, MatchMode,
-    MihomoConfig, MihomoMode, MihomoProfile, MihomoProxiesSnapshot, ProxyHealthStatus,
+    AppConfig, AppRule, ConnectionEvent, DiagnosticsSnapshot, DnsProxyScope, EngineStatus,
+    MatchMode, MihomoConfig, MihomoMode, MihomoProfile, MihomoProxiesSnapshot, ProxyHealthStatus,
     ProxyProtocol, ProxyServerConfig, RuleAction, RunningProcessInfo, WfpFilterRecord,
     BUILTIN_MIHOMO_PROXY_ID,
 };
@@ -17,13 +19,13 @@ use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::sync::Mutex as AsyncMutex;
 use tracing::{error, info, warn};
 use uuid::Uuid;
-use windows_sys::Win32::Foundation::{GetLastError, LocalFree};
+use windows_sys::Win32::Foundation::{FreeLibrary, GetLastError, LocalFree};
 use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
 use windows_sys::Win32::Security::Cryptography::{
     CryptProtectData, CryptUnprotectData, CRYPTPROTECT_LOCAL_MACHINE, CRYPT_INTEGER_BLOB,
@@ -32,6 +34,7 @@ use windows_sys::Win32::Security::{
     SetFileSecurityW, DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
     PSECURITY_DESCRIPTOR,
 };
+use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
 pub const PASSWORD_MASK: &str = "********";
 
@@ -181,6 +184,11 @@ impl AntlaneEngine {
             mihomo_proxy: RwLock::new(None),
             mihomo_target_ports: RwLock::new(HashMap::new()),
             ipv6_log_last: dashmap::DashMap::new(),
+            dns_state: RwLock::new(RuntimeDnsState::default()),
+            dns_inflight: dashmap::DashMap::new(),
+            next_dns_tx_id: AtomicU16::new(1),
+            dns_log_last: dashmap::DashMap::new(),
+            dns_forward_tx: RwLock::new(None),
         });
 
         let mut windivert_loaded = false;
@@ -320,6 +328,7 @@ impl AntlaneEngine {
             bg_tasks: Mutex::new(Vec::new()),
         });
 
+        engine.sync_dns_state();
         engine.spawn_background_workers();
         Ok(engine)
     }
@@ -345,6 +354,12 @@ impl AntlaneEngine {
                     .retain(|_, ch| ch.is_recent(now, Duration::from_secs(65)));
                 eng1.state
                     .ipv6_log_last
+                    .retain(|_, ts| now.duration_since(*ts) < Duration::from_secs(30));
+                eng1.state
+                    .dns_inflight
+                    .retain(|_, entry| now.duration_since(entry.created_at) < Duration::from_secs(10));
+                eng1.state
+                    .dns_log_last
                     .retain(|_, ts| now.duration_since(*ts) < Duration::from_secs(30));
             }
         }));
@@ -394,9 +409,40 @@ impl AntlaneEngine {
         }));
     }
 
+    fn sync_dns_state(&self) {
+        let mcfg = self.mihomo.config();
+        let dns_port = self.mihomo.runtime_dns_port();
+        let mihomo_healthy = self
+            .state
+            .health
+            .read()
+            .unwrap()
+            .get(&BUILTIN_MIHOMO_PROXY_ID)
+            .map(|h| h.healthy)
+            .unwrap_or(false);
+        *self.state.dns_state.write().unwrap() = RuntimeDnsState {
+            scope: if mcfg.enabled {
+                mcfg.dns.scope
+            } else {
+                DnsProxyScope::Off
+            },
+            enhanced_mode: mcfg.dns.enhanced_mode,
+            block_dot_853: mcfg.dns.block_dot_853,
+            dns_port,
+            mihomo_healthy,
+        };
+    }
+
+    pub fn flush_dns_cache(&self) -> Result<()> {
+        self.state.dns_inflight.clear();
+        self.state.dns_log_last.clear();
+        flush_windows_dns_cache()
+    }
+
     async fn sync_mihomo_runtime_to_state(&self) {
         *self.state.mihomo_proxy.write().unwrap() = self.mihomo.runtime_proxy();
         *self.state.mihomo_target_ports.write().unwrap() = self.mihomo.runtime_target_ports();
+        self.sync_dns_state();
 
         let mihomo_exe = self.mihomo.active_binary_path().filter(|p| p.is_file());
         {
@@ -421,6 +467,7 @@ impl AntlaneEngine {
         };
         let mihomo_enabled = self.mihomo.config().enabled;
         if proxies.is_empty() && !mihomo_enabled && !has_builtin_rule {
+            self.sync_dns_state();
             return;
         }
         let mut changed = false;
@@ -466,6 +513,8 @@ impl AntlaneEngine {
             }
             *guard = next_health;
         }
+
+        self.sync_dns_state();
 
         if changed {
             self.state.clear_caches();
@@ -664,13 +713,20 @@ impl AntlaneEngine {
     }
 
     pub async fn set_engine_enabled(&self, enabled: bool) -> Result<()> {
-        {
+        let prev_enabled = {
             let mut cfg = self.state.config.write().unwrap();
+            let prev = cfg.engine_enabled;
             cfg.engine_enabled = enabled;
             save_config(&self.config_path, &cfg)?;
-        }
+            prev
+        };
         self.state.clear_caches();
         self.sync_wfp_state().await;
+        if prev_enabled != enabled && self.mihomo.config().dns.scope != DnsProxyScope::Off {
+            if let Err(e) = flush_windows_dns_cache() {
+                warn!("Auto DNS cache flush failed after engine toggle: {}", e);
+            }
+        }
         Ok(())
     }
 
@@ -964,6 +1020,10 @@ impl AntlaneEngine {
         config: MihomoConfig,
         caller_elevated: bool,
     ) -> Result<()> {
+        let prev_cfg = self.mihomo.config();
+        let dns_transitioned = prev_cfg.enabled != config.enabled
+            || prev_cfg.dns.scope != config.dns.scope
+            || prev_cfg.dns.enhanced_mode != config.dns.enhanced_mode;
         let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
         if config.custom_binary_path.is_some() && caller_elevated {
             let staged = self.mihomo.staged_custom_binary_path();
@@ -977,6 +1037,12 @@ impl AntlaneEngine {
             .save_config(config, block_ipv6, caller_elevated)
             .await;
         self.sync_mihomo_runtime_to_state().await;
+        if res.is_ok() && dns_transitioned {
+            self.state.clear_caches();
+            if let Err(e) = flush_windows_dns_cache() {
+                warn!("Auto DNS cache flush failed after DNS transition: {}", e);
+            }
+        }
         res
     }
 
@@ -1159,6 +1225,8 @@ impl AntlaneEngine {
     }
 
     pub async fn shutdown(&self) {
+        let had_active_dns = self.state.dns_state.read().unwrap().scope != DnsProxyScope::Off;
+        *self.state.dns_state.write().unwrap() = RuntimeDnsState::default();
         for task in self.bg_tasks.lock().unwrap().drain(..) {
             task.abort();
         }
@@ -1168,9 +1236,45 @@ impl AntlaneEngine {
         if let Some(mut interceptor) = self.interceptor.lock().await.take() {
             interceptor.stop();
         }
+        if had_active_dns {
+            if let Err(e) = flush_windows_dns_cache() {
+                warn!("DNS cache flush on shutdown failed: {}", e);
+            }
+        }
         // Dropping `wfp` closes the DYNAMIC session (releasing runtime permits) while preserving
         // PERSISTENT Kill Switch blocks!
         let _ = self.wfp.lock().await.take();
+    }
+}
+
+/// Invokes `dnsapi.dll!DnsFlushResolverCache` to clear stale Windows DNS Client cache entries
+/// (including leftover `198.18.x.x` Fake-IP entries after switching modes or shutting down).
+pub fn flush_windows_dns_cache() -> Result<()> {
+    let dll_name: Vec<u16> = "dnsapi.dll\0".encode_utf16().collect();
+    unsafe {
+        let module = LoadLibraryW(dll_name.as_ptr());
+        if module.is_null() {
+            return Err(anyhow!(
+                "加载 dnsapi.dll 失败 (error={})",
+                GetLastError()
+            ));
+        }
+        let proc_opt = GetProcAddress(module, c"DnsFlushResolverCache".as_ptr().cast());
+        let res = if let Some(proc_fn) = proc_opt {
+            let flush_fn: extern "system" fn() -> i32 = std::mem::transmute(proc_fn);
+            if flush_fn() != 0 {
+                Ok(())
+            } else {
+                Err(anyhow!(
+                    "DnsFlushResolverCache 返回失败 (error={})",
+                    GetLastError()
+                ))
+            }
+        } else {
+            Err(anyhow!("未能在 dnsapi.dll 中找到 DnsFlushResolverCache"))
+        };
+        FreeLibrary(module);
+        res
     }
 }
 

@@ -10,19 +10,19 @@ use crate::windivert_ffi::{
     WINDIVERT_PARAM_QUEUE_LENGTH, WINDIVERT_PARAM_QUEUE_SIZE, WINDIVERT_PARAM_QUEUE_TIME,
 };
 use antlane_common::{
-    AppConfig, ConnectionEvent, ProxyHealthStatus, ProxyProtocol, ProxyServerConfig, RuleAction,
-    BUILTIN_MIHOMO_PROXY_ID,
+    AppConfig, ConnectionEvent, DnsEnhancedMode, DnsProxyScope, ProxyHealthStatus, ProxyProtocol,
+    ProxyServerConfig, RuleAction, BUILTIN_MIHOMO_PROXY_ID,
 };
 use anyhow::{anyhow, Result};
 use dashmap::DashMap;
 use std::ffi::c_void;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
@@ -92,6 +92,35 @@ impl Default for InterceptorCounters {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct RuntimeDnsState {
+    pub scope: DnsProxyScope,
+    pub enhanced_mode: DnsEnhancedMode,
+    pub block_dot_853: bool,
+    pub dns_port: Option<u16>,
+    pub mihomo_healthy: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct DnsInflightEntry {
+    pub orig_tx_id: u16,
+    pub expected_dns_port: u16,
+    pub client_ip: Ipv4Addr,
+    pub client_port: u16,
+    pub orig_dns_ip: Ipv4Addr,
+    pub orig_dns_port: u16,
+    pub if_idx: u32,
+    pub sub_if_idx: u32,
+    pub created_at: Instant,
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingDnsUdpQuery {
+    pub proxy_tx_id: u16,
+    pub dns_port: u16,
+    pub payload: Vec<u8>,
+}
+
 pub struct SharedInterceptorState {
     pub config: RwLock<AppConfig>,
     pub health: RwLock<std::collections::HashMap<Uuid, ProxyHealthStatus>>,
@@ -112,6 +141,51 @@ pub struct SharedInterceptorState {
     pub mihomo_proxy: RwLock<Option<ProxyServerConfig>>,
     pub mihomo_target_ports: RwLock<std::collections::HashMap<String, u16>>,
     pub ipv6_log_last: DashMap<u32, Instant>,
+    pub dns_state: RwLock<RuntimeDnsState>,
+    pub dns_inflight: DashMap<u16, DnsInflightEntry>,
+    pub next_dns_tx_id: AtomicU16,
+    pub dns_log_last: DashMap<(u32, String), Instant>,
+    pub dns_forward_tx: RwLock<Option<mpsc::Sender<PendingDnsUdpQuery>>>,
+}
+
+pub fn is_fake_ip_v4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    octets[0] == 198 && octets[1] == 18
+}
+
+/// Extracts the queried domain name from a raw UDP DNS payload (starting at DNS header).
+/// Rejects compressed/malformed labels safely without panicking.
+pub fn parse_dns_query_name(dns_payload: &[u8]) -> Option<String> {
+    if dns_payload.len() < 12 {
+        return None;
+    }
+    let qdcount = u16::from_be_bytes([dns_payload[4], dns_payload[5]]);
+    if qdcount == 0 {
+        return None;
+    }
+    let mut pos = 12usize;
+    let mut labels = Vec::with_capacity(6);
+    for _ in 0..64 {
+        let len = *dns_payload.get(pos)?;
+        if len == 0 {
+            if labels.is_empty() {
+                return None;
+            }
+            return Some(labels.join("."));
+        }
+        // Reject compression pointers or reserved label types in question section
+        if (len & 0xC0) != 0 {
+            return None;
+        }
+        let l = len as usize;
+        pos += 1;
+        let end = pos.checked_add(l)?;
+        let label_bytes = dns_payload.get(pos..end)?;
+        let label = std::str::from_utf8(label_bytes).ok()?;
+        labels.push(label.to_ascii_lowercase());
+        pos = end;
+    }
+    None
 }
 
 impl SharedInterceptorState {
@@ -153,7 +227,50 @@ impl SharedInterceptorState {
         self.tcp_bypass.clear();
         self.udp_policies.clear();
         self.udp_relays.clear();
-        let _ = self.policy_tx.send_modify(|v| *v = v.wrapping_add(1));
+        self.dns_inflight.clear();
+        self.dns_log_last.clear();
+        self.policy_tx.send_modify(|v| *v = v.wrapping_add(1));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn emit_dns_event_rate_limited(
+        &self,
+        pid: u32,
+        process_name: String,
+        process_path: String,
+        root_process_name: Option<String>,
+        protocol: &str,
+        dst_ip: String,
+        dst_port: u16,
+        domain_sni: Option<String>,
+        decision: &str,
+        rule_name: Option<String>,
+        error: Option<String>,
+    ) {
+        let log_key_domain = domain_sni
+            .clone()
+            .unwrap_or_else(|| format!("{decision}:{dst_port}"));
+        let key = (pid, log_key_domain);
+        let now = Instant::now();
+        if let Some(last) = self.dns_log_last.get(&key) {
+            if now.duration_since(*last) < Duration::from_secs(2) {
+                return;
+            }
+        }
+        self.dns_log_last.insert(key, now);
+        self.emit_event(
+            pid,
+            process_name,
+            process_path,
+            root_process_name,
+            protocol,
+            dst_ip,
+            dst_port,
+            domain_sni,
+            decision,
+            rule_name,
+            error,
+        );
     }
 
     pub fn is_proxy_endpoint(
@@ -224,6 +341,8 @@ pub struct WinDivertInterceptor {
     socket_thread: Option<JoinHandle<()>>,
     network_thread: Option<JoinHandle<()>>,
     relay_task: Option<tokio::task::JoinHandle<()>>,
+    dns_task: Option<tokio::task::JoinHandle<()>>,
+    state: Arc<SharedInterceptorState>,
 }
 
 impl WinDivertInterceptor {
@@ -236,6 +355,7 @@ impl WinDivertInterceptor {
             Err(_) => TcpListener::bind("0.0.0.0:0").await?,
         };
         let relay_port = listener.local_addr()?.port();
+        let dns_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
 
         // WINDIVERT_LAYER_SOCKET requires WINDIVERT_FLAG_RECV_ONLY; we open with SNIFF | RECV_ONLY
         // to track (protocol, local_port) -> PID in real time while NETWORK layer enforces blocking & NAT.
@@ -259,6 +379,17 @@ impl WinDivertInterceptor {
 
         let running = Arc::new(AtomicBool::new(true));
         let rt_handle = tokio::runtime::Handle::current();
+
+        let (dns_tx, dns_rx) = mpsc::channel::<PendingDnsUdpQuery>(1024);
+        *state.dns_forward_tx.write().unwrap() = Some(dns_tx);
+
+        let d_api = Arc::clone(&api);
+        let d_net = Arc::clone(&network_handle);
+        let d_state = Arc::clone(&state);
+        let d_running = Arc::clone(&running);
+        let dns_task = tokio::spawn(async move {
+            run_dns_udp_task(dns_sock, dns_rx, d_api, d_net, d_state, d_running).await;
+        });
 
         let relay_state = Arc::clone(&state);
         let relay_running = Arc::clone(&running);
@@ -305,6 +436,8 @@ impl WinDivertInterceptor {
             socket_thread: Some(socket_thread),
             network_thread: Some(network_thread),
             relay_task: Some(relay_task),
+            dns_task: Some(dns_task),
+            state,
         })
     }
 
@@ -314,9 +447,14 @@ impl WinDivertInterceptor {
 
     pub fn stop(&mut self) {
         self.running.store(false, Ordering::SeqCst);
+        *self.state.dns_forward_tx.write().unwrap() = None;
+        self.state.dns_inflight.clear();
         self.socket_handle.shutdown_both();
         self.network_handle.shutdown_both();
         if let Some(task) = self.relay_task.take() {
+            task.abort();
+        }
+        if let Some(task) = self.dns_task.take() {
             task.abort();
         }
         if let Some(t) = self.socket_thread.take() {
@@ -332,6 +470,81 @@ impl WinDivertInterceptor {
 impl Drop for WinDivertInterceptor {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+pub fn is_valid_dns_udp_reply(buf: &[u8], peer: SocketAddr, expected_dns_port: u16) -> bool {
+    buf.len() >= 12
+        && (buf[2] & 0x80) != 0
+        && peer == SocketAddr::from(([127, 0, 0, 1], expected_dns_port))
+}
+
+async fn run_dns_udp_task(
+    dns_sock: Arc<UdpSocket>,
+    mut dns_rx: mpsc::Receiver<PendingDnsUdpQuery>,
+    api: Arc<WinDivertApi>,
+    net_handle: Arc<WinDivertHandle>,
+    state: Arc<SharedInterceptorState>,
+    running: Arc<AtomicBool>,
+) {
+    let mut recv_buf = vec![0u8; 4096];
+    let template_addr = WinDivertAddress::default();
+    while running.load(Ordering::Relaxed) {
+        tokio::select! {
+            biased;
+            maybe_req = dns_rx.recv() => {
+                let Some(mut req) = maybe_req else {
+                    break;
+                };
+                if req.payload.len() >= 2 {
+                    req.payload[0..2].copy_from_slice(&req.proxy_tx_id.to_be_bytes());
+                    if let Err(e) = dns_sock.send_to(&req.payload, ("127.0.0.1", req.dns_port)).await {
+                        debug!("Failed forwarding UDP DNS query to mihomo 127.0.0.1:{}: {}", req.dns_port, e);
+                        state.dns_inflight.remove(&req.proxy_tx_id);
+                    }
+                } else {
+                    state.dns_inflight.remove(&req.proxy_tx_id);
+                }
+            }
+            recv_res = dns_sock.recv_from(&mut recv_buf) => {
+                match recv_res {
+                    Ok((n, peer)) if n >= 12 && (recv_buf[2] & 0x80) != 0 => {
+                        let proxy_tx_id = u16::from_be_bytes([recv_buf[0], recv_buf[1]]);
+                        let matched_entry = state
+                            .dns_inflight
+                            .get(&proxy_tx_id)
+                            .filter(|e| is_valid_dns_udp_reply(&recv_buf[..n], peer, e.expected_dns_port))
+                            .map(|e| *e);
+                        if let Some(entry) = matched_entry {
+                            state.dns_inflight.remove(&proxy_tx_id);
+                            let mut resp_payload = recv_buf[..n].to_vec();
+                            resp_payload[0..2].copy_from_slice(&entry.orig_tx_id.to_be_bytes());
+                            let mut raw = build_ipv4_udp_packet(
+                                entry.orig_dns_ip,
+                                entry.orig_dns_port,
+                                entry.client_ip,
+                                entry.client_port,
+                                &resp_payload,
+                            );
+                            let mut inject_addr = template_addr;
+                            inject_addr.set_outbound(false);
+                            inject_addr.set_impostor(false);
+                            inject_addr.network_mut().if_idx = entry.if_idx;
+                            inject_addr.network_mut().sub_if_idx = entry.sub_if_idx;
+                            api.calc_checksums(&mut raw, Some(&mut inject_addr), 0);
+                            let _ = net_handle.send(&raw, &inject_addr);
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        debug!("DNS UDP loopback socket recv failed: {}", e);
+                        if !running.load(Ordering::Relaxed) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -355,7 +568,8 @@ fn run_socket_loop(
         let sock = addr.socket();
         let event = addr.event();
         let pid = sock.process_id;
-        if state.is_ignored_pid(pid) {
+        // Record every non-zero PID (including self_pid and mihomo_pid) so NETWORK layer can do O(1) bypass.
+        if pid == 0 {
             continue;
         }
         if event == WINDIVERT_EVENT_SOCKET_BIND || event == WINDIVERT_EVENT_SOCKET_CONNECT {
@@ -516,7 +730,209 @@ fn handle_ipv4_tcp_packet(
         return false;
     }
 
-    let Some(resolved) = state.process_tree.resolve_pid(pid) else {
+    let dns_state = state.dns_state.read().unwrap().clone();
+    let fake_ip_hit = is_fake_ip_v4(dst_ip)
+        && dns_state.scope != DnsProxyScope::Off
+        && dns_state.enhanced_mode == DnsEnhancedMode::FakeIp
+        && dns_state.mihomo_healthy;
+
+    let resolved_opt = state.process_tree.resolve_pid(pid);
+
+    // Block DoT (TCP/853) when DNS proxy + block_dot_853 + healthy mihomo are active
+    if dst_port == 853
+        && dns_state.scope != DnsProxyScope::Off
+        && dns_state.block_dot_853
+        && dns_state.mihomo_healthy
+    {
+        let should_block = match resolved_opt.as_ref().map(|r| &r.rule.action) {
+            Some(RuleAction::Direct) | Some(RuleAction::Block) => false,
+            Some(RuleAction::Proxy { .. }) => true,
+            None => dns_state.scope == DnsProxyScope::SystemTransparent,
+        };
+        if should_block {
+            let (proc_name, proc_path, root_proc, rule_name) = match &resolved_opt {
+                Some(r) => (
+                    r.exe_name.clone(),
+                    r.exe_path.clone(),
+                    r.root_process_name.clone(),
+                    Some(r.rule.name.clone()),
+                ),
+                None => (
+                    "system".to_string(),
+                    String::new(),
+                    None,
+                    Some("System DNS".to_string()),
+                ),
+            };
+            state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
+            state.emit_dns_event_rate_limited(
+                pid,
+                proc_name,
+                proc_path,
+                root_proc,
+                "TCP",
+                dst_ip.to_string(),
+                dst_port,
+                None,
+                "DOT_BLOCK",
+                rule_name,
+                Some("DoT (TCP/853) blocked to enforce managed DNS proxy".into()),
+            );
+            inject_ipv4_tcp_rst_to_client(pkt_slice, addr, api, handle);
+            return true;
+        }
+    }
+
+    // Transparent TCP/53 DNS proxy interception (SYN)
+    if is_syn
+        && dst_port == 53
+        && dns_state.scope != DnsProxyScope::Off
+        && dns_state.mihomo_healthy
+    {
+        if let Some(dns_port) = dns_state.dns_port {
+            let should_proxy_dns = match resolved_opt.as_ref().map(|r| &r.rule.action) {
+                Some(RuleAction::Direct) | Some(RuleAction::Block) => false,
+                Some(RuleAction::Proxy { proxy_id }) => {
+                    !(dns_state.scope == DnsProxyScope::ControlledApps
+                        && dns_state.enhanced_mode == DnsEnhancedMode::FakeIp
+                        && *proxy_id != BUILTIN_MIHOMO_PROXY_ID)
+                }
+                None => dns_state.scope == DnsProxyScope::SystemTransparent,
+            };
+            if should_proxy_dns {
+                let (rule_id, rule_name, mihomo_target, proc_name, proc_path, root_proc) =
+                    match &resolved_opt {
+                        Some(r) => (
+                            r.rule.id,
+                            r.rule.name.clone(),
+                            r.rule.mihomo_target.clone(),
+                            r.exe_name.clone(),
+                            r.exe_path.clone(),
+                            r.root_process_name.clone(),
+                        ),
+                        None => (
+                            Uuid::nil(),
+                            "System DNS".to_string(),
+                            None,
+                            "system".to_string(),
+                            String::new(),
+                            None,
+                        ),
+                    };
+                let flow_id = state.next_flow_id.fetch_add(1, Ordering::Relaxed) + 1;
+                let orig_net = *addr.network();
+                state.nat_table.insert(
+                    NatKey {
+                        client_ip: src_ip,
+                        client_port: src_port,
+                        orig_dst_ip: dst_ip,
+                    },
+                    NatFlowEntry {
+                        flow_id,
+                        orig_dst_port: dst_port,
+                        if_idx: orig_net.if_idx,
+                        sub_if_idx: orig_net.sub_if_idx,
+                        proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                        rule_id,
+                        rule_name,
+                        mihomo_target,
+                        pid,
+                        process_name: proc_name,
+                        process_path: proc_path,
+                        root_process_name: root_proc,
+                        direct_dns_port: Some(dns_port),
+                        is_fake_ip_fallback: false,
+                        created_at: Instant::now(),
+                    },
+                );
+                state.counters.total_connections.fetch_add(1, Ordering::Relaxed);
+                state.counters.total_proxied.fetch_add(1, Ordering::Relaxed);
+                return match rewrite_ipv4_tcp_packet(pkt_slice, true, relay_port, &state.nat_table) {
+                    PacketRewriteOutcome::ReflectedToRelay => {
+                        addr.set_outbound(false);
+                        addr.set_impostor(false);
+                        addr.set_ip_checksum(true);
+                        addr.set_tcp_checksum(true);
+                        let _ = api.calc_checksums(pkt_slice, Some(addr), 0);
+                        let _ = handle.send(pkt_slice, addr);
+                        true
+                    }
+                    _ => false,
+                };
+            }
+        }
+    }
+
+    // Fake-IP safety fallback: if an unmatched process (or even a Direct rule hitting a cached Fake-IP)
+    // connects to 198.18.0.0/16 while Fake-IP mode is active, route through mihomo instead of blackholing.
+    if is_syn && fake_ip_hit {
+        let needs_fallback = match resolved_opt.as_ref().map(|r| &r.rule.action) {
+            None | Some(RuleAction::Direct) => true,
+            Some(RuleAction::Block) | Some(RuleAction::Proxy { .. }) => false,
+        };
+        if needs_fallback {
+            if let Some(proxy) = state.resolve_proxy(BUILTIN_MIHOMO_PROXY_ID, &cfg) {
+                let (proc_name, proc_path, root_proc, rule_id, rule_name) = match &resolved_opt {
+                    Some(r) => (
+                        r.exe_name.clone(),
+                        r.exe_path.clone(),
+                        r.root_process_name.clone(),
+                        r.rule.id,
+                        format!("{} (Fake-IP)", r.rule.name),
+                    ),
+                    None => (
+                        "system".to_string(),
+                        String::new(),
+                        None,
+                        Uuid::nil(),
+                        "System Fake-IP".to_string(),
+                    ),
+                };
+                let flow_id = state.next_flow_id.fetch_add(1, Ordering::Relaxed) + 1;
+                let orig_net = *addr.network();
+                state.nat_table.insert(
+                    NatKey {
+                        client_ip: src_ip,
+                        client_port: src_port,
+                        orig_dst_ip: dst_ip,
+                    },
+                    NatFlowEntry {
+                        flow_id,
+                        orig_dst_port: dst_port,
+                        if_idx: orig_net.if_idx,
+                        sub_if_idx: orig_net.sub_if_idx,
+                        proxy_id: proxy.id,
+                        rule_id,
+                        rule_name,
+                        mihomo_target: None,
+                        pid,
+                        process_name: proc_name,
+                        process_path: proc_path,
+                        root_process_name: root_proc,
+                        direct_dns_port: None,
+                        is_fake_ip_fallback: true,
+                        created_at: Instant::now(),
+                    },
+                );
+                state.counters.total_connections.fetch_add(1, Ordering::Relaxed);
+                state.counters.total_proxied.fetch_add(1, Ordering::Relaxed);
+                return match rewrite_ipv4_tcp_packet(pkt_slice, true, relay_port, &state.nat_table) {
+                    PacketRewriteOutcome::ReflectedToRelay => {
+                        addr.set_outbound(false);
+                        addr.set_impostor(false);
+                        addr.set_ip_checksum(true);
+                        addr.set_tcp_checksum(true);
+                        let _ = api.calc_checksums(pkt_slice, Some(addr), 0);
+                        let _ = handle.send(pkt_slice, addr);
+                        true
+                    }
+                    _ => false,
+                };
+            }
+        }
+    }
+
+    let Some(resolved) = resolved_opt else {
         if !is_syn {
             state.tcp_bypass.insert(bypass_key, Instant::now());
         }
@@ -671,6 +1087,8 @@ fn handle_ipv4_tcp_packet(
                     process_name: resolved.exe_name,
                     process_path: resolved.exe_path,
                     root_process_name: resolved.root_process_name,
+                    direct_dns_port: None,
+                    is_fake_ip_fallback: false,
                     created_at: Instant::now(),
                 },
             );
@@ -964,15 +1382,86 @@ fn handle_outbound_ipv6_packet(
         return false;
     }
 
-    let Some(resolved) = state.process_tree.resolve_pid(pid) else {
-        return false;
-    };
-
     let dst_ip = Ipv6Addr::from(<[u8; 16]>::try_from(&pkt_slice[24..40]).unwrap_or([0; 16]));
     if dst_ip.is_loopback() || dst_ip.is_unspecified() {
         return false;
     }
     let proto_label = if next_hdr == 6 { "TCP" } else { "UDP" };
+    let dns_state = state.dns_state.read().unwrap().clone();
+    let resolved_opt = state.process_tree.resolve_pid(pid);
+
+    // Block IPv6 DoT (853) or IPv6 DNS (53) in SystemTransparent mode so Windows/browsers fall back to IPv4 DNS proxy
+    if dns_state.scope != DnsProxyScope::Off && dns_state.mihomo_healthy {
+        let is_direct_or_block = resolved_opt
+            .as_ref()
+            .map(|r| matches!(r.rule.action, RuleAction::Direct | RuleAction::Block))
+            .unwrap_or(false);
+        let is_managed = resolved_opt.is_some() || dns_state.scope == DnsProxyScope::SystemTransparent;
+        if !is_direct_or_block && is_managed {
+            if dst_port == 853 && dns_state.block_dot_853 {
+                state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
+                if next_hdr == 6 {
+                    inject_ipv6_tcp_rst_to_client(pkt_slice, transport_offset, addr, api, handle);
+                }
+                let (exe_name, exe_path, root_proc, rule_name) = match &resolved_opt {
+                    Some(r) => (
+                        r.exe_name.clone(),
+                        r.exe_path.clone(),
+                        r.root_process_name.clone(),
+                        r.rule.name.clone(),
+                    ),
+                    None => ("system".into(), String::new(), None, "System DNS".into()),
+                };
+                emit_ipv6_block_event_rate_limited(
+                    state,
+                    pid,
+                    exe_name,
+                    exe_path,
+                    root_proc,
+                    proto_label,
+                    dst_ip,
+                    dst_port,
+                    "DOT_BLOCK",
+                    rule_name,
+                    Some("IPv6 DoT (853) blocked to enforce managed DNS proxy".into()),
+                );
+                return true;
+            }
+            if dst_port == 53 && dns_state.scope == DnsProxyScope::SystemTransparent {
+                state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
+                if next_hdr == 6 {
+                    inject_ipv6_tcp_rst_to_client(pkt_slice, transport_offset, addr, api, handle);
+                }
+                let (exe_name, exe_path, root_proc, rule_name) = match &resolved_opt {
+                    Some(r) => (
+                        r.exe_name.clone(),
+                        r.exe_path.clone(),
+                        r.root_process_name.clone(),
+                        r.rule.name.clone(),
+                    ),
+                    None => ("system".into(), String::new(), None, "System DNS".into()),
+                };
+                emit_ipv6_block_event_rate_limited(
+                    state,
+                    pid,
+                    exe_name,
+                    exe_path,
+                    root_proc,
+                    proto_label,
+                    dst_ip,
+                    dst_port,
+                    "IPV6_BLOCK",
+                    rule_name,
+                    Some("IPv6 DNS (53) blocked to force IPv4 transparent DNS proxy".into()),
+                );
+                return true;
+            }
+        }
+    }
+
+    let Some(resolved) = resolved_opt else {
+        return false;
+    };
 
     match &resolved.rule.action {
         RuleAction::Direct => false,
@@ -1082,14 +1571,61 @@ fn handle_outbound_ipv4_udp(
     }
 
     let live_udp_pid = state.socket_pids.get(&(false, 17, src_port)).map(|v| *v);
+    let dns_state = state.dns_state.read().unwrap().clone();
+
+    // Transparent UDP/53 DNS proxy interception (controlled Proxy rules + SystemTransparent global mode)
+    if dst_port == 53 && dns_state.scope != DnsProxyScope::Off && dns_state.mihomo_healthy {
+        if let Some(dns_port) = dns_state.dns_port {
+            if let Some(handled) = try_handle_ipv4_udp_dns(
+                packet,
+                addr,
+                ihl,
+                src_ip,
+                src_port,
+                dst_ip,
+                dst_port,
+                live_udp_pid,
+                dns_port,
+                &dns_state,
+                state,
+            ) {
+                return handled;
+            }
+        }
+    }
+
+    // Block DoQ (UDP/853) when block_dot_853 is active so QUIC DNS falls back to managed DNS proxy
+    if dst_port == 853
+        && dns_state.scope != DnsProxyScope::Off
+        && dns_state.block_dot_853
+        && dns_state.mihomo_healthy
+    {
+        if let Some(handled) = try_handle_ipv4_udp_doq_block(
+            src_ip,
+            src_port,
+            dst_ip,
+            dst_port,
+            live_udp_pid,
+            &dns_state,
+            state,
+        ) {
+            return handled;
+        }
+    }
+
     let cached_valid = state
         .udp_policies
         .get(&src_port)
         .filter(|existing| live_udp_pid.map(|p| p == existing.pid).unwrap_or(true))
         .map(|existing| existing.clone());
 
-    let policy_opt = if let Some(existing) = cached_valid {
-        Some(existing)
+    let fake_ip_hit = is_fake_ip_v4(dst_ip)
+        && dns_state.scope != DnsProxyScope::Off
+        && dns_state.enhanced_mode == DnsEnhancedMode::FakeIp
+        && dns_state.mihomo_healthy;
+
+    let mut policy = if let Some(existing) = cached_valid {
+        existing
     } else {
         let pid_opt = live_udp_pid.or_else(|| lookup_udp_pid_v4(src_ip, src_port));
         let Some(pid) = pid_opt else {
@@ -1098,29 +1634,50 @@ fn handle_outbound_ipv4_udp(
         if state.is_ignored_pid(pid) {
             return false;
         }
-        let Some(resolved) = state.process_tree.resolve_pid(pid) else {
-            return false;
-        };
-        let new_policy = UdpBindPolicy {
-            pid,
-            process_name: resolved.exe_name,
-            process_path: resolved.exe_path,
-            root_process_name: resolved.root_process_name,
-            rule_id: resolved.rule.id,
-            rule_name: resolved.rule.name,
-            mihomo_target: resolved.rule.mihomo_target,
-            action: resolved.rule.action,
-            kill_switch: resolved.rule.kill_switch,
-            event_logged: false,
-            created_at: Instant::now(),
-        };
-        state.udp_policies.insert(src_port, new_policy.clone());
-        Some(new_policy)
+        match state.process_tree.resolve_pid(pid) {
+            Some(resolved) => {
+                let new_policy = UdpBindPolicy {
+                    pid,
+                    process_name: resolved.exe_name,
+                    process_path: resolved.exe_path,
+                    root_process_name: resolved.root_process_name,
+                    rule_id: resolved.rule.id,
+                    rule_name: resolved.rule.name,
+                    mihomo_target: resolved.rule.mihomo_target,
+                    action: resolved.rule.action,
+                    kill_switch: resolved.rule.kill_switch,
+                    event_logged: false,
+                    created_at: Instant::now(),
+                };
+                state.udp_policies.insert(src_port, new_policy.clone());
+                new_policy
+            }
+            None if fake_ip_hit => UdpBindPolicy {
+                pid,
+                process_name: "system".to_string(),
+                process_path: String::new(),
+                root_process_name: None,
+                rule_id: Uuid::nil(),
+                rule_name: "System Fake-IP".to_string(),
+                mihomo_target: None,
+                action: RuleAction::Proxy {
+                    proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                },
+                kill_switch: false,
+                event_logged: false,
+                created_at: Instant::now(),
+            },
+            None => return false,
+        }
     };
 
-    let Some(policy) = policy_opt else {
-        return false;
-    };
+    if fake_ip_hit && matches!(policy.action, RuleAction::Direct) {
+        policy.action = RuleAction::Proxy {
+            proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+        };
+        policy.rule_name = format!("{} (Fake-IP)", policy.rule_name);
+        policy.mihomo_target = None;
+    }
 
     match &policy.action {
         RuleAction::Direct => false,
@@ -1326,6 +1883,194 @@ fn handle_outbound_ipv4_udp(
             true
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_handle_ipv4_udp_dns(
+    packet: &[u8],
+    addr: &WinDivertAddress,
+    ihl: usize,
+    src_ip: Ipv4Addr,
+    src_port: u16,
+    dst_ip: Ipv4Addr,
+    dst_port: u16,
+    live_udp_pid: Option<u32>,
+    dns_port: u16,
+    dns_state: &RuntimeDnsState,
+    state: &Arc<SharedInterceptorState>,
+) -> Option<bool> {
+    let payload = &packet[ihl + 8..];
+    // Only intercept standard DNS queries (QR == 0); ignore DNS response packets
+    if payload.len() < 12 || (payload[2] & 0x80) != 0 {
+        return None;
+    }
+
+    let pid = lookup_udp_pid_v4(src_ip, src_port).or(live_udp_pid)?;
+    if state.is_ignored_pid(pid) {
+        return Some(false);
+    }
+
+    let resolved_opt = state.process_tree.resolve_pid(pid);
+
+    match resolved_opt.as_ref().map(|r| &r.rule.action) {
+        Some(RuleAction::Direct) => return Some(false),
+        Some(RuleAction::Block) => {
+            if let Some(r) = resolved_opt {
+                state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
+                state.emit_dns_event_rate_limited(
+                    pid,
+                    r.exe_name,
+                    r.exe_path,
+                    r.root_process_name,
+                    "UDP",
+                    dst_ip.to_string(),
+                    dst_port,
+                    parse_dns_query_name(payload),
+                    "BLOCK",
+                    Some(r.rule.name),
+                    None,
+                );
+            }
+            return Some(true);
+        }
+        Some(RuleAction::Proxy { proxy_id }) => {
+            if dns_state.scope == DnsProxyScope::ControlledApps
+                && dns_state.enhanced_mode == DnsEnhancedMode::FakeIp
+                && *proxy_id != BUILTIN_MIHOMO_PROXY_ID
+            {
+                return None;
+            }
+        }
+        None => {
+            if dns_state.scope != DnsProxyScope::SystemTransparent {
+                return Some(false);
+            }
+        }
+    }
+
+    if state.dns_inflight.len() >= 4096 {
+        return Some(false);
+    }
+
+    let tx_guard = state.dns_forward_tx.read().unwrap();
+    let Some(sender) = tx_guard.as_ref() else {
+        return Some(false);
+    };
+
+    let orig_tx_id = u16::from_be_bytes([payload[0], payload[1]]);
+    let proxy_tx_id = state.next_dns_tx_id.fetch_add(1, Ordering::Relaxed);
+    let net = addr.network();
+    state.dns_inflight.insert(
+        proxy_tx_id,
+        DnsInflightEntry {
+            orig_tx_id,
+            expected_dns_port: dns_port,
+            client_ip: src_ip,
+            client_port: src_port,
+            orig_dns_ip: dst_ip,
+            orig_dns_port: dst_port,
+            if_idx: net.if_idx,
+            sub_if_idx: net.sub_if_idx,
+            created_at: Instant::now(),
+        },
+    );
+
+    if sender
+        .try_send(PendingDnsUdpQuery {
+            proxy_tx_id,
+            dns_port,
+            payload: payload.to_vec(),
+        })
+        .is_err()
+    {
+        state.dns_inflight.remove(&proxy_tx_id);
+        return Some(false);
+    }
+
+    state.counters.total_connections.fetch_add(1, Ordering::Relaxed);
+    state.counters.total_proxied.fetch_add(1, Ordering::Relaxed);
+
+    let (proc_name, proc_path, root_proc, rule_name) = match resolved_opt {
+        Some(r) => (
+            r.exe_name,
+            r.exe_path,
+            r.root_process_name,
+            Some(r.rule.name),
+        ),
+        None => (
+            "system".to_string(),
+            String::new(),
+            None,
+            Some("System DNS".to_string()),
+        ),
+    };
+    state.emit_dns_event_rate_limited(
+        pid,
+        proc_name,
+        proc_path,
+        root_proc,
+        "UDP",
+        dst_ip.to_string(),
+        dst_port,
+        parse_dns_query_name(payload),
+        "DNS_PROXY",
+        rule_name,
+        None,
+    );
+    Some(true)
+}
+
+fn try_handle_ipv4_udp_doq_block(
+    src_ip: Ipv4Addr,
+    src_port: u16,
+    dst_ip: Ipv4Addr,
+    dst_port: u16,
+    live_udp_pid: Option<u32>,
+    dns_state: &RuntimeDnsState,
+    state: &Arc<SharedInterceptorState>,
+) -> Option<bool> {
+    let pid = lookup_udp_pid_v4(src_ip, src_port).or(live_udp_pid)?;
+    if state.is_ignored_pid(pid) {
+        return Some(false);
+    }
+    let resolved_opt = state.process_tree.resolve_pid(pid);
+    let should_block = match resolved_opt.as_ref().map(|r| &r.rule.action) {
+        Some(RuleAction::Direct) | Some(RuleAction::Block) => return None,
+        Some(RuleAction::Proxy { .. }) => true,
+        None => dns_state.scope == DnsProxyScope::SystemTransparent,
+    };
+    if !should_block {
+        return None;
+    }
+    let (proc_name, proc_path, root_proc, rule_name) = match resolved_opt {
+        Some(r) => (
+            r.exe_name,
+            r.exe_path,
+            r.root_process_name,
+            Some(r.rule.name),
+        ),
+        None => (
+            "system".to_string(),
+            String::new(),
+            None,
+            Some("System DNS".to_string()),
+        ),
+    };
+    state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
+    state.emit_dns_event_rate_limited(
+        pid,
+        proc_name,
+        proc_path,
+        root_proc,
+        "UDP",
+        dst_ip.to_string(),
+        dst_port,
+        None,
+        "DOT_BLOCK",
+        rule_name,
+        Some("DoQ (UDP/853) blocked to enforce managed DNS proxy".into()),
+    );
+    Some(true)
 }
 
 fn lookup_tcp_pid_v4(
@@ -1608,6 +2353,105 @@ async fn handle_relayed_tcp(
         .get(&key)
         .ok_or_else(|| anyhow!("No NAT flow found for {:?}", key))?;
 
+    if let Some(dns_port) = flow.direct_dns_port {
+        let mut first_buf = vec![0u8; 4096];
+        let first_len = match tokio::time::timeout(
+            Duration::from_millis(500),
+            client_stream.read(&mut first_buf),
+        )
+        .await
+        {
+            Ok(Ok(0)) => {
+                state.nat_table.remove_if_flow_id(&key, flow.flow_id);
+                return Ok(());
+            }
+            Ok(Ok(n)) => n,
+            Err(_) => 0,
+            Ok(Err(e)) => {
+                state.nat_table.remove_if_flow_id(&key, flow.flow_id);
+                return Err(e.into());
+            }
+        };
+
+        let qname = if first_len > 14 {
+            parse_dns_query_name(&first_buf[2..first_len])
+        } else {
+            None
+        };
+        let mut policy_rx = state.policy_tx.subscribe();
+        match tokio::time::timeout(
+            Duration::from_secs(4),
+            TcpStream::connect(("127.0.0.1", dns_port)),
+        )
+        .await
+        {
+            Ok(Ok(mut upstream)) => {
+                if !is_tcp_flow_still_authorized(&state, &flow) {
+                    state.nat_table.remove_if_flow_id(&key, flow.flow_id);
+                    return Ok(());
+                }
+                state.emit_dns_event_rate_limited(
+                    flow.pid,
+                    flow.process_name.clone(),
+                    flow.process_path.clone(),
+                    flow.root_process_name.clone(),
+                    "TCP",
+                    orig_dst_ip.to_string(),
+                    flow.orig_dst_port,
+                    qname,
+                    "DNS_PROXY",
+                    Some(flow.rule_name.clone()),
+                    None,
+                );
+                if first_len > 0 {
+                    upstream.write_all(&first_buf[..first_len]).await?;
+                }
+                let wait_revoked = async {
+                    while policy_rx.changed().await.is_ok() {
+                        if !is_tcp_flow_still_authorized(&state, &flow) {
+                            break;
+                        }
+                    }
+                };
+                tokio::select! {
+                    _ = tokio::io::copy_bidirectional(&mut client_stream, &mut upstream) => {}
+                    _ = wait_revoked => {
+                        debug!("Revoked active TCP DNS flow {} after policy/DNS update", flow.flow_id);
+                    }
+                }
+            }
+            Ok(Err(e)) => {
+                state.emit_dns_event_rate_limited(
+                    flow.pid,
+                    flow.process_name.clone(),
+                    flow.process_path.clone(),
+                    flow.root_process_name.clone(),
+                    "TCP",
+                    orig_dst_ip.to_string(),
+                    flow.orig_dst_port,
+                    qname,
+                    "PROXY_ERROR",
+                    Some(flow.rule_name.clone()),
+                    Some(e.to_string()),
+                );
+                state.nat_table.remove_if_flow_id(&key, flow.flow_id);
+                return Err(e.into());
+            }
+            Err(_) => {
+                state.nat_table.remove_if_flow_id(&key, flow.flow_id);
+                return Err(anyhow!("Timed out connecting to mihomo DNS loopback port {dns_port}"));
+            }
+        }
+
+        let nat_ref = Arc::clone(&state.nat_table);
+        let flow_id = flow.flow_id;
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            nat_ref.remove_if_flow_id(&key, flow_id);
+        });
+        return Ok(());
+    }
+
     let proxy: ProxyServerConfig = {
         let cfg = state.config.read().unwrap();
         state
@@ -1666,6 +2510,29 @@ async fn handle_relayed_tcp(
                 sniffed_domain = sniff_domain(&first_buf[..first_len]);
             }
         }
+    }
+
+    if sniffed_domain.is_none()
+        && is_fake_ip_v4(orig_dst_ip)
+        && flow.proxy_id != BUILTIN_MIHOMO_PROXY_ID
+    {
+        let err_msg =
+            "Fake-IP (198.18.x.x) requires Built-in Core or Redir-Host mode for non-TLS traffic";
+        state.emit_event(
+            flow.pid,
+            flow.process_name.clone(),
+            flow.process_path.clone(),
+            flow.root_process_name.clone(),
+            "TCP",
+            orig_dst_ip.to_string(),
+            flow.orig_dst_port,
+            None,
+            "PROXY_ERROR",
+            Some(flow.rule_name.clone()),
+            Some(err_msg.to_string()),
+        );
+        state.nat_table.remove_if_flow_id(&key, flow.flow_id);
+        return Err(anyhow!(err_msg));
     }
 
     let target = match &sniffed_domain {
@@ -1743,6 +2610,36 @@ fn is_tcp_flow_still_authorized(state: &SharedInterceptorState, flow: &NatFlowEn
     let cfg = state.config.read().unwrap().clone();
     if !cfg.engine_enabled {
         return false;
+    }
+    if flow.direct_dns_port.is_some() {
+        let is_blocked_now = state
+            .process_tree
+            .resolve_pid(flow.pid)
+            .map(|r| matches!(r.rule.action, RuleAction::Block))
+            .unwrap_or(false);
+        if is_blocked_now {
+            return false;
+        }
+        let dns = state.dns_state.read().unwrap().clone();
+        return dns.scope != DnsProxyScope::Off
+            && dns.mihomo_healthy
+            && dns.dns_port == flow.direct_dns_port
+            && (!flow.rule_id.is_nil() || dns.scope == DnsProxyScope::SystemTransparent);
+    }
+    if flow.is_fake_ip_fallback {
+        let is_blocked_now = state
+            .process_tree
+            .resolve_pid(flow.pid)
+            .map(|r| matches!(r.rule.action, RuleAction::Block))
+            .unwrap_or(false);
+        if is_blocked_now {
+            return false;
+        }
+        let dns = state.dns_state.read().unwrap().clone();
+        return dns.scope != DnsProxyScope::Off
+            && dns.enhanced_mode == DnsEnhancedMode::FakeIp
+            && dns.mihomo_healthy
+            && state.resolve_proxy(BUILTIN_MIHOMO_PROXY_ID, &cfg).is_some();
     }
     if let Some(resolved) = state.process_tree.resolve_pid(flow.pid) {
         match resolved.rule.action {
@@ -1879,5 +2776,55 @@ mod tests {
             parse_ipv6_transport(&chain_pkt),
             Ipv6ParseOutcome::MalformedOrExcessive
         );
+    }
+
+    #[test]
+    fn dns_query_name_and_fake_ip_helpers() {
+        assert!(is_fake_ip_v4(Ipv4Addr::new(198, 18, 0, 1)));
+        assert!(is_fake_ip_v4(Ipv4Addr::new(198, 18, 255, 254)));
+        assert!(!is_fake_ip_v4(Ipv4Addr::new(198, 19, 0, 1)));
+        assert!(!is_fake_ip_v4(Ipv4Addr::new(8, 8, 8, 8)));
+
+        let mut query = vec![
+            0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        query.push(3);
+        query.extend_from_slice(b"API");
+        query.push(6);
+        query.extend_from_slice(b"GitHub");
+        query.push(3);
+        query.extend_from_slice(b"com");
+        query.push(0);
+        query.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]);
+        assert_eq!(
+            parse_dns_query_name(&query).as_deref(),
+            Some("api.github.com")
+        );
+
+        // Short / malformed / compressed pointer packets must safely return None
+        assert_eq!(parse_dns_query_name(&query[..8]), None);
+        let compressed = vec![
+            0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x0C,
+        ];
+        assert_eq!(parse_dns_query_name(&compressed), None);
+
+        // UDP DNS reply validation against loopback source port spoofing & QR=0 injection
+        let mut reply = query.clone();
+        reply[2] |= 0x80; // QR = 1 (response)
+        assert!(is_valid_dns_udp_reply(
+            &reply,
+            SocketAddr::from(([127, 0, 0, 1], 19053)),
+            19053
+        ));
+        assert!(!is_valid_dns_udp_reply(
+            &query, // QR = 0 (not a response)
+            SocketAddr::from(([127, 0, 0, 1], 19053)),
+            19053
+        ));
+        assert!(!is_valid_dns_udp_reply(
+            &reply,
+            SocketAddr::from(([127, 0, 0, 1], 49999)), // wrong local port
+            19053
+        ));
     }
 }

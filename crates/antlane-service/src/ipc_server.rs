@@ -322,6 +322,12 @@ impl RequestHandler for AntlaneEngine {
                         },
                     }
                 }
+                IpcRequest::FlushDnsCache => match self.flush_dns_cache() {
+                    Ok(()) => IpcResponse::Ok,
+                    Err(e) => IpcResponse::Error {
+                        message: e.to_string(),
+                    },
+                },
             }
         })
     }

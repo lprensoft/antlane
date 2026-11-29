@@ -322,6 +322,45 @@ export function DashboardPage({
             </div>
             <div
               className="dash-kv-row is-clickable"
+              onClick={() => onNavigate("settings")}
+            >
+              <span className="dash-kv-key">{t("dash.dnsGuardLabel")}</span>
+              {(() => {
+                const dnsCfg = mihomoCfg?.dns;
+                const active = Boolean(mihomo?.running && dnsCfg && dnsCfg.scope !== "off");
+                if (!status) {
+                  return <span className="badge neutral">-</span>;
+                }
+                if (!dnsCfg || dnsCfg.scope === "off") {
+                  return <span className="badge neutral">{t("dash.dnsOff")}</span>;
+                }
+                const scopeLabel =
+                  dnsCfg.scope === "system_transparent"
+                    ? t("dash.dnsSystem")
+                    : t("dash.dnsControlled");
+                const modeLabel =
+                  dnsCfg.enhanced_mode === "fake_ip"
+                    ? t("dash.dnsFakeIp")
+                    : t("dash.dnsRedirHost");
+                const portSuffix = mihomo?.internal_dns_port
+                  ? ` :${mihomo.internal_dns_port}`
+                  : "";
+                return (
+                  <span
+                    className={`badge ${active ? "ok" : "warn"} mono`}
+                    title={
+                      mihomo?.internal_dns_port
+                        ? `127.0.0.1:${mihomo.internal_dns_port}`
+                        : undefined
+                    }
+                  >
+                    {`${scopeLabel} · ${modeLabel}${portSuffix}`}
+                  </span>
+                );
+              })()}
+            </div>
+            <div
+              className="dash-kv-row is-clickable"
               onClick={() => onNavigate("profiles")}
             >
               <span className="dash-kv-key">{t("dash.activeProfileLabel")}</span>

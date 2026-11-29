@@ -42,10 +42,13 @@ import {
   type AppRule,
   type BackendStartupStatus,
   type ConnectionEvent,
+  type DnsEnhancedMode,
+  type DnsProxyScope,
   type EngineStatus,
   type Locale,
   type MatchMode,
   type MihomoConfig,
+  type MihomoDnsConfig,
   type MihomoMode,
   type MihomoProfile,
   type MihomoProxiesSnapshot,
@@ -153,6 +156,26 @@ const KNOWN_DECISIONS = new Map<string, DecisionMeta>([
       tipKey: "conn.decisionTip.block",
       badgeClass: "block",
       noteTone: "danger",
+      filterGroup: "block",
+    },
+  ],
+  [
+    "dns_proxy",
+    {
+      labelKey: "conn.decision.dns_proxy",
+      tipKey: "conn.decisionTip.dns_proxy",
+      badgeClass: "dns_proxy",
+      noteTone: "warn",
+      filterGroup: "proxy",
+    },
+  ],
+  [
+    "dot_block",
+    {
+      labelKey: "conn.decision.dot_block",
+      tipKey: "conn.decisionTip.dot_block",
+      badgeClass: "dot_block",
+      noteTone: "warn",
       filterGroup: "block",
     },
   ],
@@ -358,6 +381,40 @@ export default function App() {
   const [ipv6Pending, setIpv6Pending] = useState(false);
   const [showMihomoLogs, setShowMihomoLogs] = useState(false);
   const [mihomoLogs, setMihomoLogs] = useState<string[]>([]);
+  const [showDnsAdvanced, setShowDnsAdvanced] = useState(false);
+  const [dnsFlushPending, setDnsFlushPending] = useState(false);
+  const [dnsActionNotice, setDnsActionNotice] = useState<string | null>(null);
+  const [dnsDefaultNsInput, setDnsDefaultNsInput] = useState("223.5.5.5\n119.29.29.29");
+  const [dnsNsInput, setDnsNsInput] = useState(
+    "https://doh.pub/dns-query\nhttps://dns.alidns.com/dns-query",
+  );
+  const [dnsFallbackInput, setDnsFallbackInput] = useState(
+    "https://1.1.1.1/dns-query\nhttps://dns.google/dns-query",
+  );
+  const [dnsFakeIpFilterInput, setDnsFakeIpFilterInput] = useState(
+    [
+      "*.lan",
+      "*.local",
+      "*.localhost",
+      "*.home.arpa",
+      "localhost.ptlogin2.qq.com",
+      "dns.msftncsi.com",
+      "www.msftncsi.com",
+      "www.msftconnecttest.com",
+      "time.*.com",
+      "time.*.gov",
+      "time.*.edu.cn",
+      "time.*.apple.com",
+      "time1.*.com",
+      "ntp.*.com",
+      "stun.*.*",
+      "stun.*.*.*",
+      "+.stun.*.*",
+      "+.stun.*.*.*",
+      "*.mcdn.bilivideo.cn",
+      "WORKGROUP",
+    ].join("\n"),
+  );
   const [mihomoProfiles, setMihomoProfiles] = useState<MihomoProfile[]>([]);
   const [activeProfileId, setActiveProfileId] = useState<string | null>(null);
   const [mihomoProxiesSnap, setMihomoProxiesSnap] =
@@ -895,6 +952,53 @@ export default function App() {
     }
   };
 
+  const DEFAULT_MIHOMO_DNS_CONFIG: MihomoDnsConfig = {
+    scope: "off",
+    enhanced_mode: "redir_host",
+    block_dot_853: true,
+    default_nameservers: ["223.5.5.5", "119.29.29.29"],
+    nameservers: [
+      "https://doh.pub/dns-query",
+      "https://dns.alidns.com/dns-query",
+    ],
+    fallback: ["https://1.1.1.1/dns-query", "https://dns.google/dns-query"],
+    fake_ip_filter: [
+      "*.lan",
+      "*.local",
+      "*.localhost",
+      "*.home.arpa",
+      "localhost.ptlogin2.qq.com",
+      "dns.msftncsi.com",
+      "www.msftncsi.com",
+      "www.msftconnecttest.com",
+      "time.*.com",
+      "time.*.gov",
+      "time.*.edu.cn",
+      "time.*.apple.com",
+      "time1.*.com",
+      "ntp.*.com",
+      "stun.*.*",
+      "stun.*.*.*",
+      "+.stun.*.*",
+      "+.stun.*.*.*",
+      "*.mcdn.bilivideo.cn",
+      "WORKGROUP",
+    ],
+  };
+
+  const currentDnsConfig = (): MihomoDnsConfig =>
+    status?.mihomo?.config.dns ?? DEFAULT_MIHOMO_DNS_CONFIG;
+
+  useEffect(() => {
+    if (showDnsAdvanced) return;
+    const d = status?.mihomo?.config.dns;
+    if (!d) return;
+    setDnsDefaultNsInput(d.default_nameservers.join("\n"));
+    setDnsNsInput(d.nameservers.join("\n"));
+    setDnsFallbackInput(d.fallback.join("\n"));
+    setDnsFakeIpFilterInput(d.fake_ip_filter.join("\n"));
+  }, [status?.mihomo?.config.dns, showDnsAdvanced]);
+
   const currentMihomoConfig = (): MihomoConfig =>
     status?.mihomo?.config ?? {
       enabled: false,
@@ -907,10 +1011,57 @@ export default function App() {
       active_profile_name: null,
       delay_test_url: "https://www.gstatic.com/generate_204",
       delay_test_timeout_ms: 5000,
+      dns: DEFAULT_MIHOMO_DNS_CONFIG,
     };
 
-  const saveMihomoConfigPatch = async (patch: Partial<MihomoConfig>) => {
-    if (mihomoPending) return;
+  const saveDnsConfigPatch = async (patch: Partial<MihomoDnsConfig>) => {
+    setDnsActionNotice(null);
+    await saveMihomoConfigPatch({
+      dns: {
+        ...currentDnsConfig(),
+        ...patch,
+      },
+    });
+  };
+
+  const handleSaveDnsLists = async () => {
+    const parseLines = (text: string): string[] =>
+      text
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => line.length > 0);
+    setDnsActionNotice(null);
+    const ok = await saveMihomoConfigPatch({
+      dns: {
+        ...currentDnsConfig(),
+        default_nameservers: parseLines(dnsDefaultNsInput),
+        nameservers: parseLines(dnsNsInput),
+        fallback: parseLines(dnsFallbackInput),
+        fake_ip_filter: parseLines(dnsFakeIpFilterInput),
+      },
+    });
+    if (ok) {
+      setDnsActionNotice(t("settings.dnsSaveSuccess"));
+    }
+  };
+
+  const handleFlushDnsCache = async () => {
+    if (dnsFlushPending) return;
+    setErrorMsg(null);
+    setDnsActionNotice(null);
+    setDnsFlushPending(true);
+    try {
+      await api.flushDnsCache();
+      setDnsActionNotice(t("settings.dnsFlushSuccess"));
+    } catch (e) {
+      setErrorMsg(String(e));
+    } finally {
+      setDnsFlushPending(false);
+    }
+  };
+
+  const saveMihomoConfigPatch = async (patch: Partial<MihomoConfig>): Promise<boolean> => {
+    if (mihomoPending) return false;
     setErrorMsg(null);
     setMihomoPending(true);
     try {
@@ -919,8 +1070,10 @@ export default function App() {
         ...patch,
       });
       await refreshStatus(true);
+      return true;
     } catch (e) {
       setErrorMsg(String(e));
+      return false;
     } finally {
       setMihomoPending(false);
     }
@@ -2251,7 +2404,9 @@ export default function App() {
                   serviceOffline={serviceOffline}
                   t={t}
                   onRefreshSnapshot={refreshMihomoProxies}
-                  onEnableMihomo={saveMihomoConfigPatch}
+                  onEnableMihomo={async (patch) => {
+                    await saveMihomoConfigPatch(patch);
+                  }}
                   onSetMode={handleSetMihomoMode}
                   onGoProfiles={() => setPage("profiles")}
                   onError={setErrorMsg}
@@ -3237,6 +3392,216 @@ export default function App() {
                     {mihomoLogs.length === 0
                       ? t("settings.mihomoLogsEmpty")
                       : mihomoLogs.join("\n")}
+                  </div>
+                )}
+              </SettingGroup>
+
+              <SettingGroup title={t("settings.dnsGroup")}>
+                {status?.mihomo && !status.mihomo.config.enabled && (
+                  <div className="hint-line" style={{ padding: "8px 16px 0" }}>
+                    <InfoIcon width={14} height={14} />
+                    <span>{t("settings.dnsNeedMihomoHint")}</span>
+                  </div>
+                )}
+                {dnsActionNotice && (
+                  <div
+                    className="hint-line"
+                    style={{ padding: "8px 16px 0", color: "var(--accent)" }}
+                  >
+                    <CheckCircleIcon width={14} height={14} />
+                    <span>{dnsActionNotice}</span>
+                  </div>
+                )}
+                <SettingRow
+                  icon={<GlobeIcon />}
+                  iconTone={
+                    (status?.mihomo?.config.dns?.scope ?? "off") !== "off"
+                      ? "accent"
+                      : "neutral"
+                  }
+                  title={t("settings.dnsScopeTitle")}
+                  description={t("settings.dnsScopeDesc")}
+                  control={
+                    <div className="seg-control">
+                      {(
+                        [
+                          ["off", t("settings.dnsScopeOff")],
+                          ["controlled_apps", t("settings.dnsScopeControlled")],
+                          ["system_transparent", t("settings.dnsScopeSystem")],
+                        ] as [DnsProxyScope, string][]
+                      ).map(([val, label]) => (
+                        <button
+                          key={val}
+                          type="button"
+                          className={`seg-btn ${
+                            (status?.mihomo?.config.dns?.scope ?? "off") === val
+                              ? "active"
+                              : ""
+                          }`}
+                          disabled={serviceOffline || !status || mihomoPending}
+                          onClick={() => void saveDnsConfigPatch({ scope: val })}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  }
+                />
+                <SettingRow
+                  icon={<CpuIcon />}
+                  iconTone={
+                    (status?.mihomo?.config.dns?.enhanced_mode ?? "redir_host") === "fake_ip"
+                      ? "accent"
+                      : "neutral"
+                  }
+                  title={t("settings.dnsModeTitle")}
+                  description={t("settings.dnsModeDesc")}
+                  control={
+                    <div className="seg-control">
+                      {(
+                        [
+                          ["redir_host", t("settings.dnsModeRedirHost")],
+                          ["fake_ip", t("settings.dnsModeFakeIp")],
+                        ] as [DnsEnhancedMode, string][]
+                      ).map(([val, label]) => (
+                        <button
+                          key={val}
+                          type="button"
+                          className={`seg-btn ${
+                            (status?.mihomo?.config.dns?.enhanced_mode ?? "redir_host") === val
+                              ? "active"
+                              : ""
+                          }`}
+                          disabled={serviceOffline || !status || mihomoPending}
+                          onClick={() => void saveDnsConfigPatch({ enhanced_mode: val })}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  }
+                />
+                <SettingRow
+                  icon={<ShieldIcon />}
+                  iconTone={
+                    (status?.mihomo?.config.dns?.block_dot_853 ?? true) ? "accent" : "neutral"
+                  }
+                  title={t("settings.dnsBlockDotTitle")}
+                  description={t("settings.dnsBlockDotDesc")}
+                  control={
+                    <ToggleSwitch
+                      checked={Boolean(status?.mihomo?.config.dns?.block_dot_853 ?? true)}
+                      disabled={serviceOffline || !status || mihomoPending}
+                      onChange={(next) => void saveDnsConfigPatch({ block_dot_853: next })}
+                      ariaLabel={t("settings.dnsBlockDotAria")}
+                    />
+                  }
+                />
+                <SettingRow
+                  icon={<RefreshIcon />}
+                  iconTone="neutral"
+                  title={t("settings.dnsFlushTitle")}
+                  description={t("settings.dnsFlushDesc")}
+                  control={
+                    <button
+                      type="button"
+                      className="btn is-sm"
+                      disabled={serviceOffline || dnsFlushPending}
+                      onClick={() => void handleFlushDnsCache()}
+                    >
+                      <RefreshIcon />
+                      <span>{t("settings.dnsFlushBtn")}</span>
+                    </button>
+                  }
+                />
+                <SettingRow
+                  icon={<EditIcon />}
+                  iconTone="neutral"
+                  title={t("settings.dnsAdvancedTitle")}
+                  description={t("settings.dnsAdvancedDesc")}
+                  control={
+                    <button
+                      type="button"
+                      className="btn is-sm"
+                      disabled={serviceOffline || !status}
+                      onClick={() => {
+                        const d = currentDnsConfig();
+                        if (!showDnsAdvanced) {
+                          setDnsDefaultNsInput(d.default_nameservers.join("\n"));
+                          setDnsNsInput(d.nameservers.join("\n"));
+                          setDnsFallbackInput(d.fallback.join("\n"));
+                          setDnsFakeIpFilterInput(d.fake_ip_filter.join("\n"));
+                        }
+                        setShowDnsAdvanced((v) => !v);
+                      }}
+                    >
+                      {showDnsAdvanced
+                        ? t("settings.dnsAdvancedHide")
+                        : t("settings.dnsAdvancedShow")}
+                    </button>
+                  }
+                />
+                {showDnsAdvanced && (
+                  <div className="dns-advanced-panel">
+                    <div className="dns-advanced-grid">
+                      <label className="dns-advanced-field">
+                        <span className="dns-advanced-label">
+                          {t("settings.dnsDefaultNsLabel")}
+                        </span>
+                        <textarea
+                          className="input mono dns-advanced-textarea"
+                          value={dnsDefaultNsInput}
+                          disabled={serviceOffline || mihomoPending}
+                          onChange={(e) => setDnsDefaultNsInput(e.target.value)}
+                        />
+                      </label>
+                      <label className="dns-advanced-field">
+                        <span className="dns-advanced-label">{t("settings.dnsNsLabel")}</span>
+                        <textarea
+                          className="input mono dns-advanced-textarea"
+                          value={dnsNsInput}
+                          disabled={serviceOffline || mihomoPending}
+                          onChange={(e) => setDnsNsInput(e.target.value)}
+                        />
+                      </label>
+                      <label className="dns-advanced-field">
+                        <span className="dns-advanced-label">
+                          {t("settings.dnsFallbackLabel")}
+                        </span>
+                        <textarea
+                          className="input mono dns-advanced-textarea"
+                          value={dnsFallbackInput}
+                          disabled={serviceOffline || mihomoPending}
+                          onChange={(e) => setDnsFallbackInput(e.target.value)}
+                        />
+                      </label>
+                      <label className="dns-advanced-field">
+                        <span className="dns-advanced-label">
+                          {t("settings.dnsFakeIpFilterLabel")}
+                        </span>
+                        <textarea
+                          className="input mono dns-advanced-textarea"
+                          value={dnsFakeIpFilterInput}
+                          disabled={serviceOffline || mihomoPending}
+                          onChange={(e) => setDnsFakeIpFilterInput(e.target.value)}
+                        />
+                      </label>
+                    </div>
+                    <div className="dns-advanced-actions">
+                      <span className="muted mono">
+                        {status?.mihomo?.internal_dns_port
+                          ? `127.0.0.1:${status.mihomo.internal_dns_port}`
+                          : "198.18.0.1/16"}
+                      </span>
+                      <button
+                        type="button"
+                        className="btn btn-primary is-sm"
+                        disabled={serviceOffline || mihomoPending}
+                        onClick={() => void handleSaveDnsLists()}
+                      >
+                        {t("settings.dnsSaveUpstreamsBtn")}
+                      </button>
+                    </div>
                   </div>
                 )}
               </SettingGroup>

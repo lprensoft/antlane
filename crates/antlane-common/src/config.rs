@@ -28,6 +28,98 @@ pub enum MixedDefaultPolicy {
     Proxy,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DnsProxyScope {
+    #[default]
+    Off,
+    ControlledApps,
+    SystemTransparent,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DnsEnhancedMode {
+    #[default]
+    RedirHost,
+    FakeIp,
+}
+
+pub fn default_dns_default_nameservers() -> Vec<String> {
+    vec!["223.5.5.5".to_string(), "119.29.29.29".to_string()]
+}
+
+pub fn default_dns_nameservers() -> Vec<String> {
+    vec![
+        "https://doh.pub/dns-query".to_string(),
+        "https://dns.alidns.com/dns-query".to_string(),
+    ]
+}
+
+pub fn default_dns_fallback() -> Vec<String> {
+    vec![
+        "https://1.1.1.1/dns-query".to_string(),
+        "https://dns.google/dns-query".to_string(),
+    ]
+}
+
+pub fn default_dns_fake_ip_filter() -> Vec<String> {
+    vec![
+        "*.lan".to_string(),
+        "*.local".to_string(),
+        "*.localhost".to_string(),
+        "*.home.arpa".to_string(),
+        "localhost.ptlogin2.qq.com".to_string(),
+        "dns.msftncsi.com".to_string(),
+        "www.msftncsi.com".to_string(),
+        "www.msftconnecttest.com".to_string(),
+        "time.*.com".to_string(),
+        "time.*.gov".to_string(),
+        "time.*.edu.cn".to_string(),
+        "time.*.apple.com".to_string(),
+        "time1.*.com".to_string(),
+        "ntp.*.com".to_string(),
+        "stun.*.*".to_string(),
+        "stun.*.*.*".to_string(),
+        "+.stun.*.*".to_string(),
+        "+.stun.*.*.*".to_string(),
+        "*.mcdn.bilivideo.cn".to_string(),
+        "WORKGROUP".to_string(),
+    ]
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MihomoDnsConfig {
+    #[serde(default)]
+    pub scope: DnsProxyScope,
+    #[serde(default)]
+    pub enhanced_mode: DnsEnhancedMode,
+    #[serde(default = "default_true")]
+    pub block_dot_853: bool,
+    #[serde(default = "default_dns_default_nameservers")]
+    pub default_nameservers: Vec<String>,
+    #[serde(default = "default_dns_nameservers")]
+    pub nameservers: Vec<String>,
+    #[serde(default = "default_dns_fallback")]
+    pub fallback: Vec<String>,
+    #[serde(default = "default_dns_fake_ip_filter")]
+    pub fake_ip_filter: Vec<String>,
+}
+
+impl Default for MihomoDnsConfig {
+    fn default() -> Self {
+        Self {
+            scope: DnsProxyScope::Off,
+            enhanced_mode: DnsEnhancedMode::RedirHost,
+            block_dot_853: true,
+            default_nameservers: default_dns_default_nameservers(),
+            nameservers: default_dns_nameservers(),
+            fallback: default_dns_fallback(),
+            fake_ip_filter: default_dns_fake_ip_filter(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProfileSourceType {
@@ -92,6 +184,8 @@ pub struct MihomoConfig {
     pub delay_test_url: String,
     #[serde(default = "default_delay_test_timeout_ms")]
     pub delay_test_timeout_ms: u32,
+    #[serde(default)]
+    pub dns: MihomoDnsConfig,
 }
 
 impl Default for MihomoConfig {
@@ -107,6 +201,7 @@ impl Default for MihomoConfig {
             active_profile_name: None,
             delay_test_url: default_delay_test_url(),
             delay_test_timeout_ms: default_delay_test_timeout_ms(),
+            dns: MihomoDnsConfig::default(),
         }
     }
 }

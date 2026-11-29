@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 > **Format Convention / 格式约定**：严格遵循 Keep a Changelog 1.1.0 规范与项目约定（见 `AGENTS.md`）。每个版本章节（`## [version] - YYYY-MM-DD`）均采用「中文在上（`### 中文说明`）、英文在下（`### English`）」的独立分栏排版，避免行内中英混编；版本内仅按顺序使用标准分类 `新增 / 变更 / 弃用 / 移除 / 修复 / 安全`（对应 `Added / Changed / Deprecated / Removed / Fixed / Security`），且禁止使用 `## [` 级标题，以便 GitHub Release 工作流自动提取完整双语发布说明。
 
+## [Unreleased]
+
+### 中文说明
+
+#### 新增
+
+- **内置透明 DNS 代理与防泄漏（Redir-Host / Fake-IP）**：在不修改 Windows 网卡 DNS 注册表的前提下，通过 WinDivert `NETWORK` 层透明接管受控应用或全局系统的 UDP/TCP 53 端口 DNS 查询并转发至内置 `mihomo` 独立回环 DNS 监听端口，支持 `Redir-Host` 与 `Fake-IP (198.18.0.0/16)` 双模式、`Fake-IP` 未匹配进程兜底透明分流、基于 PID 的防死锁自我豁免，以及 IPv6 53 端口兜底拦截。
+- **DoT (TCP/853) 直连阻断与系统 DNS 缓存刷新**：新增 TCP/853 DNS-over-TLS 阻断开关，并支持通过 `DnsFlushResolverCache` 手动或在切换 DNS 模式、关闭服务时自动清理 Windows DNS 缓存；连接日志新增「DNS 代理」与「DoT 阻断」标识，设置页与仪表盘同步提供配置及状态展示。
+
+---
+
+### English
+
+#### Added
+
+- **Transparent DNS Proxy & Leak Guard (Redir-Host / Fake-IP)**: Captures UDP/TCP port 53 DNS queries for controlled apps or system-wide via WinDivert without modifying Windows adapter registry DNS settings, forwarding queries into `mihomo`'s managed loopback DNS listener with O(1) self/core deadlock exemption, IPv6 port 53 fallback blocking, `Redir-Host` and `Fake-IP (198.18.0.0/16)` modes, and safety fallback routing for unmatched apps hitting `198.18.0.0/16`.
+- **DoT (TCP/853) Blocking & Windows DNS Cache Flush**: Added DNS-over-TLS port 853 blocking, manual and automatic Windows `DnsFlushResolverCache` clearing on DNS transitions or service shutdown, `DNS Proxy` / `DoT Blocked` Connection Log badges, Dashboard DNS badge, and Settings DNS/Upstream/Fake-IP filter controls.
+
 ## [0.2.0-alpha.1] - 2026-11-29
 
 ### 中文说明

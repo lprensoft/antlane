@@ -103,5 +103,6 @@ export const api = {
   downloadAndInstallUpdate: (tag: string) =>
     invoke<void>("download_and_install_update", { tag }),
   repairBundledMihomo: () => invoke<void>("repair_bundled_mihomo"),
+  flushDnsCache: () => invoke<void>("flush_dns_cache"),
   takeLastUpdateError: () => invoke<string | null>("take_last_update_error"),
 };

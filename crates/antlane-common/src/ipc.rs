@@ -129,6 +129,8 @@ pub struct MihomoStatus {
     #[serde(default)]
     pub profiles_count: usize,
     pub internal_socks_port: Option<u16>,
+    #[serde(default)]
+    pub internal_dns_port: Option<u16>,
     pub controller_port: Option<u16>,
     pub mixed_port: Option<u16>,
     pub last_error: Option<String>,
@@ -212,6 +214,7 @@ pub enum IpcRequest {
         timeout_ms: Option<u32>,
     },
     SetBlockIpv6OnProxy { enabled: bool },
+    FlushDnsCache,
     Shutdown,
     Ping,
 }
