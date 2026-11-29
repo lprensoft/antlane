@@ -6,7 +6,7 @@ import type {
   MihomoMode,
   MihomoProfile,
   MihomoProxiesSnapshot,
-  MixedDefaultPolicy,
+  MihomoProxyGroup,
 } from "../types";
 import {
   ActivityIcon,
@@ -91,6 +91,56 @@ export function countRealMihomoNodes(snapshot: MihomoProxiesSnapshot | null): nu
     if (BUILTIN_VIRTUAL_TYPES.has(n.proxy_type.toLowerCase())) return false;
     return true;
   }).length;
+}
+
+function resolveActiveNodeName(
+  snapshot: MihomoProxiesSnapshot | null,
+  mode: MihomoMode,
+  t: (key: TranslationKey, params?: Record<string, string | number>) => string,
+): string | null {
+  if (mode === "direct") {
+    return t("mihomo.modeDirectShort");
+  }
+  if (!snapshot) {
+    return null;
+  }
+
+  const groupsByName = new Map<string, MihomoProxyGroup>();
+  for (const g of snapshot.groups) {
+    groupsByName.set(g.name, g);
+  }
+
+  let entryGroup: MihomoProxyGroup | undefined;
+  if (mode === "global") {
+    entryGroup = snapshot.groups.find((g) => g.name.toUpperCase() === "GLOBAL");
+  } else {
+    const visibleGroups = snapshot.groups.filter(
+      (g) => !g.hidden && g.name.toUpperCase() !== "GLOBAL",
+    );
+    entryGroup =
+      visibleGroups.find((g) => {
+        const gt = g.group_type.toLowerCase();
+        return gt === "selector" || gt === "select";
+      }) ?? visibleGroups[0];
+  }
+
+  let current = entryGroup?.now?.trim() ?? "";
+  if (!current) {
+    return null;
+  }
+
+  const visited = new Set<string>();
+  for (let hop = 0; hop < 8; hop += 1) {
+    if (visited.has(current)) break;
+    visited.add(current);
+    const nextRaw =
+      groupsByName.get(current)?.now ?? snapshot.nodes[current]?.now ?? "";
+    const next = nextRaw.trim();
+    if (!next || next === current) break;
+    current = next;
+  }
+
+  return current || null;
 }
 
 function formatUptime(
@@ -186,8 +236,17 @@ export function DashboardPage({
   const mihomoCfg = mihomo?.config;
   const mixedEnabled = Boolean(mihomoCfg?.mixed_port_enabled);
   const mixedPort = mihomoCfg?.mixed_port ?? 7897;
-  const mixedPolicy: MixedDefaultPolicy = mihomoCfg?.mixed_default_policy ?? "rule";
   const mihomoMode: MihomoMode = mihomoCfg?.mode ?? "rule";
+  const activeProfileName = mihomo?.active_profile_name ?? null;
+  const activeNodeName =
+    !serviceOffline && mihomo?.running && activeProfileName
+      ? resolveActiveNodeName(proxiesSnapshot, mihomoMode, t)
+      : null;
+  const activeProfileTitle = activeProfileName
+    ? activeNodeName
+      ? `${activeProfileName} · ${activeNodeName}`
+      : activeProfileName
+    : undefined;
 
   const rulesCount = status?.config.rules.length ?? 0;
   const externalProxyCount = status?.config.proxies.length ?? 0;
@@ -317,68 +376,84 @@ export function DashboardPage({
             </div>
           </div>
 
-          <div className="dash-pill-row">
-            <span className="dash-pill-label">{t("dash.coreModeLabel")}</span>
-            <SegmentedControl<MihomoMode>
-              size="sm"
-              tone="accent"
-              value={mihomoMode}
-              disabled={serviceOffline || !mihomoCfg || mihomoPending}
-              ariaLabel={t("settings.mihomoModeAria")}
-              onChange={onSetMihomoMode}
-              options={[
-                { value: "rule", label: t("mihomo.modeRuleShort") },
-                { value: "global", label: t("mihomo.modeGlobalShort") },
-                { value: "direct", label: t("mihomo.modeDirectShort") },
-              ]}
-            />
-          </div>
+          <div className="dash-kv-list">
+            <div className="dash-pill-row">
+              <span className="dash-pill-label">{t("dash.coreModeLabel")}</span>
+              <SegmentedControl<MihomoMode>
+                size="sm"
+                tone="accent"
+                value={mihomoMode}
+                disabled={serviceOffline || !mihomoCfg || mihomoPending}
+                ariaLabel={t("settings.mihomoModeAria")}
+                onChange={onSetMihomoMode}
+                options={[
+                  { value: "rule", label: t("mihomo.modeRuleShort") },
+                  { value: "global", label: t("mihomo.modeGlobalShort") },
+                  { value: "direct", label: t("mihomo.modeDirectShort") },
+                ]}
+              />
+            </div>
 
-          <div
-            className={`dash-pill-row ${!mixedEnabled ? "is-muted" : ""}`}
-            title={
-              mixedEnabled && mihomoMode !== "rule"
-                ? t("dash.mixedRuleOnlyHint")
-                : undefined
-            }
-          >
-            <span className="dash-pill-label">{t("dash.mixedDefaultLabel")}</span>
-            <SegmentedControl<MixedDefaultPolicy>
-              size="sm"
-              tone="accent"
-              value={mixedPolicy}
-              disabled={
-                serviceOffline || !mihomoCfg || mihomoPending || !mixedEnabled
-              }
-              ariaLabel={t("dash.mixedDefaultLabel")}
-              onChange={(val) => onSaveMihomoPatch({ mixed_default_policy: val })}
-              options={[
-                { value: "direct", label: t("dash.policyDirect") },
-                { value: "proxy", label: t("dash.policyProxy") },
-                { value: "rule", label: t("mihomo.modeRuleShort") },
-              ]}
-            />
-          </div>
+            <div
+              className="dash-pill-row is-clickable"
+              role="button"
+              tabIndex={0}
+              title={activeProfileTitle}
+              onClick={() => onNavigate("profiles")}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  onNavigate("profiles");
+                }
+              }}
+            >
+              <span className="dash-pill-label">
+                {t("dash.activeProfileLabel")}
+              </span>
+              <span className="dash-profile-summary">
+                {activeProfileName ? (
+                  <>
+                    <span className="dash-profile-name">
+                      {activeProfileName}
+                    </span>
+                    {activeNodeName && (
+                      <>
+                        <span className="dash-profile-sep" aria-hidden="true">
+                          ·
+                        </span>
+                        <span
+                          className={`dash-profile-node ${
+                            mihomoMode === "direct" ? "is-direct" : ""
+                          }`}
+                        >
+                          {activeNodeName}
+                        </span>
+                      </>
+                    )}
+                  </>
+                ) : (
+                  <span className="dash-profile-empty">
+                    {t("dash.noProfileShort")}
+                  </span>
+                )}
+              </span>
+            </div>
 
-          <div
-            className="dash-pill-row"
-            title={
-              mixedEnabled && mihomoMode !== "rule"
-                ? t("dash.mixedRuleOnlyHint")
-                : mixedHintText
-            }
-          >
-            <span className="dash-pill-label">
-              {t("dash.mixedPortSwitchLabel", { port: mixedPort })}
-            </span>
-            <ToggleSwitch
-              size="sm"
-              checked={mixedEnabled}
-              disabled={serviceOffline || !mihomoCfg || mihomoPending}
-              onChange={(next) => onSaveMihomoPatch({ mixed_port_enabled: next })}
-              ariaLabel={t("settings.mihomoMixedAria")}
-              title={mixedHintText}
-            />
+            <div className="dash-pill-row" title={mixedHintText}>
+              <span className="dash-pill-label">
+                {t("dash.mixedPortSwitchLabel", { port: mixedPort })}
+              </span>
+              <ToggleSwitch
+                size="sm"
+                checked={mixedEnabled}
+                disabled={serviceOffline || !mihomoCfg || mihomoPending}
+                onChange={(next) =>
+                  onSaveMihomoPatch({ mixed_port_enabled: next })
+                }
+                ariaLabel={t("settings.mihomoMixedAria")}
+                title={mixedHintText}
+              />
+            </div>
           </div>
         </div>
 
@@ -476,18 +551,6 @@ export function DashboardPage({
                   </Badge>
                 );
               })()}
-            </div>
-            <div
-              className="dash-kv-row is-clickable"
-              onClick={() => onNavigate("profiles")}
-            >
-              <span className="dash-kv-key">{t("dash.activeProfileLabel")}</span>
-              <span
-                className="dash-kv-val"
-                title={mihomo?.active_profile_name ?? undefined}
-              >
-                {mihomo?.active_profile_name ?? t("dash.noProfileShort")}
-              </span>
             </div>
           </div>
         </div>

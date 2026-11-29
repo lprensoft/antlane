@@ -448,11 +448,6 @@ const zhCN = {
   "dash.startBtn": "启动",
   "dash.generalTitle": "路由与入口",
   "dash.coreModeLabel": "内核模式",
-  "dash.mixedDefaultLabel": "Mixed 默认",
-  "dash.mixedRuleOnlyHint": "Mixed 默认策略仅在规则模式下生效",
-  "dash.defaultLabel": "默认",
-  "dash.policyDirect": "直连",
-  "dash.policyProxy": "代理",
   "dash.mixedOffHint": "Mixed 端口未开启（127.0.0.1:{port}）",
   "dash.mixedPortSwitchLabel": "Mixed 端口（{port}）",
   "dash.mixedPendingHint": "已配置 :{port}（需启用内置内核生效）",
@@ -610,7 +605,7 @@ const zhCN = {
   "logs.emptyMihomo": "暂无内置内核输出日志。",
   "logs.emptyFiltered": "没有匹配当前筛选条件的日志条目。",
   "logs.footerHint": "日志采用本地滚动存储；复制或导出时自动对密码、Token 与本地用户名脱敏。",
-  "logs.jumpToLatest": "回到底部",
+  "logs.jumpToLatest": "回到顶部",
 } as const;
 
 export type TranslationKey = keyof typeof zhCN;
@@ -1020,11 +1015,6 @@ const zhTW: Record<TranslationKey, string> = {
   "dash.startBtn": "啟動",
   "dash.generalTitle": "路由與入口",
   "dash.coreModeLabel": "核心模式",
-  "dash.mixedDefaultLabel": "Mixed 預設",
-  "dash.mixedRuleOnlyHint": "Mixed 預設策略僅於規則模式生效",
-  "dash.defaultLabel": "預設",
-  "dash.policyDirect": "直連",
-  "dash.policyProxy": "代理",
   "dash.mixedOffHint": "Mixed 連接埠未開啟（127.0.0.1:{port}）",
   "dash.mixedPortSwitchLabel": "Mixed 連接埠（{port}）",
   "dash.mixedPendingHint": "已設定 :{port}（需啟用內建核心生效）",
@@ -1182,7 +1172,7 @@ const zhTW: Record<TranslationKey, string> = {
   "logs.emptyMihomo": "尚無內建核心輸出日誌。",
   "logs.emptyFiltered": "沒有符合目前篩選條件的日誌項目。",
   "logs.footerHint": "日誌採用本機滾動儲存；複製或匯出時自動對密碼、Token 與本機使用者名稱去識別化。",
-  "logs.jumpToLatest": "捲動至最新",
+  "logs.jumpToLatest": "回到頂部",
 };
 
 const en: Record<TranslationKey, string> = {
@@ -1590,11 +1580,6 @@ const en: Record<TranslationKey, string> = {
   "dash.startBtn": "Start",
   "dash.generalTitle": "Routing & Mixed Port",
   "dash.coreModeLabel": "Core Mode",
-  "dash.mixedDefaultLabel": "Mixed Default",
-  "dash.mixedRuleOnlyHint": "Mixed default applies in Rule mode only",
-  "dash.defaultLabel": "Default",
-  "dash.policyDirect": "Direct",
-  "dash.policyProxy": "Proxy",
   "dash.mixedOffHint": "Mixed port disabled (127.0.0.1:{port})",
   "dash.mixedPortSwitchLabel": "Mixed Port ({port})",
   "dash.mixedPendingHint": "Configured :{port} (enable built-in core to listen)",
@@ -1752,7 +1737,7 @@ const en: Record<TranslationKey, string> = {
   "logs.emptyMihomo": "No built-in core logs yet.",
   "logs.emptyFiltered": "No log entries match the current filter.",
   "logs.footerHint": "Logs use rolling local storage; passwords, tokens, and usernames are redacted on copy or export.",
-  "logs.jumpToLatest": "Jump to latest",
+  "logs.jumpToLatest": "Back to top",
 };
 
 const dictionaries: Record<Locale, Record<TranslationKey, string>> = {

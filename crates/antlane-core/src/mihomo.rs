@@ -10,7 +10,7 @@ use antlane_common::{
     default_dns_default_nameservers, default_dns_fake_ip_filter, default_dns_nameservers,
     DnsEnhancedMode, DnsProxyScope, GeoAssetInfo, MihomoConfig, MihomoDnsConfig, MihomoLogLevel,
     MihomoMode, MihomoProfile, MihomoProxiesSnapshot, MihomoProxyGroup, MihomoProxyNode,
-    MihomoRuleItem, MihomoStatus, MihomoTelemetry, MixedDefaultPolicy, ProfileSourceType,
+    MihomoRuleItem, MihomoStatus, MihomoTelemetry, ProfileSourceType,
     ProxyHealthStatus, ProxyProtocol, ProxyServerConfig, BUILTIN_MIHOMO_PROXY_ID,
 };
 use anyhow::{anyhow, bail, Context, Result};
@@ -604,59 +604,6 @@ fn sanitize_providers_section(root: &mut Mapping, section: &str) -> Result<()> {
     Ok(())
 }
 
-fn resolve_primary_proxy_target(root: &Mapping) -> String {
-    if let Some(Value::Sequence(groups)) = mapping_get_ci(root, "proxy-groups") {
-        // 1. Prefer the first `select` group other than GLOBAL
-        for item in groups {
-            if let Some(m) = item.as_mapping() {
-                let name = mapping_get_ci(m, "name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                let gtype = mapping_get_ci(m, "type")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .unwrap_or("");
-                if is_safe_rule_target(name)
-                    && !name.trim().is_empty()
-                    && !name.eq_ignore_ascii_case("GLOBAL")
-                    && gtype.eq_ignore_ascii_case("select")
-                {
-                    return name.to_string();
-                }
-            }
-        }
-        // 2. Fall back to the first named proxy group
-        for item in groups {
-            if let Some(m) = item.as_mapping() {
-                if let Some(name) = mapping_get_ci(m, "name")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| {
-                        is_safe_rule_target(s)
-                            && !s.trim().is_empty()
-                            && !s.eq_ignore_ascii_case("GLOBAL")
-                    })
-                {
-                    return name.to_string();
-                }
-            }
-        }
-    }
-    // 3. Fall back to the first named standalone proxy node
-    if let Some(Value::Sequence(proxies)) = mapping_get_ci(root, "proxies") {
-        for item in proxies {
-            if let Some(m) = item.as_mapping() {
-                if let Some(name) = mapping_get_ci(m, "name")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| is_safe_rule_target(s) && !s.trim().is_empty())
-                {
-                    return name.to_string();
-                }
-            }
-        }
-    }
-    "DIRECT".to_string()
-}
-
 fn prepend_rules(root: &mut Mapping, mut new_rules: Vec<String>) {
     if new_rules.is_empty() {
         return;
@@ -684,7 +631,7 @@ fn prepend_rules(root: &mut Mapping, mut new_rules: Vec<String>) {
 /// - Enforces `profile.store-selected: true` for sticky node selection across reloads
 /// - Spawns dedicated authenticated loopback SOCKS5 listeners (`IN-NAME,antlane-t-<hash>,<target>`)
 ///   per bound strategy group/node so both TCP and UDP honor per-app routing
-/// - Prepends `IN-NAME,antlane-mixed,...` when `mixed_default_policy` is Direct or Proxy
+/// - Exposes the `antlane-mixed` listener when enabled so it follows the core's active routing mode
 /// - Strips untrusted `dns.listen` or injects Antlane's loopback DNS listener (`dns.listen: 127.0.0.1:<port>`) when enabled, and enforces `dns.ipv6` aligned with `block_ipv6_on_proxy`
 /// - Synchronizes `mode`, `ipv6`, `external-controller`, and `secret`
 #[allow(clippy::too_many_arguments)]
@@ -1241,17 +1188,6 @@ fn build_runtime_yaml_inner(
         );
         mixed.insert(Value::String("udp".into()), Value::Bool(true));
         listeners.push(Value::Mapping(mixed));
-
-        match cfg.mixed_default_policy {
-            MixedDefaultPolicy::Rule => {}
-            MixedDefaultPolicy::Direct => {
-                prepended_rules.push("IN-NAME,antlane-mixed,DIRECT".into());
-            }
-            MixedDefaultPolicy::Proxy => {
-                let target = resolve_primary_proxy_target(root);
-                prepended_rules.push(format!("IN-NAME,antlane-mixed,{target}"));
-            }
-        }
     }
 
     for custom_rule in &cfg.custom_rules {
@@ -4703,7 +4639,7 @@ rules:
             mode: MihomoMode::Rule,
             mixed_port_enabled: true,
             mixed_port: 27897,
-            mixed_default_policy: MixedDefaultPolicy::Direct,
+            mixed_default_policy: antlane_common::MixedDefaultPolicy::Direct,
             active_profile_name: Some("schema-check.yaml".into()),
             ..MihomoConfig::default()
         };
@@ -4723,7 +4659,8 @@ rules:
             .await
             .expect("mihomo -t should accept Antlane generated runtime.yaml");
 
-        // Also validate MixedDefaultPolicy::Proxy with tunnels stripped + per-app IN-NAME listener against mihomo -t
+        // Also validate tunnels stripped + per-app IN-NAME listener against mihomo -t
+        // (legacy mixed_default_policy must not override antlane-mixed routing)
         let sample_profile = r#"
 tunnels:
   - tcp/udp,0.0.0.0:18888,1.1.1.1:53,DIRECT
@@ -4742,7 +4679,7 @@ rules:
   - MATCH,🚀 节点选择
 "#;
         let cfg_proxy = MihomoConfig {
-            mixed_default_policy: MixedDefaultPolicy::Proxy,
+            mixed_default_policy: antlane_common::MixedDefaultPolicy::Proxy,
             ..cfg
         };
         let bindings = vec![RuleTargetBinding {
@@ -4759,7 +4696,7 @@ rules:
             "schema-test-secret",
             &bindings,
         )
-        .expect("build_runtime_yaml_with_bindings proxy policy should succeed");
+        .expect("build_runtime_yaml_with_bindings should succeed");
         let parsed_proxy: Value = serde_yaml::from_str(&built_proxy.yaml).unwrap();
         assert!(mapping_get_ci(parsed_proxy.as_mapping().unwrap(), "tunnels").is_none());
         let expected_lname = mihomo_target_listener_name("香港 01");
@@ -4771,10 +4708,11 @@ rules:
             rules[0].as_str(),
             Some(format!("IN-NAME,{expected_lname},香港 01").as_str())
         );
-        assert_eq!(
-            rules[1].as_str(),
-            Some("IN-NAME,antlane-mixed,🚀 节点选择")
-        );
+        assert_eq!(rules[1].as_str(), Some("MATCH,🚀 节点选择"));
+        assert!(!rules.iter().any(|r| {
+            r.as_str()
+                .is_some_and(|s| s.starts_with("IN-NAME,antlane-mixed,"))
+        }));
         assert_eq!(
             parsed_proxy
                 .get("profile")
@@ -5092,7 +5030,7 @@ rules:
             mode: MihomoMode::Direct,
             mixed_port_enabled: true,
             mixed_port: 17897,
-            mixed_default_policy: MixedDefaultPolicy::Direct,
+            mixed_default_policy: antlane_common::MixedDefaultPolicy::Direct,
             active_profile_name: None,
             ..MihomoConfig::default()
         };
@@ -5277,7 +5215,7 @@ rules:
             enabled: true,
             mixed_port_enabled: true,
             mixed_port: 7897,
-            mixed_default_policy: MixedDefaultPolicy::Proxy,
+            mixed_default_policy: antlane_common::MixedDefaultPolicy::Proxy,
             ..MihomoConfig::default()
         };
 
@@ -5377,7 +5315,33 @@ rules:
         assert!(confined_path.starts_with("./providers/proxy-providers/"));
         assert!(!confined_path.contains(':'));
         let rules = parsed.get("rules").and_then(|v| v.as_sequence()).unwrap();
-        assert_eq!(rules[0].as_str(), Some("IN-NAME,antlane-mixed,SafeSelect"));
+        assert_eq!(rules[0].as_str(), Some("MATCH,DIRECT"));
+
+        let bad_comma_id = Uuid::new_v4();
+        let safe_select_id = Uuid::new_v4();
+        let built = build_runtime_yaml_with_bindings(
+            Some(valid_yaml),
+            &cfg,
+            true,
+            24000,
+            "p",
+            24001,
+            "s",
+            &[
+                RuleTargetBinding {
+                    rule_id: bad_comma_id,
+                    target: "Bad,Group".into(),
+                },
+                RuleTargetBinding {
+                    rule_id: safe_select_id,
+                    target: "SafeSelect".into(),
+                },
+            ],
+        )
+        .expect("comma target should be marked stale while safe group binds");
+        assert_eq!(built.stale_rule_ids, vec![bad_comma_id]);
+        assert!(built.target_ports.contains_key("SafeSelect"));
+        assert!(!built.target_ports.contains_key("Bad,Group"));
     }
 
     #[test]

@@ -282,6 +282,9 @@ export default function App() {
     return () => clearInterval(timer);
   }, [page]);
 
+  const refreshStatusRef = useRef(refreshStatus);
+  refreshStatusRef.current = refreshStatus;
+
   useEffect(() => {
     let active = true;
     let unlisten: (() => void) | undefined;
@@ -422,6 +425,49 @@ export default function App() {
     return () => {
       active = false;
       unlisten?.();
+    };
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    const unlisteners: Array<() => void> = [];
+    const validPages = new Set<NavPage>([
+      "dashboard",
+      "proxies",
+      "rules",
+      "profiles",
+      "connections",
+      "logs",
+      "settings",
+    ]);
+
+    listen<string>("tray-navigate", (ev) => {
+      if (!active) return;
+      if (validPages.has(ev.payload as NavPage)) {
+        setPage(ev.payload as NavPage);
+      }
+    })
+      .then((fn) => {
+        if (active) unlisteners.push(fn);
+        else fn();
+      })
+      .catch(() => {});
+
+    listen("tray-state-changed", () => {
+      if (!active) return;
+      void refreshStatusRef.current(true);
+    })
+      .then((fn) => {
+        if (active) unlisteners.push(fn);
+        else fn();
+      })
+      .catch(() => {});
+
+    return () => {
+      active = false;
+      for (const fn of unlisteners) {
+        fn();
+      }
     };
   }, []);
 

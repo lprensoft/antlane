@@ -273,11 +273,10 @@ export function SystemLogsPage({
   const [liveUpdates, setLiveUpdates] = useState(true);
   const [copiedNotice, setCopiedNotice] = useState(false);
   const [exportNotice, setExportNotice] = useState<string | null>(null);
-  const [atBottom, setAtBottom] = useState(true);
+  const [atTop, setAtTop] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
 
   const viewportRef = useRef<HTMLDivElement | null>(null);
-  const stickToBottomRef = useRef(true);
   const copiedTimerRef = useRef<number | null>(null);
   const mountedRef = useRef(true);
   const requestEpochRef = useRef(0);
@@ -331,9 +330,11 @@ export function SystemLogsPage({
 
   useEffect(() => {
     requestEpochRef.current += 1;
-    stickToBottomRef.current = true;
-    setAtBottom(true);
+    setAtTop(true);
     setExportNotice(null);
+    if (viewportRef.current) {
+      viewportRef.current.scrollTop = 0;
+    }
     void fetchLogs(true);
   }, [fetchLogs]);
 
@@ -385,26 +386,29 @@ export function SystemLogsPage({
     });
   }, [activeEntries, levelFilter, search]);
 
+  const displayEntries = useMemo(
+    () => [...filteredEntries].reverse(),
+    [filteredEntries],
+  );
+
   useEffect(() => {
     const el = viewportRef.current;
-    if (!el || !stickToBottomRef.current) return;
-    el.scrollTop = el.scrollHeight;
-  }, [filteredEntries, activeSubTab]);
+    if (el && el.scrollTop < 48) {
+      setAtTop(true);
+    }
+  }, [displayEntries.length, activeSubTab]);
 
   const handleScrollViewport = () => {
     const el = viewportRef.current;
     if (!el) return;
-    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
-    stickToBottomRef.current = nearBottom;
-    setAtBottom(nearBottom);
+    setAtTop(el.scrollTop < 48);
   };
 
-  const jumpToLatest = () => {
+  const jumpToTop = () => {
     const el = viewportRef.current;
     if (!el) return;
-    stickToBottomRef.current = true;
-    setAtBottom(true);
-    el.scrollTop = el.scrollHeight;
+    setAtTop(true);
+    el.scrollTop = 0;
   };
 
   const handleManualRefresh = async () => {
@@ -681,8 +685,8 @@ export function SystemLogsPage({
             ]}
           />
 
-          {!atBottom && filteredEntries.length > 0 && (
-            <Button size="sm" onClick={jumpToLatest}>
+          {!atTop && displayEntries.length > 0 && (
+            <Button size="sm" onClick={jumpToTop}>
               <span>{t("logs.jumpToLatest")}</span>
             </Button>
           )}
@@ -710,7 +714,7 @@ export function SystemLogsPage({
           role="log"
           aria-live="polite"
         >
-          {filteredEntries.length === 0 ? (
+          {displayEntries.length === 0 ? (
             <EmptyState
               description={
                 activeEntries.length === 0
@@ -721,7 +725,7 @@ export function SystemLogsPage({
               }
             />
           ) : (
-            filteredEntries.map((entry) => (
+            displayEntries.map((entry) => (
               <div key={entry.key} className="syslog-row">
                 <span className="syslog-time mono">
                   {entry.timeDisplay || "--:--:--"}

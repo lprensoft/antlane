@@ -26,14 +26,18 @@ fn map_err<E: std::fmt::Display>(e: E) -> String {
 }
 
 #[tauri::command]
-async fn get_status() -> Result<EngineStatus, String> {
-    match ipc_client::request(IpcRequest::GetStatus)
-        .await
-        .map_err(map_err)?
-    {
-        IpcResponse::Status { data } => Ok(*data),
-        IpcResponse::Error { message } => Err(message),
-        _ => Err("Unexpected IPC response".into()),
+async fn get_status(app: tauri::AppHandle) -> Result<EngineStatus, String> {
+    match ipc_client::request(IpcRequest::GetStatus).await {
+        Ok(IpcResponse::Status { data }) => {
+            tray::sync_from_engine_status(&app, &data);
+            Ok(*data)
+        }
+        Ok(IpcResponse::Error { message }) => Err(message),
+        Ok(_) => Err("Unexpected IPC response".into()),
+        Err(err) => {
+            tray::mark_service_offline(&app);
+            Err(map_err(err))
+        }
     }
 }
 
@@ -409,12 +413,15 @@ async fn set_mihomo_mode(mode: MihomoMode) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn get_mihomo_proxies() -> Result<MihomoProxiesSnapshot, String> {
+async fn get_mihomo_proxies(app: tauri::AppHandle) -> Result<MihomoProxiesSnapshot, String> {
     match ipc_client::request(IpcRequest::GetMihomoProxies)
         .await
         .map_err(map_err)?
     {
-        IpcResponse::MihomoProxies { data } => Ok(*data),
+        IpcResponse::MihomoProxies { data } => {
+            tray::sync_from_proxies_snapshot(&app, &data);
+            Ok(*data)
+        }
         IpcResponse::Error { message } => Err(message),
         _ => Err("Unexpected IPC response".into()),
     }

@@ -118,9 +118,14 @@ fn default_log_path() -> PathBuf {
     PathBuf::from("antlane-service.log")
 }
 
+#[cfg(debug_assertions)]
+const DEFAULT_LOG_FILTER: &str = "info,antlane_core=debug";
+#[cfg(not(debug_assertions))]
+const DEFAULT_LOG_FILTER: &str = "info";
+
 fn init_logging() {
     let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("info,antlane_core=debug"));
+        .unwrap_or_else(|_| EnvFilter::new(DEFAULT_LOG_FILTER));
     let store = log_store::init_global_log_store(default_log_path());
     let writer = store.make_writer();
     let _ = tracing_subscriber::fmt()
