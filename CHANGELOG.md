@@ -19,7 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **远程订阅与多配置管理**：新增「订阅配置」页面，支持远程订阅导入与一键刷新、流量与到期信息解析、按更新间隔定时自动刷新、多份本地 YAML 共存与切换、`mihomo -t` 校验失败自动回滚保留原配置，以及手动节点选择持久化。
 - **策略组切换与节点延迟测速**：在「代理节点」页面新增内置策略组与节点网格视图，支持 `Rule / Global / Direct` 模式秒切、搜索与延迟/名称排序、单节点与整组并发测速及热切换，同时完整保留原有外部上游代理管理。
 - **按应用固定策略组或单节点分流**：关联内置内核的应用规则支持固定指定策略组或单个代理节点，通过每目标独立回环 SOCKS5 监听端口与前置 `IN-NAME` 规则统一接管 TCP、UDP 及子进程流量；若切换订阅后原目标失效则平滑回退并在列表展示预警徽标。
-- **三层联动 IPv6 防泄漏开关**：在设置页与仪表盘新增 IPv6 泄漏阻断总开关，实时联动 WFP 内核放行规则、`WinDivert` IPv6 TCP RST 快速回退注入与限流连接日志，以及内核 `ipv6` 与 DNS 解析策略热重载。
+- **三层联动 IPv6 防泄漏开关**：在设置页新增 IPv6 泄漏阻断开关，并在仪表盘显示其状态，实时联动 WFP 内核放行规则、`WinDivert` IPv6 TCP RST 快速回退注入与限流连接日志，以及内核 `ipv6` 与 DNS 解析策略热重载。
 
 #### 变更
 
@@ -49,7 +49,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Remote Subscriptions & Multi-Profile Management**: Added a **Profiles** view supporting remote subscription import, manual and scheduled updates, traffic quota & expiry parsing, multi-profile YAML switching, `mihomo -t` validation with rollback on error, and persistent selected-node state.
 - **Proxy Group Selection & Latency Testing**: Added an interactive proxy groups and nodes view inside **Proxies** with `Rule / Global / Direct` mode switching, search, latency/name sorting, single-node and whole-group delay testing, and hot switching alongside manual upstream servers.
 - **Per-App Pinned Proxy Group or Node Routing**: App rules bound to the built-in core can now pin a proxy group or individual proxy node across TCP, UDP, and inherited child processes via per-target loopback SOCKS5 listeners (`IN-NAME`), displaying stale-binding badges and falling back cleanly if a target disappears across profile switches.
-- **3-Layer IPv6 Leak Prevention Toggle**: Added an IPv6 leak guard switch synchronized across WFP kernel rules, fast `WinDivert` IPv6 TCP RST injection with rate-limited connection logs, and hot-reloaded sidecar `ipv6` and DNS IPv6 settings.
+- **3-Layer IPv6 Leak Prevention Toggle**: Added an IPv6 leak guard toggle in Settings (with live status shown on the Dashboard) synchronized across WFP kernel rules, fast `WinDivert` IPv6 TCP RST injection with rate-limited connection logs, and hot-reloaded sidecar `ipv6` and DNS IPv6 settings.
 
 #### Changed
 

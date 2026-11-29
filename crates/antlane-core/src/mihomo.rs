@@ -4593,28 +4593,60 @@ proxies:
             .unwrap()
             .contains("REFRESH_RETURN_SECRET"));
 
-        // 2. Live HTTP invalid-YAML validation failure (runs whenever loopback connect is allowed)
-        let listener = match tokio::net::TcpListener::bind("127.0.0.1:0").await {
-            Ok(l) => l,
-            Err(e) if std::env::var_os("CI").is_none() && e.kind() == std::io::ErrorKind::PermissionDenied => {
-                let _ = fs::remove_dir_all(&dir);
-                return;
+        // 2. Live HTTP invalid-YAML validation failure (runs whenever bundled mihomo.exe and loopback connect are available)
+        let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("runtime")
+            .join("mihomo")
+            .join("x64")
+            .join("mihomo.exe");
+        let in_ci = std::env::var_os("CI").is_some();
+        if !bin.is_file() {
+            if in_ci {
+                panic!("Expected runtime mihomo.exe in CI at {}", bin.display());
             }
-            Err(e) => panic!("Unexpected error binding test HTTP server: {e}"),
-        };
-        let port = listener.local_addr().unwrap().port();
-        if let Err(e) = TcpStream::connect(("127.0.0.1", port)).await {
-            if std::env::var_os("CI").is_none() && e.kind() == std::io::ErrorKind::PermissionDenied {
-                let _ = fs::remove_dir_all(&dir);
-                return;
-            }
+            let _ = fs::remove_dir_all(&dir);
+            return;
         }
+        let probe_listener = match tokio::net::TcpListener::bind("127.0.0.1:0").await {
+            Ok(l) => l,
+            Err(e) if !in_ci && e.kind() == std::io::ErrorKind::PermissionDenied => {
+                let _ = fs::remove_dir_all(&dir);
+                return;
+            }
+            Err(e) => panic!("Unexpected error binding probe listener: {e}"),
+        };
+        let probe_port = probe_listener.local_addr().unwrap().port();
+        if let Err(e) = TcpStream::connect(("127.0.0.1", probe_port)).await {
+            if !in_ci && e.kind() == std::io::ErrorKind::PermissionDenied {
+                let _ = fs::remove_dir_all(&dir);
+                return;
+            }
+            panic!("Unexpected error connecting loopback probe: {e}");
+        }
+        drop(probe_listener);
+
+        let bin_canon = fs::canonicalize(&bin).unwrap();
+        let bin_str = bin_canon.to_string_lossy();
+        let clean_bin = bin_str.strip_prefix(r"\\?\").unwrap_or(&bin_str).to_string();
+        mgr.config.write().unwrap().custom_binary_path = Some(clean_bin);
+        assert!(resolve_binary_path(&mgr.config()).unwrap().is_file());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let received_sub_req = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let received_flag = Arc::clone(&received_sub_req);
 
         let srv = tokio::spawn(async move {
             let bad_yaml = "proxies:\n  - name: bad\n    type: vmess\n    server: 127.0.0.1\n    port: 0\n    password: \"HTTP_REFRESH_PASS_999\"\n";
             if let Ok((mut s, _)) = listener.accept().await {
                 let mut buf = [0u8; 1024];
-                let _ = s.read(&mut buf).await;
+                if let Ok(n) = s.read(&mut buf).await {
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.starts_with("GET /sub") {
+                        received_flag.store(true, Ordering::SeqCst);
+                    }
+                }
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/yaml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     bad_yaml.len(),
@@ -4646,7 +4678,16 @@ proxies:
             .refresh_remote_profile(id2, None, true)
             .await
             .expect_err("invalid YAML returned from HTTP server must fail validation");
+        let _ = srv.await;
+        assert!(
+            received_sub_req.load(Ordering::SeqCst),
+            "test HTTP server must actually receive the GET /sub request"
+        );
         let err2_msg = err2.to_string();
+        assert!(
+            err2_msg.contains("mihomo 配置校验失败"),
+            "refresh must reach mihomo -t validation failure, got: {err2_msg}"
+        );
         assert!(!err2_msg.contains("HTTP_REFRESH_PASS_999"));
         assert!(!err2_msg.contains("HTTP_URL_TOKEN_999"));
         let (listed2, _) = mgr.list_profiles();
@@ -4656,8 +4697,8 @@ proxies:
             .and_then(|p| p.last_error.as_deref())
             .unwrap();
         assert_eq!(stored_err2, err2_msg);
+        println!("REAL_REFRESH_VALIDATION_ERROR_VERIFIED msg={err2_msg}");
 
-        let _ = srv.await;
         let _ = fs::remove_dir_all(&dir);
     }
 }

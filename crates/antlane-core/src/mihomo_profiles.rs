@@ -329,19 +329,16 @@ fn contains_standalone_credential_pattern(text: &str) -> bool {
         let mut search_from = 0usize;
         while let Some(rel) = lower[search_from..].find(key) {
             let start = search_from + rel;
-            let prev_is_alpha = start > 0 && bytes[start - 1].is_ascii_alphabetic();
             let mut after = start + key.len();
-            if !prev_is_alpha {
-                // Allow closing quote right after key name (e.g. "password": "..." or 'secret' : '...')
-                if after < bytes.len() && matches!(bytes[after], b'"' | b'\'') {
-                    after += 1;
-                }
-                while after < bytes.len() && matches!(bytes[after], b' ' | b'\t') {
-                    after += 1;
-                }
-                if after < bytes.len() && matches!(bytes[after], b':' | b'=') {
-                    return true;
-                }
+            // Allow closing quote right after key name (e.g. "password": "...", "accessToken": "...")
+            if after < bytes.len() && matches!(bytes[after], b'"' | b'\'') {
+                after += 1;
+            }
+            while after < bytes.len() && matches!(bytes[after], b' ' | b'\t') {
+                after += 1;
+            }
+            if after < bytes.len() && matches!(bytes[after], b':' | b'=') {
+                return true;
             }
             search_from = start + 1;
         }
@@ -983,6 +980,49 @@ mod tests {
             .as_deref()
             .unwrap()
             .contains("DISK_JSON_PASS"));
+
+        // CamelCase credential fields (without any URL) must also be redacted in memory, over IPC, and on disk load
+        for camel_cred in [
+            "oauth failed: accessToken=CAMEL_TOK_123",
+            "oauth failed: clientSecret=CAMEL_SEC_456",
+            r#"proxy error: {"accessToken": "JSON_CAMEL_TOK", "clientSecret": "JSON_CAMEL_SEC"}"#,
+        ] {
+            let cleaned_camel = sanitize_error_message_urls(camel_cred, Some(secret_url));
+            assert!(!cleaned_camel.contains("CAMEL_TOK_123"));
+            assert!(!cleaned_camel.contains("CAMEL_SEC_456"));
+            assert!(!cleaned_camel.contains("JSON_CAMEL_TOK"));
+            assert!(!cleaned_camel.contains("JSON_CAMEL_SEC"));
+            assert!(cleaned_camel.contains("已隐藏可能包含敏感链接的历史错误详情"));
+        }
+        let camel_id = Uuid::new_v4();
+        let camel_prof = MihomoProfile {
+            id: camel_id,
+            name: "CamelErrSub".into(),
+            source_type: ProfileSourceType::Remote,
+            url: None,
+            user_agent: None,
+            update_interval_minutes: 60,
+            use_proxy_for_update: false,
+            updated_at_ms: 1000,
+            subscription_info: None,
+            home_page: None,
+            last_error: Some("auth rejected accessToken=DISK_CAMEL_TOK clientSecret=DISK_CAMEL_SEC".into()),
+        };
+        let camel_ipc_err = redact_profile_for_ipc(&camel_prof).last_error.unwrap();
+        assert!(!camel_ipc_err.contains("DISK_CAMEL_TOK"));
+        assert!(!camel_ipc_err.contains("DISK_CAMEL_SEC"));
+        save_registry(
+            &dir,
+            &MihomoProfileRegistry {
+                active_profile_id: Some(camel_id),
+                profiles: vec![camel_prof],
+            },
+        )
+        .unwrap();
+        let reloaded_camel = load_or_migrate_registry(&dir, None, true).unwrap();
+        let reloaded_camel_err = reloaded_camel.profiles[0].last_error.as_deref().unwrap();
+        assert!(!reloaded_camel_err.contains("DISK_CAMEL_TOK"));
+        assert!(!reloaded_camel_err.contains("DISK_CAMEL_SEC"));
 
         // Corrupt profiles.json must fail closed with Err instead of silent empty registry
         fs::write(registry_path(&dir), "{broken json").unwrap();
