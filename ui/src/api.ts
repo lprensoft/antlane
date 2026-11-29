@@ -4,6 +4,7 @@ import type {
   BackendStartupStatus,
   ConnectionEvent,
   EngineStatus,
+  GeoAssetInfo,
   Locale,
   MihomoConfig,
   MihomoDelayResult,
@@ -11,6 +12,7 @@ import type {
   MihomoProfile,
   MihomoProfilesResult,
   MihomoProxiesSnapshot,
+  MihomoRuleItem,
   ProxyHealthStatus,
   ProxyServerConfig,
   ResolvedTheme,
@@ -81,6 +83,15 @@ export const api = {
     invoke<MihomoDelayResult>("test_mihomo_proxy_delay", { proxy, url: url ?? null, timeoutMs: timeoutMs ?? null }),
   testMihomoGroupDelay: (group: string, url?: string | null, timeoutMs?: number | null) =>
     invoke<Record<string, number>>("test_mihomo_group_delay", { group, url: url ?? null, timeoutMs: timeoutMs ?? null }),
+  importMihomoShareLinks: (params: {
+    name: string;
+    linksText: string;
+    activate: boolean;
+  }) => invoke<MihomoProfile>("import_mihomo_share_links", params),
+  getMihomoRules: () => invoke<MihomoRuleItem[]>("get_mihomo_rules"),
+  listGeoAssets: () => invoke<GeoAssetInfo[]>("list_geo_assets"),
+  updateGeoAsset: (name: string, useProxy: boolean) =>
+    invoke<GeoAssetInfo[]>("update_geo_asset", { name, useProxy }),
   openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
   getExeIcon: (path: string) => invoke<string | null>("get_exe_icon", { path }),
   listRunningProcesses: () =>

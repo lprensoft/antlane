@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **内置透明 DNS 代理与防泄漏（Redir-Host / Fake-IP）**：在不修改 Windows 网卡 DNS 注册表的前提下，通过 WinDivert `NETWORK` 层透明接管受控应用或全局系统的 UDP/TCP 53 端口 DNS 查询并转发至内置 `mihomo` 独立回环 DNS 监听端口，支持 `Redir-Host` 与 `Fake-IP (198.18.0.0/16)` 双模式、`Fake-IP` 未匹配进程兜底透明分流、基于 PID 的防死锁自我豁免，以及 IPv6 53 端口兜底拦截。
 - **DoT (TCP/853) 直连阻断与系统 DNS 缓存刷新**：新增 TCP/853 DNS-over-TLS 阻断开关，并支持通过 `DnsFlushResolverCache` 手动或在切换 DNS 模式、关闭服务时自动清理 Windows DNS 缓存；连接日志新增「DNS 代理」与「DoT 阻断」标识，设置页与仪表盘同步提供配置及状态展示。
+- **Geo 规则数据库管理与分享链接导入**：支持在设置页查看与一键下载/更新 `geoip.metadb`、`geoip.dat` 与 `geosite.dat`（可选经当前代理通道拉取）；在订阅配置页新增多协议分享链接导入（支持 `vless://`、`vmess://`、`ss://`、`trojan://`、`hysteria2://`、`tuic://`、`socks5://` 与 Base64 批量解析）。
+- **前置自定义规则覆写、规则集查看与内核实时速率**：支持在设置页添加并校验优先于订阅生效的前置分流规则、实时检索当前内核生效规则列表，并在仪表盘展示内核实时上下行速率与内存占用；补充守护进程崩溃自重启实时回归验证。
 
 ---
 
@@ -24,6 +26,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Transparent DNS Proxy & Leak Guard (Redir-Host / Fake-IP)**: Captures UDP/TCP port 53 DNS queries for controlled apps or system-wide via WinDivert without modifying Windows adapter registry DNS settings, forwarding queries into `mihomo`'s managed loopback DNS listener with O(1) self/core deadlock exemption, IPv6 port 53 fallback blocking, `Redir-Host` and `Fake-IP (198.18.0.0/16)` modes, and safety fallback routing for unmatched apps hitting `198.18.0.0/16`.
 - **DoT (TCP/853) Blocking & Windows DNS Cache Flush**: Added DNS-over-TLS port 853 blocking, manual and automatic Windows `DnsFlushResolverCache` clearing on DNS transitions or service shutdown, `DNS Proxy` / `DoT Blocked` Connection Log badges, Dashboard DNS badge, and Settings DNS/Upstream/Fake-IP filter controls.
+- **Geo Database Lifecycle & Share-Link URI Import**: Added Settings controls to inspect and download/update `geoip.metadb`, `geoip.dat`, and `geosite.dat` (optionally over the active proxy), plus a multi-protocol share-link importer in Profiles supporting `vless://`, `vmess://`, `ss://`, `trojan://`, `hysteria2://`, `tuic://`, `socks5://`, and Base64 bundles.
+- **Custom Prepend Rules, Rule Inspector & Live Core Telemetry**: Added visual custom prepend routing rules (validated via `mihomo -t` while protecting internal listeners), a searchable active `/rules` viewer, live `/traffic` throughput and `/memory` usage in Dashboard, and live sidecar watchdog crash-recovery test coverage.
 
 ## [0.2.0-alpha.1] - 2026-11-29
 

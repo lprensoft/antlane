@@ -10,9 +10,9 @@ use crate::wfp::{write_wfp_audit_manifest, WfpManager};
 use crate::windivert_ffi::WinDivertApi;
 use antlane_common::{
     AppConfig, AppRule, ConnectionEvent, DiagnosticsSnapshot, DnsProxyScope, EngineStatus,
-    MatchMode, MihomoConfig, MihomoMode, MihomoProfile, MihomoProxiesSnapshot, ProxyHealthStatus,
-    ProxyProtocol, ProxyServerConfig, RuleAction, RunningProcessInfo, WfpFilterRecord,
-    BUILTIN_MIHOMO_PROXY_ID,
+    GeoAssetInfo, MatchMode, MihomoConfig, MihomoMode, MihomoProfile, MihomoProxiesSnapshot,
+    MihomoRuleItem, ProxyHealthStatus, ProxyProtocol, ProxyServerConfig, RuleAction,
+    RunningProcessInfo, WfpFilterRecord, BUILTIN_MIHOMO_PROXY_ID,
 };
 use anyhow::{anyhow, Result};
 use std::collections::{HashMap, VecDeque};
@@ -1222,6 +1222,44 @@ impl AntlaneEngine {
         timeout_ms: Option<u32>,
     ) -> Result<HashMap<String, u64>> {
         self.mihomo.test_group_delay(group, url, timeout_ms).await
+    }
+
+    pub async fn import_mihomo_share_links(
+        &self,
+        name: String,
+        links_text: String,
+        activate: bool,
+    ) -> Result<MihomoProfile> {
+        let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
+        let res = self
+            .mihomo
+            .import_share_links(name, links_text, activate, block_ipv6)
+            .await;
+        self.sync_mihomo_runtime_to_state().await;
+        res
+    }
+
+    pub async fn get_mihomo_rules(&self) -> Result<Vec<MihomoRuleItem>> {
+        self.mihomo.get_rules().await
+    }
+
+    pub fn list_geo_assets(&self) -> Vec<GeoAssetInfo> {
+        self.mihomo.list_geo_assets()
+    }
+
+    pub async fn update_geo_asset(&self, name: &str, use_proxy: bool) -> Result<Vec<GeoAssetInfo>> {
+        let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
+        let proxy_url = if use_proxy {
+            self.resolve_subscription_proxy_url()
+        } else {
+            None
+        };
+        let res = self
+            .mihomo
+            .update_geo_asset(name, proxy_url.as_deref(), block_ipv6)
+            .await;
+        self.sync_mihomo_runtime_to_state().await;
+        res
     }
 
     pub async fn shutdown(&self) {

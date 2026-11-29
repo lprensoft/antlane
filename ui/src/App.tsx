@@ -45,6 +45,7 @@ import {
   type DnsEnhancedMode,
   type DnsProxyScope,
   type EngineStatus,
+  type GeoAssetInfo,
   type Locale,
   type MatchMode,
   type MihomoConfig,
@@ -52,6 +53,7 @@ import {
   type MihomoMode,
   type MihomoProfile,
   type MihomoProxiesSnapshot,
+  type MihomoRuleItem,
   type ProxyHealthStatus,
   type ProxyProtocol,
   type ProxyServerConfig,
@@ -415,6 +417,20 @@ export default function App() {
       "WORKGROUP",
     ].join("\n"),
   );
+  const [customRulesDraft, setCustomRulesDraft] = useState<string[]>([]);
+  const [customRulesDirty, setCustomRulesDirty] = useState(false);
+  const [newCustomRuleType, setNewCustomRuleType] = useState("DOMAIN-SUFFIX");
+  const [newCustomRulePayload, setNewCustomRulePayload] = useState("");
+  const [newCustomRuleTarget, setNewCustomRuleTarget] = useState("Proxy");
+  const [customRulesNotice, setCustomRulesNotice] = useState<string | null>(null);
+  const [showActiveRules, setShowActiveRules] = useState(false);
+  const [activeRules, setActiveRules] = useState<MihomoRuleItem[]>([]);
+  const [activeRulesLoading, setActiveRulesLoading] = useState(false);
+  const [activeRulesFilter, setActiveRulesFilter] = useState("");
+  const [geoAssets, setGeoAssets] = useState<GeoAssetInfo[]>([]);
+  const [geoUseProxy, setGeoUseProxy] = useState(true);
+  const [updatingGeoName, setUpdatingGeoName] = useState<string | null>(null);
+  const [geoNotice, setGeoNotice] = useState<string | null>(null);
   const [mihomoProfiles, setMihomoProfiles] = useState<MihomoProfile[]>([]);
   const [activeProfileId, setActiveProfileId] = useState<string | null>(null);
   const [mihomoProxiesSnap, setMihomoProxiesSnap] =
@@ -1012,7 +1028,104 @@ export default function App() {
       delay_test_url: "https://www.gstatic.com/generate_204",
       delay_test_timeout_ms: 5000,
       dns: DEFAULT_MIHOMO_DNS_CONFIG,
+      custom_rules: [],
     };
+
+  useEffect(() => {
+    if (customRulesDirty) return;
+    setCustomRulesDraft(status?.mihomo?.config.custom_rules ?? []);
+  }, [status?.mihomo?.config.custom_rules, customRulesDirty]);
+
+  const refreshGeoAssets = async () => {
+    if (serviceOffline) return;
+    try {
+      const list = await api.listGeoAssets();
+      setGeoAssets(list);
+    } catch {
+      // ignore background refresh error when service offline
+    }
+  };
+
+  useEffect(() => {
+    if (page === "settings" && !serviceOffline) {
+      void refreshGeoAssets();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [page, serviceOffline]);
+
+  const handleAddCustomRule = () => {
+    const rawPayload = newCustomRulePayload.trim();
+    const target = newCustomRuleTarget.trim().replace(/,/g, "") || "Proxy";
+    if (!rawPayload) return;
+
+    let payload = rawPayload;
+    let hasNoResolve = false;
+    if (
+      newCustomRuleType === "IP-CIDR" ||
+      newCustomRuleType === "IP-CIDR6" ||
+      newCustomRuleType === "GEOIP"
+    ) {
+      const m = rawPayload.match(/^(.*?)\s*,\s*no-resolve$/i);
+      if (m) {
+        payload = m[1].trim();
+        hasNoResolve = true;
+      }
+    }
+    if (!payload) return;
+
+    const line = hasNoResolve
+      ? `${newCustomRuleType},${payload},${target},no-resolve`
+      : `${newCustomRuleType},${payload},${target}`;
+    setCustomRulesNotice(null);
+    setCustomRulesDirty(true);
+    setCustomRulesDraft((prev) => [...prev, line]);
+    setNewCustomRulePayload("");
+  };
+
+  const handleSaveCustomRules = async () => {
+    setCustomRulesNotice(null);
+    const ok = await saveMihomoConfigPatch({
+      custom_rules: customRulesDraft,
+    });
+    if (ok) {
+      setCustomRulesDirty(false);
+      setCustomRulesNotice(t("settings.rulesSavedNotice"));
+      if (showActiveRules) {
+        void handleRefreshActiveRules();
+      }
+    }
+  };
+
+  const handleRefreshActiveRules = async () => {
+    if (serviceOffline || activeRulesLoading) return;
+    setErrorMsg(null);
+    setActiveRulesLoading(true);
+    try {
+      const items = await api.getMihomoRules();
+      setActiveRules(items);
+    } catch (e) {
+      setErrorMsg(String(e));
+    } finally {
+      setActiveRulesLoading(false);
+    }
+  };
+
+  const handleUpdateGeoAsset = async (name: string) => {
+    if (serviceOffline || updatingGeoName) return;
+    setErrorMsg(null);
+    setGeoNotice(null);
+    setUpdatingGeoName(name);
+    try {
+      const updated = await api.updateGeoAsset(name, geoUseProxy);
+      setGeoAssets(updated);
+      setGeoNotice(t("settings.geoUpdatedNotice"));
+      await refreshStatus(true);
+    } catch (e) {
+      setErrorMsg(String(e));
+    } finally {
+      setUpdatingGeoName(null);
+    }
+  };
 
   const saveDnsConfigPatch = async (patch: Partial<MihomoDnsConfig>) => {
     setDnsActionNotice(null);
@@ -3604,6 +3717,281 @@ export default function App() {
                     </div>
                   </div>
                 )}
+              </SettingGroup>
+
+              <SettingGroup title={t("settings.rulesGroup")}>
+                {customRulesNotice && (
+                  <div
+                    className="hint-line"
+                    style={{ padding: "8px 16px 0", color: "var(--accent)" }}
+                  >
+                    <CheckCircleIcon width={14} height={14} />
+                    <span>{customRulesNotice}</span>
+                  </div>
+                )}
+                <SettingRow
+                  icon={<RulesIcon />}
+                  iconTone={customRulesDraft.length > 0 ? "accent" : "neutral"}
+                  title={t("settings.rulesCustomTitle")}
+                  description={t("settings.rulesCustomDesc")}
+                  control={
+                    <>
+                      {customRulesDirty && (
+                        <span className="badge warn">{t("settings.rulesUnsavedHint")}</span>
+                      )}
+                      <button
+                        type="button"
+                        className="btn is-primary is-sm"
+                        disabled={serviceOffline || mihomoPending}
+                        onClick={() => void handleSaveCustomRules()}
+                      >
+                        {t("settings.rulesSaveBtn")}
+                      </button>
+                    </>
+                  }
+                />
+                <div className="stage5-rules-panel">
+                  <div className="stage5-rule-add-row">
+                    <select
+                      className="select"
+                      value={newCustomRuleType}
+                      disabled={serviceOffline || mihomoPending}
+                      onChange={(e) => setNewCustomRuleType(e.target.value)}
+                    >
+                      <option value="DOMAIN-SUFFIX">DOMAIN-SUFFIX</option>
+                      <option value="DOMAIN">DOMAIN</option>
+                      <option value="DOMAIN-KEYWORD">DOMAIN-KEYWORD</option>
+                      <option value="IP-CIDR">IP-CIDR</option>
+                      <option value="IP-CIDR6">IP-CIDR6</option>
+                      <option value="GEOSITE">GEOSITE</option>
+                      <option value="GEOIP">GEOIP</option>
+                    </select>
+                    <input
+                      className="input mono"
+                      type="text"
+                      value={newCustomRulePayload}
+                      disabled={serviceOffline || mihomoPending}
+                      placeholder={t("settings.rulesPayloadPlaceholder")}
+                      onChange={(e) => setNewCustomRulePayload(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          handleAddCustomRule();
+                        }
+                      }}
+                    />
+                    <input
+                      className="input mono"
+                      type="text"
+                      value={newCustomRuleTarget}
+                      disabled={serviceOffline || mihomoPending}
+                      placeholder={t("settings.rulesTargetPlaceholder")}
+                      onChange={(e) => setNewCustomRuleTarget(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          handleAddCustomRule();
+                        }
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="btn is-sm"
+                      disabled={
+                        serviceOffline || mihomoPending || !newCustomRulePayload.trim()
+                      }
+                      onClick={handleAddCustomRule}
+                    >
+                      <PlusIcon />
+                      <span>{t("settings.rulesAddBtn")}</span>
+                    </button>
+                  </div>
+                  {customRulesDraft.length === 0 ? (
+                    <div className="muted" style={{ fontSize: 12 }}>
+                      {t("settings.rulesEmpty")}
+                    </div>
+                  ) : (
+                    <div className="stage5-rule-list">
+                      {customRulesDraft.map((ruleLine, idx) => (
+                        <div key={`${ruleLine}-${idx}`} className="stage5-rule-item mono">
+                          <span className="selectable">{ruleLine}</span>
+                          <button
+                            type="button"
+                            className="btn is-sm is-ghost"
+                            disabled={serviceOffline || mihomoPending}
+                            onClick={() => {
+                              setCustomRulesNotice(null);
+                              setCustomRulesDirty(true);
+                              setCustomRulesDraft((prev) =>
+                                prev.filter((_, itemIdx) => itemIdx !== idx),
+                              );
+                            }}
+                          >
+                            <TrashIcon width={14} height={14} />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+                <SettingRow
+                  icon={<SearchIcon />}
+                  iconTone="neutral"
+                  title={t("settings.rulesActiveTitle")}
+                  description={t("settings.rulesActiveDesc")}
+                  control={
+                    <>
+                      {showActiveRules && (
+                        <button
+                          type="button"
+                          className="btn is-sm"
+                          disabled={serviceOffline || activeRulesLoading}
+                          onClick={() => void handleRefreshActiveRules()}
+                        >
+                          <RefreshIcon />
+                          <span>{t("settings.rulesActiveRefresh")}</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="btn is-sm"
+                        disabled={serviceOffline}
+                        onClick={() => {
+                          const next = !showActiveRules;
+                          setShowActiveRules(next);
+                          if (next) {
+                            void handleRefreshActiveRules();
+                          }
+                        }}
+                      >
+                        {showActiveRules
+                          ? t("settings.rulesActiveHide")
+                          : t("settings.rulesActiveShow")}
+                      </button>
+                    </>
+                  }
+                />
+                {showActiveRules && (() => {
+                  const q = activeRulesFilter.trim().toLowerCase();
+                  const filteredActiveRules = q
+                    ? activeRules.filter(
+                        (r) =>
+                          r.type.toLowerCase().includes(q) ||
+                          r.payload.toLowerCase().includes(q) ||
+                          r.proxy.toLowerCase().includes(q),
+                      )
+                    : activeRules;
+                  return (
+                    <div className="stage5-rules-panel">
+                      <input
+                        className="input"
+                        type="text"
+                        value={activeRulesFilter}
+                        placeholder={t("settings.rulesFilterPlaceholder")}
+                        onChange={(e) => setActiveRulesFilter(e.target.value)}
+                      />
+                      {activeRules.length === 0 ? (
+                        <div className="muted" style={{ fontSize: 12 }}>
+                          {t("settings.rulesActiveEmpty")}
+                        </div>
+                      ) : filteredActiveRules.length === 0 ? (
+                        <div className="muted" style={{ fontSize: 12 }}>
+                          {t("settings.rulesFilterEmpty")}
+                        </div>
+                      ) : (
+                        <>
+                          <div className="stage5-active-rules-box mono">
+                            {filteredActiveRules.slice(0, 300).map((r, i) => (
+                              <div key={`${r.type}-${r.payload}-${i}`} className="stage5-active-rule-row">
+                                <span className="muted">{r.type}</span>
+                                <span className="selectable">{r.payload || "*"}</span>
+                                <span>{r.proxy}</span>
+                              </div>
+                            ))}
+                          </div>
+                          {filteredActiveRules.length > 300 && (
+                            <div className="muted" style={{ fontSize: 12 }}>
+                              {t("settings.rulesTruncatedHint", {
+                                total: filteredActiveRules.length,
+                              })}
+                            </div>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  );
+                })()}
+              </SettingGroup>
+
+              <SettingGroup title={t("settings.geoGroup")}>
+                {geoNotice && (
+                  <div
+                    className="hint-line"
+                    style={{ padding: "8px 16px 0", color: "var(--accent)" }}
+                  >
+                    <CheckCircleIcon width={14} height={14} />
+                    <span>{geoNotice}</span>
+                  </div>
+                )}
+                <SettingRow
+                  icon={<GlobeIcon />}
+                  iconTone={geoUseProxy ? "accent" : "neutral"}
+                  title={t("settings.geoUseProxyTitle")}
+                  description={t("settings.geoUseProxyDesc")}
+                  control={
+                    <ToggleSwitch
+                      checked={geoUseProxy}
+                      disabled={serviceOffline || Boolean(updatingGeoName)}
+                      onChange={setGeoUseProxy}
+                      ariaLabel={t("settings.geoUseProxyTitle")}
+                    />
+                  }
+                />
+                {(geoAssets.length > 0
+                  ? geoAssets
+                  : [
+                      { name: "geoip.metadb", exists: false, size_bytes: 0, modified_ms: null },
+                      { name: "geoip.dat", exists: false, size_bytes: 0, modified_ms: null },
+                      { name: "geosite.dat", exists: false, size_bytes: 0, modified_ms: null },
+                    ]
+                ).map((asset) => {
+                  const sizeLabel = asset.exists
+                    ? `${(asset.size_bytes / (1024 * 1024)).toFixed(2)} MB`
+                    : t("settings.geoMissing");
+                  const dateLabel =
+                    asset.exists && asset.modified_ms
+                      ? new Date(asset.modified_ms).toLocaleDateString(locale)
+                      : "";
+                  const busy = updatingGeoName === asset.name;
+                  return (
+                    <SettingRow
+                      key={asset.name}
+                      icon={<FileIcon />}
+                      iconTone={asset.exists ? "accent" : "neutral"}
+                      title={asset.name}
+                      description={
+                        dateLabel ? `${sizeLabel} · ${dateLabel}` : sizeLabel
+                      }
+                      control={
+                        <button
+                          type="button"
+                          className="btn is-sm"
+                          disabled={serviceOffline || Boolean(updatingGeoName)}
+                          onClick={() => void handleUpdateGeoAsset(asset.name)}
+                        >
+                          <DownloadIcon />
+                          <span>
+                            {busy
+                              ? t("settings.geoUpdatingBtn")
+                              : asset.exists
+                                ? t("settings.geoUpdateBtn")
+                                : t("settings.geoDownloadBtn")}
+                          </span>
+                        </button>
+                      }
+                    />
+                  );
+                })}
               </SettingGroup>
 
               <SettingGroup title={t("settings.diagGroup")}>

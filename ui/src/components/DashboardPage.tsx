@@ -54,6 +54,18 @@ const BUILTIN_VIRTUAL_NAMES = new Set([
   "GLOBAL",
 ]);
 
+function formatRate(bytesPerSec: number): string {
+  if (bytesPerSec < 1024) return `${bytesPerSec} B/s`;
+  const kb = bytesPerSec / 1024;
+  if (kb < 1024) return `${kb.toFixed(kb >= 100 ? 0 : 1)} KB/s`;
+  const mb = kb / 1024;
+  return `${mb.toFixed(mb >= 100 ? 0 : 1)} MB/s`;
+}
+
+function formatMemMb(bytes: number): string {
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
 export function countRealMihomoNodes(snapshot: MihomoProxiesSnapshot | null): number {
   if (!snapshot) return 0;
   const groupNames = new Set(snapshot.groups.map((g) => g.name));
@@ -402,6 +414,16 @@ export function DashboardPage({
               </div>
             </div>
           </div>
+          {mihomo?.running && (
+            <div className="dash-telemetry-row mono">
+              <span>
+                {`↑ ${formatRate(mihomo.telemetry?.up_bytes_per_sec ?? 0)} · ↓ ${formatRate(mihomo.telemetry?.down_bytes_per_sec ?? 0)}`}
+              </span>
+              <span>
+                {`${t("dash.coreMemLabel")} ${formatMemMb(mihomo.telemetry?.memory_bytes ?? 0)}`}
+              </span>
+            </div>
+          )}
         </div>
       </section>
 

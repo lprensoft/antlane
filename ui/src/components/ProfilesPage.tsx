@@ -90,6 +90,12 @@ export function ProfilesPage({
   const [busyProfileId, setBusyProfileId] = useState<string | null>(null);
   const [refreshingAll, setRefreshingAll] = useState(false);
   const [pendingDelete, setPendingDelete] = useState<MihomoProfile | null>(null);
+  const [shareModalOpen, setShareModalOpen] = useState(false);
+  const [shareNameInput, setShareNameInput] = useState("");
+  const [shareLinksInput, setShareLinksInput] = useState("");
+  const [shareActivateOnImport, setShareActivateOnImport] = useState(true);
+  const [shareSubmitting, setShareSubmitting] = useState(false);
+  const [shareError, setShareError] = useState<string | null>(null);
 
   const openAddModal = () => {
     setEditingProfile(null);
@@ -111,11 +117,13 @@ export function ProfilesPage({
   }, [openAddSignal]);
 
   useEffect(() => {
-    if (!modalOpen && !pendingDelete) return;
+    if (!modalOpen && !pendingDelete && !shareModalOpen) return;
     const onKeyDown = (ev: KeyboardEvent) => {
       if (ev.key === "Escape") {
         if (pendingDelete) {
           setPendingDelete(null);
+        } else if (shareModalOpen && !shareSubmitting) {
+          setShareModalOpen(false);
         } else if (modalOpen && !submitting) {
           setModalOpen(false);
         }
@@ -221,6 +229,40 @@ export function ProfilesPage({
     }
   };
 
+  const openShareModal = () => {
+    setShareNameInput("");
+    setShareLinksInput("");
+    setShareActivateOnImport(true);
+    setShareError(null);
+    setShareModalOpen(true);
+  };
+
+  const handleSubmitShareLinks = async (ev: FormEvent) => {
+    ev.preventDefault();
+    if (shareSubmitting) return;
+    const linksText = shareLinksInput.trim();
+    if (!linksText) {
+      setShareError(t("profiles.errShareRequired"));
+      return;
+    }
+    setShareSubmitting(true);
+    setShareError(null);
+    try {
+      await api.importMihomoShareLinks({
+        name: shareNameInput.trim(),
+        linksText,
+        activate: shareActivateOnImport,
+      });
+      setShareModalOpen(false);
+      await onRefreshProfiles();
+      await onStatusRefresh();
+    } catch (err) {
+      setShareError(String(err));
+    } finally {
+      setShareSubmitting(false);
+    }
+  };
+
   const handleActivate = async (id: string) => {
     if (busyProfileId || serviceOffline) return;
     onError(null);
@@ -319,6 +361,15 @@ export function ProfilesPage({
           >
             <FolderIcon />
             <span>{t("profiles.importLocalBtn")}</span>
+          </button>
+          <button
+            type="button"
+            className="btn"
+            disabled={serviceOffline}
+            onClick={openShareModal}
+          >
+            <LinkIcon />
+            <span>{t("profiles.importShareBtn")}</span>
           </button>
           <button
             type="button"
@@ -747,6 +798,89 @@ export function ProfilesPage({
                 {t("profiles.deleteBtn")}
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* Import Share Links Modal */}
+      {shareModalOpen && (
+        <div
+          className="modal-backdrop"
+          onClick={() => !shareSubmitting && setShareModalOpen(false)}
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <h2 className="modal-title">{t("profiles.modalShareTitle")}</h2>
+              <button
+                type="button"
+                className="btn is-sm is-ghost"
+                disabled={shareSubmitting}
+                onClick={() => setShareModalOpen(false)}
+              >
+                ✕
+              </button>
+            </div>
+            <form onSubmit={(ev) => void handleSubmitShareLinks(ev)}>
+              <div className="modal-body form-grid">
+                <div className="field span-2">
+                  <label className="field-label">{t("profiles.nameLabel")}</label>
+                  <input
+                    className="input"
+                    type="text"
+                    value={shareNameInput}
+                    onChange={(e) => setShareNameInput(e.target.value)}
+                    placeholder={t("profiles.shareNamePlaceholder")}
+                  />
+                </div>
+                <div className="field span-2">
+                  <label className="field-label">{t("profiles.shareLinksLabel")}</label>
+                  <textarea
+                    className="input mono dns-advanced-textarea"
+                    style={{ minHeight: 150 }}
+                    value={shareLinksInput}
+                    onChange={(e) => setShareLinksInput(e.target.value)}
+                    placeholder={t("profiles.shareLinksPlaceholder")}
+                  />
+                </div>
+                <div className="field span-2 switch-row">
+                  <div>
+                    <div className="switch-title">{t("profiles.activateNowTitle")}</div>
+                    <div className="switch-desc">{t("profiles.activateNowDesc")}</div>
+                  </div>
+                  <ToggleSwitch
+                    checked={shareActivateOnImport}
+                    onChange={setShareActivateOnImport}
+                    ariaLabel={t("profiles.activateNowTitle")}
+                  />
+                </div>
+              </div>
+              <div className="modal-footer">
+                {shareError && (
+                  <div className="inline-hint warn selectable" style={{ flex: "1 0 100%" }}>
+                    {shareError}
+                  </div>
+                )}
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={shareSubmitting}
+                  onClick={() => setShareModalOpen(false)}
+                >
+                  {t("common.cancel")}
+                </button>
+                <button
+                  type="submit"
+                  className="btn is-primary"
+                  disabled={shareSubmitting || serviceOffline}
+                >
+                  {shareSubmitting
+                    ? t("profiles.importingBtn")
+                    : t("profiles.importConfirmBtn")}
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}

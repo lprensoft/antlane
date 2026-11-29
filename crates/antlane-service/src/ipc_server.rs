@@ -328,6 +328,38 @@ impl RequestHandler for AntlaneEngine {
                         message: e.to_string(),
                     },
                 },
+                IpcRequest::ImportMihomoShareLinks {
+                    name,
+                    links_text,
+                    activate,
+                } => match self
+                    .import_mihomo_share_links(name, links_text, activate)
+                    .await
+                {
+                    Ok(profile) => IpcResponse::MihomoProfileSaved {
+                        profile: Box::new(profile),
+                    },
+                    Err(e) => IpcResponse::Error {
+                        message: e.to_string(),
+                    },
+                },
+                IpcRequest::GetMihomoRules => match self.get_mihomo_rules().await {
+                    Ok(rules) => IpcResponse::MihomoRules { rules },
+                    Err(e) => IpcResponse::Error {
+                        message: e.to_string(),
+                    },
+                },
+                IpcRequest::ListGeoAssets => IpcResponse::GeoAssets {
+                    assets: self.list_geo_assets(),
+                },
+                IpcRequest::UpdateGeoAsset { name, use_proxy } => {
+                    match self.update_geo_asset(&name, use_proxy).await {
+                        Ok(assets) => IpcResponse::GeoAssets { assets },
+                        Err(e) => IpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
             }
         })
     }

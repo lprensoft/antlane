@@ -90,6 +90,26 @@ export interface MihomoConfig {
   delay_test_url: string;
   delay_test_timeout_ms: number;
   dns?: MihomoDnsConfig;
+  custom_rules?: string[];
+}
+
+export interface MihomoTelemetry {
+  up_bytes_per_sec: number;
+  down_bytes_per_sec: number;
+  memory_bytes: number;
+}
+
+export interface GeoAssetInfo {
+  name: string;
+  exists: boolean;
+  size_bytes: number;
+  modified_ms?: number | null;
+}
+
+export interface MihomoRuleItem {
+  type: string;
+  payload: string;
+  proxy: string;
 }
 
 export interface MihomoStatus {
@@ -109,6 +129,7 @@ export interface MihomoStatus {
   mixed_port?: number | null;
   last_error?: string | null;
   stale_rule_bindings?: string[];
+  telemetry?: MihomoTelemetry;
   config: MihomoConfig;
 }
 

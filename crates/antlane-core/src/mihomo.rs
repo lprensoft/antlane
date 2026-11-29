@@ -1,16 +1,17 @@
 use crate::engine::{harden_program_data_dir, harden_program_data_path};
 use crate::mihomo_profiles::{
-    delete_profile_yaml_by_id, fetch_remote_subscription, load_or_migrate_registry, now_unix_ms,
+    delete_profile_yaml_by_id, fetch_remote_subscription, format_reqwest_error_sanitized,
+    is_forbidden_metadata_or_unspecified, is_loopback_host, load_or_migrate_registry, now_unix_ms,
     read_profile_yaml_by_id, redact_profile_for_ipc, redact_url_for_display, redact_url_for_log,
     registry_path, sanitize_error_message_urls, sanitize_profile_name, save_registry,
     validate_http_url, validate_user_agent, write_profile_yaml, MihomoProfileRegistry, MAX_PROFILES,
 };
 use antlane_common::{
     default_dns_default_nameservers, default_dns_fake_ip_filter, default_dns_nameservers,
-    DnsEnhancedMode, DnsProxyScope, MihomoConfig, MihomoDnsConfig, MihomoMode, MihomoProfile,
-    MihomoProxiesSnapshot, MihomoProxyGroup, MihomoProxyNode, MihomoStatus, MixedDefaultPolicy,
-    ProfileSourceType, ProxyHealthStatus, ProxyProtocol, ProxyServerConfig,
-    BUILTIN_MIHOMO_PROXY_ID,
+    DnsEnhancedMode, DnsProxyScope, GeoAssetInfo, MihomoConfig, MihomoDnsConfig, MihomoMode,
+    MihomoProfile, MihomoProxiesSnapshot, MihomoProxyGroup, MihomoProxyNode, MihomoRuleItem,
+    MihomoStatus, MihomoTelemetry, MixedDefaultPolicy, ProfileSourceType, ProxyHealthStatus,
+    ProxyProtocol, ProxyServerConfig, BUILTIN_MIHOMO_PROXY_ID,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use serde_yaml::{Mapping, Value};
@@ -41,6 +42,23 @@ use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 const MAX_LOG_LINES: usize = 500;
 const MAX_CONTROLLER_RESP_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_LOCAL_YAML_BYTES: usize = 6 * 1024 * 1024;
+const MAX_GEO_ASSET_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_TELEMETRY_LINE_BYTES: usize = 16 * 1024;
+
+const GEO_ASSET_SOURCES: &[(&str, &str)] = &[
+    (
+        "geoip.metadb",
+        "https://github.com/MetaCubeX/meta-rules-dat/releases/latest/download/geoip.metadb",
+    ),
+    (
+        "geoip.dat",
+        "https://github.com/MetaCubeX/meta-rules-dat/releases/latest/download/geoip.dat",
+    ),
+    (
+        "geosite.dat",
+        "https://github.com/MetaCubeX/meta-rules-dat/releases/latest/download/geosite.dat",
+    ),
+];
 
 const SYSTEM_FORBIDDEN_EXES: &[&str] = &[
     "antlane.exe",
@@ -847,6 +865,78 @@ pub fn validate_dns_config(dns: &mut MihomoDnsConfig) -> Result<()> {
     Ok(())
 }
 
+fn contains_forbidden_inbound_rule(rule: &str) -> bool {
+    let bytes = rule.as_bytes();
+    const FORBIDDEN: &[&[u8]] = &[b"IN-NAME", b"IN-USER", b"IN-PORT", b"IN-TYPE"];
+    for &kw in FORBIDDEN {
+        if bytes.len() <= kw.len() {
+            continue;
+        }
+        for start in 0..=(bytes.len() - kw.len()) {
+            if !rule.is_char_boundary(start) || !rule.is_char_boundary(start + kw.len()) {
+                continue;
+            }
+            if !bytes[start..start + kw.len()].eq_ignore_ascii_case(kw) {
+                continue;
+            }
+            let prev_ok = if start == 0 {
+                true
+            } else {
+                let p = bytes[start - 1];
+                p == b'(' || p == b',' || p.is_ascii_whitespace()
+            };
+            if !prev_ok {
+                continue;
+            }
+            let mut after = start + kw.len();
+            while after < bytes.len() && bytes[after].is_ascii_whitespace() {
+                after += 1;
+            }
+            if after < bytes.len() && bytes[after] == b',' {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn validate_custom_rules(rules: &mut Vec<String>) -> Result<()> {
+    let mut cleaned = Vec::with_capacity(rules.len());
+    for raw in rules.iter() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.chars().any(|c| c.is_control()) {
+            bail!("自定义规则包含非法控制字符");
+        }
+        if trimmed.chars().count() > 256 {
+            bail!("单条自定义规则长度不能超过 256 字符");
+        }
+        if contains_forbidden_inbound_rule(trimmed) {
+            bail!(
+                "为保护分应用路由隔离，禁止自定义 IN-NAME / IN-USER / IN-PORT / IN-TYPE 规则（含复合规则嵌套）"
+            );
+        }
+        let parts: Vec<&str> = trimmed.split(',').collect();
+        if parts.len() < 2 || parts.iter().any(|p| p.trim().is_empty()) {
+            bail!("自定义规则格式无效（应为 规则类型,参数,目标）: {trimmed}");
+        }
+        cleaned.push(
+            parts
+                .into_iter()
+                .map(str::trim)
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+    }
+    if cleaned.len() > 512 {
+        bail!("自定义规则数量不能超过 512 条");
+    }
+    *rules = cleaned;
+    Ok(())
+}
+
 fn non_empty_or(items: &[String], fallback_fn: fn() -> Vec<String>) -> Vec<String> {
     let cleaned: Vec<String> = items
         .iter()
@@ -1158,6 +1248,13 @@ fn build_runtime_yaml_inner(
         }
     }
 
+    for custom_rule in &cfg.custom_rules {
+        let trimmed = custom_rule.trim();
+        if !trimmed.is_empty() {
+            prepended_rules.push(trimmed.to_string());
+        }
+    }
+
     prepend_rules(root, prepended_rules);
     root.insert(Value::String("listeners".into()), Value::Sequence(listeners));
 
@@ -1445,6 +1542,179 @@ pub async fn hot_reload_controller_config(
         controller_http_request(port, secret, "PUT", "/configs?force=true", Some(&payload))
             .await?;
     parse_reload_response(status, &body)
+}
+
+pub async fn fetch_controller_rules(port: u16, secret: &str) -> Result<Vec<MihomoRuleItem>> {
+    let (status, body) = controller_http_request(port, secret, "GET", "/rules", None).await?;
+    if !(200..300).contains(&status) {
+        bail!(
+            "mihomo /rules 返回异常状态 {}: {}",
+            status,
+            String::from_utf8_lossy(&body).trim()
+        );
+    }
+    let val: serde_json::Value = serde_json::from_slice(&body)
+        .with_context(|| "解析 mihomo /rules JSON 失败")?;
+    let mut items = Vec::new();
+    if let Some(arr) = val.get("rules").and_then(|v| v.as_array()) {
+        for raw in arr.iter().take(2000) {
+            let rule_type = raw
+                .get("type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let payload = raw
+                .get("payload")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let proxy = raw
+                .get("proxy")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            items.push(MihomoRuleItem {
+                rule_type,
+                payload,
+                proxy,
+            });
+        }
+    }
+    Ok(items)
+}
+
+async fn read_bounded_line<R: AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+    buf: &mut String,
+    max_bytes: usize,
+) -> Result<usize> {
+    buf.clear();
+    let mut raw = Vec::new();
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            break;
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take_len = pos + 1;
+            if raw.len().saturating_add(take_len) > max_bytes {
+                bail!("响应单行超出 {} 字节安全上限", max_bytes);
+            }
+            raw.extend_from_slice(&available[..take_len]);
+            reader.consume(take_len);
+            break;
+        }
+        let chunk_len = available.len();
+        if raw.len().saturating_add(chunk_len) > max_bytes {
+            bail!("响应单行超出 {} 字节安全上限", max_bytes);
+        }
+        raw.extend_from_slice(available);
+        reader.consume(chunk_len);
+    }
+    if raw.is_empty() {
+        return Ok(0);
+    }
+    *buf = String::from_utf8_lossy(&raw).into_owned();
+    Ok(raw.len())
+}
+
+async fn read_telemetry_ndjson_stream(
+    mut stream: TcpStream,
+    port: u16,
+    secret: &str,
+    path: &str,
+    is_traffic: bool,
+    published_controller: Arc<RwLock<Option<(u16, String)>>>,
+    published_telemetry: Arc<RwLock<MihomoTelemetry>>,
+) -> Result<()> {
+    let _ = stream.set_nodelay(true);
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {secret}\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).await?;
+    stream.flush().await?;
+
+    let mut reader = BufReader::new(stream);
+    let mut header_line = String::new();
+    let status_n = tokio::time::timeout(
+        Duration::from_secs(4),
+        read_bounded_line(&mut reader, &mut header_line, MAX_TELEMETRY_LINE_BYTES),
+    )
+    .await
+    .map_err(|_| anyhow!("读取 {path} 响应状态超时"))??;
+    if status_n == 0 {
+        bail!("{path} 连接提前关闭");
+    }
+    let status_ok = header_line
+        .trim_end()
+        .strip_prefix("HTTP/")
+        .and_then(|rest| rest.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .map(|code| (200..300).contains(&code))
+        .unwrap_or(false);
+    if !status_ok {
+        bail!("{path} 返回异常 HTTP 状态");
+    }
+
+    let mut headers_done = false;
+    for _ in 0..64 {
+        let n = tokio::time::timeout(
+            Duration::from_secs(4),
+            read_bounded_line(&mut reader, &mut header_line, MAX_TELEMETRY_LINE_BYTES),
+        )
+        .await
+        .map_err(|_| anyhow!("读取 {path} 响应头超时"))??;
+        if n == 0 {
+            bail!("{path} 连接提前关闭");
+        }
+        if header_line == "\r\n" || header_line == "\n" || header_line.trim().is_empty() {
+            headers_done = true;
+            break;
+        }
+    }
+    if !headers_done {
+        bail!("{path} 响应头过多");
+    }
+
+    let mut line = String::new();
+    loop {
+        let still_owner = published_controller
+            .read()
+            .unwrap()
+            .as_ref()
+            .map(|(p, s)| *p == port && s == secret)
+            .unwrap_or(false);
+        if !still_owner {
+            break;
+        }
+        let n = tokio::time::timeout(
+            Duration::from_secs(6),
+            read_bounded_line(&mut reader, &mut line, MAX_TELEMETRY_LINE_BYTES),
+        )
+        .await
+        .map_err(|_| anyhow!("读取 {path} 数据流超时"))??;
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if !trimmed.starts_with('{') {
+            continue;
+        }
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            let mut guard = published_telemetry.write().unwrap();
+            if is_traffic {
+                if let Some(up) = val.get("up").and_then(|v| v.as_u64()) {
+                    guard.up_bytes_per_sec = up;
+                }
+                if let Some(down) = val.get("down").and_then(|v| v.as_u64()) {
+                    guard.down_bytes_per_sec = down;
+                }
+            } else if let Some(inuse) = val.get("inuse").and_then(|v| v.as_u64()) {
+                guard.memory_bytes = inuse;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn parse_reload_response(status: u16, body: &[u8]) -> Result<()> {
@@ -1745,9 +2015,11 @@ pub struct MihomoManager {
     published_proxy: RwLock<Option<ProxyServerConfig>>,
     published_dns_port: RwLock<Option<u16>>,
     published_target_ports: RwLock<HashMap<String, u16>>,
-    published_controller: RwLock<Option<(u16, String)>>,
+    published_controller: Arc<RwLock<Option<(u16, String)>>>,
     published_version: RwLock<Option<String>>,
     published_ports: RwLock<(Option<u16>, Option<u16>, Option<u16>)>,
+    published_telemetry: Arc<RwLock<MihomoTelemetry>>,
+    telemetry_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     last_error: RwLock<Option<String>>,
     logs: Arc<Mutex<VecDeque<String>>>,
     reload_grace_until: Mutex<Option<Instant>>,
@@ -1755,6 +2027,55 @@ pub struct MihomoManager {
     next_restart_at: Mutex<Option<Instant>>,
     rule_bindings: RwLock<Vec<RuleTargetBinding>>,
     stale_rule_bindings: RwLock<Vec<Uuid>>,
+}
+
+fn validate_geo_redirect_url(url: &reqwest::Url) -> std::result::Result<(), &'static str> {
+    if url.scheme() != "https" {
+        return Err("redirect to non-https scheme blocked");
+    }
+    if is_forbidden_metadata_or_unspecified(url) {
+        return Err("redirect to link-local or unspecified IP blocked");
+    }
+    if is_loopback_host(url) {
+        return Err("redirect to loopback host blocked");
+    }
+    Ok(())
+}
+
+fn validate_geo_asset_file(canonical_name: &str, path: &Path, total: u64) -> Result<()> {
+    if total < 1024 {
+        bail!("{canonical_name} 文件过小（{total} 字节），疑似下载损坏");
+    }
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = fs::File::open(path)?;
+    let head_len = total.min(512) as usize;
+    let mut head = vec![0u8; head_len];
+    file.read_exact(&mut head)?;
+
+    let trimmed_head = String::from_utf8_lossy(&head);
+    let trimmed_head = trimmed_head.trim_start_matches('\u{feff}').trim_start();
+    if trimmed_head.starts_with('<')
+        || trimmed_head.starts_with('{')
+        || trimmed_head.starts_with('[')
+    {
+        bail!("{canonical_name} 下载内容疑似错误页面或文本响应，已拒绝覆盖");
+    }
+
+    if canonical_name == "geoip.metadb" {
+        let tail_len = total.min(128 * 1024);
+        file.seek(SeekFrom::End(-(tail_len as i64)))?;
+        let mut tail = vec![0u8; tail_len as usize];
+        file.read_exact(&mut tail)?;
+        const MMDB_MAGIC: &[u8] = b"\xAB\xCD\xEFMaxMind.com";
+        if !tail.windows(MMDB_MAGIC.len()).any(|w| w == MMDB_MAGIC) {
+            bail!("geoip.metadb 校验失败：缺少 MaxMind 数据库签名，已拒绝覆盖");
+        }
+    } else if (canonical_name == "geoip.dat" || canonical_name == "geosite.dat")
+        && head.first().copied() != Some(0x0a)
+    {
+        bail!("{canonical_name} 校验失败：非有效 Protobuf Geo 数据库格式，已拒绝覆盖");
+    }
+    Ok(())
 }
 
 impl MihomoManager {
@@ -1812,9 +2133,11 @@ impl MihomoManager {
             published_proxy: RwLock::new(None),
             published_dns_port: RwLock::new(None),
             published_target_ports: RwLock::new(HashMap::new()),
-            published_controller: RwLock::new(None),
+            published_controller: Arc::new(RwLock::new(None)),
             published_version: RwLock::new(None),
             published_ports: RwLock::new((None, None, None)),
+            published_telemetry: Arc::new(RwLock::new(MihomoTelemetry::default())),
+            telemetry_tasks: Mutex::new(Vec::new()),
             last_error: RwLock::new(registry_error),
             logs: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_LOG_LINES))),
             reload_grace_until: Mutex::new(None),
@@ -1928,7 +2251,61 @@ impl MihomoManager {
         }
     }
 
+    fn spawn_telemetry_streams(&self, port: u16, secret: &str) {
+        self.abort_telemetry_streams();
+        let mut tasks = self.telemetry_tasks.lock().unwrap();
+        for (path, is_traffic) in [("/traffic", true), ("/memory", false)] {
+            let ctrl = Arc::clone(&self.published_controller);
+            let telem = Arc::clone(&self.published_telemetry);
+            let sec = secret.to_string();
+            let endpoint = path.to_string();
+            tasks.push(tokio::spawn(async move {
+                loop {
+                    let still_owner = ctrl
+                        .read()
+                        .unwrap()
+                        .as_ref()
+                        .map(|(p, s)| *p == port && s == &sec)
+                        .unwrap_or(false);
+                    if !still_owner {
+                        break;
+                    }
+                    if let Ok(stream) = TcpStream::connect(("127.0.0.1", port)).await {
+                        let _ = read_telemetry_ndjson_stream(
+                            stream,
+                            port,
+                            &sec,
+                            &endpoint,
+                            is_traffic,
+                            Arc::clone(&ctrl),
+                            Arc::clone(&telem),
+                        )
+                        .await;
+                    }
+                    {
+                        let mut guard = telem.write().unwrap();
+                        if is_traffic {
+                            guard.up_bytes_per_sec = 0;
+                            guard.down_bytes_per_sec = 0;
+                        } else {
+                            guard.memory_bytes = 0;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            }));
+        }
+    }
+
+    fn abort_telemetry_streams(&self) {
+        let mut tasks = self.telemetry_tasks.lock().unwrap();
+        for t in tasks.drain(..) {
+            t.abort();
+        }
+    }
+
     fn clear_published_state(&self) {
+        self.abort_telemetry_streams();
         self.published_pid.store(0, Ordering::SeqCst);
         *self.published_proxy.write().unwrap() = None;
         *self.published_dns_port.write().unwrap() = None;
@@ -1936,6 +2313,7 @@ impl MihomoManager {
         *self.published_controller.write().unwrap() = None;
         *self.published_version.write().unwrap() = None;
         *self.published_ports.write().unwrap() = (None, None, None);
+        *self.published_telemetry.write().unwrap() = MihomoTelemetry::default();
     }
 
     fn backup_corrupt_registry_if_needed(&self) {
@@ -2286,6 +2664,7 @@ impl MihomoManager {
         *self.last_error.write().unwrap() = None;
         *self.consecutive_failures.lock().unwrap() = 0;
         *self.next_restart_at.lock().unwrap() = None;
+        self.spawn_telemetry_streams(controller_port, &controller_secret);
 
         info!(
             "Started built-in mihomo sidecar (pid={}, version={}, socks=127.0.0.1:{}, ctrl=127.0.0.1:{})",
@@ -2473,6 +2852,7 @@ impl MihomoManager {
         }
         new_cfg.delay_test_timeout_ms = new_cfg.delay_test_timeout_ms.clamp(500, 15000);
         validate_dns_config(&mut new_cfg.dns)?;
+        validate_custom_rules(&mut new_cfg.custom_rules)?;
 
         let existing_cfg = self.config.read().unwrap().clone();
         // Keep active profile metadata synced with registry as source of truth,
@@ -2564,7 +2944,9 @@ impl MihomoManager {
             }
         }
 
-        if new_cfg.dns != existing_cfg.dns && new_cfg.dns.scope != DnsProxyScope::Off {
+        if (new_cfg.dns != existing_cfg.dns && new_cfg.dns.scope != DnsProxyScope::Off)
+            || (new_cfg.custom_rules != existing_cfg.custom_rules && !new_cfg.custom_rules.is_empty())
+        {
             let active_profile = self.read_profile_yaml().ok().flatten();
             self.validate_candidate_runtime_yaml_opt(
                 &new_cfg,
@@ -2758,6 +3140,85 @@ impl MihomoManager {
         } else {
             *self.last_error.write().unwrap() = None;
         }
+        Ok(redact_profile_for_ipc(&profile))
+    }
+
+    pub async fn import_share_links(
+        &self,
+        name: String,
+        links_text: String,
+        activate: bool,
+        block_ipv6_on_proxy: bool,
+    ) -> Result<MihomoProfile> {
+        let (yaml_content, _node_count) =
+            crate::mihomo_uri::parse_share_links_to_yaml(&links_text)?;
+        let raw_name = name.trim();
+        let fallback_name = if raw_name.is_empty() {
+            "分享节点订阅"
+        } else {
+            raw_name
+        };
+        let clean_name = sanitize_profile_name(fallback_name)?;
+
+        let _life = self.lifecycle_lock.lock().await;
+        {
+            let reg = self.profiles.read().unwrap();
+            if reg.profiles.len() >= MAX_PROFILES {
+                bail!("已达到最大配置数量上限 ({MAX_PROFILES})，请先删除旧配置");
+            }
+        }
+
+        let cfg = self.config.read().unwrap().clone();
+        self.validate_candidate_profile_yaml(&cfg, &yaml_content, block_ipv6_on_proxy)
+            .await?;
+
+        self.prepare_home_dir_and_geoip();
+        let id = Uuid::new_v4();
+        write_profile_yaml(&self.home_dir, id, &yaml_content)?;
+
+        let profile = MihomoProfile {
+            id,
+            name: clean_name.clone(),
+            source_type: ProfileSourceType::Local,
+            url: None,
+            user_agent: None,
+            update_interval_minutes: 0,
+            use_proxy_for_update: false,
+            updated_at_ms: now_unix_ms(),
+            subscription_info: None,
+            home_page: None,
+            last_error: None,
+        };
+
+        self.backup_corrupt_registry_if_needed();
+        let activated = {
+            let mut reg = self.profiles.write().unwrap();
+            let should_activate = activate || reg.active_profile_id.is_none();
+            reg.profiles.push(profile.clone());
+            if should_activate {
+                reg.active_profile_id = Some(id);
+            }
+            save_registry(&self.home_dir, &reg)?;
+            should_activate
+        };
+
+        if activated {
+            *self.registry_error.write().unwrap() = None;
+            {
+                let mut guard = self.config.write().unwrap();
+                guard.active_profile_id = Some(id);
+                guard.active_profile_name = Some(clean_name);
+                save_mihomo_config_file(&self.config_file_path, &guard)?;
+            }
+            *self.consecutive_failures.lock().unwrap() = 0;
+            *self.next_restart_at.lock().unwrap() = None;
+            if cfg.enabled {
+                self.reload_locked(block_ipv6_on_proxy).await?;
+            } else {
+                *self.last_error.write().unwrap() = None;
+            }
+        }
+
         Ok(redact_profile_for_ipc(&profile))
     }
 
@@ -3270,6 +3731,215 @@ impl MihomoManager {
         test_controller_group_delay(port, &secret, group, target_url, timeout).await
     }
 
+    pub async fn get_rules(&self) -> Result<Vec<MihomoRuleItem>> {
+        let (port, secret) = self.active_controller()?;
+        fetch_controller_rules(port, &secret).await
+    }
+
+    pub fn list_geo_assets(&self) -> Vec<GeoAssetInfo> {
+        GEO_ASSET_SOURCES
+            .iter()
+            .map(|(name, _)| {
+                let path = self.home_dir.join(name);
+                match fs::metadata(&path) {
+                    Ok(meta) if meta.is_file() => {
+                        let modified_ms = meta
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                            .map(|d| d.as_millis() as u64);
+                        GeoAssetInfo {
+                            name: (*name).to_string(),
+                            exists: true,
+                            size_bytes: meta.len(),
+                            modified_ms,
+                        }
+                    }
+                    _ => GeoAssetInfo {
+                        name: (*name).to_string(),
+                        exists: false,
+                        size_bytes: 0,
+                        modified_ms: None,
+                    },
+                }
+            })
+            .collect()
+    }
+
+    pub async fn update_geo_asset(
+        &self,
+        name: &str,
+        proxy_url: Option<&str>,
+        block_ipv6_on_proxy: bool,
+    ) -> Result<Vec<GeoAssetInfo>> {
+        let clean_name = name.trim();
+        let &(canonical_name, url) = GEO_ASSET_SOURCES
+            .iter()
+            .find(|(allowed, _)| allowed.eq_ignore_ascii_case(clean_name))
+            .ok_or_else(|| anyhow!("不支持更新的 Geo 数据库文件: {clean_name}"))?;
+
+        let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 6 {
+                return attempt.error(std::io::Error::other("too many redirects"));
+            }
+            if let Err(reason) = validate_geo_redirect_url(attempt.url()) {
+                return attempt.error(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    reason,
+                ));
+            }
+            attempt.follow()
+        });
+
+        let mut builder = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(60))
+            .redirect(redirect_policy);
+        if let Some(p_url) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
+            let proxy = reqwest::Proxy::all(p_url)
+                .map_err(|e| anyhow!("构建 Geo 下载代理失败: {}", e.without_url()))?;
+            builder = builder.proxy(proxy);
+        } else {
+            // Ensure direct fetch never loops into Antlane's own loopback listeners or system proxy
+            builder = builder.no_proxy();
+        }
+        let client = builder.build().context("创建 Geo 下载 HTTP 客户端失败")?;
+        let mut resp = client
+            .get(url)
+            .header(reqwest::header::USER_AGENT, "Antlane-Updater/1.0")
+            .send()
+            .await
+            .map_err(|e| format_reqwest_error_sanitized(&format!("下载 {canonical_name} 失败"), url, e))?;
+        if !resp.status().is_success() {
+            bail!(
+                "下载 {canonical_name} 返回异常状态 HTTP {}",
+                resp.status().as_u16()
+            );
+        }
+        if let Some(cl) = resp.content_length() {
+            if cl > MAX_GEO_ASSET_BYTES {
+                bail!("{canonical_name} 体积超出 64 MiB 安全上限");
+            }
+        }
+
+        fs::create_dir_all(&self.home_dir)?;
+        harden_program_data_dir(&self.home_dir);
+        let tmp_path = self.home_dir.join(format!(
+            "{canonical_name}.{}.tmp",
+            Uuid::new_v4().simple()
+        ));
+
+        let download_res: Result<u64> = async {
+            let mut file = fs::File::create(&tmp_path)?;
+            let mut total: u64 = 0;
+            while let Some(chunk) = resp.chunk().await.map_err(|e| {
+                format_reqwest_error_sanitized(&format!("读取 {canonical_name} 数据失败"), url, e)
+            })? {
+                total = total.saturating_add(chunk.len() as u64);
+                if total > MAX_GEO_ASSET_BYTES {
+                    bail!("{canonical_name} 体积超出 64 MiB 安全上限");
+                }
+                std::io::Write::write_all(&mut file, &chunk)?;
+            }
+            std::io::Write::flush(&mut file)?;
+            Ok(total)
+        }
+        .await;
+
+        let total = match download_res {
+            Ok(n) => n,
+            Err(e) => {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(e);
+            }
+        };
+
+        if let Err(e) = validate_geo_asset_file(canonical_name, &tmp_path, total) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+
+        let target_path = self.home_dir.join(canonical_name);
+        let bak_path = self.home_dir.join(format!(
+            "{canonical_name}.{}.bak",
+            Uuid::new_v4().simple()
+        ));
+        {
+            let _life = self.lifecycle_lock.lock().await;
+            let enabled = self.config.read().unwrap().enabled;
+            let was_running = self.is_sidecar_running_locked().await;
+            let has_backup = if target_path.is_file() {
+                fs::copy(&target_path, &bak_path).is_ok()
+            } else {
+                false
+            };
+
+            let mut stopped_for_replace = false;
+            if let Err(first_err) = fs::rename(&tmp_path, &target_path) {
+                if was_running {
+                    self.stop_locked().await;
+                    stopped_for_replace = true;
+                    if let Err(retry_err) = fs::rename(&tmp_path, &target_path) {
+                        let _ = fs::remove_file(&tmp_path);
+                        if has_backup {
+                            let _ = fs::remove_file(&bak_path);
+                        }
+                        if enabled {
+                            let _ = self.start_locked(block_ipv6_on_proxy).await;
+                        }
+                        return Err(retry_err.into());
+                    }
+                } else {
+                    let _ = fs::remove_file(&tmp_path);
+                    if has_backup {
+                        let _ = fs::remove_file(&bak_path);
+                    }
+                    return Err(first_err.into());
+                }
+            }
+            harden_program_data_path(&target_path);
+
+            if enabled && (was_running || stopped_for_replace) {
+                let apply_res = if stopped_for_replace {
+                    self.start_locked(block_ipv6_on_proxy).await
+                } else {
+                    self.reload_locked(block_ipv6_on_proxy).await
+                };
+                if let Err(apply_err) = apply_res {
+                    warn!(
+                        "Reload after updating {} failed, rolling back: {}",
+                        canonical_name, apply_err
+                    );
+                    if has_backup {
+                        if fs::rename(&bak_path, &target_path).is_err() {
+                            self.stop_locked().await;
+                            let _ = fs::rename(&bak_path, &target_path);
+                        }
+                        harden_program_data_path(&target_path);
+                    } else {
+                        let _ = fs::remove_file(&target_path);
+                    }
+                    if self.is_sidecar_running_locked().await {
+                        let _ = self.reload_locked(block_ipv6_on_proxy).await;
+                    } else {
+                        let _ = self.start_locked(block_ipv6_on_proxy).await;
+                    }
+                    return Err(anyhow!(
+                        "更新 {} 后重载内核失败，已自动回滚旧文件: {}",
+                        canonical_name,
+                        apply_err
+                    ));
+                }
+            }
+
+            if has_backup {
+                let _ = fs::remove_file(&bak_path);
+            }
+        }
+
+        Ok(self.list_geo_assets())
+    }
+
     pub async fn probe_health(&self) -> ProxyHealthStatus {
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -3455,8 +4125,15 @@ impl MihomoManager {
             mixed_port,
             last_error,
             stale_rule_bindings,
+            telemetry: self.published_telemetry.read().unwrap().clone(),
             config: cfg,
         }
+    }
+}
+
+impl Drop for MihomoManager {
+    fn drop(&mut self) {
+        self.abort_telemetry_streams();
     }
 }
 
@@ -5403,6 +6080,263 @@ rules:
         assert_eq!(mgr.runtime_pid(), pid_before);
         assert_eq!(mgr.runtime_dns_port(), Some(dns_port));
         println!("REAL_MIHOMO_DNS_FAKE_IP_VERIFIED port={dns_port} pid={pid_before} fake_ip={ip}");
+
+        mgr.stop().await;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_and_inject_custom_rules() {
+        let mut bad_rules = vec!["IN-NAME,antlane-internal,DIRECT".into()];
+        assert!(validate_custom_rules(&mut bad_rules).is_err());
+
+        let mut bad_user = vec!["IN-USER,antlane,DIRECT".into()];
+        assert!(validate_custom_rules(&mut bad_user).is_err());
+
+        for compound_bypass in [
+            "AND,((IN-NAME,antlane-internal-socks),(DOMAIN,a.com)),DIRECT",
+            "OR,((DOMAIN,a.com),( IN-USER ,antlane)),DIRECT",
+            "NOT,((IN-PORT,19080)),DIRECT",
+            "SUB-RULE,(IN-TYPE,SOCKS),sub",
+            "DOMAIN-SUFFIX,openai.com,",
+        ] {
+            let mut v = vec![compound_bypass.to_string()];
+            assert!(
+                validate_custom_rules(&mut v).is_err(),
+                "expected rejection for custom rule: {compound_bypass}"
+            );
+        }
+
+        let mut bad_fmt = vec!["JUST_ONE_TOKEN".into()];
+        assert!(validate_custom_rules(&mut bad_fmt).is_err());
+
+        let mut good_rules = vec![
+            " ".into(),
+            " DOMAIN-SUFFIX , openai.com , Proxy ".into(),
+            "DOMAIN-SUFFIX,in-name.example.com,DIRECT".into(),
+            "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve".into(),
+        ];
+        validate_custom_rules(&mut good_rules).unwrap();
+        assert_eq!(
+            good_rules,
+            vec![
+                "DOMAIN-SUFFIX,openai.com,Proxy",
+                "DOMAIN-SUFFIX,in-name.example.com,DIRECT",
+                "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve"
+            ]
+        );
+
+        let mut cfg = MihomoConfig {
+            custom_rules: good_rules,
+            ..Default::default()
+        };
+        cfg.dns.scope = DnsProxyScope::Off;
+        let bindings = vec![RuleTargetBinding {
+            rule_id: Uuid::new_v4(),
+            target: "DIRECT".into(),
+        }];
+        let profile_yaml = "proxies: []\nproxy-groups: []\nrules:\n  - MATCH,REJECT\n";
+        let built = build_runtime_yaml_with_bindings(
+            Some(profile_yaml),
+            &cfg,
+            true,
+            19080,
+            "pass",
+            19090,
+            "secret",
+            &bindings,
+        )
+        .unwrap();
+        let parsed: Value = serde_yaml::from_str(&built.yaml).unwrap();
+        let rules: Vec<String> = parsed
+            .get("rules")
+            .unwrap()
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect();
+        assert_eq!(rules.len(), 5);
+        assert!(rules[0].starts_with("IN-NAME,antlane-t-"));
+        assert_eq!(rules[1], "DOMAIN-SUFFIX,openai.com,Proxy");
+        assert_eq!(rules[2], "DOMAIN-SUFFIX,in-name.example.com,DIRECT");
+        assert_eq!(rules[3], "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve");
+        assert_eq!(rules[4], "MATCH,REJECT");
+    }
+
+    #[test]
+    fn geo_redirect_and_asset_file_validation() {
+        assert!(validate_geo_redirect_url(
+            &reqwest::Url::parse("https://objects.githubusercontent.com/github-production-release-asset/geoip.metadb").unwrap()
+        )
+        .is_ok());
+        for bad in [
+            "http://github.com/MetaCubeX/meta-rules-dat/releases/latest/download/geoip.metadb",
+            "https://127.0.0.1/geoip.metadb",
+            "https://localhost/geoip.metadb",
+            "https://169.254.169.254/latest/meta-data",
+        ] {
+            let parsed = reqwest::Url::parse(bad).unwrap();
+            assert!(
+                validate_geo_redirect_url(&parsed).is_err(),
+                "expected redirect URL rejection: {bad}"
+            );
+        }
+
+        let dir = std::env::temp_dir().join(format!("antlane-geo-val-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let html_path = dir.join("html.metadb");
+        let mut html_bytes = b"<html><body>404 Not Found</body></html>".to_vec();
+        html_bytes.resize(2048, b' ');
+        fs::write(&html_path, &html_bytes).unwrap();
+        assert!(validate_geo_asset_file("geoip.metadb", &html_path, html_bytes.len() as u64).is_err());
+
+        let bad_mmdb = dir.join("bad.metadb");
+        let bad_mmdb_bytes = vec![0x55u8; 2048];
+        fs::write(&bad_mmdb, &bad_mmdb_bytes).unwrap();
+        assert!(validate_geo_asset_file("geoip.metadb", &bad_mmdb, 2048).is_err());
+
+        let good_mmdb = dir.join("good.metadb");
+        let mut good_mmdb_bytes = vec![0x11u8; 2048];
+        good_mmdb_bytes.extend_from_slice(b"\xAB\xCD\xEFMaxMind.com\x00\x01");
+        fs::write(&good_mmdb, &good_mmdb_bytes).unwrap();
+        assert!(
+            validate_geo_asset_file("geoip.metadb", &good_mmdb, good_mmdb_bytes.len() as u64).is_ok()
+        );
+
+        let bad_dat = dir.join("bad.dat");
+        fs::write(&bad_dat, vec![0x99u8; 2048]).unwrap();
+        assert!(validate_geo_asset_file("geosite.dat", &bad_dat, 2048).is_err());
+
+        let good_dat = dir.join("good.dat");
+        let mut good_dat_bytes = vec![0x0au8];
+        good_dat_bytes.resize(2048, 0x01);
+        fs::write(&good_dat, &good_dat_bytes).unwrap();
+        assert!(validate_geo_asset_file("geosite.dat", &good_dat, 2048).is_ok());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn verify_real_mihomo_telemetry_rules_and_watchdog_recovery() {
+        let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("runtime")
+            .join("mihomo")
+            .join("x64")
+            .join("mihomo.exe");
+        let in_ci = std::env::var_os("CI").is_some();
+        if !bin.is_file() {
+            if in_ci {
+                panic!("Expected bundled runtime/mihomo/x64/mihomo.exe in CI");
+            }
+            return;
+        }
+
+        // Probe loopback TCP connect (blocked in standard Windows sandbox)
+        let tcp_probe = match tokio::net::TcpListener::bind("127.0.0.1:0").await {
+            Ok(l) => l,
+            Err(e) if !in_ci && e.kind() == std::io::ErrorKind::PermissionDenied => return,
+            Err(e) => panic!("TCP probe bind failed: {e}"),
+        };
+        let probe_port = tcp_probe.local_addr().unwrap().port();
+        let accept_task = tokio::spawn(async move {
+            let _ = tcp_probe.accept().await;
+        });
+        match TcpStream::connect(("127.0.0.1", probe_port)).await {
+            Ok(mut probe) => {
+                let _ = probe.shutdown().await;
+            }
+            Err(e) if !in_ci && e.kind() == std::io::ErrorKind::PermissionDenied => {
+                accept_task.abort();
+                return;
+            }
+            Err(e) => panic!("TCP probe connect failed: {e}"),
+        }
+        accept_task.abort();
+
+        let dir = std::env::temp_dir().join(format!("antlane-mihomo-stage5-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let canonical = bin.canonicalize().unwrap();
+        let stripped = canonical
+            .to_string_lossy()
+            .trim_start_matches(r"\\?\")
+            .to_string();
+
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+        let share_links = "socks5://127.0.0.1:19998#ShareTest";
+        let prof = mgr
+            .import_share_links("Stage5Share".into(), share_links.into(), true, true)
+            .await
+            .unwrap();
+        assert_eq!(prof.name, "Stage5Share");
+        assert!(mgr.list_geo_assets().iter().any(|a| a.name == "geosite.dat"));
+
+        let mut cfg = MihomoConfig {
+            enabled: true,
+            custom_binary_path: Some(stripped),
+            mixed_port_enabled: false,
+            custom_rules: vec!["DOMAIN-SUFFIX,stage5-custom.example,DIRECT".into()],
+            ..Default::default()
+        };
+        cfg.dns.scope = DnsProxyScope::ControlledApps;
+        cfg.dns.enhanced_mode = DnsEnhancedMode::RedirHost;
+
+        if let Err(err) = mgr.save_config(cfg, true, true).await {
+            let msg = format!("{err:#}");
+            if !in_ci
+                && (msg.contains("Access is denied")
+                    || msg.contains("PermissionDenied")
+                    || msg.contains("拒绝访问"))
+            {
+                let _ = fs::remove_dir_all(&dir);
+                return;
+            }
+            panic!("failed starting mihomo for stage 5 live test: {msg}");
+        }
+
+        let rules = mgr.get_rules().await.unwrap();
+        assert!(
+            rules
+                .iter()
+                .any(|r| r.payload.eq_ignore_ascii_case("stage5-custom.example")
+                    && r.proxy == "DIRECT"),
+            "mihomo /rules must include custom prepended rule"
+        );
+
+        let mut mem_bytes = 0u64;
+        for _ in 0..25 {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            mem_bytes = mgr.status().await.telemetry.memory_bytes;
+            if mem_bytes > 0 {
+                break;
+            }
+        }
+        assert!(mem_bytes > 0, "mihomo /memory telemetry stream must populate memory_bytes");
+
+        // Force-kill child process directly and verify watchdog auto-recovers PID and DNS listener
+        let pid_before = mgr.runtime_pid();
+        assert_ne!(pid_before, 0);
+        {
+            let mut rt_guard = mgr.runtime.lock().await;
+            let rt = rt_guard.as_mut().unwrap();
+            let _ = rt.child.kill().await;
+            let _ = rt.child.wait().await;
+        }
+
+        let recovered = mgr.reconcile_watchdog(true).await;
+        assert!(recovered, "reconcile_watchdog must restart killed mihomo child");
+        let pid_after = mgr.runtime_pid();
+        assert_ne!(pid_after, 0);
+        assert_ne!(pid_after, pid_before);
+        assert!(mgr.runtime_dns_port().is_some());
+        println!(
+            "REAL_MIHOMO_STAGE5_VERIFIED old_pid={pid_before} new_pid={pid_after} mem={mem_bytes} rules={}",
+            rules.len()
+        );
 
         mgr.stop().await;
         let _ = fs::remove_dir_all(&dir);

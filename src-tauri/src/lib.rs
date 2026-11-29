@@ -8,8 +8,9 @@ mod tray;
 mod updater;
 
 use antlane_common::{
-    AppRule, ConnectionEvent, EngineStatus, IpcRequest, IpcResponse, MihomoConfig, MihomoMode,
-    MihomoProfile, MihomoProxiesSnapshot, ProxyHealthStatus, ProxyServerConfig, RunningProcessInfo,
+    AppRule, ConnectionEvent, EngineStatus, GeoAssetInfo, IpcRequest, IpcResponse, MihomoConfig,
+    MihomoMode, MihomoProfile, MihomoProxiesSnapshot, MihomoRuleItem, ProxyHealthStatus,
+    ProxyServerConfig, RunningProcessInfo,
 };
 use serde::Serialize;
 use std::collections::HashMap;
@@ -460,6 +461,62 @@ async fn test_mihomo_group_delay(
 }
 
 #[tauri::command]
+async fn import_mihomo_share_links(
+    name: String,
+    links_text: String,
+    activate: bool,
+) -> Result<MihomoProfile, String> {
+    match ipc_client::request(IpcRequest::ImportMihomoShareLinks {
+        name,
+        links_text,
+        activate,
+    })
+    .await
+    .map_err(map_err)?
+    {
+        IpcResponse::MihomoProfileSaved { profile } => Ok(*profile),
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected IPC response".into()),
+    }
+}
+
+#[tauri::command]
+async fn get_mihomo_rules() -> Result<Vec<MihomoRuleItem>, String> {
+    match ipc_client::request(IpcRequest::GetMihomoRules)
+        .await
+        .map_err(map_err)?
+    {
+        IpcResponse::MihomoRules { rules } => Ok(rules),
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected IPC response".into()),
+    }
+}
+
+#[tauri::command]
+async fn list_geo_assets() -> Result<Vec<GeoAssetInfo>, String> {
+    match ipc_client::request(IpcRequest::ListGeoAssets)
+        .await
+        .map_err(map_err)?
+    {
+        IpcResponse::GeoAssets { assets } => Ok(assets),
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected IPC response".into()),
+    }
+}
+
+#[tauri::command]
+async fn update_geo_asset(name: String, use_proxy: bool) -> Result<Vec<GeoAssetInfo>, String> {
+    match ipc_client::request(IpcRequest::UpdateGeoAsset { name, use_proxy })
+        .await
+        .map_err(map_err)?
+    {
+        IpcResponse::GeoAssets { assets } => Ok(assets),
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected IPC response".into()),
+    }
+}
+
+#[tauri::command]
 fn open_external_url(url: String) -> Result<(), String> {
     let trimmed = url.trim();
     if trimmed.is_empty()
@@ -862,6 +919,10 @@ pub fn run() {
             select_mihomo_proxy,
             test_mihomo_proxy_delay,
             test_mihomo_group_delay,
+            import_mihomo_share_links,
+            get_mihomo_rules,
+            list_geo_assets,
+            update_geo_asset,
             open_external_url,
             get_exe_icon,
             list_running_processes,

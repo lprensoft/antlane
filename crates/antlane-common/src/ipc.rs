@@ -115,6 +115,33 @@ pub struct MihomoProxiesSnapshot {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct MihomoTelemetry {
+    #[serde(default)]
+    pub up_bytes_per_sec: u64,
+    #[serde(default)]
+    pub down_bytes_per_sec: u64,
+    #[serde(default)]
+    pub memory_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GeoAssetInfo {
+    pub name: String,
+    pub exists: bool,
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub modified_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MihomoRuleItem {
+    #[serde(rename = "type")]
+    pub rule_type: String,
+    pub payload: String,
+    pub proxy: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct MihomoStatus {
     pub enabled: bool,
     pub running: bool,
@@ -136,6 +163,8 @@ pub struct MihomoStatus {
     pub last_error: Option<String>,
     #[serde(default)]
     pub stale_rule_bindings: Vec<Uuid>,
+    #[serde(default)]
+    pub telemetry: MihomoTelemetry,
     pub config: MihomoConfig,
 }
 
@@ -215,6 +244,17 @@ pub enum IpcRequest {
     },
     SetBlockIpv6OnProxy { enabled: bool },
     FlushDnsCache,
+    ImportMihomoShareLinks {
+        name: String,
+        links_text: String,
+        activate: bool,
+    },
+    GetMihomoRules,
+    ListGeoAssets,
+    UpdateGeoAsset {
+        name: String,
+        use_proxy: bool,
+    },
     Shutdown,
     Ping,
 }
@@ -236,6 +276,8 @@ pub enum IpcResponse {
     },
     MihomoProfileSaved { profile: Box<MihomoProfile> },
     MihomoProxies { data: Box<MihomoProxiesSnapshot> },
+    MihomoRules { rules: Vec<MihomoRuleItem> },
+    GeoAssets { assets: Vec<GeoAssetInfo> },
     MihomoDelayResult {
         name: String,
         delay_ms: Option<u64>,

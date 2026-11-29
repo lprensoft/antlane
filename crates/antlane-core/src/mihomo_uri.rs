@@ -1,0 +1,1004 @@
+use anyhow::{anyhow, bail, Result};
+use serde_yaml::{Mapping, Value};
+use std::collections::{HashMap, HashSet};
+
+const MAX_SHARE_INPUT_BYTES: usize = 512 * 1024;
+const MAX_SHARE_NODES: usize = 256;
+
+fn decode_base64_flexible(raw: &str) -> Option<Vec<u8>> {
+    let cleaned: Vec<u8> = raw
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if cleaned.is_empty() {
+        return None;
+    }
+
+    let mut out = Vec::with_capacity((cleaned.len() * 3) / 4);
+    let mut acc: u32 = 0;
+    let mut bits: u8 = 0;
+    let mut data_len = 0usize;
+    let mut seen_pad = false;
+    let mut pad_count = 0usize;
+
+    for &b in &cleaned {
+        if b == b'=' {
+            seen_pad = true;
+            pad_count += 1;
+            if pad_count > 2 {
+                return None;
+            }
+            continue;
+        }
+        if seen_pad {
+            return None;
+        }
+        let val: u8 = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return None,
+        };
+        data_len += 1;
+        acc = (acc << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((acc >> bits) & 0xFF) as u8);
+        }
+    }
+    if data_len == 0 || data_len % 4 == 1 || bits >= 6 {
+        return None;
+    }
+    Some(out)
+}
+
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    let hex_val = |c: u8| -> Option<u8> {
+        match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            _ => None,
+        }
+    };
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn sanitize_text(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn parse_query_map(query: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for pair in query.split('&') {
+        if pair.trim().is_empty() {
+            continue;
+        }
+        let (k_raw, v_raw) = pair.split_once('=').unwrap_or((pair, ""));
+        let key = sanitize_text(&percent_decode(k_raw)).to_ascii_lowercase();
+        let val = sanitize_text(&percent_decode(v_raw));
+        if !key.is_empty() {
+            map.insert(key, val);
+        }
+    }
+    map
+}
+
+fn split_host_port(raw: &str) -> Result<(String, u16)> {
+    let s = raw.trim();
+    if let Some(rest) = s.strip_prefix('[') {
+        let (host_part, tail) = rest
+            .split_once(']')
+            .ok_or_else(|| anyhow!("无效 IPv6 主机端口格式"))?;
+        let port_str = tail
+            .strip_prefix(':')
+            .ok_or_else(|| anyhow!("缺少端口号"))?;
+        let host = sanitize_text(host_part);
+        let port: u16 = port_str.parse().map_err(|_| anyhow!("无效端口号"))?;
+        if host.is_empty() || port == 0 {
+            bail!("主机或端口无效");
+        }
+        return Ok((host, port));
+    }
+    let (host_part, port_str) = s
+        .rsplit_once(':')
+        .ok_or_else(|| anyhow!("缺少端口号"))?;
+    let host = sanitize_text(host_part);
+    let port: u16 = port_str.parse().map_err(|_| anyhow!("无效端口号"))?;
+    if host.is_empty() || port == 0 {
+        bail!("主机或端口无效");
+    }
+    Ok((host, port))
+}
+
+type UriAuthorityTail<'a> = (
+    Option<&'a str>,
+    &'a str,
+    HashMap<String, String>,
+    Option<String>,
+);
+
+fn split_uri_authority_tail(body: &str) -> Result<UriAuthorityTail<'_>> {
+    let (before_frag, frag) = match body.split_once('#') {
+        Some((a, f)) => {
+            let decoded = sanitize_text(&percent_decode(f));
+            (a, if decoded.is_empty() { None } else { Some(decoded) })
+        }
+        None => (body, None),
+    };
+    let (auth_and_path, query_map) = match before_frag.split_once('?') {
+        Some((a, q)) => (a, parse_query_map(q)),
+        None => (before_frag, HashMap::new()),
+    };
+    if auth_and_path.contains('@') {
+        for (idx, _) in auth_and_path.rmatch_indices('@') {
+            let left = &auth_and_path[..idx];
+            let right = &auth_and_path[idx + 1..];
+            let hp = right.split('/').next().unwrap_or(right).trim();
+            if split_host_port(hp).is_ok() {
+                return Ok((Some(left), hp, query_map, frag));
+            }
+        }
+        if let Some((left, right)) = auth_and_path.rsplit_once('@') {
+            let hp = right.split('/').next().unwrap_or(right).trim();
+            return Ok((Some(left), hp, query_map, frag));
+        }
+    }
+    Ok((None, auth_and_path.trim(), query_map, frag))
+}
+
+fn is_truthy(val: Option<&String>) -> bool {
+    matches!(
+        val.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("1") | Some("true") | Some("yes")
+    )
+}
+
+fn insert_alpn(map: &mut Mapping, val: Option<&String>) {
+    let Some(raw) = val else {
+        return;
+    };
+    let list: Vec<Value> = raw
+        .split(',')
+        .map(sanitize_text)
+        .filter(|s| !s.is_empty())
+        .map(Value::String)
+        .collect();
+    if !list.is_empty() {
+        map.insert(Value::String("alpn".into()), Value::Sequence(list));
+    }
+}
+
+fn apply_transport_opts(
+    map: &mut Mapping,
+    network: &str,
+    path: Option<&str>,
+    host: Option<&str>,
+    service_name: Option<&str>,
+) {
+    let net = network.trim().to_ascii_lowercase();
+    match net.as_str() {
+        "ws" => {
+            map.insert(Value::String("network".into()), Value::String("ws".into()));
+            let mut ws = Mapping::new();
+            ws.insert(
+                Value::String("path".into()),
+                Value::String(path.filter(|s| !s.is_empty()).unwrap_or("/").to_string()),
+            );
+            if let Some(h) = host.filter(|s| !s.is_empty()) {
+                let mut hdrs = Mapping::new();
+                hdrs.insert(Value::String("Host".into()), Value::String(h.to_string()));
+                ws.insert(Value::String("headers".into()), Value::Mapping(hdrs));
+            }
+            map.insert(Value::String("ws-opts".into()), Value::Mapping(ws));
+        }
+        "grpc" => {
+            map.insert(Value::String("network".into()), Value::String("grpc".into()));
+            if let Some(svc) = service_name.or(path).filter(|s| !s.is_empty()) {
+                let mut grpc = Mapping::new();
+                grpc.insert(
+                    Value::String("grpc-service-name".into()),
+                    Value::String(svc.to_string()),
+                );
+                map.insert(Value::String("grpc-opts".into()), Value::Mapping(grpc));
+            }
+        }
+        "h2" => {
+            map.insert(Value::String("network".into()), Value::String("h2".into()));
+            let mut h2 = Mapping::new();
+            if let Some(p) = path.filter(|s| !s.is_empty()) {
+                h2.insert(Value::String("path".into()), Value::String(p.to_string()));
+            }
+            if let Some(h) = host.filter(|s| !s.is_empty()) {
+                h2.insert(
+                    Value::String("host".into()),
+                    Value::Sequence(vec![Value::String(h.to_string())]),
+                );
+            }
+            if !h2.is_empty() {
+                map.insert(Value::String("h2-opts".into()), Value::Mapping(h2));
+            }
+        }
+        "http" => {
+            map.insert(Value::String("network".into()), Value::String("http".into()));
+            let mut http = Mapping::new();
+            if let Some(p) = path.filter(|s| !s.is_empty()) {
+                http.insert(
+                    Value::String("path".into()),
+                    Value::Sequence(vec![Value::String(p.to_string())]),
+                );
+            }
+            if let Some(h) = host.filter(|s| !s.is_empty()) {
+                let mut hdrs = Mapping::new();
+                hdrs.insert(
+                    Value::String("Host".into()),
+                    Value::Sequence(vec![Value::String(h.to_string())]),
+                );
+                http.insert(Value::String("headers".into()), Value::Mapping(hdrs));
+            }
+            if !http.is_empty() {
+                map.insert(Value::String("http-opts".into()), Value::Mapping(http));
+            }
+        }
+        _ => {}
+    }
+}
+
+fn parse_vless_uri(body: &str) -> Result<(String, Mapping)> {
+    let (userinfo, hostport, q, frag) = split_uri_authority_tail(body)?;
+    let uuid = userinfo
+        .map(|u| sanitize_text(&percent_decode(u)))
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("VLESS 缺少 UUID"))?;
+    let (server, port) = split_host_port(hostport)?;
+    let name = frag.unwrap_or_else(|| format!("{server}:{port}"));
+
+    let mut m = Mapping::new();
+    m.insert(Value::String("type".into()), Value::String("vless".into()));
+    m.insert(Value::String("server".into()), Value::String(server));
+    m.insert(Value::String("port".into()), Value::Number(port.into()));
+    m.insert(Value::String("uuid".into()), Value::String(uuid));
+    m.insert(Value::String("udp".into()), Value::Bool(true));
+
+    let security = q
+        .get("security")
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if security == "tls" || security == "reality" {
+        m.insert(Value::String("tls".into()), Value::Bool(true));
+    }
+    if security == "reality" {
+        let pbk = q
+            .get("pbk")
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow!("VLESS Reality 缺少公钥 (pbk)"))?;
+        let mut r_opts = Mapping::new();
+        r_opts.insert(
+            Value::String("public-key".into()),
+            Value::String(pbk.clone()),
+        );
+        if let Some(sid) = q.get("sid").filter(|s| !s.is_empty()) {
+            r_opts.insert(Value::String("short-id".into()), Value::String(sid.clone()));
+        }
+        m.insert(Value::String("reality-opts".into()), Value::Mapping(r_opts));
+    }
+    if let Some(sni) = q
+        .get("sni")
+        .or_else(|| q.get("servername"))
+        .filter(|s| !s.is_empty())
+    {
+        m.insert(
+            Value::String("servername".into()),
+            Value::String(sni.clone()),
+        );
+    }
+    if let Some(fp) = q.get("fp").filter(|s| !s.is_empty()) {
+        m.insert(
+            Value::String("client-fingerprint".into()),
+            Value::String(fp.clone()),
+        );
+    }
+    if let Some(flow) = q.get("flow").filter(|s| !s.is_empty()) {
+        m.insert(Value::String("flow".into()), Value::String(flow.clone()));
+    }
+    if is_truthy(q.get("allowinsecure")) {
+        m.insert(Value::String("skip-cert-verify".into()), Value::Bool(true));
+    }
+    insert_alpn(&mut m, q.get("alpn"));
+
+    let net = q.get("type").map(String::as_str).unwrap_or("tcp");
+    apply_transport_opts(
+        &mut m,
+        net,
+        q.get("path").map(String::as_str),
+        q.get("host").map(String::as_str),
+        q.get("servicename").map(String::as_str),
+    );
+    Ok((name, m))
+}
+
+fn json_string_or_u64(val: Option<&serde_json::Value>) -> Option<String> {
+    match val? {
+        serde_json::Value::String(s) => Some(sanitize_text(s)),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn parse_vmess_uri(body: &str) -> Result<(String, Mapping)> {
+    let raw_bytes = decode_base64_flexible(body.trim())
+        .ok_or_else(|| anyhow!("VMess Base64 解码失败"))?;
+    let json: serde_json::Value =
+        serde_json::from_slice(&raw_bytes).map_err(|_| anyhow!("VMess JSON 格式无效"))?;
+    let server = json_string_or_u64(json.get("add"))
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("VMess 缺少服务器地址"))?;
+    let port_str = json_string_or_u64(json.get("port"))
+        .ok_or_else(|| anyhow!("VMess 缺少端口"))?;
+    let port: u16 = port_str.parse().map_err(|_| anyhow!("VMess 无效端口"))?;
+    if port == 0 {
+        bail!("VMess 端口不能为 0");
+    }
+    let uuid = json_string_or_u64(json.get("id"))
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("VMess 缺少 UUID"))?;
+    let aid: u64 = json_string_or_u64(json.get("aid"))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let cipher = json_string_or_u64(json.get("scy"))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "auto".to_string());
+    let name = json_string_or_u64(json.get("ps"))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("{server}:{port}"));
+
+    let mut m = Mapping::new();
+    m.insert(Value::String("type".into()), Value::String("vmess".into()));
+    m.insert(Value::String("server".into()), Value::String(server));
+    m.insert(Value::String("port".into()), Value::Number(port.into()));
+    m.insert(Value::String("uuid".into()), Value::String(uuid));
+    m.insert(Value::String("alterId".into()), Value::Number(aid.into()));
+    m.insert(Value::String("cipher".into()), Value::String(cipher));
+    m.insert(Value::String("udp".into()), Value::Bool(true));
+
+    let tls_val = json_string_or_u64(json.get("tls"))
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if tls_val == "tls" || tls_val == "1" || tls_val == "true" {
+        m.insert(Value::String("tls".into()), Value::Bool(true));
+    }
+    if let Some(sni) = json_string_or_u64(json.get("sni")).filter(|s| !s.is_empty()) {
+        m.insert(Value::String("servername".into()), Value::String(sni));
+    }
+    if let Some(fp) = json_string_or_u64(json.get("fp")).filter(|s| !s.is_empty()) {
+        m.insert(
+            Value::String("client-fingerprint".into()),
+            Value::String(fp),
+        );
+    }
+    let alpn_val = json_string_or_u64(json.get("alpn"));
+    insert_alpn(&mut m, alpn_val.as_ref());
+
+    let net = json_string_or_u64(json.get("net")).unwrap_or_default();
+    let host = json_string_or_u64(json.get("host"));
+    let path = json_string_or_u64(json.get("path"));
+    apply_transport_opts(
+        &mut m,
+        &net,
+        path.as_deref(),
+        host.as_deref(),
+        path.as_deref(),
+    );
+    Ok((name, m))
+}
+
+fn parse_ss_uri(body: &str) -> Result<(String, Mapping)> {
+    let (userinfo, hostport, _q, frag) = split_uri_authority_tail(body)?;
+    let (cipher, password, server, port) = if let Some(raw_creds) = userinfo {
+        let unescaped = percent_decode(raw_creds);
+        let decoded_creds = if unescaped.contains(':') {
+            unescaped
+        } else {
+            let b = decode_base64_flexible(raw_creds)
+                .or_else(|| decode_base64_flexible(&unescaped))
+                .ok_or_else(|| anyhow!("Shadowsocks 凭据解码失败"))?;
+            String::from_utf8(b).map_err(|_| anyhow!("Shadowsocks 凭据非 UTF-8"))?
+        };
+        let (method, pass) = decoded_creds
+            .split_once(':')
+            .ok_or_else(|| anyhow!("Shadowsocks 缺少加密方式或密码"))?;
+        let (srv, p) = split_host_port(hostport)?;
+        (sanitize_text(method), sanitize_text(pass), srv, p)
+    } else {
+        // Legacy format: ss://base64(method:password@host:port)#name
+        let b = decode_base64_flexible(hostport)
+            .ok_or_else(|| anyhow!("Shadowsocks URI 解码失败"))?;
+        let text = String::from_utf8(b).map_err(|_| anyhow!("Shadowsocks URI 非 UTF-8"))?;
+        let (creds, hp) = text
+            .rsplit_once('@')
+            .ok_or_else(|| anyhow!("Shadowsocks 缺少 @ 分隔符"))?;
+        let (method, pass) = creds
+            .split_once(':')
+            .ok_or_else(|| anyhow!("Shadowsocks 缺少加密方式或密码"))?;
+        let (srv, p) = split_host_port(hp)?;
+        (sanitize_text(method), sanitize_text(pass), srv, p)
+    };
+
+    if cipher.is_empty() || password.is_empty() {
+        bail!("Shadowsocks 加密方式与密码不能为空");
+    }
+
+    let name = frag.unwrap_or_else(|| format!("{server}:{port}"));
+    let mut m = Mapping::new();
+    m.insert(Value::String("type".into()), Value::String("ss".into()));
+    m.insert(Value::String("server".into()), Value::String(server));
+    m.insert(Value::String("port".into()), Value::Number(port.into()));
+    m.insert(Value::String("cipher".into()), Value::String(cipher));
+    m.insert(Value::String("password".into()), Value::String(password));
+    m.insert(Value::String("udp".into()), Value::Bool(true));
+    Ok((name, m))
+}
+
+fn parse_trojan_uri(body: &str) -> Result<(String, Mapping)> {
+    let (userinfo, hostport, q, frag) = split_uri_authority_tail(body)?;
+    let password = userinfo
+        .map(|u| sanitize_text(&percent_decode(u)))
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("Trojan 缺少密码"))?;
+    let (server, port) = split_host_port(hostport)?;
+    let name = frag.unwrap_or_else(|| format!("{server}:{port}"));
+
+    let mut m = Mapping::new();
+    m.insert(Value::String("type".into()), Value::String("trojan".into()));
+    m.insert(Value::String("server".into()), Value::String(server));
+    m.insert(Value::String("port".into()), Value::Number(port.into()));
+    m.insert(Value::String("password".into()), Value::String(password));
+    m.insert(Value::String("udp".into()), Value::Bool(true));
+
+    if let Some(sni) = q.get("sni").filter(|s| !s.is_empty()) {
+        m.insert(Value::String("sni".into()), Value::String(sni.clone()));
+    }
+    if let Some(fp) = q.get("fp").filter(|s| !s.is_empty()) {
+        m.insert(
+            Value::String("client-fingerprint".into()),
+            Value::String(fp.clone()),
+        );
+    }
+    if is_truthy(q.get("allowinsecure")) {
+        m.insert(Value::String("skip-cert-verify".into()), Value::Bool(true));
+    }
+    insert_alpn(&mut m, q.get("alpn"));
+
+    let net = q.get("type").map(String::as_str).unwrap_or("tcp");
+    apply_transport_opts(
+        &mut m,
+        net,
+        q.get("path").map(String::as_str),
+        q.get("host").map(String::as_str),
+        q.get("servicename").map(String::as_str),
+    );
+    Ok((name, m))
+}
+
+fn parse_hysteria2_uri(body: &str) -> Result<(String, Mapping)> {
+    let (userinfo, hostport, q, frag) = split_uri_authority_tail(body)?;
+    let password = userinfo
+        .map(|u| sanitize_text(&percent_decode(u)))
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("Hysteria2 缺少认证密码"))?;
+    let (server, port) = split_host_port(hostport)?;
+    let name = frag.unwrap_or_else(|| format!("{server}:{port}"));
+
+    let mut m = Mapping::new();
+    m.insert(
+        Value::String("type".into()),
+        Value::String("hysteria2".into()),
+    );
+    m.insert(Value::String("server".into()), Value::String(server));
+    m.insert(Value::String("port".into()), Value::Number(port.into()));
+    m.insert(Value::String("password".into()), Value::String(password));
+    m.insert(Value::String("udp".into()), Value::Bool(true));
+
+    if let Some(sni) = q.get("sni").filter(|s| !s.is_empty()) {
+        m.insert(Value::String("sni".into()), Value::String(sni.clone()));
+    }
+    if let Some(obfs) = q
+        .get("obfs")
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
+    {
+        m.insert(Value::String("obfs".into()), Value::String(obfs.clone()));
+        if let Some(obfs_pass) = q.get("obfs-password").filter(|s| !s.is_empty()) {
+            m.insert(
+                Value::String("obfs-password".into()),
+                Value::String(obfs_pass.clone()),
+            );
+        }
+    }
+    if let Some(mport) = q.get("mport").filter(|s| !s.is_empty()) {
+        m.insert(Value::String("ports".into()), Value::String(mport.clone()));
+    }
+    if is_truthy(q.get("insecure").or_else(|| q.get("allowinsecure"))) {
+        m.insert(Value::String("skip-cert-verify".into()), Value::Bool(true));
+    }
+    insert_alpn(&mut m, q.get("alpn"));
+    Ok((name, m))
+}
+
+fn parse_tuic_uri(body: &str) -> Result<(String, Mapping)> {
+    let (userinfo, hostport, q, frag) = split_uri_authority_tail(body)?;
+    let raw_creds = userinfo
+        .map(percent_decode)
+        .ok_or_else(|| anyhow!("TUIC 缺少 UUID 与密码"))?;
+    let (uuid_raw, pass_raw) = raw_creds
+        .split_once(':')
+        .ok_or_else(|| anyhow!("TUIC 凭据格式应为 uuid:password"))?;
+    let uuid = sanitize_text(uuid_raw);
+    let password = sanitize_text(pass_raw);
+    if uuid.is_empty() || password.is_empty() {
+        bail!("TUIC UUID 与密码不能为空");
+    }
+    let (server, port) = split_host_port(hostport)?;
+    let name = frag.unwrap_or_else(|| format!("{server}:{port}"));
+
+    let mut m = Mapping::new();
+    m.insert(Value::String("type".into()), Value::String("tuic".into()));
+    m.insert(Value::String("server".into()), Value::String(server));
+    m.insert(Value::String("port".into()), Value::Number(port.into()));
+    m.insert(Value::String("uuid".into()), Value::String(uuid));
+    m.insert(Value::String("password".into()), Value::String(password));
+    m.insert(Value::String("udp".into()), Value::Bool(true));
+
+    if let Some(sni) = q.get("sni").filter(|s| !s.is_empty()) {
+        m.insert(Value::String("sni".into()), Value::String(sni.clone()));
+    }
+    if let Some(cc) = q.get("congestion_control").filter(|s| !s.is_empty()) {
+        m.insert(
+            Value::String("congestion-controller".into()),
+            Value::String(cc.clone()),
+        );
+    }
+    if let Some(mode) = q.get("udp_relay_mode").filter(|s| !s.is_empty()) {
+        m.insert(
+            Value::String("udp-relay-mode".into()),
+            Value::String(mode.clone()),
+        );
+    }
+    if is_truthy(
+        q.get("allow_insecure")
+            .or_else(|| q.get("allowinsecure"))
+            .or_else(|| q.get("insecure")),
+    ) {
+        m.insert(Value::String("skip-cert-verify".into()), Value::Bool(true));
+    }
+    insert_alpn(&mut m, q.get("alpn"));
+    Ok((name, m))
+}
+
+fn parse_socks_uri(body: &str) -> Result<(String, Mapping)> {
+    let (userinfo, hostport, _q, frag) = split_uri_authority_tail(body)?;
+    let hp = if userinfo.is_none() {
+        hostport.split('/').next().unwrap_or(hostport).trim()
+    } else {
+        hostport
+    };
+    let (server, port) = split_host_port(hp)?;
+    let name = frag.unwrap_or_else(|| format!("{server}:{port}"));
+
+    let mut m = Mapping::new();
+    m.insert(Value::String("type".into()), Value::String("socks5".into()));
+    m.insert(Value::String("server".into()), Value::String(server));
+    m.insert(Value::String("port".into()), Value::Number(port.into()));
+    m.insert(Value::String("udp".into()), Value::Bool(true));
+
+    if let Some(raw_creds) = userinfo {
+        let unescaped = percent_decode(raw_creds);
+        let decoded = if unescaped.contains(':') {
+            unescaped
+        } else if let Some(b) =
+            decode_base64_flexible(raw_creds).or_else(|| decode_base64_flexible(&unescaped))
+        {
+            match String::from_utf8(b) {
+                Ok(s) if s.contains(':') => s,
+                _ => unescaped,
+            }
+        } else {
+            unescaped
+        };
+        if let Some((u, p)) = decoded.split_once(':') {
+            let user = sanitize_text(u);
+            let pass = sanitize_text(p);
+            if !user.is_empty() {
+                m.insert(Value::String("username".into()), Value::String(user));
+                m.insert(Value::String("password".into()), Value::String(pass));
+            }
+        }
+    }
+    Ok((name, m))
+}
+
+fn parse_single_share_uri(line: &str) -> Result<(String, Mapping)> {
+    let trimmed = line.trim();
+    let (scheme, body) = trimmed
+        .split_once("://")
+        .ok_or_else(|| anyhow!("缺少协议前缀"))?;
+    match scheme.to_ascii_lowercase().as_str() {
+        "vless" => parse_vless_uri(body),
+        "vmess" => parse_vmess_uri(body),
+        "ss" => parse_ss_uri(body),
+        "trojan" => parse_trojan_uri(body),
+        "hysteria2" | "hy2" => parse_hysteria2_uri(body),
+        "tuic" => parse_tuic_uri(body),
+        "socks5" | "socks" => parse_socks_uri(body),
+        other => {
+            if other.len() <= 16
+                && other
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'+')
+            {
+                bail!("不支持的节点协议: {other}")
+            } else {
+                bail!("不支持的节点协议")
+            }
+        }
+    }
+}
+
+/// Parses one or more newline-separated proxy share URIs (or a Base64 bundle of URIs)
+/// into a standalone Clash/mihomo profile YAML string and returns `(yaml, node_count)`.
+pub fn parse_share_links_to_yaml(raw_input: &str) -> Result<(String, usize)> {
+    if raw_input.len() > MAX_SHARE_INPUT_BYTES {
+        bail!("分享链接内容超出大小限制（最大 512 KB）");
+    }
+    let trimmed = raw_input.trim();
+    if trimmed.is_empty() {
+        bail!("分享链接内容不能为空");
+    }
+
+    let expanded = if trimmed.lines().any(|l| l.trim().contains("://")) {
+        trimmed.to_string()
+    } else if let Some(decoded_bytes) = decode_base64_flexible(trimmed) {
+        let decoded = String::from_utf8(decoded_bytes)
+            .map_err(|_| anyhow!("Base64 内容解码后不是有效 UTF-8 文本"))?;
+        if !decoded.lines().any(|l| l.trim().contains("://")) {
+            bail!("未识别到有效代理分享链接（支持 vless://, vmess://, ss://, trojan://, hysteria2://, tuic://, socks5://）");
+        }
+        decoded
+    } else {
+        bail!("未识别到有效代理分享链接（支持 vless://, vmess://, ss://, trojan://, hysteria2://, tuic://, socks5://）");
+    };
+
+    let mut proxies_seq: Vec<Value> = Vec::new();
+    let mut node_names: Vec<Value> = Vec::new();
+    let mut used_names_lower: HashSet<String> = [
+        "proxy",
+        "auto",
+        "direct",
+        "reject",
+        "reject-drop",
+        "pass",
+        "compatible",
+        "global",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    let mut first_err: Option<String> = None;
+
+    for raw_line in expanded.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        match parse_single_share_uri(line) {
+            Ok((base_name, mut proxy_map)) => {
+                if proxies_seq.len() >= MAX_SHARE_NODES {
+                    bail!("单次最多导入 {MAX_SHARE_NODES} 个节点");
+                }
+                let base_clean = if base_name.is_empty() {
+                    format!("Node-{}", proxies_seq.len() + 1)
+                } else {
+                    base_name
+                };
+                let mut unique = base_clean.clone();
+                let mut suffix = 2usize;
+                while used_names_lower.contains(&unique.to_ascii_lowercase()) {
+                    unique = format!("{base_clean} ({suffix})");
+                    suffix += 1;
+                }
+                used_names_lower.insert(unique.to_ascii_lowercase());
+                proxy_map.insert(Value::String("name".into()), Value::String(unique.clone()));
+                node_names.push(Value::String(unique));
+                proxies_seq.push(Value::Mapping(proxy_map));
+            }
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(e.to_string());
+                }
+            }
+        }
+    }
+
+    if proxies_seq.is_empty() {
+        bail!(
+            "未能解析出任何有效节点{}",
+            first_err
+                .map(|e| format!(": {e}"))
+                .unwrap_or_default()
+        );
+    }
+
+    let mut auto_group = Mapping::new();
+    auto_group.insert(Value::String("name".into()), Value::String("Auto".into()));
+    auto_group.insert(
+        Value::String("type".into()),
+        Value::String("url-test".into()),
+    );
+    auto_group.insert(
+        Value::String("proxies".into()),
+        Value::Sequence(node_names.clone()),
+    );
+    auto_group.insert(
+        Value::String("url".into()),
+        Value::String("https://www.gstatic.com/generate_204".into()),
+    );
+    auto_group.insert(
+        Value::String("interval".into()),
+        Value::Number(300u64.into()),
+    );
+
+    let mut select_proxies = vec![
+        Value::String("Auto".into()),
+        Value::String("DIRECT".into()),
+    ];
+    select_proxies.extend(node_names);
+    let mut select_group = Mapping::new();
+    select_group.insert(Value::String("name".into()), Value::String("Proxy".into()));
+    select_group.insert(
+        Value::String("type".into()),
+        Value::String("select".into()),
+    );
+    select_group.insert(
+        Value::String("proxies".into()),
+        Value::Sequence(select_proxies),
+    );
+
+    let count = proxies_seq.len();
+    let mut root = Mapping::new();
+    root.insert(Value::String("proxies".into()), Value::Sequence(proxies_seq));
+    root.insert(
+        Value::String("proxy-groups".into()),
+        Value::Sequence(vec![
+            Value::Mapping(select_group),
+            Value::Mapping(auto_group),
+        ]),
+    );
+    root.insert(
+        Value::String("rules".into()),
+        Value::Sequence(vec![
+            Value::String("IP-CIDR,127.0.0.0/8,DIRECT,no-resolve".into()),
+            Value::String("IP-CIDR,10.0.0.0/8,DIRECT,no-resolve".into()),
+            Value::String("IP-CIDR,172.16.0.0/12,DIRECT,no-resolve".into()),
+            Value::String("IP-CIDR,192.168.0.0/16,DIRECT,no-resolve".into()),
+            Value::String("MATCH,Proxy".into()),
+        ]),
+    );
+
+    let yaml = serde_yaml::to_string(&Value::Mapping(root))
+        .map_err(|e| anyhow!("序列化节点 YAML 失败: {e}"))?;
+    Ok((yaml, count))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn parses_all_seven_share_schemes_and_dedups_names() {
+        let vless = "vless://11111111-1111-1111-1111-111111111111@vless.example.com:443?security=reality&sni=cdn.example.com&fp=chrome&pbk=AbCdEfGhIjKlMnOpQrStUvWxYz0123456789&sid=a1b2&flow=xtls-rprx-vision&type=tcp#EdgeNode";
+        let vmess_json = r#"{"v":"2","ps":"EdgeNode","add":"vmess.example.com","port":"443","id":"22222222-2222-2222-2222-222222222222","aid":"0","scy":"auto","net":"ws","type":"none","host":"ws.example.com","path":"/ws","tls":"tls","sni":"ws.example.com"}"#;
+        let vmess_b64 = encode_test_b64(vmess_json.as_bytes());
+        let ss_b64 = encode_test_b64(b"aes-128-gcm:secret-pass");
+        let ss = format!("ss://{ss_b64}@ss.example.com:8388#SSNode");
+        let trojan = "trojan://my-trojan-pass@trojan.example.com:443?sni=trojan.example.com&type=grpc&serviceName=grpcSvc#TrojanNode";
+        let hy2 = "hy2://hy2-pass@hy2.example.com:443?sni=hy2.example.com&obfs=salamander&obfs-password=obfspass&insecure=1#Hy2Node";
+        let tuic = "tuic://33333333-3333-3333-3333-333333333333:tuic-pass@tuic.example.com:443?sni=tuic.example.com&congestion_control=bbr&alpn=h3#TuicNode";
+        let socks = "socks5://user1:pass1@[::1]:1080#LocalSocks";
+
+        let combined = format!("{vless}\nvmess://{vmess_b64}\n{ss}\n{trojan}\n{hy2}\n{tuic}\n{socks}");
+        let (yaml, count) = parse_share_links_to_yaml(&combined).unwrap();
+        assert_eq!(count, 7);
+
+        let parsed: Value = serde_yaml::from_str(&yaml).unwrap();
+        let proxies = parsed.get("proxies").unwrap().as_sequence().unwrap();
+        assert_eq!(proxies.len(), 7);
+        assert_eq!(
+            proxies[0].get("name").and_then(|v| v.as_str()),
+            Some("EdgeNode")
+        );
+        assert_eq!(
+            proxies[1].get("name").and_then(|v| v.as_str()),
+            Some("EdgeNode (2)")
+        );
+        assert_eq!(
+            proxies[2].get("type").and_then(|v| v.as_str()),
+            Some("ss")
+        );
+        assert_eq!(
+            proxies[4].get("type").and_then(|v| v.as_str()),
+            Some("hysteria2")
+        );
+        assert_eq!(
+            proxies[6].get("server").and_then(|v| v.as_str()),
+            Some("::1")
+        );
+
+        // Also test full Base64 bundle decoding
+        let bundle = encode_test_b64(format!("{ss}\n{trojan}").as_bytes());
+        let (_, bundle_count) = parse_share_links_to_yaml(&bundle).unwrap();
+        assert_eq!(bundle_count, 2);
+    }
+
+    #[test]
+    fn rejects_empty_and_invalid_share_links() {
+        assert!(parse_share_links_to_yaml("").is_err());
+        assert!(parse_share_links_to_yaml("not-a-valid-link").is_err());
+        assert!(parse_share_links_to_yaml("vless://missing-at:443").is_err());
+        assert!(parse_share_links_to_yaml("ss://invalid!!!@host:443").is_err());
+
+        // Must never echo credentials from malformed URIs
+        let err = parse_share_links_to_yaml("trojan://TOP_SECRET_PASSWORD_12345")
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("TOP_SECRET_PASSWORD_12345"), "error leaked secret: {err}");
+
+        // VLESS Reality without pbk must fail
+        assert!(parse_share_links_to_yaml(
+            "vless://11111111-1111-1111-1111-111111111111@1.0.0.1:443?security=reality#NoPbk"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn parses_base64_with_slash_percent_ss_and_dedups_reserved_names() {
+        let sip002_creds = "aes-256-gcm:pass???";
+        let sip002_b64 = encode_test_b64(sip002_creds.as_bytes());
+        assert!(sip002_b64.contains('/'), "test vector must contain '/' in base64");
+
+        let legacy_full = "aes-256-gcm:pass???@8.8.8.8:8388";
+        let legacy_b64 = encode_test_b64(legacy_full.as_bytes());
+        assert!(legacy_b64.contains('/'), "legacy test vector must contain '/' in base64");
+
+        let input = format!(
+            "ss://{sip002_b64}@ss1.example.com:8388#Proxy\n\
+             ss://{legacy_b64}#DIRECT\n\
+             ss://aes-256-gcm%3AmyPass@ss2.example.com:8388#auto\n\
+             hy2://hy2pass@hy.example.com:443?obfs=none&obfs-password=ignored#HyNone"
+        );
+        let (yaml, count) = parse_share_links_to_yaml(&input).unwrap();
+        assert_eq!(count, 4);
+
+        let parsed: Value = serde_yaml::from_str(&yaml).unwrap();
+        let proxies = parsed.get("proxies").unwrap().as_sequence().unwrap();
+        assert_eq!(proxies[0].get("name").and_then(|v| v.as_str()), Some("Proxy (2)"));
+        assert_eq!(proxies[0].get("password").and_then(|v| v.as_str()), Some("pass???"));
+        assert_eq!(proxies[1].get("name").and_then(|v| v.as_str()), Some("DIRECT (2)"));
+        assert_eq!(proxies[1].get("server").and_then(|v| v.as_str()), Some("8.8.8.8"));
+        assert_eq!(proxies[1].get("password").and_then(|v| v.as_str()), Some("pass???"));
+        assert_eq!(proxies[2].get("name").and_then(|v| v.as_str()), Some("auto (2)"));
+        assert_eq!(proxies[2].get("password").and_then(|v| v.as_str()), Some("myPass"));
+        assert!(proxies[3].get("obfs").is_none());
+        assert!(proxies[3].get("obfs-password").is_none());
+    }
+
+    #[tokio::test]
+    async fn verify_uri_generated_yaml_passes_mihomo_test() {
+        let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("runtime")
+            .join("mihomo")
+            .join("x64")
+            .join("mihomo.exe");
+        if !bin.is_file() {
+            println!("SKIP: bundled mihomo.exe not present");
+            return;
+        }
+        let vmess_json = r#"{"v":"2","ps":"VMessTest","add":"1.1.1.1","port":"443","id":"22222222-2222-2222-2222-222222222222","aid":"0","scy":"auto","net":"ws","host":"cdn.test","path":"/ws","tls":"tls"}"#;
+        let ss_b64 = encode_test_b64(b"aes-256-gcm:secret-pass");
+        let input = format!(
+            "vless://11111111-1111-1111-1111-111111111111@1.0.0.1:443?security=tls&sni=example.com#VLESS\n\
+             vmess://{}\n\
+             ss://{}@8.8.8.8:8388#SS\n\
+             trojan://tpass@9.9.9.9:443?sni=example.com#Trojan\n\
+             hysteria2://hpass@1.1.1.1:8443?sni=example.com#Hy2\n\
+             tuic://33333333-3333-3333-3333-333333333333:tpass@1.1.1.1:9443?sni=example.com&congestion_control=bbr#TUIC\n\
+             socks5://u:p@127.0.0.1:1080#Socks",
+            encode_test_b64(vmess_json.as_bytes()),
+            ss_b64
+        );
+        let (profile_yaml, count) = parse_share_links_to_yaml(&input).unwrap();
+        assert_eq!(count, 7);
+
+        let dir = std::env::temp_dir().join(format!("antlane-uri-mihomo-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = antlane_common::MihomoConfig::default();
+        cfg.dns.scope = antlane_common::DnsProxyScope::Off;
+        let built = crate::mihomo::build_runtime_yaml_with_bindings(
+            Some(&profile_yaml),
+            &cfg,
+            true,
+            19180,
+            "pass",
+            19190,
+            "secret",
+            &[],
+        )
+        .unwrap();
+        let candidate = dir.join("uri.runtime.yaml");
+        std::fs::write(&candidate, &built.yaml).unwrap();
+        let output = tokio::process::Command::new(&bin)
+            .arg("-t")
+            .arg("-d")
+            .arg(&dir)
+            .arg("-f")
+            .arg(&candidate)
+            .output()
+            .await
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            output.status.success(),
+            "mihomo -t rejected generated URI YAML: stdout={stdout} stderr={stderr}"
+        );
+        println!("URI_GENERATED_YAML_MIHOMO_TEST_PASSED nodes={count}");
+    }
+
+    fn encode_test_b64(bytes: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+        for chunk in bytes.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+            let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((n >> 18) & 63) as usize] as char);
+            out.push(TABLE[((n >> 12) & 63) as usize] as char);
+            out.push(if chunk.len() > 1 {
+                TABLE[((n >> 6) & 63) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                TABLE[(n & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+        out
+    }
+}
