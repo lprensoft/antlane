@@ -6,7 +6,6 @@ import type {
   Locale,
   WindowsServiceState,
 } from "../types";
-import { ToggleSwitch } from "./Controls";
 import {
   AlertIcon,
   CheckCircleIcon,
@@ -14,9 +13,19 @@ import {
   DownloadIcon,
   InfoIcon,
   RefreshIcon,
-  SearchIcon,
   TrashIcon,
-} from "./Icons";
+} from "../components/Icons";
+import {
+  Badge,
+  Banner,
+  Button,
+  EmptyState,
+  PageHeader,
+  SearchInput,
+  SegmentedControl,
+  SubTabBar,
+  ToggleSwitch,
+} from "../components/ui";
 
 export type SystemLogsTab = "antlane" | "mihomo";
 type LogLevelFilter = "all" | "error" | "warn" | "info" | "debug";
@@ -75,7 +84,7 @@ function formatClock(timestampMs: number | null, locale: Locale): string {
   });
 }
 
-function unquoteMihomoMsg(rawMsg: string): string {
+function unquoteCoreMsg(rawMsg: string): string {
   const trimmed = rawMsg.trim();
   if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
     try {
@@ -124,12 +133,12 @@ function parseLogLines(
         timestampMs = Number.isNaN(parsedMs) ? prevTimestampMs : parsedMs;
         prevTimestampMs = timestampMs;
         level = normalizeLevel(m[3]);
-        message = unquoteMihomoMsg(m[4]);
+        message = unquoteCoreMsg(m[4]);
       } else {
         const mNoTime = work.match(/^level=(\w+)\s+msg=(.*)$/i);
         if (mNoTime) {
           level = normalizeLevel(mNoTime[1]);
-          message = unquoteMihomoMsg(mNoTime[2]);
+          message = unquoteCoreMsg(mNoTime[2]);
         }
       }
     }
@@ -195,7 +204,7 @@ function buildDiagnosticHeader(
     `Engine Enabled: ${status ? String(status.engine_enabled) : "unknown"} | WinDivert: ${
       status ? String(status.windivert_loaded) : "unknown"
     } | WFP Active: ${status ? String(status.wfp_active) : "unknown"}`,
-    `Mihomo Core: enabled=${mihomo ? String(mihomo.config.enabled) : "unknown"}, running=${
+    `Built-in Core: enabled=${mihomo ? String(mihomo.config.enabled) : "unknown"}, running=${
       mihomo ? String(mihomo.running) : "unknown"
     }, version=${mihomo?.version ?? "n/a"}, mode=${mihomo?.config.mode ?? "n/a"}, log_level=${
       mihomo?.config.log_level ?? "info"
@@ -208,7 +217,7 @@ function buildDiagnosticHeader(
     lines.push(`WFP Error: ${sanitizeLogForIssue(status.wfp_error)}`);
   }
   if (mihomo?.last_error) {
-    lines.push(`Mihomo Error: ${sanitizeLogForIssue(mihomo.last_error)}`);
+    lines.push(`Built-in Core Error: ${sanitizeLogForIssue(mihomo.last_error)}`);
   }
   return lines.join("\n");
 }
@@ -422,7 +431,7 @@ export function SystemLogsPage({
       const sectionLabel =
         activeSubTab === "antlane"
           ? "=== Antlane Engine & Desktop Logs ==="
-          : "=== mihomo Core Logs ===";
+          : "=== Built-in Core Logs ===";
       const bodyLines = filteredEntries.map((entry) => {
         const prefix =
           activeSubTab === "antlane"
@@ -495,7 +504,7 @@ export function SystemLogsPage({
         "=== Antlane Desktop Logs ===",
         appBlock,
         "",
-        "=== mihomo Core Logs ===",
+        "=== Built-in Core Logs ===",
         mihomoBlock,
         "",
       ].join("\n");
@@ -542,166 +551,140 @@ export function SystemLogsPage({
 
   return (
     <>
-      <div className="page-header">
-        <div>
-          <h1 className="page-title">{t("logs.title")}</h1>
-          <p className="page-subtitle">{t("logs.subtitle")}</p>
-        </div>
-        <div className="page-actions">
-          <button
-            type="button"
-            className="btn"
-            disabled={refreshing}
-            onClick={() => void handleManualRefresh()}
-          >
-            <RefreshIcon className={refreshing ? "spin" : ""} />
-            <span>{t("logs.refreshBtn")}</span>
-          </button>
-          <button
-            type="button"
-            className={`btn ${copiedNotice ? "is-primary" : ""}`}
-            onClick={() => void handleCopyForIssue()}
-          >
-            {copiedNotice ? <CheckCircleIcon /> : <CopyIcon />}
-            <span>{copiedNotice ? t("logs.copiedBtn") : t("logs.copyBtn")}</span>
-          </button>
-          <button
-            type="button"
-            className="btn"
-            onClick={() => void handleExportLogs()}
-          >
-            <DownloadIcon />
-            <span>{t("logs.exportBtn")}</span>
-          </button>
-          <button
-            type="button"
-            className="btn"
-            disabled={activeSubTab === "mihomo" && serviceOffline}
-            onClick={() => void handleClearView()}
-          >
-            <TrashIcon />
-            <span>{t("logs.clearBtn")}</span>
-          </button>
-        </div>
-      </div>
-
-      <div className="syslog-subtab-row">
-        <div className="subtab-bar" role="tablist" style={{ marginBottom: 0 }}>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeSubTab === "antlane"}
-            className={`subtab-btn ${activeSubTab === "antlane" ? "active" : ""}`}
-            onClick={() => onSubTabChange("antlane")}
-          >
-            {activeSubTab === "antlane"
-              ? `${t("logs.tabAntlane")} (${antlaneEntries.length})`
-              : t("logs.tabAntlane")}
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeSubTab === "mihomo"}
-            className={`subtab-btn ${activeSubTab === "mihomo" ? "active" : ""}`}
-            onClick={() => onSubTabChange("mihomo")}
-          >
-            {activeSubTab === "mihomo"
-              ? `${t("logs.tabMihomo")} (${mihomoEntries.length})`
-              : t("logs.tabMihomo")}
-          </button>
-        </div>
-
-        {activeSubTab === "mihomo" && (
-          <div className="syslog-subtab-meta">
-            <span className="badge neutral mono">
-              log-level: {mihomoLogLevel}
-            </span>
-            <button
-              type="button"
-              className="btn is-sm"
-              onClick={onOpenSettings}
+      <PageHeader
+        title={t("logs.title")}
+        subtitle={t("logs.subtitle")}
+        actions={
+          <>
+            <Button
+              disabled={refreshing}
+              onClick={() => void handleManualRefresh()}
             >
-              <span>{t("logs.openSettingsBtn")}</span>
-            </button>
-          </div>
-        )}
-      </div>
+              <RefreshIcon className={refreshing ? "spin" : ""} />
+              <span>{t("logs.refreshBtn")}</span>
+            </Button>
+            <Button
+              variant={copiedNotice ? "primary" : "default"}
+              onClick={() => void handleCopyForIssue()}
+            >
+              {copiedNotice ? <CheckCircleIcon /> : <CopyIcon />}
+              <span>{copiedNotice ? t("logs.copiedBtn") : t("logs.copyBtn")}</span>
+            </Button>
+            <Button onClick={() => void handleExportLogs()}>
+              <DownloadIcon />
+              <span>{t("logs.exportBtn")}</span>
+            </Button>
+            <Button
+              disabled={activeSubTab === "mihomo" && serviceOffline}
+              onClick={() => void handleClearView()}
+            >
+              <TrashIcon />
+              <span>{t("logs.clearBtn")}</span>
+            </Button>
+          </>
+        }
+      />
+
+      <SubTabBar<SystemLogsTab>
+        compact
+        value={activeSubTab}
+        onChange={onSubTabChange}
+        tabs={[
+          {
+            value: "antlane",
+            label:
+              activeSubTab === "antlane"
+                ? `${t("logs.tabAntlane")} (${antlaneEntries.length})`
+                : t("logs.tabAntlane"),
+          },
+          {
+            value: "mihomo",
+            label:
+              activeSubTab === "mihomo"
+                ? `${t("logs.tabMihomo")} (${mihomoEntries.length})`
+                : t("logs.tabMihomo"),
+          },
+        ]}
+        extra={
+          activeSubTab === "mihomo" ? (
+            <div className="syslog-subtab-meta">
+              <Badge tone="neutral" mono>
+                log-level: {mihomoLogLevel}
+              </Badge>
+              <Button size="sm" onClick={onOpenSettings}>
+                <span>{t("logs.openSettingsBtn")}</span>
+              </Button>
+            </div>
+          ) : undefined
+        }
+      />
 
       {exportNotice && (
-        <div className="inline-hint syslog-notice">
-          <CheckCircleIcon width={14} height={14} />
-          <span className="selectable">{exportNotice}</span>
-        </div>
+        <Banner
+          compact
+          tone="accent"
+          icon={<CheckCircleIcon width={14} height={14} />}
+          description={<span className="selectable">{exportNotice}</span>}
+        />
       )}
 
       {serviceOffline && (
-        <div className="inline-hint warn syslog-notice">
-          <AlertIcon width={14} height={14} />
-          <span>{t("logs.serviceOfflineHint")}</span>
-        </div>
+        <Banner
+          compact
+          tone="warn"
+          icon={<AlertIcon width={14} height={14} />}
+          description={t("logs.serviceOfflineHint")}
+        />
       )}
 
       {activeSubTab === "mihomo" && !serviceOffline && !status?.mihomo?.config.enabled && (
-        <div className="inline-hint warn syslog-notice">
-          <InfoIcon width={14} height={14} />
-          <span>{t("logs.mihomoDisabledHint")}</span>
-        </div>
+        <Banner
+          compact
+          tone="warn"
+          icon={<InfoIcon width={14} height={14} />}
+          description={t("logs.mihomoDisabledHint")}
+        />
       )}
 
       {activeSubTab === "mihomo" &&
         !serviceOffline &&
         status?.mihomo?.config.enabled &&
         mihomoLogLevel === "silent" && (
-          <div className="inline-hint warn syslog-notice">
-            <InfoIcon width={14} height={14} />
-            <span>{t("logs.mihomoSilentHint")}</span>
-          </div>
+          <Banner
+            compact
+            tone="warn"
+            icon={<InfoIcon width={14} height={14} />}
+            description={t("logs.mihomoSilentHint")}
+          />
         )}
 
       <div className="toolbar">
-        <div className="search-box">
-          <span className="search-box-icon">
-            <SearchIcon />
-          </span>
-          <input
-            className="search-input"
-            type="text"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder={t("logs.searchPlaceholder")}
-          />
-        </div>
+        <SearchInput
+          value={search}
+          onChange={setSearch}
+          placeholder={t("logs.searchPlaceholder")}
+        />
 
         <div className="conn-toolbar-right">
-          <div className="filter-pills" role="group" aria-label={t("logs.filterAria")}>
-            {(
-              [
-                ["all", t("logs.filterAll")],
-                ["error", t("logs.filterError")],
-                ["warn", t("logs.filterWarn")],
-                ["info", t("logs.filterInfo")],
-                ["debug", t("logs.filterDebug")],
-              ] as [LogLevelFilter, string][]
-            ).map(([val, label]) => (
-              <button
-                key={val}
-                type="button"
-                className={`filter-pill ${levelFilter === val ? "active" : ""}`}
-                onClick={() => setLevelFilter(val)}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
+          <SegmentedControl<LogLevelFilter>
+            tone="surface"
+            size="sm"
+            value={levelFilter}
+            onChange={setLevelFilter}
+            ariaLabel={t("logs.filterAria")}
+            options={[
+              { value: "all", label: t("logs.filterAll") },
+              { value: "error", label: t("logs.filterError") },
+              { value: "warn", label: t("logs.filterWarn") },
+              { value: "info", label: t("logs.filterInfo") },
+              { value: "debug", label: t("logs.filterDebug") },
+            ]}
+          />
 
           {!atBottom && filteredEntries.length > 0 && (
-            <button
-              type="button"
-              className="btn is-sm"
-              onClick={jumpToLatest}
-            >
+            <Button size="sm" onClick={jumpToLatest}>
               <span>{t("logs.jumpToLatest")}</span>
-            </button>
+            </Button>
           )}
 
           <div className="conn-recording-toggle">
@@ -728,13 +711,15 @@ export function SystemLogsPage({
           aria-live="polite"
         >
           {filteredEntries.length === 0 ? (
-            <div className="empty-state">
-              {activeEntries.length === 0
-                ? activeSubTab === "antlane"
-                  ? t("logs.emptyAntlane")
-                  : t("logs.emptyMihomo")
-                : t("logs.emptyFiltered")}
-            </div>
+            <EmptyState
+              description={
+                activeEntries.length === 0
+                  ? activeSubTab === "antlane"
+                    ? t("logs.emptyAntlane")
+                    : t("logs.emptyMihomo")
+                  : t("logs.emptyFiltered")
+              }
+            />
           ) : (
             filteredEntries.map((entry) => (
               <div key={entry.key} className="syslog-row">

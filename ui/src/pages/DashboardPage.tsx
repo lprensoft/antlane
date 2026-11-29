@@ -8,7 +8,6 @@ import type {
   MihomoProxiesSnapshot,
   MixedDefaultPolicy,
 } from "../types";
-import { ToggleSwitch } from "./Controls";
 import {
   ActivityIcon,
   AlertCircleIcon,
@@ -22,7 +21,14 @@ import {
   ServerIcon,
   ShieldIcon,
   StopIcon,
-} from "./Icons";
+} from "../components/Icons";
+import {
+  Badge,
+  Button,
+  PageHeader,
+  SegmentedControl,
+  ToggleSwitch,
+} from "../components/ui";
 
 export interface TrafficPoint {
   up: number;
@@ -258,11 +264,7 @@ export function DashboardPage({
 
   return (
     <>
-      <div className="page-header">
-        <div>
-          <h1 className="page-title">{t("dash.title")}</h1>
-        </div>
-      </div>
+      <PageHeader title={t("dash.title")} />
 
       {/* Hero Status Banner */}
       <section className={`dash-hero is-${heroTone}`}>
@@ -283,23 +285,21 @@ export function DashboardPage({
         </div>
         <div className="dash-hero-actions">
           {serviceOffline ? (
-            <button
-              type="button"
-              className="btn is-primary"
+            <Button
+              variant="primary"
               disabled={isStartingService}
               onClick={onStartDaemon}
             >
               {isStartingService ? t("banner.startingBtn") : t("dash.startBtn")}
-            </button>
+            </Button>
           ) : (
-            <button
-              type="button"
-              className={`btn ${engineEnabled ? "dash-stop-btn" : "is-primary"}`}
+            <Button
+              variant={engineEnabled ? "warn" : "primary"}
               onClick={onToggleEngine}
             >
               {engineEnabled ? <StopIcon /> : <PlayIcon />}
               <span>{engineEnabled ? t("dash.stopBtn") : t("dash.startBtn")}</span>
-            </button>
+            </Button>
           )}
         </div>
       </section>
@@ -319,25 +319,19 @@ export function DashboardPage({
 
           <div className="dash-pill-row">
             <span className="dash-pill-label">{t("dash.coreModeLabel")}</span>
-            <div className="dash-seg-group">
-              {(
-                [
-                  ["rule", t("mihomo.modeRuleShort")],
-                  ["global", t("mihomo.modeGlobalShort")],
-                  ["direct", t("mihomo.modeDirectShort")],
-                ] as [MihomoMode, string][]
-              ).map(([m, label]) => (
-                <button
-                  key={m}
-                  type="button"
-                  disabled={serviceOffline || !mihomoCfg || mihomoPending}
-                  className={`dash-seg-btn ${mihomoMode === m ? "active" : ""}`}
-                  onClick={() => onSetMihomoMode(m)}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
+            <SegmentedControl<MihomoMode>
+              size="sm"
+              tone="accent"
+              value={mihomoMode}
+              disabled={serviceOffline || !mihomoCfg || mihomoPending}
+              ariaLabel={t("settings.mihomoModeAria")}
+              onChange={onSetMihomoMode}
+              options={[
+                { value: "rule", label: t("mihomo.modeRuleShort") },
+                { value: "global", label: t("mihomo.modeGlobalShort") },
+                { value: "direct", label: t("mihomo.modeDirectShort") },
+              ]}
+            />
           </div>
 
           <div
@@ -349,30 +343,21 @@ export function DashboardPage({
             }
           >
             <span className="dash-pill-label">{t("dash.mixedDefaultLabel")}</span>
-            <div className="dash-seg-group">
-              {(
-                [
-                  ["direct", t("dash.policyDirect")],
-                  ["proxy", t("dash.policyProxy")],
-                  ["rule", t("mihomo.modeRuleShort")],
-                ] as [MixedDefaultPolicy, string][]
-              ).map(([val, label]) => (
-                <button
-                  key={val}
-                  type="button"
-                  disabled={
-                    serviceOffline ||
-                    !mihomoCfg ||
-                    mihomoPending ||
-                    !mixedEnabled
-                  }
-                  className={`dash-seg-btn ${mixedPolicy === val ? "active" : ""}`}
-                  onClick={() => onSaveMihomoPatch({ mixed_default_policy: val })}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
+            <SegmentedControl<MixedDefaultPolicy>
+              size="sm"
+              tone="accent"
+              value={mixedPolicy}
+              disabled={
+                serviceOffline || !mihomoCfg || mihomoPending || !mixedEnabled
+              }
+              ariaLabel={t("dash.mixedDefaultLabel")}
+              onChange={(val) => onSaveMihomoPatch({ mixed_default_policy: val })}
+              options={[
+                { value: "direct", label: t("dash.policyDirect") },
+                { value: "proxy", label: t("dash.policyProxy") },
+                { value: "rule", label: t("mihomo.modeRuleShort") },
+              ]}
+            />
           </div>
 
           <div
@@ -436,23 +421,21 @@ export function DashboardPage({
           <div className="dash-kv-list">
             <div className="dash-kv-row">
               <span className="dash-kv-key">{t("dash.wfpLocksLabel")}</span>
-              <span className={`badge ${status?.wfp_active ? "ok" : "neutral"} mono`}>
+              <Badge tone={status?.wfp_active ? "accent" : "neutral"} mono>
                 {status ? status.persistent_kill_switch_rules : "-"}
-              </span>
+              </Badge>
             </div>
             <div className="dash-kv-row">
               <span className="dash-kv-key">{t("dash.ipv6GuardLabel")}</span>
-              <span
-                className={`badge ${
-                  status?.config.block_ipv6_on_proxy ? "ok" : "neutral"
-                }`}
+              <Badge
+                tone={status?.config.block_ipv6_on_proxy ? "accent" : "neutral"}
               >
                 {status
                   ? status.config.block_ipv6_on_proxy
                     ? t("dash.ipv6GuardOn")
                     : t("dash.ipv6GuardOff")
                   : "-"}
-              </span>
+              </Badge>
             </div>
             <div
               className="dash-kv-row is-clickable"
@@ -463,10 +446,10 @@ export function DashboardPage({
                 const dnsCfg = mihomoCfg?.dns;
                 const active = Boolean(mihomo?.running && dnsCfg && dnsCfg.scope !== "off");
                 if (!status) {
-                  return <span className="badge neutral">-</span>;
+                  return <Badge tone="neutral">-</Badge>;
                 }
                 if (!dnsCfg || dnsCfg.scope === "off") {
-                  return <span className="badge neutral">{t("dash.dnsOff")}</span>;
+                  return <Badge tone="neutral">{t("dash.dnsOff")}</Badge>;
                 }
                 const scopeLabel =
                   dnsCfg.scope === "system_transparent"
@@ -480,8 +463,9 @@ export function DashboardPage({
                   ? ` :${mihomo.internal_dns_port}`
                   : "";
                 return (
-                  <span
-                    className={`badge ${active ? "ok" : "warn"} mono`}
+                  <Badge
+                    tone={active ? "accent" : "warn"}
+                    mono
                     title={
                       mihomo?.internal_dns_port
                         ? `127.0.0.1:${mihomo.internal_dns_port}`
@@ -489,7 +473,7 @@ export function DashboardPage({
                     }
                   >
                     {`${scopeLabel} · ${modeLabel}${portSuffix}`}
-                  </span>
+                  </Badge>
                 );
               })()}
             </div>

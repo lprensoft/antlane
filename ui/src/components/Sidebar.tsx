@@ -1,0 +1,197 @@
+import type { TranslationKey } from "../i18n";
+import type { EngineStatus, MihomoProxiesSnapshot } from "../types";
+import { countRealMihomoNodes } from "../pages/DashboardPage";
+import {
+  ActivityIcon,
+  DashboardIcon,
+  LayersIcon,
+  RulesIcon,
+  ServerIcon,
+  SettingsIcon,
+  TerminalIcon,
+} from "./Icons";
+
+export type NavPage =
+  | "dashboard"
+  | "proxies"
+  | "rules"
+  | "profiles"
+  | "connections"
+  | "logs"
+  | "settings";
+
+interface SidebarProps {
+  page: NavPage;
+  onSelectPage: (page: NavPage) => void;
+  appVersion: string;
+  status: EngineStatus | null;
+  serviceOffline: boolean;
+  isStartingService: boolean;
+  proxiesCount: number;
+  rulesCount: number;
+  profilesCount: number;
+  mihomoProxiesSnap: MihomoProxiesSnapshot | null;
+  hasUpdate: boolean;
+  t: (key: TranslationKey, params?: Record<string, string | number>) => string;
+}
+
+export function Sidebar({
+  page,
+  onSelectPage,
+  appVersion,
+  status,
+  serviceOffline,
+  isStartingService,
+  proxiesCount,
+  rulesCount,
+  profilesCount,
+  mihomoProxiesSnap,
+  hasUpdate,
+  t,
+}: SidebarProps) {
+  const statusDotClass = serviceOffline
+    ? isStartingService
+      ? "warn"
+      : "err"
+    : status?.config.engine_enabled
+      ? "ok"
+      : "warn";
+
+  const statusSummaryText = serviceOffline
+    ? isStartingService
+      ? t("sidebar.statusStarting")
+      : t("sidebar.statusOffline")
+    : status?.config.engine_enabled
+      ? t("sidebar.statusRunning")
+      : t("sidebar.statusPaused");
+
+  return (
+    <aside className="sidebar">
+      <div className="sidebar-brand">
+        <div className="brand-badge">
+          <img
+            src="/app-icon.png"
+            alt="Antlane"
+            className="brand-badge-img"
+            draggable={false}
+          />
+        </div>
+        <div className="brand-meta">
+          <div className="brand-title-row">
+            <div className="brand-title">Antlane</div>
+            {appVersion && <span className="brand-version">v{appVersion}</span>}
+          </div>
+          <div className="brand-subtitle">
+            <span className={`status-dot ${statusDotClass}`} />
+            <span>{statusSummaryText}</span>
+          </div>
+        </div>
+      </div>
+
+      <nav className="sidebar-nav" aria-label={t("sidebar.navAria")}>
+        <div>
+          <div className="nav-list">
+            <button
+              type="button"
+              className={`nav-item ${page === "dashboard" ? "active" : ""}`}
+              onClick={() => onSelectPage("dashboard")}
+            >
+              <span className="nav-item-icon">
+                <DashboardIcon />
+              </span>
+              <span className="nav-item-label">{t("sidebar.navDashboard")}</span>
+            </button>
+          </div>
+        </div>
+
+        <div>
+          <div className="nav-section-label">{t("sidebar.groupConfig")}</div>
+          <div className="nav-list">
+            <button
+              type="button"
+              className={`nav-item ${page === "proxies" ? "active" : ""}`}
+              onClick={() => onSelectPage("proxies")}
+            >
+              <span className="nav-item-icon">
+                <ServerIcon />
+              </span>
+              <span className="nav-item-label">{t("sidebar.navProxies")}</span>
+              <span className="nav-count">
+                {mihomoProxiesSnap
+                  ? countRealMihomoNodes(mihomoProxiesSnap)
+                  : proxiesCount}
+              </span>
+            </button>
+            <button
+              type="button"
+              className={`nav-item ${page === "rules" ? "active" : ""}`}
+              onClick={() => onSelectPage("rules")}
+            >
+              <span className="nav-item-icon">
+                <RulesIcon />
+              </span>
+              <span className="nav-item-label">{t("sidebar.navRules")}</span>
+              <span className="nav-count">{rulesCount}</span>
+            </button>
+            <button
+              type="button"
+              className={`nav-item ${page === "profiles" ? "active" : ""}`}
+              onClick={() => onSelectPage("profiles")}
+            >
+              <span className="nav-item-icon">
+                <LayersIcon />
+              </span>
+              <span className="nav-item-label">{t("sidebar.navProfiles")}</span>
+              <span className="nav-count">{profilesCount}</span>
+            </button>
+          </div>
+        </div>
+
+        <div>
+          <div className="nav-section-label">{t("sidebar.groupMonitor")}</div>
+          <div className="nav-list">
+            <button
+              type="button"
+              className={`nav-item ${page === "connections" ? "active" : ""}`}
+              onClick={() => onSelectPage("connections")}
+            >
+              <span className="nav-item-icon">
+                <ActivityIcon />
+              </span>
+              <span className="nav-item-label">{t("sidebar.navConnections")}</span>
+            </button>
+            <button
+              type="button"
+              className={`nav-item ${page === "logs" ? "active" : ""}`}
+              onClick={() => onSelectPage("logs")}
+            >
+              <span className="nav-item-icon">
+                <TerminalIcon />
+              </span>
+              <span className="nav-item-label">{t("sidebar.navSystemLogs")}</span>
+            </button>
+          </div>
+        </div>
+
+        <div>
+          <div className="nav-section-label">{t("sidebar.groupSystem")}</div>
+          <div className="nav-list">
+            <button
+              type="button"
+              className={`nav-item ${page === "settings" ? "active" : ""}`}
+              onClick={() => onSelectPage("settings")}
+            >
+              <span className="nav-item-icon">
+                <SettingsIcon />
+              </span>
+              <span className="nav-item-label">{t("sidebar.navSettings")}</span>
+              {hasUpdate && (
+                <span className="nav-update-dot" aria-hidden="true" />
+              )}
+            </button>
+          </div>
+        </div>
+      </nav>
+    </aside>
+  );
+}

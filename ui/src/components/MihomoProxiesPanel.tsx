@@ -8,14 +8,20 @@ import type {
   MihomoProxyGroup,
   MihomoStatus,
 } from "../types";
-import { CustomSelect } from "./Controls";
 import {
   CheckCircleIcon,
   ChevronDownIcon,
   RefreshIcon,
-  SearchIcon,
   ZapIcon,
 } from "./Icons";
+import {
+  Badge,
+  Button,
+  CustomSelect,
+  EmptyState,
+  SearchInput,
+  SegmentedControl,
+} from "./ui";
 
 interface MihomoProxiesPanelProps {
   mihomoStatus?: MihomoStatus;
@@ -202,24 +208,26 @@ export function MihomoProxiesPanel({
 
   if (serviceOffline || !mihomoStatus?.running) {
     return (
-      <div className="empty-card">
-        <div className="empty-state-title">{t("mihomoProxies.disabledTitle")}</div>
-        <div className="empty-state-desc">{t("mihomoProxies.disabledDesc")}</div>
-        <div className="empty-state-actions">
-          {!serviceOffline && !mihomoStatus?.enabled && (
-            <button
-              type="button"
-              className="btn is-primary"
-              onClick={() => void onEnableMihomo({ enabled: true })}
-            >
-              {t("mihomoProxies.enableCoreBtn")}
-            </button>
-          )}
-          <button type="button" className="btn" onClick={onGoProfiles}>
-            {t("mihomoProxies.goProfilesBtn")}
-          </button>
-        </div>
-      </div>
+      <EmptyState
+        card
+        title={t("mihomoProxies.disabledTitle")}
+        description={t("mihomoProxies.disabledDesc")}
+        actions={
+          <>
+            {!serviceOffline && !mihomoStatus?.enabled && (
+              <Button
+                variant="primary"
+                onClick={() => void onEnableMihomo({ enabled: true })}
+              >
+                {t("mihomoProxies.enableCoreBtn")}
+              </Button>
+            )}
+            <Button onClick={onGoProfiles}>
+              {t("mihomoProxies.goProfilesBtn")}
+            </Button>
+          </>
+        }
+      />
     );
   }
 
@@ -228,36 +236,26 @@ export function MihomoProxiesPanel({
   return (
     <>
       <div className="mihomo-proxies-toolbar">
-        <div className="dash-seg-group">
-          {(["rule", "global", "direct"] as MihomoMode[]).map((m) => (
-            <button
-              key={m}
-              type="button"
-              className={`dash-seg-btn ${currentMode === m ? "active" : ""}`}
-              onClick={() => void onSetMode(m)}
-            >
-              {m === "rule"
-                ? t("mihomo.modeRuleShort")
-                : m === "global"
-                  ? t("mihomo.modeGlobalShort")
-                  : t("mihomo.modeDirectShort")}
-            </button>
-          ))}
-        </div>
+        <SegmentedControl<MihomoMode>
+          size="sm"
+          tone="accent"
+          value={currentMode}
+          ariaLabel={t("settings.mihomoModeAria")}
+          onChange={(m) => void onSetMode(m)}
+          options={[
+            { value: "rule", label: t("mihomo.modeRuleShort") },
+            { value: "global", label: t("mihomo.modeGlobalShort") },
+            { value: "direct", label: t("mihomo.modeDirectShort") },
+          ]}
+        />
 
         <div className="mihomo-proxies-filters">
-          <div className="search-box mihomo-search-box">
-            <span className="search-box-icon">
-              <SearchIcon />
-            </span>
-            <input
-              className="search-input"
-              type="text"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder={t("mihomoProxies.searchPlaceholder")}
-            />
-          </div>
+          <SearchInput
+            className="mihomo-search-box"
+            value={search}
+            onChange={setSearch}
+            placeholder={t("mihomoProxies.searchPlaceholder")}
+          />
 
           <CustomSelect<NodeSortMode>
             size="sm"
@@ -271,9 +269,8 @@ export function MihomoProxiesPanel({
             ]}
           />
 
-          <button
-            type="button"
-            className="btn is-sm"
+          <Button
+            size="sm"
             disabled={loading}
             onClick={() => {
               clearCachedDelays();
@@ -282,20 +279,21 @@ export function MihomoProxiesPanel({
           >
             <RefreshIcon />
             <span>{t("mihomoProxies.refreshBtn")}</span>
-          </button>
+          </Button>
         </div>
       </div>
 
       {visibleGroups.length === 0 ? (
-        <div className="empty-card">
-          <div className="empty-state-title">{t("mihomoProxies.emptyTitle")}</div>
-          <div className="empty-state-desc">{t("mihomoProxies.emptyDesc")}</div>
-          <div className="empty-state-actions">
-            <button type="button" className="btn is-primary" onClick={onGoProfiles}>
+        <EmptyState
+          card
+          title={t("mihomoProxies.emptyTitle")}
+          description={t("mihomoProxies.emptyDesc")}
+          actions={
+            <Button variant="primary" onClick={onGoProfiles}>
               {t("mihomoProxies.goProfilesBtn")}
-            </button>
-          </div>
-        </div>
+            </Button>
+          }
+        />
       ) : (
         <div className="proxy-groups-stack">
           {visibleGroups.map((group) => {
@@ -324,12 +322,16 @@ export function MihomoProxiesPanel({
                       <ChevronDownIcon width={15} height={15} />
                     </span>
                     <span className="proxy-group-name">{group.name}</span>
-                    <span className="badge neutral mono">{group.group_type}</span>
+                    <Badge tone="neutral" mono>
+                      {group.group_type}
+                    </Badge>
                     <span className="proxy-group-count">
                       {t("mihomoProxies.nodeCount", { count: members.length })}
                     </span>
                     {group.now && (
-                      <span className="badge ok proxy-group-now">{group.now}</span>
+                      <Badge tone="accent" className="proxy-group-now">
+                        {group.now}
+                      </Badge>
                     )}
                   </div>
 
@@ -337,9 +339,8 @@ export function MihomoProxiesPanel({
                     className="proxy-group-actions"
                     onClick={(e) => e.stopPropagation()}
                   >
-                    <button
-                      type="button"
-                      className="btn is-sm"
+                    <Button
+                      size="sm"
                       disabled={isTestingGroup}
                       onClick={() => void handleTestGroup(group)}
                     >
@@ -349,7 +350,7 @@ export function MihomoProxiesPanel({
                           ? t("mihomoProxies.testingBtn")
                           : t("mihomoProxies.testGroupBtn")}
                       </span>
-                    </button>
+                    </Button>
                   </div>
                 </div>
 

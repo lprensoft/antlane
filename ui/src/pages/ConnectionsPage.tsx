@@ -1,0 +1,680 @@
+import { useMemo, useState } from "react";
+import { api } from "../api";
+import type { TranslationKey } from "../i18n";
+import type { ConnectionEvent, EngineStatus, Locale } from "../types";
+import { InfoIcon, TrashIcon } from "../components/Icons";
+import { CompactProcessIcon, RuleAppIcon } from "../components/RuleAppIcon";
+import {
+  Badge,
+  Button,
+  CustomSelect,
+  EmptyState,
+  Modal,
+  PageHeader,
+  SearchInput,
+  SegmentedControl,
+  ToggleSwitch,
+} from "../components/ui";
+
+type DecisionFilter = "all" | "proxy" | "block" | "direct";
+type SearchMatchMode = "include" | "exclude";
+
+interface CompactConnectionRow {
+  event: ConnectionEvent;
+  count: number;
+}
+
+interface DecisionMeta {
+  labelKey: TranslationKey;
+  tipKey: TranslationKey;
+  badgeClass: string;
+  noteTone: "danger" | "warn";
+  filterGroup: "proxy" | "direct" | "block";
+}
+
+const KNOWN_DECISIONS = new Map<string, DecisionMeta>([
+  [
+    "proxy",
+    {
+      labelKey: "conn.decision.proxy",
+      tipKey: "conn.decisionTip.proxy",
+      badgeClass: "proxy",
+      noteTone: "danger",
+      filterGroup: "proxy",
+    },
+  ],
+  [
+    "direct",
+    {
+      labelKey: "conn.decision.direct",
+      tipKey: "conn.decisionTip.direct",
+      badgeClass: "direct",
+      noteTone: "danger",
+      filterGroup: "direct",
+    },
+  ],
+  [
+    "block",
+    {
+      labelKey: "conn.decision.block",
+      tipKey: "conn.decisionTip.block",
+      badgeClass: "block",
+      noteTone: "danger",
+      filterGroup: "block",
+    },
+  ],
+  [
+    "dns_proxy",
+    {
+      labelKey: "conn.decision.dns_proxy",
+      tipKey: "conn.decisionTip.dns_proxy",
+      badgeClass: "dns_proxy",
+      noteTone: "warn",
+      filterGroup: "proxy",
+    },
+  ],
+  [
+    "dot_block",
+    {
+      labelKey: "conn.decision.dot_block",
+      tipKey: "conn.decisionTip.dot_block",
+      badgeClass: "dot_block",
+      noteTone: "warn",
+      filterGroup: "block",
+    },
+  ],
+  [
+    "kill_switch_drop",
+    {
+      labelKey: "conn.decision.kill_switch_drop",
+      tipKey: "conn.decisionTip.kill_switch_drop",
+      badgeClass: "kill_switch_drop",
+      noteTone: "danger",
+      filterGroup: "block",
+    },
+  ],
+  [
+    "proxy_error",
+    {
+      labelKey: "conn.decision.proxy_error",
+      tipKey: "conn.decisionTip.proxy_error",
+      badgeClass: "proxy_error",
+      noteTone: "danger",
+      filterGroup: "block",
+    },
+  ],
+  [
+    "quic_fallback_drop",
+    {
+      labelKey: "conn.decision.quic_fallback_drop",
+      tipKey: "conn.decisionTip.quic_fallback_drop",
+      badgeClass: "quic_fallback_drop",
+      noteTone: "warn",
+      filterGroup: "block",
+    },
+  ],
+  [
+    "reset_stale_direct",
+    {
+      labelKey: "conn.decision.reset_stale_direct",
+      tipKey: "conn.decisionTip.reset_stale_direct",
+      badgeClass: "reset_stale_direct",
+      noteTone: "warn",
+      filterGroup: "block",
+    },
+  ],
+  [
+    "ipv6_block",
+    {
+      labelKey: "conn.decision.ipv6_block",
+      tipKey: "conn.decisionTip.ipv6_block",
+      badgeClass: "ipv6_block",
+      noteTone: "warn",
+      filterGroup: "block",
+    },
+  ],
+]);
+
+const KNOWN_EVENT_REASONS = new Map<string, TranslationKey>([
+  ["Reset pre-existing direct connection to enforce rule", "conn.reason.resetStaleDirect"],
+  ["Configured upstream proxy not found", "conn.reason.proxyNotFound"],
+  ["Upstream proxy unhealthy with Kill Switch enabled", "conn.reason.proxyUnhealthyKillSwitch"],
+  ["UDP blocked to enforce TCP fallback over proxy", "conn.reason.udpFallbackTcp"],
+  ["IPv6 blocked to force IPv4 proxy fallback", "conn.reason.ipv6FallbackBlock"],
+]);
+
+const DECISION_ACRONYMS = new Set([
+  "QUIC",
+  "TCP",
+  "UDP",
+  "IP",
+  "IPV4",
+  "IPV6",
+  "TLS",
+  "RST",
+  "DNS",
+  "SNI",
+  "WFP",
+  "HTTP",
+  "HTTPS",
+  "SOCKS5",
+]);
+
+function formatLogTime(timestampMs: number, locale: Locale): string {
+  return new Date(timestampMs).toLocaleTimeString(locale, {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hourCycle: "h23",
+  });
+}
+
+function formatFallbackDecision(raw: string): string {
+  const words = raw
+    .trim()
+    .split(/[_\s]+/)
+    .filter(Boolean);
+  if (words.length === 0) return raw;
+  return words
+    .map((word) => {
+      const upper = word.toUpperCase();
+      if (DECISION_ACRONYMS.has(upper)) return upper;
+      return upper[0] + word.slice(1).toLowerCase();
+    })
+    .join(" ");
+}
+
+function resolveDecisionDisplay(raw: string, t: (key: TranslationKey) => string) {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return {
+      label: t("common.unknown"),
+      tooltip: undefined as string | undefined,
+      badgeClass: "neutral",
+      noteTone: "danger" as const,
+      filterGroup: null as "proxy" | "direct" | "block" | null,
+    };
+  }
+  const meta = KNOWN_DECISIONS.get(trimmed.toLowerCase());
+  if (meta) {
+    return {
+      label: t(meta.labelKey),
+      tooltip: `${t(meta.tipKey)}\n[${trimmed}]`,
+      badgeClass: meta.badgeClass,
+      noteTone: meta.noteTone,
+      filterGroup: meta.filterGroup,
+    };
+  }
+  return {
+    label: formatFallbackDecision(trimmed),
+    tooltip: `[${trimmed}]`,
+    badgeClass: "neutral",
+    noteTone: "danger" as const,
+    filterGroup: null as "proxy" | "direct" | "block" | null,
+  };
+}
+
+function formatEventNote(raw: string, t: (key: TranslationKey) => string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const key = KNOWN_EVENT_REASONS.get(trimmed);
+  return key ? t(key) : trimmed;
+}
+
+interface ConnectionsPageProps {
+  status: EngineStatus | null;
+  events: ConnectionEvent[];
+  recordingLogs: boolean;
+  locale: Locale;
+  t: (key: TranslationKey, params?: Record<string, string | number>) => string;
+  onToggleRecordingLogs: (next: boolean) => void;
+  onClearEvents: () => void;
+  onError: (msg: string | null) => void;
+}
+
+export function ConnectionsPage({
+  status,
+  events,
+  recordingLogs,
+  locale,
+  t,
+  onToggleRecordingLogs,
+  onClearEvents,
+  onError,
+}: ConnectionsPageProps) {
+  const [eventSearch, setEventSearch] = useState("");
+  const [eventMatchMode, setEventMatchMode] = useState<SearchMatchMode>("include");
+  const [decisionFilter, setDecisionFilter] = useState<DecisionFilter>("all");
+  const [selectedLogRow, setSelectedLogRow] = useState<CompactConnectionRow | null>(null);
+
+  const ruleExePathByName = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const r of status?.config.rules ?? []) {
+      if (r.match_mode === "executable_path" && !map.has(r.name)) {
+        map.set(r.name, r.pattern);
+      }
+    }
+    return map;
+  }, [status]);
+
+  const filteredEvents = useMemo(() => {
+    const q = eventSearch.trim().toLowerCase();
+    return [...events].reverse().filter((ev) => {
+      const dec = ev.decision.trim().toLowerCase();
+      const meta = KNOWN_DECISIONS.get(dec);
+      if (decisionFilter !== "all" && meta?.filterGroup !== decisionFilter) {
+        return false;
+      }
+      if (!q) return true;
+      const decisionLabel = resolveDecisionDisplay(ev.decision, t).label.toLowerCase();
+      const rawNote = ev.error?.trim() ?? "";
+      const localizedNote = rawNote ? (formatEventNote(rawNote, t) ?? "") : "";
+      const noteMatch = rawNote
+        ? rawNote.toLowerCase().includes(q) || localizedNote.toLowerCase().includes(q)
+        : false;
+      const matched =
+        ev.process_name.toLowerCase().includes(q) ||
+        ev.process_path.toLowerCase().includes(q) ||
+        String(ev.pid).includes(q) ||
+        (ev.root_process_name?.toLowerCase().includes(q) ?? false) ||
+        (ev.domain_sni
+          ? `${ev.domain_sni}:${ev.dst_port}`.toLowerCase().includes(q)
+          : false) ||
+        `${ev.dst_ip}:${ev.dst_port}`.toLowerCase().includes(q) ||
+        ev.protocol.toLowerCase().includes(q) ||
+        (ev.rule_name?.toLowerCase().includes(q) ?? false) ||
+        dec.includes(q) ||
+        dec.replace(/_/g, " ").includes(q) ||
+        decisionLabel.includes(q) ||
+        noteMatch;
+      return eventMatchMode === "include" ? matched : !matched;
+    });
+  }, [events, eventSearch, eventMatchMode, decisionFilter, t]);
+
+  const compactEvents = useMemo(() => {
+    const rows: CompactConnectionRow[] = [];
+    let prevKey = "";
+    for (const ev of filteredEvents) {
+      const key = [
+        ev.process_name,
+        ev.process_path,
+        ev.root_process_name ?? "",
+        ev.protocol,
+        ev.domain_sni ?? "",
+        ev.dst_ip,
+        ev.dst_port,
+        ev.decision,
+        ev.rule_name ?? "",
+        ev.error ?? "",
+      ].join("\0");
+      if (rows.length > 0 && key === prevKey) {
+        rows[rows.length - 1].count += 1;
+      } else {
+        rows.push({ event: ev, count: 1 });
+        prevKey = key;
+      }
+    }
+    return rows;
+  }, [filteredEvents]);
+
+  const detail = selectedLogRow
+    ? (() => {
+        const ev = selectedLogRow.event;
+        const decision = resolveDecisionDisplay(ev.decision, t);
+        const rawError = ev.error?.trim() ?? "";
+        const note = rawError ? formatEventNote(rawError, t) : null;
+        return { ev, decision, rawError, note, count: selectedLogRow.count };
+      })()
+    : null;
+
+  return (
+    <>
+      <PageHeader
+        title={t("conn.title")}
+        subtitle={t("conn.subtitle")}
+        actions={
+          <Button
+            onClick={async () => {
+              onError(null);
+              try {
+                await api.clearEvents();
+                onClearEvents();
+                setSelectedLogRow(null);
+              } catch (err) {
+                onError(String(err));
+              }
+            }}
+          >
+            <TrashIcon />
+            <span>{t("conn.clearLogs")}</span>
+          </Button>
+        }
+      />
+
+      {status?.diagnostics && (
+        <div className="diag-strip">
+          <Badge tone="neutral" mono>
+            Relay :{status.diagnostics.relay_port}
+          </Badge>
+          <Badge tone="neutral" mono>
+            NAT={status.diagnostics.nat_entries}
+          </Badge>
+          <Badge tone="neutral" mono>
+            Jobs={status.diagnostics.active_jobs}
+          </Badge>
+          <Badge tone="info" mono>
+            Proxied={status.diagnostics.total_proxied}
+          </Badge>
+          <Badge tone="danger" mono>
+            Blocked={status.diagnostics.total_blocked}
+          </Badge>
+        </div>
+      )}
+
+      <div className="toolbar">
+        <div className="conn-search-group">
+          <CustomSelect<SearchMatchMode>
+            size="sm"
+            className="conn-match-select-box"
+            ariaLabel={t("conn.matchModeAria")}
+            value={eventMatchMode}
+            onChange={setEventMatchMode}
+            options={[
+              { value: "include", label: t("conn.matchInclude") },
+              { value: "exclude", label: t("conn.matchExclude") },
+            ]}
+          />
+          <SearchInput
+            value={eventSearch}
+            onChange={setEventSearch}
+            placeholder={t("conn.searchPlaceholder")}
+          />
+        </div>
+
+        <div className="conn-toolbar-right">
+          <SegmentedControl<DecisionFilter>
+            tone="surface"
+            size="sm"
+            value={decisionFilter}
+            onChange={setDecisionFilter}
+            ariaLabel={t("conn.filterAria")}
+            options={[
+              { value: "all", label: t("conn.filterAll") },
+              { value: "proxy", label: t("conn.filterProxy") },
+              { value: "block", label: t("conn.filterBlock") },
+              { value: "direct", label: t("conn.filterDirect") },
+            ]}
+          />
+
+          <div className="conn-recording-toggle">
+            <span className={`status-dot ${recordingLogs ? "ok" : "warn"}`} />
+            <span className="conn-recording-label">
+              {recordingLogs ? t("conn.recording") : t("conn.paused")}
+            </span>
+            <ToggleSwitch
+              size="sm"
+              checked={recordingLogs}
+              onChange={onToggleRecordingLogs}
+              ariaLabel={t("conn.recordingAria")}
+            />
+          </div>
+        </div>
+      </div>
+
+      <div className="conn-log-card">
+        {compactEvents.length === 0 ? (
+          <EmptyState description={t("conn.emptyText")} />
+        ) : (
+          <div className="conn-log-list" role="list">
+            {compactEvents.map((row) => {
+              const ev = row.event;
+              const decision = resolveDecisionDisplay(ev.decision, t);
+              const rawError = ev.error?.trim() ?? "";
+              const note = rawError ? formatEventNote(rawError, t) : null;
+              const protoUpper = ev.protocol.toUpperCase();
+              const protoClass =
+                protoUpper === "TCP"
+                  ? "is-tcp"
+                  : protoUpper === "UDP"
+                    ? "is-udp"
+                    : "is-other";
+              const hasDistinctRoot = Boolean(
+                ev.root_process_name &&
+                  ev.root_process_name.toLowerCase() !==
+                    ev.process_name.toLowerCase(),
+              );
+              const iconExePath =
+                (hasDistinctRoot && ev.rule_name
+                  ? ruleExePathByName.get(ev.rule_name)
+                  : undefined) ?? ev.process_path;
+              const targetDisplay = ev.domain_sni
+                ? `${ev.domain_sni}:${ev.dst_port}`
+                : `${ev.dst_ip}:${ev.dst_port}`;
+              const targetTitle = ev.domain_sni
+                ? `${ev.domain_sni}:${ev.dst_port} (${ev.dst_ip})`
+                : `${ev.dst_ip}:${ev.dst_port}`;
+              const processTitle = hasDistinctRoot
+                ? `${ev.root_process_name} · ${ev.process_name} (PID ${ev.pid})\n${ev.process_path}`
+                : `${ev.process_name} (PID ${ev.pid})\n${ev.process_path}`;
+
+              return (
+                <div
+                  key={ev.id}
+                  role="listitem"
+                  className="conn-log-row"
+                  onDoubleClick={(e) => {
+                    if (
+                      (e.target as HTMLElement).closest(
+                        "button, .conn-log-target, .conn-log-app",
+                      ) ||
+                      Boolean(window.getSelection()?.toString().trim())
+                    ) {
+                      return;
+                    }
+                    setSelectedLogRow(row);
+                  }}
+                >
+                  <span className="conn-log-time mono">
+                    {formatLogTime(ev.timestamp_ms, locale)}
+                  </span>
+                  <span className={`conn-proto-pill mono ${protoClass}`}>
+                    {protoUpper}
+                  </span>
+                  <span className="conn-log-app" title={processTitle}>
+                    <CompactProcessIcon exePath={iconExePath} />
+                    {hasDistinctRoot ? (
+                      <>
+                        <span className="conn-app-primary">
+                          {ev.root_process_name}
+                        </span>
+                        <span className="conn-app-sep">·</span>
+                        <span className="conn-app-child">{ev.process_name}</span>
+                      </>
+                    ) : (
+                      <span className="conn-app-primary">{ev.process_name}</span>
+                    )}
+                  </span>
+                  <span className="conn-log-arrow" aria-hidden="true">
+                    →
+                  </span>
+                  <span className="conn-log-target mono" title={targetTitle}>
+                    <span
+                      className={`conn-target-host ${ev.domain_sni ? "" : "is-ip"}`}
+                    >
+                      {targetDisplay}
+                    </span>
+                    {row.count > 1 && (
+                      <span className="conn-repeat-badge mono">×{row.count}</span>
+                    )}
+                  </span>
+                  <span className="conn-log-meta">
+                    <span
+                      className={`badge decision-badge conn-decision-pill ${decision.badgeClass}`}
+                      title={decision.tooltip}
+                    >
+                      {decision.label}
+                    </span>
+                    {ev.rule_name && (
+                      <span className="conn-rule-pill" title={ev.rule_name}>
+                        {ev.rule_name}
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      className={`conn-info-btn ${
+                        note
+                          ? decision.noteTone === "warn"
+                            ? "has-warn"
+                            : "has-note"
+                          : ""
+                      }`}
+                      title={
+                        note
+                          ? `${t("conn.detailBtnTitle")}\n${note}`
+                          : t("conn.detailBtnTitle")
+                      }
+                      aria-label={t("conn.detailBtnTitle")}
+                      onClick={() => setSelectedLogRow(row)}
+                    >
+                      <InfoIcon width={14} height={14} />
+                    </button>
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      <Modal
+        open={Boolean(detail)}
+        onClose={() => setSelectedLogRow(null)}
+        cardClassName="is-compact"
+        ariaLabel={t("conn.detailTitle")}
+        headerLead={
+          detail ? (
+            <RuleAppIcon
+              matchMode="executable_path"
+              pattern={detail.ev.process_path}
+              iconTone="info"
+            />
+          ) : undefined
+        }
+        title={t("conn.detailTitle")}
+        subtitle={
+          detail ? (
+            <span className="mono">
+              {detail.ev.process_name} (PID {detail.ev.pid})
+            </span>
+          ) : undefined
+        }
+        headerActions={
+          <Button size="sm" onClick={() => setSelectedLogRow(null)}>
+            {t("common.close")}
+          </Button>
+        }
+        bodyClassName="modal-body conn-detail-body"
+      >
+        {detail && (
+          <div className="conn-detail-grid">
+            <div className="conn-detail-row">
+              <span className="conn-detail-label">{t("conn.detailTime")}</span>
+              <span className="conn-detail-value mono">
+                {new Date(detail.ev.timestamp_ms).toLocaleString(locale, {
+                  hourCycle: "h23",
+                })}
+              </span>
+            </div>
+            <div className="conn-detail-row">
+              <span className="conn-detail-label">{t("conn.detailProto")}</span>
+              <span className="conn-detail-value mono">
+                {detail.ev.protocol.toUpperCase()}
+              </span>
+            </div>
+            <div className="conn-detail-row">
+              <span className="conn-detail-label">{t("conn.detailProcess")}</span>
+              <span className="conn-detail-value mono">
+                {detail.ev.process_name} (PID {detail.ev.pid})
+              </span>
+            </div>
+            {detail.ev.root_process_name && (
+              <div className="conn-detail-row">
+                <span className="conn-detail-label">{t("conn.detailInherited")}</span>
+                <span className="conn-detail-value mono">
+                  {detail.ev.root_process_name}
+                </span>
+              </div>
+            )}
+            <div className="conn-detail-row">
+              <span className="conn-detail-label">{t("conn.detailPath")}</span>
+              <span className="conn-detail-value mono">{detail.ev.process_path}</span>
+            </div>
+            <div className="conn-detail-row">
+              <span className="conn-detail-label">{t("conn.detailTarget")}</span>
+              <span className="conn-detail-value mono">
+                {detail.ev.domain_sni
+                  ? `${detail.ev.domain_sni}:${detail.ev.dst_port}`
+                  : `${detail.ev.dst_ip}:${detail.ev.dst_port}`}
+              </span>
+            </div>
+            <div className="conn-detail-row">
+              <span className="conn-detail-label">{t("conn.detailIp")}</span>
+              <span className="conn-detail-value mono">
+                {detail.ev.dst_ip}:{detail.ev.dst_port}
+              </span>
+            </div>
+            <div className="conn-detail-row">
+              <span className="conn-detail-label">{t("conn.detailDecision")}</span>
+              <div className="conn-detail-value">
+                <span
+                  className={`badge decision-badge ${detail.decision.badgeClass}`}
+                  title={detail.decision.tooltip}
+                >
+                  {detail.decision.label}
+                </span>
+                {detail.decision.tooltip && (
+                  <div className="muted" style={{ fontSize: 11.5, marginTop: 4 }}>
+                    {detail.decision.tooltip}
+                  </div>
+                )}
+              </div>
+            </div>
+            <div className="conn-detail-row">
+              <span className="conn-detail-label">{t("conn.detailRule")}</span>
+              <span className="conn-detail-value">{detail.ev.rule_name ?? "-"}</span>
+            </div>
+            {detail.count > 1 && (
+              <div className="conn-detail-row">
+                <span className="conn-detail-label">{t("conn.detailCount")}</span>
+                <span className="conn-detail-value mono">×{detail.count}</span>
+              </div>
+            )}
+            {detail.note && (
+              <div className="conn-detail-row">
+                <span className="conn-detail-label">{t("conn.detailNote")}</span>
+                <div className="conn-detail-value">
+                  <div
+                    className={
+                      detail.decision.noteTone === "warn" ? "text-warn" : "text-danger"
+                    }
+                    title={detail.note !== detail.rawError ? detail.rawError : undefined}
+                  >
+                    {detail.note}
+                  </div>
+                  {detail.note !== detail.rawError && (
+                    <div
+                      className="muted mono"
+                      style={{ fontSize: 11, marginTop: 3 }}
+                    >
+                      {detail.rawError}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+      </Modal>
+    </>
+  );
+}

@@ -2,7 +2,6 @@ import { useEffect, useState, type FormEvent } from "react";
 import { api } from "../api";
 import type { TranslationKey } from "../i18n";
 import type { Locale, MihomoProfile } from "../types";
-import { CustomSelect, ToggleSwitch } from "./Controls";
 import {
   CheckCircleIcon,
   ClockIcon,
@@ -14,7 +13,16 @@ import {
   PlusIcon,
   RefreshIcon,
   TrashIcon,
-} from "./Icons";
+} from "../components/Icons";
+import {
+  Badge,
+  Button,
+  CustomSelect,
+  EmptyState,
+  Modal,
+  PageHeader,
+  ToggleSwitch,
+} from "../components/ui";
 
 interface ProfilesPageProps {
   profiles: MihomoProfile[];
@@ -22,6 +30,7 @@ interface ProfilesPageProps {
   serviceOffline: boolean;
   locale: Locale;
   openAddSignal: number;
+  onConsumeOpenAdd: () => void;
   t: (key: TranslationKey, params?: Record<string, string | number>) => string;
   onRefreshProfiles: (clearIgnoredIds?: string[]) => Promise<void>;
   onStatusRefresh: () => Promise<void>;
@@ -71,6 +80,7 @@ export function ProfilesPage({
   serviceOffline,
   locale,
   openAddSignal,
+  onConsumeOpenAdd,
   t,
   onRefreshProfiles,
   onStatusRefresh,
@@ -113,25 +123,10 @@ export function ProfilesPage({
   useEffect(() => {
     if (openAddSignal > 0) {
       openAddModal();
+      onConsumeOpenAdd();
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [openAddSignal]);
-
-  useEffect(() => {
-    if (!modalOpen && !pendingDelete && !shareModalOpen) return;
-    const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === "Escape") {
-        if (pendingDelete) {
-          setPendingDelete(null);
-        } else if (shareModalOpen && !shareSubmitting) {
-          setShareModalOpen(false);
-        } else if (modalOpen && !submitting) {
-          setModalOpen(false);
-        }
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [modalOpen, pendingDelete, submitting]);
 
   const openEditModal = (p: MihomoProfile) => {
     setEditingProfile(p);
@@ -316,7 +311,7 @@ export function ProfilesPage({
   };
 
   const handleConfirmDelete = async () => {
-    if (!pendingDelete) return;
+    if (!pendingDelete || busyProfileId) return;
     const target = pendingDelete;
     setPendingDelete(null);
     onError(null);
@@ -336,83 +331,73 @@ export function ProfilesPage({
 
   return (
     <>
-      <div className="page-header">
-        <div>
-          <h1 className="page-title">{t("sidebar.navProfiles")}</h1>
-          <p className="page-subtitle">{t("profiles.subtitle")}</p>
-        </div>
-        <div className="page-actions">
-          {hasRemotes && (
-            <button
-              type="button"
-              className="btn"
-              disabled={serviceOffline || refreshingAll}
-              onClick={() => void handleRefreshAll()}
-            >
-              <RefreshIcon />
-              <span>{t("profiles.refreshAllBtn")}</span>
-            </button>
-          )}
-          <button
-            type="button"
-            className="btn"
-            disabled={serviceOffline}
-            onClick={() => void handleImportLocal()}
-          >
-            <FolderIcon />
-            <span>{t("profiles.importLocalBtn")}</span>
-          </button>
-          <button
-            type="button"
-            className="btn"
-            disabled={serviceOffline}
-            onClick={openShareModal}
-          >
-            <LinkIcon />
-            <span>{t("profiles.importShareBtn")}</span>
-          </button>
-          <button
-            type="button"
-            className="btn is-primary"
-            disabled={serviceOffline}
-            onClick={openAddModal}
-          >
-            <PlusIcon />
-            <span>{t("profiles.addRemoteBtn")}</span>
-          </button>
-        </div>
-      </div>
-
-      {profiles.length === 0 ? (
-        <div className="empty-card">
-          <div className="empty-state-title">{t("profiles.emptyTitle")}</div>
-          <div className="empty-state-desc">{t("profiles.emptyDesc")}</div>
-          <div className="empty-state-actions">
-            <button
-              type="button"
-              className="btn is-primary"
-              disabled={serviceOffline}
-              onClick={openAddModal}
-            >
-              <PlusIcon />
-              <span>{t("profiles.addRemoteBtn")}</span>
-            </button>
-            <button
-              type="button"
-              className="btn"
+      <PageHeader
+        title={t("sidebar.navProfiles")}
+        subtitle={t("profiles.subtitle")}
+        actions={
+          <>
+            {hasRemotes && (
+              <Button
+                disabled={serviceOffline || refreshingAll}
+                onClick={() => void handleRefreshAll()}
+              >
+                <RefreshIcon />
+                <span>{t("profiles.refreshAllBtn")}</span>
+              </Button>
+            )}
+            <Button
               disabled={serviceOffline}
               onClick={() => void handleImportLocal()}
             >
               <FolderIcon />
               <span>{t("profiles.importLocalBtn")}</span>
-            </button>
-          </div>
-        </div>
+            </Button>
+            <Button disabled={serviceOffline} onClick={openShareModal}>
+              <LinkIcon />
+              <span>{t("profiles.importShareBtn")}</span>
+            </Button>
+            <Button
+              variant="primary"
+              disabled={serviceOffline}
+              onClick={openAddModal}
+            >
+              <PlusIcon />
+              <span>{t("profiles.addRemoteBtn")}</span>
+            </Button>
+          </>
+        }
+      />
+
+      {profiles.length === 0 ? (
+        <EmptyState
+          card
+          title={t("profiles.emptyTitle")}
+          description={t("profiles.emptyDesc")}
+          actions={
+            <>
+              <Button
+                variant="primary"
+                disabled={serviceOffline}
+                onClick={openAddModal}
+              >
+                <PlusIcon />
+                <span>{t("profiles.addRemoteBtn")}</span>
+              </Button>
+              <Button
+                disabled={serviceOffline}
+                onClick={() => void handleImportLocal()}
+              >
+                <FolderIcon />
+                <span>{t("profiles.importLocalBtn")}</span>
+              </Button>
+            </>
+          }
+        />
       ) : (
         <div className="profiles-grid">
           {profiles.map((p) => {
             const isActive = p.id === activeProfileId;
-            const isBusy = busyProfileId === p.id;
+            const anyBusy = busyProfileId !== null;
             const subInfo = p.subscription_info;
             const usedBytes = subInfo ? subInfo.upload + subInfo.download : 0;
             const totalBytes = subInfo?.total ?? 0;
@@ -444,34 +429,30 @@ export function ProfilesPage({
                         {p.name}
                       </div>
                       <div className="profile-card-badges">
-                        <span
-                          className={`badge ${
-                            p.source_type === "remote" ? "info" : "neutral"
-                          }`}
-                        >
+                        <Badge tone={p.source_type === "remote" ? "info" : "neutral"}>
                           {p.source_type === "remote"
                             ? t("profiles.badgeRemote")
                             : t("profiles.badgeLocal")}
-                        </span>
+                        </Badge>
                         {isActive && (
-                          <span className="badge ok">
+                          <Badge tone="accent">
                             <CheckCircleIcon width={12} height={12} />
                             <span>{t("profiles.badgeActive")}</span>
-                          </span>
+                          </Badge>
                         )}
                       </div>
                     </div>
                   </div>
 
                   {!isActive && (
-                    <button
-                      type="button"
-                      className="btn is-primary is-sm"
-                      disabled={serviceOffline || isBusy}
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      disabled={serviceOffline || anyBusy}
                       onClick={() => void handleActivate(p.id)}
                     >
                       {t("profiles.activateBtn")}
-                    </button>
+                    </Button>
                   )}
                 </div>
 
@@ -537,29 +518,26 @@ export function ProfilesPage({
 
                 <div className="profile-card-actions">
                   {p.source_type === "remote" && (
-                    <button
-                      type="button"
-                      className="btn is-sm"
-                      disabled={serviceOffline || isBusy}
+                    <Button
+                      size="sm"
+                      disabled={serviceOffline || anyBusy}
                       onClick={() => void handleRefreshOne(p.id)}
                     >
                       <RefreshIcon />
                       <span>{t("profiles.refreshBtn")}</span>
-                    </button>
+                    </Button>
                   )}
-                  <button
-                    type="button"
-                    className="btn is-sm"
-                    disabled={serviceOffline || isBusy}
+                  <Button
+                    size="sm"
+                    disabled={serviceOffline || anyBusy}
                     onClick={() => openEditModal(p)}
                   >
                     <EditIcon />
                     <span>{t("profiles.editBtn")}</span>
-                  </button>
+                  </Button>
                   {p.home_page && (
-                    <button
-                      type="button"
-                      className="btn is-sm"
+                    <Button
+                      size="sm"
                       onClick={() => {
                         if (p.home_page) {
                           api.openExternalUrl(p.home_page).catch((e) => onError(String(e)));
@@ -568,17 +546,17 @@ export function ProfilesPage({
                     >
                       <ExternalLinkIcon />
                       <span>{t("profiles.homeBtn")}</span>
-                    </button>
+                    </Button>
                   )}
-                  <button
-                    type="button"
-                    className="btn is-sm is-danger"
-                    disabled={serviceOffline || isBusy}
+                  <Button
+                    variant="danger"
+                    size="sm"
+                    disabled={serviceOffline || anyBusy}
                     onClick={() => setPendingDelete(p)}
                   >
                     <TrashIcon />
                     <span>{t("profiles.deleteBtn")}</span>
-                  </button>
+                  </Button>
                 </div>
               </div>
             );
@@ -587,305 +565,276 @@ export function ProfilesPage({
       )}
 
       {/* Add / Edit Remote Subscription Modal */}
-      {modalOpen && (
-        <div
-          className="modal-backdrop"
-          onClick={() => {
-            if (!submitting) setModalOpen(false);
-          }}
-          role="dialog"
-          aria-modal="true"
-        >
-          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
-            <div className="modal-header">
-              <div>
-                <h2 className="modal-title">
-                  {editingProfile
-                    ? t("profiles.modalEditTitle")
-                    : t("profiles.modalAddTitle")}
-                </h2>
-              </div>
-              <button
-                type="button"
-                className="btn is-sm"
-                disabled={submitting}
-                onClick={() => setModalOpen(false)}
-              >
-                {t("common.close")}
-              </button>
+      <Modal
+        open={modalOpen}
+        onClose={() => setModalOpen(false)}
+        preventClose={submitting}
+        title={
+          editingProfile ? t("profiles.modalEditTitle") : t("profiles.modalAddTitle")
+        }
+        headerActions={
+          <Button
+            size="sm"
+            disabled={submitting}
+            onClick={() => setModalOpen(false)}
+          >
+            {t("common.close")}
+          </Button>
+        }
+      >
+        <form className="modal-form" onSubmit={handleSubmit}>
+          <div className="modal-body">
+            <div className="form-grid">
+              <div className="field span-2">
+              <label className="field-label">{t("profiles.nameLabel")}</label>
+              <input
+                className="input"
+                type="text"
+                value={nameInput}
+                onChange={(e) => setNameInput(e.target.value)}
+                placeholder={t("profiles.namePlaceholder")}
+              />
             </div>
 
-            <form className="profile-modal-form" onSubmit={handleSubmit}>
-              <div className="form-grid">
+            {(!editingProfile || editingProfile.source_type === "remote") && (
+              <>
                 <div className="field span-2">
-                  <label className="field-label">{t("profiles.nameLabel")}</label>
+                  <label className="field-label">{t("profiles.urlLabel")}</label>
                   <input
-                    className="input"
-                    type="text"
-                    value={nameInput}
-                    onChange={(e) => setNameInput(e.target.value)}
-                    placeholder={t("profiles.namePlaceholder")}
+                    className="input mono"
+                    type="url"
+                    required={!editingProfile}
+                    value={urlInput}
+                    onChange={(e) => setUrlInput(e.target.value)}
+                    placeholder={
+                      editingProfile && editingProfile.url
+                        ? t("profiles.urlKeepPlaceholder", {
+                            masked: editingProfile.url,
+                          })
+                        : t("profiles.urlPlaceholder")
+                    }
                   />
                 </div>
 
-                {(!editingProfile || editingProfile.source_type === "remote") && (
-                  <>
-                    <div className="field span-2">
-                      <label className="field-label">{t("profiles.urlLabel")}</label>
-                      <input
-                        className="input mono"
-                        type="url"
-                        required={!editingProfile}
-                        value={urlInput}
-                        onChange={(e) => setUrlInput(e.target.value)}
-                        placeholder={
-                          editingProfile && editingProfile.url
-                            ? t("profiles.urlKeepPlaceholder", {
-                                masked: editingProfile.url,
-                              })
-                            : t("profiles.urlPlaceholder")
-                        }
-                      />
-                    </div>
+                <div className="field">
+                  <label className="field-label">{t("profiles.uaLabel")}</label>
+                  <CustomSelect
+                    fullWidth
+                    value={uaPreset}
+                    onChange={setUaPreset}
+                    options={[
+                      ...UA_PRESETS.map((ua) => ({ value: ua, label: ua })),
+                      { value: "__custom__", label: t("profiles.uaCustom") },
+                    ]}
+                  />
+                </div>
 
-                    <div className="field">
-                      <label className="field-label">{t("profiles.uaLabel")}</label>
-                      <CustomSelect
-                        fullWidth
-                        value={uaPreset}
-                        onChange={setUaPreset}
-                        options={[
-                          ...UA_PRESETS.map((ua) => ({ value: ua, label: ua })),
-                          { value: "__custom__", label: t("profiles.uaCustom") },
-                        ]}
-                      />
-                    </div>
+                <div className="field">
+                  <label className="field-label">
+                    {t("profiles.intervalLabel")}
+                  </label>
+                  <CustomSelect
+                    fullWidth
+                    value={String(intervalMinutes)}
+                    onChange={(val) => setIntervalMinutes(Number(val))}
+                    options={[
+                      { value: "0", label: t("profiles.intervalManual") },
+                      {
+                        value: "60",
+                        label: t("profiles.intervalHours", { hours: 1 }),
+                      },
+                      {
+                        value: "360",
+                        label: t("profiles.intervalHours", { hours: 6 }),
+                      },
+                      {
+                        value: "720",
+                        label: t("profiles.intervalHours", { hours: 12 }),
+                      },
+                      {
+                        value: "1440",
+                        label: t("profiles.intervalHours", { hours: 24 }),
+                      },
+                    ]}
+                  />
+                </div>
 
-                    <div className="field">
-                      <label className="field-label">
-                        {t("profiles.intervalLabel")}
-                      </label>
-                      <CustomSelect
-                        fullWidth
-                        value={String(intervalMinutes)}
-                        onChange={(val) => setIntervalMinutes(Number(val))}
-                        options={[
-                          { value: "0", label: t("profiles.intervalManual") },
-                          {
-                            value: "60",
-                            label: t("profiles.intervalHours", { hours: 1 }),
-                          },
-                          {
-                            value: "360",
-                            label: t("profiles.intervalHours", { hours: 6 }),
-                          },
-                          {
-                            value: "720",
-                            label: t("profiles.intervalHours", { hours: 12 }),
-                          },
-                          {
-                            value: "1440",
-                            label: t("profiles.intervalHours", { hours: 24 }),
-                          },
-                        ]}
-                      />
-                    </div>
-
-                    {uaPreset === "__custom__" && (
-                      <div className="field span-2">
-                        <input
-                          className="input mono"
-                          type="text"
-                          value={customUa}
-                          onChange={(e) => setCustomUa(e.target.value)}
-                          placeholder="clash.meta/v1.19.34"
-                        />
-                      </div>
-                    )}
-
-                    <div className="span-2 switch-row">
-                      <div>
-                        <div className="switch-title">
-                          {t("profiles.useProxyTitle")}
-                        </div>
-                        <div className="switch-desc">
-                          {t("profiles.useProxyDesc")}
-                        </div>
-                      </div>
-                      <ToggleSwitch
-                        checked={useProxyForUpdate}
-                        onChange={setUseProxyForUpdate}
-                        ariaLabel={t("profiles.useProxyTitle")}
-                      />
-                    </div>
-
-                    {!editingProfile && (
-                      <div className="span-2 switch-row">
-                        <div>
-                          <div className="switch-title">
-                            {t("profiles.activateNowTitle")}
-                          </div>
-                          <div className="switch-desc">
-                            {t("profiles.activateNowDesc")}
-                          </div>
-                        </div>
-                        <ToggleSwitch
-                          checked={activateOnImport}
-                          onChange={setActivateOnImport}
-                          ariaLabel={t("profiles.activateNowTitle")}
-                        />
-                      </div>
-                    )}
-                  </>
-                )}
-              </div>
-
-              <div className="modal-footer">
-                {modalError && (
-                  <div className="inline-hint warn selectable" style={{ flex: "1 0 100%" }}>
-                    {modalError}
+                {uaPreset === "__custom__" && (
+                  <div className="field span-2">
+                    <input
+                      className="input mono"
+                      type="text"
+                      value={customUa}
+                      onChange={(e) => setCustomUa(e.target.value)}
+                      placeholder="clash.meta/v1.19.34"
+                    />
                   </div>
                 )}
-                <button
-                  type="button"
-                  className="btn"
-                  disabled={submitting}
-                  onClick={() => setModalOpen(false)}
-                >
-                  {t("common.cancel")}
-                </button>
-                <button
-                  type="submit"
-                  className="btn is-primary"
-                  disabled={submitting}
-                >
-                  {submitting
-                    ? t("profiles.downloadingBtn")
-                    : t("profiles.saveBtn")}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
 
-      {/* Delete Confirmation Modal */}
-      {pendingDelete && (
-        <div
-          className="modal-backdrop"
-          onClick={() => setPendingDelete(null)}
-          role="dialog"
-          aria-modal="true"
-        >
-          <div className="modal-card is-compact" onClick={(e) => e.stopPropagation()}>
-            <div className="modal-header">
-              <h2 className="modal-title">{t("profiles.deleteBtn")}</h2>
-            </div>
-            <div className="modal-body-pad">
-              {t("profiles.confirmDelete", { name: pendingDelete.name })}
-            </div>
-            <div className="modal-footer">
-              <button
-                type="button"
-                className="btn"
-                onClick={() => setPendingDelete(null)}
-              >
-                {t("common.cancel")}
-              </button>
-              <button
-                type="button"
-                className="btn is-danger"
-                onClick={() => void handleConfirmDelete()}
-              >
-                {t("profiles.deleteBtn")}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Import Share Links Modal */}
-      {shareModalOpen && (
-        <div
-          className="modal-backdrop"
-          onClick={() => !shareSubmitting && setShareModalOpen(false)}
-          role="dialog"
-          aria-modal="true"
-        >
-          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
-            <div className="modal-header">
-              <h2 className="modal-title">{t("profiles.modalShareTitle")}</h2>
-              <button
-                type="button"
-                className="btn is-sm is-ghost"
-                disabled={shareSubmitting}
-                onClick={() => setShareModalOpen(false)}
-              >
-                ✕
-              </button>
-            </div>
-            <form onSubmit={(ev) => void handleSubmitShareLinks(ev)}>
-              <div className="modal-body form-grid">
-                <div className="field span-2">
-                  <label className="field-label">{t("profiles.nameLabel")}</label>
-                  <input
-                    className="input"
-                    type="text"
-                    value={shareNameInput}
-                    onChange={(e) => setShareNameInput(e.target.value)}
-                    placeholder={t("profiles.shareNamePlaceholder")}
-                  />
-                </div>
-                <div className="field span-2">
-                  <label className="field-label">{t("profiles.shareLinksLabel")}</label>
-                  <textarea
-                    className="input mono dns-advanced-textarea"
-                    style={{ minHeight: 150 }}
-                    value={shareLinksInput}
-                    onChange={(e) => setShareLinksInput(e.target.value)}
-                    placeholder={t("profiles.shareLinksPlaceholder")}
-                  />
-                </div>
                 <div className="span-2 switch-row">
                   <div>
-                    <div className="switch-title">{t("profiles.activateNowTitle")}</div>
-                    <div className="switch-desc">{t("profiles.activateNowDesc")}</div>
+                    <div className="switch-title">
+                      {t("profiles.useProxyTitle")}
+                    </div>
+                    <div className="switch-desc">
+                      {t("profiles.useProxyDesc")}
+                    </div>
                   </div>
                   <ToggleSwitch
-                    checked={shareActivateOnImport}
-                    onChange={setShareActivateOnImport}
-                    ariaLabel={t("profiles.activateNowTitle")}
+                    checked={useProxyForUpdate}
+                    onChange={setUseProxyForUpdate}
+                    ariaLabel={t("profiles.useProxyTitle")}
                   />
                 </div>
-              </div>
-              <div className="modal-footer">
-                {shareError && (
-                  <div className="inline-hint warn selectable" style={{ flex: "1 0 100%" }}>
-                    {shareError}
+
+                {!editingProfile && (
+                  <div className="span-2 switch-row">
+                    <div>
+                      <div className="switch-title">
+                        {t("profiles.activateNowTitle")}
+                      </div>
+                      <div className="switch-desc">
+                        {t("profiles.activateNowDesc")}
+                      </div>
+                    </div>
+                    <ToggleSwitch
+                      checked={activateOnImport}
+                      onChange={setActivateOnImport}
+                      ariaLabel={t("profiles.activateNowTitle")}
+                    />
                   </div>
                 )}
-                <button
-                  type="button"
-                  className="btn"
-                  disabled={shareSubmitting}
-                  onClick={() => setShareModalOpen(false)}
-                >
-                  {t("common.cancel")}
-                </button>
-                <button
-                  type="submit"
-                  className="btn is-primary"
-                  disabled={shareSubmitting || serviceOffline}
-                >
-                  {shareSubmitting
-                    ? t("profiles.importingBtn")
-                    : t("profiles.importConfirmBtn")}
-                </button>
-              </div>
-            </form>
+              </>
+            )}
+            </div>
           </div>
-        </div>
-      )}
+
+          <div className="modal-footer">
+            {modalError && (
+              <div
+                className="inline-hint warn selectable"
+                style={{ flex: "1 0 100%", marginTop: 0 }}
+              >
+                {modalError}
+              </div>
+            )}
+            <Button disabled={submitting} onClick={() => setModalOpen(false)}>
+              {t("common.cancel")}
+            </Button>
+            <Button type="submit" variant="primary" disabled={submitting}>
+              {submitting ? t("profiles.downloadingBtn") : t("profiles.saveBtn")}
+            </Button>
+          </div>
+        </form>
+      </Modal>
+
+      {/* Delete Confirmation Modal */}
+      <Modal
+        open={Boolean(pendingDelete)}
+        onClose={() => setPendingDelete(null)}
+        preventClose={busyProfileId !== null}
+        cardClassName="is-compact"
+        title={t("profiles.deleteBtn")}
+        bodyClassName="modal-body-pad"
+        footer={
+          <>
+            <Button
+              disabled={busyProfileId !== null}
+              onClick={() => setPendingDelete(null)}
+            >
+              {t("common.cancel")}
+            </Button>
+            <Button
+              variant="danger"
+              disabled={busyProfileId !== null}
+              onClick={() => void handleConfirmDelete()}
+            >
+              {t("profiles.deleteBtn")}
+            </Button>
+          </>
+        }
+      >
+        {pendingDelete && t("profiles.confirmDelete", { name: pendingDelete.name })}
+      </Modal>
+
+      {/* Import Share Links Modal */}
+      <Modal
+        open={shareModalOpen}
+        onClose={() => setShareModalOpen(false)}
+        preventClose={shareSubmitting}
+        title={t("profiles.modalShareTitle")}
+        headerActions={
+          <Button
+            variant="ghost"
+            size="sm"
+            disabled={shareSubmitting}
+            onClick={() => setShareModalOpen(false)}
+          >
+            ✕
+          </Button>
+        }
+      >
+        <form className="modal-form" onSubmit={(ev) => void handleSubmitShareLinks(ev)}>
+          <div className="modal-body">
+            <div className="field span-2">
+              <label className="field-label">{t("profiles.nameLabel")}</label>
+              <input
+                className="input"
+                type="text"
+                value={shareNameInput}
+                onChange={(e) => setShareNameInput(e.target.value)}
+                placeholder={t("profiles.shareNamePlaceholder")}
+              />
+            </div>
+            <div className="field span-2">
+              <label className="field-label">{t("profiles.shareLinksLabel")}</label>
+              <textarea
+                className="input mono dns-advanced-textarea"
+                style={{ minHeight: 150 }}
+                value={shareLinksInput}
+                onChange={(e) => setShareLinksInput(e.target.value)}
+                placeholder={t("profiles.shareLinksPlaceholder")}
+              />
+            </div>
+            <div className="span-2 switch-row">
+              <div>
+                <div className="switch-title">{t("profiles.activateNowTitle")}</div>
+                <div className="switch-desc">{t("profiles.activateNowDesc")}</div>
+              </div>
+              <ToggleSwitch
+                checked={shareActivateOnImport}
+                onChange={setShareActivateOnImport}
+                ariaLabel={t("profiles.activateNowTitle")}
+              />
+            </div>
+          </div>
+          <div className="modal-footer">
+            {shareError && (
+              <div
+                className="inline-hint warn selectable"
+                style={{ flex: "1 0 100%", marginTop: 0 }}
+              >
+                {shareError}
+              </div>
+            )}
+            <Button
+              disabled={shareSubmitting}
+              onClick={() => setShareModalOpen(false)}
+            >
+              {t("common.cancel")}
+            </Button>
+            <Button
+              type="submit"
+              variant="primary"
+              disabled={shareSubmitting || serviceOffline}
+            >
+              {shareSubmitting
+                ? t("profiles.importingBtn")
+                : t("profiles.importConfirmBtn")}
+            </Button>
+          </div>
+        </form>
+      </Modal>
     </>
   );
 }
