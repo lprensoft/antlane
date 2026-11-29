@@ -33,6 +33,9 @@ const ALLOWED_STAGE_FILES: &[&str] = &[
     "WinDivert64.sys",
     "mihomo.exe",
     "geoip.metadb",
+    "geoip.dat",
+    "geosite.dat",
+    "country.mmdb",
     "LICENSE",
     "README.md",
     "README.zh-TW.md",
@@ -46,6 +49,9 @@ const MANDATORY_HASH_BINARIES: &[&str] = &[
     "WinDivert64.sys",
     "mihomo.exe",
     "geoip.metadb",
+    "geoip.dat",
+    "geosite.dat",
+    "country.mmdb",
 ];
 
 const REQUIRED_MIHOMO_REPAIR_FILES: &[&str] = &["mihomo.exe", "geoip.metadb"];
@@ -1661,6 +1667,49 @@ mod tests {
         .expect("complete package with mihomo.exe + geoip.metadb should pass repair verification");
         assert!(repair_verified.contains_key("mihomo.exe"));
         assert!(repair_verified.contains_key("geoip.metadb"));
+
+        // Archives introducing mihomo.exe and geodata files for 0.2.x must require valid hashes
+        // and extract cleanly when listed in SHA256SUMS.txt
+        let geodata_zip = root.join("with_mihomo.zip");
+        {
+            let f = File::create(&geodata_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("antlane.exe", opts).unwrap();
+            zw.write_all(gui_bytes).unwrap();
+            zw.start_file("antlane-service.exe", opts).unwrap();
+            zw.write_all(svc_bytes).unwrap();
+            zw.start_file("mihomo.exe", opts).unwrap();
+            zw.write_all(mihomo_bytes).unwrap();
+            zw.start_file("geoip.metadb", opts).unwrap();
+            zw.write_all(geoip_bytes).unwrap();
+            zw.finish().unwrap();
+        }
+        let mut partial_sums = HashMap::new();
+        partial_sums.insert("antlane.exe".to_string(), bytes_to_hex(&Sha256::digest(gui_bytes)));
+        partial_sums.insert(
+            "antlane-service.exe".to_string(),
+            bytes_to_hex(&Sha256::digest(svc_bytes)),
+        );
+        // Missing mihomo.exe / geoip.metadb hash must be rejected
+        assert!(extract_and_verify_zip(&geodata_zip, &root.join("stage_no_mihomo_hash"), &partial_sums).is_err());
+
+        partial_sums.insert(
+            "mihomo.exe".to_string(),
+            bytes_to_hex(&Sha256::digest(mihomo_bytes)),
+        );
+        partial_sums.insert(
+            "geoip.metadb".to_string(),
+            bytes_to_hex(&Sha256::digest(geoip_bytes)),
+        );
+        let stage_with_mihomo = root.join("stage_with_mihomo");
+        let verified_mihomo =
+            extract_and_verify_zip(&geodata_zip, &stage_with_mihomo, &partial_sums)
+                .expect("zip with verified mihomo.exe and geoip.metadb should succeed");
+        assert!(verified_mihomo.contains_key("mihomo.exe"));
+        assert!(verified_mihomo.contains_key("geoip.metadb"));
+        assert!(stage_with_mihomo.join("mihomo.exe").is_file());
+        assert!(stage_with_mihomo.join("geoip.metadb").is_file());
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -89,6 +89,64 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Subscription `tunnels` Stripping**: Stripped top-level `tunnels` and `tunnels-port` keys when building runtime YAML so imported profiles cannot open unintended forwarding listeners.
 - **Subscription Credential Redaction & Verified Core Repair**: Masked subscription URLs across IPC responses, scrubbed secret tokens and standalone credentials from download and historical `last_error` messages (including IDN, IPv6 redirect, and dot-segment URL variants), and enforced SHA-256 verification of `mihomo.exe` and `geoip.metadb` before built-in core repair installs.
 
+## [0.1.1] - 2026-11-29
+
+### 中文说明
+
+#### 新增
+
+- **HTTP 代理自定义探测目标**：支持为单个 HTTP 代理节点配置可选的连通性探测目标（`host:port`，默认 `cp.cloudflare.com:443`），适配仅放行特定业务域名的企业白名单代理场景。
+- **WFP 与配置状态显式告警及一键重试**：当 `config.json` 加载失败或 WFP 内核规则应用失败时，界面顶部展示对应告警与重试入口，并在受影响规则卡片标记“未生效”状态，避免静默失效。
+
+#### 变更
+
+- **扩充应用内更新白名单与哈希校验覆盖**：在图形界面更新器与服务更新器中补充允许安装并强制校验 `mihomo.exe` 及地理数据库文件（`geoip.metadb`、`geoip.dat`、`geosite.dat`、`country.mmdb`），确保从后续 `0.1.x` 维护版本应用内升级至 `0.2.x` 时可完整释放内置内核与地理数据文件。
+- **HTTP 代理健康探针直接校验 `CONNECT` 隧道**：健康检查直接发送 `CONNECT` 请求并要求 `2xx` 建隧成功响应，避免将返回 `503` 的故障代理误判在线，同时兼容拒绝 `OPTIONS` 请求的纯 `CONNECT` 代理。
+- **手动测试代理节点保持只读**：在编辑表单点击「测试连通性」仅返回临时探测结果，不再覆盖生产代理池的在线健康状态。
+
+#### 修复
+
+- **配置异常时保留既有持久网络锁**：区分首次无配置、有效空配置与读取/解析失败，配置故障时跳过启动清扫并保留原 WFP 持久规则，且紧急解锁操作仍可用且不误覆盖损坏的配置文件。
+- **完善 WFP 同步保护与暂停一致性**：当配置目标程序或目录暂时缺失、目录枚举受限或 `App ID` 解析失败时保留原有持久过滤器并报错；暂停引擎时与后台同步共享 WFP 互斥临界区，先原子撤销动态放行再切换并保存状态（保存失败时自动恢复放行），且持久阻断与动态放行复用单次目录扫描快照。
+- **长连接 TCP 中继不被老化误清理**：NAT 表清理跳过仍有中继协程持有的活动 TCP 会话，修复长会话在 10 分钟后触发旧连接重置断流的问题。
+- **规则变更目标后彻底解除旧进程关联**：修改规则匹配目标时重建嵌套 Job Object 以脱离旧进程，并吊销由原目标建立的存量 TCP 中继流授权。
+- **支持 SOCKS5 域名形式 UDP 中继地址**：解析并保留代理返回的 `ATYP=0x03` 中继域名并完成异步解析后再发送 UDP 数据包。
+- **加固应用内更新事务与回滚可靠性**：引入独占事务锁避免保留历史时间戳的旧文件备份被清理线程误删；部分文件回滚失败时如实报告混合版本风险，并为未恢复的备份写入 `.keep` / `RETAIN` 持久保留标记；文件替换失败时自动重启旧后台，并修复清理器处理非 ASCII 中文文件名时的切片异常。
+
+#### 安全
+
+- **绑定代理掩码密码复用身份**：编辑或测试代理节点复用 `********` 掩码密码时严格校验协议、地址、端口与用户名均未变化，防止修改节点地址后将旧凭据发送到新端点。
+- **加固 GitHub Release 自动发布工作流**：构建前强制校验标签版本与项目版本一致并从已有标签指向的提交检出代码，拒绝使用 `--clobber` 覆盖已公开发布的非草稿 Release。
+
+---
+
+### English
+
+#### Added
+
+- **Per-Proxy HTTP Probe Target**: Added an optional `host:port` connectivity probe target setting for HTTP proxies (defaulting to `cp.cloudflare.com:443`) to support allowlist-only corporate HTTP proxies.
+- **Explicit WFP & Config Failure Alerts with Retry**: Surfaced configuration load errors and persistent WFP enforcement failures in the status bar alongside a one-click **Retry WFP Sync** action and per-rule unapplied badges.
+
+#### Changed
+
+- **Expanded In-App Updater Allowlist & Checksum Coverage**: Added `mihomo.exe` and geodata assets (`geoip.metadb`, `geoip.dat`, `geosite.dat`, `country.mmdb`) to both the GUI updater and service updater allowlists with mandatory `SHA256SUMS.txt` verification, ensuring in-app upgrades from `0.1.x` maintenance releases to `0.2.x` install bundled core and geodata assets cleanly.
+- **Direct `CONNECT` Tunnel Verification for HTTP Proxies**: Switched HTTP proxy health checks to issue a direct `CONNECT` request requiring a `2xx` status, preventing `503` upstream failures from reporting healthy and supporting `CONNECT`-only proxies that reject `OPTIONS`.
+- **Side-Effect-Free Manual Proxy Testing**: Running **Test Connection** from the proxy editor now returns an isolated probe result without overwriting production upstream health state.
+
+#### Fixed
+
+- **Preserved Persistent Kill Switches on Corrupted Config**: Distinguished first-run missing configs from unreadable or invalid `config.json` files, skipping startup WFP sweeps on load failure while keeping **Emergency Unlock** functional without clobbering disk configuration.
+- **Consistent WFP Target Protection & Pause Atomicity**: Preserved existing persistent WFP filters and surfaced specific paths when configured executables or directories are missing, fail enumeration, or fail App ID resolution; pausing the engine now revokes dynamic permits, persists config, and syncs WFP inside a single critical section (restoring permits on save failure) while reusing one directory scan snapshot across persistent blocks and dynamic permits.
+- **Long-Lived Relayed TCP Flows Kept Alive**: Prevented 10-minute NAT table pruning from evicting TCP flows actively held by running relay tasks.
+- **Clean Detachment on Rule Retargeting**: Rebuilt nested Windows Job Objects when a rule's target changes and revoked existing relayed TCP authorizations belonging to the previous target.
+- **SOCKS5 Domain UDP Relay Resolution**: Preserved and asynchronously resolved domain-type (`ATYP=0x03`) UDP relay addresses returned by SOCKS5 proxies.
+- **Hardened Updater Transactions & Backup Retention**: Protected active backups whose Windows rename preserved old timestamps with exclusive transaction locks, separated backend restart status from partial file rollback failures with persistent `.keep` / `RETAIN` retention markers, restarted the previous backend when replacement fails, and fixed UTF-8 character-boundary slicing panics on non-ASCII filenames during cleanup.
+
+#### Security
+
+- **Identity-Bound Proxy Credential Reuse**: Bound masked password (`********`) reuse in proxy save and test flows to matching `(protocol, host, port, username)` identity so editing an endpoint never leaks stored credentials to a different server.
+- **Hardened Release Publishing Workflow**: Verified tag-to-manifest semver alignment, checked out existing tags at their exact tagged commit, and refused to clobber published non-draft GitHub Releases.
+
 ## [0.1.0] - 2026-11-28
 
 ### 中文说明

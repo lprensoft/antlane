@@ -1,6 +1,9 @@
 use crate::windivert_ffi::recalc_ipv4_checksums_in_place;
+use antlane_common::MatchMode;
 use dashmap::DashMap;
 use std::net::Ipv4Addr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -21,6 +24,8 @@ pub struct NatFlowEntry {
     pub rule_id: Uuid,
     pub rule_name: String,
     pub mihomo_target: Option<String>,
+    pub rule_match_mode: MatchMode,
+    pub rule_pattern: String,
     pub pid: u32,
     pub process_name: String,
     pub process_path: String,
@@ -28,6 +33,7 @@ pub struct NatFlowEntry {
     pub direct_dns_port: Option<u16>,
     pub is_fake_ip_fallback: bool,
     pub created_at: Instant,
+    pub relay_attached: Arc<AtomicBool>,
 }
 
 pub struct NatTable {
@@ -98,8 +104,9 @@ impl NatTable {
 
     pub fn prune_expired(&self, max_age: Duration) {
         let now = Instant::now();
-        self.flows
-            .retain(|_, v| now.duration_since(v.created_at) < max_age);
+        self.flows.retain(|_, v| {
+            v.relay_attached.load(Ordering::Acquire) || now.duration_since(v.created_at) < max_age
+        });
     }
 }
 
@@ -227,6 +234,8 @@ mod tests {
                 rule_id: Uuid::new_v4(),
                 rule_name: "Cursor".into(),
                 mihomo_target: None,
+                rule_match_mode: MatchMode::ProcessName,
+                rule_pattern: "curl.exe".into(),
                 pid: 1234,
                 process_name: "curl.exe".into(),
                 process_path: "c:\\windows\\system32\\curl.exe".into(),
@@ -234,6 +243,7 @@ mod tests {
                 direct_dns_port: None,
                 is_fake_ip_fallback: false,
                 created_at: Instant::now(),
+                relay_attached: Arc::new(AtomicBool::new(false)),
             },
         );
 
@@ -278,5 +288,89 @@ mod tests {
             rewrite_ipv4_tcp_packet(&mut probe, false, relay_port, &nat),
             PacketRewriteOutcome::DropInboundToRelay
         );
+    }
+
+    #[test]
+    fn prune_expired_keeps_active_relayed_flow_and_reaps_unattached_flow() {
+        let nat = NatTable::new();
+        let client_ip = Ipv4Addr::new(192, 168, 1, 50);
+        let active_dst_ip = Ipv4Addr::new(104, 18, 1, 1);
+        let stale_dst_ip = Ipv4Addr::new(104, 18, 1, 2);
+        let relay_port = 19081u16;
+        let old_created_at = Instant::now() - Duration::from_secs(601);
+
+        let active_key = NatKey {
+            client_ip,
+            client_port: 55001,
+            orig_dst_ip: active_dst_ip,
+        };
+        let stale_key = NatKey {
+            client_ip,
+            client_port: 55002,
+            orig_dst_ip: stale_dst_ip,
+        };
+
+        let attached_flag = Arc::new(AtomicBool::new(true));
+        nat.insert(
+            active_key,
+            NatFlowEntry {
+                flow_id: 1,
+                orig_dst_port: 443,
+                if_idx: 7,
+                sub_if_idx: 0,
+                proxy_id: Uuid::new_v4(),
+                rule_id: Uuid::new_v4(),
+                rule_name: "LongFlow".into(),
+                mihomo_target: None,
+                rule_match_mode: MatchMode::ExecutablePath,
+                rule_pattern: "c:\\windows\\system32\\openssh\\ssh.exe".into(),
+                pid: 1234,
+                process_name: "ssh.exe".into(),
+                process_path: "c:\\windows\\system32\\openssh\\ssh.exe".into(),
+                root_process_name: None,
+                direct_dns_port: None,
+                is_fake_ip_fallback: false,
+                created_at: old_created_at,
+                relay_attached: Arc::clone(&attached_flag),
+            },
+        );
+        nat.insert(
+            stale_key,
+            NatFlowEntry {
+                flow_id: 2,
+                orig_dst_port: 443,
+                if_idx: 7,
+                sub_if_idx: 0,
+                proxy_id: Uuid::new_v4(),
+                rule_id: Uuid::new_v4(),
+                rule_name: "OrphanSyn".into(),
+                mihomo_target: None,
+                rule_match_mode: MatchMode::ProcessName,
+                rule_pattern: "curl.exe".into(),
+                pid: 1234,
+                process_name: "curl.exe".into(),
+                process_path: "c:\\windows\\system32\\curl.exe".into(),
+                root_process_name: None,
+                direct_dns_port: None,
+                is_fake_ip_fallback: false,
+                created_at: old_created_at,
+                relay_attached: Arc::new(AtomicBool::new(false)),
+            },
+        );
+
+        nat.prune_expired(Duration::from_secs(600));
+
+        assert!(nat.get(&active_key).is_some());
+        assert!(nat.get(&stale_key).is_none());
+
+        let mut pkt = make_ipv4_tcp_syn([192, 168, 1, 50], [104, 18, 1, 1], 55001, 443);
+        assert_eq!(
+            rewrite_ipv4_tcp_packet(&mut pkt, true, relay_port, &nat),
+            PacketRewriteOutcome::ReflectedToRelay
+        );
+
+        attached_flag.store(false, Ordering::Release);
+        nat.prune_expired(Duration::from_secs(600));
+        assert!(nat.get(&active_key).is_none());
     }
 }

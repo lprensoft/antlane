@@ -128,13 +128,35 @@ impl ProcessTreeTracker {
 
     pub fn update_rules(&self, rules: &[AppRule]) {
         let enabled_rules: Vec<AppRule> = rules.iter().filter(|r| r.enabled).cloned().collect();
-        let active_job_ids: std::collections::HashSet<Uuid> = enabled_rules
+        let old_targets: HashMap<Uuid, (MatchMode, String)> = {
+            let guard = self.rules.lock().unwrap();
+            guard
+                .iter()
+                .map(|r| {
+                    (
+                        r.id,
+                        (
+                            r.match_mode,
+                            AppConfig::normalize_pattern(r.match_mode, &r.pattern),
+                        ),
+                    )
+                })
+                .collect()
+        };
+        let keep_job_ids: std::collections::HashSet<Uuid> = enabled_rules
             .iter()
-            .filter(|r| r.include_children)
+            .filter(|r| {
+                r.include_children
+                    && old_targets.get(&r.id)
+                        == Some(&(
+                            r.match_mode,
+                            AppConfig::normalize_pattern(r.match_mode, &r.pattern),
+                        ))
+            })
             .map(|r| r.id)
             .collect();
 
-        self.jobs.retain(|id, _| active_job_ids.contains(id));
+        self.jobs.retain(|id, _| keep_job_ids.contains(id));
 
         for rule in &enabled_rules {
             if rule.include_children && !self.jobs.contains_key(&rule.id) {
@@ -490,9 +512,18 @@ impl ProcessTreeTracker {
             return false;
         };
         unsafe {
-            let proc_handle = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
+            let proc_handle = OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA | PROCESS_TERMINATE,
+                0,
+                pid,
+            );
             if proc_handle.is_null() {
                 return false;
+            }
+            let mut in_job: i32 = 0;
+            if IsProcessInJob(proc_handle, job.0, &mut in_job) != 0 && in_job != 0 {
+                CloseHandle(proc_handle);
+                return true;
             }
             let ok = AssignProcessToJobObject(job.0, proc_handle) != 0;
             CloseHandle(proc_handle);
@@ -784,32 +815,89 @@ pub fn list_running_processes() -> Vec<RunningProcessInfo> {
 }
 
 #[cfg(test)]
+pub(crate) mod test_support {
+    use std::path::PathBuf;
+    use std::process::{Child, Command, Stdio};
+    use std::time::Duration;
+    use uuid::Uuid;
+
+    pub(crate) struct IsolatedTestExe {
+        path: PathBuf,
+        child: Child,
+    }
+
+    impl IsolatedTestExe {
+        pub(crate) fn spawn(label: &str, sleep_ms: u64) -> Self {
+            let comspec = std::env::var_os("COMSPEC")
+                .map(PathBuf::from)
+                .filter(|p| p.is_file())
+                .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\cmd.exe"));
+            let path = std::env::temp_dir().join(format!(
+                "antlane_test_{label}_{}_{}.exe",
+                std::process::id(),
+                Uuid::new_v4().simple()
+            ));
+            std::fs::copy(&comspec, &path).expect("copy COMSPEC to isolated temp exe");
+            let child = Command::new(&path)
+                .args([
+                    "/c",
+                    &format!("powershell.exe -NoProfile -Command Start-Sleep -Milliseconds {sleep_ms}"),
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn isolated test exe child");
+            Self { path, child }
+        }
+
+        pub(crate) fn pid(&self) -> u32 {
+            self.child.id()
+        }
+
+        pub(crate) fn normalized_path(&self) -> String {
+            crate::wfp::normalize_win_path(&self.path)
+        }
+
+        pub(crate) fn file_name(&self) -> String {
+            self.path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase()
+        }
+    }
+
+    impl Drop for IsolatedTestExe {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            for _ in 0..10 {
+                if std::fs::remove_file(&self.path).is_ok() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use antlane_common::RuleAction;
-    use std::process::{Command, Stdio};
 
     #[test]
     fn nested_job_object_and_parent_chain_resolution() {
-        // Spawn a real nested process chain: cmd.exe -> powershell.exe (sleeping briefly)
-        let mut root = Command::new("cmd.exe")
-            .args([
-                "/c",
-                "powershell.exe -NoProfile -Command Start-Sleep -Milliseconds 1500",
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn cmd child");
-
-        let root_pid = root.id();
+        // Spawn an isolated per-test executable chain so parallel tests never contend on cmd.exe
+        let root = test_support::IsolatedTestExe::spawn("nested_job", 1500);
+        let root_pid = root.pid();
         let rule_id = Uuid::new_v4();
         let rule = AppRule {
             id: rule_id,
             name: "TestCmd".into(),
             enabled: true,
-            match_mode: MatchMode::ProcessName,
-            pattern: "cmd.exe".into(),
+            match_mode: MatchMode::ExecutablePath,
+            pattern: root.normalized_path(),
             include_children: true,
             kill_switch: true,
             action: RuleAction::Proxy {
@@ -843,9 +931,6 @@ mod tests {
             let resolved = tracker.resolve_pid(cpid).expect("resolve child pid");
             assert_eq!(resolved.rule.id, rule_id);
         }
-
-        let _ = root.kill();
-        let _ = root.wait();
     }
 
     #[test]
@@ -928,7 +1013,7 @@ mod tests {
             action: RuleAction::Direct,
             mihomo_target: None,
         };
-        tracker.update_rules(&[initial_rule.clone()]);
+        tracker.update_rules(std::slice::from_ref(&initial_rule));
 
         let rec = ProcessRecord {
             pid: 888801,
@@ -984,5 +1069,42 @@ mod tests {
             assert_eq!(item.pids[0], item.pid);
             assert!(seen.insert(crate::wfp::normalize_win_path(p)));
         }
+    }
+
+    #[test]
+    fn changing_rule_target_rebuilds_job_and_detaches_old_process() {
+        let child = test_support::IsolatedTestExe::spawn("retarget_job", 3000);
+        let pid = child.pid();
+        let rule_id = Uuid::new_v4();
+        let proxy_id = Uuid::new_v4();
+        let initial_rule = AppRule {
+            id: rule_id,
+            name: "RuleA".into(),
+            enabled: true,
+            match_mode: MatchMode::ExecutablePath,
+            pattern: child.normalized_path(),
+            include_children: true,
+            kill_switch: false,
+            mihomo_target: None,
+            action: RuleAction::Proxy { proxy_id },
+        };
+
+        let tracker = ProcessTreeTracker::new();
+        tracker.update_rules(std::slice::from_ref(&initial_rule));
+        assert_eq!(tracker.find_job_for_pid(pid), Some(rule_id));
+        assert!(tracker.resolve_pid(pid).is_some());
+
+        // Non-target edit (name) preserves job membership
+        let mut renamed_rule = initial_rule.clone();
+        renamed_rule.name = "RuleARenamed".into();
+        tracker.update_rules(&[renamed_rule]);
+        assert_eq!(tracker.find_job_for_pid(pid), Some(rule_id));
+
+        // Target edit (pattern changed to another exe) rebuilds job so old isolated helper is no longer matched
+        let mut retargeted_rule = initial_rule;
+        retargeted_rule.pattern = r"c:\nonexistent\other-app.exe".into();
+        tracker.update_rules(&[retargeted_rule]);
+        assert_eq!(tracker.find_job_for_pid(pid), None);
+        assert!(tracker.resolve_pid(pid).is_none());
     }
 }

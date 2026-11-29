@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -21,7 +21,7 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     MoveFileExW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
-    MOVEFILE_DELAY_UNTIL_REBOOT,
+    MOVEFILE_DELAY_UNTIL_REBOOT, MOVEFILE_REPLACE_EXISTING,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
@@ -46,6 +46,9 @@ pub const ALLOWED_UPDATE_FILES: &[&str] = &[
     "WinDivert64.sys",
     "mihomo.exe",
     "geoip.metadb",
+    "geoip.dat",
+    "geosite.dat",
+    "country.mmdb",
     "LICENSE",
     "README.md",
     "README.zh-TW.md",
@@ -640,6 +643,361 @@ fn schedule_delete_on_reboot(path: &Path) {
     }
 }
 
+fn replace_file_atomic(src: &Path, dest: &Path) -> std::io::Result<()> {
+    let src_w = to_wide_null(src);
+    let dest_w = to_wide_null(dest);
+    let ok = unsafe { MoveFileExW(src_w.as_ptr(), dest_w.as_ptr(), MOVEFILE_REPLACE_EXISTING) };
+    if ok == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+fn txn_lock_filename(txn_tag: &str) -> String {
+    format!(".antlane-{txn_tag}.lock")
+}
+
+struct UpdateTxnLock {
+    file: Option<File>,
+    path: PathBuf,
+    keep_file_on_drop: bool,
+}
+
+impl UpdateTxnLock {
+    fn acquire(dir: &Path, txn_tag: &str) -> Result<Self> {
+        let path = dir.join(txn_lock_filename(txn_tag));
+        ensure_not_reparse_point(&path)?;
+        let mut file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .share_mode(0)
+            .open(&path)
+            .with_context(|| format!("Failed acquiring update transaction lock {}", path.display()))?;
+        let _ = writeln!(file, "ACTIVE {txn_tag}");
+        let _ = file.flush();
+        Ok(Self {
+            file: Some(file),
+            path,
+            keep_file_on_drop: false,
+        })
+    }
+
+    fn release(mut self) {
+        self.release_inner();
+    }
+
+    fn mark_retained_and_close(mut self) {
+        if let Some(ref mut file) = self.file {
+            // Overwrite the pre-allocated header in-place so retention succeeds even if the disk is full.
+            if file.seek(SeekFrom::Start(0)).is_ok() {
+                let _ = file.write_all(b"RETAIN\n");
+                let _ = file.flush();
+            }
+        }
+        self.keep_file_on_drop = true;
+        let _ = self.file.take();
+    }
+
+    fn release_inner(&mut self) {
+        // Drop the exclusive file handle before deleting the lock file on Windows.
+        let _ = self.file.take();
+        if !self.keep_file_on_drop {
+            let _ = remove_file_with_retry(&self.path, 3, Duration::from_millis(50));
+        }
+    }
+}
+
+impl Drop for UpdateTxnLock {
+    fn drop(&mut self) {
+        self.release_inner();
+    }
+}
+
+fn is_lock_file_retained(lock_path: &Path) -> bool {
+    if !lock_path.exists() {
+        return false;
+    }
+    if is_reparse_point(lock_path).unwrap_or(true) {
+        return true;
+    }
+    match fs::read(lock_path) {
+        Ok(bytes) => bytes.starts_with(b"RETAIN"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => true,
+    }
+}
+
+fn is_lock_file_active(lock_path: &Path) -> bool {
+    if !lock_path.exists() {
+        return false;
+    }
+    if is_reparse_point(lock_path).unwrap_or(true) {
+        return true;
+    }
+    match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .open(lock_path)
+    {
+        Ok(_unlocked) => false,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => true,
+    }
+}
+
+fn is_txn_lock_filename(file_name: &str) -> bool {
+    let lower = file_name.to_ascii_lowercase();
+    lower.starts_with(".antlane-upd-") && lower.ends_with(".lock")
+}
+
+fn extract_backup_txn_tag(file_name: &str) -> Option<Option<String>> {
+    let lower_file = file_name.to_ascii_lowercase();
+    for &name in ALLOWED_UPDATE_FILES {
+        let lower_name = name.to_ascii_lowercase();
+        if lower_file == format!("{lower_name}.bak") {
+            return Some(None);
+        }
+        let prefix = format!("{lower_name}.");
+        if let Some(rest) = lower_file.strip_prefix(&prefix) {
+            if let Some(tag) = rest.strip_suffix(".bak") {
+                if tag.starts_with("upd-") && tag.len() > 4 {
+                    return Some(Some(tag.to_string()));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn backup_keep_marker_path(bak_path: &Path) -> PathBuf {
+    let mut os = bak_path.as_os_str().to_os_string();
+    os.push(".keep");
+    PathBuf::from(os)
+}
+
+fn parse_keep_marker_backup_name(file_name: &str) -> Option<&str> {
+    let bytes = file_name.as_bytes();
+    if bytes.len() <= 5 || !bytes[bytes.len() - 5..].eq_ignore_ascii_case(b".keep") {
+        return None;
+    }
+    let bak_name = &file_name[..bytes.len() - 5];
+    if extract_backup_txn_tag(bak_name).is_some() {
+        Some(bak_name)
+    } else {
+        None
+    }
+}
+
+fn mark_unrecovered_backups_for_retention_with<FWrite>(
+    backups: &[PathBuf],
+    mut write_marker: FWrite,
+) -> Vec<String>
+where
+    FWrite: FnMut(&Path, &str) -> std::io::Result<()>,
+{
+    let mut errors = Vec::new();
+    for bak in backups {
+        if !bak.is_file() || is_reparse_point(bak).unwrap_or(true) {
+            continue;
+        }
+        let marker = backup_keep_marker_path(bak);
+        if is_reparse_point(&marker).unwrap_or(true) {
+            warn!(
+                "Refusing to write retention marker on reparse point {}",
+                marker.display()
+            );
+            errors.push(format!(
+                "保留标记 {} 为重解析点，拒绝写入（已锁定备份文件保护）",
+                marker.display()
+            ));
+            continue;
+        }
+        if let Err(e) = write_marker(
+            &marker,
+            "Preserved by Antlane updater after partial rollback failure.\n",
+        ) {
+            warn!(
+                "Failed writing retention marker {} for unrecovered backup {}: {}",
+                marker.display(),
+                bak.display(),
+                e
+            );
+            errors.push(format!(
+                "写入未恢复备份 {} 的保留标记失败（{e}）",
+                bak.display()
+            ));
+        }
+    }
+    errors
+}
+
+fn cleanup_stale_backups_in_dir(dir: &Path, stale_after: Duration) {
+    cleanup_stale_backups_in_dir_with_probe(dir, stale_after, is_lock_file_active);
+}
+
+fn cleanup_stale_backups_in_dir_with_probe<FProbe>(
+    dir: &Path,
+    stale_after: Duration,
+    probe_lock_active: FProbe,
+) where
+    FProbe: FnMut(&Path) -> bool,
+{
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let collected: Vec<std::io::Result<PathBuf>> =
+        entries.map(|item| item.map(|entry| entry.path())).collect();
+    cleanup_stale_backups_with_entries_and_probe(dir, collected, stale_after, probe_lock_active);
+}
+
+fn cleanup_stale_backups_with_entries_and_probe<FProbe>(
+    dir: &Path,
+    entries: Vec<std::io::Result<PathBuf>>,
+    stale_after: Duration,
+    mut probe_lock_active: FProbe,
+) where
+    FProbe: FnMut(&Path) -> bool,
+{
+    let mut scan_complete = true;
+    let mut all_paths: Vec<PathBuf> = Vec::new();
+    for item in entries {
+        match item {
+            Ok(path) => all_paths.push(path),
+            Err(e) => {
+                scan_complete = false;
+                warn!("Incomplete directory entry while scanning backups in {}: {}", dir.display(), e);
+            }
+        }
+    }
+    let mut any_active_txn = false;
+    let mut inactive_locks: Vec<(PathBuf, SystemTime)> = Vec::new();
+    for path in &all_paths {
+        let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !is_txn_lock_filename(file_name) {
+            continue;
+        }
+        if is_lock_file_active(path) {
+            any_active_txn = true;
+        } else if let Ok(meta) = fs::symlink_metadata(path) {
+            if let Ok(m) = meta.modified() {
+                inactive_locks.push((path.clone(), m));
+            }
+        }
+    }
+
+    let now = SystemTime::now();
+    let mut remaining_tags: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for path in &all_paths {
+        let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Some(txn_tag_opt) = extract_backup_txn_tag(file_name) else {
+            continue;
+        };
+        match is_reparse_point(path) {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(_) => {
+                scan_complete = false;
+                if let Some(txn_tag) = txn_tag_opt {
+                    remaining_tags.insert(txn_tag);
+                }
+                continue;
+            }
+        }
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            scan_complete = false;
+            if let Some(txn_tag) = txn_tag_opt {
+                remaining_tags.insert(txn_tag);
+            }
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+
+        let is_stale = match txn_tag_opt {
+            Some(ref txn_tag) => {
+                let lock_path = dir.join(txn_lock_filename(txn_tag));
+                if probe_lock_active(&lock_path) {
+                    remaining_tags.insert(txn_tag.clone());
+                    continue;
+                }
+                // Re-check both the RETAIN lock marker and .keep marker AFTER confirming the exclusive lock
+                // is released, preventing the race where rollback creates the marker just before unlocking.
+                if is_lock_file_retained(&lock_path) || backup_keep_marker_path(path).exists() {
+                    remaining_tags.insert(txn_tag.clone());
+                    continue;
+                }
+                let ref_time = fs::symlink_metadata(&lock_path)
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .or_else(|| meta.modified().ok());
+                ref_time
+                    .map(|m| now.duration_since(m).unwrap_or(Duration::ZERO) >= stale_after)
+                    .unwrap_or(false)
+            }
+            None => {
+                if any_active_txn || backup_keep_marker_path(path).exists() {
+                    continue;
+                }
+                meta.modified()
+                    .map(|m| now.duration_since(m).unwrap_or(Duration::ZERO) >= stale_after)
+                    .unwrap_or(false)
+            }
+        };
+
+        if is_stale {
+            if remove_file_with_retry(path, 3, Duration::from_millis(100)).is_err() {
+                if let Some(txn_tag) = txn_tag_opt {
+                    remaining_tags.insert(txn_tag);
+                }
+            }
+        } else if let Some(txn_tag) = txn_tag_opt {
+            remaining_tags.insert(txn_tag);
+        }
+    }
+
+    if !scan_complete {
+        return;
+    }
+
+    for path in &all_paths {
+        let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Some(bak_name) = parse_keep_marker_backup_name(file_name) else {
+            continue;
+        };
+        if !dir.join(bak_name).exists() && !is_reparse_point(path).unwrap_or(true) {
+            let _ = remove_file_with_retry(path, 2, Duration::from_millis(50));
+        }
+    }
+
+    for (lock_path, lock_mtime) in inactive_locks {
+        let Some(file_name) = lock_path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let lower = file_name.to_ascii_lowercase();
+        let tag = lower
+            .strip_prefix(".antlane-")
+            .and_then(|s| s.strip_suffix(".lock"))
+            .unwrap_or("");
+        if !remaining_tags.contains(tag)
+            && !is_lock_file_active(&lock_path)
+            && (is_lock_file_retained(&lock_path)
+                || now.duration_since(lock_mtime).unwrap_or(Duration::ZERO) >= stale_after)
+        {
+            let _ = remove_file_with_retry(&lock_path, 2, Duration::from_millis(50));
+        }
+    }
+}
+
 pub fn cleanup_stale_backups_in_exe_dir() {
     let Ok(exe) = std::env::current_exe() else {
         return;
@@ -647,48 +1005,182 @@ pub fn cleanup_stale_backups_in_exe_dir() {
     let Some(dir) = exe.parent() else {
         return;
     };
-    for &name in ALLOWED_UPDATE_FILES {
-        let bak = dir.join(format!("{name}.bak"));
-        if bak.exists() && !is_reparse_point(&bak).unwrap_or(true) {
-            let _ = remove_file_with_retry(&bak, 3, Duration::from_millis(100));
-        }
+    cleanup_stale_backups_in_dir(dir, Duration::from_secs(600));
+}
+
+#[derive(Debug, Default)]
+struct RollbackReport {
+    restored: Vec<PathBuf>,
+    removed_new: Vec<PathBuf>,
+    unrecovered_backups: Vec<PathBuf>,
+    failures: Vec<String>,
+}
+
+impl RollbackReport {
+    fn is_complete(&self) -> bool {
+        self.failures.is_empty()
+    }
+
+    fn failure_summary(&self) -> String {
+        self.failures.join("; ")
     }
 }
 
-fn rollback_files(created_new: &[PathBuf], backups: &[(PathBuf, PathBuf)]) {
+fn rollback_files(created_new: &[PathBuf], backups: &[(PathBuf, PathBuf)]) -> RollbackReport {
+    let mut report = RollbackReport::default();
     for path in created_new.iter().rev() {
-        let _ = remove_file_with_retry(path, 10, Duration::from_millis(200));
+        if !path.exists() {
+            continue;
+        }
+        match remove_file_with_retry(path, 10, Duration::from_millis(200)) {
+            Ok(()) => report.removed_new.push(path.clone()),
+            Err(e) => {
+                warn!("Failed removing newly added file {} during rollback: {e}", path.display());
+                report.failures.push(format!("删除新增文件 {} 失败: {e}", path.display()));
+            }
+        }
     }
     for (dest, bak) in backups.iter().rev() {
-        if let Err(e) = remove_file_with_retry(dest, 10, Duration::from_millis(200)) {
-            warn!("Failed removing partial file {} during rollback: {e}", dest.display());
-        }
-        if let Err(e) = retry_io(10, Duration::from_millis(200), || fs::rename(bak, dest)) {
+        if !bak.is_file() || is_reparse_point(bak).unwrap_or(true) {
             warn!(
-                "Failed restoring backup {} -> {}: {}",
+                "Backup {} is missing or unsafe during rollback; preserving existing {}",
                 bak.display(),
-                dest.display(),
-                e
+                dest.display()
             );
+            report.failures.push(format!(
+                "备份文件 {} 缺失或不可恢复（保留现有 {}）",
+                bak.display(),
+                dest.display()
+            ));
+            continue;
+        }
+        match retry_io(10, Duration::from_millis(200), || {
+            replace_file_atomic(bak, dest)
+        }) {
+            Ok(()) => report.restored.push(dest.clone()),
+            Err(e) => {
+                warn!(
+                    "Failed restoring backup {} -> {}: {}",
+                    bak.display(),
+                    dest.display(),
+                    e
+                );
+                if bak.is_file() && !is_reparse_point(bak).unwrap_or(true) {
+                    report.unrecovered_backups.push(bak.clone());
+                }
+                report.failures.push(format!(
+                    "恢复 {} -> {} 失败: {}",
+                    bak.display(),
+                    dest.display(),
+                    e
+                ));
+            }
         }
     }
+    report
+}
+
+fn finalize_rollback_with_marker_writer<FWrite>(
+    created_new: &[PathBuf],
+    backups: &[(PathBuf, PathBuf)],
+    txn_lock: UpdateTxnLock,
+    write_marker: FWrite,
+) -> RollbackReport
+where
+    FWrite: FnMut(&Path, &str) -> std::io::Result<()>,
+{
+    let mut report = rollback_files(created_new, backups);
+    // Persist retention markers for still-intact unrecovered backups BEFORE releasing the txn lock,
+    // so any background cleanup sees either the active lock, RETAIN lock, or .keep marker with zero gap.
+    let marker_errors =
+        mark_unrecovered_backups_for_retention_with(&report.unrecovered_backups, write_marker);
+    if marker_errors.is_empty() {
+        txn_lock.release();
+    } else {
+        report.failures.extend(marker_errors);
+        // Without a verified .keep marker, keep the lock file on disk with a RETAIN header
+        // so background cleanup refuses to delete unrecovered backups even when stale_after elapses.
+        txn_lock.mark_retained_and_close();
+    }
+    report
+}
+
+fn finalize_rollback(
+    created_new: &[PathBuf],
+    backups: &[(PathBuf, PathBuf)],
+    txn_lock: UpdateTxnLock,
+) -> RollbackReport {
+    finalize_rollback_with_marker_writer(created_new, backups, txn_lock, |p, body| {
+        fs::write(p, body)
+    })
+}
+
+struct ReplacedFilesTxn {
+    created_new: Vec<PathBuf>,
+    backups: Vec<(PathBuf, PathBuf)>,
+    txn_lock: UpdateTxnLock,
+}
+
+impl ReplacedFilesTxn {
+    fn commit(self) {
+        for (_, bak) in self.backups {
+            let marker = backup_keep_marker_path(&bak);
+            let _ = remove_file_with_retry(&marker, 2, Duration::from_millis(50));
+            if remove_file_with_retry(&bak, 5, Duration::from_millis(150)).is_err() {
+                schedule_delete_on_reboot(&bak);
+            }
+        }
+        self.txn_lock.release();
+    }
+
+    fn rollback(self) -> RollbackReport {
+        finalize_rollback(&self.created_new, &self.backups, self.txn_lock)
+    }
+}
+
+#[derive(Debug)]
+struct ReplaceStageError {
+    cause: anyhow::Error,
+    rollback: RollbackReport,
 }
 
 /// Replace allowlisted files from `private_stage_dir` into `canon_target` transactionally,
-/// skipping byte-identical files and rolling back backups if any write fails.
+/// skipping byte-identical files and returning the backup transaction handle so callers
+/// can commit backups only after the restarted backend is verified healthy.
 fn replace_staged_files_with_hook<F>(
     canon_target: &Path,
     private_stage_dir: &Path,
     mut before_copy: F,
-) -> Result<()>
+) -> std::result::Result<ReplacedFilesTxn, ReplaceStageError>
 where
     F: FnMut(&str) -> Result<()>,
 {
-    ensure_not_reparse_point(canon_target)?;
-    ensure_not_reparse_point(private_stage_dir)?;
+    if let Err(cause) = ensure_not_reparse_point(canon_target).and_then(|()| ensure_not_reparse_point(private_stage_dir)) {
+        return Err(ReplaceStageError {
+            cause,
+            rollback: RollbackReport::default(),
+        });
+    }
 
     let mut backups: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut created_new: Vec<PathBuf> = Vec::new();
+    let txn_tag = format!(
+        "upd-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let txn_lock = match UpdateTxnLock::acquire(canon_target, &txn_tag) {
+        Ok(lock) => lock,
+        Err(cause) => {
+            return Err(ReplaceStageError {
+                cause,
+                rollback: RollbackReport::default(),
+            });
+        }
+    };
 
     let result: Result<()> = (|| {
         for &name in ALLOWED_UPDATE_FILES {
@@ -719,7 +1211,7 @@ where
             before_copy(name)?;
 
             if dest_path.exists() {
-                let bak_path = canon_target.join(format!("{name}.bak"));
+                let bak_path = canon_target.join(format!("{name}.{txn_tag}.bak"));
                 ensure_not_reparse_point(&bak_path)?;
                 if bak_path.exists() {
                     let _ = remove_file_with_retry(&bak_path, 5, Duration::from_millis(150));
@@ -764,16 +1256,100 @@ where
 
     if let Err(err) = result {
         warn!("Update replacement failed ({err}); rolling back previous files...");
-        rollback_files(&created_new, &backups);
-        return Err(err);
+        let rollback = finalize_rollback(&created_new, &backups, txn_lock);
+        return Err(ReplaceStageError {
+            cause: err,
+            rollback,
+        });
     }
 
-    for (_, bak) in backups {
-        if remove_file_with_retry(&bak, 5, Duration::from_millis(150)).is_err() {
-            schedule_delete_on_reboot(&bak);
+    Ok(ReplacedFilesTxn {
+        created_new,
+        backups,
+        txn_lock,
+    })
+}
+
+fn apply_update_with_restart<FReplace, FRestart, FBeforeRollback>(
+    replace_fn: FReplace,
+    mut restart_fn: FRestart,
+    mut before_rollback_fn: FBeforeRollback,
+) -> Result<()>
+where
+    FReplace: FnOnce() -> std::result::Result<ReplacedFilesTxn, ReplaceStageError>,
+    FRestart: FnMut() -> Result<()>,
+    FBeforeRollback: FnMut(),
+{
+    let txn = match replace_fn() {
+        Ok(txn) => txn,
+        Err(replace_err) => {
+            warn!(
+                "Update file replacement failed ({}); restarting previous backend...",
+                replace_err.cause
+            );
+            let restart_res = restart_fn();
+            if replace_err.rollback.is_complete() {
+                match restart_res {
+                    Ok(()) => bail!(
+                        "更新文件替换失败，已自动回滚并恢复旧版本运行: {}",
+                        replace_err.cause
+                    ),
+                    Err(rb_err) => bail!(
+                        "更新文件替换失败（{}），已回滚旧文件但重启旧版本失败: {rb_err}",
+                        replace_err.cause
+                    ),
+                }
+            } else {
+                let rb_failures = replace_err.rollback.failure_summary();
+                match restart_res {
+                    Ok(()) => bail!(
+                        "更新文件替换失败（{}）；部分文件回滚失败（{}），安装目录可能处于混合版本状态（后台已启动，但并非完整旧版本）",
+                        replace_err.cause,
+                        rb_failures
+                    ),
+                    Err(rb_err) => bail!(
+                        "更新文件替换失败（{}）；部分文件回滚失败（{}），且重启后台失败: {rb_err}",
+                        replace_err.cause,
+                        rb_failures
+                    ),
+                }
+            }
+        }
+    };
+    match restart_fn() {
+        Ok(()) => {
+            txn.commit();
+            Ok(())
+        }
+        Err(restart_err) => {
+            warn!(
+                "New backend failed startup verification ({restart_err}); rolling back backups..."
+            );
+            before_rollback_fn();
+            let rb_report = txn.rollback();
+            let restart_res = restart_fn();
+            if rb_report.is_complete() {
+                match restart_res {
+                    Ok(()) => bail!(
+                        "新版本后台启动失败，已自动回滚并恢复旧版本运行: {restart_err}"
+                    ),
+                    Err(rb_err) => bail!(
+                        "新版本后台启动失败（{restart_err}），已回滚旧文件但重启旧版本失败: {rb_err}"
+                    ),
+                }
+            } else {
+                let rb_failures = rb_report.failure_summary();
+                match restart_res {
+                    Ok(()) => bail!(
+                        "新版本后台启动失败（{restart_err}）；部分文件回滚失败（{rb_failures}），安装目录可能处于混合版本状态（后台已启动，但并非完整旧版本）"
+                    ),
+                    Err(rb_err) => bail!(
+                        "新版本后台启动失败（{restart_err}）；部分文件回滚失败（{rb_failures}），且重启后台失败: {rb_err}"
+                    ),
+                }
+            }
         }
     }
-    Ok(())
 }
 
 fn restart_backend_after_update(
@@ -813,12 +1389,30 @@ fn restart_backend_after_update(
     if snap.was_standalone_daemon_running {
         let exe = clean_target.join("antlane-service.exe");
         info!("Relaunching standalone Antlane daemon: {}", exe.display());
-        std::process::Command::new(&exe)
+        let mut child = std::process::Command::new(&exe)
             .arg("daemon")
             .current_dir(&clean_target)
             .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
             .spawn()
             .with_context(|| format!("Failed starting daemon {}", exe.display()))?;
+        for _ in 0..40 {
+            if ipc_ping_blocking() {
+                info!("Standalone Antlane daemon restarted and IPC is ready.");
+                return Ok(());
+            }
+            if let Some(status) = child.try_wait()? {
+                bail!(
+                    "Standalone Antlane daemon {} exited prematurely with status {}",
+                    exe.display(),
+                    status
+                );
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        bail!(
+            "Timed out waiting for standalone Antlane daemon {} IPC readiness.",
+            exe.display()
+        );
     }
 
     Ok(())
@@ -992,15 +1586,15 @@ pub fn run_apply_update(args: &[String]) -> Result<()> {
         wait_for_gui_exit(&canon_target, parsed.wait_gui_pid)?;
         let backend_snap = stop_backend_gracefully(&canon_target)?;
 
-        let replace_res =
-            replace_staged_files_with_hook(&canon_target, &private_stage_dir, |_| Ok(()));
-        let restart_res = restart_backend_after_update(&canon_target, backend_snap);
-        if let Err(ref e) = restart_res {
-            warn!("Failed restarting backend after update: {e}");
-        }
-
-        let outcome = replace_res.and(restart_res);
+        let outcome = apply_update_with_restart(
+            || replace_staged_files_with_hook(&canon_target, &private_stage_dir, |_| Ok(())),
+            || restart_backend_after_update(&canon_target, backend_snap),
+            || {
+                let _ = stop_backend_gracefully(&canon_target);
+            },
+        );
         if let Err(ref err) = outcome {
+            warn!("Update transaction failed: {err}");
             write_error_file_best_effort(parsed.error_file.as_deref(), &err.to_string());
             error_written = true;
         }
@@ -1060,6 +1654,10 @@ mod tests {
             format!("antlane.exe={h1}"),
             "--verify-sha256".into(),
             format!("antlane-service.exe={h2}"),
+            "--verify-sha256".into(),
+            format!("mihomo.exe={h1}"),
+            "--verify-sha256".into(),
+            format!("geoip.metadb={h2}"),
         ];
         let parsed = parse_args(&args).unwrap();
         assert!(parsed.restart_gui);
@@ -1067,6 +1665,11 @@ mod tests {
         assert_eq!(parsed.verify_sha256.get("antlane.exe"), Some(&h1));
         assert_eq!(
             parsed.verify_sha256.get("antlane-service.exe"),
+            Some(&"b".repeat(64))
+        );
+        assert_eq!(parsed.verify_sha256.get("mihomo.exe"), Some(&h1));
+        assert_eq!(
+            parsed.verify_sha256.get("geoip.metadb"),
             Some(&"b".repeat(64))
         );
 
@@ -1184,10 +1787,12 @@ mod tests {
         fs::write(stage.join("antlane.exe"), b"new-gui").unwrap();
         fs::write(stage.join("antlane-service.exe"), b"new-svc").unwrap();
         fs::write(stage.join("WinDivert.dll"), b"same-dll").unwrap();
+        fs::write(stage.join("mihomo.exe"), b"new-mihomo").unwrap();
+        fs::write(stage.join("geoip.metadb"), b"new-geoip").unwrap();
         fs::write(stage.join("README.md"), b"new-readme").unwrap();
 
         let mut touched = Vec::new();
-        replace_staged_files_with_hook(&target, &stage, |name| {
+        let txn = replace_staged_files_with_hook(&target, &stage, |name| {
             touched.push(name.to_string());
             Ok(())
         })
@@ -1199,12 +1804,429 @@ mod tests {
             b"new-svc"
         );
         assert_eq!(fs::read(target.join("WinDivert.dll")).unwrap(), b"same-dll");
+        assert_eq!(fs::read(target.join("mihomo.exe")).unwrap(), b"new-mihomo");
+        assert_eq!(fs::read(target.join("geoip.metadb")).unwrap(), b"new-geoip");
         assert_eq!(fs::read(target.join("README.md")).unwrap(), b"new-readme");
         assert!(!touched.iter().any(|n| n == "WinDivert.dll"));
+        // Backups remain present with exclusive txn tag until commit() is called after backend startup verification
+        assert_eq!(txn.backups.len(), 2);
+        let bak_paths: Vec<PathBuf> = txn.backups.iter().map(|(_, bak)| bak.clone()).collect();
+        for bak in &bak_paths {
+            assert!(bak.is_file());
+        }
         assert!(!target.join("antlane.exe.bak").exists());
+        txn.commit();
+        for bak in &bak_paths {
+            assert!(!bak.exists());
+        }
 
         let _ = fs::remove_dir_all(&target);
         let _ = fs::remove_dir_all(&stage);
+    }
+
+    #[test]
+    fn apply_update_rolls_back_and_restarts_previous_when_new_backend_fails() {
+        let target = make_temp_dir("restart_rb_target");
+        let stage = make_temp_dir("restart_rb_stage");
+
+        fs::write(target.join("antlane.exe"), b"old-gui").unwrap();
+        fs::write(target.join("antlane-service.exe"), b"old-svc").unwrap();
+
+        fs::write(stage.join("antlane.exe"), b"new-gui").unwrap();
+        fs::write(stage.join("antlane-service.exe"), b"broken-new-svc").unwrap();
+        fs::write(stage.join("README.md"), b"new-readme").unwrap();
+
+        let mut attempts = 0usize;
+        let mut rolled_back_hook = false;
+        let res = apply_update_with_restart(
+            || replace_staged_files_with_hook(&target, &stage, |_| Ok(())),
+            || {
+                attempts += 1;
+                if attempts == 1 {
+                    let has_txn_bak = fs::read_dir(&target)
+                        .unwrap()
+                        .flatten()
+                        .any(|e| {
+                            e.file_name()
+                                .to_string_lossy()
+                                .starts_with("antlane-service.exe.upd-")
+                        });
+                    assert!(has_txn_bak);
+                    bail!("new service crashed on boot");
+                }
+                assert_eq!(
+                    fs::read(target.join("antlane-service.exe")).unwrap(),
+                    b"old-svc"
+                );
+                Ok(())
+            },
+            || {
+                rolled_back_hook = true;
+            },
+        );
+
+        assert!(res.is_err());
+        assert!(rolled_back_hook);
+        assert_eq!(attempts, 2);
+        assert_eq!(fs::read(target.join("antlane.exe")).unwrap(), b"old-gui");
+        assert_eq!(
+            fs::read(target.join("antlane-service.exe")).unwrap(),
+            b"old-svc"
+        );
+        assert!(!target.join("README.md").exists());
+        let any_bak = fs::read_dir(&target)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().ends_with(".bak"));
+        assert!(!any_bak);
+
+        let _ = fs::remove_dir_all(&target);
+        let _ = fs::remove_dir_all(&stage);
+    }
+
+    #[test]
+    fn apply_update_restarts_previous_backend_when_replace_fails() {
+        let target = make_temp_dir("replace_fail_restart_target");
+        let stage = make_temp_dir("replace_fail_restart_stage");
+
+        fs::write(target.join("antlane.exe"), b"old-gui").unwrap();
+        fs::write(target.join("antlane-service.exe"), b"old-svc").unwrap();
+
+        fs::write(stage.join("antlane.exe"), b"new-gui").unwrap();
+        fs::write(stage.join("antlane-service.exe"), b"new-svc").unwrap();
+        fs::write(stage.join("README.md"), b"new-readme").unwrap();
+
+        let mut restart_calls = 0usize;
+        let res = apply_update_with_restart(
+            || {
+                replace_staged_files_with_hook(&target, &stage, |name| {
+                    if name == "antlane-service.exe" {
+                        bail!("simulated replace failure");
+                    }
+                    Ok(())
+                })
+            },
+            || {
+                restart_calls += 1;
+                assert_eq!(fs::read(target.join("antlane.exe")).unwrap(), b"old-gui");
+                assert_eq!(
+                    fs::read(target.join("antlane-service.exe")).unwrap(),
+                    b"old-svc"
+                );
+                Ok(())
+            },
+            || {},
+        );
+
+        assert!(res.is_err());
+        assert_eq!(restart_calls, 1);
+        assert_eq!(fs::read(target.join("antlane.exe")).unwrap(), b"old-gui");
+        assert_eq!(
+            fs::read(target.join("antlane-service.exe")).unwrap(),
+            b"old-svc"
+        );
+        assert!(!target.join("README.md").exists());
+        let any_bak = fs::read_dir(&target)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().ends_with(".bak"));
+        assert!(!any_bak);
+
+        let _ = fs::remove_dir_all(&target);
+        let _ = fs::remove_dir_all(&stage);
+    }
+
+    #[test]
+    fn rollback_preserves_dest_when_backup_missing() {
+        let target = make_temp_dir("rb_missing_bak");
+        let dest = target.join("antlane.exe");
+        let missing_bak = target.join("antlane.exe.upd-999-1.bak");
+        fs::write(&dest, b"existing-binary").unwrap();
+
+        let report = rollback_files(&[], &[(dest.clone(), missing_bak)]);
+        assert!(!report.is_complete());
+        assert_eq!(report.failures.len(), 1);
+        assert_eq!(fs::read(&dest).unwrap(), b"existing-binary");
+
+        let _ = fs::remove_dir_all(&target);
+    }
+
+    #[test]
+    fn active_txn_protects_renamed_old_mtime_backups_from_cleanup() {
+        let target = make_temp_dir("active_lock_old_mtime");
+        let stage = make_temp_dir("active_lock_stage");
+
+        let old_gui = target.join("antlane.exe");
+        let old_svc = target.join("antlane-service.exe");
+        fs::write(&old_gui, b"old-gui").unwrap();
+        fs::write(&old_svc, b"old-svc").unwrap();
+
+        // Simulate real installed binaries whose timestamps are 24 hours old;
+        // Windows fs::rename preserves this old modified() timestamp on the backup file.
+        let one_day_ago = SystemTime::now() - Duration::from_secs(86_400);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&old_gui)
+            .unwrap()
+            .set_modified(one_day_ago)
+            .unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&old_svc)
+            .unwrap()
+            .set_modified(one_day_ago)
+            .unwrap();
+
+        fs::write(stage.join("antlane.exe"), b"new-gui").unwrap();
+        fs::write(stage.join("antlane-service.exe"), b"new-svc").unwrap();
+
+        let txn = replace_staged_files_with_hook(&target, &stage, |_| Ok(())).unwrap();
+        assert_eq!(txn.backups.len(), 2);
+        for (_, bak) in &txn.backups {
+            let age = SystemTime::now()
+                .duration_since(fs::metadata(bak).unwrap().modified().unwrap())
+                .unwrap_or(Duration::ZERO);
+            assert!(age >= Duration::from_secs(80_000));
+        }
+
+        // While transaction lock is held, cleanup must NOT delete active backups even with stale_after=0
+        cleanup_stale_backups_in_dir(&target, Duration::from_secs(600));
+        cleanup_stale_backups_in_dir(&target, Duration::ZERO);
+        for (_, bak) in &txn.backups {
+            assert!(
+                bak.is_file(),
+                "active txn backup {} was prematurely removed",
+                bak.display()
+            );
+        }
+
+        // After releasing lock without commit (simulating process exit), orphaned 24h-old backups are cleaned
+        let bak_paths: Vec<PathBuf> = txn.backups.iter().map(|(_, b)| b.clone()).collect();
+        drop(txn);
+        cleanup_stale_backups_in_dir(&target, Duration::from_secs(600));
+        for bak in &bak_paths {
+            assert!(!bak.exists());
+        }
+
+        let _ = fs::remove_dir_all(&target);
+        let _ = fs::remove_dir_all(&stage);
+    }
+
+    #[test]
+    fn apply_update_reports_partial_rollback_failure_separately_from_backend_restart() {
+        let target = make_temp_dir("partial_rb_target");
+        let stage = make_temp_dir("partial_rb_stage");
+
+        fs::write(target.join("antlane.exe"), b"old-gui").unwrap();
+        fs::write(target.join("antlane-service.exe"), b"old-svc").unwrap();
+
+        fs::write(stage.join("antlane.exe"), b"new-gui").unwrap();
+        fs::write(stage.join("antlane-service.exe"), b"broken-new-svc").unwrap();
+
+        let mut attempts = 0usize;
+        let res = apply_update_with_restart(
+            || replace_staged_files_with_hook(&target, &stage, |_| Ok(())),
+            || {
+                attempts += 1;
+                if attempts == 1 {
+                    bail!("new service failed health check");
+                }
+                Ok(())
+            },
+            || {
+                // Corrupt/remove only antlane.exe's backup so antlane-service.exe restores while antlane.exe does not.
+                for entry in fs::read_dir(&target).unwrap().flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if name.starts_with("antlane.exe.upd-") && name.ends_with(".bak") {
+                        fs::remove_file(entry.path()).unwrap();
+                    }
+                }
+            },
+        );
+
+        let err_msg = res.unwrap_err().to_string();
+        assert_eq!(attempts, 2);
+        assert!(err_msg.contains("部分文件回滚失败"));
+        assert!(err_msg.contains("混合版本"));
+        assert!(err_msg.contains("antlane.exe"));
+        assert!(!err_msg.contains("已自动回滚并恢复旧版本运行"));
+        assert_eq!(
+            fs::read(target.join("antlane-service.exe")).unwrap(),
+            b"old-svc"
+        );
+        assert_eq!(fs::read(target.join("antlane.exe")).unwrap(), b"new-gui");
+
+        let _ = fs::remove_dir_all(&target);
+        let _ = fs::remove_dir_all(&stage);
+    }
+
+    #[test]
+    fn partial_rollback_marks_unrecovered_backup_so_cleanup_preserves_it() {
+        let target = make_temp_dir("keep_marker_rb_target");
+        let stage = make_temp_dir("keep_marker_rb_stage");
+
+        let old_gui = target.join("antlane.exe");
+        let old_svc = target.join("antlane-service.exe");
+        fs::write(&old_gui, b"old-gui").unwrap();
+        fs::write(&old_svc, b"old-svc").unwrap();
+
+        let one_day_ago = SystemTime::now() - Duration::from_secs(86_400);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&old_gui)
+            .unwrap()
+            .set_modified(one_day_ago)
+            .unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&old_svc)
+            .unwrap()
+            .set_modified(one_day_ago)
+            .unwrap();
+
+        fs::write(stage.join("antlane.exe"), b"new-gui").unwrap();
+        fs::write(stage.join("antlane-service.exe"), b"broken-new-svc").unwrap();
+
+        let mut held_lock: Option<File> = None;
+        let mut attempts = 0usize;
+        let res = apply_update_with_restart(
+            || replace_staged_files_with_hook(&target, &stage, |_| Ok(())),
+            || {
+                attempts += 1;
+                if attempts == 1 {
+                    bail!("new service crashed");
+                }
+                Ok(())
+            },
+            || {
+                // Exclusively lock target/antlane.exe so rollback cannot restore antlane.exe's backup.
+                held_lock = Some(
+                    OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .share_mode(0)
+                        .open(&old_gui)
+                        .unwrap(),
+                );
+            },
+        );
+        drop(held_lock);
+
+        let err_msg = res.unwrap_err().to_string();
+        assert!(err_msg.contains("部分文件回滚失败"));
+        assert_eq!(fs::read(&old_svc).unwrap(), b"old-svc");
+        assert_eq!(fs::read(&old_gui).unwrap(), b"new-gui");
+
+        let preserved_bak = fs::read_dir(&target)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| {
+                let n = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                n.starts_with("antlane.exe.upd-") && n.ends_with(".bak")
+            })
+            .expect("unrecovered antlane.exe backup must remain on disk");
+        let keep_marker = backup_keep_marker_path(&preserved_bak);
+        assert!(keep_marker.is_file());
+        assert_eq!(fs::read(&preserved_bak).unwrap(), b"old-gui");
+
+        // Even after txn lock is released and mtime is 24h old, cleanup skips retained backups
+        cleanup_stale_backups_in_dir(&target, Duration::from_secs(600));
+        cleanup_stale_backups_in_dir(&target, Duration::ZERO);
+        assert!(preserved_bak.is_file());
+        assert!(keep_marker.is_file());
+
+        // Once an operator removes the unrecovered backup after manual recovery, cleanup removes orphaned .keep
+        fs::remove_file(&preserved_bak).unwrap();
+        cleanup_stale_backups_in_dir(&target, Duration::from_secs(600));
+        assert!(!keep_marker.exists());
+
+        let _ = fs::remove_dir_all(&target);
+        let _ = fs::remove_dir_all(&stage);
+    }
+
+    #[test]
+    fn replace_failure_partial_rollback_marks_unrecovered_backup_for_retention() {
+        let target = make_temp_dir("keep_marker_rep_target");
+        let stage = make_temp_dir("keep_marker_rep_stage");
+
+        let old_gui = target.join("antlane.exe");
+        let old_svc = target.join("antlane-service.exe");
+        fs::write(&old_gui, b"old-gui").unwrap();
+        fs::write(&old_svc, b"old-svc").unwrap();
+
+        let one_day_ago = SystemTime::now() - Duration::from_secs(86_400);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&old_gui)
+            .unwrap()
+            .set_modified(one_day_ago)
+            .unwrap();
+
+        fs::write(stage.join("antlane.exe"), b"new-gui").unwrap();
+        fs::write(stage.join("antlane-service.exe"), b"new-svc").unwrap();
+
+        let mut held_lock: Option<File> = None;
+        let Err(err) = replace_staged_files_with_hook(&target, &stage, |name| {
+            if name == "antlane-service.exe" {
+                // Simulate new antlane.exe being exclusively locked right before replacing antlane-service.exe fails.
+                held_lock = Some(
+                    OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .share_mode(0)
+                        .open(&old_gui)
+                        .unwrap(),
+                );
+                bail!("simulated failure after antlane.exe replaced");
+            }
+            Ok(())
+        }) else {
+            panic!("expected replace_staged_files_with_hook to fail");
+        };
+        drop(held_lock);
+
+        assert!(!err.rollback.is_complete());
+        assert_eq!(err.rollback.unrecovered_backups.len(), 1);
+        let preserved_bak = &err.rollback.unrecovered_backups[0];
+        let keep_marker = backup_keep_marker_path(preserved_bak);
+        assert!(preserved_bak.is_file());
+        assert!(keep_marker.is_file());
+        assert_eq!(fs::read(preserved_bak).unwrap(), b"old-gui");
+
+        cleanup_stale_backups_in_dir(&target, Duration::from_secs(600));
+        cleanup_stale_backups_in_dir(&target, Duration::ZERO);
+        assert!(preserved_bak.is_file());
+        assert!(keep_marker.is_file());
+
+        let _ = fs::remove_dir_all(&target);
+        let _ = fs::remove_dir_all(&stage);
+    }
+
+    #[test]
+    fn cleanup_stale_backups_respects_age_and_matches_txn_and_legacy_names() {
+        let dir = make_temp_dir("cleanup_stale_bak");
+        let legacy_bak = dir.join("antlane.exe.bak");
+        let txn_bak = dir.join("antlane-service.exe.upd-123-456.bak");
+        let unrelated = dir.join("custom.txt.bak");
+
+        fs::write(&legacy_bak, b"old1").unwrap();
+        fs::write(&txn_bak, b"old2").unwrap();
+        fs::write(&unrelated, b"keep").unwrap();
+
+        // Fresh backups must NOT be removed when stale_after is 600s
+        cleanup_stale_backups_in_dir(&dir, Duration::from_secs(600));
+        assert!(legacy_bak.exists());
+        assert!(txn_bak.exists());
+        assert!(unrelated.exists());
+
+        // Stale backups matching ALLOWED_UPDATE_FILES are removed when age >= stale_after
+        cleanup_stale_backups_in_dir(&dir, Duration::ZERO);
+        assert!(!legacy_bak.exists());
+        assert!(!txn_bak.exists());
+        assert!(unrelated.exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1237,5 +2259,172 @@ mod tests {
 
         let _ = fs::remove_dir_all(&target);
         let _ = fs::remove_dir_all(&stage);
+    }
+
+    #[test]
+    fn cleanup_rechecks_keep_marker_after_txn_lock_releases() {
+        let target = make_temp_dir("race_recheck_target");
+        let stage = make_temp_dir("race_recheck_stage");
+
+        let old_gui = target.join("antlane.exe");
+        fs::write(&old_gui, b"old-gui").unwrap();
+        let one_day_ago = SystemTime::now() - Duration::from_secs(86_400);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&old_gui)
+            .unwrap()
+            .set_modified(one_day_ago)
+            .unwrap();
+
+        fs::write(stage.join("antlane.exe"), b"new-gui").unwrap();
+        fs::write(stage.join("antlane-service.exe"), b"new-svc").unwrap();
+
+        let txn = replace_staged_files_with_hook(&target, &stage, |_| Ok(())).unwrap();
+        let bak_path = txn.backups[0].1.clone();
+        let txn_lock_path = txn.txn_lock.path.clone();
+        let mut txn_opt = Some(txn);
+
+        // Interleaving: read_dir runs while .keep does NOT exist and txn_lock is held.
+        // Inject .keep creation and txn_lock release INSIDE the per-backup lock probe itself,
+        // so reversing check order (.keep before lock probe) fails deterministically.
+        cleanup_stale_backups_in_dir_with_probe(&target, Duration::ZERO, |lock_path| {
+            if lock_path == txn_lock_path {
+                if let Some(active_txn) = txn_opt.take() {
+                    let marker = backup_keep_marker_path(&bak_path);
+                    fs::write(&marker, "keep\n").unwrap();
+                    active_txn.txn_lock.release();
+                }
+            }
+            is_lock_file_active(lock_path)
+        });
+
+        assert!(bak_path.is_file(), "backup must survive when .keep was written before lock release");
+        assert!(backup_keep_marker_path(&bak_path).is_file());
+
+        let _ = fs::remove_dir_all(&target);
+        let _ = fs::remove_dir_all(&stage);
+    }
+
+    #[test]
+    fn failed_keep_marker_write_retains_lock_and_protects_backup() {
+        let target = make_temp_dir("retain_lock_target");
+        let stage = make_temp_dir("retain_lock_stage");
+
+        let old_gui = target.join("antlane.exe");
+        let old_svc = target.join("antlane-service.exe");
+        fs::write(&old_gui, b"old-gui").unwrap();
+        fs::write(&old_svc, b"old-svc").unwrap();
+
+        let one_day_ago = SystemTime::now() - Duration::from_secs(86_400);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&old_gui)
+            .unwrap()
+            .set_modified(one_day_ago)
+            .unwrap();
+
+        fs::write(stage.join("antlane.exe"), b"new-gui").unwrap();
+        fs::write(stage.join("antlane-service.exe"), b"new-svc").unwrap();
+
+        let txn = replace_staged_files_with_hook(&target, &stage, |_| Ok(())).unwrap();
+        let lock_path = txn.txn_lock.path.clone();
+        let bak_gui = txn.backups[0].1.clone();
+
+        // Hold antlane.exe exclusively so restoring antlane.exe fails while antlane-service.exe restores.
+        let held = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&old_gui)
+            .unwrap();
+        let report = finalize_rollback_with_marker_writer(
+            &txn.created_new,
+            &txn.backups,
+            txn.txn_lock,
+            |_p, _body| Err(std::io::Error::other("simulated disk full")),
+        );
+        drop(held);
+
+        assert!(!report.is_complete());
+        assert!(report.failure_summary().contains("simulated disk full"));
+        assert!(bak_gui.is_file());
+        assert!(!backup_keep_marker_path(&bak_gui).exists());
+        assert!(lock_path.is_file());
+        assert!(fs::read(&lock_path).unwrap().starts_with(b"RETAIN"));
+
+        // Cleanup must preserve both the backup and the RETAIN lock even with Duration::ZERO
+        cleanup_stale_backups_in_dir(&target, Duration::from_secs(600));
+        cleanup_stale_backups_in_dir(&target, Duration::ZERO);
+        assert!(bak_gui.is_file());
+        assert!(lock_path.is_file());
+
+        // Once operator removes the backup manually, orphaned RETAIN lock is cleaned up
+        fs::remove_file(&bak_gui).unwrap();
+        cleanup_stale_backups_in_dir(&target, Duration::from_secs(600));
+        assert!(!lock_path.exists());
+
+        let _ = fs::remove_dir_all(&target);
+        let _ = fs::remove_dir_all(&stage);
+    }
+
+    #[test]
+    fn cleanup_handles_utf8_non_ascii_filenames_without_panicking() {
+        let dir = make_temp_dir("utf8_filenames");
+        let zh_txt = dir.join("使用说明.txt");
+        let zh_md = dir.join("说明.md");
+        let zh_keep = dir.join("中文.keep");
+        let orphaned_keep = dir.join("antlane.exe.upd-1-2.bak.KEEP");
+
+        fs::write(&zh_txt, b"docs").unwrap();
+        fs::write(&zh_md, b"md").unwrap();
+        fs::write(&zh_keep, b"custom").unwrap();
+        fs::write(&orphaned_keep, b"orphaned").unwrap();
+
+        assert_eq!(parse_keep_marker_backup_name("使用说明.txt"), None);
+        assert_eq!(parse_keep_marker_backup_name("中文.keep"), None);
+        assert_eq!(
+            parse_keep_marker_backup_name("antlane.exe.upd-1-2.bak.KEEP"),
+            Some("antlane.exe.upd-1-2.bak")
+        );
+
+        cleanup_stale_backups_in_dir(&dir, Duration::ZERO);
+        assert!(zh_txt.is_file());
+        assert!(zh_md.is_file());
+        assert!(zh_keep.is_file());
+        assert!(!orphaned_keep.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incomplete_directory_scan_preserves_retained_lock() {
+        let dir = make_temp_dir("incomplete_scan_retain");
+        let lock_path = dir.join(".antlane-upd-123-456.lock");
+        fs::write(&lock_path, b"RETAIN\n").unwrap();
+
+        // Simulate a directory enumeration where the RETAIN lock was listed,
+        // another entry failed enumeration (Err), so cleanup cannot confirm all backups are gone.
+        cleanup_stale_backups_with_entries_and_probe(
+            &dir,
+            vec![
+                Ok(lock_path.clone()),
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "simulated read_dir entry failure",
+                )),
+            ],
+            Duration::ZERO,
+            is_lock_file_active,
+        );
+        assert!(
+            lock_path.is_file(),
+            "RETAIN lock must be preserved when directory enumeration is incomplete"
+        );
+
+        // Once the scan succeeds completely with no remaining backups, the orphaned RETAIN lock is cleaned.
+        cleanup_stale_backups_in_dir(&dir, Duration::ZERO);
+        assert!(!lock_path.exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

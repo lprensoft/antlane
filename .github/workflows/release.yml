@@ -22,15 +22,18 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Resolve release tag
         id: meta
         shell: pwsh
         run: |
+          $manualTag = "${{ inputs.tag }}".Trim()
           if ($env:GITHUB_REF_TYPE -eq "tag" -and $env:GITHUB_REF_NAME) {
             $tag = $env:GITHUB_REF_NAME
-          } elseif ("${{ inputs.tag }}".Trim()) {
-            $tag = "${{ inputs.tag }}".Trim()
+          } elseif ($manualTag) {
+            $tag = $manualTag
           } else {
             $cargoToml = Get-Content Cargo.toml -Raw
             if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
@@ -39,8 +42,43 @@ jobs:
               throw "Failed to resolve version from Cargo.toml"
             }
           }
-          Write-Host "Resolved release tag: $tag"
+
+          if ($tag -notmatch '^v\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
+            throw "Invalid release tag format '$tag'. Expected v<semver> (e.g. v0.1.0)."
+          }
+
+          git fetch --tags --force | Out-Null
+          $tagCommit = git rev-parse --verify --quiet "refs/tags/$tag^{commit}" 2>$null
+          if ($LASTEXITCODE -eq 0 -and $tagCommit) {
+            $headCommit = (git rev-parse HEAD).Trim()
+            $tagCommit = $tagCommit.Trim()
+            if ($env:GITHUB_EVENT_NAME -eq "workflow_dispatch") {
+              if ($manualTag) {
+                if ($tagCommit -ne $headCommit) {
+                  Write-Host "Existing tag $tag points to $tagCommit; checking out tag commit instead of branch HEAD $headCommit."
+                  git checkout --detach "refs/tags/$tag"
+                }
+              } elseif ($tagCommit -ne $headCommit) {
+                throw "Tag $tag already exists at $tagCommit (differs from HEAD $headCommit). Bump Cargo.toml version or pass 'tag' explicitly to rebuild that tag."
+              }
+            }
+          }
+
+          $cargoToml = Get-Content Cargo.toml -Raw
+          if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
+            $cargoVersion = $Matches[1]
+          } else {
+            throw "Failed to read workspace version from Cargo.toml"
+          }
+          $expectedVersion = $tag -replace "^v", ""
+          if ($cargoVersion -ne $expectedVersion) {
+            throw "Version mismatch: release tag '$tag' expects Cargo.toml version '$expectedVersion', found '$cargoVersion'."
+          }
+
+          $sha = (git rev-parse HEAD).Trim()
+          Write-Host "Resolved release tag: $tag (commit: $sha)"
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "sha=$sha" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -158,8 +196,11 @@ jobs:
             }
           }
 
-          $null = gh release view $tag 2>$null
+          $isDraft = gh release view $tag --json isDraft --jq .isDraft 2>$null
           if ($LASTEXITCODE -eq 0) {
+            if ($isDraft -ne "true") {
+              throw "Release $tag is already published; refusing to overwrite published release assets."
+            }
             gh release upload $tag $zipPath $sumsPath --clobber
             $editArgs = @($tag)
             if ($isPrerelease) {
@@ -177,7 +218,7 @@ jobs:
               $zipPath,
               $sumsPath,
               "--draft",
-              "--target", $env:GITHUB_SHA,
+              "--target", "${{ steps.meta.outputs.sha }}",
               "--title", "Antlane $tag"
             )
             if ($hasNotes) {

@@ -2602,6 +2602,7 @@ impl MihomoManager {
             username: Some("antlane".into()),
             password: Some(internal_socks_pass.clone()),
             udp_enabled: true,
+            probe_target: None,
         };
         *self.published_proxy.write().unwrap() = Some(internal_proxy);
         *self.published_dns_port.write().unwrap() = internal_dns_port;
@@ -4736,6 +4737,7 @@ rules:
             username: Some("antlane".into()),
             password: Some(pass.into()),
             udp_enabled: true,
+            probe_target: None,
         };
         let default_proxy = ProxyServerConfig {
             port: default_socks_port,

@@ -10,8 +10,8 @@ use crate::windivert_ffi::{
     WINDIVERT_PARAM_QUEUE_LENGTH, WINDIVERT_PARAM_QUEUE_SIZE, WINDIVERT_PARAM_QUEUE_TIME,
 };
 use antlane_common::{
-    AppConfig, ConnectionEvent, DnsEnhancedMode, DnsProxyScope, ProxyHealthStatus, ProxyProtocol,
-    ProxyServerConfig, RuleAction, BUILTIN_MIHOMO_PROXY_ID,
+    AppConfig, ConnectionEvent, DnsEnhancedMode, DnsProxyScope, MatchMode, ProxyHealthStatus,
+    ProxyProtocol, ProxyServerConfig, RuleAction, BUILTIN_MIHOMO_PROXY_ID,
 };
 use anyhow::{anyhow, Result};
 use dashmap::{mapref::entry::Entry, DashMap};
@@ -796,25 +796,37 @@ fn handle_ipv4_tcp_packet(
                 None => dns_state.scope == DnsProxyScope::SystemTransparent,
             };
             if should_proxy_dns {
-                let (rule_id, rule_name, mihomo_target, proc_name, proc_path, root_proc) =
-                    match &resolved_opt {
-                        Some(r) => (
-                            r.rule.id,
-                            r.rule.name.clone(),
-                            r.rule.mihomo_target.clone(),
-                            r.exe_name.clone(),
-                            r.exe_path.clone(),
-                            r.root_process_name.clone(),
-                        ),
-                        None => (
-                            Uuid::nil(),
-                            "System DNS".to_string(),
-                            None,
-                            "system".to_string(),
-                            String::new(),
-                            None,
-                        ),
-                    };
+                let (
+                    rule_id,
+                    rule_name,
+                    mihomo_target,
+                    rule_match_mode,
+                    rule_pattern,
+                    proc_name,
+                    proc_path,
+                    root_proc,
+                ) = match &resolved_opt {
+                    Some(r) => (
+                        r.rule.id,
+                        r.rule.name.clone(),
+                        r.rule.mihomo_target.clone(),
+                        r.rule.match_mode,
+                        AppConfig::normalize_pattern(r.rule.match_mode, &r.rule.pattern),
+                        r.exe_name.clone(),
+                        r.exe_path.clone(),
+                        r.root_process_name.clone(),
+                    ),
+                    None => (
+                        Uuid::nil(),
+                        "System DNS".to_string(),
+                        None,
+                        MatchMode::ProcessName,
+                        String::new(),
+                        "system".to_string(),
+                        String::new(),
+                        None,
+                    ),
+                };
                 let flow_id = state.next_flow_id.fetch_add(1, Ordering::Relaxed) + 1;
                 let orig_net = *addr.network();
                 state.nat_table.insert(
@@ -832,6 +844,8 @@ fn handle_ipv4_tcp_packet(
                         rule_id,
                         rule_name,
                         mihomo_target,
+                        rule_match_mode,
+                        rule_pattern,
                         pid,
                         process_name: proc_name,
                         process_path: proc_path,
@@ -839,6 +853,7 @@ fn handle_ipv4_tcp_packet(
                         direct_dns_port: Some(dns_port),
                         is_fake_ip_fallback: false,
                         created_at: Instant::now(),
+                        relay_attached: Arc::new(AtomicBool::new(false)),
                     },
                 );
                 state.counters.total_connections.fetch_add(1, Ordering::Relaxed);
@@ -868,13 +883,23 @@ fn handle_ipv4_tcp_packet(
         };
         if needs_fallback {
             if let Some(proxy) = state.resolve_proxy(BUILTIN_MIHOMO_PROXY_ID, &cfg) {
-                let (proc_name, proc_path, root_proc, rule_id, rule_name) = match &resolved_opt {
+                let (
+                    proc_name,
+                    proc_path,
+                    root_proc,
+                    rule_id,
+                    rule_name,
+                    rule_match_mode,
+                    rule_pattern,
+                ) = match &resolved_opt {
                     Some(r) => (
                         r.exe_name.clone(),
                         r.exe_path.clone(),
                         r.root_process_name.clone(),
                         r.rule.id,
                         format!("{} (Fake-IP)", r.rule.name),
+                        r.rule.match_mode,
+                        AppConfig::normalize_pattern(r.rule.match_mode, &r.rule.pattern),
                     ),
                     None => (
                         "system".to_string(),
@@ -882,6 +907,8 @@ fn handle_ipv4_tcp_packet(
                         None,
                         Uuid::nil(),
                         "System Fake-IP".to_string(),
+                        MatchMode::ProcessName,
+                        String::new(),
                     ),
                 };
                 let flow_id = state.next_flow_id.fetch_add(1, Ordering::Relaxed) + 1;
@@ -901,6 +928,8 @@ fn handle_ipv4_tcp_packet(
                         rule_id,
                         rule_name,
                         mihomo_target: None,
+                        rule_match_mode,
+                        rule_pattern,
                         pid,
                         process_name: proc_name,
                         process_path: proc_path,
@@ -908,6 +937,7 @@ fn handle_ipv4_tcp_packet(
                         direct_dns_port: None,
                         is_fake_ip_fallback: true,
                         created_at: Instant::now(),
+                        relay_attached: Arc::new(AtomicBool::new(false)),
                     },
                 );
                 state.counters.total_connections.fetch_add(1, Ordering::Relaxed);
@@ -1079,6 +1109,11 @@ fn handle_ipv4_tcp_packet(
                     rule_id: resolved.rule.id,
                     rule_name: resolved.rule.name,
                     mihomo_target: resolved.rule.mihomo_target.clone(),
+                    rule_match_mode: resolved.rule.match_mode,
+                    rule_pattern: AppConfig::normalize_pattern(
+                        resolved.rule.match_mode,
+                        &resolved.rule.pattern,
+                    ),
                     pid,
                     process_name: resolved.exe_name,
                     process_path: resolved.exe_path,
@@ -1086,6 +1121,7 @@ fn handle_ipv4_tcp_packet(
                     direct_dns_port: None,
                     is_fake_ip_fallback: false,
                     created_at: Instant::now(),
+                    relay_attached: Arc::new(AtomicBool::new(false)),
                 },
             );
             state.counters.total_proxied.fetch_add(1, Ordering::Relaxed);
@@ -2404,6 +2440,49 @@ async fn run_tcp_relay_acceptor(
     }
 }
 
+struct NatFlowCleanupGuard {
+    nat_table: Arc<NatTable>,
+    key: NatKey,
+    flow_id: u64,
+    relay_attached: Arc<AtomicBool>,
+    armed: bool,
+}
+
+impl NatFlowCleanupGuard {
+    fn attach(nat_table: Arc<NatTable>, key: NatKey, flow: &NatFlowEntry) -> Self {
+        flow.relay_attached.store(true, Ordering::Release);
+        Self {
+            nat_table,
+            key,
+            flow_id: flow.flow_id,
+            relay_attached: Arc::clone(&flow.relay_attached),
+            armed: true,
+        }
+    }
+
+    fn finish_with_delay(mut self, delay: Duration) {
+        self.armed = false;
+        let nat_ref = Arc::clone(&self.nat_table);
+        let key = self.key;
+        let flow_id = self.flow_id;
+        let relay_attached = Arc::clone(&self.relay_attached);
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            relay_attached.store(false, Ordering::Release);
+            nat_ref.remove_if_flow_id(&key, flow_id);
+        });
+    }
+}
+
+impl Drop for NatFlowCleanupGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.relay_attached.store(false, Ordering::Release);
+            self.nat_table.remove_if_flow_id(&self.key, self.flow_id);
+        }
+    }
+}
+
 async fn handle_relayed_tcp(
     mut client_stream: TcpStream,
     peer_addr: SocketAddr,
@@ -2427,6 +2506,7 @@ async fn handle_relayed_tcp(
         .nat_table
         .get(&key)
         .ok_or_else(|| anyhow!("No NAT flow found for {:?}", key))?;
+    let flow_guard = NatFlowCleanupGuard::attach(Arc::clone(&state.nat_table), key, &flow);
 
     if let Some(dns_port) = flow.direct_dns_port {
         let mut first_buf = vec![0u8; 4096];
@@ -2437,13 +2517,11 @@ async fn handle_relayed_tcp(
         .await
         {
             Ok(Ok(0)) => {
-                state.nat_table.remove_if_flow_id(&key, flow.flow_id);
                 return Ok(());
             }
             Ok(Ok(n)) => n,
             Err(_) => 0,
             Ok(Err(e)) => {
-                state.nat_table.remove_if_flow_id(&key, flow.flow_id);
                 return Err(e.into());
             }
         };
@@ -2509,21 +2587,14 @@ async fn handle_relayed_tcp(
                     Some(flow.rule_name.clone()),
                     Some(e.to_string()),
                 );
-                state.nat_table.remove_if_flow_id(&key, flow.flow_id);
                 return Err(e.into());
             }
             Err(_) => {
-                state.nat_table.remove_if_flow_id(&key, flow.flow_id);
                 return Err(anyhow!("Timed out connecting to mihomo DNS loopback port {dns_port}"));
             }
         }
 
-        let nat_ref = Arc::clone(&state.nat_table);
-        let flow_id = flow.flow_id;
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(3)).await;
-            nat_ref.remove_if_flow_id(&key, flow_id);
-        });
+        flow_guard.finish_with_delay(Duration::from_secs(3));
         return Ok(());
     }
 
@@ -2573,11 +2644,9 @@ async fn handle_relayed_tcp(
 
     match read_res {
         Ok(Err(e)) => {
-            state.nat_table.remove_if_flow_id(&key, flow.flow_id);
             return Err(e);
         }
         Ok(Ok(())) if first_len == 0 => {
-            state.nat_table.remove_if_flow_id(&key, flow.flow_id);
             return Ok(());
         }
         Ok(Ok(())) | Err(_) => {
@@ -2626,7 +2695,6 @@ async fn handle_relayed_tcp(
     match connect_via_proxy(&proxy, &target, Duration::from_secs(10)).await {
         Ok(mut upstream) => {
             if !is_tcp_flow_still_authorized(&state, &flow) {
-                state.nat_table.remove_if_flow_id(&key, flow.flow_id);
                 return Ok(());
             }
             state.emit_event(
@@ -2673,18 +2741,41 @@ async fn handle_relayed_tcp(
                 Some(flow.rule_name.clone()),
                 Some(e.to_string()),
             );
-            state.nat_table.remove_if_flow_id(&key, flow.flow_id);
             return Err(e);
         }
     }
 
-    let nat_ref = Arc::clone(&state.nat_table);
-    let flow_id = flow.flow_id;
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        nat_ref.remove_if_flow_id(&key, flow_id);
-    });
+    flow_guard.finish_with_delay(Duration::from_secs(3));
     Ok(())
+}
+
+fn is_proxy_rule_flow_active(
+    cfg: &AppConfig,
+    state: &SharedInterceptorState,
+    action: &RuleAction,
+    kill_switch: bool,
+    expected_proxy_id: Uuid,
+    rule_mihomo_target: Option<&str>,
+    expected_mihomo_target: Option<&str>,
+) -> bool {
+    match action {
+        RuleAction::Proxy { proxy_id }
+            if *proxy_id == expected_proxy_id && rule_mihomo_target == expected_mihomo_target =>
+        {
+            if state.resolve_proxy(*proxy_id, cfg).is_none() {
+                return false;
+            }
+            let healthy = state
+                .health
+                .read()
+                .unwrap()
+                .get(proxy_id)
+                .map(|h| h.healthy)
+                .unwrap_or(false);
+            healthy || !kill_switch
+        }
+        _ => false,
+    }
 }
 
 fn is_tcp_flow_still_authorized(state: &SharedInterceptorState, flow: &NatFlowEntry) -> bool {
@@ -2723,49 +2814,42 @@ fn is_tcp_flow_still_authorized(state: &SharedInterceptorState, flow: &NatFlowEn
             && state.resolve_proxy(BUILTIN_MIHOMO_PROXY_ID, &cfg).is_some();
     }
     if let Some(resolved) = state.process_tree.resolve_pid(flow.pid) {
-        match resolved.rule.action {
-            RuleAction::Proxy { proxy_id }
-                if proxy_id == flow.proxy_id
-                    && resolved.rule.id == flow.rule_id
-                    && resolved.rule.mihomo_target == flow.mihomo_target =>
-            {
-                if state.resolve_proxy(proxy_id, &cfg).is_none() {
-                    return false;
-                }
-                let healthy = state
-                    .health
-                    .read()
-                    .unwrap()
-                    .get(&proxy_id)
-                    .map(|h| h.healthy)
-                    .unwrap_or(false);
-                healthy || !resolved.rule.kill_switch
-            }
-            _ => false,
-        }
-    } else {
-        let Some(rule) = cfg.rules.iter().find(|r| r.id == flow.rule_id && r.enabled) else {
+        if resolved.rule.id != flow.rule_id {
             return false;
-        };
-        match rule.action {
-            RuleAction::Proxy { proxy_id }
-                if proxy_id == flow.proxy_id && rule.mihomo_target == flow.mihomo_target =>
-            {
-                if state.resolve_proxy(proxy_id, &cfg).is_none() {
-                    return false;
-                }
-                let healthy = state
-                    .health
-                    .read()
-                    .unwrap()
-                    .get(&proxy_id)
-                    .map(|h| h.healthy)
-                    .unwrap_or(false);
-                healthy || !rule.kill_switch
-            }
-            _ => false,
         }
+        return is_proxy_rule_flow_active(
+            &cfg,
+            state,
+            &resolved.rule.action,
+            resolved.rule.kill_switch,
+            flow.proxy_id,
+            resolved.rule.mihomo_target.as_deref(),
+            flow.mihomo_target.as_deref(),
+        );
     }
+
+    // If the process is still alive and no longer matches any rule, revoke immediately.
+    if crate::process_tree::query_live_process(flow.pid).is_some() {
+        return false;
+    }
+
+    let Some(rule) = cfg.rules.iter().find(|r| {
+        r.id == flow.rule_id
+            && r.enabled
+            && r.match_mode == flow.rule_match_mode
+            && AppConfig::normalize_pattern(r.match_mode, &r.pattern) == flow.rule_pattern
+    }) else {
+        return false;
+    };
+    is_proxy_rule_flow_active(
+        &cfg,
+        state,
+        &rule.action,
+        rule.kill_switch,
+        flow.proxy_id,
+        rule.mihomo_target.as_deref(),
+        flow.mihomo_target.as_deref(),
+    )
 }
 
 #[cfg(test)]
@@ -2966,5 +3050,127 @@ mod tests {
             Ipv4Addr::new(198, 18, 0, 10),
             external_id
         ));
+    }
+
+    #[test]
+    fn tcp_flow_authorization_revokes_existing_flow_when_rule_retargeted() {
+        use antlane_common::AppRule;
+
+        struct DummySink;
+        impl EventSink for DummySink {
+            fn emit(&self, _event: ConnectionEvent) {}
+        }
+
+        let helper = crate::process_tree::test_support::IsolatedTestExe::spawn("tcp_retarget", 3000);
+        let live_pid = helper.pid();
+
+        let proxy_id = Uuid::new_v4();
+        let rule_id = Uuid::new_v4();
+        let proxy = ProxyServerConfig {
+            id: proxy_id,
+            name: "Local".into(),
+            protocol: ProxyProtocol::Socks5,
+            host: "127.0.0.1".into(),
+            port: 7890,
+            username: None,
+            password: None,
+            udp_enabled: true,
+            probe_target: None,
+        };
+        let rule = AppRule {
+            id: rule_id,
+            name: "IsolatedRule".into(),
+            enabled: true,
+            match_mode: MatchMode::ExecutablePath,
+            pattern: helper.normalized_path(),
+            include_children: true,
+            kill_switch: true,
+            mihomo_target: None,
+            action: RuleAction::Proxy { proxy_id },
+        };
+        let mut cfg = AppConfig::default();
+        cfg.proxies.push(proxy);
+        cfg.rules.push(rule.clone());
+
+        let process_tree = Arc::new(ProcessTreeTracker::new());
+        process_tree.update_rules(&cfg.rules);
+        let mut health = std::collections::HashMap::new();
+        health.insert(
+            proxy_id,
+            ProxyHealthStatus {
+                proxy_id,
+                healthy: true,
+                latency_ms: Some(10),
+                last_checked_ms: 100,
+                last_error: None,
+            },
+        );
+        let (policy_tx, _) = tokio::sync::watch::channel(0u64);
+        let state = SharedInterceptorState {
+            config: RwLock::new(cfg),
+            health: RwLock::new(health),
+            proxy_ips: RwLock::new(std::collections::HashMap::new()),
+            process_tree,
+            nat_table: Arc::new(NatTable::new()),
+            socket_pids: DashMap::new(),
+            tcp_bypass: DashMap::new(),
+            udp_policies: DashMap::new(),
+            udp_relays: DashMap::new(),
+            policy_tx,
+            counters: InterceptorCounters::default(),
+            event_sink: Arc::new(DummySink),
+            next_event_id: AtomicU64::new(0),
+            next_flow_id: AtomicU64::new(0),
+            self_pid: std::process::id(),
+            mihomo_pid: Arc::new(AtomicU32::new(0)),
+            mihomo_proxy: RwLock::new(None),
+            mihomo_target_ports: RwLock::new(std::collections::HashMap::new()),
+            ipv6_log_last: DashMap::new(),
+            dns_state: RwLock::new(RuntimeDnsState::default()),
+            dns_inflight: DashMap::new(),
+            next_dns_tx_id: AtomicU16::new(1),
+            dns_log_last: DashMap::new(),
+            dns_forward_tx: RwLock::new(None),
+        };
+
+        let live_flow = NatFlowEntry {
+            flow_id: 1,
+            orig_dst_port: 443,
+            if_idx: 1,
+            sub_if_idx: 0,
+            proxy_id,
+            rule_id,
+            rule_name: rule.name.clone(),
+            mihomo_target: None,
+            rule_match_mode: rule.match_mode,
+            rule_pattern: AppConfig::normalize_pattern(rule.match_mode, &rule.pattern),
+            pid: live_pid,
+            process_name: helper.file_name(),
+            process_path: helper.normalized_path(),
+            root_process_name: None,
+            direct_dns_port: None,
+            is_fake_ip_fallback: false,
+            created_at: Instant::now(),
+            relay_attached: Arc::new(AtomicBool::new(true)),
+        };
+        assert!(is_tcp_flow_still_authorized(&state, &live_flow));
+
+        let mut exited_flow = live_flow.clone();
+        exited_flow.pid = u32::MAX - 1;
+        assert!(is_tcp_flow_still_authorized(&state, &exited_flow));
+
+        // Retarget the same rule_id from the isolated helper exe -> other-app.exe
+        let mut retargeted = rule;
+        retargeted.pattern = r"c:\nonexistent\other-app.exe".into();
+        {
+            let mut cfg_guard = state.config.write().unwrap();
+            cfg_guard.rules[0] = retargeted.clone();
+        }
+        state
+            .process_tree
+            .update_rules(std::slice::from_ref(&retargeted));
+
+        assert!(!is_tcp_flow_still_authorized(&state, &live_flow));
+        assert!(!is_tcp_flow_still_authorized(&state, &exited_flow));
     }
 }
