@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 > **Format Convention / 格式约定**：严格遵循 Keep a Changelog 1.1.0 规范与项目约定（见 `AGENTS.md`）。每个版本章节（`## [version] - YYYY-MM-DD`）均采用「中文在上（`### 中文说明`）、英文在下（`### English`）」的独立分栏排版，避免行内中英混编；版本内仅按顺序使用标准分类 `新增 / 变更 / 弃用 / 移除 / 修复 / 安全`（对应 `Added / Changed / Deprecated / Removed / Fixed / Security`），且禁止使用 `## [` 级标题，以便 GitHub Release 工作流自动提取完整双语发布说明。
 
+## [Unreleased]
+
+### 中文说明
+
+#### 变更
+
+- **扩充应用内更新白名单与哈希校验覆盖**：在图形界面更新器与服务更新器中补充允许安装并强制校验 `mihomo.exe` 及地理数据库文件（`geoip.metadb`、`geoip.dat`、`geosite.dat`、`country.mmdb`），确保从后续 `0.1.x` 维护版本应用内升级至 `0.2.x` 时可完整释放内置内核与地理数据文件。
+
+---
+
+### English
+
+#### Changed
+
+- **Expanded In-App Updater Allowlist & Checksum Coverage**: Added `mihomo.exe` and geodata assets (`geoip.metadb`, `geoip.dat`, `geosite.dat`, `country.mmdb`) to both the GUI updater and service updater allowlists with mandatory `SHA256SUMS.txt` verification, ensuring in-app upgrades from upcoming `0.1.x` maintenance releases to `0.2.x` install bundled core and geodata assets cleanly.
+
 ## [0.1.0] - 2026-11-28
 
 ### 中文说明

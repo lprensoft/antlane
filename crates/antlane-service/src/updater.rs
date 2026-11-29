@@ -44,6 +44,11 @@ pub const ALLOWED_UPDATE_FILES: &[&str] = &[
     "antlane-service.exe",
     "WinDivert.dll",
     "WinDivert64.sys",
+    "mihomo.exe",
+    "geoip.metadb",
+    "geoip.dat",
+    "geosite.dat",
+    "country.mmdb",
     "LICENSE",
     "README.md",
     "README.zh-TW.md",
@@ -1058,6 +1063,10 @@ mod tests {
             format!("antlane.exe={h1}"),
             "--verify-sha256".into(),
             format!("antlane-service.exe={h2}"),
+            "--verify-sha256".into(),
+            format!("mihomo.exe={h1}"),
+            "--verify-sha256".into(),
+            format!("geoip.metadb={h2}"),
         ];
         let parsed = parse_args(&args).unwrap();
         assert!(parsed.restart_gui);
@@ -1065,6 +1074,11 @@ mod tests {
         assert_eq!(parsed.verify_sha256.get("antlane.exe"), Some(&h1));
         assert_eq!(
             parsed.verify_sha256.get("antlane-service.exe"),
+            Some(&"b".repeat(64))
+        );
+        assert_eq!(parsed.verify_sha256.get("mihomo.exe"), Some(&h1));
+        assert_eq!(
+            parsed.verify_sha256.get("geoip.metadb"),
             Some(&"b".repeat(64))
         );
 
@@ -1182,6 +1196,8 @@ mod tests {
         fs::write(stage.join("antlane.exe"), b"new-gui").unwrap();
         fs::write(stage.join("antlane-service.exe"), b"new-svc").unwrap();
         fs::write(stage.join("WinDivert.dll"), b"same-dll").unwrap();
+        fs::write(stage.join("mihomo.exe"), b"new-mihomo").unwrap();
+        fs::write(stage.join("geoip.metadb"), b"new-geoip").unwrap();
         fs::write(stage.join("README.md"), b"new-readme").unwrap();
 
         let mut touched = Vec::new();
@@ -1197,6 +1213,8 @@ mod tests {
             b"new-svc"
         );
         assert_eq!(fs::read(target.join("WinDivert.dll")).unwrap(), b"same-dll");
+        assert_eq!(fs::read(target.join("mihomo.exe")).unwrap(), b"new-mihomo");
+        assert_eq!(fs::read(target.join("geoip.metadb")).unwrap(), b"new-geoip");
         assert_eq!(fs::read(target.join("README.md")).unwrap(), b"new-readme");
         assert!(!touched.iter().any(|n| n == "WinDivert.dll"));
         assert!(!target.join("antlane.exe.bak").exists());
