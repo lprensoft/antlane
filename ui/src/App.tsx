@@ -435,6 +435,8 @@ export default function App() {
   const [geoNotice, setGeoNotice] = useState<string | null>(null);
   const [mihomoProfiles, setMihomoProfiles] = useState<MihomoProfile[]>([]);
   const [activeProfileId, setActiveProfileId] = useState<string | null>(null);
+  const initialProfileErrorsCapturedRef = useRef(false);
+  const ignoredInitialProfileErrorsRef = useRef<Map<string, string>>(new Map());
   const [mihomoProxiesSnap, setMihomoProxiesSnap] =
     useState<MihomoProxiesSnapshot | null>(null);
   const [mihomoProxiesLoading, setMihomoProxiesLoading] = useState(false);
@@ -500,10 +502,34 @@ export default function App() {
     setProbeResult(null);
   };
 
-  const refreshMihomoProfiles = async () => {
+  const refreshMihomoProfiles = async (clearIgnoredIds?: string[]) => {
     try {
       const res = await api.listMihomoProfiles();
-      setMihomoProfiles(res.items);
+      const clearedSet = new Set(clearIgnoredIds ?? []);
+      if (clearIgnoredIds) {
+        for (const id of clearIgnoredIds) {
+          ignoredInitialProfileErrorsRef.current.delete(id);
+        }
+      }
+      if (!initialProfileErrorsCapturedRef.current) {
+        initialProfileErrorsCapturedRef.current = true;
+        for (const p of res.items) {
+          if (p.last_error && !clearedSet.has(p.id)) {
+            ignoredInitialProfileErrorsRef.current.set(p.id, p.last_error);
+          }
+        }
+      }
+      const items = res.items.map((p) => {
+        if (
+          p.last_error &&
+          ignoredInitialProfileErrorsRef.current.get(p.id) === p.last_error
+        ) {
+          return { ...p, last_error: null };
+        }
+        ignoredInitialProfileErrorsRef.current.delete(p.id);
+        return p;
+      });
+      setMihomoProfiles(items);
       setActiveProfileId(res.active_profile_id ?? null);
     } catch {
       // ignore if service offline
@@ -1814,47 +1840,6 @@ export default function App() {
             </div>
           </div>
         </nav>
-
-        <div className="sidebar-footer">
-          <div className="sidebar-engine-card">
-            <div className="sidebar-engine-top">
-              <div className="sidebar-engine-label">
-                <span className={`status-dot ${statusDotClass}`} />
-                <span>{t("sidebar.engineLabel")}</span>
-              </div>
-              {serviceOffline ? (
-                <button
-                  type="button"
-                  className="btn is-primary is-sm"
-                  disabled={isStartingService}
-                  onClick={handleStartDaemon}
-                >
-                  {isStartingService ? t("sidebar.startingShort") : t("sidebar.startShort")}
-                </button>
-              ) : (
-                <ToggleSwitch
-                  checked={Boolean(status?.config.engine_enabled)}
-                  onChange={() => handleToggleEngine()}
-                  ariaLabel={t("sidebar.engineToggleAria")}
-                />
-              )}
-            </div>
-            <div className="sidebar-engine-meta">
-              <span>
-                {status
-                  ? t("sidebar.wfpCount", { count: status.persistent_kill_switch_rules })
-                  : "WinDivert + WFP"}
-              </span>
-              <span>
-                {status
-                  ? status.windivert_loaded
-                    ? t("sidebar.driverLoaded")
-                    : t("sidebar.driverUnloaded")
-                  : t("sidebar.driverPending")}
-              </span>
-            </div>
-          </div>
-        </div>
       </aside>
 
       {/* Right Inset Functional Workspace */}

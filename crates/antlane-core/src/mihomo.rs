@@ -3512,7 +3512,6 @@ impl MihomoManager {
         let mut reg = self.profiles.write().unwrap();
         if let Some(p) = reg.profiles.iter_mut().find(|p| p.id == id) {
             p.last_error = err.map(|msg| sanitize_error_message_urls(&msg, p.url.as_deref()));
-            let _ = save_registry(&self.home_dir, &reg);
         }
     }
 

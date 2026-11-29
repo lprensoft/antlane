@@ -13,11 +13,13 @@ import {
   CheckCircleIcon,
   GlobeIcon,
   LayersIcon,
+  PlayIcon,
   PlusIcon,
   PowerIcon,
   RulesIcon,
   ServerIcon,
   ShieldIcon,
+  StopIcon,
 } from "./Icons";
 
 interface DashboardPageProps {
@@ -203,7 +205,11 @@ export function DashboardPage({
               className={`btn ${engineEnabled ? "dash-stop-btn" : "is-primary"}`}
               onClick={onToggleEngine}
             >
-              <span className="dash-btn-glyph">{engineEnabled ? "■" : "▶"}</span>
+              {engineEnabled ? (
+                <StopIcon width={12} height={12} />
+              ) : (
+                <PlayIcon width={12} height={12} />
+              )}
               <span>{engineEnabled ? t("dash.stopBtn") : t("dash.startBtn")}</span>
             </button>
           )}
@@ -235,7 +241,34 @@ export function DashboardPage({
           </div>
 
           <div className="dash-pill-row">
-            <span className="dash-pill-label">{t("dash.defaultLabel")}</span>
+            <span className="dash-pill-label">{t("dash.coreModeLabel")}</span>
+            <div className="dash-seg-group">
+              {(
+                [
+                  ["rule", t("mihomo.modeRuleShort")],
+                  ["global", t("mihomo.modeGlobalShort")],
+                  ["direct", t("mihomo.modeDirectShort")],
+                ] as [MihomoMode, string][]
+              ).map(([m, label]) => (
+                <button
+                  key={m}
+                  type="button"
+                  disabled={serviceOffline || !mihomoCfg || mihomoPending}
+                  className={`dash-seg-btn ${mihomoMode === m ? "active" : ""}`}
+                  onClick={() => onSetMihomoMode(m)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div
+            className={`dash-pill-row ${
+              !mixedEnabled || mihomoMode !== "rule" ? "is-muted" : ""
+            }`}
+          >
+            <span className="dash-pill-label">{t("dash.mixedDefaultLabel")}</span>
             <div className="dash-seg-group">
               {(
                 [
@@ -247,7 +280,13 @@ export function DashboardPage({
                 <button
                   key={val}
                   type="button"
-                  disabled={serviceOffline || !mihomoCfg || mihomoPending}
+                  disabled={
+                    serviceOffline ||
+                    !mihomoCfg ||
+                    mihomoPending ||
+                    !mixedEnabled ||
+                    mihomoMode !== "rule"
+                  }
                   className={`dash-seg-btn ${mixedPolicy === val ? "active" : ""}`}
                   onClick={() => onSaveMihomoPatch({ mixed_default_policy: val })}
                 >
@@ -257,21 +296,10 @@ export function DashboardPage({
             </div>
           </div>
 
-          <div className="dash-mode-row">
-            <span className="dash-sub-hint mono">{mixedHintText}</span>
-            <div className="dash-seg-group is-compact">
-              {(["rule", "global", "direct"] as MihomoMode[]).map((m) => (
-                <button
-                  key={m}
-                  type="button"
-                  disabled={serviceOffline || !mihomoCfg || mihomoPending}
-                  className={`dash-seg-btn ${mihomoMode === m ? "active" : ""}`}
-                  onClick={() => onSetMihomoMode(m)}
-                >
-                  {m.toUpperCase()}
-                </button>
-              ))}
-            </div>
+          <div className="dash-sub-hint mono">
+            {mixedEnabled && mihomoMode !== "rule"
+              ? t("dash.mixedRuleOnlyHint")
+              : mixedHintText}
           </div>
         </div>
 

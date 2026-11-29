@@ -23,7 +23,7 @@ interface ProfilesPageProps {
   locale: Locale;
   openAddSignal: number;
   t: (key: TranslationKey, params?: Record<string, string | number>) => string;
-  onRefreshProfiles: () => Promise<void>;
+  onRefreshProfiles: (clearIgnoredIds?: string[]) => Promise<void>;
   onStatusRefresh: () => Promise<void>;
   onError: (msg: string | null) => void;
 }
@@ -284,10 +284,10 @@ export function ProfilesPage({
     setBusyProfileId(id);
     try {
       await api.refreshMihomoProfile(id);
-      await onRefreshProfiles();
+      await onRefreshProfiles([id]);
       await onStatusRefresh();
     } catch (err) {
-      await onRefreshProfiles();
+      await onRefreshProfiles([id]);
       onError(String(err));
     } finally {
       setBusyProfileId(null);
@@ -308,7 +308,7 @@ export function ProfilesPage({
           onError(String(err));
         }
       }
-      await onRefreshProfiles();
+      await onRefreshProfiles(remotes.map((p) => p.id));
       await onStatusRefresh();
     } finally {
       setRefreshingAll(false);
@@ -572,7 +572,7 @@ export function ProfilesPage({
                   )}
                   <button
                     type="button"
-                    className="btn is-sm is-danger-ghost"
+                    className="btn is-sm is-danger"
                     disabled={serviceOffline || isBusy}
                     onClick={() => setPendingDelete(p)}
                   >
@@ -701,7 +701,7 @@ export function ProfilesPage({
                       </div>
                     )}
 
-                    <div className="field span-2 switch-row">
+                    <div className="span-2 switch-row">
                       <div>
                         <div className="switch-title">
                           {t("profiles.useProxyTitle")}
@@ -718,7 +718,7 @@ export function ProfilesPage({
                     </div>
 
                     {!editingProfile && (
-                      <div className="field span-2 switch-row">
+                      <div className="span-2 switch-row">
                         <div>
                           <div className="switch-title">
                             {t("profiles.activateNowTitle")}
@@ -844,7 +844,7 @@ export function ProfilesPage({
                     placeholder={t("profiles.shareLinksPlaceholder")}
                   />
                 </div>
-                <div className="field span-2 switch-row">
+                <div className="span-2 switch-row">
                   <div>
                     <div className="switch-title">{t("profiles.activateNowTitle")}</div>
                     <div className="switch-desc">{t("profiles.activateNowDesc")}</div>

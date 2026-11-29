@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 #### 变更
 
 - **合入 `v0.1.1` 代理探针与更新器白名单调整**：HTTP 代理健康检查直接校验 `CONNECT` `2xx` 响应，手动「测试连通性」保持只读不覆盖生产在线状态，同时扩充应用内更新器对 `mihomo.exe` 及全部地理数据库文件（`geoip.metadb`、`geoip.dat`、`geosite.dat`、`country.mmdb`）的白名单与哈希校验覆盖。
+- **界面交互与多语言细节打磨**：移除左侧栏底部冗余的代理引擎开关；为「规则 / 全局 / 直连」运行模式补充简中、繁中、英文三语本地化；重构仪表盘「路由与入口」卡片，明确区分并标注「内核模式」与「Mixed 默认」（非规则模式或端口关闭时置灰提示），使用统一 SVG 图标替换主启停按钮文本符号并修正快捷入口 `+` 按钮居中和弹窗开关行排版；为订阅删除按钮补充危险样式、精简订阅页副标题，并将订阅刷新失败提示收敛为仅当次运行期间展示而不再跨重启持久化保留。
 
 #### 修复
 
@@ -48,6 +49,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 #### Changed
 
 - **Integrated `v0.1.1` Proxy Probing & Updater Coverage**: Switched HTTP proxy health checks to require a `2xx` `CONNECT` tunnel response, kept manual **Test Connection** side-effect-free, and expanded both GUI and service updater allowlists and mandatory SHA-256 verification to cover `mihomo.exe` and geodata assets (`geoip.metadb`, `geoip.dat`, `geosite.dat`, `country.mmdb`).
+- **UI/UX & Localization Polish**: Removed the redundant sidebar footer engine toggle; localized `Rule / Global / Direct` mode switches across Simplified Chinese, Traditional Chinese, and English; reorganized the Dashboard routing card with labeled **Core Mode** and **Mixed Default** controls (muting Mixed default outside Rule mode or when disabled), switched Dashboard Start/Stop glyphs to SVG icons, centered Dashboard quick-add buttons, fixed Profiles modal toggle alignment and danger delete button styling, simplified the Profiles subtitle, and kept subscription refresh errors session-only rather than persisting across restarts.
 
 #### Fixed
 

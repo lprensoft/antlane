@@ -78,9 +78,13 @@ pub fn delete_profile_yaml_by_id(home_dir: &Path, id: Uuid) {
 pub fn save_registry(home_dir: &Path, registry: &MihomoProfileRegistry) -> Result<()> {
     fs::create_dir_all(home_dir)?;
     harden_program_data_dir(home_dir);
+    let mut disk_reg = registry.clone();
+    for profile in &mut disk_reg.profiles {
+        profile.last_error = None;
+    }
     let target = registry_path(home_dir);
     let tmp = home_dir.join(format!("profiles.{}.json.tmp", Uuid::new_v4().simple()));
-    let json = serde_json::to_string_pretty(registry)?;
+    let json = serde_json::to_string_pretty(&disk_reg)?;
     fs::write(&tmp, json.as_bytes())?;
     if let Err(e) = fs::rename(&tmp, &target) {
         let _ = fs::remove_file(&tmp);
@@ -103,19 +107,15 @@ pub fn load_or_migrate_registry(
         let mut reg: MihomoProfileRegistry = serde_json::from_str(&text).with_context(|| {
             format!("订阅索引 {} 解析失败", reg_file.display())
         })?;
-        let mut sanitized_any = false;
+        let mut cleared_legacy_errors = false;
         for profile in &mut reg.profiles {
-            if let Some(err) = profile.last_error.take() {
-                let cleaned = sanitize_error_message_urls(&err, profile.url.as_deref());
-                if cleaned != err {
-                    sanitized_any = true;
-                }
-                profile.last_error = Some(cleaned);
+            if profile.last_error.take().is_some() {
+                cleared_legacy_errors = true;
             }
         }
-        if sanitized_any {
+        if cleared_legacy_errors {
             if let Err(e) = save_registry(home_dir, &reg) {
-                warn!("Failed persisting sanitized legacy errors in {}: {}", reg_file.display(), e);
+                warn!("Failed purging legacy errors in {}: {}", reg_file.display(), e);
             }
         }
         return Ok(reg);
@@ -867,25 +867,30 @@ mod tests {
 
         let reg = MihomoProfileRegistry {
             active_profile_id: Some(id),
-            profiles: vec![prof],
+            profiles: vec![prof.clone()],
         };
+        // save_registry itself must never persist session refresh errors to profiles.json
         save_registry(&dir, &reg).unwrap();
+        let saved_on_disk: MihomoProfileRegistry =
+            serde_json::from_str(&fs::read_to_string(registry_path(&dir)).unwrap()).unwrap();
+        assert_eq!(saved_on_disk.profiles[0].last_error, None);
+
+        // Simulate legacy profiles.json on disk containing raw secret errors -> purged on load
+        fs::write(
+            registry_path(&dir),
+            serde_json::to_string_pretty(&reg).unwrap(),
+        )
+        .unwrap();
         let raw_on_disk = fs::read_to_string(registry_path(&dir)).unwrap();
         assert!(raw_on_disk.contains("LEGACY_TOP_SECRET"));
 
         let loaded = load_or_migrate_registry(&dir, None, true).unwrap();
-        let loaded_err = loaded.profiles[0].last_error.as_deref().unwrap();
-        assert!(!loaded_err.contains("LEGACY_TOP_SECRET"));
-        assert!(!loaded_err.contains("SECOND_SECRET"));
+        assert_eq!(loaded.profiles[0].last_error, None);
 
         // Re-reading profiles.json on disk must also confirm legacy error was purged
         let cleaned_on_disk: MihomoProfileRegistry =
             serde_json::from_str(&fs::read_to_string(registry_path(&dir)).unwrap()).unwrap();
-        assert!(!cleaned_on_disk.profiles[0]
-            .last_error
-            .as_deref()
-            .unwrap()
-            .contains("LEGACY_TOP_SECRET"));
+        assert_eq!(cleaned_on_disk.profiles[0].last_error, None);
 
         // IPv6 redirect URL with brackets & port must fail closed to URL-free generic message
         let ipv6_err = "重定向超时: error sending request for url (https://[2001:db8::1]:8443/redirect/sub?token=IPV6_REDIRECT_SECRET): timed out";
@@ -966,20 +971,17 @@ mod tests {
             .last_error
             .unwrap()
             .contains("DISK_JSON_PASS"));
-        save_registry(
-            &dir,
-            &MihomoProfileRegistry {
+        fs::write(
+            registry_path(&dir),
+            serde_json::to_string_pretty(&MihomoProfileRegistry {
                 active_profile_id: Some(quoted_id),
                 profiles: vec![quoted_prof],
-            },
+            })
+            .unwrap(),
         )
         .unwrap();
         let reloaded_quoted = load_or_migrate_registry(&dir, None, true).unwrap();
-        assert!(!reloaded_quoted.profiles[0]
-            .last_error
-            .as_deref()
-            .unwrap()
-            .contains("DISK_JSON_PASS"));
+        assert_eq!(reloaded_quoted.profiles[0].last_error, None);
 
         // CamelCase credential fields (without any URL) must also be redacted in memory, over IPC, and on disk load
         for camel_cred in [
@@ -1011,18 +1013,17 @@ mod tests {
         let camel_ipc_err = redact_profile_for_ipc(&camel_prof).last_error.unwrap();
         assert!(!camel_ipc_err.contains("DISK_CAMEL_TOK"));
         assert!(!camel_ipc_err.contains("DISK_CAMEL_SEC"));
-        save_registry(
-            &dir,
-            &MihomoProfileRegistry {
+        fs::write(
+            registry_path(&dir),
+            serde_json::to_string_pretty(&MihomoProfileRegistry {
                 active_profile_id: Some(camel_id),
                 profiles: vec![camel_prof],
-            },
+            })
+            .unwrap(),
         )
         .unwrap();
         let reloaded_camel = load_or_migrate_registry(&dir, None, true).unwrap();
-        let reloaded_camel_err = reloaded_camel.profiles[0].last_error.as_deref().unwrap();
-        assert!(!reloaded_camel_err.contains("DISK_CAMEL_TOK"));
-        assert!(!reloaded_camel_err.contains("DISK_CAMEL_SEC"));
+        assert_eq!(reloaded_camel.profiles[0].last_error, None);
 
         // Corrupt profiles.json must fail closed with Err instead of silent empty registry
         fs::write(registry_path(&dir), "{broken json").unwrap();

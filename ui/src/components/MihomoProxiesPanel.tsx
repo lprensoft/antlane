@@ -235,7 +235,11 @@ export function MihomoProxiesPanel({
               className={`dash-seg-btn ${currentMode === m ? "active" : ""}`}
               onClick={() => void onSetMode(m)}
             >
-              {m === "rule" ? "Rule" : m === "global" ? "Global" : "Direct"}
+              {m === "rule"
+                ? t("mihomo.modeRuleShort")
+                : m === "global"
+                  ? t("mihomo.modeGlobalShort")
+                  : t("mihomo.modeDirectShort")}
             </button>
           ))}
         </div>

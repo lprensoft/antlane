@@ -290,3 +290,35 @@ export function ExternalLinkIcon(props: IconProps) {
     </IconBase>
   );
 }
+
+export function PlayIcon(props: IconProps) {
+  return (
+    <svg
+      width="16"
+      height="16"
+      viewBox="0 0 24 24"
+      fill="currentColor"
+      stroke="none"
+      aria-hidden="true"
+      {...props}
+    >
+      <path d="M7.5 5.6c0-1.05 1.15-1.68 2.04-1.12l9.56 6.4c.78.52.78 1.72 0 2.24l-9.56 6.4c-.89.56-2.04-.07-2.04-1.12V5.6z" />
+    </svg>
+  );
+}
+
+export function StopIcon(props: IconProps) {
+  return (
+    <svg
+      width="16"
+      height="16"
+      viewBox="0 0 24 24"
+      fill="currentColor"
+      stroke="none"
+      aria-hidden="true"
+      {...props}
+    >
+      <rect x="6" y="6" width="12" height="12" rx="2.2" />
+    </svg>
+  );
+}
