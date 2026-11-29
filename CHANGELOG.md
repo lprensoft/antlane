@@ -7,16 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 > **Format Convention / 格式约定**：严格遵循 Keep a Changelog 1.1.0 规范与项目约定（见 `AGENTS.md`）。每个版本章节（`## [version] - YYYY-MM-DD`）均采用「中文在上（`### 中文说明`）、英文在下（`### English`）」的独立分栏排版，避免行内中英混编；版本内仅按顺序使用标准分类 `新增 / 变更 / 弃用 / 移除 / 修复 / 安全`（对应 `Added / Changed / Deprecated / Removed / Fixed / Security`），且禁止使用 `## [` 级标题，以便 GitHub Release 工作流自动提取完整双语发布说明。
 
-## [Unreleased]
+## [0.2.0-alpha.2] - 2026-11-29
 
 ### 中文说明
 
 #### 新增
 
 - **内置透明 DNS 代理与防泄漏（Redir-Host / Fake-IP）**：在不修改 Windows 网卡 DNS 注册表的前提下，通过 WinDivert `NETWORK` 层透明接管受控应用或全局系统的 UDP/TCP 53 端口 DNS 查询并转发至内置 `mihomo` 独立回环 DNS 监听端口，支持 `Redir-Host` 与 `Fake-IP (198.18.0.0/16)` 双模式、`Fake-IP` 未匹配进程兜底透明分流、基于 PID 的防死锁自我豁免，以及 IPv6 53 端口兜底拦截。
-- **DoT (TCP/853) 直连阻断与系统 DNS 缓存刷新**：新增 TCP/853 DNS-over-TLS 阻断开关，并支持通过 `DnsFlushResolverCache` 手动或在切换 DNS 模式、关闭服务时自动清理 Windows DNS 缓存；连接日志新增「DNS 代理」与「DoT 阻断」标识，设置页与仪表盘同步提供配置及状态展示。
-- **Geo 规则数据库管理与分享链接导入**：支持在设置页查看与一键下载/更新 `geoip.metadb`、`geoip.dat` 与 `geosite.dat`（可选经当前代理通道拉取）；在订阅配置页新增多协议分享链接导入（支持 `vless://`、`vmess://`、`ss://`、`trojan://`、`hysteria2://`、`tuic://`、`socks5://` 与 Base64 批量解析）。
-- **前置自定义规则覆写、规则集查看与内核实时速率**：支持在设置页添加并校验优先于订阅生效的前置分流规则、实时检索当前内核生效规则列表，并在仪表盘展示内核实时上下行速率与内存占用；补充守护进程崩溃自重启实时回归验证。
+- **DoT (TCP/853) 直连阻断与系统 DNS 缓存刷新**：新增 TCP/853 DNS-over-TLS 阻断开关，支持通过 `DnsFlushResolverCache` 手动或在切换 DNS 模式、启停引擎、关闭服务时自动清理 Windows DNS 缓存；连接日志新增「DNS 代理」与「DoT 阻断」标识，设置页与仪表盘同步提供配置及状态展示。
+- **Geo 规则数据库管理与分享链接导入**：支持在设置页查看与一键下载/更新 `geoip.metadb`、`geoip.dat` 与 `geosite.dat`（可选经当前代理通道拉取）；在订阅配置页新增多协议分享链接导入（支持 `vless://`、`vmess://`、`ss://`、`trojan://`、`hysteria2://`、`tuic://`、`socks5://` 与 Base64 批量解析，并明确拦截当前不支持的 Shadowsocks `plugin` 插件参数）。
+- **前置自定义规则覆写、规则集查看与内核实时速率**：支持在设置页添加并校验优先于订阅生效的前置分流规则、实时检索当前内核生效规则列表（支持最多 20,000 条规则），并在仪表盘展示内核实时上下行速率与内存占用。
+- **合入 `v0.1.1` 代理探测与 WFP 告警能力**：支持为单个 HTTP 代理配置自定义连通性探测目标（`host:port`），并在 `config.json` 读取失败或 WFP 内核规则同步失败时展示顶部告警、一键重试入口及规则「未生效」标记。
+
+#### 变更
+
+- **合入 `v0.1.1` 代理探针与更新器白名单调整**：HTTP 代理健康检查直接校验 `CONNECT` `2xx` 响应，手动「测试连通性」保持只读不覆盖生产在线状态，同时扩充应用内更新器对 `mihomo.exe` 及全部地理数据库文件（`geoip.metadb`、`geoip.dat`、`geosite.dat`、`country.mmdb`）的白名单与哈希校验覆盖。
+
+#### 修复
+
+- **透明 DNS 队列满、IPv6 53 泄漏与 Fake-IP 误拦截加固**：UDP/53 转发队列满或通道不可用时改为 Fail-Closed 丢弃而不放行直连，分配空闲 DNS 事务 ID 并原子匹配取出避免回绕串包；受控应用模式独立于通用 IPv6 开关拦截发往 IPv6 53 端口的明文 DNS，并将 `198.18.0.0/16` 外部代理 TCP 限制收敛至实际启用 `Fake-IP` 模式时生效。
+- **Geo 数据库更新备份回滚与超时保护**：更新已有地理数据库前若备份复制失败则立即中止更新，并在确认旧文件恢复成功后再报告回滚完成；将 Geo 数据库更新请求的 IPC 超时放宽至 90 秒以覆盖慢速下载与内核重载。
+- **合入 `v0.1.1` 稳定性修复并完善跨层同步一致性**：合入配置损坏时保留 WFP 持久网络锁、WFP 单次目录扫描与暂停原子临界区、长连接 TCP 中继防老化清理、规则改靶重建 Job Object 与存量流吊销、SOCKS5 域名形式 UDP 中继及更新器事务锁与回滚保留标记等修复；同时修复 WFP 同步失败时跳过 `mihomo` IPv6 热重载、跳过引擎切换 DNS 缓存刷新以及前端未立即刷新告警横幅的问题。
+
+#### 安全
+
+- **订阅错误凭据源头脱敏与合入 `v0.1.1` 安全加固**：在 `mihomo` 校验与订阅刷新报错源头清理凭据信息（含带引号及驼峰命名的密钥字段），绑定代理掩码密码（`********`）复用身份至 `(protocol, host, port, username)`，并加固 GitHub Release 自动发布工作流的版本一致性与非草稿覆盖防护。
 
 ---
 
@@ -24,10 +39,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### Added
 
-- **Transparent DNS Proxy & Leak Guard (Redir-Host / Fake-IP)**: Captures UDP/TCP port 53 DNS queries for controlled apps or system-wide via WinDivert without modifying Windows adapter registry DNS settings, forwarding queries into `mihomo`'s managed loopback DNS listener with O(1) self/core deadlock exemption, IPv6 port 53 fallback blocking, `Redir-Host` and `Fake-IP (198.18.0.0/16)` modes, and safety fallback routing for unmatched apps hitting `198.18.0.0/16`.
-- **DoT (TCP/853) Blocking & Windows DNS Cache Flush**: Added DNS-over-TLS port 853 blocking, manual and automatic Windows `DnsFlushResolverCache` clearing on DNS transitions or service shutdown, `DNS Proxy` / `DoT Blocked` Connection Log badges, Dashboard DNS badge, and Settings DNS/Upstream/Fake-IP filter controls.
-- **Geo Database Lifecycle & Share-Link URI Import**: Added Settings controls to inspect and download/update `geoip.metadb`, `geoip.dat`, and `geosite.dat` (optionally over the active proxy), plus a multi-protocol share-link importer in Profiles supporting `vless://`, `vmess://`, `ss://`, `trojan://`, `hysteria2://`, `tuic://`, `socks5://`, and Base64 bundles.
-- **Custom Prepend Rules, Rule Inspector & Live Core Telemetry**: Added visual custom prepend routing rules (validated via `mihomo -t` while protecting internal listeners), a searchable active `/rules` viewer, live `/traffic` throughput and `/memory` usage in Dashboard, and live sidecar watchdog crash-recovery test coverage.
+- **Transparent DNS Proxy & Leak Guard (Redir-Host / Fake-IP)**: Captures UDP/TCP port 53 DNS queries for controlled apps or system-wide via WinDivert without modifying Windows adapter DNS settings, forwarding queries into `mihomo`'s managed loopback DNS listener with O(1) self/core deadlock exemption, IPv6 port 53 fallback blocking, `Redir-Host` and `Fake-IP (198.18.0.0/16)` modes, and safety fallback routing for unmatched apps hitting `198.18.0.0/16`.
+- **DoT (TCP/853) Blocking & Windows DNS Cache Flush**: Added a DNS-over-TLS port 853 blocking toggle, manual and automatic Windows `DnsFlushResolverCache` clearing on DNS transitions, engine toggles, or service shutdown, `DNS Proxy` and `DoT Blocked` Connection Log badges, and Settings/Dashboard controls.
+- **Geo Database Lifecycle & Share-Link URI Import**: Added Settings controls to inspect and download/update `geoip.metadb`, `geoip.dat`, and `geosite.dat` (optionally via the active proxy), plus a multi-protocol share-link importer in Profiles supporting `vless://`, `vmess://`, `ss://`, `trojan://`, `hysteria2://`, `tuic://`, `socks5://`, and Base64 bundles while explicitly rejecting unsupported Shadowsocks `plugin` parameters.
+- **Custom Prepend Rules, Rule Inspector & Live Core Telemetry**: Added visual custom prepend routing rules validated via `mihomo -t`, a searchable active `/rules` viewer supporting up to 20,000 rules, and live `/traffic` throughput and `/memory` usage in Dashboard.
+- **Integrated `v0.1.1` Probe Target & WFP Failure Alerts**: Added optional per-proxy HTTP `CONNECT` probe targets (`host:port`) and top-bar alerts with one-click **Retry Sync** and per-rule unapplied badges whenever `config.json` loading or WFP enforcement sync fails.
+
+#### Changed
+
+- **Integrated `v0.1.1` Proxy Probing & Updater Coverage**: Switched HTTP proxy health checks to require a `2xx` `CONNECT` tunnel response, kept manual **Test Connection** side-effect-free, and expanded both GUI and service updater allowlists and mandatory SHA-256 verification to cover `mihomo.exe` and geodata assets (`geoip.metadb`, `geoip.dat`, `geosite.dat`, `country.mmdb`).
+
+#### Fixed
+
+- **Hardened Transparent DNS Fail-Closed Path, IPv6 Port 53 & Fake-IP Gating**: Dropped managed UDP/53 queries fail-closed when the forward queue is full or unavailable instead of passing them direct, allocated vacant DNS transaction IDs with atomic matching removal to prevent wraparound collisions, enforced `ControlledApps` IPv6 port 53 blocking independently of the general IPv6 toggle, and restricted `198.18.0.0/16` external TCP rejection to active `Fake-IP` mode.
+- **Geo Database Backup Rollback & IPC Timeout Safety**: Aborted Geo asset updates immediately if backing up an existing file fails, verified backup restoration before reporting rollback success, and extended the IPC timeout for Geo updates to 90 seconds to cover slow downloads and core reloads.
+- **Integrated `v0.1.1` Reliability Fixes & Cross-Layer Sync Consistency**: Integrated `v0.1.1` fixes (preserving persistent WFP locks on config failure, single-scan WFP targets and atomic pause critical section, keeping active long-lived TCP relay flows alive in NAT pruning, rebuilding Job Objects and revoking TCP flows on rule retargeting, SOCKS5 domain UDP relay resolution, and updater transaction locks with rollback retention markers) and fixed post-merge edge cases so WFP sync failures never skip `mihomo` IPv6 reloads, DNS cache flushes on engine toggle, or immediate UI alert refreshes.
+
+#### Security
+
+- **Source-Level Credential Sanitization & `v0.1.1` Security Hardening**: Sanitized credentials at source in `mihomo` validation and subscription refresh errors (including quoted and camelCase secret fields), bound masked proxy password (`********`) reuse to matching `(protocol, host, port, username)` identity, and hardened the GitHub Release workflow with tag-to-manifest semver verification and published-release overwrite protection.
 
 ## [0.2.0-alpha.1] - 2026-11-29
 
