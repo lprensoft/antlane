@@ -7,6 +7,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 > **Format Convention / 格式约定**：严格遵循 Keep a Changelog 1.1.0 规范与项目约定（见 `AGENTS.md`）。每个版本章节（`## [version] - YYYY-MM-DD`）均采用「中文在上（`### 中文说明`）、英文在下（`### English`）」的独立分栏排版，避免行内中英混编；版本内仅按顺序使用标准分类 `新增 / 变更 / 弃用 / 移除 / 修复 / 安全`（对应 `Added / Changed / Deprecated / Removed / Fixed / Security`），且禁止使用 `## [` 级标题，以便 GitHub Release 工作流自动提取完整双语发布说明。
 
+## [0.2.0-beta.1] - 2026-11-29
+
+### 中文说明
+
+#### 新增
+
+- **系统日志与脱敏诊断导出**：新增「系统日志」页面，统一查看后台服务、桌面端与内置内核日志，支持按日志级别筛选、关键词检索、实时更新开关、一键复制问题排查报告及导出完整诊断日志包（自动对密码、令牌与本机用户名脱敏）。
+- **内置内核日志级别配置**：支持在「设置 → 内置内核」动态调整并持久化内核日志级别（`silent` / `error` / `warning` / `info` / `debug`，默认 `info`），方便按需排障。
+- **扩展系统托盘快捷控制**：托盘右键菜单新增「代理引擎」启停开关、「内核模式（规则 / 全局 / 直连）」子菜单、「Mixed 端口」开关、一键复制本地代理地址（`http://127.0.0.1:<port>`）、当前「订阅 · 节点」快捷跳转「代理节点」页及「打开连接日志」入口，并与主界面实时双向同步，同时增强托盘悬停状态摘要。
+
+#### 变更
+
+- **仪表盘与规则列表布局精简**：移除仪表盘中易与内核模式混淆的「Mixed 默认」独立策略选项，使 Mixed 端口统一跟随内核模式（保留旧版配置文件向后兼容）；将「当前订阅」移至左侧「路由与入口」卡片并按「订阅名 · 节点名」展示（与右侧 3 项安全防护形成 3×3 对称），将「内核与防护」右上角版本号按钮改为跳转设置页的纯状态胶囊；应用规则列表中指定了内置内核节点的出口列改为双行居中显示（节点名小号副行展示）。
+- **统一日志单页视口与倒序阅读体验**：将连接日志统一调整为与系统日志一致的单页固定高度内部滚动布局，消除页面外层双滚动条；将系统日志展示顺序统一改为最新置顶（倒序）并在滚动离开顶部时提供「回到顶部」按钮，同时保持复制与导出的诊断日志按时间正序输出。
+- **界面组件体系化与多语言文案统一**：抽象公共 UI 基础组件（按钮、分段切换、弹窗、横幅、空状态、自定义下拉菜单等），全面替换原生下拉框；统一简中、繁中、英文三语文案，将面向用户的内核表述统一为「内置内核」并清理冗余提示与内部实现术语。
+- **Release 构建默认静默服务 DEBUG 日志**：后台服务在 Release 发布构建中默认使用 `info` 日志级别（不再默认输出调试级日志），同时保留通过 `RUST_LOG` 环境变量按需开启调试日志的能力。
+
+#### 修复
+
+- **WFP 过滤器枚举层模板告警修复**：按受管的 3 个 WFP 过滤层（`ALE_AUTH_CONNECT_V4`、`ALE_AUTH_CONNECT_V6`、`ALE_AUTH_RECV_ACCEPT_V4`）分别传入合法 `layerKey` 枚举并去重合并，消除每次启动或同步 WFP 时触发的 `FWP_E_LAYER_NOT_FOUND (0x80320004)` 告警，并确保 `BOOTTIME` 与禁用态过滤器的枚举标志正常生效。
+- **弹窗与交互边界问题修复**：修复订阅弹窗表单滚动与错误提示撑出底部操作栏、模态框拖拽划选文本误关闭、编辑应用规则期间轮询覆盖选中代理、窄屏日志横向溢出及筛选收窄后「回到顶部」按钮残留等问题。
+
+---
+
+### English
+
+#### Added
+
+- **System Logs View & Sanitized Diagnostic Export**: Added a dedicated **System Logs** page combining background service, desktop app, and built-in core logs with level filters, search, live-update toggle, one-click issue report copy, and full diagnostic bundle export (automatically redacting passwords, tokens, and local usernames).
+- **Configurable Built-in Core Log Level**: Added a persisted log-level selector (`silent` / `error` / `warning` / `info` / `debug`, defaulting to `info`) under **Settings → Built-in Core**.
+- **Expanded System Tray Quick Controls**: Extended the tray context menu with a **Proxy Engine** toggle (or **Start Background Service** when offline), **Core Mode** submenu (`Rule` / `Global` / `Direct`), **Mixed Port** toggle, one-click **Copy Proxy Address** (`http://127.0.0.1:<port>`), an active **Profile · Node** shortcut to **Proxies**, and **Open Connection Logs**, with bidirectional UI sync and an enriched hover tooltip.
+
+#### Changed
+
+- **Streamlined Dashboard & Two-Line Rule Targets**: Removed the redundant **Mixed Default** policy switch so the Mixed port always follows the active core mode (preserving backward compatibility for legacy config files); moved **Active Subscription** into the left **Routing & Mixed Port** card displaying `Profile · Node` for a symmetric 3×3 top layout; converted the top-right version toggle chip on **Core & Protection** into a status pill linking to **Settings**; and stacked built-in core rule target nodes onto a compact second line in the **App Rules** table.
+- **Unified Single-Page Log Viewports & Reverse-Chronological Display**: Locked **Connection Logs** into the same fixed-height internal-scroll viewport as **System Logs** to eliminate double scrollbars, and unified **System Logs** display to newest-first with a **Back to top** shortcut while keeping copied and exported diagnostic logs in chronological order.
+- **Reusable UI Primitives & Trilingual Copy Polish**: Extracted shared UI primitives (buttons, segmented controls, sub-tabs, modals, banners, empty states, custom selects), modularized page components out of `App.tsx`, and standardized Simplified Chinese, Traditional Chinese, and English copy around user-facing **Built-in Core** terminology.
+- **Info-Level Default Service Logging in Release Builds**: Changed `antlane-service`'s default log filter in release builds to `info` (suppressing verbose `antlane_core` debug logs by default while preserving `RUST_LOG` override support).
+
+#### Fixed
+
+- **Per-Layer WFP Filter Enumeration**: Enumerated managed WFP filters explicitly across `ALE_AUTH_CONNECT_V4`, `ALE_AUTH_CONNECT_V6`, and `ALE_AUTH_RECV_ACCEPT_V4` with valid `layerKey` templates and deduplication, eliminating the recurring `FWP_E_LAYER_NOT_FOUND (0x80320004)` startup warning and ensuring `BOOTTIME` and disabled filter enumeration flags take effect.
+- **Modal, Selection & Viewport Edge Cases**: Fixed subscription modal footer overflow when validation errors appear, backdrop drag-select dismissal in modals, polling overwriting selected proxies while editing rules, horizontal scrollbar overflow in narrow log viewports, and stale **Back to top** button state after narrowing filters.
+
 ## [0.2.0-alpha.2] - 2026-11-29
 
 ### 中文说明
