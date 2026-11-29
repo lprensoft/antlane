@@ -1016,25 +1016,21 @@ fn provider_exists(engine: *mut c_void, key: &GUID) -> Result<bool> {
     }
 }
 
-fn enumerate_managed_filters(
-    engine: *mut c_void,
-    include_legacy: bool,
-) -> Result<Vec<WfpFilterRecord>> {
-    let mut template: FWPM_FILTER_ENUM_TEMPLATE0 = unsafe { std::mem::zeroed() };
-    template.enumType = FWP_FILTER_ENUM_OVERLAPPING;
-    template.flags = FWP_FILTER_ENUM_FLAG_INCLUDE_BOOTTIME | FWP_FILTER_ENUM_FLAG_INCLUDE_DISABLED;
-    template.actionMask = 0xFFFF_FFFF;
+const MANAGED_WFP_LAYERS: [GUID; 3] = [
+    FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+    FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+    FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
+];
 
+fn enumerate_filters_with_template(
+    engine: *mut c_void,
+    template: *const FWPM_FILTER_ENUM_TEMPLATE0,
+    include_legacy: bool,
+    seen_ids: &mut HashSet<u64>,
+    records: &mut Vec<WfpFilterRecord>,
+) -> Result<()> {
     let mut enum_handle: *mut c_void = std::ptr::null_mut();
-    let mut status = unsafe { FwpmFilterCreateEnumHandle0(engine, &template, &mut enum_handle) };
-    if status != ERROR_SUCCESS {
-        warn!(
-            "FwpmFilterCreateEnumHandle0 with template failed (0x{:08x}), retrying with null template",
-            status
-        );
-        enum_handle = std::ptr::null_mut();
-        status = unsafe { FwpmFilterCreateEnumHandle0(engine, std::ptr::null(), &mut enum_handle) };
-    }
+    let status = unsafe { FwpmFilterCreateEnumHandle0(engine, template, &mut enum_handle) };
     if status != ERROR_SUCCESS || enum_handle.is_null() {
         return Err(anyhow!("FwpmFilterCreateEnumHandle0 failed: 0x{:08x}", status));
     }
@@ -1044,7 +1040,6 @@ fn enumerate_managed_filters(
         handle: enum_handle,
     };
 
-    let mut records = Vec::new();
     loop {
         let mut entries: *mut *mut FWPM_FILTER0 = std::ptr::null_mut();
         let mut num_returned: u32 = 0;
@@ -1083,6 +1078,9 @@ fn enumerate_managed_filters(
                 continue;
             }
             let filter = unsafe { &*filter_ptr };
+            if !seen_ids.insert(filter.filterId) {
+                continue;
+            }
             let provider_key = if filter.providerKey.is_null() {
                 None
             } else {
@@ -1126,6 +1124,46 @@ fn enumerate_managed_filters(
         }
 
         if num_returned < 256 {
+            break;
+        }
+    }
+
+    Ok(())
+}
+
+fn enumerate_managed_filters(
+    engine: *mut c_void,
+    include_legacy: bool,
+) -> Result<Vec<WfpFilterRecord>> {
+    let mut records = Vec::new();
+    let mut seen_ids = HashSet::new();
+
+    for layer in MANAGED_WFP_LAYERS {
+        let mut template: FWPM_FILTER_ENUM_TEMPLATE0 = unsafe { std::mem::zeroed() };
+        template.layerKey = layer;
+        template.enumType = FWP_FILTER_ENUM_OVERLAPPING;
+        template.flags = FWP_FILTER_ENUM_FLAG_INCLUDE_BOOTTIME | FWP_FILTER_ENUM_FLAG_INCLUDE_DISABLED;
+        template.actionMask = 0xFFFF_FFFF;
+
+        if let Err(err) = enumerate_filters_with_template(
+            engine,
+            &template,
+            include_legacy,
+            &mut seen_ids,
+            &mut records,
+        ) {
+            warn!(
+                "Enumerating WFP filters for {} failed ({}), retrying with null template",
+                layer_name(&layer),
+                err
+            );
+            enumerate_filters_with_template(
+                engine,
+                std::ptr::null(),
+                include_legacy,
+                &mut seen_ids,
+                &mut records,
+            )?;
             break;
         }
     }

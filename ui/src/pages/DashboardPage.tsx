@@ -468,25 +468,29 @@ export function DashboardPage({
             </div>
             <button
               type="button"
-              className={`dash-chip-toggle ${mihomo?.enabled ? "is-on" : ""}`}
-              disabled={serviceOffline || !mihomoCfg || mihomoPending}
-              onClick={() =>
-                onSaveMihomoPatch({ enabled: !mihomoCfg?.enabled })
+              className={`dash-chip-toggle ${
+                !serviceOffline && mihomo?.running ? "is-on" : ""
+              }`}
+              title={
+                mihomo?.running && mihomo.version
+                  ? `${t("settings.mihomoStatusRunning")} (${mihomo.version})`
+                  : undefined
               }
+              onClick={() => onNavigate("settings")}
             >
               <span
                 className={`status-dot ${
-                  mihomo?.running
+                  !serviceOffline && mihomo?.running
                     ? "ok"
-                    : mihomo?.enabled
+                    : !serviceOffline && mihomo?.enabled
                       ? "warn"
                       : "neutral"
                 }`}
               />
               <span>
-                {mihomo?.running
-                  ? mihomo.version ?? t("settings.mihomoStatusRunning")
-                  : mihomo?.enabled
+                {!serviceOffline && mihomo?.running
+                  ? t("settings.mihomoStatusRunning")
+                  : !serviceOffline && mihomo?.enabled
                     ? t("settings.mihomoStatusStopped")
                     : t("settings.mihomoStatusDisabled")}
               </span>
