@@ -2540,7 +2540,6 @@ async fn handle_relayed_tcp(
         {
             Ok(Ok(mut upstream)) => {
                 if !is_tcp_flow_still_authorized(&state, &flow) {
-                    state.nat_table.remove_if_flow_id(&key, flow.flow_id);
                     return Ok(());
                 }
                 state.emit_dns_event_rate_limited(
@@ -2681,7 +2680,6 @@ async fn handle_relayed_tcp(
             Some(flow.rule_name.clone()),
             Some(err_msg.to_string()),
         );
-        state.nat_table.remove_if_flow_id(&key, flow.flow_id);
         return Err(anyhow!(err_msg));
     }
 

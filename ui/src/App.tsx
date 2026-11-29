@@ -951,9 +951,10 @@ export default function App() {
     setErrorMsg(null);
     try {
       await api.setEngineEnabled(!status.config.engine_enabled);
-      await refreshStatus();
+      await refreshStatus(true);
     } catch (e) {
       setErrorMsg(String(e));
+      await refreshStatus(true);
     }
   };
 
@@ -1479,9 +1480,10 @@ export default function App() {
         resetRuleForm();
         setShowRuleForm(false);
       }
-      await refreshStatus();
+      await refreshStatus(true);
     } catch (err) {
       setErrorMsg(String(err));
+      await refreshStatus(true);
     }
   };
 
@@ -3215,7 +3217,10 @@ export default function App() {
                         void api
                           .setBlockIpv6OnProxy(next)
                           .then(() => refreshStatus(true))
-                          .catch((err) => setErrorMsg(String(err)))
+                          .catch((err) => {
+                            setErrorMsg(String(err));
+                            return refreshStatus(true);
+                          })
                           .finally(() => setIpv6Pending(false));
                       }}
                       ariaLabel={t("settings.blockIpv6Aria")}

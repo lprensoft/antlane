@@ -798,7 +798,7 @@ impl AntlaneEngine {
             .unwrap_or(19081);
 
         let prev_enabled = self.state.config.read().unwrap().engine_enabled;
-        run_engine_toggle_in_wfp_critical_section(
+        let toggle_res = run_engine_toggle_in_wfp_critical_section(
             &self.wfp,
             |wfp_guard| {
                 if !enabled {
@@ -838,13 +838,14 @@ impl AntlaneEngine {
                     .map_err(|e| anyhow!("配置已保存，但 WFP 内核同步失败: {e}"))
             },
         )
-        .await?;
-        if prev_enabled != enabled && self.mihomo.config().dns.scope != DnsProxyScope::Off {
+        .await;
+        let cur_enabled = self.state.config.read().unwrap().engine_enabled;
+        if cur_enabled != prev_enabled && self.mihomo.config().dns.scope != DnsProxyScope::Off {
             if let Err(e) = flush_windows_dns_cache() {
                 warn!("Auto DNS cache flush failed after engine toggle: {}", e);
             }
         }
-        Ok(())
+        toggle_res
     }
 
     pub async fn set_block_ipv6_on_proxy(&self, enabled: bool) -> Result<()> {
@@ -856,10 +857,11 @@ impl AntlaneEngine {
         }
         self.state.ipv6_log_last.clear();
         self.state.clear_caches();
-        self.sync_wfp_state().await?;
+        let wfp_res = self.sync_wfp_state().await;
         if self.mihomo.reload_if_running(enabled).await? {
             self.sync_mihomo_runtime_to_state().await;
         }
+        wfp_res.map_err(|e| anyhow!("IPv6 策略已保存并同步内核，但 WFP 内核同步失败: {e}"))?;
         Ok(())
     }
 
@@ -2470,5 +2472,62 @@ mod tests {
         let msg2 = err2.to_string();
         assert!(msg2.contains("disk full saving config"));
         assert!(msg2.contains("BFE busy restoring permits"));
+    }
+
+    #[tokio::test]
+    async fn engine_toggle_records_state_change_even_if_post_commit_wfp_sync_fails() {
+        #[derive(Default)]
+        struct FakeWfp {
+            permits_installed: bool,
+        }
+
+        let wfp_lock = Arc::new(AsyncMutex::new(FakeWfp {
+            permits_installed: true,
+        }));
+        let engine_enabled = Arc::new(RwLock::new(true));
+
+        // 1. commit_state succeeds (true -> false), but sync_after_commit fails:
+        //    cur_enabled != prev_enabled must still hold so DNS cache flush still fires.
+        let prev_enabled = *engine_enabled.read().unwrap();
+        let toggle_res = run_engine_toggle_in_wfp_critical_section(
+            &wfp_lock,
+            |wfp| {
+                wfp.permits_installed = false;
+                Ok(())
+            },
+            || {
+                *engine_enabled.write().unwrap() = false;
+                Ok(())
+            },
+            |_| Ok(()),
+            |_| Err(anyhow!("配置已保存，但 WFP 内核同步失败: missing target.exe")),
+        )
+        .await;
+        let cur_enabled = *engine_enabled.read().unwrap();
+        assert!(toggle_res.is_err());
+        assert_ne!(cur_enabled, prev_enabled);
+        assert!(!cur_enabled);
+
+        // 2. commit_state fails -> cur_enabled == prev_enabled (no spurious DNS flush).
+        *engine_enabled.write().unwrap() = true;
+        let prev_enabled_2 = *engine_enabled.read().unwrap();
+        let err_commit = run_engine_toggle_in_wfp_critical_section(
+            &wfp_lock,
+            |wfp| {
+                wfp.permits_installed = false;
+                Ok(())
+            },
+            || Err(anyhow!("disk full")),
+            |wfp| {
+                wfp.permits_installed = true;
+                Ok(())
+            },
+            |_| Ok(()),
+        )
+        .await;
+        let cur_enabled_2 = *engine_enabled.read().unwrap();
+        assert!(err_commit.is_err());
+        assert_eq!(cur_enabled_2, prev_enabled_2);
+        assert!(cur_enabled_2);
     }
 }
