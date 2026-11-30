@@ -48,6 +48,8 @@ const MAX_STORED_LOG_LINE_BYTES: usize = 4096;
 const MAX_RETURN_LOG_BYTES: usize = 2 * 1024 * 1024;
 const ROTATE_RETRY_BACKOFF_BYTES: u64 = 64 * 1024;
 const MAX_CONTROLLER_RESP_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CONTROLLER_RULES_RESP_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CONTROLLER_RULES_COUNT: usize = 100_000;
 pub const MAX_LOCAL_YAML_BYTES: usize = 6 * 1024 * 1024;
 const MAX_GEO_ASSET_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_TELEMETRY_LINE_BYTES: usize = 16 * 1024;
@@ -1059,6 +1061,39 @@ pub fn validate_custom_rules(rules: &mut Vec<String>) -> Result<()> {
     Ok(())
 }
 
+fn extract_custom_rule_target(rule: &str) -> Option<&str> {
+    let parts: Vec<&str> = rule.split(',').map(str::trim).collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    let target = if parts[0].eq_ignore_ascii_case("MATCH") {
+        parts[1]
+    } else if parts.len() >= 4 && parts[parts.len() - 1].eq_ignore_ascii_case("no-resolve") {
+        parts[parts.len() - 2]
+    } else {
+        parts[parts.len() - 1]
+    };
+    if target.is_empty() {
+        None
+    } else {
+        Some(target)
+    }
+}
+
+pub fn custom_rule_referencing_proxy_target<'a>(
+    rules: &'a [String],
+    target_name: &str,
+) -> Option<&'a str> {
+    rules.iter().find_map(|rule| {
+        let target = extract_custom_rule_target(rule)?;
+        if target.eq_ignore_ascii_case(target_name) {
+            Some(rule.as_str())
+        } else {
+            None
+        }
+    })
+}
+
 fn non_empty_or(items: &[String], fallback_fn: fn() -> Vec<String>) -> Vec<String> {
     let cleaned: Vec<String> = items
         .iter()
@@ -1512,6 +1547,27 @@ async fn controller_http_request_with_timeout(
     json_body: Option<&str>,
     read_timeout: Duration,
 ) -> Result<(u16, Vec<u8>)> {
+    controller_http_request_with_limits(
+        port,
+        secret,
+        method,
+        path,
+        json_body,
+        read_timeout,
+        MAX_CONTROLLER_RESP_BYTES,
+    )
+    .await
+}
+
+async fn controller_http_request_with_limits(
+    port: u16,
+    secret: &str,
+    method: &str,
+    path: &str,
+    json_body: Option<&str>,
+    read_timeout: Duration,
+    max_resp_bytes: usize,
+) -> Result<(u16, Vec<u8>)> {
     let addr = format!("127.0.0.1:{port}");
     let mut stream = tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(&addr))
         .await
@@ -1519,7 +1575,7 @@ async fn controller_http_request_with_timeout(
         .with_context(|| format!("无法连接 mihomo 控制接口 ({addr})"))?;
     let _ = stream.set_nodelay(true);
 
-    controller_http_request_on_stream_with_timeout(
+    controller_http_request_on_stream_with_limits(
         &mut stream,
         port,
         secret,
@@ -1527,6 +1583,7 @@ async fn controller_http_request_with_timeout(
         path,
         json_body,
         read_timeout,
+        max_resp_bytes,
     )
     .await
 }
@@ -1540,7 +1597,7 @@ async fn controller_http_request_on_stream<S: AsyncRead + AsyncWrite + Unpin>(
     path: &str,
     json_body: Option<&str>,
 ) -> Result<(u16, Vec<u8>)> {
-    controller_http_request_on_stream_with_timeout(
+    controller_http_request_on_stream_with_limits(
         stream,
         port,
         secret,
@@ -1548,11 +1605,13 @@ async fn controller_http_request_on_stream<S: AsyncRead + AsyncWrite + Unpin>(
         path,
         json_body,
         Duration::from_secs(5),
+        MAX_CONTROLLER_RESP_BYTES,
     )
     .await
 }
 
-async fn controller_http_request_on_stream_with_timeout<S: AsyncRead + AsyncWrite + Unpin>(
+#[allow(clippy::too_many_arguments)]
+async fn controller_http_request_on_stream_with_limits<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     port: u16,
     secret: &str,
@@ -1560,6 +1619,7 @@ async fn controller_http_request_on_stream_with_timeout<S: AsyncRead + AsyncWrit
     path: &str,
     json_body: Option<&str>,
     read_timeout: Duration,
+    max_resp_bytes: usize,
 ) -> Result<(u16, Vec<u8>)> {
     let body_bytes = json_body.map(|s| s.as_bytes()).unwrap_or(&[]);
     let mut req = format!(
@@ -1578,12 +1638,19 @@ async fn controller_http_request_on_stream_with_timeout<S: AsyncRead + AsyncWrit
     stream.flush().await?;
 
     let mut raw = Vec::with_capacity(2048);
-    let mut limited = stream.take((MAX_CONTROLLER_RESP_BYTES as u64) + 1);
+    let mut limited = stream.take((max_resp_bytes as u64) + 1);
     tokio::time::timeout(read_timeout, limited.read_to_end(&mut raw))
         .await
         .map_err(|_| anyhow!("读取 mihomo 控制接口响应超时"))??;
-    if raw.len() > MAX_CONTROLLER_RESP_BYTES {
-        bail!("mihomo 控制接口响应体积超过 4 MiB 安全上限");
+    if raw.len() > max_resp_bytes {
+        if max_resp_bytes >= 1024 * 1024 {
+            bail!(
+                "mihomo 控制接口响应体积超过 {} MiB 安全上限",
+                max_resp_bytes / (1024 * 1024)
+            );
+        } else {
+            bail!("mihomo 控制接口响应体积超过 {max_resp_bytes} 字节安全上限");
+        }
     }
 
     let Some(header_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
@@ -1668,19 +1735,33 @@ pub async fn hot_reload_controller_config(
 }
 
 pub async fn fetch_controller_rules(port: u16, secret: &str) -> Result<Vec<MihomoRuleItem>> {
-    let (status, body) = controller_http_request(port, secret, "GET", "/rules", None).await?;
+    let (status, body) = controller_http_request_with_limits(
+        port,
+        secret,
+        "GET",
+        "/rules",
+        None,
+        Duration::from_secs(10),
+        MAX_CONTROLLER_RULES_RESP_BYTES,
+    )
+    .await?;
+    parse_rules_response(status, &body)
+}
+
+fn parse_rules_response(status: u16, body: &[u8]) -> Result<Vec<MihomoRuleItem>> {
     if !(200..300).contains(&status) {
         bail!(
             "mihomo /rules 返回异常状态 {}: {}",
             status,
-            String::from_utf8_lossy(&body).trim()
+            String::from_utf8_lossy(body).trim()
         );
     }
-    let val: serde_json::Value = serde_json::from_slice(&body)
+    let val: serde_json::Value = serde_json::from_slice(body)
         .with_context(|| "解析 mihomo /rules JSON 失败")?;
     let mut items = Vec::new();
     if let Some(arr) = val.get("rules").and_then(|v| v.as_array()) {
-        for raw in arr.iter().take(20_000) {
+        items.reserve(arr.len().min(MAX_CONTROLLER_RULES_COUNT));
+        for raw in arr.iter().take(MAX_CONTROLLER_RULES_COUNT) {
             let rule_type = raw
                 .get("type")
                 .and_then(|v| v.as_str())
@@ -2794,6 +2875,30 @@ impl MihomoManager {
                 );
             }
         }
+        let next_custom_names: HashSet<String> = proxies
+            .iter()
+            .map(|p| custom_proxy_mihomo_name(p.id).to_ascii_lowercase())
+            .collect();
+        let prev_custom_names: HashSet<String> = self
+            .custom_proxies
+            .read()
+            .unwrap()
+            .iter()
+            .map(|p| custom_proxy_mihomo_name(p.id).to_ascii_lowercase())
+            .collect();
+        for rule in &cfg.custom_rules {
+            if let Some(target) = extract_custom_rule_target(rule) {
+                let lower = target.to_ascii_lowercase();
+                if lower.starts_with(CUSTOM_PROXY_MIHOMO_PREFIX)
+                    && prev_custom_names.contains(&lower)
+                    && !next_custom_names.contains(&lower)
+                {
+                    bail!(
+                        "无法删除该代理：自定义分流规则「{rule}」正在引用它，请先在「分流规则」中修改或删除对应规则"
+                    );
+                }
+            }
+        }
         let is_empty = proxies.is_empty();
         let prev = {
             let mut guard = self.custom_proxies.write().unwrap();
@@ -3270,6 +3375,25 @@ impl MihomoManager {
         new_cfg.delay_test_timeout_ms = new_cfg.delay_test_timeout_ms.clamp(500, 15000);
         validate_dns_config(&mut new_cfg.dns)?;
         validate_custom_rules(&mut new_cfg.custom_rules)?;
+        {
+            let valid_custom_names: HashSet<String> = self
+                .custom_proxies
+                .read()
+                .unwrap()
+                .iter()
+                .map(|p| custom_proxy_mihomo_name(p.id).to_ascii_lowercase())
+                .collect();
+            for rule in &new_cfg.custom_rules {
+                if let Some(target) = extract_custom_rule_target(rule) {
+                    let lower = target.to_ascii_lowercase();
+                    if lower.starts_with(CUSTOM_PROXY_MIHOMO_PREFIX)
+                        && !valid_custom_names.contains(&lower)
+                    {
+                        bail!("自定义分流规则「{rule}」引用的独立代理服务器不存在");
+                    }
+                }
+            }
+        }
 
         let existing_cfg = self.config.read().unwrap().clone();
         // Keep active profile metadata synced with registry as source of truth,
@@ -7168,6 +7292,85 @@ rules:
             .await
             .unwrap_err();
         assert!(err2.to_string().contains("17897"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_rules_response_handles_more_than_20k_rules_and_rejects_errors() {
+        assert!(parse_rules_response(500, b"internal error").is_err());
+
+        let rules_json: Vec<serde_json::Value> = (0..25_000)
+            .map(|i| {
+                serde_json::json!({
+                    "type": "DOMAIN-SUFFIX",
+                    "payload": format!("site-{i}.example.com"),
+                    "proxy": "Proxy"
+                })
+            })
+            .collect();
+        let body = serde_json::to_vec(&serde_json::json!({ "rules": rules_json })).unwrap();
+        let parsed = parse_rules_response(200, &body).unwrap();
+        assert_eq!(parsed.len(), 25_000);
+        assert_eq!(parsed[24_999].rule_type, "DOMAIN-SUFFIX");
+        assert_eq!(parsed[24_999].payload, "site-24999.example.com");
+        assert_eq!(parsed[24_999].proxy, "Proxy");
+    }
+
+    #[tokio::test]
+    async fn custom_rules_enforce_referential_integrity_with_custom_proxies() {
+        let dir = std::env::temp_dir().join(format!("antlane-mihomo-ref-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config.json");
+        let manager = MihomoManager::new(&config_path, Arc::new(AtomicU32::new(0)));
+
+        let custom_id = Uuid::new_v4();
+        let target_name = custom_proxy_mihomo_name(custom_id);
+        let custom_proxy = ProxyServerConfig {
+            id: custom_id,
+            name: "DedicatedVPS".into(),
+            protocol: ProxyProtocol::Socks5,
+            host: "198.51.100.3".into(),
+            port: 1080,
+            username: None,
+            password: None,
+            udp_enabled: true,
+            probe_target: None,
+        };
+
+        // Reject saving a custom rule referencing a nonexistent antlane-custom-* server
+        let mut missing_ref_cfg = manager.config();
+        missing_ref_cfg.enabled = false;
+        missing_ref_cfg.custom_rules = vec![format!("DOMAIN-SUFFIX,openai.com,{target_name}")];
+        let err = manager
+            .save_config(missing_ref_cfg, true, false)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("不存在"));
+
+        // Register custom proxy, then save custom rule targeting it
+        manager
+            .set_custom_proxies(vec![custom_proxy.clone()], true)
+            .await
+            .unwrap();
+        let mut linked_cfg = manager.config();
+        linked_cfg.enabled = false;
+        linked_cfg.custom_rules = vec![format!("IP-CIDR,1.1.1.0/24,{target_name},no-resolve")];
+        manager.save_config(linked_cfg, true, false).await.unwrap();
+
+        // Removing the referenced custom proxy must fail while the custom rule references it
+        let err2 = manager.set_custom_proxies(vec![], true).await.unwrap_err();
+        assert!(err2.to_string().contains("正在引用"));
+
+        // Clear the custom rule first -> custom proxy removal succeeds
+        let mut cleared_cfg = manager.config();
+        cleared_cfg.enabled = false;
+        cleared_cfg.custom_rules.clear();
+        manager
+            .save_config(cleared_cfg, true, false)
+            .await
+            .unwrap();
+        manager.set_custom_proxies(vec![], true).await.unwrap();
 
         let _ = std::fs::remove_dir_all(&dir);
     }

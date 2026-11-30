@@ -5,7 +5,7 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::windows::named_pipe::ClientOptions;
 
 const ERROR_PIPE_BUSY: i32 = 231;
-const MAX_IPC_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_IPC_RESPONSE_BYTES: usize = 24 * 1024 * 1024;
 const IPC_REQUEST_TIMEOUT: Duration = Duration::from_secs(45);
 
 async fn read_bounded_response_line<R: AsyncBufRead + Unpin>(

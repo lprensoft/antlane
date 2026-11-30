@@ -342,3 +342,42 @@ export function CopyIcon(props: IconProps) {
     </IconBase>
   );
 }
+
+export function RouteIcon(props: IconProps) {
+  return (
+    <IconBase {...props}>
+      <path d="M16 3h5v5" />
+      <path d="M8 3H3v5" />
+      <path d="M12 22v-8.3a4 4 0 0 0-1.172-2.872L3 3" />
+      <path d="m15 9 6-6" />
+    </IconBase>
+  );
+}
+
+export function ArrowUpIcon(props: IconProps) {
+  return (
+    <IconBase {...props}>
+      <path d="M12 19V5" />
+      <path d="M5 12l7-7 7 7" />
+    </IconBase>
+  );
+}
+
+export function ArrowDownIcon(props: IconProps) {
+  return (
+    <IconBase {...props}>
+      <path d="M12 5v14" />
+      <path d="M19 12l-7 7-7-7" />
+    </IconBase>
+  );
+}
+
+export function HelpCircleIcon(props: IconProps) {
+  return (
+    <IconBase {...props}>
+      <circle cx="12" cy="12" r="9" />
+      <path d="M9.5 9.25a2.6 2.6 0 0 1 5.05.85c0 1.7-2.55 2.1-2.55 3.4" />
+      <path d="M12 17h.01" />
+    </IconBase>
+  );
+}

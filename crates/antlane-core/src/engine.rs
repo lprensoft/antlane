@@ -967,6 +967,16 @@ impl AntlaneEngine {
                     rule.name
                 ));
             }
+            let mihomo_custom_rules = self.mihomo.config().custom_rules;
+            if let Some(custom_rule) = crate::mihomo::custom_rule_referencing_proxy_target(
+                &mihomo_custom_rules,
+                &target_name,
+            ) {
+                return Err(anyhow!(
+                    "无法删除该代理：自定义分流规则「{}」正在引用它，请先在「分流规则」中修改或删除对应规则",
+                    custom_rule
+                ));
+            }
             let prev = cfg.proxies.clone();
             let mut next = prev.clone();
             next.retain(|p| p.id != proxy_id);

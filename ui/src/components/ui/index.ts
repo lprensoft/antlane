@@ -10,6 +10,7 @@ export { Badge, type BadgeProps, type BadgeTone } from "./Badge";
 export { Banner, type BannerProps, type BannerTone } from "./Banner";
 export { Button, type ButtonProps, type ButtonSize, type ButtonVariant } from "./Button";
 export { EmptyState, type EmptyStateProps } from "./EmptyState";
+export { HelpTooltip, type HelpTooltipProps } from "./HelpTooltip";
 export { Modal, type ModalProps } from "./Modal";
 export { PageHeader, type PageHeaderProps } from "./PageHeader";
 export { SearchInput, type SearchInputProps } from "./SearchInput";

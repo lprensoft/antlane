@@ -5,6 +5,7 @@ import {
   ActivityIcon,
   DashboardIcon,
   LayersIcon,
+  RouteIcon,
   RulesIcon,
   ServerIcon,
   SettingsIcon,
@@ -15,10 +16,16 @@ export type NavPage =
   | "dashboard"
   | "proxies"
   | "rules"
+  | "routing"
   | "profiles"
   | "connections"
   | "logs"
   | "settings";
+
+function formatNavCount(count: number): string {
+  if (count < 10_000) return String(count);
+  return `${(count / 1000).toFixed(1).replace(/\.0$/, "")}k`;
+}
 
 interface SidebarProps {
   page: NavPage;
@@ -29,6 +36,8 @@ interface SidebarProps {
   isStartingService: boolean;
   proxiesCount: number;
   rulesCount: number;
+  routingRulesCount: number | null;
+  customRulesCount: number;
   profilesCount: number;
   mihomoProxiesSnap: MihomoProxiesSnapshot | null;
   hasUpdate: boolean;
@@ -44,6 +53,8 @@ export function Sidebar({
   isStartingService,
   proxiesCount,
   rulesCount,
+  routingRulesCount,
+  customRulesCount,
   profilesCount,
   mihomoProxiesSnap,
   hasUpdate,
@@ -132,6 +143,21 @@ export function Sidebar({
               </span>
               <span className="nav-item-label">{t("sidebar.navRules")}</span>
               <span className="nav-count">{rulesCount}</span>
+            </button>
+            <button
+              type="button"
+              className={`nav-item ${page === "routing" ? "active" : ""}`}
+              onClick={() => onSelectPage("routing")}
+            >
+              <span className="nav-item-icon">
+                <RouteIcon />
+              </span>
+              <span className="nav-item-label">{t("sidebar.navRouting")}</span>
+              {(routingRulesCount !== null || customRulesCount > 0) && (
+                <span className="nav-count">
+                  {formatNavCount(routingRulesCount ?? customRulesCount)}
+                </span>
+              )}
             </button>
             <button
               type="button"

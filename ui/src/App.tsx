@@ -10,6 +10,7 @@ import { ConnectionsPage } from "./pages/ConnectionsPage";
 import { DashboardPage, type TrafficPoint } from "./pages/DashboardPage";
 import { ProfilesPage } from "./pages/ProfilesPage";
 import { ProxiesPage, type ProxySubTab } from "./pages/ProxiesPage";
+import { RoutingRulesPage, type RoutingSubTab } from "./pages/RoutingRulesPage";
 import { RulesPage } from "./pages/RulesPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { SystemLogsPage, type SystemLogsTab } from "./pages/SystemLogsPage";
@@ -25,6 +26,7 @@ import {
   type MihomoMode,
   type MihomoProfile,
   type MihomoProxiesSnapshot,
+  type MihomoRuleItem,
   type UpdateCheckResult,
   type UpdateProgressEvent,
   type WindowsServiceState,
@@ -93,6 +95,7 @@ export default function App() {
   const workspaceRef = useRef<HTMLElement | null>(null);
   const wasOfflineRef = useRef(false);
   const statusReqSeqRef = useRef(0);
+  const mihomoRulesReqSeqRef = useRef(0);
   const updateCheckSeqRef = useRef(0);
   const startupUpdateTimerRef = useRef<number | null>(null);
   const updateRunningRef = useRef(false);
@@ -129,6 +132,9 @@ export default function App() {
     useState<MihomoProxiesSnapshot | null>(null);
   const [mihomoProxiesLoading, setMihomoProxiesLoading] = useState(false);
   const [proxySubTab, setProxySubTab] = useState<ProxySubTab>("mihomo");
+  const [routingSubTab, setRoutingSubTab] = useState<RoutingSubTab>("active");
+  const [mihomoRules, setMihomoRules] = useState<MihomoRuleItem[] | null>(null);
+  const [mihomoRulesLoading, setMihomoRulesLoading] = useState(false);
   const [openAddProfileSignal, setOpenAddProfileSignal] = useState(0);
   const [openNewRuleSignal, setOpenNewRuleSignal] = useState(0);
 
@@ -201,6 +207,34 @@ export default function App() {
     }
   };
 
+  const refreshMihomoRules = async (silent = false) => {
+    if (serviceOffline || !status?.mihomo?.running) {
+      mihomoRulesReqSeqRef.current += 1;
+      setMihomoRules(null);
+      setMihomoRulesLoading(false);
+      return;
+    }
+    const seq = ++mihomoRulesReqSeqRef.current;
+    if (!silent) {
+      setMihomoRulesLoading(true);
+      setErrorMsg(null);
+    }
+    try {
+      const items = await api.getMihomoRules();
+      if (seq === mihomoRulesReqSeqRef.current) {
+        setMihomoRules(items);
+      }
+    } catch (e) {
+      if (seq === mihomoRulesReqSeqRef.current && !silent) {
+        setErrorMsg(String(e));
+      }
+    } finally {
+      if (seq === mihomoRulesReqSeqRef.current && !silent) {
+        setMihomoRulesLoading(false);
+      }
+    }
+  };
+
   const refreshStatus = async (force = false) => {
     void api
       .getWindowsServiceState()
@@ -240,6 +274,12 @@ export default function App() {
     }
   };
 
+  const mihomoCustomRulesKey = (status?.mihomo?.config.custom_rules ?? []).join("\n");
+  const appRuleBindingsKey = (status?.config.rules ?? [])
+    .filter((r) => r.enabled && r.mihomo_target)
+    .map((r) => `${r.id}:${r.mihomo_target}`)
+    .join("\n");
+
   useEffect(() => {
     if (serviceOffline || !status) {
       if (serviceOffline) {
@@ -260,6 +300,24 @@ export default function App() {
     status?.mihomo?.active_profile_id,
     status?.mihomo?.profiles_count,
     status?.mihomo?.config.mode,
+  ]);
+
+  useEffect(() => {
+    if (serviceOffline || !status?.mihomo?.running) {
+      mihomoRulesReqSeqRef.current += 1;
+      setMihomoRules(null);
+      setMihomoRulesLoading(false);
+      return;
+    }
+    void refreshMihomoRules(true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    serviceOffline,
+    status?.mihomo?.running,
+    status?.mihomo?.active_profile_id,
+    status?.mihomo?.config.mode,
+    mihomoCustomRulesKey,
+    appRuleBindingsKey,
   ]);
 
   useEffect(() => {
@@ -581,6 +639,7 @@ export default function App() {
     try {
       await api.reloadMihomo();
       await refreshStatus(true);
+      await refreshMihomoRules(true);
     } catch (e) {
       setErrorMsg(String(e));
     } finally {
@@ -736,7 +795,10 @@ export default function App() {
     }
   };
 
-  const isFillHeightPage = page === "logs" || page === "connections";
+  const isFillHeightPage =
+    page === "logs" ||
+    page === "connections" ||
+    (page === "routing" && routingSubTab === "active");
 
   return (
     <div className="app-layout">
@@ -749,6 +811,8 @@ export default function App() {
         isStartingService={isStartingService}
         proxiesCount={proxies.length}
         rulesCount={rules.length}
+        routingRulesCount={mihomoRules ? mihomoRules.length : null}
+        customRulesCount={status?.mihomo?.config.custom_rules?.length ?? 0}
         profilesCount={mihomoProfiles.length}
         mihomoProxiesSnap={mihomoProxiesSnap}
         hasUpdate={Boolean(updateInfo?.has_update)}
@@ -762,7 +826,12 @@ export default function App() {
       >
         <div
           className={`workspace-inner ${
-            page === "connections" || page === "rules" || page === "logs" ? "is-wide" : ""
+            page === "connections" ||
+            page === "rules" ||
+            page === "routing" ||
+            page === "logs"
+              ? "is-wide"
+              : ""
           } ${isFillHeightPage ? "is-fill-height" : ""}`}
         >
           {serviceOffline && (
@@ -911,6 +980,24 @@ export default function App() {
               onOptimisticRulePatch={handleOptimisticRulePatch}
               onRuleOpPendingChange={handleRuleOpPendingChange}
               onScrollTop={scrollWorkspaceTop}
+              onError={setErrorMsg}
+            />
+          )}
+
+          {page === "routing" && (
+            <RoutingRulesPage
+              activeSubTab={routingSubTab}
+              onSubTabChange={setRoutingSubTab}
+              status={status}
+              serviceOffline={serviceOffline}
+              mihomoProxiesSnap={mihomoProxiesSnap}
+              mihomoPending={mihomoPending}
+              activeRules={mihomoRules ?? []}
+              activeRulesLoading={mihomoRulesLoading}
+              t={t}
+              onRefreshActiveRules={refreshMihomoRules}
+              onSaveMihomoPatch={saveMihomoConfigPatch}
+              onGoProfiles={() => setPage("profiles")}
               onError={setErrorMsg}
             />
           )}
