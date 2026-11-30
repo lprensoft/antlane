@@ -8,10 +8,10 @@ use crate::mihomo_profiles::{
 };
 use antlane_common::{
     custom_proxy_mihomo_name, default_dns_default_nameservers, default_dns_fake_ip_filter,
-    default_dns_nameservers, DnsEnhancedMode, DnsProxyScope, GeoAssetInfo, MihomoConfig,
-    MihomoDnsConfig, MihomoLogLevel, MihomoMode, MihomoProfile, MihomoProxiesSnapshot,
-    MihomoProxyGroup, MihomoProxyNode, MihomoRuleItem, MihomoStatus, MihomoTelemetry,
-    ProfileSourceType, ProxyHealthStatus, ProxyProtocol, ProxyServerConfig,
+    default_dns_fallback, default_dns_nameservers, DnsEnhancedMode, DnsProxyScope, GeoAssetInfo,
+    MihomoConfig, MihomoDnsConfig, MihomoLogLevel, MihomoMode, MihomoProfile,
+    MihomoProxiesSnapshot, MihomoProxyGroup, MihomoProxyNode, MihomoRuleItem, MihomoStatus,
+    MihomoTelemetry, ProfileSourceType, ProxyHealthStatus, ProxyProtocol, ProxyServerConfig,
     BUILTIN_MIHOMO_PROXY_ID, CUSTOM_PROXY_MIHOMO_PREFIX,
 };
 use anyhow::{anyhow, bail, Context, Result};
@@ -796,7 +796,7 @@ fn build_runtime_yaml_with_dns_bindings_and_geoip(
     controller_secret: &str,
     internal_dns_port: Option<u16>,
     rule_bindings: &[RuleTargetBinding],
-    has_geoip_db: bool,
+    _has_geoip_db: bool,
 ) -> Result<BuiltRuntimeYaml> {
     build_runtime_yaml_with_all_opts(
         profile_yaml,
@@ -809,7 +809,37 @@ fn build_runtime_yaml_with_dns_bindings_and_geoip(
         internal_dns_port,
         rule_bindings,
         &[],
-        has_geoip_db,
+        false,
+    )
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn build_runtime_yaml_with_geo_assets(
+    profile_yaml: Option<&str>,
+    cfg: &MihomoConfig,
+    block_ipv6_on_proxy: bool,
+    internal_socks_port: u16,
+    internal_socks_pass: &str,
+    controller_port: u16,
+    controller_secret: &str,
+    internal_dns_port: Option<u16>,
+    rule_bindings: &[RuleTargetBinding],
+    custom_proxies: &[ProxyServerConfig],
+    has_geosite_db: bool,
+) -> Result<BuiltRuntimeYaml> {
+    build_runtime_yaml_with_all_opts(
+        profile_yaml,
+        cfg,
+        block_ipv6_on_proxy,
+        internal_socks_port,
+        internal_socks_pass,
+        controller_port,
+        controller_secret,
+        internal_dns_port,
+        rule_bindings,
+        custom_proxies,
+        has_geosite_db,
     )
 }
 
@@ -837,7 +867,7 @@ pub fn build_runtime_yaml_with_custom_proxies(
         internal_dns_port,
         rule_bindings,
         custom_proxies,
-        true,
+        false,
     )
 }
 
@@ -853,7 +883,7 @@ fn build_runtime_yaml_with_all_opts(
     internal_dns_port: Option<u16>,
     rule_bindings: &[RuleTargetBinding],
     custom_proxies: &[ProxyServerConfig],
-    has_geoip_db: bool,
+    has_geosite_db: bool,
 ) -> Result<BuiltRuntimeYaml> {
     let mut used_ports: HashSet<u16> = HashSet::from([internal_socks_port, controller_port]);
     if let Some(dp) = internal_dns_port {
@@ -874,7 +904,6 @@ fn build_runtime_yaml_with_all_opts(
         controller_port,
         controller_secret,
         internal_dns_port,
-        has_geoip_db,
     )?;
     build_runtime_yaml_inner(
         &mut root,
@@ -884,6 +913,8 @@ fn build_runtime_yaml_with_all_opts(
         internal_socks_pass,
         controller_port,
         controller_secret,
+        internal_dns_port,
+        has_geosite_db,
         rule_bindings,
         custom_proxies,
         &HashMap::new(),
@@ -911,7 +942,7 @@ fn build_runtime_yaml_with_os_ports(
     rule_bindings: &[RuleTargetBinding],
     custom_proxies: &[ProxyServerConfig],
     existing_target_ports: &HashMap<String, u16>,
-    has_geoip_db: bool,
+    has_geosite_db: bool,
 ) -> Result<BuiltRuntimeYaml> {
     let mut used_ports: HashSet<u16> = HashSet::from([internal_socks_port, controller_port]);
     if let Some(dp) = internal_dns_port {
@@ -932,7 +963,6 @@ fn build_runtime_yaml_with_os_ports(
         controller_port,
         controller_secret,
         internal_dns_port,
-        has_geoip_db,
     )?;
     build_runtime_yaml_inner(
         &mut root,
@@ -942,6 +972,8 @@ fn build_runtime_yaml_with_os_ports(
         internal_socks_pass,
         controller_port,
         controller_secret,
+        internal_dns_port,
+        has_geosite_db,
         rule_bindings,
         custom_proxies,
         existing_target_ports,
@@ -1061,6 +1093,25 @@ pub fn validate_custom_rules(rules: &mut Vec<String>) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn dns_affects_runtime_yaml(a: &MihomoDnsConfig, b: &MihomoDnsConfig) -> bool {
+    a.scope != b.scope
+        || a.enhanced_mode != b.enhanced_mode
+        || a.default_nameservers != b.default_nameservers
+        || a.nameservers != b.nameservers
+        || a.fallback != b.fallback
+        || a.fake_ip_filter != b.fake_ip_filter
+}
+
+fn config_changes_only_interceptor_dns_flags(
+    existing: &MihomoConfig,
+    next: &MihomoConfig,
+) -> bool {
+    let mut normalized_next = next.clone();
+    normalized_next.dns.block_dot_853 = existing.dns.block_dot_853;
+    normalized_next.dns.fail_closed = existing.dns.fail_closed;
+    &normalized_next == existing
+}
+
 fn extract_custom_rule_target(rule: &str) -> Option<&str> {
     let parts: Vec<&str> = rule.split(',').map(str::trim).collect();
     if parts.len() < 2 {
@@ -1108,11 +1159,216 @@ fn non_empty_or(items: &[String], fallback_fn: fn() -> Vec<String>) -> Vec<Strin
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DnsOutboundStrategy {
+    /// Direct mode or no usable proxy outbounds exist (e.g., skeleton YAML with no custom proxies).
+    DirectOnly,
+    /// Subscription rules or Global mode route non-#DIRECT DNS via proxy (`respect-rules: true`).
+    RespectRules,
+    /// No subscription proxy route (e.g., `MATCH,DIRECT`), but a custom proxy (`antlane-custom-<hex>`) exists;
+    /// pin overseas DNS servers via `#<target>` + `respect-rules: true`.
+    PinnedProxy(String),
+}
+
+fn encode_dns_outbound_fragment(tag: &str) -> String {
+    let mut out = String::with_capacity(tag.len());
+    for &b in tag.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+fn ensure_dns_outbound_tag(raw: &str, tag: &str) -> String {
+    let encoded = encode_dns_outbound_fragment(tag);
+    if let Some((base, frag)) = raw.split_once('#') {
+        let frag_trimmed = frag.trim();
+        if frag_trimmed.is_empty() {
+            return format!("{base}#{encoded}");
+        }
+        if frag_trimmed
+            .split('&')
+            .next()
+            .is_some_and(|first| !first.is_empty() && !first.contains('='))
+        {
+            return raw.to_string();
+        }
+        let cleaned = frag_trimmed.trim_start_matches('&');
+        if cleaned.is_empty() {
+            format!("{base}#{encoded}")
+        } else {
+            format!("{base}#{encoded}&{cleaned}")
+        }
+    } else {
+        format!("{raw}#{encoded}")
+    }
+}
+
+fn is_effective_proxy_outbound(root: &Mapping, name: &str) -> bool {
+    let mut visited = HashSet::new();
+    is_effective_proxy_outbound_inner(root, name, &mut visited)
+}
+
+fn is_effective_proxy_outbound_inner(
+    root: &Mapping,
+    name: &str,
+    visited: &mut HashSet<String>,
+) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    if matches!(
+        upper.as_str(),
+        "DIRECT" | "REJECT" | "REJECT-DROP" | "PASS" | "COMPATIBLE"
+    ) {
+        return false;
+    }
+    if !visited.insert(trimmed.to_ascii_lowercase()) {
+        return false;
+    }
+
+    if let Some(Value::Sequence(proxies)) = mapping_get_ci(root, "proxies") {
+        if proxies.iter().any(|item| {
+            item.as_mapping()
+                .and_then(|m| mapping_get_ci(m, "name"))
+                .and_then(|v| v.as_str())
+                == Some(trimmed)
+        }) {
+            return true;
+        }
+    }
+
+    if let Some(Value::Sequence(groups)) = mapping_get_ci(root, "proxy-groups") {
+        if let Some(group_map) = groups.iter().find_map(|item| {
+            let m = item.as_mapping()?;
+            let gname = mapping_get_ci(m, "name").and_then(|v| v.as_str())?;
+            (gname == trimmed).then_some(m)
+        }) {
+            if let Some(Value::Sequence(members)) = mapping_get_ci(group_map, "proxies") {
+                if let Some(first_member) = members.iter().find_map(|v| v.as_str()) {
+                    return is_effective_proxy_outbound_inner(root, first_member, visited);
+                }
+            }
+            if let Some(Value::Sequence(uses)) = mapping_get_ci(group_map, "use") {
+                if !uses.is_empty() {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+
+    false
+}
+
+fn determine_dns_outbound_strategy(
+    root: &Mapping,
+    cfg: &MihomoConfig,
+    rule_bindings: &[RuleTargetBinding],
+    custom_proxies: &[ProxyServerConfig],
+) -> DnsOutboundStrategy {
+    if cfg.mode == MihomoMode::Direct {
+        return DnsOutboundStrategy::DirectOnly;
+    }
+
+    if cfg.mode == MihomoMode::Global {
+        let has_proxies = matches!(
+            mapping_get_ci(root, "proxies"),
+            Some(Value::Sequence(seq)) if !seq.is_empty()
+        );
+        let has_groups = matches!(
+            mapping_get_ci(root, "proxy-groups"),
+            Some(Value::Sequence(seq)) if !seq.is_empty()
+        );
+        if has_proxies || has_groups {
+            return DnsOutboundStrategy::RespectRules;
+        }
+        return DnsOutboundStrategy::DirectOnly;
+    }
+
+    // Rule mode:
+    // Priority A: MATCH,<target> with an effective proxy target -> pin to <target> so intermediate
+    // subscription rules (e.g. IP-CIDR,1.1.1.1/32,DIRECT) cannot hijack overseas DNS.
+    if let Some(Value::Sequence(rules)) = mapping_get_ci(root, "rules") {
+        for item in rules {
+            let Some(rule_str) = item.as_str() else {
+                continue;
+            };
+            let mut parts = rule_str.split(',').map(str::trim);
+            if parts.next().is_some_and(|k| k.eq_ignore_ascii_case("MATCH")) {
+                if let Some(target) = parts.next() {
+                    if is_effective_proxy_outbound(root, target) {
+                        return DnsOutboundStrategy::PinnedProxy(target.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    // Priority B: First per-app rule binding pointing to an effective proxy outbound.
+    for binding in rule_bindings {
+        let target = binding.target.trim();
+        if is_effective_proxy_outbound(root, target) {
+            return DnsOutboundStrategy::PinnedProxy(target.to_string());
+        }
+    }
+
+    // Priority C: GFWList/whitelist profiles ending in MATCH,DIRECT — pick the first non-IN-NAME
+    // rule whose effective target resolves to a proxy (skipping REJECT/DIRECT-first groups).
+    if let Some(Value::Sequence(rules)) = mapping_get_ci(root, "rules") {
+        for item in rules {
+            let Some(rule_str) = item.as_str() else {
+                continue;
+            };
+            let trimmed = rule_str.trim();
+            if trimmed.to_ascii_uppercase().starts_with("IN-NAME,") {
+                continue;
+            }
+            if let Some(target) = extract_custom_rule_target(trimmed) {
+                if is_effective_proxy_outbound(root, target) {
+                    return DnsOutboundStrategy::PinnedProxy(target.to_string());
+                }
+            }
+        }
+    }
+
+    // Priority D: First dedicated custom proxy server.
+    if let Some(first_custom) = custom_proxies.first() {
+        let name = custom_proxy_mihomo_name(first_custom.id);
+        if is_available_rule_target(root, &name) {
+            return DnsOutboundStrategy::PinnedProxy(name);
+        }
+    }
+
+    // Priority E: First effective proxy-group in profile.
+    if let Some(Value::Sequence(groups)) = mapping_get_ci(root, "proxy-groups") {
+        for item in groups {
+            if let Some(name) = item
+                .as_mapping()
+                .and_then(|m| mapping_get_ci(m, "name"))
+                .and_then(|v| v.as_str())
+            {
+                if is_effective_proxy_outbound(root, name) {
+                    return DnsOutboundStrategy::PinnedProxy(name.trim().to_string());
+                }
+            }
+        }
+    }
+
+    DnsOutboundStrategy::DirectOnly
+}
+
 fn build_hardened_dns_mapping(
     cfg: &MihomoConfig,
     block_ipv6_on_proxy: bool,
     dns_port: u16,
-    has_geoip_db: bool,
+    has_geosite_db: bool,
+    strategy: &DnsOutboundStrategy,
 ) -> Mapping {
     let mut dns_map = Mapping::new();
 
@@ -1125,7 +1381,6 @@ fn build_hardened_dns_mapping(
         Value::String("ipv6".into()),
         Value::Bool(!block_ipv6_on_proxy),
     );
-    dns_map.insert(Value::String("respect-rules".into()), Value::Bool(false));
     dns_map.insert(Value::String("use-hosts".into()), Value::Bool(true));
 
     let mode_str = match cfg.dns.enhanced_mode {
@@ -1147,31 +1402,61 @@ fn build_hardened_dns_mapping(
             default_dns_default_nameservers,
         )),
     );
-    dns_map.insert(
-        Value::String("nameserver".into()),
-        to_seq(non_empty_or(&cfg.dns.nameservers, default_dns_nameservers)),
-    );
 
-    let fallback_list: Vec<String> = cfg
-        .dns
-        .fallback
+    let domestic_raw = non_empty_or(&cfg.dns.nameservers, default_dns_nameservers);
+    let domestic_direct: Vec<String> = domestic_raw
         .iter()
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
+        .map(|s| ensure_dns_outbound_tag(s, "DIRECT"))
         .collect();
-    if !fallback_list.is_empty() {
-        dns_map.insert(Value::String("fallback".into()), to_seq(fallback_list));
-        let mut ff_map = Mapping::new();
-        ff_map.insert(Value::String("geoip".into()), Value::Bool(has_geoip_db));
-        if has_geoip_db {
-            ff_map.insert(Value::String("geoip-code".into()), Value::String("CN".into()));
+    let overseas_raw = non_empty_or(&cfg.dns.fallback, default_dns_fallback);
+
+    match strategy {
+        DnsOutboundStrategy::DirectOnly => {
+            dns_map.insert(Value::String("respect-rules".into()), Value::Bool(false));
+            dns_map.insert(Value::String("nameserver".into()), to_seq(domestic_raw));
         }
-        ff_map.insert(
-            Value::String("ipcidr".into()),
-            to_seq(vec!["240.0.0.0/4".into(), "0.0.0.0/32".into()]),
-        );
-        dns_map.insert(Value::String("fallback-filter".into()), Value::Mapping(ff_map));
+        DnsOutboundStrategy::RespectRules | DnsOutboundStrategy::PinnedProxy(_) => {
+            dns_map.insert(Value::String("respect-rules".into()), Value::Bool(true));
+            dns_map.insert(
+                Value::String("proxy-server-nameserver".into()),
+                to_seq(domestic_direct.clone()),
+            );
+            dns_map.insert(
+                Value::String("direct-nameserver".into()),
+                to_seq(domestic_direct.clone()),
+            );
+
+            let main_nameservers = match strategy {
+                DnsOutboundStrategy::PinnedProxy(target) => overseas_raw
+                    .iter()
+                    .map(|s| ensure_dns_outbound_tag(s, target))
+                    .collect(),
+                _ => overseas_raw,
+            };
+            dns_map.insert(Value::String("nameserver".into()), to_seq(main_nameservers));
+
+            let mut policy_map = Mapping::new();
+            let domestic_val = to_seq(domestic_direct);
+            for local_pat in [
+                "+.lan",
+                "+.local",
+                "+.localhost",
+                "+.home.arpa",
+                "+.msftconnecttest.com",
+                "+.msftncsi.com",
+            ] {
+                policy_map.insert(Value::String(local_pat.into()), domestic_val.clone());
+            }
+            if has_geosite_db {
+                policy_map.insert(Value::String("geosite:cn,private".into()), domestic_val);
+            } else {
+                policy_map.insert(Value::String("+.cn".into()), domestic_val);
+            }
+            dns_map.insert(
+                Value::String("nameserver-policy".into()),
+                Value::Mapping(policy_map),
+            );
+        }
     }
 
     if cfg.dns.enhanced_mode == DnsEnhancedMode::FakeIp {
@@ -1198,7 +1483,6 @@ fn parse_and_harden_profile_mapping(
     controller_port: u16,
     controller_secret: &str,
     internal_dns_port: Option<u16>,
-    has_geoip_db: bool,
 ) -> Result<Mapping> {
     let source = match profile_yaml {
         Some(raw) => {
@@ -1233,16 +1517,17 @@ fn parse_and_harden_profile_mapping(
 
     // Configure nested `dns` block:
     // - When Antlane transparent DNS proxy is active (`Some(dns_port)` and scope != Off),
-    //   completely replace untrusted DNS settings (including any imported `nameserver-policy`)
-    //   with Antlane's hardened loopback DNS listener & configured upstreams.
+    //   strip any untrusted `dns` block here; the hardened anti-leak `dns` block is built
+    //   after `inject_custom_proxies` in `build_runtime_yaml_inner`.
     // - When Off, harden any imported `dns` block by removing `listen` and aligning `ipv6`.
     let dns_key_existing = mapping_find_key_ci(&root, "dns");
-    if let Some(dns_port) = internal_dns_port.filter(|_| cfg.dns.scope != DnsProxyScope::Off) {
+    if internal_dns_port
+        .filter(|_| cfg.dns.scope != DnsProxyScope::Off)
+        .is_some()
+    {
         if let Some(old_k) = dns_key_existing {
             root.remove(&old_k);
         }
-        let hardened = build_hardened_dns_mapping(cfg, block_ipv6_on_proxy, dns_port, has_geoip_db);
-        root.insert(Value::String("dns".into()), Value::Mapping(hardened));
     } else if let Some(dns_key) = dns_key_existing {
         if let Some(Value::Mapping(dns_map)) = root.get_mut(&dns_key) {
             dns_map.retain(|k, _| {
@@ -1337,11 +1622,13 @@ fn build_authenticated_socks_listener(
 fn build_runtime_yaml_inner(
     root: &mut Mapping,
     cfg: &MihomoConfig,
-    _block_ipv6_on_proxy: bool,
+    block_ipv6_on_proxy: bool,
     internal_socks_port: u16,
     internal_socks_pass: &str,
     _controller_port: u16,
     _controller_secret: &str,
+    internal_dns_port: Option<u16>,
+    has_geosite_db: bool,
     rule_bindings: &[RuleTargetBinding],
     custom_proxies: &[ProxyServerConfig],
     existing_target_ports: &HashMap<String, u16>,
@@ -1349,6 +1636,19 @@ fn build_runtime_yaml_inner(
     mut alloc_port: impl FnMut(&HashSet<u16>) -> Result<u16>,
 ) -> Result<BuiltRuntimeYaml> {
     inject_custom_proxies(root, custom_proxies);
+
+    if let Some(dns_port) = internal_dns_port.filter(|_| cfg.dns.scope != DnsProxyScope::Off) {
+        let strategy =
+            determine_dns_outbound_strategy(root, cfg, rule_bindings, custom_proxies);
+        let hardened = build_hardened_dns_mapping(
+            cfg,
+            block_ipv6_on_proxy,
+            dns_port,
+            has_geosite_db,
+            &strategy,
+        );
+        root.insert(Value::String("dns".into()), Value::Mapping(hardened));
+    }
 
     let mut listeners: Vec<Value> = vec![build_authenticated_socks_listener(
         "antlane-internal-socks",
@@ -2791,9 +3091,8 @@ impl MihomoManager {
         Ok(())
     }
 
-    fn has_geoip_database(&self) -> bool {
-        self.home_dir.join("geoip.metadb").is_file()
-            || self.home_dir.join("Country.mmdb").is_file()
+    fn has_geosite_database(&self) -> bool {
+        self.home_dir.join("geosite.dat").is_file()
     }
 
     async fn generate_and_validate_runtime_yaml(
@@ -2819,7 +3118,7 @@ impl MihomoManager {
             &bindings,
             &custom_proxies,
             existing_target_ports,
-            self.has_geoip_database(),
+            self.has_geosite_database(),
         )?;
         let candidate = self
             .home_dir
@@ -3485,7 +3784,8 @@ impl MihomoManager {
             }
         }
 
-        if (new_cfg.dns != existing_cfg.dns && new_cfg.dns.scope != DnsProxyScope::Off)
+        if (dns_affects_runtime_yaml(&new_cfg.dns, &existing_cfg.dns)
+            && new_cfg.dns.scope != DnsProxyScope::Off)
             || (new_cfg.custom_rules != existing_cfg.custom_rules && !new_cfg.custom_rules.is_empty())
         {
             let active_profile = self.read_profile_yaml().ok().flatten();
@@ -3508,6 +3808,8 @@ impl MihomoManager {
         if remove_staged_after_stop {
             self.stop_locked().await;
             let _ = fs::remove_file(&staged_path);
+        } else if config_changes_only_interceptor_dns_flags(&existing_cfg, &new_cfg) {
+            return Ok(());
         }
 
         if new_cfg.enabled {
@@ -3564,7 +3866,7 @@ impl MihomoManager {
             test_dns,
             &bindings,
             &custom_proxies,
-            self.has_geoip_database(),
+            self.has_geosite_database(),
         )?
         .yaml;
 
@@ -4193,19 +4495,26 @@ impl MihomoManager {
 
     pub async fn set_mode(&self, mode: MihomoMode, block_ipv6_on_proxy: bool) -> Result<()> {
         let _life = self.lifecycle_lock.lock().await;
-        let enabled = {
+        let (prev_mode, enabled, dns_active) = {
             let mut guard = self.config.write().unwrap();
+            let prev_mode = guard.mode;
             guard.mode = mode;
             save_mihomo_config_file(&self.config_file_path, &guard)?;
-            guard.enabled
+            (
+                prev_mode,
+                guard.enabled,
+                guard.dns.scope != DnsProxyScope::Off,
+            )
         };
         if !enabled {
             return Ok(());
         }
-        let ctrl_opt = self.published_controller.read().unwrap().clone();
-        if let Some((port, secret)) = ctrl_opt {
-            if patch_controller_mode(port, &secret, mode).await.is_ok() {
-                return Ok(());
+        if !dns_active || prev_mode == mode {
+            let ctrl_opt = self.published_controller.read().unwrap().clone();
+            if let Some((port, secret)) = ctrl_opt {
+                if patch_controller_mode(port, &secret, mode).await.is_ok() {
+                    return Ok(());
+                }
             }
         }
         self.reload_locked(block_ipv6_on_proxy).await
@@ -6401,8 +6710,14 @@ rules:
         assert!(dns_fake.contains_key(Value::String("fake-ip-filter".into())));
         assert!(
             !dns_fake.contains_key(Value::String("nameserver-policy".into())),
-            "untrusted nameserver-policy from profile must be stripped when managed DNS is active"
+            "untrusted nameserver-policy from profile must be stripped on DirectOnly skeleton"
         );
+        assert_eq!(
+            dns_fake.get(Value::String("respect-rules".into())),
+            Some(&Value::Bool(false))
+        );
+        assert!(!dns_fake.contains_key(Value::String("fallback".into())));
+        assert!(!dns_fake.contains_key(Value::String("fallback-filter".into())));
 
         cfg.dns.enhanced_mode = DnsEnhancedMode::RedirHost;
         let built_redir = build_runtime_yaml_with_dns_bindings_and_geoip(
@@ -6429,12 +6744,603 @@ rules:
             Some(&Value::Bool(true))
         );
         assert!(!dns_redir.contains_key(Value::String("fake-ip-range".into())));
-        let ff = dns_redir
-            .get(Value::String("fallback-filter".into()))
-            .unwrap()
-            .as_mapping()
+        assert!(!dns_redir.contains_key(Value::String("fallback".into())));
+        assert!(!dns_redir.contains_key(Value::String("fallback-filter".into())));
+    }
+
+    #[test]
+    fn runtime_yaml_anti_leak_dns_strategies_and_split_policy() {
+        let sub_profile = r#"
+proxies:
+  - name: "NodeA"
+    type: socks5
+    server: 198.51.100.10
+    port: 1080
+proxy-groups:
+  - name: "Proxy"
+    type: select
+    proxies:
+      - NodeA
+      - DIRECT
+rules:
+  - GEOIP,CN,DIRECT
+  - MATCH,Proxy
+"#;
+        let seq_strs = |map: &Mapping, key: &str| -> Vec<String> {
+            map.get(Value::String(key.into()))
+                .and_then(|v| v.as_sequence())
+                .map(|seq| {
+                    seq.iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+
+        for mode in [DnsEnhancedMode::RedirHost, DnsEnhancedMode::FakeIp] {
+            let mut cfg = MihomoConfig::default();
+            cfg.mode = MihomoMode::Rule;
+            cfg.dns.scope = DnsProxyScope::SystemTransparent;
+            cfg.dns.enhanced_mode = mode;
+
+            // 1. Subscription MATCH,Proxy with geosite.dat present
+            let built_geo = build_runtime_yaml_with_geo_assets(
+                Some(sub_profile),
+                &cfg,
+                true,
+                19080,
+                "pass",
+                19090,
+                "secret",
+                Some(19053),
+                &[],
+                &[],
+                true,
+            )
             .unwrap();
-        assert_eq!(ff.get(Value::String("geoip".into())), Some(&Value::Bool(false)));
+            let parsed_geo: Value = serde_yaml::from_str(&built_geo.yaml).unwrap();
+            let dns_geo = parsed_geo.get("dns").unwrap().as_mapping().unwrap();
+            assert_eq!(
+                dns_geo.get(Value::String("respect-rules".into())),
+                Some(&Value::Bool(true))
+            );
+            assert!(!dns_geo.contains_key(Value::String("fallback".into())));
+            assert!(!dns_geo.contains_key(Value::String("fallback-filter".into())));
+            assert_eq!(
+                seq_strs(dns_geo, "proxy-server-nameserver"),
+                vec![
+                    "https://doh.pub/dns-query#DIRECT",
+                    "https://dns.alidns.com/dns-query#DIRECT"
+                ]
+            );
+            assert_eq!(
+                seq_strs(dns_geo, "direct-nameserver"),
+                vec![
+                    "https://doh.pub/dns-query#DIRECT",
+                    "https://dns.alidns.com/dns-query#DIRECT"
+                ]
+            );
+            assert_eq!(
+                seq_strs(dns_geo, "nameserver"),
+                vec![
+                    "https://1.1.1.1/dns-query#Proxy",
+                    "https://8.8.8.8/dns-query#Proxy"
+                ]
+            );
+            let policy_geo = dns_geo
+                .get(Value::String("nameserver-policy".into()))
+                .unwrap()
+                .as_mapping()
+                .unwrap();
+            assert!(policy_geo.contains_key(Value::String("geosite:cn,private".into())));
+            assert!(policy_geo.contains_key(Value::String("+.lan".into())));
+            assert!(!policy_geo.contains_key(Value::String("+.cn".into())));
+
+            // 2. Subscription MATCH,Proxy without geosite.dat -> falls back to +.cn
+            let built_nogeo = build_runtime_yaml_with_geo_assets(
+                Some(sub_profile),
+                &cfg,
+                true,
+                19080,
+                "pass",
+                19090,
+                "secret",
+                Some(19053),
+                &[],
+                &[],
+                false,
+            )
+            .unwrap();
+            let parsed_nogeo: Value = serde_yaml::from_str(&built_nogeo.yaml).unwrap();
+            let policy_nogeo = parsed_nogeo
+                .get("dns")
+                .unwrap()
+                .as_mapping()
+                .unwrap()
+                .get(Value::String("nameserver-policy".into()))
+                .unwrap()
+                .as_mapping()
+                .unwrap();
+            assert!(!policy_nogeo.contains_key(Value::String("geosite:cn,private".into())));
+            assert!(policy_nogeo.contains_key(Value::String("+.cn".into())));
+        }
+
+        // 3. Skeleton profile + custom proxy -> PinnedProxy + preserves user #CustomTag
+        let custom_id = Uuid::new_v4();
+        let custom_name = custom_proxy_mihomo_name(custom_id);
+        let custom_proxy = ProxyServerConfig {
+            id: custom_id,
+            name: "MyVPS".into(),
+            protocol: ProxyProtocol::Socks5,
+            host: "198.51.100.55".into(),
+            port: 1080,
+            username: None,
+            password: None,
+            udp_enabled: true,
+            probe_target: None,
+        };
+        let mut pinned_cfg = MihomoConfig::default();
+        pinned_cfg.dns.scope = DnsProxyScope::SystemTransparent;
+        pinned_cfg.dns.enhanced_mode = DnsEnhancedMode::RedirHost;
+        pinned_cfg.dns.nameservers = vec![
+            "https://doh.pub/dns-query".into(),
+            "https://dns.alidns.com/dns-query#CustomDirect".into(),
+        ];
+        pinned_cfg.dns.fallback = vec![
+            "https://1.1.1.1/dns-query".into(),
+            "https://8.8.8.8/dns-query#CustomTag".into(),
+        ];
+        let built_pinned = build_runtime_yaml_with_geo_assets(
+            None,
+            &pinned_cfg,
+            true,
+            19080,
+            "pass",
+            19090,
+            "secret",
+            Some(19053),
+            &[],
+            &[custom_proxy],
+            false,
+        )
+        .unwrap();
+        let parsed_pinned: Value = serde_yaml::from_str(&built_pinned.yaml).unwrap();
+        let dns_pinned = parsed_pinned.get("dns").unwrap().as_mapping().unwrap();
+        assert_eq!(
+            dns_pinned.get(Value::String("respect-rules".into())),
+            Some(&Value::Bool(true))
+        );
+        assert_eq!(
+            seq_strs(dns_pinned, "proxy-server-nameserver"),
+            vec![
+                "https://doh.pub/dns-query#DIRECT",
+                "https://dns.alidns.com/dns-query#CustomDirect"
+            ]
+        );
+        assert_eq!(
+            seq_strs(dns_pinned, "nameserver"),
+            vec![
+                format!("https://1.1.1.1/dns-query#{custom_name}"),
+                "https://8.8.8.8/dns-query#CustomTag".to_string()
+            ]
+        );
+
+        // 4. Direct mode -> DirectOnly
+        let mut direct_cfg = MihomoConfig::default();
+        direct_cfg.mode = MihomoMode::Direct;
+        direct_cfg.dns.scope = DnsProxyScope::SystemTransparent;
+        let built_direct = build_runtime_yaml_with_geo_assets(
+            Some(sub_profile),
+            &direct_cfg,
+            true,
+            19080,
+            "pass",
+            19090,
+            "secret",
+            Some(19053),
+            &[],
+            &[],
+            true,
+        )
+        .unwrap();
+        let parsed_direct: Value = serde_yaml::from_str(&built_direct.yaml).unwrap();
+        let dns_direct = parsed_direct.get("dns").unwrap().as_mapping().unwrap();
+        assert_eq!(
+            dns_direct.get(Value::String("respect-rules".into())),
+            Some(&Value::Bool(false))
+        );
+        assert_eq!(
+            seq_strs(dns_direct, "nameserver"),
+            vec![
+                "https://doh.pub/dns-query",
+                "https://dns.alidns.com/dns-query"
+            ]
+        );
+
+        // 5. Global mode with subscription -> RespectRules (unpinned so GLOBAL controls DNS)
+        let mut global_cfg = MihomoConfig::default();
+        global_cfg.mode = MihomoMode::Global;
+        global_cfg.dns.scope = DnsProxyScope::SystemTransparent;
+        let built_global = build_runtime_yaml_with_geo_assets(
+            Some(sub_profile),
+            &global_cfg,
+            true,
+            19080,
+            "pass",
+            19090,
+            "secret",
+            Some(19053),
+            &[],
+            &[],
+            false,
+        )
+        .unwrap();
+        let parsed_global: Value = serde_yaml::from_str(&built_global.yaml).unwrap();
+        let dns_global = parsed_global.get("dns").unwrap().as_mapping().unwrap();
+        assert_eq!(
+            dns_global.get(Value::String("respect-rules".into())),
+            Some(&Value::Bool(true))
+        );
+        assert_eq!(
+            seq_strs(dns_global, "proxy-server-nameserver"),
+            vec![
+                "https://doh.pub/dns-query#DIRECT",
+                "https://dns.alidns.com/dns-query#DIRECT"
+            ]
+        );
+        assert_eq!(
+            seq_strs(dns_global, "nameserver"),
+            vec![
+                "https://1.1.1.1/dns-query",
+                "https://8.8.8.8/dns-query"
+            ]
+        );
+
+        // 6. GFWList / whitelist subscription (MATCH,DIRECT) with emoji+space group -> PinnedProxy with percent-encoded fragment
+        let gfwlist_profile = r#"
+proxies:
+  - name: "NodeA"
+    type: socks5
+    server: 198.51.100.10
+    port: 1080
+proxy-groups:
+  - name: "🚀 节点选择"
+    type: select
+    proxies:
+      - NodeA
+      - DIRECT
+rules:
+  - DOMAIN-SUFFIX,google.com,🚀 节点选择
+  - MATCH,DIRECT
+"#;
+        let mut gfw_cfg = MihomoConfig::default();
+        gfw_cfg.mode = MihomoMode::Rule;
+        gfw_cfg.dns.scope = DnsProxyScope::SystemTransparent;
+        let built_gfw = build_runtime_yaml_with_geo_assets(
+            Some(gfwlist_profile),
+            &gfw_cfg,
+            true,
+            19080,
+            "pass",
+            19090,
+            "secret",
+            Some(19053),
+            &[],
+            &[],
+            false,
+        )
+        .unwrap();
+        let parsed_gfw: Value = serde_yaml::from_str(&built_gfw.yaml).unwrap();
+        let dns_gfw = parsed_gfw.get("dns").unwrap().as_mapping().unwrap();
+        assert_eq!(
+            dns_gfw.get(Value::String("respect-rules".into())),
+            Some(&Value::Bool(true))
+        );
+        let expected_tag = encode_dns_outbound_fragment("🚀 节点选择");
+        assert_eq!(
+            seq_strs(dns_gfw, "nameserver"),
+            vec![
+                format!("https://1.1.1.1/dns-query#{expected_tag}"),
+                format!("https://8.8.8.8/dns-query#{expected_tag}")
+            ]
+        );
+
+        // 7. ACL4SSR/GFWList with REJECT-first & DIRECT-first groups before proxy group -> skips REJECT/DIRECT groups
+        let acl4ssr_profile = r#"
+proxies:
+  - name: "NodeA"
+    type: socks5
+    server: 198.51.100.10
+    port: 1080
+proxy-groups:
+  - name: "🛑 全球拦截"
+    type: select
+    proxies:
+      - REJECT
+      - DIRECT
+  - name: "🎯 全球直连"
+    type: select
+    proxies:
+      - DIRECT
+      - 🚀 节点选择
+  - name: "🐟 漏网之鱼"
+    type: select
+    proxies:
+      - DIRECT
+      - 🚀 节点选择
+  - name: "🚀 节点选择"
+    type: select
+    proxies:
+      - NodeA
+rules:
+  - DOMAIN-SUFFIX,doubleclick.net,🛑 全球拦截
+  - DOMAIN-SUFFIX,baidu.com,🎯 全球直连
+  - DOMAIN-SUFFIX,google.com,🚀 节点选择
+  - MATCH,🐟 漏网之鱼
+"#;
+        let built_acl = build_runtime_yaml_with_geo_assets(
+            Some(acl4ssr_profile),
+            &gfw_cfg,
+            true,
+            19080,
+            "pass",
+            19090,
+            "secret",
+            Some(19053),
+            &[],
+            &[],
+            false,
+        )
+        .unwrap();
+        let parsed_acl: Value = serde_yaml::from_str(&built_acl.yaml).unwrap();
+        let dns_acl = parsed_acl.get("dns").unwrap().as_mapping().unwrap();
+        assert_eq!(
+            seq_strs(dns_acl, "nameserver"),
+            vec![
+                format!("https://1.1.1.1/dns-query#{expected_tag}"),
+                format!("https://8.8.8.8/dns-query#{expected_tag}")
+            ]
+        );
+
+        // 8. Provider-backed group (`use: [sub1]`) and cyclic proxy-groups safety
+        let provider_profile = r#"
+proxy-providers:
+  sub1:
+    type: file
+    path: ./sub1.yaml
+proxy-groups:
+  - name: "AutoProxy"
+    type: url-test
+    use:
+      - sub1
+rules:
+  - MATCH,AutoProxy
+"#;
+        let built_prov = build_runtime_yaml_with_geo_assets(
+            Some(provider_profile),
+            &gfw_cfg,
+            true,
+            19080,
+            "pass",
+            19090,
+            "secret",
+            Some(19053),
+            &[],
+            &[],
+            false,
+        )
+        .unwrap();
+        let parsed_prov: Value = serde_yaml::from_str(&built_prov.yaml).unwrap();
+        let dns_prov = parsed_prov.get("dns").unwrap().as_mapping().unwrap();
+        assert_eq!(
+            seq_strs(dns_prov, "nameserver"),
+            vec![
+                "https://1.1.1.1/dns-query#AutoProxy",
+                "https://8.8.8.8/dns-query#AutoProxy"
+            ]
+        );
+
+        let cyclic_profile = r#"
+proxy-groups:
+  - name: "LoopA"
+    type: select
+    proxies:
+      - LoopB
+  - name: "LoopB"
+    type: select
+    proxies:
+      - LoopA
+rules:
+  - MATCH,LoopA
+"#;
+        let built_cyc = build_runtime_yaml_with_geo_assets(
+            Some(cyclic_profile),
+            &gfw_cfg,
+            true,
+            19080,
+            "pass",
+            19090,
+            "secret",
+            Some(19053),
+            &[],
+            &[],
+            false,
+        )
+        .unwrap();
+        let parsed_cyc: Value = serde_yaml::from_str(&built_cyc.yaml).unwrap();
+        let dns_cyc = parsed_cyc.get("dns").unwrap().as_mapping().unwrap();
+        assert_eq!(
+            dns_cyc.get(Value::String("respect-rules".into())),
+            Some(&Value::Bool(false))
+        );
+
+        // 9. ensure_dns_outbound_tag handles #params, explicit tags, and trailing #
+        assert_eq!(
+            ensure_dns_outbound_tag("https://dns.alidns.com/dns-query#h3=true", "DIRECT"),
+            "https://dns.alidns.com/dns-query#DIRECT&h3=true"
+        );
+        assert_eq!(
+            ensure_dns_outbound_tag("https://1.1.1.1/dns-query#h3=true&ecs=1.2.3.4", "🚀 节点"),
+            format!("https://1.1.1.1/dns-query#{}&h3=true&ecs=1.2.3.4", encode_dns_outbound_fragment("🚀 节点"))
+        );
+        assert_eq!(
+            ensure_dns_outbound_tag("https://1.1.1.1/dns-query#CustomProxy&h3=true", "Proxy"),
+            "https://1.1.1.1/dns-query#CustomProxy&h3=true"
+        );
+        assert_eq!(
+            ensure_dns_outbound_tag("https://1.1.1.1/dns-query#", "Proxy"),
+            "https://1.1.1.1/dns-query#Proxy"
+        );
+    }
+
+    #[tokio::test]
+    async fn toggling_fail_closed_or_dot_853_bypasses_mihomo_validation_to_prevent_lockout() {
+        let dir = std::env::temp_dir().join(format!("antlane-dns-rescue-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+        // Persist a broken DNS state directly (invalid default_nameservers + non-existent custom binary)
+        let mut broken_cfg = MihomoConfig::default();
+        broken_cfg.enabled = false;
+        broken_cfg.dns.scope = DnsProxyScope::SystemTransparent;
+        broken_cfg.dns.fail_closed = true;
+        broken_cfg.dns.block_dot_853 = true;
+        broken_cfg.dns.default_nameservers = vec!["not-a-valid-ip-dns".into()];
+        save_mihomo_config_file(&mgr.config_file_path, &broken_cfg).unwrap();
+        *mgr.config.write().unwrap() = broken_cfg.clone();
+
+        assert!(!dns_affects_runtime_yaml(&broken_cfg.dns, &broken_cfg.dns));
+        let mut rescue_cfg = broken_cfg.clone();
+        rescue_cfg.dns.fail_closed = false;
+        rescue_cfg.dns.block_dot_853 = false;
+        assert!(!dns_affects_runtime_yaml(&rescue_cfg.dns, &broken_cfg.dns));
+        assert!(config_changes_only_interceptor_dns_flags(&broken_cfg, &rescue_cfg));
+
+        // Even though broken_cfg has invalid default_nameservers, toggling fail_closed/block_dot_853
+        // off must succeed without calling mihomo -t or reload_locked!
+        mgr.save_config(rescue_cfg, true, false)
+            .await
+            .expect("toggling interceptor DNS flags must not lock out rescue");
+        assert!(!mgr.config().dns.fail_closed);
+        assert!(!mgr.config().dns.block_dot_853);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn validate_anti_leak_dns_yaml_with_real_mihomo_binary() {
+        let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("runtime")
+            .join("mihomo")
+            .join("x64")
+            .join("mihomo.exe");
+        if !bin.is_file() {
+            println!("SKIP: bundled mihomo.exe not present");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("antlane-dns-tval-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let geoip_src = bin.parent().unwrap().join("geoip.metadb");
+        if geoip_src.is_file() {
+            fs::copy(&geoip_src, dir.join("geoip.metadb")).unwrap();
+        }
+
+        let sub_profile = r#"
+proxies:
+  - name: "NodeA"
+    type: socks5
+    server: 198.51.100.10
+    port: 1080
+proxy-groups:
+  - name: "Proxy"
+    type: select
+    proxies:
+      - NodeA
+      - DIRECT
+rules:
+  - IP-CIDR,1.1.1.1/32,DIRECT,no-resolve
+  - MATCH,Proxy
+"#;
+        let gfwlist_emoji_profile = r#"
+proxies:
+  - name: "NodeA"
+    type: socks5
+    server: 198.51.100.10
+    port: 1080
+proxy-groups:
+  - name: "🚀 节点选择"
+    type: select
+    proxies:
+      - NodeA
+      - DIRECT
+rules:
+  - DOMAIN-SUFFIX,google.com,🚀 节点选择
+  - MATCH,DIRECT
+"#;
+        let custom_proxy = ProxyServerConfig {
+            id: Uuid::new_v4(),
+            name: "Dedicated".into(),
+            protocol: ProxyProtocol::Socks5,
+            host: "198.51.100.20".into(),
+            port: 1080,
+            username: None,
+            password: None,
+            udp_enabled: true,
+            probe_target: None,
+        };
+
+        let cases = [
+            ("rule_sub_redir", Some(sub_profile), MihomoMode::Rule, DnsEnhancedMode::RedirHost, vec![], false),
+            ("rule_sub_h3_params", Some(sub_profile), MihomoMode::Rule, DnsEnhancedMode::RedirHost, vec![], true),
+            ("rule_sub_fakeip", Some(sub_profile), MihomoMode::Rule, DnsEnhancedMode::FakeIp, vec![], false),
+            ("rule_gfw_emoji", Some(gfwlist_emoji_profile), MihomoMode::Rule, DnsEnhancedMode::RedirHost, vec![], false),
+            ("global_sub_redir", Some(sub_profile), MihomoMode::Global, DnsEnhancedMode::RedirHost, vec![], false),
+            ("rule_custom_only", None, MihomoMode::Rule, DnsEnhancedMode::RedirHost, vec![custom_proxy], false),
+            ("direct_sub", Some(sub_profile), MihomoMode::Direct, DnsEnhancedMode::RedirHost, vec![], false),
+        ];
+
+        for (label, profile_opt, mode, enhanced, customs, with_h3_param) in cases {
+            let mut cfg = MihomoConfig::default();
+            cfg.mode = mode;
+            cfg.dns.scope = DnsProxyScope::SystemTransparent;
+            cfg.dns.enhanced_mode = enhanced;
+            if with_h3_param {
+                cfg.dns.nameservers = vec!["https://dns.alidns.com/dns-query#h3=true".into()];
+                cfg.dns.fallback = vec!["https://1.1.1.1/dns-query#h3=true".into()];
+            }
+            let built = build_runtime_yaml_with_geo_assets(
+                profile_opt,
+                &cfg,
+                true,
+                19080,
+                "pass",
+                19090,
+                "secret",
+                Some(19053),
+                &[],
+                &customs,
+                false,
+            )
+            .unwrap();
+            let candidate = dir.join(format!("{label}.yaml"));
+            if let Err(err) = validate_yaml_with_binary(&bin, &dir, &candidate, &built.yaml).await {
+                let msg = format!("{err:#}");
+                if msg.contains("Access is denied")
+                    || msg.contains("PermissionDenied")
+                    || msg.contains("拒绝访问")
+                {
+                    let _ = fs::remove_dir_all(&dir);
+                    return;
+                }
+                panic!("mihomo -t failed for case {label}: {msg}\nYAML:\n{}", built.yaml);
+            }
+            let _ = fs::remove_file(&candidate);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -6502,6 +7408,7 @@ rules:
             scope: DnsProxyScope::SystemTransparent,
             enhanced_mode: DnsEnhancedMode::FakeIp,
             block_dot_853: true,
+            fail_closed: false,
             default_nameservers: vec!["  223.5.5.5 ".into(), " ".into()],
             nameservers: vec!["https://dns.alidns.com/dns-query".into()],
             fallback: vec![],

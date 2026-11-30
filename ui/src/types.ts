@@ -90,6 +90,7 @@ export interface MihomoDnsConfig {
   scope: DnsProxyScope;
   enhanced_mode: DnsEnhancedMode;
   block_dot_853: boolean;
+  fail_closed?: boolean;
   default_nameservers: string[];
   nameservers: string[];
   fallback: string[];

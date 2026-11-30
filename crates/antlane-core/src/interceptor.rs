@@ -99,8 +99,177 @@ pub struct RuntimeDnsState {
     pub scope: DnsProxyScope,
     pub enhanced_mode: DnsEnhancedMode,
     pub block_dot_853: bool,
+    pub fail_closed: bool,
     pub dns_port: Option<u16>,
     pub mihomo_healthy: bool,
+    pub bootstrap_ips: Vec<IpAddr>,
+}
+
+pub fn extract_bootstrap_ips(entries: &[String]) -> Vec<IpAddr> {
+    let mut ips = Vec::new();
+    for raw in entries {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let without_tag = trimmed.split('#').next().unwrap_or(trimmed).trim();
+        let without_scheme = without_tag
+            .split_once("://")
+            .map(|(_, rest)| rest)
+            .unwrap_or(without_tag);
+        let authority = without_scheme
+            .split('/')
+            .next()
+            .unwrap_or(without_scheme)
+            .trim();
+        let parsed = authority.parse::<IpAddr>().ok().or_else(|| {
+            if let Some(inner) = authority
+                .strip_prefix('[')
+                .and_then(|rest| rest.split(']').next())
+            {
+                inner.parse::<IpAddr>().ok()
+            } else {
+                authority
+                    .split_once(':')
+                    .and_then(|(h, _)| h.trim().parse::<IpAddr>().ok())
+            }
+        });
+        if let Some(ip) = parsed {
+            if !ips.contains(&ip) {
+                ips.push(ip);
+            }
+        }
+    }
+    ips
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DnsPort53Decision {
+    PassThrough,
+    Proxy(u16),
+    BlockKillSwitch,
+}
+
+fn decide_ipv4_dns_53(
+    dns_state: &RuntimeDnsState,
+    action: Option<&RuleAction>,
+    kill_switch: bool,
+) -> DnsPort53Decision {
+    if dns_state.scope == DnsProxyScope::Off {
+        return DnsPort53Decision::PassThrough;
+    }
+    match action {
+        Some(RuleAction::Direct) | Some(RuleAction::Block) => DnsPort53Decision::PassThrough,
+        Some(RuleAction::Proxy { .. }) => {
+            if dns_state.mihomo_healthy {
+                if let Some(port) = dns_state.dns_port {
+                    return DnsPort53Decision::Proxy(port);
+                }
+            }
+            if kill_switch {
+                DnsPort53Decision::BlockKillSwitch
+            } else {
+                DnsPort53Decision::PassThrough
+            }
+        }
+        None => {
+            if dns_state.scope != DnsProxyScope::SystemTransparent {
+                return DnsPort53Decision::PassThrough;
+            }
+            if dns_state.mihomo_healthy {
+                if let Some(port) = dns_state.dns_port {
+                    return DnsPort53Decision::Proxy(port);
+                }
+            }
+            if dns_state.fail_closed {
+                DnsPort53Decision::BlockKillSwitch
+            } else {
+                DnsPort53Decision::PassThrough
+            }
+        }
+    }
+}
+
+fn should_block_dot_853(
+    dns_state: &RuntimeDnsState,
+    action: Option<&RuleAction>,
+    kill_switch: bool,
+) -> Option<&'static str> {
+    if dns_state.scope == DnsProxyScope::Off || !dns_state.block_dot_853 {
+        return None;
+    }
+    let healthy_ready = dns_state.mihomo_healthy && dns_state.dns_port.is_some();
+    match action {
+        Some(RuleAction::Direct) | Some(RuleAction::Block) => None,
+        Some(RuleAction::Proxy { .. }) => {
+            if healthy_ready {
+                Some("DOT_BLOCK")
+            } else if kill_switch {
+                Some("KILL_SWITCH_DROP")
+            } else {
+                None
+            }
+        }
+        None => {
+            if dns_state.scope != DnsProxyScope::SystemTransparent {
+                return None;
+            }
+            if healthy_ready {
+                Some("DOT_BLOCK")
+            } else if dns_state.fail_closed {
+                Some("KILL_SWITCH_DROP")
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn should_block_ipv6_dns_53_decision(
+    dns_state: &RuntimeDnsState,
+    action: Option<&RuleAction>,
+    kill_switch: bool,
+) -> Option<&'static str> {
+    if dns_state.scope == DnsProxyScope::Off {
+        return None;
+    }
+    let healthy_ready = dns_state.mihomo_healthy && dns_state.dns_port.is_some();
+    match action {
+        Some(RuleAction::Direct) | Some(RuleAction::Block) => None,
+        Some(RuleAction::Proxy { .. }) => {
+            if healthy_ready {
+                Some("IPV6_BLOCK")
+            } else if kill_switch {
+                Some("KILL_SWITCH_DROP")
+            } else {
+                None
+            }
+        }
+        None => {
+            if dns_state.scope != DnsProxyScope::SystemTransparent {
+                return None;
+            }
+            if healthy_ready {
+                Some("IPV6_BLOCK")
+            } else if dns_state.fail_closed {
+                Some("KILL_SWITCH_DROP")
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn should_drop_unknown_pid_dns(
+    dns_state: &RuntimeDnsState,
+    dst_ip: IpAddr,
+    dst_port: u16,
+) -> bool {
+    if dns_state.scope != DnsProxyScope::SystemTransparent || !dns_state.fail_closed {
+        return false;
+    }
+    let managed_port = dst_port == 53 || (dst_port == 853 && dns_state.block_dot_853);
+    managed_port && !dns_state.bootstrap_ips.contains(&dst_ip)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -760,6 +929,25 @@ fn handle_ipv4_tcp_packet(
         .map(|v| *v)
         .or_else(|| lookup_tcp_pid_v4(src_ip, src_port, dst_ip, dst_port))
     else {
+        let dns_state = state.dns_state.read().unwrap().clone();
+        if should_drop_unknown_pid_dns(&dns_state, IpAddr::V4(dst_ip), dst_port) {
+            state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
+            state.emit_dns_event_rate_limited(
+                0,
+                "system".to_string(),
+                String::new(),
+                None,
+                "TCP",
+                dst_ip.to_string(),
+                dst_port,
+                None,
+                "KILL_SWITCH_DROP",
+                Some("System DNS".to_string()),
+                Some("IPv4 TCP DNS blocked: strict fail-closed on unresolved socket PID".into()),
+            );
+            inject_ipv4_tcp_rst_to_client(pkt_slice, addr, api, handle);
+            return true;
+        }
         return false;
     };
 
@@ -775,18 +963,14 @@ fn handle_ipv4_tcp_packet(
 
     let resolved_opt = state.process_tree.resolve_pid(pid);
 
-    // Block DoT (TCP/853) when DNS proxy + block_dot_853 + healthy mihomo are active
-    if dst_port == 853
-        && dns_state.scope != DnsProxyScope::Off
-        && dns_state.block_dot_853
-        && dns_state.mihomo_healthy
-    {
-        let should_block = match resolved_opt.as_ref().map(|r| &r.rule.action) {
-            Some(RuleAction::Direct) | Some(RuleAction::Block) => false,
-            Some(RuleAction::Proxy { .. }) => true,
-            None => dns_state.scope == DnsProxyScope::SystemTransparent,
-        };
-        if should_block {
+    // Block DoT (TCP/853) when DNS proxy + block_dot_853 are active (with Fail-Closed on unhealthy core)
+    if dst_port == 853 {
+        let action_opt = resolved_opt.as_ref().map(|r| &r.rule.action);
+        let kill_switch = resolved_opt
+            .as_ref()
+            .map(|r| r.rule.kill_switch)
+            .unwrap_or(false);
+        if let Some(decision) = should_block_dot_853(&dns_state, action_opt, kill_switch) {
             let (proc_name, proc_path, root_proc, rule_name) = match &resolved_opt {
                 Some(r) => (
                     r.exe_name.clone(),
@@ -801,6 +985,11 @@ fn handle_ipv4_tcp_packet(
                     Some("System DNS".to_string()),
                 ),
             };
+            let reason = if decision == "KILL_SWITCH_DROP" {
+                "DoT (TCP/853) blocked by Fail-Closed DNS Kill Switch"
+            } else {
+                "DoT (TCP/853) blocked to enforce managed DNS proxy"
+            };
             state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
             state.emit_dns_event_rate_limited(
                 pid,
@@ -811,28 +1000,57 @@ fn handle_ipv4_tcp_packet(
                 dst_ip.to_string(),
                 dst_port,
                 None,
-                "DOT_BLOCK",
+                decision,
                 rule_name,
-                Some("DoT (TCP/853) blocked to enforce managed DNS proxy".into()),
+                Some(reason.into()),
             );
             inject_ipv4_tcp_rst_to_client(pkt_slice, addr, api, handle);
             return true;
         }
     }
 
-    // Transparent TCP/53 DNS proxy interception (SYN)
-    if is_syn
-        && dst_port == 53
-        && dns_state.scope != DnsProxyScope::Off
-        && dns_state.mihomo_healthy
-    {
-        if let Some(dns_port) = dns_state.dns_port {
-            let should_proxy_dns = match resolved_opt.as_ref().map(|r| &r.rule.action) {
-                Some(RuleAction::Direct) | Some(RuleAction::Block) => false,
-                Some(RuleAction::Proxy { .. }) => true,
-                None => dns_state.scope == DnsProxyScope::SystemTransparent,
-            };
-            if should_proxy_dns {
+    // Transparent TCP/53 DNS proxy interception (SYN) with Fail-Closed Kill Switch enforcement
+    if is_syn && dst_port == 53 {
+        let action_opt = resolved_opt.as_ref().map(|r| &r.rule.action);
+        let kill_switch = resolved_opt
+            .as_ref()
+            .map(|r| r.rule.kill_switch)
+            .unwrap_or(false);
+        match decide_ipv4_dns_53(&dns_state, action_opt, kill_switch) {
+            DnsPort53Decision::PassThrough => {}
+            DnsPort53Decision::BlockKillSwitch => {
+                let (proc_name, proc_path, root_proc, rule_name) = match &resolved_opt {
+                    Some(r) => (
+                        r.exe_name.clone(),
+                        r.exe_path.clone(),
+                        r.root_process_name.clone(),
+                        Some(r.rule.name.clone()),
+                    ),
+                    None => (
+                        "system".to_string(),
+                        String::new(),
+                        None,
+                        Some("System DNS".to_string()),
+                    ),
+                };
+                state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
+                state.emit_dns_event_rate_limited(
+                    pid,
+                    proc_name,
+                    proc_path,
+                    root_proc,
+                    "TCP",
+                    dst_ip.to_string(),
+                    dst_port,
+                    None,
+                    "KILL_SWITCH_DROP",
+                    rule_name,
+                    Some("TCP/53 DNS blocked by Fail-Closed DNS Kill Switch".into()),
+                );
+                inject_ipv4_tcp_rst_to_client(pkt_slice, addr, api, handle);
+                return true;
+            }
+            DnsPort53Decision::Proxy(dns_port) => {
                 let (
                     rule_id,
                     rule_name,
@@ -1431,18 +1649,9 @@ fn custom_target_disallows_udp(mihomo_target: Option<&str>, cfg: &AppConfig) -> 
         .unwrap_or(false)
 }
 
+#[cfg(test)]
 fn should_block_ipv6_dns_53(dns_state: &RuntimeDnsState, action: Option<&RuleAction>) -> bool {
-    if dns_state.scope == DnsProxyScope::Off
-        || !dns_state.mihomo_healthy
-        || dns_state.dns_port.is_none()
-    {
-        return false;
-    }
-    match action {
-        Some(RuleAction::Direct) | Some(RuleAction::Block) => false,
-        Some(RuleAction::Proxy { .. }) => true,
-        None => dns_state.scope == DnsProxyScope::SystemTransparent,
-    }
+    should_block_ipv6_dns_53_decision(dns_state, action, false) == Some("IPV6_BLOCK")
 }
 
 fn handle_outbound_ipv6_packet(
@@ -1475,6 +1684,13 @@ fn handle_outbound_ipv6_packet(
         return false;
     }
 
+    let dst_ip = Ipv6Addr::from(<[u8; 16]>::try_from(&pkt_slice[24..40]).unwrap_or([0; 16]));
+    if dst_ip.is_loopback() || dst_ip.is_unspecified() {
+        return false;
+    }
+    let proto_label = if next_hdr == 6 { "TCP" } else { "UDP" };
+    let dns_state = state.dns_state.read().unwrap().clone();
+
     let pid = state
         .socket_pids
         .get(&(true, next_hdr, src_port))
@@ -1488,32 +1704,42 @@ fn handle_outbound_ipv6_packet(
         });
 
     let Some(pid) = pid else {
+        if should_drop_unknown_pid_dns(&dns_state, IpAddr::V6(dst_ip), dst_port) {
+            state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
+            if next_hdr == 6 {
+                inject_ipv6_tcp_rst_to_client(pkt_slice, transport_offset, addr, api, handle);
+            }
+            emit_ipv6_block_event_rate_limited(
+                state,
+                0,
+                "system".into(),
+                String::new(),
+                None,
+                proto_label,
+                dst_ip,
+                dst_port,
+                "KILL_SWITCH_DROP",
+                "System DNS".into(),
+                Some("IPv6 DNS blocked: strict fail-closed on unresolved socket PID".into()),
+            );
+            return true;
+        }
         return false;
     };
     if state.is_ignored_pid(pid) {
         return false;
     }
-
-    let dst_ip = Ipv6Addr::from(<[u8; 16]>::try_from(&pkt_slice[24..40]).unwrap_or([0; 16]));
-    if dst_ip.is_loopback() || dst_ip.is_unspecified() {
-        return false;
-    }
-    let proto_label = if next_hdr == 6 { "TCP" } else { "UDP" };
-    let dns_state = state.dns_state.read().unwrap().clone();
     let resolved_opt = state.process_tree.resolve_pid(pid);
 
-    // Block IPv6 DoT (853) or IPv6 DNS (53) for managed traffic so Windows/browsers fall back to IPv4 DNS proxy
-    if dns_state.scope != DnsProxyScope::Off
-        && dns_state.mihomo_healthy
-        && dns_state.dns_port.is_some()
-    {
-        let is_direct_or_block = resolved_opt
+    // Block IPv6 DoT (853) or IPv6 DNS (53) for managed traffic (with Fail-Closed on unhealthy core)
+    if dns_state.scope != DnsProxyScope::Off {
+        let action_opt = resolved_opt.as_ref().map(|r| &r.rule.action);
+        let kill_switch = resolved_opt
             .as_ref()
-            .map(|r| matches!(r.rule.action, RuleAction::Direct | RuleAction::Block))
+            .map(|r| r.rule.kill_switch)
             .unwrap_or(false);
-        let is_managed = resolved_opt.is_some() || dns_state.scope == DnsProxyScope::SystemTransparent;
-        if !is_direct_or_block && is_managed {
-            if dst_port == 853 && dns_state.block_dot_853 {
+        if dst_port == 853 {
+            if let Some(decision) = should_block_dot_853(&dns_state, action_opt, kill_switch) {
                 state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
                 if next_hdr == 6 {
                     inject_ipv6_tcp_rst_to_client(pkt_slice, transport_offset, addr, api, handle);
@@ -1527,6 +1753,11 @@ fn handle_outbound_ipv6_packet(
                     ),
                     None => ("system".into(), String::new(), None, "System DNS".into()),
                 };
+                let reason = if decision == "KILL_SWITCH_DROP" {
+                    "IPv6 DoT/DoQ (853) blocked by Fail-Closed DNS Kill Switch"
+                } else {
+                    "IPv6 DoT (853) blocked to enforce managed DNS proxy"
+                };
                 emit_ipv6_block_event_rate_limited(
                     state,
                     pid,
@@ -1536,17 +1767,16 @@ fn handle_outbound_ipv6_packet(
                     proto_label,
                     dst_ip,
                     dst_port,
-                    "DOT_BLOCK",
+                    decision,
                     rule_name,
-                    Some("IPv6 DoT (853) blocked to enforce managed DNS proxy".into()),
+                    Some(reason.into()),
                 );
                 return true;
             }
-            if dst_port == 53
-                && should_block_ipv6_dns_53(
-                    &dns_state,
-                    resolved_opt.as_ref().map(|r| &r.rule.action),
-                )
+        }
+        if dst_port == 53 {
+            if let Some(decision) =
+                should_block_ipv6_dns_53_decision(&dns_state, action_opt, kill_switch)
             {
                 state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
                 if next_hdr == 6 {
@@ -1561,6 +1791,11 @@ fn handle_outbound_ipv6_packet(
                     ),
                     None => ("system".into(), String::new(), None, "System DNS".into()),
                 };
+                let reason = if decision == "KILL_SWITCH_DROP" {
+                    "IPv6 DNS (53) blocked by Fail-Closed DNS Kill Switch"
+                } else {
+                    "IPv6 DNS (53) blocked to force IPv4 transparent DNS proxy"
+                };
                 emit_ipv6_block_event_rate_limited(
                     state,
                     pid,
@@ -1570,9 +1805,9 @@ fn handle_outbound_ipv6_packet(
                     proto_label,
                     dst_ip,
                     dst_port,
-                    "IPV6_BLOCK",
+                    decision,
                     rule_name,
-                    Some("IPv6 DNS (53) blocked to force IPv4 transparent DNS proxy".into()),
+                    Some(reason.into()),
                 );
                 return true;
             }
@@ -1694,32 +1929,25 @@ fn handle_outbound_ipv4_udp(
     let dns_state = state.dns_state.read().unwrap().clone();
 
     // Transparent UDP/53 DNS proxy interception (controlled Proxy rules + SystemTransparent global mode)
-    if dst_port == 53 && dns_state.scope != DnsProxyScope::Off && dns_state.mihomo_healthy {
-        if let Some(dns_port) = dns_state.dns_port {
-            if let Some(handled) = try_handle_ipv4_udp_dns(
-                packet,
-                addr,
-                ihl,
-                src_ip,
-                src_port,
-                dst_ip,
-                dst_port,
-                live_udp_pid,
-                dns_port,
-                &dns_state,
-                state,
-            ) {
-                return handled;
-            }
+    if dst_port == 53 && dns_state.scope != DnsProxyScope::Off {
+        if let Some(handled) = try_handle_ipv4_udp_dns(
+            packet,
+            addr,
+            ihl,
+            src_ip,
+            src_port,
+            dst_ip,
+            dst_port,
+            live_udp_pid,
+            &dns_state,
+            state,
+        ) {
+            return handled;
         }
     }
 
-    // Block DoQ (UDP/853) when block_dot_853 is active so QUIC DNS falls back to managed DNS proxy
-    if dst_port == 853
-        && dns_state.scope != DnsProxyScope::Off
-        && dns_state.block_dot_853
-        && dns_state.mihomo_healthy
-    {
+    // Block DoQ (UDP/853) when block_dot_853 is active (with Fail-Closed on unhealthy core)
+    if dst_port == 853 && dns_state.scope != DnsProxyScope::Off && dns_state.block_dot_853 {
         if let Some(handled) = try_handle_ipv4_udp_doq_block(
             src_ip,
             src_port,
@@ -2018,7 +2246,6 @@ fn try_handle_ipv4_udp_dns(
     dst_ip: Ipv4Addr,
     dst_port: u16,
     live_udp_pid: Option<u32>,
-    dns_port: u16,
     dns_state: &RuntimeDnsState,
     state: &Arc<SharedInterceptorState>,
 ) -> Option<bool> {
@@ -2028,41 +2255,101 @@ fn try_handle_ipv4_udp_dns(
         return None;
     }
 
-    let pid = lookup_udp_pid_v4(src_ip, src_port).or(live_udp_pid)?;
+    let Some(pid) = lookup_udp_pid_v4(src_ip, src_port).or(live_udp_pid) else {
+        if should_drop_unknown_pid_dns(dns_state, IpAddr::V4(dst_ip), dst_port) {
+            state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
+            state.emit_dns_event_rate_limited(
+                0,
+                "system".to_string(),
+                String::new(),
+                None,
+                "UDP",
+                dst_ip.to_string(),
+                dst_port,
+                parse_dns_query_name(payload),
+                "KILL_SWITCH_DROP",
+                Some("System DNS".to_string()),
+                Some(
+                    "Managed UDP/53 DNS query dropped: strict fail-closed on unresolved socket PID"
+                        .into(),
+                ),
+            );
+            return Some(true);
+        }
+        return None;
+    };
     if state.is_ignored_pid(pid) {
         return Some(false);
     }
 
     let resolved_opt = state.process_tree.resolve_pid(pid);
 
-    match resolved_opt.as_ref().map(|r| &r.rule.action) {
-        Some(RuleAction::Direct) => return Some(false),
-        Some(RuleAction::Block) => {
-            if let Some(r) = resolved_opt {
-                state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
-                state.emit_dns_event_rate_limited(
-                    pid,
+    if let Some(RuleAction::Block) = resolved_opt.as_ref().map(|r| &r.rule.action) {
+        if let Some(r) = resolved_opt {
+            state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
+            state.emit_dns_event_rate_limited(
+                pid,
+                r.exe_name,
+                r.exe_path,
+                r.root_process_name,
+                "UDP",
+                dst_ip.to_string(),
+                dst_port,
+                parse_dns_query_name(payload),
+                "BLOCK",
+                Some(r.rule.name),
+                None,
+            );
+        }
+        return Some(true);
+    }
+
+    let action_opt = resolved_opt.as_ref().map(|r| &r.rule.action);
+    let kill_switch = resolved_opt
+        .as_ref()
+        .map(|r| r.rule.kill_switch)
+        .unwrap_or(false);
+    let dns_port = match decide_ipv4_dns_53(dns_state, action_opt, kill_switch) {
+        DnsPort53Decision::PassThrough => {
+            return if matches!(action_opt, Some(RuleAction::Proxy { .. })) {
+                None
+            } else {
+                Some(false)
+            };
+        }
+        DnsPort53Decision::BlockKillSwitch => {
+            let (proc_name, proc_path, root_proc, rule_name) = match resolved_opt {
+                Some(r) => (
                     r.exe_name,
                     r.exe_path,
                     r.root_process_name,
-                    "UDP",
-                    dst_ip.to_string(),
-                    dst_port,
-                    parse_dns_query_name(payload),
-                    "BLOCK",
                     Some(r.rule.name),
+                ),
+                None => (
+                    "system".to_string(),
+                    String::new(),
                     None,
-                );
-            }
+                    Some("System DNS".to_string()),
+                ),
+            };
+            state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
+            state.emit_dns_event_rate_limited(
+                pid,
+                proc_name,
+                proc_path,
+                root_proc,
+                "UDP",
+                dst_ip.to_string(),
+                dst_port,
+                parse_dns_query_name(payload),
+                "KILL_SWITCH_DROP",
+                rule_name,
+                Some("Managed UDP/53 DNS query dropped by Fail-Closed DNS Kill Switch".into()),
+            );
             return Some(true);
         }
-        Some(RuleAction::Proxy { .. }) => {}
-        None => {
-            if dns_state.scope != DnsProxyScope::SystemTransparent {
-                return Some(false);
-            }
-        }
-    }
+        DnsPort53Decision::Proxy(port) => port,
+    };
 
     let drop_managed_dns = |detail: &str| -> Option<bool> {
         state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
@@ -2187,19 +2474,36 @@ fn try_handle_ipv4_udp_doq_block(
     dns_state: &RuntimeDnsState,
     state: &Arc<SharedInterceptorState>,
 ) -> Option<bool> {
-    let pid = lookup_udp_pid_v4(src_ip, src_port).or(live_udp_pid)?;
+    let Some(pid) = lookup_udp_pid_v4(src_ip, src_port).or(live_udp_pid) else {
+        if should_drop_unknown_pid_dns(dns_state, IpAddr::V4(dst_ip), dst_port) {
+            state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
+            state.emit_dns_event_rate_limited(
+                0,
+                "system".to_string(),
+                String::new(),
+                None,
+                "UDP",
+                dst_ip.to_string(),
+                dst_port,
+                None,
+                "KILL_SWITCH_DROP",
+                Some("System DNS".to_string()),
+                Some("DoQ (UDP/853) blocked: strict fail-closed on unresolved socket PID".into()),
+            );
+            return Some(true);
+        }
+        return None;
+    };
     if state.is_ignored_pid(pid) {
         return Some(false);
     }
     let resolved_opt = state.process_tree.resolve_pid(pid);
-    let should_block = match resolved_opt.as_ref().map(|r| &r.rule.action) {
-        Some(RuleAction::Direct) | Some(RuleAction::Block) => return None,
-        Some(RuleAction::Proxy { .. }) => true,
-        None => dns_state.scope == DnsProxyScope::SystemTransparent,
-    };
-    if !should_block {
-        return None;
-    }
+    let action_opt = resolved_opt.as_ref().map(|r| &r.rule.action);
+    let kill_switch = resolved_opt
+        .as_ref()
+        .map(|r| r.rule.kill_switch)
+        .unwrap_or(false);
+    let decision = should_block_dot_853(dns_state, action_opt, kill_switch)?;
     let (proc_name, proc_path, root_proc, rule_name) = match resolved_opt {
         Some(r) => (
             r.exe_name,
@@ -2214,6 +2518,11 @@ fn try_handle_ipv4_udp_doq_block(
             Some("System DNS".to_string()),
         ),
     };
+    let reason = if decision == "KILL_SWITCH_DROP" {
+        "DoQ (UDP/853) blocked by Fail-Closed DNS Kill Switch"
+    } else {
+        "DoQ (UDP/853) blocked to enforce managed DNS proxy"
+    };
     state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
     state.emit_dns_event_rate_limited(
         pid,
@@ -2224,9 +2533,9 @@ fn try_handle_ipv4_udp_doq_block(
         dst_ip.to_string(),
         dst_port,
         None,
-        "DOT_BLOCK",
+        decision,
         rule_name,
-        Some("DoQ (UDP/853) blocked to enforce managed DNS proxy".into()),
+        Some(reason.into()),
     );
     Some(true)
 }
@@ -3033,6 +3342,7 @@ mod tests {
             dns_port: Some(19053),
             mihomo_healthy: true,
             block_dot_853: true,
+            ..RuntimeDnsState::default()
         };
         let controlled_fakeip = RuntimeDnsState {
             enhanced_mode: DnsEnhancedMode::FakeIp,
@@ -3061,6 +3371,170 @@ mod tests {
         assert!(!should_block_ipv6_dns_53(&controlled_redir, Some(&RuleAction::Direct)));
         assert!(!should_block_ipv6_dns_53(&no_port_state, Some(&builtin_action)));
         assert!(!should_block_ipv6_dns_53(&off_state, Some(&builtin_action)));
+    }
+
+    #[test]
+    fn dns_fail_closed_and_bootstrap_exemption_decisions() {
+        let bootstrap = extract_bootstrap_ips(&[
+            "223.5.5.5".into(),
+            "udp://119.29.29.29:53".into(),
+            "https://1.1.1.1/dns-query#DIRECT".into(),
+            "https://dns.google/dns-query".into(),
+            "[2400:3200::1]:53".into(),
+            "2400:3200:baba::1".into(),
+        ]);
+        assert_eq!(
+            bootstrap,
+            vec![
+                IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5)),
+                IpAddr::V4(Ipv4Addr::new(119, 29, 29, 29)),
+                IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+                IpAddr::V6("2400:3200::1".parse().unwrap()),
+                IpAddr::V6("2400:3200:baba::1".parse().unwrap()),
+            ]
+        );
+
+        let proxy_action = RuleAction::Proxy {
+            proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+        };
+
+        let unhealthy_controlled = RuntimeDnsState {
+            scope: DnsProxyScope::ControlledApps,
+            enhanced_mode: DnsEnhancedMode::RedirHost,
+            block_dot_853: true,
+            fail_closed: false,
+            dns_port: Some(19053),
+            mihomo_healthy: false,
+            bootstrap_ips: bootstrap.clone(),
+        };
+        assert_eq!(
+            decide_ipv4_dns_53(&unhealthy_controlled, Some(&proxy_action), true),
+            DnsPort53Decision::BlockKillSwitch
+        );
+        assert_eq!(
+            decide_ipv4_dns_53(&unhealthy_controlled, Some(&proxy_action), false),
+            DnsPort53Decision::PassThrough
+        );
+        assert_eq!(
+            should_block_dot_853(&unhealthy_controlled, Some(&proxy_action), true),
+            Some("KILL_SWITCH_DROP")
+        );
+        assert_eq!(
+            should_block_dot_853(&unhealthy_controlled, Some(&proxy_action), false),
+            None
+        );
+        assert_eq!(
+            should_block_ipv6_dns_53_decision(&unhealthy_controlled, Some(&proxy_action), true),
+            Some("KILL_SWITCH_DROP")
+        );
+        assert_eq!(
+            should_block_ipv6_dns_53_decision(&unhealthy_controlled, Some(&proxy_action), false),
+            None
+        );
+
+        // No-port healthy edge behaves same as unhealthy for Fail-Closed
+        let no_port_state = RuntimeDnsState {
+            mihomo_healthy: true,
+            dns_port: None,
+            ..unhealthy_controlled.clone()
+        };
+        assert_eq!(
+            decide_ipv4_dns_53(&no_port_state, Some(&proxy_action), true),
+            DnsPort53Decision::BlockKillSwitch
+        );
+
+        // SystemTransparent unmatched (svchost.exe) respects fail_closed toggle
+        let sys_fail_open = RuntimeDnsState {
+            scope: DnsProxyScope::SystemTransparent,
+            fail_closed: false,
+            ..unhealthy_controlled.clone()
+        };
+        assert_eq!(
+            decide_ipv4_dns_53(&sys_fail_open, None, false),
+            DnsPort53Decision::PassThrough
+        );
+        assert_eq!(should_block_dot_853(&sys_fail_open, None, false), None);
+        assert_eq!(
+            should_block_ipv6_dns_53_decision(&sys_fail_open, None, false),
+            None
+        );
+        assert!(!should_drop_unknown_pid_dns(
+            &sys_fail_open,
+            IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
+            53
+        ));
+        assert!(!should_drop_unknown_pid_dns(
+            &sys_fail_open,
+            IpAddr::V6("2001:4860:4860::8888".parse().unwrap()),
+            853
+        ));
+
+        let sys_fail_closed = RuntimeDnsState {
+            fail_closed: true,
+            ..sys_fail_open
+        };
+        assert_eq!(
+            decide_ipv4_dns_53(&sys_fail_closed, None, false),
+            DnsPort53Decision::BlockKillSwitch
+        );
+        assert_eq!(
+            should_block_dot_853(&sys_fail_closed, None, false),
+            Some("KILL_SWITCH_DROP")
+        );
+        assert_eq!(
+            should_block_ipv6_dns_53_decision(&sys_fail_closed, None, false),
+            Some("KILL_SWITCH_DROP")
+        );
+        assert!(should_drop_unknown_pid_dns(
+            &sys_fail_closed,
+            IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
+            53
+        ));
+        assert!(should_drop_unknown_pid_dns(
+            &sys_fail_closed,
+            IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+            53
+        ) == false);
+        assert!(should_drop_unknown_pid_dns(
+            &sys_fail_closed,
+            IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
+            853
+        ));
+        assert!(should_drop_unknown_pid_dns(
+            &sys_fail_closed,
+            IpAddr::V6("2001:4860:4860::8888".parse().unwrap()),
+            53
+        ));
+        assert!(should_drop_unknown_pid_dns(
+            &sys_fail_closed,
+            IpAddr::V6("2001:4860:4860::8888".parse().unwrap()),
+            853
+        ));
+        assert!(!should_drop_unknown_pid_dns(
+            &sys_fail_closed,
+            IpAddr::V6("2400:3200::1".parse().unwrap()),
+            53
+        ));
+        assert!(!should_drop_unknown_pid_dns(
+            &sys_fail_closed,
+            IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5)),
+            53
+        ));
+
+        let sys_fail_closed_no_dot = RuntimeDnsState {
+            block_dot_853: false,
+            ..sys_fail_closed
+        };
+        assert!(!should_drop_unknown_pid_dns(
+            &sys_fail_closed_no_dot,
+            IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
+            853
+        ));
+        assert!(should_drop_unknown_pid_dns(
+            &sys_fail_closed_no_dot,
+            IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
+            53
+        ));
     }
 
     #[test]

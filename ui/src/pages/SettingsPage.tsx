@@ -51,12 +51,13 @@ const DEFAULT_MIHOMO_DNS_CONFIG: MihomoDnsConfig = {
   scope: "off",
   enhanced_mode: "redir_host",
   block_dot_853: true,
+  fail_closed: false,
   default_nameservers: ["223.5.5.5", "119.29.29.29"],
   nameservers: [
     "https://doh.pub/dns-query",
     "https://dns.alidns.com/dns-query",
   ],
-  fallback: ["https://1.1.1.1/dns-query", "https://dns.google/dns-query"],
+  fallback: ["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"],
   fake_ip_filter: [
     "*.lan",
     "*.local",
@@ -171,7 +172,7 @@ export function SettingsPage({
     "https://doh.pub/dns-query\nhttps://dns.alidns.com/dns-query",
   );
   const [dnsFallbackInput, setDnsFallbackInput] = useState(
-    "https://1.1.1.1/dns-query\nhttps://dns.google/dns-query",
+    "https://1.1.1.1/dns-query\nhttps://8.8.8.8/dns-query",
   );
   const [dnsFakeIpFilterInput, setDnsFakeIpFilterInput] = useState(
     DEFAULT_MIHOMO_DNS_CONFIG.fake_ip_filter.join("\n"),
@@ -809,6 +810,23 @@ export function SettingsPage({
             <span>{t("settings.dnsNeedMihomoHint")}</span>
           </div>
         )}
+        {(status?.mihomo?.config.dns?.scope ?? "off") === "controlled_apps" && (
+          <div
+            className="hint-line setting-hint-warn"
+            style={{ padding: "8px 16px 0" }}
+          >
+            <AlertIcon width={14} height={14} />
+            <span>{t("settings.dnsControlledScopeWarn")}</span>
+          </div>
+        )}
+        {(status?.mihomo?.config.dns?.scope ?? "off") !== "off" &&
+          geoAssets.length > 0 &&
+          !geoAssets.some((a) => a.name === "geosite.dat" && a.exists) && (
+            <div className="hint-line" style={{ padding: "8px 16px 0" }}>
+              <InfoIcon width={14} height={14} />
+              <span>{t("settings.dnsMissingGeositeHint")}</span>
+            </div>
+          )}
         {dnsActionNotice && (
           <div
             className="hint-line"
@@ -879,6 +897,24 @@ export function SettingsPage({
             />
           }
         />
+        {(status?.mihomo?.config.dns?.scope ?? "off") === "system_transparent" && (
+          <SettingRow
+            icon={<ShieldIcon />}
+            iconTone={
+              (status?.mihomo?.config.dns?.fail_closed ?? false) ? "warn" : "neutral"
+            }
+            title={t("settings.dnsFailClosedTitle")}
+            description={t("settings.dnsFailClosedDesc")}
+            control={
+              <ToggleSwitch
+                checked={Boolean(status?.mihomo?.config.dns?.fail_closed ?? false)}
+                disabled={serviceOffline || !status || mihomoPending}
+                onChange={(next) => void saveDnsConfigPatch({ fail_closed: next })}
+                ariaLabel={t("settings.dnsFailClosedAria")}
+              />
+            }
+          />
+        )}
         <SettingRow
           icon={<RefreshIcon />}
           iconTone="neutral"
@@ -981,6 +1017,10 @@ export function SettingsPage({
               >
                 {t("settings.dnsSaveUpstreamsBtn")}
               </Button>
+            </div>
+            <div className="hint-line" style={{ marginTop: 8 }}>
+              <InfoIcon width={14} height={14} />
+              <span>{t("settings.dnsDohNote")}</span>
             </div>
           </div>
         )}

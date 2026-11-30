@@ -1,5 +1,6 @@
 use crate::interceptor::{
-    EventSink, InterceptorCounters, RuntimeDnsState, SharedInterceptorState, WinDivertInterceptor,
+    extract_bootstrap_ips, EventSink, InterceptorCounters, RuntimeDnsState,
+    SharedInterceptorState, WinDivertInterceptor,
 };
 use crate::mihomo::{
     is_loopback_host_str, is_valid_rule_target_input, MihomoManager, RuleTargetBinding,
@@ -478,8 +479,10 @@ impl AntlaneEngine {
             },
             enhanced_mode: mcfg.dns.enhanced_mode,
             block_dot_853: mcfg.dns.block_dot_853,
+            fail_closed: mcfg.dns.fail_closed,
             dns_port,
             mihomo_healthy,
+            bootstrap_ips: extract_bootstrap_ips(&mcfg.dns.default_nameservers),
         };
     }
 
@@ -1310,9 +1313,9 @@ impl AntlaneEngine {
             }
         }
         let prev_cfg = self.mihomo.config();
-        let dns_transitioned = prev_cfg.enabled != config.enabled
-            || prev_cfg.dns.scope != config.dns.scope
-            || prev_cfg.dns.enhanced_mode != config.dns.enhanced_mode;
+        let dns_yaml_changed = prev_cfg.enabled != config.enabled
+            || crate::mihomo::dns_affects_runtime_yaml(&prev_cfg.dns, &config.dns);
+        let dns_changed = prev_cfg.dns != config.dns;
         let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
         if config.custom_binary_path.is_some() && caller_elevated {
             let staged = self.mihomo.staged_custom_binary_path();
@@ -1326,10 +1329,12 @@ impl AntlaneEngine {
             .save_config(config, block_ipv6, caller_elevated)
             .await;
         self.sync_mihomo_runtime_to_state().await;
-        if res.is_ok() && dns_transitioned {
+        if res.is_ok() && (dns_yaml_changed || dns_changed) {
             self.state.clear_caches();
-            if let Err(e) = flush_windows_dns_cache() {
-                warn!("Auto DNS cache flush failed after DNS transition: {}", e);
+            if dns_yaml_changed {
+                if let Err(e) = flush_windows_dns_cache() {
+                    warn!("Auto DNS cache flush failed after DNS update: {}", e);
+                }
             }
         }
         res
@@ -1466,9 +1471,17 @@ impl AntlaneEngine {
     }
 
     pub async fn set_mihomo_mode(&self, mode: MihomoMode) -> Result<()> {
+        let prev_cfg = self.mihomo.config();
+        let dns_active = prev_cfg.enabled && prev_cfg.dns.scope != DnsProxyScope::Off;
         let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
         let res = self.mihomo.set_mode(mode, block_ipv6).await;
         self.sync_mihomo_runtime_to_state().await;
+        if res.is_ok() && dns_active && prev_cfg.mode != mode {
+            self.state.clear_caches();
+            if let Err(e) = flush_windows_dns_cache() {
+                warn!("Auto DNS cache flush failed after mihomo mode switch: {}", e);
+            }
+        }
         res
     }
 

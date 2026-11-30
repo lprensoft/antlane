@@ -100,7 +100,7 @@ pub fn default_dns_nameservers() -> Vec<String> {
 pub fn default_dns_fallback() -> Vec<String> {
     vec![
         "https://1.1.1.1/dns-query".to_string(),
-        "https://dns.google/dns-query".to_string(),
+        "https://8.8.8.8/dns-query".to_string(),
     ]
 }
 
@@ -137,6 +137,8 @@ pub struct MihomoDnsConfig {
     pub enhanced_mode: DnsEnhancedMode,
     #[serde(default = "default_true")]
     pub block_dot_853: bool,
+    #[serde(default)]
+    pub fail_closed: bool,
     #[serde(default = "default_dns_default_nameservers")]
     pub default_nameservers: Vec<String>,
     #[serde(default = "default_dns_nameservers")]
@@ -153,6 +155,7 @@ impl Default for MihomoDnsConfig {
             scope: DnsProxyScope::Off,
             enhanced_mode: DnsEnhancedMode::RedirHost,
             block_dot_853: true,
+            fail_closed: false,
             default_nameservers: default_dns_default_nameservers(),
             nameservers: default_dns_nameservers(),
             fallback: default_dns_fallback(),
@@ -417,5 +420,21 @@ mod tests {
             None
         );
         assert_eq!(parse_custom_proxy_mihomo_name("ProxyGroup"), None);
+    }
+
+    #[test]
+    fn mihomo_dns_config_defaults_legacy_fail_closed_and_round_trips() {
+        let legacy: MihomoDnsConfig = serde_json::from_str("{}").unwrap();
+        assert!(!legacy.fail_closed);
+        assert_eq!(
+            legacy.fallback,
+            vec!["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"]
+        );
+
+        let mut cfg = MihomoDnsConfig::default();
+        cfg.fail_closed = true;
+        let json = serde_json::to_string(&cfg).unwrap();
+        let parsed: MihomoDnsConfig = serde_json::from_str(&json).unwrap();
+        assert!(parsed.fail_closed);
     }
 }
