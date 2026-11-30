@@ -2,10 +2,10 @@ use crate::engine::{harden_program_data_dir, harden_program_data_path};
 use crate::mihomo_profiles::{
     delete_profile_yaml_by_id, fetch_remote_subscription, format_reqwest_error_sanitized,
     is_forbidden_metadata_or_unspecified, is_loopback_host, load_or_migrate_registry, now_unix_ms,
-    profiles_dir, read_profile_yaml_by_id, redact_profile_for_ipc, redact_url_for_display,
-    redact_url_for_log, registry_path, sanitize_error_message_urls, sanitize_profile_name,
-    save_registry, validate_http_url, validate_user_agent, write_profile_yaml,
-    MihomoProfileRegistry, MAX_PROFILES,
+    profile_file_path, profiles_dir, read_profile_yaml_by_id, redact_profile_for_ipc,
+    redact_url_for_display, redact_url_for_log, registry_path, sanitize_error_message_urls,
+    sanitize_profile_name, save_registry, validate_http_url, validate_user_agent,
+    write_profile_yaml, MihomoProfileRegistry, MAX_PROFILES,
 };
 use antlane_common::{
     custom_proxy_mihomo_name, default_dns_default_nameservers, default_dns_fake_ip_filter,
@@ -23,7 +23,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
@@ -54,6 +54,7 @@ const MAX_CONTROLLER_RULES_COUNT: usize = 100_000;
 pub const MAX_LOCAL_YAML_BYTES: usize = 6 * 1024 * 1024;
 const MAX_GEO_ASSET_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_TELEMETRY_LINE_BYTES: usize = 16 * 1024;
+const DNS_AUTO_GROUP_RECHECK_INTERVAL: Duration = Duration::from_secs(30);
 
 const GEO_ASSET_SOURCES: &[(&str, &str)] = &[
     (
@@ -449,6 +450,8 @@ pub struct BuiltRuntimeYaml {
     pub yaml: String,
     pub stale_rule_ids: Vec<Uuid>,
     pub target_ports: HashMap<String, u16>,
+    pub(crate) dns_strategy: Option<DnsOutboundStrategy>,
+    pub(crate) has_auto_selector_groups: bool,
 }
 
 pub fn extract_yaml_bindable_nodes(yaml: &str) -> Vec<String> {
@@ -886,6 +889,38 @@ fn build_runtime_yaml_with_all_opts(
     custom_proxies: &[ProxyServerConfig],
     has_geosite_db: bool,
 ) -> Result<BuiltRuntimeYaml> {
+    let empty_selections = LiveProxySelections::default();
+    build_runtime_yaml_with_selections(
+        profile_yaml,
+        cfg,
+        block_ipv6_on_proxy,
+        internal_socks_port,
+        internal_socks_pass,
+        controller_port,
+        controller_secret,
+        internal_dns_port,
+        rule_bindings,
+        custom_proxies,
+        &empty_selections,
+        has_geosite_db,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_runtime_yaml_with_selections(
+    profile_yaml: Option<&str>,
+    cfg: &MihomoConfig,
+    block_ipv6_on_proxy: bool,
+    internal_socks_port: u16,
+    internal_socks_pass: &str,
+    controller_port: u16,
+    controller_secret: &str,
+    internal_dns_port: Option<u16>,
+    rule_bindings: &[RuleTargetBinding],
+    custom_proxies: &[ProxyServerConfig],
+    live_selections: &LiveProxySelections,
+    has_geosite_db: bool,
+) -> Result<BuiltRuntimeYaml> {
     let mut used_ports: HashSet<u16> = HashSet::from([internal_socks_port, controller_port]);
     if let Some(dp) = internal_dns_port {
         used_ports.insert(dp);
@@ -918,6 +953,7 @@ fn build_runtime_yaml_with_all_opts(
         has_geosite_db,
         rule_bindings,
         custom_proxies,
+        live_selections,
         &HashMap::new(),
         &mut used_ports,
         |used| {
@@ -942,6 +978,7 @@ fn build_runtime_yaml_with_os_ports(
     internal_dns_port: Option<u16>,
     rule_bindings: &[RuleTargetBinding],
     custom_proxies: &[ProxyServerConfig],
+    live_selections: &LiveProxySelections,
     existing_target_ports: &HashMap<String, u16>,
     has_geosite_db: bool,
 ) -> Result<BuiltRuntimeYaml> {
@@ -977,6 +1014,7 @@ fn build_runtime_yaml_with_os_ports(
         has_geosite_db,
         rule_bindings,
         custom_proxies,
+        live_selections,
         existing_target_ports,
         &mut used_ports,
         allocate_loopback_tcp_udp_port,
@@ -1161,7 +1199,7 @@ fn non_empty_or(items: &[String], fallback_fn: fn() -> Vec<String>) -> Vec<Strin
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum DnsOutboundStrategy {
+pub(crate) enum DnsOutboundStrategy {
     /// Direct mode or no usable proxy outbounds exist (e.g., skeleton YAML with no custom proxies).
     DirectOnly,
     /// Subscription rules or Global mode route non-#DIRECT DNS via proxy (`respect-rules: true`).
@@ -1208,40 +1246,101 @@ fn ensure_dns_outbound_tag(raw: &str, tag: &str) -> String {
     }
 }
 
-fn is_effective_proxy_outbound(root: &Mapping, name: &str) -> bool {
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct LiveProxySelections {
+    selected: HashMap<String, String>,
+    members: HashMap<String, HashSet<String>>,
+}
+
+impl LiveProxySelections {
+    #[cfg(test)]
+    fn from_selected(selected: HashMap<String, String>) -> Self {
+        Self {
+            selected,
+            members: HashMap::new(),
+        }
+    }
+}
+
+fn is_builtin_non_proxy(name: &str) -> bool {
+    let upper = name.trim().to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "DIRECT" | "REJECT" | "REJECT-DROP" | "PASS" | "COMPATIBLE"
+    )
+}
+
+fn is_named_static_proxy(root: &Mapping, name: &str) -> bool {
+    let Some(Value::Sequence(proxies)) = mapping_get_ci(root, "proxies") else {
+        return false;
+    };
+    proxies.iter().any(|item| {
+        item.as_mapping()
+            .and_then(|m| mapping_get_ci(m, "name"))
+            .and_then(|v| v.as_str())
+            == Some(name)
+    })
+}
+
+fn is_named_static_group(root: &Mapping, name: &str) -> bool {
+    let Some(Value::Sequence(groups)) = mapping_get_ci(root, "proxy-groups") else {
+        return false;
+    };
+    groups.iter().any(|item| {
+        item.as_mapping()
+            .and_then(|m| mapping_get_ci(m, "name"))
+            .and_then(|v| v.as_str())
+            == Some(name)
+    })
+}
+
+fn group_type_reports_live_selection(group_type: &str) -> bool {
+    let lower = group_type.trim().to_ascii_lowercase();
+    matches!(lower.as_str(), "select" | "url-test" | "fallback")
+}
+
+fn group_type_is_auto_selector(group_type: &str) -> bool {
+    let lower = group_type.trim().to_ascii_lowercase();
+    matches!(lower.as_str(), "url-test" | "fallback")
+}
+
+fn root_has_auto_selector_groups(root: &Mapping) -> bool {
+    let Some(Value::Sequence(groups)) = mapping_get_ci(root, "proxy-groups") else {
+        return false;
+    };
+    groups.iter().any(|item| {
+        item.as_mapping()
+            .and_then(|m| mapping_get_ci(m, "type"))
+            .and_then(|v| v.as_str())
+            .is_some_and(group_type_is_auto_selector)
+    })
+}
+
+fn is_effective_proxy_outbound(
+    root: &Mapping,
+    name: &str,
+    live: &LiveProxySelections,
+) -> bool {
     let mut visited = HashSet::new();
-    is_effective_proxy_outbound_inner(root, name, &mut visited)
+    is_effective_proxy_outbound_inner(root, name, live, &mut visited)
 }
 
 fn is_effective_proxy_outbound_inner(
     root: &Mapping,
     name: &str,
+    live: &LiveProxySelections,
     visited: &mut HashSet<String>,
 ) -> bool {
     let trimmed = name.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    let upper = trimmed.to_ascii_uppercase();
-    if matches!(
-        upper.as_str(),
-        "DIRECT" | "REJECT" | "REJECT-DROP" | "PASS" | "COMPATIBLE"
-    ) {
+    if trimmed.is_empty() || is_builtin_non_proxy(trimmed) {
         return false;
     }
     if !visited.insert(trimmed.to_ascii_lowercase()) {
         return false;
     }
 
-    if let Some(Value::Sequence(proxies)) = mapping_get_ci(root, "proxies") {
-        if proxies.iter().any(|item| {
-            item.as_mapping()
-                .and_then(|m| mapping_get_ci(m, "name"))
-                .and_then(|v| v.as_str())
-                == Some(trimmed)
-        }) {
-            return true;
-        }
+    if is_named_static_proxy(root, trimmed) {
+        return true;
     }
 
     if let Some(Value::Sequence(groups)) = mapping_get_ci(root, "proxy-groups") {
@@ -1250,15 +1349,79 @@ fn is_effective_proxy_outbound_inner(
             let gname = mapping_get_ci(m, "name").and_then(|v| v.as_str())?;
             (gname == trimmed).then_some(m)
         }) {
-            if let Some(Value::Sequence(members)) = mapping_get_ci(group_map, "proxies") {
-                if let Some(first_member) = members.iter().find_map(|v| v.as_str()) {
-                    return is_effective_proxy_outbound_inner(root, first_member, visited);
+            let uses_live_selection = mapping_get_ci(group_map, "type")
+                .and_then(|v| v.as_str())
+                .is_some_and(group_type_reports_live_selection);
+            let members = mapping_get_ci(group_map, "proxies").and_then(|v| v.as_sequence());
+            let has_use_providers = mapping_get_ci(group_map, "use")
+                .and_then(|v| v.as_sequence())
+                .is_some_and(|uses| !uses.is_empty());
+            let include_all = mapping_get_ci(group_map, "include-all")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let include_all_proxies = include_all
+                || mapping_get_ci(group_map, "include-all-proxies")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+            let include_all_providers = include_all
+                || mapping_get_ci(group_map, "include-all-providers")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+            let has_dynamic_proxies = include_all_proxies
+                && mapping_get_ci(root, "proxies")
+                    .and_then(|v| v.as_sequence())
+                    .is_some_and(|seq| !seq.is_empty());
+            let has_dynamic_providers = has_use_providers
+                || (include_all_providers
+                    && mapping_get_ci(root, "proxy-providers")
+                        .and_then(|v| v.as_mapping())
+                        .is_some_and(|map| !map.is_empty()));
+
+            if uses_live_selection {
+                if let Some(selected) = live
+                    .selected
+                    .get(trimmed)
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                {
+                    let in_live_members = live
+                        .members
+                        .get(trimmed)
+                        .is_some_and(|set| set.contains(selected));
+                    let in_static_members = members.is_some_and(|seq| {
+                        seq.iter()
+                            .any(|v| v.as_str().map(str::trim) == Some(selected))
+                    });
+                    let in_included_proxies =
+                        include_all_proxies && is_named_static_proxy(root, selected);
+
+                    if in_live_members
+                        || in_static_members
+                        || in_included_proxies
+                        || has_dynamic_providers
+                    {
+                        if is_builtin_non_proxy(selected) {
+                            return false;
+                        }
+                        if is_named_static_proxy(root, selected)
+                            || is_named_static_group(root, selected)
+                        {
+                            return is_effective_proxy_outbound_inner(
+                                root, selected, live, visited,
+                            );
+                        }
+                        return true;
+                    }
                 }
             }
-            if let Some(Value::Sequence(uses)) = mapping_get_ci(group_map, "use") {
-                if !uses.is_empty() {
-                    return true;
+
+            if let Some(seq) = members {
+                if let Some(first_member) = seq.iter().find_map(|v| v.as_str()) {
+                    return is_effective_proxy_outbound_inner(root, first_member, live, visited);
                 }
+            }
+            if has_dynamic_proxies || has_dynamic_providers {
+                return true;
             }
             return false;
         }
@@ -1272,6 +1435,7 @@ fn determine_dns_outbound_strategy(
     cfg: &MihomoConfig,
     rule_bindings: &[RuleTargetBinding],
     custom_proxies: &[ProxyServerConfig],
+    live: &LiveProxySelections,
 ) -> DnsOutboundStrategy {
     if cfg.mode == MihomoMode::Direct {
         return DnsOutboundStrategy::DirectOnly;
@@ -1303,7 +1467,7 @@ fn determine_dns_outbound_strategy(
             let mut parts = rule_str.split(',').map(str::trim);
             if parts.next().is_some_and(|k| k.eq_ignore_ascii_case("MATCH")) {
                 if let Some(target) = parts.next() {
-                    if is_effective_proxy_outbound(root, target) {
+                    if is_effective_proxy_outbound(root, target, live) {
                         return DnsOutboundStrategy::PinnedProxy(target.to_string());
                     }
                 }
@@ -1314,7 +1478,7 @@ fn determine_dns_outbound_strategy(
     // Priority B: First per-app rule binding pointing to an effective proxy outbound.
     for binding in rule_bindings {
         let target = binding.target.trim();
-        if is_effective_proxy_outbound(root, target) {
+        if is_effective_proxy_outbound(root, target, live) {
             return DnsOutboundStrategy::PinnedProxy(target.to_string());
         }
     }
@@ -1331,7 +1495,7 @@ fn determine_dns_outbound_strategy(
                 continue;
             }
             if let Some(target) = extract_custom_rule_target(trimmed) {
-                if is_effective_proxy_outbound(root, target) {
+                if is_effective_proxy_outbound(root, target, live) {
                     return DnsOutboundStrategy::PinnedProxy(target.to_string());
                 }
             }
@@ -1354,7 +1518,7 @@ fn determine_dns_outbound_strategy(
                 .and_then(|m| mapping_get_ci(m, "name"))
                 .and_then(|v| v.as_str())
             {
-                if is_effective_proxy_outbound(root, name) {
+                if is_effective_proxy_outbound(root, name, live) {
                     return DnsOutboundStrategy::PinnedProxy(name.trim().to_string());
                 }
             }
@@ -1632,15 +1796,23 @@ fn build_runtime_yaml_inner(
     has_geosite_db: bool,
     rule_bindings: &[RuleTargetBinding],
     custom_proxies: &[ProxyServerConfig],
+    live_selections: &LiveProxySelections,
     existing_target_ports: &HashMap<String, u16>,
     used_ports: &mut HashSet<u16>,
     mut alloc_port: impl FnMut(&HashSet<u16>) -> Result<u16>,
 ) -> Result<BuiltRuntimeYaml> {
     inject_custom_proxies(root, custom_proxies);
 
-    if let Some(dns_port) = internal_dns_port.filter(|_| cfg.dns.scope != DnsProxyScope::Off) {
-        let strategy =
-            determine_dns_outbound_strategy(root, cfg, rule_bindings, custom_proxies);
+    let dns_strategy = if let Some(dns_port) =
+        internal_dns_port.filter(|_| cfg.dns.scope != DnsProxyScope::Off)
+    {
+        let strategy = determine_dns_outbound_strategy(
+            root,
+            cfg,
+            rule_bindings,
+            custom_proxies,
+            live_selections,
+        );
         let hardened = build_hardened_dns_mapping(
             cfg,
             block_ipv6_on_proxy,
@@ -1649,7 +1821,10 @@ fn build_runtime_yaml_inner(
             &strategy,
         );
         root.insert(Value::String("dns".into()), Value::Mapping(hardened));
-    }
+        Some(strategy)
+    } else {
+        None
+    };
 
     let mut listeners: Vec<Value> = vec![build_authenticated_socks_listener(
         "antlane-internal-socks",
@@ -1717,12 +1892,15 @@ fn build_runtime_yaml_inner(
     prepend_rules(root, prepended_rules);
     root.insert(Value::String("listeners".into()), Value::Sequence(listeners));
 
+    let has_auto_selector_groups = root_has_auto_selector_groups(root);
     let yaml = serde_yaml::to_string(&Value::Mapping(root.clone()))
         .map_err(|e| anyhow!("序列化运行时 YAML 失败: {e}"))?;
     Ok(BuiltRuntimeYaml {
         yaml,
         stale_rule_ids,
         target_ports,
+        dns_strategy,
+        has_auto_selector_groups,
     })
 }
 
@@ -1860,6 +2038,47 @@ async fn controller_http_request_with_timeout(
     .await
 }
 
+#[cfg(test)]
+type MockControllerHandler = Arc<dyn Fn(tokio::io::DuplexStream) + Send + Sync>;
+
+#[cfg(test)]
+fn mock_controller_registry() -> &'static Mutex<HashMap<u16, MockControllerHandler>> {
+    static REGISTRY: std::sync::OnceLock<Mutex<HashMap<u16, MockControllerHandler>>> =
+        std::sync::OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(test)]
+struct MockControllerServerGuard {
+    port: u16,
+}
+
+#[cfg(test)]
+impl MockControllerServerGuard {
+    fn spawn<F>(handler: F) -> Self
+    where
+        F: Fn(tokio::io::DuplexStream) + Send + Sync + 'static,
+    {
+        static NEXT_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(61000);
+        let port = NEXT_PORT.fetch_add(1, Ordering::Relaxed);
+        mock_controller_registry()
+            .lock()
+            .unwrap()
+            .insert(port, Arc::new(handler));
+        Self { port }
+    }
+}
+
+#[cfg(test)]
+impl Drop for MockControllerServerGuard {
+    fn drop(&mut self) {
+        mock_controller_registry()
+            .lock()
+            .unwrap()
+            .remove(&self.port);
+    }
+}
+
 async fn controller_http_request_with_limits(
     port: u16,
     secret: &str,
@@ -1869,6 +2088,31 @@ async fn controller_http_request_with_limits(
     read_timeout: Duration,
     max_resp_bytes: usize,
 ) -> Result<(u16, Vec<u8>)> {
+    #[cfg(test)]
+    let mock_handler = {
+        mock_controller_registry()
+            .lock()
+            .unwrap()
+            .get(&port)
+            .cloned()
+    };
+    #[cfg(test)]
+    if let Some(handler) = mock_handler {
+        let (mut client, server) = tokio::io::duplex(65536);
+        handler(server);
+        return controller_http_request_on_stream_with_limits(
+            &mut client,
+            port,
+            secret,
+            method,
+            path,
+            json_body,
+            read_timeout,
+            max_resp_bytes,
+        )
+        .await;
+    }
+
     let addr = format!("127.0.0.1:{port}");
     let mut stream = tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(&addr))
         .await
@@ -1911,6 +2155,52 @@ async fn controller_http_request_on_stream<S: AsyncRead + AsyncWrite + Unpin>(
     .await
 }
 
+#[derive(Debug)]
+struct ControllerResponseTooLargeError {
+    max_resp_bytes: usize,
+}
+
+impl std::fmt::Display for ControllerResponseTooLargeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.max_resp_bytes >= 1024 * 1024 {
+            write!(
+                f,
+                "mihomo 控制接口响应体积超过 {} MiB 安全上限",
+                self.max_resp_bytes / (1024 * 1024)
+            )
+        } else {
+            write!(
+                f,
+                "mihomo 控制接口响应体积超过 {} 字节安全上限",
+                self.max_resp_bytes
+            )
+        }
+    }
+}
+
+impl std::error::Error for ControllerResponseTooLargeError {}
+
+fn is_controller_response_too_large(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|cause| cause.is::<ControllerResponseTooLargeError>())
+}
+
+#[derive(Debug)]
+struct ControllerResponseTimeoutError;
+
+impl std::fmt::Display for ControllerResponseTimeoutError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("读取 mihomo 控制接口响应超时")
+    }
+}
+
+impl std::error::Error for ControllerResponseTimeoutError {}
+
+fn is_controller_response_timeout(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|cause| cause.is::<ControllerResponseTimeoutError>())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn controller_http_request_on_stream_with_limits<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
@@ -1942,16 +2232,11 @@ async fn controller_http_request_on_stream_with_limits<S: AsyncRead + AsyncWrite
     let mut limited = stream.take((max_resp_bytes as u64) + 1);
     tokio::time::timeout(read_timeout, limited.read_to_end(&mut raw))
         .await
-        .map_err(|_| anyhow!("读取 mihomo 控制接口响应超时"))??;
+        .map_err(|_| anyhow::Error::new(ControllerResponseTimeoutError))??;
     if raw.len() > max_resp_bytes {
-        if max_resp_bytes >= 1024 * 1024 {
-            bail!(
-                "mihomo 控制接口响应体积超过 {} MiB 安全上限",
-                max_resp_bytes / (1024 * 1024)
-            );
-        } else {
-            bail!("mihomo 控制接口响应体积超过 {max_resp_bytes} 字节安全上限");
-        }
+        return Err(anyhow::Error::new(ControllerResponseTooLargeError {
+            max_resp_bytes,
+        }));
     }
 
     let Some(header_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
@@ -2408,6 +2693,314 @@ fn parse_proxies_response(
     })
 }
 
+fn extract_live_proxy_selections(snap: &MihomoProxiesSnapshot) -> LiveProxySelections {
+    let mut selected = HashMap::with_capacity(snap.groups.len());
+    let mut members = HashMap::with_capacity(snap.groups.len());
+    for g in &snap.groups {
+        let now = g.now.trim();
+        if !now.is_empty() {
+            selected.insert(g.name.clone(), now.to_string());
+        }
+        let all_set: HashSet<String> = g
+            .all
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        if !all_set.is_empty() {
+            members.insert(g.name.clone(), all_set);
+        }
+    }
+    LiveProxySelections { selected, members }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct SingleProxyGroupLiveState {
+    now: Option<String>,
+    all: HashSet<String>,
+}
+
+async fn fetch_controller_proxy_group_state(
+    port: u16,
+    secret: &str,
+    group: &str,
+) -> Result<Option<SingleProxyGroupLiveState>> {
+    let path = format!("/proxies/{}", percent_encode_component(group));
+    let (status, body) = controller_http_request(port, secret, "GET", &path, None).await?;
+    parse_single_proxy_group_response(status, &body)
+}
+
+fn parse_single_proxy_group_response(
+    status: u16,
+    body: &[u8],
+) -> Result<Option<SingleProxyGroupLiveState>> {
+    if status == 404 {
+        return Ok(None);
+    }
+    if !(200..300).contains(&status) {
+        bail!(
+            "读取 mihomo 策略组状态失败 (HTTP {}): {}",
+            status,
+            String::from_utf8_lossy(body).trim()
+        );
+    }
+    let root: serde_json::Value =
+        serde_json::from_slice(body).context("解析 mihomo /proxies/{name} JSON 失败")?;
+    let obj = root
+        .as_object()
+        .ok_or_else(|| anyhow!("mihomo /proxies/{{name}} 响应不是 JSON 对象"))?;
+    let now = obj
+        .get("now")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let all = obj
+        .get("all")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                .map(str::to_string)
+                .collect::<HashSet<String>>()
+        })
+        .unwrap_or_default();
+    Ok(Some(SingleProxyGroupLiveState { now, all }))
+}
+
+async fn resolve_target_live_selections(
+    port: u16,
+    secret: &str,
+    root: &Mapping,
+    target: &str,
+    live: &mut LiveProxySelections,
+    queried: &mut HashSet<String>,
+) -> Result<()> {
+    let mut visited = HashSet::new();
+    let mut current = target.trim().to_string();
+    loop {
+        if current.is_empty() || is_builtin_non_proxy(&current) {
+            return Ok(());
+        }
+        if !visited.insert(current.to_ascii_lowercase()) {
+            return Ok(());
+        }
+        if is_named_static_proxy(root, &current) {
+            return Ok(());
+        }
+        let Some(group_map) = mapping_get_ci(root, "proxy-groups")
+            .and_then(|v| v.as_sequence())
+            .and_then(|groups| {
+                groups.iter().find_map(|item| {
+                    let m = item.as_mapping()?;
+                    let gname = mapping_get_ci(m, "name").and_then(|v| v.as_str())?;
+                    (gname == current).then_some(m)
+                })
+            })
+        else {
+            return Ok(());
+        };
+
+        let uses_live_selection = mapping_get_ci(group_map, "type")
+            .and_then(|v| v.as_str())
+            .is_some_and(group_type_reports_live_selection);
+        let members = mapping_get_ci(group_map, "proxies").and_then(|v| v.as_sequence());
+        let has_use_providers = mapping_get_ci(group_map, "use")
+            .and_then(|v| v.as_sequence())
+            .is_some_and(|uses| !uses.is_empty());
+        let include_all = mapping_get_ci(group_map, "include-all")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let include_all_proxies = include_all
+            || mapping_get_ci(group_map, "include-all-proxies")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+        let include_all_providers = include_all
+            || mapping_get_ci(group_map, "include-all-providers")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+        let has_dynamic_providers = has_use_providers
+            || (include_all_providers
+                && mapping_get_ci(root, "proxy-providers")
+                    .and_then(|v| v.as_mapping())
+                    .is_some_and(|map| !map.is_empty()));
+
+        if uses_live_selection {
+            if queried.insert(current.clone()) {
+                if let Some(state) =
+                    fetch_controller_proxy_group_state(port, secret, &current).await?
+                {
+                    if let Some(now) = state.now {
+                        live.selected.insert(current.clone(), now);
+                    }
+                    if !state.all.is_empty() {
+                        live.members.insert(current.clone(), state.all);
+                    }
+                }
+            }
+            if let Some(selected) = live
+                .selected
+                .get(&current)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                let in_live_members = live
+                    .members
+                    .get(&current)
+                    .is_some_and(|set| set.contains(&selected));
+                let in_static_members = members.is_some_and(|seq| {
+                    seq.iter()
+                        .any(|v| v.as_str().map(str::trim) == Some(selected.as_str()))
+                });
+                let in_included_proxies =
+                    include_all_proxies && is_named_static_proxy(root, &selected);
+
+                if in_live_members
+                    || in_static_members
+                    || in_included_proxies
+                    || has_dynamic_providers
+                {
+                    if is_named_static_group(root, &selected) {
+                        current = selected;
+                        continue;
+                    }
+                    return Ok(());
+                }
+            }
+        }
+
+        if let Some(first_member) = members.and_then(|seq| seq.iter().find_map(|v| v.as_str())) {
+            current = first_member.trim().to_string();
+            continue;
+        }
+        return Ok(());
+    }
+}
+
+async fn fetch_live_proxy_selections_by_groups(
+    port: u16,
+    secret: &str,
+    root: &Mapping,
+    cfg: &MihomoConfig,
+    rule_bindings: &[RuleTargetBinding],
+    custom_proxies: &[ProxyServerConfig],
+) -> Result<(LiveProxySelections, usize)> {
+    if cfg.mode != MihomoMode::Rule {
+        return Ok((LiveProxySelections::default(), 0));
+    }
+
+    let mut live = LiveProxySelections::default();
+    let mut queried = HashSet::new();
+
+    // Priority A: MATCH,<target>
+    if let Some(Value::Sequence(rules)) = mapping_get_ci(root, "rules") {
+        for item in rules {
+            let Some(rule_str) = item.as_str() else {
+                continue;
+            };
+            let mut parts = rule_str.split(',').map(str::trim);
+            if parts.next().is_some_and(|k| k.eq_ignore_ascii_case("MATCH")) {
+                if let Some(target) = parts.next() {
+                    resolve_target_live_selections(
+                        port,
+                        secret,
+                        root,
+                        target,
+                        &mut live,
+                        &mut queried,
+                    )
+                    .await?;
+                    if is_effective_proxy_outbound(root, target, &live) {
+                        return Ok((live, queried.len()));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut checked_targets = HashSet::new();
+
+    // Priority B: Per-app rule bindings
+    for binding in rule_bindings {
+        let target = binding.target.trim();
+        if checked_targets.insert(target.to_string()) {
+            resolve_target_live_selections(port, secret, root, target, &mut live, &mut queried)
+                .await?;
+            if is_effective_proxy_outbound(root, target, &live) {
+                return Ok((live, queried.len()));
+            }
+        }
+    }
+
+    // Priority C: Non-IN-NAME subscription rules
+    if let Some(Value::Sequence(rules)) = mapping_get_ci(root, "rules") {
+        for item in rules {
+            let Some(rule_str) = item.as_str() else {
+                continue;
+            };
+            let trimmed = rule_str.trim();
+            if trimmed.to_ascii_uppercase().starts_with("IN-NAME,") {
+                continue;
+            }
+            if let Some(target) = extract_custom_rule_target(trimmed) {
+                let target = target.trim();
+                if checked_targets.insert(target.to_string()) {
+                    resolve_target_live_selections(
+                        port,
+                        secret,
+                        root,
+                        target,
+                        &mut live,
+                        &mut queried,
+                    )
+                    .await?;
+                    if is_effective_proxy_outbound(root, target, &live) {
+                        return Ok((live, queried.len()));
+                    }
+                }
+            }
+        }
+    }
+
+    // Priority D: First dedicated custom proxy server
+    if let Some(first_custom) = custom_proxies.first() {
+        let name = custom_proxy_mihomo_name(first_custom.id);
+        if is_available_rule_target(root, &name) {
+            return Ok((live, queried.len()));
+        }
+    }
+
+    // Priority E: Proxy groups in declaration order
+    if let Some(Value::Sequence(groups)) = mapping_get_ci(root, "proxy-groups") {
+        for item in groups {
+            if let Some(name) = item
+                .as_mapping()
+                .and_then(|m| mapping_get_ci(m, "name"))
+                .and_then(|v| v.as_str())
+            {
+                let target = name.trim();
+                if checked_targets.insert(target.to_string()) {
+                    resolve_target_live_selections(
+                        port,
+                        secret,
+                        root,
+                        target,
+                        &mut live,
+                        &mut queried,
+                    )
+                    .await?;
+                    if is_effective_proxy_outbound(root, target, &live) {
+                        return Ok((live, queried.len()));
+                    }
+                }
+            }
+        }
+    }
+
+    Ok((live, queried.len()))
+}
+
 pub async fn select_controller_proxy(
     port: u16,
     secret: &str,
@@ -2510,6 +3103,7 @@ fn parse_group_delay_response(status: u16, body: &[u8]) -> Result<HashMap<String
     Ok(map)
 }
 
+#[derive(Clone, Copy)]
 struct RuntimeEndpointParams<'a> {
     internal_socks_port: u16,
     internal_socks_pass: &'a str,
@@ -2692,6 +3286,14 @@ fn read_tail_lines(path: &Path, tail_bytes: u64, max_lines: usize) -> Option<Vec
     Some(out)
 }
 
+struct GeneratedRuntimeYaml {
+    path: PathBuf,
+    target_ports: HashMap<String, u16>,
+    dns_strategy: Option<DnsOutboundStrategy>,
+    has_auto_selector_groups: bool,
+    stale_rule_ids: Vec<Uuid>,
+}
+
 pub struct MihomoManager {
     config_file_path: PathBuf,
     home_dir: PathBuf,
@@ -2718,6 +3320,12 @@ pub struct MihomoManager {
     rule_bindings: RwLock<Vec<RuleTargetBinding>>,
     stale_rule_bindings: RwLock<Vec<Uuid>>,
     custom_proxies: RwLock<Vec<ProxyServerConfig>>,
+    group_selections: RwLock<LiveProxySelections>,
+    last_dns_strategy: RwLock<Option<DnsOutboundStrategy>>,
+    dns_alignment_pending: AtomicBool,
+    prefer_per_group_dns_query: AtomicBool,
+    has_auto_selector_groups: AtomicBool,
+    last_dns_auto_recheck_at: Mutex<Option<Instant>>,
 }
 
 fn validate_geo_redirect_url(url: &reqwest::Url) -> std::result::Result<(), &'static str> {
@@ -2838,6 +3446,12 @@ impl MihomoManager {
             rule_bindings: RwLock::new(Vec::new()),
             stale_rule_bindings: RwLock::new(Vec::new()),
             custom_proxies: RwLock::new(Vec::new()),
+            group_selections: RwLock::new(LiveProxySelections::default()),
+            last_dns_strategy: RwLock::new(None),
+            dns_alignment_pending: AtomicBool::new(false),
+            prefer_per_group_dns_query: AtomicBool::new(false),
+            has_auto_selector_groups: AtomicBool::new(false),
+            last_dns_auto_recheck_at: Mutex::new(None),
         });
         mgr.prepare_home_dir_and_geoip();
         mgr
@@ -3104,6 +3718,108 @@ impl MihomoManager {
         self.home_dir.join("geosite.dat").is_file()
     }
 
+    fn load_effective_dns_root_mapping(
+        &self,
+    ) -> Result<(Mapping, Vec<RuleTargetBinding>, Vec<ProxyServerConfig>)> {
+        let profile_yaml = self.read_profile_yaml()?;
+        let source = match profile_yaml.as_deref() {
+            Some(raw) => raw,
+            None => minimal_skeleton_yaml(),
+        };
+        let Value::Mapping(mut root) =
+            serde_yaml::from_str::<Value>(source).context("解析活动订阅 YAML 失败")?
+        else {
+            bail!("活动订阅 YAML 根节点不是映射对象");
+        };
+        let custom_proxies = self.custom_proxies.read().unwrap().clone();
+        let rule_bindings = self.rule_bindings.read().unwrap().clone();
+        inject_custom_proxies(&mut root, &custom_proxies);
+        Ok((root, rule_bindings, custom_proxies))
+    }
+
+    #[cfg(test)]
+    fn compute_dns_strategy_for(
+        &self,
+        cfg: &MihomoConfig,
+        live_selections: &LiveProxySelections,
+    ) -> Result<Option<DnsOutboundStrategy>> {
+        if cfg.dns.scope == DnsProxyScope::Off {
+            return Ok(None);
+        }
+        let (root, rule_bindings, custom_proxies) = self.load_effective_dns_root_mapping()?;
+        Ok(Some(determine_dns_outbound_strategy(
+            &root,
+            cfg,
+            &rule_bindings,
+            &custom_proxies,
+            live_selections,
+        )))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn fetch_live_proxy_selections_for_dns(
+        &self,
+        port: u16,
+        secret: &str,
+        cfg: &MihomoConfig,
+        root: &Mapping,
+        rule_bindings: &[RuleTargetBinding],
+        custom_proxies: &[ProxyServerConfig],
+        timeout: Duration,
+    ) -> Result<LiveProxySelections> {
+        let mut fell_back_from_timeout = false;
+        if !self.prefer_per_group_dns_query.load(Ordering::Acquire) {
+            match tokio::time::timeout(timeout, fetch_controller_proxies(port, secret, cfg.mode))
+                .await
+            {
+                Ok(Ok(snap)) => return Ok(extract_live_proxy_selections(&snap)),
+                Ok(Err(e)) if is_controller_response_too_large(&e) => {
+                    warn!(
+                        "Full /proxies controller response exceeded size limit; switching DNS alignment to targeted per-group queries: {}",
+                        e
+                    );
+                    self.prefer_per_group_dns_query
+                        .store(true, Ordering::Release);
+                }
+                Ok(Err(e)) if is_controller_response_timeout(&e) && cfg.mode == MihomoMode::Rule => {
+                    warn!(
+                        "Full /proxies controller response read timed out; attempting targeted per-group queries for DNS alignment: {}",
+                        e
+                    );
+                    fell_back_from_timeout = true;
+                }
+                Ok(Err(e)) => return Err(e),
+                Err(_) if cfg.mode == MihomoMode::Rule => {
+                    warn!(
+                        "Full /proxies controller query timed out; attempting targeted per-group queries for DNS alignment"
+                    );
+                    fell_back_from_timeout = true;
+                }
+                Err(_) => bail!("查询 mihomo /proxies 超时"),
+            }
+        }
+
+        let (live, queried_count) = tokio::time::timeout(
+            timeout,
+            fetch_live_proxy_selections_by_groups(
+                port,
+                secret,
+                root,
+                cfg,
+                rule_bindings,
+                custom_proxies,
+            ),
+        )
+        .await
+        .map_err(|_| anyhow!("按策略组查询 mihomo 代理状态超时"))??;
+
+        if fell_back_from_timeout && queried_count > 0 {
+            self.prefer_per_group_dns_query
+                .store(true, Ordering::Release);
+        }
+        Ok(live)
+    }
+
     async fn generate_and_validate_runtime_yaml(
         &self,
         binary_path: &Path,
@@ -3111,10 +3827,11 @@ impl MihomoManager {
         block_ipv6_on_proxy: bool,
         endpoints: RuntimeEndpointParams<'_>,
         existing_target_ports: &HashMap<String, u16>,
-    ) -> Result<(PathBuf, HashMap<String, u16>)> {
+    ) -> Result<GeneratedRuntimeYaml> {
         let profile = self.read_profile_yaml()?;
         let bindings = self.rule_bindings.read().unwrap().clone();
         let custom_proxies = self.custom_proxies.read().unwrap().clone();
+        let selected_proxies = self.group_selections.read().unwrap().clone();
         let built = build_runtime_yaml_with_os_ports(
             profile.as_deref(),
             cfg,
@@ -3126,6 +3843,7 @@ impl MihomoManager {
             endpoints.internal_dns_port,
             &bindings,
             &custom_proxies,
+            &selected_proxies,
             existing_target_ports,
             self.has_geosite_database(),
         )?;
@@ -3139,8 +3857,13 @@ impl MihomoManager {
             return Err(e.into());
         }
         harden_program_data_path(&final_path);
-        *self.stale_rule_bindings.write().unwrap() = built.stale_rule_ids;
-        Ok((final_path, built.target_ports))
+        Ok(GeneratedRuntimeYaml {
+            path: final_path,
+            target_ports: built.target_ports,
+            dns_strategy: built.dns_strategy,
+            has_auto_selector_groups: built.has_auto_selector_groups,
+            stale_rule_ids: built.stale_rule_ids,
+        })
     }
 
     pub fn set_initial_rule_bindings(&self, bindings: Vec<RuleTargetBinding>) {
@@ -3291,6 +4014,205 @@ impl MihomoManager {
         Ok(false)
     }
 
+    fn resolve_or_allocate_dns_port(
+        &self,
+        cfg: &MihomoConfig,
+        cur_dns_port: Option<u16>,
+        ctrl_port: u16,
+        socks_port: u16,
+        existing_target_ports: &HashMap<String, u16>,
+    ) -> Result<Option<u16>> {
+        if cfg.dns.scope == DnsProxyScope::Off {
+            return Ok(None);
+        }
+        if let Some(existing) = cur_dns_port {
+            return Ok(Some(existing));
+        }
+        let mut used: HashSet<u16> = self.custom_proxy_loopback_ports();
+        used.insert(ctrl_port);
+        used.insert(socks_port);
+        if cfg.mixed_port_enabled && cfg.mixed_port > 0 {
+            used.insert(cfg.mixed_port);
+        }
+        used.extend(existing_target_ports.values().copied());
+        Ok(Some(allocate_loopback_tcp_udp_port(&used)?))
+    }
+
+    async fn commit_hot_reloaded_runtime_state(
+        &self,
+        cfg: &MihomoConfig,
+        socks_port: u16,
+        ctrl_port: u16,
+        effective_dns_port: Option<u16>,
+        generated: GeneratedRuntimeYaml,
+    ) -> (HashMap<String, u16>, Option<DnsOutboundStrategy>) {
+        let target_ports = generated.target_ports;
+        let new_dns_strategy = generated.dns_strategy;
+        let mixed_effective = if cfg.mixed_port_enabled && cfg.mixed_port > 0 {
+            Some(cfg.mixed_port)
+        } else {
+            None
+        };
+        {
+            let mut rt_guard = self.runtime.lock().await;
+            if let Some(rt) = rt_guard.as_mut() {
+                rt.mixed_port = mixed_effective;
+                rt.internal_dns_port = effective_dns_port;
+                rt.target_ports = target_ports.clone();
+            }
+        }
+        *self.stale_rule_bindings.write().unwrap() = generated.stale_rule_ids;
+        self.has_auto_selector_groups
+            .store(generated.has_auto_selector_groups, Ordering::Release);
+        *self.published_dns_port.write().unwrap() = effective_dns_port;
+        *self.published_target_ports.write().unwrap() = target_ports.clone();
+        *self.published_ports.write().unwrap() =
+            (Some(socks_port), Some(ctrl_port), mixed_effective);
+        *self.last_dns_strategy.write().unwrap() = new_dns_strategy.clone();
+        *self.last_error.write().unwrap() = None;
+        (target_ports, new_dns_strategy)
+    }
+
+    async fn align_dns_strategy_from_controller_locked(
+        &self,
+        binary_path: &Path,
+        cfg: &MihomoConfig,
+        block_ipv6_on_proxy: bool,
+        endpoints: RuntimeEndpointParams<'_>,
+        existing_target_ports: &HashMap<String, u16>,
+        current_strategy: &Option<DnsOutboundStrategy>,
+        timeout: Duration,
+    ) -> bool {
+        if cfg.dns.scope == DnsProxyScope::Off {
+            self.dns_alignment_pending.store(false, Ordering::Release);
+            return false;
+        }
+        *self.last_dns_auto_recheck_at.lock().unwrap() = Some(Instant::now());
+
+        let dns_port_missing = endpoints.internal_dns_port.is_none();
+        let effective_dns_port = match self.resolve_or_allocate_dns_port(
+            cfg,
+            endpoints.internal_dns_port,
+            endpoints.controller_port,
+            endpoints.internal_socks_port,
+            existing_target_ports,
+        ) {
+            Ok(Some(port)) => port,
+            Ok(None) => {
+                self.dns_alignment_pending.store(false, Ordering::Release);
+                return false;
+            }
+            Err(e) => {
+                warn!(
+                    "Failed allocating DNS port during watchdog alignment; will retry: {}",
+                    e
+                );
+                self.dns_alignment_pending.store(true, Ordering::Release);
+                return false;
+            }
+        };
+        let effective_endpoints = RuntimeEndpointParams {
+            internal_dns_port: Some(effective_dns_port),
+            ..endpoints
+        };
+
+        let (root, rule_bindings, custom_proxies) = match self.load_effective_dns_root_mapping() {
+            Ok(loaded) => loaded,
+            Err(e) => {
+                warn!(
+                    "Failed loading active profile for DNS alignment; will retry in watchdog: {}",
+                    e
+                );
+                self.dns_alignment_pending.store(true, Ordering::Release);
+                return false;
+            }
+        };
+
+        let live_selections = match self
+            .fetch_live_proxy_selections_for_dns(
+                effective_endpoints.controller_port,
+                effective_endpoints.controller_secret,
+                cfg,
+                &root,
+                &rule_bindings,
+                &custom_proxies,
+                timeout,
+            )
+            .await
+        {
+            Ok(live) => live,
+            Err(e) => {
+                warn!(
+                    "Failed querying mihomo controller proxies for DNS alignment; will retry in watchdog: {}",
+                    e
+                );
+                self.dns_alignment_pending.store(true, Ordering::Release);
+                return false;
+            }
+        };
+
+        *self.group_selections.write().unwrap() = live_selections.clone();
+        let live_strategy = Some(determine_dns_outbound_strategy(
+            &root,
+            cfg,
+            &rule_bindings,
+            &custom_proxies,
+            &live_selections,
+        ));
+        if !dns_port_missing && live_strategy == *current_strategy {
+            self.dns_alignment_pending.store(false, Ordering::Release);
+            return false;
+        }
+
+        match self
+            .generate_and_validate_runtime_yaml(
+                binary_path,
+                cfg,
+                block_ipv6_on_proxy,
+                effective_endpoints,
+                existing_target_ports,
+            )
+            .await
+        {
+            Ok(generated) => {
+                if let Err(e) = hot_reload_controller_config(
+                    effective_endpoints.controller_port,
+                    effective_endpoints.controller_secret,
+                    &generated.path,
+                )
+                .await
+                {
+                    warn!(
+                        "Failed aligning DNS strategy with proxy selections; will retry in watchdog: {}",
+                        e
+                    );
+                    *self.last_dns_strategy.write().unwrap() = None;
+                    self.dns_alignment_pending.store(true, Ordering::Release);
+                    false
+                } else {
+                    self.commit_hot_reloaded_runtime_state(
+                        cfg,
+                        effective_endpoints.internal_socks_port,
+                        effective_endpoints.controller_port,
+                        Some(effective_dns_port),
+                        generated,
+                    )
+                    .await;
+                    self.dns_alignment_pending.store(false, Ordering::Release);
+                    true
+                }
+            }
+            Err(e) => {
+                warn!(
+                    "Failed rebuilding runtime YAML to align DNS strategy; will retry in watchdog: {}",
+                    e
+                );
+                self.dns_alignment_pending.store(true, Ordering::Release);
+                false
+            }
+        }
+    }
+
     pub async fn start(&self, block_ipv6_on_proxy: bool) -> Result<()> {
         let _life = self.lifecycle_lock.lock().await;
         self.start_locked(block_ipv6_on_proxy).await
@@ -3338,7 +4260,7 @@ impl MihomoManager {
         let internal_socks_pass = generate_high_entropy_secret();
 
         let empty_ports = HashMap::new();
-        let (runtime_yaml, target_ports) = match self
+        let generated = match self
             .generate_and_validate_runtime_yaml(
                 &binary_path,
                 &cfg,
@@ -3360,13 +4282,15 @@ impl MihomoManager {
                 return Err(e);
             }
         };
+        let target_ports = generated.target_ports;
+        let initial_dns_strategy = generated.dns_strategy;
 
         let job = create_kill_on_close_job()?;
         let mut cmd = Command::new(&binary_path);
         cmd.arg("-d")
             .arg(&self.home_dir)
             .arg("-f")
-            .arg(&runtime_yaml)
+            .arg(&generated.path)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true)
@@ -3479,6 +4403,10 @@ impl MihomoManager {
         }
 
         *self.published_version.write().unwrap() = version.clone();
+        *self.stale_rule_bindings.write().unwrap() = generated.stale_rule_ids;
+        self.has_auto_selector_groups
+            .store(generated.has_auto_selector_groups, Ordering::Release);
+        *self.last_dns_strategy.write().unwrap() = initial_dns_strategy.clone();
         *self.last_error.write().unwrap() = None;
         *self.consecutive_failures.lock().unwrap() = 0;
         *self.next_restart_at.lock().unwrap() = None;
@@ -3496,15 +4424,34 @@ impl MihomoManager {
             child,
             _job: job,
             pid,
-            binary_path,
+            binary_path: binary_path.clone(),
             controller_port,
-            controller_secret,
+            controller_secret: controller_secret.clone(),
             internal_socks_port,
-            internal_socks_pass,
+            internal_socks_pass: internal_socks_pass.clone(),
             internal_dns_port,
             mixed_port: mixed_effective,
-            target_ports,
+            target_ports: target_ports.clone(),
         });
+        drop(rt_guard);
+
+        let _ = self
+            .align_dns_strategy_from_controller_locked(
+                &binary_path,
+                &cfg,
+                block_ipv6_on_proxy,
+                RuntimeEndpointParams {
+                    internal_socks_port,
+                    internal_socks_pass: &internal_socks_pass,
+                    controller_port,
+                    controller_secret: &controller_secret,
+                    internal_dns_port,
+                },
+                &target_ports,
+                &initial_dns_strategy,
+                Duration::from_secs(2),
+            )
+            .await;
 
         Ok(())
     }
@@ -3522,6 +4469,13 @@ impl MihomoManager {
             let _ = rt.child.wait().await;
             info!("Stopped built-in mihomo sidecar (pid={})", pid);
         }
+        *self.last_dns_strategy.write().unwrap() = None;
+        self.dns_alignment_pending.store(false, Ordering::Release);
+        self.prefer_per_group_dns_query
+            .store(false, Ordering::Release);
+        self.has_auto_selector_groups
+            .store(false, Ordering::Release);
+        *self.last_dns_auto_recheck_at.lock().unwrap() = None;
         self.clear_published_state();
     }
 
@@ -3588,24 +4542,32 @@ impl MihomoManager {
             )
         };
 
-        let effective_dns_port = if cfg.dns.scope != DnsProxyScope::Off {
-            if let Some(existing) = cur_dns_port {
-                Some(existing)
-            } else {
-                let mut used: HashSet<u16> = self.custom_proxy_loopback_ports();
-                used.insert(ctrl_port);
-                used.insert(socks_port);
-                if cfg.mixed_port_enabled && cfg.mixed_port > 0 {
-                    used.insert(cfg.mixed_port);
-                }
-                used.extend(prev_target_ports.values().copied());
-                Some(allocate_loopback_tcp_udp_port(&used)?)
-            }
-        } else {
-            None
-        };
+        let effective_dns_port = self.resolve_or_allocate_dns_port(
+            &cfg,
+            cur_dns_port,
+            ctrl_port,
+            socks_port,
+            &prev_target_ports,
+        )?;
 
-        let (runtime_yaml, target_ports) = self
+        if let Ok((root, rule_bindings, custom_proxies)) = self.load_effective_dns_root_mapping() {
+            if let Ok(live) = self
+                .fetch_live_proxy_selections_for_dns(
+                    ctrl_port,
+                    &ctrl_secret,
+                    &cfg,
+                    &root,
+                    &rule_bindings,
+                    &custom_proxies,
+                    Duration::from_secs(1),
+                )
+                .await
+            {
+                *self.group_selections.write().unwrap() = live;
+            }
+        }
+
+        let generated = self
             .generate_and_validate_runtime_yaml(
                 &binary_path,
                 &cfg,
@@ -3622,32 +4584,49 @@ impl MihomoManager {
             .await
             .inspect_err(|e| {
                 *self.last_error.write().unwrap() = Some(e.to_string());
+                if cfg.dns.scope != DnsProxyScope::Off || cur_dns_port.is_some() {
+                    self.dns_alignment_pending.store(true, Ordering::Release);
+                }
             })?;
 
-        hot_reload_controller_config(ctrl_port, &ctrl_secret, &runtime_yaml)
-            .await
-            .inspect_err(|e| {
-                *self.last_error.write().unwrap() = Some(e.to_string());
-            })?;
-
-        let mixed_effective = if cfg.mixed_port_enabled && cfg.mixed_port > 0 {
-            Some(cfg.mixed_port)
-        } else {
-            None
-        };
+        if let Err(e) = hot_reload_controller_config(ctrl_port, &ctrl_secret, &generated.path).await
         {
-            let mut rt_guard = self.runtime.lock().await;
-            if let Some(rt) = rt_guard.as_mut() {
-                rt.mixed_port = mixed_effective;
-                rt.internal_dns_port = effective_dns_port;
-                rt.target_ports = target_ports.clone();
+            *self.last_error.write().unwrap() = Some(e.to_string());
+            if cfg.dns.scope != DnsProxyScope::Off || cur_dns_port.is_some() {
+                *self.last_dns_strategy.write().unwrap() = None;
+                self.dns_alignment_pending.store(true, Ordering::Release);
             }
+            return Err(e);
         }
-        *self.published_dns_port.write().unwrap() = effective_dns_port;
-        *self.published_target_ports.write().unwrap() = target_ports;
-        *self.published_ports.write().unwrap() =
-            (Some(socks_port), Some(ctrl_port), mixed_effective);
-        *self.last_error.write().unwrap() = None;
+
+        let (target_ports, new_dns_strategy) = self
+            .commit_hot_reloaded_runtime_state(
+                &cfg,
+                socks_port,
+                ctrl_port,
+                effective_dns_port,
+                generated,
+            )
+            .await;
+
+        let _ = self
+            .align_dns_strategy_from_controller_locked(
+                &binary_path,
+                &cfg,
+                block_ipv6_on_proxy,
+                RuntimeEndpointParams {
+                    internal_socks_port: socks_port,
+                    internal_socks_pass: &socks_pass,
+                    controller_port: ctrl_port,
+                    controller_secret: &ctrl_secret,
+                    internal_dns_port: effective_dns_port,
+                },
+                &target_ports,
+                &new_dns_strategy,
+                Duration::from_secs(1),
+            )
+            .await;
+
         info!("Hot-reloaded built-in mihomo configuration");
         Ok(())
     }
@@ -3818,7 +4797,15 @@ impl MihomoManager {
             self.stop_locked().await;
             let _ = fs::remove_file(&staged_path);
         } else if config_changes_only_interceptor_dns_flags(&existing_cfg, &new_cfg) {
-            return Ok(());
+            let interceptor_flags_changed = new_cfg != existing_cfg;
+            let dns_port_mismatch = new_cfg.enabled
+                && ((new_cfg.dns.scope != DnsProxyScope::Off)
+                    != self.published_dns_port.read().unwrap().is_some());
+            if interceptor_flags_changed
+                || (!self.dns_alignment_pending.load(Ordering::Acquire) && !dns_port_mismatch)
+            {
+                return Ok(());
+            }
         }
 
         if new_cfg.enabled {
@@ -3918,17 +4905,33 @@ impl MihomoManager {
 
     pub async fn export_backup_snapshot(
         &self,
-    ) -> (MihomoConfig, MihomoProfileRegistry, HashMap<Uuid, String>) {
+        include_profiles: bool,
+    ) -> Result<(
+        MihomoConfig,
+        Option<(MihomoProfileRegistry, HashMap<Uuid, String>)>,
+    )> {
         let _life = self.lifecycle_lock.lock().await;
         let cfg = self.config.read().unwrap().clone();
-        let reg = self.profiles.read().unwrap().clone();
-        let mut yaml_files = HashMap::new();
-        for profile in &reg.profiles {
-            if let Some(yaml) = read_profile_yaml_by_id(&self.home_dir, profile.id) {
-                yaml_files.insert(profile.id, yaml);
-            }
+        if !include_profiles {
+            return Ok((cfg, None));
         }
-        (cfg, reg, yaml_files)
+        if let Some(ref err) = *self.registry_error.read().unwrap() {
+            bail!("订阅索引损坏或无法读取，无法生成完整备份：{err}");
+        }
+        let reg = self.profiles.read().unwrap().clone();
+        let mut yaml_files = HashMap::with_capacity(reg.profiles.len());
+        for profile in &reg.profiles {
+            let path = profile_file_path(&self.home_dir, profile.id);
+            let yaml = fs::read_to_string(&path).with_context(|| {
+                format!(
+                    "无法读取订阅「{}」的配置文件（{}），已中止完整备份导出",
+                    profile.name,
+                    path.display()
+                )
+            })?;
+            yaml_files.insert(profile.id, yaml);
+        }
+        Ok((cfg, Some((reg, yaml_files))))
     }
 
     pub async fn restore_from_backup(
@@ -4800,11 +5803,137 @@ impl MihomoManager {
         Ok(snap)
     }
 
-    pub async fn select_proxy(&self, group: &str, proxy: &str) -> Result<()> {
+    pub async fn select_proxy(
+        &self,
+        group: &str,
+        proxy: &str,
+        block_ipv6_on_proxy: bool,
+    ) -> Result<bool> {
+        let _life = self.lifecycle_lock.lock().await;
         Self::validate_controller_selector_input("策略组名称", group)?;
         Self::validate_controller_selector_input("节点名称", proxy)?;
         let (port, secret) = self.active_controller()?;
-        select_controller_proxy(port, &secret, group, proxy).await
+        let cfg = self.config.read().unwrap().clone();
+        let dns_context = if cfg.dns.scope != DnsProxyScope::Off {
+            Some(self.load_effective_dns_root_mapping()?)
+        } else {
+            None
+        };
+        let prev_live = self.group_selections.read().unwrap().clone();
+        let prev_selected = match prev_live.selected.get(group).cloned() {
+            Some(sel) => Some(sel),
+            None => {
+                if let Ok(Ok(Some(state))) = tokio::time::timeout(
+                    Duration::from_millis(500),
+                    fetch_controller_proxy_group_state(port, &secret, group),
+                )
+                .await
+                {
+                    let mut fetched = prev_live.clone();
+                    if let Some(now) = state.now.clone() {
+                        fetched.selected.insert(group.to_string(), now);
+                    }
+                    if !state.all.is_empty() {
+                        fetched.members.insert(group.to_string(), state.all);
+                    }
+                    *self.group_selections.write().unwrap() = fetched;
+                    state.now
+                } else {
+                    None
+                }
+            }
+        };
+
+        if let Err(e) = select_controller_proxy(port, &secret, group, proxy).await {
+            if cfg.dns.scope != DnsProxyScope::Off {
+                self.dns_alignment_pending.store(true, Ordering::Release);
+            }
+            return Err(e);
+        }
+
+        let Some((root, rule_bindings, custom_proxies)) = dns_context else {
+            let mut live = prev_live;
+            live.selected.insert(group.to_string(), proxy.to_string());
+            *self.group_selections.write().unwrap() = live;
+            return Ok(false);
+        };
+
+        let mut live = match self
+            .fetch_live_proxy_selections_for_dns(
+                port,
+                &secret,
+                &cfg,
+                &root,
+                &rule_bindings,
+                &custom_proxies,
+                Duration::from_secs(1),
+            )
+            .await
+        {
+            Ok(fetched) => fetched,
+            Err(e) => {
+                warn!(
+                    "Failed querying live proxy selections after switching '{}' -> '{}'; scheduling watchdog alignment: {}",
+                    group, proxy, e
+                );
+                self.dns_alignment_pending.store(true, Ordering::Release);
+                prev_live.clone()
+            }
+        };
+        live.selected.insert(group.to_string(), proxy.to_string());
+        *self.group_selections.write().unwrap() = live.clone();
+
+        let next_strategy = Some(determine_dns_outbound_strategy(
+            &root,
+            &cfg,
+            &rule_bindings,
+            &custom_proxies,
+            &live,
+        ));
+        let prev_strategy = self.last_dns_strategy.read().unwrap().clone();
+        if next_strategy != prev_strategy {
+            if let Err(reload_err) = self.reload_locked(block_ipv6_on_proxy).await {
+                let dns_state_uncertain = self.last_dns_strategy.read().unwrap().is_none();
+                let mut rolled_back = false;
+                if let Some(old_proxy) = prev_selected
+                    .as_deref()
+                    .filter(|s| !s.is_empty() && *s != proxy)
+                {
+                    match select_controller_proxy(port, &secret, group, old_proxy).await {
+                        Ok(()) => {
+                            *self.group_selections.write().unwrap() = prev_live;
+                            if dns_state_uncertain {
+                                match self.reload_locked(block_ipv6_on_proxy).await {
+                                    Ok(()) => {
+                                        rolled_back = true;
+                                    }
+                                    Err(rb_reload_err) => {
+                                        warn!(
+                                            "Failed re-applying original DNS config after proxy rollback '{}' -> '{}': {}",
+                                            group, old_proxy, rb_reload_err
+                                        );
+                                    }
+                                }
+                            } else {
+                                rolled_back = true;
+                            }
+                        }
+                        Err(rb_err) => {
+                            warn!(
+                                "Failed rolling back proxy selection '{}' -> '{}' after DNS reload error: {}",
+                                group, old_proxy, rb_err
+                            );
+                        }
+                    }
+                }
+                if !rolled_back {
+                    self.dns_alignment_pending.store(true, Ordering::Release);
+                }
+                return Err(reload_err);
+            }
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     pub async fn test_proxy_delay(
@@ -5158,7 +6287,15 @@ impl MihomoManager {
             return false;
         };
 
-        let enabled = self.config.read().unwrap().enabled;
+        let (enabled, dns_enabled, auto_recheck_eligible) = {
+            let cfg_guard = self.config.read().unwrap();
+            let dns_on = cfg_guard.dns.scope != DnsProxyScope::Off;
+            (
+                cfg_guard.enabled,
+                dns_on,
+                dns_on && cfg_guard.mode == MihomoMode::Rule,
+            )
+        };
         if !enabled {
             let was_running = self.published_pid.load(Ordering::Relaxed) != 0;
             if was_running {
@@ -5168,11 +6305,43 @@ impl MihomoManager {
             return false;
         }
 
+        let mut pending_align_rt = None;
+        let mut need_full_reload = false;
         let exited_status = {
             let mut rt_guard = self.runtime.lock().await;
             if let Some(rt) = rt_guard.as_mut() {
                 match rt.child.try_wait() {
-                    Ok(None) => return false,
+                    Ok(None) => {
+                        let stale_dns_port = !dns_enabled && rt.internal_dns_port.is_some();
+                        if stale_dns_port {
+                            need_full_reload = true;
+                        } else {
+                            let pending = self.dns_alignment_pending.load(Ordering::Acquire);
+                            let missing_dns_port = dns_enabled && rt.internal_dns_port.is_none();
+                            let auto_due = !pending
+                                && !missing_dns_port
+                                && rt.internal_dns_port.is_some()
+                                && auto_recheck_eligible
+                                && self.has_auto_selector_groups.load(Ordering::Acquire)
+                                && self
+                                    .last_dns_auto_recheck_at
+                                    .lock()
+                                    .unwrap()
+                                    .is_none_or(|t| t.elapsed() >= DNS_AUTO_GROUP_RECHECK_INTERVAL);
+                            if pending || missing_dns_port || auto_due {
+                                pending_align_rt = Some((
+                                    rt.binary_path.clone(),
+                                    rt.internal_socks_port,
+                                    rt.internal_socks_pass.clone(),
+                                    rt.controller_port,
+                                    rt.controller_secret.clone(),
+                                    rt.internal_dns_port,
+                                    rt.target_ports.clone(),
+                                ));
+                            }
+                        }
+                        None
+                    }
                     Ok(Some(st)) => {
                         *rt_guard = None;
                         Some(format!("exit {:?}", st.code()))
@@ -5186,6 +6355,53 @@ impl MihomoManager {
                 None
             }
         };
+
+        if need_full_reload {
+            return match self.reload_locked(block_ipv6_on_proxy).await {
+                Ok(()) => true,
+                Err(e) => {
+                    warn!(
+                        "Failed retiring stale DNS listener via watchdog reload; will retry: {}",
+                        e
+                    );
+                    false
+                }
+            };
+        }
+
+        if let Some((
+            binary_path,
+            internal_socks_port,
+            internal_socks_pass,
+            controller_port,
+            controller_secret,
+            internal_dns_port,
+            target_ports,
+        )) = pending_align_rt
+        {
+            let cfg = self.config.read().unwrap().clone();
+            let current_strategy = self.last_dns_strategy.read().unwrap().clone();
+            return self
+                .align_dns_strategy_from_controller_locked(
+                    &binary_path,
+                    &cfg,
+                    block_ipv6_on_proxy,
+                    RuntimeEndpointParams {
+                        internal_socks_port,
+                        internal_socks_pass: &internal_socks_pass,
+                        controller_port,
+                        controller_secret: &controller_secret,
+                        internal_dns_port,
+                    },
+                    &target_ports,
+                    &current_strategy,
+                    Duration::from_secs(2),
+                )
+                .await;
+        }
+        if exited_status.is_none() && self.runtime.lock().await.is_some() {
+            return false;
+        }
 
         let mut state_changed = false;
         if let Some(reason) = exited_status {
@@ -5781,6 +6997,7 @@ rules:
             None,
             &bindings,
             &[],
+            &LiveProxySelections::default(),
             &preset_ports,
             true,
         )
@@ -7428,6 +8645,316 @@ rules:
             ensure_dns_outbound_tag("https://1.1.1.1/dns-query#", "Proxy"),
             "https://1.1.1.1/dns-query#Proxy"
         );
+
+        // 10. Sole select group starting with DIRECT follows actual selection (and nested groups)
+        let direct_first_profile = r#"
+proxies:
+  - name: "NodeA"
+    type: socks5
+    server: 198.51.100.10
+    port: 1080
+proxy-groups:
+  - name: "PROXY"
+    type: select
+    proxies:
+      - DIRECT
+      - NodeA
+rules:
+  - MATCH,PROXY
+"#;
+        let built_df_default = build_runtime_yaml_with_selections(
+            Some(direct_first_profile),
+            &gfw_cfg,
+            true,
+            19080,
+            "pass",
+            19090,
+            "secret",
+            Some(19053),
+            &[],
+            &[],
+            &LiveProxySelections::default(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            built_df_default.dns_strategy,
+            Some(DnsOutboundStrategy::DirectOnly)
+        );
+
+        let mut sel_node_a = HashMap::new();
+        sel_node_a.insert("PROXY".to_string(), "NodeA".to_string());
+        let built_df_node = build_runtime_yaml_with_selections(
+            Some(direct_first_profile),
+            &gfw_cfg,
+            true,
+            19080,
+            "pass",
+            19090,
+            "secret",
+            Some(19053),
+            &[],
+            &[],
+            &LiveProxySelections::from_selected(sel_node_a),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            built_df_node.dns_strategy,
+            Some(DnsOutboundStrategy::PinnedProxy("PROXY".to_string()))
+        );
+        let parsed_df_node: Value = serde_yaml::from_str(&built_df_node.yaml).unwrap();
+        let dns_df_node = parsed_df_node.get("dns").unwrap().as_mapping().unwrap();
+        assert_eq!(
+            seq_strs(dns_df_node, "nameserver"),
+            vec![
+                "https://1.1.1.1/dns-query#PROXY",
+                "https://8.8.8.8/dns-query#PROXY"
+            ]
+        );
+
+        // Switching back to DIRECT or encountering a stale selection returns to DirectOnly
+        let mut sel_direct = HashMap::new();
+        sel_direct.insert("PROXY".to_string(), "DIRECT".to_string());
+        let built_df_direct = build_runtime_yaml_with_selections(
+            Some(direct_first_profile),
+            &gfw_cfg,
+            true,
+            19080,
+            "pass",
+            19090,
+            "secret",
+            Some(19053),
+            &[],
+            &[],
+            &LiveProxySelections::from_selected(sel_direct),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            built_df_direct.dns_strategy,
+            Some(DnsOutboundStrategy::DirectOnly)
+        );
+
+        let mut sel_stale = HashMap::new();
+        sel_stale.insert("PROXY".to_string(), "NonExistentNode".to_string());
+        let built_df_stale = build_runtime_yaml_with_selections(
+            Some(direct_first_profile),
+            &gfw_cfg,
+            true,
+            19080,
+            "pass",
+            19090,
+            "secret",
+            Some(19053),
+            &[],
+            &[],
+            &LiveProxySelections::from_selected(sel_stale),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            built_df_stale.dns_strategy,
+            Some(DnsOutboundStrategy::DirectOnly)
+        );
+
+        // Nested select groups: Outer -> Inner -> [DIRECT, NodeA]
+        let nested_profile = r#"
+proxies:
+  - name: "NodeA"
+    type: socks5
+    server: 198.51.100.10
+    port: 1080
+proxy-groups:
+  - name: "Outer"
+    type: select
+    proxies:
+      - DIRECT
+      - Inner
+  - name: "Inner"
+    type: select
+    proxies:
+      - DIRECT
+      - NodeA
+rules:
+  - MATCH,Outer
+"#;
+        let mut nested_sel = HashMap::new();
+        nested_sel.insert("Outer".to_string(), "Inner".to_string());
+        nested_sel.insert("Inner".to_string(), "NodeA".to_string());
+        let built_nested = build_runtime_yaml_with_selections(
+            Some(nested_profile),
+            &gfw_cfg,
+            true,
+            19080,
+            "pass",
+            19090,
+            "secret",
+            Some(19053),
+            &[],
+            &[],
+            &LiveProxySelections::from_selected(nested_sel),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            built_nested.dns_strategy,
+            Some(DnsOutboundStrategy::PinnedProxy("Outer".to_string()))
+        );
+
+        // Selecting proxy group in ACL4SSR MATCH group `🐟 漏网之鱼` switches DNS pin to `🐟 漏网之鱼`
+        let mut acl_sel = HashMap::new();
+        acl_sel.insert("🐟 漏网之鱼".to_string(), "🚀 节点选择".to_string());
+        let built_acl_sel = build_runtime_yaml_with_selections(
+            Some(acl4ssr_profile),
+            &gfw_cfg,
+            true,
+            19080,
+            "pass",
+            19090,
+            "secret",
+            Some(19053),
+            &[],
+            &[],
+            &LiveProxySelections::from_selected(acl_sel),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            built_acl_sel.dns_strategy,
+            Some(DnsOutboundStrategy::PinnedProxy("🐟 漏网之鱼".to_string()))
+        );
+
+        // 11. include-all-proxies / include-all-providers / live controller members
+        let include_all_proxies_profile = r#"
+proxies:
+  - name: "NodeA"
+    type: socks5
+    server: 198.51.100.10
+    port: 1080
+proxy-groups:
+  - name: "PROXY"
+    type: select
+    include-all-proxies: true
+    proxies:
+      - DIRECT
+rules:
+  - MATCH,PROXY
+"#;
+        let built_iap_default = build_runtime_yaml_with_selections(
+            Some(include_all_proxies_profile),
+            &gfw_cfg,
+            true,
+            19080,
+            "pass",
+            19090,
+            "secret",
+            Some(19053),
+            &[],
+            &[],
+            &LiveProxySelections::default(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            built_iap_default.dns_strategy,
+            Some(DnsOutboundStrategy::DirectOnly)
+        );
+        let built_iap_node = build_runtime_yaml_with_selections(
+            Some(include_all_proxies_profile),
+            &gfw_cfg,
+            true,
+            19080,
+            "pass",
+            19090,
+            "secret",
+            Some(19053),
+            &[],
+            &[],
+            &LiveProxySelections::from_selected(HashMap::from([(
+                "PROXY".to_string(),
+                "NodeA".to_string(),
+            )])),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            built_iap_node.dns_strategy,
+            Some(DnsOutboundStrategy::PinnedProxy("PROXY".to_string()))
+        );
+
+        let include_all_providers_profile = r#"
+proxy-providers:
+  sub1:
+    type: file
+    path: ./sub1.yaml
+proxy-groups:
+  - name: "PROXY"
+    type: select
+    include-all-providers: true
+    proxies:
+      - DIRECT
+rules:
+  - MATCH,PROXY
+"#;
+        let built_iaprov = build_runtime_yaml_with_selections(
+            Some(include_all_providers_profile),
+            &gfw_cfg,
+            true,
+            19080,
+            "pass",
+            19090,
+            "secret",
+            Some(19053),
+            &[],
+            &[],
+            &LiveProxySelections::from_selected(HashMap::from([(
+                "PROXY".to_string(),
+                "SubNode1".to_string(),
+            )])),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            built_iaprov.dns_strategy,
+            Some(DnsOutboundStrategy::PinnedProxy("PROXY".to_string()))
+        );
+
+        let include_all_live_profile = r#"
+proxy-groups:
+  - name: "PROXY"
+    type: select
+    include-all: true
+    proxies:
+      - DIRECT
+rules:
+  - MATCH,PROXY
+"#;
+        let built_live_members = build_runtime_yaml_with_selections(
+            Some(include_all_live_profile),
+            &gfw_cfg,
+            true,
+            19080,
+            "pass",
+            19090,
+            "secret",
+            Some(19053),
+            &[],
+            &[],
+            &LiveProxySelections {
+                selected: HashMap::from([("PROXY".to_string(), "LiveNode1".to_string())]),
+                members: HashMap::from([(
+                    "PROXY".to_string(),
+                    HashSet::from(["DIRECT".to_string(), "LiveNode1".to_string()]),
+                )]),
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            built_live_members.dns_strategy,
+            Some(DnsOutboundStrategy::PinnedProxy("PROXY".to_string()))
+        );
     }
 
     #[tokio::test]
@@ -8516,6 +10043,1453 @@ rules:
             .unwrap();
         manager.set_custom_proxies(vec![], true).await.unwrap();
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn export_backup_snapshot_aborts_on_missing_yaml_or_registry_error() {
+        let dir = std::env::temp_dir().join(format!("antlane-mihomo-export-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config.json");
+        let manager = MihomoManager::new(&config_path, Arc::new(AtomicU32::new(0)));
+
+        let missing_id = Uuid::new_v4();
+        {
+            let mut reg = manager.profiles.write().unwrap();
+            reg.profiles.push(MihomoProfile {
+                id: missing_id,
+                name: "MissingYamlSub".to_string(),
+                source_type: ProfileSourceType::Local,
+                url: None,
+                user_agent: None,
+                update_interval_minutes: 0,
+                use_proxy_for_update: false,
+                updated_at_ms: 1_700_000_000_000,
+                subscription_info: None,
+                home_page: None,
+                last_error: None,
+            });
+            reg.active_profile_id = Some(missing_id);
+        }
+
+        // Plaintext export skips profiles and still succeeds
+        let (_, omitted) = manager.export_backup_snapshot(false).await.unwrap();
+        assert!(omitted.is_none());
+
+        // Full export fails when a registered profile's YAML file is missing
+        let err_missing = manager.export_backup_snapshot(true).await.unwrap_err();
+        assert!(err_missing.to_string().contains("MissingYamlSub"));
+
+        // Write the missing YAML -> full export succeeds
+        write_profile_yaml(&manager.home_dir, missing_id, "proxies: []\n").unwrap();
+        let (_, snap_opt) = manager.export_backup_snapshot(true).await.unwrap();
+        let (reg_snap, yamls_snap) = snap_opt.unwrap();
+        assert_eq!(reg_snap.profiles.len(), 1);
+        assert!(yamls_snap.contains_key(&missing_id));
+
+        // Corrupt registry error blocks full export
+        *manager.registry_error.write().unwrap() = Some("profiles.json parse failed".to_string());
+        let err_reg = manager.export_backup_snapshot(true).await.unwrap_err();
+        assert!(err_reg.to_string().contains("订阅索引损坏"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn align_dns_strategy_marks_pending_on_controller_error_and_clears_when_off() {
+        let dir = std::env::temp_dir().join(format!("antlane-mihomo-align-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config.json");
+        let manager = MihomoManager::new(&config_path, Arc::new(AtomicU32::new(0)));
+
+        let mut cfg = manager.config();
+        cfg.dns.scope = DnsProxyScope::SystemTransparent;
+        let unused_port = allocate_loopback_tcp_udp_port(&HashSet::new()).unwrap();
+        let bin = dir.join("mihomo.exe");
+
+        let changed = manager
+            .align_dns_strategy_from_controller_locked(
+                &bin,
+                &cfg,
+                true,
+                RuntimeEndpointParams {
+                    internal_socks_port: 19080,
+                    internal_socks_pass: "pass",
+                    controller_port: unused_port,
+                    controller_secret: "secret",
+                    internal_dns_port: Some(19053),
+                },
+                &HashMap::new(),
+                &Some(DnsOutboundStrategy::DirectOnly),
+                Duration::from_millis(200),
+            )
+            .await;
+        assert!(!changed);
+        assert!(manager.dns_alignment_pending.load(Ordering::Acquire));
+
+        cfg.dns.scope = DnsProxyScope::Off;
+        let changed_off = manager
+            .align_dns_strategy_from_controller_locked(
+                &bin,
+                &cfg,
+                true,
+                RuntimeEndpointParams {
+                    internal_socks_port: 19080,
+                    internal_socks_pass: "pass",
+                    controller_port: unused_port,
+                    controller_secret: "secret",
+                    internal_dns_port: None,
+                },
+                &HashMap::new(),
+                &None,
+                Duration::from_millis(200),
+            )
+            .await;
+        assert!(!changed_off);
+        assert!(!manager.dns_alignment_pending.load(Ordering::Acquire));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dns_strategy_follows_auto_selector_group_live_selection() {
+        let mut cfg = MihomoConfig::default();
+        cfg.mode = MihomoMode::Rule;
+        cfg.dns.scope = DnsProxyScope::SystemTransparent;
+
+        // 1) MATCH -> url-test ("Auto") where first item is DIRECT, live now is "HK-01"
+        let auto_profile = r#"
+proxies:
+  - name: HK-01
+    type: ss
+    server: 1.2.3.4
+    port: 443
+    cipher: aes-128-gcm
+    password: secret
+proxy-groups:
+  - name: Auto
+    type: url-test
+    proxies:
+      - DIRECT
+      - HK-01
+    url: http://www.gstatic.com/generate_204
+    interval: 300
+rules:
+  - MATCH,Auto
+"#;
+        let built_auto = build_runtime_yaml_with_selections(
+            Some(auto_profile),
+            &cfg,
+            true,
+            19080,
+            "pass",
+            19090,
+            "secret",
+            Some(19053),
+            &[],
+            &[],
+            &LiveProxySelections::from_selected(HashMap::from([(
+                "Auto".to_string(),
+                "HK-01".to_string(),
+            )])),
+            false,
+        )
+        .unwrap();
+        assert!(built_auto.has_auto_selector_groups);
+        assert_eq!(
+            built_auto.dns_strategy,
+            Some(DnsOutboundStrategy::PinnedProxy("Auto".to_string()))
+        );
+
+        // 2) MATCH -> select ("Proxy") -> url-test ("Auto") -> "HK-01"
+        let nested_auto_profile = r#"
+proxies:
+  - name: HK-01
+    type: ss
+    server: 1.2.3.4
+    port: 443
+    cipher: aes-128-gcm
+    password: secret
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies:
+      - DIRECT
+      - Auto
+  - name: Auto
+    type: url-test
+    proxies:
+      - DIRECT
+      - HK-01
+    url: http://www.gstatic.com/generate_204
+    interval: 300
+rules:
+  - MATCH,Proxy
+"#;
+        let built_nested = build_runtime_yaml_with_selections(
+            Some(nested_auto_profile),
+            &cfg,
+            true,
+            19080,
+            "pass",
+            19090,
+            "secret",
+            Some(19053),
+            &[],
+            &[],
+            &LiveProxySelections::from_selected(HashMap::from([
+                ("Proxy".to_string(), "Auto".to_string()),
+                ("Auto".to_string(), "HK-01".to_string()),
+            ])),
+            false,
+        )
+        .unwrap();
+        assert!(built_nested.has_auto_selector_groups);
+        assert_eq!(
+            built_nested.dns_strategy,
+            Some(DnsOutboundStrategy::PinnedProxy("Proxy".to_string()))
+        );
+
+        // 3) fallback group failing over from proxy to DIRECT -> DirectOnly
+        let fallback_profile = r#"
+proxies:
+  - name: HK-01
+    type: ss
+    server: 1.2.3.4
+    port: 443
+    cipher: aes-128-gcm
+    password: secret
+proxy-groups:
+  - name: Fallback
+    type: fallback
+    proxies:
+      - HK-01
+      - DIRECT
+    url: http://www.gstatic.com/generate_204
+    interval: 300
+rules:
+  - MATCH,Fallback
+"#;
+        let built_fallback = build_runtime_yaml_with_selections(
+            Some(fallback_profile),
+            &cfg,
+            true,
+            19080,
+            "pass",
+            19090,
+            "secret",
+            Some(19053),
+            &[],
+            &[],
+            &LiveProxySelections::from_selected(HashMap::from([(
+                "Fallback".to_string(),
+                "DIRECT".to_string(),
+            )])),
+            false,
+        )
+        .unwrap();
+        assert!(built_fallback.has_auto_selector_groups);
+        assert_eq!(
+            built_fallback.dns_strategy,
+            Some(DnsOutboundStrategy::DirectOnly)
+        );
+
+        // 4) select-only profile does not mark has_auto_selector_groups
+        let select_only_profile = r#"
+proxies:
+  - name: HK-01
+    type: ss
+    server: 1.2.3.4
+    port: 443
+    cipher: aes-128-gcm
+    password: secret
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies:
+      - HK-01
+      - DIRECT
+rules:
+  - MATCH,Proxy
+"#;
+        let built_select = build_runtime_yaml_with_selections(
+            Some(select_only_profile),
+            &cfg,
+            true,
+            19080,
+            "pass",
+            19090,
+            "secret",
+            Some(19053),
+            &[],
+            &[],
+            &LiveProxySelections::default(),
+            false,
+        )
+        .unwrap();
+        assert!(!built_select.has_auto_selector_groups);
+    }
+
+    #[tokio::test]
+    async fn compute_dns_strategy_preserves_active_profile_read_error_instead_of_direct_fallback() {
+        let dir = std::env::temp_dir().join(format!("antlane-mihomo-prof-err-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config.json");
+        let manager = MihomoManager::new(&config_path, Arc::new(AtomicU32::new(0)));
+
+        let mut cfg = manager.config();
+        cfg.mode = MihomoMode::Rule;
+        cfg.dns.scope = DnsProxyScope::SystemTransparent;
+
+        // No active profile -> Ok(Some(DirectOnly))
+        assert_eq!(
+            manager
+                .compute_dns_strategy_for(&cfg, &LiveProxySelections::default())
+                .unwrap(),
+            Some(DnsOutboundStrategy::DirectOnly)
+        );
+
+        // Active profile recorded in both registry and config, but YAML file missing on disk -> Err
+        let missing_id = Uuid::new_v4();
+        {
+            let mut profs = manager.profiles.write().unwrap();
+            profs.active_profile_id = Some(missing_id);
+        }
+        cfg.active_profile_id = Some(missing_id);
+        *manager.config.write().unwrap() = cfg.clone();
+
+        let err = manager
+            .compute_dns_strategy_for(&cfg, &LiveProxySelections::default())
+            .unwrap_err();
+        assert!(err.to_string().contains("无法读取已激活的订阅配置文件"));
+
+        let unused_port = allocate_loopback_tcp_udp_port(&HashSet::new()).unwrap();
+        let bin = dir.join("mihomo.exe");
+        let changed = manager
+            .align_dns_strategy_from_controller_locked(
+                &bin,
+                &cfg,
+                true,
+                RuntimeEndpointParams {
+                    internal_socks_port: 19080,
+                    internal_socks_pass: "pass",
+                    controller_port: unused_port,
+                    controller_secret: "secret",
+                    internal_dns_port: Some(19053),
+                },
+                &HashMap::new(),
+                &Some(DnsOutboundStrategy::DirectOnly),
+                Duration::from_millis(200),
+            )
+            .await;
+        assert!(!changed);
+        assert!(manager.dns_alignment_pending.load(Ordering::Acquire));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn select_proxy_sets_dns_alignment_pending_when_controller_response_is_lost() {
+        use tokio::io::AsyncReadExt;
+
+        let dir = std::env::temp_dir().join(format!("antlane-mihomo-lost-resp-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config.json");
+        let manager = MihomoManager::new(&config_path, Arc::new(AtomicU32::new(0)));
+
+        let saw_put = Arc::new(AtomicBool::new(false));
+        let saw_put_srv = Arc::clone(&saw_put);
+        let mock = MockControllerServerGuard::spawn(move |mut sock| {
+            let saw_put_conn = Arc::clone(&saw_put_srv);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if String::from_utf8_lossy(&buf[..n]).starts_with("PUT /proxies/Proxy ") {
+                    saw_put_conn.store(true, Ordering::SeqCst);
+                }
+                drop(sock);
+            });
+        });
+
+        {
+            let mut cfg = manager.config.write().unwrap();
+            cfg.enabled = true;
+            cfg.mode = MihomoMode::Rule;
+            cfg.dns.scope = DnsProxyScope::SystemTransparent;
+        }
+        *manager.published_controller.write().unwrap() = Some((mock.port, "secret".to_string()));
+        manager
+            .group_selections
+            .write()
+            .unwrap()
+            .selected
+            .insert("Proxy".to_string(), "DIRECT".to_string());
+        assert!(!manager.dns_alignment_pending.load(Ordering::Acquire));
+
+        let res = manager.select_proxy("Proxy", "HK-01", true).await;
+        assert!(res.is_err());
+        assert!(saw_put.load(Ordering::SeqCst));
+        assert!(manager.dns_alignment_pending.load(Ordering::Acquire));
+
+        drop(mock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn oversized_proxies_response_falls_back_to_per_group_dns_queries() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir =
+            std::env::temp_dir().join(format!("antlane-mihomo-per-group-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config.json");
+        let manager = MihomoManager::new(&config_path, Arc::new(AtomicU32::new(0)));
+
+        let mut cfg = manager.config();
+        cfg.mode = MihomoMode::Rule;
+        cfg.dns.scope = DnsProxyScope::SystemTransparent;
+        let profile_yaml = r#"
+proxies:
+  - name: HK-01
+    type: ss
+    server: 1.2.3.4
+    port: 443
+    cipher: aes-128-gcm
+    password: secret
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies:
+      - DIRECT
+      - Auto
+  - name: Auto
+    type: url-test
+    proxies:
+      - DIRECT
+      - HK-01
+    url: http://www.gstatic.com/generate_204
+    interval: 300
+rules:
+  - MATCH,Proxy
+"#;
+        let Value::Mapping(root) = serde_yaml::from_str::<Value>(profile_yaml).unwrap() else {
+            panic!("expected mapping");
+        };
+
+        let full_hits = Arc::new(AtomicUsize::new(0));
+        let full_hits_srv = Arc::clone(&full_hits);
+        let group_hits = Arc::new(AtomicUsize::new(0));
+        let group_hits_srv = Arc::clone(&group_hits);
+
+        let mock = MockControllerServerGuard::spawn(move |mut sock| {
+            let full_hits_conn = Arc::clone(&full_hits_srv);
+            let group_hits_conn = Arc::clone(&group_hits_srv);
+            tokio::spawn(async move {
+                let mut req_buf = Vec::new();
+                let mut chunk = [0u8; 2048];
+                loop {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            req_buf.extend_from_slice(&chunk[..n]);
+                            if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&req_buf);
+                let path = req_str
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("");
+
+                if path == "/proxies" {
+                    full_hits_conn.fetch_add(1, Ordering::SeqCst);
+                    let huge_len = MAX_CONTROLLER_RESP_BYTES + 1024;
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {huge_len}\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = sock.write_all(header.as_bytes()).await;
+                    let filler = vec![b' '; 32768];
+                    let mut sent = 0usize;
+                    while sent < huge_len {
+                        let take = (huge_len - sent).min(filler.len());
+                        if sock.write_all(&filler[..take]).await.is_err() {
+                            break;
+                        }
+                        sent += take;
+                    }
+                    let _ = sock.shutdown().await;
+                } else if path == "/proxies/Proxy" {
+                    group_hits_conn.fetch_add(1, Ordering::SeqCst);
+                    let body =
+                        r#"{"name":"Proxy","type":"Selector","now":"Auto","all":["DIRECT","Auto"]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                } else if path == "/proxies/Auto" {
+                    group_hits_conn.fetch_add(1, Ordering::SeqCst);
+                    let body =
+                        r#"{"name":"Auto","type":"URLTest","now":"HK-01","all":["DIRECT","HK-01"]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                } else {
+                    let resp =
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                }
+            });
+        });
+
+        let live1 = manager
+            .fetch_live_proxy_selections_for_dns(
+                mock.port,
+                "secret",
+                &cfg,
+                &root,
+                &[],
+                &[],
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+        assert!(manager.prefer_per_group_dns_query.load(Ordering::Acquire));
+        assert_eq!(full_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(group_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            determine_dns_outbound_strategy(&root, &cfg, &[], &[], &live1),
+            DnsOutboundStrategy::PinnedProxy("Proxy".to_string())
+        );
+
+        let live2 = manager
+            .fetch_live_proxy_selections_for_dns(
+                mock.port,
+                "secret",
+                &cfg,
+                &root,
+                &[],
+                &[],
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+        assert_eq!(full_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(group_hits.load(Ordering::SeqCst), 4);
+        assert_eq!(
+            determine_dns_outbound_strategy(&root, &cfg, &[], &[], &live2),
+            DnsOutboundStrategy::PinnedProxy("Proxy".to_string())
+        );
+
+        drop(mock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn select_proxy_rejects_switch_before_controller_call_when_active_profile_unreadable() {
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-mihomo-precheck-unreadable-{}",
+            Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config.json");
+        let manager = MihomoManager::new(&config_path, Arc::new(AtomicU32::new(0)));
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let mock = MockControllerServerGuard::spawn(move |_sock| {
+            hits_srv.fetch_add(1, Ordering::SeqCst);
+        });
+
+        let missing_id = Uuid::new_v4();
+        {
+            let mut profs = manager.profiles.write().unwrap();
+            profs.active_profile_id = Some(missing_id);
+        }
+        {
+            let mut cfg = manager.config.write().unwrap();
+            cfg.enabled = true;
+            cfg.mode = MihomoMode::Rule;
+            cfg.dns.scope = DnsProxyScope::SystemTransparent;
+            cfg.active_profile_id = Some(missing_id);
+        }
+        *manager.published_controller.write().unwrap() = Some((mock.port, "secret".to_string()));
+        manager
+            .group_selections
+            .write()
+            .unwrap()
+            .selected
+            .insert("Proxy".to_string(), "DIRECT".to_string());
+
+        let err = manager
+            .select_proxy("Proxy", "HK-01", true)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("无法读取已激活的订阅配置文件"));
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            manager
+                .group_selections
+                .read()
+                .unwrap()
+                .selected
+                .get("Proxy")
+                .map(String::as_str),
+            Some("DIRECT")
+        );
+
+        drop(mock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn timed_out_proxies_response_falls_back_to_per_group_dns_queries() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir =
+            std::env::temp_dir().join(format!("antlane-mihomo-timeout-per-grp-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config.json");
+        let manager = MihomoManager::new(&config_path, Arc::new(AtomicU32::new(0)));
+
+        let mut cfg = manager.config();
+        cfg.mode = MihomoMode::Rule;
+        cfg.dns.scope = DnsProxyScope::SystemTransparent;
+        let profile_yaml = r#"
+proxies:
+  - name: HK-01
+    type: ss
+    server: 1.2.3.4
+    port: 443
+    cipher: aes-128-gcm
+    password: secret
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies:
+      - DIRECT
+      - Auto
+  - name: Auto
+    type: url-test
+    proxies:
+      - DIRECT
+      - HK-01
+    url: http://www.gstatic.com/generate_204
+    interval: 300
+rules:
+  - MATCH,Proxy
+"#;
+        let Value::Mapping(root) = serde_yaml::from_str::<Value>(profile_yaml).unwrap() else {
+            panic!("expected mapping");
+        };
+
+        let full_hits = Arc::new(AtomicUsize::new(0));
+        let full_hits_srv = Arc::clone(&full_hits);
+        let group_hits = Arc::new(AtomicUsize::new(0));
+        let group_hits_srv = Arc::clone(&group_hits);
+
+        let mock = MockControllerServerGuard::spawn(move |mut sock| {
+            let full_hits_conn = Arc::clone(&full_hits_srv);
+            let group_hits_conn = Arc::clone(&group_hits_srv);
+            tokio::spawn(async move {
+                let mut req_buf = Vec::new();
+                let mut chunk = [0u8; 2048];
+                loop {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            req_buf.extend_from_slice(&chunk[..n]);
+                            if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&req_buf);
+                let path = req_str
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("");
+
+                if path == "/proxies" {
+                    full_hits_conn.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                } else if path == "/proxies/Proxy" {
+                    group_hits_conn.fetch_add(1, Ordering::SeqCst);
+                    let body =
+                        r#"{"name":"Proxy","type":"Selector","now":"Auto","all":["DIRECT","Auto"]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                } else if path == "/proxies/Auto" {
+                    group_hits_conn.fetch_add(1, Ordering::SeqCst);
+                    let body =
+                        r#"{"name":"Auto","type":"URLTest","now":"HK-01","all":["DIRECT","HK-01"]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                }
+            });
+        });
+
+        let live1 = manager
+            .fetch_live_proxy_selections_for_dns(
+                mock.port,
+                "secret",
+                &cfg,
+                &root,
+                &[],
+                &[],
+                Duration::from_millis(150),
+            )
+            .await
+            .unwrap();
+        assert!(manager.prefer_per_group_dns_query.load(Ordering::Acquire));
+        assert_eq!(full_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(group_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            determine_dns_outbound_strategy(&root, &cfg, &[], &[], &live1),
+            DnsOutboundStrategy::PinnedProxy("Proxy".to_string())
+        );
+
+        let live2 = manager
+            .fetch_live_proxy_selections_for_dns(
+                mock.port,
+                "secret",
+                &cfg,
+                &root,
+                &[],
+                &[],
+                Duration::from_millis(150),
+            )
+            .await
+            .unwrap();
+        assert_eq!(full_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(group_hits.load(Ordering::SeqCst), 4);
+        assert_eq!(
+            determine_dns_outbound_strategy(&root, &cfg, &[], &[], &live2),
+            DnsOutboundStrategy::PinnedProxy("Proxy".to_string())
+        );
+
+        drop(mock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn hot_reload_failure_preserves_auto_group_flag_and_invalidates_cached_dns_strategy() {
+        use std::sync::atomic::AtomicBool;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("runtime")
+            .join("mihomo")
+            .join("x64")
+            .join("mihomo.exe");
+        if !bin.is_file() {
+            println!("SKIP: bundled mihomo.exe not present");
+            return;
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("antlane-mihomo-reload-fail-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let config_path = dir.join("config.json");
+        let manager = MihomoManager::new(&config_path, Arc::new(AtomicU32::new(0)));
+        let geoip_src = bin.parent().unwrap().join("geoip.metadb");
+        if geoip_src.is_file() {
+            let _ = std::fs::copy(&geoip_src, manager.home_dir().join("geoip.metadb"));
+        }
+
+        let select_only_profile = r#"
+proxies:
+  - name: HK-01
+    type: ss
+    server: 1.2.3.4
+    port: 443
+    cipher: aes-128-gcm
+    password: secret
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies:
+      - DIRECT
+      - HK-01
+rules:
+  - MATCH,Proxy
+"#;
+        let profile_id = Uuid::new_v4();
+        let profile_path = crate::mihomo_profiles::profile_file_path(manager.home_dir(), profile_id);
+        std::fs::create_dir_all(profile_path.parent().unwrap()).unwrap();
+        std::fs::write(&profile_path, select_only_profile).unwrap();
+        {
+            let mut profs = manager.profiles.write().unwrap();
+            profs.active_profile_id = Some(profile_id);
+        }
+
+        let mut cfg = manager.config();
+        cfg.mode = MihomoMode::Rule;
+        cfg.dns.scope = DnsProxyScope::SystemTransparent;
+        cfg.active_profile_id = Some(profile_id);
+        *manager.config.write().unwrap() = cfg.clone();
+
+        // Simulate previously running auto-group config whose cached strategy was DirectOnly
+        manager
+            .has_auto_selector_groups
+            .store(true, Ordering::Release);
+        *manager.last_dns_strategy.write().unwrap() = Some(DnsOutboundStrategy::DirectOnly);
+
+        let fail_reload = Arc::new(AtomicBool::new(true));
+        let fail_reload_srv = Arc::clone(&fail_reload);
+        let mock = MockControllerServerGuard::spawn(move |mut sock| {
+            let fail_conn = Arc::clone(&fail_reload_srv);
+            tokio::spawn(async move {
+                let mut req_buf = Vec::new();
+                let mut chunk = [0u8; 2048];
+                loop {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            req_buf.extend_from_slice(&chunk[..n]);
+                            if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&req_buf);
+                let first_line = req_str.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+
+                if method == "GET" && path == "/proxies" {
+                    let body = r#"{"proxies":{"Proxy":{"type":"Selector","now":"HK-01","all":["DIRECT","HK-01"]},"HK-01":{"type":"Shadowsocks"}}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                } else if method == "PUT" && path.starts_with("/configs") {
+                    let resp = if fail_conn.load(Ordering::SeqCst) {
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfail"
+                    } else {
+                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                } else {
+                    let resp =
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                }
+            });
+        });
+
+        let current1 = manager.last_dns_strategy.read().unwrap().clone();
+        let changed1 = manager
+            .align_dns_strategy_from_controller_locked(
+                &bin,
+                &cfg,
+                true,
+                RuntimeEndpointParams {
+                    internal_socks_port: 19080,
+                    internal_socks_pass: "pass",
+                    controller_port: mock.port,
+                    controller_secret: "secret",
+                    internal_dns_port: Some(19053),
+                },
+                &HashMap::new(),
+                &current1,
+                Duration::from_secs(2),
+            )
+            .await;
+        assert!(!changed1);
+        assert!(manager.has_auto_selector_groups.load(Ordering::Acquire));
+        assert!(manager.last_dns_strategy.read().unwrap().is_none());
+        assert!(manager.dns_alignment_pending.load(Ordering::Acquire));
+
+        fail_reload.store(false, Ordering::SeqCst);
+        let current2 = manager.last_dns_strategy.read().unwrap().clone();
+        let changed2 = manager
+            .align_dns_strategy_from_controller_locked(
+                &bin,
+                &cfg,
+                true,
+                RuntimeEndpointParams {
+                    internal_socks_port: 19080,
+                    internal_socks_pass: "pass",
+                    controller_port: mock.port,
+                    controller_secret: "secret",
+                    internal_dns_port: Some(19053),
+                },
+                &HashMap::new(),
+                &current2,
+                Duration::from_secs(2),
+            )
+            .await;
+        assert!(changed2);
+        assert!(!manager.has_auto_selector_groups.load(Ordering::Acquire));
+        assert_eq!(
+            *manager.last_dns_strategy.read().unwrap(),
+            Some(DnsOutboundStrategy::PinnedProxy("Proxy".to_string()))
+        );
+        assert!(!manager.dns_alignment_pending.load(Ordering::Acquire));
+
+        drop(mock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn watchdog_dns_alignment_recovers_missing_dns_port_and_commits_mixed_port_and_clears_error()
+    {
+        use std::sync::atomic::AtomicBool;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("runtime")
+            .join("mihomo")
+            .join("x64")
+            .join("mihomo.exe");
+        if !bin.is_file() {
+            println!("SKIP: bundled mihomo.exe not present");
+            return;
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("antlane-mihomo-wd-recover-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let config_path = dir.join("config.json");
+        let manager = MihomoManager::new(&config_path, Arc::new(AtomicU32::new(0)));
+        let geoip_src = bin.parent().unwrap().join("geoip.metadb");
+        if geoip_src.is_file() {
+            let _ = std::fs::copy(&geoip_src, manager.home_dir().join("geoip.metadb"));
+        }
+
+        let profile_yaml = r#"
+proxies:
+  - name: HK-01
+    type: ss
+    server: 1.2.3.4
+    port: 443
+    cipher: aes-128-gcm
+    password: secret
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies:
+      - DIRECT
+      - HK-01
+rules:
+  - MATCH,Proxy
+"#;
+        let profile_id = Uuid::new_v4();
+        let profile_path =
+            crate::mihomo_profiles::profile_file_path(manager.home_dir(), profile_id);
+        std::fs::create_dir_all(profile_path.parent().unwrap()).unwrap();
+        std::fs::write(&profile_path, profile_yaml).unwrap();
+        {
+            let mut profs = manager.profiles.write().unwrap();
+            profs.active_profile_id = Some(profile_id);
+        }
+
+        let fail_reload = Arc::new(AtomicBool::new(true));
+        let fail_reload_srv = Arc::clone(&fail_reload);
+        let mock = MockControllerServerGuard::spawn(move |mut sock| {
+            let fail_conn = Arc::clone(&fail_reload_srv);
+            tokio::spawn(async move {
+                let mut req_buf = Vec::new();
+                let mut chunk = [0u8; 2048];
+                loop {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            req_buf.extend_from_slice(&chunk[..n]);
+                            if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&req_buf);
+                let first_line = req_str.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+
+                if method == "GET" && path == "/proxies" {
+                    let body = r#"{"proxies":{"Proxy":{"type":"Selector","now":"HK-01","all":["DIRECT","HK-01"]},"HK-01":{"type":"Shadowsocks"}}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                } else if method == "PUT" && path.starts_with("/configs") {
+                    let resp = if fail_conn.load(Ordering::SeqCst) {
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfail"
+                    } else {
+                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                } else {
+                    let resp =
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                }
+            });
+        });
+
+        let mut cfg = manager.config();
+        cfg.mode = MihomoMode::Rule;
+        cfg.dns.scope = DnsProxyScope::SystemTransparent;
+        cfg.mixed_port_enabled = true;
+        cfg.mixed_port = 17899;
+        cfg.active_profile_id = Some(profile_id);
+        *manager.config.write().unwrap() = cfg.clone();
+        *manager.published_dns_port.write().unwrap() = None;
+        *manager.published_ports.write().unwrap() = (Some(19080), Some(mock.port), Some(17890));
+        *manager.last_error.write().unwrap() = Some("previous hot reload failed".to_string());
+        *manager.last_dns_strategy.write().unwrap() = None;
+        manager.dns_alignment_pending.store(true, Ordering::Release);
+
+        // Phase 1: hot reload fails with internal_dns_port = None -> stays pending
+        let changed1 = manager
+            .align_dns_strategy_from_controller_locked(
+                &bin,
+                &cfg,
+                true,
+                RuntimeEndpointParams {
+                    internal_socks_port: 19080,
+                    internal_socks_pass: "pass",
+                    controller_port: mock.port,
+                    controller_secret: "secret",
+                    internal_dns_port: None,
+                },
+                &HashMap::new(),
+                &None,
+                Duration::from_secs(2),
+            )
+            .await;
+        assert!(!changed1);
+        assert!(manager.published_dns_port.read().unwrap().is_none());
+        assert!(manager.dns_alignment_pending.load(Ordering::Acquire));
+
+        // Phase 2: hot reload succeeds -> allocates DNS port, updates published_ports/mixed_port, clears last_error
+        fail_reload.store(false, Ordering::SeqCst);
+        let changed2 = manager
+            .align_dns_strategy_from_controller_locked(
+                &bin,
+                &cfg,
+                true,
+                RuntimeEndpointParams {
+                    internal_socks_port: 19080,
+                    internal_socks_pass: "pass",
+                    controller_port: mock.port,
+                    controller_secret: "secret",
+                    internal_dns_port: None,
+                },
+                &HashMap::new(),
+                &None,
+                Duration::from_secs(2),
+            )
+            .await;
+        assert!(changed2);
+        assert!(manager.published_dns_port.read().unwrap().is_some());
+        assert_eq!(
+            *manager.published_ports.read().unwrap(),
+            (Some(19080), Some(mock.port), Some(17899))
+        );
+        assert!(manager.last_error.read().unwrap().is_none());
+        assert_eq!(
+            *manager.last_dns_strategy.read().unwrap(),
+            Some(DnsOutboundStrategy::PinnedProxy("Proxy".to_string()))
+        );
+        assert!(!manager.dns_alignment_pending.load(Ordering::Acquire));
+
+        drop(mock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn disabling_dns_reload_failure_retries_via_resave_and_watchdog() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("runtime")
+            .join("mihomo")
+            .join("x64")
+            .join("mihomo.exe");
+        if !bin.is_file() {
+            println!("SKIP: bundled mihomo.exe not present");
+            return;
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("antlane-mihomo-dns-off-retry-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let config_path = dir.join("config.json");
+        let manager = MihomoManager::new(&config_path, Arc::new(AtomicU32::new(0)));
+        std::fs::create_dir_all(manager.home_dir()).unwrap();
+        let staged_bin = manager.staged_custom_binary_path();
+        std::fs::copy(&bin, &staged_bin).unwrap();
+        let geoip_src = bin.parent().unwrap().join("geoip.metadb");
+        if geoip_src.is_file() {
+            let _ = std::fs::copy(&geoip_src, manager.home_dir().join("geoip.metadb"));
+        }
+
+        let profile_yaml = r#"
+proxies:
+  - name: HK-01
+    type: ss
+    server: 1.2.3.4
+    port: 443
+    cipher: aes-128-gcm
+    password: secret
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies:
+      - DIRECT
+      - HK-01
+rules:
+  - MATCH,Proxy
+"#;
+        let profile_id = Uuid::new_v4();
+        let profile_path =
+            crate::mihomo_profiles::profile_file_path(manager.home_dir(), profile_id);
+        std::fs::create_dir_all(profile_path.parent().unwrap()).unwrap();
+        std::fs::write(&profile_path, profile_yaml).unwrap();
+        {
+            let mut profs = manager.profiles.write().unwrap();
+            profs.active_profile_id = Some(profile_id);
+        }
+
+        let fail_reload = Arc::new(AtomicBool::new(true));
+        let fail_reload_srv = Arc::clone(&fail_reload);
+        let reload_hits = Arc::new(AtomicUsize::new(0));
+        let reload_hits_srv = Arc::clone(&reload_hits);
+        let mock = MockControllerServerGuard::spawn(move |mut sock| {
+            let fail_conn = Arc::clone(&fail_reload_srv);
+            let hits_conn = Arc::clone(&reload_hits_srv);
+            tokio::spawn(async move {
+                let mut req_buf = Vec::new();
+                let mut chunk = [0u8; 2048];
+                loop {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            req_buf.extend_from_slice(&chunk[..n]);
+                            if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&req_buf);
+                let first_line = req_str.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+
+                if method == "GET" && path == "/proxies" {
+                    let body = r#"{"proxies":{"Proxy":{"type":"Selector","now":"HK-01","all":["DIRECT","HK-01"]},"HK-01":{"type":"Shadowsocks"}}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                } else if method == "PUT" && path.starts_with("/configs") {
+                    hits_conn.fetch_add(1, Ordering::SeqCst);
+                    let resp = if fail_conn.load(Ordering::SeqCst) {
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfail"
+                    } else {
+                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                } else {
+                    let resp =
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                }
+            });
+        });
+
+        let mut base_cfg = manager.config();
+        base_cfg.enabled = true;
+        base_cfg.mode = MihomoMode::Rule;
+        base_cfg.dns.scope = DnsProxyScope::SystemTransparent;
+        base_cfg.active_profile_id = Some(profile_id);
+        base_cfg.custom_binary_path = Some(staged_bin.to_string_lossy().into_owned());
+        *manager.config.write().unwrap() = base_cfg.clone();
+
+        let job = create_kill_on_close_job().unwrap();
+        let child = Command::new("cmd")
+            .args(["/c", "pause"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .unwrap();
+        assign_child_to_job(&job, &child).unwrap();
+        let pid = child.id().unwrap_or(1);
+        manager.published_pid.store(pid, Ordering::SeqCst);
+        *manager.published_dns_port.write().unwrap() = Some(19053);
+        *manager.published_controller.write().unwrap() = Some((mock.port, "secret".to_string()));
+        *manager.published_ports.write().unwrap() = (Some(19080), Some(mock.port), None);
+        *manager.last_dns_strategy.write().unwrap() =
+            Some(DnsOutboundStrategy::PinnedProxy("Proxy".to_string()));
+        *manager.runtime.lock().await = Some(MihomoRuntime {
+            child,
+            _job: job,
+            pid,
+            binary_path: staged_bin.clone(),
+            controller_port: mock.port,
+            controller_secret: "secret".to_string(),
+            internal_socks_port: 19080,
+            internal_socks_pass: "pass".to_string(),
+            internal_dns_port: Some(19053),
+            mixed_port: None,
+            target_ports: HashMap::new(),
+        });
+
+        let mut off_cfg = base_cfg.clone();
+        off_cfg.dns.scope = DnsProxyScope::Off;
+
+        // 1) Turning DNS off fails hot reload -> stays pending and preserves published DNS port
+        assert!(manager
+            .save_config(off_cfg.clone(), true, false)
+            .await
+            .is_err());
+        assert_eq!(reload_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(*manager.published_dns_port.read().unwrap(), Some(19053));
+        assert!(manager.dns_alignment_pending.load(Ordering::Acquire));
+
+        // 2) Re-saving the identical config retries hot reload rather than returning Ok(()) early
+        assert!(manager.save_config(off_cfg, true, false).await.is_err());
+        assert_eq!(reload_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(*manager.published_dns_port.read().unwrap(), Some(19053));
+        assert!(manager.dns_alignment_pending.load(Ordering::Acquire));
+
+        // 3) Watchdog retries full reload and retires stale DNS listener once controller succeeds
+        fail_reload.store(false, Ordering::SeqCst);
+        assert!(manager.reconcile_watchdog(true).await);
+        assert_eq!(reload_hits.load(Ordering::SeqCst), 3);
+        assert_eq!(*manager.published_dns_port.read().unwrap(), None);
+        assert!(manager
+            .runtime
+            .lock()
+            .await
+            .as_ref()
+            .unwrap()
+            .internal_dns_port
+            .is_none());
+        assert!(manager.last_error.read().unwrap().is_none());
+        assert!(!manager.dns_alignment_pending.load(Ordering::Acquire));
+
+        manager.stop().await;
+        drop(mock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn interceptor_dns_flag_toggle_bypasses_reload_even_when_alignment_pending() {
+        use std::sync::atomic::AtomicUsize;
+
+        let dir =
+            std::env::temp_dir().join(format!("antlane-mihomo-flag-escape-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let config_path = dir.join("config.json");
+        let manager = MihomoManager::new(&config_path, Arc::new(AtomicU32::new(0)));
+
+        let controller_hits = Arc::new(AtomicUsize::new(0));
+        let controller_hits_srv = Arc::clone(&controller_hits);
+        let mock = MockControllerServerGuard::spawn(move |_sock| {
+            controller_hits_srv.fetch_add(1, Ordering::SeqCst);
+        });
+
+        let mut base_cfg = manager.config();
+        base_cfg.enabled = true;
+        base_cfg.dns.scope = DnsProxyScope::SystemTransparent;
+        base_cfg.dns.fail_closed = true;
+        base_cfg.dns.block_dot_853 = true;
+        *manager.config.write().unwrap() = base_cfg.clone();
+
+        let job = create_kill_on_close_job().unwrap();
+        let child = Command::new("cmd")
+            .args(["/c", "pause"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .unwrap();
+        assign_child_to_job(&job, &child).unwrap();
+        let pid = child.id().unwrap_or(1);
+        manager.published_pid.store(pid, Ordering::SeqCst);
+        *manager.published_dns_port.write().unwrap() = Some(19053);
+        *manager.published_controller.write().unwrap() = Some((mock.port, "secret".to_string()));
+        manager.dns_alignment_pending.store(true, Ordering::Release);
+        *manager.runtime.lock().await = Some(MihomoRuntime {
+            child,
+            _job: job,
+            pid,
+            binary_path: PathBuf::from("nonexistent-mihomo.exe"),
+            controller_port: mock.port,
+            controller_secret: "secret".to_string(),
+            internal_socks_port: 19080,
+            internal_socks_pass: "pass".to_string(),
+            internal_dns_port: Some(19053),
+            mixed_port: None,
+            target_ports: HashMap::new(),
+        });
+
+        let mut rescue_cfg = base_cfg;
+        rescue_cfg.dns.fail_closed = false;
+        manager
+            .save_config(rescue_cfg, true, false)
+            .await
+            .expect("toggling interceptor DNS flags should stay fast even when alignment pending");
+        assert!(!manager.config().dns.fail_closed);
+        assert_eq!(controller_hits.load(Ordering::SeqCst), 0);
+        assert!(manager.dns_alignment_pending.load(Ordering::Acquire));
+
+        manager.stop().await;
+        drop(mock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn disabling_dns_yaml_build_failure_still_retries_on_identical_resave() {
+        let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("runtime")
+            .join("mihomo")
+            .join("x64")
+            .join("mihomo.exe");
+        if !bin.is_file() {
+            println!("SKIP: bundled mihomo.exe not present");
+            return;
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("antlane-mihomo-off-yaml-fail-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let config_path = dir.join("config.json");
+        let manager = MihomoManager::new(&config_path, Arc::new(AtomicU32::new(0)));
+        std::fs::create_dir_all(manager.home_dir()).unwrap();
+        let staged_bin = manager.staged_custom_binary_path();
+        std::fs::copy(&bin, &staged_bin).unwrap();
+
+        // Point active_profile_id at a missing YAML file so generate_and_validate_runtime_yaml fails
+        let missing_id = Uuid::new_v4();
+        {
+            let mut profs = manager.profiles.write().unwrap();
+            profs.active_profile_id = Some(missing_id);
+        }
+
+        let mut base_cfg = manager.config();
+        base_cfg.enabled = true;
+        base_cfg.mode = MihomoMode::Rule;
+        base_cfg.dns.scope = DnsProxyScope::SystemTransparent;
+        base_cfg.active_profile_id = Some(missing_id);
+        base_cfg.custom_binary_path = Some(staged_bin.to_string_lossy().into_owned());
+        *manager.config.write().unwrap() = base_cfg.clone();
+
+        let job = create_kill_on_close_job().unwrap();
+        let child = Command::new("cmd")
+            .args(["/c", "pause"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .unwrap();
+        assign_child_to_job(&job, &child).unwrap();
+        let pid = child.id().unwrap_or(1);
+        manager.published_pid.store(pid, Ordering::SeqCst);
+        *manager.published_dns_port.write().unwrap() = Some(19053);
+        *manager.runtime.lock().await = Some(MihomoRuntime {
+            child,
+            _job: job,
+            pid,
+            binary_path: staged_bin,
+            controller_port: 19090,
+            controller_secret: "secret".to_string(),
+            internal_socks_port: 19080,
+            internal_socks_pass: "pass".to_string(),
+            internal_dns_port: Some(19053),
+            mixed_port: None,
+            target_ports: HashMap::new(),
+        });
+
+        let mut off_cfg = base_cfg;
+        off_cfg.dns.scope = DnsProxyScope::Off;
+
+        // First save fails during YAML generation and sets dns_alignment_pending
+        assert!(manager
+            .save_config(off_cfg.clone(), true, false)
+            .await
+            .is_err());
+        assert!(manager.dns_alignment_pending.load(Ordering::Acquire));
+        assert_eq!(*manager.published_dns_port.read().unwrap(), Some(19053));
+
+        // Even if pending were cleared, dns_port_mismatch ensures re-saving does not return Ok(())
+        manager.dns_alignment_pending.store(false, Ordering::Release);
+        assert!(manager.save_config(off_cfg, true, false).await.is_err());
+        assert!(manager.dns_alignment_pending.load(Ordering::Acquire));
+
+        manager.stop().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

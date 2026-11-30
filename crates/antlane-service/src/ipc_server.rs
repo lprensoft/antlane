@@ -392,7 +392,10 @@ impl RequestHandler for AntlaneEngine {
                     encrypted,
                     passphrase,
                     ui_prefs,
-                } => match self.export_backup(encrypted, passphrase, ui_prefs).await {
+                } => match self
+                    .export_backup(encrypted, passphrase, ui_prefs, client_elevated)
+                    .await
+                {
                     Ok(json_content) => IpcResponse::BackupExported { json_content },
                     Err(e) => IpcResponse::Error {
                         message: e.to_string(),
@@ -558,7 +561,7 @@ pub async fn run_ipc_server<H: RequestHandler>(
     serve_ipc_server(handler, server, pipe_name, use_sddl, shutdown_rx).await
 }
 
-async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
+pub(crate) async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
     reader: &mut R,
     max_bytes: usize,
 ) -> Result<Option<String>> {
@@ -680,16 +683,26 @@ async fn handle_pipe_client<H: RequestHandler>(
 pub async fn send_single_ipc_request(pipe_name: &str, req: &IpcRequest) -> Result<IpcResponse> {
     use tokio::net::windows::named_pipe::ClientOptions;
 
-    let client = ClientOptions::new().open(pipe_name)?;
+    const ERROR_PIPE_BUSY: i32 = 231;
+    let mut attempts = 0usize;
+    let client = loop {
+        match ClientOptions::new().open(pipe_name) {
+            Ok(c) => break c,
+            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) && attempts < 5 => {
+                attempts += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    };
     let (reader, mut writer) = tokio::io::split(client);
     let mut payload = serde_json::to_string(req)?;
     payload.push('\n');
     writer.write_all(payload.as_bytes()).await?;
     writer.flush().await?;
 
-    let mut lines = BufReader::new(reader).lines();
-    let line = lines
-        .next_line()
+    let mut buf_reader = BufReader::new(reader);
+    let line = read_bounded_line(&mut buf_reader, MAX_IPC_LINE_BYTES)
         .await?
         .ok_or_else(|| anyhow!("Empty IPC response"))?;
     let resp: IpcResponse = serde_json::from_str(&line)?;

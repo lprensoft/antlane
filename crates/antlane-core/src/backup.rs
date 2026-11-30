@@ -427,31 +427,34 @@ pub fn build_backup_json(
     clean_mihomo.custom_binary_path = None;
 
     let clean_profiles = if encrypted {
-        profiles_snapshot.map(|(reg, mut yaml_files)| {
-            let mut items = Vec::with_capacity(reg.profiles.len());
-            for mut p in reg.profiles {
-                if !yaml_files.contains_key(&p.id) {
-                    warn!(
-                        "Skipping orphan profile '{}' ({}) during backup export: missing YAML file",
-                        p.name, p.id
-                    );
-                    continue;
+        match profiles_snapshot {
+            Some((reg, mut yaml_files)) => {
+                let mut items = Vec::with_capacity(reg.profiles.len());
+                for mut p in reg.profiles {
+                    if !yaml_files.contains_key(&p.id) {
+                        bail!(
+                            "订阅「{}」（{}）缺少对应的 YAML 文件，已中止完整备份导出以防数据丢失",
+                            p.name,
+                            p.id
+                        );
+                    }
+                    p.last_error = None;
+                    items.push(p);
                 }
-                p.last_error = None;
-                items.push(p);
+                let valid_ids: HashSet<Uuid> = items.iter().map(|p| p.id).collect();
+                yaml_files.retain(|id, _| valid_ids.contains(id));
+                let active_profile_id = reg
+                    .active_profile_id
+                    .filter(|id| valid_ids.contains(id))
+                    .or_else(|| items.first().map(|p| p.id));
+                Some(BackupProfilesPayload {
+                    active_profile_id,
+                    items,
+                    yaml_files,
+                })
             }
-            let valid_ids: HashSet<Uuid> = items.iter().map(|p| p.id).collect();
-            yaml_files.retain(|id, _| valid_ids.contains(id));
-            let active_profile_id = reg
-                .active_profile_id
-                .filter(|id| valid_ids.contains(id))
-                .or_else(|| items.first().map(|p| p.id));
-            BackupProfilesPayload {
-                active_profile_id,
-                items,
-                yaml_files,
-            }
-        })
+            None => None,
+        }
     } else {
         for proxy in &mut clean_app.proxies {
             proxy.password = None;
@@ -482,6 +485,13 @@ pub fn build_backup_json(
         let pass = passphrase.ok_or_else(|| anyhow!("加密备份必须提供密码"))?;
         validate_export_passphrase(pass)?;
         let payload_bytes = Zeroizing::new(serde_json::to_vec(&payload)?);
+        if payload_bytes.len() > MAX_DECOMPRESSED_BACKUP_BYTES {
+            bail!(
+                "导出的配置明文体积（{:.1} MiB）超过还原上限（{} MiB），请清理部分大型订阅配置后再试",
+                payload_bytes.len() as f64 / (1024.0 * 1024.0),
+                MAX_DECOMPRESSED_BACKUP_BYTES / (1024 * 1024)
+            );
+        }
         let compressed = gzip_compress(&payload_bytes)?;
         let salt_vec = random_bytes(SALT_LEN)?;
         let nonce_vec = random_bytes(NONCE_LEN)?;
@@ -1997,7 +2007,7 @@ mod tests {
     }
 
     #[test]
-    fn export_filters_orphan_profile_without_yaml_and_roundtrips() {
+    fn export_rejects_missing_profile_yaml_on_encrypted_backup() {
         let (app, mihomo, (mut reg, yamls), prefs) = sample_configs();
         let orphan_id = Uuid::new_v4();
         reg.profiles.push(MihomoProfile {
@@ -2015,7 +2025,7 @@ mod tests {
         });
         reg.active_profile_id = Some(orphan_id);
 
-        let json = build_backup_json(
+        let err = build_backup_json(
             &app,
             &mihomo,
             Some((reg, yamls)),
@@ -2023,14 +2033,87 @@ mod tests {
             true,
             Some("pass-with-orphan"),
         )
-        .unwrap();
+        .unwrap_err();
+        assert!(err.to_string().contains("Orphan Profile"));
+    }
 
+    #[test]
+    fn encrypted_export_rejects_payload_exceeding_decompressed_import_limit_and_roundtrips_under_limit()
+    {
+        let (app, mihomo, _, prefs) = sample_configs();
+        let large_yaml = "proxies:\n".to_string() + &"  - { name: node }\n".repeat(300_000);
+        assert!(large_yaml.len() > 5 * 1024 * 1024);
+        assert!(large_yaml.len() < MAX_SUBSCRIPTION_YAML_BYTES);
+
+        let mut reg = MihomoProfileRegistry::default();
+        let mut yamls = HashMap::new();
+        for i in 0..6 {
+            let id = Uuid::new_v4();
+            if i == 0 {
+                reg.active_profile_id = Some(id);
+            }
+            reg.profiles.push(MihomoProfile {
+                id,
+                name: format!("LargeProfile-{i}"),
+                source_type: ProfileSourceType::Local,
+                url: None,
+                user_agent: None,
+                update_interval_minutes: 0,
+                use_proxy_for_update: false,
+                updated_at_ms: 1_700_000_000_000,
+                subscription_info: None,
+                home_page: None,
+                last_error: None,
+            });
+            yamls.insert(id, large_yaml.clone());
+        }
+
+        let err = build_backup_json(
+            &app,
+            &mihomo,
+            Some((reg, yamls)),
+            Some(prefs.clone()),
+            true,
+            Some("strong-pass-123"),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("还原上限"));
+
+        // Under the 32 MiB decompressed limit -> succeeds and round-trips through prepare_backup_import
+        let mut ok_reg = MihomoProfileRegistry::default();
+        let mut ok_yamls = HashMap::new();
+        for i in 0..2 {
+            let id = Uuid::new_v4();
+            if i == 0 {
+                ok_reg.active_profile_id = Some(id);
+            }
+            ok_reg.profiles.push(MihomoProfile {
+                id,
+                name: format!("MediumProfile-{i}"),
+                source_type: ProfileSourceType::Local,
+                url: None,
+                user_agent: None,
+                update_interval_minutes: 0,
+                use_proxy_for_update: false,
+                updated_at_ms: 1_700_000_000_000,
+                subscription_info: None,
+                home_page: None,
+                last_error: None,
+            });
+            ok_yamls.insert(id, large_yaml.clone());
+        }
+        let json = build_backup_json(
+            &app,
+            &mihomo,
+            Some((ok_reg, ok_yamls)),
+            Some(prefs),
+            true,
+            Some("strong-pass-123"),
+        )
+        .unwrap();
         let prepared =
-            prepare_backup_import(&json, Some("pass-with-orphan"), 19081, &[], None).unwrap();
-        let prof = prepared.profiles.unwrap();
-        assert_eq!(prof.items.len(), 1);
-        assert_ne!(prof.items[0].id, orphan_id);
-        assert_eq!(prof.active_profile_id, Some(prof.items[0].id));
+            prepare_backup_import(&json, Some("strong-pass-123"), 19081, &[], None).unwrap();
+        assert_eq!(prepared.profiles.unwrap().items.len(), 2);
     }
 
     #[test]

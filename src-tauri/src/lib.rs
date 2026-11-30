@@ -761,11 +761,21 @@ struct PickedBackupFile {
 
 #[tauri::command]
 async fn export_config_backup(
+    app: tauri::AppHandle,
     encrypted: bool,
     passphrase: Option<String>,
     ui_prefs: Option<BackupUiPrefs>,
     default_name: String,
 ) -> Result<Option<String>, String> {
+    if encrypted
+        && passphrase
+            .as_deref()
+            .map(|p| p.chars().count() < 6)
+            .unwrap_or(true)
+    {
+        return Err("加密备份密码长度至少需要 6 个字符".into());
+    }
+
     let safe_name: String = default_name
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
@@ -792,17 +802,23 @@ async fn export_config_backup(
         return Ok(None);
     };
 
-    let json_content = match ipc_client::request(IpcRequest::ExportBackup {
-        encrypted,
-        passphrase,
-        ui_prefs,
-    })
-    .await
-    .map_err(map_err)?
-    {
-        IpcResponse::BackupExported { json_content } => json_content,
-        IpcResponse::Error { message } => return Err(message),
-        _ => return Err("Unexpected IPC response".into()),
+    let json_content = if !encrypted || service_bootstrap::is_current_process_elevated() {
+        match ipc_client::request(IpcRequest::ExportBackup {
+            encrypted,
+            passphrase,
+            ui_prefs,
+        })
+        .await
+        .map_err(map_err)?
+        {
+            IpcResponse::BackupExported { json_content } => json_content,
+            IpcResponse::Error { message } => return Err(message),
+            _ => return Err("Unexpected IPC response".into()),
+        }
+    } else {
+        let locale = app.state::<tray::AppLifecycleState>().locale();
+        service_bootstrap::run_elevated_encrypted_backup_export(passphrase, ui_prefs, locale)
+            .await?
     };
 
     let write_path = path.clone();

@@ -437,8 +437,18 @@ impl AntlaneEngine {
                 let changed = eng3.mihomo.reconcile_watchdog(block_ipv6).await;
                 let cur_pid = eng3.mihomo.runtime_pid();
                 if changed || cur_pid != last_pid {
+                    let pid_unchanged = cur_pid == last_pid;
                     last_pid = cur_pid;
                     eng3.sync_mihomo_runtime_to_state().await;
+                    if changed && pid_unchanged {
+                        eng3.state.clear_caches();
+                        if let Err(e) = flush_windows_dns_cache() {
+                            warn!(
+                                "Auto DNS cache flush failed after watchdog DNS alignment: {}",
+                                e
+                            );
+                        }
+                    }
                 }
             }
         }));
@@ -799,6 +809,7 @@ impl AntlaneEngine {
     }
 
     pub async fn set_engine_enabled(&self, enabled: bool) -> Result<()> {
+        let _rule_guard = self.rule_mutation_lock.lock().await;
         self.ensure_config_writable()?;
         let relay_port = self
             .interceptor
@@ -860,6 +871,7 @@ impl AntlaneEngine {
     }
 
     pub async fn set_block_ipv6_on_proxy(&self, enabled: bool) -> Result<()> {
+        let _rule_guard = self.rule_mutation_lock.lock().await;
         self.ensure_config_writable()?;
         {
             let mut cfg = self.state.config.write().unwrap();
@@ -1314,9 +1326,8 @@ impl AntlaneEngine {
             }
         }
         let prev_cfg = self.mihomo.config();
-        let dns_yaml_changed = prev_cfg.enabled != config.enabled
-            || crate::mihomo::dns_affects_runtime_yaml(&prev_cfg.dns, &config.dns);
-        let dns_changed = prev_cfg.dns != config.dns;
+        let prev_dns_port = self.mihomo.runtime_dns_port();
+        let next_cfg_snapshot = config.clone();
         let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
         if config.custom_binary_path.is_some() && caller_elevated {
             let staged = self.mihomo.staged_custom_binary_path();
@@ -1330,9 +1341,16 @@ impl AntlaneEngine {
             .save_config(config, block_ipv6, caller_elevated)
             .await;
         self.sync_mihomo_runtime_to_state().await;
-        if res.is_ok() && (dns_yaml_changed || dns_changed) {
+        let next_dns_port = self.mihomo.runtime_dns_port();
+        let (clear_caches, flush_windows_dns) = should_refresh_dns_caches_after_mihomo_save(
+            &prev_cfg,
+            &next_cfg_snapshot,
+            prev_dns_port,
+            next_dns_port,
+        );
+        if res.is_ok() && clear_caches {
             self.state.clear_caches();
-            if dns_yaml_changed {
+            if flush_windows_dns {
                 if let Err(e) = flush_windows_dns_cache() {
                     warn!("Auto DNS cache flush failed after DNS update: {}", e);
                 }
@@ -1491,7 +1509,22 @@ impl AntlaneEngine {
     }
 
     pub async fn select_mihomo_proxy(&self, group: &str, proxy: &str) -> Result<()> {
-        self.mihomo.select_proxy(group, proxy).await
+        let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
+        if self
+            .mihomo
+            .select_proxy(group, proxy, block_ipv6)
+            .await?
+        {
+            self.sync_mihomo_runtime_to_state().await;
+            self.state.clear_caches();
+            if let Err(e) = flush_windows_dns_cache() {
+                warn!(
+                    "Auto DNS cache flush failed after proxy selection changed DNS strategy: {}",
+                    e
+                );
+            }
+        }
+        Ok(())
     }
 
     pub async fn test_mihomo_proxy_delay(
@@ -1555,14 +1588,17 @@ impl AntlaneEngine {
         encrypted: bool,
         passphrase: Option<String>,
         ui_prefs: Option<BackupUiPrefs>,
+        caller_elevated: bool,
     ) -> Result<String> {
+        ensure_backup_export_authorized(encrypted, caller_elevated)?;
         let app_config = self.state.config.read().unwrap().clone();
-        let (mihomo_cfg, profiles_reg, yaml_files) = self.mihomo.export_backup_snapshot().await;
+        let (mihomo_cfg, profiles_snapshot) =
+            self.mihomo.export_backup_snapshot(encrypted).await?;
         tokio::task::spawn_blocking(move || {
             crate::backup::build_backup_json(
                 &app_config,
                 &mihomo_cfg,
-                Some((profiles_reg, yaml_files)),
+                profiles_snapshot,
                 ui_prefs,
                 encrypted,
                 passphrase.as_deref(),
@@ -1694,7 +1730,12 @@ impl AntlaneEngine {
             }
         };
 
-        save_config(&self.config_path, &prepared.app_config)?;
+        let disabling_engine = prev_app_config.engine_enabled && !prepared.app_config.engine_enabled;
+        let mut staged_app_config = prepared.app_config.clone();
+        if disabling_engine {
+            staged_app_config.engine_enabled = true;
+        }
+        save_config(&self.config_path, &staged_app_config)?;
 
         let new_bindings = extract_mihomo_rule_bindings(&prepared.app_config.rules);
         let profiles_preserved_existing = prepared.profiles.is_none();
@@ -1738,33 +1779,36 @@ impl AntlaneEngine {
             return Err(e);
         }
 
-        if prev_app_config.engine_enabled && !prepared.app_config.engine_enabled {
-            let mut wfp_guard = self.wfp.lock().await;
-            if let Some(wfp) = wfp_guard.as_mut() {
-                if let Err(e) = wfp.revoke_dynamic_permits() {
-                    warn!("Failed revoking WFP dynamic permits before disabling engine via import: {}", e);
-                }
-            }
-        }
-
         let rules_imported = prepared.app_config.rules.len();
         let custom_proxies_imported = prepared.app_config.proxies.len();
         let custom_rules_imported = prepared.preview.custom_rules_count;
         let mut warnings = prepared.preview.warnings;
 
-        *self.state.config.write().unwrap() = prepared.app_config;
-        *self.config_error.write().unwrap() = None;
-        self.state.clear_caches();
+        let wfp_warnings = apply_backup_app_config_in_wfp_critical_section(
+            &self.wfp,
+            &self.state,
+            &self.config_error,
+            prepared.app_config,
+            staged_app_config,
+            disabling_engine,
+            |wfp_guard| {
+                if let Some(wfp) = wfp_guard.as_mut() {
+                    wfp.revoke_dynamic_permits()?;
+                }
+                Ok(())
+            },
+            |cfg| save_config(&self.config_path, cfg),
+            |wfp_guard| self.sync_wfp_state_locked(wfp_guard, current_relay_port),
+            |e| {
+                *self.wfp_error.write().unwrap() = Some(e.to_string());
+            },
+        )
+        .await;
+        warnings.extend(wfp_warnings);
+
         self.github_bridges.lock().await.clear();
 
         self.sync_mihomo_runtime_to_state().await;
-        if let Err(e) = self.sync_wfp_state().await {
-            warn!("WFP sync failed after backup import: {}", e);
-            warnings.push(BackupWarning {
-                code: "wfp_sync_failed".to_string(),
-                message: format!("配置已导入并保存，但 WFP 内核规则同步失败：{e}"),
-            });
-        }
         let _ = self.flush_dns_cache();
 
         info!(
@@ -1866,6 +1910,117 @@ where
         return Err(commit_err);
     }
     sync_after_commit(&mut guard)
+}
+
+fn ensure_backup_export_authorized(encrypted: bool, caller_elevated: bool) -> Result<()> {
+    if encrypted && !caller_elevated {
+        return Err(anyhow!(
+            "导出包含代理密码与订阅内容的加密完整备份需要管理员权限（UAC 提权确认）"
+        ));
+    }
+    Ok(())
+}
+
+fn commit_restored_app_state(
+    state: &SharedInterceptorState,
+    config_error: &RwLock<Option<String>>,
+    app_config: AppConfig,
+) {
+    let rules_snapshot = app_config.rules.clone();
+    *state.config.write().unwrap() = app_config;
+    *config_error.write().unwrap() = None;
+    state.process_tree.update_rules(&rules_snapshot);
+    state.clear_caches();
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn apply_backup_app_config_in_wfp_critical_section<
+    W,
+    FRevoke,
+    FSave,
+    FSync,
+    FOnRevokeErr,
+>(
+    wfp_lock: &AsyncMutex<W>,
+    state: &SharedInterceptorState,
+    config_error: &RwLock<Option<String>>,
+    target_app_config: AppConfig,
+    staged_keep_enabled_config: AppConfig,
+    disabling_engine: bool,
+    mut revoke_permits: FRevoke,
+    mut save_disk: FSave,
+    sync_wfp: FSync,
+    mut on_revoke_err: FOnRevokeErr,
+) -> Vec<BackupWarning>
+where
+    FRevoke: FnMut(&mut W) -> Result<()>,
+    FSave: FnMut(&AppConfig) -> Result<()>,
+    FSync: Fn(&mut W) -> Result<()>,
+    FOnRevokeErr: FnMut(&anyhow::Error),
+{
+    let mut warnings = Vec::new();
+    if disabling_engine {
+        let mut post_sync_err: Option<anyhow::Error> = None;
+        let toggle_res = run_engine_toggle_in_wfp_critical_section(
+            wfp_lock,
+            |wfp_guard| {
+                if let Err(e) = revoke_permits(wfp_guard) {
+                    on_revoke_err(&e);
+                    return Err(anyhow!(
+                        "撤销 WFP 动态放行失败，已保持引擎启用以防直连泄漏: {e}"
+                    ));
+                }
+                Ok(())
+            },
+            || {
+                save_disk(&target_app_config)?;
+                commit_restored_app_state(state, config_error, target_app_config.clone());
+                Ok(())
+            },
+            |wfp_guard| sync_wfp(wfp_guard),
+            |wfp_guard| {
+                if let Err(e) = sync_wfp(wfp_guard) {
+                    post_sync_err = Some(e);
+                }
+                Ok(())
+            },
+        )
+        .await;
+
+        if let Err(disable_err) = toggle_res {
+            let mut wfp_guard = wfp_lock.lock().await;
+            commit_restored_app_state(state, config_error, staged_keep_enabled_config);
+            if let Err(sync_err) = sync_wfp(&mut wfp_guard) {
+                warn!(
+                    "WFP sync failed while keeping engine enabled after backup import: {}",
+                    sync_err
+                );
+            }
+            warnings.push(BackupWarning {
+                code: "wfp_sync_failed".to_string(),
+                message: format!(
+                    "配置已导入并保存，但未能安全关闭代理引擎（已保持引擎启用以防直连泄漏）：{disable_err}"
+                ),
+            });
+        } else if let Some(sync_err) = post_sync_err {
+            warn!("WFP sync failed after backup import: {}", sync_err);
+            warnings.push(BackupWarning {
+                code: "wfp_sync_failed".to_string(),
+                message: format!("配置已导入并保存，但 WFP 内核规则同步失败：{sync_err}"),
+            });
+        }
+    } else {
+        let mut wfp_guard = wfp_lock.lock().await;
+        commit_restored_app_state(state, config_error, target_app_config);
+        if let Err(e) = sync_wfp(&mut wfp_guard) {
+            warn!("WFP sync failed after backup import: {}", e);
+            warnings.push(BackupWarning {
+                code: "wfp_sync_failed".to_string(),
+                message: format!("配置已导入并保存，但 WFP 内核规则同步失败：{e}"),
+            });
+        }
+    }
+    warnings
 }
 
 fn config_references_builtin_mihomo(cfg: &AppConfig) -> bool {
@@ -2340,6 +2495,22 @@ fn base64_decode(input: &str) -> Option<Vec<u8>> {
         }
     }
     Some(out)
+}
+
+fn should_refresh_dns_caches_after_mihomo_save(
+    prev_cfg: &MihomoConfig,
+    next_cfg: &MihomoConfig,
+    prev_dns_port: Option<u16>,
+    next_dns_port: Option<u16>,
+) -> (bool, bool) {
+    let dns_yaml_changed = prev_cfg.enabled != next_cfg.enabled
+        || crate::mihomo::dns_affects_runtime_yaml(&prev_cfg.dns, &next_cfg.dns);
+    let dns_changed = prev_cfg.dns != next_cfg.dns;
+    let dns_port_changed = prev_dns_port != next_dns_port;
+    (
+        dns_yaml_changed || dns_changed || dns_port_changed,
+        dns_yaml_changed || dns_port_changed,
+    )
 }
 
 #[cfg(test)]
@@ -3179,5 +3350,243 @@ mod tests {
         assert_eq!(normalized.host, "198.51.100.10");
         assert_eq!(normalized.name, "MyServer");
         assert_eq!(normalized.username.as_deref(), Some("alice"));
+    }
+
+    fn make_test_shared_state(initial_cfg: AppConfig) -> Arc<SharedInterceptorState> {
+        let process_tree = Arc::new(ProcessTreeTracker::new());
+        process_tree.update_rules(&initial_cfg.rules);
+        let (policy_tx, _) = tokio::sync::watch::channel(0u64);
+        Arc::new(SharedInterceptorState {
+            config: RwLock::new(initial_cfg),
+            health: RwLock::new(HashMap::new()),
+            process_tree,
+            nat_table: Arc::new(NatTable::new()),
+            socket_pids: dashmap::DashMap::new(),
+            tcp_bypass: dashmap::DashMap::new(),
+            udp_policies: dashmap::DashMap::new(),
+            udp_relays: dashmap::DashMap::new(),
+            policy_tx,
+            counters: InterceptorCounters::default(),
+            event_sink: Arc::new(RingEventSink::new(32)),
+            next_event_id: std::sync::atomic::AtomicU64::new(0),
+            next_flow_id: std::sync::atomic::AtomicU64::new(0),
+            self_pid: std::process::id(),
+            mihomo_pid: Arc::new(AtomicU32::new(0)),
+            mihomo_proxy: RwLock::new(None),
+            mihomo_target_ports: RwLock::new(HashMap::new()),
+            ipv6_log_last: dashmap::DashMap::new(),
+            dns_state: RwLock::new(RuntimeDnsState::default()),
+            dns_inflight: dashmap::DashMap::new(),
+            next_dns_tx_id: AtomicU16::new(1),
+            dns_log_last: dashmap::DashMap::new(),
+            dns_forward_tx: RwLock::new(None),
+        })
+    }
+
+    #[tokio::test]
+    async fn backup_restore_updates_process_tree_and_enforces_wfp_revoke_guard() {
+        #[derive(Default)]
+        struct FakeWfp {
+            permits_installed: bool,
+            fail_revoke: bool,
+        }
+
+        let restored_rule = AppRule {
+            id: Uuid::new_v4(),
+            name: "CurlProxy".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "antlane-backup-test-proc.exe".into(),
+            include_children: false,
+            kill_switch: true,
+            action: RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+            mihomo_target: None,
+        };
+        let test_proc = crate::process_tree::ProcessRecord {
+            pid: 999901,
+            creation_time: 12345,
+            parent_pid: 4,
+            exe_path: "c:\\tools\\antlane-backup-test-proc.exe".into(),
+            exe_name: "antlane-backup-test-proc.exe".into(),
+            matched_rule_id: None,
+            root_process_name: None,
+            evaluated_epoch: 0,
+            last_seen: std::time::Instant::now(),
+            exited: false,
+        };
+
+        // 1. Disabling engine via restore when revoke_dynamic_permits fails:
+        //    engine_enabled must remain true, while restored rules still update process_tree.
+        let state1 = make_test_shared_state(AppConfig::default());
+        assert!(state1
+            .process_tree
+            .resolve_record(test_proc.clone())
+            .is_none());
+        let wfp1 = AsyncMutex::new(FakeWfp {
+            permits_installed: true,
+            fail_revoke: true,
+        });
+        let err_slot1 = RwLock::new(Some("old config error".to_string()));
+        let target1 = AppConfig {
+            engine_enabled: false,
+            rules: vec![restored_rule.clone()],
+            ..AppConfig::default()
+        };
+        let staged1 = AppConfig {
+            engine_enabled: true,
+            ..target1.clone()
+        };
+        let disk_cfg1 = Mutex::new(staged1.clone());
+        let policy_rx1 = state1.policy_tx.subscribe();
+
+        let warnings1 = apply_backup_app_config_in_wfp_critical_section(
+            &wfp1,
+            &state1,
+            &err_slot1,
+            target1,
+            staged1,
+            true,
+            |wfp| {
+                if wfp.fail_revoke {
+                    return Err(anyhow!("BFE revoke error"));
+                }
+                wfp.permits_installed = false;
+                Ok(())
+            },
+            |cfg| {
+                *disk_cfg1.lock().unwrap() = cfg.clone();
+                Ok(())
+            },
+            |wfp| {
+                wfp.permits_installed = state1.config.read().unwrap().engine_enabled;
+                Ok(())
+            },
+            |_| {},
+        )
+        .await;
+
+        assert!(state1.config.read().unwrap().engine_enabled);
+        assert!(disk_cfg1.lock().unwrap().engine_enabled);
+        assert!(err_slot1.read().unwrap().is_none());
+        assert!(policy_rx1.has_changed().unwrap());
+        assert_eq!(
+            state1
+                .process_tree
+                .resolve_record(test_proc.clone())
+                .map(|r| r.rule.id),
+            Some(restored_rule.id)
+        );
+        assert!(warnings1.iter().any(|w| w.code == "wfp_sync_failed"));
+
+        // 2. Disabling engine via restore when revoke_dynamic_permits succeeds:
+        //    engine_enabled transitions to false and process_tree updates.
+        let state2 = make_test_shared_state(AppConfig::default());
+        let wfp2 = AsyncMutex::new(FakeWfp {
+            permits_installed: true,
+            fail_revoke: false,
+        });
+        let err_slot2 = RwLock::new(None);
+        let target2 = AppConfig {
+            engine_enabled: false,
+            rules: vec![restored_rule.clone()],
+            ..AppConfig::default()
+        };
+        let staged2 = AppConfig {
+            engine_enabled: true,
+            ..target2.clone()
+        };
+        let disk_cfg2 = Mutex::new(staged2.clone());
+
+        let warnings2 = apply_backup_app_config_in_wfp_critical_section(
+            &wfp2,
+            &state2,
+            &err_slot2,
+            target2,
+            staged2,
+            true,
+            |wfp| {
+                wfp.permits_installed = false;
+                Ok(())
+            },
+            |cfg| {
+                *disk_cfg2.lock().unwrap() = cfg.clone();
+                Ok(())
+            },
+            |wfp| {
+                wfp.permits_installed = state2.config.read().unwrap().engine_enabled;
+                Ok(())
+            },
+            |_| {},
+        )
+        .await;
+
+        assert!(warnings2.is_empty());
+        assert!(!state2.config.read().unwrap().engine_enabled);
+        assert!(!disk_cfg2.lock().unwrap().engine_enabled);
+        assert!(!wfp2.lock().await.permits_installed);
+        assert_eq!(
+            state2
+                .process_tree
+                .resolve_record(test_proc)
+                .map(|r| r.rule.id),
+            Some(restored_rule.id)
+        );
+    }
+
+    #[test]
+    fn backup_export_authorization_requires_elevation_only_for_encrypted_backup() {
+        assert!(ensure_backup_export_authorized(true, false).is_err());
+        assert!(ensure_backup_export_authorized(true, true).is_ok());
+        assert!(ensure_backup_export_authorized(false, false).is_ok());
+        assert!(ensure_backup_export_authorized(false, true).is_ok());
+    }
+
+    #[tokio::test]
+    async fn rule_mutation_lock_serializes_engine_toggle_and_backup_restore() {
+        let lock = Arc::new(AsyncMutex::new(()));
+        let log = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+
+        let g1 = lock.lock().await;
+        log.lock().unwrap().push("restore_begin");
+
+        let lock2 = Arc::clone(&lock);
+        let log2 = Arc::clone(&log);
+        let toggle_task = tokio::spawn(async move {
+            let _g2 = lock2.lock().await;
+            log2.lock().unwrap().push("toggle_begin");
+            log2.lock().unwrap().push("toggle_end");
+        });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(*log.lock().unwrap(), vec!["restore_begin"]);
+        log.lock().unwrap().push("restore_end");
+        drop(g1);
+
+        toggle_task.await.unwrap();
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec!["restore_begin", "restore_end", "toggle_begin", "toggle_end"]
+        );
+    }
+
+    #[test]
+    fn should_refresh_dns_caches_detects_dns_port_change_on_identical_retry_config() {
+        let mut off_cfg = MihomoConfig::default();
+        off_cfg.enabled = true;
+        off_cfg.dns.scope = antlane_common::DnsProxyScope::Off;
+
+        // Manual retry succeeds with identical Off config while retiring active DNS port 19053 -> None
+        assert_eq!(
+            should_refresh_dns_caches_after_mihomo_save(&off_cfg, &off_cfg, Some(19053), None),
+            (true, true)
+        );
+
+        // No config diff and no runtime port change -> nothing to flush
+        assert_eq!(
+            should_refresh_dns_caches_after_mihomo_save(&off_cfg, &off_cfg, None, None),
+            (false, false)
+        );
     }
 }

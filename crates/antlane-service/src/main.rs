@@ -3,13 +3,15 @@ mod log_store;
 mod single_instance;
 mod updater;
 
-use antlane_common::{IpcRequest, IpcResponse, CONTROL_PIPE_NAME};
+use antlane_common::{BackupUiPrefs, IpcRequest, IpcResponse, CONTROL_PIPE_NAME};
 use antlane_core::wfp::WfpManager;
 use antlane_core::AntlaneEngine;
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Result};
 use ipc_server::{
-    create_pipe_server, send_single_ipc_request, serve_ipc_server, ServiceIpcHandler,
+    create_pipe_server, read_bounded_line, send_single_ipc_request, serve_ipc_server,
+    ServiceIpcHandler,
 };
+use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -98,9 +100,13 @@ fn main() -> Result<()> {
             init_logging();
             run_set_mihomo_binary(&args[2..])?;
         }
+        "export-backup" => {
+            init_logging();
+            run_export_backup(&args[2..])?;
+        }
         other => {
             eprintln!(
-                "Unknown subcommand '{other}'. Usage: antlane-service.exe [daemon|service|install-service|start-service|uninstall-service|unlock-all|wfp-status|status|stop|apply-update|set-mihomo-binary]"
+                "Unknown subcommand '{other}'. Usage: antlane-service.exe [daemon|service|install-service|start-service|uninstall-service|unlock-all|wfp-status|status|stop|apply-update|set-mihomo-binary|export-backup]"
             );
             std::process::exit(2);
         }
@@ -651,4 +657,150 @@ fn uninstall_windows_service() -> Result<()> {
         report.deleted_filters, report.deleted_legacy_filters
     );
     Ok(())
+}
+
+const EXPORT_BACKUP_PIPE_PREFIX: &str = r"\\.\pipe\AntlaneBackupExport-";
+const MAX_EXPORT_CHANNEL_REQ_BYTES: usize = 64 * 1024;
+
+#[derive(Debug, Deserialize)]
+struct ExportBackupChannelRequest {
+    passphrase: Option<String>,
+    ui_prefs: Option<BackupUiPrefs>,
+}
+
+#[derive(Debug, Serialize)]
+struct ExportBackupChannelResponse {
+    ok: bool,
+    json_content: Option<String>,
+    error: Option<String>,
+}
+
+fn validate_export_backup_channel_name(channel: &str) -> Result<()> {
+    let Some(suffix) = channel.strip_prefix(EXPORT_BACKUP_PIPE_PREFIX) else {
+        bail!("Invalid export-backup channel pipe prefix");
+    };
+    if suffix.len() != 32
+        || !suffix
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        bail!("Invalid export-backup channel pipe token");
+    }
+    Ok(())
+}
+
+fn run_export_backup(args: &[String]) -> Result<()> {
+    let mut channel: Option<String> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--channel" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| anyhow!("Missing value for --channel"))?;
+                channel = Some(val.clone());
+            }
+            other => {
+                return Err(anyhow!("Unknown argument for export-backup: {other}"));
+            }
+        }
+        i += 1;
+    }
+    let channel = channel
+        .ok_or_else(|| anyhow!("Usage: antlane-service.exe export-backup --channel <pipe>"))?;
+    validate_export_backup_channel_name(&channel)?;
+
+    let rt = tokio::runtime::Runtime::new()?;
+    rt.block_on(async move {
+        use tokio::io::{AsyncWriteExt, BufReader};
+        use tokio::net::windows::named_pipe::ClientOptions;
+
+        const ERROR_PIPE_BUSY: i32 = 231;
+        let mut attempts = 0usize;
+        let client = loop {
+            match ClientOptions::new().open(&channel) {
+                Ok(c) => break c,
+                Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) && attempts < 10 => {
+                    attempts += 1;
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                }
+                Err(e) => return Err(anyhow!("Failed connecting to export-backup channel: {e}")),
+            }
+        };
+
+        let (reader, mut writer) = tokio::io::split(client);
+        let mut buf_reader = BufReader::new(reader);
+        let req_line = read_bounded_line(&mut buf_reader, MAX_EXPORT_CHANNEL_REQ_BYTES)
+            .await?
+            .ok_or_else(|| anyhow!("Empty export-backup channel request"))?;
+        let req: ExportBackupChannelRequest = serde_json::from_str(req_line.trim())?;
+
+        let channel_resp = match send_single_ipc_request(
+            CONTROL_PIPE_NAME,
+            &IpcRequest::ExportBackup {
+                encrypted: true,
+                passphrase: req.passphrase,
+                ui_prefs: req.ui_prefs,
+            },
+        )
+        .await
+        {
+            Ok(IpcResponse::BackupExported { json_content }) => ExportBackupChannelResponse {
+                ok: true,
+                json_content: Some(json_content),
+                error: None,
+            },
+            Ok(IpcResponse::Error { message }) => ExportBackupChannelResponse {
+                ok: false,
+                json_content: None,
+                error: Some(message),
+            },
+            Ok(_) => ExportBackupChannelResponse {
+                ok: false,
+                json_content: None,
+                error: Some("Unexpected IPC response".to_string()),
+            },
+            Err(e) => ExportBackupChannelResponse {
+                ok: false,
+                json_content: None,
+                error: Some(format!("连接后台服务失败：{e}")),
+            },
+        };
+
+        let mut out = serde_json::to_string(&channel_resp)?;
+        out.push('\n');
+        writer.write_all(out.as_bytes()).await?;
+        writer.flush().await?;
+        Ok(())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn export_backup_channel_name_validation_accepts_only_32_lowercase_hex_uuid() {
+        let valid = format!(
+            "{EXPORT_BACKUP_PIPE_PREFIX}{}",
+            uuid::Uuid::new_v4().simple()
+        );
+        assert!(validate_export_backup_channel_name(&valid).is_ok());
+
+        for bad in [
+            r"\\.\pipe\AntlaneControl",
+            r"\\.\pipe\AntlaneBackupExport-",
+            r"\\.\pipe\AntlaneBackupExport-1234",
+            r"\\.\pipe\AntlaneBackupExport-0123456789abcdef0123456789abcdeG",
+            r"\\.\pipe\AntlaneBackupExport-0123456789ABCDEF0123456789ABCDEF",
+            r"\\.\pipe\AntlaneBackupExport-0123456789abcdef0123456789abcdef\extra",
+            r"\\other\pipe\AntlaneBackupExport-0123456789abcdef0123456789abcdef",
+        ] {
+            assert!(
+                validate_export_backup_channel_name(bad).is_err(),
+                "expected rejection for {bad}"
+            );
+        }
+    }
 }

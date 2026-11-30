@@ -1,23 +1,44 @@
 use crate::ipc_client;
 use crate::tray::AppLocale;
-use serde::Serialize;
+use antlane_common::BackupUiPrefs;
+use serde::{Deserialize, Serialize};
+use std::ffi::c_void;
+use std::os::windows::io::{AsRawHandle, RawHandle};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
+use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::net::windows::named_pipe::NamedPipeServer;
+use uuid::Uuid;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_CANCELLED, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, GetLastError, LocalFree, ERROR_CANCELLED, HANDLE, INVALID_HANDLE_VALUE,
+    WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
+use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
+use windows_sys::Win32::Security::{
+    CheckTokenMembership, CreateWellKnownSid, GetTokenInformation, TokenElevation,
+    WinBuiltinAdministratorsSid, WinLocalSystemSid, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
+    TOKEN_ELEVATION, TOKEN_QUERY,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
+use windows_sys::Win32::System::Pipes::{
+    CreateNamedPipeW, GetNamedPipeClientProcessId, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_WAIT,
 };
 use windows_sys::Win32::System::Services::{
     CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus, SC_MANAGER_CONNECT,
     SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STOPPED,
     SERVICE_STOP_PENDING,
 };
-use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetExitCodeProcess, GetProcessId, OpenProcessToken, WaitForSingleObject,
+};
 use windows_sys::Win32::UI::Shell::{
     ShellExecuteExW, ShellExecuteW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
 };
@@ -675,6 +696,344 @@ pub(crate) async fn uninstall_service_and_wait(
     Ok(latest)
 }
 
+const EXPORT_BACKUP_CHANNEL_SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(D;;GA;;;NU)";
+const MAX_EXPORT_CHANNEL_RESP_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(Debug, Serialize)]
+struct ExportBackupChannelRequest {
+    passphrase: Option<String>,
+    ui_prefs: Option<BackupUiPrefs>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ExportBackupChannelResponse {
+    ok: bool,
+    json_content: Option<String>,
+    error: Option<String>,
+}
+
+struct OwnedProcessHandle(isize);
+
+impl OwnedProcessHandle {
+    fn as_handle(&self) -> HANDLE {
+        self.0 as HANDLE
+    }
+}
+
+impl Drop for OwnedProcessHandle {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            unsafe {
+                CloseHandle(self.0 as HANDLE);
+            }
+        }
+    }
+}
+
+fn check_well_known_sid_membership_raw(token: HANDLE, sid_type: i32) -> Result<bool, u32> {
+    let mut sid_buf = [0u8; 68];
+    let mut sid_len = sid_buf.len() as u32;
+    let ok_sid = unsafe {
+        CreateWellKnownSid(
+            sid_type,
+            std::ptr::null_mut(),
+            sid_buf.as_mut_ptr() as *mut c_void,
+            &mut sid_len,
+        )
+    };
+    if ok_sid == 0 {
+        return Err(unsafe { GetLastError() });
+    }
+    let mut is_member: i32 = 0;
+    let ok_chk = unsafe {
+        CheckTokenMembership(token, sid_buf.as_ptr() as *mut c_void, &mut is_member)
+    };
+    if ok_chk == 0 {
+        return Err(unsafe { GetLastError() });
+    }
+    Ok(is_member != 0)
+}
+
+fn check_well_known_sid_membership(token: HANDLE, sid_type: i32) -> bool {
+    check_well_known_sid_membership_raw(token, sid_type).unwrap_or(false)
+}
+
+pub(crate) fn is_current_process_elevated() -> bool {
+    unsafe {
+        // CheckTokenMembership requires an impersonation token or NULL (which checks the caller's
+        // current effective token). Passing a primary process token fails with ERROR_NO_IMPERSONATION_TOKEN.
+        let is_system = check_well_known_sid_membership(std::ptr::null_mut(), WinLocalSystemSid);
+        let is_admin =
+            check_well_known_sid_membership(std::ptr::null_mut(), WinBuiltinAdministratorsSid);
+
+        let mut token: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0
+            || token.is_null()
+            || token == INVALID_HANDLE_VALUE
+        {
+            return false;
+        }
+
+        let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+        let mut ret_len: u32 = 0;
+        let ok_elev = GetTokenInformation(
+            token,
+            TokenElevation,
+            &mut elevation as *mut _ as *mut c_void,
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret_len,
+        );
+        CloseHandle(token);
+
+        is_system || (is_admin && ok_elev != 0 && elevation.TokenIsElevated != 0)
+    }
+}
+
+fn create_ephemeral_export_pipe(
+    pipe_name: &str,
+    admin_only_sddl: bool,
+) -> Result<NamedPipeServer, String> {
+    let wide_name: Vec<u16> = pipe_name.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    let mut sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: std::ptr::null_mut(),
+        bInheritHandle: 0,
+    };
+
+    let sa_ptr = if admin_only_sddl {
+        let wide_sddl: Vec<u16> = EXPORT_BACKUP_CHANNEL_SDDL
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                wide_sddl.as_ptr(),
+                1, // SDDL_REVISION_1
+                &mut sd,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            let err = unsafe { GetLastError() };
+            return Err(format!(
+                "ConvertStringSecurityDescriptorToSecurityDescriptorW failed: {err}"
+            ));
+        }
+        sa.lpSecurityDescriptor = sd;
+        &mut sa as *mut SECURITY_ATTRIBUTES
+    } else {
+        std::ptr::null_mut()
+    };
+
+    let handle: HANDLE = unsafe {
+        CreateNamedPipeW(
+            wide_name.as_ptr(),
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+            1,
+            65536,
+            65536,
+            0,
+            sa_ptr,
+        )
+    };
+
+    if !sd.is_null() {
+        unsafe {
+            LocalFree(sd as *mut c_void);
+        }
+    }
+
+    if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+        let err = unsafe { GetLastError() };
+        return Err(format!("CreateNamedPipeW({pipe_name}) failed: {err}"));
+    }
+
+    unsafe { NamedPipeServer::from_raw_handle(handle as RawHandle) }.map_err(|e| e.to_string())
+}
+
+fn spawn_elevated_export_helper(
+    pipe_name: &str,
+    locale: AppLocale,
+) -> Result<(OwnedProcessHandle, u32), String> {
+    crate::app_log::info("Launching elevated encrypted backup export helper");
+    let exe = find_service_exe(locale)?;
+    let dir = exe
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    let args = format!("export-backup --channel {pipe_name}");
+    let verb: Vec<u16> = "runas\0".encode_utf16().collect();
+    let file: Vec<u16> = exe
+        .as_os_str()
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let params: Vec<u16> = args
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let workdir: Vec<u16> = dir
+        .as_os_str()
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let mut sei: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+    sei.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+    sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+    sei.lpVerb = verb.as_ptr();
+    sei.lpFile = file.as_ptr();
+    sei.lpParameters = params.as_ptr();
+    sei.lpDirectory = workdir.as_ptr();
+    sei.nShow = SW_HIDE;
+
+    let ok = unsafe { ShellExecuteExW(&mut sei) };
+    if ok == 0 {
+        let err = unsafe { GetLastError() };
+        if err == ERROR_CANCELLED {
+            return Err(localized_uac_cancelled_msg(locale, err as isize));
+        }
+        return Err(localized_uac_failed_msg(locale, err as isize));
+    }
+
+    if sei.hProcess.is_null() {
+        return Err(match locale {
+            AppLocale::ZhCn => "无法获取提权进程句柄以确认执行结果".to_string(),
+            AppLocale::ZhTw => "無法取得權限提升程序控制代碼以確認執行結果".to_string(),
+            AppLocale::En => {
+                "Unable to obtain elevated process handle to verify completion.".to_string()
+            }
+        });
+    }
+
+    let owned = OwnedProcessHandle(sei.hProcess as isize);
+    let pid = unsafe { GetProcessId(owned.as_handle()) };
+    if pid == 0 {
+        return Err(match locale {
+            AppLocale::ZhCn => "无法校验提权辅助进程的 PID".to_string(),
+            AppLocale::ZhTw => "無法驗證權限提升輔助程序的 PID".to_string(),
+            AppLocale::En => "Unable to verify PID of elevated backup export helper.".to_string(),
+        });
+    }
+
+    Ok((owned, pid))
+}
+
+fn verify_pipe_client_pid(pipe_server: &NamedPipeServer, expected_pid: u32) -> Result<(), String> {
+    let mut actual_pid: u32 = 0;
+    let ok = unsafe {
+        GetNamedPipeClientProcessId(pipe_server.as_raw_handle() as HANDLE, &mut actual_pid)
+    };
+    if ok == 0 || actual_pid == 0 || actual_pid != expected_pid {
+        return Err(format!(
+            "备份导出通道客户端 PID 校验失败 (expected={expected_pid}, actual={actual_pid})"
+        ));
+    }
+    Ok(())
+}
+
+async fn exchange_export_backup_over_pipe(
+    pipe_server: NamedPipeServer,
+    passphrase: Option<String>,
+    ui_prefs: Option<BackupUiPrefs>,
+) -> Result<String, String> {
+    let (reader, mut writer) = tokio::io::split(pipe_server);
+    let req = ExportBackupChannelRequest {
+        passphrase,
+        ui_prefs,
+    };
+    let mut req_line = serde_json::to_string(&req).map_err(|e| e.to_string())?;
+    req_line.push('\n');
+    writer
+        .write_all(req_line.as_bytes())
+        .await
+        .map_err(|e| format!("写入提权导出通道失败：{e}"))?;
+    writer
+        .flush()
+        .await
+        .map_err(|e| format!("刷新提权导出通道失败：{e}"))?;
+
+    let mut buf_reader = BufReader::new(reader);
+    let resp_line = tokio::time::timeout(
+        Duration::from_secs(45),
+        ipc_client::read_bounded_response_line(&mut buf_reader, MAX_EXPORT_CHANNEL_RESP_BYTES),
+    )
+    .await
+    .map_err(|_| "等待提权备份导出响应超时".to_string())?
+    .map_err(|e| format!("读取提权备份导出响应失败：{e}"))?
+    .ok_or_else(|| "提权备份导出通道意外关闭".to_string())?;
+
+    let resp: ExportBackupChannelResponse =
+        serde_json::from_str(resp_line.trim()).map_err(|e| format!("解析导出响应失败：{e}"))?;
+    if resp.ok {
+        resp.json_content
+            .ok_or_else(|| "提权导出响应缺少备份内容".to_string())
+    } else {
+        Err(resp
+            .error
+            .unwrap_or_else(|| "提权导出备份失败".to_string()))
+    }
+}
+
+pub(crate) async fn run_elevated_encrypted_backup_export(
+    passphrase: Option<String>,
+    ui_prefs: Option<BackupUiPrefs>,
+    locale: AppLocale,
+) -> Result<String, String> {
+    let pipe_name = format!(r"\\.\pipe\AntlaneBackupExport-{}", Uuid::new_v4().simple());
+    let pipe_server = create_ephemeral_export_pipe(&pipe_name, true)?;
+
+    let helper_pipe_name = pipe_name.clone();
+    let (proc_handle, expected_pid) = tokio::task::spawn_blocking(move || {
+        spawn_elevated_export_helper(&helper_pipe_name, locale)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    let mut waiter_handle = tokio::task::spawn_blocking(move || -> Result<u32, String> {
+        let wait_ms = 45_000u32;
+        let wait_res = unsafe { WaitForSingleObject(proc_handle.as_handle(), wait_ms) };
+        let mut exit_code: u32 = 1;
+        let got_code = unsafe { GetExitCodeProcess(proc_handle.as_handle(), &mut exit_code) };
+        if wait_res == WAIT_TIMEOUT {
+            return Err("提权备份导出进程执行超时".to_string());
+        }
+        if wait_res != WAIT_OBJECT_0 || got_code == 0 {
+            return Err("无法确认提权备份导出进程的退出状态".to_string());
+        }
+        Ok(exit_code)
+    });
+
+    let connect_res = tokio::select! {
+        res = tokio::time::timeout(Duration::from_secs(45), pipe_server.connect()) => {
+            match res {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(e)) => Err(format!("等待提权备份导出通道连接失败：{e}")),
+                Err(_) => Err("等待提权备份导出通道连接超时".to_string()),
+            }
+        }
+        wait_out = &mut waiter_handle => {
+            let exit_desc = match wait_out {
+                Ok(Ok(code)) => format!("exit_code={code}"),
+                Ok(Err(msg)) => msg,
+                Err(e) => e.to_string(),
+            };
+            Err(format!("提权备份导出进程在建立通道前已退出 ({exit_desc})"))
+        }
+    };
+    connect_res?;
+
+    verify_pipe_client_pid(&pipe_server, expected_pid)?;
+    let export_result = exchange_export_backup_over_pipe(pipe_server, passphrase, ui_prefs).await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), waiter_handle).await;
+    export_result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -729,5 +1088,80 @@ mod tests {
     fn read_only_service_and_process_probes_do_not_panic() {
         let _ = query_windows_service_state();
         let _ = is_service_process_alive();
+        let _ = is_current_process_elevated();
+    }
+
+    #[tokio::test]
+    async fn ephemeral_export_pipe_creation_with_admin_sddl_succeeds() {
+        let pipe_name = format!(r"\\.\pipe\AntlaneBackupExport-{}", Uuid::new_v4().simple());
+        let server = create_ephemeral_export_pipe(&pipe_name, true);
+        assert!(
+            server.is_ok(),
+            "creating ephemeral export pipe with admin-only SDDL failed: {:?}",
+            server.err()
+        );
+    }
+
+    #[tokio::test]
+    async fn export_backup_channel_roundtrip_and_pid_check() {
+        let pipe_name = format!(r"\\.\pipe\AntlaneBackupExport-{}", Uuid::new_v4().simple());
+        let server = create_ephemeral_export_pipe(&pipe_name, false).unwrap();
+
+        let client_pipe = pipe_name.clone();
+        let client_task = tokio::spawn(async move {
+            use tokio::io::AsyncBufReadExt;
+            let client = tokio::net::windows::named_pipe::ClientOptions::new()
+                .open(&client_pipe)
+                .unwrap();
+            let (reader, mut writer) = tokio::io::split(client);
+            let mut lines = BufReader::new(reader).lines();
+            let req_line = lines.next_line().await.unwrap().unwrap();
+            let req: serde_json::Value = serde_json::from_str(&req_line).unwrap();
+            assert_eq!(req["passphrase"], "secret-pass-123");
+            let resp = serde_json::json!({
+                "ok": true,
+                "json_content": "{\"ok\":1}",
+                "error": null
+            });
+            let mut out = serde_json::to_string(&resp).unwrap();
+            out.push('\n');
+            writer.write_all(out.as_bytes()).await.unwrap();
+            writer.flush().await.unwrap();
+        });
+
+        server.connect().await.unwrap();
+        verify_pipe_client_pid(&server, std::process::id()).unwrap();
+        assert!(verify_pipe_client_pid(&server, std::process::id().wrapping_add(1)).is_err());
+
+        let exported =
+            exchange_export_backup_over_pipe(server, Some("secret-pass-123".to_string()), None)
+                .await
+                .unwrap();
+        assert_eq!(exported, "{\"ok\":1}");
+        client_task.await.unwrap();
+    }
+
+    #[test]
+    fn check_token_membership_uses_null_for_current_process_effective_token() {
+        use windows_sys::Win32::Security::WinWorldSid;
+
+        const ERROR_NO_IMPERSONATION_TOKEN: u32 = 1309;
+
+        // With NULL, CheckTokenMembership inspects the caller's effective token
+        // without failing with ERROR_NO_IMPERSONATION_TOKEN (1309). Note that inside
+        // restricted sandboxes (e.g. Low-IL), the membership boolean itself may be false
+        // even for WinWorldSid, whereas passing a primary process token always errors 1309.
+        assert!(check_well_known_sid_membership_raw(std::ptr::null_mut(), WinWorldSid).is_ok());
+
+        unsafe {
+            let mut primary_token: HANDLE = std::ptr::null_mut();
+            let ok = OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut primary_token);
+            assert_ne!(ok, 0);
+            assert_eq!(
+                check_well_known_sid_membership_raw(primary_token, WinWorldSid),
+                Err(ERROR_NO_IMPERSONATION_TOKEN)
+            );
+            CloseHandle(primary_token);
+        }
     }
 }

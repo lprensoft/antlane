@@ -8,7 +8,7 @@ const ERROR_PIPE_BUSY: i32 = 231;
 const MAX_IPC_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 const IPC_REQUEST_TIMEOUT: Duration = Duration::from_secs(45);
 
-async fn read_bounded_response_line<R: AsyncBufRead + Unpin>(
+pub(crate) async fn read_bounded_response_line<R: AsyncBufRead + Unpin>(
     reader: &mut R,
     max_bytes: usize,
 ) -> Result<Option<String>> {
