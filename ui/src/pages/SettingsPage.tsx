@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import type { TranslationKey } from "../i18n";
 import {
+  type BackupImportResult,
+  type BackupPreview,
   type DnsEnhancedMode,
   type DnsProxyScope,
   type EngineStatus,
@@ -11,6 +13,7 @@ import {
   type MihomoDnsConfig,
   type MihomoLogLevel,
   type MihomoMode,
+  type PickedBackupFile,
   type ThemeMode,
   type UpdateCheckResult,
   type WindowsServiceState,
@@ -34,9 +37,11 @@ import {
   SunIcon,
   TerminalIcon,
   UnlockIcon,
+  UploadIcon,
 } from "../components/Icons";
 import {
   Badge,
+  Banner,
   Button,
   CustomSelect,
   Modal,
@@ -118,6 +123,7 @@ interface SettingsPageProps {
   onOpenUpdateModal: () => void;
   onToggleAutoCheckUpdate: (next: boolean) => void;
   onTogglePrerelease: (next: boolean) => void;
+  onBackupRestored: (result: BackupImportResult) => Promise<void>;
   onError: (msg: string | null) => void;
 }
 
@@ -157,6 +163,7 @@ export function SettingsPage({
   onOpenUpdateModal,
   onToggleAutoCheckUpdate,
   onTogglePrerelease,
+  onBackupRestored,
   onError,
 }: SettingsPageProps) {
   const mihomoPortDirtyRef = useRef(false);
@@ -185,6 +192,28 @@ export function SettingsPage({
 
   const [showUnlockConfirm, setShowUnlockConfirm] = useState(false);
   const [unlockPending, setUnlockPending] = useState(false);
+
+  const [backupNotice, setBackupNotice] = useState<{
+    primary: string;
+    secondary?: string | null;
+  } | null>(null);
+
+  const [showExportModal, setShowExportModal] = useState(false);
+  const [exportMode, setExportMode] = useState<"encrypted" | "plaintext">("encrypted");
+  const [exportPass, setExportPass] = useState("");
+  const [exportPassConfirm, setExportPassConfirm] = useState("");
+  const [showExportPass, setShowExportPass] = useState(false);
+  const [exportPending, setExportPending] = useState(false);
+  const [exportModalError, setExportModalError] = useState<string | null>(null);
+
+  const [backupPicking, setBackupPicking] = useState(false);
+  const [pickedBackup, setPickedBackup] = useState<PickedBackupFile | null>(null);
+  const [importPreview, setImportPreview] = useState<BackupPreview | null>(null);
+  const [decryptPass, setDecryptPass] = useState("");
+  const [showDecryptPass, setShowDecryptPass] = useState(false);
+  const [decryptPending, setDecryptPending] = useState(false);
+  const [importPending, setImportPending] = useState(false);
+  const [importModalError, setImportModalError] = useState<string | null>(null);
 
   const isWindowsServiceInstalled =
     windowsServiceState !== null && windowsServiceState !== "not_installed";
@@ -355,6 +384,201 @@ export function SettingsPage({
       onError(String(err));
     } finally {
       setUnlockPending(false);
+    }
+  };
+
+  const formatBackupTimestamp = (tsMs: number): string => {
+    if (!tsMs) return "-";
+    try {
+      return new Date(tsMs).toLocaleString();
+    } catch {
+      return String(tsMs);
+    }
+  };
+
+  const buildBackupFilename = (encrypted: boolean): string => {
+    const now = new Date();
+    const pad = (n: number) => String(n).padStart(2, "0");
+    const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+    return encrypted
+      ? `antlane-backup-${stamp}.json`
+      : `antlane-backup-sanitized-${stamp}.json`;
+  };
+
+  const closeExportModal = () => {
+    if (exportPending) return;
+    setShowExportModal(false);
+    setExportPass("");
+    setExportPassConfirm("");
+    setShowExportPass(false);
+    setExportModalError(null);
+  };
+
+  const handleOpenExportModal = () => {
+    setExportMode("encrypted");
+    setExportPass("");
+    setExportPassConfirm("");
+    setShowExportPass(false);
+    setExportModalError(null);
+    setShowExportModal(true);
+  };
+
+  const handleSubmitExport = async () => {
+    if (exportPending) return;
+    const encrypted = exportMode === "encrypted";
+    if (encrypted) {
+      if ([...exportPass].length < 6) {
+        setExportModalError(t("settings.backupPassTooShort"));
+        return;
+      }
+      if (exportPass !== exportPassConfirm) {
+        setExportModalError(t("settings.backupPassMismatch"));
+        return;
+      }
+    }
+    setExportModalError(null);
+    setExportPending(true);
+    try {
+      const savedPath = await api.exportConfigBackup({
+        encrypted,
+        passphrase: encrypted ? exportPass : null,
+        uiPrefs: {
+          locale,
+          theme_mode: themeMode,
+          auto_check_update: autoCheckUpdate,
+          include_prerelease: includePrerelease,
+        },
+        defaultName: buildBackupFilename(encrypted),
+      });
+      if (savedPath) {
+        setBackupNotice({
+          primary: t("settings.backupExportSuccess", { path: savedPath }),
+          secondary: null,
+        });
+        setShowExportModal(false);
+        setExportPass("");
+        setExportPassConfirm("");
+        setShowExportPass(false);
+      }
+    } catch (e) {
+      setExportModalError(String(e));
+    } finally {
+      setExportPending(false);
+    }
+  };
+
+  const closeImportModal = () => {
+    if (decryptPending || importPending) return;
+    setPickedBackup(null);
+    setImportPreview(null);
+    setDecryptPass("");
+    setShowDecryptPass(false);
+    setImportModalError(null);
+  };
+
+  const handlePickImportFile = async () => {
+    if (backupPicking || serviceOffline) return;
+    onError(null);
+    setBackupNotice(null);
+    setBackupPicking(true);
+    try {
+      const picked = await api.pickBackupFile();
+      if (!picked) return;
+      setPickedBackup(picked);
+      setImportPreview(null);
+      setDecryptPass("");
+      setShowDecryptPass(false);
+      setImportModalError(null);
+
+      if (picked.info.compatible && !picked.info.encrypted) {
+        setDecryptPending(true);
+        try {
+          const preview = await api.previewConfigBackup(picked.json_content, null);
+          setImportPreview(preview);
+        } catch (e) {
+          setImportModalError(String(e));
+        } finally {
+          setDecryptPending(false);
+        }
+      }
+    } catch (e) {
+      onError(String(e));
+    } finally {
+      setBackupPicking(false);
+    }
+  };
+
+  const handleDecryptAndPreview = async () => {
+    if (!pickedBackup || decryptPending) return;
+    setImportModalError(null);
+    setDecryptPending(true);
+    try {
+      const preview = await api.previewConfigBackup(
+        pickedBackup.json_content,
+        decryptPass,
+      );
+      setImportPreview(preview);
+    } catch (e) {
+      setImportModalError(String(e));
+    } finally {
+      setDecryptPending(false);
+    }
+  };
+
+  const handleConfirmImport = async () => {
+    if (!pickedBackup || !importPreview || importPending) return;
+    setImportModalError(null);
+    setImportPending(true);
+    try {
+      const result = await api.importConfigBackup(
+        pickedBackup.json_content,
+        pickedBackup.info.encrypted ? decryptPass : null,
+      );
+      mihomoPortDirtyRef.current = false;
+      await onBackupRestored(result);
+      const wfpAlert = result.warnings.find((w) => w.code === "wfp_sync_failed");
+      if (wfpAlert) {
+        onError(wfpAlert.message);
+      }
+      const profilesText = result.profiles_preserved_existing
+        ? t("settings.backupImportSuccessProfilesKept")
+        : t("settings.backupImportSuccessProfilesCount", {
+            count: result.profiles_imported,
+          });
+      setBackupNotice({
+        primary: t("settings.backupImportSuccess", {
+          rules: result.rules_imported,
+          proxies: result.custom_proxies_imported,
+          customRules: result.custom_rules_imported,
+          profiles: profilesText,
+        }),
+        secondary: result.rollback_backup_path
+          ? t("settings.backupImportRollbackSaved", {
+              path: result.rollback_backup_path,
+            })
+          : null,
+      });
+      setPickedBackup(null);
+      setImportPreview(null);
+      setDecryptPass("");
+      setShowDecryptPass(false);
+    } catch (e) {
+      setImportModalError(String(e));
+    } finally {
+      setImportPending(false);
+    }
+  };
+
+  const formatBackupDnsScope = (scope: DnsProxyScope): string => {
+    switch (scope) {
+      case "off":
+        return t("settings.dnsScopeOff");
+      case "controlled_apps":
+        return t("settings.dnsScopeControlled");
+      case "system_transparent":
+        return t("settings.dnsScopeSystem");
+      default:
+        return scope;
     }
   };
 
@@ -1210,6 +1434,58 @@ export function SettingsPage({
         />
       </SettingGroup>
 
+      <SettingGroup title={t("settings.backupGroup")}>
+        <SettingRow
+          icon={<DownloadIcon />}
+          iconTone="accent"
+          title={t("settings.backupExportTitle")}
+          description={t("settings.backupExportDesc")}
+          control={
+            <Button
+              size="sm"
+              disabled={serviceOffline}
+              onClick={handleOpenExportModal}
+            >
+              <DownloadIcon />
+              <span>{t("settings.backupExportBtn")}</span>
+            </Button>
+          }
+        />
+        <SettingRow
+          icon={<UploadIcon />}
+          iconTone="info"
+          title={t("settings.backupImportTitle")}
+          description={t("settings.backupImportDesc")}
+          control={
+            <Button
+              size="sm"
+              disabled={serviceOffline || backupPicking}
+              onClick={() => void handlePickImportFile()}
+            >
+              <UploadIcon />
+              <span>
+                {backupPicking
+                  ? t("settings.backupPickingBtn")
+                  : t("settings.backupImportBtn")}
+              </span>
+            </Button>
+          }
+        />
+        {backupNotice && (
+          <div className="backup-notice">
+            <span className="backup-notice-icon">
+              <CheckCircleIcon />
+            </span>
+            <div className="backup-notice-body">
+              <span className="selectable">{backupNotice.primary}</span>
+              {backupNotice.secondary && (
+                <span className="muted mono selectable">{backupNotice.secondary}</span>
+              )}
+            </div>
+          </div>
+        )}
+      </SettingGroup>
+
       <SettingGroup title={t("settings.versionGroup")}>
         <SettingRow
           icon={<DownloadIcon />}
@@ -1364,6 +1640,395 @@ export function SettingsPage({
           </div>
         )}
         <div className="inline-hint danger">{t("settings.unlockConfirmRisk")}</div>
+      </Modal>
+
+      <Modal
+        open={showExportModal}
+        onClose={closeExportModal}
+        preventClose={exportPending}
+        size="md"
+        ariaLabel={t("settings.backupExportModalTitle")}
+        headerLead={
+          <div className="row-icon tone-accent">
+            <DownloadIcon />
+          </div>
+        }
+        title={t("settings.backupExportModalTitle")}
+        bodyClassName="modal-body"
+        footer={
+          <>
+            <Button disabled={exportPending} onClick={closeExportModal}>
+              {t("common.cancel")}
+            </Button>
+            <Button
+              variant="primary"
+              disabled={exportPending}
+              onClick={() => void handleSubmitExport()}
+            >
+              {exportPending
+                ? t("settings.backupExportingBtn")
+                : t("settings.backupExportSubmitBtn")}
+            </Button>
+          </>
+        }
+      >
+        <div className="field">
+          <label>{t("settings.backupModeLabel")}</label>
+          <SegmentedControl<"encrypted" | "plaintext">
+            value={exportMode}
+            disabled={exportPending}
+            ariaLabel={t("settings.backupModeLabel")}
+            onChange={(next) => {
+              setExportMode(next);
+              setExportModalError(null);
+            }}
+            options={[
+              { value: "encrypted", label: t("settings.backupModeEncrypted") },
+              { value: "plaintext", label: t("settings.backupModePlaintext") },
+            ]}
+          />
+        </div>
+
+        <div className="backup-callout">
+          {exportMode === "encrypted"
+            ? t("settings.backupEncryptedDesc")
+            : t("settings.backupPlaintextDesc")}
+        </div>
+
+        {exportMode === "encrypted" && (
+          <div className="backup-pass-fields">
+            <div className="field">
+              <label htmlFor="backup-export-pass">
+                {t("settings.backupPassphraseLabel")}
+              </label>
+              <div className="backup-pass-row">
+                <input
+                  id="backup-export-pass"
+                  className="input"
+                  type={showExportPass ? "text" : "password"}
+                  value={exportPass}
+                  disabled={exportPending}
+                  placeholder={t("settings.backupPassphrasePlaceholder")}
+                  onChange={(e) => {
+                    setExportPass(e.target.value);
+                    setExportModalError(null);
+                  }}
+                />
+                <Button
+                  size="sm"
+                  disabled={exportPending}
+                  onClick={() => setShowExportPass((p) => !p)}
+                >
+                  {showExportPass
+                    ? t("settings.backupPassHide")
+                    : t("settings.backupPassShow")}
+                </Button>
+              </div>
+            </div>
+
+            <div className="field">
+              <label htmlFor="backup-export-pass-confirm">
+                {t("settings.backupConfirmPassLabel")}
+              </label>
+              <input
+                id="backup-export-pass-confirm"
+                className="input"
+                type={showExportPass ? "text" : "password"}
+                value={exportPassConfirm}
+                disabled={exportPending}
+                placeholder={t("settings.backupConfirmPassPlaceholder")}
+                onChange={(e) => {
+                  setExportPassConfirm(e.target.value);
+                  setExportModalError(null);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    void handleSubmitExport();
+                  }
+                }}
+              />
+            </div>
+          </div>
+        )}
+
+        {exportModalError && (
+          <div className="inline-hint danger selectable">{exportModalError}</div>
+        )}
+      </Modal>
+
+      <Modal
+        open={Boolean(pickedBackup)}
+        onClose={closeImportModal}
+        preventClose={decryptPending || importPending}
+        size="md"
+        ariaLabel={t("settings.backupImportModalTitle")}
+        headerLead={
+          <div className="row-icon tone-info">
+            <UploadIcon />
+          </div>
+        }
+        title={t("settings.backupImportModalTitle")}
+        subtitle={pickedBackup?.file_name}
+        bodyClassName="modal-body"
+        footer={
+          pickedBackup &&
+          (!pickedBackup.info.compatible ||
+            (!pickedBackup.info.encrypted && !importPreview && !decryptPending)) ? (
+            <Button autoFocus onClick={closeImportModal}>
+              {t("common.cancel")}
+            </Button>
+          ) : pickedBackup && pickedBackup.info.encrypted && !importPreview ? (
+            <>
+              <Button disabled={decryptPending} onClick={closeImportModal}>
+                {t("common.cancel")}
+              </Button>
+              <Button
+                variant="primary"
+                disabled={decryptPending || !decryptPass}
+                onClick={() => void handleDecryptAndPreview()}
+              >
+                {decryptPending
+                  ? t("settings.backupDecryptingBtn")
+                  : t("settings.backupDecryptBtn")}
+              </Button>
+            </>
+          ) : (
+            <>
+              <Button disabled={importPending} onClick={closeImportModal}>
+                {t("common.cancel")}
+              </Button>
+              <Button
+                variant="primary"
+                disabled={importPending || !importPreview}
+                onClick={() => void handleConfirmImport()}
+              >
+                {importPending
+                  ? t("settings.backupRestoringBtn")
+                  : t("settings.backupConfirmRestoreBtn")}
+              </Button>
+            </>
+          )
+        }
+      >
+        {pickedBackup && (
+          <>
+            <div className="backup-meta-grid">
+              <div className="backup-meta-item">
+                <span className="backup-meta-label">
+                  {t("settings.backupMetaAppVer")}
+                </span>
+                <span className="backup-meta-val mono">
+                  v{pickedBackup.info.app_version}
+                </span>
+              </div>
+              <div className="backup-meta-item">
+                <span className="backup-meta-label">
+                  {t("settings.backupMetaSchema")}
+                </span>
+                <span className="backup-meta-val mono">
+                  v{pickedBackup.info.schema_version}
+                </span>
+              </div>
+              <div className="backup-meta-item">
+                <span className="backup-meta-label">
+                  {t("settings.backupMetaTime")}
+                </span>
+                <span className="backup-meta-val">
+                  {formatBackupTimestamp(pickedBackup.info.exported_at_ms)}
+                </span>
+              </div>
+              <div className="backup-meta-item">
+                <span className="backup-meta-label">
+                  {t("settings.backupMetaType")}
+                </span>
+                <Badge tone={pickedBackup.info.encrypted ? "accent" : "neutral"}>
+                  {pickedBackup.info.encrypted
+                    ? t("settings.backupTypeEncrypted")
+                    : t("settings.backupTypePlaintext")}
+                </Badge>
+              </div>
+            </div>
+
+            {!pickedBackup.info.compatible ? (
+              <Banner
+                tone="danger"
+                icon={<AlertIcon />}
+                title={t("settings.backupIncompatibleTitle")}
+                description={pickedBackup.info.incompatibility_reason}
+              />
+            ) : pickedBackup.info.encrypted && !importPreview ? (
+              <div className="field">
+                <label htmlFor="backup-decrypt-pass">
+                  {t("settings.backupDecryptPassLabel")}
+                </label>
+                <div className="backup-pass-row">
+                  <input
+                    id="backup-decrypt-pass"
+                    className="input"
+                    autoFocus
+                    type={showDecryptPass ? "text" : "password"}
+                    value={decryptPass}
+                    disabled={decryptPending}
+                    placeholder={t("settings.backupDecryptPassPlaceholder")}
+                    onChange={(e) => {
+                      setDecryptPass(e.target.value);
+                      setImportModalError(null);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && decryptPass) {
+                        void handleDecryptAndPreview();
+                      }
+                    }}
+                  />
+                  <Button
+                    size="sm"
+                    disabled={decryptPending}
+                    onClick={() => setShowDecryptPass((p) => !p)}
+                  >
+                    {showDecryptPass
+                      ? t("settings.backupPassHide")
+                      : t("settings.backupPassShow")}
+                  </Button>
+                </div>
+              </div>
+            ) : !importPreview && decryptPending ? (
+              <div className="backup-callout">
+                {t("settings.backupDecryptingBtn")}
+              </div>
+            ) : importPreview ? (
+              <>
+                <div className="backup-summary-grid">
+                  <div className="backup-summary-card">
+                    <span className="backup-summary-label">
+                      {t("settings.backupSummaryRules")}
+                    </span>
+                    <span className="backup-summary-value mono">
+                      {importPreview.rules_count}
+                    </span>
+                  </div>
+                  <div className="backup-summary-card">
+                    <span className="backup-summary-label">
+                      {t("settings.backupSummaryProxies")}
+                    </span>
+                    <span className="backup-summary-value mono">
+                      {importPreview.custom_proxies_count}
+                    </span>
+                  </div>
+                  <div className="backup-summary-card">
+                    <span className="backup-summary-label">
+                      {t("settings.backupSummaryCustomRules")}
+                    </span>
+                    <span className="backup-summary-value mono">
+                      {importPreview.custom_rules_count}
+                    </span>
+                  </div>
+                  <div className="backup-summary-card">
+                    <span className="backup-summary-label">
+                      {t("settings.backupSummaryProfiles")}
+                    </span>
+                    <span className="backup-summary-value">
+                      {importPreview.includes_profiles
+                        ? importPreview.profiles_count
+                        : t("settings.backupSummaryProfilesKept")}
+                    </span>
+                  </div>
+                  <div className="backup-summary-card">
+                    <span className="backup-summary-label">
+                      {t("settings.backupSummaryCore")}
+                    </span>
+                    <span className="backup-summary-value">
+                      {(importPreview.mihomo_enabled
+                        ? t("settings.backupStateEnabled")
+                        : t("settings.backupStateDisabled"))}{" "}
+                      /{" "}
+                      {importPreview.engine_enabled
+                        ? t("settings.backupStateEnabled")
+                        : t("settings.backupStateDisabled")}
+                    </span>
+                  </div>
+                  <div className="backup-summary-card">
+                    <span className="backup-summary-label">
+                      {t("settings.backupSummaryDns")}
+                    </span>
+                    <span className="backup-summary-value">
+                      {formatBackupDnsScope(importPreview.dns_scope)}
+                    </span>
+                  </div>
+                </div>
+
+                {importPreview.warnings.length > 0 && (
+                  <div className="backup-warnings">
+                    {importPreview.warnings.map((w, idx) => (
+                      <div key={`${w.code}-${idx}`} className="inline-hint warn">
+                        {w.message}
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {importPreview.unknown_fields.length > 0 && (
+                  <div className="backup-detail-box">
+                    <span className="backup-detail-title">
+                      {t("settings.backupDetailsUnknownFields")}
+                    </span>
+                    <ul className="backup-detail-list mono">
+                      {importPreview.unknown_fields.map((item) => (
+                        <li key={item}>{item}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                {importPreview.skipped_items.length > 0 && (
+                  <div className="backup-detail-box">
+                    <span className="backup-detail-title">
+                      {t("settings.backupDetailsSkippedItems")}
+                    </span>
+                    <ul className="backup-detail-list">
+                      {importPreview.skipped_items.map((item) => (
+                        <li key={item}>{item}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                {importPreview.proxies_missing_passwords.length > 0 && (
+                  <div className="backup-detail-box">
+                    <span className="backup-detail-title">
+                      {t("settings.backupDetailsMissingPass")}
+                    </span>
+                    <ul className="backup-detail-list">
+                      {importPreview.proxies_missing_passwords.map((item) => (
+                        <li key={item}>{item}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                {importPreview.missing_local_paths.length > 0 && (
+                  <div className="backup-detail-box">
+                    <span className="backup-detail-title">
+                      {t("settings.backupDetailsMissingPaths")}
+                    </span>
+                    <ul className="backup-detail-list mono">
+                      {importPreview.missing_local_paths.map((item) => (
+                        <li key={item}>{item}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                <div className="backup-callout">
+                  {t("settings.backupRollbackNotice")}
+                </div>
+              </>
+            ) : null}
+
+            {importModalError && (
+              <div className="inline-hint danger selectable">{importModalError}</div>
+            )}
+          </>
+        )}
       </Modal>
     </>
   );

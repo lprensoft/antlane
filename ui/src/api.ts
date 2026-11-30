@@ -2,6 +2,9 @@ import { invoke } from "@tauri-apps/api/core";
 import type {
   AppRule,
   BackendStartupStatus,
+  BackupImportResult,
+  BackupPreview,
+  BackupUiPrefs,
   ConnectionEvent,
   EngineStatus,
   GeoAssetInfo,
@@ -14,6 +17,7 @@ import type {
   MihomoProfilesResult,
   MihomoProxiesSnapshot,
   MihomoRuleItem,
+  PickedBackupFile,
   ProxyHealthStatus,
   ProxyServerConfig,
   ResolvedTheme,
@@ -127,4 +131,15 @@ export const api = {
   repairBundledMihomo: () => invoke<void>("repair_bundled_mihomo"),
   flushDnsCache: () => invoke<void>("flush_dns_cache"),
   takeLastUpdateError: () => invoke<string | null>("take_last_update_error"),
+  exportConfigBackup: (params: {
+    encrypted: boolean;
+    passphrase: string | null;
+    uiPrefs: BackupUiPrefs;
+    defaultName: string;
+  }) => invoke<string | null>("export_config_backup", params),
+  pickBackupFile: () => invoke<PickedBackupFile | null>("pick_backup_file"),
+  previewConfigBackup: (jsonContent: string, passphrase: string | null) =>
+    invoke<BackupPreview>("preview_config_backup", { jsonContent, passphrase }),
+  importConfigBackup: (jsonContent: string, passphrase: string | null) =>
+    invoke<BackupImportResult>("import_config_backup", { jsonContent, passphrase }),
 };

@@ -1,5 +1,6 @@
 use crate::config::{
-    AppConfig, AppRule, MihomoConfig, MihomoLogLevel, MihomoMode, MihomoProfile, ProxyServerConfig,
+    AppConfig, AppRule, DnsProxyScope, MihomoConfig, MihomoLogLevel, MihomoMode, MihomoProfile,
+    ProxyServerConfig,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -194,6 +195,79 @@ pub struct EngineStatus {
     pub mihomo: MihomoStatus,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BackupUiPrefs {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locale: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_check_update: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_prerelease: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BackupWarning {
+    pub code: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupEnvelopeInfo {
+    pub schema_version: u32,
+    pub min_reader_schema: u32,
+    pub app_version: String,
+    pub exported_at_ms: u64,
+    pub encrypted: bool,
+    pub includes_secrets: bool,
+    pub compatible: bool,
+    #[serde(default)]
+    pub newer_version: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incompatibility_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupPreview {
+    pub envelope: BackupEnvelopeInfo,
+    pub rules_count: usize,
+    pub custom_proxies_count: usize,
+    pub custom_rules_count: usize,
+    pub includes_profiles: bool,
+    pub profiles_count: usize,
+    pub mihomo_enabled: bool,
+    pub engine_enabled: bool,
+    pub dns_scope: DnsProxyScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui_prefs: Option<BackupUiPrefs>,
+    #[serde(default)]
+    pub warnings: Vec<BackupWarning>,
+    #[serde(default)]
+    pub unknown_fields: Vec<String>,
+    #[serde(default)]
+    pub skipped_items: Vec<String>,
+    #[serde(default)]
+    pub missing_local_paths: Vec<String>,
+    #[serde(default)]
+    pub proxies_missing_passwords: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupImportResult {
+    pub rules_imported: usize,
+    pub custom_proxies_imported: usize,
+    pub custom_rules_imported: usize,
+    pub profiles_imported: usize,
+    pub profiles_preserved_existing: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui_prefs: Option<BackupUiPrefs>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollback_backup_path: Option<String>,
+    #[serde(default)]
+    pub warnings: Vec<BackupWarning>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum IpcRequest {
@@ -264,6 +338,22 @@ pub enum IpcRequest {
         name: String,
         use_proxy: bool,
     },
+    ExportBackup {
+        encrypted: bool,
+        passphrase: Option<String>,
+        ui_prefs: Option<BackupUiPrefs>,
+    },
+    InspectBackup {
+        json_content: String,
+    },
+    PreviewBackup {
+        json_content: String,
+        passphrase: Option<String>,
+    },
+    ImportBackup {
+        json_content: String,
+        passphrase: Option<String>,
+    },
     Shutdown,
     Ping,
 }
@@ -296,6 +386,18 @@ pub enum IpcResponse {
     MihomoGroupDelayResult {
         group: String,
         delays: HashMap<String, u64>,
+    },
+    BackupExported {
+        json_content: String,
+    },
+    BackupInspected {
+        info: BackupEnvelopeInfo,
+    },
+    BackupPreviewed {
+        preview: Box<BackupPreview>,
+    },
+    BackupImported {
+        result: Box<BackupImportResult>,
     },
     Error { message: String },
 }

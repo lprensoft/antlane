@@ -18,6 +18,7 @@ import { useTheme } from "./theme";
 import {
   type AppRule,
   type BackendStartupStatus,
+  type BackupImportResult,
   type ConnectionEvent,
   type EngineStatus,
   type MihomoConfig,
@@ -105,6 +106,7 @@ export default function App() {
   const ignoredInitialProfileErrorsRef = useRef<Map<string, string>>(new Map());
 
   const [status, setStatus] = useState<EngineStatus | null>(null);
+  const [backupRestoreSeq, setBackupRestoreSeq] = useState(0);
   const [serviceOffline, setServiceOffline] = useState(false);
   const [startupState, setStartupState] = useState<BackendStartupStatus | null>(null);
   const [events, setEvents] = useState<ConnectionEvent[]>([]);
@@ -318,6 +320,7 @@ export default function App() {
     status?.mihomo?.config.mode,
     mihomoCustomRulesKey,
     appRuleBindingsKey,
+    backupRestoreSeq,
   ]);
 
   useEffect(() => {
@@ -552,6 +555,43 @@ export default function App() {
       // ignore storage access issues
     }
     void runUpdateCheck(next, false);
+  };
+
+  const handleBackupRestored = async (result: BackupImportResult) => {
+    const prefs = result.ui_prefs;
+    if (prefs) {
+      if (prefs.locale === "zh-CN" || prefs.locale === "zh-TW" || prefs.locale === "en") {
+        setLocale(prefs.locale);
+      }
+      if (
+        prefs.theme_mode === "system" ||
+        prefs.theme_mode === "light" ||
+        prefs.theme_mode === "dark"
+      ) {
+        setThemeMode(prefs.theme_mode);
+      }
+      if (typeof prefs.auto_check_update === "boolean") {
+        handleToggleAutoCheckUpdate(prefs.auto_check_update);
+      }
+      if (typeof prefs.include_prerelease === "boolean") {
+        setIncludePrerelease(prefs.include_prerelease);
+        try {
+          localStorage.setItem(
+            UPDATE_PRERELEASE_STORAGE_KEY,
+            String(prefs.include_prerelease),
+          );
+        } catch {
+          // ignore storage access issues
+        }
+      }
+    }
+    setMihomoRules(null);
+    await Promise.all([
+      refreshStatus(true),
+      refreshMihomoProfiles(),
+      refreshMihomoProxies(true),
+    ]);
+    setBackupRestoreSeq((prev) => prev + 1);
   };
 
   const handleOpenUpdateModal = () => {
@@ -1101,6 +1141,7 @@ export default function App() {
               onOpenUpdateModal={handleOpenUpdateModal}
               onToggleAutoCheckUpdate={handleToggleAutoCheckUpdate}
               onTogglePrerelease={handleTogglePrerelease}
+              onBackupRestored={handleBackupRestored}
               onError={setErrorMsg}
             />
           )}

@@ -1,0 +1,2244 @@
+use crate::engine::{
+    harden_program_data_dir, harden_program_data_path, migrate_legacy_external_proxy_rules,
+    normalize_and_validate_custom_proxy, validate_rule_target, PASSWORD_MASK,
+};
+use crate::mihomo::{
+    extract_custom_rule_target, is_loopback_host_str, is_valid_rule_target_input,
+    validate_custom_rules, validate_dns_config,
+};
+use antlane_common::{
+    custom_proxy_mihomo_name, parse_custom_proxy_mihomo_name, AppConfig, AppRule,
+    BackupEnvelopeInfo, BackupPreview, BackupUiPrefs, BackupWarning, DnsEnhancedMode,
+    DnsProxyScope, MihomoConfig, MihomoLogLevel, MihomoMode, MihomoProfile, MixedDefaultPolicy,
+    ProfileSourceType, ProxyServerConfig, RuleAction, BUILTIN_MIHOMO_PROXY_ID,
+    CUSTOM_PROXY_MIHOMO_PREFIX,
+};
+use crate::mihomo_profiles::{
+    now_unix_ms, sanitize_home_page_url, sanitize_profile_name, validate_http_url,
+    validate_user_agent, MihomoProfileRegistry, MAX_PROFILES, MAX_SUBSCRIPTION_YAML_BYTES,
+};
+use anyhow::{anyhow, bail, Context, Result};
+use base64::engine::general_purpose::STANDARD as BASE64_STD;
+use base64::Engine as _;
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
+use flate2::Compression;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fs;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use tracing::warn;
+use uuid::Uuid;
+use windows_sys::Win32::Security::Cryptography::{
+    BCryptCloseAlgorithmProvider, BCryptDecrypt, BCryptDeriveKeyPBKDF2, BCryptDestroyKey,
+    BCryptEncrypt, BCryptGenRandom, BCryptGenerateSymmetricKey, BCryptGetProperty,
+    BCryptOpenAlgorithmProvider, BCryptSetProperty, BCRYPT_AES_ALGORITHM, BCRYPT_ALG_HANDLE,
+    BCRYPT_ALG_HANDLE_HMAC_FLAG, BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO,
+    BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO_VERSION, BCRYPT_CHAINING_MODE, BCRYPT_KEY_HANDLE,
+    BCRYPT_OBJECT_LENGTH, BCRYPT_SHA256_ALGORITHM, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+};
+use zeroize::Zeroizing;
+
+pub const BACKUP_FORMAT_ID: &str = "antlane-backup";
+pub const CURRENT_BACKUP_SCHEMA_VERSION: u32 = 1;
+pub const MIN_READER_SCHEMA_VERSION: u32 = 1;
+pub const BACKUP_PBKDF2_ITERATIONS: u32 = 310_000;
+pub const MIN_PBKDF2_ITERATIONS: u32 = 100_000;
+pub const MAX_PBKDF2_ITERATIONS: u32 = 1_000_000;
+pub const MAX_BACKUP_JSON_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_DECOMPRESSED_BACKUP_BYTES: usize = 32 * 1024 * 1024;
+pub const MIN_PASSPHRASE_CHARS: usize = 6;
+pub const MAX_PASSPHRASE_BYTES: usize = 1024;
+pub const MAX_IMPORT_PROXIES: usize = 256;
+pub const MAX_IMPORT_RULES: usize = 2000;
+pub const ROLLBACK_BACKUP_KEEP: usize = 3;
+
+const SALT_LEN: usize = 16;
+const NONCE_LEN: usize = 12;
+const TAG_LEN: usize = 16;
+const KEY_LEN: usize = 32;
+const MAX_UNKNOWN_FIELD_REPORT: usize = 25;
+const STATUS_AUTH_TAG_MISMATCH: i32 = 0xC000_A002u32 as i32;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BackupCryptoMeta {
+    kdf: String,
+    iterations: u32,
+    salt_b64: String,
+    cipher: String,
+    nonce_b64: String,
+    tag_b64: String,
+    compression: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BackupEnvelope {
+    format: String,
+    schema_version: u32,
+    min_reader_schema: u32,
+    app_version: String,
+    exported_at_ms: u64,
+    encrypted: bool,
+    includes_secrets: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    crypto: Option<BackupCryptoMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ciphertext_b64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    payload: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct BackupProfilesPayload {
+    #[serde(default)]
+    pub active_profile_id: Option<Uuid>,
+    #[serde(default)]
+    pub items: Vec<MihomoProfile>,
+    #[serde(default)]
+    pub yaml_files: HashMap<Uuid, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BackupPayload {
+    app_config: AppConfig,
+    mihomo_config: MihomoConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    profiles: Option<BackupProfilesPayload>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ui_prefs: Option<BackupUiPrefs>,
+}
+
+#[derive(Debug)]
+pub struct PreparedBackupImport {
+    pub preview: BackupPreview,
+    pub app_config: AppConfig,
+    pub mihomo_config: MihomoConfig,
+    pub profiles: Option<BackupProfilesPayload>,
+    pub ui_prefs: Option<BackupUiPrefs>,
+}
+
+struct BcryptAlgHandle(BCRYPT_ALG_HANDLE);
+
+impl Drop for BcryptAlgHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                BCryptCloseAlgorithmProvider(self.0, 0);
+            }
+        }
+    }
+}
+
+struct BcryptKeyHandle(BCRYPT_KEY_HANDLE);
+
+impl Drop for BcryptKeyHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                BCryptDestroyKey(self.0);
+            }
+        }
+    }
+}
+
+fn nt_ok(status: i32, op: &str) -> Result<()> {
+    if status >= 0 {
+        Ok(())
+    } else {
+        Err(anyhow!("{op} 失败 (NTSTATUS 0x{:08X})", status as u32))
+    }
+}
+
+fn random_bytes(len: usize) -> Result<Vec<u8>> {
+    let len_u32 = u32::try_from(len).context("随机缓冲区长度超出 u32 上限")?;
+    let mut buf = vec![0u8; len];
+    let status = unsafe {
+        BCryptGenRandom(
+            std::ptr::null_mut(),
+            buf.as_mut_ptr(),
+            len_u32,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    nt_ok(status, "BCryptGenRandom")?;
+    Ok(buf)
+}
+
+fn derive_key_pbkdf2_sha256(
+    passphrase: &str,
+    salt: &[u8],
+    iterations: u32,
+) -> Result<Zeroizing<[u8; KEY_LEN]>> {
+    let mut alg_raw: BCRYPT_ALG_HANDLE = std::ptr::null_mut();
+    let status = unsafe {
+        BCryptOpenAlgorithmProvider(
+            &mut alg_raw,
+            BCRYPT_SHA256_ALGORITHM,
+            std::ptr::null(),
+            BCRYPT_ALG_HANDLE_HMAC_FLAG,
+        )
+    };
+    nt_ok(status, "BCryptOpenAlgorithmProvider(SHA256-HMAC)")?;
+    let alg = BcryptAlgHandle(alg_raw);
+
+    let mut key = Zeroizing::new([0u8; KEY_LEN]);
+    let pass_bytes = passphrase.as_bytes();
+    let pass_len = u32::try_from(pass_bytes.len()).context("密码字节长度超出限制")?;
+    let salt_len = u32::try_from(salt.len()).context("Salt 长度超出限制")?;
+    let key_len = u32::try_from(KEY_LEN).context("密钥长度超出限制")?;
+    let status = unsafe {
+        BCryptDeriveKeyPBKDF2(
+            alg.0,
+            pass_bytes.as_ptr(),
+            pass_len,
+            salt.as_ptr(),
+            salt_len,
+            u64::from(iterations),
+            key.as_mut_ptr(),
+            key_len,
+            0,
+        )
+    };
+    nt_ok(status, "BCryptDeriveKeyPBKDF2")?;
+    Ok(key)
+}
+
+fn open_aes_gcm_key(key: &[u8; KEY_LEN]) -> Result<(BcryptAlgHandle, Vec<u8>, BcryptKeyHandle)> {
+    let mut alg_raw: BCRYPT_ALG_HANDLE = std::ptr::null_mut();
+    let status = unsafe {
+        BCryptOpenAlgorithmProvider(
+            &mut alg_raw,
+            BCRYPT_AES_ALGORITHM,
+            std::ptr::null(),
+            0,
+        )
+    };
+    nt_ok(status, "BCryptOpenAlgorithmProvider(AES)")?;
+    let alg = BcryptAlgHandle(alg_raw);
+
+    let mode_utf16: Vec<u16> = "ChainingModeGCM\0".encode_utf16().collect();
+    let mode_bytes =
+        unsafe { std::slice::from_raw_parts(mode_utf16.as_ptr() as *const u8, mode_utf16.len() * 2) };
+    let status = unsafe {
+        BCryptSetProperty(
+            alg.0 as _,
+            BCRYPT_CHAINING_MODE,
+            mode_bytes.as_ptr(),
+            mode_bytes.len() as u32,
+            0,
+        )
+    };
+    nt_ok(status, "BCryptSetProperty(ChainingModeGCM)")?;
+
+    let mut obj_len: u32 = 0;
+    let mut cb_res: u32 = 0;
+    let status = unsafe {
+        BCryptGetProperty(
+            alg.0 as _,
+            BCRYPT_OBJECT_LENGTH,
+            &mut obj_len as *mut u32 as *mut u8,
+            std::mem::size_of::<u32>() as u32,
+            &mut cb_res,
+            0,
+        )
+    };
+    nt_ok(status, "BCryptGetProperty(ObjectLength)")?;
+
+    let mut key_obj = vec![0u8; obj_len as usize];
+    let key_obj_len = u32::try_from(key_obj.len()).context("AES KeyObject 长度超出 u32 上限")?;
+    let key_len = u32::try_from(key.len()).context("AES 密钥长度超出 u32 上限")?;
+    let mut key_raw: BCRYPT_KEY_HANDLE = std::ptr::null_mut();
+    let status = unsafe {
+        BCryptGenerateSymmetricKey(
+            alg.0,
+            &mut key_raw,
+            key_obj.as_mut_ptr(),
+            key_obj_len,
+            key.as_ptr(),
+            key_len,
+            0,
+        )
+    };
+    nt_ok(status, "BCryptGenerateSymmetricKey(AES)")?;
+    Ok((alg, key_obj, BcryptKeyHandle(key_raw)))
+}
+
+fn aes_256_gcm_encrypt(
+    key: &[u8; KEY_LEN],
+    nonce: &[u8; NONCE_LEN],
+    aad: &[u8],
+    plaintext: &[u8],
+) -> Result<(Vec<u8>, [u8; TAG_LEN])> {
+    let (_alg, _key_obj, key_handle) = open_aes_gcm_key(key)?;
+    let pt_len = u32::try_from(plaintext.len()).context("明文长度超出 u32 上限")?;
+    let aad_len = u32::try_from(aad.len()).context("AAD 长度超出 u32 上限")?;
+    let mut tag = [0u8; TAG_LEN];
+    let mut nonce_copy = *nonce;
+    let mut auth_info = BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO {
+        cbSize: u32::try_from(std::mem::size_of::<BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO>())
+            .context("认证结构体大小超出 u32 上限")?,
+        dwInfoVersion: BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO_VERSION,
+        pbNonce: nonce_copy.as_mut_ptr(),
+        cbNonce: NONCE_LEN as u32,
+        pbAuthData: if aad.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            aad.as_ptr() as *mut u8
+        },
+        cbAuthData: aad_len,
+        pbTag: tag.as_mut_ptr(),
+        cbTag: TAG_LEN as u32,
+        pbMacContext: std::ptr::null_mut(),
+        cbMacContext: 0,
+        cbAAD: 0,
+        cbData: 0,
+        dwFlags: 0,
+    };
+
+    let mut out = vec![0u8; plaintext.len().max(1)];
+    let out_len = u32::try_from(out.len()).context("输出缓冲区超出 u32 上限")?;
+    let mut written: u32 = 0;
+    let status = unsafe {
+        BCryptEncrypt(
+            key_handle.0,
+            plaintext.as_ptr(),
+            pt_len,
+            &mut auth_info as *mut _ as *const _,
+            std::ptr::null_mut(),
+            0,
+            out.as_mut_ptr(),
+            out_len,
+            &mut written,
+            0,
+        )
+    };
+    nt_ok(status, "BCryptEncrypt(AES-GCM)")?;
+    out.truncate(written as usize);
+    Ok((out, tag))
+}
+
+fn aes_256_gcm_decrypt(
+    key: &[u8; KEY_LEN],
+    nonce: &[u8; NONCE_LEN],
+    aad: &[u8],
+    ciphertext: &[u8],
+    tag: &[u8; TAG_LEN],
+) -> Result<Vec<u8>> {
+    let (_alg, _key_obj, key_handle) = open_aes_gcm_key(key)?;
+    let ct_len = u32::try_from(ciphertext.len()).context("密文长度超出 u32 上限")?;
+    let aad_len = u32::try_from(aad.len()).context("AAD 长度超出 u32 上限")?;
+    let mut tag_copy = *tag;
+    let mut nonce_copy = *nonce;
+    let mut auth_info = BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO {
+        cbSize: u32::try_from(std::mem::size_of::<BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO>())
+            .context("认证结构体大小超出 u32 上限")?,
+        dwInfoVersion: BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO_VERSION,
+        pbNonce: nonce_copy.as_mut_ptr(),
+        cbNonce: NONCE_LEN as u32,
+        pbAuthData: if aad.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            aad.as_ptr() as *mut u8
+        },
+        cbAuthData: aad_len,
+        pbTag: tag_copy.as_mut_ptr(),
+        cbTag: TAG_LEN as u32,
+        pbMacContext: std::ptr::null_mut(),
+        cbMacContext: 0,
+        cbAAD: 0,
+        cbData: 0,
+        dwFlags: 0,
+    };
+
+    let mut out = vec![0u8; ciphertext.len().max(1)];
+    let out_len = u32::try_from(out.len()).context("输出缓冲区超出 u32 上限")?;
+    let mut written: u32 = 0;
+    let status = unsafe {
+        BCryptDecrypt(
+            key_handle.0,
+            ciphertext.as_ptr(),
+            ct_len,
+            &mut auth_info as *mut _ as *const _,
+            std::ptr::null_mut(),
+            0,
+            out.as_mut_ptr(),
+            out_len,
+            &mut written,
+            0,
+        )
+    };
+    if status == STATUS_AUTH_TAG_MISMATCH {
+        bail!("密码错误或备份文件已被篡改");
+    }
+    nt_ok(status, "BCryptDecrypt(AES-GCM)")?;
+    out.truncate(written as usize);
+    Ok(out)
+}
+
+fn gzip_compress(bytes: &[u8]) -> Result<Vec<u8>> {
+    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(bytes)?;
+    Ok(enc.finish()?)
+}
+
+fn gzip_decompress_bounded(bytes: &[u8], max_bytes: usize) -> Result<Vec<u8>> {
+    let dec = GzDecoder::new(bytes);
+    let mut limited = dec.take((max_bytes + 1) as u64);
+    let mut out = Vec::new();
+    limited.read_to_end(&mut out)?;
+    if out.len() > max_bytes {
+        bail!(
+            "备份解压后体积超过安全上限（{} MiB），已拒绝导入",
+            max_bytes / (1024 * 1024)
+        );
+    }
+    Ok(out)
+}
+
+fn envelope_aad(schema_version: u32, min_reader_schema: u32, includes_secrets: bool) -> Vec<u8> {
+    format!("{BACKUP_FORMAT_ID}|v{schema_version}|min{min_reader_schema}|secrets={includes_secrets}")
+        .into_bytes()
+}
+
+fn validate_export_passphrase(passphrase: &str) -> Result<()> {
+    if passphrase.chars().count() < MIN_PASSPHRASE_CHARS {
+        bail!("加密备份密码至少需要 {} 个字符", MIN_PASSPHRASE_CHARS);
+    }
+    if passphrase.len() > MAX_PASSPHRASE_BYTES {
+        bail!("加密备份密码长度不能超过 {} 字节", MAX_PASSPHRASE_BYTES);
+    }
+    Ok(())
+}
+
+/// Builds a single-file JSON configuration backup (encrypted full backup or sanitized plaintext JSON).
+pub fn build_backup_json(
+    app_config: &AppConfig,
+    mihomo_config: &MihomoConfig,
+    profiles_snapshot: Option<(MihomoProfileRegistry, HashMap<Uuid, String>)>,
+    ui_prefs: Option<BackupUiPrefs>,
+    encrypted: bool,
+    passphrase: Option<&str>,
+) -> Result<String> {
+    let mut clean_app = app_config.clone();
+    let mut clean_mihomo = mihomo_config.clone();
+    // Never export machine-local custom binary paths.
+    clean_mihomo.custom_binary_path = None;
+
+    let clean_profiles = if encrypted {
+        profiles_snapshot.map(|(reg, mut yaml_files)| {
+            let mut items = Vec::with_capacity(reg.profiles.len());
+            for mut p in reg.profiles {
+                if !yaml_files.contains_key(&p.id) {
+                    warn!(
+                        "Skipping orphan profile '{}' ({}) during backup export: missing YAML file",
+                        p.name, p.id
+                    );
+                    continue;
+                }
+                p.last_error = None;
+                items.push(p);
+            }
+            let valid_ids: HashSet<Uuid> = items.iter().map(|p| p.id).collect();
+            yaml_files.retain(|id, _| valid_ids.contains(id));
+            let active_profile_id = reg
+                .active_profile_id
+                .filter(|id| valid_ids.contains(id))
+                .or_else(|| items.first().map(|p| p.id));
+            BackupProfilesPayload {
+                active_profile_id,
+                items,
+                yaml_files,
+            }
+        })
+    } else {
+        for proxy in &mut clean_app.proxies {
+            proxy.password = None;
+        }
+        None
+    };
+
+    // Strip any accidental DPAPI prefix or UI mask from exported payload.
+    for proxy in &mut clean_app.proxies {
+        if let Some(p) = proxy.password.as_deref() {
+            if p.starts_with("dpapi:") || p == PASSWORD_MASK || p.is_empty() {
+                proxy.password = None;
+            }
+        }
+    }
+
+    let payload = BackupPayload {
+        app_config: clean_app,
+        mihomo_config: clean_mihomo,
+        profiles: clean_profiles,
+        ui_prefs,
+    };
+
+    let exported_at_ms = now_unix_ms();
+    let app_version = env!("CARGO_PKG_VERSION").to_string();
+
+    let envelope = if encrypted {
+        let pass = passphrase.ok_or_else(|| anyhow!("加密备份必须提供密码"))?;
+        validate_export_passphrase(pass)?;
+        let payload_bytes = Zeroizing::new(serde_json::to_vec(&payload)?);
+        let compressed = gzip_compress(&payload_bytes)?;
+        let salt_vec = random_bytes(SALT_LEN)?;
+        let nonce_vec = random_bytes(NONCE_LEN)?;
+        let nonce: [u8; NONCE_LEN] = nonce_vec
+            .try_into()
+            .map_err(|_| anyhow!("生成随机 Nonce 失败"))?;
+        let key = derive_key_pbkdf2_sha256(pass, &salt_vec, BACKUP_PBKDF2_ITERATIONS)?;
+        let aad = envelope_aad(CURRENT_BACKUP_SCHEMA_VERSION, MIN_READER_SCHEMA_VERSION, true);
+        let (ciphertext, tag) = aes_256_gcm_encrypt(&key, &nonce, &aad, &compressed)?;
+
+        BackupEnvelope {
+            format: BACKUP_FORMAT_ID.to_string(),
+            schema_version: CURRENT_BACKUP_SCHEMA_VERSION,
+            min_reader_schema: MIN_READER_SCHEMA_VERSION,
+            app_version,
+            exported_at_ms,
+            encrypted: true,
+            includes_secrets: true,
+            crypto: Some(BackupCryptoMeta {
+                kdf: "pbkdf2-hmac-sha256".to_string(),
+                iterations: BACKUP_PBKDF2_ITERATIONS,
+                salt_b64: BASE64_STD.encode(salt_vec),
+                cipher: "aes-256-gcm".to_string(),
+                nonce_b64: BASE64_STD.encode(nonce),
+                tag_b64: BASE64_STD.encode(tag),
+                compression: "gzip".to_string(),
+            }),
+            ciphertext_b64: Some(BASE64_STD.encode(ciphertext)),
+            payload: None,
+        }
+    } else {
+        BackupEnvelope {
+            format: BACKUP_FORMAT_ID.to_string(),
+            schema_version: CURRENT_BACKUP_SCHEMA_VERSION,
+            min_reader_schema: MIN_READER_SCHEMA_VERSION,
+            app_version,
+            exported_at_ms,
+            encrypted: false,
+            includes_secrets: false,
+            crypto: None,
+            ciphertext_b64: None,
+            payload: Some(serde_json::to_value(payload)?),
+        }
+    };
+
+    let json = serde_json::to_string_pretty(&envelope)?;
+    if json.len() > MAX_BACKUP_JSON_BYTES {
+        bail!(
+            "导出的备份体积（{} MiB）超过 {} MiB 上限，请清理部分大型本地配置后再试",
+            json.len() / (1024 * 1024),
+            MAX_BACKUP_JSON_BYTES / (1024 * 1024)
+        );
+    }
+    Ok(json)
+}
+
+fn is_newer_app_version(other_ver: &str) -> bool {
+    let current = env!("CARGO_PKG_VERSION");
+    match (
+        semver::Version::parse(other_ver.trim()),
+        semver::Version::parse(current),
+    ) {
+        (Ok(o), Ok(c)) => o > c,
+        _ => false,
+    }
+}
+
+fn parse_envelope(json_content: &str) -> Result<BackupEnvelope> {
+    if json_content.len() > MAX_BACKUP_JSON_BYTES {
+        bail!(
+            "备份文件体积超过 {} MiB 上限",
+            MAX_BACKUP_JSON_BYTES / (1024 * 1024)
+        );
+    }
+    let env: BackupEnvelope =
+        serde_json::from_str(json_content).context("无法解析备份文件：不是有效的 JSON 格式")?;
+    if env.format != BACKUP_FORMAT_ID {
+        bail!("不是有效的 Antlane 备份文件（format 标识不匹配）");
+    }
+    if env.schema_version == 0 || env.min_reader_schema == 0 {
+        bail!("备份文件版本元数据无效（schema_version 不能为 0）");
+    }
+    if env.app_version.len() > 64 || env.app_version.chars().any(|c| c.is_control()) {
+        bail!("备份文件 app_version 元数据包含非法字符或超出长度上限");
+    }
+    Ok(env)
+}
+
+fn inspect_envelope_struct(env: &BackupEnvelope) -> BackupEnvelopeInfo {
+    let compatible = env.min_reader_schema <= CURRENT_BACKUP_SCHEMA_VERSION;
+    let newer_version =
+        env.schema_version > CURRENT_BACKUP_SCHEMA_VERSION || is_newer_app_version(&env.app_version);
+    let incompatibility_reason = if compatible {
+        None
+    } else {
+        Some(format!(
+            "该备份文件要求阅读器格式版本 >= v{}，但当前 Antlane（v{}）最高支持 v{}，请先升级 Antlane 后再导入。",
+            env.min_reader_schema,
+            env!("CARGO_PKG_VERSION"),
+            CURRENT_BACKUP_SCHEMA_VERSION
+        ))
+    };
+
+    BackupEnvelopeInfo {
+        schema_version: env.schema_version,
+        min_reader_schema: env.min_reader_schema,
+        app_version: env.app_version.clone(),
+        exported_at_ms: env.exported_at_ms,
+        encrypted: env.encrypted,
+        includes_secrets: env.includes_secrets,
+        compatible,
+        newer_version,
+        incompatibility_reason,
+    }
+}
+
+/// Inspects a backup JSON envelope without decrypting its payload.
+pub fn inspect_backup_json(json_content: &str) -> Result<BackupEnvelopeInfo> {
+    let env = parse_envelope(json_content)?;
+    Ok(inspect_envelope_struct(&env))
+}
+
+fn decode_fixed_b64<const N: usize>(b64: &str, label: &str) -> Result<[u8; N]> {
+    let raw = BASE64_STD
+        .decode(b64.trim())
+        .with_context(|| format!("备份加密字段 {label} Base64 解码失败"))?;
+    raw.try_into()
+        .map_err(|_| anyhow!("备份加密字段 {label} 长度无效（期望 {N} 字节）"))
+}
+
+fn decrypt_envelope_payload(env: &BackupEnvelope, passphrase: Option<&str>) -> Result<Value> {
+    if !env.encrypted {
+        let val = env
+            .payload
+            .clone()
+            .ok_or_else(|| anyhow!("明文备份文件缺少 payload 数据"))?;
+        if !val.is_object() {
+            bail!("备份文件 payload 格式无效（应为 JSON 对象）");
+        }
+        return Ok(val);
+    }
+
+    let pass = passphrase
+        .filter(|p| !p.is_empty())
+        .ok_or_else(|| anyhow!("该备份已加密，请输入备份密码"))?;
+    if pass.len() > MAX_PASSPHRASE_BYTES {
+        bail!("密码长度超出限制");
+    }
+    let meta = env
+        .crypto
+        .as_ref()
+        .ok_or_else(|| anyhow!("加密备份缺少 crypto 元数据"))?;
+    let ct_b64 = env
+        .ciphertext_b64
+        .as_deref()
+        .ok_or_else(|| anyhow!("加密备份缺少密文数据"))?;
+
+    if !meta.kdf.eq_ignore_ascii_case("pbkdf2-hmac-sha256") {
+        bail!("不支持的密钥派生算法：{}", meta.kdf);
+    }
+    if !meta.cipher.eq_ignore_ascii_case("aes-256-gcm") {
+        bail!("不支持的加密算法：{}", meta.cipher);
+    }
+    if !meta.compression.eq_ignore_ascii_case("gzip") {
+        bail!("不支持的压缩格式：{}", meta.compression);
+    }
+    if meta.iterations < MIN_PBKDF2_ITERATIONS || meta.iterations > MAX_PBKDF2_ITERATIONS {
+        bail!("PBKDF2 迭代次数超出安全允许范围（{}）", meta.iterations);
+    }
+
+    let salt = BASE64_STD
+        .decode(meta.salt_b64.trim())
+        .context("备份 salt Base64 解码失败")?;
+    if salt.len() != SALT_LEN {
+        bail!("备份 salt 长度无效（期望 {SALT_LEN} 字节）");
+    }
+    let nonce: [u8; NONCE_LEN] = decode_fixed_b64(&meta.nonce_b64, "nonce")?;
+    let tag: [u8; TAG_LEN] = decode_fixed_b64(&meta.tag_b64, "tag")?;
+    let ciphertext = BASE64_STD
+        .decode(ct_b64.trim())
+        .context("备份密文 Base64 解码失败")?;
+
+    let key = derive_key_pbkdf2_sha256(pass, &salt, meta.iterations)?;
+    let aad = envelope_aad(env.schema_version, env.min_reader_schema, env.includes_secrets);
+    let compressed = aes_256_gcm_decrypt(&key, &nonce, &aad, &ciphertext, &tag)?;
+    let plain_bytes =
+        Zeroizing::new(gzip_decompress_bounded(&compressed, MAX_DECOMPRESSED_BACKUP_BYTES)?);
+    let val: Value =
+        serde_json::from_slice(&plain_bytes).context("解密成功，但内部备份数据 JSON 解析失败")?;
+    if !val.is_object() {
+        bail!("解密后的备份 payload 不是 JSON 对象");
+    }
+    Ok(val)
+}
+
+/// Sequential schema migration hook for older schema versions -> `CURRENT_BACKUP_SCHEMA_VERSION`.
+fn migrate_backup_payload_json(schema_version: u32, payload: &mut Value) -> Result<()> {
+    let v = schema_version;
+    if v < CURRENT_BACKUP_SCHEMA_VERSION {
+        // Future v1 -> v2 structural JSON transforms go here.
+    }
+    let _ = payload;
+    Ok(())
+}
+
+fn collect_unknown_object_keys(
+    val: &Value,
+    prefix: &str,
+    known: &[&str],
+    out: &mut BTreeSet<String>,
+) {
+    let Some(map) = val.as_object() else {
+        return;
+    };
+    for key in map.keys() {
+        if out.len() >= MAX_UNKNOWN_FIELD_REPORT {
+            return;
+        }
+        if !known.contains(&key.as_str()) {
+            let dotted = if prefix.is_empty() {
+                key.clone()
+            } else {
+                format!("{prefix}.{key}")
+            };
+            out.insert(dotted);
+        }
+    }
+}
+
+fn scan_unknown_fields(payload: &Value) -> Vec<String> {
+    let mut out = BTreeSet::new();
+
+    collect_unknown_object_keys(
+        payload,
+        "",
+        &["app_config", "mihomo_config", "profiles", "ui_prefs"],
+        &mut out,
+    );
+
+    if let Some(app_cfg) = payload.get("app_config") {
+        collect_unknown_object_keys(
+            app_cfg,
+            "app_config",
+            &[
+                "engine_enabled",
+                "default_proxy_id",
+                "proxies",
+                "rules",
+                "block_ipv6_on_proxy",
+                "scan_app_dir_for_kill_switch",
+            ],
+            &mut out,
+        );
+        if let Some(proxies) = app_cfg.get("proxies").and_then(Value::as_array) {
+            for (idx, item) in proxies.iter().enumerate() {
+                collect_unknown_object_keys(
+                    item,
+                    &format!("app_config.proxies[{idx}]"),
+                    &[
+                        "id",
+                        "name",
+                        "protocol",
+                        "host",
+                        "port",
+                        "username",
+                        "password",
+                        "udp_enabled",
+                        "probe_target",
+                    ],
+                    &mut out,
+                );
+            }
+        }
+        if let Some(rules) = app_cfg.get("rules").and_then(Value::as_array) {
+            for (idx, item) in rules.iter().enumerate() {
+                collect_unknown_object_keys(
+                    item,
+                    &format!("app_config.rules[{idx}]"),
+                    &[
+                        "id",
+                        "name",
+                        "enabled",
+                        "match_mode",
+                        "pattern",
+                        "include_children",
+                        "kill_switch",
+                        "action",
+                        "mihomo_target",
+                    ],
+                    &mut out,
+                );
+            }
+        }
+    }
+
+    if let Some(mihomo_cfg) = payload.get("mihomo_config") {
+        collect_unknown_object_keys(
+            mihomo_cfg,
+            "mihomo_config",
+            &[
+                "enabled",
+                "custom_binary_path",
+                "mode",
+                "log_level",
+                "mixed_port_enabled",
+                "mixed_port",
+                "mixed_default_policy",
+                "active_profile_id",
+                "active_profile_name",
+                "delay_test_url",
+                "delay_test_timeout_ms",
+                "dns",
+                "custom_rules",
+            ],
+            &mut out,
+        );
+        if let Some(dns) = mihomo_cfg.get("dns") {
+            collect_unknown_object_keys(
+                dns,
+                "mihomo_config.dns",
+                &[
+                    "scope",
+                    "enhanced_mode",
+                    "block_dot_853",
+                    "fail_closed",
+                    "default_nameservers",
+                    "nameservers",
+                    "fallback",
+                    "fake_ip_filter",
+                ],
+                &mut out,
+            );
+        }
+    }
+
+    if let Some(profiles) = payload.get("profiles") {
+        if !profiles.is_null() {
+            collect_unknown_object_keys(
+                profiles,
+                "profiles",
+                &["active_profile_id", "items", "yaml_files"],
+                &mut out,
+            );
+            if let Some(items) = profiles.get("items").and_then(Value::as_array) {
+                for (idx, item) in items.iter().enumerate() {
+                    collect_unknown_object_keys(
+                        item,
+                        &format!("profiles.items[{idx}]"),
+                        &[
+                            "id",
+                            "name",
+                            "source_type",
+                            "url",
+                            "user_agent",
+                            "update_interval_minutes",
+                            "use_proxy_for_update",
+                            "updated_at_ms",
+                            "subscription_info",
+                            "home_page",
+                            "last_error",
+                        ],
+                        &mut out,
+                    );
+                }
+            }
+        }
+    }
+
+    if let Some(ui_prefs) = payload.get("ui_prefs") {
+        if !ui_prefs.is_null() {
+            collect_unknown_object_keys(
+                ui_prefs,
+                "ui_prefs",
+                &[
+                    "locale",
+                    "theme_mode",
+                    "auto_check_update",
+                    "include_prerelease",
+                ],
+                &mut out,
+            );
+        }
+    }
+
+    out.into_iter().collect()
+}
+
+#[derive(Debug, Deserialize)]
+struct TolerantAppConfigShell {
+    #[serde(default = "default_true_fn")]
+    engine_enabled: bool,
+    #[serde(default)]
+    default_proxy_id: Option<Uuid>,
+    #[serde(default)]
+    proxies: Vec<Value>,
+    #[serde(default)]
+    rules: Vec<Value>,
+    #[serde(default = "default_true_fn")]
+    block_ipv6_on_proxy: bool,
+    #[serde(default = "default_true_fn")]
+    scan_app_dir_for_kill_switch: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct TolerantProfilesShell {
+    #[serde(default)]
+    active_profile_id: Option<Uuid>,
+    #[serde(default)]
+    items: Vec<Value>,
+    #[serde(default)]
+    yaml_files: HashMap<String, String>,
+}
+
+fn default_true_fn() -> bool {
+    true
+}
+
+fn item_label(val: &Value, fallback: &str) -> String {
+    val.get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| fallback.to_string())
+}
+
+fn parse_tolerant_app_config(
+    raw: Value,
+    skipped_items: &mut Vec<String>,
+) -> Result<(AppConfig, HashSet<Uuid>)> {
+    let shell: TolerantAppConfigShell =
+        serde_json::from_value(raw).context("解析 app_config 基础字段失败")?;
+    if shell.proxies.len() > MAX_IMPORT_PROXIES {
+        bail!("独立代理服务器数量超过上限（{}）", MAX_IMPORT_PROXIES);
+    }
+    if shell.rules.len() > MAX_IMPORT_RULES {
+        bail!("应用规则数量超过上限（{}）", MAX_IMPORT_RULES);
+    }
+
+    let mut proxies = Vec::with_capacity(shell.proxies.len());
+    let mut skipped_proxy_ids = HashSet::new();
+    for (idx, item) in shell.proxies.into_iter().enumerate() {
+        let maybe_id = item
+            .get("id")
+            .and_then(Value::as_str)
+            .and_then(|s| Uuid::parse_str(s).ok());
+        let label = item_label(&item, &format!("proxy#{idx}"));
+        match serde_json::from_value::<ProxyServerConfig>(item) {
+            Ok(p) => proxies.push(p),
+            Err(e) => {
+                if let Some(pid) = maybe_id {
+                    skipped_proxy_ids.insert(pid);
+                }
+                skipped_items.push(format!("独立代理「{label}」({e})"));
+            }
+        }
+    }
+
+    let mut rules = Vec::with_capacity(shell.rules.len());
+    for (idx, item) in shell.rules.into_iter().enumerate() {
+        let label = item_label(&item, &format!("rule#{idx}"));
+        match serde_json::from_value::<AppRule>(item) {
+            Ok(r) => rules.push(r),
+            Err(e) => {
+                skipped_items.push(format!("应用规则「{label}」({e})"));
+            }
+        }
+    }
+
+    Ok((
+        AppConfig {
+            engine_enabled: shell.engine_enabled,
+            default_proxy_id: shell.default_proxy_id,
+            proxies,
+            rules,
+            block_ipv6_on_proxy: shell.block_ipv6_on_proxy,
+            scan_app_dir_for_kill_switch: shell.scan_app_dir_for_kill_switch,
+        },
+        skipped_proxy_ids,
+    ))
+}
+
+fn parse_tolerant_profiles(
+    raw: Value,
+    skipped_items: &mut Vec<String>,
+) -> Result<BackupProfilesPayload> {
+    let shell: TolerantProfilesShell =
+        serde_json::from_value(raw).context("解析 profiles 数据失败")?;
+    if shell.items.len() > MAX_PROFILES {
+        bail!("订阅/配置数量超过上限（{}）", MAX_PROFILES);
+    }
+    let mut items = Vec::with_capacity(shell.items.len());
+    for (idx, item) in shell.items.into_iter().enumerate() {
+        let label = item_label(&item, &format!("profile#{idx}"));
+        match serde_json::from_value::<MihomoProfile>(item) {
+            Ok(p) => items.push(p),
+            Err(e) => {
+                skipped_items.push(format!("订阅「{label}」({e})"));
+            }
+        }
+    }
+    let mut yaml_files = HashMap::with_capacity(shell.yaml_files.len());
+    for (raw_key, yaml_val) in shell.yaml_files {
+        match Uuid::parse_str(raw_key.trim()) {
+            Ok(id) => {
+                yaml_files.insert(id, yaml_val);
+            }
+            Err(_) => {
+                skipped_items.push(format!("订阅 YAML 键值「{raw_key}」(非有效 UUID)"));
+            }
+        }
+    }
+    Ok(BackupProfilesPayload {
+        active_profile_id: shell.active_profile_id,
+        items,
+        yaml_files,
+    })
+}
+
+fn parse_tolerant_ui_prefs(raw: Option<Value>, warnings: &mut Vec<BackupWarning>) -> Option<BackupUiPrefs> {
+    let val = raw.filter(|v| !v.is_null())?;
+    let Ok(mut prefs) = serde_json::from_value::<BackupUiPrefs>(val) else {
+        warnings.push(BackupWarning {
+            code: "ui_prefs_ignored".to_string(),
+            message: "备份中的界面偏好字段格式不兼容，已忽略界面偏好还原。".to_string(),
+        });
+        return None;
+    };
+
+    let mut dropped = Vec::new();
+    if let Some(ref loc) = prefs.locale {
+        if !matches!(loc.as_str(), "zh-CN" | "zh-TW" | "en") {
+            dropped.push(format!("locale={loc}"));
+            prefs.locale = None;
+        }
+    }
+    if let Some(ref theme) = prefs.theme_mode {
+        if !matches!(theme.as_str(), "system" | "light" | "dark") {
+            dropped.push(format!("theme_mode={theme}"));
+            prefs.theme_mode = None;
+        }
+    }
+    if !dropped.is_empty() {
+        warnings.push(BackupWarning {
+            code: "ui_prefs_partial".to_string(),
+            message: format!(
+                "已跳过当前版本不支持的界面偏好值：{}",
+                dropped.join(", ")
+            ),
+        });
+    }
+    Some(prefs)
+}
+
+fn sanitize_future_enum_field<T: for<'de> Deserialize<'de>>(
+    obj: &mut serde_json::Map<String, Value>,
+    key: &str,
+    dotted_path: &str,
+    fallbacks: &mut Vec<String>,
+) {
+    let Some(val) = obj.get(key) else {
+        return;
+    };
+    if val.is_null() {
+        return;
+    }
+    if serde_json::from_value::<T>(val.clone()).is_err() {
+        let raw_repr = val
+            .as_str()
+            .map(str::to_string)
+            .unwrap_or_else(|| val.to_string());
+        obj.remove(key);
+        fallbacks.push(format!("{dotted_path}={raw_repr}"));
+    }
+}
+
+fn parse_tolerant_mihomo_config(
+    mut raw: Value,
+    warnings: &mut Vec<BackupWarning>,
+) -> Result<MihomoConfig> {
+    let mut fallbacks = Vec::new();
+    if let Some(obj) = raw.as_object_mut() {
+        sanitize_future_enum_field::<MihomoMode>(obj, "mode", "mihomo_config.mode", &mut fallbacks);
+        sanitize_future_enum_field::<MihomoLogLevel>(
+            obj,
+            "log_level",
+            "mihomo_config.log_level",
+            &mut fallbacks,
+        );
+        sanitize_future_enum_field::<MixedDefaultPolicy>(
+            obj,
+            "mixed_default_policy",
+            "mihomo_config.mixed_default_policy",
+            &mut fallbacks,
+        );
+        if let Some(dns_obj) = obj.get_mut("dns").and_then(Value::as_object_mut) {
+            sanitize_future_enum_field::<DnsProxyScope>(
+                dns_obj,
+                "scope",
+                "mihomo_config.dns.scope",
+                &mut fallbacks,
+            );
+            sanitize_future_enum_field::<DnsEnhancedMode>(
+                dns_obj,
+                "enhanced_mode",
+                "mihomo_config.dns.enhanced_mode",
+                &mut fallbacks,
+            );
+        }
+    }
+    if !fallbacks.is_empty() {
+        warnings.push(BackupWarning {
+            code: "enum_fallback".to_string(),
+            message: format!(
+                "已将当前版本不支持的配置枚举值回退为默认值：{}",
+                fallbacks.join(", ")
+            ),
+        });
+    }
+    serde_json::from_value(raw).context("解析 mihomo_config 失败")
+}
+
+/// Decrypts, migrates, parses (with high->low tolerant compatibility), and fully validates a backup JSON.
+pub fn prepare_backup_import(
+    json_content: &str,
+    passphrase: Option<&str>,
+    relay_port: u16,
+    blocked_internal_ports: &[u16],
+    active_mihomo_exe: Option<&Path>,
+) -> Result<PreparedBackupImport> {
+    let env = parse_envelope(json_content)?;
+    let envelope_info = inspect_envelope_struct(&env);
+    if !envelope_info.compatible {
+        bail!(
+            "{}",
+            envelope_info
+                .incompatibility_reason
+                .unwrap_or_else(|| "备份格式版本过高，无法导入".to_string())
+        );
+    }
+
+    let mut payload_val = decrypt_envelope_payload(&env, passphrase)?;
+    migrate_backup_payload_json(env.schema_version, &mut payload_val)?;
+
+    let unknown_fields = scan_unknown_fields(&payload_val);
+    let mut skipped_items = Vec::new();
+    let mut warnings = Vec::new();
+    let mut missing_local_paths = Vec::new();
+    let mut proxies_missing_passwords = Vec::new();
+
+    if envelope_info.newer_version {
+        warnings.push(BackupWarning {
+            code: "newer_version".to_string(),
+            message: format!(
+                "该备份来自较新版本 Antlane（v{} / schema v{}），当前版本（v{}）将尽力兼容导入并跳过未知项。",
+                envelope_info.app_version,
+                envelope_info.schema_version,
+                env!("CARGO_PKG_VERSION")
+            ),
+        });
+    }
+
+    let payload_obj = payload_val
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("备份 payload 必须为 JSON 对象"))?;
+
+    let app_raw = payload_obj
+        .remove("app_config")
+        .ok_or_else(|| anyhow!("备份缺少 app_config"))?;
+    let mihomo_raw = payload_obj
+        .remove("mihomo_config")
+        .ok_or_else(|| anyhow!("备份缺少 mihomo_config"))?;
+    let profiles_raw = payload_obj.remove("profiles").filter(|v| !v.is_null());
+    let ui_prefs_raw = payload_obj.remove("ui_prefs");
+
+    let custom_binary_present = mihomo_raw
+        .get("custom_binary_path")
+        .and_then(Value::as_str)
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+
+    let (mut app_config, skipped_proxy_ids) =
+        parse_tolerant_app_config(app_raw, &mut skipped_items)?;
+    let mut mihomo_config = parse_tolerant_mihomo_config(mihomo_raw, &mut warnings)?;
+    mihomo_config.custom_binary_path = None;
+    if custom_binary_present {
+        warnings.push(BackupWarning {
+            code: "custom_binary_ignored".to_string(),
+            message: "出于安全原因，备份中的自定义内核路径已忽略，将保留当前机器内核设置。".to_string(),
+        });
+    }
+
+    let mut profiles = match profiles_raw {
+        Some(raw) => Some(parse_tolerant_profiles(raw, &mut skipped_items)?),
+        None => None,
+    };
+    let ui_prefs = parse_tolerant_ui_prefs(ui_prefs_raw, &mut warnings);
+
+    // 1. Validate Mihomo core config before proxy loopback port check so mixed_port is validated.
+    if mihomo_config.mixed_port_enabled && mihomo_config.mixed_port == 0 {
+        bail!("Mixed 端口必须在 1..=65535 之间");
+    }
+    if mihomo_config.mixed_port_enabled
+        && (mihomo_config.mixed_port == relay_port
+            || (mihomo_config.enabled && blocked_internal_ports.contains(&mihomo_config.mixed_port)))
+    {
+        bail!(
+            "Mixed 端口（{}）与 Antlane 或内置内核内部监听端口冲突",
+            mihomo_config.mixed_port
+        );
+    }
+    let trimmed_url = mihomo_config.delay_test_url.trim().to_string();
+    if trimmed_url.is_empty() {
+        mihomo_config.delay_test_url = "https://www.gstatic.com/generate_204".to_string();
+    } else {
+        validate_http_url(&trimmed_url)?;
+        mihomo_config.delay_test_url = trimmed_url;
+    }
+    mihomo_config.delay_test_timeout_ms = mihomo_config.delay_test_timeout_ms.clamp(500, 15000);
+    validate_dns_config(&mut mihomo_config.dns)?;
+    validate_custom_rules(&mut mihomo_config.custom_rules)?;
+
+    // 2. Validate custom proxies cleanly & prevent loopback loops.
+    let mut seen_proxy_ids = HashSet::new();
+    let mut normalized_proxies = Vec::with_capacity(app_config.proxies.len());
+    for mut proxy in app_config.proxies.drain(..) {
+        if !seen_proxy_ids.insert(proxy.id) {
+            bail!("备份包含重复的独立代理服务器 ID：{}", proxy.id);
+        }
+        if let Some(p) = proxy.password.as_deref() {
+            if p.starts_with("dpapi:") || p == PASSWORD_MASK || p.is_empty() {
+                proxy.password = None;
+            }
+        }
+        let proxy = normalize_and_validate_custom_proxy(proxy)?;
+        if is_loopback_host_str(&proxy.host)
+            && (proxy.port == relay_port
+                || (mihomo_config.enabled && blocked_internal_ports.contains(&proxy.port))
+                || (mihomo_config.enabled
+                    && mihomo_config.mixed_port_enabled
+                    && proxy.port == mihomo_config.mixed_port))
+        {
+            bail!(
+                "独立代理「{}」的监听端口（{}）与 Antlane 或内置内核监听端口冲突",
+                proxy.name,
+                proxy.port
+            );
+        }
+        if proxy.username.is_some() && proxy.password.is_none() {
+            proxies_missing_passwords.push(proxy.name.clone());
+        }
+        normalized_proxies.push(proxy);
+    }
+    app_config.proxies = normalized_proxies;
+    let valid_proxy_ids: HashSet<Uuid> = app_config.proxies.iter().map(|p| p.id).collect();
+
+    // 3. Migrate legacy v0.1 direct-proxy rules, then validate every AppRule.
+    let _ = migrate_legacy_external_proxy_rules(&mut app_config);
+    let mut seen_rule_ids = HashSet::new();
+    let mut validated_rules = Vec::with_capacity(app_config.rules.len());
+    for mut rule in app_config.rules.drain(..) {
+        if !seen_rule_ids.insert(rule.id) {
+            bail!("备份包含重复的应用规则 ID：{}", rule.id);
+        }
+        if rule.name.chars().any(|c| c.is_control()) {
+            bail!("应用规则名称包含非法控制字符");
+        }
+        rule.name = rule.name.trim().to_string();
+        if rule.name.chars().count() > 256 {
+            bail!("应用规则「{}」名称长度超过 256 字符限制", rule.id);
+        }
+        if rule.pattern.chars().any(|c| c.is_control()) {
+            bail!("应用规则匹配路径或进程名包含非法控制字符");
+        }
+        if rule.pattern.len() > 1024 {
+            bail!("应用规则匹配路径或进程名长度超过 1024 字节限制");
+        }
+        rule.pattern = AppConfig::normalize_pattern(rule.match_mode, &rule.pattern);
+        if rule.pattern.is_empty() {
+            bail!("备份中存在路径或进程名为空的规则（ID: {}）", rule.id);
+        }
+        if matches!(rule.match_mode, antlane_common::MatchMode::ProcessName)
+            && (rule.pattern.contains('\\') || rule.pattern.contains('/'))
+        {
+            bail!("进程名规则「{}」不能包含路径分隔符", rule.pattern);
+        }
+        validate_rule_target(rule.match_mode, &rule.pattern, active_mihomo_exe)?;
+        if rule.name.is_empty() {
+            rule.name = match rule.match_mode {
+                antlane_common::MatchMode::ExecutablePath | antlane_common::MatchMode::ProcessName => {
+                    Path::new(&rule.pattern)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(&rule.pattern)
+                        .to_string()
+                }
+                antlane_common::MatchMode::DirectoryPrefix => rule.pattern.clone(),
+            };
+        }
+
+        match rule.action {
+            RuleAction::Proxy { proxy_id } => {
+                if proxy_id != BUILTIN_MIHOMO_PROXY_ID {
+                    bail!("规则「{}」引用了无效代理 ID", rule.name);
+                }
+                rule.mihomo_target = rule
+                    .mihomo_target
+                    .take()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                if let Some(ref target) = rule.mihomo_target {
+                    if !is_valid_rule_target_input(target) {
+                        bail!("规则「{}」的策略组或节点名称包含非法字符", rule.name);
+                    }
+                    if target
+                        .to_ascii_lowercase()
+                        .starts_with(CUSTOM_PROXY_MIHOMO_PREFIX)
+                    {
+                        let Some(custom_id) = parse_custom_proxy_mihomo_name(target) else {
+                            bail!("规则「{}」引用的独立代理标识格式无效", rule.name);
+                        };
+                        if !valid_proxy_ids.contains(&custom_id) {
+                            if skipped_proxy_ids.contains(&custom_id) {
+                                skipped_items.push(format!(
+                                    "应用规则「{}」(所引用的独立代理因版本不兼容被跳过)",
+                                    rule.name
+                                ));
+                                continue;
+                            }
+                            bail!(
+                                "规则「{}」引用的独立代理服务器（{}）不存在于备份中",
+                                rule.name,
+                                custom_id
+                            );
+                        }
+                    }
+                }
+            }
+            RuleAction::Direct | RuleAction::Block => {
+                rule.mihomo_target = None;
+            }
+        }
+
+        if matches!(
+            rule.match_mode,
+            antlane_common::MatchMode::ExecutablePath | antlane_common::MatchMode::DirectoryPrefix
+        ) && !Path::new(&rule.pattern).exists()
+        {
+            missing_local_paths.push(rule.pattern.clone());
+        }
+
+        validated_rules.push(rule);
+    }
+    app_config.rules = validated_rules;
+
+    // 4. Verify referential integrity from mihomo custom_rules -> imported proxies.
+    let valid_custom_names: HashSet<String> = app_config
+        .proxies
+        .iter()
+        .map(|p| custom_proxy_mihomo_name(p.id).to_ascii_lowercase())
+        .collect();
+    let mut filtered_custom_rules = Vec::with_capacity(mihomo_config.custom_rules.len());
+    for rule in mihomo_config.custom_rules.drain(..) {
+        if let Some(target) = extract_custom_rule_target(&rule) {
+            let lower = target.to_ascii_lowercase();
+            if lower.starts_with(CUSTOM_PROXY_MIHOMO_PREFIX) && !valid_custom_names.contains(&lower) {
+                if parse_custom_proxy_mihomo_name(target)
+                    .is_some_and(|cid| skipped_proxy_ids.contains(&cid))
+                {
+                    skipped_items.push(format!("自定义分流规则「{rule}」(依赖的独立代理已跳过)"));
+                    continue;
+                }
+                bail!("自定义分流规则「{rule}」引用的独立代理服务器不存在");
+            }
+        }
+        filtered_custom_rules.push(rule);
+    }
+    mihomo_config.custom_rules = filtered_custom_rules;
+
+    // 5. Validate imported profiles + YAML payloads (if included).
+    let profiles_count = if let Some(ref mut prof_payload) = profiles {
+        let mut seen_prof_ids = HashSet::new();
+        for profile in &mut prof_payload.items {
+            if !seen_prof_ids.insert(profile.id) {
+                bail!("备份包含重复的订阅 ID：{}", profile.id);
+            }
+            profile.name = sanitize_profile_name(&profile.name)?;
+            profile.user_agent = validate_user_agent(profile.user_agent.as_deref())?;
+            profile.update_interval_minutes = profile.update_interval_minutes.min(720 * 60);
+            profile.home_page = profile
+                .home_page
+                .as_deref()
+                .and_then(sanitize_home_page_url);
+            profile.last_error = None;
+            if profile.source_type == ProfileSourceType::Remote {
+                let raw_url = profile
+                    .url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| anyhow!("远程订阅「{}」缺少 URL", profile.name))?;
+                let parsed = validate_http_url(raw_url)?;
+                profile.url = Some(parsed.to_string());
+            } else {
+                profile.url = None;
+            }
+        }
+
+        prof_payload
+            .yaml_files
+            .retain(|id, _| seen_prof_ids.contains(id));
+
+        for profile in &prof_payload.items {
+            let Some(yaml) = prof_payload.yaml_files.get(&profile.id) else {
+                bail!("订阅「{}」缺少对应的 YAML 配置内容", profile.name);
+            };
+            if yaml.trim().is_empty() {
+                bail!("订阅「{}」的 YAML 配置为空", profile.name);
+            }
+            if yaml.len() > MAX_SUBSCRIPTION_YAML_BYTES {
+                bail!(
+                    "订阅「{}」的 YAML 超过 {} MiB 大小限制",
+                    profile.name,
+                    MAX_SUBSCRIPTION_YAML_BYTES / (1024 * 1024)
+                );
+            }
+            let parsed_yaml: serde_yaml::Value = serde_yaml::from_str(yaml)
+                .with_context(|| format!("订阅「{}」YAML 解析失败", profile.name))?;
+            if !parsed_yaml.is_mapping() {
+                bail!("订阅「{}」YAML 根节点不是有效映射", profile.name);
+            }
+        }
+
+        if let Some(aid) = prof_payload.active_profile_id {
+            if !seen_prof_ids.contains(&aid) {
+                prof_payload.active_profile_id = prof_payload.items.first().map(|p| p.id);
+                warnings.push(BackupWarning {
+                    code: "active_profile_reassigned".to_string(),
+                    message: "原激活订阅不在可导入列表中，已自动切换到首个可用订阅。".to_string(),
+                });
+            }
+        }
+        mihomo_config.active_profile_id = prof_payload.active_profile_id;
+        mihomo_config.active_profile_name = prof_payload
+            .active_profile_id
+            .and_then(|aid| prof_payload.items.iter().find(|p| p.id == aid))
+            .map(|p| p.name.clone());
+        prof_payload.items.len()
+    } else {
+        warnings.push(BackupWarning {
+            code: "profiles_omitted_keep_existing".to_string(),
+            message: "该脱敏备份不包含订阅地址与节点 YAML，导入时将保留当前机器现有的订阅配置。".to_string(),
+        });
+        0
+    };
+
+    if !unknown_fields.is_empty() {
+        warnings.push(BackupWarning {
+            code: "unknown_fields".to_string(),
+            message: format!(
+                "检测到 {} 个当前版本未识别的字段（来自高版本配置），导入时将安全忽略。",
+                unknown_fields.len()
+            ),
+        });
+    }
+    if !skipped_items.is_empty() {
+        warnings.push(BackupWarning {
+            code: "skipped_items".to_string(),
+            message: format!(
+                "已跳过 {} 个不兼容或依赖缺失的配置项。",
+                skipped_items.len()
+            ),
+        });
+    }
+    if !proxies_missing_passwords.is_empty() {
+        warnings.push(BackupWarning {
+            code: "missing_proxy_passwords".to_string(),
+            message: format!(
+                "以下配置了用户名的独立代理未包含密码（例如脱敏导出），导入后如需认证请手动重新填写：{}",
+                proxies_missing_passwords.join("、")
+            ),
+        });
+    }
+    if !missing_local_paths.is_empty() {
+        warnings.push(BackupWarning {
+            code: "missing_local_paths".to_string(),
+            message: format!(
+                "有 {} 条规则指向的路径在本机上不存在（规则仍会保留，安装对应软件后自动生效）。",
+                missing_local_paths.len()
+            ),
+        });
+    }
+
+    let preview = BackupPreview {
+        envelope: envelope_info,
+        rules_count: app_config.rules.len(),
+        custom_proxies_count: app_config.proxies.len(),
+        custom_rules_count: mihomo_config.custom_rules.len(),
+        includes_profiles: profiles.is_some(),
+        profiles_count,
+        mihomo_enabled: mihomo_config.enabled,
+        engine_enabled: app_config.engine_enabled,
+        dns_scope: mihomo_config.dns.scope,
+        ui_prefs: ui_prefs.clone(),
+        warnings,
+        unknown_fields,
+        skipped_items,
+        missing_local_paths,
+        proxies_missing_passwords,
+    };
+
+    Ok(PreparedBackupImport {
+        preview,
+        app_config,
+        mihomo_config,
+        profiles,
+        ui_prefs,
+    })
+}
+
+/// Writes an automatic sanitized rollback snapshot of the current config prior to importing a backup,
+/// pruning older snapshots beyond `ROLLBACK_BACKUP_KEEP`.
+pub fn write_pre_import_rollback_snapshot(
+    config_path: &Path,
+    app_config: &AppConfig,
+    mihomo_config: &MihomoConfig,
+) -> Result<PathBuf> {
+    let backups_dir = config_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("backups");
+    fs::create_dir_all(&backups_dir)?;
+    harden_program_data_dir(&backups_dir);
+
+    let json = build_backup_json(app_config, mihomo_config, None, None, false, None)?;
+    let ts = now_unix_ms();
+    let mut target = backups_dir.join(format!("pre-import-{ts}.json"));
+    if target.exists() {
+        target = backups_dir.join(format!("pre-import-{ts}-{}.json", Uuid::new_v4().simple()));
+    }
+    let tmp = backups_dir.join(format!("pre-import-{}.json.tmp", Uuid::new_v4().simple()));
+    fs::write(&tmp, json.as_bytes())?;
+    if let Err(e) = fs::rename(&tmp, &target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    harden_program_data_path(&target);
+
+    if let Err(e) = prune_old_rollback_snapshots(&backups_dir, ROLLBACK_BACKUP_KEEP) {
+        warn!("Failed pruning old pre-import rollback snapshots: {}", e);
+    }
+
+    Ok(target)
+}
+
+fn prune_old_rollback_snapshots(dir: &Path, keep: usize) -> Result<()> {
+    let mut entries: Vec<(std::time::SystemTime, String, PathBuf)> = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !name.starts_with("pre-import-") || !name.ends_with(".json") {
+            continue;
+        }
+        let mtime = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        entries.push((mtime, name.to_string(), path));
+    }
+    if entries.len() <= keep {
+        return Ok(());
+    }
+    // Newest first by filename timestamp (lexicographic) and modified time as tiebreaker.
+    entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+    for (_, _, old_path) in entries.into_iter().skip(keep) {
+        let _ = fs::remove_file(old_path);
+    }
+    Ok(())
+}
+
+/// Converts a `BackupProfilesPayload` back into core registry + yaml map for `MihomoManager`.
+pub fn into_registry_and_yamls(
+    payload: BackupProfilesPayload,
+) -> (MihomoProfileRegistry, HashMap<Uuid, String>) {
+    (
+        MihomoProfileRegistry {
+            active_profile_id: payload.active_profile_id,
+            profiles: payload.items,
+        },
+        payload.yaml_files,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use antlane_common::{DnsProxyScope, MatchMode, ProxyProtocol};
+
+    fn sample_configs() -> (AppConfig, MihomoConfig, (MihomoProfileRegistry, HashMap<Uuid, String>), BackupUiPrefs) {
+        let proxy_id = Uuid::new_v4();
+        let profile_id = Uuid::new_v4();
+        let app = AppConfig {
+            engine_enabled: true,
+            default_proxy_id: None,
+            proxies: vec![ProxyServerConfig {
+                id: proxy_id,
+                name: "Office SOCKS5".to_string(),
+                protocol: ProxyProtocol::Socks5,
+                host: "198.51.100.10".to_string(),
+                port: 1080,
+                username: Some("alice".to_string()),
+                password: Some("s3cr3t-pass!".to_string()),
+                udp_enabled: true,
+                probe_target: None,
+            }],
+            rules: vec![AppRule {
+                id: Uuid::new_v4(),
+                name: "curl.exe".to_string(),
+                enabled: true,
+                match_mode: MatchMode::ProcessName,
+                pattern: "curl.exe".to_string(),
+                include_children: true,
+                kill_switch: true,
+                action: RuleAction::Proxy {
+                    proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                },
+                mihomo_target: Some(custom_proxy_mihomo_name(proxy_id)),
+            }],
+            block_ipv6_on_proxy: true,
+            scan_app_dir_for_kill_switch: true,
+        };
+
+        let mut mihomo = MihomoConfig::default();
+        mihomo.enabled = true;
+        mihomo.custom_binary_path = Some(r"C:\ProgramData\Antlane\mihomo\custom-mihomo.exe".to_string());
+        mihomo.dns.scope = DnsProxyScope::ControlledApps;
+        mihomo.custom_rules = vec![format!("DOMAIN,example.com,{}", custom_proxy_mihomo_name(proxy_id))];
+
+        let profile = MihomoProfile {
+            id: profile_id,
+            name: "Main Sub".to_string(),
+            source_type: ProfileSourceType::Remote,
+            url: Some("https://sub.example.com/clash?token=topsecret".to_string()),
+            user_agent: None,
+            update_interval_minutes: 60,
+            use_proxy_for_update: false,
+            updated_at_ms: 1_700_000_000_000,
+            subscription_info: None,
+            home_page: None,
+            last_error: Some("stale transient error".to_string()),
+        };
+        let reg = MihomoProfileRegistry {
+            active_profile_id: Some(profile_id),
+            profiles: vec![profile],
+        };
+        let mut yamls = HashMap::new();
+        yamls.insert(
+            profile_id,
+            "proxies:\n  - name: NodeA\n    type: ss\n    server: 1.2.3.4\n    port: 443\nrules:\n  - MATCH,DIRECT\n"
+                .to_string(),
+        );
+
+        let ui_prefs = BackupUiPrefs {
+            locale: Some("zh-CN".to_string()),
+            theme_mode: Some("dark".to_string()),
+            auto_check_update: Some(true),
+            include_prerelease: Some(false),
+        };
+
+        (app, mihomo, (reg, yamls), ui_prefs)
+    }
+
+    #[test]
+    fn encrypted_backup_roundtrip_preserves_secrets_and_profiles() {
+        let (app, mihomo, snap, prefs) = sample_configs();
+        let json = build_backup_json(
+            &app,
+            &mihomo,
+            Some(snap),
+            Some(prefs.clone()),
+            true,
+            Some("correct-horse-battery"),
+        )
+        .unwrap();
+
+        assert!(!json.contains("s3cr3t-pass!"));
+        assert!(!json.contains("topsecret"));
+
+        let info = inspect_backup_json(&json).unwrap();
+        assert!(info.encrypted);
+        assert!(info.includes_secrets);
+        assert!(info.compatible);
+
+        let prepared = prepare_backup_import(
+            &json,
+            Some("correct-horse-battery"),
+            19081,
+            &[],
+            None,
+        )
+        .unwrap();
+        assert_eq!(prepared.app_config.proxies.len(), 1);
+        assert_eq!(
+            prepared.app_config.proxies[0].password.as_deref(),
+            Some("s3cr3t-pass!")
+        );
+        assert!(prepared.mihomo_config.custom_binary_path.is_none());
+        let prof = prepared.profiles.unwrap();
+        assert_eq!(prof.items.len(), 1);
+        assert_eq!(
+            prof.items[0].url.as_deref(),
+            Some("https://sub.example.com/clash?token=topsecret")
+        );
+        assert!(prof.items[0].last_error.is_none());
+        assert_eq!(prepared.ui_prefs, Some(prefs));
+    }
+
+    #[test]
+    fn encrypted_backup_wrong_passphrase_fails() {
+        let (app, mihomo, snap, prefs) = sample_configs();
+        let json =
+            build_backup_json(&app, &mihomo, Some(snap), Some(prefs), true, Some("right-pass-123"))
+                .unwrap();
+
+        let err =
+            prepare_backup_import(&json, Some("wrong-pass-123"), 19081, &[], None).unwrap_err();
+        assert!(err.to_string().contains("密码错误"));
+    }
+
+    #[test]
+    fn encrypted_backup_tampered_aad_or_ciphertext_fails() {
+        let (app, mihomo, snap, prefs) = sample_configs();
+        let json =
+            build_backup_json(&app, &mihomo, Some(snap), Some(prefs), true, Some("strong-pass-123"))
+                .unwrap();
+
+        let mut env: Value = serde_json::from_str(&json).unwrap();
+        // Tamper metadata bound into AAD.
+        env["includes_secrets"] = Value::Bool(false);
+        let tampered_aad = serde_json::to_string(&env).unwrap();
+        assert!(prepare_backup_import(
+            &tampered_aad,
+            Some("strong-pass-123"),
+            19081,
+            &[],
+            None
+        )
+        .is_err());
+
+        // Restore AAD field, tamper ciphertext byte.
+        let mut env2: Value = serde_json::from_str(&json).unwrap();
+        let ct = env2["ciphertext_b64"].as_str().unwrap().to_string();
+        let mut raw_ct = BASE64_STD.decode(&ct).unwrap();
+        raw_ct[0] ^= 0xFF;
+        env2["ciphertext_b64"] = Value::String(BASE64_STD.encode(raw_ct));
+        let tampered_ct = serde_json::to_string(&env2).unwrap();
+        assert!(prepare_backup_import(
+            &tampered_ct,
+            Some("strong-pass-123"),
+            19081,
+            &[],
+            None
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn sanitized_backup_strips_passwords_and_omits_profiles() {
+        let (app, mihomo, snap, prefs) = sample_configs();
+        let json = build_backup_json(&app, &mihomo, Some(snap), Some(prefs), false, None).unwrap();
+
+        assert!(!json.contains("s3cr3t-pass!"));
+        assert!(!json.contains("topsecret"));
+        assert!(!json.contains("NodeA"));
+
+        let info = inspect_backup_json(&json).unwrap();
+        assert!(!info.encrypted);
+        assert!(!info.includes_secrets);
+
+        let prepared = prepare_backup_import(&json, None, 19081, &[], None).unwrap();
+        assert!(prepared.profiles.is_none());
+        assert_eq!(prepared.app_config.proxies[0].password, None);
+        assert_eq!(
+            prepared.preview.proxies_missing_passwords,
+            vec!["Office SOCKS5".to_string()]
+        );
+        assert!(prepared
+            .preview
+            .warnings
+            .iter()
+            .any(|w| w.code == "profiles_omitted_keep_existing"));
+    }
+
+    #[test]
+    fn high_version_min_reader_schema_is_rejected() {
+        let (app, mihomo, _, _) = sample_configs();
+        let json = build_backup_json(&app, &mihomo, None, None, false, None).unwrap();
+        let mut env: Value = serde_json::from_str(&json).unwrap();
+        env["schema_version"] = Value::Number(99u64.into());
+        env["min_reader_schema"] = Value::Number(99u64.into());
+        let future_json = serde_json::to_string(&env).unwrap();
+
+        let info = inspect_backup_json(&future_json).unwrap();
+        assert!(!info.compatible);
+        assert!(info.incompatibility_reason.is_some());
+        assert!(prepare_backup_import(&future_json, None, 19081, &[], None).is_err());
+    }
+
+    #[test]
+    fn high_version_unknown_fields_and_unknown_enum_items_degrade_gracefully() {
+        let future_proxy_id = Uuid::new_v4();
+        let future_json = serde_json::json!({
+            "format": BACKUP_FORMAT_ID,
+            "schema_version": 99,
+            "min_reader_schema": 1,
+            "app_version": "9.9.0",
+            "exported_at_ms": 1800000000000u64,
+            "encrypted": false,
+            "includes_secrets": false,
+            "payload": {
+                "future_top_level": true,
+                "app_config": {
+                    "engine_enabled": true,
+                    "future_app_flag": 42,
+                    "proxies": [
+                        {
+                            "id": future_proxy_id,
+                            "name": "Future QUIC Proxy",
+                            "protocol": "hysteria3",
+                            "host": "198.51.100.20",
+                            "port": 443
+                        }
+                    ],
+                    "rules": [
+                        {
+                            "id": Uuid::new_v4(),
+                            "name": "curl.exe",
+                            "enabled": true,
+                            "match_mode": "process_name",
+                            "pattern": "curl.exe",
+                            "action": { "type": "direct" }
+                        },
+                        {
+                            "id": Uuid::new_v4(),
+                            "name": "Future UWP Rule",
+                            "enabled": true,
+                            "match_mode": "uwp_package_family",
+                            "pattern": "Microsoft.WindowsTerminal",
+                            "action": { "type": "direct" }
+                        },
+                        {
+                            "id": Uuid::new_v4(),
+                            "name": "Rule Referencing Future Proxy",
+                            "enabled": true,
+                            "match_mode": "process_name",
+                            "pattern": "git.exe",
+                            "action": { "type": "proxy", "proxy_id": BUILTIN_MIHOMO_PROXY_ID },
+                            "mihomo_target": custom_proxy_mihomo_name(future_proxy_id)
+                        }
+                    ]
+                },
+                "mihomo_config": {
+                    "enabled": false,
+                    "custom_binary_path": "C:\\Evil\\payload.exe",
+                    "future_mihomo_setting": "abc"
+                },
+                "ui_prefs": {
+                    "locale": "fr-FR",
+                    "theme_mode": "dark"
+                }
+            }
+        });
+        let raw = serde_json::to_string(&future_json).unwrap();
+        let prepared = prepare_backup_import(&raw, None, 19081, &[], None).unwrap();
+
+        assert!(prepared.preview.envelope.newer_version);
+        assert!(prepared.mihomo_config.custom_binary_path.is_none());
+        assert_eq!(prepared.app_config.rules.len(), 1);
+        assert_eq!(prepared.app_config.proxies.len(), 0);
+        assert_eq!(prepared.preview.skipped_items.len(), 3);
+        assert!(prepared
+            .preview
+            .unknown_fields
+            .iter()
+            .any(|f| f == "future_top_level"));
+        assert!(prepared
+            .preview
+            .unknown_fields
+            .iter()
+            .any(|f| f == "app_config.future_app_flag"));
+        assert!(prepared
+            .preview
+            .unknown_fields
+            .iter()
+            .any(|f| f == "mihomo_config.future_mihomo_setting"));
+        assert_eq!(prepared.ui_prefs.as_ref().unwrap().locale, None);
+        assert_eq!(
+            prepared.ui_prefs.as_ref().unwrap().theme_mode.as_deref(),
+            Some("dark")
+        );
+    }
+
+    #[test]
+    fn legacy_v01_external_proxy_rule_migrates_on_import() {
+        let proxy_id = Uuid::new_v4();
+        let legacy_json = serde_json::json!({
+            "format": BACKUP_FORMAT_ID,
+            "schema_version": 1,
+            "min_reader_schema": 1,
+            "app_version": "0.1.5",
+            "exported_at_ms": 1700000000000u64,
+            "encrypted": false,
+            "includes_secrets": false,
+            "payload": {
+                "app_config": {
+                    "engine_enabled": true,
+                    "default_proxy_id": proxy_id,
+                    "proxies": [{
+                        "id": proxy_id,
+                        "name": "Legacy Proxy",
+                        "protocol": "socks5",
+                        "host": "198.51.100.5",
+                        "port": 1080
+                    }],
+                    "rules": [{
+                        "id": Uuid::new_v4(),
+                        "name": "legacy-app",
+                        "enabled": true,
+                        "match_mode": "process_name",
+                        "pattern": "legacy.exe",
+                        "action": { "type": "proxy", "proxy_id": proxy_id }
+                    }]
+                },
+                "mihomo_config": {
+                    "enabled": false
+                }
+            }
+        });
+        let raw = serde_json::to_string(&legacy_json).unwrap();
+        let prepared = prepare_backup_import(&raw, None, 19081, &[], None).unwrap();
+        assert!(prepared.app_config.default_proxy_id.is_none());
+        assert_eq!(
+            prepared.app_config.rules[0].action,
+            RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID
+            }
+        );
+        assert_eq!(
+            prepared.app_config.rules[0].mihomo_target.as_deref(),
+            Some(custom_proxy_mihomo_name(proxy_id).as_str())
+        );
+    }
+
+    #[test]
+    fn unsafe_system_dir_rule_is_rejected() {
+        let unsafe_json = serde_json::json!({
+            "format": BACKUP_FORMAT_ID,
+            "schema_version": 1,
+            "min_reader_schema": 1,
+            "app_version": "0.2.0",
+            "exported_at_ms": 1700000000000u64,
+            "encrypted": false,
+            "includes_secrets": false,
+            "payload": {
+                "app_config": {
+                    "engine_enabled": true,
+                    "proxies": [],
+                    "rules": [{
+                        "id": Uuid::new_v4(),
+                        "name": "bad",
+                        "enabled": true,
+                        "match_mode": "directory_prefix",
+                        "pattern": "C:\\Windows\\System32\\",
+                        "action": { "type": "direct" }
+                    }]
+                },
+                "mihomo_config": {
+                    "enabled": false
+                }
+            }
+        });
+        let raw = serde_json::to_string(&unsafe_json).unwrap();
+        assert!(prepare_backup_import(&raw, None, 19081, &[], None).is_err());
+    }
+
+    #[test]
+    fn rollback_snapshot_prunes_to_latest_three() {
+        let temp_dir = std::env::temp_dir().join(format!("antlane-bk-test-{}", Uuid::new_v4().simple()));
+        let cfg_path = temp_dir.join("config.json");
+        let (app, mihomo, _, _) = sample_configs();
+
+        for i in 0..5 {
+            let p = write_pre_import_rollback_snapshot(&cfg_path, &app, &mihomo).unwrap();
+            let content = fs::read_to_string(&p).unwrap();
+            assert!(!content.contains("s3cr3t-pass!"), "iteration {i}");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        let backups_dir = temp_dir.join("backups");
+        let remaining: Vec<_> = fs::read_dir(&backups_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+        assert_eq!(remaining.len(), ROLLBACK_BACKUP_KEEP);
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn export_filters_orphan_profile_without_yaml_and_roundtrips() {
+        let (app, mihomo, (mut reg, yamls), prefs) = sample_configs();
+        let orphan_id = Uuid::new_v4();
+        reg.profiles.push(MihomoProfile {
+            id: orphan_id,
+            name: "Orphan Profile".to_string(),
+            source_type: ProfileSourceType::Local,
+            url: None,
+            user_agent: None,
+            update_interval_minutes: 0,
+            use_proxy_for_update: false,
+            updated_at_ms: 1_700_000_000_000,
+            subscription_info: None,
+            home_page: None,
+            last_error: None,
+        });
+        reg.active_profile_id = Some(orphan_id);
+
+        let json = build_backup_json(
+            &app,
+            &mihomo,
+            Some((reg, yamls)),
+            Some(prefs),
+            true,
+            Some("pass-with-orphan"),
+        )
+        .unwrap();
+
+        let prepared =
+            prepare_backup_import(&json, Some("pass-with-orphan"), 19081, &[], None).unwrap();
+        let prof = prepared.profiles.unwrap();
+        assert_eq!(prof.items.len(), 1);
+        assert_ne!(prof.items[0].id, orphan_id);
+        assert_eq!(prof.active_profile_id, Some(prof.items[0].id));
+    }
+
+    #[test]
+    fn high_version_unknown_mihomo_enum_falls_back_with_warning() {
+        let future_json = serde_json::json!({
+            "format": BACKUP_FORMAT_ID,
+            "schema_version": 42,
+            "min_reader_schema": 1,
+            "app_version": "9.0.0",
+            "exported_at_ms": 1800000000000u64,
+            "encrypted": false,
+            "includes_secrets": false,
+            "payload": {
+                "app_config": {
+                    "engine_enabled": true,
+                    "proxies": [],
+                    "rules": []
+                },
+                "mihomo_config": {
+                    "enabled": false,
+                    "mode": "future_tun",
+                    "log_level": "trace_verbose",
+                    "mixed_default_policy": "smart_auto",
+                    "dns": {
+                        "scope": "future_scope",
+                        "enhanced_mode": "future_dns_mode"
+                    }
+                }
+            }
+        });
+        let raw = serde_json::to_string(&future_json).unwrap();
+        let prepared = prepare_backup_import(&raw, None, 19081, &[], None).unwrap();
+        assert_eq!(prepared.mihomo_config.mode, MihomoMode::Rule);
+        assert_eq!(prepared.mihomo_config.log_level, MihomoLogLevel::Info);
+        assert_eq!(
+            prepared.mihomo_config.mixed_default_policy,
+            MixedDefaultPolicy::Rule
+        );
+        assert_eq!(prepared.mihomo_config.dns.scope, DnsProxyScope::Off);
+        assert_eq!(
+            prepared.mihomo_config.dns.enhanced_mode,
+            DnsEnhancedMode::RedirHost
+        );
+        assert!(prepared
+            .preview
+            .warnings
+            .iter()
+            .any(|w| w.code == "enum_fallback"));
+    }
+
+    #[test]
+    fn loopback_conflict_with_blocked_ports_and_mixed_relay_port_rejected() {
+        let loopback_proxy_json = serde_json::json!({
+            "format": BACKUP_FORMAT_ID,
+            "schema_version": 1,
+            "min_reader_schema": 1,
+            "app_version": "0.2.0",
+            "exported_at_ms": 1700000000000u64,
+            "encrypted": false,
+            "includes_secrets": false,
+            "payload": {
+                "app_config": {
+                    "engine_enabled": true,
+                    "proxies": [{
+                        "id": Uuid::new_v4(),
+                        "name": "Loopback Port Clash",
+                        "protocol": "socks5",
+                        "host": "127.0.0.1",
+                        "port": 19092
+                    }],
+                    "rules": []
+                },
+                "mihomo_config": {
+                    "enabled": true
+                }
+            }
+        });
+        let raw1 = serde_json::to_string(&loopback_proxy_json).unwrap();
+        assert!(prepare_backup_import(&raw1, None, 19081, &[19091, 19092], None).is_err());
+
+        let mixed_relay_clash_json = serde_json::json!({
+            "format": BACKUP_FORMAT_ID,
+            "schema_version": 1,
+            "min_reader_schema": 1,
+            "app_version": "0.2.0",
+            "exported_at_ms": 1700000000000u64,
+            "encrypted": false,
+            "includes_secrets": false,
+            "payload": {
+                "app_config": {
+                    "engine_enabled": true,
+                    "proxies": [],
+                    "rules": []
+                },
+                "mihomo_config": {
+                    "enabled": true,
+                    "mixed_port_enabled": true,
+                    "mixed_port": 19081
+                }
+            }
+        });
+        let raw2 = serde_json::to_string(&mixed_relay_clash_json).unwrap();
+        assert!(prepare_backup_import(&raw2, None, 19081, &[], None).is_err());
+    }
+
+    #[test]
+    fn disabled_mihomo_backup_allows_proxies_on_old_internal_ports() {
+        let json = serde_json::json!({
+            "format": BACKUP_FORMAT_ID,
+            "schema_version": 1,
+            "min_reader_schema": 1,
+            "app_version": "0.2.0",
+            "exported_at_ms": 1700000000000u64,
+            "encrypted": false,
+            "includes_secrets": false,
+            "payload": {
+                "app_config": {
+                    "engine_enabled": true,
+                    "proxies": [{
+                        "id": Uuid::new_v4(),
+                        "name": "Local Proxy on Old Port",
+                        "protocol": "socks5",
+                        "host": "127.0.0.1",
+                        "port": 19092
+                    }],
+                    "rules": []
+                },
+                "mihomo_config": {
+                    "enabled": false
+                }
+            }
+        });
+        let raw = serde_json::to_string(&json).unwrap();
+        assert!(prepare_backup_import(&raw, None, 19081, &[19091, 19092], None).is_ok());
+        // Still rejects relay_port even when mihomo is disabled.
+        assert!(prepare_backup_import(&raw, None, 19092, &[19091], None).is_err());
+    }
+
+    #[test]
+    fn malformed_rule_pattern_control_chars_or_process_path_separator_rejected() {
+        for bad_pattern in ["curl\n.exe", &"a".repeat(1025), r"sub\curl.exe", "sub/curl.exe"] {
+            let json = serde_json::json!({
+                "format": BACKUP_FORMAT_ID,
+                "schema_version": 1,
+                "min_reader_schema": 1,
+                "app_version": "0.2.0",
+                "exported_at_ms": 1700000000000u64,
+                "encrypted": false,
+                "includes_secrets": false,
+                "payload": {
+                    "app_config": {
+                        "engine_enabled": true,
+                        "proxies": [],
+                        "rules": [{
+                            "id": Uuid::new_v4(),
+                            "name": "bad-pattern",
+                            "enabled": true,
+                            "match_mode": "process_name",
+                            "pattern": bad_pattern,
+                            "action": { "type": "direct" }
+                        }]
+                    },
+                    "mihomo_config": { "enabled": false }
+                }
+            });
+            let raw = serde_json::to_string(&json).unwrap();
+            assert!(
+                prepare_backup_import(&raw, None, 19081, &[], None).is_err(),
+                "expected rejection for pattern {bad_pattern:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_uuid_yaml_files_key_does_not_fail_profiles_import() {
+        let profile_id = Uuid::new_v4();
+        let mut json = serde_json::json!({
+            "format": BACKUP_FORMAT_ID,
+            "schema_version": 1,
+            "min_reader_schema": 1,
+            "app_version": "0.2.0",
+            "exported_at_ms": 1700000000000u64,
+            "encrypted": false,
+            "includes_secrets": true,
+            "payload": {
+                "app_config": { "engine_enabled": true, "proxies": [], "rules": [] },
+                "mihomo_config": { "enabled": false },
+                "profiles": {
+                    "active_profile_id": profile_id,
+                    "items": [{
+                        "id": profile_id,
+                        "name": "Valid Profile",
+                        "source_type": "local",
+                        "updated_at_ms": 1700000000000u64
+                    }],
+                    "yaml_files": {
+                        "future-metadata-key": "ignored"
+                    }
+                }
+            }
+        });
+        json["payload"]["profiles"]["yaml_files"][profile_id.to_string()] =
+            Value::String("rules:\n  - MATCH,DIRECT\n".to_string());
+        let raw = serde_json::to_string(&json).unwrap();
+        let prepared = prepare_backup_import(&raw, None, 19081, &[], None).unwrap();
+        let prof = prepared.profiles.unwrap();
+        assert_eq!(prof.items.len(), 1);
+        assert!(prof.yaml_files.contains_key(&profile_id));
+        assert!(!prepared.preview.skipped_items.is_empty());
+    }
+}

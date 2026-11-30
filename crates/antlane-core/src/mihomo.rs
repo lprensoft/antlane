@@ -2,9 +2,10 @@ use crate::engine::{harden_program_data_dir, harden_program_data_path};
 use crate::mihomo_profiles::{
     delete_profile_yaml_by_id, fetch_remote_subscription, format_reqwest_error_sanitized,
     is_forbidden_metadata_or_unspecified, is_loopback_host, load_or_migrate_registry, now_unix_ms,
-    read_profile_yaml_by_id, redact_profile_for_ipc, redact_url_for_display, redact_url_for_log,
-    registry_path, sanitize_error_message_urls, sanitize_profile_name, save_registry,
-    validate_http_url, validate_user_agent, write_profile_yaml, MihomoProfileRegistry, MAX_PROFILES,
+    profiles_dir, read_profile_yaml_by_id, redact_profile_for_ipc, redact_url_for_display,
+    redact_url_for_log, registry_path, sanitize_error_message_urls, sanitize_profile_name,
+    save_registry, validate_http_url, validate_user_agent, write_profile_yaml,
+    MihomoProfileRegistry, MAX_PROFILES,
 };
 use antlane_common::{
     custom_proxy_mihomo_name, default_dns_default_nameservers, default_dns_fake_ip_filter,
@@ -1112,7 +1113,7 @@ fn config_changes_only_interceptor_dns_flags(
     &normalized_next == existing
 }
 
-fn extract_custom_rule_target(rule: &str) -> Option<&str> {
+pub(crate) fn extract_custom_rule_target(rule: &str) -> Option<&str> {
     let parts: Vec<&str> = rule.split(',').map(str::trim).collect();
     if parts.len() < 2 {
         return None;
@@ -3059,9 +3060,17 @@ impl MihomoManager {
         Ok(Some(content))
     }
 
-    fn blocked_loopback_ports(&self) -> Vec<u16> {
-        let (socks, ctrl, mixed) = *self.published_ports.read().unwrap();
-        let mut ports: Vec<u16> = [socks, ctrl, mixed].into_iter().flatten().collect();
+    pub fn blocked_loopback_ports(&self) -> Vec<u16> {
+        let mut ports = self.blocked_internal_loopback_ports();
+        if let (_, _, Some(mixed)) = *self.published_ports.read().unwrap() {
+            ports.push(mixed);
+        }
+        ports
+    }
+
+    pub fn blocked_internal_loopback_ports(&self) -> Vec<u16> {
+        let (socks, ctrl, _) = *self.published_ports.read().unwrap();
+        let mut ports: Vec<u16> = [socks, ctrl].into_iter().flatten().collect();
         if let Some(dp) = *self.published_dns_port.read().unwrap() {
             ports.push(dp);
         }
@@ -3841,6 +3850,26 @@ impl MihomoManager {
         profile_yaml: Option<&str>,
         block_ipv6_on_proxy: bool,
     ) -> Result<()> {
+        let bindings = self.rule_bindings.read().unwrap().clone();
+        let custom_proxies = self.custom_proxies.read().unwrap().clone();
+        self.validate_candidate_runtime_yaml_with_overrides(
+            cfg,
+            profile_yaml,
+            &bindings,
+            &custom_proxies,
+            block_ipv6_on_proxy,
+        )
+        .await
+    }
+
+    async fn validate_candidate_runtime_yaml_with_overrides(
+        &self,
+        cfg: &MihomoConfig,
+        profile_yaml: Option<&str>,
+        bindings: &[RuleTargetBinding],
+        custom_proxies: &[ProxyServerConfig],
+        block_ipv6_on_proxy: bool,
+    ) -> Result<()> {
         self.prepare_home_dir_and_geoip();
         let test_ctrl = allocate_loopback_port().unwrap_or(19092);
         let test_socks =
@@ -3853,8 +3882,6 @@ impl MihomoManager {
         } else {
             None
         };
-        let bindings = self.rule_bindings.read().unwrap().clone();
-        let custom_proxies = self.custom_proxies.read().unwrap().clone();
         let candidate_yaml = build_runtime_yaml_with_all_opts(
             profile_yaml,
             cfg,
@@ -3864,8 +3891,8 @@ impl MihomoManager {
             test_ctrl,
             "validate-secret",
             test_dns,
-            &bindings,
-            &custom_proxies,
+            bindings,
+            custom_proxies,
             self.has_geosite_database(),
         )?
         .yaml;
@@ -3887,6 +3914,216 @@ impl MihomoManager {
             }
         }
         Ok(())
+    }
+
+    pub async fn export_backup_snapshot(
+        &self,
+    ) -> (MihomoConfig, MihomoProfileRegistry, HashMap<Uuid, String>) {
+        let _life = self.lifecycle_lock.lock().await;
+        let cfg = self.config.read().unwrap().clone();
+        let reg = self.profiles.read().unwrap().clone();
+        let mut yaml_files = HashMap::new();
+        for profile in &reg.profiles {
+            if let Some(yaml) = read_profile_yaml_by_id(&self.home_dir, profile.id) {
+                yaml_files.insert(profile.id, yaml);
+            }
+        }
+        (cfg, reg, yaml_files)
+    }
+
+    pub async fn restore_from_backup(
+        &self,
+        mut new_cfg: MihomoConfig,
+        new_profiles: Option<(MihomoProfileRegistry, HashMap<Uuid, String>)>,
+        new_custom_proxies: Vec<ProxyServerConfig>,
+        new_rule_bindings: Vec<RuleTargetBinding>,
+        block_ipv6_on_proxy: bool,
+        prev_block_ipv6_on_proxy: bool,
+    ) -> Result<()> {
+        let _life = self.lifecycle_lock.lock().await;
+
+        let existing_cfg = self.config.read().unwrap().clone();
+        let existing_reg = self.profiles.read().unwrap().clone();
+        let existing_reg_err = self.registry_error.read().unwrap().clone();
+        let existing_custom_proxies = self.custom_proxies.read().unwrap().clone();
+        let existing_bindings = self.rule_bindings.read().unwrap().clone();
+
+        // Always keep target machine's local custom binary path; never restore paths from backups.
+        new_cfg.custom_binary_path = existing_cfg.custom_binary_path.clone();
+
+        if new_profiles.is_none() {
+            if existing_reg_err.is_some() {
+                new_cfg.active_profile_id = existing_cfg.active_profile_id;
+                new_cfg.active_profile_name = existing_cfg.active_profile_name.clone();
+            } else {
+                new_cfg.active_profile_id = existing_reg.active_profile_id;
+                new_cfg.active_profile_name = existing_reg
+                    .active_profile_id
+                    .and_then(|aid| existing_reg.profiles.iter().find(|p| p.id == aid))
+                    .map(|p| p.name.clone());
+            }
+        }
+
+        let candidate_yaml: Option<String> = match &new_profiles {
+            Some((reg, yaml_files)) => reg
+                .active_profile_id
+                .and_then(|aid| yaml_files.get(&aid))
+                .cloned(),
+            None => self.read_profile_yaml().ok().flatten(),
+        };
+
+        if new_cfg.enabled || new_profiles.is_some() {
+            self.validate_candidate_runtime_yaml_with_overrides(
+                &new_cfg,
+                candidate_yaml.as_deref(),
+                &new_rule_bindings,
+                &new_custom_proxies,
+                block_ipv6_on_proxy,
+            )
+            .await?;
+        }
+
+        self.prepare_home_dir_and_geoip();
+
+        let existing_yamls: HashMap<Uuid, String> = if new_profiles.is_some() {
+            let mut map = HashMap::new();
+            for p in &existing_reg.profiles {
+                if let Some(y) = read_profile_yaml_by_id(&self.home_dir, p.id) {
+                    map.insert(p.id, y);
+                }
+            }
+            map
+        } else {
+            HashMap::new()
+        };
+
+        if let Some((ref reg, ref yaml_files)) = new_profiles {
+            let apply_profiles_res: Result<()> = (|| {
+                for profile in &reg.profiles {
+                    let yaml = yaml_files
+                        .get(&profile.id)
+                        .ok_or_else(|| anyhow!("订阅「{}」缺少 YAML 配置", profile.name))?;
+                    write_profile_yaml(&self.home_dir, profile.id, yaml)?;
+                }
+                save_registry(&self.home_dir, reg)?;
+                let keep_ids: HashSet<Uuid> = reg.profiles.iter().map(|p| p.id).collect();
+                Self::remove_orphan_profile_yamls(&self.home_dir, &keep_ids);
+                Ok(())
+            })();
+            if let Err(e) = apply_profiles_res {
+                Self::rollback_profiles_state(
+                    &self.home_dir,
+                    &existing_reg,
+                    &existing_yamls,
+                    &self.profiles,
+                    &self.registry_error,
+                    existing_reg_err,
+                );
+                return Err(e);
+            }
+            *self.profiles.write().unwrap() = reg.clone();
+            *self.registry_error.write().unwrap() = None;
+        }
+
+        if let Err(e) = save_mihomo_config_file(&self.config_file_path, &new_cfg) {
+            if new_profiles.is_some() {
+                Self::rollback_profiles_state(
+                    &self.home_dir,
+                    &existing_reg,
+                    &existing_yamls,
+                    &self.profiles,
+                    &self.registry_error,
+                    existing_reg_err,
+                );
+            }
+            return Err(e);
+        }
+
+        *self.config.write().unwrap() = new_cfg.clone();
+        *self.custom_proxies.write().unwrap() = new_custom_proxies;
+        *self.rule_bindings.write().unwrap() = new_rule_bindings;
+        *self.consecutive_failures.lock().unwrap() = 0;
+        *self.next_restart_at.lock().unwrap() = None;
+
+        if new_cfg.enabled {
+            match resolve_binary_path(&new_cfg) {
+                Ok(_) => {
+                    if let Err(reload_err) = self.reload_locked(block_ipv6_on_proxy).await {
+                        warn!(
+                            "Mihomo reload failed after backup restore, rolling back: {}",
+                            reload_err
+                        );
+                        *self.config.write().unwrap() = existing_cfg.clone();
+                        *self.custom_proxies.write().unwrap() = existing_custom_proxies;
+                        *self.rule_bindings.write().unwrap() = existing_bindings;
+                        let _ = save_mihomo_config_file(&self.config_file_path, &existing_cfg);
+                        if new_profiles.is_some() {
+                            Self::rollback_profiles_state(
+                                &self.home_dir,
+                                &existing_reg,
+                                &existing_yamls,
+                                &self.profiles,
+                                &self.registry_error,
+                                existing_reg_err,
+                            );
+                        }
+                        if existing_cfg.enabled {
+                            let _ = self.reload_locked(prev_block_ipv6_on_proxy).await;
+                        } else {
+                            self.stop_locked().await;
+                        }
+                        return Err(reload_err);
+                    }
+                }
+                Err(bin_err) => {
+                    self.stop_locked().await;
+                    *self.last_error.write().unwrap() = Some(bin_err.to_string());
+                }
+            }
+        } else {
+            self.stop_locked().await;
+            self.stale_rule_bindings.write().unwrap().clear();
+            *self.last_error.write().unwrap() = None;
+        }
+
+        Ok(())
+    }
+
+    fn remove_orphan_profile_yamls(home_dir: &Path, keep_ids: &HashSet<Uuid>) {
+        let p_dir = profiles_dir(home_dir);
+        if let Ok(entries) = fs::read_dir(&p_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|s| s.to_str()) == Some("yaml") {
+                    let keep = path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .and_then(|s| Uuid::parse_str(s).ok())
+                        .is_some_and(|id| keep_ids.contains(&id));
+                    if !keep {
+                        let _ = fs::remove_file(&path);
+                    }
+                }
+            }
+        }
+    }
+
+    fn rollback_profiles_state(
+        home_dir: &Path,
+        existing_reg: &MihomoProfileRegistry,
+        existing_yamls: &HashMap<Uuid, String>,
+        profiles_lock: &RwLock<MihomoProfileRegistry>,
+        registry_error_lock: &RwLock<Option<String>>,
+        existing_reg_err: Option<String>,
+    ) {
+        for (id, yaml) in existing_yamls {
+            let _ = write_profile_yaml(home_dir, *id, yaml);
+        }
+        let _ = save_registry(home_dir, existing_reg);
+        let keep_ids: HashSet<Uuid> = existing_reg.profiles.iter().map(|p| p.id).collect();
+        Self::remove_orphan_profile_yamls(home_dir, &keep_ids);
+        *profiles_lock.write().unwrap() = existing_reg.clone();
+        *registry_error_lock.write().unwrap() = existing_reg_err;
     }
 
     fn resolve_effective_proxy_url(

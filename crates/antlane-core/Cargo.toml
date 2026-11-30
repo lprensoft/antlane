@@ -7,8 +7,11 @@ license.workspace = true
 [dependencies]
 antlane-common = { path = "../antlane-common" }
 anyhow.workspace = true
+base64 = "0.22"
 dashmap.workspace = true
+flate2 = "1"
 reqwest.workspace = true
+semver = "1"
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml.workspace = true
@@ -18,3 +21,4 @@ tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 windows-sys.workspace = true
+zeroize = "1"

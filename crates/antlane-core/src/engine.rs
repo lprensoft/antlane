@@ -12,11 +12,12 @@ use crate::proxy_client::probe_proxy;
 use crate::wfp::{write_wfp_audit_manifest, WfpManager};
 use crate::windivert_ffi::WinDivertApi;
 use antlane_common::{
-    custom_proxy_mihomo_name, parse_custom_proxy_mihomo_name, AppConfig, AppRule, ConnectionEvent,
-    DiagnosticsSnapshot, DnsProxyScope, EngineStatus, GeoAssetInfo, MatchMode, MihomoConfig,
-    MihomoMode, MihomoProfile, MihomoProxiesSnapshot, MihomoRuleItem, ProxyHealthStatus,
-    ProxyProtocol, ProxyServerConfig, RuleAction, RunningProcessInfo, WfpFilterRecord,
-    BUILTIN_MIHOMO_PROXY_ID, CUSTOM_PROXY_MIHOMO_PREFIX,
+    custom_proxy_mihomo_name, parse_custom_proxy_mihomo_name, AppConfig, AppRule,
+    BackupEnvelopeInfo, BackupImportResult, BackupPreview, BackupUiPrefs, BackupWarning,
+    ConnectionEvent, DiagnosticsSnapshot, DnsProxyScope, EngineStatus, GeoAssetInfo, MatchMode,
+    MihomoConfig, MihomoMode, MihomoProfile, MihomoProxiesSnapshot, MihomoRuleItem,
+    ProxyHealthStatus, ProxyProtocol, ProxyServerConfig, RuleAction, RunningProcessInfo,
+    WfpFilterRecord, BUILTIN_MIHOMO_PROXY_ID, CUSTOM_PROXY_MIHOMO_PREFIX,
 };
 use anyhow::{anyhow, Result};
 use std::collections::{HashMap, VecDeque};
@@ -1549,6 +1550,244 @@ impl AntlaneEngine {
         res
     }
 
+    pub async fn export_backup(
+        &self,
+        encrypted: bool,
+        passphrase: Option<String>,
+        ui_prefs: Option<BackupUiPrefs>,
+    ) -> Result<String> {
+        let app_config = self.state.config.read().unwrap().clone();
+        let (mihomo_cfg, profiles_reg, yaml_files) = self.mihomo.export_backup_snapshot().await;
+        tokio::task::spawn_blocking(move || {
+            crate::backup::build_backup_json(
+                &app_config,
+                &mihomo_cfg,
+                Some((profiles_reg, yaml_files)),
+                ui_prefs,
+                encrypted,
+                passphrase.as_deref(),
+            )
+        })
+        .await
+        .map_err(|e| anyhow!("备份导出任务异常中止: {e}"))?
+    }
+
+    pub fn inspect_backup(&self, json_content: &str) -> Result<BackupEnvelopeInfo> {
+        crate::backup::inspect_backup_json(json_content)
+    }
+
+    pub async fn preview_backup(
+        &self,
+        json_content: String,
+        passphrase: Option<String>,
+    ) -> Result<BackupPreview> {
+        let relay_port = self
+            .interceptor
+            .lock()
+            .await
+            .as_ref()
+            .map(|i| i.relay_port())
+            .unwrap_or(19081);
+        let blocked_ports = self.mihomo.blocked_internal_loopback_ports();
+        let active_mihomo_exe = self.mihomo.active_binary_path();
+        tokio::task::spawn_blocking(move || {
+            let prepared = crate::backup::prepare_backup_import(
+                &json_content,
+                passphrase.as_deref(),
+                relay_port,
+                &blocked_ports,
+                active_mihomo_exe.as_deref(),
+            )?;
+            Ok(prepared.preview)
+        })
+        .await
+        .map_err(|e| anyhow!("备份预览任务异常中止: {e}"))?
+    }
+
+    pub async fn import_backup(
+        &self,
+        json_content: String,
+        passphrase: Option<String>,
+    ) -> Result<BackupImportResult> {
+        // Deliberately do NOT call ensure_config_writable(): importing a valid backup recovers from corrupted config.json.
+        let initial_relay_port = self
+            .interceptor
+            .lock()
+            .await
+            .as_ref()
+            .map(|i| i.relay_port())
+            .unwrap_or(19081);
+        let initial_blocked_ports = self.mihomo.blocked_internal_loopback_ports();
+        let active_mihomo_exe = self.mihomo.active_binary_path();
+
+        let prepared = tokio::task::spawn_blocking(move || {
+            crate::backup::prepare_backup_import(
+                &json_content,
+                passphrase.as_deref(),
+                initial_relay_port,
+                &initial_blocked_ports,
+                active_mihomo_exe.as_deref(),
+            )
+        })
+        .await
+        .map_err(|e| anyhow!("备份校验任务异常中止: {e}"))??;
+
+        let _rule_guard = self.rule_mutation_lock.lock().await;
+
+        let current_relay_port = self
+            .interceptor
+            .lock()
+            .await
+            .as_ref()
+            .map(|i| i.relay_port())
+            .unwrap_or(19081);
+        let current_blocked_ports = self.mihomo.blocked_internal_loopback_ports();
+        if prepared.mihomo_config.mixed_port_enabled
+            && (prepared.mihomo_config.mixed_port == current_relay_port
+                || (prepared.mihomo_config.enabled
+                    && current_blocked_ports.contains(&prepared.mihomo_config.mixed_port)))
+        {
+            return Err(anyhow!(
+                "Mixed 端口（{}）与 Antlane 或内置内核内部监听端口冲突",
+                prepared.mihomo_config.mixed_port
+            ));
+        }
+        for proxy in &prepared.app_config.proxies {
+            if is_loopback_host_str(&proxy.host)
+                && (proxy.port == current_relay_port
+                    || (prepared.mihomo_config.enabled
+                        && current_blocked_ports.contains(&proxy.port))
+                    || (prepared.mihomo_config.enabled
+                        && prepared.mihomo_config.mixed_port_enabled
+                        && proxy.port == prepared.mihomo_config.mixed_port))
+            {
+                return Err(anyhow!(
+                    "独立代理「{}」的监听端口（{}）与 Antlane 或内置内核监听端口冲突",
+                    proxy.name,
+                    proxy.port
+                ));
+            }
+        }
+
+        let prev_app_config = self.state.config.read().unwrap().clone();
+        let prev_mihomo_cfg = self.mihomo.config();
+        let had_config_error = self.config_error.read().unwrap().is_some();
+        let prev_config_raw = if had_config_error {
+            std::fs::read(&self.config_path).ok()
+        } else {
+            None
+        };
+
+        let rollback_backup_path = if had_config_error {
+            None
+        } else {
+            match crate::backup::write_pre_import_rollback_snapshot(
+                &self.config_path,
+                &prev_app_config,
+                &prev_mihomo_cfg,
+            ) {
+                Ok(p) => Some(p.to_string_lossy().into_owned()),
+                Err(e) => {
+                    warn!("Failed writing pre-import rollback snapshot: {}", e);
+                    None
+                }
+            }
+        };
+
+        save_config(&self.config_path, &prepared.app_config)?;
+
+        let new_bindings = extract_mihomo_rule_bindings(&prepared.app_config.rules);
+        let profiles_preserved_existing = prepared.profiles.is_none();
+        let profiles_imported = prepared
+            .profiles
+            .as_ref()
+            .map(|p| p.items.len())
+            .unwrap_or(0);
+        let profiles_arg = prepared
+            .profiles
+            .map(crate::backup::into_registry_and_yamls);
+
+        if let Err(e) = self
+            .mihomo
+            .restore_from_backup(
+                prepared.mihomo_config,
+                profiles_arg,
+                prepared.app_config.proxies.clone(),
+                new_bindings,
+                prepared.app_config.block_ipv6_on_proxy,
+                prev_app_config.block_ipv6_on_proxy,
+            )
+            .await
+        {
+            if had_config_error {
+                if let Some(raw) = prev_config_raw {
+                    let tmp = self
+                        .config_path
+                        .with_extension(format!("rollback.{}.tmp", std::process::id()));
+                    if std::fs::write(&tmp, &raw).is_ok() {
+                        if std::fs::rename(&tmp, &self.config_path).is_err() {
+                            let _ = std::fs::remove_file(&tmp);
+                        } else {
+                            harden_program_data_path(&self.config_path);
+                        }
+                    }
+                }
+            } else {
+                let _ = save_config(&self.config_path, &prev_app_config);
+            }
+            return Err(e);
+        }
+
+        if prev_app_config.engine_enabled && !prepared.app_config.engine_enabled {
+            let mut wfp_guard = self.wfp.lock().await;
+            if let Some(wfp) = wfp_guard.as_mut() {
+                if let Err(e) = wfp.revoke_dynamic_permits() {
+                    warn!("Failed revoking WFP dynamic permits before disabling engine via import: {}", e);
+                }
+            }
+        }
+
+        let rules_imported = prepared.app_config.rules.len();
+        let custom_proxies_imported = prepared.app_config.proxies.len();
+        let custom_rules_imported = prepared.preview.custom_rules_count;
+        let mut warnings = prepared.preview.warnings;
+
+        *self.state.config.write().unwrap() = prepared.app_config;
+        *self.config_error.write().unwrap() = None;
+        self.state.clear_caches();
+        self.github_bridges.lock().await.clear();
+
+        self.sync_mihomo_runtime_to_state().await;
+        if let Err(e) = self.sync_wfp_state().await {
+            warn!("WFP sync failed after backup import: {}", e);
+            warnings.push(BackupWarning {
+                code: "wfp_sync_failed".to_string(),
+                message: format!("配置已导入并保存，但 WFP 内核规则同步失败：{e}"),
+            });
+        }
+        let _ = self.flush_dns_cache();
+
+        info!(
+            "Configuration backup restored: rules={}, custom_proxies={}, custom_rules={}, profiles_imported={}, preserved_existing={}",
+            rules_imported,
+            custom_proxies_imported,
+            custom_rules_imported,
+            profiles_imported,
+            profiles_preserved_existing
+        );
+
+        Ok(BackupImportResult {
+            rules_imported,
+            custom_proxies_imported,
+            custom_rules_imported,
+            profiles_imported,
+            profiles_preserved_existing,
+            ui_prefs: prepared.ui_prefs,
+            rollback_backup_path,
+            warnings,
+        })
+    }
+
     pub async fn shutdown(&self) {
         let had_active_dns = self.state.dns_state.read().unwrap().scope != DnsProxyScope::Off;
         *self.state.dns_state.write().unwrap() = RuntimeDnsState::default();
@@ -1643,7 +1882,7 @@ fn config_needs_wfp(cfg: &AppConfig, extra_protected_exe: Option<&Path>) -> bool
     crate::wfp::config_has_persistent_wfp_targets_with_extra(cfg, extra_protected_exe)
 }
 
-fn validate_rule_target(
+pub(crate) fn validate_rule_target(
     mode: MatchMode,
     norm_pattern: &str,
     extra_protected_exe: Option<&Path>,
@@ -1846,7 +2085,9 @@ fn validate_custom_proxy_fields(proxy: &ProxyServerConfig) -> Result<()> {
     Ok(())
 }
 
-fn normalize_and_validate_custom_proxy(mut proxy: ProxyServerConfig) -> Result<ProxyServerConfig> {
+pub(crate) fn normalize_and_validate_custom_proxy(
+    mut proxy: ProxyServerConfig,
+) -> Result<ProxyServerConfig> {
     validate_custom_proxy_fields(&proxy)?;
     proxy.host = proxy.host.trim().to_string();
     proxy.name = proxy.name.trim().to_string();
@@ -1863,7 +2104,7 @@ fn normalize_and_validate_custom_proxy(mut proxy: ProxyServerConfig) -> Result<P
     Ok(proxy)
 }
 
-fn migrate_legacy_external_proxy_rules(cfg: &mut AppConfig) -> (usize, usize) {
+pub(crate) fn migrate_legacy_external_proxy_rules(cfg: &mut AppConfig) -> (usize, usize) {
     let mut total_changes = 0usize;
     let mut enabled_migrated = 0usize;
     for rule in &mut cfg.rules {

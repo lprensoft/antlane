@@ -322,3 +322,62 @@ export interface UpdateProgressEvent {
   total_bytes?: number | null;
   percent?: number | null;
 }
+
+export interface BackupUiPrefs {
+  locale?: Locale | string | null;
+  theme_mode?: ThemeMode | string | null;
+  auto_check_update?: boolean | null;
+  include_prerelease?: boolean | null;
+}
+
+export interface BackupWarning {
+  code: string;
+  message: string;
+}
+
+export interface BackupEnvelopeInfo {
+  schema_version: number;
+  min_reader_schema: number;
+  app_version: string;
+  exported_at_ms: number;
+  encrypted: boolean;
+  includes_secrets: boolean;
+  compatible: boolean;
+  newer_version: boolean;
+  incompatibility_reason?: string | null;
+}
+
+export interface PickedBackupFile {
+  file_name: string;
+  json_content: string;
+  info: BackupEnvelopeInfo;
+}
+
+export interface BackupPreview {
+  envelope: BackupEnvelopeInfo;
+  rules_count: number;
+  custom_proxies_count: number;
+  custom_rules_count: number;
+  includes_profiles: boolean;
+  profiles_count: number;
+  mihomo_enabled: boolean;
+  engine_enabled: boolean;
+  dns_scope: DnsProxyScope;
+  ui_prefs?: BackupUiPrefs | null;
+  warnings: BackupWarning[];
+  unknown_fields: string[];
+  skipped_items: string[];
+  missing_local_paths: string[];
+  proxies_missing_passwords: string[];
+}
+
+export interface BackupImportResult {
+  rules_imported: number;
+  custom_proxies_imported: number;
+  custom_rules_imported: number;
+  profiles_imported: number;
+  profiles_preserved_existing: boolean;
+  ui_prefs?: BackupUiPrefs | null;
+  rollback_backup_path?: string | null;
+  warnings: BackupWarning[];
+}

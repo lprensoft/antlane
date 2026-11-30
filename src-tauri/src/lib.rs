@@ -9,7 +9,8 @@ mod tray;
 mod updater;
 
 use antlane_common::{
-    AppRule, ConnectionEvent, EngineStatus, GeoAssetInfo, IpcRequest, IpcResponse, MihomoConfig,
+    AppRule, BackupEnvelopeInfo, BackupImportResult, BackupPreview, BackupUiPrefs,
+    ConnectionEvent, EngineStatus, GeoAssetInfo, IpcRequest, IpcResponse, MihomoConfig,
     MihomoLogLevel, MihomoMode, MihomoProfile, MihomoProxiesSnapshot, MihomoRuleItem,
     ProxyHealthStatus, ProxyServerConfig, RunningProcessInfo,
 };
@@ -751,6 +752,186 @@ async fn export_diagnostic_logs(
     Ok(result)
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct PickedBackupFile {
+    file_name: String,
+    json_content: String,
+    info: BackupEnvelopeInfo,
+}
+
+#[tauri::command]
+async fn export_config_backup(
+    encrypted: bool,
+    passphrase: Option<String>,
+    ui_prefs: Option<BackupUiPrefs>,
+    default_name: String,
+) -> Result<Option<String>, String> {
+    let safe_name: String = default_name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .collect();
+    let mut file_name = if safe_name.is_empty() || safe_name.starts_with('.') {
+        "antlane-backup.json".to_string()
+    } else {
+        safe_name
+    };
+    if !file_name.to_ascii_lowercase().ends_with(".json") {
+        file_name.push_str(".json");
+    }
+
+    let picked_path = tokio::task::spawn_blocking(move || {
+        rfd::FileDialog::new()
+            .add_filter("Antlane Backup (JSON)", &["json"])
+            .set_file_name(&file_name)
+            .save_file()
+    })
+    .await
+    .map_err(map_err)?;
+
+    let Some(path) = picked_path else {
+        return Ok(None);
+    };
+
+    let json_content = match ipc_client::request(IpcRequest::ExportBackup {
+        encrypted,
+        passphrase,
+        ui_prefs,
+    })
+    .await
+    .map_err(map_err)?
+    {
+        IpcResponse::BackupExported { json_content } => json_content,
+        IpcResponse::Error { message } => return Err(message),
+        _ => return Err("Unexpected IPC response".into()),
+    };
+
+    let write_path = path.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let tmp_name = format!(
+            "{}.{}.tmp",
+            write_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("antlane-backup.json"),
+            Uuid::new_v4().simple()
+        );
+        let tmp_path = write_path.with_file_name(tmp_name);
+        if let Err(e) = std::fs::write(&tmp_path, json_content.as_bytes()) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(map_err(e));
+        }
+        if std::fs::rename(&tmp_path, &write_path).is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+            std::fs::write(&write_path, json_content.as_bytes()).map_err(map_err)?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(map_err)??;
+
+    let path_str = path.to_string_lossy().into_owned();
+    app_log::info(&format!(
+        "Configuration backup exported (encrypted={encrypted}) to {path_str}"
+    ));
+    Ok(Some(path_str))
+}
+
+#[tauri::command]
+async fn pick_backup_file() -> Result<Option<PickedBackupFile>, String> {
+    const MAX_BACKUP_FILE_BYTES: u64 = 16 * 1024 * 1024;
+    let picked = tokio::task::spawn_blocking(|| {
+        rfd::FileDialog::new()
+            .add_filter("Antlane Backup (JSON)", &["json"])
+            .pick_file()
+    })
+    .await
+    .map_err(map_err)?;
+
+    let Some(path) = picked else {
+        return Ok(None);
+    };
+
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("backup.json")
+        .to_string();
+
+    let json_content = tokio::task::spawn_blocking(move || -> Result<String, String> {
+        use std::io::Read as _;
+        let file = std::fs::File::open(&path).map_err(map_err)?;
+        let mut buf = Vec::new();
+        file.take(MAX_BACKUP_FILE_BYTES + 1)
+            .read_to_end(&mut buf)
+            .map_err(map_err)?;
+        if (buf.len() as u64) > MAX_BACKUP_FILE_BYTES {
+            return Err("备份文件大小超过 16 MiB 上限".into());
+        }
+        String::from_utf8(buf).map_err(|_| "备份文件不是有效的 UTF-8 编码文本".to_string())
+    })
+    .await
+    .map_err(map_err)??;
+
+    let info = match ipc_client::request(IpcRequest::InspectBackup {
+        json_content: json_content.clone(),
+    })
+    .await
+    .map_err(map_err)?
+    {
+        IpcResponse::BackupInspected { info } => info,
+        IpcResponse::Error { message } => return Err(message),
+        _ => return Err("Unexpected IPC response".into()),
+    };
+
+    Ok(Some(PickedBackupFile {
+        file_name,
+        json_content,
+        info,
+    }))
+}
+
+#[tauri::command]
+async fn preview_config_backup(
+    json_content: String,
+    passphrase: Option<String>,
+) -> Result<BackupPreview, String> {
+    match ipc_client::request(IpcRequest::PreviewBackup {
+        json_content,
+        passphrase,
+    })
+    .await
+    .map_err(map_err)?
+    {
+        IpcResponse::BackupPreviewed { preview } => Ok(*preview),
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected IPC response".into()),
+    }
+}
+
+#[tauri::command]
+async fn import_config_backup(
+    json_content: String,
+    passphrase: Option<String>,
+) -> Result<BackupImportResult, String> {
+    match ipc_client::request(IpcRequest::ImportBackup {
+        json_content,
+        passphrase,
+    })
+    .await
+    .map_err(map_err)?
+    {
+        IpcResponse::BackupImported { result } => {
+            app_log::info(&format!(
+                "Configuration backup restored: rules={}, proxies={}, profiles={}",
+                result.rules_imported, result.custom_proxies_imported, result.profiles_imported
+            ));
+            Ok(*result)
+        }
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected IPC response".into()),
+    }
+}
+
 #[tauri::command]
 async fn get_exe_icon(path: String) -> Result<Option<String>, String> {
     tokio::task::spawn_blocking(move || exe_icon::get_exe_icon_data_url(&path))
@@ -1067,6 +1248,10 @@ pub fn run() {
             get_app_logs,
             clear_app_logs,
             export_diagnostic_logs,
+            export_config_backup,
+            pick_backup_file,
+            preview_config_backup,
+            import_config_backup,
             list_mihomo_profiles,
             add_remote_mihomo_profile,
             update_mihomo_profile_meta,

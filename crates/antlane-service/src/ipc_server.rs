@@ -28,7 +28,7 @@ use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
 // and explicitly deny Network Logon (NU).
 const PIPE_SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)(D;;GA;;;NU)";
 
-const MAX_IPC_LINE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_IPC_LINE_BYTES: usize = 32 * 1024 * 1024;
 
 pub trait RequestHandler: Send + Sync + 'static {
     fn handle<'a>(
@@ -53,10 +53,7 @@ impl RequestHandler for ServiceIpcHandler {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = IpcResponse> + Send + 'a>> {
         Box::pin(async move {
             if self.engine.is_pid_controlled(client_pid) {
-                warn!(
-                    "Blocked IPC request from controlled PID {}: {:?}",
-                    client_pid, req
-                );
+                warn!("Blocked IPC request from controlled PID {}", client_pid);
                 return IpcResponse::Error {
                     message: "拒绝访问：受控进程或其子进程无权访问 Antlane 控制通道".into(),
                 };
@@ -88,10 +85,7 @@ impl RequestHandler for AntlaneEngine {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = IpcResponse> + Send + 'a>> {
         Box::pin(async move {
             if self.is_pid_controlled(client_pid) {
-                warn!(
-                    "Blocked IPC request from controlled PID {}: {:?}",
-                    client_pid, req
-                );
+                warn!("Blocked IPC request from controlled PID {}", client_pid);
                 return IpcResponse::Error {
                     message: "拒绝访问：受控进程或其子进程无权访问 Antlane 控制通道".into(),
                 };
@@ -394,6 +388,46 @@ impl RequestHandler for AntlaneEngine {
                         },
                     }
                 }
+                IpcRequest::ExportBackup {
+                    encrypted,
+                    passphrase,
+                    ui_prefs,
+                } => match self.export_backup(encrypted, passphrase, ui_prefs).await {
+                    Ok(json_content) => IpcResponse::BackupExported { json_content },
+                    Err(e) => IpcResponse::Error {
+                        message: e.to_string(),
+                    },
+                },
+                IpcRequest::InspectBackup { json_content } => {
+                    match self.inspect_backup(&json_content) {
+                        Ok(info) => IpcResponse::BackupInspected { info },
+                        Err(e) => IpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
+                IpcRequest::PreviewBackup {
+                    json_content,
+                    passphrase,
+                } => match self.preview_backup(json_content, passphrase).await {
+                    Ok(preview) => IpcResponse::BackupPreviewed {
+                        preview: Box::new(preview),
+                    },
+                    Err(e) => IpcResponse::Error {
+                        message: e.to_string(),
+                    },
+                },
+                IpcRequest::ImportBackup {
+                    json_content,
+                    passphrase,
+                } => match self.import_backup(json_content, passphrase).await {
+                    Ok(result) => IpcResponse::BackupImported {
+                        result: Box::new(result),
+                    },
+                    Err(e) => IpcResponse::Error {
+                        message: e.to_string(),
+                    },
+                },
             }
         })
     }

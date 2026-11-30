@@ -81,8 +81,11 @@ version = "0.2.0-beta.1"
 dependencies = [
  "antlane-common",
  "anyhow",
+ "base64 0.22.1",
  "dashmap",
+ "flate2",
  "reqwest 0.12.28",
+ "semver",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -92,6 +95,7 @@ dependencies = [
  "tracing",
  "uuid",
  "windows-sys 0.59.0",
+ "zeroize",
 ]
 
 [[package]]
