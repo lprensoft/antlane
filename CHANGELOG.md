@@ -7,6 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 > **Format Convention / 格式约定**：严格遵循 Keep a Changelog 1.1.0 规范与项目约定（见 `AGENTS.md`）。每个版本章节（`## [version] - YYYY-MM-DD`）均采用「中文在上（`### 中文说明`）、英文在下（`### English`）」的独立分栏排版，避免行内中英混编；版本内仅按顺序使用标准分类 `新增 / 变更 / 弃用 / 移除 / 修复 / 安全`（对应 `Added / Changed / Deprecated / Removed / Fixed / Security`），且禁止使用 `## [` 级标题，以便 GitHub Release 工作流自动提取完整双语发布说明。
 
+## [0.2.0-beta.2] - 2026-11-30
+
+### 中文说明
+
+#### 新增
+
+- **单文件 JSON 配置备份与还原**：在「设置」页面新增配置导出与导入能力，支持密码加密完整备份（`PBKDF2-HMAC-SHA256` + `AES-256-GCM` + `Gzip` 压缩，完整保存代理密码、订阅链接及节点配置）与脱敏明文 JSON 两种格式，提供导入前配置摘要与告警二次确认弹窗，自动在 `ProgramData\Antlane\backups\` 生成最近 3 份还原前快照，并支持高低版本双向兼容与 `v0.1` 规则自动迁移。
+- **独立「分流规则」页面与全量虚拟化查看器**：将原设置页中的分流规则管理升级为独立侧边栏页面「分流规则」，启动后自动预取生效规则数量徽标，支持最高 10 万条规则的虚拟滚动检索、按类型与目标出口筛选、「隐藏应用绑定」开关与说明气泡、单条规则复制以及可视化前置规则编排与优先级调整。
+- **国内外分流防泄漏 DNS 与严格断网锁**：为 `Redir-Host` 与 `Fake-IP` 双模式统一启用国内外分流防泄漏策略，新增 `DoT/DoQ`（853 端口）阻断、可选全局严格 DNS 断网锁（内核异常时阻断系统解析以防泄漏），以及「受控应用」范围或缺少 `geosite.dat` 时的主动配置提示。
+
+#### 变更
+
+- **统一独立代理服务器至内置内核托管**：下线 `v0.1` 外部直连代理转发通道，改为将用户添加的独立 SOCKS5/HTTP 服务器统一注入内置核心作为独立出站与监听通道托管，启动时自动迁移 `v0.1` 旧规则，并在应用规则选择、仪表盘、系统托盘与分流规则页中直接展示服务器友好名称与强引用完整性校验。
+
+#### 安全
+
+- **配置导入校验、回环防环与原子写入加固**：导出与导入始终剥离或忽略 `custom_binary_path` 以防止权限提升，严格校验订阅链接、YAML 载荷、规则路径及内部回环端口冲突，敏感加密缓冲使用后立即清零，桌面端采用有界流式读取与临时文件原子重命名写入，并在通过导入停用引擎前先撤销 WFP 动态放行规则。
+
+---
+
+### English
+
+#### Added
+
+- **Single-File JSON Configuration Backup & Restore**: Added full backup and restore controls in **Settings** supporting both passphrase-encrypted backups (`PBKDF2-HMAC-SHA256` + `AES-256-GCM` + `Gzip`, preserving proxy credentials, subscription URLs, and profile YAML files) and sanitized plaintext JSON exports, complete with a two-step preview dialog, automatic pre-import rollback snapshots under `ProgramData\Antlane\backups\` (keeping the latest 3), bidirectional cross-version compatibility, and legacy `v0.1` rule migration.
+- **Dedicated Routing Rules Page & Virtualized Ruleset Viewer**: Promoted routing rules management into its own sidebar page with background rule count prefetching, a virtualized viewer supporting up to 100k active rules, type and target filters, a **Hide App Bindings** toggle with contextual tooltip, one-click rule copying, and a prepend rule composer with priority reordering.
+- **Anti-Leak Split DNS & Strict Fail-Closed Guard**: Enforced domestic/overseas split DNS across both **Redir-Host** and **Fake-IP** modes, added `DoT/DoQ` port 853 blocking and an optional system-wide strict DNS fail-closed switch, and added proactive guidance when **Controlled Apps** scope or a missing `geosite.dat` weakens leak coverage.
+
+#### Changed
+
+- **Unified Custom Proxy Servers into Built-in Core**: Retired `v0.1` direct external-proxy forwarding so user-managed SOCKS5/HTTP servers run as dedicated listeners inside the built-in core with automatic startup migration of legacy `v0.1` rules, unified outbound selection in **App Rules**, friendly names across **Dashboard**, tray, and **Routing Rules**, and referential integrity enforcement.
+
+#### Security
+
+- **Hardened Backup Import Validation, Loopback Guards & Atomic I/O**: Stripped or ignored `custom_binary_path` during backup export and import, enforced strict URL, YAML, rule-path, and internal loopback port conflict checks, zeroized sensitive cryptographic buffers, used bounded stream reads and atomic temp-file renames on desktop file I/O, and revoked WFP dynamic permits before disabling the engine during restore.
+
 ## [0.2.0-beta.1] - 2026-11-29
 
 ### 中文说明
