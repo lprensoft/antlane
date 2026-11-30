@@ -10,10 +10,10 @@ import {
   AlertIcon,
   CheckCircleIcon,
   CopyIcon,
-  DownloadIcon,
   InfoIcon,
   RefreshIcon,
   TrashIcon,
+  UploadIcon,
 } from "../components/Icons";
 import {
   Badge,
@@ -575,7 +575,7 @@ export function SystemLogsPage({
               <span>{copiedNotice ? t("logs.copiedBtn") : t("logs.copyBtn")}</span>
             </Button>
             <Button onClick={() => void handleExportLogs()}>
-              <DownloadIcon />
+              <UploadIcon />
               <span>{t("logs.exportBtn")}</span>
             </Button>
             <Button

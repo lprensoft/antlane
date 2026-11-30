@@ -202,7 +202,6 @@ export function SettingsPage({
   const [exportMode, setExportMode] = useState<"encrypted" | "plaintext">("encrypted");
   const [exportPass, setExportPass] = useState("");
   const [exportPassConfirm, setExportPassConfirm] = useState("");
-  const [showExportPass, setShowExportPass] = useState(false);
   const [exportPending, setExportPending] = useState(false);
   const [exportModalError, setExportModalError] = useState<string | null>(null);
 
@@ -210,7 +209,6 @@ export function SettingsPage({
   const [pickedBackup, setPickedBackup] = useState<PickedBackupFile | null>(null);
   const [importPreview, setImportPreview] = useState<BackupPreview | null>(null);
   const [decryptPass, setDecryptPass] = useState("");
-  const [showDecryptPass, setShowDecryptPass] = useState(false);
   const [decryptPending, setDecryptPending] = useState(false);
   const [importPending, setImportPending] = useState(false);
   const [importModalError, setImportModalError] = useState<string | null>(null);
@@ -410,7 +408,6 @@ export function SettingsPage({
     setShowExportModal(false);
     setExportPass("");
     setExportPassConfirm("");
-    setShowExportPass(false);
     setExportModalError(null);
   };
 
@@ -418,7 +415,6 @@ export function SettingsPage({
     setExportMode("encrypted");
     setExportPass("");
     setExportPassConfirm("");
-    setShowExportPass(false);
     setExportModalError(null);
     setShowExportModal(true);
   };
@@ -458,7 +454,6 @@ export function SettingsPage({
         setShowExportModal(false);
         setExportPass("");
         setExportPassConfirm("");
-        setShowExportPass(false);
       }
     } catch (e) {
       setExportModalError(String(e));
@@ -472,7 +467,6 @@ export function SettingsPage({
     setPickedBackup(null);
     setImportPreview(null);
     setDecryptPass("");
-    setShowDecryptPass(false);
     setImportModalError(null);
   };
 
@@ -487,7 +481,6 @@ export function SettingsPage({
       setPickedBackup(picked);
       setImportPreview(null);
       setDecryptPass("");
-      setShowDecryptPass(false);
       setImportModalError(null);
 
       if (picked.info.compatible && !picked.info.encrypted) {
@@ -561,7 +554,6 @@ export function SettingsPage({
       setPickedBackup(null);
       setImportPreview(null);
       setDecryptPass("");
-      setShowDecryptPass(false);
     } catch (e) {
       setImportModalError(String(e));
     } finally {
@@ -1436,7 +1428,7 @@ export function SettingsPage({
 
       <SettingGroup title={t("settings.backupGroup")}>
         <SettingRow
-          icon={<DownloadIcon />}
+          icon={<UploadIcon />}
           iconTone="accent"
           title={t("settings.backupExportTitle")}
           description={t("settings.backupExportDesc")}
@@ -1446,13 +1438,13 @@ export function SettingsPage({
               disabled={serviceOffline}
               onClick={handleOpenExportModal}
             >
-              <DownloadIcon />
+              <UploadIcon />
               <span>{t("settings.backupExportBtn")}</span>
             </Button>
           }
         />
         <SettingRow
-          icon={<UploadIcon />}
+          icon={<DownloadIcon />}
           iconTone="info"
           title={t("settings.backupImportTitle")}
           description={t("settings.backupImportDesc")}
@@ -1462,7 +1454,7 @@ export function SettingsPage({
               disabled={serviceOffline || backupPicking}
               onClick={() => void handlePickImportFile()}
             >
-              <UploadIcon />
+              <DownloadIcon />
               <span>
                 {backupPicking
                   ? t("settings.backupPickingBtn")
@@ -1488,7 +1480,7 @@ export function SettingsPage({
 
       <SettingGroup title={t("settings.versionGroup")}>
         <SettingRow
-          icon={<DownloadIcon />}
+          icon={<InfoIcon />}
           iconTone={updateInfo?.has_update ? "accent" : "info"}
           title={
             <>
@@ -1650,7 +1642,7 @@ export function SettingsPage({
         ariaLabel={t("settings.backupExportModalTitle")}
         headerLead={
           <div className="row-icon tone-accent">
-            <DownloadIcon />
+            <UploadIcon />
           </div>
         }
         title={t("settings.backupExportModalTitle")}
@@ -1701,29 +1693,18 @@ export function SettingsPage({
               <label htmlFor="backup-export-pass">
                 {t("settings.backupPassphraseLabel")}
               </label>
-              <div className="backup-pass-row">
-                <input
-                  id="backup-export-pass"
-                  className="input"
-                  type={showExportPass ? "text" : "password"}
-                  value={exportPass}
-                  disabled={exportPending}
-                  placeholder={t("settings.backupPassphrasePlaceholder")}
-                  onChange={(e) => {
-                    setExportPass(e.target.value);
-                    setExportModalError(null);
-                  }}
-                />
-                <Button
-                  size="sm"
-                  disabled={exportPending}
-                  onClick={() => setShowExportPass((p) => !p)}
-                >
-                  {showExportPass
-                    ? t("settings.backupPassHide")
-                    : t("settings.backupPassShow")}
-                </Button>
-              </div>
+              <input
+                id="backup-export-pass"
+                className="input"
+                type="password"
+                value={exportPass}
+                disabled={exportPending}
+                placeholder={t("settings.backupPassphrasePlaceholder")}
+                onChange={(e) => {
+                  setExportPass(e.target.value);
+                  setExportModalError(null);
+                }}
+              />
             </div>
 
             <div className="field">
@@ -1733,7 +1714,7 @@ export function SettingsPage({
               <input
                 id="backup-export-pass-confirm"
                 className="input"
-                type={showExportPass ? "text" : "password"}
+                type="password"
                 value={exportPassConfirm}
                 disabled={exportPending}
                 placeholder={t("settings.backupConfirmPassPlaceholder")}
@@ -1764,7 +1745,7 @@ export function SettingsPage({
         ariaLabel={t("settings.backupImportModalTitle")}
         headerLead={
           <div className="row-icon tone-info">
-            <UploadIcon />
+            <DownloadIcon />
           </div>
         }
         title={t("settings.backupImportModalTitle")}
@@ -1861,35 +1842,24 @@ export function SettingsPage({
                 <label htmlFor="backup-decrypt-pass">
                   {t("settings.backupDecryptPassLabel")}
                 </label>
-                <div className="backup-pass-row">
-                  <input
-                    id="backup-decrypt-pass"
-                    className="input"
-                    autoFocus
-                    type={showDecryptPass ? "text" : "password"}
-                    value={decryptPass}
-                    disabled={decryptPending}
-                    placeholder={t("settings.backupDecryptPassPlaceholder")}
-                    onChange={(e) => {
-                      setDecryptPass(e.target.value);
-                      setImportModalError(null);
-                    }}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" && decryptPass) {
-                        void handleDecryptAndPreview();
-                      }
-                    }}
-                  />
-                  <Button
-                    size="sm"
-                    disabled={decryptPending}
-                    onClick={() => setShowDecryptPass((p) => !p)}
-                  >
-                    {showDecryptPass
-                      ? t("settings.backupPassHide")
-                      : t("settings.backupPassShow")}
-                  </Button>
-                </div>
+                <input
+                  id="backup-decrypt-pass"
+                  className="input"
+                  autoFocus
+                  type="password"
+                  value={decryptPass}
+                  disabled={decryptPending}
+                  placeholder={t("settings.backupDecryptPassPlaceholder")}
+                  onChange={(e) => {
+                    setDecryptPass(e.target.value);
+                    setImportModalError(null);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && decryptPass) {
+                      void handleDecryptAndPreview();
+                    }
+                  }}
+                />
               </div>
             ) : !importPreview && decryptPending ? (
               <div className="backup-callout">
