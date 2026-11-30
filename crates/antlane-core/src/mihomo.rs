@@ -7,11 +7,12 @@ use crate::mihomo_profiles::{
     validate_http_url, validate_user_agent, write_profile_yaml, MihomoProfileRegistry, MAX_PROFILES,
 };
 use antlane_common::{
-    default_dns_default_nameservers, default_dns_fake_ip_filter, default_dns_nameservers,
-    DnsEnhancedMode, DnsProxyScope, GeoAssetInfo, MihomoConfig, MihomoDnsConfig, MihomoLogLevel,
-    MihomoMode, MihomoProfile, MihomoProxiesSnapshot, MihomoProxyGroup, MihomoProxyNode,
-    MihomoRuleItem, MihomoStatus, MihomoTelemetry, ProfileSourceType,
-    ProxyHealthStatus, ProxyProtocol, ProxyServerConfig, BUILTIN_MIHOMO_PROXY_ID,
+    custom_proxy_mihomo_name, default_dns_default_nameservers, default_dns_fake_ip_filter,
+    default_dns_nameservers, DnsEnhancedMode, DnsProxyScope, GeoAssetInfo, MihomoConfig,
+    MihomoDnsConfig, MihomoLogLevel, MihomoMode, MihomoProfile, MihomoProxiesSnapshot,
+    MihomoProxyGroup, MihomoProxyNode, MihomoRuleItem, MihomoStatus, MihomoTelemetry,
+    ProfileSourceType, ProxyHealthStatus, ProxyProtocol, ProxyServerConfig,
+    BUILTIN_MIHOMO_PROXY_ID, CUSTOM_PROXY_MIHOMO_PREFIX,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use serde_yaml::{Mapping, Value};
@@ -462,7 +463,13 @@ pub fn extract_yaml_bindable_nodes(yaml: &str) -> Vec<String> {
             .and_then(|m| mapping_get_ci(m, "name"))
             .and_then(|v| v.as_str())
         {
-            if !name.trim().is_empty() && is_safe_rule_target(name) && seen.insert(name.to_string())
+            if !name.trim().is_empty()
+                && !name
+                    .trim()
+                    .to_ascii_lowercase()
+                    .starts_with(CUSTOM_PROXY_MIHOMO_PREFIX)
+                && is_safe_rule_target(name)
+                && seen.insert(name.to_string())
             {
                 out.push(name.to_string());
             }
@@ -684,6 +691,98 @@ pub fn build_runtime_yaml_with_dns_and_bindings(
     )
 }
 
+pub fn is_loopback_host_str(host: &str) -> bool {
+    let trimmed = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "localhost" || lower.ends_with(".localhost") {
+        return true;
+    }
+    match trimmed.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => v4.is_loopback(),
+        Ok(std::net::IpAddr::V6(v6)) => {
+            v6.is_loopback()
+                || v6
+                    .to_ipv4_mapped()
+                    .map(|m| m.is_loopback())
+                    .unwrap_or(false)
+        }
+        Err(_) => false,
+    }
+}
+
+fn build_custom_proxy_mapping(proxy: &ProxyServerConfig) -> Mapping {
+    let mut m = Mapping::new();
+    m.insert(
+        Value::String("name".into()),
+        Value::String(custom_proxy_mihomo_name(proxy.id)),
+    );
+    let proto_str = match proxy.protocol {
+        ProxyProtocol::Socks5 => "socks5",
+        ProxyProtocol::Http => "http",
+    };
+    m.insert(Value::String("type".into()), Value::String(proto_str.into()));
+    let server = proxy
+        .host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_string();
+    m.insert(Value::String("server".into()), Value::String(server));
+    m.insert(Value::String("port".into()), Value::Number(proxy.port.into()));
+    if proxy.protocol == ProxyProtocol::Socks5 {
+        m.insert(Value::String("udp".into()), Value::Bool(proxy.udp_enabled));
+    }
+    if let Some(user) = proxy.username.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        m.insert(
+            Value::String("username".into()),
+            Value::String(user.to_string()),
+        );
+        if let Some(pass) = proxy.password.as_deref().filter(|s| !s.is_empty()) {
+            m.insert(
+                Value::String("password".into()),
+                Value::String(pass.to_string()),
+            );
+        }
+    }
+    m
+}
+
+fn inject_custom_proxies(root: &mut Mapping, custom_proxies: &[ProxyServerConfig]) {
+    let mut injected: Vec<Value> = custom_proxies
+        .iter()
+        .map(|p| Value::Mapping(build_custom_proxy_mapping(p)))
+        .collect();
+
+    if let Some(key) = mapping_find_key_ci(root, "proxies") {
+        if let Some(Value::Sequence(seq)) = root.get_mut(&key) {
+            seq.retain(|item| {
+                let is_reserved = item
+                    .as_mapping()
+                    .and_then(|m| mapping_get_ci(m, "name"))
+                    .and_then(|v| v.as_str())
+                    .map(|n| {
+                        n.trim()
+                            .to_ascii_lowercase()
+                            .starts_with(CUSTOM_PROXY_MIHOMO_PREFIX)
+                    })
+                    .unwrap_or(false);
+                !is_reserved
+            });
+            seq.append(&mut injected);
+            return;
+        }
+        root.remove(&key);
+    }
+
+    root.insert(Value::String("proxies".into()), Value::Sequence(injected));
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_runtime_yaml_with_dns_bindings_and_geoip(
     profile_yaml: Option<&str>,
@@ -697,12 +796,74 @@ fn build_runtime_yaml_with_dns_bindings_and_geoip(
     rule_bindings: &[RuleTargetBinding],
     has_geoip_db: bool,
 ) -> Result<BuiltRuntimeYaml> {
+    build_runtime_yaml_with_all_opts(
+        profile_yaml,
+        cfg,
+        block_ipv6_on_proxy,
+        internal_socks_port,
+        internal_socks_pass,
+        controller_port,
+        controller_secret,
+        internal_dns_port,
+        rule_bindings,
+        &[],
+        has_geoip_db,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_runtime_yaml_with_custom_proxies(
+    profile_yaml: Option<&str>,
+    cfg: &MihomoConfig,
+    block_ipv6_on_proxy: bool,
+    internal_socks_port: u16,
+    internal_socks_pass: &str,
+    controller_port: u16,
+    controller_secret: &str,
+    internal_dns_port: Option<u16>,
+    rule_bindings: &[RuleTargetBinding],
+    custom_proxies: &[ProxyServerConfig],
+) -> Result<BuiltRuntimeYaml> {
+    build_runtime_yaml_with_all_opts(
+        profile_yaml,
+        cfg,
+        block_ipv6_on_proxy,
+        internal_socks_port,
+        internal_socks_pass,
+        controller_port,
+        controller_secret,
+        internal_dns_port,
+        rule_bindings,
+        custom_proxies,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_runtime_yaml_with_all_opts(
+    profile_yaml: Option<&str>,
+    cfg: &MihomoConfig,
+    block_ipv6_on_proxy: bool,
+    internal_socks_port: u16,
+    internal_socks_pass: &str,
+    controller_port: u16,
+    controller_secret: &str,
+    internal_dns_port: Option<u16>,
+    rule_bindings: &[RuleTargetBinding],
+    custom_proxies: &[ProxyServerConfig],
+    has_geoip_db: bool,
+) -> Result<BuiltRuntimeYaml> {
     let mut used_ports: HashSet<u16> = HashSet::from([internal_socks_port, controller_port]);
     if let Some(dp) = internal_dns_port {
         used_ports.insert(dp);
     }
     if cfg.mixed_port_enabled && cfg.mixed_port > 0 {
         used_ports.insert(cfg.mixed_port);
+    }
+    for p in custom_proxies {
+        if p.port > 0 && is_loopback_host_str(&p.host) {
+            used_ports.insert(p.port);
+        }
     }
     let mut root = parse_and_harden_profile_mapping(
         profile_yaml,
@@ -722,6 +883,7 @@ fn build_runtime_yaml_with_dns_bindings_and_geoip(
         controller_port,
         controller_secret,
         rule_bindings,
+        custom_proxies,
         &HashMap::new(),
         &mut used_ports,
         |used| {
@@ -745,6 +907,7 @@ fn build_runtime_yaml_with_os_ports(
     controller_secret: &str,
     internal_dns_port: Option<u16>,
     rule_bindings: &[RuleTargetBinding],
+    custom_proxies: &[ProxyServerConfig],
     existing_target_ports: &HashMap<String, u16>,
     has_geoip_db: bool,
 ) -> Result<BuiltRuntimeYaml> {
@@ -754,6 +917,11 @@ fn build_runtime_yaml_with_os_ports(
     }
     if cfg.mixed_port_enabled && cfg.mixed_port > 0 {
         used_ports.insert(cfg.mixed_port);
+    }
+    for p in custom_proxies {
+        if p.port > 0 && is_loopback_host_str(&p.host) {
+            used_ports.insert(p.port);
+        }
     }
     let mut root = parse_and_harden_profile_mapping(
         profile_yaml,
@@ -773,6 +941,7 @@ fn build_runtime_yaml_with_os_ports(
         controller_port,
         controller_secret,
         rule_bindings,
+        custom_proxies,
         existing_target_ports,
         &mut used_ports,
         allocate_loopback_tcp_udp_port,
@@ -1099,6 +1268,7 @@ fn build_authenticated_socks_listener(
     name: &str,
     port: u16,
     internal_socks_pass: &str,
+    proxy_target: Option<&str>,
 ) -> Value {
     let mut auth_user = Mapping::new();
     auth_user.insert(Value::String("username".into()), Value::String("antlane".into()));
@@ -1115,6 +1285,12 @@ fn build_authenticated_socks_listener(
         Value::String("127.0.0.1".into()),
     );
     listener.insert(Value::String("udp".into()), Value::Bool(true));
+    if let Some(target) = proxy_target {
+        listener.insert(
+            Value::String("proxy".into()),
+            Value::String(target.to_string()),
+        );
+    }
     listener.insert(
         Value::String("users".into()),
         Value::Sequence(vec![Value::Mapping(auth_user)]),
@@ -1132,14 +1308,18 @@ fn build_runtime_yaml_inner(
     _controller_port: u16,
     _controller_secret: &str,
     rule_bindings: &[RuleTargetBinding],
+    custom_proxies: &[ProxyServerConfig],
     existing_target_ports: &HashMap<String, u16>,
     used_ports: &mut HashSet<u16>,
     mut alloc_port: impl FnMut(&HashSet<u16>) -> Result<u16>,
 ) -> Result<BuiltRuntimeYaml> {
+    inject_custom_proxies(root, custom_proxies);
+
     let mut listeners: Vec<Value> = vec![build_authenticated_socks_listener(
         "antlane-internal-socks",
         internal_socks_port,
         internal_socks_pass,
+        None,
     )];
 
     let mut prepended_rules: Vec<String> = Vec::new();
@@ -1167,6 +1347,7 @@ fn build_runtime_yaml_inner(
             &listener_name,
             port,
             internal_socks_pass,
+            Some(target),
         ));
         prepended_rules.push(format!("IN-NAME,{listener_name},{target}"));
     }
@@ -2154,6 +2335,7 @@ pub struct MihomoManager {
     next_restart_at: Mutex<Option<Instant>>,
     rule_bindings: RwLock<Vec<RuleTargetBinding>>,
     stale_rule_bindings: RwLock<Vec<Uuid>>,
+    custom_proxies: RwLock<Vec<ProxyServerConfig>>,
 }
 
 fn validate_geo_redirect_url(url: &reqwest::Url) -> std::result::Result<(), &'static str> {
@@ -2273,6 +2455,7 @@ impl MihomoManager {
             next_restart_at: Mutex::new(None),
             rule_bindings: RwLock::new(Vec::new()),
             stale_rule_bindings: RwLock::new(Vec::new()),
+            custom_proxies: RwLock::new(Vec::new()),
         });
         mgr.prepare_home_dir_and_geoip();
         mgr
@@ -2505,6 +2688,28 @@ impl MihomoManager {
         ports
     }
 
+    pub fn is_loopback_port_blocked(&self, port: u16) -> bool {
+        if port == 0 {
+            return false;
+        }
+        if self.blocked_loopback_ports().contains(&port) {
+            return true;
+        }
+        let cfg = self.config.read().unwrap();
+        cfg.mixed_port_enabled && cfg.mixed_port == port
+    }
+
+    pub fn enable_for_migration(&self) -> Result<()> {
+        let mut guard = self.config.write().unwrap();
+        if !guard.enabled {
+            let mut next = guard.clone();
+            next.enabled = true;
+            save_mihomo_config_file(&self.config_file_path, &next)?;
+            *guard = next;
+        }
+        Ok(())
+    }
+
     fn has_geoip_database(&self) -> bool {
         self.home_dir.join("geoip.metadb").is_file()
             || self.home_dir.join("Country.mmdb").is_file()
@@ -2520,6 +2725,7 @@ impl MihomoManager {
     ) -> Result<(PathBuf, HashMap<String, u16>)> {
         let profile = self.read_profile_yaml()?;
         let bindings = self.rule_bindings.read().unwrap().clone();
+        let custom_proxies = self.custom_proxies.read().unwrap().clone();
         let built = build_runtime_yaml_with_os_ports(
             profile.as_deref(),
             cfg,
@@ -2530,6 +2736,7 @@ impl MihomoManager {
             endpoints.controller_secret,
             endpoints.internal_dns_port,
             &bindings,
+            &custom_proxies,
             existing_target_ports,
             self.has_geoip_database(),
         )?;
@@ -2549,6 +2756,72 @@ impl MihomoManager {
 
     pub fn set_initial_rule_bindings(&self, bindings: Vec<RuleTargetBinding>) {
         *self.rule_bindings.write().unwrap() = bindings;
+    }
+
+    pub fn set_initial_custom_proxies(&self, proxies: Vec<ProxyServerConfig>) {
+        *self.custom_proxies.write().unwrap() = proxies;
+    }
+
+    fn custom_proxy_loopback_ports(&self) -> HashSet<u16> {
+        self.custom_proxies
+            .read()
+            .unwrap()
+            .iter()
+            .filter(|p| p.port > 0 && is_loopback_host_str(&p.host))
+            .map(|p| p.port)
+            .collect()
+    }
+
+    pub async fn set_custom_proxies(
+        &self,
+        proxies: Vec<ProxyServerConfig>,
+        block_ipv6_on_proxy: bool,
+    ) -> Result<bool> {
+        let _life = self.lifecycle_lock.lock().await;
+        let prev_loopback_ports = self.custom_proxy_loopback_ports();
+        let cfg = self.config.read().unwrap().clone();
+        let blocked = self.blocked_loopback_ports();
+        for p in &proxies {
+            if p.port > 0
+                && is_loopback_host_str(&p.host)
+                && !prev_loopback_ports.contains(&p.port)
+                && (blocked.contains(&p.port)
+                    || (cfg.mixed_port_enabled && cfg.mixed_port == p.port))
+            {
+                bail!(
+                    "禁止将 Antlane 或内置内核自身监听端口 ({}) 设为独立代理服务器，以防流量死循环",
+                    p.port
+                );
+            }
+        }
+        let is_empty = proxies.is_empty();
+        let prev = {
+            let mut guard = self.custom_proxies.write().unwrap();
+            if *guard == proxies {
+                return Ok(false);
+            }
+            let prev = guard.clone();
+            *guard = proxies;
+            prev
+        };
+        let is_running = self.is_sidecar_running_locked().await;
+        if cfg.enabled && is_running {
+            if let Err(e) = self.reload_locked(block_ipv6_on_proxy).await {
+                *self.custom_proxies.write().unwrap() = prev;
+                return Err(e);
+            }
+            return Ok(true);
+        }
+        if !is_empty && resolve_binary_path(&cfg).is_ok_and(|p| p.is_file()) {
+            if let Err(e) = self
+                .validate_candidate_runtime_yaml_opt(&cfg, None, block_ipv6_on_proxy)
+                .await
+            {
+                *self.custom_proxies.write().unwrap() = prev;
+                return Err(e);
+            }
+        }
+        Ok(false)
     }
 
     async fn is_sidecar_running_locked(&self) -> bool {
@@ -2635,14 +2908,16 @@ impl MihomoManager {
             bail!(msg);
         }
 
-        let controller_port = allocate_loopback_port()?;
-        let internal_socks_port =
-            allocate_loopback_tcp_udp_port(&HashSet::from([controller_port]))?;
+        let mut reserved_ports = self.custom_proxy_loopback_ports();
+        if cfg.mixed_port_enabled && cfg.mixed_port > 0 {
+            reserved_ports.insert(cfg.mixed_port);
+        }
+        let controller_port = allocate_loopback_tcp_udp_port(&reserved_ports)?;
+        reserved_ports.insert(controller_port);
+        let internal_socks_port = allocate_loopback_tcp_udp_port(&reserved_ports)?;
+        reserved_ports.insert(internal_socks_port);
         let internal_dns_port = if cfg.dns.scope != DnsProxyScope::Off {
-            Some(allocate_loopback_tcp_udp_port(&HashSet::from([
-                controller_port,
-                internal_socks_port,
-            ]))?)
+            Some(allocate_loopback_tcp_udp_port(&reserved_ports)?)
         } else {
             None
         };
@@ -2904,7 +3179,9 @@ impl MihomoManager {
             if let Some(existing) = cur_dns_port {
                 Some(existing)
             } else {
-                let mut used: HashSet<u16> = HashSet::from([ctrl_port, socks_port]);
+                let mut used: HashSet<u16> = self.custom_proxy_loopback_ports();
+                used.insert(ctrl_port);
+                used.insert(socks_port);
                 if cfg.mixed_port_enabled && cfg.mixed_port > 0 {
                     used.insert(cfg.mixed_port);
                 }
@@ -2972,6 +3249,16 @@ impl MihomoManager {
 
         if new_cfg.mixed_port_enabled && new_cfg.mixed_port == 0 {
             bail!("Mixed 端口必须在 1..=65535 之间");
+        }
+        if new_cfg.mixed_port_enabled
+            && self
+                .custom_proxy_loopback_ports()
+                .contains(&new_cfg.mixed_port)
+        {
+            bail!(
+                "Mixed 端口 {} 与已配置的本机独立代理服务器端口冲突，请更换端口以防流量死循环",
+                new_cfg.mixed_port
+            );
         }
         let trimmed_url = new_cfg.delay_test_url.trim().to_string();
         if trimmed_url.is_empty() {
@@ -3141,7 +3428,8 @@ impl MihomoManager {
             None
         };
         let bindings = self.rule_bindings.read().unwrap().clone();
-        let candidate_yaml = build_runtime_yaml_with_dns_bindings_and_geoip(
+        let custom_proxies = self.custom_proxies.read().unwrap().clone();
+        let candidate_yaml = build_runtime_yaml_with_all_opts(
             profile_yaml,
             cfg,
             block_ipv6_on_proxy,
@@ -3151,6 +3439,7 @@ impl MihomoManager {
             "validate-secret",
             test_dns,
             &bindings,
+            &custom_proxies,
             self.has_geoip_database(),
         )?
         .yaml;
@@ -4821,6 +5110,7 @@ rules:
             secret,
             None,
             &bindings,
+            &[],
             &preset_ports,
             true,
         )
@@ -6687,5 +6977,198 @@ rules:
         assert_eq!(reloaded.log_level, MihomoLogLevel::Warning);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_proxies_inject_into_skeleton_and_subscription_yamls_safely() {
+        let socks_id = Uuid::new_v4();
+        let http_id = Uuid::new_v4();
+        let socks_name = custom_proxy_mihomo_name(socks_id);
+        let http_name = custom_proxy_mihomo_name(http_id);
+
+        let custom_proxies = vec![
+            ProxyServerConfig {
+                id: socks_id,
+                name: "US Residential".into(),
+                protocol: ProxyProtocol::Socks5,
+                host: "[::1]".into(),
+                port: 1080,
+                username: Some("  alice  ".into()),
+                password: Some("s3cr3t".into()),
+                udp_enabled: true,
+                probe_target: None,
+            },
+            ProxyServerConfig {
+                id: http_id,
+                name: "Corp HTTP".into(),
+                protocol: ProxyProtocol::Http,
+                host: "10.0.0.2".into(),
+                port: 8080,
+                username: None,
+                password: None,
+                udp_enabled: false,
+                probe_target: Some("cp.cloudflare.com:443".into()),
+            },
+        ];
+
+        let bindings = vec![RuleTargetBinding {
+            rule_id: Uuid::new_v4(),
+            target: socks_name.clone(),
+        }];
+
+        // 1. Skeleton YAML (zero subscription) still injects custom servers & IN-NAME listener
+        let built_skeleton = build_runtime_yaml_with_custom_proxies(
+            None,
+            &MihomoConfig::default(),
+            true,
+            24000,
+            "pass",
+            24001,
+            "sec",
+            None,
+            &bindings,
+            &custom_proxies,
+        )
+        .unwrap();
+        assert!(built_skeleton.stale_rule_ids.is_empty());
+        assert!(built_skeleton.target_ports.contains_key(&socks_name));
+
+        let parsed: Value = serde_yaml::from_str(&built_skeleton.yaml).unwrap();
+        let proxies_seq = parsed["proxies"].as_sequence().unwrap();
+        assert_eq!(proxies_seq.len(), 2);
+        assert_eq!(proxies_seq[0]["name"].as_str(), Some(socks_name.as_str()));
+        assert_eq!(proxies_seq[0]["type"].as_str(), Some("socks5"));
+        assert_eq!(proxies_seq[0]["server"].as_str(), Some("::1"));
+        assert_eq!(proxies_seq[0]["port"].as_u64(), Some(1080));
+        assert_eq!(proxies_seq[0]["udp"].as_bool(), Some(true));
+        assert_eq!(proxies_seq[0]["username"].as_str(), Some("alice"));
+        assert_eq!(proxies_seq[0]["password"].as_str(), Some("s3cr3t"));
+
+        assert_eq!(proxies_seq[1]["name"].as_str(), Some(http_name.as_str()));
+        assert_eq!(proxies_seq[1]["type"].as_str(), Some("http"));
+        assert_eq!(proxies_seq[1]["server"].as_str(), Some("10.0.0.2"));
+        assert!(proxies_seq[1].get("udp").is_none());
+
+        let expected_lname = mihomo_target_listener_name(&socks_name);
+        let listeners_seq = parsed["listeners"].as_sequence().unwrap();
+        assert_eq!(listeners_seq[1]["name"].as_str(), Some(expected_lname.as_str()));
+        assert_eq!(listeners_seq[1]["proxy"].as_str(), Some(socks_name.as_str()));
+        assert!(listeners_seq[0].get("proxy").is_none());
+
+        let rules_seq = parsed["rules"].as_sequence().unwrap();
+        assert_eq!(
+            rules_seq[0].as_str(),
+            Some(format!("IN-NAME,{expected_lname},{socks_name}").as_str())
+        );
+
+        // Orphan password without username must not be emitted
+        let orphan_pass_proxy = ProxyServerConfig {
+            id: Uuid::new_v4(),
+            name: "NoUser".into(),
+            protocol: ProxyProtocol::Socks5,
+            host: "10.0.0.9".into(),
+            port: 1080,
+            username: Some("   ".into()),
+            password: Some("orphan-secret".into()),
+            udp_enabled: true,
+            probe_target: None,
+        };
+        let mapped_orphan = build_custom_proxy_mapping(&orphan_pass_proxy);
+        assert!(!mapped_orphan.contains_key(Value::String("username".into())));
+        assert!(!mapped_orphan.contains_key(Value::String("password".into())));
+
+        // 2. Untrusted subscription YAML cannot spoof antlane-custom-* names and preserves real nodes
+        let sub_yaml = format!(
+            "proxies:\n  - name: \"HK-01\"\n    type: ss\n    server: 1.2.3.4\n    port: 443\n  - name: \"{socks_name}\"\n    type: direct\n  - name: \"ANTLANE-CUSTOM-FAKE\"\n    type: direct\nrules:\n  - MATCH,DIRECT\n"
+        );
+        assert_eq!(extract_yaml_bindable_nodes(&sub_yaml), vec!["HK-01".to_string()]);
+
+        let built_sub = build_runtime_yaml_with_custom_proxies(
+            Some(&sub_yaml),
+            &MihomoConfig::default(),
+            true,
+            24000,
+            "pass",
+            24001,
+            "sec",
+            None,
+            &bindings,
+            &custom_proxies,
+        )
+        .unwrap();
+        let parsed_sub: Value = serde_yaml::from_str(&built_sub.yaml).unwrap();
+        let sub_proxies = parsed_sub["proxies"].as_sequence().unwrap();
+        assert_eq!(sub_proxies.len(), 3);
+        assert_eq!(sub_proxies[0]["name"].as_str(), Some("HK-01"));
+        assert_eq!(sub_proxies[1]["type"].as_str(), Some("socks5"));
+        assert_eq!(sub_proxies[2]["name"].as_str(), Some(http_name.as_str()));
+    }
+
+    #[tokio::test]
+    async fn bidirectional_loopback_port_conflict_checks() {
+        let dir = std::env::temp_dir().join(format!("antlane-mihomo-port-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config.json");
+        let manager = MihomoManager::new(&config_path, Arc::new(AtomicU32::new(0)));
+
+        let loopback_proxy = ProxyServerConfig {
+            id: Uuid::new_v4(),
+            name: "LocalProxy".into(),
+            protocol: ProxyProtocol::Socks5,
+            host: "127.0.0.1".into(),
+            port: 17897,
+            username: None,
+            password: None,
+            udp_enabled: true,
+            probe_target: None,
+        };
+        let extra_proxy = ProxyServerConfig {
+            id: Uuid::new_v4(),
+            name: "RemoteProxy".into(),
+            protocol: ProxyProtocol::Socks5,
+            host: "198.51.100.2".into(),
+            port: 1080,
+            username: None,
+            password: None,
+            udp_enabled: true,
+            probe_target: None,
+        };
+
+        // Case 1: Existing loopback custom proxy blocks enabling mixed_port on the same port
+        manager
+            .set_custom_proxies(vec![loopback_proxy.clone(), extra_proxy.clone()], true)
+            .await
+            .unwrap();
+
+        let mut conflict_mixed = manager.config();
+        conflict_mixed.enabled = false;
+        conflict_mixed.mixed_port_enabled = true;
+        conflict_mixed.mixed_port = 17897;
+        let err = manager
+            .save_config(conflict_mixed, true, false)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("端口冲突"));
+
+        // Removing custom proxy frees port 17897 so mixed_port can be enabled there
+        manager.set_custom_proxies(vec![], true).await.unwrap();
+        let mut enabled_mixed = manager.config();
+        enabled_mixed.enabled = false;
+        enabled_mixed.mixed_port_enabled = true;
+        enabled_mixed.mixed_port = 17897;
+        manager
+            .save_config(enabled_mixed, true, false)
+            .await
+            .unwrap();
+
+        // Case 2: Active mixed_port blocks adding a new loopback proxy on 17897,
+        // while pre-existing ones (simulated) would still allow unrelated deletions.
+        let err2 = manager
+            .set_custom_proxies(vec![loopback_proxy.clone(), extra_proxy], true)
+            .await
+            .unwrap_err();
+        assert!(err2.to_string().contains("17897"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

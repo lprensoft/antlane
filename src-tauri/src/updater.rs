@@ -1,5 +1,8 @@
 use crate::ipc_client;
-use antlane_common::{IpcRequest, IpcResponse, ProxyProtocol, ProxyServerConfig};
+use antlane_common::{
+    EngineStatus, IpcRequest, IpcResponse, ProxyProtocol, ProxyServerConfig,
+    BUILTIN_MIHOMO_PROXY_ID,
+};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -313,6 +316,27 @@ async fn build_http_client(proxy: Option<&ProxyServerConfig>) -> Result<reqwest:
         .map_err(|e| format!("Failed building HTTP client: {e}"))
 }
 
+fn order_proxy_candidates_from_status(data: &EngineStatus) -> Vec<ProxyServerConfig> {
+    let mut candidates = Vec::new();
+    if data.mihomo.running {
+        if let Some(socks_port) = data.mihomo.internal_socks_port {
+            candidates.push(ProxyServerConfig {
+                id: BUILTIN_MIHOMO_PROXY_ID,
+                name: "Built-in Core".to_string(),
+                protocol: ProxyProtocol::Socks5,
+                host: "127.0.0.1".to_string(),
+                port: socks_port,
+                username: Some("antlane".to_string()),
+                password: Some(PASSWORD_MASK.to_string()),
+                udp_enabled: true,
+                probe_target: None,
+            });
+        }
+    }
+    candidates.extend(data.config.proxies.iter().cloned());
+    candidates
+}
+
 async fn query_ordered_proxy_candidates() -> Vec<ProxyServerConfig> {
     let Ok(Ok(IpcResponse::Status { data })) = tokio::time::timeout(
         Duration::from_millis(800),
@@ -323,20 +347,7 @@ async fn query_ordered_proxy_candidates() -> Vec<ProxyServerConfig> {
         return Vec::new();
     };
 
-    let default_id = data.config.default_proxy_id;
-    let health = data.upstream_health;
-    let mut proxies = data.config.proxies;
-    proxies.sort_by_key(|p| {
-        let is_default = default_id == Some(p.id);
-        let is_healthy = health.get(&p.id).is_some_and(|h| h.healthy);
-        match (is_healthy, is_default) {
-            (true, true) => 0u8,
-            (true, false) => 1,
-            (false, true) => 2,
-            (false, false) => 3,
-        }
-    });
-    proxies
+    order_proxy_candidates_from_status(&data)
 }
 
 async fn build_attempt_sequence(
@@ -1734,5 +1745,61 @@ mod tests {
         assert!(stage_with_mihomo.join("geoip.metadb").is_file());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn order_proxy_candidates_prefers_running_builtin_mihomo_with_port_then_custom() {
+        let custom = ProxyServerConfig {
+            id: uuid::Uuid::new_v4(),
+            name: "Dedicated".into(),
+            protocol: ProxyProtocol::Socks5,
+            host: "10.0.0.5".into(),
+            port: 1080,
+            username: None,
+            password: None,
+            udp_enabled: true,
+            probe_target: None,
+        };
+        let mut status = EngineStatus {
+            service_running: true,
+            engine_enabled: true,
+            windivert_loaded: true,
+            windivert_error: None,
+            config_error: None,
+            wfp_active: false,
+            persistent_kill_switch_rules: 0,
+            wfp_error: None,
+            wfp_filters: vec![],
+            upstream_health: HashMap::new(),
+            active_tracked_pids: 0,
+            config: antlane_common::AppConfig {
+                proxies: vec![custom.clone()],
+                ..Default::default()
+            },
+            diagnostics: None,
+            started_at_ms: 0,
+            mihomo: Default::default(),
+        };
+
+        // 1. Stopped mihomo -> only custom server
+        let stopped = order_proxy_candidates_from_status(&status);
+        assert_eq!(stopped.len(), 1);
+        assert_eq!(stopped[0].id, custom.id);
+
+        // 2. Running flag without internal_socks_port -> still omitted
+        status.mihomo.running = true;
+        status.mihomo.internal_socks_port = None;
+        let missing_port = order_proxy_candidates_from_status(&status);
+        assert_eq!(missing_port.len(), 1);
+        assert_eq!(missing_port[0].id, custom.id);
+
+        // 3. Running with port -> built-in mihomo first (masked), custom server second
+        status.mihomo.internal_socks_port = Some(19080);
+        let ready = order_proxy_candidates_from_status(&status);
+        assert_eq!(ready.len(), 2);
+        assert_eq!(ready[0].id, BUILTIN_MIHOMO_PROXY_ID);
+        assert_eq!(ready[0].port, 19080);
+        assert_eq!(ready[0].password.as_deref(), Some(PASSWORD_MASK));
+        assert_eq!(ready[1].id, custom.id);
     }
 }

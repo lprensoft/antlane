@@ -5,7 +5,8 @@ use crate::service_bootstrap::{
 };
 use crate::single_instance::SingleInstanceGuard;
 use antlane_common::{
-    EngineStatus, IpcRequest, IpcResponse, MihomoMode, MihomoProxiesSnapshot, MihomoProxyGroup,
+    custom_proxy_mihomo_name, EngineStatus, IpcRequest, IpcResponse, MihomoMode,
+    MihomoProxiesSnapshot, MihomoProxyGroup,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -187,6 +188,7 @@ pub struct TrayRuntimeState {
     pub mixed_port: u16,
     pub active_profile_name: Option<String>,
     pub active_node_name: Option<String>,
+    pub custom_proxy_names: HashMap<String, String>,
 }
 
 impl Default for TrayRuntimeState {
@@ -201,6 +203,7 @@ impl Default for TrayRuntimeState {
             mixed_port: 7897,
             active_profile_name: None,
             active_node_name: None,
+            custom_proxy_names: HashMap::new(),
         }
     }
 }
@@ -600,7 +603,25 @@ pub fn sync_from_engine_status(app: &AppHandle, status: &EngineStatus) {
             7897
         };
         state.active_profile_name = next_profile;
+        state.custom_proxy_names = status
+            .config
+            .proxies
+            .iter()
+            .map(|p| (custom_proxy_mihomo_name(p.id), p.name.clone()))
+            .collect();
     });
+}
+
+fn resolve_friendly_tray_node_name(
+    raw_name: Option<String>,
+    custom_proxy_names: &HashMap<String, String>,
+) -> Option<String> {
+    raw_name.map(|name| {
+        custom_proxy_names
+            .get(&name)
+            .cloned()
+            .unwrap_or(name)
+    })
 }
 
 pub fn sync_from_proxies_snapshot(app: &AppHandle, snap: &MihomoProxiesSnapshot) {
@@ -609,7 +630,10 @@ pub fn sync_from_proxies_snapshot(app: &AppHandle, snap: &MihomoProxiesSnapshot)
             state.active_node_name = None;
             return;
         }
-        let resolved = resolve_active_node_name(snap, state.mihomo_mode, locale);
+        let resolved = resolve_friendly_tray_node_name(
+            resolve_active_node_name(snap, state.mihomo_mode, locale),
+            &state.custom_proxy_names,
+        );
         if resolved.is_some() {
             state.active_node_name = resolved;
         }
@@ -1073,6 +1097,7 @@ mod tests {
             mixed_port: 7897,
             active_profile_name: Some("Airport".into()),
             active_node_name: Some("HK-01".into()),
+            custom_proxy_names: HashMap::new(),
         };
         assert_eq!(
             format_tray_tooltip(AppLocale::ZhCn, None, &state),
@@ -1085,5 +1110,23 @@ mod tests {
             ),
             "当前：Airport · HK-01"
         );
+    }
+
+    #[test]
+    fn resolve_friendly_tray_node_name_maps_custom_proxy_ids() {
+        let id = uuid::Uuid::new_v4();
+        let internal = custom_proxy_mihomo_name(id);
+        let mut map = HashMap::new();
+        map.insert(internal.clone(), "US Residential".to_string());
+
+        assert_eq!(
+            resolve_friendly_tray_node_name(Some(internal), &map),
+            Some("US Residential".to_string())
+        );
+        assert_eq!(
+            resolve_friendly_tray_node_name(Some("HK-01".to_string()), &map),
+            Some("HK-01".to_string())
+        );
+        assert_eq!(resolve_friendly_tray_node_name(None, &map), None);
     }
 }

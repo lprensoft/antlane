@@ -3,6 +3,8 @@ import { api } from "../api";
 import type { TranslationKey } from "../i18n";
 import {
   BUILTIN_MIHOMO_PROXY_ID,
+  customProxyMihomoName,
+  parseCustomProxyMihomoName,
   type AppRule,
   type EngineStatus,
   type MatchMode,
@@ -74,7 +76,6 @@ export function RulesPage({
   const [matchMode, setMatchMode] = useState<MatchMode>("executable_path");
   const [pattern, setPattern] = useState("");
   const [actionType, setActionType] = useState<"proxy" | "direct" | "block">("proxy");
-  const [selectedProxyId, setSelectedProxyId] = useState("");
   const [ruleMihomoTarget, setRuleMihomoTarget] = useState("");
   const [includeChildren, setIncludeChildren] = useState(true);
   const [killSwitch, setKillSwitch] = useState(false);
@@ -89,6 +90,7 @@ export function RulesPage({
 
   const rules = status?.config.rules ?? [];
   const proxies = status?.config.proxies ?? [];
+  const hasActiveProfile = Boolean(status?.mihomo?.has_profile);
   const ruleEditorOpen = showRuleForm || editingRule;
 
   const resetRuleForm = () => {
@@ -99,7 +101,11 @@ export function RulesPage({
     setMatchMode("executable_path");
     setPattern("");
     setActionType("proxy");
-    setRuleMihomoTarget("");
+    setRuleMihomoTarget(
+      !hasActiveProfile && proxies.length > 0
+        ? customProxyMihomoName(proxies[0].id)
+        : "",
+    );
     setIncludeChildren(true);
     setKillSwitch(false);
     processReqSeqRef.current += 1;
@@ -116,31 +122,10 @@ export function RulesPage({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [openNewRuleSignal]);
 
-  const proxiesKey = proxies.map((p) => p.id).join(",");
-  const defaultProxyId = status?.config.default_proxy_id;
-
-  useEffect(() => {
-    if (!status || editingRule) return;
-    setSelectedProxyId((prev) => {
-      if (
-        prev === BUILTIN_MIHOMO_PROXY_ID ||
-        (prev && proxies.some((p) => p.id === prev))
-      ) {
-        return prev;
-      }
-      return (
-        defaultProxyId ||
-        proxies[0]?.id ||
-        BUILTIN_MIHOMO_PROXY_ID
-      );
-    });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [defaultProxyId, proxiesKey, editingRule]);
-
   const proxiesMap = useMemo(() => {
     const map = new Map<string, ProxyServerConfig>();
     for (const p of proxies) {
-      map.set(p.id, p);
+      map.set(p.id.toLowerCase(), p);
     }
     return map;
   }, [proxies]);
@@ -237,8 +222,7 @@ export function RulesPage({
     }
     let action: RuleAction;
     if (actionType === "proxy") {
-      const pid = selectedProxyId || BUILTIN_MIHOMO_PROXY_ID;
-      action = { type: "proxy", proxy_id: pid };
+      action = { type: "proxy", proxy_id: BUILTIN_MIHOMO_PROXY_ID };
     } else if (actionType === "direct") {
       action = { type: "direct" };
     } else {
@@ -246,9 +230,7 @@ export function RulesPage({
     }
 
     const mihomoTarget =
-      action.type === "proxy" && action.proxy_id === BUILTIN_MIHOMO_PROXY_ID
-        ? ruleMihomoTarget.trim() || null
-        : null;
+      action.type === "proxy" ? ruleMihomoTarget.trim() || null : null;
 
     const rule: AppRule = {
       id: ruleId,
@@ -285,8 +267,11 @@ export function RulesPage({
     setKillSwitch(rule.kill_switch);
     if (rule.action.type === "proxy") {
       setActionType("proxy");
-      setSelectedProxyId(rule.action.proxy_id);
-      setRuleMihomoTarget(rule.mihomo_target ?? "");
+      setRuleMihomoTarget(
+        rule.action.proxy_id !== BUILTIN_MIHOMO_PROXY_ID
+          ? customProxyMihomoName(rule.action.proxy_id)
+          : (rule.mihomo_target ?? ""),
+      );
     } else {
       setActionType(rule.action.type);
       setRuleMihomoTarget("");
@@ -461,118 +446,111 @@ export function RulesPage({
               />
             </div>
 
-            {actionType === "proxy" && (
-              <div className="field">
-                <label>{t("rules.upstreamProxyLabel")}</label>
-                <CustomSelect
-                  fullWidth
-                  value={selectedProxyId || BUILTIN_MIHOMO_PROXY_ID}
-                  onChange={setSelectedProxyId}
-                  options={[
-                    {
-                      value: BUILTIN_MIHOMO_PROXY_ID,
-                      label: `${t("rules.builtinMihomoName")} (${
-                        status?.mihomo?.running
-                          ? t("settings.mihomoStatusRunning")
-                          : !status?.mihomo?.binary_exists
-                            ? t("settings.mihomoStatusMissing")
-                            : status?.mihomo?.enabled
-                              ? t("settings.mihomoStatusStopped")
-                              : t("settings.mihomoStatusDisabled")
-                      })`,
-                    },
-                    ...proxies.map((p) => ({
-                      value: p.id,
-                      label: `${p.name} (${p.protocol.toUpperCase()} ${p.host}:${p.port})`,
-                    })),
-                  ]}
-                />
-              </div>
-            )}
+            {actionType === "proxy" && (() => {
+              const groups = (mihomoProxiesSnap?.groups ?? []).filter(
+                (g) => !g.hidden && g.name !== "GLOBAL",
+              );
+              const bindableNodes = (mihomoProxiesSnap?.bindable_nodes ?? []).filter(
+                (n) => !parseCustomProxyMihomoName(n),
+              );
+              const customTargetNames = proxies.map((p) => customProxyMihomoName(p.id));
+              const knownNames = new Set<string>([
+                ...customTargetNames,
+                ...groups.map((g) => g.name),
+                ...bindableNodes,
+                "GLOBAL",
+                "DIRECT",
+                "REJECT",
+              ]);
+              const savedTarget = ruleMihomoTarget.trim();
+              const customSavedId = parseCustomProxyMihomoName(savedTarget);
+              const hasMissingSaved =
+                savedTarget.length > 0 && !knownNames.has(savedTarget);
 
-            {actionType === "proxy" &&
-              (selectedProxyId || BUILTIN_MIHOMO_PROXY_ID) ===
-                BUILTIN_MIHOMO_PROXY_ID && (() => {
-                const groups = (mihomoProxiesSnap?.groups ?? []).filter(
-                  (g) => !g.hidden && g.name !== "GLOBAL",
-                );
-                const bindableNodes = mihomoProxiesSnap?.bindable_nodes ?? [];
-                const knownNames = new Set<string>([
-                  ...groups.map((g) => g.name),
-                  ...bindableNodes,
-                  "GLOBAL",
-                  "DIRECT",
-                  "REJECT",
-                ]);
-                const savedTarget = ruleMihomoTarget.trim();
-                const hasMissingSaved =
-                  savedTarget.length > 0 && !knownNames.has(savedTarget);
+              const targetOptions: SelectOption[] = [
+                { value: "", label: t("rules.mihomoTargetAuto") },
+                ...proxies.map((p) => ({
+                  value: customProxyMihomoName(p.id),
+                  group: t("rules.customProxyOptGroup"),
+                  label: `${p.name} (${p.protocol.toUpperCase()} ${p.host}:${p.port})`,
+                })),
+                ...groups.map((g) => ({
+                  value: g.name,
+                  group: t("rules.mihomoGroupOptGroup"),
+                  label: `${g.name} (${g.now || g.group_type})`,
+                })),
+                {
+                  value: "GLOBAL",
+                  group: t("rules.mihomoGroupOptGroup"),
+                  label: "GLOBAL",
+                },
+                {
+                  value: "DIRECT",
+                  group: t("rules.mihomoGroupOptGroup"),
+                  label: "DIRECT",
+                },
+                {
+                  value: "REJECT",
+                  group: t("rules.mihomoGroupOptGroup"),
+                  label: "REJECT",
+                },
+                ...bindableNodes.map((nodeName) => {
+                  const node = mihomoProxiesSnap?.nodes[nodeName];
+                  const suffix = node
+                    ? ` (${node.proxy_type}${
+                        typeof node.delay_ms === "number" && node.delay_ms > 0
+                          ? ` · ${node.delay_ms}ms`
+                          : ""
+                      })`
+                    : "";
+                  return {
+                    value: nodeName,
+                    group: t("rules.mihomoNodeOptGroup"),
+                    label: `${nodeName}${suffix}`,
+                  };
+                }),
+                ...(hasMissingSaved
+                  ? [
+                      {
+                        value: savedTarget,
+                        label: customSavedId
+                          ? t("rules.unknownProxy")
+                          : mihomoProxiesSnap !== null ||
+                              status?.mihomo?.stale_rule_bindings?.includes(ruleId)
+                            ? t("rules.mihomoTargetStaleOpt", {
+                                name: savedTarget,
+                              })
+                            : savedTarget,
+                      },
+                    ]
+                  : []),
+              ];
 
-                const targetOptions: SelectOption[] = [
-                  { value: "", label: t("rules.mihomoTargetAuto") },
-                  ...groups.map((g) => ({
-                    value: g.name,
-                    group: t("rules.mihomoGroupOptGroup"),
-                    label: `${g.name} (${g.now || g.group_type})`,
-                  })),
-                  {
-                    value: "GLOBAL",
-                    group: t("rules.mihomoGroupOptGroup"),
-                    label: "GLOBAL",
-                  },
-                  {
-                    value: "DIRECT",
-                    group: t("rules.mihomoGroupOptGroup"),
-                    label: "DIRECT",
-                  },
-                  {
-                    value: "REJECT",
-                    group: t("rules.mihomoGroupOptGroup"),
-                    label: "REJECT",
-                  },
-                  ...bindableNodes.map((nodeName) => {
-                    const node = mihomoProxiesSnap?.nodes[nodeName];
-                    const suffix = node
-                      ? ` (${node.proxy_type}${
-                          typeof node.delay_ms === "number" && node.delay_ms > 0
-                            ? ` · ${node.delay_ms}ms`
-                            : ""
-                        })`
-                      : "";
-                    return {
-                      value: nodeName,
-                      group: t("rules.mihomoNodeOptGroup"),
-                      label: `${nodeName}${suffix}`,
-                    };
-                  }),
-                  ...(hasMissingSaved
-                    ? [
-                        {
-                          value: savedTarget,
-                          label:
-                            mihomoProxiesSnap !== null ||
-                            status?.mihomo?.stale_rule_bindings?.includes(ruleId)
-                              ? t("rules.mihomoTargetStaleOpt", {
-                                  name: savedTarget,
-                                })
-                              : savedTarget,
-                        },
-                      ]
-                    : []),
-                ];
-
-                return (
-                  <div className="field span-2">
-                    <label>{t("rules.mihomoTargetLabel")}</label>
-                    <CustomSelect
-                      fullWidth
-                      value={ruleMihomoTarget}
-                      onChange={setRuleMihomoTarget}
-                      options={targetOptions}
-                    />
-                  </div>
-                );
-              })()}
+              return (
+                <div className="field">
+                  <label>{t("rules.proxyTargetLabel")}</label>
+                  <CustomSelect
+                    fullWidth
+                    value={ruleMihomoTarget}
+                    onChange={setRuleMihomoTarget}
+                    options={targetOptions}
+                  />
+                  {!serviceOffline && status?.mihomo && !status.mihomo.running && (
+                    <div className="inline-hint warn" style={{ marginTop: 8 }}>
+                      {t("rules.coreNotRunningHint")}
+                    </div>
+                  )}
+                  {!serviceOffline &&
+                    status?.mihomo &&
+                    !status.mihomo.has_profile &&
+                    ruleMihomoTarget.trim() === "" && (
+                      <div className="inline-hint warn" style={{ marginTop: 8 }}>
+                        {t("rules.noProfileAutoWarn")}
+                      </div>
+                    )}
+                </div>
+              );
+            })()}
           </div>
 
           <div className="form-toggles">
@@ -682,13 +660,21 @@ export function RulesPage({
                       : r.action.type === "block"
                         ? t("rules.actionBlockShort")
                         : t("rules.actionDirectShort");
-                  const proxyLabel =
+                  const customTargetId =
                     r.action.type === "proxy"
-                      ? r.action.proxy_id === BUILTIN_MIHOMO_PROXY_ID
-                        ? t("rules.builtinMihomoName")
-                        : (proxiesMap.get(r.action.proxy_id)?.name ??
-                          t("rules.unknownProxy"))
-                      : "—";
+                      ? r.action.proxy_id !== BUILTIN_MIHOMO_PROXY_ID
+                        ? r.action.proxy_id
+                        : parseCustomProxyMihomoName(r.mihomo_target)
+                      : null;
+                  const customProxyObj = customTargetId
+                    ? proxiesMap.get(customTargetId.toLowerCase())
+                    : undefined;
+                  const proxyLabel =
+                    r.action.type !== "proxy"
+                      ? "—"
+                      : customTargetId
+                        ? t("rules.customProxyShort")
+                        : t("rules.builtinMihomoName");
 
                   const killSwitchChecked =
                     r.action.type === "block"
@@ -771,45 +757,46 @@ export function RulesPage({
                       </td>
                       <td className="col-proxy">
                         {(() => {
-                          const isBuiltinMihomo =
-                            r.action.type === "proxy" &&
-                            r.action.proxy_id === BUILTIN_MIHOMO_PROXY_ID;
-                          const boundTarget =
-                            isBuiltinMihomo && r.mihomo_target
+                          if (r.action.type !== "proxy") {
+                            return (
+                              <div className="rule-proxy-cell-wrap">
+                                <span className="rule-proxy-cell is-muted">—</span>
+                              </div>
+                            );
+                          }
+                          const boundTarget = customTargetId
+                            ? (customProxyObj?.name ?? t("rules.unknownProxy"))
+                            : r.mihomo_target
                               ? r.mihomo_target
-                              : null;
-                          const targetTitle = boundTarget
-                            ? `${proxyLabel} · ${boundTarget}`
-                            : proxyLabel;
+                              : t("rules.mihomoTargetAutoShort");
+                          const targetTitle = `${proxyLabel} · ${boundTarget}`;
                           const isStaleBinding = Boolean(
-                            isBuiltinMihomo &&
-                              boundTarget &&
-                              status?.mihomo?.stale_rule_bindings?.includes(r.id),
+                            (customTargetId && !customProxyObj) ||
+                              (r.mihomo_target &&
+                                status?.mihomo?.stale_rule_bindings?.includes(r.id)),
                           );
                           return (
                             <div className="rule-proxy-cell-wrap">
                               <span
-                                className={`rule-proxy-cell ${r.action.type === "proxy" ? "" : "is-muted"}`}
+                                className="rule-proxy-cell"
                                 title={targetTitle}
                               >
                                 {proxyLabel}
                               </span>
-                              {boundTarget && (
-                                <div className="rule-proxy-sub-row">
-                                  <span className="rule-proxy-sub" title={boundTarget}>
-                                    {boundTarget}
-                                  </span>
-                                  {isStaleBinding && (
-                                    <Badge
-                                      tone="warn"
-                                      className="rule-stale-badge"
-                                      title={t("rules.mihomoTargetStaleTip")}
-                                    >
-                                      {t("rules.mihomoTargetStaleBadge")}
-                                    </Badge>
-                                  )}
-                                </div>
-                              )}
+                              <div className="rule-proxy-sub-row">
+                                <span className="rule-proxy-sub" title={boundTarget}>
+                                  {boundTarget}
+                                </span>
+                                {isStaleBinding && (
+                                  <Badge
+                                    tone="warn"
+                                    className="rule-stale-badge"
+                                    title={t("rules.mihomoTargetStaleTip")}
+                                  >
+                                    {t("rules.mihomoTargetStaleBadge")}
+                                  </Badge>
+                                )}
+                              </div>
                             </div>
                           );
                         })()}

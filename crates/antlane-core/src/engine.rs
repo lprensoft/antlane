@@ -1,7 +1,9 @@
 use crate::interceptor::{
     EventSink, InterceptorCounters, RuntimeDnsState, SharedInterceptorState, WinDivertInterceptor,
 };
-use crate::mihomo::{is_valid_rule_target_input, MihomoManager, RuleTargetBinding};
+use crate::mihomo::{
+    is_loopback_host_str, is_valid_rule_target_input, MihomoManager, RuleTargetBinding,
+};
 use crate::mihomo_profiles::now_unix_ms;
 use crate::nat_table::NatTable;
 use crate::process_tree::ProcessTreeTracker;
@@ -9,15 +11,15 @@ use crate::proxy_client::probe_proxy;
 use crate::wfp::{write_wfp_audit_manifest, WfpManager};
 use crate::windivert_ffi::WinDivertApi;
 use antlane_common::{
-    AppConfig, AppRule, ConnectionEvent, DiagnosticsSnapshot, DnsProxyScope, EngineStatus,
-    GeoAssetInfo, MatchMode, MihomoConfig, MihomoMode, MihomoProfile, MihomoProxiesSnapshot,
-    MihomoRuleItem, ProxyHealthStatus, ProxyProtocol, ProxyServerConfig, RuleAction,
-    RunningProcessInfo, WfpFilterRecord, BUILTIN_MIHOMO_PROXY_ID,
+    custom_proxy_mihomo_name, parse_custom_proxy_mihomo_name, AppConfig, AppRule, ConnectionEvent,
+    DiagnosticsSnapshot, DnsProxyScope, EngineStatus, GeoAssetInfo, MatchMode, MihomoConfig,
+    MihomoMode, MihomoProfile, MihomoProxiesSnapshot, MihomoRuleItem, ProxyHealthStatus,
+    ProxyProtocol, ProxyServerConfig, RuleAction, RunningProcessInfo, WfpFilterRecord,
+    BUILTIN_MIHOMO_PROXY_ID, CUSTOM_PROXY_MIHOMO_PREFIX,
 };
 use anyhow::{anyhow, Result};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -147,7 +149,7 @@ impl AntlaneEngine {
 
     pub async fn start(config_path: Option<PathBuf>) -> Result<Arc<Self>> {
         let config_path = config_path.unwrap_or_else(Self::default_config_path);
-        let (config, config_error) = match load_config_state(&config_path) {
+        let (mut config, config_error) = match load_config_state(&config_path) {
             ConfigLoadState::NotFound => (AppConfig::default(), None),
             ConfigLoadState::Loaded(cfg) => (cfg, None),
             ConfigLoadState::Failed(err) => {
@@ -158,6 +160,25 @@ impl AntlaneEngine {
         let config_load_failed = config_error.is_some();
         let mihomo_pid = Arc::new(AtomicU32::new(0));
         let mihomo = MihomoManager::new(&config_path, Arc::clone(&mihomo_pid));
+
+        if !config_load_failed {
+            let (migrated_count, enabled_migrated) =
+                migrate_legacy_external_proxy_rules(&mut config);
+            if migrated_count > 0 {
+                info!(
+                    "Migrated {migrated_count} legacy external-proxy config items ({enabled_migrated} enabled rules) to built-in mihomo"
+                );
+                if let Err(e) = save_config(&config_path, &config) {
+                    warn!("Failed persisting migrated config {}: {}", config_path.display(), e);
+                }
+                if enabled_migrated > 0 && !mihomo.config().enabled {
+                    if let Err(e) = mihomo.enable_for_migration() {
+                        warn!("Failed auto-enabling built-in mihomo during migration: {}", e);
+                    }
+                }
+            }
+        }
+
         let mihomo_exe = mihomo.active_binary_path().filter(|p| p.is_file());
 
         let process_tree = Arc::new(ProcessTreeTracker::new());
@@ -166,18 +187,12 @@ impl AntlaneEngine {
         let events = Arc::new(RingEventSink::new(1000));
         let event_sink: Arc<dyn EventSink> = events.clone();
 
-        let mut initial_health = HashMap::new();
-        for p in &config.proxies {
-            let status = probe_proxy(p).await;
-            initial_health.insert(p.id, status);
-        }
-        let initial_proxy_ips = resolve_all_proxy_ips(&config.proxies).await;
+        let initial_health = HashMap::new();
         let (policy_tx, _) = tokio::sync::watch::channel(0u64);
 
         let state = Arc::new(SharedInterceptorState {
             config: RwLock::new(config.clone()),
             health: RwLock::new(initial_health),
-            proxy_ips: RwLock::new(initial_proxy_ips),
             process_tree,
             nat_table: Arc::new(NatTable::new()),
             socket_pids: dashmap::DashMap::new(),
@@ -294,6 +309,7 @@ impl AntlaneEngine {
             }
         }
 
+        mihomo.set_initial_custom_proxies(config.proxies.clone());
         mihomo.set_initial_rule_bindings(extract_mihomo_rule_bindings(&config.rules));
         if mihomo.config().enabled {
             if let Err(e) = mihomo.start(config.block_ipv6_on_proxy).await {
@@ -492,46 +508,34 @@ impl AntlaneEngine {
     }
 
     async fn check_all_proxies_and_sync_wfp(&self) {
-        let (proxies, has_builtin_rule) = {
+        let has_builtin_rule = {
             let cfg = self.state.config.read().unwrap();
-            (
-                cfg.proxies.clone(),
-                config_references_builtin_mihomo(&cfg),
-            )
+            config_references_builtin_mihomo(&cfg)
         };
         let mihomo_enabled = self.mihomo.config().enabled;
-        if proxies.is_empty() && !mihomo_enabled && !has_builtin_rule {
+        if !mihomo_enabled && !has_builtin_rule {
             self.sync_dns_state();
             return;
         }
         let mut changed = false;
         let mut next_health = HashMap::new();
-        for p in &proxies {
-            let status = probe_proxy(p).await;
-            next_health.insert(p.id, status);
-        }
 
-        if mihomo_enabled || has_builtin_rule {
-            let mut mh = self.mihomo.probe_health().await;
-            if !mh.healthy && self.mihomo.is_in_reload_grace() {
-                let was_healthy = self
-                    .state
-                    .health
-                    .read()
-                    .unwrap()
-                    .get(&BUILTIN_MIHOMO_PROXY_ID)
-                    .map(|h| h.healthy)
-                    .unwrap_or(false);
-                if was_healthy {
-                    mh.healthy = true;
-                    mh.last_error = None;
-                }
+        let mut mh = self.mihomo.probe_health().await;
+        if !mh.healthy && self.mihomo.is_in_reload_grace() {
+            let was_healthy = self
+                .state
+                .health
+                .read()
+                .unwrap()
+                .get(&BUILTIN_MIHOMO_PROXY_ID)
+                .map(|h| h.healthy)
+                .unwrap_or(false);
+            if was_healthy {
+                mh.healthy = true;
+                mh.last_error = None;
             }
-            next_health.insert(BUILTIN_MIHOMO_PROXY_ID, mh);
         }
-
-        let next_proxy_ips = resolve_all_proxy_ips(&proxies).await;
-        *self.state.proxy_ips.write().unwrap() = next_proxy_ips;
+        next_health.insert(BUILTIN_MIHOMO_PROXY_ID, mh);
 
         {
             let mut guard = self.state.health.write().unwrap();
@@ -753,9 +757,12 @@ impl AntlaneEngine {
     pub async fn open_github_proxy_bridge(&self, proxy_id: Uuid) -> Result<(u16, String)> {
         let proxy = {
             let cfg = self.state.config.read().unwrap();
-            self.state
-                .resolve_proxy(proxy_id, &cfg)
-                .ok_or_else(|| anyhow!("未找到 ID 为 {proxy_id} 的上游代理"))?
+            if proxy_id == BUILTIN_MIHOMO_PROXY_ID {
+                self.mihomo.runtime_proxy()
+            } else {
+                cfg.find_proxy(proxy_id).cloned()
+            }
+            .ok_or_else(|| anyhow!("未找到 ID 为 {proxy_id} 的上游代理"))?
         };
         let mut bridges = self.github_bridges.lock().await;
         let now = std::time::Instant::now();
@@ -865,41 +872,80 @@ impl AntlaneEngine {
         Ok(())
     }
 
-    pub async fn save_proxy(&self, mut proxy: ProxyServerConfig) -> Result<()> {
+    fn validate_custom_proxy_loopback_conflict(
+        &self,
+        host: &str,
+        port: u16,
+        relay_port: u16,
+    ) -> Result<()> {
+        if is_loopback_host_str(host)
+            && (port == relay_port || self.mihomo.is_loopback_port_blocked(port))
+        {
+            return Err(anyhow!(
+                "禁止将 Antlane 或内置内核自身监听端口设为独立代理服务器，以防流量死循环"
+            ));
+        }
+        Ok(())
+    }
+
+    pub async fn save_proxy(&self, proxy: ProxyServerConfig) -> Result<()> {
         self.ensure_config_writable()?;
-        proxy.host = proxy.host.trim().to_string();
-        proxy.name = proxy.name.trim().to_string();
-        if proxy.host.is_empty() {
-            return Err(anyhow!("代理服务器地址不能为空"));
-        }
-        if proxy.port == 0 {
-            return Err(anyhow!("代理端口必须在 1..=65535 之间"));
-        }
-        proxy.probe_target = if proxy.protocol == ProxyProtocol::Http {
-            crate::proxy_client::normalize_and_validate_probe_target(proxy.probe_target.as_deref())?
-        } else {
-            None
-        };
-        let all_proxies = {
-            let mut cfg = self.state.config.write().unwrap();
+        let mut proxy = normalize_and_validate_custom_proxy(proxy)?;
+        let relay_port = self
+            .interceptor
+            .lock()
+            .await
+            .as_ref()
+            .map(|i| i.relay_port())
+            .unwrap_or(19081);
+        self.validate_custom_proxy_loopback_conflict(&proxy.host, proxy.port, relay_port)?;
+
+        let _rule_guard = self.rule_mutation_lock.lock().await;
+        let (prev_proxies, next_proxies, block_ipv6) = {
+            let cfg = self.state.config.read().unwrap();
             resolve_masked_password(&mut proxy, &cfg.proxies)?;
-            if let Some(existing) = cfg.proxies.iter_mut().find(|p| p.id == proxy.id) {
+            validate_custom_proxy_fields(&proxy)?;
+            let prev = cfg.proxies.clone();
+            let mut next = prev.clone();
+            if let Some(existing) = next.iter_mut().find(|p| p.id == proxy.id) {
                 *existing = proxy.clone();
             } else {
-                cfg.proxies.push(proxy.clone());
+                next.push(proxy.clone());
             }
-            if cfg.default_proxy_id.is_none() {
-                cfg.default_proxy_id = Some(proxy.id);
-            }
-            save_config(&self.config_path, &cfg)?;
-            cfg.proxies.clone()
+            (prev, next, cfg.block_ipv6_on_proxy)
         };
-        let next_ips = resolve_all_proxy_ips(&all_proxies).await;
-        *self.state.proxy_ips.write().unwrap() = next_ips;
-        let status = probe_proxy(&proxy).await;
-        self.state.health.write().unwrap().insert(proxy.id, status);
+
+        let reloaded = self
+            .mihomo
+            .set_custom_proxies(next_proxies.clone(), block_ipv6)
+            .await?;
+
+        let save_res = {
+            let mut cfg = self.state.config.write().unwrap();
+            cfg.proxies = next_proxies;
+            if let Err(e) = save_config(&self.config_path, &cfg) {
+                cfg.proxies = prev_proxies.clone();
+                Err(e)
+            } else {
+                Ok(())
+            }
+        };
+        if let Err(e) = save_res {
+            let rb_reloaded = self
+                .mihomo
+                .set_custom_proxies(prev_proxies, block_ipv6)
+                .await
+                .unwrap_or(false);
+            if reloaded || rb_reloaded {
+                self.sync_mihomo_runtime_to_state().await;
+            }
+            return Err(e);
+        }
+
         self.state.clear_caches();
-        let _ = self.sync_wfp_state().await;
+        if reloaded {
+            self.sync_mihomo_runtime_to_state().await;
+        }
         Ok(())
     }
 
@@ -908,49 +954,81 @@ impl AntlaneEngine {
             return Err(anyhow!("内置 mihomo 代理通道不可删除，可在设置中停用"));
         }
         self.ensure_config_writable()?;
-        {
-            let mut cfg = self.state.config.write().unwrap();
-            if let Some(rule) = cfg
-                .rules
-                .iter()
-                .find(|r| matches!(r.action, RuleAction::Proxy { proxy_id: pid } if pid == proxy_id))
-            {
+        let _rule_guard = self.rule_mutation_lock.lock().await;
+        let target_name = custom_proxy_mihomo_name(proxy_id);
+        let (prev_proxies, next_proxies, prev_default, next_default, block_ipv6) = {
+            let cfg = self.state.config.read().unwrap();
+            if let Some(rule) = cfg.rules.iter().find(|r| {
+                r.mihomo_target.as_deref() == Some(target_name.as_str())
+                    || matches!(r.action, RuleAction::Proxy { proxy_id: pid } if pid == proxy_id)
+            }) {
                 return Err(anyhow!(
                     "无法删除该代理：规则「{}」正在引用它，请先修改或删除对应规则",
                     rule.name
                 ));
             }
-            cfg.proxies.retain(|p| p.id != proxy_id);
-            if cfg.default_proxy_id == Some(proxy_id) {
-                cfg.default_proxy_id = cfg.proxies.first().map(|p| p.id);
+            let prev = cfg.proxies.clone();
+            let mut next = prev.clone();
+            next.retain(|p| p.id != proxy_id);
+            let prev_def = cfg.default_proxy_id;
+            let next_def = if prev_def == Some(proxy_id) {
+                None
+            } else {
+                prev_def
+            };
+            (prev, next, prev_def, next_def, cfg.block_ipv6_on_proxy)
+        };
+
+        let reloaded = self
+            .mihomo
+            .set_custom_proxies(next_proxies.clone(), block_ipv6)
+            .await?;
+
+        let save_res = {
+            let mut cfg = self.state.config.write().unwrap();
+            cfg.proxies = next_proxies;
+            cfg.default_proxy_id = next_default;
+            if let Err(e) = save_config(&self.config_path, &cfg) {
+                cfg.proxies = prev_proxies.clone();
+                cfg.default_proxy_id = prev_default;
+                Err(e)
+            } else {
+                Ok(())
             }
-            save_config(&self.config_path, &cfg)?;
+        };
+        if let Err(e) = save_res {
+            let rb_reloaded = self
+                .mihomo
+                .set_custom_proxies(prev_proxies, block_ipv6)
+                .await
+                .unwrap_or(false);
+            if reloaded || rb_reloaded {
+                self.sync_mihomo_runtime_to_state().await;
+            }
+            return Err(e);
         }
-        self.state.proxy_ips.write().unwrap().remove(&proxy_id);
-        self.state.health.write().unwrap().remove(&proxy_id);
+
         self.state.clear_caches();
-        let _ = self.sync_wfp_state().await;
+        if reloaded {
+            self.sync_mihomo_runtime_to_state().await;
+        }
         Ok(())
     }
 
     pub async fn test_proxy(&self, proxy: &ProxyServerConfig) -> Result<ProxyHealthStatus> {
-        let mut resolved = proxy.clone();
-        resolved.host = resolved.host.trim().to_string();
-        resolved.name = resolved.name.trim().to_string();
-        if resolved.host.is_empty() {
-            return Err(anyhow!("代理服务器地址不能为空"));
-        }
-        if resolved.port == 0 {
-            return Err(anyhow!("代理端口必须在 1..=65535 之间"));
-        }
-        resolved.probe_target = if resolved.protocol == ProxyProtocol::Http {
-            crate::proxy_client::normalize_and_validate_probe_target(resolved.probe_target.as_deref())?
-        } else {
-            None
-        };
+        let mut resolved = normalize_and_validate_custom_proxy(proxy.clone())?;
+        let relay_port = self
+            .interceptor
+            .lock()
+            .await
+            .as_ref()
+            .map(|i| i.relay_port())
+            .unwrap_or(19081);
+        self.validate_custom_proxy_loopback_conflict(&resolved.host, resolved.port, relay_port)?;
         {
             let cfg = self.state.config.read().unwrap();
             resolve_masked_password(&mut resolved, &cfg.proxies)?;
+            validate_custom_proxy_fields(&resolved)?;
         }
         Ok(probe_proxy(&resolved).await)
     }
@@ -975,43 +1053,61 @@ impl AntlaneEngine {
             };
         }
 
-        let uses_builtin_mihomo = matches!(
-            rule.action,
-            RuleAction::Proxy { proxy_id } if proxy_id == BUILTIN_MIHOMO_PROXY_ID
-        );
-        if uses_builtin_mihomo {
-            rule.mihomo_target = rule
-                .mihomo_target
-                .take()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
-            if let Some(ref target) = rule.mihomo_target {
-                if !is_valid_rule_target_input(target) {
-                    return Err(anyhow!("所选 mihomo 策略组或节点名称包含非法字符"));
-                }
-            }
-        } else {
-            rule.mihomo_target = None;
-        }
-
-        let activates_binding = rule.enabled && uses_builtin_mihomo && rule.mihomo_target.is_some();
-        let (next_rules_preview, block_ipv6) = {
+        let (prev_rules, next_rules_preview, prev_bindings, block_ipv6) = {
             let cfg = self.state.config.read().unwrap();
-            if let RuleAction::Proxy { proxy_id } = rule.action {
-                if proxy_id != BUILTIN_MIHOMO_PROXY_ID
-                    && !cfg.proxies.iter().any(|p| p.id == proxy_id)
-                {
-                    return Err(anyhow!("所选上游代理不存在，请先添加并保存代理服务器"));
+            match rule.action {
+                RuleAction::Proxy { proxy_id } => {
+                    if proxy_id != BUILTIN_MIHOMO_PROXY_ID {
+                        if !cfg.proxies.iter().any(|p| p.id == proxy_id) {
+                            return Err(anyhow!("所选独立代理服务器不存在，请先添加并保存"));
+                        }
+                        rule.action = RuleAction::Proxy {
+                            proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                        };
+                        rule.mihomo_target = Some(custom_proxy_mihomo_name(proxy_id));
+                    } else {
+                        rule.mihomo_target = rule
+                            .mihomo_target
+                            .take()
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty());
+                        if let Some(ref target) = rule.mihomo_target {
+                            if !is_valid_rule_target_input(target) {
+                                return Err(anyhow!("所选 mihomo 策略组或节点名称包含非法字符"));
+                            }
+                            if target
+                                .to_ascii_lowercase()
+                                .starts_with(CUSTOM_PROXY_MIHOMO_PREFIX)
+                            {
+                                let Some(custom_id) = parse_custom_proxy_mihomo_name(target) else {
+                                    return Err(anyhow!("所选独立代理服务器不存在，请先添加并保存"));
+                                };
+                                if !cfg.proxies.iter().any(|p| p.id == custom_id) {
+                                    return Err(anyhow!("所选独立代理服务器不存在，请先添加并保存"));
+                                }
+                            }
+                        }
+                    }
+                }
+                RuleAction::Direct | RuleAction::Block => {
+                    rule.mihomo_target = None;
                 }
             }
-            let mut preview = cfg.rules.clone();
+            let prev = cfg.rules.clone();
+            let prev_bindings = extract_mihomo_rule_bindings(&prev);
+            let mut preview = prev.clone();
             if let Some(existing) = preview.iter_mut().find(|r| r.id == rule.id) {
                 *existing = rule.clone();
             } else {
                 preview.push(rule.clone());
             }
-            (preview, cfg.block_ipv6_on_proxy)
+            (prev, preview, prev_bindings, cfg.block_ipv6_on_proxy)
         };
+        let uses_builtin_mihomo = matches!(
+            rule.action,
+            RuleAction::Proxy { proxy_id } if proxy_id == BUILTIN_MIHOMO_PROXY_ID
+        );
+        let activates_binding = rule.enabled && uses_builtin_mihomo && rule.mihomo_target.is_some();
         let next_bindings = extract_mihomo_rule_bindings(&next_rules_preview);
 
         // Create dedicated IN-NAME listener inside mihomo and publish port map BEFORE routing traffic to it
@@ -1024,15 +1120,38 @@ impl AntlaneEngine {
             *self.state.mihomo_target_ports.write().unwrap() = self.mihomo.runtime_target_ports();
         }
 
-        let rules_snapshot = {
+        let save_res = {
             let mut cfg = self.state.config.write().unwrap();
             if let Some(existing) = cfg.rules.iter_mut().find(|r| r.id == rule.id) {
                 *existing = rule;
             } else {
                 cfg.rules.push(rule);
             }
-            save_config(&self.config_path, &cfg)?;
-            cfg.rules.clone()
+            if let Err(e) = save_config(&self.config_path, &cfg) {
+                cfg.rules = prev_rules;
+                Err(e)
+            } else {
+                Ok(cfg.rules.clone())
+            }
+        };
+        let rules_snapshot = match save_res {
+            Ok(snapshot) => snapshot,
+            Err(e) => {
+                if activates_binding {
+                    let rb_reloaded = self
+                        .mihomo
+                        .set_rule_bindings(prev_bindings, block_ipv6)
+                        .await
+                        .unwrap_or(false);
+                    if pre_reloaded || rb_reloaded {
+                        self.sync_mihomo_runtime_to_state().await;
+                    } else {
+                        *self.state.mihomo_target_ports.write().unwrap() =
+                            self.mihomo.runtime_target_ports();
+                    }
+                }
+                return Err(e);
+            }
         };
 
         self.state.process_tree.update_rules(&rules_snapshot);
@@ -1165,6 +1284,21 @@ impl AntlaneEngine {
         config: MihomoConfig,
         caller_elevated: bool,
     ) -> Result<()> {
+        if config.mixed_port_enabled && config.mixed_port > 0 {
+            let relay_port = self
+                .interceptor
+                .lock()
+                .await
+                .as_ref()
+                .map(|i| i.relay_port())
+                .unwrap_or(19081);
+            if config.mixed_port == relay_port {
+                return Err(anyhow!(
+                    "Mixed 端口 {} 与 Antlane 内部中继端口冲突，请更换端口",
+                    config.mixed_port
+                ));
+            }
+        }
         let prev_cfg = self.mihomo.config();
         let dns_transitioned = prev_cfg.enabled != config.enabled
             || prev_cfg.dns.scope != config.dns.scope
@@ -1231,40 +1365,11 @@ impl AntlaneEngine {
     }
 
     fn resolve_subscription_proxy_url(&self) -> Option<String> {
-        if let Some(p) = self.mihomo.runtime_proxy() {
-            if let (Some(u), Some(pass)) = (p.username.as_deref(), p.password.as_deref()) {
-                return Some(format!("socks5h://{u}:{pass}@{}:{}", p.host, p.port));
-            }
-            return Some(format!("socks5h://{}:{}", p.host, p.port));
-        }
-        let cfg = self.state.config.read().unwrap();
-        let health = self.state.health.read().unwrap();
-        let healthy_proxy = cfg.proxies.iter().find(|p| {
-            health
-                .get(&p.id)
-                .map(|h| h.healthy)
-                .unwrap_or(false)
-        })?;
-        let scheme = match healthy_proxy.protocol {
-            ProxyProtocol::Socks5 => "socks5h",
-            ProxyProtocol::Http => "http",
-        };
-        if let (Some(u), Some(pass)) = (
-            healthy_proxy.username.as_deref().filter(|s| !s.is_empty()),
-            healthy_proxy.password.as_deref().filter(|s| !s.is_empty()),
-        ) {
-            Some(format!(
-                "{scheme}://{}:{}@{}:{}",
-                crate::mihomo::percent_encode_component(u),
-                crate::mihomo::percent_encode_component(pass),
-                healthy_proxy.host,
-                healthy_proxy.port
-            ))
+        let p = self.mihomo.runtime_proxy()?;
+        if let (Some(u), Some(pass)) = (p.username.as_deref(), p.password.as_deref()) {
+            Some(format!("socks5h://{u}:{pass}@{}:{}", p.host, p.port))
         } else {
-            Some(format!(
-                "{scheme}://{}:{}",
-                healthy_proxy.host, healthy_proxy.port
-            ))
+            Some(format!("socks5h://{}:{}", p.host, p.port))
         }
     }
 
@@ -1652,30 +1757,110 @@ fn resolve_masked_password(
     Ok(())
 }
 
-async fn resolve_all_proxy_ips(proxies: &[ProxyServerConfig]) -> HashMap<Uuid, Vec<IpAddr>> {
-    let mut map = HashMap::new();
-    for proxy in proxies {
-        let mut ips = Vec::new();
-        if let Ok(ip) = proxy.host.parse::<IpAddr>() {
-            ips.push(ip);
-        } else if proxy.host.eq_ignore_ascii_case("localhost") {
-            ips.push(IpAddr::V4(Ipv4Addr::LOCALHOST));
-            ips.push(IpAddr::V6(Ipv6Addr::LOCALHOST));
-        } else if let Ok(Ok(addrs)) = tokio::time::timeout(
-            Duration::from_secs(2),
-            tokio::net::lookup_host((proxy.host.as_str(), proxy.port)),
-        )
-        .await
-        {
-            for addr in addrs {
-                if !ips.contains(&addr.ip()) {
-                    ips.push(addr.ip());
+fn validate_custom_proxy_fields(proxy: &ProxyServerConfig) -> Result<()> {
+    if proxy.id == BUILTIN_MIHOMO_PROXY_ID {
+        return Err(anyhow!("内置 mihomo 代理 ID 为系统保留，不可用于独立服务器"));
+    }
+    if proxy.host.chars().any(|c| c.is_control()) {
+        return Err(anyhow!("代理服务器地址不能包含控制字符"));
+    }
+    let host = proxy.host.trim();
+    if host.is_empty() {
+        return Err(anyhow!("代理服务器地址不能为空"));
+    }
+    if host.len() > 255 {
+        return Err(anyhow!("代理服务器地址长度不能超过 255 字符"));
+    }
+    if host.chars().any(|c| c.is_whitespace()) {
+        return Err(anyhow!("代理服务器地址不能包含空白字符"));
+    }
+    if host.contains("://") || host.contains('/') || host.contains('\\') {
+        return Err(anyhow!("代理服务器地址请填写主机名或 IP，不要包含协议或路径"));
+    }
+    let stripped_ipv6 = host.trim_start_matches('[').trim_end_matches(']');
+    let valid_ipv6 = stripped_ipv6.parse::<std::net::Ipv6Addr>().is_ok();
+    if (host.starts_with('[') || host.ends_with(']'))
+        && !(host.starts_with('[') && host.ends_with(']') && valid_ipv6)
+    {
+        return Err(anyhow!("代理服务器 IPv6 地址格式无效"));
+    }
+    if !valid_ipv6 && host.contains(':') {
+        return Err(anyhow!("服务器地址请勿包含端口号，请在端口栏填写"));
+    }
+    if proxy.port == 0 {
+        return Err(anyhow!("代理端口必须在 1..=65535 之间"));
+    }
+    if proxy.name.chars().any(|c| c.is_control()) {
+        return Err(anyhow!("代理服务器名称包含非法控制字符"));
+    }
+    if proxy
+        .username
+        .as_deref()
+        .is_some_and(|u| u.chars().any(|c| c.is_control()))
+    {
+        return Err(anyhow!("代理用户名包含非法控制字符"));
+    }
+    if proxy
+        .password
+        .as_deref()
+        .is_some_and(|p| p.chars().any(|c| c.is_control()))
+    {
+        return Err(anyhow!("代理密码包含非法控制字符"));
+    }
+    let has_user = proxy
+        .username
+        .as_deref()
+        .map(|u| !u.trim().is_empty())
+        .unwrap_or(false);
+    let has_pass = proxy
+        .password
+        .as_deref()
+        .map(|p| !p.is_empty())
+        .unwrap_or(false);
+    if has_pass && !has_user {
+        return Err(anyhow!("填写密码时必须同时填写用户名"));
+    }
+    Ok(())
+}
+
+fn normalize_and_validate_custom_proxy(mut proxy: ProxyServerConfig) -> Result<ProxyServerConfig> {
+    validate_custom_proxy_fields(&proxy)?;
+    proxy.host = proxy.host.trim().to_string();
+    proxy.name = proxy.name.trim().to_string();
+    proxy.username = proxy
+        .username
+        .take()
+        .map(|u| u.trim().to_string())
+        .filter(|u| !u.is_empty());
+    proxy.probe_target = if proxy.protocol == ProxyProtocol::Http {
+        crate::proxy_client::normalize_and_validate_probe_target(proxy.probe_target.as_deref())?
+    } else {
+        None
+    };
+    Ok(proxy)
+}
+
+fn migrate_legacy_external_proxy_rules(cfg: &mut AppConfig) -> (usize, usize) {
+    let mut total_changes = 0usize;
+    let mut enabled_migrated = 0usize;
+    for rule in &mut cfg.rules {
+        if let RuleAction::Proxy { proxy_id } = rule.action {
+            if proxy_id != BUILTIN_MIHOMO_PROXY_ID {
+                rule.action = RuleAction::Proxy {
+                    proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                };
+                rule.mihomo_target = Some(custom_proxy_mihomo_name(proxy_id));
+                total_changes += 1;
+                if rule.enabled {
+                    enabled_migrated += 1;
                 }
             }
         }
-        map.insert(proxy.id, ips);
     }
-    map
+    if cfg.default_proxy_id.take().is_some() {
+        total_changes += 1;
+    }
+    (total_changes, enabled_migrated)
 }
 
 fn is_program_data_path(path: &Path) -> bool {
@@ -2037,7 +2222,6 @@ mod tests {
         let state = Arc::new(SharedInterceptorState {
             config: RwLock::new(cfg),
             health: RwLock::new(initial_health),
-            proxy_ips: RwLock::new(HashMap::new()),
             process_tree,
             nat_table: Arc::new(NatTable::new()),
             socket_pids: dashmap::DashMap::new(),
@@ -2543,5 +2727,193 @@ mod tests {
         assert!(err_commit.is_err());
         assert_eq!(cur_enabled_2, prev_enabled_2);
         assert!(cur_enabled_2);
+    }
+
+    #[test]
+    fn migrate_legacy_external_proxy_rules_rewrites_rules_and_clears_default_proxy() {
+        let ext_id = Uuid::new_v4();
+        let disabled_ext_id = Uuid::new_v4();
+        let mut cfg = AppConfig {
+            default_proxy_id: Some(ext_id),
+            rules: vec![
+                AppRule {
+                    id: Uuid::new_v4(),
+                    name: "LegacyEnabled".into(),
+                    enabled: true,
+                    match_mode: MatchMode::ProcessName,
+                    pattern: "curl.exe".into(),
+                    include_children: true,
+                    kill_switch: true,
+                    action: RuleAction::Proxy { proxy_id: ext_id },
+                    mihomo_target: None,
+                },
+                AppRule {
+                    id: Uuid::new_v4(),
+                    name: "LegacyDisabled".into(),
+                    enabled: false,
+                    match_mode: MatchMode::ProcessName,
+                    pattern: "wget.exe".into(),
+                    include_children: false,
+                    kill_switch: false,
+                    action: RuleAction::Proxy {
+                        proxy_id: disabled_ext_id,
+                    },
+                    mihomo_target: None,
+                },
+                AppRule {
+                    id: Uuid::new_v4(),
+                    name: "AlreadyBuiltin".into(),
+                    enabled: true,
+                    match_mode: MatchMode::ProcessName,
+                    pattern: "node.exe".into(),
+                    include_children: true,
+                    kill_switch: true,
+                    action: RuleAction::Proxy {
+                        proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                    },
+                    mihomo_target: Some("HK-Group".into()),
+                },
+                AppRule {
+                    id: Uuid::new_v4(),
+                    name: "DirectRule".into(),
+                    enabled: true,
+                    match_mode: MatchMode::ProcessName,
+                    pattern: "ping.exe".into(),
+                    include_children: false,
+                    kill_switch: false,
+                    action: RuleAction::Direct,
+                    mihomo_target: None,
+                },
+                AppRule {
+                    id: Uuid::new_v4(),
+                    name: "BlockRule".into(),
+                    enabled: true,
+                    match_mode: MatchMode::ProcessName,
+                    pattern: "telemetry.exe".into(),
+                    include_children: true,
+                    kill_switch: true,
+                    action: RuleAction::Block,
+                    mihomo_target: None,
+                },
+            ],
+            ..AppConfig::default()
+        };
+
+        let (total, enabled_migrated) = migrate_legacy_external_proxy_rules(&mut cfg);
+        assert_eq!(total, 3);
+        assert_eq!(enabled_migrated, 1);
+        assert_eq!(cfg.default_proxy_id, None);
+        assert_eq!(
+            cfg.rules[0].action,
+            RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID
+            }
+        );
+        assert_eq!(
+            cfg.rules[0].mihomo_target,
+            Some(custom_proxy_mihomo_name(ext_id))
+        );
+        assert_eq!(
+            cfg.rules[1].action,
+            RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID
+            }
+        );
+        assert_eq!(
+            cfg.rules[1].mihomo_target,
+            Some(custom_proxy_mihomo_name(disabled_ext_id))
+        );
+        assert_eq!(cfg.rules[2].mihomo_target.as_deref(), Some("HK-Group"));
+        assert_eq!(cfg.rules[3].action, RuleAction::Direct);
+        assert_eq!(cfg.rules[4].action, RuleAction::Block);
+
+        // Idempotent second run
+        assert_eq!(migrate_legacy_external_proxy_rules(&mut cfg), (0, 0));
+    }
+
+    #[test]
+    fn validate_custom_proxy_fields_rejects_malformed_and_reserved_inputs() {
+        let valid_v4 = ProxyServerConfig {
+            id: Uuid::new_v4(),
+            name: "US Residential".into(),
+            protocol: ProxyProtocol::Socks5,
+            host: "198.51.100.10".into(),
+            port: 1080,
+            username: Some("alice".into()),
+            password: Some("pass".into()),
+            udp_enabled: true,
+            probe_target: None,
+        };
+        assert!(validate_custom_proxy_fields(&valid_v4).is_ok());
+
+        let valid_v6 = ProxyServerConfig {
+            host: "[2001:db8::1]".into(),
+            username: None,
+            password: None,
+            ..valid_v4.clone()
+        };
+        assert!(validate_custom_proxy_fields(&valid_v6).is_ok());
+
+        let valid_domain = ProxyServerConfig {
+            host: "proxy.example.com".into(),
+            username: None,
+            password: None,
+            ..valid_v4.clone()
+        };
+        assert!(validate_custom_proxy_fields(&valid_domain).is_ok());
+
+        let reserved_id = ProxyServerConfig {
+            id: BUILTIN_MIHOMO_PROXY_ID,
+            ..valid_v4.clone()
+        };
+        assert!(validate_custom_proxy_fields(&reserved_id).is_err());
+
+        let with_port = ProxyServerConfig {
+            host: "1.2.3.4:1080".into(),
+            ..valid_v4.clone()
+        };
+        assert!(validate_custom_proxy_fields(&with_port).is_err());
+
+        let with_scheme = ProxyServerConfig {
+            host: "socks5://1.2.3.4".into(),
+            ..valid_v4.clone()
+        };
+        assert!(validate_custom_proxy_fields(&with_scheme).is_err());
+
+        let ctrl_host = ProxyServerConfig {
+            host: "1.2.3.4\n".into(),
+            ..valid_v4.clone()
+        };
+        assert!(validate_custom_proxy_fields(&ctrl_host).is_err());
+
+        let pass_without_user = ProxyServerConfig {
+            username: Some("   ".into()),
+            password: Some("secret".into()),
+            ..valid_v4.clone()
+        };
+        assert!(validate_custom_proxy_fields(&pass_without_user).is_err());
+
+        let leading_ctrl_host = ProxyServerConfig {
+            host: "\r\n198.51.100.10".into(),
+            ..valid_v4.clone()
+        };
+        assert!(normalize_and_validate_custom_proxy(leading_ctrl_host).is_err());
+
+        let trailing_ctrl_name = ProxyServerConfig {
+            name: "MyServer\n".into(),
+            ..valid_v4.clone()
+        };
+        assert!(normalize_and_validate_custom_proxy(trailing_ctrl_name).is_err());
+
+        let spaces_trimmed = ProxyServerConfig {
+            host: "  198.51.100.10  ".into(),
+            name: "  MyServer  ".into(),
+            username: Some("  alice  ".into()),
+            ..valid_v4
+        };
+        let normalized = normalize_and_validate_custom_proxy(spaces_trimmed).unwrap();
+        assert_eq!(normalized.host, "198.51.100.10");
+        assert_eq!(normalized.name, "MyServer");
+        assert_eq!(normalized.username.as_deref(), Some("alice"));
     }
 }

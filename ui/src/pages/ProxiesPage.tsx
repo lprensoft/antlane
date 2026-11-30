@@ -1,19 +1,29 @@
 import { useState, type FormEvent } from "react";
 import { api } from "../api";
 import type { TranslationKey } from "../i18n";
-import type {
-  EngineStatus,
-  MihomoConfig,
-  MihomoMode,
-  MihomoProxiesSnapshot,
-  ProxyHealthStatus,
-  ProxyProtocol,
-  ProxyServerConfig,
+import {
+  customProxyMihomoName,
+  type EngineStatus,
+  type MihomoConfig,
+  type MihomoMode,
+  type MihomoProxiesSnapshot,
+  type ProxyHealthStatus,
+  type ProxyProtocol,
+  type ProxyServerConfig,
 } from "../types";
-import { EditIcon, PlusIcon, ServerIcon, TrashIcon } from "../components/Icons";
+import {
+  AlertIcon,
+  EditIcon,
+  InfoIcon,
+  PlusIcon,
+  ServerIcon,
+  TrashIcon,
+  ZapIcon,
+} from "../components/Icons";
 import { MihomoProxiesPanel } from "../components/MihomoProxiesPanel";
 import {
   Badge,
+  Banner,
   Button,
   CustomSelect,
   EmptyState,
@@ -25,6 +35,14 @@ import {
 } from "../components/ui";
 
 export type ProxySubTab = "mihomo" | "external";
+
+function isLoopbackHost(host: string): boolean {
+  const cleaned = host.trim().replace(/^\[|\]$/g, "").toLowerCase();
+  if (!cleaned) return false;
+  if (cleaned === "localhost" || cleaned.endsWith(".localhost")) return true;
+  if (cleaned === "::1") return true;
+  return /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(cleaned);
+}
 
 interface ProxiesPageProps {
   status: EngineStatus | null;
@@ -64,24 +82,29 @@ export function ProxiesPage({
   const [editingProxy, setEditingProxy] = useState(false);
   const [proxyName, setProxyName] = useState(() => t("proxies.defaultName"));
   const [proxyProto, setProxyProto] = useState<ProxyProtocol>("socks5");
-  const [proxyHost, setProxyHost] = useState("127.0.0.1");
-  const [proxyPort, setProxyPort] = useState("7890");
+  const [proxyHost, setProxyHost] = useState("");
+  const [proxyPort, setProxyPort] = useState("1080");
   const [proxyUser, setProxyUser] = useState("");
   const [proxyPass, setProxyPass] = useState("");
   const [proxyUdp, setProxyUdp] = useState(true);
   const [proxyProbeTarget, setProxyProbeTarget] = useState("");
   const [probeResult, setProbeResult] = useState<ProxyHealthStatus | null>(null);
+  const [testingRowIds, setTestingRowIds] = useState<Record<string, boolean>>({});
+  const [rowTestResults, setRowTestResults] = useState<
+    Record<string, { latencyMs?: number | null; error?: string | null }>
+  >({});
 
   const proxies = status?.config.proxies ?? [];
   const proxyEditorOpen = showProxyForm || editingProxy;
+  const mihomoRunning = Boolean(!serviceOffline && status?.mihomo?.running);
 
   const resetProxyForm = () => {
     setProxyId(crypto.randomUUID());
     setEditingProxy(false);
     setProxyName(t("proxies.defaultName"));
     setProxyProto("socks5");
-    setProxyHost("127.0.0.1");
-    setProxyPort("7890");
+    setProxyHost("");
+    setProxyPort("1080");
     setProxyUser("");
     setProxyPass("");
     setProxyUdp(true);
@@ -120,9 +143,17 @@ export function ProxiesPage({
     };
     try {
       await api.saveProxy(proxy);
+      setRowTestResults((prev) => {
+        const next = { ...prev };
+        delete next[proxy.id];
+        return next;
+      });
       resetProxyForm();
       setShowProxyForm(false);
       await onRefreshStatus();
+      if (status?.mihomo?.running) {
+        await onRefreshMihomoProxies(true);
+      }
     } catch (err) {
       onError(String(err));
     }
@@ -174,6 +205,48 @@ export function ProxiesPage({
     }
   };
 
+  const handleTestRowProxy = async (proxy: ProxyServerConfig) => {
+    if (testingRowIds[proxy.id]) return;
+    onError(null);
+    setTestingRowIds((prev) => ({ ...prev, [proxy.id]: true }));
+    try {
+      const hasCustomHttpProbe =
+        proxy.protocol === "http" && Boolean(proxy.probe_target?.trim());
+      if (mihomoRunning && !hasCustomHttpProbe) {
+        const res = await api.testMihomoProxyDelay(customProxyMihomoName(proxy.id));
+        if (res.delay_ms != null && res.delay_ms >= 0) {
+          setRowTestResults((prev) => ({
+            ...prev,
+            [proxy.id]: { latencyMs: res.delay_ms, error: null },
+          }));
+        } else {
+          setRowTestResults((prev) => ({
+            ...prev,
+            [proxy.id]: {
+              latencyMs: null,
+              error: res.error ?? t("proxies.unreachable"),
+            },
+          }));
+        }
+      } else {
+        const res = await api.testProxy(proxy);
+        setRowTestResults((prev) => ({
+          ...prev,
+          [proxy.id]: res.healthy
+            ? { latencyMs: res.latency_ms ?? 0, error: null }
+            : { latencyMs: null, error: res.last_error ?? t("proxies.unreachable") },
+        }));
+      }
+    } catch (err) {
+      setRowTestResults((prev) => ({
+        ...prev,
+        [proxy.id]: { latencyMs: null, error: String(err) },
+      }));
+    } finally {
+      setTestingRowIds((prev) => ({ ...prev, [proxy.id]: false }));
+    }
+  };
+
   return (
     <>
       <PageHeader
@@ -220,6 +293,7 @@ export function ProxiesPage({
         <MihomoProxiesPanel
           mihomoStatus={status?.mihomo}
           snapshot={mihomoProxiesSnap}
+          customProxies={proxies}
           loading={mihomoProxiesLoading}
           serviceOffline={serviceOffline}
           t={t}
@@ -235,6 +309,26 @@ export function ProxiesPage({
 
       {proxySubTab === "external" && (
         <>
+          {!serviceOffline && status?.mihomo && !status.mihomo.running && (
+            <Banner
+              tone="warn"
+              icon={<AlertIcon />}
+              title={t("proxies.coreStoppedTitle")}
+              description={t("proxies.coreStoppedHint")}
+              actions={
+                !status.mihomo.enabled ? (
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    onClick={() => void onSaveMihomoPatch({ enabled: true })}
+                  >
+                    {t("mihomoProxies.enableCoreBtn")}
+                  </Button>
+                ) : undefined
+              }
+            />
+          )}
+
           {proxyEditorOpen && (
             <form className="form-card" onSubmit={(e) => void handleSaveProxy(e)}>
               <div className="form-card-header">
@@ -286,6 +380,7 @@ export function ProxiesPage({
                   <input
                     className="input mono"
                     type="text"
+                    placeholder="1.2.3.4 / proxy.example.com"
                     value={proxyHost}
                     onChange={(e) => {
                       clearMaskedPasswordOnIdentityChange();
@@ -365,6 +460,10 @@ export function ProxiesPage({
                 </div>
               )}
 
+              {isLoopbackHost(proxyHost) && (
+                <div className="inline-hint warn">{t("proxies.loopbackWarn")}</div>
+              )}
+
               {probeResult && (
                 <div
                   className={`inline-hint ${probeResult.healthy ? "" : "warn"} mono`}
@@ -387,6 +486,11 @@ export function ProxiesPage({
               </div>
             </form>
           )}
+
+          <div className="inline-hint" style={{ marginTop: 0, marginBottom: 12, display: "flex", alignItems: "center", gap: 8 }}>
+            <InfoIcon width={15} height={15} />
+            <span>{t("proxies.customManagedHint")}</span>
+          </div>
 
           <SettingGroup title={t("proxies.listTitle", { count: proxies.length })}>
             {proxies.length === 0 ? (
@@ -411,12 +515,29 @@ export function ProxiesPage({
               />
             ) : (
               proxies.map((p) => {
-                const h = status?.upstream_health[p.id];
+                const mihomoName = customProxyMihomoName(p.id);
+                const rowTest = rowTestResults[p.id];
+                const snapDelay = mihomoRunning
+                  ? (mihomoProxiesSnap?.nodes[mihomoName]?.delay_ms ?? null)
+                  : null;
+                const effectiveLatency =
+                  rowTest?.latencyMs != null && rowTest.latencyMs >= 0
+                    ? rowTest.latencyMs
+                    : snapDelay != null && snapDelay > 0
+                      ? snapDelay
+                      : null;
+                const hasTestError = Boolean(rowTest?.error);
+                const isTestingRow = Boolean(testingRowIds[p.id]);
+                const iconTone = hasTestError
+                  ? "danger"
+                  : effectiveLatency != null || mihomoRunning
+                    ? "accent"
+                    : "neutral";
                 return (
                   <SettingRow
                     key={p.id}
                     icon={<ServerIcon />}
-                    iconTone={h ? (h.healthy ? "accent" : "danger") : "neutral"}
+                    iconTone={iconTone}
                     title={
                       <>
                         <span>{p.name}</span>
@@ -436,21 +557,30 @@ export function ProxiesPage({
                     }
                     control={
                       <>
-                        {h ? (
-                          <span
-                            className={`badge ${h.healthy ? "ok" : "err selectable"}`}
-                          >
-                            {h.healthy
-                              ? t("proxies.online", { ms: h.latency_ms ?? 0 })
-                              : t("proxies.offline", {
-                                  err: h.last_error ?? t("proxies.unreachable"),
-                                })}
+                        {hasTestError ? (
+                          <span className="badge err selectable">
+                            {t("proxies.offline", {
+                              err: rowTest?.error ?? t("proxies.unreachable"),
+                            })}
                           </span>
+                        ) : effectiveLatency != null ? (
+                          <span className="badge ok">
+                            {t("proxies.online", { ms: effectiveLatency })}
+                          </span>
+                        ) : mihomoRunning ? (
+                          <Badge tone="accent">{t("proxies.inCoreBadge")}</Badge>
                         ) : (
-                          <Badge tone="neutral">
-                            {t("proxies.pendingProbe")}
-                          </Badge>
+                          <Badge tone="neutral">{t("proxies.coreStoppedBadge")}</Badge>
                         )}
+                        <Button
+                          size="sm"
+                          iconOnly
+                          disabled={serviceOffline || isTestingRow}
+                          title={t("proxies.rowTestTitle")}
+                          onClick={() => void handleTestRowProxy(p)}
+                        >
+                          <ZapIcon />
+                        </Button>
                         <Button
                           size="sm"
                           iconOnly
@@ -468,11 +598,19 @@ export function ProxiesPage({
                             onError(null);
                             try {
                               await api.deleteProxy(p.id);
+                              setRowTestResults((prev) => {
+                                const next = { ...prev };
+                                delete next[p.id];
+                                return next;
+                              });
                               if (editingProxy && proxyId === p.id) {
                                 resetProxyForm();
                                 setShowProxyForm(false);
                               }
                               await onRefreshStatus();
+                              if (status?.mihomo?.running) {
+                                await onRefreshMihomoProxies(true);
+                              }
                             } catch (err) {
                               onError(String(err));
                             }

@@ -1,12 +1,14 @@
 import { useEffect, useMemo, useState } from "react";
 import { api } from "../api";
 import type { TranslationKey } from "../i18n";
-import type {
-  MihomoConfig,
-  MihomoMode,
-  MihomoProxiesSnapshot,
-  MihomoProxyGroup,
-  MihomoStatus,
+import {
+  customProxyMihomoName,
+  type MihomoConfig,
+  type MihomoMode,
+  type MihomoProxiesSnapshot,
+  type MihomoProxyGroup,
+  type MihomoStatus,
+  type ProxyServerConfig,
 } from "../types";
 import {
   CheckCircleIcon,
@@ -26,6 +28,7 @@ import {
 interface MihomoProxiesPanelProps {
   mihomoStatus?: MihomoStatus;
   snapshot: MihomoProxiesSnapshot | null;
+  customProxies?: ProxyServerConfig[];
   loading: boolean;
   serviceOffline: boolean;
   t: (key: TranslationKey, params?: Record<string, string | number>) => string;
@@ -74,6 +77,7 @@ function delayToneClass(delayMs: number | null | undefined, timedOut?: boolean):
 export function MihomoProxiesPanel({
   mihomoStatus,
   snapshot,
+  customProxies,
   loading,
   serviceOffline,
   t,
@@ -92,6 +96,17 @@ export function MihomoProxiesPanel({
   const [timedOutNodes, setTimedOutNodes] = useState<Record<string, boolean>>({});
   const [switchingKey, setSwitchingKey] = useState<string | null>(null);
 
+  const customProxyByMihomoName = useMemo(() => {
+    const map = new Map<string, ProxyServerConfig>();
+    for (const p of customProxies ?? []) {
+      map.set(customProxyMihomoName(p.id), p);
+    }
+    return map;
+  }, [customProxies]);
+
+  const resolveDisplayNodeName = (memberName: string): string =>
+    customProxyByMihomoName.get(memberName)?.name ?? memberName;
+
   const clearCachedDelays = () => {
     setLocalDelays({});
     setTimedOutNodes({});
@@ -109,9 +124,13 @@ export function MihomoProxiesPanel({
       .filter((g) => {
         if (!q) return true;
         if (g.name.toLowerCase().includes(q)) return true;
-        return g.all.some((n) => n.toLowerCase().includes(q));
+        return g.all.some((n) => {
+          if (n.toLowerCase().includes(q)) return true;
+          const custom = customProxyByMihomoName.get(n);
+          return Boolean(custom && custom.name.toLowerCase().includes(q));
+        });
       });
-  }, [snapshot, search]);
+  }, [snapshot, search, customProxyByMihomoName]);
 
   const resolveDelay = (name: string): number | null => {
     if (Object.prototype.hasOwnProperty.call(localDelays, name)) {
@@ -123,11 +142,17 @@ export function MihomoProxiesPanel({
   const sortMembers = (group: MihomoProxyGroup): string[] => {
     const q = search.trim().toLowerCase();
     const members = q && !group.name.toLowerCase().includes(q)
-      ? group.all.filter((m) => m.toLowerCase().includes(q))
+      ? group.all.filter((m) => {
+          if (m.toLowerCase().includes(q)) return true;
+          const custom = customProxyByMihomoName.get(m);
+          return Boolean(custom && custom.name.toLowerCase().includes(q));
+        })
       : [...group.all];
 
     if (sortMode === "name") {
-      members.sort((a, b) => a.localeCompare(b));
+      members.sort((a, b) =>
+        resolveDisplayNodeName(a).localeCompare(resolveDisplayNodeName(b)),
+      );
     } else if (sortMode === "delay") {
       members.sort((a, b) => {
         const da = resolveDelay(a) ?? Number.MAX_SAFE_INTEGER;
@@ -330,7 +355,7 @@ export function MihomoProxiesPanel({
                     </span>
                     {group.now && (
                       <Badge tone="accent" className="proxy-group-now">
-                        {group.now}
+                        {resolveDisplayNodeName(group.now)}
                       </Badge>
                     )}
                   </div>
@@ -358,6 +383,7 @@ export function MihomoProxiesPanel({
                   <div className="proxy-nodes-grid">
                     {members.map((memberName) => {
                       const info = snapshot?.nodes[memberName];
+                      const displayName = resolveDisplayNodeName(memberName);
                       const isVirtual = isBuiltinVirtualNode(
                         memberName,
                         info?.proxy_type,
@@ -381,8 +407,8 @@ export function MihomoProxiesPanel({
                           }}
                         >
                           <div className="proxy-node-top">
-                            <span className="proxy-node-name" title={memberName}>
-                              {memberName}
+                            <span className="proxy-node-name" title={displayName}>
+                              {displayName}
                             </span>
                             {isSelected && (
                               <span className="proxy-node-check">

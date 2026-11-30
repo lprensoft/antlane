@@ -4,6 +4,24 @@ use uuid::Uuid;
 pub const BUILTIN_MIHOMO_PROXY_ID: Uuid =
     Uuid::from_u128(0x0000_0000_0000_4000_8000_6d69_686f_6d6f);
 
+pub const CUSTOM_PROXY_MIHOMO_PREFIX: &str = "antlane-custom-";
+
+/// Deterministic outbound proxy node name injected into built-in mihomo's `runtime.yaml`
+/// for a user-managed dedicated SOCKS5/HTTP server.
+pub fn custom_proxy_mihomo_name(proxy_id: Uuid) -> String {
+    format!("{CUSTOM_PROXY_MIHOMO_PREFIX}{}", proxy_id.simple())
+}
+
+/// Parses an injected dedicated server node name (`antlane-custom-<32-hex>`) back into its UUID.
+pub fn parse_custom_proxy_mihomo_name(name: &str) -> Option<Uuid> {
+    let trimmed = name.trim();
+    let hex = trimmed.strip_prefix(CUSTOM_PROXY_MIHOMO_PREFIX)?;
+    if hex.len() != 32 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Uuid::parse_str(hex).ok()
+}
+
 /// Deterministic internal SOCKS5 username identifying traffic matched to a specific `AppRule`
 /// so built-in mihomo can route that application via `IN-USER,<username>,<target>`.
 pub fn mihomo_rule_username(rule_id: Uuid) -> String {
@@ -381,5 +399,23 @@ mod tests {
             let parsed: MihomoConfig = serde_json::from_str(&json).unwrap();
             assert_eq!(parsed.log_level, level);
         }
+    }
+
+    #[test]
+    fn custom_proxy_mihomo_name_round_trips_and_rejects_invalid_inputs() {
+        let id = Uuid::new_v4();
+        let encoded = custom_proxy_mihomo_name(id);
+        assert!(encoded.starts_with(CUSTOM_PROXY_MIHOMO_PREFIX));
+        assert_eq!(parse_custom_proxy_mihomo_name(&encoded), Some(id));
+        assert_eq!(parse_custom_proxy_mihomo_name(&format!("  {encoded}  ")), Some(id));
+
+        assert_eq!(parse_custom_proxy_mihomo_name(""), None);
+        assert_eq!(parse_custom_proxy_mihomo_name("antlane-custom-"), None);
+        assert_eq!(parse_custom_proxy_mihomo_name("antlane-custom-nothex"), None);
+        assert_eq!(
+            parse_custom_proxy_mihomo_name(&format!("antlane-custom-{id}")),
+            None
+        );
+        assert_eq!(parse_custom_proxy_mihomo_name("ProxyGroup"), None);
     }
 }

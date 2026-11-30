@@ -10,11 +10,13 @@ use crate::windivert_ffi::{
     WINDIVERT_PARAM_QUEUE_LENGTH, WINDIVERT_PARAM_QUEUE_SIZE, WINDIVERT_PARAM_QUEUE_TIME,
 };
 use antlane_common::{
-    AppConfig, ConnectionEvent, DnsEnhancedMode, DnsProxyScope, MatchMode, ProxyHealthStatus,
-    ProxyProtocol, ProxyServerConfig, RuleAction, BUILTIN_MIHOMO_PROXY_ID,
+    parse_custom_proxy_mihomo_name, AppConfig, ConnectionEvent, DnsEnhancedMode, DnsProxyScope,
+    MatchMode, ProxyHealthStatus, ProxyProtocol, ProxyServerConfig, RuleAction,
+    BUILTIN_MIHOMO_PROXY_ID,
 };
 use anyhow::{anyhow, Result};
 use dashmap::{mapref::entry::Entry, DashMap};
+use sha2::{Digest, Sha256};
 use std::ffi::c_void;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
@@ -124,7 +126,6 @@ pub struct PendingDnsUdpQuery {
 pub struct SharedInterceptorState {
     pub config: RwLock<AppConfig>,
     pub health: RwLock<std::collections::HashMap<Uuid, ProxyHealthStatus>>,
-    pub proxy_ips: RwLock<std::collections::HashMap<Uuid, Vec<IpAddr>>>,
     pub process_tree: Arc<ProcessTreeTracker>,
     pub nat_table: Arc<NatTable>,
     pub socket_pids: DashMap<(bool, u8, u16), u32>,
@@ -197,11 +198,11 @@ impl SharedInterceptorState {
         m_pid != 0 && pid == m_pid
     }
 
-    pub fn resolve_proxy(&self, proxy_id: Uuid, cfg: &AppConfig) -> Option<ProxyServerConfig> {
+    pub fn resolve_proxy(&self, proxy_id: Uuid, _cfg: &AppConfig) -> Option<ProxyServerConfig> {
         if proxy_id == BUILTIN_MIHOMO_PROXY_ID {
             return self.mihomo_proxy.read().unwrap().clone();
         }
-        cfg.find_proxy(proxy_id).cloned()
+        None
     }
 
     pub fn resolve_proxy_for_rule(
@@ -209,18 +210,66 @@ impl SharedInterceptorState {
         proxy_id: Uuid,
         mihomo_target: Option<&str>,
         _rule_id: Uuid,
-        cfg: &AppConfig,
+        _cfg: &AppConfig,
     ) -> Option<ProxyServerConfig> {
         if proxy_id == BUILTIN_MIHOMO_PROXY_ID {
             let mut proxy = self.mihomo_proxy.read().unwrap().clone()?;
             if let Some(target) = mihomo_target.map(str::trim).filter(|s| !s.is_empty()) {
                 if let Some(&port) = self.mihomo_target_ports.read().unwrap().get(target) {
                     proxy.port = port;
+                } else if parse_custom_proxy_mihomo_name(target).is_some() {
+                    return None;
                 }
             }
             return Some(proxy);
         }
-        cfg.find_proxy(proxy_id).cloned()
+        None
+    }
+
+    pub fn custom_proxy_fingerprint_for_target(
+        mihomo_target: Option<&str>,
+        cfg: &AppConfig,
+    ) -> Option<u64> {
+        let target = mihomo_target.map(str::trim).filter(|s| !s.is_empty())?;
+        let custom_id = parse_custom_proxy_mihomo_name(target)?;
+        let proxy = cfg.find_proxy(custom_id)?;
+
+        let mut hasher = Sha256::new();
+        let proto_byte = match proxy.protocol {
+            ProxyProtocol::Socks5 => 1u8,
+            ProxyProtocol::Http => 2u8,
+        };
+        hasher.update([proto_byte]);
+
+        let host_norm = proxy.host.trim().to_ascii_lowercase();
+        hasher.update((host_norm.len() as u64).to_le_bytes());
+        hasher.update(host_norm.as_bytes());
+
+        hasher.update(proxy.port.to_le_bytes());
+        hasher.update([u8::from(proxy.udp_enabled)]);
+
+        match proxy.username.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
+            Some(user) => {
+                hasher.update([1u8]);
+                hasher.update((user.len() as u64).to_le_bytes());
+                hasher.update(user.as_bytes());
+            }
+            None => hasher.update([0u8]),
+        }
+
+        match proxy.password.as_deref().filter(|p| !p.is_empty()) {
+            Some(pass) => {
+                hasher.update([1u8]);
+                hasher.update((pass.len() as u64).to_le_bytes());
+                hasher.update(pass.as_bytes());
+            }
+            None => hasher.update([0u8]),
+        }
+
+        let digest = hasher.finalize();
+        let mut first8 = [0u8; 8];
+        first8.copy_from_slice(&digest[..8]);
+        Some(u64::from_le_bytes(first8))
     }
 
     pub fn clear_caches(&self) {
@@ -285,15 +334,7 @@ impl SharedInterceptorState {
         if proxy.host.parse::<Ipv4Addr>().ok() == Some(dst_ip) {
             return true;
         }
-        if proxy.host.eq_ignore_ascii_case("localhost") && dst_ip.is_loopback() {
-            return true;
-        }
-        self.proxy_ips
-            .read()
-            .unwrap()
-            .get(&proxy.id)
-            .map(|ips| ips.contains(&IpAddr::V4(dst_ip)))
-            .unwrap_or(false)
+        proxy.host.eq_ignore_ascii_case("localhost") && dst_ip.is_loopback()
     }
     #[allow(clippy::too_many_arguments)]
     pub fn emit_event(
@@ -788,11 +829,7 @@ fn handle_ipv4_tcp_packet(
         if let Some(dns_port) = dns_state.dns_port {
             let should_proxy_dns = match resolved_opt.as_ref().map(|r| &r.rule.action) {
                 Some(RuleAction::Direct) | Some(RuleAction::Block) => false,
-                Some(RuleAction::Proxy { proxy_id }) => {
-                    !(dns_state.scope == DnsProxyScope::ControlledApps
-                        && dns_state.enhanced_mode == DnsEnhancedMode::FakeIp
-                        && *proxy_id != BUILTIN_MIHOMO_PROXY_ID)
-                }
+                Some(RuleAction::Proxy { .. }) => true,
                 None => dns_state.scope == DnsProxyScope::SystemTransparent,
             };
             if should_proxy_dns {
@@ -844,6 +881,7 @@ fn handle_ipv4_tcp_packet(
                         rule_id,
                         rule_name,
                         mihomo_target,
+                        upstream_fingerprint: None,
                         rule_match_mode,
                         rule_pattern,
                         pid,
@@ -928,6 +966,7 @@ fn handle_ipv4_tcp_packet(
                         rule_id,
                         rule_name,
                         mihomo_target: None,
+                        upstream_fingerprint: None,
                         rule_match_mode,
                         rule_pattern,
                         pid,
@@ -975,7 +1014,12 @@ fn handle_ipv4_tcp_packet(
             }
             RuleAction::Block | RuleAction::Proxy { .. } => {
                 if let RuleAction::Proxy { proxy_id } = resolved.rule.action {
-                    if let Some(proxy) = state.resolve_proxy(proxy_id, &cfg) {
+                    if let Some(proxy) = state.resolve_proxy_for_rule(
+                        proxy_id,
+                        resolved.rule.mihomo_target.as_deref(),
+                        resolved.rule.id,
+                        &cfg,
+                    ) {
                         if state.is_proxy_endpoint(&proxy, dst_ip, dst_port) {
                             state.tcp_bypass.insert(bypass_key, Instant::now());
                             return false;
@@ -1041,7 +1085,12 @@ fn handle_ipv4_tcp_packet(
             true
         }
         RuleAction::Proxy { proxy_id } => {
-            let Some(proxy) = state.resolve_proxy(*proxy_id, &cfg) else {
+            let Some(proxy) = state.resolve_proxy_for_rule(
+                *proxy_id,
+                resolved.rule.mihomo_target.as_deref(),
+                resolved.rule.id,
+                &cfg,
+            ) else {
                 state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
                 state.emit_event(
                     pid,
@@ -1091,6 +1140,10 @@ fn handle_ipv4_tcp_packet(
                 return false;
             }
 
+            let upstream_fingerprint = SharedInterceptorState::custom_proxy_fingerprint_for_target(
+                resolved.rule.mihomo_target.as_deref(),
+                &cfg,
+            );
             let flow_id = state.next_flow_id.fetch_add(1, Ordering::Relaxed) + 1;
             let orig_net = *addr.network();
 
@@ -1109,6 +1162,7 @@ fn handle_ipv4_tcp_packet(
                     rule_id: resolved.rule.id,
                     rule_name: resolved.rule.name,
                     mihomo_target: resolved.rule.mihomo_target.clone(),
+                    upstream_fingerprint,
                     rule_match_mode: resolved.rule.match_mode,
                     rule_pattern: AppConfig::normalize_pattern(
                         resolved.rule.match_mode,
@@ -1365,6 +1419,18 @@ fn emit_ipv6_block_event_rate_limited(
     }
 }
 
+fn custom_target_disallows_udp(mihomo_target: Option<&str>, cfg: &AppConfig) -> bool {
+    let Some(target) = mihomo_target else {
+        return false;
+    };
+    let Some(custom_id) = parse_custom_proxy_mihomo_name(target) else {
+        return false;
+    };
+    cfg.find_proxy(custom_id)
+        .map(|p| p.protocol == ProxyProtocol::Http || !p.udp_enabled)
+        .unwrap_or(false)
+}
+
 fn should_block_ipv6_dns_53(dns_state: &RuntimeDnsState, action: Option<&RuleAction>) -> bool {
     if dns_state.scope == DnsProxyScope::Off
         || !dns_state.mihomo_healthy
@@ -1374,24 +1440,9 @@ fn should_block_ipv6_dns_53(dns_state: &RuntimeDnsState, action: Option<&RuleAct
     }
     match action {
         Some(RuleAction::Direct) | Some(RuleAction::Block) => false,
-        Some(RuleAction::Proxy { proxy_id }) => !(dns_state.scope == DnsProxyScope::ControlledApps
-            && dns_state.enhanced_mode == DnsEnhancedMode::FakeIp
-            && *proxy_id != BUILTIN_MIHOMO_PROXY_ID),
+        Some(RuleAction::Proxy { .. }) => true,
         None => dns_state.scope == DnsProxyScope::SystemTransparent,
     }
-}
-
-fn should_reject_fake_ip_external_tcp(
-    dns_state: &RuntimeDnsState,
-    sniffed_domain: Option<&str>,
-    orig_dst_ip: Ipv4Addr,
-    proxy_id: Uuid,
-) -> bool {
-    dns_state.scope != DnsProxyScope::Off
-        && dns_state.enhanced_mode == DnsEnhancedMode::FakeIp
-        && sniffed_domain.is_none()
-        && is_fake_ip_v4(orig_dst_ip)
-        && proxy_id != BUILTIN_MIHOMO_PROXY_ID
 }
 
 fn handle_outbound_ipv6_packet(
@@ -1812,7 +1863,10 @@ fn handle_outbound_ipv4_udp(
                 }
                 return true;
             }
-            if proxy.protocol == ProxyProtocol::Http || !proxy.udp_enabled {
+            if proxy.protocol == ProxyProtocol::Http
+                || !proxy.udp_enabled
+                || custom_target_disallows_udp(policy.mihomo_target.as_deref(), &cfg)
+            {
                 state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
                 if !policy.event_logged {
                     if let Some(mut entry) = state.udp_policies.get_mut(&src_port) {
@@ -2002,14 +2056,7 @@ fn try_handle_ipv4_udp_dns(
             }
             return Some(true);
         }
-        Some(RuleAction::Proxy { proxy_id }) => {
-            if dns_state.scope == DnsProxyScope::ControlledApps
-                && dns_state.enhanced_mode == DnsEnhancedMode::FakeIp
-                && *proxy_id != BUILTIN_MIHOMO_PROXY_ID
-            {
-                return None;
-            }
-        }
+        Some(RuleAction::Proxy { .. }) => {}
         None => {
             if dns_state.scope != DnsProxyScope::SystemTransparent {
                 return Some(false);
@@ -2655,34 +2702,6 @@ async fn handle_relayed_tcp(
         }
     }
 
-    let fake_ip_rejected = {
-        let dns_state = state.dns_state.read().unwrap();
-        should_reject_fake_ip_external_tcp(
-            &dns_state,
-            sniffed_domain.as_deref(),
-            orig_dst_ip,
-            flow.proxy_id,
-        )
-    };
-    if fake_ip_rejected {
-        let err_msg =
-            "Fake-IP (198.18.x.x) requires Built-in Core or Redir-Host mode for non-TLS traffic";
-        state.emit_event(
-            flow.pid,
-            flow.process_name.clone(),
-            flow.process_path.clone(),
-            flow.root_process_name.clone(),
-            "TCP",
-            orig_dst_ip.to_string(),
-            flow.orig_dst_port,
-            None,
-            "PROXY_ERROR",
-            Some(flow.rule_name.clone()),
-            Some(err_msg.to_string()),
-        );
-        return Err(anyhow!(err_msg));
-    }
-
     let target = match &sniffed_domain {
         Some(domain) => TargetAddr::Domain(domain.clone(), flow.orig_dst_port),
         None => TargetAddr::Ip(IpAddr::V4(orig_dst_ip), flow.orig_dst_port),
@@ -2747,20 +2766,31 @@ async fn handle_relayed_tcp(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn is_proxy_rule_flow_active(
     cfg: &AppConfig,
     state: &SharedInterceptorState,
     action: &RuleAction,
     kill_switch: bool,
     expected_proxy_id: Uuid,
+    expected_rule_id: Uuid,
     rule_mihomo_target: Option<&str>,
     expected_mihomo_target: Option<&str>,
+    expected_upstream_fingerprint: Option<u64>,
 ) -> bool {
     match action {
         RuleAction::Proxy { proxy_id }
             if *proxy_id == expected_proxy_id && rule_mihomo_target == expected_mihomo_target =>
         {
-            if state.resolve_proxy(*proxy_id, cfg).is_none() {
+            if state
+                .resolve_proxy_for_rule(*proxy_id, rule_mihomo_target, expected_rule_id, cfg)
+                .is_none()
+            {
+                return false;
+            }
+            if SharedInterceptorState::custom_proxy_fingerprint_for_target(rule_mihomo_target, cfg)
+                != expected_upstream_fingerprint
+            {
                 return false;
             }
             let healthy = state
@@ -2821,8 +2851,10 @@ fn is_tcp_flow_still_authorized(state: &SharedInterceptorState, flow: &NatFlowEn
             &resolved.rule.action,
             resolved.rule.kill_switch,
             flow.proxy_id,
+            flow.rule_id,
             resolved.rule.mihomo_target.as_deref(),
             flow.mihomo_target.as_deref(),
+            flow.upstream_fingerprint,
         );
     }
 
@@ -2845,8 +2877,10 @@ fn is_tcp_flow_still_authorized(state: &SharedInterceptorState, flow: &NatFlowEn
         &rule.action,
         rule.kill_switch,
         flow.proxy_id,
+        flow.rule_id,
         rule.mihomo_target.as_deref(),
         flow.mihomo_target.as_deref(),
+        flow.upstream_fingerprint,
     )
 }
 
@@ -2992,7 +3026,7 @@ mod tests {
     }
 
     #[test]
-    fn ipv6_dns_53_and_fake_ip_tcp_gating_respect_mode() {
+    fn ipv6_dns_53_gating_respects_mode_uniformly_for_proxy_rules() {
         let controlled_redir = RuntimeDnsState {
             scope: DnsProxyScope::ControlledApps,
             enhanced_mode: DnsEnhancedMode::RedirHost,
@@ -3012,42 +3046,138 @@ mod tests {
             dns_port: None,
             ..controlled_redir.clone()
         };
-        let external_id = Uuid::new_v4();
         let builtin_action = RuleAction::Proxy {
             proxy_id: BUILTIN_MIHOMO_PROXY_ID,
         };
-        let external_action = RuleAction::Proxy {
-            proxy_id: external_id,
+        let other_action = RuleAction::Proxy {
+            proxy_id: Uuid::new_v4(),
         };
 
-        // ControlledApps must block IPv6 DNS 53 for managed built-in apps (and external in RedirHost)
         assert!(should_block_ipv6_dns_53(&controlled_redir, Some(&builtin_action)));
-        assert!(should_block_ipv6_dns_53(&controlled_redir, Some(&external_action)));
+        assert!(should_block_ipv6_dns_53(&controlled_redir, Some(&other_action)));
         assert!(should_block_ipv6_dns_53(&controlled_fakeip, Some(&builtin_action)));
-        assert!(!should_block_ipv6_dns_53(&controlled_fakeip, Some(&external_action)));
+        assert!(should_block_ipv6_dns_53(&controlled_fakeip, Some(&other_action)));
         assert!(!should_block_ipv6_dns_53(&controlled_fakeip, None));
         assert!(!should_block_ipv6_dns_53(&controlled_redir, Some(&RuleAction::Direct)));
         assert!(!should_block_ipv6_dns_53(&no_port_state, Some(&builtin_action)));
+        assert!(!should_block_ipv6_dns_53(&off_state, Some(&builtin_action)));
+    }
 
-        // External TCP to 198.18.0.0/16 without sniffed domain is rejected ONLY when Fake-IP is active
-        assert!(should_reject_fake_ip_external_tcp(
-            &controlled_fakeip,
-            None,
-            Ipv4Addr::new(198, 18, 0, 10),
-            external_id
+    #[test]
+    fn custom_target_disallows_udp_and_resolve_proxy_fail_closed() {
+        use antlane_common::custom_proxy_mihomo_name;
+
+        let http_id = Uuid::new_v4();
+        let socks_tcp_only_id = Uuid::new_v4();
+        let socks_udp_id = Uuid::new_v4();
+
+        let mut cfg = AppConfig::default();
+        cfg.proxies = vec![
+            ProxyServerConfig {
+                id: http_id,
+                name: "HTTP".into(),
+                protocol: ProxyProtocol::Http,
+                host: "10.0.0.1".into(),
+                port: 8080,
+                username: None,
+                password: None,
+                udp_enabled: false,
+                probe_target: None,
+            },
+            ProxyServerConfig {
+                id: socks_tcp_only_id,
+                name: "SOCKS-TCP".into(),
+                protocol: ProxyProtocol::Socks5,
+                host: "10.0.0.2".into(),
+                port: 1080,
+                username: None,
+                password: None,
+                udp_enabled: false,
+                probe_target: None,
+            },
+            ProxyServerConfig {
+                id: socks_udp_id,
+                name: "SOCKS-UDP".into(),
+                protocol: ProxyProtocol::Socks5,
+                host: "10.0.0.3".into(),
+                port: 1081,
+                username: None,
+                password: None,
+                udp_enabled: true,
+                probe_target: None,
+            },
+        ];
+
+        assert!(custom_target_disallows_udp(
+            Some(&custom_proxy_mihomo_name(http_id)),
+            &cfg
         ));
-        assert!(!should_reject_fake_ip_external_tcp(
-            &controlled_redir,
-            None,
-            Ipv4Addr::new(198, 18, 0, 10),
-            external_id
+        assert!(custom_target_disallows_udp(
+            Some(&custom_proxy_mihomo_name(socks_tcp_only_id)),
+            &cfg
         ));
-        assert!(!should_reject_fake_ip_external_tcp(
-            &off_state,
-            None,
-            Ipv4Addr::new(198, 18, 0, 10),
-            external_id
+        assert!(!custom_target_disallows_udp(
+            Some(&custom_proxy_mihomo_name(socks_udp_id)),
+            &cfg
         ));
+        assert!(!custom_target_disallows_udp(Some("ProxyGroup"), &cfg));
+        assert!(!custom_target_disallows_udp(None, &cfg));
+
+        let (policy_tx, _) = tokio::sync::watch::channel(0u64);
+        struct DummySink;
+        impl EventSink for DummySink {
+            fn emit(&self, _event: ConnectionEvent) {}
+        }
+        let state = SharedInterceptorState {
+            config: RwLock::new(cfg.clone()),
+            health: RwLock::new(std::collections::HashMap::new()),
+            process_tree: Arc::new(ProcessTreeTracker::new()),
+            nat_table: Arc::new(NatTable::new()),
+            socket_pids: DashMap::new(),
+            tcp_bypass: DashMap::new(),
+            udp_policies: DashMap::new(),
+            udp_relays: DashMap::new(),
+            policy_tx,
+            counters: InterceptorCounters::default(),
+            event_sink: Arc::new(DummySink),
+            next_event_id: AtomicU64::new(0),
+            next_flow_id: AtomicU64::new(0),
+            self_pid: std::process::id(),
+            mihomo_pid: Arc::new(AtomicU32::new(0)),
+            mihomo_proxy: RwLock::new(Some(cfg.proxies[2].clone())),
+            mihomo_target_ports: RwLock::new(std::collections::HashMap::new()),
+            ipv6_log_last: DashMap::new(),
+            dns_state: RwLock::new(RuntimeDnsState::default()),
+            dns_inflight: DashMap::new(),
+            next_dns_tx_id: AtomicU16::new(1),
+            dns_log_last: DashMap::new(),
+            dns_forward_tx: RwLock::new(None),
+        };
+        assert!(state.resolve_proxy(http_id, &cfg).is_none());
+        assert!(state.resolve_proxy(BUILTIN_MIHOMO_PROXY_ID, &cfg).is_some());
+
+        let custom_target = custom_proxy_mihomo_name(socks_udp_id);
+        let rule_id = Uuid::new_v4();
+        // Missing custom target in mihomo_target_ports must fail closed (None)
+        assert!(state
+            .resolve_proxy_for_rule(BUILTIN_MIHOMO_PROXY_ID, Some(&custom_target), rule_id, &cfg)
+            .is_none());
+        // Subscription target missing from mihomo_target_ports still falls back to default internal port
+        let fallback_sub = state
+            .resolve_proxy_for_rule(BUILTIN_MIHOMO_PROXY_ID, Some("HK-Group"), rule_id, &cfg)
+            .unwrap();
+        assert_eq!(fallback_sub.port, 1081);
+
+        // Once target port is registered, custom target resolves to that dedicated listener port
+        state
+            .mihomo_target_ports
+            .write()
+            .unwrap()
+            .insert(custom_target.clone(), 31005);
+        let resolved_custom = state
+            .resolve_proxy_for_rule(BUILTIN_MIHOMO_PROXY_ID, Some(&custom_target), rule_id, &cfg)
+            .unwrap();
+        assert_eq!(resolved_custom.port, 31005);
     }
 
     #[test]
@@ -3062,16 +3192,16 @@ mod tests {
         let helper = crate::process_tree::test_support::IsolatedTestExe::spawn("tcp_retarget", 3000);
         let live_pid = helper.pid();
 
-        let proxy_id = Uuid::new_v4();
+        let proxy_id = BUILTIN_MIHOMO_PROXY_ID;
         let rule_id = Uuid::new_v4();
         let proxy = ProxyServerConfig {
             id: proxy_id,
-            name: "Local".into(),
+            name: "BuiltIn".into(),
             protocol: ProxyProtocol::Socks5,
             host: "127.0.0.1".into(),
-            port: 7890,
-            username: None,
-            password: None,
+            port: 19080,
+            username: Some("antlane".into()),
+            password: Some("secret".into()),
             udp_enabled: true,
             probe_target: None,
         };
@@ -3087,7 +3217,6 @@ mod tests {
             action: RuleAction::Proxy { proxy_id },
         };
         let mut cfg = AppConfig::default();
-        cfg.proxies.push(proxy);
         cfg.rules.push(rule.clone());
 
         let process_tree = Arc::new(ProcessTreeTracker::new());
@@ -3107,7 +3236,6 @@ mod tests {
         let state = SharedInterceptorState {
             config: RwLock::new(cfg),
             health: RwLock::new(health),
-            proxy_ips: RwLock::new(std::collections::HashMap::new()),
             process_tree,
             nat_table: Arc::new(NatTable::new()),
             socket_pids: DashMap::new(),
@@ -3121,7 +3249,7 @@ mod tests {
             next_flow_id: AtomicU64::new(0),
             self_pid: std::process::id(),
             mihomo_pid: Arc::new(AtomicU32::new(0)),
-            mihomo_proxy: RwLock::new(None),
+            mihomo_proxy: RwLock::new(Some(proxy)),
             mihomo_target_ports: RwLock::new(std::collections::HashMap::new()),
             ipv6_log_last: DashMap::new(),
             dns_state: RwLock::new(RuntimeDnsState::default()),
@@ -3140,6 +3268,7 @@ mod tests {
             rule_id,
             rule_name: rule.name.clone(),
             mihomo_target: None,
+            upstream_fingerprint: None,
             rule_match_mode: rule.match_mode,
             rule_pattern: AppConfig::normalize_pattern(rule.match_mode, &rule.pattern),
             pid: live_pid,
@@ -3170,5 +3299,156 @@ mod tests {
 
         assert!(!is_tcp_flow_still_authorized(&state, &live_flow));
         assert!(!is_tcp_flow_still_authorized(&state, &exited_flow));
+    }
+
+    #[test]
+    fn tcp_flow_authorization_revokes_custom_proxy_on_missing_port_or_upstream_edit() {
+        use antlane_common::{custom_proxy_mihomo_name, AppRule};
+
+        struct DummySink;
+        impl EventSink for DummySink {
+            fn emit(&self, _event: ConnectionEvent) {}
+        }
+
+        let custom_id = Uuid::new_v4();
+        let custom_target = custom_proxy_mihomo_name(custom_id);
+        let rule_id = Uuid::new_v4();
+
+        let builtin_proxy = ProxyServerConfig {
+            id: BUILTIN_MIHOMO_PROXY_ID,
+            name: "BuiltIn".into(),
+            protocol: ProxyProtocol::Socks5,
+            host: "127.0.0.1".into(),
+            port: 19080,
+            username: Some("antlane".into()),
+            password: Some("secret".into()),
+            udp_enabled: true,
+            probe_target: None,
+        };
+        let custom_proxy = ProxyServerConfig {
+            id: custom_id,
+            name: "DedicatedVPS".into(),
+            protocol: ProxyProtocol::Socks5,
+            host: "198.51.100.10".into(),
+            port: 1080,
+            username: Some("alice".into()),
+            password: Some("pw1".into()),
+            udp_enabled: true,
+            probe_target: None,
+        };
+        let rule = AppRule {
+            id: rule_id,
+            name: "CustomRule".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "nonexistent-custom-flow-app.exe".into(),
+            include_children: true,
+            kill_switch: true,
+            mihomo_target: Some(custom_target.clone()),
+            action: RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+        };
+        let mut cfg = AppConfig::default();
+        cfg.proxies.push(custom_proxy);
+        cfg.rules.push(rule.clone());
+
+        let initial_fp =
+            SharedInterceptorState::custom_proxy_fingerprint_for_target(Some(&custom_target), &cfg);
+        assert!(initial_fp.is_some());
+
+        let mut health = std::collections::HashMap::new();
+        health.insert(
+            BUILTIN_MIHOMO_PROXY_ID,
+            ProxyHealthStatus {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                healthy: true,
+                latency_ms: Some(10),
+                last_checked_ms: 100,
+                last_error: None,
+            },
+        );
+        let mut target_ports = std::collections::HashMap::new();
+        target_ports.insert(custom_target.clone(), 31009);
+
+        let (policy_tx, _) = tokio::sync::watch::channel(0u64);
+        let state = SharedInterceptorState {
+            config: RwLock::new(cfg),
+            health: RwLock::new(health),
+            process_tree: Arc::new(ProcessTreeTracker::new()),
+            nat_table: Arc::new(NatTable::new()),
+            socket_pids: DashMap::new(),
+            tcp_bypass: DashMap::new(),
+            udp_policies: DashMap::new(),
+            udp_relays: DashMap::new(),
+            policy_tx,
+            counters: InterceptorCounters::default(),
+            event_sink: Arc::new(DummySink),
+            next_event_id: AtomicU64::new(0),
+            next_flow_id: AtomicU64::new(0),
+            self_pid: std::process::id(),
+            mihomo_pid: Arc::new(AtomicU32::new(0)),
+            mihomo_proxy: RwLock::new(Some(builtin_proxy)),
+            mihomo_target_ports: RwLock::new(target_ports),
+            ipv6_log_last: DashMap::new(),
+            dns_state: RwLock::new(RuntimeDnsState::default()),
+            dns_inflight: DashMap::new(),
+            next_dns_tx_id: AtomicU16::new(1),
+            dns_log_last: DashMap::new(),
+            dns_forward_tx: RwLock::new(None),
+        };
+
+        let flow = NatFlowEntry {
+            flow_id: 7,
+            orig_dst_port: 443,
+            if_idx: 1,
+            sub_if_idx: 0,
+            proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            rule_id,
+            rule_name: rule.name.clone(),
+            mihomo_target: Some(custom_target.clone()),
+            upstream_fingerprint: initial_fp,
+            rule_match_mode: rule.match_mode,
+            rule_pattern: AppConfig::normalize_pattern(rule.match_mode, &rule.pattern),
+            pid: u32::MAX - 2,
+            process_name: "nonexistent-custom-flow-app.exe".into(),
+            process_path: String::new(),
+            root_process_name: None,
+            direct_dns_port: None,
+            is_fake_ip_fallback: false,
+            created_at: Instant::now(),
+            relay_attached: Arc::new(AtomicBool::new(true)),
+        };
+
+        assert!(is_tcp_flow_still_authorized(&state, &flow));
+
+        // Cosmetic display name edit keeps the flow authorized
+        {
+            let mut cfg_guard = state.config.write().unwrap();
+            cfg_guard.proxies[0].name = "RenamedVPS".into();
+        }
+        assert!(is_tcp_flow_still_authorized(&state, &flow));
+
+        // Changing host/port/password/udp_enabled revokes the flow
+        for mutate in [
+            Box::new(|p: &mut ProxyServerConfig| p.host = "198.51.100.11".into())
+                as Box<dyn FnOnce(&mut ProxyServerConfig)>,
+            Box::new(|p: &mut ProxyServerConfig| p.port = 1081),
+            Box::new(|p: &mut ProxyServerConfig| p.password = Some("pw2".into())),
+            Box::new(|p: &mut ProxyServerConfig| p.udp_enabled = false),
+        ] {
+            let prev = state.config.read().unwrap().proxies[0].clone();
+            {
+                let mut cfg_guard = state.config.write().unwrap();
+                mutate(&mut cfg_guard.proxies[0]);
+            }
+            assert!(!is_tcp_flow_still_authorized(&state, &flow));
+            state.config.write().unwrap().proxies[0] = prev;
+            assert!(is_tcp_flow_still_authorized(&state, &flow));
+        }
+
+        // Removing the mihomo_target_ports entry revokes the flow
+        state.mihomo_target_ports.write().unwrap().clear();
+        assert!(!is_tcp_flow_still_authorized(&state, &flow));
     }
 }

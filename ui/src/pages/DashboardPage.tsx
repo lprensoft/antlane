@@ -1,12 +1,14 @@
 import { useEffect, useId, useMemo, useState } from "react";
 import type { TranslationKey } from "../i18n";
-import type {
-  EngineStatus,
-  MihomoConfig,
-  MihomoMode,
-  MihomoProfile,
-  MihomoProxiesSnapshot,
-  MihomoProxyGroup,
+import {
+  parseCustomProxyMihomoName,
+  type EngineStatus,
+  type MihomoConfig,
+  type MihomoMode,
+  type MihomoProfile,
+  type MihomoProxiesSnapshot,
+  type MihomoProxyGroup,
+  type ProxyServerConfig,
 } from "../types";
 import {
   ActivityIcon,
@@ -96,6 +98,7 @@ export function countRealMihomoNodes(snapshot: MihomoProxiesSnapshot | null): nu
 function resolveActiveNodeName(
   snapshot: MihomoProxiesSnapshot | null,
   mode: MihomoMode,
+  customProxies: ProxyServerConfig[] | undefined,
   t: (key: TranslationKey, params?: Record<string, string | number>) => string,
 ): string | null {
   if (mode === "direct") {
@@ -140,7 +143,13 @@ function resolveActiveNodeName(
     current = next;
   }
 
-  return current || null;
+  if (!current) return null;
+  const customId = parseCustomProxyMihomoName(current);
+  if (customId && customProxies) {
+    const found = customProxies.find((p) => p.id.toLowerCase() === customId);
+    if (found) return found.name;
+  }
+  return current;
 }
 
 function formatUptime(
@@ -240,7 +249,7 @@ export function DashboardPage({
   const activeProfileName = mihomo?.active_profile_name ?? null;
   const activeNodeName =
     !serviceOffline && mihomo?.running && activeProfileName
-      ? resolveActiveNodeName(proxiesSnapshot, mihomoMode, t)
+      ? resolveActiveNodeName(proxiesSnapshot, mihomoMode, status?.config.proxies, t)
       : null;
   const activeProfileTitle = activeProfileName
     ? activeNodeName

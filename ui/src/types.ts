@@ -1,5 +1,21 @@
 export const BUILTIN_MIHOMO_PROXY_ID = "00000000-0000-4000-8000-6d69686f6d6f";
 
+export const CUSTOM_PROXY_MIHOMO_PREFIX = "antlane-custom-";
+
+export function customProxyMihomoName(proxyId: string): string {
+  return `${CUSTOM_PROXY_MIHOMO_PREFIX}${proxyId.replace(/-/g, "").toLowerCase()}`;
+}
+
+export function parseCustomProxyMihomoName(name?: string | null): string | null {
+  if (!name) return null;
+  const trimmed = name.trim();
+  if (!trimmed.startsWith(CUSTOM_PROXY_MIHOMO_PREFIX)) return null;
+  const hex = trimmed.slice(CUSTOM_PROXY_MIHOMO_PREFIX.length);
+  if (!/^[0-9a-f]{32}$/i.test(hex)) return null;
+  const lower = hex.toLowerCase();
+  return `${lower.slice(0, 8)}-${lower.slice(8, 12)}-${lower.slice(12, 16)}-${lower.slice(16, 20)}-${lower.slice(20)}`;
+}
+
 export type ProxyProtocol = "socks5" | "http";
 
 export type MihomoMode = "rule" | "global" | "direct";
