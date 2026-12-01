@@ -3322,6 +3322,7 @@ pub struct MihomoManager {
     custom_proxies: RwLock<Vec<ProxyServerConfig>>,
     group_selections: RwLock<LiveProxySelections>,
     last_dns_strategy: RwLock<Option<DnsOutboundStrategy>>,
+    applied_dns_config: RwLock<Option<(MihomoDnsConfig, bool)>>,
     dns_alignment_pending: AtomicBool,
     prefer_per_group_dns_query: AtomicBool,
     has_auto_selector_groups: AtomicBool,
@@ -3448,6 +3449,7 @@ impl MihomoManager {
             custom_proxies: RwLock::new(Vec::new()),
             group_selections: RwLock::new(LiveProxySelections::default()),
             last_dns_strategy: RwLock::new(None),
+            applied_dns_config: RwLock::new(None),
             dns_alignment_pending: AtomicBool::new(false),
             prefer_per_group_dns_query: AtomicBool::new(false),
             has_auto_selector_groups: AtomicBool::new(false),
@@ -3492,6 +3494,35 @@ impl MihomoManager {
 
     pub fn runtime_dns_port(&self) -> Option<u16> {
         *self.published_dns_port.read().unwrap()
+    }
+
+    pub fn applied_dns_state(&self) -> Option<(MihomoDnsConfig, bool)> {
+        self.applied_dns_config.read().unwrap().clone()
+    }
+
+    #[cfg(test)]
+    pub fn applied_dns_config(&self) -> Option<MihomoDnsConfig> {
+        self.applied_dns_config
+            .read()
+            .unwrap()
+            .as_ref()
+            .map(|(dns, _)| dns.clone())
+    }
+
+    fn dns_config_drifted_from_applied(
+        &self,
+        target_dns: &MihomoDnsConfig,
+        block_ipv6_on_proxy: bool,
+    ) -> bool {
+        self.applied_dns_config
+            .read()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|(applied_dns, applied_block_ipv6)| {
+                dns_affects_runtime_yaml(applied_dns, target_dns)
+                    || (target_dns.scope != DnsProxyScope::Off
+                        && *applied_block_ipv6 != block_ipv6_on_proxy)
+            })
     }
 
     pub fn runtime_target_ports(&self) -> HashMap<String, u16> {
@@ -4044,6 +4075,7 @@ impl MihomoManager {
     async fn commit_hot_reloaded_runtime_state(
         &self,
         cfg: &MihomoConfig,
+        block_ipv6_on_proxy: bool,
         socks_port: u16,
         ctrl_port: u16,
         effective_dns_port: Option<u16>,
@@ -4072,6 +4104,7 @@ impl MihomoManager {
         *self.published_ports.write().unwrap() =
             (Some(socks_port), Some(ctrl_port), mixed_effective);
         *self.last_dns_strategy.write().unwrap() = new_dns_strategy.clone();
+        *self.applied_dns_config.write().unwrap() = Some((cfg.dns.clone(), block_ipv6_on_proxy));
         *self.last_error.write().unwrap() = None;
         (target_ports, new_dns_strategy)
     }
@@ -4162,7 +4195,8 @@ impl MihomoManager {
             &custom_proxies,
             &live_selections,
         ));
-        if !dns_port_missing && live_strategy == *current_strategy {
+        let dns_config_drifted = self.dns_config_drifted_from_applied(&cfg.dns, block_ipv6_on_proxy);
+        if !dns_port_missing && !dns_config_drifted && live_strategy == *current_strategy {
             self.dns_alignment_pending.store(false, Ordering::Release);
             return false;
         }
@@ -4195,6 +4229,7 @@ impl MihomoManager {
                 } else {
                     self.commit_hot_reloaded_runtime_state(
                         cfg,
+                        block_ipv6_on_proxy,
                         effective_endpoints.internal_socks_port,
                         effective_endpoints.controller_port,
                         Some(effective_dns_port),
@@ -4410,6 +4445,7 @@ impl MihomoManager {
         self.has_auto_selector_groups
             .store(generated.has_auto_selector_groups, Ordering::Release);
         *self.last_dns_strategy.write().unwrap() = initial_dns_strategy.clone();
+        *self.applied_dns_config.write().unwrap() = Some((cfg.dns.clone(), block_ipv6_on_proxy));
         *self.last_error.write().unwrap() = None;
         *self.consecutive_failures.lock().unwrap() = 0;
         *self.next_restart_at.lock().unwrap() = None;
@@ -4473,6 +4509,7 @@ impl MihomoManager {
             info!("Stopped built-in mihomo sidecar (pid={})", pid);
         }
         *self.last_dns_strategy.write().unwrap() = None;
+        *self.applied_dns_config.write().unwrap() = None;
         self.dns_alignment_pending.store(false, Ordering::Release);
         self.prefer_per_group_dns_query
             .store(false, Ordering::Release);
@@ -4605,6 +4642,7 @@ impl MihomoManager {
         let (target_ports, new_dns_strategy) = self
             .commit_hot_reloaded_runtime_state(
                 &cfg,
+                block_ipv6_on_proxy,
                 socks_port,
                 ctrl_port,
                 effective_dns_port,
@@ -4804,8 +4842,12 @@ impl MihomoManager {
             let dns_port_mismatch = new_cfg.enabled
                 && ((new_cfg.dns.scope != DnsProxyScope::Off)
                     != self.published_dns_port.read().unwrap().is_some());
+            let dns_config_drifted = new_cfg.enabled
+                && self.dns_config_drifted_from_applied(&new_cfg.dns, block_ipv6_on_proxy);
             if interceptor_flags_changed
-                || (!self.dns_alignment_pending.load(Ordering::Acquire) && !dns_port_mismatch)
+                || (!self.dns_alignment_pending.load(Ordering::Acquire)
+                    && !dns_port_mismatch
+                    && !dns_config_drifted)
             {
                 return Ok(());
             }
@@ -11539,6 +11581,182 @@ rules:
         assert!(manager.dns_alignment_pending.load(Ordering::Acquire));
 
         manager.stop().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn watchdog_reloads_when_applied_dns_mode_drifts_despite_same_port_and_strategy() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("runtime")
+            .join("mihomo")
+            .join("x64")
+            .join("mihomo.exe");
+        if !bin.is_file() {
+            println!("SKIP: bundled mihomo.exe not present");
+            return;
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("antlane-mihomo-dns-drift-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let config_path = dir.join("config.json");
+        let manager = MihomoManager::new(&config_path, Arc::new(AtomicU32::new(0)));
+        let geoip_src = bin.parent().unwrap().join("geoip.metadb");
+        if geoip_src.is_file() {
+            let _ = std::fs::copy(&geoip_src, manager.home_dir().join("geoip.metadb"));
+        }
+
+        let profile_yaml = r#"
+proxies:
+  - name: HK-01
+    type: ss
+    server: 1.2.3.4
+    port: 443
+    cipher: aes-128-gcm
+    password: secret
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies:
+      - DIRECT
+      - HK-01
+rules:
+  - MATCH,Proxy
+"#;
+        let profile_id = Uuid::new_v4();
+        let profile_path =
+            crate::mihomo_profiles::profile_file_path(manager.home_dir(), profile_id);
+        std::fs::create_dir_all(profile_path.parent().unwrap()).unwrap();
+        std::fs::write(&profile_path, profile_yaml).unwrap();
+        {
+            let mut profs = manager.profiles.write().unwrap();
+            profs.active_profile_id = Some(profile_id);
+        }
+
+        let reload_hits = Arc::new(AtomicUsize::new(0));
+        let reload_hits_srv = Arc::clone(&reload_hits);
+        let mock = MockControllerServerGuard::spawn(move |mut sock| {
+            let hits_conn = Arc::clone(&reload_hits_srv);
+            tokio::spawn(async move {
+                let mut req_buf = Vec::new();
+                let mut chunk = [0u8; 2048];
+                loop {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            req_buf.extend_from_slice(&chunk[..n]);
+                            if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&req_buf);
+                let first_line = req_str.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+
+                if method == "GET" && path == "/proxies" {
+                    let body = r#"{"proxies":{"Proxy":{"type":"Selector","now":"HK-01","all":["DIRECT","HK-01"]},"HK-01":{"type":"Shadowsocks"}}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                } else if method == "PUT" && path.starts_with("/configs") {
+                    hits_conn.fetch_add(1, Ordering::SeqCst);
+                    let resp =
+                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                } else {
+                    let resp =
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                }
+            });
+        });
+
+        let mut fake_ip_dns = MihomoDnsConfig::default();
+        fake_ip_dns.scope = DnsProxyScope::SystemTransparent;
+        fake_ip_dns.enhanced_mode = antlane_common::DnsEnhancedMode::FakeIp;
+
+        let mut redir_host_dns = fake_ip_dns.clone();
+        redir_host_dns.enhanced_mode = antlane_common::DnsEnhancedMode::RedirHost;
+
+        let mut cfg = manager.config();
+        cfg.mode = MihomoMode::Rule;
+        cfg.dns = redir_host_dns.clone();
+        cfg.active_profile_id = Some(profile_id);
+        *manager.config.write().unwrap() = cfg.clone();
+
+        // Controller still runs Fake-IP on port 19053 with unchanged PinnedProxy("Proxy") strategy
+        *manager.applied_dns_config.write().unwrap() = Some((fake_ip_dns, true));
+        let strategy = Some(DnsOutboundStrategy::PinnedProxy("Proxy".to_string()));
+        *manager.last_dns_strategy.write().unwrap() = strategy.clone();
+        manager.dns_alignment_pending.store(true, Ordering::Release);
+
+        let changed = manager
+            .align_dns_strategy_from_controller_locked(
+                &bin,
+                &cfg,
+                true,
+                RuntimeEndpointParams {
+                    internal_socks_port: 19080,
+                    internal_socks_pass: "pass",
+                    controller_port: mock.port,
+                    controller_secret: "secret",
+                    internal_dns_port: Some(19053),
+                },
+                &HashMap::new(),
+                &strategy,
+                Duration::from_secs(2),
+            )
+            .await;
+
+        assert!(changed);
+        assert_eq!(reload_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(manager.applied_dns_config(), Some(redir_host_dns.clone()));
+        assert_eq!(manager.applied_dns_state(), Some((redir_host_dns.clone(), true)));
+        assert!(!manager.dns_alignment_pending.load(Ordering::Acquire));
+
+        // Now block_ipv6_on_proxy flips true -> false while DNS port, strategy, and MihomoDnsConfig are identical:
+        // watchdog must still reload rather than clearing pending.
+        manager.dns_alignment_pending.store(true, Ordering::Release);
+        let changed_ipv6 = manager
+            .align_dns_strategy_from_controller_locked(
+                &bin,
+                &cfg,
+                false,
+                RuntimeEndpointParams {
+                    internal_socks_port: 19080,
+                    internal_socks_pass: "pass",
+                    controller_port: mock.port,
+                    controller_secret: "secret",
+                    internal_dns_port: Some(19053),
+                },
+                &HashMap::new(),
+                &strategy,
+                Duration::from_secs(2),
+            )
+            .await;
+
+        assert!(changed_ipv6);
+        assert_eq!(reload_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(manager.applied_dns_state(), Some((redir_host_dns, false)));
+        assert!(!manager.dns_alignment_pending.load(Ordering::Acquire));
+
+        drop(mock);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

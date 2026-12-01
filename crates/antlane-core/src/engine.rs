@@ -15,7 +15,7 @@ use antlane_common::{
     custom_proxy_mihomo_name, parse_custom_proxy_mihomo_name, AppConfig, AppRule,
     BackupEnvelopeInfo, BackupImportResult, BackupPreview, BackupUiPrefs, BackupWarning,
     ConnectionEvent, DiagnosticsSnapshot, DnsProxyScope, EngineStatus, GeoAssetInfo, MatchMode,
-    MihomoConfig, MihomoMode, MihomoProfile, MihomoProxiesSnapshot, MihomoRuleItem,
+    MihomoConfig, MihomoDnsConfig, MihomoMode, MihomoProfile, MihomoProxiesSnapshot, MihomoRuleItem,
     ProxyHealthStatus, ProxyProtocol, ProxyServerConfig, RuleAction, RunningProcessInfo,
     WfpFilterRecord, BUILTIN_MIHOMO_PROXY_ID, CUSTOM_PROXY_MIHOMO_PREFIX,
 };
@@ -1327,6 +1327,7 @@ impl AntlaneEngine {
         }
         let prev_cfg = self.mihomo.config();
         let prev_dns_port = self.mihomo.runtime_dns_port();
+        let prev_applied_dns = self.mihomo.applied_dns_state();
         let next_cfg_snapshot = config.clone();
         let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
         if config.custom_binary_path.is_some() && caller_elevated {
@@ -1342,11 +1343,14 @@ impl AntlaneEngine {
             .await;
         self.sync_mihomo_runtime_to_state().await;
         let next_dns_port = self.mihomo.runtime_dns_port();
+        let next_applied_dns = self.mihomo.applied_dns_state();
         let (clear_caches, flush_windows_dns) = should_refresh_dns_caches_after_mihomo_save(
             &prev_cfg,
             &next_cfg_snapshot,
             prev_dns_port,
             next_dns_port,
+            prev_applied_dns.as_ref(),
+            next_applied_dns.as_ref(),
         );
         if res.is_ok() && clear_caches {
             self.state.clear_caches();
@@ -1375,8 +1379,25 @@ impl AntlaneEngine {
 
     pub async fn reload_mihomo(&self) -> Result<()> {
         let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
+        let prev_dns_port = self.mihomo.runtime_dns_port();
+        let prev_applied_dns = self.mihomo.applied_dns_state();
         let res = self.mihomo.reload(block_ipv6).await;
         self.sync_mihomo_runtime_to_state().await;
+        let next_dns_port = self.mihomo.runtime_dns_port();
+        let next_applied_dns = self.mihomo.applied_dns_state();
+        if res.is_ok()
+            && should_refresh_dns_caches_after_runtime_dns_change(
+                prev_dns_port,
+                next_dns_port,
+                prev_applied_dns.as_ref(),
+                next_applied_dns.as_ref(),
+            )
+        {
+            self.state.clear_caches();
+            if let Err(e) = flush_windows_dns_cache() {
+                warn!("Auto DNS cache flush failed after mihomo reload: {}", e);
+            }
+        }
         res
     }
 
@@ -2497,19 +2518,45 @@ fn base64_decode(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+fn should_refresh_dns_caches_after_runtime_dns_change(
+    prev_dns_port: Option<u16>,
+    next_dns_port: Option<u16>,
+    prev_applied_dns: Option<&(MihomoDnsConfig, bool)>,
+    next_applied_dns: Option<&(MihomoDnsConfig, bool)>,
+) -> bool {
+    let dns_port_changed = prev_dns_port != next_dns_port;
+    let applied_dns_yaml_changed = match (prev_applied_dns, next_applied_dns) {
+        (Some((prev_dns, prev_ipv6)), Some((next_dns, next_ipv6))) => {
+            crate::mihomo::dns_affects_runtime_yaml(prev_dns, next_dns)
+                || (next_dns.scope != antlane_common::DnsProxyScope::Off && prev_ipv6 != next_ipv6)
+        }
+        (None, Some((next_dns, _))) => next_dns.scope != antlane_common::DnsProxyScope::Off,
+        (Some((prev_dns, _)), None) => prev_dns.scope != antlane_common::DnsProxyScope::Off,
+        (None, None) => false,
+    };
+    dns_port_changed || applied_dns_yaml_changed
+}
+
 fn should_refresh_dns_caches_after_mihomo_save(
     prev_cfg: &MihomoConfig,
     next_cfg: &MihomoConfig,
     prev_dns_port: Option<u16>,
     next_dns_port: Option<u16>,
+    prev_applied_dns: Option<&(MihomoDnsConfig, bool)>,
+    next_applied_dns: Option<&(MihomoDnsConfig, bool)>,
 ) -> (bool, bool) {
     let dns_yaml_changed = prev_cfg.enabled != next_cfg.enabled
         || crate::mihomo::dns_affects_runtime_yaml(&prev_cfg.dns, &next_cfg.dns);
     let dns_changed = prev_cfg.dns != next_cfg.dns;
-    let dns_port_changed = prev_dns_port != next_dns_port;
+    let runtime_dns_changed = should_refresh_dns_caches_after_runtime_dns_change(
+        prev_dns_port,
+        next_dns_port,
+        prev_applied_dns,
+        next_applied_dns,
+    );
     (
-        dns_yaml_changed || dns_changed || dns_port_changed,
-        dns_yaml_changed || dns_port_changed,
+        dns_yaml_changed || dns_changed || runtime_dns_changed,
+        dns_yaml_changed || runtime_dns_changed,
     )
 }
 
@@ -3579,13 +3626,83 @@ mod tests {
 
         // Manual retry succeeds with identical Off config while retiring active DNS port 19053 -> None
         assert_eq!(
-            should_refresh_dns_caches_after_mihomo_save(&off_cfg, &off_cfg, Some(19053), None),
+            should_refresh_dns_caches_after_mihomo_save(
+                &off_cfg,
+                &off_cfg,
+                Some(19053),
+                None,
+                None,
+                None,
+            ),
             (true, true)
+        );
+
+        // Same-port manual retry switches controller from FakeIp -> RedirHost -> must flush Fake-IP cache
+        let mut fake_ip_dns = MihomoDnsConfig::default();
+        fake_ip_dns.scope = antlane_common::DnsProxyScope::SystemTransparent;
+        fake_ip_dns.enhanced_mode = antlane_common::DnsEnhancedMode::FakeIp;
+
+        let mut redir_host_dns = fake_ip_dns.clone();
+        redir_host_dns.enhanced_mode = antlane_common::DnsEnhancedMode::RedirHost;
+
+        let mut redir_cfg = MihomoConfig::default();
+        redir_cfg.enabled = true;
+        redir_cfg.dns = redir_host_dns.clone();
+
+        let prev_fake_state = (fake_ip_dns, true);
+        let next_redir_state = (redir_host_dns.clone(), true);
+        let next_redir_ipv6_off = (redir_host_dns, false);
+
+        assert_eq!(
+            should_refresh_dns_caches_after_mihomo_save(
+                &redir_cfg,
+                &redir_cfg,
+                Some(19053),
+                Some(19053),
+                Some(&prev_fake_state),
+                Some(&next_redir_state),
+            ),
+            (true, true)
+        );
+
+        // Explicit reload_mihomo recovering FakeIp -> RedirHost or flipping block_ipv6_on_proxy also triggers cache flush
+        assert!(should_refresh_dns_caches_after_runtime_dns_change(
+            Some(19053),
+            Some(19053),
+            Some(&prev_fake_state),
+            Some(&next_redir_state),
+        ));
+        assert!(should_refresh_dns_caches_after_runtime_dns_change(
+            Some(19053),
+            Some(19053),
+            Some(&next_redir_state),
+            Some(&next_redir_ipv6_off),
+        ));
+        assert!(!should_refresh_dns_caches_after_runtime_dns_change(
+            Some(19053),
+            Some(19053),
+            Some(&next_redir_state),
+            Some(&next_redir_state),
+        ));
+
+        // Identical config, port, and applied DNS state -> nothing to flush
+        assert_eq!(
+            should_refresh_dns_caches_after_mihomo_save(
+                &redir_cfg,
+                &redir_cfg,
+                Some(19053),
+                Some(19053),
+                Some(&next_redir_state),
+                Some(&next_redir_state),
+            ),
+            (false, false)
         );
 
         // No config diff and no runtime port change -> nothing to flush
         assert_eq!(
-            should_refresh_dns_caches_after_mihomo_save(&off_cfg, &off_cfg, None, None),
+            should_refresh_dns_caches_after_mihomo_save(
+                &off_cfg, &off_cfg, None, None, None, None
+            ),
             (false, false)
         );
     }
