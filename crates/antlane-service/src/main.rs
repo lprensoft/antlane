@@ -158,40 +158,6 @@ fn try_ipc_emergency_unlock() -> bool {
     })
 }
 
-fn try_ipc_shutdown_daemon() {
-    let Ok(rt) = tokio::runtime::Runtime::new() else {
-        return;
-    };
-    let sent = rt.block_on(async {
-        matches!(
-            tokio::time::timeout(
-                Duration::from_millis(500),
-                send_single_ipc_request(CONTROL_PIPE_NAME, &IpcRequest::Shutdown),
-            )
-            .await,
-            Ok(Ok(_))
-        )
-    });
-    if sent {
-        for _ in 0..10 {
-            std::thread::sleep(Duration::from_millis(200));
-            let alive = rt.block_on(async {
-                matches!(
-                    tokio::time::timeout(
-                        Duration::from_millis(150),
-                        send_single_ipc_request(CONTROL_PIPE_NAME, &IpcRequest::Ping),
-                    )
-                    .await,
-                    Ok(Ok(_))
-                )
-            });
-            if !alive {
-                break;
-            }
-        }
-    }
-}
-
 fn sync_audit_after_unlock(unlock_ok: bool) {
     if unlock_ok {
         if let Err(e) = AntlaneEngine::clear_wfp_audit_manifest(None) {
@@ -465,20 +431,26 @@ fn run_windows_service() -> Result<()> {
     result
 }
 
-fn install_windows_service() -> Result<()> {
-    let exe_path = std::env::current_exe()?;
-    let manager = ServiceManager::local_computer(
-        None::<&str>,
-        ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE,
-    )?;
+fn configure_service_failure_recovery() {
+    // Configure automatic restart on failure using absolute SystemRoot path
+    let sc_path = std::env::var_os("SystemRoot")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"))
+        .join("System32")
+        .join("sc.exe");
+    let _ = std::process::Command::new(sc_path)
+        .args([
+            "failure",
+            SERVICE_NAME,
+            "reset=",
+            "60",
+            "actions=",
+            "restart/1000/restart/2000/restart/5000",
+        ])
+        .output();
+}
 
-    if manager
-        .open_service(SERVICE_NAME, ServiceAccess::QUERY_STATUS)
-        .is_ok()
-    {
-        return start_windows_service();
-    }
-
+fn stop_standalone_daemon_gracefully() {
     // Best-effort graceful stop if a standalone `daemon` is currently holding the pipe / WinDivert
     if let Ok(rt) = tokio::runtime::Runtime::new() {
         let stopped = rt.block_on(async {
@@ -512,6 +484,107 @@ fn install_windows_service() -> Result<()> {
             std::thread::sleep(Duration::from_millis(150));
         }
     }
+}
+
+fn install_windows_service() -> Result<()> {
+    let exe_path = std::env::current_exe()?;
+    let manager = ServiceManager::local_computer(
+        None::<&str>,
+        ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE,
+    )?;
+
+    match manager.open_service(
+        SERVICE_NAME,
+        ServiceAccess::QUERY_STATUS
+            | ServiceAccess::QUERY_CONFIG
+            | ServiceAccess::CHANGE_CONFIG
+            | ServiceAccess::STOP
+            | ServiceAccess::START,
+    ) {
+        Ok(service) => {
+            let clean_exe_path = updater::strip_verbatim_prefix(&exe_path);
+            let cfg = service.query_config()?;
+            let configured_exe = updater::parse_service_binary_exe(&cfg.executable_path);
+            let path_differs = updater::normalize_path_key(&configured_exe)
+                != updater::normalize_path_key(&clean_exe_path);
+            let start_differs = cfg.start_type != ServiceStartType::AutoStart;
+            if path_differs || start_differs {
+                if path_differs {
+                    let st = service.query_status()?;
+                    if matches!(
+                        st.current_state,
+                        ServiceState::Running
+                            | ServiceState::StartPending
+                            | ServiceState::StopPending
+                    ) {
+                        let mut stop_sent = st.current_state == ServiceState::StopPending;
+                        if st.current_state == ServiceState::Running {
+                            match service.stop() {
+                                Ok(_) => stop_sent = true,
+                                Err(e) => {
+                                    warn!("Failed stopping existing AntlaneService before path migration: {e}");
+                                }
+                            }
+                        }
+                        for _ in 0..60 {
+                            if let Ok(cur) = service.query_status() {
+                                match cur.current_state {
+                                    ServiceState::Stopped => break,
+                                    ServiceState::Running if !stop_sent => {
+                                        match service.stop() {
+                                            Ok(_) => stop_sent = true,
+                                            Err(e) => {
+                                                warn!("Failed stopping AntlaneService after StartPending: {e}");
+                                            }
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            std::thread::sleep(Duration::from_millis(250));
+                        }
+                    }
+                    let final_status = service.query_status()?;
+                    if final_status.current_state != ServiceState::Stopped {
+                        return Err(anyhow!(
+                            "Existing AntlaneService did not reach Stopped state before path migration (state={:?})",
+                            final_status.current_state
+                        ));
+                    }
+                    info!(
+                        "Migrating AntlaneService binary path from {} to {}",
+                        configured_exe.display(),
+                        clean_exe_path.display()
+                    );
+                } else {
+                    info!("Restoring AntlaneService start type to AutoStart");
+                }
+                let updated = ServiceInfo {
+                    name: OsString::from(SERVICE_NAME),
+                    display_name: cfg.display_name,
+                    service_type: cfg.service_type,
+                    start_type: ServiceStartType::AutoStart,
+                    error_control: cfg.error_control,
+                    executable_path: clean_exe_path,
+                    launch_arguments: vec![OsString::from("service")],
+                    dependencies: cfg.dependencies,
+                    account_name: None,
+                    account_password: None,
+                };
+                service.change_config(&updated)?;
+                configure_service_failure_recovery();
+            }
+            let status = service.query_status()?;
+            if status.current_state == ServiceState::Stopped {
+                stop_standalone_daemon_gracefully();
+            }
+            return start_windows_service();
+        }
+        Err(windows_service::Error::Winapi(e)) if e.raw_os_error() == Some(1060) => {}
+        Err(e) => return Err(e.into()),
+    }
+
+    stop_standalone_daemon_gracefully();
 
     let service_info = ServiceInfo {
         name: OsString::from(SERVICE_NAME),
@@ -531,24 +604,9 @@ fn install_windows_service() -> Result<()> {
         "Provides kernel-enforced per-app transparent proxy, subprocess inheritance, and persistent Kill Switch for Antlane.",
     );
 
-    // Configure automatic restart on failure using absolute SystemRoot path
-    let sc_path = std::env::var_os("SystemRoot")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"))
-        .join("System32")
-        .join("sc.exe");
-    let _ = std::process::Command::new(sc_path)
-        .args([
-            "failure",
-            SERVICE_NAME,
-            "reset=",
-            "60",
-            "actions=",
-            "restart/1000/restart/2000/restart/5000",
-        ])
-        .output();
+    configure_service_failure_recovery();
 
-    service.start(&[] as &[&str])?;
+    start_windows_service()?;
     println!("Service '{SERVICE_NAME}' installed and started.");
     Ok(())
 }
@@ -642,7 +700,7 @@ fn uninstall_windows_service() -> Result<()> {
     }
 
     // Also stop any standalone elevated daemon that may still hold a dynamic WFP session.
-    try_ipc_shutdown_daemon();
+    stop_standalone_daemon_gracefully();
 
     // Default behavior on uninstall: remove all Antlane & legacy AgentWall persistent WFP rules.
     let unlock_res = WfpManager::unlock_all_persistent();

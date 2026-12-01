@@ -99,7 +99,12 @@ jobs:
 
       - name: Fetch and verify mihomo core & geoip.metadb
         shell: pwsh
-        run: powershell -ExecutionPolicy Bypass -File scripts\fetch-mihomo.ps1
+        run: |
+          if (Test-Path "scripts\fetch-mihomo.ps1") {
+            powershell -ExecutionPolicy Bypass -File scripts\fetch-mihomo.ps1
+          } else {
+            Write-Host "Legacy tag checkout detected (no scripts/fetch-mihomo.ps1); skipping mihomo download."
+          }
 
       - name: Install and build frontend UI
         shell: pwsh
@@ -115,49 +120,91 @@ jobs:
         shell: pwsh
         run: cargo build --workspace --release
 
-      - name: Package portable Windows x64 archive & SHA-256 checksums
+      - name: Ensure NSIS is installed
         shell: pwsh
         run: |
-          $tag = "${{ steps.meta.outputs.tag }}"
-          $bundleName = "Antlane-$tag-windows-x64"
-          $stageDir = Join-Path "dist" $bundleName
-          $zipPath = Join-Path "dist" "$bundleName.zip"
-          $sumsPath = Join-Path "dist" "SHA256SUMS.txt"
-
-          if (Test-Path "dist") {
-            Remove-Item -Recurse -Force "dist"
+          if (Test-Path "scripts\package-release.ps1") {
+            if (-not (Get-Command makensis -ErrorAction SilentlyContinue) -and -not (Test-Path "${env:ProgramFiles(x86)}\NSIS\makensis.exe") -and -not (Test-Path "${env:ProgramFiles}\NSIS\makensis.exe")) {
+              choco install nsis -y --no-progress
+              if ($LASTEXITCODE -ne 0) {
+                throw "choco install nsis failed with exit code $LASTEXITCODE"
+              }
+            }
+          } else {
+            Write-Host "Legacy tag checkout detected (no scripts/package-release.ps1); skipping NSIS setup."
           }
-          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
 
-          Copy-Item "target\release\antlane.exe" $stageDir -Force
-          Copy-Item "target\release\antlane-service.exe" $stageDir -Force
-          Copy-Item "runtime\windivert\x64\WinDivert.dll" $stageDir -Force
-          Copy-Item "runtime\windivert\x64\WinDivert64.sys" $stageDir -Force
-          Copy-Item "runtime\mihomo\x64\mihomo.exe" $stageDir -Force
-          Copy-Item "runtime\mihomo\x64\geoip.metadb" $stageDir -Force
-          Copy-Item "LICENSE" $stageDir -Force
-          Copy-Item "README.md" $stageDir -Force
-          Copy-Item "README.zh-TW.md" $stageDir -Force
-          Copy-Item "README.en.md" $stageDir -Force
+      - name: Package portable archive, NSIS installer & SHA-256 checksums
+        shell: pwsh
+        run: |
+          if (Test-Path "scripts\package-release.ps1") {
+            powershell -ExecutionPolicy Bypass -File scripts\package-release.ps1 -Tag "${{ steps.meta.outputs.tag }}" -RequireInstaller
+          } else {
+            $tag = "${{ steps.meta.outputs.tag }}"
+            $bundleName = "Antlane-$tag-windows-x64"
+            $stageDir = Join-Path "dist" $bundleName
+            $zipPath = Join-Path "dist" "$bundleName.zip"
+            $sumsPath = Join-Path "dist" "SHA256SUMS.txt"
 
-          Compress-Archive -Path "$stageDir\*" -DestinationPath $zipPath -CompressionLevel Optimal
+            if (Test-Path "dist") {
+              Remove-Item -Recurse -Force "dist"
+            }
+            New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
 
-          $hashTargets = @(
-            $zipPath,
-            "target\release\antlane.exe",
-            "target\release\antlane-service.exe",
-            "runtime\windivert\x64\WinDivert.dll",
-            "runtime\windivert\x64\WinDivert64.sys",
-            "runtime\mihomo\x64\mihomo.exe",
-            "runtime\mihomo\x64\geoip.metadb"
-          )
-          $lines = foreach ($file in $hashTargets) {
-            $h = (Get-FileHash -Path $file -Algorithm SHA256).Hash.ToLowerInvariant()
-            $name = Split-Path -Leaf $file
-            "$h  $name"
+            $requiredFiles = @(
+              "target\release\antlane.exe",
+              "target\release\antlane-service.exe",
+              "runtime\windivert\x64\WinDivert.dll",
+              "runtime\windivert\x64\WinDivert64.sys",
+              "LICENSE"
+            )
+            foreach ($relPath in $requiredFiles) {
+              if (-not (Test-Path $relPath)) {
+                throw "Required legacy release input missing: $relPath"
+              }
+              Copy-Item $relPath $stageDir -Force
+            }
+
+            foreach ($optPath in @(
+              "runtime\mihomo\x64\mihomo.exe",
+              "runtime\mihomo\x64\geoip.metadb",
+              "README.md",
+              "README.zh-TW.md",
+              "README.en.md"
+            )) {
+              if (Test-Path $optPath) {
+                Copy-Item $optPath $stageDir -Force
+              }
+            }
+
+            Compress-Archive -Path "$stageDir\*" -DestinationPath $zipPath -CompressionLevel Optimal
+
+            $hashTargets = New-Object System.Collections.Generic.List[string]
+            $hashTargets.Add($zipPath)
+            foreach ($reqBin in @(
+              "target\release\antlane.exe",
+              "target\release\antlane-service.exe",
+              "runtime\windivert\x64\WinDivert.dll",
+              "runtime\windivert\x64\WinDivert64.sys"
+            )) {
+              $hashTargets.Add($reqBin)
+            }
+            foreach ($optBin in @(
+              "runtime\mihomo\x64\mihomo.exe",
+              "runtime\mihomo\x64\geoip.metadb"
+            )) {
+              if (Test-Path $optBin) {
+                $hashTargets.Add($optBin)
+              }
+            }
+            $lines = foreach ($file in $hashTargets) {
+              $h = (Get-FileHash -Path $file -Algorithm SHA256).Hash.ToLowerInvariant()
+              $name = Split-Path -Leaf $file
+              "$h  $name"
+            }
+            $lines | Set-Content -Path $sumsPath -Encoding ascii
+            Get-Content $sumsPath
           }
-          $lines | Set-Content -Path $sumsPath -Encoding ascii
-          Get-Content $sumsPath
 
       - name: Create or update Draft GitHub Release
         shell: pwsh
@@ -165,8 +212,15 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $tag = "${{ steps.meta.outputs.tag }}"
+          $setupPath = "dist\Antlane-$tag-windows-x64-setup.exe"
           $zipPath = "dist\Antlane-$tag-windows-x64.zip"
           $sumsPath = "dist\SHA256SUMS.txt"
+          $uploadAssets = New-Object System.Collections.Generic.List[string]
+          if (Test-Path $setupPath) {
+            $uploadAssets.Add($setupPath)
+          }
+          $uploadAssets.Add($zipPath)
+          $uploadAssets.Add($sumsPath)
           $isPrerelease = $tag -match "-"
 
           $ver = $tag -replace "^v", ""
@@ -201,7 +255,7 @@ jobs:
             if ($isDraft -ne "true") {
               throw "Release $tag is already published; refusing to overwrite published release assets."
             }
-            gh release upload $tag $zipPath $sumsPath --clobber
+            gh release upload $tag @uploadAssets --clobber
             $editArgs = @($tag)
             if ($isPrerelease) {
               $editArgs += "--prerelease"
@@ -214,9 +268,8 @@ jobs:
             gh release edit @editArgs
           } else {
             $createArgs = @(
-              $tag,
-              $zipPath,
-              $sumsPath,
+              $tag
+            ) + $uploadAssets.ToArray() + @(
               "--draft",
               "--target", "${{ steps.meta.outputs.sha }}",
               "--title", "Antlane $tag"

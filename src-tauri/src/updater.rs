@@ -955,6 +955,7 @@ fn launch_elevated_updater(
     target_dir: &Path,
     stage_dir: &Path,
     gui_pid: u32,
+    new_version: &str,
     error_file: &Path,
     verified_hashes: &HashMap<String, String>,
 ) -> Result<(), String> {
@@ -967,6 +968,8 @@ fn launch_elevated_updater(
         "--wait-gui-pid".to_string(),
         gui_pid.to_string(),
         "--restart-gui".to_string(),
+        "--new-version".to_string(),
+        format_windows_arg(new_version),
         "--error-file".to_string(),
         format_windows_arg(&error_file.to_string_lossy()),
     ];
@@ -1385,6 +1388,7 @@ async fn install_release_tag(
 
     emit_progress(&app, "launching_updater", downloaded, Some(downloaded));
     let gui_pid = std::process::id();
+    let new_version = target.tag.trim_start_matches(['v', 'V']).to_string();
     let trusted_svc_clone = trusted_service_exe.clone();
     let target_dir_clone = target_dir.clone();
     let stage_dir_clone = stage_dir.clone();
@@ -1396,6 +1400,7 @@ async fn install_release_tag(
             &target_dir_clone,
             &stage_dir_clone,
             gui_pid,
+            &new_version,
             &error_file_clone,
             &hashes_clone,
         )

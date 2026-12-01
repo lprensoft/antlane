@@ -14,7 +14,8 @@ use tracing::{info, warn};
 use windows_service::service::{ServiceAccess, ServiceInfo, ServiceState};
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    CloseHandle, GetLastError, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS, HANDLE,
+    INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::{
     DuplicateTokenEx, SecurityImpersonation, TokenPrimary, TOKEN_DUPLICATE,
@@ -27,6 +28,10 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use windows_sys::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
+use windows_sys::Win32::System::Registry::{
+    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE,
+    KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD, REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE,
+};
 use windows_sys::Win32::System::Threading::{
     CreateProcessWithTokenW, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW,
     WaitForSingleObject, CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, DETACHED_PROCESS,
@@ -37,6 +42,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThrea
 const SERVICE_NAME: &str = "AntlaneService";
 const WINDIVERT_DRIVER_SERVICE: &str = "WinDivert";
 const TOKEN_MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+const UNINSTALL_REG_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Antlane";
 
 /// Allowlisted files from a release archive that `apply-update` may install into `target_dir`.
 pub const ALLOWED_UPDATE_FILES: &[&str] = &[
@@ -63,6 +69,27 @@ struct ApplyUpdateArgs {
     restart_gui: bool,
     verify_sha256: HashMap<String, String>,
     error_file: Option<PathBuf>,
+    new_version: Option<String>,
+}
+
+fn parse_new_version_arg(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+    if stripped.is_empty() || stripped.len() > 64 {
+        bail!("Invalid --new-version: {raw}");
+    }
+    let bytes = stripped.as_bytes();
+    if !bytes[0].is_ascii_digit()
+        || !bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+    {
+        bail!("Invalid --new-version: {raw}");
+    }
+    Ok(stripped.to_string())
 }
 
 fn parse_verify_sha256_pair(raw: &str) -> Result<(String, String)> {
@@ -88,6 +115,7 @@ fn parse_args(args: &[String]) -> Result<ApplyUpdateArgs> {
     let mut restart_gui = false;
     let mut verify_sha256 = HashMap::new();
     let mut error_file: Option<PathBuf> = None;
+    let mut new_version: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -134,6 +162,13 @@ fn parse_args(args: &[String]) -> Result<ApplyUpdateArgs> {
                     .ok_or_else(|| anyhow!("Missing value for --error-file"))?;
                 error_file = Some(PathBuf::from(val));
             }
+            "--new-version" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| anyhow!("Missing value for --new-version"))?;
+                new_version = Some(parse_new_version_arg(val)?);
+            }
             other => bail!("Unknown argument for apply-update: {other}"),
         }
         i += 1;
@@ -148,6 +183,7 @@ fn parse_args(args: &[String]) -> Result<ApplyUpdateArgs> {
         restart_gui,
         verify_sha256,
         error_file,
+        new_version,
     })
 }
 
@@ -205,7 +241,7 @@ fn validate_update_dirs(target_dir: &Path, stage_dir: &Path) -> Result<(PathBuf,
     Ok((canon_target, canon_stage))
 }
 
-fn normalize_path_key(path: &Path) -> String {
+pub(crate) fn normalize_path_key(path: &Path) -> String {
     let raw = path.to_string_lossy().replace('/', "\\").to_lowercase();
     let stripped = raw
         .strip_prefix("\\\\?\\unc\\")
@@ -215,7 +251,7 @@ fn normalize_path_key(path: &Path) -> String {
     stripped.trim_end_matches('\\').to_string()
 }
 
-fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+pub(crate) fn strip_verbatim_prefix(path: &Path) -> PathBuf {
     let raw = path.to_string_lossy();
     if let Some(rest) = raw.strip_prefix(r"\\?\") {
         if rest.get(..4).is_some_and(|p| p.eq_ignore_ascii_case(r"unc\")) {
@@ -226,7 +262,7 @@ fn strip_verbatim_prefix(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-fn parse_service_binary_exe(raw: &Path) -> PathBuf {
+pub(crate) fn parse_service_binary_exe(raw: &Path) -> PathBuf {
     let s = raw.to_string_lossy();
     let trimmed = s.trim();
     if let Some(rest) = trimmed.strip_prefix('"') {
@@ -1562,6 +1598,225 @@ fn write_error_file_best_effort(error_file: Option<&Path>, msg: &str) {
     let _ = file.write_all(msg.as_bytes());
 }
 
+struct RegKeyGuard(HKEY);
+
+impl Drop for RegKeyGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                RegCloseKey(self.0);
+            }
+        }
+    }
+}
+
+fn str_to_wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn encode_reg_sz_bytes(value: &str) -> Vec<u8> {
+    let wide = str_to_wide_null(value);
+    let mut bytes = Vec::with_capacity(wide.len() * std::mem::size_of::<u16>());
+    for unit in wide {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    bytes
+}
+
+fn decode_reg_sz_bytes(buf: &[u8]) -> String {
+    let units: Vec<u16> = buf
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .take_while(|&u| u != 0)
+        .collect();
+    String::from_utf16_lossy(&units)
+}
+
+fn query_reg_string(hkey: HKEY, value_name: &str) -> Result<Option<String>> {
+    let value_w = str_to_wide_null(value_name);
+    let mut val_type: REG_VALUE_TYPE = 0;
+    let mut size_bytes: u32 = 0;
+    let res = unsafe {
+        RegQueryValueExW(
+            hkey,
+            value_w.as_ptr(),
+            std::ptr::null_mut(),
+            &mut val_type,
+            std::ptr::null_mut(),
+            &mut size_bytes,
+        )
+    };
+    if res == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
+    }
+    if res != ERROR_SUCCESS && res != ERROR_MORE_DATA {
+        bail!("RegQueryValueExW({value_name}) size query failed (win32={res})");
+    }
+    if val_type != REG_SZ && val_type != REG_EXPAND_SZ {
+        return Ok(None);
+    }
+    let mut buf = vec![0u8; size_bytes as usize];
+    let res2 = unsafe {
+        RegQueryValueExW(
+            hkey,
+            value_w.as_ptr(),
+            std::ptr::null_mut(),
+            &mut val_type,
+            buf.as_mut_ptr(),
+            &mut size_bytes,
+        )
+    };
+    if res2 != ERROR_SUCCESS {
+        bail!("RegQueryValueExW({value_name}) read failed (win32={res2})");
+    }
+    buf.truncate(size_bytes as usize);
+    Ok(Some(decode_reg_sz_bytes(&buf)))
+}
+
+fn set_reg_string(hkey: HKEY, value_name: &str, value: &str) -> Result<()> {
+    let value_w = str_to_wide_null(value_name);
+    let bytes = encode_reg_sz_bytes(value);
+    let res = unsafe {
+        RegSetValueExW(
+            hkey,
+            value_w.as_ptr(),
+            0,
+            REG_SZ,
+            bytes.as_ptr(),
+            bytes.len() as u32,
+        )
+    };
+    if res != ERROR_SUCCESS {
+        bail!("RegSetValueExW({value_name}) failed (win32={res})");
+    }
+    Ok(())
+}
+
+fn set_reg_dword(hkey: HKEY, value_name: &str, value: u32) -> Result<()> {
+    let value_w = str_to_wide_null(value_name);
+    let bytes = value.to_le_bytes();
+    let res = unsafe {
+        RegSetValueExW(
+            hkey,
+            value_w.as_ptr(),
+            0,
+            REG_DWORD,
+            bytes.as_ptr(),
+            bytes.len() as u32,
+        )
+    };
+    if res != ERROR_SUCCESS {
+        bail!("RegSetValueExW({value_name}) failed (win32={res})");
+    }
+    Ok(())
+}
+
+fn compute_dir_size_kib(dir: &Path) -> u32 {
+    let mut total_bytes: u64 = 0;
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || !meta.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let is_installed_file = name.eq_ignore_ascii_case("uninstall.exe")
+                || ALLOWED_UPDATE_FILES
+                    .iter()
+                    .any(|allowed| allowed.eq_ignore_ascii_case(name));
+            if !is_installed_file {
+                continue;
+            }
+            total_bytes = total_bytes.saturating_add(meta.len());
+        }
+    }
+    (total_bytes.saturating_add(1023) / 1024).min(u32::MAX as u64) as u32
+}
+
+trait UninstallRegHandle {
+    fn query_install_location(&self) -> Result<Option<String>>;
+    fn write_version_and_size(&mut self, version: &str, size_kib: u32) -> Result<()>;
+}
+
+struct Win32UninstallRegHandle(RegKeyGuard);
+
+impl UninstallRegHandle for Win32UninstallRegHandle {
+    fn query_install_location(&self) -> Result<Option<String>> {
+        query_reg_string(self.0 .0, "InstallLocation")
+    }
+
+    fn write_version_and_size(&mut self, version: &str, size_kib: u32) -> Result<()> {
+        set_reg_string(self.0 .0, "DisplayVersion", version)?;
+        set_reg_dword(self.0 .0, "EstimatedSize", size_kib)
+    }
+}
+
+fn sync_uninstall_registry_with_handle<H: UninstallRegHandle>(
+    handle: &mut H,
+    target_dir: &Path,
+    new_version: &str,
+) -> Result<bool> {
+    let Some(install_location) = handle.query_install_location()? else {
+        return Ok(false);
+    };
+    let clean_target = strip_verbatim_prefix(target_dir);
+    if normalize_path_key(Path::new(&install_location)) != normalize_path_key(&clean_target) {
+        return Ok(false);
+    }
+
+    let size_kib = compute_dir_size_kib(&clean_target);
+    handle.write_version_and_size(new_version, size_kib)?;
+    Ok(true)
+}
+
+fn sync_uninstall_registry_in_key(
+    root_hkey: HKEY,
+    subkey: &str,
+    target_dir: &Path,
+    new_version: &str,
+) -> Result<bool> {
+    let subkey_w = str_to_wide_null(subkey);
+    let mut raw_hkey: HKEY = std::ptr::null_mut();
+    let open_res = unsafe {
+        RegOpenKeyExW(
+            root_hkey,
+            subkey_w.as_ptr(),
+            0,
+            KEY_QUERY_VALUE | KEY_SET_VALUE,
+            &mut raw_hkey,
+        )
+    };
+    if open_res == ERROR_FILE_NOT_FOUND {
+        return Ok(false);
+    }
+    if open_res != ERROR_SUCCESS {
+        bail!("RegOpenKeyExW({subkey}) failed (win32={open_res})");
+    }
+    let mut handle = Win32UninstallRegHandle(RegKeyGuard(raw_hkey));
+    sync_uninstall_registry_with_handle(&mut handle, target_dir, new_version)
+}
+
+fn sync_uninstall_registry_after_update(target_dir: &Path, new_version: Option<&str>) {
+    let Some(ver) = new_version else {
+        return;
+    };
+    match sync_uninstall_registry_in_key(
+        HKEY_LOCAL_MACHINE,
+        UNINSTALL_REG_SUBKEY,
+        target_dir,
+        ver,
+    ) {
+        Ok(true) => info!("Synchronized Windows Uninstall registry DisplayVersion={ver}"),
+        Ok(false) => {}
+        Err(e) => warn!("Failed synchronizing Windows Uninstall registry: {e}"),
+    }
+}
+
 pub fn run_apply_update(args: &[String]) -> Result<()> {
     let parsed = parse_args(args)?;
     let mut error_written = false;
@@ -1597,6 +1852,8 @@ pub fn run_apply_update(args: &[String]) -> Result<()> {
             warn!("Update transaction failed: {err}");
             write_error_file_best_effort(parsed.error_file.as_deref(), &err.to_string());
             error_written = true;
+        } else {
+            sync_uninstall_registry_after_update(&canon_target, parsed.new_version.as_deref());
         }
 
         if parsed.restart_gui {
@@ -2424,6 +2681,120 @@ mod tests {
         // Once the scan succeeds completely with no remaining backups, the orphaned RETAIN lock is cleaned.
         cleanup_stale_backups_in_dir(&dir, Duration::ZERO);
         assert!(!lock_path.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_args_validates_new_version() {
+        let base = vec![
+            "--target-dir".to_string(),
+            r"C:\Antlane".to_string(),
+            "--stage-dir".to_string(),
+            r"C:\Temp\stage".to_string(),
+        ];
+
+        for (raw, expected) in [("0.2.0", "0.2.0"), ("v0.2.0-beta.3", "0.2.0-beta.3")] {
+            let mut args = base.clone();
+            args.push("--new-version".to_string());
+            args.push(raw.to_string());
+            let parsed = parse_args(&args).unwrap();
+            assert_eq!(parsed.new_version.as_deref(), Some(expected));
+        }
+
+        for invalid in ["", "v", "../1.0", "bad version", "v_1.0"] {
+            let mut args = base.clone();
+            args.push("--new-version".to_string());
+            args.push(invalid.to_string());
+            assert!(parse_args(&args).is_err(), "expected error for {invalid}");
+        }
+    }
+
+    #[test]
+    fn sync_uninstall_registry_updates_matching_location_and_skips_mismatched_or_missing() {
+        use windows_sys::Win32::System::Registry::HKEY_CURRENT_USER;
+
+        struct MockUninstallRegHandle {
+            install_location: Option<String>,
+            display_version: String,
+            estimated_size: u32,
+        }
+
+        impl UninstallRegHandle for MockUninstallRegHandle {
+            fn query_install_location(&self) -> Result<Option<String>> {
+                Ok(self.install_location.clone())
+            }
+
+            fn write_version_and_size(&mut self, version: &str, size_kib: u32) -> Result<()> {
+                self.display_version = version.to_string();
+                self.estimated_size = size_kib;
+                Ok(())
+            }
+        }
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let missing_subkey = format!(
+            r"Software\AntlaneTestMissingUninstall-{}-{}",
+            std::process::id(),
+            nonce
+        );
+
+        let dir = make_temp_dir("uninstall_reg_sync");
+        fs::write(dir.join("antlane.exe"), vec![0u8; 4096]).unwrap();
+        fs::write(dir.join("uninstall.exe"), vec![0u8; 2048]).unwrap();
+        fs::write(
+            dir.join("antlane-service.exe.upd-123-456.bak"),
+            vec![0u8; 16384],
+        )
+        .unwrap();
+        let sub = dir.join("subdir");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("ignored.bin"), vec![0u8; 8192]).unwrap();
+
+        // Missing real Win32 key returns Ok(false) (portable install path)
+        assert!(
+            !sync_uninstall_registry_in_key(HKEY_CURRENT_USER, &missing_subkey, &dir, "0.2.0")
+                .unwrap()
+        );
+
+        // UTF-16LE REG_SZ encode/decode roundtrip
+        let encoded = encode_reg_sz_bytes("0.2.0-beta.3");
+        assert_eq!(&encoded[encoded.len() - 2..], &[0, 0]);
+        assert_eq!(decode_reg_sz_bytes(&encoded), "0.2.0-beta.3");
+
+        // Missing InstallLocation must not modify DisplayVersion
+        let mut missing_loc = MockUninstallRegHandle {
+            install_location: None,
+            display_version: "0.1.9".to_string(),
+            estimated_size: 1,
+        };
+        assert!(!sync_uninstall_registry_with_handle(&mut missing_loc, &dir, "0.2.0").unwrap());
+        assert_eq!(missing_loc.display_version, "0.1.9");
+        assert_eq!(missing_loc.estimated_size, 1);
+
+        // Mismatched InstallLocation must not modify DisplayVersion
+        let mut mismatched = MockUninstallRegHandle {
+            install_location: Some(dir.join("other").to_string_lossy().to_uppercase()),
+            display_version: "0.1.9".to_string(),
+            estimated_size: 1,
+        };
+        assert!(!sync_uninstall_registry_with_handle(&mut mismatched, &dir, "0.2.0").unwrap());
+        assert_eq!(mismatched.display_version, "0.1.9");
+        assert_eq!(mismatched.estimated_size, 1);
+
+        // Matching InstallLocation (ignoring trailing slash, verbatim prefix, & case) updates DisplayVersion & EstimatedSize
+        let matching_loc = format!(r"\\?\{}\", dir.to_string_lossy().to_uppercase());
+        let mut matching = MockUninstallRegHandle {
+            install_location: Some(matching_loc),
+            display_version: "0.1.9".to_string(),
+            estimated_size: 1,
+        };
+        assert!(sync_uninstall_registry_with_handle(&mut matching, &dir, "0.2.0").unwrap());
+        assert_eq!(matching.display_version, "0.2.0");
+        assert_eq!(matching.estimated_size, 6);
 
         let _ = fs::remove_dir_all(&dir);
     }

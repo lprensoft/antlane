@@ -73,3 +73,17 @@ jobs:
             Write-Host "=== $($_.Name) ($($_.Length) bytes) ==="
             $_.VersionInfo | Format-List ProductName, ProductVersion, FileDescription, FileVersion, LegalCopyright, CompanyName, OriginalFilename
           }
+
+      - name: Ensure NSIS is installed
+        shell: pwsh
+        run: |
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue) -and -not (Test-Path "${env:ProgramFiles(x86)}\NSIS\makensis.exe") -and -not (Test-Path "${env:ProgramFiles}\NSIS\makensis.exe")) {
+            choco install nsis -y --no-progress
+            if ($LASTEXITCODE -ne 0) {
+              throw "choco install nsis failed with exit code $LASTEXITCODE"
+            }
+          }
+
+      - name: Package portable archive and NSIS installer
+        shell: pwsh
+        run: powershell -ExecutionPolicy Bypass -File scripts\package-release.ps1 -RequireInstaller

@@ -107,14 +107,22 @@ flowchart LR
 
 ## 下载与快速开始
 
-如果您不需要从源码编译，可直接前往 [GitHub Releases](https://github.com/lprensoft/antlane/releases) 下载绿色便携版：
+如果您不需要从源码编译，可直接前往 [GitHub Releases](https://github.com/lprensoft/antlane/releases) 下载发行版（支持**标准安装版**与**绿色便携版**，均内置安全自动更新）：
+
+### 方式一：标准安装版（推荐大多数用户）
+
+1. 下载最新版本的 `Antlane-<version>-windows-x64-setup.exe`（与 `SHA256SUMS.txt`）。
+2. 双击运行安装程序，将自动部署至 `C:\Program Files\Antlane`、注册并启动 `AntlaneService` 系统服务（开机免 UAC）、创建开始菜单/桌面快捷方式，并提供完整卸载器（自动清理服务与 WFP 内核锁）。
+3. 启动 Antlane 后，在「代理节点」中添加您的上游代理，再在「应用规则」中添加需要接管的应用即可。
+
+### 方式二：绿色便携版
 
 1. 下载最新版本的 `Antlane-<version>-windows-x64.zip`（与 `SHA256SUMS.txt`）。
 2. 解压到**非系统目录**的独立文件夹（例如 `D:\Tools\Antlane\`），确认目录内同时包含 `antlane.exe`、`antlane-service.exe`、`WinDivert.dll` 与 `WinDivert64.sys`。
 3. 双击运行 `antlane.exe`（按 UAC 提示授权启动引擎），在「代理节点」中添加您的上游代理，再在「应用规则」中添加需要接管的应用即可；如需开机免 UAC 自动启动，可在 **「设置」** 中安装 **Windows 系统服务**。
 
 > [!NOTE]
-> **SmartScreen 提示与校验说明**：Antlane 当前尚未购置商业代码签名证书，首次运行未签名的 `antlane.exe` 时可能会触发 Windows SmartScreen 提示，可点击「仍要运行」继续。建议在运行前使用 PowerShell 对照发布页附带的 `SHA256SUMS.txt` 校验压缩包与可执行文件哈希（`Get-FileHash .\Antlane-*.zip -Algorithm SHA256`）。内置驱动 `WinDivert64.sys` 来自官方签名的 WinDivert 2.2.2 发行版，并已在构建阶段完成 SHA-256 校验。
+> **SmartScreen 提示与校验说明**：Antlane 当前尚未购置商业代码签名证书，首次运行未签名的安装包或 `antlane.exe` 时可能会触发 Windows SmartScreen 提示，可点击「仍要运行」继续。建议在运行前使用 PowerShell 对照发布页附带的 `SHA256SUMS.txt` 校验安装包或压缩包哈希（`Get-FileHash .\Antlane-* -Algorithm SHA256`）。内置驱动 `WinDivert64.sys` 来自官方签名的 WinDivert 2.2.2 发行版，并已在构建阶段完成 SHA-256 校验。
 
 ---
 

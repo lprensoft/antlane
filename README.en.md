@@ -107,14 +107,22 @@ flowchart LR
 
 ## Download & Quick Start
 
-If you do not want to build from source, download the portable package from [GitHub Releases](https://github.com/lprensoft/antlane/releases):
+If you do not want to build from source, download a release from [GitHub Releases](https://github.com/lprensoft/antlane/releases) (available as both a **Windows Installer** and a **Portable ZIP**, with built-in safe auto-updates on both):
+
+### Option 1: Windows Installer (Recommended)
+
+1. Download `Antlane-<version>-windows-x64-setup.exe` and `SHA256SUMS.txt` from the latest release.
+2. Run the setup wizard to install to `C:\Program Files\Antlane`, automatically register and start `AntlaneService` (for UAC-free startup), create Start Menu / Desktop shortcuts, and provide a safe uninstaller that removes the service and WFP Kill Switch rules cleanly.
+3. Launch Antlane, add an upstream proxy in **Proxies**, and configure rules in **App Rules**.
+
+### Option 2: Portable ZIP
 
 1. Download `Antlane-<version>-windows-x64.zip` and `SHA256SUMS.txt` from the latest release.
 2. Extract the archive into a dedicated **non-system folder** (e.g. `D:\Tools\Antlane\`) and verify that `antlane.exe`, `antlane-service.exe`, `WinDivert.dll`, and `WinDivert64.sys` sit side by side.
 3. Launch `antlane.exe`, approve the UAC prompt to start the engine, add an upstream proxy in **Proxies**, and configure rules in **App Rules**. For UAC-free startup on boot, install the **Windows System Service** in **Settings**.
 
 > [!NOTE]
-> **Windows SmartScreen & Integrity Verification**: Because Antlane is an open-source project without a commercial Authenticode certificate yet, Windows SmartScreen may show an unrecognized publisher warning on first launch. Always verify the archive against `SHA256SUMS.txt` (`Get-FileHash .\Antlane-*.zip -Algorithm SHA256`) before running. The bundled `WinDivert64.sys` driver comes directly from the officially signed WinDivert 2.2.2 release and is SHA-256 verified during build.
+> **Windows SmartScreen & Integrity Verification**: Because Antlane is an open-source project without a commercial Authenticode certificate yet, Windows SmartScreen may show an unrecognized publisher warning on first launch. Always verify the installer or archive against `SHA256SUMS.txt` (`Get-FileHash .\Antlane-* -Algorithm SHA256`) before running. The bundled `WinDivert64.sys` driver comes directly from the officially signed WinDivert 2.2.2 release and is SHA-256 verified during build.
 
 ---
 
