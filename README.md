@@ -6,7 +6,7 @@
 
 <p>
   <strong>让每个应用与子进程严守专属代理通道 · Windows 内核级分应用透明代理与硬核网络锁</strong><br />
-  Windows Per-App Transparent Proxy &amp; Persistent Kernel Kill Switch — 专为 AI Coding Agent、桌面 IDE 与隐私敏感型应用打造，无需修改系统代理、无需 TUN 网卡、无需安装根证书
+  Windows Per-App Transparent Proxy &amp; Persistent Kernel Kill Switch — 开箱即用的内置内核、全链路子进程继承与透明防泄漏 DNS，无需修改系统代理、无需 TUN 网卡、无需安装根证书
 </p>
 
 <p>
@@ -33,7 +33,7 @@
 2. **子进程与工具链脱离管控**：主程序本身走代理还不够，AI Agent 频繁拉起 `cmd.exe`、`powershell.exe`、MCP Server、Git、curl 等子进程或辅助工具，一旦中间启动器退出，传统进程追踪很容易丢失继承链。
 3. **异常断线时发生直连泄漏**：当代理客户端崩溃、守护服务被强杀或系统重启恢复的瞬间，目标应用仍可能以直连方式把真实 IP 和流量暴露出去；而全局 TUN/VPN 模式又容易与其他网络工具冲突，且无法做到精细的内核级断网保护。
 
-**Antlane** 通过 **WinDivert 2.2 双层拦截 + Windows 进程树与嵌套 Job Object 溯源 + WFP 内核持久网络锁（Kill Switch）**，在内核与传输层实现严格的分应用透明代理与 Fail-Closed（失效即阻断）防护——**无需修改系统代理、无需虚拟 TUN 网卡、无需安装任何 MITM 根证书**。
+**Antlane** 通过 **开箱即用的内置内核 + WinDivert 2.2 双层拦截（TCP/UDP 与透明 DNS）+ Windows 进程树与嵌套 Job Object 溯源 + WFP 内核持久网络锁（Kill Switch）**，在内核与传输层实现严格的分应用透明代理与 Fail-Closed（失效即阻断）防护——**无需修改系统代理、无需虚拟 TUN 网卡、无需安装任何 MITM 根证书**。
 
 ---
 
@@ -47,33 +47,38 @@
 
 ## 核心卖点
 
-### 1. 零 MITM 分应用透明代理与防直连
-- **双层 WinDivert 2.2 拦截**：结合 `SOCKET` 层同步门控与 `NETWORK` 层数据包重定向，覆盖 TCP 与 UDP 流量，应用无感知透明转发。
-- **零 MITM 首包嗅探与远端 DNS 解析**：在不解密 HTTPS、不安装根证书的前提下，通过首包嗅探提取 TLS `SNI` 与 HTTP `Host`，并通过 `SOCKS5 (ATYP=0x03)` 或 `HTTP CONNECT` 将域名交由上游代理进行远端 DNS 解析，杜绝本地 DNS 泄漏。
-- **IPv6 与 QUIC 自动兜底阻断**：在使用仅支持 TCP 的上游代理或关闭 UDP 转发时，自动拦截 IPv6 及 QUIC（UDP 443）流量，迫使连接安全回退至 TCP 代理通道。
+### 1. 零 MITM 分应用透明代理与全链路子进程继承
+- **双层 WinDivert 2.2 拦截**：结合 `SOCKET` 层同步门控与 `NETWORK` 层数据包重定向，完整覆盖 TCP 与 UDP 流量，应用无感知透明转发。
+- **零 MITM 首包嗅探**：在不解密 HTTPS、不安装根证书的前提下，通过首包嗅探提取 TLS `SNI` 与 HTTP `Host` 域名，并结合透明 DNS 与远端域名解析消除明文直连泄漏。
+- **全链路子进程与衍生工具继承**：在 socket `connect()` / `bind()` 瞬间基于 `(PID, CreationTime)` 同步向上溯源；结合 Tombstone 墓碑血缘缓存与 Windows 嵌套 Job Objects（`CreateJobObjectW` / `AssignProcessToJobObject` / `IsProcessInJob`），即使 `cmd.exe`、`powershell.exe` 等中间启动器已退出，仍可将规则无损继承给衍生的 CLI、MCP Server、Git、curl 等辅助进程。
 - **灵活的规则匹配与进程查找**：支持 **程序路径（`.exe`，推荐，支持内核持久网络锁）**、**目录前缀（覆盖目录下全部组件）** 与 **进程名称** 三种匹配模式；支持 `Proxy`（代理）/ `Block`（拦截）/ `Direct`（直连）动作，并提供「按进程查找」选择器实时搜索运行中进程并一键绑定其绝对路径。
 
-### 2. 全链路子进程与衍生工具继承
-- **同步祖先溯源**：在 socket `connect()` / `bind()` 发生瞬间，基于 `(PID, CreationTime)` 精确校验进程血缘并向上溯源至规则根进程。
-- **墓碑血缘缓存 + Windows 嵌套 Job Objects**：即使 `cmd.exe`、`powershell.exe` 等中间启动器已退出，仍可通过 Tombstone 墓碑缓存与 `CreateJobObjectW` / `AssignProcessToJobObject` / `IsProcessInJob` 将规则无损继承给衍生的 CLI、MCP Server 与各类 Helper 子进程。
+### 2. 开箱即用的内置内核、订阅管理与分流规则
+- **受管内置内核**：由 `antlane-service.exe` 托管运行，具备 Windows Job Object 隔离、崩溃退避自动拉起与防环路自豁免；支持 `Rule`（规则分流）/ `Global`（全局代理）/ `Direct`（直连）模式，并支持可选开启本地 `Mixed`（HTTP + SOCKS5）代理端口供其他工具显式调用。
+- **订阅与多配置管理**：支持导入远端订阅链接并定时自动刷新，展示流量用量与到期时间；支持多份订阅配置安全切换并在校验失败时自动回滚；支持 **7 种主流协议分享链接**（`vless://`、`vmess://`、`ss://`、`trojan://`、`hysteria2://`、`tuic://`、`socks5://`）与 Base64 订阅内容批量解析导入。
+- **应用级策略组 / 节点绑定与自定义代理**：支持为单个应用直接绑定指定的策略组或具体代理节点（TCP/UDP 及子进程统一继承）；同时支持添加自定义 **SOCKS5**（TCP + UDP ASSOCIATE + 用户名/密码认证）与 **HTTP CONNECT** 代理服务器，统一由内置内核托管调度，并支持实时延迟测速与后台健康监测。
+- **独立分流规则与内置 Geo 数据库**：提供虚拟化渲染的 **分流规则** 页面（支持十万级规则流畅检索）、可视化的前置自定义规则编辑器（`DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`IP-CIDR`、`GEOIP`、`GEOSITE` 等）以及内置 Geo 数据库管理（`geoip.metadb`、`geoip.dat`、`geosite.dat`）。
 
-### 3. 内核级硬核网络锁（Persistent Kernel Kill Switch）
+### 3. 透明 DNS 代理、防泄漏分流与三层 IPv6 防护
+- **透明 DNS 劫持**：通过 WinDivert 透明接管受控应用的 UDP 53 端口 DNS 查询，无需修改 Windows 网卡 DNS 设置即可防污染解析。
+- **双模式与防泄漏分流**：支持 `Redir-Host` 与 `Fake-IP` 两种 DNS 工作模式，内置国内外防泄漏分流 DNS 策略、自动刷新 Windows DNS 缓存，并自动拦截 `DoT / DoQ（853 端口）` 加密旁路查询。
+- **严格 DNS Fail-Closed 与三层 IPv6 阻断**：支持开启严格 **DNS Fail-Closed**（解析异常即阻断直连回退）；提供 **WinDivert 封包层 + DNS `AAAA` 抑制 + WFP 内核规则** 三层联动 IPv6 防泄漏阻断；关闭 UDP 转发或使用仅支持 TCP 的上游代理时自动拦截 QUIC（UDP 443），迫使连接安全回退至 TCP 代理通道。
+
+### 4. 内核级硬核网络锁（Persistent Kernel Kill Switch）
 - **Windows Filtering Platform (WFP) 内核强制执行**：直接调用 `fwpuclnt.dll` 为受控应用及其同目录组件安装 `Weight = 1` 的持久化拦截规则（`FWPM_FILTER_FLAG_PERSISTENT`，自动豁免本地回环 Loopback）。
 - **动态放行与失效即阻断（Fail-Closed）**：守护引擎 `antlane-service.exe` 正常运行时持有 `FWPM_SESSION_FLAG_DYNAMIC` 动态会话，注入 `Weight = 10` 的放行规则（并为本地中继保留 `Weight = 15` 自豁免）。一旦服务崩溃、被 `taskkill /F` 强制结束、引擎暂停、系统重启或上游代理失效，Windows 内核会立即收回动态放行权限并无缝激活持久 `BLOCK` 规则，彻底杜绝直连泄漏。
 - **单规则实时切换与紧急解锁**：可在「应用规则」表格中按应用即时开关网络锁，并支持界面与 CLI 一键紧急清除所有持久规则。
 
-### 4. 上游代理管理与凭证加密存储
-- **多协议支持**：完整支持 **SOCKS5**（TCP + UDP ASSOCIATE + 用户名/密码认证）与 **HTTP CONNECT**（TCP）。
-- **兼容 mihomo / Clash `IN-USER` 分流**：可为不同代理节点配置独立用户名，便于上游内核按用户标识精细路由。
-- **延迟探测与连通性测试**：支持创建/编辑时即时测试连通性，以及后台周期性健康与延迟监控。
-- **DPAPI 静态加密与严格权限控制**：配置文件位于 `%ProgramData%\Antlane\config.json`，代理密码通过 **Windows DPAPI**（`CryptProtectData` / `CRYPTPROTECT_LOCAL_MACHINE`）加密保存，并配置文件级 DACL 访问控制。
+### 5. 配置加密存储与单文件备份恢复
+- **DPAPI 静态加密与严格权限控制**：配置文件位于 `%ProgramData%\Antlane\config.json`，代理密码、认证凭据等敏感字段通过 **Windows DPAPI**（`CryptProtectData` / `CRYPTPROTECT_LOCAL_MACHINE`）加密保存，并配置文件级 DACL 访问控制。
+- **单文件加密备份与脱敏导出**：支持口令加密的单文件完整备份（`PBKDF2-HMAC-SHA256` + `AES-256-GCM` + `Gzip`，完整保留密钥、订阅与配置档案），也支持脱敏明文 JSON 导出以便排查或模板分享。
+- **安全预览与恢复快照**：导入恢复前支持内容预览与校验，恢复前自动创建快照备份（在 `%ProgramData%\Antlane\backups\` 中保留最近 3 份），并支持跨版本配置兼容。
 
-### 5. 原生 Windows 桌面体验
-- **轻量高性能技术栈**：基于 **Rust + Tauri v2 + React 19** 构建，流畅的分栏式 Windows 桌面界面，支持**浅色 / 深色 / 跟随系统**外观主题与标题版本展示。
-- **原生多语言支持**：内置**简体中文 / 繁體中文 / English** 三语切换，首次启动自动匹配系统语言。
-- **紧凑连接日志流**：以紧凑单行流实时展示受控连接，呈现原生进程图标、父子进程继承关系、嗅探到的 `SNI / Host` 域名、TCP/UDP 协议标签、三语裁决与命中规则；支持「包含 / 排除」搜索、裁决筛选、暂停记录、连续重复折叠（`×N`）与详情弹窗查看。
-- **内置安全自动更新**：支持启动静默检查 GitHub Releases（可选是否接收 Beta 测试版）、跨版本更新日志汇总与下载进度展示；可优先借道已配置的上游代理检查下载，安装前严格校验 `SHA256SUMS.txt` 与驱动哈希，并在不中断 WFP 持久网络锁的前提下平滑重启更新。
-- **开机自启与后台托盘驻留**：规则列表自动提取本地 `.exe` 原生图标；支持设置中一键开启**开机自动启动**（静默驻留系统托盘）、一键 UAC 提权或注册为开机自启 Windows 系统服务（`AntlaneService`，内置崩溃自动重启），以及单实例窗口唤醒。
+### 6. 原生 Windows 桌面体验、托盘快控与安全更新
+- **轻量高性能技术栈**：基于 **Rust + Tauri v2 + React 19** 构建，完整涵盖 **仪表盘、应用规则、分流规则、代理节点、订阅配置、连接日志、系统日志、设置** 八大视图，支持**浅色 / 深色 / 跟随系统**主题与**简体中文 / 繁體中文 / English** 三语自动识别切换。
+- **仪表盘、连接流与诊断系统日志**：**仪表盘**实时汇总吞吐速率、内存占用与内核/模式/Mixed/防护状态；**连接日志**以紧凑单行流展示原生进程图标、父子血缘、`SNI / Host`、Include/Exclude 搜索、裁决筛选、暂停记录、连续重复折叠（`×N`）与详情弹窗；**系统日志**支持持久化分级检索及一键复制/导出脱敏诊断报告。
+- **快捷系统托盘与后台服务生命周期**：扩展托盘右键菜单支持引擎总开关、`Rule / Global / Direct` 模式切换、`Mixed` 端口开关、一键复制本地代理地址、当前激活配置/节点快捷入口以及直达连接日志；支持**开机自动启动**（静默驻留托盘）、一键 UAC 提权或注册为开机自启 `AntlaneService` Windows 系统服务，以及单实例窗口唤醒。
+- **内置安全自动更新**：支持启动静默检查 GitHub Releases（可选 Beta 测试通道）、跨版本更新日志汇总、优先借道上游代理检查下载、严格校验 `SHA256SUMS.txt` 与驱动哈希、无感保持 WFP 持久网络锁重启更新，并自动同步 Windows「安装的应用」卸载条目版本号。
 
 ---
 
@@ -82,44 +87,46 @@
 ```mermaid
 flowchart LR
     GUI["Antlane GUI (Tauri v2 + React 19)"] <-->|"Named Pipe IPC"| SVC["antlane-service (LocalSystem / Admin)"]
-    subgraph CORE["antlane-core 后台核心引擎"]
-        WD["WinDivert 2.2 (SOCKET + NETWORK)"] --> PT["ProcessTree + Nested Job Objects"]
+    subgraph CORE["antlane-core 核心引擎"]
+        WD["WinDivert 2.2 (TCP/UDP + 透明 DNS 53)"] --> PT["ProcessTree + Nested Job Objects"]
         PT --> SNF["Zero-MITM Sniffer (TLS SNI / HTTP Host)"]
-        SNF --> RELAY["TCP / UDP 透明中继与 NAT 表"]
+        SNF --> RELAY["TCP / UDP 透明中继与透明 DNS 代理"]
         WFP["WFP 内核网络锁 (Persistent BLOCK / Dynamic PERMIT)"]
     end
     SVC --- CORE
-    RELAY -->|"SOCKS5 (ATYP=0x03) / HTTP CONNECT"| UP["上游代理服务器 (mihomo / Clash / 本地或远端节点)"]
+    RELAY -->|"SOCKS5 (ATYP=0x03) / 内置 DNS"| KERNEL["内置内核 (订阅 / 分流规则 / 节点组 / 自定义代理)"]
+    KERNEL --> REMOTE["远端代理节点 / 直连出口"]
 ```
 
 ### 工作区目录说明
 
 | 路径 | 说明 |
 | :--- | :--- |
-| [`crates/antlane-common`](./crates/antlane-common) | 共享配置模型（`AppConfig`、`AppRule`、`ProxyServerConfig`）、IPC 协议与诊断数据结构 |
-| [`crates/antlane-core`](./crates/antlane-core) | 核心引擎：WinDivert FFI 与流量拦截器、NAT 表、进程树与 Job Object 溯源、Zero-MITM SNI/Host 嗅探器、SOCKS5/HTTP 代理客户端、WFP 网络锁管理器、DPAPI 配置持久化 |
-| [`crates/antlane-service`](./crates/antlane-service) | 提权后台守护进程与 Windows 服务（`AntlaneService`）、Named Pipe IPC 服务端、受控更新替换与 CLI 管理命令 |
-| [`src-tauri`](./src-tauri) | Tauri v2 桌面外壳（`antlane.exe`）：UAC 服务引导、开机自动启动注册表管理、系统托盘生命周期、单实例唤醒、Windows `.exe` 图标提取、GitHub Releases 自动更新检查与下载 |
-| [`ui`](./ui) | React 19 + TypeScript + Vite 前端界面（应用规则、代理节点、连接日志、设置） |
-| [`scripts`](./scripts) | 辅助脚本：`fetch-windivert.ps1`（自动下载并校验 WinDivert 2.2.2）与 `run-dev-elevated.ps1`（一键提权启动） |
+| [`crates/antlane-common`](./crates/antlane-common) | 共享配置模型（应用规则、订阅/分流/DNS/备份结构）、IPC 协议与诊断数据结构 |
+| [`crates/antlane-core`](./crates/antlane-core) | 核心引擎：WinDivert FFI 与拦截器、NAT 表、进程树与 Job Object 溯源、Zero-MITM 嗅探器、透明 DNS 代理、内置内核托管与订阅/分享链接解析、WFP 网络锁管理、DPAPI 持久化与单文件加密备份恢复 |
+| [`crates/antlane-service`](./crates/antlane-service) | 提权后台守护进程与 Windows 服务（`AntlaneService`）、Named Pipe IPC 服务端、持久化系统日志存储、安全原地更新与服务迁移/卸载版本号同步、CLI 管理命令 |
+| [`src-tauri`](./src-tauri) | Tauri v2 桌面外壳（`antlane.exe`）：UAC 服务引导、开机自动启动注册表管理、快捷系统托盘生命周期、单实例唤醒、Windows `.exe` 图标提取、GitHub Releases 自动更新检查与下载 |
+| [`ui`](./ui) | React 19 + TypeScript + Vite 前端界面（仪表盘、应用规则、分流规则、代理节点、订阅配置、连接日志、系统日志、设置） |
+| [`installer`](./installer) | NSIS 3 x64 三语安装与安全卸载脚本（`antlane.nsi`：系统架构与 WebView2 检测、`AntlaneService` 注册与路径迁移、驱动与 WFP 安全清理） |
+| [`scripts`](./scripts) | 辅助脚本：`fetch-windivert.ps1`（下载校验 WinDivert 2.2.2）、`fetch-mihomo.ps1`（下载校验内置内核与 GeoIP 数据库）、`run-dev-elevated.ps1`（一键提权启动）与 `package-release.ps1`（构建便携包、NSIS 安装包与校验清单） |
 
 ---
 
 ## 下载与快速开始
 
-如果您不需要从源码编译，可直接前往 [GitHub Releases](https://github.com/lprensoft/antlane/releases) 下载发行版（支持**标准安装版**与**绿色便携版**，均内置安全自动更新）：
+如果您不需要从源码编译，可直接前往 [GitHub Releases](https://github.com/lprensoft/antlane/releases) 下载发行版（提供**标准安装版**与**绿色便携版**，均内置安全自动更新）：
 
 ### 方式一：标准安装版（推荐大多数用户）
 
 1. 下载最新版本的 `Antlane-<version>-windows-x64-setup.exe`（与 `SHA256SUMS.txt`）。
-2. 双击运行安装程序，将自动部署至 `C:\Program Files\Antlane`、注册并启动 `AntlaneService` 系统服务（开机免 UAC）、创建开始菜单/桌面快捷方式，并提供完整卸载器（自动清理服务与 WFP 内核锁）。
-3. 启动 Antlane 后，在「代理节点」中添加您的上游代理，再在「应用规则」中添加需要接管的应用即可。
+2. 运行三语安装向导，将自动部署至 `C:\Program Files\Antlane`、注册并启动 `AntlaneService` 系统服务（开机免 UAC，支持安全跨目录升级迁移）、创建开始菜单/桌面快捷方式，并提供完整卸载器（安全停止服务与驱动、清理 WFP 内核锁及可选清理配置数据）。
+3. 启动 Antlane 后，在 **「订阅配置」** 导入订阅或分享链接（或在 **「代理节点」** 添加自定义代理），再前往 **「应用规则」** 添加需要接管的应用（可按需固定策略组/节点并开启内核网络锁）即可。
 
 ### 方式二：绿色便携版
 
 1. 下载最新版本的 `Antlane-<version>-windows-x64.zip`（与 `SHA256SUMS.txt`）。
-2. 解压到**非系统目录**的独立文件夹（例如 `D:\Tools\Antlane\`），确认目录内同时包含 `antlane.exe`、`antlane-service.exe`、`WinDivert.dll` 与 `WinDivert64.sys`。
-3. 双击运行 `antlane.exe`（按 UAC 提示授权启动引擎），在「代理节点」中添加您的上游代理，再在「应用规则」中添加需要接管的应用即可；如需开机免 UAC 自动启动，可在 **「设置」** 中安装 **Windows 系统服务**。
+2. 解压到**非系统目录**的独立文件夹（例如 `D:\Tools\Antlane\`），确认目录内同时包含 `antlane.exe`、`antlane-service.exe`、内置内核可执行文件、`geoip.metadb`、`WinDivert.dll` 与 `WinDivert64.sys`。
+3. 双击运行 `antlane.exe`（按 UAC 提示授权启动引擎），在 **「订阅配置」** / **「代理节点」** 完成节点配置后，到 **「应用规则」** 添加受控应用；如需开机免 UAC 自动启动，可在 **「设置」** 中安装 **Windows 系统服务**。
 
 > [!NOTE]
 > **SmartScreen 提示与校验说明**：Antlane 当前尚未购置商业代码签名证书，首次运行未签名的安装包或 `antlane.exe` 时可能会触发 Windows SmartScreen 提示，可点击「仍要运行」继续。建议在运行前使用 PowerShell 对照发布页附带的 `SHA256SUMS.txt` 校验安装包或压缩包哈希（`Get-FileHash .\Antlane-* -Algorithm SHA256`）。内置驱动 `WinDivert64.sys` 来自官方签名的 WinDivert 2.2.2 发行版，并已在构建阶段完成 SHA-256 校验。
@@ -133,8 +140,9 @@ flowchart LR
 - **运行权限**：管理员权限（用于加载 `WinDivert64.sys` 驱动与管理 WFP 内核规则）
 - **编译环境**：
   - [Rust 工具链](https://www.rust-lang.org/tools/install)（Edition 2021）及 MSVC Build Tools
-  - [Node.js](https://nodejs.org/)（v18+）与 `npm`
+  - [Node.js](https://nodejs.org/)（v18+，CI 使用 Node 24）与 `npm`
   - Microsoft Edge WebView2 Runtime（Windows 10/11 通常已预装）
+  - 可选：[NSIS 3](https://nsis.sourceforge.io/)（如需本地打包 `-setup.exe` 安装程序，可通过 `winget install NSIS.NSIS` 安装）
 
 ### 构建与启动步骤
 
@@ -144,25 +152,32 @@ flowchart LR
 # 1. 下载并校验 WinDivert 2.2.2 运行时二进制文件（包含 SHA-256 校验）
 powershell -ExecutionPolicy Bypass -File scripts\fetch-windivert.ps1
 
-# 2. 安装前端依赖并构建 UI 静态资源
+# 2. 下载并校验内置内核与 GeoIP 数据库（包含 SHA-256 校验）
+powershell -ExecutionPolicy Bypass -File scripts\fetch-mihomo.ps1
+
+# 3. 安装前端依赖并构建 UI 静态资源
 npm --prefix ui install
 npm --prefix ui run build
 
-# 3. 运行自动化单元测试与集成测试
-cargo test --workspace --exclude antlane
+# 4. 运行自动化单元测试与集成测试
+cargo test --workspace
 
-# 4. 编译 Release 版本服务与桌面端程序（生成 antlane-service.exe 与 antlane.exe）
+# 5. 编译 Release 版本服务与桌面端程序（生成 antlane-service.exe 与 antlane.exe）
 cargo build --workspace --release
 
-# 5. 复制 WinDivert 驱动并提权启动后台守护引擎 + GUI
+# 6. 复制运行时文件并提权启动后台守护引擎 + GUI
 powershell -ExecutionPolicy Bypass -File scripts\run-dev-elevated.ps1
 ```
 
 > [!TIP]
-> 若希望直接将后台服务安装为开机自启 Windows 服务，可附加 `-InstallService` 参数；若运行 Debug 构建，可附加 `-DebugBuild` 参数：
-> ```powershell
-> powershell -ExecutionPolicy Bypass -File scripts\run-dev-elevated.ps1 -InstallService
-> ```
+> - 开发调试时，若希望直接注册开机自启 Windows 服务可附加 `-InstallService`，若运行 Debug 构建可附加 `-DebugBuild`：
+>   ```powershell
+>   powershell -ExecutionPolicy Bypass -File scripts\run-dev-elevated.ps1 -InstallService
+>   ```
+> - 如需在本地构建完整发行产物（便携版 ZIP、NSIS `-setup.exe` 安装包与 `SHA256SUMS.txt`），可执行：
+>   ```powershell
+>   powershell -ExecutionPolicy Bypass -File scripts\package-release.ps1
+>   ```
 
 ---
 
@@ -175,9 +190,10 @@ powershell -ExecutionPolicy Bypass -File scripts\run-dev-elevated.ps1
 | `antlane-service.exe daemon` | 以后台守护模式运行核心引擎（默认参数） |
 | `antlane-service.exe install-service` | 注册并启动 `AntlaneService` Windows 服务（`LocalSystem` 权限，开机自启并配置崩溃自动重启） |
 | `antlane-service.exe start-service` | 启动已安装的 `AntlaneService` 服务 |
-| `antlane-service.exe uninstall-service` | 停止并卸载 `AntlaneService` 服务 |
+| `antlane-service.exe uninstall-service` | 停止并卸载 `AntlaneService` 服务，同时清理持久化的 WFP 内核封锁规则 |
 | `antlane-service.exe status` | 通过 Named Pipe IPC 查询当前引擎与诊断状态（输出 JSON） |
 | `antlane-service.exe stop` | 通过 IPC 优雅停止正在运行的守护进程 |
+| `antlane-service.exe wfp-status` | 查询当前生效的 Antlane WFP 内核规则（输出 JSON） |
 | `antlane-service.exe unlock-all` | **紧急解除**所有持久化的 Antlane WFP 内核封锁规则 |
 
 > [!WARNING]
@@ -193,6 +209,7 @@ powershell -ExecutionPolicy Bypass -File scripts\run-dev-elevated.ps1
 ## 致谢与许可
 
 - 本项目网络拦截能力基于 [WinDivert 2.2](https://github.com/basil00/WinDivert) 构建，WinDivert 二进制文件通过 `scripts\fetch-windivert.ps1` 单独下载并受其自身开源协议约束。
+- 本项目内置的代理内核能力由 [mihomo (Clash.Meta)](https://github.com/MetaCubeX/mihomo)（基于 **GPL-3.0** 协议开源）提供，相关二进制文件通过 `scripts\fetch-mihomo.ps1` 独立获取并在运行时作为独立外部子进程托管调用；GeoIP / GeoSite 规则数据库来自 [meta-rules-dat](https://github.com/MetaCubeX/meta-rules-dat)。
 - 桌面框架基于 [Tauri v2](https://tauri.app/)，内核网络锁基于 Microsoft Windows Filtering Platform（WFP）。
 
-本项目代码基于 **MIT License** 开源，详见 [LICENSE](./LICENSE)。
+本项目自身源码基于 **MIT License** 开源，详见 [LICENSE](./LICENSE)。

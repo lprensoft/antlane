@@ -6,7 +6,7 @@
 
 <p>
   <strong>Keep every app and child process in its proxy lane — Windows Per-App Transparent Proxy &amp; Persistent Kernel Kill Switch</strong><br />
-  Built for AI Coding Agents, Desktop IDEs, and privacy-sensitive apps — no system proxy edits, no TUN adapter, and no MITM root certificates
+  Out-of-the-box built-in core, full-chain subprocess inheritance, and transparent anti-leak DNS — no system proxy edits, no TUN adapter, and no MITM root certificates
 </p>
 
 <p>
@@ -33,7 +33,7 @@ Running AI IDEs, Coding Agents (such as Cursor, Claude Desktop, VS Code, or CLI 
 2. **Spawned Child Processes Escape Rules**: Proxying the main GUI executable isn't enough. AI agents constantly spawn `cmd.exe`, `powershell.exe`, MCP servers, Git, `curl`, and helper binaries — once intermediate launcher processes exit, naive PID tracking loses the inheritance chain.
 3. **Fail-Open Leaks When Things Break**: If a proxy client crashes, a background daemon is killed, or Windows restarts, target applications can silently fall back to direct connections and expose your real IP. Meanwhile, global TUN/VPN drivers often conflict with existing tools and lack per-app fail-closed kernel guarantees.
 
-**Antlane** combines **dual-layer WinDivert 2.2 interception + Windows process-tree & nested Job Object lineage + Windows Filtering Platform (WFP) persistent Kill Switch** to enforce strict per-app transparent proxying and fail-closed leak protection — **without touching Windows system proxy settings, creating TUN adapters, or installing MITM root certificates**.
+**Antlane** combines an **out-of-the-box built-in core + dual-layer WinDivert 2.2 interception (TCP/UDP & transparent DNS) + Windows process-tree & nested Job Object lineage + Windows Filtering Platform (WFP) persistent Kill Switch** to enforce strict per-app transparent proxying and fail-closed leak protection — **without touching Windows system proxy settings, creating TUN adapters, or installing MITM root certificates**.
 
 ---
 
@@ -47,33 +47,38 @@ Running AI IDEs, Coding Agents (such as Cursor, Claude Desktop, VS Code, or CLI 
 
 ## Key Features
 
-### 1. Zero-MITM Per-App Transparent Proxy & Anti-Direct Leak
+### 1. Zero-MITM Per-App Transparent Proxy & Subprocess Lineage
 - **Dual-Layer WinDivert 2.2 Interception**: Combines `SOCKET` synchronous gating with `NETWORK` packet reflection across both TCP and UDP without modifying the target app.
-- **Zero-MITM First-Packet Sniffing & Remote DNS**: Extracts TLS `SNI` and HTTP `Host` from the initial packet without decrypting TLS or installing root CAs, forwarding hostnames over `SOCKS5 (ATYP=0x03)` or `HTTP CONNECT` so DNS resolution happens remotely on your upstream proxy.
-- **Automatic IPv6 & QUIC Fallback Blocking**: Automatically drops IPv6 and QUIC (UDP 443) traffic when using TCP-only proxies or when UDP ASSOCIATE is disabled, forcing a clean fallback to TCP.
+- **Zero-MITM First-Packet Sniffing**: Extracts TLS `SNI` and HTTP `Host` from the initial packet without decrypting HTTPS or installing root CAs, pairing with transparent DNS and remote hostname resolution to prevent direct leaks.
+- **Full-Chain Subprocess & Helper Inheritance**: Resolves `(PID, CreationTime)` ancestry synchronously at socket `connect()` / `bind()` time and combines a Tombstone genealogy cache with Windows Nested Job Objects (`CreateJobObjectW` / `AssignProcessToJobObject` / `IsProcessInJob`) so spawned CLIs, MCP servers, Git, `curl`, and helper binaries inherit rules even after intermediate launchers (`cmd.exe`, `powershell.exe`) exit.
 - **Flexible Matching & Live Process Picker**: Match by **Executable Path (`.exe` — recommended, supports persistent kernel lock)**, **Folder Prefix (covers all binaries inside a folder)**, or **Process Name**; assign `Proxy`, `Block`, or `Direct` actions, and pick any live app via the built-in **Find Process** picker to bind its exact executable path.
 
-### 2. Full-Chain Subprocess & Helper Inheritance
-- **Synchronous Lineage Resolution**: Verifies `(PID, CreationTime)` ancestry synchronously at socket `connect()` / `bind()` time to trace spawned tools back to their root rule.
-- **Tombstone Genealogy Cache + Windows Nested Job Objects**: Retains process lineage across exited intermediate launchers (such as `cmd.exe` or `powershell.exe`) and pairs it with `CreateJobObjectW` / `AssignProcessToJobObject` / `IsProcessInJob` so child CLIs, MCP servers, and helper binaries inherit rules reliably.
+### 2. Out-of-the-Box Built-in Core, Subscriptions & Routing Rules
+- **Managed Built-in Core**: Supervised inside `antlane-service.exe` with Windows Job Object isolation, automatic crash backoff recovery, and anti-deadlock self-exemption; supports `Rule` / `Global` / `Direct` modes and an optional local `Mixed` (HTTP + SOCKS5) port for explicit proxy clients.
+- **Subscriptions & Multi-Profile Management**: Import remote subscriptions with scheduled auto-refresh, traffic/expiry stats, multi-profile switching with automatic validation rollback, and batch import of **7 share-link protocols** (`vless://`, `vmess://`, `ss://`, `trojan://`, `hysteria2://`, `tuic://`, `socks5://`) as well as Base64 payloads.
+- **Per-App Strategy Group / Node Pinning & Custom Proxies**: Pin any app rule directly to a specific proxy group or node (inherited by TCP/UDP and child processes); also supports adding custom **SOCKS5** (TCP + UDP ASSOCIATE + username/password auth) and **HTTP CONNECT** servers, uniformly managed by the built-in core with live latency probes and periodic health checks.
+- **Dedicated Routing Rules & Geo Databases**: Virtualized **Routing Rules** page (handles up to 100k rules smoothly), a visual prepend custom rule composer (`DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, `IP-CIDR`, `GEOIP`, `GEOSITE`, etc.), and built-in Geo database management (`geoip.metadb`, `geoip.dat`, `geosite.dat`).
 
-### 3. Persistent Kernel Kill Switch (WFP)
+### 3. Transparent DNS Proxy, Anti-Leak Split DNS & 3-Layer IPv6 Protection
+- **Transparent DNS Capture**: Intercepts UDP port 53 traffic for managed apps via WinDivert without altering Windows network adapter DNS settings.
+- **Dual DNS Modes & Split Routing**: Supports both `Redir-Host` and `Fake-IP` modes with domestic/overseas anti-leak split DNS, automatic Windows DNS cache flushing, and automatic `DoT / DoQ (port 853)` blocking.
+- **Strict DNS Fail-Closed & 3-Layer IPv6 Blocking**: Optional strict **DNS Fail-Closed** guard prevents direct fallback when DNS resolution fails; synchronized **3-layer IPv6 leak blocking** spans WinDivert packet drop, DNS `AAAA` suppression, and WFP kernel filters; automatic QUIC (UDP 443) blocking forces safe TCP fallback when UDP forwarding is disabled or unsupported.
+
+### 4. Persistent Kernel Kill Switch (WFP)
 - **Windows Filtering Platform Enforcement**: Uses `fwpuclnt.dll` to install persistent `Weight = 1` `BLOCK` filters (`FWPM_FILTER_FLAG_PERSISTENT`, loopback-exempt) for each target executable and bundled helpers in its app folder.
 - **Dynamic Permit & Fail-Closed Protection**: While running and healthy, `antlane-service.exe` holds a `FWPM_SESSION_FLAG_DYNAMIC` session with `Weight = 10` `PERMIT` overrides (plus `Weight = 15` self-exemption for the local relay). If the service crashes, is terminated (`taskkill /F`), paused, the OS reboots, or the upstream proxy fails, the Windows kernel immediately strips dynamic permits and enforces persistent `BLOCK` — zero direct-traffic leaks.
-- **Live Per-Rule Toggle & Emergency Unlock**: Toggle Kill Switch per app directly in the App Rules table, or wipe all persistent filters in one click from the UI or CLI.
+- **Live Per-Rule Toggle & Emergency Unlock**: Toggle Kill Switch per app directly in **App Rules**, or wipe all persistent filters in one click from **Settings** or CLI.
 
-### 4. Upstream Proxy Management & Encrypted Storage
-- **Multi-Protocol Support**: Supports **SOCKS5** (TCP + UDP ASSOCIATE + username/password auth) and **HTTP CONNECT** (TCP).
-- **mihomo / Clash `IN-USER` Compatible**: Configure per-proxy usernames for downstream `IN-USER` routing rules.
-- **Live Connectivity Probes**: Run on-demand connection tests when adding/editing proxies alongside background health and latency monitoring.
-- **DPAPI Secret Encryption & Strict ACLs**: Stores configuration at `%ProgramData%\Antlane\config.json` with proxy passwords encrypted at rest via **Windows DPAPI** (`CryptProtectData` / `CRYPTPROTECT_LOCAL_MACHINE`) and hardened file DACLs.
+### 5. Encrypted Config Storage & Single-File Backup/Restore
+- **DPAPI Secret Encryption & Strict ACLs**: Stores configuration at `%ProgramData%\Antlane\config.json` with proxy credentials encrypted at rest via **Windows DPAPI** (`CryptProtectData` / `CRYPTPROTECT_LOCAL_MACHINE`) and hardened file DACLs.
+- **Single-File Encrypted Backup & Sanitized Export**: Create passphrase-encrypted full backups (`PBKDF2-HMAC-SHA256` + `AES-256-GCM` + `Gzip`, preserving secrets, subscriptions, and profiles) or export sanitized plaintext JSON for diagnostics and sharing.
+- **Pre-Restore Preview & Automatic Snapshots**: Preview backup contents before applying, retain the latest 3 automatic pre-restore snapshots under `%ProgramData%\Antlane\backups\`, and restore safely across versions.
 
-### 5. Modern Native Windows Desktop Experience
-- **Lightweight Native Stack**: Built with **Rust + Tauri v2 + React 19** in a clean split-pane desktop UI supporting **Light / Dark / System** themes and a live sidebar version badge.
-- **Built-in Multilingual UI**: Ships with **简体中文 / 繁體中文 / English** translations and automatic OS locale detection.
-- **Compact Single-Line Connection Logs**: Stream traffic in a compact single-line view showing native process icons, parent/child lineage, sniffed `SNI / Host` domains, TCP/UDP pills, localized verdicts, and matched rules — complete with **Include / Exclude** search, verdict filters, **Recording / Paused** toggle, consecutive duplicate folding (`×N`), and a detail modal.
-- **Built-in Safe Auto-Updater**: Silently checks GitHub Releases on startup (with an opt-in Beta channel toggle), displays cumulative multi-release notes and download progress, routes checks/downloads via configured upstream proxies when available, verifies `SHA256SUMS.txt` and driver hashes, and swaps binaries without dropping persistent WFP Kill Switch rules.
-- **Auto-Start, App Icons & Tray Lifecycle**: Automatically extracts native `.exe` icons for the rules table; supports a one-click **Launch at Startup** toggle (starts silently in the system tray), one-click UAC elevation or auto-start Windows Service installation (`AntlaneService` under `LocalSystem` with automatic crash recovery), and single-instance window wake.
+### 6. Native Windows Desktop Experience, Quick Tray & Safe Updates
+- **Lightweight Native Stack**: Built with **Rust + Tauri v2 + React 19** across 8 full views (**Dashboard, App Rules, Routing Rules, Proxies, Profiles, Connection Logs, System Logs, Settings**), supporting **Light / Dark / System** themes and automatic **简体中文 / 繁體中文 / English** localization.
+- **Dashboard, Connection Stream & System Logs**: Live **Dashboard** tracks throughput, memory usage, and core/mode/Mixed/protection status; compact single-line **Connection Logs** display native process icons, parent/child lineage, `SNI / Host`, Include/Exclude search, verdict filters, pause toggle, consecutive `×N` folding, and a detail modal; persistent **System Logs** provide filtered inspection and one-click sanitized diagnostic report copy/export.
+- **Expanded System Tray & Service Lifecycle**: Tray menu offers quick engine toggle, `Rule / Global / Direct` mode switch, `Mixed` port toggle, one-click copy local proxy address, active profile/node shortcut, and jump to Connection Logs; supports **Launch at Startup** (silent tray mode), one-click UAC elevation or auto-start `AntlaneService` installation, and single-instance window wake.
+- **Safe Auto-Updater**: Silently checks GitHub Releases on startup (with an opt-in Beta channel), displays cumulative multi-release notes, falls back through configured upstream proxies when needed, verifies `SHA256SUMS.txt` and driver hashes, preserves persistent WFP Kill Switch rules across restarts, and automatically syncs the Windows Installed Apps version entry.
 
 ---
 
@@ -83,25 +88,27 @@ Running AI IDEs, Coding Agents (such as Cursor, Claude Desktop, VS Code, or CLI 
 flowchart LR
     GUI["Antlane GUI (Tauri v2 + React 19)"] <-->|"Named Pipe IPC"| SVC["antlane-service (LocalSystem / Admin)"]
     subgraph CORE["antlane-core Engine"]
-        WD["WinDivert 2.2 (SOCKET + NETWORK)"] --> PT["ProcessTree + Nested Job Objects"]
+        WD["WinDivert 2.2 (TCP/UDP + Transparent DNS 53)"] --> PT["ProcessTree + Nested Job Objects"]
         PT --> SNF["Zero-MITM Sniffer (TLS SNI / HTTP Host)"]
-        SNF --> RELAY["TCP / UDP Transparent Relay & NAT Table"]
+        SNF --> RELAY["TCP / UDP Transparent Relay & Transparent DNS Proxy"]
         WFP["WFP Kernel Kill Switch (Persistent BLOCK / Dynamic PERMIT)"]
     end
     SVC --- CORE
-    RELAY -->|"SOCKS5 (ATYP=0x03) / HTTP CONNECT"| UP["Upstream Proxy (mihomo / Clash / Local or Remote)"]
+    RELAY -->|"SOCKS5 (ATYP=0x03) / Built-in DNS"| KERNEL["Built-in Core (Profiles / Routing Rules / Groups / Custom Proxies)"]
+    KERNEL --> REMOTE["Remote Proxy Nodes / Direct Egress"]
 ```
 
 ### Workspace Layout
 
 | Path | Description |
 | :--- | :--- |
-| [`crates/antlane-common`](./crates/antlane-common) | Shared config schema (`AppConfig`, `AppRule`, `ProxyServerConfig`), IPC protocol, and diagnostics models |
-| [`crates/antlane-core`](./crates/antlane-core) | Core engine: WinDivert FFI & interceptor, NAT table, ProcessTree & Job Object lineage, Zero-MITM SNI/Host sniffer, SOCKS5/HTTP client, WFP Kill Switch manager, DPAPI config persistence |
-| [`crates/antlane-service`](./crates/antlane-service) | Elevated daemon & Windows Service (`AntlaneService`), Named Pipe IPC server, safe self-update swap, and CLI subcommands |
-| [`src-tauri`](./src-tauri) | Tauri v2 desktop shell (`antlane.exe`): UAC service bootstrap, Windows startup registration, persistent system tray, single-instance guard, native `.exe` icon extractor, and GitHub Releases auto-updater |
-| [`ui`](./ui) | React 19 + TypeScript + Vite frontend (App Rules, Proxies, Connection Logs, Settings) |
-| [`scripts`](./scripts) | Helper scripts: `fetch-windivert.ps1` (downloads & SHA-256 verifies WinDivert 2.2.2) and `run-dev-elevated.ps1` (elevated launcher) |
+| [`crates/antlane-common`](./crates/antlane-common) | Shared config schema (app rules, profiles, routing, DNS, backup), IPC protocol, and diagnostics models |
+| [`crates/antlane-core`](./crates/antlane-core) | Core engine: WinDivert FFI & interceptor, NAT table, ProcessTree & Job Object lineage, Zero-MITM SNI/Host sniffer, transparent DNS proxy, built-in core supervision & subscription/share-link parser, WFP Kill Switch manager, DPAPI persistence & encrypted backup/restore |
+| [`crates/antlane-service`](./crates/antlane-service) | Elevated daemon & Windows Service (`AntlaneService`), Named Pipe IPC server, persistent system log store, safe self-update swap & service migration / Uninstall registry sync, and CLI subcommands |
+| [`src-tauri`](./src-tauri) | Tauri v2 desktop shell (`antlane.exe`): UAC service bootstrap, Windows startup registration, expanded system tray lifecycle, single-instance guard, native `.exe` icon extractor, and GitHub Releases auto-updater |
+| [`ui`](./ui) | React 19 + TypeScript + Vite frontend (Dashboard, App Rules, Routing Rules, Proxies, Profiles, Connection Logs, System Logs, Settings) |
+| [`installer`](./installer) | NSIS 3 x64 trilingual installer & safe uninstaller (`antlane.nsi`: architecture & WebView2 checks, `AntlaneService` setup/migration, safe WFP & driver cleanup) |
+| [`scripts`](./scripts) | Helper scripts: `fetch-windivert.ps1` (downloads & SHA-256 verifies WinDivert 2.2.2), `fetch-mihomo.ps1` (downloads & SHA-256 verifies the built-in core & GeoIP database), `run-dev-elevated.ps1` (elevated dev launcher), and `package-release.ps1` (builds Portable ZIP, NSIS installer, and `SHA256SUMS.txt`) |
 
 ---
 
@@ -112,14 +119,14 @@ If you do not want to build from source, download a release from [GitHub Release
 ### Option 1: Windows Installer (Recommended)
 
 1. Download `Antlane-<version>-windows-x64-setup.exe` and `SHA256SUMS.txt` from the latest release.
-2. Run the setup wizard to install to `C:\Program Files\Antlane`, automatically register and start `AntlaneService` (for UAC-free startup), create Start Menu / Desktop shortcuts, and provide a safe uninstaller that removes the service and WFP Kill Switch rules cleanly.
-3. Launch Antlane, add an upstream proxy in **Proxies**, and configure rules in **App Rules**.
+2. Run the trilingual setup wizard to install to `C:\Program Files\Antlane`, register and start `AntlaneService` (with safe cross-folder path migration on upgrades and UAC-free startup), create Start Menu / Desktop shortcuts, and provide a safe uninstaller (stops service/driver, clears WFP Kill Switch rules, and offers optional data cleanup).
+3. Launch Antlane, import a subscription or share links in **Profiles** (or add custom servers in **Proxies**), then configure rules in **App Rules** (optionally pinning a proxy group/node and enabling the kernel Kill Switch).
 
 ### Option 2: Portable ZIP
 
 1. Download `Antlane-<version>-windows-x64.zip` and `SHA256SUMS.txt` from the latest release.
-2. Extract the archive into a dedicated **non-system folder** (e.g. `D:\Tools\Antlane\`) and verify that `antlane.exe`, `antlane-service.exe`, `WinDivert.dll`, and `WinDivert64.sys` sit side by side.
-3. Launch `antlane.exe`, approve the UAC prompt to start the engine, add an upstream proxy in **Proxies**, and configure rules in **App Rules**. For UAC-free startup on boot, install the **Windows System Service** in **Settings**.
+2. Extract the archive into a dedicated **non-system folder** (e.g. `D:\Tools\Antlane\`) and verify that `antlane.exe`, `antlane-service.exe`, the built-in core binary, `geoip.metadb`, `WinDivert.dll`, and `WinDivert64.sys` sit side by side.
+3. Launch `antlane.exe`, approve the UAC prompt to start the engine, set up **Profiles** / **Proxies**, and configure **App Rules**. For UAC-free startup on boot, install the **Windows System Service** in **Settings**.
 
 > [!NOTE]
 > **Windows SmartScreen & Integrity Verification**: Because Antlane is an open-source project without a commercial Authenticode certificate yet, Windows SmartScreen may show an unrecognized publisher warning on first launch. Always verify the installer or archive against `SHA256SUMS.txt` (`Get-FileHash .\Antlane-* -Algorithm SHA256`) before running. The bundled `WinDivert64.sys` driver comes directly from the officially signed WinDivert 2.2.2 release and is SHA-256 verified during build.
@@ -133,8 +140,9 @@ If you do not want to build from source, download a release from [GitHub Release
 - **Privileges**: Administrator privileges (required to load `WinDivert64.sys` and manage WFP filters)
 - **Toolchain**:
   - [Rust](https://www.rust-lang.org/tools/install) (Edition 2021) + MSVC Build Tools
-  - [Node.js](https://nodejs.org/) (v18+) & `npm`
+  - [Node.js](https://nodejs.org/) (v18+; CI uses Node 24) & `npm`
   - Microsoft Edge WebView2 Runtime (pre-installed on Windows 10/11)
+  - Optional: [NSIS 3](https://nsis.sourceforge.io/) if building the `-setup.exe` installer locally (`winget install NSIS.NSIS`)
 
 ### Build & Run
 
@@ -144,25 +152,32 @@ From the repository root in PowerShell:
 # 1. Fetch and SHA-256 verify WinDivert 2.2.2 runtime binaries
 powershell -ExecutionPolicy Bypass -File scripts\fetch-windivert.ps1
 
-# 2. Install frontend dependencies and build the UI
+# 2. Fetch and SHA-256 verify the built-in core and GeoIP database
+powershell -ExecutionPolicy Bypass -File scripts\fetch-mihomo.ps1
+
+# 3. Install frontend dependencies and build the UI
 npm --prefix ui install
 npm --prefix ui run build
 
-# 3. Run automated unit & integration tests
-cargo test --workspace --exclude antlane
+# 4. Run automated unit & integration tests
+cargo test --workspace
 
-# 4. Build release binaries (produces antlane-service.exe and antlane.exe)
+# 5. Build release binaries (produces antlane-service.exe and antlane.exe)
 cargo build --workspace --release
 
-# 5. Copy WinDivert binaries and launch elevated daemon + GUI
+# 6. Copy runtime binaries and launch elevated daemon + GUI
 powershell -ExecutionPolicy Bypass -File scripts\run-dev-elevated.ps1
 ```
 
 > [!TIP]
-> Pass `-InstallService` to register and start the auto-start Windows Service (`AntlaneService`), or `-DebugBuild` to run the debug build:
-> ```powershell
-> powershell -ExecutionPolicy Bypass -File scripts\run-dev-elevated.ps1 -InstallService
-> ```
+> - During development, pass `-InstallService` to register and start the auto-start Windows Service (`AntlaneService`), or `-DebugBuild` to run the debug build:
+>   ```powershell
+>   powershell -ExecutionPolicy Bypass -File scripts\run-dev-elevated.ps1 -InstallService
+>   ```
+> - To build full release artifacts locally (Portable ZIP, NSIS `-setup.exe` installer when NSIS is installed, and `SHA256SUMS.txt`), run:
+>   ```powershell
+>   powershell -ExecutionPolicy Bypass -File scripts\package-release.ps1
+>   ```
 
 ---
 
@@ -175,9 +190,10 @@ powershell -ExecutionPolicy Bypass -File scripts\run-dev-elevated.ps1
 | `antlane-service.exe daemon` | Run the background engine in daemon mode (default) |
 | `antlane-service.exe install-service` | Register and start `AntlaneService` (`LocalSystem`, auto-start, automatic restart on failure) |
 | `antlane-service.exe start-service` | Start an already-installed `AntlaneService` |
-| `antlane-service.exe uninstall-service` | Stop and remove `AntlaneService` |
+| `antlane-service.exe uninstall-service` | Stop and remove `AntlaneService` and clear persistent Antlane WFP block filters |
 | `antlane-service.exe status` | Query live engine & diagnostics status over Named Pipe IPC (JSON) |
 | `antlane-service.exe stop` | Gracefully stop a running daemon via IPC |
+| `antlane-service.exe wfp-status` | Inspect currently active Antlane WFP kernel filters (JSON) |
 | `antlane-service.exe unlock-all` | **Emergency unlock**: remove all persistent Antlane WFP block filters |
 
 > [!WARNING]
@@ -193,6 +209,7 @@ powershell -ExecutionPolicy Bypass -File scripts\run-dev-elevated.ps1
 ## Acknowledgments & License
 
 - Packet and socket interception is powered by [WinDivert 2.2](https://github.com/basil00/WinDivert), whose binaries are fetched separately via `scripts\fetch-windivert.ps1` under WinDivert's own license.
+- Built-in proxy routing capabilities are powered by [mihomo (Clash.Meta)](https://github.com/MetaCubeX/mihomo) (**GPL-3.0**), whose binary is fetched separately via `scripts\fetch-mihomo.ps1` and invoked as a standalone external subprocess; GeoIP / GeoSite rule databases come from [meta-rules-dat](https://github.com/MetaCubeX/meta-rules-dat).
 - Desktop UI is built with [Tauri v2](https://tauri.app/), and persistent kernel blocking uses the Microsoft Windows Filtering Platform (WFP).
 
-This project is licensed under the **MIT License** — see [LICENSE](./LICENSE) for details.
+Antlane's own source code is licensed under the **MIT License** — see [LICENSE](./LICENSE) for details.

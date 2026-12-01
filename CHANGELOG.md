@@ -7,6 +7,70 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 > **Format Convention / 格式约定**：严格遵循 Keep a Changelog 1.1.0 规范与项目约定（见 `AGENTS.md`）。每个版本章节（`## [version] - YYYY-MM-DD`）均采用「中文在上（`### 中文说明`）、英文在下（`### English`）」的独立分栏排版，避免行内中英混编；版本内仅按顺序使用标准分类 `新增 / 变更 / 弃用 / 移除 / 修复 / 安全`（对应 `Added / Changed / Deprecated / Removed / Fixed / Security`），且禁止使用 `## [` 级标题，以便 GitHub Release 工作流自动提取完整双语发布说明。
 
+## [0.2.0] - 2026-12-01
+
+### 中文说明
+
+#### 新增
+
+- **Windows x64 标准安装程序与安全卸载器**：新增简体中文 / 繁體中文 / English 三语 NSIS 安装程序（`Antlane-v0.2.0-windows-x64-setup.exe`），内置 x64 架构与 WebView2 运行时检测、自动注册并启动 `AntlaneService` 系统服务（支持跨目录升级安全迁移）、创建开始菜单与桌面快捷方式，并提供完整安全卸载器（自动停止服务与 `WinDivert` 驱动、清除 WFP 持久网络锁，并可选清理配置数据）。
+- **开箱即用的内置内核托管与策略组调度**：在 `antlane-service` 中托管运行内置内核，支持 Windows 作业对象隔离、崩溃退避拉起与防环路自豁免，支持 `Rule` / `Global` / `Direct` 三种内核模式、可选本地 `Mixed`（HTTP + SOCKS5）混合端口、可配置内核日志级别，以及「代理节点」页面交互式策略组切换、单节点与整组延迟测速及热切换。
+- **订阅管理、多配置切换与分享链接导入**：新增「订阅配置」页面，支持导入远端订阅并定时自动刷新、解析展示流量用量与到期时间、多份 YAML 配置安全切换与校验失败自动回滚，以及 `vless://`、`vmess://`、`ss://`、`trojan://`、`hysteria2://`、`tuic://`、`socks5://` 7 种分享链接与 Base64 订阅内容批量导入。
+- **应用级策略组 / 节点固定分流**：支持为单条应用规则直接固定策略组或指定节点，通过独立回环入口与前置规则统一接管 TCP、UDP 及衍生子进程流量，并在切换订阅导致原目标失效时展示预警徽标与平滑回退。
+- **独立「分流规则」页面与内置 Geo 数据库管理**：提供独立侧边栏页面「分流规则」，支持最高 10 万条生效规则的虚拟滚动检索、按类型与目标筛选、「隐藏应用绑定」切换及单条规则复制、可视化前置自定义规则编排，并在「设置」页提供 `geoip.metadb`、`geoip.dat`、`geosite.dat` 的版本检测与下载更新。
+- **透明防泄漏 DNS 代理与三层 IPv6 防护**：在不修改 Windows 网卡 DNS 设置的前提下，通过 WinDivert 透明接管 UDP/TCP 53 端口查询，支持 `Redir-Host` 与 `Fake-IP` 双模式及国内外分流防泄漏策略、`DoT / DoQ`（853 端口）阻断、可选严格 DNS 断网锁、自动刷新 Windows DNS 缓存，以及「WinDivert 封包层 + DNS `AAAA` 抑制 + WFP 内核规则」三层联动 IPv6 防泄漏阻断。
+- **单文件加密配置备份与还原**：在「设置」页面支持密码加密完整备份（`PBKDF2-HMAC-SHA256` + `AES-256-GCM` + `Gzip`，完整保留代理密码、订阅与配置档案）与脱敏明文 JSON 导出，提供导入前配置预览确认、自动在 `ProgramData\Antlane\backups\` 保留最近 3 份还原前快照，并支持高低版本兼容与 `v0.1` 规则自动迁移。
+- **仪表盘、系统日志与扩展系统托盘快控**：新增「仪表盘」（汇总实时速率、内存占用及引擎/模式/Mixed/防护状态）与持久化「系统日志」页面（支持分级筛选、关键词检索、一键复制排查报告与导出脱敏诊断包），并扩展系统托盘菜单支持引擎启停、内核模式子菜单、`Mixed` 端口开关、一键复制本地代理地址、当前「订阅 · 节点」快捷跳转及直达连接日志。
+
+#### 变更
+
+- **自动更新同步 Windows 卸载版本号与校验覆盖**：应用内更新器原地更新安装版时自动同步 Windows「已安装的应用」中的 `DisplayVersion` 与 `EstimatedSize`，并在安装前严格校验内置内核与 Geo 数据库的 `SHA256SUMS.txt` 哈希（注：`v0.1.0` 用户通过旧版更新器原地升级后，可在「设置 → 内置内核」点击「下载并补全内置内核」，或直接下载新版安装程序 / 完整便携压缩包升级）。
+- **统一自定义代理服务器至内置内核托管**：将用户手动添加的 SOCKS5/HTTP 代理服务器统一注入内置内核托管调度，启动时自动迁移 `v0.1` 旧规则，并在所有页面展示服务器友好名称与强引用完整性校验。
+- **界面组件重构、三语规范与日志视口统一**：重构 8 个侧边栏视图与公共 UI 组件库，统一连接日志与系统日志为固定高度内部滚动单页视口，Release 构建默认静默后台 `DEBUG` 日志（可通过 `RUST_LOG` 按需覆盖），并全面同步更新简体中文、繁體中文与英文三语 `README` 文档。
+
+#### 修复
+
+- **DNS 策略同步超时传播与内核稳定性修复**：修复策略组降级查询返回 0 个组时吞掉控制器超时错误导致未能触发待同步重试的问题，并修复双协议回环端口分配命中系统保留区间及订阅索引缺失时的状态恢复边界。
+- **服务迁移、重复安装与卸载边界修复**：加固 `AntlaneService` 跨目录升级迁移流程（等待 `StartPending` 进入 `Running` 再停止并确认 `Stopped`、向安装器返回配置与状态查询错误、仅在错误码 `1060` 即 `ERROR_SERVICE_DOES_NOT_EXIST` 时新建服务，以及同目录重装时避免误关正在启动的服务），并确保卸载器在服务归属查询异常时安全中止、其他目录持有活动服务时保留共享配置数据。
+- **WFP 逐层枚举与透明 DNS 防泄漏修复**：按 3 个受管 WFP 过滤层分别枚举以消除 `FWP_E_LAYER_NOT_FOUND` 启动告警，完善透明 DNS 转发队列满或不可用时的 Fail-Closed 丢弃策略，并修复 IPv6 53 端口防泄漏及 Geo 数据库更新回滚与超时处理。
+
+#### 安全
+
+- **备份导入、卸载器与服务提权路径加固**：配置导入导出强制剥离或忽略 `custom_binary_path`，严格校验订阅链接、YAML 载荷、规则路径及回环端口冲突，敏感加密缓冲使用后清零，桌面端采用原子写入并在停用引擎前撤销 WFP 动态放行；同时限制安装/卸载器仅清理精确白名单备份文件并使用随包校验的服务执行停服。
+- **订阅凭据全链路脱敏与 `tunnels` 剥离**：通过命名管道返回列表与报错详情时对订阅链接及密钥字段源头脱敏，生成运行时配置前强制剥离订阅中的 `tunnels` 与 `tunnels-port` 字段，并要求内核修复下载通过 `SHA256SUMS.txt` 严格校验。
+
+---
+
+### English
+
+#### Added
+
+- **Windows x64 Standard Installer & Safe Uninstaller**: Added a trilingual (Simplified Chinese / Traditional Chinese / English) NSIS installer (`Antlane-v0.2.0-windows-x64-setup.exe`) featuring x64 architecture and WebView2 Runtime checks, automatic `AntlaneService` registration with safe cross-directory upgrade migration, Start Menu and Desktop shortcuts, and a safe uninstaller that stops the service and `WinDivert` driver, clears persistent WFP Kill Switch rules, and optionally removes configuration data.
+- **Out-of-the-Box Built-in Core & Proxy Group Management**: Supervised the built-in core inside `antlane-service` with Windows Job Object isolation, crash backoff recovery, and anti-deadlock self-exemption, supporting `Rule` / `Global` / `Direct` modes, an optional local `Mixed` (HTTP + SOCKS5) port, configurable log levels, and interactive group/node latency testing and hot switching in **Proxies**.
+- **Subscriptions, Multi-Profile Management & Share-Link Import**: Added the **Profiles** page supporting remote subscription imports with scheduled auto-refresh, quota and expiry tracking, multi-profile YAML switching with validation rollback, and batch import for 7 share-link schemes (`vless://`, `vmess://`, `ss://`, `trojan://`, `hysteria2://`, `tuic://`, `socks5://`) plus Base64 bundles.
+- **Per-App Strategy Group & Node Pinning**: Enabled pinning individual app rules directly to a specific proxy group or node across TCP, UDP, and inherited child processes via per-target loopback listeners, with stale-target badges and smooth fallback on profile switches.
+- **Dedicated Routing Rules Page & Geo Database Management**: Added the **Routing Rules** sidebar view with virtualized search and filtering for up to 100k active rules, a **Hide App Bindings** toggle, one-click rule copy, a visual prepend rule composer, and built-in download/update controls for `geoip.metadb`, `geoip.dat`, and `geosite.dat` in **Settings**.
+- **Transparent Anti-Leak DNS Proxy & 3-Layer IPv6 Protection**: Intercepted UDP/TCP port 53 queries via WinDivert without altering Windows adapter DNS settings, adding unified domestic/overseas split DNS across `Redir-Host` and `Fake-IP` modes, `DoT / DoQ` (port 853) blocking, an optional strict DNS Fail-Closed guard, automatic Windows DNS cache flushing, and synchronized 3-layer IPv6 leak blocking across WinDivert, DNS `AAAA` suppression, and WFP filters.
+- **Single-File Encrypted Backup & Restore**: Added passphrase-encrypted full backups (`PBKDF2-HMAC-SHA256` + `AES-256-GCM` + `Gzip`, preserving secrets, subscriptions, and profiles) and sanitized plaintext JSON exports in **Settings**, with pre-import preview confirmation, automatic pre-restore snapshots (keeping the latest 3 under `ProgramData\Antlane\backups\`), cross-version compatibility, and legacy `v0.1` rule migration.
+- **Dashboard, System Logs & Expanded System Tray Controls**: Added the **Dashboard** overview (live throughput, memory usage, and core/mode/Mixed/protection status), persistent **System Logs** with level filtering, search, one-click issue report copy, and sanitized diagnostic export, plus an expanded tray menu (engine toggle, mode submenu, **Mixed** port toggle, one-click copy proxy address, active **Profile · Node** shortcut, and **Connection Logs** entry).
+
+#### Changed
+
+- **In-App Updater Uninstall Registry Sync & Verification Coverage**: Synced Windows Installed Apps `DisplayVersion` and `EstimatedSize` automatically during in-place updates of installed copies, and enforced `SHA256SUMS.txt` verification for the bundled core and geodata assets. (When upgrading in-app from `v0.1.0`, use **Settings → Built-in Core → Download Built-in Core** to fetch bundled assets, or upgrade with the new Windows installer or full portable ZIP.)
+- **Unified Custom Proxy Servers into Built-in Core**: Migrated user-defined SOCKS5/HTTP servers into unified built-in core management with automatic startup migration of legacy `v0.1` rules, friendly names across views, and referential integrity enforcement.
+- **UI Componentization, Trilingual Copy & Unified Log Viewports**: Reorganized navigation across 8 views, extracted shared UI primitives, locked **Connection Logs** and **System Logs** to fixed-height internal-scroll viewports, defaulted release service logging to `info` (overridable via `RUST_LOG`), and updated all three README files (`README.md`, `README.zh-TW.md`, `README.en.md`).
+
+#### Fixed
+
+- **DNS Controller Timeout Propagation & Core Reliability**: Propagated controller timeout errors when per-group fallback yields zero groups so DNS strategy alignment retries reliably, and fixed dual-protocol loopback port allocation across excluded Windows UDP ranges as well as fail-closed profile registry recovery.
+- **Service Migration, Reinstall & Uninstall Edge Cases**: Hardened `AntlaneService` cross-directory migration (waiting through `StartPending -> Running -> Stopped`, propagating config and status query errors, restricting service creation strictly to `ERROR_SERVICE_DOES_NOT_EXIST` (`1060`), and avoiding shutting down starting services during same-directory reinstalls), and ensured the uninstaller aborts safely on service-ownership query failures while preserving shared data owned by another directory.
+- **Per-Layer WFP Enumeration & Transparent DNS Fail-Closed Fixes**: Enumerated WFP filters explicitly per managed layer to eliminate `FWP_E_LAYER_NOT_FOUND` startup warnings, enforced fail-closed drops when the DNS forward queue is full or unavailable, and fixed IPv6 port 53 leak and Geo database rollback timeout edge cases.
+
+#### Security
+
+- **Backup Import, Uninstaller & Service Hardening**: Stripped or ignored `custom_binary_path` during backup export and import, enforced URL, YAML, rule-path, and internal loopback port validation, zeroized sensitive cryptographic buffers, used atomic desktop file I/O with WFP permit revocation before disabling the engine on restore, and confined installer/uninstaller cleanup and privileged stops to exact allowlisted paths and bundled executables.
+- **Subscription Credential Redaction & `tunnels` Stripping**: Masked subscription URLs across IPC responses, scrubbed credentials at source in validation and refresh errors, stripped `tunnels` and `tunnels-port` from imported YAML before core execution, and required SHA-256 verification for core repair downloads.
+
 ## [0.2.0-beta.2] - 2026-11-30
 
 ### 中文说明
