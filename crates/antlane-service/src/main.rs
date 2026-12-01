@@ -78,19 +78,19 @@ fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&filters)?);
         }
         "status" => {
-            let rt = tokio::runtime::Runtime::new()?;
-            let resp = rt.block_on(send_single_ipc_request(
+            let resp = send_cli_ipc_request_with_timeout(
                 CONTROL_PIPE_NAME,
                 &IpcRequest::GetStatus,
-            ))?;
+                Duration::from_secs(5),
+            )?;
             println!("{}", serde_json::to_string_pretty(&resp)?);
         }
         "stop" => {
-            let rt = tokio::runtime::Runtime::new()?;
-            let resp = rt.block_on(send_single_ipc_request(
+            let resp = send_cli_ipc_request_with_timeout(
                 CONTROL_PIPE_NAME,
                 &IpcRequest::Shutdown,
-            ))?;
+                Duration::from_secs(5),
+            )?;
             println!("{}", serde_json::to_string_pretty(&resp)?);
         }
         "apply-update" => {
@@ -114,6 +114,24 @@ fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+fn send_cli_ipc_request_with_timeout(
+    pipe_name: &str,
+    req: &IpcRequest,
+    timeout: Duration,
+) -> Result<IpcResponse> {
+    let rt = tokio::runtime::Runtime::new()?;
+    rt.block_on(async {
+        tokio::time::timeout(timeout, send_single_ipc_request(pipe_name, req))
+            .await
+            .map_err(|_| {
+                anyhow!(
+                    "Timed out waiting for IPC response from Antlane service after {}ms",
+                    timeout.as_millis()
+                )
+            })?
+    })
 }
 
 fn default_log_path() -> PathBuf {
@@ -990,5 +1008,56 @@ mod tests {
             Path::new(r"\??\D:\Portable\Antlane\WinDivert64.sys"),
             expected
         ));
+    }
+
+    #[test]
+    fn cli_ipc_request_times_out_when_pipe_server_stalls() {
+        let pipe_name = format!(
+            r"\\.\pipe\AntlaneCliTimeoutTest_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        );
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
+        let (hold_tx, hold_rx) = std::sync::mpsc::channel::<()>();
+        let pipe_for_server = pipe_name.clone();
+        let server_thread = std::thread::spawn(move || {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            rt.block_on(async move {
+                let server = create_pipe_server(&pipe_for_server, false, true).unwrap();
+                let _ = ready_tx.send(());
+                if matches!(
+                    tokio::time::timeout(Duration::from_secs(5), server.connect()).await,
+                    Ok(Ok(()))
+                ) {
+                    let _ = hold_rx.recv_timeout(Duration::from_secs(5));
+                }
+                drop(server);
+            });
+        });
+
+        ready_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("pipe server failed to initialize");
+
+        let started = std::time::Instant::now();
+        let err = send_cli_ipc_request_with_timeout(
+            &pipe_name,
+            &IpcRequest::Shutdown,
+            Duration::from_millis(150),
+        )
+        .unwrap_err();
+        let elapsed = started.elapsed();
+
+        let _ = hold_tx.send(());
+        let _ = server_thread.join();
+
+        assert!(
+            err.to_string().contains("Timed out waiting for IPC response"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "timeout took too long: {elapsed:?}"
+        );
     }
 }

@@ -69,6 +69,7 @@ struct ApplyUpdateArgs {
     restart_gui: bool,
     verify_sha256: HashMap<String, String>,
     error_file: Option<PathBuf>,
+    ready_file: Option<PathBuf>,
     new_version: Option<String>,
 }
 
@@ -115,6 +116,7 @@ fn parse_args(args: &[String]) -> Result<ApplyUpdateArgs> {
     let mut restart_gui = false;
     let mut verify_sha256 = HashMap::new();
     let mut error_file: Option<PathBuf> = None;
+    let mut ready_file: Option<PathBuf> = None;
     let mut new_version: Option<String> = None;
 
     let mut i = 0;
@@ -162,6 +164,13 @@ fn parse_args(args: &[String]) -> Result<ApplyUpdateArgs> {
                     .ok_or_else(|| anyhow!("Missing value for --error-file"))?;
                 error_file = Some(PathBuf::from(val));
             }
+            "--ready-file" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| anyhow!("Missing value for --ready-file"))?;
+                ready_file = Some(PathBuf::from(val));
+            }
             "--new-version" => {
                 i += 1;
                 let val = args
@@ -183,6 +192,7 @@ fn parse_args(args: &[String]) -> Result<ApplyUpdateArgs> {
         restart_gui,
         verify_sha256,
         error_file,
+        ready_file,
         new_version,
     })
 }
@@ -1558,8 +1568,8 @@ fn relaunch_gui_as_desktop_user(exe_path: &Path) -> Result<()> {
     }
 }
 
-fn write_error_file_best_effort(error_file: Option<&Path>, msg: &str) {
-    let Some(path) = error_file else {
+fn write_status_file_best_effort(target_file: Option<&Path>, content: &str) {
+    let Some(path) = target_file else {
         return;
     };
     for ancestor in path.ancestors() {
@@ -1595,7 +1605,11 @@ fn write_error_file_best_effort(error_file: Option<&Path>, msg: &str) {
     if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || !meta.is_file() {
         return;
     }
-    let _ = file.write_all(msg.as_bytes());
+    let _ = file.write_all(content.as_bytes());
+}
+
+fn write_error_file_best_effort(error_file: Option<&Path>, msg: &str) {
+    write_status_file_best_effort(error_file, msg);
 }
 
 struct RegKeyGuard(HKEY);
@@ -1821,6 +1835,7 @@ pub fn run_apply_update(args: &[String]) -> Result<()> {
     let parsed = parse_args(args)?;
     let mut error_written = false;
     let res: Result<()> = (|| {
+        let _mutation_guard = crate::single_instance::FileMutationGuard::try_acquire()?;
         let (canon_target, canon_stage) =
             validate_update_dirs(&parsed.target_dir, &parsed.stage_dir)?;
         let private_stage_dir = stage_to_private_admin_dir_at(
@@ -1830,6 +1845,8 @@ pub fn run_apply_update(args: &[String]) -> Result<()> {
             true,
         )?;
         let _stage_guard = PrivateStageGuard(private_stage_dir.clone());
+        // Signal the waiting GUI only after acquiring the shared mutation lock and securing staging.
+        write_status_file_best_effort(parsed.ready_file.as_deref(), "READY\n");
 
         info!(
             "Applying Antlane update: stage={} -> private={} -> target={}",
@@ -2795,6 +2812,31 @@ mod tests {
         assert!(sync_uninstall_registry_with_handle(&mut matching, &dir, "0.2.0").unwrap());
         assert_eq!(matching.display_version, "0.2.0");
         assert_eq!(matching.estimated_size, 6);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_args_and_status_file_write_ready_marker() {
+        let dir = make_temp_dir("ready_marker");
+        let ready = dir.join("nested").join("updater.ready");
+        let args: Vec<String> = [
+            "--target-dir",
+            r"C:\Program Files\Antlane",
+            "--stage-dir",
+            r"C:\Users\u\AppData\Local\Antlane\stage",
+            "--ready-file",
+            &ready.to_string_lossy(),
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+
+        let parsed = parse_args(&args).unwrap();
+        assert_eq!(parsed.ready_file.as_deref(), Some(ready.as_path()));
+
+        write_status_file_best_effort(parsed.ready_file.as_deref(), "READY\n");
+        assert_eq!(fs::read_to_string(&ready).unwrap(), "READY\n");
 
         let _ = fs::remove_dir_all(&dir);
     }

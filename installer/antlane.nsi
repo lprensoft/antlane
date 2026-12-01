@@ -88,6 +88,12 @@ LangString STR_SEC_AUTOSTART_DESC ${LANG_ENGLISH} "Automatically starts the Antl
 LangString STR_FINISH_LAUNCH ${LANG_ENGLISH} "Launch Antlane now"
 LangString STR_ERR_X64_ONLY ${LANG_ENGLISH} "Antlane requires a native 64-bit x64 (AMD64) version of Windows. 32-bit and ARM64 Windows are not supported."
 LangString STR_INSTALL_SERVICE_WARN ${LANG_ENGLISH} "Antlane files were installed, but registering or starting AntlaneService failed (it may have been blocked by security software).$\r$\n$\r$\nYou can open Antlane and retry installing the Windows Service from Settings."
+LangString STR_INSTALL_FILES_FAILED ${LANG_ENGLISH} "Failed to write one or more Antlane files to the installation folder (a file may be locked by a running process or security software).$\r$\n$\r$\nInstallation was aborted. Please close any running Antlane processes and retry."
+LangString STR_UPDATE_IN_PROGRESS ${LANG_ENGLISH} "Another Antlane installation, uninstallation, or in-app update is currently in progress. To avoid file conflicts or incomplete files, please wait a moment for it to finish and then retry."
+LangString STR_PROC_CHECK_FAILED ${LANG_ENGLISH} "Failed to verify whether an Antlane update or target process is currently running (Windows process inspection failed or timed out).$\r$\n$\r$\nOperation was aborted to avoid corrupting active files. Please close Antlane and retry as Administrator."
+LangString STR_GUI_STILL_RUNNING ${LANG_ENGLISH} "Antlane GUI (antlane.exe) in this folder is still running and could not be closed.$\r$\n$\r$\nUninstallation was aborted so the uninstaller and Windows Apps entry remain available. Please close Antlane manually and retry."
+LangString STR_SERVICE_STILL_RUNNING ${LANG_ENGLISH} "Antlane background service (antlane-service.exe) is still running and could not be stopped.$\r$\n$\r$\nOperation was aborted so existing files and uninstall entries remain intact. Please retry as Administrator or restart Windows."
+LangString STR_WINDIVERT_BUSY ${LANG_ENGLISH} "The WinDivert kernel driver is still locked by another process and could not finish unloading.$\r$\n$\r$\nInstallation was aborted before modifying files. Please close any network/VPN/proxy tools using WinDivert (or restart Windows) and retry."
 LangString STR_WEBVIEW2_MISSING ${LANG_ENGLISH} "Microsoft Edge WebView2 Runtime was not detected on this system. Antlane requires WebView2 Runtime to display its user interface.$\r$\n$\r$\nOpen the Microsoft WebView2 download page now?"
 LangString STR_UNINSTALL_REMOVE_DATA ${LANG_ENGLISH} "Do you also want to remove all Antlane configuration, profiles, logs, and UI cache?$\r$\n$\r$\nChoose No to keep your settings for future reinstallation."
 LangString STR_UNINSTALL_UNLOCK_FAILED ${LANG_ENGLISH} "Failed to stop AntlaneService or clear persistent Kill Switch rules. Uninstallation was aborted so antlane-service.exe and the uninstaller remain available.$\r$\n$\r$\nPlease retry uninstalling or run 'antlane-service.exe unlock-all' as Administrator."
@@ -110,6 +116,12 @@ LangString STR_SEC_AUTOSTART_DESC ${LANG_SIMPCHINESE} "登录 Windows 时自动�
 LangString STR_FINISH_LAUNCH ${LANG_SIMPCHINESE} "立即启动 Antlane"
 LangString STR_ERR_X64_ONLY ${LANG_SIMPCHINESE} "Antlane 仅支持原生 64 位 x64（AMD64）Windows 系统，不支持 32 位或 ARM64 系统。"
 LangString STR_INSTALL_SERVICE_WARN ${LANG_SIMPCHINESE} "Antlane 文件已安装完成，但注册或启动 AntlaneService 系统服务失败（可能被安全软件拦截）。$\r$\n$\r$\n您可以启动 Antlane 后，在「设置」中重试安装系统服务。"
+LangString STR_INSTALL_FILES_FAILED ${LANG_SIMPCHINESE} "写入一个或多个 Antlane 文件到安装目录失败（文件可能被运行中的进程或安全软件占用）。$\r$\n$\r$\n已中止安装，请关闭正在运行的 Antlane 进程后重试。"
+LangString STR_UPDATE_IN_PROGRESS ${LANG_SIMPCHINESE} "检测到另一个 Antlane 安装、卸载或应用内更新正在进行。为避免文件冲突或留下不完整文件，请稍候片刻待其完成后再重试。"
+LangString STR_PROC_CHECK_FAILED ${LANG_SIMPCHINESE} "无法确认当前是否存在正在运行的 Antlane 更新或目标进程（Windows 进程查询失败或超时）。$\r$\n$\r$\n为避免损坏正在使用的文件已中止操作，请关闭 Antlane 后以管理员身份重试。"
+LangString STR_GUI_STILL_RUNNING ${LANG_SIMPCHINESE} "当前目录中的 Antlane 界面程序（antlane.exe）仍在运行且未能关闭。$\r$\n$\r$\n已中止卸载并保留卸载程序与系统应用入口，请手动退出 Antlane 后重试。"
+LangString STR_SERVICE_STILL_RUNNING ${LANG_SIMPCHINESE} "Antlane 后台服务进程（antlane-service.exe）仍在运行且未能终止。$\r$\n$\r$\n已中止操作并保留现有文件与卸载入口，请以管理员身份重试或重启系统后再试。"
+LangString STR_WINDIVERT_BUSY ${LANG_SIMPCHINESE} "WinDivert 内核驱动仍被其他进程占用，未能完成卸载。$\r$\n$\r$\n已在修改文件前中止安装，请关闭可能占用 WinDivert 的网络/代理软件（或重启系统）后重试。"
 LangString STR_WEBVIEW2_MISSING ${LANG_SIMPCHINESE} "未在当前系统中检测到 Microsoft Edge WebView2 Runtime，Antlane 需要该运行时来显示界面。$\r$\n$\r$\n是否立即打开微软官方 WebView2 下载页面？"
 LangString STR_UNINSTALL_REMOVE_DATA ${LANG_SIMPCHINESE} "是否同时删除所有 Antlane 配置、订阅、日志和界面缓存？$\r$\n$\r$\n选择“否”将保留您的配置以便日后重新安装时继续使用。"
 LangString STR_UNINSTALL_UNLOCK_FAILED ${LANG_SIMPCHINESE} "移除 AntlaneService 或清理持久化断网锁失败，已中止卸载并保留 antlane-service.exe 与卸载程序以防断网锁残留。$\r$\n$\r$\n请重试卸载，或以管理员身份运行 'antlane-service.exe unlock-all'。"
@@ -132,6 +144,12 @@ LangString STR_SEC_AUTOSTART_DESC ${LANG_TRADCHINESE} "登入 Windows 時自動�
 LangString STR_FINISH_LAUNCH ${LANG_TRADCHINESE} "立即啟動 Antlane"
 LangString STR_ERR_X64_ONLY ${LANG_TRADCHINESE} "Antlane 僅支援原生 64 位元 x64（AMD64）Windows 系統，不支援 32 位元或 ARM64 系統。"
 LangString STR_INSTALL_SERVICE_WARN ${LANG_TRADCHINESE} "Antlane 檔案已安裝完成，但註冊或啟動 AntlaneService 系統服務失敗（可能遭安全軟體攔截）。$\r$\n$\r$\n您可開啟 Antlane 後於「設定」中重試安裝系統服務。"
+LangString STR_INSTALL_FILES_FAILED ${LANG_TRADCHINESE} "寫入一個或多個 Antlane 檔案至安裝資料夾失敗（檔案可能正被執行中的程序或安全軟體鎖定）。$\r$\n$\r$\n已中止安裝，請關閉正在執行的 Antlane 程序後重試。"
+LangString STR_UPDATE_IN_PROGRESS ${LANG_TRADCHINESE} "偵測到另一個 Antlane 安裝、解除安裝或應用程式內更新正在進行。為避免檔案衝突或留下不完整檔案，請稍候片刻待其完成後再重試。"
+LangString STR_PROC_CHECK_FAILED ${LANG_TRADCHINESE} "無法確認目前是否存在正在執行的 Antlane 更新或目標程序（Windows 程序查詢失敗或逾時）。$\r$\n$\r$\n為避免損壞正在使用的檔案已中止操作，請關閉 Antlane 後以系統管理員身分重試。"
+LangString STR_GUI_STILL_RUNNING ${LANG_TRADCHINESE} "目前資料夾中的 Antlane 介面程式（antlane.exe）仍在執行且未能關閉。$\r$\n$\r$\n已中止解除安裝並保留解除安裝程式與系統應用程式入口，請手動結束 Antlane 後重試。"
+LangString STR_SERVICE_STILL_RUNNING ${LANG_TRADCHINESE} "Antlane 背景服務程序（antlane-service.exe）仍在執行且未能終止。$\r$\n$\r$\n已中止操作並保留現有檔案與解除安裝入口，請以系統管理員身分重試或重新啟動系統後再試。"
+LangString STR_WINDIVERT_BUSY ${LANG_TRADCHINESE} "WinDivert 核心驅動程式仍被其他程序佔用，未能完成卸載。$\r$\n$\r$\n已在修改檔案前中止安裝，請關閉可能佔用 WinDivert 的網路/代理軟體（或重新啟動系統）後重試。"
 LangString STR_WEBVIEW2_MISSING ${LANG_TRADCHINESE} "未在目前系統中偵測到 Microsoft Edge WebView2 Runtime，Antlane 需要此執行階段以顯示介面。$\r$\n$\r$\n是否立即開啟 Microsoft 官方 WebView2 下載頁面？"
 LangString STR_UNINSTALL_REMOVE_DATA ${LANG_TRADCHINESE} "是否同時刪除所有 Antlane 設定、訂閱、記錄與介面快取？$\r$\n$\r$\n選擇「否」將保留您的設定，方便日後重新安裝時繼續使用。"
 LangString STR_UNINSTALL_UNLOCK_FAILED ${LANG_TRADCHINESE} "移除 AntlaneService 或清除常駐網路鎖失敗，已中止解除安裝並保留 antlane-service.exe 與解除安裝程式，避免殘留斷網規則。$\r$\n$\r$\n請重試解除安裝，或以系統管理員身分執行 'antlane-service.exe unlock-all'。"
@@ -242,16 +260,203 @@ FunctionEnd
   ${EndIf}
 !macroend
 
+!macro WaitServiceDeleted SVC_NAME OUT_VAR
+  StrCpy ${OUT_VAR} 0
+  StrCpy $3 0
+  ${While} $3 < 25
+    nsExec::ExecToStack '"$SYSDIR\sc.exe" query "${SVC_NAME}"'
+    Pop $0
+    Pop $1
+    ${If} $0 == 1060
+      StrCpy ${OUT_VAR} 1
+      ${Break}
+    ${EndIf}
+    Sleep 200
+    IntOp $3 $3 + 1
+  ${EndWhile}
+!macroend
+
+Var MUTATION_MUTEX
+
+!macro AcquireMutationMutex
+  StrCpy $MUTATION_MUTEX 0
+  System::Call 'kernel32::CreateMutexW(p 0, i 0, w "Global\AntlaneFileMutationLock") p .r0 ?e'
+  Pop $1
+  ${If} $0 == 0
+    SetErrorLevel 1
+    ${IfNot} ${Silent}
+      ${If} $1 == 5
+        MessageBox MB_OK|MB_ICONEXCLAMATION "$(STR_UPDATE_IN_PROGRESS)"
+      ${Else}
+        MessageBox MB_OK|MB_ICONSTOP "$(STR_PROC_CHECK_FAILED)"
+      ${EndIf}
+    ${EndIf}
+    Abort
+  ${EndIf}
+  ${If} $1 == 183
+    System::Call 'kernel32::CloseHandle(p r0)'
+    SetErrorLevel 1
+    ${IfNot} ${Silent}
+      MessageBox MB_OK|MB_ICONEXCLAMATION "$(STR_UPDATE_IN_PROGRESS)"
+    ${EndIf}
+    Abort
+  ${EndIf}
+  StrCpy $MUTATION_MUTEX $0
+!macroend
+
+!macro ReleaseMutationMutex
+  ${If} $MUTATION_MUTEX != 0
+    System::Call 'kernel32::CloseHandle(p $MUTATION_MUTEX)'
+    StrCpy $MUTATION_MUTEX 0
+  ${EndIf}
+!macroend
+
+!macro WriteProcHelperScript
+  FileOpen $0 "$PLUGINSDIR\antlane-proc.ps1" w
+  FileWrite $0 `$$ErrorActionPreference = 'SilentlyContinue'$\r$\n`
+  FileWrite $0 `$$mode = $$env:ANTLANE_PROC_MODE$\r$\n`
+  FileWrite $0 `$$normPath = { param($$p) if ([string]::IsNullOrWhiteSpace($$p)) { return $$null }; try { return [IO.Path]::GetFullPath($$p.Trim().Trim('"')) } catch { return $$p.Trim().Trim('"') } }$\r$\n`
+  FileWrite $0 `$$targetNorm = & $$normPath $$env:ANTLANE_TARGET_EXE$\r$\n`
+  FileWrite $0 `$$reUpdater = '^\s*(?:"[^"]+"|.+?\.exe|\S+)\s+"?apply-update"?(?:\s|$$)'$\r$\n`
+  FileWrite $0 `$$reDaemon = '^\s*(?:"[^"]+"|.+?\.exe|\S+)(?:\s+"?(?:daemon|service)"?(?:\s|$$)|\s*$$)'$\r$\n`
+  FileWrite $0 `function Get-GuiMatches($$t) {$\r$\n`
+  FileWrite $0 `  $$pids = New-Object 'System.Collections.Generic.HashSet[int]'$\r$\n`
+  FileWrite $0 `  $$procs = @()$\r$\n`
+  FileWrite $0 `  try { $$cimList = @(Get-CimInstance Win32_Process -Filter "Name='antlane.exe'" -ErrorAction Stop) } catch { exit 43 }$\r$\n`
+  FileWrite $0 `  foreach ($$cp in $$cimList) {$\r$\n`
+  FileWrite $0 `    $$cNorm = & $$normPath $$cp.ExecutablePath$\r$\n`
+  FileWrite $0 `    if ($$cNorm -and $$cNorm -ieq $$t) { [void]$$pids.Add([int]$$cp.ProcessId) }$\r$\n`
+  FileWrite $0 `  }$\r$\n`
+  FileWrite $0 `  foreach ($$gp in @(Get-Process -Name 'antlane' -ErrorAction SilentlyContinue)) {$\r$\n`
+  FileWrite $0 `    $$pNorm = & $$normPath $$gp.Path$\r$\n`
+  FileWrite $0 `    if ($$pNorm -and $$pNorm -ieq $$t) { [void]$$pids.Add([int]$$gp.Id); $$procs += $$gp }$\r$\n`
+  FileWrite $0 `  }$\r$\n`
+  FileWrite $0 `  return [pscustomobject]@{ Pids = @($$pids); Procs = $$procs }$\r$\n`
+  FileWrite $0 `}$\r$\n`
+  FileWrite $0 `if ($$mode -eq 'check-updater') {$\r$\n`
+  FileWrite $0 `  try { $$list = @(Get-CimInstance Win32_Process -Filter "Name='antlane-service.exe'" -ErrorAction Stop) } catch { exit 43 }$\r$\n`
+  FileWrite $0 `  foreach ($$cp in $$list) {$\r$\n`
+  FileWrite $0 `    if ($$cp.CommandLine -and $$cp.CommandLine -imatch $$reUpdater) { exit 42 }$\r$\n`
+  FileWrite $0 `  }$\r$\n`
+  FileWrite $0 `  exit 0$\r$\n`
+  FileWrite $0 `}$\r$\n`
+  FileWrite $0 `if ($$mode -eq 'stop-gui') {$\r$\n`
+  FileWrite $0 `  if (-not $$targetNorm) { exit 43 }$\r$\n`
+  FileWrite $0 `  $$m = Get-GuiMatches $$targetNorm$\r$\n`
+  FileWrite $0 `  if ($$m.Pids.Count -eq 0) { exit 0 }$\r$\n`
+  FileWrite $0 `  foreach ($$gp in $$m.Procs) { [void]$$gp.CloseMainWindow() }$\r$\n`
+  FileWrite $0 `  Start-Sleep -Milliseconds 600$\r$\n`
+  FileWrite $0 `  $$m2 = Get-GuiMatches $$targetNorm$\r$\n`
+  FileWrite $0 `  if ($$m2.Pids.Count -eq 0) { exit 0 }$\r$\n`
+  FileWrite $0 `  foreach ($$pidVal in $$m2.Pids) { & "$$env:SystemRoot\System32\taskkill.exe" /PID $$pidVal /F /T | Out-Null }$\r$\n`
+  FileWrite $0 `  for ($$i = 0; $$i -lt 10; $$i++) {$\r$\n`
+  FileWrite $0 `    $$m3 = Get-GuiMatches $$targetNorm$\r$\n`
+  FileWrite $0 `    if ($$m3.Pids.Count -eq 0) { exit 0 }$\r$\n`
+  FileWrite $0 `    Start-Sleep -Milliseconds 200$\r$\n`
+  FileWrite $0 `  }$\r$\n`
+  FileWrite $0 `  $$m3 = Get-GuiMatches $$targetNorm$\r$\n`
+  FileWrite $0 `  if ($$m3.Pids.Count -eq 0) { exit 0 }$\r$\n`
+  FileWrite $0 `  exit 44$\r$\n`
+  FileWrite $0 `}$\r$\n`
+  FileWrite $0 `if ($$mode -eq 'stop-service') {$\r$\n`
+  FileWrite $0 `  $$getSvcTargets = {$\r$\n`
+  FileWrite $0 `    try { $$list = @(Get-CimInstance Win32_Process -Filter "Name='antlane-service.exe'" -ErrorAction Stop) } catch { exit 43 }$\r$\n`
+  FileWrite $0 `    $$tPids = @()$\r$\n`
+  FileWrite $0 `    foreach ($$cp in $$list) {$\r$\n`
+  FileWrite $0 `      if ($$cp.CommandLine -and $$cp.CommandLine -imatch $$reUpdater) { return [pscustomobject]@{ HasUpdater = $$true; HasAny = $$true; TargetPids = @() } }$\r$\n`
+  FileWrite $0 `      if ($$cp.CommandLine -and $$cp.CommandLine -imatch $$reDaemon) {$\r$\n`
+  FileWrite $0 `        $$eNorm = & $$normPath $$cp.ExecutablePath$\r$\n`
+  FileWrite $0 `        if ((-not $$targetNorm) -or ($$eNorm -and $$eNorm -ieq $$targetNorm)) { $$tPids += [int]$$cp.ProcessId }$\r$\n`
+  FileWrite $0 `      }$\r$\n`
+  FileWrite $0 `    }$\r$\n`
+  FileWrite $0 `    return [pscustomobject]@{ HasUpdater = $$false; HasAny = ($$tPids.Count -gt 0); TargetPids = $$tPids }$\r$\n`
+  FileWrite $0 `  }$\r$\n`
+  FileWrite $0 `  for ($$i = 0; $$i -lt 15; $$i++) {$\r$\n`
+  FileWrite $0 `    $$r = & $$getSvcTargets$\r$\n`
+  FileWrite $0 `    if ($$r.HasUpdater) { exit 42 }$\r$\n`
+  FileWrite $0 `    if (-not $$r.HasAny) { exit 0 }$\r$\n`
+  FileWrite $0 `    Start-Sleep -Milliseconds 250$\r$\n`
+  FileWrite $0 `  }$\r$\n`
+  FileWrite $0 `  $$r = & $$getSvcTargets$\r$\n`
+  FileWrite $0 `  if ($$r.HasUpdater) { exit 42 }$\r$\n`
+  FileWrite $0 `  if ($$r.TargetPids.Count -gt 0) {$\r$\n`
+  FileWrite $0 `    foreach ($$pidVal in $$r.TargetPids) { & "$$env:SystemRoot\System32\taskkill.exe" /PID $$pidVal /F /T | Out-Null }$\r$\n`
+  FileWrite $0 `    for ($$i = 0; $$i -lt 10; $$i++) {$\r$\n`
+  FileWrite $0 `      $$r2 = & $$getSvcTargets$\r$\n`
+  FileWrite $0 `      if ($$r2.HasUpdater) { exit 42 }$\r$\n`
+  FileWrite $0 `      if (-not $$r2.HasAny) { exit 0 }$\r$\n`
+  FileWrite $0 `      Start-Sleep -Milliseconds 200$\r$\n`
+  FileWrite $0 `    }$\r$\n`
+  FileWrite $0 `    $$r2 = & $$getSvcTargets$\r$\n`
+  FileWrite $0 `    if ($$r2.HasUpdater) { exit 42 }$\r$\n`
+  FileWrite $0 `    if (-not $$r2.HasAny) { exit 0 }$\r$\n`
+  FileWrite $0 `    exit 45$\r$\n`
+  FileWrite $0 `  }$\r$\n`
+  FileWrite $0 `  exit 0$\r$\n`
+  FileWrite $0 `}$\r$\n`
+  FileWrite $0 `exit 43$\r$\n`
+  FileClose $0
+!macroend
+
+!macro RunProcHelper MODE TARGET_EXE TIMEOUT_MS
+  StrCpy $0 "${MODE}"
+  System::Call 'kernel32::SetEnvironmentVariableW(w "ANTLANE_PROC_MODE", w r0)'
+  StrCpy $0 "${TARGET_EXE}"
+  System::Call 'kernel32::SetEnvironmentVariableW(w "ANTLANE_TARGET_EXE", w r0)'
+  nsExec::ExecToLog /TIMEOUT=${TIMEOUT_MS} '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\antlane-proc.ps1"'
+  Pop $1
+  System::Call 'kernel32::SetEnvironmentVariableW(w "ANTLANE_PROC_MODE", p 0)'
+  System::Call 'kernel32::SetEnvironmentVariableW(w "ANTLANE_TARGET_EXE", p 0)'
+  ${If} $1 == 42
+    SetErrorLevel 1
+    ${IfNot} ${Silent}
+      MessageBox MB_OK|MB_ICONEXCLAMATION "$(STR_UPDATE_IN_PROGRESS)"
+    ${EndIf}
+    Abort
+  ${ElseIf} $1 == 44
+    SetErrorLevel 1
+    ${IfNot} ${Silent}
+      MessageBox MB_OK|MB_ICONSTOP "$(STR_GUI_STILL_RUNNING)"
+    ${EndIf}
+    Abort
+  ${ElseIf} $1 == 45
+    SetErrorLevel 1
+    ${IfNot} ${Silent}
+      MessageBox MB_OK|MB_ICONSTOP "$(STR_SERVICE_STILL_RUNNING)"
+    ${EndIf}
+    Abort
+  ${ElseIf} $1 != 0
+    DetailPrint "Error: process helper failed (mode=${MODE}, result=$1)"
+    SetErrorLevel 1
+    ${IfNot} ${Silent}
+      MessageBox MB_OK|MB_ICONSTOP "$(STR_PROC_CHECK_FAILED)"
+    ${EndIf}
+    Abort
+  ${EndIf}
+!macroend
+
+!macro DeleteKnownStartMenuShortcuts
+  Delete "$SMPROGRAMS\${PRODUCT_NAME}\${PRODUCT_NAME}.lnk"
+  Delete "$SMPROGRAMS\${PRODUCT_NAME}\Uninstall Antlane.lnk"
+  Delete "$SMPROGRAMS\${PRODUCT_NAME}\卸载 Antlane.lnk"
+  Delete "$SMPROGRAMS\${PRODUCT_NAME}\解除安裝 Antlane.lnk"
+!macroend
+
 Section "$(STR_SEC_CORE_NAME)" SecCore
   SectionIn RO
 
   SetRegView 64
   SetShellVarContext all
 
-  ; Extract trusted service binary into NSIS private plugins dir before touching $INSTDIR
+  !insertmacro AcquireMutationMutex
+
+  ; Extract trusted service binary & helper script into NSIS private plugins dir before touching $INSTDIR
   InitPluginsDir
   SetOutPath "$PLUGINSDIR"
   File "${STAGE_DIR}\antlane-service.exe"
+  !insertmacro WriteProcHelperScript
+
+  !insertmacro RunProcHelper "check-updater" "" 10000
 
   DetailPrint "$(STR_STOPPING_RUNNING)"
   nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /IM antlane.exe'
@@ -262,51 +467,35 @@ Section "$(STR_SEC_CORE_NAME)" SecCore
   !insertmacro WaitServiceStopped "${SERVICE_NAME}" StrContains
 
   ; Stop any standalone elevated daemon (from $INSTDIR or a portable directory) using trusted binary
-  nsExec::ExecToLog '"$PLUGINSDIR\antlane-service.exe" stop'
+  nsExec::ExecToLog /TIMEOUT=5000 '"$PLUGINSDIR\antlane-service.exe" stop'
   Pop $0
-  ${If} $0 == 0
-    Sleep 1200
-  ${EndIf}
+  !insertmacro RunProcHelper "stop-service" "" 15000
 
-  ; Ensure WinDivert kernel driver service is stopped so WinDivert64.sys can be replaced cleanly,
-  ; and delete stale WinDivert registration if its ImagePath points to another directory (e.g. portable build).
+  ; Ensure WinDivert kernel driver service is stopped and cleared from SCM (avoids 1072 delete-pending
+  ; races on in-place upgrades and stale ImagePath when migrating from a portable directory).
   !insertmacro WaitServiceStopped "WinDivert" StrContains
-  !insertmacro StripTrailingSlash $R0 "$INSTDIR"
-  StrCpy $4 0
-  nsExec::ExecToStack '"$SYSDIR\sc.exe" qc WinDivert'
+  nsExec::ExecToStack '"$SYSDIR\sc.exe" query WinDivert'
   Pop $0
   Pop $1
-  ${If} $0 == 0
-    Push $1
-    Push "$R0\WinDivert64.sys"
-    Call StrContains
-    Pop $2
-    ${If} $2 == 0
-      nsExec::ExecToLog '"$SYSDIR\sc.exe" delete WinDivert'
-      Pop $0
-      StrCpy $4 1
-    ${EndIf}
-  ${ElseIf} $0 == 1072
-    StrCpy $4 1
-  ${EndIf}
-  ${If} $4 == 1
-    StrCpy $3 0
-    ${While} $3 < 15
-      nsExec::ExecToStack '"$SYSDIR\sc.exe" query WinDivert'
-      Pop $0
-      Pop $1
-      ${If} $0 == 1060
-        ${Break}
+  ${If} $0 != 1060
+    nsExec::ExecToLog '"$SYSDIR\sc.exe" delete WinDivert'
+    Pop $0
+    !insertmacro WaitServiceDeleted "WinDivert" $2
+    ${If} $2 != 1
+      DetailPrint "Error: WinDivert service did not finish deleting."
+      SetErrorLevel 1
+      ${IfNot} ${Silent}
+        MessageBox MB_OK|MB_ICONSTOP "$(STR_WINDIVERT_BUSY)"
       ${EndIf}
-      Sleep 200
-      IntOp $3 $3 + 1
-    ${EndWhile}
+      Abort
+    ${EndIf}
   ${EndIf}
 
   nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /IM antlane.exe /F /T'
   Pop $0
   Sleep 300
 
+  ClearErrors
   SetOutPath "$INSTDIR"
   File "${STAGE_DIR}\antlane.exe"
   File "${STAGE_DIR}\antlane-service.exe"
@@ -320,6 +509,13 @@ Section "$(STR_SEC_CORE_NAME)" SecCore
   File "${STAGE_DIR}\README.en.md"
 
   WriteUninstaller "$INSTDIR\uninstall.exe"
+  ${If} ${Errors}
+    SetErrorLevel 1
+    ${IfNot} ${Silent}
+      MessageBox MB_OK|MB_ICONSTOP "$(STR_INSTALL_FILES_FAILED)"
+    ${EndIf}
+    Abort
+  ${EndIf}
 
   DetailPrint "$(STR_INSTALLING_SERVICE)"
   nsExec::ExecToLog '"$INSTDIR\antlane-service.exe" install-service'
@@ -332,7 +528,8 @@ Section "$(STR_SEC_CORE_NAME)" SecCore
     ${EndIf}
   ${EndIf}
 
-  ; Start Menu shortcuts
+  ; Start Menu shortcuts (clear only installer-created shortcuts across locales to preserve custom user links)
+  !insertmacro DeleteKnownStartMenuShortcuts
   CreateDirectory "$SMPROGRAMS\${PRODUCT_NAME}"
   CreateShortcut "$SMPROGRAMS\${PRODUCT_NAME}\${PRODUCT_NAME}.lnk" "$INSTDIR\antlane.exe"
   CreateShortcut "$SMPROGRAMS\${PRODUCT_NAME}\$(STR_SHORTCUT_UNINSTALL).lnk" "$INSTDIR\uninstall.exe"
@@ -376,7 +573,12 @@ Section -Post
       ${EndIf}
     ${EndIf}
   ${EndIf}
+  !insertmacro ReleaseMutationMutex
 SectionEnd
+
+Function .onInstFailed
+  !insertmacro ReleaseMutationMutex
+FunctionEnd
 
 Function .onInit
   !insertmacro DetectAndSetUILang
@@ -435,6 +637,10 @@ Function un.onInit
   !insertmacro DetectAndSetUILang
   SetRegView 64
   SetShellVarContext all
+FunctionEnd
+
+Function un.onUninstFailed
+  !insertmacro ReleaseMutationMutex
 FunctionEnd
 
 Function LaunchAntlaneNonElevated
@@ -506,6 +712,11 @@ Section "Uninstall"
   SetRegView 64
   SetShellVarContext all
 
+  !insertmacro AcquireMutationMutex
+
+  InitPluginsDir
+  !insertmacro WriteProcHelperScript
+
   !insertmacro StripTrailingSlash $R8 "$INSTDIR"
   StrCpy $R9 1
   StrCpy $R5 0
@@ -551,16 +762,14 @@ Section "Uninstall"
     Abort
   ${EndIf}
 
+  !insertmacro RunProcHelper "check-updater" "" 10000
+
   ${If} $R9 == 1
+    DetailPrint "$(STR_STOPPING_RUNNING)"
+    !insertmacro RunProcHelper "stop-gui" "$R8\antlane.exe" 10000
+
     ${If} $R5 == 0
     ${OrIf} $R6 == 1
-      DetailPrint "$(STR_STOPPING_RUNNING)"
-      nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /IM antlane.exe'
-      Pop $0
-      Sleep 600
-      nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /IM antlane.exe /F /T'
-      Pop $0
-
       DetailPrint "$(STR_UNINSTALLING_SERVICE)"
       ${If} ${FileExists} "$R8\antlane-service.exe"
         nsExec::ExecToLog '"$R8\antlane-service.exe" uninstall-service'
@@ -577,6 +786,9 @@ Section "Uninstall"
           ${EndIf}
           !insertmacro DeleteServiceAndVerify "${SERVICE_NAME}"
         ${EndIf}
+        nsExec::ExecToLog /TIMEOUT=5000 '"$R8\antlane-service.exe" stop'
+        Pop $0
+        !insertmacro RunProcHelper "stop-service" "$R8\antlane-service.exe" 15000
       ${Else}
         ${If} ${Silent}
           SetErrorLevel 1
@@ -605,14 +817,19 @@ Section "Uninstall"
         ${If} $2 == 1
           nsExec::ExecToLog '"$SYSDIR\sc.exe" delete WinDivert'
           Pop $0
+          !insertmacro WaitServiceDeleted "WinDivert" $2
+          ${If} $2 != 1
+            DetailPrint "Warning: WinDivert service is still marked for deletion."
+          ${EndIf}
         ${EndIf}
       ${EndIf}
     ${EndIf}
 
     !insertmacro RemoveAutostartIfOwned "$R8"
 
-    ; Remove Start Menu folder (independent of UI language) and Desktop shortcut
-    RMDir /r "$SMPROGRAMS\${PRODUCT_NAME}"
+    ; Remove only known installer-created Start Menu shortcuts (and empty folder) + Desktop shortcut
+    !insertmacro DeleteKnownStartMenuShortcuts
+    RMDir "$SMPROGRAMS\${PRODUCT_NAME}"
     Delete "$DESKTOP\${PRODUCT_NAME}.lnk"
 
     !insertmacro DeleteInstalledFiles
@@ -640,7 +857,9 @@ Section "Uninstall"
   ${Else}
     ; Superseded / stale installation: keep active service, shortcuts, registry, and user data untouched
     DetailPrint "$(STR_UNINSTALL_STALE_COPY)"
+    !insertmacro RunProcHelper "stop-gui" "$R8\antlane.exe" 10000
     !insertmacro RemoveAutostartIfOwned "$R8"
     !insertmacro DeleteInstalledFiles
   ${EndIf}
+  !insertmacro ReleaseMutationMutex
 SectionEnd

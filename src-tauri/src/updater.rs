@@ -14,8 +14,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
-use windows_sys::Win32::Foundation::{GetLastError, ERROR_CANCELLED};
-use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SHELLEXECUTEINFOW};
+use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_CANCELLED, HANDLE, WAIT_OBJECT_0};
+use windows_sys::Win32::System::Threading::WaitForSingleObject;
+use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
 const GITHUB_OWNER: &str = "lprensoft";
@@ -950,6 +951,66 @@ fn emit_progress(app: &AppHandle, phase: &str, downloaded_bytes: u64, total_byte
     );
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum HandshakeError {
+    UpdaterExited(String),
+    TimedOutStillRunning(String),
+}
+
+struct ProcessHandleGuard(HANDLE);
+
+impl Drop for ProcessHandleGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                CloseHandle(self.0);
+            }
+            self.0 = std::ptr::null_mut();
+        }
+    }
+}
+
+fn read_and_clear_error_file(error_file: &Path) -> Option<String> {
+    let raw = fs::read_to_string(error_file).ok()?;
+    let trimmed = raw.trim().to_string();
+    let _ = fs::remove_file(error_file);
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+fn wait_for_updater_handshake_with_probe(
+    ready_file: &Path,
+    error_file: &Path,
+    timeout: Duration,
+    mut has_exited: impl FnMut() -> bool,
+) -> Result<(), HandshakeError> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if ready_file.is_file() {
+            return Ok(());
+        }
+        if has_exited() {
+            let msg = read_and_clear_error_file(error_file)
+                .unwrap_or_else(|| "Elevated updater exited before starting the update.".to_string());
+            return Err(HandshakeError::UpdaterExited(msg));
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50).min(deadline - now));
+    }
+
+    if ready_file.is_file() {
+        return Ok(());
+    }
+    if let Some(msg) = read_and_clear_error_file(error_file) {
+        return Err(HandshakeError::UpdaterExited(msg));
+    }
+    Err(HandshakeError::TimedOutStillRunning(
+        "Timed out waiting for elevated updater to initialize; please retry.".to_string(),
+    ))
+}
+
 fn launch_elevated_updater(
     trusted_service_exe: &Path,
     target_dir: &Path,
@@ -957,8 +1018,11 @@ fn launch_elevated_updater(
     gui_pid: u32,
     new_version: &str,
     error_file: &Path,
+    ready_file: &Path,
     verified_hashes: &HashMap<String, String>,
-) -> Result<(), String> {
+) -> Result<(), HandshakeError> {
+    let _ = fs::remove_file(ready_file);
+
     let mut args = vec![
         "apply-update".to_string(),
         "--target-dir".to_string(),
@@ -972,6 +1036,8 @@ fn launch_elevated_updater(
         format_windows_arg(new_version),
         "--error-file".to_string(),
         format_windows_arg(&error_file.to_string_lossy()),
+        "--ready-file".to_string(),
+        format_windows_arg(&ready_file.to_string_lossy()),
     ];
 
     let mut sorted_keys: Vec<&String> = verified_hashes.keys().collect();
@@ -1001,7 +1067,7 @@ fn launch_elevated_updater(
 
     let mut sei: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
     sei.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
-    sei.fMask = 0;
+    sei.fMask = SEE_MASK_NOCLOSEPROCESS;
     sei.lpVerb = verb.as_ptr();
     sei.lpFile = file.as_ptr();
     sei.lpParameters = params_w.as_ptr();
@@ -1012,11 +1078,20 @@ fn launch_elevated_updater(
     if ok == 0 {
         let err = unsafe { GetLastError() };
         if err == ERROR_CANCELLED {
-            return Err("Administrator elevation was cancelled by user".to_string());
+            return Err(HandshakeError::UpdaterExited(
+                "Administrator elevation was cancelled by user".to_string(),
+            ));
         }
-        return Err(format!("Failed launching elevated updater (win32={err})"));
+        return Err(HandshakeError::UpdaterExited(format!(
+            "Failed launching elevated updater (win32={err})"
+        )));
     }
-    Ok(())
+
+    let proc_guard = ProcessHandleGuard(sei.hProcess);
+    let handle_raw = proc_guard.0;
+    wait_for_updater_handshake_with_probe(ready_file, error_file, Duration::from_secs(30), || {
+        !handle_raw.is_null() && unsafe { WaitForSingleObject(handle_raw, 0) == WAIT_OBJECT_0 }
+    })
 }
 
 async fn download_zip_with_fallback(
@@ -1389,12 +1464,14 @@ async fn install_release_tag(
     emit_progress(&app, "launching_updater", downloaded, Some(downloaded));
     let gui_pid = std::process::id();
     let new_version = target.tag.trim_start_matches(['v', 'V']).to_string();
+    let ready_file = work_dir.join("updater.ready");
     let trusted_svc_clone = trusted_service_exe.clone();
     let target_dir_clone = target_dir.clone();
     let stage_dir_clone = stage_dir.clone();
     let error_file_clone = error_file.clone();
+    let ready_file_clone = ready_file.clone();
     let hashes_clone = verified_hashes.clone();
-    tokio::task::spawn_blocking(move || {
+    let launch_res = tokio::task::spawn_blocking(move || {
         launch_elevated_updater(
             &trusted_svc_clone,
             &target_dir_clone,
@@ -1402,14 +1479,28 @@ async fn install_release_tag(
             gui_pid,
             &new_version,
             &error_file_clone,
+            &ready_file_clone,
             &hashes_clone,
         )
     })
     .await
-    .map_err(|e| format!("Failed spawning elevated updater: {e}"))??;
+    .map_err(|e| format!("Failed spawning elevated updater: {e}"))?;
 
-    // UAC approved and updater launched: keep staged files for the elevated updater process.
-    work_guard.disarm();
+    match launch_res {
+        Ok(()) => {
+            // Updater acquired the shared mutation lock and verified staging: keep staged files and exit GUI.
+            work_guard.disarm();
+        }
+        Err(HandshakeError::UpdaterExited(msg)) => {
+            // Updater exited early (e.g., lock conflict or UAC cancel); keep GUI open and clean up staging.
+            return Err(msg);
+        }
+        Err(HandshakeError::TimedOutStillRunning(msg)) => {
+            // Updater process has not exited yet; preserve staged files while keeping GUI open.
+            work_guard.disarm();
+            return Err(msg);
+        }
+    }
 
     let app_handle = app.clone();
     tauri::async_runtime::spawn(async move {
@@ -1806,5 +1897,64 @@ mod tests {
         assert_eq!(ready[0].port, 19080);
         assert_eq!(ready[0].password.as_deref(), Some(PASSWORD_MASK));
         assert_eq!(ready[1].id, custom.id);
+    }
+
+    #[test]
+    fn updater_handshake_handles_ready_early_exit_and_timeout() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_gui_handshake_{}_{}",
+            std::process::id(),
+            nonce
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Ready file present -> Ok
+        let ready = dir.join("updater.ready");
+        let err_file = dir.join("last-update-error.txt");
+        fs::write(&ready, "READY\n").unwrap();
+        assert_eq!(
+            wait_for_updater_handshake_with_probe(
+                &ready,
+                &err_file,
+                Duration::from_millis(200),
+                || false,
+            ),
+            Ok(())
+        );
+        fs::remove_file(&ready).unwrap();
+
+        // 2. Updater exits early with lock error recorded in error_file -> UpdaterExited & cleans file
+        fs::write(&err_file, "Another Antlane installation is in progress.\n").unwrap();
+        let exited = wait_for_updater_handshake_with_probe(
+            &ready,
+            &err_file,
+            Duration::from_millis(200),
+            || true,
+        );
+        assert_eq!(
+            exited,
+            Err(HandshakeError::UpdaterExited(
+                "Another Antlane installation is in progress.".to_string()
+            ))
+        );
+        assert!(!err_file.exists());
+
+        // 3. Timeout while still running -> TimedOutStillRunning
+        let timed_out = wait_for_updater_handshake_with_probe(
+            &ready,
+            &err_file,
+            Duration::from_millis(60),
+            || false,
+        );
+        assert!(matches!(
+            timed_out,
+            Err(HandshakeError::TimedOutStillRunning(_))
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

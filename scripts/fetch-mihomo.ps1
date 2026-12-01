@@ -24,20 +24,50 @@ $GeoIpSumUrl = "https://github.com/MetaCubeX/meta-rules-dat/releases/download/la
 
 New-Item -ItemType Directory -Force -Path $RuntimeDir | Out-Null
 
+function Invoke-DownloadWithRetry {
+    param(
+        [Parameter(Mandatory = $true)][string]$Uri,
+        [Parameter(Mandatory = $true)][string]$OutFile,
+        [int]$MaxAttempts = 4
+    )
+
+    $tmpFile = "$OutFile.download"
+    for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
+        try {
+            if (Test-Path -LiteralPath $tmpFile) {
+                Remove-Item -LiteralPath $tmpFile -Force -ErrorAction SilentlyContinue
+            }
+            Invoke-WebRequest -Uri $Uri -OutFile $tmpFile -UseBasicParsing -Headers @{ "Cache-Control" = "no-cache" }
+            Move-Item -LiteralPath $tmpFile -Destination $OutFile -Force
+            return
+        } catch {
+            if (Test-Path -LiteralPath $tmpFile) {
+                Remove-Item -LiteralPath $tmpFile -Force -ErrorAction SilentlyContinue
+            }
+            if ($attempt -ge $MaxAttempts) {
+                throw
+            }
+            $delay = [Math]::Min(2 * $attempt, 10)
+            Write-Warning "Download attempt $attempt/$MaxAttempts failed for ${Uri}: $($_.Exception.Message). Retrying in ${delay}s..."
+            Start-Sleep -Seconds $delay
+        }
+    }
+}
+
 if (-not $ExtractOnly) {
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
     if (-not (Test-Path $MihomoZipPath)) {
         Write-Host "Downloading mihomo $MihomoVersion ($MihomoZipName)..."
-        Invoke-WebRequest -Uri $MihomoUrl -OutFile $MihomoZipPath -UseBasicParsing
+        Invoke-DownloadWithRetry -Uri $MihomoUrl -OutFile $MihomoZipPath
     } else {
         Write-Host "mihomo archive already exists at $MihomoZipPath"
     }
 
     if (-not (Test-Path $GeoIpStagePath) -or -not (Test-Path $GeoIpSumStagePath)) {
         Write-Host "Downloading geoip.metadb and SHA-256 checksum..."
-        Invoke-WebRequest -Uri $GeoIpUrl -OutFile $GeoIpStagePath -UseBasicParsing
-        Invoke-WebRequest -Uri $GeoIpSumUrl -OutFile $GeoIpSumStagePath -UseBasicParsing
+        Invoke-DownloadWithRetry -Uri $GeoIpUrl -OutFile $GeoIpStagePath
+        Invoke-DownloadWithRetry -Uri $GeoIpSumUrl -OutFile $GeoIpSumStagePath
     } else {
         Write-Host "geoip.metadb already exists at $GeoIpStagePath"
     }

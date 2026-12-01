@@ -14,11 +14,41 @@ $Url = "https://github.com/basil00/WinDivert/releases/download/v2.2.2/WinDivert-
 
 New-Item -ItemType Directory -Force -Path $RuntimeDir | Out-Null
 
+function Invoke-DownloadWithRetry {
+    param(
+        [Parameter(Mandatory = $true)][string]$Uri,
+        [Parameter(Mandatory = $true)][string]$OutFile,
+        [int]$MaxAttempts = 4
+    )
+
+    $tmpFile = "$OutFile.download"
+    for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
+        try {
+            if (Test-Path -LiteralPath $tmpFile) {
+                Remove-Item -LiteralPath $tmpFile -Force -ErrorAction SilentlyContinue
+            }
+            Invoke-WebRequest -Uri $Uri -OutFile $tmpFile -UseBasicParsing -Headers @{ "Cache-Control" = "no-cache" }
+            Move-Item -LiteralPath $tmpFile -Destination $OutFile -Force
+            return
+        } catch {
+            if (Test-Path -LiteralPath $tmpFile) {
+                Remove-Item -LiteralPath $tmpFile -Force -ErrorAction SilentlyContinue
+            }
+            if ($attempt -ge $MaxAttempts) {
+                throw
+            }
+            $delay = [Math]::Min(2 * $attempt, 10)
+            Write-Warning "Download attempt $attempt/$MaxAttempts failed for ${Uri}: $($_.Exception.Message). Retrying in ${delay}s..."
+            Start-Sleep -Seconds $delay
+        }
+    }
+}
+
 if (-not $ExtractOnly) {
     if (-not (Test-Path $ZipPath)) {
         Write-Host "Downloading WinDivert 2.2.2-A..."
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-        Invoke-WebRequest -Uri $Url -OutFile $ZipPath -UseBasicParsing
+        Invoke-DownloadWithRetry -Uri $Url -OutFile $ZipPath
     } else {
         Write-Host "WinDivert archive already exists at $ZipPath"
     }
