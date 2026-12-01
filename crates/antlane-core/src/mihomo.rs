@@ -3767,7 +3767,7 @@ impl MihomoManager {
         custom_proxies: &[ProxyServerConfig],
         timeout: Duration,
     ) -> Result<LiveProxySelections> {
-        let mut fell_back_from_timeout = false;
+        let mut fell_back_from_timeout: Option<anyhow::Error> = None;
         if !self.prefer_per_group_dns_query.load(Ordering::Acquire) {
             match tokio::time::timeout(timeout, fetch_controller_proxies(port, secret, cfg.mode))
                 .await
@@ -3786,14 +3786,14 @@ impl MihomoManager {
                         "Full /proxies controller response read timed out; attempting targeted per-group queries for DNS alignment: {}",
                         e
                     );
-                    fell_back_from_timeout = true;
+                    fell_back_from_timeout = Some(e);
                 }
                 Ok(Err(e)) => return Err(e),
                 Err(_) if cfg.mode == MihomoMode::Rule => {
                     warn!(
                         "Full /proxies controller query timed out; attempting targeted per-group queries for DNS alignment"
                     );
-                    fell_back_from_timeout = true;
+                    fell_back_from_timeout = Some(anyhow!("查询 mihomo /proxies 超时"));
                 }
                 Err(_) => bail!("查询 mihomo /proxies 超时"),
             }
@@ -3813,7 +3813,10 @@ impl MihomoManager {
         .await
         .map_err(|_| anyhow!("按策略组查询 mihomo 代理状态超时"))??;
 
-        if fell_back_from_timeout && queried_count > 0 {
+        if let Some(timeout_err) = fell_back_from_timeout {
+            if queried_count == 0 {
+                return Err(timeout_err);
+            }
             self.prefer_per_group_dns_query
                 .store(true, Ordering::Release);
         }
@@ -10148,6 +10151,52 @@ rules:
         assert!(!changed_off);
         assert!(!manager.dns_alignment_pending.load(Ordering::Acquire));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn align_dns_strategy_marks_pending_on_controller_timeout_without_groups() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-mihomo-align-timeout-nogrp-{}",
+            Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config.json");
+        let manager = MihomoManager::new(&config_path, Arc::new(AtomicU32::new(0)));
+
+        let mut cfg = manager.config();
+        cfg.mode = MihomoMode::Rule;
+        cfg.dns.scope = DnsProxyScope::SystemTransparent;
+        let bin = dir.join("mihomo.exe");
+
+        let mock = MockControllerServerGuard::spawn(move |_sock| {
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            });
+        });
+
+        let changed = manager
+            .align_dns_strategy_from_controller_locked(
+                &bin,
+                &cfg,
+                true,
+                RuntimeEndpointParams {
+                    internal_socks_port: 19080,
+                    internal_socks_pass: "pass",
+                    controller_port: mock.port,
+                    controller_secret: "secret",
+                    internal_dns_port: Some(19053),
+                },
+                &HashMap::new(),
+                &Some(DnsOutboundStrategy::DirectOnly),
+                Duration::from_millis(150),
+            )
+            .await;
+        assert!(!changed);
+        assert!(manager.dns_alignment_pending.load(Ordering::Acquire));
+        assert!(!manager.prefer_per_group_dns_query.load(Ordering::Acquire));
+
+        drop(mock);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
