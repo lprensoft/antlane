@@ -13,7 +13,7 @@ use ipc_server::{
 };
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
@@ -27,6 +27,7 @@ use windows_service::{define_windows_service, service_dispatcher};
 
 const SERVICE_NAME: &str = "AntlaneService";
 const SERVICE_DISPLAY_NAME: &str = "Antlane Per-App Proxy & Kill Switch Service";
+const WINDIVERT_DRIVER_SERVICE: &str = "WinDivert";
 
 define_windows_service!(ffi_service_main, windows_service_main);
 
@@ -486,6 +487,109 @@ fn stop_standalone_daemon_gracefully() {
     }
 }
 
+fn normalize_driver_image_path(raw: &Path) -> PathBuf {
+    let raw_str = raw.to_string_lossy();
+    let trimmed = raw_str.trim();
+    let unquoted = if trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2 {
+        &trimmed[1..trimmed.len() - 1]
+    } else {
+        trimmed
+    };
+    let without_nt_prefix = if unquoted
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"\??\"))
+    {
+        &unquoted[4..]
+    } else {
+        unquoted
+    };
+    updater::strip_verbatim_prefix(Path::new(without_nt_prefix.trim()))
+}
+
+fn windivert_driver_path_differs(configured: &Path, expected_sys: &Path) -> bool {
+    updater::normalize_path_key(&normalize_driver_image_path(configured))
+        != updater::normalize_path_key(&updater::strip_verbatim_prefix(expected_sys))
+}
+
+fn reset_foreign_windivert_driver_service_best_effort(expected_exe_path: &Path) {
+    let Some(expected_sys) = updater::strip_verbatim_prefix(expected_exe_path)
+        .parent()
+        .map(|dir| dir.join("WinDivert64.sys"))
+    else {
+        return;
+    };
+    let Ok(manager) = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
+    else {
+        return;
+    };
+    let Ok(driver) = manager.open_service(
+        WINDIVERT_DRIVER_SERVICE,
+        ServiceAccess::QUERY_CONFIG
+            | ServiceAccess::QUERY_STATUS
+            | ServiceAccess::STOP
+            | ServiceAccess::DELETE,
+    ) else {
+        return;
+    };
+    let Ok(cfg) = driver.query_config() else {
+        return;
+    };
+    if !windivert_driver_path_differs(&cfg.executable_path, &expected_sys) {
+        return;
+    }
+
+    info!(
+        "Resetting stale WinDivert driver service (configured={}, expected={})",
+        cfg.executable_path.display(),
+        expected_sys.display()
+    );
+    if let Ok(st) = driver.query_status() {
+        if matches!(
+            st.current_state,
+            ServiceState::Running | ServiceState::StartPending | ServiceState::StopPending
+        ) {
+            let _ = driver.stop();
+            for _ in 0..20 {
+                if let Ok(cur) = driver.query_status() {
+                    if cur.current_state == ServiceState::Stopped {
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        }
+    }
+    const ERROR_SERVICE_MARKED_FOR_DELETE: i32 = 1072;
+    const ERROR_SERVICE_DOES_NOT_EXIST: i32 = 1060;
+    if let Err(e) = driver.delete() {
+        let already_deleting = matches!(
+            &e,
+            windows_service::Error::Winapi(win_err)
+                if win_err.raw_os_error() == Some(ERROR_SERVICE_MARKED_FOR_DELETE)
+        );
+        if !already_deleting {
+            warn!("Failed deleting stale WinDivert driver service: {e}");
+            return;
+        }
+    }
+    drop(driver);
+
+    for _ in 0..15 {
+        match manager.open_service(WINDIVERT_DRIVER_SERVICE, ServiceAccess::QUERY_STATUS) {
+            Err(windows_service::Error::Winapi(e))
+                if e.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST) =>
+            {
+                break;
+            }
+            Err(_) => break,
+            Ok(svc) => {
+                drop(svc);
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+    }
+}
+
 fn install_windows_service() -> Result<()> {
     let exe_path = std::env::current_exe()?;
     let manager = ServiceManager::local_computer(
@@ -565,7 +669,7 @@ fn install_windows_service() -> Result<()> {
                     service_type: cfg.service_type,
                     start_type: ServiceStartType::AutoStart,
                     error_control: cfg.error_control,
-                    executable_path: clean_exe_path,
+                    executable_path: clean_exe_path.clone(),
                     launch_arguments: vec![OsString::from("service")],
                     dependencies: cfg.dependencies,
                     account_name: None,
@@ -577,6 +681,7 @@ fn install_windows_service() -> Result<()> {
             let status = service.query_status()?;
             if status.current_state == ServiceState::Stopped {
                 stop_standalone_daemon_gracefully();
+                reset_foreign_windivert_driver_service_best_effort(&clean_exe_path);
             }
             return start_windows_service();
         }
@@ -592,7 +697,7 @@ fn install_windows_service() -> Result<()> {
         service_type: ServiceType::OWN_PROCESS,
         start_type: ServiceStartType::AutoStart,
         error_control: ServiceErrorControl::Normal,
-        executable_path: exe_path,
+        executable_path: exe_path.clone(),
         launch_arguments: vec![OsString::from("service")],
         dependencies: vec![],
         account_name: None, // LocalSystem
@@ -605,6 +710,7 @@ fn install_windows_service() -> Result<()> {
     );
 
     configure_service_failure_recovery();
+    reset_foreign_windivert_driver_service_best_effort(&exe_path);
 
     start_windows_service()?;
     println!("Service '{SERVICE_NAME}' installed and started.");
@@ -860,5 +966,29 @@ mod tests {
                 "expected rejection for {bad}"
             );
         }
+    }
+
+    #[test]
+    fn windivert_driver_path_comparison_normalizes_nt_verbatim_quotes_and_case() {
+        let expected = Path::new(r"C:\Program Files\Antlane\WinDivert64.sys");
+
+        assert_eq!(
+            normalize_driver_image_path(Path::new(r"\??\C:\Program Files\Antlane\WinDivert64.sys")),
+            expected
+        );
+        assert_eq!(
+            normalize_driver_image_path(Path::new(
+                r#""\\?\C:\Program Files\Antlane\WinDivert64.sys""#
+            )),
+            expected
+        );
+        assert!(!windivert_driver_path_differs(
+            Path::new(r"\??\c:\program files\antlane\WinDivert64.sys"),
+            expected
+        ));
+        assert!(windivert_driver_path_differs(
+            Path::new(r"\??\D:\Portable\Antlane\WinDivert64.sys"),
+            expected
+        ));
     }
 }

@@ -234,6 +234,14 @@ FunctionEnd
   ${EndIf}
 !macroend
 
+!macro StripTrailingSlash OUT_VAR IN_VAL
+  StrCpy ${OUT_VAR} "${IN_VAL}"
+  StrCpy $4 ${OUT_VAR} 1 -1
+  ${If} $4 == "\"
+    StrCpy ${OUT_VAR} ${OUT_VAR} -1
+  ${EndIf}
+!macroend
+
 Section "$(STR_SEC_CORE_NAME)" SecCore
   SectionIn RO
 
@@ -260,8 +268,40 @@ Section "$(STR_SEC_CORE_NAME)" SecCore
     Sleep 1200
   ${EndIf}
 
-  ; Ensure WinDivert kernel driver service is stopped so WinDivert64.sys can be replaced cleanly
+  ; Ensure WinDivert kernel driver service is stopped so WinDivert64.sys can be replaced cleanly,
+  ; and delete stale WinDivert registration if its ImagePath points to another directory (e.g. portable build).
   !insertmacro WaitServiceStopped "WinDivert" StrContains
+  !insertmacro StripTrailingSlash $R0 "$INSTDIR"
+  StrCpy $4 0
+  nsExec::ExecToStack '"$SYSDIR\sc.exe" qc WinDivert'
+  Pop $0
+  Pop $1
+  ${If} $0 == 0
+    Push $1
+    Push "$R0\WinDivert64.sys"
+    Call StrContains
+    Pop $2
+    ${If} $2 == 0
+      nsExec::ExecToLog '"$SYSDIR\sc.exe" delete WinDivert'
+      Pop $0
+      StrCpy $4 1
+    ${EndIf}
+  ${ElseIf} $0 == 1072
+    StrCpy $4 1
+  ${EndIf}
+  ${If} $4 == 1
+    StrCpy $3 0
+    ${While} $3 < 15
+      nsExec::ExecToStack '"$SYSDIR\sc.exe" query WinDivert'
+      Pop $0
+      Pop $1
+      ${If} $0 == 1060
+        ${Break}
+      ${EndIf}
+      Sleep 200
+      IntOp $3 $3 + 1
+    ${EndWhile}
+  ${EndIf}
 
   nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /IM antlane.exe /F /T'
   Pop $0
@@ -400,14 +440,6 @@ FunctionEnd
   !insertmacro MUI_DESCRIPTION_TEXT ${SecDesktop} "$(STR_SEC_DESKTOP_DESC)"
   !insertmacro MUI_DESCRIPTION_TEXT ${SecAutostart} "$(STR_SEC_AUTOSTART_DESC)"
 !insertmacro MUI_FUNCTION_DESCRIPTION_END
-
-!macro StripTrailingSlash OUT_VAR IN_VAL
-  StrCpy ${OUT_VAR} "${IN_VAL}"
-  StrCpy $4 ${OUT_VAR} 1 -1
-  ${If} $4 == "\"
-    StrCpy ${OUT_VAR} ${OUT_VAR} -1
-  ${EndIf}
-!macroend
 
 !macro DeleteManagedFileWithBackups FILE_NAME
   Delete "$INSTDIR\${FILE_NAME}"

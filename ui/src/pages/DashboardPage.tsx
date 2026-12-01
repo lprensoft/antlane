@@ -1,6 +1,7 @@
 import { useEffect, useId, useMemo, useState } from "react";
 import type { TranslationKey } from "../i18n";
 import {
+  BUILTIN_MIHOMO_PROXY_ID,
   parseCustomProxyMihomoName,
   type EngineStatus,
   type MihomoConfig,
@@ -241,8 +242,13 @@ export function DashboardPage({
   }, []);
 
   const engineEnabled = Boolean(status?.config.engine_enabled);
+  const windivertLoaded = Boolean(status?.windivert_loaded);
   const mihomo = status?.mihomo;
   const mihomoCfg = mihomo?.config;
+  const mihomoHealth = status?.upstream_health?.[BUILTIN_MIHOMO_PROXY_ID];
+  const mihomoHealthy = Boolean(
+    mihomo?.running && (mihomoHealth ? mihomoHealth.healthy : false),
+  );
   const mixedEnabled = Boolean(mihomoCfg?.mixed_port_enabled);
   const mixedPort = mihomoCfg?.mixed_port ?? 7897;
   const mihomoMode: MihomoMode = mihomoCfg?.mode ?? "rule";
@@ -478,19 +484,25 @@ export function DashboardPage({
             <button
               type="button"
               className={`dash-chip-toggle ${
-                !serviceOffline && mihomo?.running ? "is-on" : ""
+                !serviceOffline && mihomoHealthy ? "is-on" : ""
               }`}
               title={
-                mihomo?.running && mihomo.version
-                  ? `${t("settings.mihomoStatusRunning")} (${mihomo.version})`
-                  : undefined
+                !serviceOffline && mihomo?.running && mihomoHealth && !mihomoHealth.healthy
+                  ? mihomoHealth.last_error
+                    ? t("dash.coreUnhealthyTipDetail", { error: mihomoHealth.last_error })
+                    : t("dash.coreUnhealthyTip")
+                  : mihomo?.running && mihomo.version
+                    ? `${t("settings.mihomoStatusRunning")} (${mihomo.version})`
+                    : undefined
               }
               onClick={() => onNavigate("settings")}
             >
               <span
                 className={`status-dot ${
                   !serviceOffline && mihomo?.running
-                    ? "ok"
+                    ? mihomoHealthy
+                      ? "ok"
+                      : "warn"
                     : !serviceOffline && mihomo?.enabled
                       ? "warn"
                       : "neutral"
@@ -532,7 +544,6 @@ export function DashboardPage({
               <span className="dash-kv-key">{t("dash.dnsGuardLabel")}</span>
               {(() => {
                 const dnsCfg = mihomoCfg?.dns;
-                const active = Boolean(mihomo?.running && dnsCfg && dnsCfg.scope !== "off");
                 if (!status) {
                   return <Badge tone="neutral">-</Badge>;
                 }
@@ -547,20 +558,62 @@ export function DashboardPage({
                   dnsCfg.enhanced_mode === "fake_ip"
                     ? t("dash.dnsFakeIp")
                     : t("dash.dnsRedirHost");
-                const portSuffix = mihomo?.internal_dns_port
-                  ? ` :${mihomo.internal_dns_port}`
-                  : "";
+                const dnsPortReady = Boolean(mihomo?.internal_dns_port);
+                const dnsIntercepting = Boolean(
+                  !serviceOffline &&
+                    engineEnabled &&
+                    windivertLoaded &&
+                    mihomoHealthy &&
+                    dnsPortReady,
+                );
+                if (dnsIntercepting) {
+                  const portSuffix = mihomo?.internal_dns_port
+                    ? ` :${mihomo.internal_dns_port}`
+                    : "";
+                  return (
+                    <Badge
+                      tone="accent"
+                      mono
+                      title={
+                        mihomo?.internal_dns_port
+                          ? `127.0.0.1:${mihomo.internal_dns_port}`
+                          : undefined
+                      }
+                    >
+                      {`${scopeLabel} · ${modeLabel}${portSuffix}`}
+                    </Badge>
+                  );
+                }
+                const dnsFailClosedActive =
+                  dnsCfg.scope === "system_transparent" && Boolean(dnsCfg.fail_closed);
+                const inactiveReason = serviceOffline
+                  ? t("dash.dnsWarnServiceOffline")
+                  : !windivertLoaded
+                    ? t("dash.dnsWarnNoWinDivert")
+                    : !engineEnabled
+                      ? t("dash.dnsWarnEnginePaused")
+                      : !mihomo?.running
+                        ? t("dash.dnsWarnCoreStopped")
+                        : !mihomoHealthy
+                          ? dnsFailClosedActive
+                            ? mihomoHealth?.last_error
+                              ? t("dash.dnsWarnCoreUnhealthyFailClosedDetail", {
+                                  error: mihomoHealth.last_error,
+                                })
+                              : t("dash.dnsWarnCoreUnhealthyFailClosed")
+                            : mihomoHealth?.last_error
+                              ? t("dash.dnsWarnCoreUnhealthyDetail", {
+                                  error: mihomoHealth.last_error,
+                                })
+                              : t("dash.dnsWarnCoreUnhealthy")
+                          : t("dash.dnsWarnPortMissing");
+                const inactiveTone =
+                  !serviceOffline && (!windivertLoaded || (mihomo?.running && !mihomoHealthy))
+                    ? "danger"
+                    : "warn";
                 return (
-                  <Badge
-                    tone={active ? "accent" : "warn"}
-                    mono
-                    title={
-                      mihomo?.internal_dns_port
-                        ? `127.0.0.1:${mihomo.internal_dns_port}`
-                        : undefined
-                    }
-                  >
-                    {`${scopeLabel} · ${modeLabel}${portSuffix}`}
+                  <Badge tone={inactiveTone} mono title={inactiveReason}>
+                    {`${scopeLabel} · ${modeLabel} (${t("dash.dnsInactiveTag")})`}
                   </Badge>
                 );
               })()}

@@ -323,7 +323,8 @@ export function ConnectionsPage({
         const decision = resolveDecisionDisplay(ev.decision, t);
         const rawError = ev.error?.trim() ?? "";
         const note = rawError ? formatEventNote(rawError, t) : null;
-        return { ev, decision, rawError, note, count: selectedLogRow.count };
+        const isDnsProxy = ev.decision.trim().toLowerCase() === "dns_proxy";
+        return { ev, decision, rawError, note, isDnsProxy, count: selectedLogRow.count };
       })()
     : null;
 
@@ -447,12 +448,24 @@ export function ConnectionsPage({
                 (hasDistinctRoot && ev.rule_name
                   ? ruleExePathByName.get(ev.rule_name)
                   : undefined) ?? ev.process_path;
+              const isDnsProxy = ev.decision.trim().toLowerCase() === "dns_proxy";
               const targetDisplay = ev.domain_sni
                 ? `${ev.domain_sni}:${ev.dst_port}`
                 : `${ev.dst_ip}:${ev.dst_port}`;
-              const targetTitle = ev.domain_sni
-                ? `${ev.domain_sni}:${ev.dst_port} (${ev.dst_ip})`
-                : `${ev.dst_ip}:${ev.dst_port}`;
+              const targetTitle = isDnsProxy
+                ? ev.domain_sni
+                  ? t("conn.dnsProxyTargetTip", {
+                      domain: ev.domain_sni,
+                      origIp: ev.dst_ip,
+                      port: ev.dst_port,
+                    })
+                  : t("conn.dnsProxyRawTip", {
+                      origIp: ev.dst_ip,
+                      port: ev.dst_port,
+                    })
+                : ev.domain_sni
+                  ? `${ev.domain_sni}:${ev.dst_port} (${ev.dst_ip})`
+                  : `${ev.dst_ip}:${ev.dst_port}`;
               const processTitle = hasDistinctRoot
                 ? `${ev.root_process_name} · ${ev.process_name} (PID ${ev.pid})\n${ev.process_path}`
                 : `${ev.process_name} (PID ${ev.pid})\n${ev.process_path}`;
@@ -618,10 +631,19 @@ export function ConnectionsPage({
               </span>
             </div>
             <div className="conn-detail-row">
-              <span className="conn-detail-label">{t("conn.detailIp")}</span>
-              <span className="conn-detail-value mono">
-                {detail.ev.dst_ip}:{detail.ev.dst_port}
+              <span className="conn-detail-label">
+                {detail.isDnsProxy ? t("conn.detailOrigDnsIp") : t("conn.detailIp")}
               </span>
+              <div className="conn-detail-value">
+                <span className="mono">
+                  {detail.ev.dst_ip}:{detail.ev.dst_port}
+                </span>
+                {detail.isDnsProxy && (
+                  <div className="muted" style={{ fontSize: 11.5, marginTop: 3 }}>
+                    {t("conn.detailOrigDnsRedirectNote")}
+                  </div>
+                )}
+              </div>
             </div>
             <div className="conn-detail-row">
               <span className="conn-detail-label">{t("conn.detailDecision")}</span>

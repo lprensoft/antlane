@@ -1450,10 +1450,29 @@ fn determine_dns_outbound_strategy(
             mapping_get_ci(root, "proxy-groups"),
             Some(Value::Sequence(seq)) if !seq.is_empty()
         );
-        if has_proxies || has_groups {
-            return DnsOutboundStrategy::RespectRules;
+        let has_providers = matches!(
+            mapping_get_ci(root, "proxy-providers"),
+            Some(Value::Mapping(map)) if !map.is_empty()
+        );
+        if !(has_proxies || has_groups || has_providers) {
+            return DnsOutboundStrategy::DirectOnly;
         }
-        return DnsOutboundStrategy::DirectOnly;
+        if let Some(selected) = live
+            .selected
+            .get("GLOBAL")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            if is_builtin_non_proxy(selected) {
+                return DnsOutboundStrategy::DirectOnly;
+            }
+            if is_named_static_group(root, selected)
+                && !is_effective_proxy_outbound(root, selected, live)
+            {
+                return DnsOutboundStrategy::DirectOnly;
+            }
+        }
+        return DnsOutboundStrategy::RespectRules;
     }
 
     // Rule mode:
@@ -2886,6 +2905,32 @@ async fn fetch_live_proxy_selections_by_groups(
     rule_bindings: &[RuleTargetBinding],
     custom_proxies: &[ProxyServerConfig],
 ) -> Result<(LiveProxySelections, usize)> {
+    if cfg.mode == MihomoMode::Global {
+        let mut live = LiveProxySelections::default();
+        let mut queried = HashSet::new();
+        if let Some(state) = fetch_controller_proxy_group_state(port, secret, "GLOBAL").await? {
+            queried.insert("global".to_string());
+            if !state.all.is_empty() {
+                live.members.insert("GLOBAL".to_string(), state.all);
+            }
+            if let Some(now) = state.now {
+                live.selected.insert("GLOBAL".to_string(), now.clone());
+                if is_named_static_group(root, &now) {
+                    resolve_target_live_selections(
+                        port,
+                        secret,
+                        root,
+                        &now,
+                        &mut live,
+                        &mut queried,
+                    )
+                    .await?;
+                }
+            }
+        }
+        return Ok((live, queried.len()));
+    }
+
     if cfg.mode != MihomoMode::Rule {
         return Ok((LiveProxySelections::default(), 0));
     }
@@ -3812,7 +3857,10 @@ impl MihomoManager {
                     self.prefer_per_group_dns_query
                         .store(true, Ordering::Release);
                 }
-                Ok(Err(e)) if is_controller_response_timeout(&e) && cfg.mode == MihomoMode::Rule => {
+                Ok(Err(e))
+                    if is_controller_response_timeout(&e)
+                        && matches!(cfg.mode, MihomoMode::Rule | MihomoMode::Global) =>
+                {
                     warn!(
                         "Full /proxies controller response read timed out; attempting targeted per-group queries for DNS alignment: {}",
                         e
@@ -3820,7 +3868,7 @@ impl MihomoManager {
                     fell_back_from_timeout = Some(e);
                 }
                 Ok(Err(e)) => return Err(e),
-                Err(_) if cfg.mode == MihomoMode::Rule => {
+                Err(_) if matches!(cfg.mode, MihomoMode::Rule | MihomoMode::Global) => {
                     warn!(
                         "Full /proxies controller query timed out; attempting targeted per-group queries for DNS alignment"
                     );
@@ -6338,7 +6386,7 @@ impl MihomoManager {
             (
                 cfg_guard.enabled,
                 dns_on,
-                dns_on && cfg_guard.mode == MihomoMode::Rule,
+                dns_on && matches!(cfg_guard.mode, MihomoMode::Rule | MihomoMode::Global),
             )
         };
         if !enabled {
@@ -11755,6 +11803,298 @@ rules:
         assert_eq!(reload_hits.load(Ordering::SeqCst), 2);
         assert_eq!(manager.applied_dns_state(), Some((redir_host_dns, false)));
         assert!(!manager.dns_alignment_pending.load(Ordering::Acquire));
+
+        drop(mock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn determine_dns_outbound_strategy_checks_global_live_selection_and_providers() {
+        let nested_profile = r#"
+proxies:
+  - name: "HK-01"
+    type: socks5
+    server: 198.51.100.10
+    port: 1080
+proxy-groups:
+  - name: "Proxy"
+    type: select
+    proxies:
+      - HK-01
+      - DIRECT
+"#;
+        let root_nested: Mapping = serde_yaml::from_str(nested_profile).unwrap();
+        let mut cfg = MihomoConfig::default();
+        cfg.mode = MihomoMode::Global;
+        cfg.dns.scope = DnsProxyScope::SystemTransparent;
+
+        // Cold start without live GLOBAL selection keeps RespectRules
+        assert_eq!(
+            determine_dns_outbound_strategy(
+                &root_nested,
+                &cfg,
+                &[],
+                &[],
+                &LiveProxySelections::default()
+            ),
+            DnsOutboundStrategy::RespectRules
+        );
+
+        // GLOBAL -> DIRECT falls back to DirectOnly
+        let live_direct = LiveProxySelections::from_selected(HashMap::from([(
+            "GLOBAL".to_string(),
+            "DIRECT".to_string(),
+        )]));
+        assert_eq!(
+            determine_dns_outbound_strategy(&root_nested, &cfg, &[], &[], &live_direct),
+            DnsOutboundStrategy::DirectOnly
+        );
+
+        // GLOBAL -> HK-01 uses RespectRules
+        let live_proxy = LiveProxySelections::from_selected(HashMap::from([(
+            "GLOBAL".to_string(),
+            "HK-01".to_string(),
+        )]));
+        assert_eq!(
+            determine_dns_outbound_strategy(&root_nested, &cfg, &[], &[], &live_proxy),
+            DnsOutboundStrategy::RespectRules
+        );
+
+        // GLOBAL -> Proxy (select) -> DIRECT resolves transitively to DirectOnly
+        let live_nested_direct = LiveProxySelections::from_selected(HashMap::from([
+            ("GLOBAL".to_string(), "Proxy".to_string()),
+            ("Proxy".to_string(), "DIRECT".to_string()),
+        ]));
+        assert_eq!(
+            determine_dns_outbound_strategy(&root_nested, &cfg, &[], &[], &live_nested_direct),
+            DnsOutboundStrategy::DirectOnly
+        );
+
+        // GLOBAL -> Proxy -> HK-01 resolves transitively to RespectRules
+        let live_nested_proxy = LiveProxySelections::from_selected(HashMap::from([
+            ("GLOBAL".to_string(), "Proxy".to_string()),
+            ("Proxy".to_string(), "HK-01".to_string()),
+        ]));
+        assert_eq!(
+            determine_dns_outbound_strategy(&root_nested, &cfg, &[], &[], &live_nested_proxy),
+            DnsOutboundStrategy::RespectRules
+        );
+
+        // Profile with only proxy-providers still recognizes provider nodes in Global mode
+        let providers_only = r#"
+proxy-providers:
+  sub:
+    type: http
+    url: https://example.com/sub.yaml
+    path: ./sub.yaml
+"#;
+        let root_providers: Mapping = serde_yaml::from_str(providers_only).unwrap();
+        assert_eq!(
+            determine_dns_outbound_strategy(
+                &root_providers,
+                &cfg,
+                &[],
+                &[],
+                &LiveProxySelections::default()
+            ),
+            DnsOutboundStrategy::RespectRules
+        );
+        let live_provider_node = LiveProxySelections::from_selected(HashMap::from([(
+            "GLOBAL".to_string(),
+            "Provider-US-01".to_string(),
+        )]));
+        assert_eq!(
+            determine_dns_outbound_strategy(&root_providers, &cfg, &[], &[], &live_provider_node),
+            DnsOutboundStrategy::RespectRules
+        );
+        assert_eq!(
+            determine_dns_outbound_strategy(&root_providers, &cfg, &[], &[], &live_direct),
+            DnsOutboundStrategy::DirectOnly
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_live_proxy_selections_for_dns_falls_back_to_global_group_on_timeout() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-mihomo-global-per-group-{}",
+            Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config.json");
+        let manager = MihomoManager::new(&config_path, Arc::new(AtomicU32::new(0)));
+
+        let profile_yaml = r#"
+proxies:
+  - name: "HK-01"
+    type: socks5
+    server: 198.51.100.10
+    port: 1080
+proxy-groups:
+  - name: "Proxy"
+    type: select
+    proxies:
+      - HK-01
+      - DIRECT
+"#;
+        let root: Mapping = serde_yaml::from_str(profile_yaml).unwrap();
+        let mut cfg = manager.config();
+        cfg.mode = MihomoMode::Global;
+        cfg.dns.scope = DnsProxyScope::SystemTransparent;
+
+        let global_points_to_direct = Arc::new(AtomicBool::new(true));
+        let flag = Arc::clone(&global_points_to_direct);
+
+        let mock = MockControllerServerGuard::spawn(move |mut sock| {
+            let flag = Arc::clone(&flag);
+            tokio::spawn(async move {
+                let mut req_buf = [0u8; 4096];
+                let n = sock.read(&mut req_buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                if first_line.starts_with("GET /proxies ") {
+                    // Simulate slow /proxies dump so fallback to /proxies/GLOBAL triggers
+                    tokio::time::sleep(Duration::from_millis(600)).await;
+                } else if first_line.starts_with("GET /proxies/GLOBAL ") {
+                    let body = serde_json::json!({
+                        "name": "GLOBAL",
+                        "type": "Selector",
+                        "now": "Proxy",
+                        "all": ["DIRECT", "Proxy", "HK-01"]
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                } else if first_line.starts_with("GET /proxies/Proxy ") {
+                    let now = if flag.load(Ordering::SeqCst) {
+                        "DIRECT"
+                    } else {
+                        "HK-01"
+                    };
+                    let body = serde_json::json!({
+                        "name": "Proxy",
+                        "type": "Selector",
+                        "now": now,
+                        "all": ["HK-01", "DIRECT"]
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                } else {
+                    let resp =
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                }
+            });
+        });
+
+        let live1 = manager
+            .fetch_live_proxy_selections_for_dns(
+                mock.port,
+                "secret",
+                &cfg,
+                &root,
+                &[],
+                &[],
+                Duration::from_millis(120),
+            )
+            .await
+            .expect("Global mode per-group fallback should resolve GLOBAL -> Proxy -> DIRECT");
+        assert_eq!(
+            determine_dns_outbound_strategy(&root, &cfg, &[], &[], &live1),
+            DnsOutboundStrategy::DirectOnly
+        );
+
+        global_points_to_direct.store(false, Ordering::SeqCst);
+        let live2 = manager
+            .fetch_live_proxy_selections_for_dns(
+                mock.port,
+                "secret",
+                &cfg,
+                &root,
+                &[],
+                &[],
+                Duration::from_millis(120),
+            )
+            .await
+            .expect("Global mode per-group fallback should resolve GLOBAL -> Proxy -> HK-01");
+        assert_eq!(
+            determine_dns_outbound_strategy(&root, &cfg, &[], &[], &live2),
+            DnsOutboundStrategy::RespectRules
+        );
+
+        drop(mock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn fetch_live_proxy_selections_for_dns_propagates_timeout_when_global_group_returns_404() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-mihomo-global-404-{}",
+            Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config.json");
+        let manager = MihomoManager::new(&config_path, Arc::new(AtomicU32::new(0)));
+
+        let profile_yaml = r#"
+proxies:
+  - name: "HK-01"
+    type: socks5
+    server: 198.51.100.10
+    port: 1080
+"#;
+        let root: Mapping = serde_yaml::from_str(profile_yaml).unwrap();
+        let mut cfg = manager.config();
+        cfg.mode = MihomoMode::Global;
+        cfg.dns.scope = DnsProxyScope::SystemTransparent;
+
+        let mock = MockControllerServerGuard::spawn(move |mut sock| {
+            tokio::spawn(async move {
+                let mut req_buf = [0u8; 4096];
+                let n = sock.read(&mut req_buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                if first_line.starts_with("GET /proxies ") {
+                    tokio::time::sleep(Duration::from_millis(600)).await;
+                } else {
+                    let resp =
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                }
+            });
+        });
+
+        let res = manager
+            .fetch_live_proxy_selections_for_dns(
+                mock.port,
+                "secret",
+                &cfg,
+                &root,
+                &[],
+                &[],
+                Duration::from_millis(120),
+            )
+            .await;
+        assert!(
+            res.is_err(),
+            "timeout must propagate when /proxies/GLOBAL returns 404"
+        );
+        assert!(
+            !manager.prefer_per_group_dns_query.load(Ordering::Acquire),
+            "404 on /proxies/GLOBAL must not latch prefer_per_group_dns_query"
+        );
 
         drop(mock);
         let _ = std::fs::remove_dir_all(&dir);
