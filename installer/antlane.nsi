@@ -368,7 +368,7 @@ Section -Post
     ReadRegStr $1 HKCU "${AUTOSTART_REG_KEY}" "${PRODUCT_NAME}"
     ${If} $1 != ""
       Push $1
-      Push "$INSTDIR\antlane.exe"
+      Push "\antlane.exe"
       Call StrContains
       Pop $2
       ${If} $2 == 1
@@ -397,10 +397,16 @@ Function .onInit
     ${EndIf}
   ${EndIf}
 
-  ; Preserve GUI autostart selection when upgrading an already-configured machine
+  ; Preserve GUI autostart selection when upgrading an already-configured machine (installed or portable)
   ReadRegStr $0 HKCU "${AUTOSTART_REG_KEY}" "${PRODUCT_NAME}"
   ${If} $0 != ""
-    !insertmacro SelectSection ${SecAutostart}
+    Push $0
+    Push "\antlane.exe"
+    Call StrContains
+    Pop $2
+    ${If} $2 == 1
+      !insertmacro SelectSection ${SecAutostart}
+    ${EndIf}
   ${EndIf}
 
   ; Check Microsoft Edge WebView2 Runtime presence (64-bit / WOW6432Node / per-user)
