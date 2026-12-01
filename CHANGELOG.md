@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 > **Format Convention / 格式约定**：严格遵循 Keep a Changelog 1.1.0 规范与项目约定（见 `AGENTS.md`）。每个版本章节（`## [version] - YYYY-MM-DD`）均采用「中文在上（`### 中文说明`）、英文在下（`### English`）」的独立分栏排版，避免行内中英混编；版本内仅按顺序使用标准分类 `新增 / 变更 / 弃用 / 移除 / 修复 / 安全`（对应 `Added / Changed / Deprecated / Removed / Fixed / Security`），且禁止使用 `## [` 级标题，以便 GitHub Release 工作流自动提取完整双语发布说明。
 
+## [0.2.1] - 2026-12-02
+
+### 中文说明
+
+#### 变更
+
+- **仪表盘与连接日志 DNS 状态展示优化**：在仪表盘状态卡片中清晰区分内置内核与透明 DNS 代理的运行状态与提示，并在连接日志的 `DNS_PROXY` 条目中补充说明其对应由 Antlane 透明 DNS 代理接管并转发的域名查询请求。
+- **三语文档界面截图更新**：同步更新简体中文、繁體中文与英文 README 中展示的分流规则与连接日志界面截图。
+
+#### 修复
+
+- **便携版迁移至安装版的驱动与自启项清理**：修复从便携版迁移升级至标准安装版后系统服务 `WinDivert` 仍可能指向旧目录导致透明 DNS 解析失效的问题，安装程序与后台服务启动时均会检测并重置不匹配的 `WinDivert` 驱动路径；同时在安装程序取消勾选“开机自动启动”时一并清除旧便携目录残留的 `antlane.exe` 自启注册表项。
+- **同端口 DNS 策略漂移感知与缓存刷新**：追踪并比对内置内核实际生效的 DNS 与 `proxy-providers` 策略配置，在看门狗巡检、配置保存重试与内核热重载后及时刷新活跃连接以及 Windows 系统 DNS / `Fake-IP` 缓存，避免切回内置内核或变更代理模式后仍沿用旧的 DNS 解析结果。
+- **`Global` 模式选定节点与远端策略集 DNS 对齐**：在 `Global` 全局模式下同步校验并应用当前选中的全局节点配置，确保内置内核在全局模式及包含 `proxy-providers` 的订阅配置下按预期执行 DNS 分流与防泄漏策略。
+- **安装器、卸载器与应用内更新并发及退出加固**：为安装器、卸载器与应用内更新接入同一共享互斥锁与就绪握手，在锁冲突时保留桌面界面并提示重试；卸载时按完整可执行路径精准关闭并确认当前目录界面与后台服务已退出、避免强杀进行中的更新事务、为 `stop` 命令补充等待超时、`WinDivert` 删除完成（`1060`）后再继续覆盖安装，并仅清理安装器自建快捷方式以保留开始菜单自定义入口。
+
+---
+
+### English
+
+#### Changed
+
+- **Dashboard & Connection Log DNS Status Clarity**: Clarified the Dashboard core and transparent DNS proxy status cards and hints, and added explanatory tooltips and details for `DNS_PROXY` entries in **Connection Logs** so users can see when domain lookups are handled by Antlane's transparent DNS proxy.
+- **Updated README Screenshots**: Refreshed the Rules and Connection Logs screenshots across the English, Simplified Chinese, and Traditional Chinese README documentation.
+
+#### Fixed
+
+- **Portable-to-Installer Driver Path & Autostart Cleanup**: Fixed transparent DNS resolution failures after migrating from a portable folder to the installer by automatically resetting mismatched `WinDivert` driver paths during both installation and service startup, and cleared legacy portable `antlane.exe` autostart entries when **Launch GUI at Windows Startup** is unchecked in the installer.
+- **Same-Port DNS Strategy Drift Detection & Cache Flushing**: Tracked controller-applied DNS and `proxy-providers` state so watchdog checks, save retries, and core reloads detect same-port DNS configuration drift and flush active connections along with Windows DNS and `Fake-IP` caches.
+- **`Global` Mode Selection & `proxy-providers` DNS Alignment**: Aligned live `GLOBAL` proxy selection and `proxy-providers` DNS handling so built-in core routing and anti-leak DNS enforcement remain consistent in `Global` mode.
+- **Installer, Uninstaller & In-App Updater Concurrency Hardening**: Coordinated installer, uninstaller, and in-app `apply-update` with a shared mutex and ready-file handshake so the GUI stays open and reports conflicts instead of exiting silently; scoped uninstaller process termination by full executable path with post-kill exit verification, avoided terminating active `apply-update` processes, bounded `stop` pipe waits with timeouts, verified `WinDivert` deletion (`1060`) before overwriting files during upgrades, and preserved user-created Start Menu items.
+
 ## [0.2.0] - 2026-12-01
 
 ### 中文说明
