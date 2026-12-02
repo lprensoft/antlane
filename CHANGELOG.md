@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **同端口 DNS 策略漂移感知与缓存刷新**：追踪并比对内置内核实际生效的 DNS 与 `proxy-providers` 策略配置，在看门狗巡检、配置保存重试与内核热重载后及时刷新活跃连接以及 Windows 系统 DNS / `Fake-IP` 缓存，避免切回内置内核或变更代理模式后仍沿用旧的 DNS 解析结果。
 - **`Global` 模式选定节点与远端策略集 DNS 对齐**：在 `Global` 全局模式下同步校验并应用当前选中的全局节点配置，确保内置内核在全局模式及包含 `proxy-providers` 的订阅配置下按预期执行 DNS 分流与防泄漏策略。
 - **安装器、卸载器与应用内更新并发及退出加固**：为安装器、卸载器与应用内更新接入同一共享互斥锁与就绪握手，在锁冲突时保留桌面界面并提示重试；卸载时按完整可执行路径精准关闭并确认当前目录界面与后台服务已退出、避免强杀进行中的更新事务、为 `stop` 命令补充等待超时、`WinDivert` 删除完成（`1060`）后再继续覆盖安装，并仅清理安装器自建快捷方式以保留开始菜单自定义入口。
+- **安装版 Windows 防火墙透明中继放行与服务开机依赖**：修复安装版 `AntlaneService` 在 Session 0 运行时被 Windows Defender 防火墙静默拦截透明 TCP 中继入站端口（默认 `19081` 及动态回退端口）导致已接管应用无法连网的问题；现会在安装服务与拦截器绑定端口前自动同步最小权限入站放行规则（覆盖安装版、应用内更新与便携版），并在卸载服务及卸载程序兜底路径中自动清理；同时为 `AntlaneService` 声明 `Tcpip` 与 `BFE` 服务依赖以提升开机自启稳定性。
 
 ---
 
@@ -38,6 +39,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Same-Port DNS Strategy Drift Detection & Cache Flushing**: Tracked controller-applied DNS and `proxy-providers` state so watchdog checks, save retries, and core reloads detect same-port DNS configuration drift and flush active connections along with Windows DNS and `Fake-IP` caches.
 - **`Global` Mode Selection & `proxy-providers` DNS Alignment**: Aligned live `GLOBAL` proxy selection and `proxy-providers` DNS handling so built-in core routing and anti-leak DNS enforcement remain consistent in `Global` mode.
 - **Installer, Uninstaller & In-App Updater Concurrency Hardening**: Coordinated installer, uninstaller, and in-app `apply-update` with a shared mutex and ready-file handshake so the GUI stays open and reports conflicts instead of exiting silently; scoped uninstaller process termination by full executable path with post-kill exit verification, avoided terminating active `apply-update` processes, bounded `stop` pipe waits with timeouts, verified `WinDivert` deletion (`1060`) before overwriting files during upgrades, and preserved user-created Start Menu items.
+- **Installed Windows Firewall Relay Rule & Service Boot Dependencies**: Fixed installed `AntlaneService` builds being silently blocked in Session 0 by Windows Defender Firewall on the reflected TCP transparent relay port (default `19081` or dynamic fallback), which prevented proxied apps from reaching the internet; Antlane now automatically syncs a least-privilege inbound TCP allow rule during service installation and before opening WinDivert (covering installed builds, in-app updates, and portable mode) and cleans it up on service or app uninstallation, while declaring `Tcpip` and `BFE` service dependencies for reliable boot startup.
 
 ## [0.2.0] - 2026-12-01
 
