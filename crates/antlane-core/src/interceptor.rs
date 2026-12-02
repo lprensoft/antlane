@@ -36,6 +36,7 @@ use windows_sys::Win32::NetworkManagement::IpHelper::{
 };
 use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 
+pub const DEFAULT_RELAY_PORT: u16 = 19081;
 pub const SOCKET_LAYER_FILTER: &str = "!loopback and (tcp or udp)";
 pub const NETWORK_LAYER_FILTER: &str =
     "!loopback and ((ip and (tcp or udp)) or (ipv6 and outbound and (tcp or udp)))";
@@ -560,11 +561,34 @@ impl WinDivertInterceptor {
         api: Arc<WinDivertApi>,
         state: Arc<SharedInterceptorState>,
     ) -> Result<Self> {
-        let listener = match TcpListener::bind("0.0.0.0:19081").await {
+        let listener = match TcpListener::bind(("0.0.0.0", DEFAULT_RELAY_PORT)).await {
             Ok(l) => l,
             Err(_) => TcpListener::bind("0.0.0.0:0").await?,
         };
         let relay_port = listener.local_addr()?.port();
+        #[cfg(not(test))]
+        {
+            if let Ok(exe_path) = std::env::current_exe() {
+                match tokio::task::spawn_blocking(move || {
+                    crate::firewall::ensure_relay_inbound_rule(&exe_path, relay_port)
+                })
+                .await
+                {
+                    Ok(Ok(())) => info!(
+                        "Synced Windows Firewall inbound rule for TCP relay port {}",
+                        relay_port
+                    ),
+                    Ok(Err(e)) => warn!(
+                        "Failed syncing Windows Firewall inbound rule for TCP relay port {}: {}",
+                        relay_port, e
+                    ),
+                    Err(e) => warn!(
+                        "Windows Firewall rule sync task panicked for TCP relay port {}: {}",
+                        relay_port, e
+                    ),
+                }
+            }
+        }
         let dns_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
 
         // WINDIVERT_LAYER_SOCKET requires WINDIVERT_FLAG_RECV_ONLY; we open with SNIFF | RECV_ONLY

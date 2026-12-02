@@ -1,6 +1,6 @@
 use crate::interceptor::{
     extract_bootstrap_ips, EventSink, InterceptorCounters, RuntimeDnsState,
-    SharedInterceptorState, WinDivertInterceptor,
+    SharedInterceptorState, WinDivertInterceptor, DEFAULT_RELAY_PORT,
 };
 use crate::mihomo::{
     is_loopback_host_str, is_valid_rule_target_input, MihomoManager, RuleTargetBinding,
@@ -242,7 +242,7 @@ impl AntlaneEngine {
             }
         }
 
-        let relay_port = interceptor_opt.as_ref().map(|i| i.relay_port()).unwrap_or(19081);
+        let relay_port = interceptor_opt.as_ref().map(|i| i.relay_port()).unwrap_or(DEFAULT_RELAY_PORT);
 
         let needs_wfp = config_needs_wfp(&config, mihomo_exe.as_deref());
         let mut wfp_opt = None;
@@ -615,7 +615,7 @@ impl AntlaneEngine {
             .await
             .as_ref()
             .map(|i| i.relay_port())
-            .unwrap_or(19081);
+            .unwrap_or(DEFAULT_RELAY_PORT);
 
         let mut wfp_guard = self.wfp.lock().await;
         self.sync_wfp_state_locked(&mut wfp_guard, relay_port)
@@ -817,7 +817,7 @@ impl AntlaneEngine {
             .await
             .as_ref()
             .map(|i| i.relay_port())
-            .unwrap_or(19081);
+            .unwrap_or(DEFAULT_RELAY_PORT);
 
         let prev_enabled = self.state.config.read().unwrap().engine_enabled;
         let toggle_res = run_engine_toggle_in_wfp_critical_section(
@@ -913,7 +913,7 @@ impl AntlaneEngine {
             .await
             .as_ref()
             .map(|i| i.relay_port())
-            .unwrap_or(19081);
+            .unwrap_or(DEFAULT_RELAY_PORT);
         self.validate_custom_proxy_loopback_conflict(&proxy.host, proxy.port, relay_port)?;
 
         let _rule_guard = self.rule_mutation_lock.lock().await;
@@ -1049,7 +1049,7 @@ impl AntlaneEngine {
             .await
             .as_ref()
             .map(|i| i.relay_port())
-            .unwrap_or(19081);
+            .unwrap_or(DEFAULT_RELAY_PORT);
         self.validate_custom_proxy_loopback_conflict(&resolved.host, resolved.port, relay_port)?;
         {
             let cfg = self.state.config.read().unwrap();
@@ -1317,7 +1317,7 @@ impl AntlaneEngine {
                 .await
                 .as_ref()
                 .map(|i| i.relay_port())
-                .unwrap_or(19081);
+                .unwrap_or(DEFAULT_RELAY_PORT);
             if config.mixed_port == relay_port {
                 return Err(anyhow!(
                     "Mixed 端口 {} 与 Antlane 内部中继端口冲突，请更换端口",
@@ -1644,7 +1644,7 @@ impl AntlaneEngine {
             .await
             .as_ref()
             .map(|i| i.relay_port())
-            .unwrap_or(19081);
+            .unwrap_or(DEFAULT_RELAY_PORT);
         let blocked_ports = self.mihomo.blocked_internal_loopback_ports();
         let active_mihomo_exe = self.mihomo.active_binary_path();
         tokio::task::spawn_blocking(move || {
@@ -1673,7 +1673,7 @@ impl AntlaneEngine {
             .await
             .as_ref()
             .map(|i| i.relay_port())
-            .unwrap_or(19081);
+            .unwrap_or(DEFAULT_RELAY_PORT);
         let initial_blocked_ports = self.mihomo.blocked_internal_loopback_ports();
         let active_mihomo_exe = self.mihomo.active_binary_path();
 
@@ -1697,7 +1697,7 @@ impl AntlaneEngine {
             .await
             .as_ref()
             .map(|i| i.relay_port())
-            .unwrap_or(19081);
+            .unwrap_or(DEFAULT_RELAY_PORT);
         let current_blocked_ports = self.mihomo.blocked_internal_loopback_ports();
         if prepared.mihomo_config.mixed_port_enabled
             && (prepared.mihomo_config.mixed_port == current_relay_port

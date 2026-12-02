@@ -37,6 +37,7 @@ SetCompressor /SOLID lzma
 !define UNINSTALL_REG_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Antlane"
 !define AUTOSTART_REG_KEY "Software\Microsoft\Windows\CurrentVersion\Run"
 !define SERVICE_NAME "AntlaneService"
+!define FIREWALL_RULE_NAME "Antlane Service Transparent Relay"
 
 Name "${PRODUCT_NAME} ${PRODUCT_VERSION}"
 OutFile "${OUTPUT_FILE}"
@@ -771,10 +772,13 @@ Section "Uninstall"
     ${If} $R5 == 0
     ${OrIf} $R6 == 1
       DetailPrint "$(STR_UNINSTALLING_SERVICE)"
+      StrCpy $R4 0
       ${If} ${FileExists} "$R8\antlane-service.exe"
         nsExec::ExecToLog '"$R8\antlane-service.exe" uninstall-service'
         Pop $0
-        ${If} $0 != 0
+        ${If} $0 == 0
+          StrCpy $R4 1
+        ${Else}
           nsExec::ExecToLog '"$R8\antlane-service.exe" unlock-all'
           Pop $0
           ${If} $0 != 0
@@ -801,6 +805,12 @@ Section "Uninstall"
           continue_missing_svc:
         ${EndIf}
         !insertmacro DeleteServiceAndVerify "${SERVICE_NAME}"
+      ${EndIf}
+      ; Fallback cleanup of Windows Defender Firewall relay rule when uninstall-service did not run/succeed
+      ${If} $R4 == 0
+        nsExec::ExecToStack /TIMEOUT=5000 '"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="${FIREWALL_RULE_NAME}"'
+        Pop $0
+        Pop $1
       ${EndIf}
       Sleep 500
 

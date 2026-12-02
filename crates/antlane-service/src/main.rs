@@ -18,8 +18,8 @@ use std::time::Duration;
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 use windows_service::service::{
-    ServiceAccess, ServiceControl, ServiceControlAccept, ServiceErrorControl, ServiceExitCode,
-    ServiceInfo, ServiceStartType, ServiceState, ServiceStatus, ServiceType,
+    ServiceAccess, ServiceControl, ServiceControlAccept, ServiceDependency, ServiceErrorControl,
+    ServiceExitCode, ServiceInfo, ServiceStartType, ServiceState, ServiceStatus, ServiceType,
 };
 use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
@@ -608,8 +608,44 @@ fn reset_foreign_windivert_driver_service_best_effort(expected_exe_path: &Path) 
     }
 }
 
+fn default_service_dependencies() -> Vec<ServiceDependency> {
+    vec![
+        ServiceDependency::Service(OsString::from("Tcpip")),
+        ServiceDependency::Service(OsString::from("BFE")),
+    ]
+}
+
+fn service_dependencies_match(existing: &[ServiceDependency]) -> bool {
+    let expected = default_service_dependencies();
+    expected.iter().all(|req| {
+        existing.iter().any(|cur| match (cur, req) {
+            (ServiceDependency::Service(a), ServiceDependency::Service(b)) => {
+                a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
+            }
+            _ => false,
+        })
+    })
+}
+
+fn merge_service_dependencies(existing: &[ServiceDependency]) -> Vec<ServiceDependency> {
+    let mut merged = existing.to_vec();
+    for req in default_service_dependencies() {
+        let already_present = merged.iter().any(|cur| match (cur, &req) {
+            (ServiceDependency::Service(a), ServiceDependency::Service(b)) => {
+                a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
+            }
+            _ => false,
+        });
+        if !already_present {
+            merged.push(req);
+        }
+    }
+    merged
+}
+
 fn install_windows_service() -> Result<()> {
     let exe_path = std::env::current_exe()?;
+    let clean_exe_path = updater::strip_verbatim_prefix(&exe_path);
     let manager = ServiceManager::local_computer(
         None::<&str>,
         ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE,
@@ -624,13 +660,13 @@ fn install_windows_service() -> Result<()> {
             | ServiceAccess::START,
     ) {
         Ok(service) => {
-            let clean_exe_path = updater::strip_verbatim_prefix(&exe_path);
             let cfg = service.query_config()?;
             let configured_exe = updater::parse_service_binary_exe(&cfg.executable_path);
             let path_differs = updater::normalize_path_key(&configured_exe)
                 != updater::normalize_path_key(&clean_exe_path);
             let start_differs = cfg.start_type != ServiceStartType::AutoStart;
-            if path_differs || start_differs {
+            let deps_differ = !service_dependencies_match(&cfg.dependencies);
+            if path_differs || start_differs || deps_differ {
                 if path_differs {
                     let st = service.query_status()?;
                     if matches!(
@@ -679,7 +715,7 @@ fn install_windows_service() -> Result<()> {
                         clean_exe_path.display()
                     );
                 } else {
-                    info!("Restoring AntlaneService start type to AutoStart");
+                    info!("Updating AntlaneService start type and service dependencies");
                 }
                 let updated = ServiceInfo {
                     name: OsString::from(SERVICE_NAME),
@@ -689,7 +725,7 @@ fn install_windows_service() -> Result<()> {
                     error_control: cfg.error_control,
                     executable_path: clean_exe_path.clone(),
                     launch_arguments: vec![OsString::from("service")],
-                    dependencies: cfg.dependencies,
+                    dependencies: merge_service_dependencies(&cfg.dependencies),
                     account_name: None,
                     account_password: None,
                 };
@@ -700,6 +736,14 @@ fn install_windows_service() -> Result<()> {
             if status.current_state == ServiceState::Stopped {
                 stop_standalone_daemon_gracefully();
                 reset_foreign_windivert_driver_service_best_effort(&clean_exe_path);
+            }
+            if status.current_state != ServiceState::Running {
+                if let Err(e) = antlane_core::firewall::ensure_relay_inbound_rule(
+                    &clean_exe_path,
+                    antlane_core::interceptor::DEFAULT_RELAY_PORT,
+                ) {
+                    warn!("Failed ensuring Windows Firewall inbound rule during service install: {e}");
+                }
             }
             return start_windows_service();
         }
@@ -715,9 +759,9 @@ fn install_windows_service() -> Result<()> {
         service_type: ServiceType::OWN_PROCESS,
         start_type: ServiceStartType::AutoStart,
         error_control: ServiceErrorControl::Normal,
-        executable_path: exe_path.clone(),
+        executable_path: clean_exe_path.clone(),
         launch_arguments: vec![OsString::from("service")],
-        dependencies: vec![],
+        dependencies: default_service_dependencies(),
         account_name: None, // LocalSystem
         account_password: None,
     };
@@ -728,7 +772,13 @@ fn install_windows_service() -> Result<()> {
     );
 
     configure_service_failure_recovery();
-    reset_foreign_windivert_driver_service_best_effort(&exe_path);
+    reset_foreign_windivert_driver_service_best_effort(&clean_exe_path);
+    if let Err(e) = antlane_core::firewall::ensure_relay_inbound_rule(
+        &clean_exe_path,
+        antlane_core::interceptor::DEFAULT_RELAY_PORT,
+    ) {
+        warn!("Failed ensuring Windows Firewall inbound rule during service install: {e}");
+    }
 
     start_windows_service()?;
     println!("Service '{SERVICE_NAME}' installed and started.");
@@ -825,6 +875,12 @@ fn uninstall_windows_service() -> Result<()> {
 
     // Also stop any standalone elevated daemon that may still hold a dynamic WFP session.
     stop_standalone_daemon_gracefully();
+
+    match antlane_core::firewall::remove_relay_inbound_rule() {
+        Ok(true) => info!("Removed Windows Firewall inbound rule for AntlaneService."),
+        Ok(false) => {}
+        Err(e) => warn!("Failed removing Windows Firewall inbound rule during uninstall: {e}"),
+    }
 
     // Default behavior on uninstall: remove all Antlane & legacy AgentWall persistent WFP rules.
     let unlock_res = WfpManager::unlock_all_persistent();
@@ -1058,6 +1114,39 @@ mod tests {
         assert!(
             elapsed < Duration::from_secs(2),
             "timeout took too long: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn service_dependencies_match_requires_tcpip_and_bfe_case_insensitively() {
+        assert!(!service_dependencies_match(&[]));
+        assert!(!service_dependencies_match(&[ServiceDependency::Service(
+            OsString::from("Tcpip"),
+        )]));
+        assert!(!service_dependencies_match(&[ServiceDependency::Group(
+            OsString::from("Tcpip"),
+        )]));
+        assert!(service_dependencies_match(&default_service_dependencies()));
+        assert!(service_dependencies_match(&[
+            ServiceDependency::Service(OsString::from("bfe")),
+            ServiceDependency::Service(OsString::from("TCPIP")),
+            ServiceDependency::Service(OsString::from("Dnscache")),
+        ]));
+    }
+
+    #[test]
+    fn merge_service_dependencies_preserves_existing_and_adds_missing_without_duplicates() {
+        let merged = merge_service_dependencies(&[
+            ServiceDependency::Service(OsString::from("Dnscache")),
+            ServiceDependency::Service(OsString::from("tcpip")),
+        ]);
+        assert_eq!(
+            merged,
+            vec![
+                ServiceDependency::Service(OsString::from("Dnscache")),
+                ServiceDependency::Service(OsString::from("tcpip")),
+                ServiceDependency::Service(OsString::from("BFE")),
+            ]
         );
     }
 }

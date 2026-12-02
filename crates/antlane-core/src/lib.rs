@@ -1,5 +1,6 @@
 pub mod backup;
 pub mod engine;
+pub mod firewall;
 pub mod interceptor;
 pub mod mihomo;
 pub mod mihomo_profiles;
