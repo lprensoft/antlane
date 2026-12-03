@@ -1490,7 +1490,231 @@ fn collect_rule_executables_detailed<FRead>(
             // ProcessName-only rules cannot safely resolve arbitrary disk paths for persistent WFP blocks
             // unless matched dynamically while service runs.
         }
+        MatchMode::PackageFamily => {
+            let dirs = crate::process_tree::resolve_package_family_install_dirs(&rule.pattern);
+            if dirs.is_empty() {
+                push_unique_exe(PathBuf::from(&rule.pattern), missing, seen_missing);
+            } else {
+                collect_package_family_dirs_executables(
+                    &dirs,
+                    extra_protected_exe,
+                    out,
+                    seen,
+                    missing,
+                    seen_missing,
+                    unreadable_dirs,
+                    seen_unreadable,
+                    read_dir_fn,
+                );
+            }
+        }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_package_family_dirs_executables<FRead>(
+    dirs: &[PathBuf],
+    extra_protected_exe: Option<&Path>,
+    out: &mut Vec<PathBuf>,
+    seen: &mut HashSet<String>,
+    missing: &mut Vec<PathBuf>,
+    seen_missing: &mut HashSet<String>,
+    unreadable_dirs: &mut Vec<(PathBuf, String)>,
+    seen_unreadable: &mut HashSet<String>,
+    read_dir_fn: &mut FRead,
+) where
+    FRead: FnMut(&Path) -> std::io::Result<Vec<std::io::Result<ScannedDirEntry>>>,
+{
+    for dir in dirs {
+        if is_unsafe_scan_dir(dir) {
+            warn!(
+                "Skipping WFP directory scan for unsafe MSIX install directory {}",
+                dir.display()
+            );
+        } else if dir.is_dir() {
+            for entry_exe in extract_appx_manifest_executables(dir, extra_protected_exe) {
+                push_unique_exe(entry_exe, out, seen);
+            }
+            let cap = out.len() + 128;
+            scan_dir_exes_with(
+                dir,
+                cap,
+                6,
+                extra_protected_exe,
+                out,
+                seen,
+                unreadable_dirs,
+                seen_unreadable,
+                read_dir_fn,
+            );
+        } else {
+            push_unique_exe(dir.clone(), missing, seen_missing);
+        }
+    }
+}
+
+pub(crate) fn snapshot_package_family_executables_in_dirs(
+    dirs: &[PathBuf],
+    extra_protected_exe: Option<&Path>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut missing = Vec::new();
+    let mut seen_missing = HashSet::new();
+    let mut unreadable_dirs = Vec::new();
+    let mut seen_unreadable = HashSet::new();
+    collect_package_family_dirs_executables(
+        dirs,
+        extra_protected_exe,
+        &mut out,
+        &mut seen,
+        &mut missing,
+        &mut seen_missing,
+        &mut unreadable_dirs,
+        &mut seen_unreadable,
+        &mut read_dir_entries_std,
+    );
+    let mut keys: Vec<String> = out.iter().map(|p| normalize_win_path(p)).collect();
+    keys.sort();
+    keys.dedup();
+    keys
+}
+
+/// Returns the sorted unique set of normalized executable paths currently discoverable
+/// for a `PackageFamily` rule, so deployment watches detect executables written after
+/// the version directory itself already appeared.
+pub(crate) fn snapshot_package_family_executables(
+    pattern: &str,
+    extra_protected_exe: Option<&Path>,
+) -> Vec<String> {
+    let dirs = crate::process_tree::resolve_package_family_install_dirs(pattern);
+    snapshot_package_family_executables_in_dirs(&dirs, extra_protected_exe)
+}
+
+fn extract_xml_attr_ci(tag_inner: &str, attr_name: &str) -> Option<String> {
+    let lower = tag_inner.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let target = attr_name.as_bytes();
+    let mut pos = 0usize;
+    while let Some(rel_idx) = lower[pos..].find(attr_name) {
+        let start = pos + rel_idx;
+        let boundary_before = start == 0 || bytes[start - 1].is_ascii_whitespace();
+        let after_name = start + target.len();
+        if boundary_before {
+            let mut cur = after_name;
+            while cur < bytes.len() && bytes[cur].is_ascii_whitespace() {
+                cur += 1;
+            }
+            if cur < bytes.len() && bytes[cur] == b'=' {
+                cur += 1;
+                while cur < bytes.len() && bytes[cur].is_ascii_whitespace() {
+                    cur += 1;
+                }
+                if cur < bytes.len() && (bytes[cur] == b'"' || bytes[cur] == b'\'') {
+                    let quote = bytes[cur];
+                    let val_start = cur + 1;
+                    if let Some(val_end_rel) = tag_inner.as_bytes()[val_start..]
+                        .iter()
+                        .position(|&b| b == quote)
+                    {
+                        return Some(tag_inner[val_start..val_start + val_end_rel].to_string());
+                    }
+                }
+            }
+        }
+        pos = after_name;
+    }
+    None
+}
+
+fn extract_appx_manifest_executables(
+    install_dir: &Path,
+    extra_protected_exe: Option<&Path>,
+) -> Vec<PathBuf> {
+    let manifest_path = install_dir.join("AppxManifest.xml");
+    let Ok(meta) = std::fs::metadata(&manifest_path) else {
+        return Vec::new();
+    };
+    if !meta.is_file() || meta.len() > 512 * 1024 {
+        return Vec::new();
+    }
+    let Ok(content) = std::fs::read_to_string(&manifest_path) else {
+        return Vec::new();
+    };
+
+    let Ok(canon_dir) = std::fs::canonicalize(install_dir) else {
+        return Vec::new();
+    };
+    let canon_dir_prefix = format!("{}\\", normalize_win_path(&canon_dir).trim_end_matches('\\'));
+
+    let mut result = Vec::new();
+    let mut seen = HashSet::new();
+    let mut rest = content.as_str();
+    while let Some(open_idx) = rest.find('<') {
+        rest = &rest[open_idx + 1..];
+        let Some(close_idx) = rest.find('>') else {
+            break;
+        };
+        let tag_inner = &rest[..close_idx];
+        rest = &rest[close_idx + 1..];
+
+        let trimmed = tag_inner.trim_start();
+        let tag_name = trimmed
+            .split(|c: char| c.is_ascii_whitespace() || c == '/')
+            .next()
+            .unwrap_or("");
+        let local_name = tag_name.rsplit(':').next().unwrap_or(tag_name);
+        if !local_name.eq_ignore_ascii_case("application") {
+            continue;
+        }
+        let Some(raw_exec) = extract_xml_attr_ci(trimmed, "executable") else {
+            continue;
+        };
+        if raw_exec.contains(':') {
+            continue;
+        }
+        let mut rel = raw_exec.trim().replace('/', "\\");
+        while let Some(stripped) = rel.strip_prefix(".\\") {
+            rel = stripped.to_string();
+        }
+        let rel = rel.trim_start_matches('\\');
+        if rel.is_empty()
+            || !rel.to_ascii_lowercase().ends_with(".exe")
+            || rel.chars().any(|c| c.is_control())
+        {
+            continue;
+        }
+        let rel_path = Path::new(rel);
+        if has_parent_traversal(rel_path)
+            || is_absolute_win_path(rel_path)
+            || !rel_path
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+        {
+            continue;
+        }
+        let candidate = install_dir.join(rel_path);
+        let Ok(cand_meta) = std::fs::symlink_metadata(&candidate) else {
+            continue;
+        };
+        if cand_meta.file_type().is_symlink() || !cand_meta.is_file() {
+            continue;
+        }
+        let Ok(canon_cand) = std::fs::canonicalize(&candidate) else {
+            continue;
+        };
+        if !normalize_win_path(&canon_cand).starts_with(&canon_dir_prefix) {
+            continue;
+        }
+        if is_protected_executable_with_extra(&canon_cand, extra_protected_exe) {
+            continue;
+        }
+        let key = normalize_win_path(&candidate);
+        if seen.insert(key) {
+            result.push(candidate);
+        }
+    }
+    result
 }
 
 fn push_unique_exe(path: PathBuf, out: &mut Vec<PathBuf>, seen: &mut HashSet<String>) {
@@ -1690,6 +1914,8 @@ fn is_unsafe_scan_dir_lexical(dir: &Path) -> bool {
         if rest == "\\windows"
             || rest.starts_with("\\windows\\")
             || rest == "\\program files"
+            || rest == "\\program files\\windowsapps"
+            || rest == "\\windowsapps"
             || rest == "\\program files (x86)"
             || rest == "\\programdata"
             || rest == "\\users"
@@ -1740,6 +1966,10 @@ fn is_unsafe_scan_dir_lexical(dir: &Path) -> bool {
         if let Some(val) = std::env::var_os(var) {
             let norm = normalize_win_path(Path::new(&val));
             if !norm.is_empty() && trimmed == norm {
+                return true;
+            }
+            if var == "ProgramFiles" && !norm.is_empty() && trimmed == format!("{norm}\\windowsapps")
+            {
                 return true;
             }
             if var == "LOCALAPPDATA" && !norm.is_empty() {
@@ -2402,5 +2632,81 @@ mod tests {
         assert!(err.to_string().contains("late permission denied"));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn windowsapps_root_is_unsafe_but_app_subdir_is_allowed_and_system_updater_adds_zero_wfp_targets() {
+        assert!(is_unsafe_scan_dir(Path::new(r"C:\Program Files\WindowsApps")));
+        assert!(is_unsafe_scan_dir(Path::new(r"D:\WindowsApps")));
+        assert!(!is_unsafe_scan_dir(Path::new(
+            r"C:\Program Files\WindowsApps\Claude_1.1.799.0_x64__pzs8sxrjxfjjc"
+        )));
+        assert!(!is_unsafe_scan_dir(Path::new(
+            r"D:\WindowsApps\Claude_1.1.799.0_x64__pzs8sxrjxfjjc"
+        )));
+
+        let mut cfg = AppConfig::default();
+        cfg.system_updater.enabled = true;
+        cfg.system_updater.bypass_microsoft_update = true;
+        let targets = collect_kill_switch_targets(&cfg);
+        assert!(targets.executables.is_empty());
+        assert!(targets.healthy_permit_executables.is_empty());
+        assert!(targets.missing_targets.is_empty());
+    }
+
+    #[test]
+    fn appx_manifest_prioritizes_deep_vfs_entry_executable_and_blocks_traversal() {
+        let dir = std::env::temp_dir().join(format!("antlane-msix-manifest-{}", Uuid::new_v4()));
+        let deep_dir = dir.join(r"VFS\ProgramFilesX64\Vendor\App\bin\sub");
+        std::fs::create_dir_all(&deep_dir).unwrap();
+        let main_exe = deep_dir.join("Main.exe");
+        std::fs::write(&main_exe, b"MZ").unwrap();
+
+        let outside_exe = dir
+            .parent()
+            .unwrap()
+            .join(format!("outside-{}.exe", Uuid::new_v4()));
+        std::fs::write(&outside_exe, b"MZ").unwrap();
+
+        let manifest = r#"<?xml version="1.0" encoding="utf-8"?>
+<Package>
+  <Applications>
+    <Application Id="Main" Executable="VFS\ProgramFilesX64\Vendor\App\bin\sub\Main.exe" EntryPoint="Windows.FullTrustApplication" />
+    <Application Id="Escape" Executable="..\outside.exe" EntryPoint="Windows.FullTrustApplication" />
+    <Application Id="MidParent" Executable="VFS\..\outside.exe" EntryPoint="Windows.FullTrustApplication" />
+    <Application Id="DriveRel" Executable="C:Main.exe" EntryPoint="Windows.FullTrustApplication" />
+    <Application Id="Abs" Executable="C:\Windows\System32\cmd.exe" EntryPoint="Windows.FullTrustApplication" />
+  </Applications>
+</Package>"#;
+        std::fs::write(dir.join("AppxManifest.xml"), manifest).unwrap();
+
+        let exes = extract_appx_manifest_executables(&dir, None);
+        assert_eq!(exes.len(), 1);
+        assert_eq!(normalize_win_path(&exes[0]), normalize_win_path(&main_exe));
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(&outside_exe);
+    }
+
+    #[test]
+    fn package_family_executable_snapshot_detects_binaries_written_after_dir_creation() {
+        let dir = std::env::temp_dir().join(format!("antlane-msix-snapshot-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Phase 1: Package directory created before manifest/executables land.
+        let initial = snapshot_package_family_executables_in_dirs(std::slice::from_ref(&dir), None);
+        assert!(initial.is_empty());
+
+        // Phase 2: Main executable lands inside the already-existing directory.
+        let app_dir = dir.join("app");
+        std::fs::create_dir_all(&app_dir).unwrap();
+        let exe = app_dir.join("AppMain.exe");
+        std::fs::write(&exe, b"MZ").unwrap();
+
+        let populated = snapshot_package_family_executables_in_dirs(std::slice::from_ref(&dir), None);
+        assert_ne!(populated, initial);
+        assert_eq!(populated, vec![normalize_win_path(&exe)]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

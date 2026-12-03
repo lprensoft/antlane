@@ -12,7 +12,7 @@ use antlane_common::{
     AppRule, BackupEnvelopeInfo, BackupImportResult, BackupPreview, BackupUiPrefs,
     ConnectionEvent, EngineStatus, GeoAssetInfo, IpcRequest, IpcResponse, MihomoConfig,
     MihomoLogLevel, MihomoMode, MihomoProfile, MihomoProxiesSnapshot, MihomoRuleItem,
-    ProxyHealthStatus, ProxyServerConfig, RunningProcessInfo,
+    ProxyHealthStatus, ProxyServerConfig, RunningProcessInfo, SystemUpdaterProxyConfig,
 };
 use serde::Serialize;
 use std::collections::HashMap;
@@ -81,6 +81,18 @@ async fn set_engine_enabled(enabled: bool) -> Result<(), String> {
 #[tauri::command]
 async fn set_block_ipv6_on_proxy(enabled: bool) -> Result<(), String> {
     match ipc_client::request(IpcRequest::SetBlockIpv6OnProxy { enabled })
+        .await
+        .map_err(map_err)?
+    {
+        IpcResponse::Ok => Ok(()),
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected IPC response".into()),
+    }
+}
+
+#[tauri::command]
+async fn save_system_updater_config(config: SystemUpdaterProxyConfig) -> Result<(), String> {
+    match ipc_client::request(IpcRequest::SaveSystemUpdaterConfig { config })
         .await
         .map_err(map_err)?
     {
@@ -1242,6 +1254,7 @@ pub fn run() {
             clear_events,
             set_engine_enabled,
             set_block_ipv6_on_proxy,
+            save_system_updater_config,
             flush_dns_cache,
             save_proxy,
             delete_proxy,

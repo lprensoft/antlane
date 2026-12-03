@@ -14,7 +14,9 @@ import {
   type RunningProcessInfo,
 } from "../types";
 import {
+  AlertIcon,
   CpuIcon,
+  DownloadIcon,
   FileIcon,
   FolderIcon,
   PlusIcon,
@@ -26,6 +28,7 @@ import {
 import { RuleAppIcon } from "../components/RuleAppIcon";
 import {
   Badge,
+  Banner,
   Button,
   CustomSelect,
   EmptyState,
@@ -37,6 +40,38 @@ import {
   ToggleSwitch,
   type SelectOption,
 } from "../components/ui";
+
+function extractPackageFamilyFromPath(rawPath: string): string | null {
+  let norm = rawPath.trim().replace(/\//g, "\\").toLowerCase();
+  if (norm.startsWith("\\\\?\\") || norm.startsWith("\\\\.\\")) {
+    norm = norm.slice(4);
+  }
+  const match = /^[a-z]:\\(?:program files\\)?windowsapps\\([^\\]+)/.exec(norm);
+  if (!match) return null;
+  const folder = match[1] ?? "";
+  const parts = folder.split("_");
+  if (parts.length < 5) return null;
+  const publisherId = parts[parts.length - 1];
+  const arch = parts[parts.length - 3];
+  const version = parts[parts.length - 4];
+  const name = parts.slice(0, parts.length - 4).join("_");
+  if (
+    !name ||
+    name.includes("..") ||
+    !/^[a-z0-9.-]+$/.test(name) ||
+    !/^[a-z0-9]{13}$/.test(publisherId) ||
+    !["x86", "x64", "arm", "arm64", "neutral"].includes(arch) ||
+    !version.includes(".") ||
+    !/^[0-9.]+$/.test(version)
+  ) {
+    return null;
+  }
+  const candidate = `${name}_${publisherId}`;
+  if (candidate.length < 15 || candidate.length > 80) {
+    return null;
+  }
+  return candidate;
+}
 
 interface RulesPageProps {
   status: EngineStatus | null;
@@ -80,6 +115,7 @@ export function RulesPage({
   const [includeChildren, setIncludeChildren] = useState(true);
   const [killSwitch, setKillSwitch] = useState(false);
   const [pendingRuleOps, setPendingRuleOps] = useState<Record<string, boolean>>({});
+  const [sysUpdaterQuickPending, setSysUpdaterQuickPending] = useState(false);
 
   // Process picker modal state
   const [showProcessPicker, setShowProcessPicker] = useState(false);
@@ -92,6 +128,22 @@ export function RulesPage({
   const proxies = status?.config.proxies ?? [];
   const hasActiveProfile = Boolean(status?.mihomo?.has_profile);
   const ruleEditorOpen = showRuleForm || editingRule;
+  const hasMsixRule = useMemo(
+    () =>
+      rules.some(
+        (r) =>
+          r.enabled &&
+          (r.match_mode === "package_family" ||
+            Boolean(extractPackageFamilyFromPath(r.pattern))),
+      ),
+    [rules],
+  );
+  const detectedPatternPackageFamily = useMemo(() => {
+    if (matchMode !== "executable_path" && matchMode !== "directory_prefix") {
+      return null;
+    }
+    return extractPackageFamilyFromPath(pattern);
+  }, [matchMode, pattern]);
 
   const resetRuleForm = () => {
     setRuleId(crypto.randomUUID());
@@ -202,8 +254,14 @@ export function RulesPage({
         .split(/[/\\]/)
         .pop()
         ?.replace(/\.exe$/i, "") ?? "";
-    setMatchMode("executable_path");
-    setPattern(proc.exe_path);
+    const detectedPfn = proc.package_family_name?.trim() || null;
+    if (detectedPfn) {
+      setMatchMode("package_family");
+      setPattern(detectedPfn);
+    } else {
+      setMatchMode("executable_path");
+      setPattern(proc.exe_path);
+    }
     if (
       !ruleName.trim() ||
       (prevBase && ruleName.trim().toLowerCase() === prevBase.toLowerCase())
@@ -211,6 +269,26 @@ export function RulesPage({
       setRuleName(proc.name.replace(/\.exe$/i, ""));
     }
     closeProcessPicker();
+  };
+
+  const handleEnableSystemUpdaterQuick = async () => {
+    if (sysUpdaterQuickPending) return;
+    onError(null);
+    setSysUpdaterQuickPending(true);
+    try {
+      const cur = status?.config.system_updater;
+      await api.saveSystemUpdaterConfig({
+        enabled: true,
+        target_override: cur?.target_override ?? null,
+        bypass_microsoft_update: cur?.bypass_microsoft_update ?? true,
+      });
+      await onRefreshStatus(true);
+    } catch (err) {
+      onError(String(err));
+      await onRefreshStatus(true);
+    } finally {
+      setSysUpdaterQuickPending(false);
+    }
   };
 
   const handleSaveRule = async (e: FormEvent) => {
@@ -364,6 +442,29 @@ export function RulesPage({
         }
       />
 
+      {hasMsixRule &&
+        status &&
+        Boolean(status.mihomo?.config.enabled) &&
+        !status.config.system_updater?.enabled && (
+        <Banner
+          tone="info"
+          compact
+          icon={<DownloadIcon />}
+          title={t("rules.msixUpdaterBannerTitle")}
+          description={t("rules.msixUpdaterBannerDesc")}
+          actions={
+            <Button
+              size="sm"
+              variant="primary"
+              disabled={serviceOffline || sysUpdaterQuickPending}
+              onClick={() => void handleEnableSystemUpdaterQuick()}
+            >
+              <span>{t("rules.msixUpdaterBannerBtn")}</span>
+            </Button>
+          }
+        />
+      )}
+
       {ruleEditorOpen && (
         <form className="form-card" onSubmit={(e) => void handleSaveRule(e)}>
           <div className="form-card-header">
@@ -403,19 +504,28 @@ export function RulesPage({
                   { value: "executable_path", label: t("rules.matchModeExe") },
                   { value: "directory_prefix", label: t("rules.matchModeDir") },
                   { value: "process_name", label: t("rules.matchModeProc") },
+                  { value: "package_family", label: t("rules.matchModePkg") },
                 ]}
               />
             </div>
 
             <div className="field span-2">
-              <label>{t("rules.targetLabel")}</label>
+              <label>
+                {matchMode === "package_family"
+                  ? t("rules.targetLabelPkg")
+                  : t("rules.targetLabel")}
+              </label>
               <div className="input-row">
                 <input
                   className="input mono"
                   type="text"
                   value={pattern}
                   onChange={(e) => setPattern(e.target.value)}
-                  placeholder={t("rules.targetPlaceholder")}
+                  placeholder={
+                    matchMode === "package_family"
+                      ? t("rules.targetPlaceholderPkg")
+                      : t("rules.targetPlaceholder")
+                  }
                 />
                 <Button onClick={() => void handlePickExe()}>
                   <FileIcon />
@@ -430,6 +540,34 @@ export function RulesPage({
                   <span>{t("rules.pickProcess")}</span>
                 </Button>
               </div>
+              {detectedPatternPackageFamily && (
+                <div
+                  className="inline-hint"
+                  style={{
+                    marginTop: 8,
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 10,
+                  }}
+                >
+                  <span>
+                    <AlertIcon style={{ verticalAlign: "middle", marginRight: 6 }} />
+                    {t("rules.msixDetectedHint", {
+                      family: detectedPatternPackageFamily,
+                    })}
+                  </span>
+                  <Button
+                    size="sm"
+                    onClick={() => {
+                      setMatchMode("package_family");
+                      setPattern(detectedPatternPackageFamily);
+                    }}
+                  >
+                    {t("rules.msixSwitchBtn")}
+                  </Button>
+                </div>
+              )}
             </div>
 
             <div className="field">
@@ -927,6 +1065,9 @@ export function RulesPage({
                         <Badge tone="info">
                           {t("rules.procPickerInstances", { count: proc.instance_count })}
                         </Badge>
+                      )}
+                      {proc.package_family_name && (
+                        <Badge tone="accent">MSIX</Badge>
                       )}
                     </div>
                     <div className="process-picker-path mono" title={proc.exe_path}>

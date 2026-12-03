@@ -13,7 +13,8 @@ use antlane_common::{
     MihomoConfig, MihomoDnsConfig, MihomoLogLevel, MihomoMode, MihomoProfile,
     MihomoProxiesSnapshot, MihomoProxyGroup, MihomoProxyNode, MihomoRuleItem, MihomoStatus,
     MihomoTelemetry, ProfileSourceType, ProxyHealthStatus, ProxyProtocol, ProxyServerConfig,
-    BUILTIN_MIHOMO_PROXY_ID, CUSTOM_PROXY_MIHOMO_PREFIX,
+    SystemUpdaterProxyConfig, BUILTIN_MIHOMO_PROXY_ID, CUSTOM_PROXY_MIHOMO_PREFIX,
+    SYSTEM_UPDATER_LISTENER_NAME,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use serde_yaml::{Mapping, Value};
@@ -445,11 +446,21 @@ pub struct RuleTargetBinding {
     pub target: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SystemUpdaterRuntimeRoute {
+    ProfileRules(u64),
+    PinnedSubscriptionTarget(u64),
+    PinnedCustomProxy(u64),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BuiltRuntimeYaml {
     pub yaml: String,
     pub stale_rule_ids: Vec<Uuid>,
     pub target_ports: HashMap<String, u16>,
+    pub system_updater_port: Option<u16>,
+    pub(crate) system_updater_routing: SystemUpdaterRoutingMode,
+    pub system_updater_target_stale: bool,
     pub(crate) dns_strategy: Option<DnsOutboundStrategy>,
     pub(crate) has_auto_selector_groups: bool,
 }
@@ -921,28 +932,8 @@ fn build_runtime_yaml_with_selections(
     live_selections: &LiveProxySelections,
     has_geosite_db: bool,
 ) -> Result<BuiltRuntimeYaml> {
-    let mut used_ports: HashSet<u16> = HashSet::from([internal_socks_port, controller_port]);
-    if let Some(dp) = internal_dns_port {
-        used_ports.insert(dp);
-    }
-    if cfg.mixed_port_enabled && cfg.mixed_port > 0 {
-        used_ports.insert(cfg.mixed_port);
-    }
-    for p in custom_proxies {
-        if p.port > 0 && is_loopback_host_str(&p.host) {
-            used_ports.insert(p.port);
-        }
-    }
-    let mut root = parse_and_harden_profile_mapping(
+    build_runtime_yaml_with_selections_and_updater(
         profile_yaml,
-        cfg,
-        block_ipv6_on_proxy,
-        controller_port,
-        controller_secret,
-        internal_dns_port,
-    )?;
-    build_runtime_yaml_inner(
-        &mut root,
         cfg,
         block_ipv6_on_proxy,
         internal_socks_port,
@@ -950,24 +941,18 @@ fn build_runtime_yaml_with_selections(
         controller_port,
         controller_secret,
         internal_dns_port,
-        has_geosite_db,
         rule_bindings,
         custom_proxies,
         live_selections,
-        &HashMap::new(),
-        &mut used_ports,
-        |used| {
-            let mut candidate = 31000u16;
-            while candidate == 0 || used.contains(&candidate) {
-                candidate = candidate.wrapping_add(1);
-            }
-            Ok(candidate)
-        },
+        has_geosite_db,
+        false,
+        &SystemUpdaterProxyConfig::default(),
+        None,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_runtime_yaml_with_os_ports(
+fn build_runtime_yaml_with_selections_and_updater(
     profile_yaml: Option<&str>,
     cfg: &MihomoConfig,
     block_ipv6_on_proxy: bool,
@@ -979,8 +964,10 @@ fn build_runtime_yaml_with_os_ports(
     rule_bindings: &[RuleTargetBinding],
     custom_proxies: &[ProxyServerConfig],
     live_selections: &LiveProxySelections,
-    existing_target_ports: &HashMap<String, u16>,
     has_geosite_db: bool,
+    has_geoip_db: bool,
+    system_updater: &SystemUpdaterProxyConfig,
+    default_proxy_id: Option<Uuid>,
 ) -> Result<BuiltRuntimeYaml> {
     let mut used_ports: HashSet<u16> = HashSet::from([internal_socks_port, controller_port]);
     if let Some(dp) = internal_dns_port {
@@ -1004,6 +991,7 @@ fn build_runtime_yaml_with_os_ports(
     )?;
     build_runtime_yaml_inner(
         &mut root,
+        profile_yaml.is_some(),
         cfg,
         block_ipv6_on_proxy,
         internal_socks_port,
@@ -1012,10 +1000,121 @@ fn build_runtime_yaml_with_os_ports(
         controller_secret,
         internal_dns_port,
         has_geosite_db,
+        has_geoip_db,
+        rule_bindings,
+        custom_proxies,
+        live_selections,
+        system_updater,
+        default_proxy_id,
+        &HashMap::new(),
+        None,
+        &mut used_ports,
+        |used| {
+            let mut candidate = 31000u16;
+            while candidate == 0 || used.contains(&candidate) {
+                candidate = candidate.wrapping_add(1);
+            }
+            Ok(candidate)
+        },
+    )
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn build_runtime_yaml_with_os_ports(
+    profile_yaml: Option<&str>,
+    cfg: &MihomoConfig,
+    block_ipv6_on_proxy: bool,
+    internal_socks_port: u16,
+    internal_socks_pass: &str,
+    controller_port: u16,
+    controller_secret: &str,
+    internal_dns_port: Option<u16>,
+    rule_bindings: &[RuleTargetBinding],
+    custom_proxies: &[ProxyServerConfig],
+    live_selections: &LiveProxySelections,
+    existing_target_ports: &HashMap<String, u16>,
+    has_geosite_db: bool,
+) -> Result<BuiltRuntimeYaml> {
+    build_runtime_yaml_with_os_ports_and_updater(
+        profile_yaml,
+        cfg,
+        block_ipv6_on_proxy,
+        internal_socks_port,
+        internal_socks_pass,
+        controller_port,
+        controller_secret,
+        internal_dns_port,
         rule_bindings,
         custom_proxies,
         live_selections,
         existing_target_ports,
+        has_geosite_db,
+        false,
+        &SystemUpdaterProxyConfig::default(),
+        None,
+    )
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn build_runtime_yaml_with_os_ports_and_updater(
+    profile_yaml: Option<&str>,
+    cfg: &MihomoConfig,
+    block_ipv6_on_proxy: bool,
+    internal_socks_port: u16,
+    internal_socks_pass: &str,
+    controller_port: u16,
+    controller_secret: &str,
+    internal_dns_port: Option<u16>,
+    rule_bindings: &[RuleTargetBinding],
+    custom_proxies: &[ProxyServerConfig],
+    live_selections: &LiveProxySelections,
+    existing_target_ports: &HashMap<String, u16>,
+    has_geosite_db: bool,
+    has_geoip_db: bool,
+    system_updater: &SystemUpdaterProxyConfig,
+    default_proxy_id: Option<Uuid>,
+) -> Result<BuiltRuntimeYaml> {
+    let mut used_ports: HashSet<u16> = HashSet::from([internal_socks_port, controller_port]);
+    if let Some(dp) = internal_dns_port {
+        used_ports.insert(dp);
+    }
+    if cfg.mixed_port_enabled && cfg.mixed_port > 0 {
+        used_ports.insert(cfg.mixed_port);
+    }
+    for p in custom_proxies {
+        if p.port > 0 && is_loopback_host_str(&p.host) {
+            used_ports.insert(p.port);
+        }
+    }
+    let mut root = parse_and_harden_profile_mapping(
+        profile_yaml,
+        cfg,
+        block_ipv6_on_proxy,
+        controller_port,
+        controller_secret,
+        internal_dns_port,
+    )?;
+    build_runtime_yaml_inner(
+        &mut root,
+        profile_yaml.is_some(),
+        cfg,
+        block_ipv6_on_proxy,
+        internal_socks_port,
+        internal_socks_pass,
+        controller_port,
+        controller_secret,
+        internal_dns_port,
+        has_geosite_db,
+        has_geoip_db,
+        rule_bindings,
+        custom_proxies,
+        live_selections,
+        system_updater,
+        default_proxy_id,
+        existing_target_ports,
+        None,
         &mut used_ports,
         allocate_loopback_tcp_udp_port,
     )
@@ -1158,10 +1257,15 @@ pub(crate) fn extract_custom_rule_target(rule: &str) -> Option<&str> {
     }
     let target = if parts[0].eq_ignore_ascii_case("MATCH") {
         parts[1]
-    } else if parts.len() >= 4 && parts[parts.len() - 1].eq_ignore_ascii_case("no-resolve") {
-        parts[parts.len() - 2]
     } else {
-        parts[parts.len() - 1]
+        let mut end = parts.len();
+        while end >= 4
+            && (parts[end - 1].eq_ignore_ascii_case("no-resolve")
+                || parts[end - 1].eq_ignore_ascii_case("src"))
+        {
+            end -= 1;
+        }
+        parts[end - 1]
     };
     if target.is_empty() {
         None
@@ -1802,9 +1906,66 @@ fn build_authenticated_socks_listener(
     Value::Mapping(listener)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SystemUpdaterRoutingMode {
+    Disabled,
+    ProfileRules,
+    PinnedTarget(String),
+}
+
+fn resolve_system_updater_routing_mode(
+    root: &Mapping,
+    has_profile: bool,
+    cfg: &MihomoConfig,
+    system_updater: &SystemUpdaterProxyConfig,
+    default_proxy_id: Option<Uuid>,
+    custom_proxies: &[ProxyServerConfig],
+) -> (SystemUpdaterRoutingMode, bool) {
+    if !system_updater.enabled || cfg.mode == MihomoMode::Direct {
+        return (SystemUpdaterRoutingMode::Disabled, false);
+    }
+    if let Some(target) = system_updater
+        .target_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let allowed_target = !target.eq_ignore_ascii_case("REJECT")
+            && !target.eq_ignore_ascii_case("PASS")
+            && !target.eq_ignore_ascii_case("COMPATIBLE")
+            && !target.eq_ignore_ascii_case(SYSTEM_UPDATER_LISTENER_NAME)
+            && is_valid_rule_target_input(target)
+            && is_available_rule_target(root, target);
+        if allowed_target {
+            return (SystemUpdaterRoutingMode::PinnedTarget(target.to_string()), false);
+        }
+        warn!(
+            "System updater target_override '{}' is invalid or missing in current runtime; disabling updater listener",
+            target
+        );
+        return (SystemUpdaterRoutingMode::Disabled, true);
+    }
+    if has_profile {
+        return (SystemUpdaterRoutingMode::ProfileRules, false);
+    }
+    let chosen = system_updater
+        .fallback_proxy_id
+        .or(default_proxy_id)
+        .and_then(|id| custom_proxies.iter().find(|p| p.id == id))
+        .or_else(|| custom_proxies.first());
+    if let Some(proxy) = chosen {
+        let name = custom_proxy_mihomo_name(proxy.id);
+        if is_available_rule_target(root, &name) {
+            return (SystemUpdaterRoutingMode::PinnedTarget(name), false);
+        }
+    }
+    (SystemUpdaterRoutingMode::Disabled, false)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_runtime_yaml_inner(
     root: &mut Mapping,
+    has_profile: bool,
     cfg: &MihomoConfig,
     block_ipv6_on_proxy: bool,
     internal_socks_port: u16,
@@ -1813,10 +1974,14 @@ fn build_runtime_yaml_inner(
     _controller_secret: &str,
     internal_dns_port: Option<u16>,
     has_geosite_db: bool,
+    has_geoip_db: bool,
     rule_bindings: &[RuleTargetBinding],
     custom_proxies: &[ProxyServerConfig],
     live_selections: &LiveProxySelections,
+    system_updater: &SystemUpdaterProxyConfig,
+    default_proxy_id: Option<Uuid>,
     existing_target_ports: &HashMap<String, u16>,
+    existing_system_updater_port: Option<u16>,
     used_ports: &mut HashSet<u16>,
     mut alloc_port: impl FnMut(&HashSet<u16>) -> Result<u16>,
 ) -> Result<BuiltRuntimeYaml> {
@@ -1882,6 +2047,84 @@ fn build_runtime_yaml_inner(
         prepended_rules.push(format!("IN-NAME,{listener_name},{target}"));
     }
 
+    let (updater_routing, system_updater_target_stale) = resolve_system_updater_routing_mode(
+        root,
+        has_profile,
+        cfg,
+        system_updater,
+        default_proxy_id,
+        custom_proxies,
+    );
+    let mut system_updater_port: Option<u16> = None;
+    if updater_routing != SystemUpdaterRoutingMode::Disabled {
+        let port = match existing_system_updater_port {
+            Some(existing) if existing != 0 && !used_ports.contains(&existing) => existing,
+            _ => alloc_port(used_ports)?,
+        };
+        used_ports.insert(port);
+        system_updater_port = Some(port);
+
+        // CRITICAL: in Rule mode / ProfileRules, proxy_target = None so traffic enters mihomo `rules:` instead of bypassing routing.
+        // In Global mode with a PinnedTarget, Mihomo bypasses `rules:` by design, so we pin `proxy` directly on the listener
+        // and avoid emitting dead `rules:` entries. Windows Update / CN DIRECT exclusions apply in Rule mode.
+        let listener_proxy_target = match (&cfg.mode, &updater_routing) {
+            (MihomoMode::Global, SystemUpdaterRoutingMode::PinnedTarget(ref target)) => {
+                Some(target.as_str())
+            }
+            _ => None,
+        };
+        listeners.push(build_authenticated_socks_listener(
+            SYSTEM_UPDATER_LISTENER_NAME,
+            port,
+            internal_socks_pass,
+            listener_proxy_target,
+        ));
+
+        if listener_proxy_target.is_none() {
+            for cidr in [
+                "10.0.0.0/8",
+                "100.64.0.0/10",
+                "127.0.0.0/8",
+                "172.16.0.0/12",
+                "192.168.0.0/16",
+                "169.254.0.0/16",
+            ] {
+                prepended_rules.push(format!(
+                    "AND,((IN-NAME,{SYSTEM_UPDATER_LISTENER_NAME}),(IP-CIDR,{cidr},no-resolve)),DIRECT"
+                ));
+            }
+
+            if system_updater.bypass_microsoft_update {
+                for domain in [
+                    "windowsupdate.com",
+                    "update.microsoft.com",
+                    "delivery.mp.microsoft.com",
+                    "do.dsp.mp.microsoft.com",
+                ] {
+                    prepended_rules.push(format!(
+                        "AND,((IN-NAME,{SYSTEM_UPDATER_LISTENER_NAME}),(DOMAIN-SUFFIX,{domain})),DIRECT"
+                    ));
+                }
+            }
+
+            if let SystemUpdaterRoutingMode::PinnedTarget(ref target) = updater_routing {
+                if system_updater.bypass_microsoft_update {
+                    if has_geosite_db {
+                        prepended_rules.push(format!(
+                            "AND,((IN-NAME,{SYSTEM_UPDATER_LISTENER_NAME}),(GEOSITE,cn)),DIRECT"
+                        ));
+                    }
+                    if has_geoip_db {
+                        prepended_rules.push(format!(
+                            "AND,((IN-NAME,{SYSTEM_UPDATER_LISTENER_NAME}),(GEOIP,CN)),DIRECT"
+                        ));
+                    }
+                }
+                prepended_rules.push(format!("IN-NAME,{SYSTEM_UPDATER_LISTENER_NAME},{target}"));
+            }
+        }
+    }
+
     if cfg.mixed_port_enabled && cfg.mixed_port > 0 {
         let mut mixed = Mapping::new();
         mixed.insert(
@@ -1918,6 +2161,9 @@ fn build_runtime_yaml_inner(
         yaml,
         stale_rule_ids,
         target_ports,
+        system_updater_port,
+        system_updater_routing: updater_routing,
+        system_updater_target_stale,
         dns_strategy,
         has_auto_selector_groups,
     })
@@ -3169,6 +3415,7 @@ struct MihomoRuntime {
     internal_dns_port: Option<u16>,
     mixed_port: Option<u16>,
     target_ports: HashMap<String, u16>,
+    system_updater_port: Option<u16>,
 }
 
 struct MihomoLogSink {
@@ -3331,9 +3578,344 @@ fn read_tail_lines(path: &Path, tail_bytes: u64, max_lines: usize) -> Option<Vec
     Some(out)
 }
 
+fn hash_custom_proxy_params(hasher: &mut Sha256, proxy: &ProxyServerConfig) {
+    let proto_tag = match proxy.protocol {
+        ProxyProtocol::Socks5 => 0u8,
+        ProxyProtocol::Http => 1u8,
+    };
+    let norm_host = proxy.host.trim().to_ascii_lowercase();
+    hasher.update([proto_tag, u8::from(proxy.udp_enabled)]);
+    hasher.update((norm_host.len() as u64).to_le_bytes());
+    hasher.update(norm_host.as_bytes());
+    hasher.update(proxy.port.to_le_bytes());
+    match proxy.username.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
+        Some(u) => {
+            hasher.update([1u8]);
+            hasher.update((u.len() as u64).to_le_bytes());
+            hasher.update(u.as_bytes());
+        }
+        None => hasher.update([0u8]),
+    }
+    match proxy.password.as_deref().filter(|p| !p.is_empty()) {
+        Some(p) => {
+            hasher.update([1u8]);
+            hasher.update((p.len() as u64).to_le_bytes());
+            hasher.update(p.as_bytes());
+        }
+        None => hasher.update([0u8]),
+    }
+}
+
+fn collect_reachable_custom_proxy_ids(
+    root: Option<&Mapping>,
+    start_targets: &[&str],
+    custom_proxies: &[ProxyServerConfig],
+) -> Vec<Uuid> {
+    if custom_proxies.is_empty() || start_targets.is_empty() {
+        return Vec::new();
+    }
+    let groups: Vec<&Mapping> = root
+        .and_then(|r| mapping_get_ci(r, "proxy-groups"))
+        .and_then(Value::as_sequence)
+        .map(|seq| seq.iter().filter_map(Value::as_mapping).collect())
+        .unwrap_or_default();
+    let proxies: Vec<&Mapping> = root
+        .and_then(|r| mapping_get_ci(r, "proxies"))
+        .and_then(Value::as_sequence)
+        .map(|seq| seq.iter().filter_map(Value::as_mapping).collect())
+        .unwrap_or_default();
+
+    let custom_ids: HashSet<Uuid> = custom_proxies.iter().map(|p| p.id).collect();
+    let mut reachable = HashSet::new();
+    let mut visited_targets: HashSet<String> = HashSet::new();
+    let mut queue: VecDeque<String> = VecDeque::new();
+
+    for target in start_targets {
+        let trimmed = target.trim();
+        if !trimmed.is_empty() && visited_targets.insert(trimmed.to_string()) {
+            queue.push_back(trimmed.to_string());
+        }
+    }
+
+    while let Some(target) = queue.pop_front() {
+        if let Some(cid) = antlane_common::parse_custom_proxy_mihomo_name(&target) {
+            if custom_ids.contains(&cid) {
+                reachable.insert(cid);
+            }
+            continue;
+        }
+        let matching_group = groups.iter().copied().find(|group| {
+            mapping_get_ci(group, "name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                == Some(target.as_str())
+        });
+        if let Some(group) = matching_group {
+            let includes_all_proxies = mapping_get_ci(group, "include-all")
+                .and_then(Value::as_bool)
+                == Some(true)
+                || mapping_get_ci(group, "include-all-proxies")
+                    .and_then(Value::as_bool)
+                    == Some(true);
+            if includes_all_proxies {
+                reachable.extend(custom_ids.iter().copied());
+            }
+            if let Some(members) = mapping_get_ci(group, "proxies").and_then(Value::as_sequence) {
+                for member in members {
+                    if let Some(member_name) =
+                        member.as_str().map(str::trim).filter(|s| !s.is_empty())
+                    {
+                        if visited_targets.insert(member_name.to_string()) {
+                            queue.push_back(member_name.to_string());
+                        }
+                    }
+                }
+            }
+        } else if let Some(proxy) = proxies.iter().copied().find(|p| {
+            mapping_get_ci(p, "name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                == Some(target.as_str())
+        }) {
+            if let Some(dialer) = mapping_get_ci(proxy, "dialer-proxy")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if visited_targets.insert(dialer.to_string()) {
+                    queue.push_back(dialer.to_string());
+                }
+            }
+        } else if target.eq_ignore_ascii_case("GLOBAL") {
+            reachable.extend(custom_ids.iter().copied());
+        }
+    }
+
+    let mut out: Vec<Uuid> = reachable.into_iter().collect();
+    out.sort();
+    out
+}
+
+fn collect_rule_targets<'a>(
+    root: Option<&'a Mapping>,
+    top_rules: impl IntoIterator<Item = &'a str>,
+) -> Vec<&'a str> {
+    let sub_rules_map = root
+        .and_then(|r| mapping_get_ci(r, "sub-rules"))
+        .and_then(Value::as_mapping);
+    let mut targets: Vec<&'a str> = Vec::new();
+    let mut visited_sub_rules: HashSet<&'a str> = HashSet::new();
+    let mut sub_rule_queue: VecDeque<&'a str> = VecDeque::new();
+
+    let process_rule = |rule: &'a str,
+                        targets: &mut Vec<&'a str>,
+                        visited_sub_rules: &mut HashSet<&'a str>,
+                        sub_rule_queue: &mut VecDeque<&'a str>| {
+        let trimmed = rule.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if trimmed
+            .split(',')
+            .next()
+            .map(str::trim)
+            .is_some_and(|head| head.eq_ignore_ascii_case("SUB-RULE"))
+        {
+            if let Some(sub_name) = trimmed
+                .rsplit(',')
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if visited_sub_rules.insert(sub_name) {
+                    sub_rule_queue.push_back(sub_name);
+                }
+            }
+        } else if let Some(t) = extract_custom_rule_target(trimmed) {
+            targets.push(t);
+        }
+    };
+
+    for rule in top_rules {
+        process_rule(rule, &mut targets, &mut visited_sub_rules, &mut sub_rule_queue);
+    }
+
+    while let Some(sub_name) = sub_rule_queue.pop_front() {
+        let Some(map) = sub_rules_map else {
+            continue;
+        };
+        let sub_seq = map.iter().find_map(|(k, v)| {
+            if k.as_str().map(str::trim) == Some(sub_name) {
+                v.as_sequence()
+            } else {
+                None
+            }
+        });
+        if let Some(seq) = sub_seq {
+            for entry in seq {
+                if let Some(rule) = entry.as_str() {
+                    process_rule(rule, &mut targets, &mut visited_sub_rules, &mut sub_rule_queue);
+                }
+            }
+        }
+    }
+
+    targets
+}
+
+fn compute_system_updater_runtime_route(
+    mode: MihomoMode,
+    routing: &SystemUpdaterRoutingMode,
+    active_profile_id: Option<Uuid>,
+    profile_yaml: Option<&str>,
+    custom_rules: &[String],
+    custom_proxies: &[ProxyServerConfig],
+) -> Option<SystemUpdaterRuntimeRoute> {
+    let mode_tag = match mode {
+        MihomoMode::Rule => 0u8,
+        MihomoMode::Global => 1u8,
+        MihomoMode::Direct => 2u8,
+    };
+    let parsed_profile_root: Option<Mapping> = if !custom_proxies.is_empty() {
+        profile_yaml.and_then(|yaml| serde_yaml::from_str::<Mapping>(yaml).ok())
+    } else {
+        None
+    };
+    let hash_bytes = |kind: u8,
+                      target: Option<&str>,
+                      include_profile: bool,
+                      include_custom_rules: bool|
+     -> u64 {
+        let mut hasher = Sha256::new();
+        hasher.update([kind, mode_tag]);
+        if let Some(t) = target {
+            hasher.update([1u8]);
+            hasher.update((t.len() as u64).to_le_bytes());
+            hasher.update(t.as_bytes());
+        } else {
+            hasher.update([0u8]);
+        }
+        if include_profile {
+            match active_profile_id {
+                Some(id) => {
+                    hasher.update([1u8]);
+                    hasher.update(id.as_bytes());
+                }
+                None => hasher.update([0u8]),
+            }
+            match profile_yaml {
+                Some(yaml) => {
+                    hasher.update([1u8]);
+                    hasher.update((yaml.len() as u64).to_le_bytes());
+                    hasher.update(yaml.as_bytes());
+                }
+                None => hasher.update([0u8]),
+            }
+        }
+        if include_custom_rules {
+            let trimmed_rules: Vec<&str> = custom_rules
+                .iter()
+                .map(|r| r.trim())
+                .filter(|r| !r.is_empty())
+                .collect();
+            hasher.update([1u8]);
+            hasher.update((trimmed_rules.len() as u64).to_le_bytes());
+            for rule in trimmed_rules {
+                hasher.update((rule.len() as u64).to_le_bytes());
+                hasher.update(rule.as_bytes());
+            }
+        } else {
+            hasher.update([0u8]);
+        }
+        let reachable_proxy_ids: Vec<Uuid> = if custom_proxies.is_empty() {
+            Vec::new()
+        } else if let Some(pinned_target) = target {
+            if include_profile {
+                collect_reachable_custom_proxy_ids(
+                    parsed_profile_root.as_ref(),
+                    &[pinned_target],
+                    custom_proxies,
+                )
+            } else {
+                antlane_common::parse_custom_proxy_mihomo_name(pinned_target)
+                    .filter(|cid| custom_proxies.iter().any(|p| p.id == *cid))
+                    .into_iter()
+                    .collect()
+            }
+        } else if include_profile {
+            let mut start_targets: Vec<&str> = Vec::new();
+            match mode {
+                MihomoMode::Rule => {
+                    let profile_rules_iter = parsed_profile_root
+                        .as_ref()
+                        .and_then(|r| mapping_get_ci(r, "rules"))
+                        .and_then(Value::as_sequence)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str);
+                    start_targets = collect_rule_targets(
+                        parsed_profile_root.as_ref(),
+                        custom_rules.iter().map(String::as_str).chain(profile_rules_iter),
+                    );
+                }
+                MihomoMode::Global => {
+                    start_targets.push("GLOBAL");
+                }
+                MihomoMode::Direct => {}
+            }
+            collect_reachable_custom_proxy_ids(
+                parsed_profile_root.as_ref(),
+                &start_targets,
+                custom_proxies,
+            )
+        } else {
+            Vec::new()
+        };
+        if !reachable_proxy_ids.is_empty() {
+            hasher.update([1u8]);
+            hasher.update((reachable_proxy_ids.len() as u64).to_le_bytes());
+            for cid in reachable_proxy_ids {
+                if let Some(proxy) = custom_proxies.iter().find(|p| p.id == cid) {
+                    hasher.update(proxy.id.as_bytes());
+                    hash_custom_proxy_params(&mut hasher, proxy);
+                }
+            }
+        } else {
+            hasher.update([0u8]);
+        }
+        let digest = hasher.finalize();
+        let mut first8 = [0u8; 8];
+        first8.copy_from_slice(&digest[..8]);
+        u64::from_le_bytes(first8)
+    };
+    match routing {
+        SystemUpdaterRoutingMode::Disabled => None,
+        SystemUpdaterRoutingMode::ProfileRules => Some(SystemUpdaterRuntimeRoute::ProfileRules(
+            hash_bytes(1, None, true, mode == MihomoMode::Rule),
+        )),
+        SystemUpdaterRoutingMode::PinnedTarget(target) => {
+            if antlane_common::parse_custom_proxy_mihomo_name(target).is_some() {
+                Some(SystemUpdaterRuntimeRoute::PinnedCustomProxy(hash_bytes(
+                    2,
+                    Some(target),
+                    false,
+                    false,
+                )))
+            } else {
+                Some(SystemUpdaterRuntimeRoute::PinnedSubscriptionTarget(
+                    hash_bytes(3, Some(target), true, false),
+                ))
+            }
+        }
+    }
+}
+
 struct GeneratedRuntimeYaml {
     path: PathBuf,
     target_ports: HashMap<String, u16>,
+    system_updater_port: Option<u16>,
+    system_updater_runtime_route: Option<SystemUpdaterRuntimeRoute>,
+    system_updater_target_stale: bool,
     dns_strategy: Option<DnsOutboundStrategy>,
     has_auto_selector_groups: bool,
     stale_rule_ids: Vec<Uuid>,
@@ -3352,6 +3934,9 @@ pub struct MihomoManager {
     published_proxy: RwLock<Option<ProxyServerConfig>>,
     published_dns_port: RwLock<Option<u16>>,
     published_target_ports: RwLock<HashMap<String, u16>>,
+    published_system_updater_port: RwLock<Option<u16>>,
+    published_system_updater_route: RwLock<Option<SystemUpdaterRuntimeRoute>>,
+    system_updater_target_stale: AtomicBool,
     published_controller: Arc<RwLock<Option<(u16, String)>>>,
     published_version: RwLock<Option<String>>,
     published_ports: RwLock<(Option<u16>, Option<u16>, Option<u16>)>,
@@ -3365,6 +3950,8 @@ pub struct MihomoManager {
     rule_bindings: RwLock<Vec<RuleTargetBinding>>,
     stale_rule_bindings: RwLock<Vec<Uuid>>,
     custom_proxies: RwLock<Vec<ProxyServerConfig>>,
+    system_updater: RwLock<SystemUpdaterProxyConfig>,
+    default_proxy_id: RwLock<Option<Uuid>>,
     group_selections: RwLock<LiveProxySelections>,
     last_dns_strategy: RwLock<Option<DnsOutboundStrategy>>,
     applied_dns_config: RwLock<Option<(MihomoDnsConfig, bool)>>,
@@ -3479,6 +4066,9 @@ impl MihomoManager {
             published_proxy: RwLock::new(None),
             published_dns_port: RwLock::new(None),
             published_target_ports: RwLock::new(HashMap::new()),
+            published_system_updater_port: RwLock::new(None),
+            published_system_updater_route: RwLock::new(None),
+            system_updater_target_stale: AtomicBool::new(false),
             published_controller: Arc::new(RwLock::new(None)),
             published_version: RwLock::new(None),
             published_ports: RwLock::new((None, None, None)),
@@ -3492,6 +4082,8 @@ impl MihomoManager {
             rule_bindings: RwLock::new(Vec::new()),
             stale_rule_bindings: RwLock::new(Vec::new()),
             custom_proxies: RwLock::new(Vec::new()),
+            system_updater: RwLock::new(SystemUpdaterProxyConfig::default()),
+            default_proxy_id: RwLock::new(None),
             group_selections: RwLock::new(LiveProxySelections::default()),
             last_dns_strategy: RwLock::new(None),
             applied_dns_config: RwLock::new(None),
@@ -3572,6 +4164,14 @@ impl MihomoManager {
 
     pub fn runtime_target_ports(&self) -> HashMap<String, u16> {
         self.published_target_ports.read().unwrap().clone()
+    }
+
+    pub fn runtime_system_updater_port(&self) -> Option<u16> {
+        *self.published_system_updater_port.read().unwrap()
+    }
+
+    pub fn runtime_system_updater_route(&self) -> Option<SystemUpdaterRuntimeRoute> {
+        *self.published_system_updater_route.read().unwrap()
     }
 
     pub fn is_in_reload_grace(&self) -> bool {
@@ -3694,6 +4294,10 @@ impl MihomoManager {
         *self.published_proxy.write().unwrap() = None;
         *self.published_dns_port.write().unwrap() = None;
         self.published_target_ports.write().unwrap().clear();
+        *self.published_system_updater_port.write().unwrap() = None;
+        *self.published_system_updater_route.write().unwrap() = None;
+        self.system_updater_target_stale
+            .store(false, Ordering::Release);
         *self.published_controller.write().unwrap() = None;
         *self.published_version.write().unwrap() = None;
         *self.published_ports.write().unwrap() = (None, None, None);
@@ -3765,6 +4369,9 @@ impl MihomoManager {
             ports.push(dp);
         }
         ports.extend(self.published_target_ports.read().unwrap().values().copied());
+        if let Some(up) = *self.published_system_updater_port.read().unwrap() {
+            ports.push(up);
+        }
         ports
     }
 
@@ -3792,6 +4399,10 @@ impl MihomoManager {
 
     fn has_geosite_database(&self) -> bool {
         self.home_dir.join("geosite.dat").is_file()
+    }
+
+    fn has_geoip_database(&self) -> bool {
+        self.home_dir.join("geoip.metadb").is_file() || self.home_dir.join("geoip.dat").is_file()
     }
 
     fn load_effective_dns_root_mapping(
@@ -3914,8 +4525,35 @@ impl MihomoManager {
         let bindings = self.rule_bindings.read().unwrap().clone();
         let custom_proxies = self.custom_proxies.read().unwrap().clone();
         let selected_proxies = self.group_selections.read().unwrap().clone();
-        let built = build_runtime_yaml_with_os_ports(
+        let system_updater = self.system_updater.read().unwrap().clone();
+        let default_proxy_id = *self.default_proxy_id.read().unwrap();
+        let existing_system_updater_port = *self.published_system_updater_port.read().unwrap();
+        let mut used_ports: HashSet<u16> = HashSet::from([
+            endpoints.internal_socks_port,
+            endpoints.controller_port,
+        ]);
+        if let Some(dp) = endpoints.internal_dns_port {
+            used_ports.insert(dp);
+        }
+        if cfg.mixed_port_enabled && cfg.mixed_port > 0 {
+            used_ports.insert(cfg.mixed_port);
+        }
+        for p in &custom_proxies {
+            if p.port > 0 && is_loopback_host_str(&p.host) {
+                used_ports.insert(p.port);
+            }
+        }
+        let mut root = parse_and_harden_profile_mapping(
             profile.as_deref(),
+            cfg,
+            block_ipv6_on_proxy,
+            endpoints.controller_port,
+            endpoints.controller_secret,
+            endpoints.internal_dns_port,
+        )?;
+        let built = build_runtime_yaml_inner(
+            &mut root,
+            profile.is_some(),
             cfg,
             block_ipv6_on_proxy,
             endpoints.internal_socks_port,
@@ -3923,11 +4561,17 @@ impl MihomoManager {
             endpoints.controller_port,
             endpoints.controller_secret,
             endpoints.internal_dns_port,
+            self.has_geosite_database(),
+            self.has_geoip_database(),
             &bindings,
             &custom_proxies,
             &selected_proxies,
+            &system_updater,
+            default_proxy_id,
             existing_target_ports,
-            self.has_geosite_database(),
+            existing_system_updater_port,
+            &mut used_ports,
+            allocate_loopback_tcp_udp_port,
         )?;
         let candidate = self
             .home_dir
@@ -3939,9 +4583,26 @@ impl MihomoManager {
             return Err(e.into());
         }
         harden_program_data_path(&final_path);
+        let active_profile_id = self
+            .profiles
+            .read()
+            .unwrap()
+            .active_profile_id
+            .or(cfg.active_profile_id);
+        let system_updater_runtime_route = compute_system_updater_runtime_route(
+            cfg.mode,
+            &built.system_updater_routing,
+            active_profile_id,
+            profile.as_deref(),
+            &cfg.custom_rules,
+            &custom_proxies,
+        );
         Ok(GeneratedRuntimeYaml {
             path: final_path,
             target_ports: built.target_ports,
+            system_updater_port: built.system_updater_port,
+            system_updater_runtime_route,
+            system_updater_target_stale: built.system_updater_target_stale,
             dns_strategy: built.dns_strategy,
             has_auto_selector_groups: built.has_auto_selector_groups,
             stale_rule_ids: built.stale_rule_ids,
@@ -3954,6 +4615,68 @@ impl MihomoManager {
 
     pub fn set_initial_custom_proxies(&self, proxies: Vec<ProxyServerConfig>) {
         *self.custom_proxies.write().unwrap() = proxies;
+    }
+
+    pub fn set_initial_system_updater(
+        &self,
+        system_updater: SystemUpdaterProxyConfig,
+        default_proxy_id: Option<Uuid>,
+    ) {
+        *self.system_updater.write().unwrap() = system_updater;
+        *self.default_proxy_id.write().unwrap() = default_proxy_id;
+    }
+
+    pub async fn set_system_updater(
+        &self,
+        system_updater: SystemUpdaterProxyConfig,
+        default_proxy_id: Option<Uuid>,
+        block_ipv6_on_proxy: bool,
+    ) -> Result<bool> {
+        let _life = self.lifecycle_lock.lock().await;
+        let prev_updater = {
+            let mut u = self.system_updater.write().unwrap();
+            let mut d = self.default_proxy_id.write().unwrap();
+            if *u == system_updater && *d == default_proxy_id {
+                return Ok(false);
+            }
+            let prev = (u.clone(), *d);
+            *u = system_updater.clone();
+            *d = default_proxy_id;
+            prev
+        };
+        let cfg = self.config.read().unwrap().clone();
+        let is_running = self.is_sidecar_running_locked().await;
+        if cfg.enabled && is_running {
+            if let Err(e) = self.reload_locked(block_ipv6_on_proxy).await {
+                *self.system_updater.write().unwrap() = prev_updater.0;
+                *self.default_proxy_id.write().unwrap() = prev_updater.1;
+                return Err(e);
+            }
+            return Ok(true);
+        }
+        if system_updater.enabled && resolve_binary_path(&cfg).is_ok_and(|p| p.is_file()) {
+            let active_profile = match self.read_profile_yaml() {
+                Ok(p) => p,
+                Err(e) => {
+                    *self.system_updater.write().unwrap() = prev_updater.0;
+                    *self.default_proxy_id.write().unwrap() = prev_updater.1;
+                    return Err(e);
+                }
+            };
+            if let Err(e) = self
+                .validate_candidate_runtime_yaml_opt(
+                    &cfg,
+                    active_profile.as_deref(),
+                    block_ipv6_on_proxy,
+                )
+                .await
+            {
+                *self.system_updater.write().unwrap() = prev_updater.0;
+                *self.default_proxy_id.write().unwrap() = prev_updater.1;
+                return Err(e);
+            }
+        }
+        Ok(false)
     }
 
     fn custom_proxy_loopback_ports(&self) -> HashSet<u16> {
@@ -4012,6 +4735,21 @@ impl MihomoManager {
                 }
             }
         }
+        if let Some(target) = self
+            .system_updater
+            .read()
+            .unwrap()
+            .target_override
+            .as_deref()
+        {
+            let lower = target.trim().to_ascii_lowercase();
+            if lower.starts_with(CUSTOM_PROXY_MIHOMO_PREFIX)
+                && prev_custom_names.contains(&lower)
+                && !next_custom_names.contains(&lower)
+            {
+                bail!("无法删除该代理：「系统应用更新通道」正在引用它，请先在「设置」中更改出站目标");
+            }
+        }
         let is_empty = proxies.is_empty();
         let prev = {
             let mut guard = self.custom_proxies.write().unwrap();
@@ -4031,8 +4769,19 @@ impl MihomoManager {
             return Ok(true);
         }
         if !is_empty && resolve_binary_path(&cfg).is_ok_and(|p| p.is_file()) {
+            let active_profile = match self.read_profile_yaml() {
+                Ok(p) => p,
+                Err(e) => {
+                    *self.custom_proxies.write().unwrap() = prev;
+                    return Err(e);
+                }
+            };
             if let Err(e) = self
-                .validate_candidate_runtime_yaml_opt(&cfg, None, block_ipv6_on_proxy)
+                .validate_candidate_runtime_yaml_opt(
+                    &cfg,
+                    active_profile.as_deref(),
+                    block_ipv6_on_proxy,
+                )
                 .await
             {
                 *self.custom_proxies.write().unwrap() = prev;
@@ -4117,6 +4866,9 @@ impl MihomoManager {
             used.insert(cfg.mixed_port);
         }
         used.extend(existing_target_ports.values().copied());
+        if let Some(up) = *self.published_system_updater_port.read().unwrap() {
+            used.insert(up);
+        }
         Ok(Some(allocate_loopback_tcp_udp_port(&used)?))
     }
 
@@ -4130,6 +4882,9 @@ impl MihomoManager {
         generated: GeneratedRuntimeYaml,
     ) -> (HashMap<String, u16>, Option<DnsOutboundStrategy>) {
         let target_ports = generated.target_ports;
+        let system_updater_port = generated.system_updater_port;
+        let system_updater_runtime_route = generated.system_updater_runtime_route;
+        let system_updater_target_stale = generated.system_updater_target_stale;
         let new_dns_strategy = generated.dns_strategy;
         let mixed_effective = if cfg.mixed_port_enabled && cfg.mixed_port > 0 {
             Some(cfg.mixed_port)
@@ -4142,6 +4897,7 @@ impl MihomoManager {
                 rt.mixed_port = mixed_effective;
                 rt.internal_dns_port = effective_dns_port;
                 rt.target_ports = target_ports.clone();
+                rt.system_updater_port = system_updater_port;
             }
         }
         *self.stale_rule_bindings.write().unwrap() = generated.stale_rule_ids;
@@ -4149,6 +4905,10 @@ impl MihomoManager {
             .store(generated.has_auto_selector_groups, Ordering::Release);
         *self.published_dns_port.write().unwrap() = effective_dns_port;
         *self.published_target_ports.write().unwrap() = target_ports.clone();
+        *self.published_system_updater_port.write().unwrap() = system_updater_port;
+        *self.published_system_updater_route.write().unwrap() = system_updater_runtime_route;
+        self.system_updater_target_stale
+            .store(system_updater_target_stale, Ordering::Release);
         *self.published_ports.write().unwrap() =
             (Some(socks_port), Some(ctrl_port), mixed_effective);
         *self.last_dns_strategy.write().unwrap() = new_dns_strategy.clone();
@@ -4369,6 +5129,9 @@ impl MihomoManager {
             }
         };
         let target_ports = generated.target_ports;
+        let system_updater_port = generated.system_updater_port;
+        let system_updater_runtime_route = generated.system_updater_runtime_route;
+        let system_updater_target_stale = generated.system_updater_target_stale;
         let initial_dns_strategy = generated.dns_strategy;
 
         let job = create_kill_on_close_job()?;
@@ -4434,6 +5197,10 @@ impl MihomoManager {
         *self.published_proxy.write().unwrap() = Some(internal_proxy);
         *self.published_dns_port.write().unwrap() = internal_dns_port;
         *self.published_target_ports.write().unwrap() = target_ports.clone();
+        *self.published_system_updater_port.write().unwrap() = system_updater_port;
+        *self.published_system_updater_route.write().unwrap() = system_updater_runtime_route;
+        self.system_updater_target_stale
+            .store(system_updater_target_stale, Ordering::Release);
         *self.published_controller.write().unwrap() =
             Some((controller_port, controller_secret.clone()));
         let mixed_effective = if cfg.mixed_port_enabled && cfg.mixed_port > 0 {
@@ -4519,6 +5286,7 @@ impl MihomoManager {
             internal_dns_port,
             mixed_port: mixed_effective,
             target_ports: target_ports.clone(),
+            system_updater_port,
         });
         drop(rt_guard);
 
@@ -4932,22 +5700,29 @@ impl MihomoManager {
     ) -> Result<()> {
         let bindings = self.rule_bindings.read().unwrap().clone();
         let custom_proxies = self.custom_proxies.read().unwrap().clone();
+        let system_updater = self.system_updater.read().unwrap().clone();
+        let default_proxy_id = *self.default_proxy_id.read().unwrap();
         self.validate_candidate_runtime_yaml_with_overrides(
             cfg,
             profile_yaml,
             &bindings,
             &custom_proxies,
+            &system_updater,
+            default_proxy_id,
             block_ipv6_on_proxy,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn validate_candidate_runtime_yaml_with_overrides(
         &self,
         cfg: &MihomoConfig,
         profile_yaml: Option<&str>,
         bindings: &[RuleTargetBinding],
         custom_proxies: &[ProxyServerConfig],
+        system_updater: &SystemUpdaterProxyConfig,
+        default_proxy_id: Option<Uuid>,
         block_ipv6_on_proxy: bool,
     ) -> Result<()> {
         self.prepare_home_dir_and_geoip();
@@ -4962,7 +5737,7 @@ impl MihomoManager {
         } else {
             None
         };
-        let candidate_yaml = build_runtime_yaml_with_all_opts(
+        let candidate_yaml = build_runtime_yaml_with_selections_and_updater(
             profile_yaml,
             cfg,
             block_ipv6_on_proxy,
@@ -4973,7 +5748,11 @@ impl MihomoManager {
             test_dns,
             bindings,
             custom_proxies,
+            &LiveProxySelections::default(),
             self.has_geosite_database(),
+            self.has_geoip_database(),
+            system_updater,
+            default_proxy_id,
         )?
         .yaml;
 
@@ -5027,12 +5806,15 @@ impl MihomoManager {
         Ok((cfg, Some((reg, yaml_files))))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn restore_from_backup(
         &self,
         mut new_cfg: MihomoConfig,
         new_profiles: Option<(MihomoProfileRegistry, HashMap<Uuid, String>)>,
         new_custom_proxies: Vec<ProxyServerConfig>,
         new_rule_bindings: Vec<RuleTargetBinding>,
+        new_system_updater: SystemUpdaterProxyConfig,
+        new_default_proxy_id: Option<Uuid>,
         block_ipv6_on_proxy: bool,
         prev_block_ipv6_on_proxy: bool,
     ) -> Result<()> {
@@ -5043,6 +5825,8 @@ impl MihomoManager {
         let existing_reg_err = self.registry_error.read().unwrap().clone();
         let existing_custom_proxies = self.custom_proxies.read().unwrap().clone();
         let existing_bindings = self.rule_bindings.read().unwrap().clone();
+        let existing_system_updater = self.system_updater.read().unwrap().clone();
+        let existing_default_proxy_id = *self.default_proxy_id.read().unwrap();
 
         // Always keep target machine's local custom binary path; never restore paths from backups.
         new_cfg.custom_binary_path = existing_cfg.custom_binary_path.clone();
@@ -5074,6 +5858,8 @@ impl MihomoManager {
                 candidate_yaml.as_deref(),
                 &new_rule_bindings,
                 &new_custom_proxies,
+                &new_system_updater,
+                new_default_proxy_id,
                 block_ipv6_on_proxy,
             )
             .await?;
@@ -5138,6 +5924,8 @@ impl MihomoManager {
         *self.config.write().unwrap() = new_cfg.clone();
         *self.custom_proxies.write().unwrap() = new_custom_proxies;
         *self.rule_bindings.write().unwrap() = new_rule_bindings;
+        *self.system_updater.write().unwrap() = new_system_updater;
+        *self.default_proxy_id.write().unwrap() = new_default_proxy_id;
         *self.consecutive_failures.lock().unwrap() = 0;
         *self.next_restart_at.lock().unwrap() = None;
 
@@ -5152,6 +5940,8 @@ impl MihomoManager {
                         *self.config.write().unwrap() = existing_cfg.clone();
                         *self.custom_proxies.write().unwrap() = existing_custom_proxies;
                         *self.rule_bindings.write().unwrap() = existing_bindings;
+                        *self.system_updater.write().unwrap() = existing_system_updater;
+                        *self.default_proxy_id.write().unwrap() = existing_default_proxy_id;
                         let _ = save_mihomo_config_file(&self.config_file_path, &existing_cfg);
                         if new_profiles.is_some() {
                             Self::rollback_profiles_state(
@@ -5828,6 +6618,7 @@ impl MihomoManager {
 
     pub async fn set_mode(&self, mode: MihomoMode, block_ipv6_on_proxy: bool) -> Result<()> {
         let _life = self.lifecycle_lock.lock().await;
+        let system_updater_active = self.system_updater.read().unwrap().enabled;
         let (prev_mode, enabled, dns_active) = {
             let mut guard = self.config.write().unwrap();
             let prev_mode = guard.mode;
@@ -5842,7 +6633,7 @@ impl MihomoManager {
         if !enabled {
             return Ok(());
         }
-        if !dns_active || prev_mode == mode {
+        if (!dns_active && !system_updater_active) || prev_mode == mode {
             let ctrl_opt = self.published_controller.read().unwrap().clone();
             if let Some((port, secret)) = ctrl_opt {
                 if patch_controller_mode(port, &secret, mode).await.is_ok() {
@@ -6563,6 +7354,8 @@ impl MihomoManager {
             .unwrap_or(false);
 
         let stale_rule_bindings = self.stale_rule_bindings.read().unwrap().clone();
+        let system_updater_target_stale =
+            self.system_updater_target_stale.load(Ordering::Acquire);
 
         MihomoStatus {
             enabled: cfg.enabled,
@@ -6581,6 +7374,7 @@ impl MihomoManager {
             mixed_port,
             last_error,
             stale_rule_bindings,
+            system_updater_target_stale,
             telemetry: self.published_telemetry.read().unwrap().clone(),
             config: cfg,
         }
@@ -6948,7 +7742,7 @@ rules:
 "#;
         let cfg_proxy = MihomoConfig {
             mixed_default_policy: antlane_common::MixedDefaultPolicy::Proxy,
-            ..cfg
+            ..cfg.clone()
         };
         let bindings = vec![RuleTargetBinding {
             rule_id: Uuid::new_v4(),
@@ -6992,6 +7786,335 @@ rules:
         validate_yaml_with_binary(&bin, &dir, &candidate_proxy, &built_proxy.yaml)
             .await
             .expect("mihomo -t should accept per-target IN-NAME and stripped tunnels");
+
+        // 3. System updater enabled WITH active subscription profile (Rule mode)
+        let updater_cfg_auto = SystemUpdaterProxyConfig {
+            enabled: true,
+            target_override: None,
+            fallback_proxy_id: None,
+            bypass_microsoft_update: true,
+        };
+        let built_sub_updater = build_runtime_yaml_with_selections_and_updater(
+            Some(sample_profile),
+            &cfg_proxy,
+            true,
+            27898,
+            "schema-test-pass",
+            27899,
+            "schema-test-secret",
+            None,
+            &[],
+            &[],
+            &LiveProxySelections::default(),
+            false,
+            true,
+            &updater_cfg_auto,
+            None,
+        )
+        .expect("sub updater yaml");
+        assert!(built_sub_updater.system_updater_port.is_some());
+        assert!(!built_sub_updater
+            .target_ports
+            .contains_key(SYSTEM_UPDATER_LISTENER_NAME));
+        assert!(!built_sub_updater.system_updater_target_stale);
+        let parsed_sub: Value = serde_yaml::from_str(&built_sub_updater.yaml).unwrap();
+        let sub_rules: Vec<&str> = parsed_sub
+            .get("rules")
+            .and_then(|v| v.as_sequence())
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(sub_rules.iter().any(|r| r.contains("windowsupdate.com) ,DIRECT") || r.contains("windowsupdate.com)),DIRECT")));
+        assert!(!sub_rules
+            .iter()
+            .any(|r| r.starts_with(&format!("IN-NAME,{SYSTEM_UPDATER_LISTENER_NAME},"))));
+        validate_yaml_with_binary(
+            &bin,
+            &dir,
+            &dir.join("runtime.sub_updater.yaml"),
+            &built_sub_updater.yaml,
+        )
+        .await
+        .expect("mihomo -t should accept subscription system updater rules");
+
+        // 4. System updater enabled WITHOUT subscription (custom IP proxy + geoip.metadb)
+        let custom_proxy_id = Uuid::new_v4();
+        let custom_proxies = vec![ProxyServerConfig {
+            id: custom_proxy_id,
+            name: "CustomSocks".into(),
+            protocol: ProxyProtocol::Socks5,
+            host: "1.2.3.4".into(),
+            port: 1080,
+            username: None,
+            password: None,
+            udp_enabled: true,
+            probe_target: None,
+        }];
+        let built_custom_updater = build_runtime_yaml_with_selections_and_updater(
+            None,
+            &cfg,
+            true,
+            27898,
+            "schema-test-pass",
+            27899,
+            "schema-test-secret",
+            None,
+            &[],
+            &custom_proxies,
+            &LiveProxySelections::default(),
+            false,
+            true,
+            &updater_cfg_auto,
+            Some(custom_proxy_id),
+        )
+        .expect("custom proxy updater yaml");
+        let parsed_custom: Value = serde_yaml::from_str(&built_custom_updater.yaml).unwrap();
+        let custom_rules: Vec<&str> = parsed_custom
+            .get("rules")
+            .and_then(|v| v.as_sequence())
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        let expected_custom_name = custom_proxy_mihomo_name(custom_proxy_id);
+        assert!(custom_rules
+            .iter()
+            .any(|r| *r == format!("AND,((IN-NAME,{SYSTEM_UPDATER_LISTENER_NAME}),(GEOIP,CN)),DIRECT")));
+        assert!(custom_rules
+            .iter()
+            .any(|r| *r == format!("IN-NAME,{SYSTEM_UPDATER_LISTENER_NAME},{expected_custom_name}")));
+        validate_yaml_with_binary(
+            &bin,
+            &dir,
+            &dir.join("runtime.custom_updater.yaml"),
+            &built_custom_updater.yaml,
+        )
+        .await
+        .expect("mihomo -t should accept custom proxy system updater rules with AND + GEOIP,CN");
+
+        // 5. No geoip.metadb omits GEOIP,CN cleanly; no custom proxy and no profile omits listener cleanly
+        let built_no_geoip = build_runtime_yaml_with_selections_and_updater(
+            None,
+            &cfg,
+            true,
+            27898,
+            "schema-test-pass",
+            27899,
+            "schema-test-secret",
+            None,
+            &[],
+            &custom_proxies,
+            &LiveProxySelections::default(),
+            false,
+            false,
+            &updater_cfg_auto,
+            None,
+        )
+        .expect("no geoip updater yaml");
+        assert!(!built_no_geoip.yaml.contains("GEOIP,CN"));
+        validate_yaml_with_binary(
+            &bin,
+            &dir,
+            &dir.join("runtime.no_geoip_updater.yaml"),
+            &built_no_geoip.yaml,
+        )
+        .await
+        .expect("mihomo -t should accept updater yaml without geoip");
+
+        let built_no_upstream = build_runtime_yaml_with_selections_and_updater(
+            None,
+            &cfg,
+            true,
+            27898,
+            "schema-test-pass",
+            27899,
+            "schema-test-secret",
+            None,
+            &[],
+            &[],
+            &LiveProxySelections::default(),
+            false,
+            true,
+            &updater_cfg_auto,
+            None,
+        )
+        .expect("no upstream skips updater listener cleanly");
+        assert!(built_no_upstream.system_updater_port.is_none());
+        assert!(!built_no_upstream.system_updater_target_stale);
+
+        // 6. Direct mode disables updater listener even with pinned target or custom proxy
+        let mut direct_cfg = cfg.clone();
+        direct_cfg.mode = MihomoMode::Direct;
+        let updater_pinned_custom = SystemUpdaterProxyConfig {
+            enabled: true,
+            target_override: Some(expected_custom_name.clone()),
+            fallback_proxy_id: None,
+            bypass_microsoft_update: true,
+        };
+        let built_direct_updater = build_runtime_yaml_with_selections_and_updater(
+            None,
+            &direct_cfg,
+            true,
+            27898,
+            "schema-test-pass",
+            27899,
+            "schema-test-secret",
+            None,
+            &[],
+            &custom_proxies,
+            &LiveProxySelections::default(),
+            false,
+            true,
+            &updater_pinned_custom,
+            Some(custom_proxy_id),
+        )
+        .expect("direct mode updater yaml");
+        assert!(built_direct_updater.system_updater_port.is_none());
+        assert!(!built_direct_updater.system_updater_target_stale);
+
+        // 7. Global mode with PinnedTarget pins listener `proxy`, while Rule mode omits listener `proxy`
+        let mut global_cfg = cfg.clone();
+        global_cfg.mode = MihomoMode::Global;
+        let built_global_updater = build_runtime_yaml_with_selections_and_updater(
+            None,
+            &global_cfg,
+            true,
+            27898,
+            "schema-test-pass",
+            27899,
+            "schema-test-secret",
+            None,
+            &[],
+            &custom_proxies,
+            &LiveProxySelections::default(),
+            false,
+            true,
+            &updater_cfg_auto,
+            Some(custom_proxy_id),
+        )
+        .expect("global mode updater yaml");
+        let parsed_global: Value = serde_yaml::from_str(&built_global_updater.yaml).unwrap();
+        let global_listener = parsed_global
+            .get("listeners")
+            .and_then(|v| v.as_sequence())
+            .unwrap()
+            .iter()
+            .find(|l| l.get("name").and_then(|n| n.as_str()) == Some(SYSTEM_UPDATER_LISTENER_NAME))
+            .expect("global updater listener");
+        assert_eq!(
+            global_listener.get("proxy").and_then(|p| p.as_str()),
+            Some(expected_custom_name.as_str())
+        );
+        let global_rules: Vec<&str> = parsed_global
+            .get("rules")
+            .and_then(|v| v.as_sequence())
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(!global_rules
+            .iter()
+            .any(|r| r.contains(SYSTEM_UPDATER_LISTENER_NAME)));
+        let rule_listener = parsed_custom
+            .get("listeners")
+            .and_then(|v| v.as_sequence())
+            .unwrap()
+            .iter()
+            .find(|l| l.get("name").and_then(|n| n.as_str()) == Some(SYSTEM_UPDATER_LISTENER_NAME))
+            .expect("rule updater listener");
+        assert!(rule_listener.get("proxy").is_none());
+
+        // 8. REJECT target_override disables updater listener instead of blackholing
+        let updater_reject = SystemUpdaterProxyConfig {
+            enabled: true,
+            target_override: Some("REJECT".into()),
+            fallback_proxy_id: None,
+            bypass_microsoft_update: true,
+        };
+        let built_reject_updater = build_runtime_yaml_with_selections_and_updater(
+            Some(sample_profile),
+            &cfg_proxy,
+            true,
+            27898,
+            "schema-test-pass",
+            27899,
+            "schema-test-secret",
+            None,
+            &[],
+            &custom_proxies,
+            &LiveProxySelections::default(),
+            false,
+            true,
+            &updater_reject,
+            None,
+        )
+        .expect("reject override updater yaml");
+        assert!(built_reject_updater.system_updater_port.is_none());
+        assert!(built_reject_updater.system_updater_target_stale);
+
+        // 9. Missing target_override reports system_updater_target_stale = true
+        let updater_missing_target = SystemUpdaterProxyConfig {
+            enabled: true,
+            target_override: Some("MissingGroupAfterRefresh".into()),
+            fallback_proxy_id: None,
+            bypass_microsoft_update: true,
+        };
+        let built_missing_target = build_runtime_yaml_with_selections_and_updater(
+            Some(sample_profile),
+            &cfg_proxy,
+            true,
+            27898,
+            "schema-test-pass",
+            27899,
+            "schema-test-secret",
+            None,
+            &[],
+            &custom_proxies,
+            &LiveProxySelections::default(),
+            false,
+            true,
+            &updater_missing_target,
+            None,
+        )
+        .expect("missing target override updater yaml");
+        assert!(built_missing_target.system_updater_port.is_none());
+        assert!(built_missing_target.system_updater_target_stale);
+
+        // 10. Subscription node literally named `antlane-sys-updater` keeps separate port from updater channel
+        let collision_profile = sample_profile.replace("香港 01", SYSTEM_UPDATER_LISTENER_NAME);
+        let collision_bindings = vec![RuleTargetBinding {
+            rule_id: Uuid::new_v4(),
+            target: SYSTEM_UPDATER_LISTENER_NAME.into(),
+        }];
+        let built_collision = build_runtime_yaml_with_selections_and_updater(
+            Some(&collision_profile),
+            &cfg_proxy,
+            true,
+            27898,
+            "schema-test-pass",
+            27899,
+            "schema-test-secret",
+            None,
+            &collision_bindings,
+            &[],
+            &LiveProxySelections::default(),
+            false,
+            true,
+            &updater_cfg_auto,
+            None,
+        )
+        .expect("collision node updater yaml");
+        let sub_target_port = built_collision
+            .target_ports
+            .get(SYSTEM_UPDATER_LISTENER_NAME)
+            .copied()
+            .expect("subscription target literally named antlane-sys-updater must have its own port");
+        let upd_port = built_collision
+            .system_updater_port
+            .expect("system updater listener must have its own port");
+        assert_ne!(sub_target_port, upd_port);
+        assert!(!built_collision.system_updater_target_stale);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -11435,6 +12558,7 @@ rules:
             internal_dns_port: Some(19053),
             mixed_port: None,
             target_ports: HashMap::new(),
+            system_updater_port: None,
         });
 
         let mut off_cfg = base_cfg.clone();
@@ -11528,6 +12652,7 @@ rules:
             internal_dns_port: Some(19053),
             mixed_port: None,
             target_ports: HashMap::new(),
+            system_updater_port: None,
         });
 
         let mut rescue_cfg = base_cfg;
@@ -11610,6 +12735,7 @@ rules:
             internal_dns_port: Some(19053),
             mixed_port: None,
             target_ports: HashMap::new(),
+            system_updater_port: None,
         });
 
         let mut off_cfg = base_cfg;
@@ -12098,5 +13224,690 @@ proxies:
 
         drop(mock);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn system_updater_fallback_proxy_switches_automatically_when_subscription_activates() {
+        let p1_id = Uuid::new_v4();
+        let p2_id = Uuid::new_v4();
+        let custom_proxies = vec![
+            ProxyServerConfig {
+                id: p1_id,
+                name: "P1".into(),
+                protocol: ProxyProtocol::Socks5,
+                host: "198.51.100.1".into(),
+                port: 1080,
+                username: None,
+                password: None,
+                udp_enabled: true,
+                probe_target: None,
+            },
+            ProxyServerConfig {
+                id: p2_id,
+                name: "P2Fallback".into(),
+                protocol: ProxyProtocol::Socks5,
+                host: "198.51.100.2".into(),
+                port: 1080,
+                username: None,
+                password: None,
+                udp_enabled: true,
+                probe_target: None,
+            },
+        ];
+        let updater_cfg = SystemUpdaterProxyConfig {
+            enabled: true,
+            target_override: None,
+            fallback_proxy_id: Some(p2_id),
+            bypass_microsoft_update: true,
+        };
+        let cfg = MihomoConfig::default();
+
+        // Without subscription, auto mode uses fallback_proxy_id (P2).
+        let built_custom = build_runtime_yaml_with_selections_and_updater(
+            None,
+            &cfg,
+            true,
+            27898,
+            "pass",
+            27899,
+            "secret",
+            None,
+            &[],
+            &custom_proxies,
+            &LiveProxySelections::default(),
+            false,
+            false,
+            &updater_cfg,
+            None,
+        )
+        .unwrap();
+        assert!(built_custom
+            .yaml
+            .contains(&format!("IN-NAME,{SYSTEM_UPDATER_LISTENER_NAME},{}", custom_proxy_mihomo_name(p2_id))));
+
+        // Once a subscription profile is active, the same auto-mode config switches to ProfileRules.
+        let sample_profile = "proxies:\n  - name: \"HK-01\"\n    type: socks5\n    server: 198.51.100.10\n    port: 1080\nrules:\n  - MATCH,HK-01\n";
+        let built_sub = build_runtime_yaml_with_selections_and_updater(
+            Some(sample_profile),
+            &cfg,
+            true,
+            27898,
+            "pass",
+            27899,
+            "secret",
+            None,
+            &[],
+            &custom_proxies,
+            &LiveProxySelections::default(),
+            false,
+            false,
+            &updater_cfg,
+            None,
+        )
+        .unwrap();
+        assert!(!built_sub
+            .yaml
+            .contains(&format!("IN-NAME,{SYSTEM_UPDATER_LISTENER_NAME},")));
+    }
+
+    #[test]
+    fn compute_system_updater_runtime_route_tracks_pinned_subscription_node_and_mode_changes() {
+        let sub_a_id = Uuid::new_v4();
+        let sub_b_id = Uuid::new_v4();
+        let yaml_a = "proxies:\n  - name: \"HK\"\n    type: socks5\n    server: 198.51.100.1\n    port: 1080\n";
+        let yaml_b = "proxies:\n  - name: \"HK\"\n    type: socks5\n    server: 198.51.100.2\n    port: 1080\n";
+
+        let pinned_hk = SystemUpdaterRoutingMode::PinnedTarget("HK".into());
+        let no_custom_rules: Vec<String> = Vec::new();
+        let no_proxies: Vec<ProxyServerConfig> = Vec::new();
+        let route_a = compute_system_updater_runtime_route(
+            MihomoMode::Rule,
+            &pinned_hk,
+            Some(sub_a_id),
+            Some(yaml_a),
+            &no_custom_rules,
+            &no_proxies,
+        );
+        let route_b = compute_system_updater_runtime_route(
+            MihomoMode::Rule,
+            &pinned_hk,
+            Some(sub_b_id),
+            Some(yaml_b),
+            &no_custom_rules,
+            &no_proxies,
+        );
+        assert!(matches!(
+            route_a,
+            Some(SystemUpdaterRuntimeRoute::PinnedSubscriptionTarget(_))
+        ));
+        assert!(matches!(
+            route_b,
+            Some(SystemUpdaterRuntimeRoute::PinnedSubscriptionTarget(_))
+        ));
+        assert_ne!(
+            route_a, route_b,
+            "same pinned node name 'HK' across subscriptions with different servers must change route fingerprint"
+        );
+
+        // Switching Global <-> Rule with identical subscription must change ProfileRules & PinnedSubscriptionTarget route fingerprints.
+        let profile_rule = compute_system_updater_runtime_route(
+            MihomoMode::Rule,
+            &SystemUpdaterRoutingMode::ProfileRules,
+            Some(sub_a_id),
+            Some(yaml_a),
+            &no_custom_rules,
+            &no_proxies,
+        );
+        let profile_global = compute_system_updater_runtime_route(
+            MihomoMode::Global,
+            &SystemUpdaterRoutingMode::ProfileRules,
+            Some(sub_a_id),
+            Some(yaml_a),
+            &no_custom_rules,
+            &no_proxies,
+        );
+        assert!(matches!(
+            profile_rule,
+            Some(SystemUpdaterRuntimeRoute::ProfileRules(_))
+        ));
+        assert_ne!(profile_rule, profile_global);
+
+        // Modifying or reordering custom_rules in Rule + ProfileRules changes the fingerprint;
+        // whitespace/empty lines are normalized consistently, and Global / PinnedTarget ignore custom_rules.
+        let rules_one = vec!["DOMAIN-SUFFIX,downloads.example,REJECT".to_string()];
+        let rules_one_padded = vec!["  DOMAIN-SUFFIX,downloads.example,REJECT  ".to_string(), "".to_string()];
+        let rules_two = vec![
+            "DOMAIN-SUFFIX,downloads.example,REJECT".to_string(),
+            "DOMAIN-SUFFIX,cdn.example,DIRECT".to_string(),
+        ];
+        let rules_two_reordered = vec![
+            "DOMAIN-SUFFIX,cdn.example,DIRECT".to_string(),
+            "DOMAIN-SUFFIX,downloads.example,REJECT".to_string(),
+        ];
+        let profile_rule_r1 = compute_system_updater_runtime_route(
+            MihomoMode::Rule,
+            &SystemUpdaterRoutingMode::ProfileRules,
+            Some(sub_a_id),
+            Some(yaml_a),
+            &rules_one,
+            &no_proxies,
+        );
+        let profile_rule_r1_padded = compute_system_updater_runtime_route(
+            MihomoMode::Rule,
+            &SystemUpdaterRoutingMode::ProfileRules,
+            Some(sub_a_id),
+            Some(yaml_a),
+            &rules_one_padded,
+            &no_proxies,
+        );
+        let profile_rule_r2 = compute_system_updater_runtime_route(
+            MihomoMode::Rule,
+            &SystemUpdaterRoutingMode::ProfileRules,
+            Some(sub_a_id),
+            Some(yaml_a),
+            &rules_two,
+            &no_proxies,
+        );
+        let profile_rule_r2_reordered = compute_system_updater_runtime_route(
+            MihomoMode::Rule,
+            &SystemUpdaterRoutingMode::ProfileRules,
+            Some(sub_a_id),
+            Some(yaml_a),
+            &rules_two_reordered,
+            &no_proxies,
+        );
+        assert_ne!(profile_rule, profile_rule_r1);
+        assert_eq!(profile_rule_r1, profile_rule_r1_padded);
+        assert_ne!(profile_rule_r1, profile_rule_r2);
+        assert_ne!(profile_rule_r2, profile_rule_r2_reordered);
+
+        // Editing the server/port of a custom proxy referenced by a custom_rule (with identical rule text and proxy ID)
+        // must change the ProfileRules fingerprint, while renaming the proxy or editing an unreferenced proxy does not.
+        let p_ref_id = Uuid::new_v4();
+        let p_other_id = Uuid::new_v4();
+        let custom_rule_ref = vec![format!(
+            "DOMAIN-SUFFIX,downloads.example,{}",
+            custom_proxy_mihomo_name(p_ref_id)
+        )];
+        let proxies_v1 = vec![
+            ProxyServerConfig {
+                id: p_ref_id,
+                name: "RefProxy".into(),
+                protocol: ProxyProtocol::Socks5,
+                host: "198.51.100.10".into(),
+                port: 1080,
+                username: Some("u".into()),
+                password: Some("p".into()),
+                udp_enabled: true,
+                probe_target: None,
+            },
+            ProxyServerConfig {
+                id: p_other_id,
+                name: "Unreferenced".into(),
+                protocol: ProxyProtocol::Socks5,
+                host: "198.51.100.20".into(),
+                port: 2080,
+                username: None,
+                password: None,
+                udp_enabled: true,
+                probe_target: None,
+            },
+        ];
+        let mut proxies_renamed_and_other_changed = proxies_v1.clone();
+        proxies_renamed_and_other_changed[0].name = "RenamedRefProxy".into();
+        proxies_renamed_and_other_changed[1].port = 2999;
+        let mut proxies_port_changed = proxies_v1.clone();
+        proxies_port_changed[0].port = 1081;
+
+        let fp_ref_v1 = compute_system_updater_runtime_route(
+            MihomoMode::Rule,
+            &SystemUpdaterRoutingMode::ProfileRules,
+            Some(sub_a_id),
+            Some(yaml_a),
+            &custom_rule_ref,
+            &proxies_v1,
+        );
+        let fp_ref_cosmetic = compute_system_updater_runtime_route(
+            MihomoMode::Rule,
+            &SystemUpdaterRoutingMode::ProfileRules,
+            Some(sub_a_id),
+            Some(yaml_a),
+            &custom_rule_ref,
+            &proxies_renamed_and_other_changed,
+        );
+        let fp_ref_port_changed = compute_system_updater_runtime_route(
+            MihomoMode::Rule,
+            &SystemUpdaterRoutingMode::ProfileRules,
+            Some(sub_a_id),
+            Some(yaml_a),
+            &custom_rule_ref,
+            &proxies_port_changed,
+        );
+        assert_eq!(fp_ref_v1, fp_ref_cosmetic);
+        assert_ne!(
+            fp_ref_v1, fp_ref_port_changed,
+            "changing port of a custom proxy referenced by a custom_rule must update fingerprint"
+        );
+
+        // Rules with trailing `src` or `src,no-resolve` / `no-resolve,src` must still resolve target
+        // and reflect port changes on the referenced custom proxy.
+        let ref_name = custom_proxy_mihomo_name(p_ref_id);
+        assert_eq!(
+            extract_custom_rule_target(&format!("IP-CIDR,127.0.0.0/8,{ref_name},src")),
+            Some(ref_name.as_str())
+        );
+        assert_eq!(
+            extract_custom_rule_target(&format!("IP-CIDR,127.0.0.0/8,{ref_name},src,no-resolve")),
+            Some(ref_name.as_str())
+        );
+        assert_eq!(
+            extract_custom_rule_target(&format!("IP-CIDR,127.0.0.0/8,{ref_name},no-resolve,src")),
+            Some(ref_name.as_str())
+        );
+        for suffix in [",src", ",src,no-resolve"] {
+            let src_rules = vec![format!("IP-CIDR,127.0.0.0/8,{ref_name}{suffix}")];
+            let fp_src_v1 = compute_system_updater_runtime_route(
+                MihomoMode::Rule,
+                &SystemUpdaterRoutingMode::ProfileRules,
+                Some(sub_a_id),
+                Some(yaml_a),
+                &src_rules,
+                &proxies_v1,
+            );
+            let fp_src_port_changed = compute_system_updater_runtime_route(
+                MihomoMode::Rule,
+                &SystemUpdaterRoutingMode::ProfileRules,
+                Some(sub_a_id),
+                Some(yaml_a),
+                &src_rules,
+                &proxies_port_changed,
+            );
+            assert_ne!(
+                fp_src_v1, fp_src_port_changed,
+                "changing custom proxy port referenced by rule ending with {suffix} must update fingerprint"
+            );
+        }
+
+        // Subscription proxy-group (`Updates`) referencing a custom proxy member must include that
+        // member's connection config for both PinnedSubscriptionTarget("Updates") and ProfileRules.
+        let yaml_with_custom_group = format!(
+            "proxy-groups:\n  - name: \"Updates\"\n    type: select\n    proxies:\n      - \"{ref_name}\"\nrules:\n  - MATCH,Updates\n"
+        );
+        let pinned_updates = SystemUpdaterRoutingMode::PinnedTarget("Updates".into());
+        let fp_grp_v1 = compute_system_updater_runtime_route(
+            MihomoMode::Rule,
+            &pinned_updates,
+            Some(sub_a_id),
+            Some(&yaml_with_custom_group),
+            &no_custom_rules,
+            &proxies_v1,
+        );
+        let fp_grp_cosmetic = compute_system_updater_runtime_route(
+            MihomoMode::Rule,
+            &pinned_updates,
+            Some(sub_a_id),
+            Some(&yaml_with_custom_group),
+            &no_custom_rules,
+            &proxies_renamed_and_other_changed,
+        );
+        let fp_grp_port_changed = compute_system_updater_runtime_route(
+            MihomoMode::Rule,
+            &pinned_updates,
+            Some(sub_a_id),
+            Some(&yaml_with_custom_group),
+            &no_custom_rules,
+            &proxies_port_changed,
+        );
+        assert_eq!(fp_grp_v1, fp_grp_cosmetic);
+        assert_ne!(
+            fp_grp_v1, fp_grp_port_changed,
+            "changing port of custom proxy referenced by group Updates must update PinnedTarget fingerprint"
+        );
+
+        let fp_auto_grp_v1 = compute_system_updater_runtime_route(
+            MihomoMode::Rule,
+            &SystemUpdaterRoutingMode::ProfileRules,
+            Some(sub_a_id),
+            Some(&yaml_with_custom_group),
+            &no_custom_rules,
+            &proxies_v1,
+        );
+        let fp_auto_grp_port_changed = compute_system_updater_runtime_route(
+            MihomoMode::Rule,
+            &SystemUpdaterRoutingMode::ProfileRules,
+            Some(sub_a_id),
+            Some(&yaml_with_custom_group),
+            &no_custom_rules,
+            &proxies_port_changed,
+        );
+        assert_ne!(
+            fp_auto_grp_v1, fp_auto_grp_port_changed,
+            "changing port of custom proxy referenced by profile group must update ProfileRules fingerprint"
+        );
+
+        // Dynamic `include-all-proxies: true` on a reachable group (`Updates`) must track custom
+        // proxy edits even when the raw YAML never names `antlane-custom-*`.
+        let yaml_include_all = "proxy-groups:\n  - name: \"Updates\"\n    type: select\n    include-all-proxies: true\nrules:\n  - MATCH,Updates\n";
+        let fp_dyn_pinned_v1 = compute_system_updater_runtime_route(
+            MihomoMode::Rule,
+            &pinned_updates,
+            Some(sub_a_id),
+            Some(yaml_include_all),
+            &no_custom_rules,
+            &proxies_v1,
+        );
+        let fp_dyn_pinned_port_changed = compute_system_updater_runtime_route(
+            MihomoMode::Rule,
+            &pinned_updates,
+            Some(sub_a_id),
+            Some(yaml_include_all),
+            &no_custom_rules,
+            &proxies_port_changed,
+        );
+        assert_ne!(
+            fp_dyn_pinned_v1, fp_dyn_pinned_port_changed,
+            "include-all-proxies: true on Updates must track custom proxy port changes"
+        );
+        let fp_dyn_auto_v1 = compute_system_updater_runtime_route(
+            MihomoMode::Rule,
+            &SystemUpdaterRoutingMode::ProfileRules,
+            Some(sub_a_id),
+            Some(yaml_include_all),
+            &no_custom_rules,
+            &proxies_v1,
+        );
+        let fp_dyn_auto_port_changed = compute_system_updater_runtime_route(
+            MihomoMode::Rule,
+            &SystemUpdaterRoutingMode::ProfileRules,
+            Some(sub_a_id),
+            Some(yaml_include_all),
+            &no_custom_rules,
+            &proxies_port_changed,
+        );
+        assert_ne!(
+            fp_dyn_auto_v1, fp_dyn_auto_port_changed,
+            "ProfileRules reaching include-all-proxies group must track custom proxy port changes"
+        );
+
+        // Custom proxies only used by an unrelated group (`Other`) must not alter the fingerprint
+        // when `Updates` only uses DIRECT and rules do not reach `Other`.
+        let yaml_unrelated_other = format!(
+            "proxy-groups:\n  - name: \"Updates\"\n    type: select\n    proxies:\n      - DIRECT\n  - name: \"Other\"\n    type: select\n    include-all-proxies: true\n    proxies:\n      - \"{ref_name}\"\nrules:\n  - MATCH,Updates\n"
+        );
+        let fp_isolated_pinned_v1 = compute_system_updater_runtime_route(
+            MihomoMode::Rule,
+            &pinned_updates,
+            Some(sub_a_id),
+            Some(&yaml_unrelated_other),
+            &no_custom_rules,
+            &proxies_v1,
+        );
+        let fp_isolated_pinned_port_changed = compute_system_updater_runtime_route(
+            MihomoMode::Rule,
+            &pinned_updates,
+            Some(sub_a_id),
+            Some(&yaml_unrelated_other),
+            &no_custom_rules,
+            &proxies_port_changed,
+        );
+        assert_eq!(
+            fp_isolated_pinned_v1, fp_isolated_pinned_port_changed,
+            "editing custom proxy only in unrelated group Other must not affect PinnedTarget(Updates)"
+        );
+        let fp_isolated_auto_v1 = compute_system_updater_runtime_route(
+            MihomoMode::Rule,
+            &SystemUpdaterRoutingMode::ProfileRules,
+            Some(sub_a_id),
+            Some(&yaml_unrelated_other),
+            &no_custom_rules,
+            &proxies_v1,
+        );
+        let fp_isolated_auto_port_changed = compute_system_updater_runtime_route(
+            MihomoMode::Rule,
+            &SystemUpdaterRoutingMode::ProfileRules,
+            Some(sub_a_id),
+            Some(&yaml_unrelated_other),
+            &no_custom_rules,
+            &proxies_port_changed,
+        );
+        assert_eq!(
+            fp_isolated_auto_v1, fp_isolated_auto_port_changed,
+            "editing custom proxy only in unrelated group Other must not affect ProfileRules when rules only reach Updates"
+        );
+
+        // Subscription proxy `Exit` chaining through `dialer-proxy: antlane-custom-*` must track
+        // upstream custom proxy changes for both PinnedTarget("Exit") and ProfileRules.
+        let yaml_with_dialer_proxy = format!(
+            "proxies:\n  - name: \"Exit\"\n    type: ss\n    server: 198.51.100.30\n    port: 8388\n    cipher: aes-128-gcm\n    password: secret\n    dialer-proxy: \"{ref_name}\"\nrules:\n  - MATCH,Exit\n"
+        );
+        let pinned_exit = SystemUpdaterRoutingMode::PinnedTarget("Exit".into());
+        let fp_dialer_pinned_v1 = compute_system_updater_runtime_route(
+            MihomoMode::Rule,
+            &pinned_exit,
+            Some(sub_a_id),
+            Some(&yaml_with_dialer_proxy),
+            &no_custom_rules,
+            &proxies_v1,
+        );
+        let fp_dialer_pinned_cosmetic = compute_system_updater_runtime_route(
+            MihomoMode::Rule,
+            &pinned_exit,
+            Some(sub_a_id),
+            Some(&yaml_with_dialer_proxy),
+            &no_custom_rules,
+            &proxies_renamed_and_other_changed,
+        );
+        let fp_dialer_pinned_port_changed = compute_system_updater_runtime_route(
+            MihomoMode::Rule,
+            &pinned_exit,
+            Some(sub_a_id),
+            Some(&yaml_with_dialer_proxy),
+            &no_custom_rules,
+            &proxies_port_changed,
+        );
+        assert_eq!(fp_dialer_pinned_v1, fp_dialer_pinned_cosmetic);
+        assert_ne!(
+            fp_dialer_pinned_v1, fp_dialer_pinned_port_changed,
+            "changing port of custom proxy used as dialer-proxy on pinned Exit must update fingerprint"
+        );
+        let fp_dialer_auto_v1 = compute_system_updater_runtime_route(
+            MihomoMode::Rule,
+            &SystemUpdaterRoutingMode::ProfileRules,
+            Some(sub_a_id),
+            Some(&yaml_with_dialer_proxy),
+            &no_custom_rules,
+            &proxies_v1,
+        );
+        let fp_dialer_auto_port_changed = compute_system_updater_runtime_route(
+            MihomoMode::Rule,
+            &SystemUpdaterRoutingMode::ProfileRules,
+            Some(sub_a_id),
+            Some(&yaml_with_dialer_proxy),
+            &no_custom_rules,
+            &proxies_port_changed,
+        );
+        assert_ne!(
+            fp_dialer_auto_v1, fp_dialer_auto_port_changed,
+            "changing port of custom proxy used as dialer-proxy under ProfileRules must update fingerprint"
+        );
+
+        // `SUB-RULE` pointing into `sub-rules.UpdateRules` must traverse referenced custom proxies
+        // while ignoring unreferenced `sub-rules.UnusedRules`.
+        let other_name = custom_proxy_mihomo_name(p_other_id);
+        let yaml_with_sub_rule = format!(
+            "rules:\n  - \"SUB-RULE,(NETWORK,TCP),UpdateRules\"\n  - MATCH,DIRECT\nsub-rules:\n  UpdateRules:\n    - \"MATCH,{ref_name}\"\n  UnusedRules:\n    - \"MATCH,{other_name}\"\n"
+        );
+        let fp_subrule_v1 = compute_system_updater_runtime_route(
+            MihomoMode::Rule,
+            &SystemUpdaterRoutingMode::ProfileRules,
+            Some(sub_a_id),
+            Some(&yaml_with_sub_rule),
+            &no_custom_rules,
+            &proxies_v1,
+        );
+        let fp_subrule_cosmetic_and_unused_changed = compute_system_updater_runtime_route(
+            MihomoMode::Rule,
+            &SystemUpdaterRoutingMode::ProfileRules,
+            Some(sub_a_id),
+            Some(&yaml_with_sub_rule),
+            &no_custom_rules,
+            &proxies_renamed_and_other_changed,
+        );
+        let fp_subrule_port_changed = compute_system_updater_runtime_route(
+            MihomoMode::Rule,
+            &SystemUpdaterRoutingMode::ProfileRules,
+            Some(sub_a_id),
+            Some(&yaml_with_sub_rule),
+            &no_custom_rules,
+            &proxies_port_changed,
+        );
+        assert_eq!(
+            fp_subrule_v1, fp_subrule_cosmetic_and_unused_changed,
+            "changing custom proxy only referenced in UnusedRules sub-rule block must not change fingerprint"
+        );
+        assert_ne!(
+            fp_subrule_v1, fp_subrule_port_changed,
+            "changing port of custom proxy referenced via SUB-RULE -> sub-rules must update fingerprint"
+        );
+
+        let profile_global_r1 = compute_system_updater_runtime_route(
+            MihomoMode::Global,
+            &SystemUpdaterRoutingMode::ProfileRules,
+            Some(sub_a_id),
+            Some(yaml_a),
+            &rules_one,
+            &no_proxies,
+        );
+        assert_eq!(profile_global, profile_global_r1);
+
+        let hk_global = compute_system_updater_runtime_route(
+            MihomoMode::Global,
+            &pinned_hk,
+            Some(sub_a_id),
+            Some(yaml_a),
+            &rules_one,
+            &no_proxies,
+        );
+        assert_ne!(route_a, hk_global);
+
+        // Pinned custom proxy is unaffected by subscription switch or custom_rules, but sensitive to mode switch.
+        let custom_target =
+            SystemUpdaterRoutingMode::PinnedTarget(custom_proxy_mihomo_name(Uuid::new_v4()));
+        let custom_a = compute_system_updater_runtime_route(
+            MihomoMode::Rule,
+            &custom_target,
+            Some(sub_a_id),
+            Some(yaml_a),
+            &rules_one,
+            &no_proxies,
+        );
+        let custom_b = compute_system_updater_runtime_route(
+            MihomoMode::Rule,
+            &custom_target,
+            Some(sub_b_id),
+            Some(yaml_b),
+            &rules_two,
+            &no_proxies,
+        );
+        let custom_global = compute_system_updater_runtime_route(
+            MihomoMode::Global,
+            &custom_target,
+            Some(sub_b_id),
+            Some(yaml_b),
+            &rules_two,
+            &no_proxies,
+        );
+        assert!(matches!(
+            custom_a,
+            Some(SystemUpdaterRuntimeRoute::PinnedCustomProxy(_))
+        ));
+        assert_eq!(custom_a, custom_b);
+        assert_ne!(custom_b, custom_global);
+    }
+
+    #[tokio::test]
+    async fn set_system_updater_validates_against_active_profile_when_core_disabled() {
+        let bundled_bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("runtime")
+            .join("mihomo")
+            .join("x64")
+            .join("mihomo.exe");
+        if !bundled_bin.is_file() {
+            println!("SKIP: bundled mihomo.exe not present");
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-mihomo-disabled-updater-{}",
+            Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config.json");
+        let manager = MihomoManager::new(&config_path, Arc::new(AtomicU32::new(0)));
+
+        let staged_bin = manager.staged_custom_binary_path();
+        fs::copy(&bundled_bin, &staged_bin).unwrap();
+        let profile_id = Uuid::new_v4();
+        let profile_yaml = r#"
+proxies:
+  - name: "HK-01"
+    type: socks5
+    server: 198.51.100.10
+    port: 1080
+proxy-groups:
+  - name: "WorkGroup"
+    type: select
+    proxies:
+      - "HK-01"
+rules:
+  - MATCH,WorkGroup
+"#;
+        let profile_path = profile_file_path(&manager.home_dir, profile_id);
+        fs::create_dir_all(profile_path.parent().unwrap()).unwrap();
+        fs::write(&profile_path, profile_yaml).unwrap();
+        {
+            let mut reg = manager.profiles.write().unwrap();
+            reg.active_profile_id = Some(profile_id);
+            reg.profiles.push(MihomoProfile {
+                id: profile_id,
+                name: "WorkSub".into(),
+                source_type: ProfileSourceType::Local,
+                url: None,
+                user_agent: None,
+                update_interval_minutes: 0,
+                use_proxy_for_update: false,
+                updated_at_ms: 1,
+                subscription_info: None,
+                home_page: None,
+                last_error: None,
+            });
+        }
+        {
+            let mut cfg = manager.config.write().unwrap();
+            cfg.enabled = false;
+            cfg.active_profile_id = Some(profile_id);
+            cfg.active_profile_name = Some("WorkSub".into());
+            cfg.custom_binary_path = Some(staged_bin.to_string_lossy().into_owned());
+            cfg.custom_rules = vec!["DOMAIN-SUFFIX,example.com,WorkGroup".into()];
+        }
+
+        let reloaded = manager
+            .set_system_updater(
+                SystemUpdaterProxyConfig {
+                    enabled: true,
+                    target_override: None,
+                    fallback_proxy_id: None,
+                    bypass_microsoft_update: true,
+                },
+                None,
+                true,
+            )
+            .await
+            .expect("enabling system updater while core is disabled must validate custom_rules against active subscription");
+        assert!(!reloaded);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

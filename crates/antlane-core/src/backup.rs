@@ -10,8 +10,8 @@ use antlane_common::{
     custom_proxy_mihomo_name, parse_custom_proxy_mihomo_name, AppConfig, AppRule,
     BackupEnvelopeInfo, BackupPreview, BackupUiPrefs, BackupWarning, DnsEnhancedMode,
     DnsProxyScope, MihomoConfig, MihomoLogLevel, MihomoMode, MihomoProfile, MixedDefaultPolicy,
-    ProfileSourceType, ProxyServerConfig, RuleAction, BUILTIN_MIHOMO_PROXY_ID,
-    CUSTOM_PROXY_MIHOMO_PREFIX,
+    ProfileSourceType, ProxyServerConfig, RuleAction, SystemUpdaterProxyConfig,
+    BUILTIN_MIHOMO_PROXY_ID, CUSTOM_PROXY_MIHOMO_PREFIX, SYSTEM_UPDATER_LISTENER_NAME,
 };
 use crate::mihomo_profiles::{
     now_unix_ms, sanitize_home_page_url, sanitize_profile_name, validate_http_url,
@@ -742,9 +742,23 @@ fn scan_unknown_fields(payload: &Value) -> Vec<String> {
                 "rules",
                 "block_ipv6_on_proxy",
                 "scan_app_dir_for_kill_switch",
+                "system_updater",
             ],
             &mut out,
         );
+        if let Some(sys_upd) = app_cfg.get("system_updater") {
+            collect_unknown_object_keys(
+                sys_upd,
+                "app_config.system_updater",
+                &[
+                    "enabled",
+                    "target_override",
+                    "fallback_proxy_id",
+                    "bypass_microsoft_update",
+                ],
+                &mut out,
+            );
+        }
         if let Some(proxies) = app_cfg.get("proxies").and_then(Value::as_array) {
             for (idx, item) in proxies.iter().enumerate() {
                 collect_unknown_object_keys(
@@ -893,6 +907,8 @@ struct TolerantAppConfigShell {
     block_ipv6_on_proxy: bool,
     #[serde(default = "default_true_fn")]
     scan_app_dir_for_kill_switch: bool,
+    #[serde(default)]
+    system_updater: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -961,6 +977,17 @@ fn parse_tolerant_app_config(
         }
     }
 
+    let system_updater = match shell.system_updater {
+        None | Some(Value::Null) => SystemUpdaterProxyConfig::default(),
+        Some(val) => match serde_json::from_value::<SystemUpdaterProxyConfig>(val) {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                skipped_items.push(format!("系统应用更新通道配置 ({e})"));
+                SystemUpdaterProxyConfig::default()
+            }
+        },
+    };
+
     Ok((
         AppConfig {
             engine_enabled: shell.engine_enabled,
@@ -969,6 +996,7 @@ fn parse_tolerant_app_config(
             rules,
             block_ipv6_on_proxy: shell.block_ipv6_on_proxy,
             scan_app_dir_for_kill_switch: shell.scan_app_dir_for_kill_switch,
+            system_updater,
         },
         skipped_proxy_ids,
     ))
@@ -1253,6 +1281,9 @@ pub fn prepare_backup_import(
     let mut seen_rule_ids = HashSet::new();
     let mut validated_rules = Vec::with_capacity(app_config.rules.len());
     for mut rule in app_config.rules.drain(..) {
+        if rule.id == antlane_common::SYSTEM_UPDATER_RULE_ID {
+            bail!("备份包含系统保留的应用规则 ID：{}", rule.id);
+        }
         if !seen_rule_ids.insert(rule.id) {
             bail!("备份包含重复的应用规则 ID：{}", rule.id);
         }
@@ -1289,6 +1320,12 @@ pub fn prepare_backup_import(
                         .to_string()
                 }
                 antlane_common::MatchMode::DirectoryPrefix => rule.pattern.clone(),
+                antlane_common::MatchMode::PackageFamily => rule
+                    .pattern
+                    .rsplit_once('_')
+                    .map(|(n, _)| n)
+                    .unwrap_or(&rule.pattern)
+                    .to_string(),
             };
         }
 
@@ -1346,6 +1383,52 @@ pub fn prepare_backup_import(
         validated_rules.push(rule);
     }
     app_config.rules = validated_rules;
+
+    app_config.system_updater.target_override = app_config
+        .system_updater
+        .target_override
+        .take()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if let Some(ref target) = app_config.system_updater.target_override {
+        if !is_valid_rule_target_input(target) {
+            bail!("备份中系统应用更新通道指定的策略组或节点名称包含非法字符");
+        }
+        if target.eq_ignore_ascii_case("REJECT")
+            || target.eq_ignore_ascii_case("PASS")
+            || target.eq_ignore_ascii_case("COMPATIBLE")
+            || target.eq_ignore_ascii_case(SYSTEM_UPDATER_LISTENER_NAME)
+        {
+            bail!("备份中系统应用更新通道指定的保留目标 '{}' 无效", target);
+        }
+        if target
+            .to_ascii_lowercase()
+            .starts_with(CUSTOM_PROXY_MIHOMO_PREFIX)
+        {
+            let Some(custom_id) = parse_custom_proxy_mihomo_name(target) else {
+                bail!("备份中系统应用更新通道引用的独立代理标识格式无效");
+            };
+            if !valid_proxy_ids.contains(&custom_id) {
+                if skipped_proxy_ids.contains(&custom_id) {
+                    app_config.system_updater.target_override = None;
+                    warnings.push(BackupWarning {
+                        code: "system_updater_target_cleared".into(),
+                        message: "系统应用更新通道引用的独立代理因不兼容被跳过，已重置为自动路由".into(),
+                    });
+                } else {
+                    bail!(
+                        "备份中系统应用更新通道引用的独立代理服务器（{}）不存在",
+                        custom_id
+                    );
+                }
+            }
+        }
+    }
+    if let Some(fb_id) = app_config.system_updater.fallback_proxy_id {
+        if !valid_proxy_ids.contains(&fb_id) {
+            app_config.system_updater.fallback_proxy_id = None;
+        }
+    }
 
     // 4. Verify referential integrity from mihomo custom_rules -> imported proxies.
     let valid_custom_names: HashSet<String> = app_config
@@ -1628,6 +1711,7 @@ mod tests {
             }],
             block_ipv6_on_proxy: true,
             scan_app_dir_for_kill_switch: true,
+            system_updater: SystemUpdaterProxyConfig::default(),
         };
 
         let mut mihomo = MihomoConfig::default();
@@ -2323,5 +2407,140 @@ mod tests {
         assert_eq!(prof.items.len(), 1);
         assert!(prof.yaml_files.contains_key(&profile_id));
         assert!(!prepared.preview.skipped_items.is_empty());
+    }
+
+    #[test]
+    fn backup_round_trips_system_updater_and_package_family_rule() {
+        let (mut app, mihomo, profiles, ui) = sample_configs();
+        app.system_updater = SystemUpdaterProxyConfig {
+            enabled: true,
+            target_override: Some("ProxyGroup".into()),
+            fallback_proxy_id: None,
+            bypass_microsoft_update: true,
+        };
+        app.rules.push(AppRule {
+            id: Uuid::new_v4(),
+            name: "Claude Desktop".into(),
+            enabled: true,
+            match_mode: MatchMode::PackageFamily,
+            pattern: "Claude_pzs8sxrjxfjjc".into(),
+            include_children: true,
+            kill_switch: true,
+            action: RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+            mihomo_target: None,
+        });
+
+        let exported =
+            build_backup_json(&app, &mihomo, Some(profiles), Some(ui), false, None).unwrap();
+        let prepared = prepare_backup_import(&exported, None, 19081, &[], None).unwrap();
+        assert!(prepared.app_config.system_updater.enabled);
+        assert_eq!(
+            prepared.app_config.system_updater.target_override.as_deref(),
+            Some("ProxyGroup")
+        );
+        assert!(prepared.app_config.system_updater.bypass_microsoft_update);
+        assert_eq!(
+            prepared.app_config.rules.last().unwrap().match_mode,
+            MatchMode::PackageFamily
+        );
+        assert_eq!(
+            prepared.app_config.rules.last().unwrap().pattern,
+            "claude_pzs8sxrjxfjjc"
+        );
+        assert!(prepared.preview.unknown_fields.is_empty());
+    }
+
+    #[test]
+    fn tolerant_backup_import_skips_malformed_system_updater_without_failing() {
+        let (app, mihomo, profiles, ui) = sample_configs();
+        let exported =
+            build_backup_json(&app, &mihomo, Some(profiles), Some(ui), false, None).unwrap();
+        let mut raw: Value = serde_json::from_str(&exported).unwrap();
+        raw["payload"]["app_config"]["system_updater"] = serde_json::json!({
+            "enabled": "invalid_bool",
+        });
+        let malformed = serde_json::to_string(&raw).unwrap();
+        let prepared = prepare_backup_import(&malformed, None, 19081, &[], None).unwrap();
+        assert!(!prepared.app_config.system_updater.enabled);
+        assert!(prepared.app_config.system_updater.bypass_microsoft_update);
+        assert!(prepared
+            .preview
+            .skipped_items
+            .iter()
+            .any(|s| s.contains("系统应用更新通道配置")));
+    }
+
+    #[test]
+    fn backup_rejects_reserved_system_updater_rule_id_and_migrates_default_proxy() {
+        let (mut app, mihomo, profiles, ui) = sample_configs();
+        app.rules.push(AppRule {
+            id: antlane_common::SYSTEM_UPDATER_RULE_ID,
+            name: "ReservedIdHijack".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "curl.exe".into(),
+            include_children: false,
+            kill_switch: false,
+            action: RuleAction::Direct,
+            mihomo_target: None,
+        });
+        let exported =
+            build_backup_json(&app, &mihomo, Some(profiles.clone()), Some(ui.clone()), false, None)
+                .unwrap();
+        let err = prepare_backup_import(&exported, None, 19081, &[], None).unwrap_err();
+        assert!(err.to_string().contains("系统保留的应用规则 ID"));
+
+        let (mut app2, mut mihomo2, mut profiles2, ui2) = sample_configs();
+        mihomo2.active_profile_id = None;
+        mihomo2.active_profile_name = None;
+        profiles2.0.active_profile_id = None;
+        let second_proxy = ProxyServerConfig {
+            id: Uuid::new_v4(),
+            name: "SecondCustomProxy".into(),
+            protocol: ProxyProtocol::Socks5,
+            host: "198.51.100.77".into(),
+            port: 1080,
+            username: None,
+            password: None,
+            udp_enabled: true,
+            probe_target: None,
+        };
+        app2.proxies.push(second_proxy.clone());
+        app2.default_proxy_id = Some(second_proxy.id);
+        app2.system_updater.target_override = None;
+        let exported2 = build_backup_json(
+            &app2,
+            &mihomo2,
+            Some(profiles2.clone()),
+            Some(ui2.clone()),
+            false,
+            None,
+        )
+        .unwrap();
+        let prepared2 = prepare_backup_import(&exported2, None, 19081, &[], None).unwrap();
+        assert_eq!(prepared2.app_config.default_proxy_id, None);
+        assert_eq!(prepared2.app_config.system_updater.target_override, None);
+        assert_eq!(
+            prepared2.app_config.system_updater.fallback_proxy_id,
+            Some(second_proxy.id)
+        );
+
+        // Even when target_override is explicitly set in a backup, fallback_proxy_id is preserved.
+        app2.default_proxy_id = None;
+        app2.system_updater.target_override = Some("TemporaryGroup".into());
+        app2.system_updater.fallback_proxy_id = Some(second_proxy.id);
+        let exported3 =
+            build_backup_json(&app2, &mihomo2, Some(profiles2), Some(ui2), false, None).unwrap();
+        let prepared3 = prepare_backup_import(&exported3, None, 19081, &[], None).unwrap();
+        assert_eq!(
+            prepared3.app_config.system_updater.target_override.as_deref(),
+            Some("TemporaryGroup")
+        );
+        assert_eq!(
+            prepared3.app_config.system_updater.fallback_proxy_id,
+            Some(second_proxy.id)
+        );
     }
 }

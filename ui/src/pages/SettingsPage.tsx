@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import type { TranslationKey } from "../i18n";
 import {
+  customProxyMihomoName,
+  parseCustomProxyMihomoName,
   type BackupImportResult,
   type BackupPreview,
   type DnsEnhancedMode,
@@ -13,7 +15,9 @@ import {
   type MihomoDnsConfig,
   type MihomoLogLevel,
   type MihomoMode,
+  type MihomoProxiesSnapshot,
   type PickedBackupFile,
+  type SystemUpdaterProxyConfig,
   type ThemeMode,
   type UpdateCheckResult,
   type WindowsServiceState,
@@ -50,6 +54,7 @@ import {
   SettingGroup,
   SettingRow,
   ToggleSwitch,
+  type SelectOption,
 } from "../components/ui";
 
 const DEFAULT_MIHOMO_DNS_CONFIG: MihomoDnsConfig = {
@@ -89,6 +94,7 @@ const DEFAULT_MIHOMO_DNS_CONFIG: MihomoDnsConfig = {
 
 interface SettingsPageProps {
   status: EngineStatus | null;
+  mihomoProxiesSnap: MihomoProxiesSnapshot | null;
   serviceOffline: boolean;
   isStartingService: boolean;
   windowsServiceState: WindowsServiceState | null;
@@ -129,6 +135,7 @@ interface SettingsPageProps {
 
 export function SettingsPage({
   status,
+  mihomoProxiesSnap,
   serviceOffline,
   isStartingService,
   windowsServiceState,
@@ -169,6 +176,7 @@ export function SettingsPage({
   const mihomoPortDirtyRef = useRef(false);
   const [mihomoMixedPortInput, setMihomoMixedPortInput] = useState("7897");
   const [ipv6Pending, setIpv6Pending] = useState(false);
+  const [systemUpdaterPending, setSystemUpdaterPending] = useState(false);
   const [showWfpDetails, setShowWfpDetails] = useState(false);
 
   const [showDnsAdvanced, setShowDnsAdvanced] = useState(false);
@@ -666,6 +674,185 @@ export function SettingsPage({
             />
           }
         />
+        {(() => {
+          const curUpdater: SystemUpdaterProxyConfig = status?.config.system_updater ?? {
+            enabled: false,
+            target_override: null,
+            bypass_microsoft_update: true,
+          };
+          const saveSystemUpdater = (patch: Partial<SystemUpdaterProxyConfig>) => {
+            if (systemUpdaterPending) return;
+            onError(null);
+            setSystemUpdaterPending(true);
+            void api
+              .saveSystemUpdaterConfig({
+                ...curUpdater,
+                ...patch,
+              })
+              .then(() => onRefreshStatus(true))
+              .catch((err) => {
+                onError(String(err));
+                return onRefreshStatus(true);
+              })
+              .finally(() => setSystemUpdaterPending(false));
+          };
+
+          const proxies = status?.config.proxies ?? [];
+          const hasProfile = Boolean(status?.mihomo?.has_profile);
+          const hasNoUpstream = !hasProfile && proxies.length === 0;
+          const groups = (mihomoProxiesSnap?.groups ?? []).filter(
+            (g) => !g.hidden && g.name !== "GLOBAL",
+          );
+          const bindableNodes = (mihomoProxiesSnap?.bindable_nodes ?? []).filter(
+            (n) => !parseCustomProxyMihomoName(n),
+          );
+          const customTargetNames = proxies.map((p) => customProxyMihomoName(p.id));
+          const knownNames = new Set<string>([
+            ...customTargetNames,
+            ...groups.map((g) => g.name),
+            ...bindableNodes,
+            ...(hasProfile ? ["GLOBAL"] : []),
+          ]);
+          const savedTarget = curUpdater.target_override?.trim() ?? "";
+          const hasMissingSaved = savedTarget.length > 0 && !knownNames.has(savedTarget);
+          const backendTargetStale = status?.mihomo?.system_updater_target_stale;
+          const isTargetStale = Boolean(
+            curUpdater.enabled &&
+              savedTarget &&
+              (typeof backendTargetStale === "boolean"
+                ? backendTargetStale
+                : status?.mihomo?.running &&
+                  mihomoProxiesSnap !== null &&
+                  hasMissingSaved),
+          );
+          const updaterTargetOptions: SelectOption[] = [
+            { value: "", label: t("settings.sysUpdaterTargetAuto") },
+            ...proxies.map((p) => ({
+              value: customProxyMihomoName(p.id),
+              group: t("rules.customProxyOptGroup"),
+              label: `${p.name} (${p.protocol.toUpperCase()} ${p.host}:${p.port})`,
+            })),
+            ...groups.map((g) => ({
+              value: g.name,
+              group: t("rules.mihomoGroupOptGroup"),
+              label: `${g.name} (${g.now || g.group_type})`,
+            })),
+            ...(hasProfile
+              ? [
+                  {
+                    value: "GLOBAL",
+                    group: t("rules.mihomoGroupOptGroup"),
+                    label: "GLOBAL",
+                  },
+                ]
+              : []),
+            ...bindableNodes.map((nodeName) => ({
+              value: nodeName,
+              group: t("rules.mihomoNodeOptGroup"),
+              label: nodeName,
+            })),
+            ...(hasMissingSaved
+              ? [
+                  {
+                    value: savedTarget,
+                    label: isTargetStale
+                      ? `${savedTarget}${t("settings.sysUpdaterTargetMissingSuffix")}`
+                      : savedTarget,
+                  },
+                ]
+              : []),
+          ];
+
+          return (
+            <>
+              <SettingRow
+                icon={<DownloadIcon />}
+                iconTone={curUpdater.enabled ? "accent" : "neutral"}
+                title={t("settings.sysUpdaterTitle")}
+                description={
+                  <>
+                    <div>{t("settings.sysUpdaterDesc")}</div>
+                    {curUpdater.enabled && status?.mihomo && !status.mihomo.config.enabled && (
+                      <div className="setting-hint-warn">
+                        {t("settings.sysUpdaterMihomoDisabledHint")}
+                      </div>
+                    )}
+                    {isTargetStale && (
+                      <div className="setting-hint-warn">
+                        {t("settings.sysUpdaterTargetStaleHint")}
+                      </div>
+                    )}
+                    {curUpdater.enabled && hasNoUpstream && (
+                      <div className="setting-hint-warn">
+                        {t("settings.sysUpdaterNoUpstreamHint")}
+                      </div>
+                    )}
+                    {curUpdater.enabled &&
+                      (status?.mihomo?.config?.dns?.scope ?? "off") !== "system_transparent" && (
+                        <div className="setting-hint-muted">
+                          {t("settings.sysUpdaterDnsHint")}
+                        </div>
+                      )}
+                  </>
+                }
+                control={
+                  <ToggleSwitch
+                    checked={curUpdater.enabled}
+                    disabled={serviceOffline || !status || systemUpdaterPending}
+                    onChange={(next) => saveSystemUpdater({ enabled: next })}
+                    ariaLabel={t("settings.sysUpdaterAria")}
+                  />
+                }
+              />
+              {curUpdater.enabled && (
+                <>
+                  <SettingRow
+                    icon={<GlobeIcon />}
+                    iconTone="info"
+                    title={t("settings.sysUpdaterTargetTitle")}
+                    description={t("settings.sysUpdaterTargetDesc")}
+                    control={
+                      <CustomSelect
+                        value={savedTarget}
+                        disabled={serviceOffline || !status || systemUpdaterPending}
+                        onChange={(next) =>
+                          saveSystemUpdater({ target_override: next || null })
+                        }
+                        options={updaterTargetOptions}
+                      />
+                    }
+                  />
+                  <SettingRow
+                    icon={<ShieldIcon />}
+                    iconTone={curUpdater.bypass_microsoft_update ? "accent" : "neutral"}
+                    title={t("settings.sysUpdaterBypassTitle")}
+                    description={
+                      <>
+                        <div>{t("settings.sysUpdaterBypassDesc")}</div>
+                        {curUpdater.bypass_microsoft_update &&
+                          status?.mihomo?.config?.mode === "global" && (
+                            <div className="setting-hint-muted">
+                              {t("settings.sysUpdaterGlobalBypassHint")}
+                            </div>
+                          )}
+                      </>
+                    }
+                    control={
+                      <ToggleSwitch
+                        checked={curUpdater.bypass_microsoft_update}
+                        disabled={serviceOffline || !status || systemUpdaterPending}
+                        onChange={(next) =>
+                          saveSystemUpdater({ bypass_microsoft_update: next })
+                        }
+                        ariaLabel={t("settings.sysUpdaterBypassAria")}
+                      />
+                    }
+                  />
+                </>
+              )}
+            </>
+          );
+        })()}
         <SettingRow
           icon={<MonitorIcon />}
           iconTone={autostartEnabled ? "accent" : "neutral"}

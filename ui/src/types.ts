@@ -149,6 +149,7 @@ export interface MihomoStatus {
   mixed_port?: number | null;
   last_error?: string | null;
   stale_rule_bindings?: string[];
+  system_updater_target_stale?: boolean;
   telemetry?: MihomoTelemetry;
   config: MihomoConfig;
 }
@@ -165,7 +166,17 @@ export interface ProxyServerConfig {
   probe_target?: string | null;
 }
 
-export type MatchMode = "executable_path" | "directory_prefix" | "process_name";
+export type MatchMode =
+  | "executable_path"
+  | "directory_prefix"
+  | "process_name"
+  | "package_family";
+
+export interface SystemUpdaterProxyConfig {
+  enabled: boolean;
+  target_override?: string | null;
+  bypass_microsoft_update: boolean;
+}
 
 export type RuleAction =
   | { type: "proxy"; proxy_id: string }
@@ -191,6 +202,7 @@ export interface AppConfig {
   rules: AppRule[];
   block_ipv6_on_proxy: boolean;
   scan_app_dir_for_kill_switch: boolean;
+  system_updater?: SystemUpdaterProxyConfig;
 }
 
 export interface ProxyHealthStatus {
@@ -230,6 +242,7 @@ export interface RunningProcessInfo {
   name: string;
   exe_path: string;
   instance_count: number;
+  package_family_name?: string | null;
 }
 
 export interface EngineStatus {

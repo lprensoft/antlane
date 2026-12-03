@@ -4,23 +4,26 @@ use crate::interceptor::{
 };
 use crate::mihomo::{
     is_loopback_host_str, is_valid_rule_target_input, MihomoManager, RuleTargetBinding,
+    SystemUpdaterRuntimeRoute,
 };
 use crate::mihomo_profiles::now_unix_ms;
 use crate::nat_table::NatTable;
 use crate::process_tree::ProcessTreeTracker;
 use crate::proxy_client::probe_proxy;
+use crate::service_resolver::ServicePidResolver;
 use crate::wfp::{write_wfp_audit_manifest, WfpManager};
 use crate::windivert_ffi::WinDivertApi;
 use antlane_common::{
-    custom_proxy_mihomo_name, parse_custom_proxy_mihomo_name, AppConfig, AppRule,
-    BackupEnvelopeInfo, BackupImportResult, BackupPreview, BackupUiPrefs, BackupWarning,
-    ConnectionEvent, DiagnosticsSnapshot, DnsProxyScope, EngineStatus, GeoAssetInfo, MatchMode,
-    MihomoConfig, MihomoDnsConfig, MihomoMode, MihomoProfile, MihomoProxiesSnapshot, MihomoRuleItem,
-    ProxyHealthStatus, ProxyProtocol, ProxyServerConfig, RuleAction, RunningProcessInfo,
-    WfpFilterRecord, BUILTIN_MIHOMO_PROXY_ID, CUSTOM_PROXY_MIHOMO_PREFIX,
+    custom_proxy_mihomo_name, is_valid_package_family_name, parse_custom_proxy_mihomo_name,
+    AppConfig, AppRule, BackupEnvelopeInfo, BackupImportResult, BackupPreview, BackupUiPrefs,
+    BackupWarning, ConnectionEvent, DiagnosticsSnapshot, DnsProxyScope, EngineStatus, GeoAssetInfo,
+    MatchMode, MihomoConfig, MihomoDnsConfig, MihomoMode, MihomoProfile, MihomoProxiesSnapshot,
+    MihomoRuleItem, ProxyHealthStatus, ProxyProtocol, ProxyServerConfig, RuleAction,
+    RunningProcessInfo, SystemUpdaterProxyConfig, WfpFilterRecord, BUILTIN_MIHOMO_PROXY_ID,
+    CUSTOM_PROXY_MIHOMO_PREFIX, SYSTEM_UPDATER_RULE_ID,
 };
 use anyhow::{anyhow, Result};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
@@ -164,12 +167,15 @@ impl AntlaneEngine {
         let mihomo = MihomoManager::new(&config_path, Arc::clone(&mihomo_pid));
 
         if !config_load_failed {
+            let sanitized_rule_ids = sanitize_reserved_rule_ids(&mut config);
             let (migrated_count, enabled_migrated) =
                 migrate_legacy_external_proxy_rules(&mut config);
-            if migrated_count > 0 {
-                info!(
-                    "Migrated {migrated_count} legacy external-proxy config items ({enabled_migrated} enabled rules) to built-in mihomo"
-                );
+            if sanitized_rule_ids > 0 || migrated_count > 0 {
+                if migrated_count > 0 {
+                    info!(
+                        "Migrated {migrated_count} legacy external-proxy config items ({enabled_migrated} enabled rules) to built-in mihomo"
+                    );
+                }
                 if let Err(e) = save_config(&config_path, &config) {
                     warn!("Failed persisting migrated config {}: {}", config_path.display(), e);
                 }
@@ -185,6 +191,7 @@ impl AntlaneEngine {
 
         let process_tree = Arc::new(ProcessTreeTracker::new());
         process_tree.update_rules(&config.rules);
+        let service_resolver = Arc::new(ServicePidResolver::new());
 
         let events = Arc::new(RingEventSink::new(1000));
         let event_sink: Arc<dyn EventSink> = events.clone();
@@ -196,6 +203,7 @@ impl AntlaneEngine {
             config: RwLock::new(config.clone()),
             health: RwLock::new(initial_health),
             process_tree,
+            service_resolver,
             nat_table: Arc::new(NatTable::new()),
             socket_pids: dashmap::DashMap::new(),
             tcp_bypass: dashmap::DashMap::new(),
@@ -210,6 +218,8 @@ impl AntlaneEngine {
             mihomo_pid,
             mihomo_proxy: RwLock::new(None),
             mihomo_target_ports: RwLock::new(HashMap::new()),
+            mihomo_system_updater_port: RwLock::new(None),
+            mihomo_system_updater_route: RwLock::new(None),
             ipv6_log_last: dashmap::DashMap::new(),
             dns_state: RwLock::new(RuntimeDnsState::default()),
             dns_inflight: dashmap::DashMap::new(),
@@ -313,12 +323,16 @@ impl AntlaneEngine {
 
         mihomo.set_initial_custom_proxies(config.proxies.clone());
         mihomo.set_initial_rule_bindings(extract_mihomo_rule_bindings(&config.rules));
+        mihomo.set_initial_system_updater(config.system_updater.clone(), config.default_proxy_id);
         if mihomo.config().enabled {
             if let Err(e) = mihomo.start(config.block_ipv6_on_proxy).await {
                 warn!("Failed starting built-in mihomo sidecar: {}", e);
             }
             *state.mihomo_proxy.write().unwrap() = mihomo.runtime_proxy();
             *state.mihomo_target_ports.write().unwrap() = mihomo.runtime_target_ports();
+            *state.mihomo_system_updater_port.write().unwrap() = mihomo.runtime_system_updater_port();
+            *state.mihomo_system_updater_route.write().unwrap() =
+                mihomo.runtime_system_updater_route();
         }
         if mihomo.config().enabled || config_references_builtin_mihomo(&config) {
             let mihomo_health = mihomo.probe_health().await;
@@ -392,10 +406,19 @@ impl AntlaneEngine {
         let eng1 = Arc::clone(self);
         tasks.push(tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(1));
+            let mut last_roots_epoch =
+                crate::process_tree::refresh_registered_windowsapps_roots_if_expired();
             loop {
                 ticker.tick().await;
+                let cur_roots_epoch =
+                    crate::process_tree::refresh_registered_windowsapps_roots_if_expired();
                 eng1.state.process_tree.refresh_snapshot();
                 eng1.state.process_tree.attach_matching_running_roots();
+                if cur_roots_epoch != last_roots_epoch {
+                    last_roots_epoch = cur_roots_epoch;
+                    eng1.state.clear_caches();
+                }
+                eng1.state.service_resolver.refresh_snapshot();
                 eng1.state.nat_table.prune_expired(Duration::from_secs(60));
                 let now = std::time::Instant::now();
                 eng1.state
@@ -420,9 +443,60 @@ impl AntlaneEngine {
         let eng2 = Arc::clone(self);
         tasks.push(tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(5));
+            let mut pkg_check_ticks: u32 = 0;
+            let init_rules =
+                collect_protected_package_family_rules(&eng2.state.config.read().unwrap());
+            let mut last_pkg_exes: Option<Vec<(Uuid, Vec<String>)>> = if init_rules.is_empty() {
+                Some(Vec::new())
+            } else {
+                // Leave baseline unset until the first successful WFP sync verification after startup.
+                None
+            };
             loop {
                 ticker.tick().await;
                 eng2.check_all_proxies_and_sync_wfp().await;
+                pkg_check_ticks = pkg_check_ticks.wrapping_add(1);
+                if pkg_check_ticks % 6 == 0 {
+                    let pkg_rules = collect_protected_package_family_rules(
+                        &eng2.state.config.read().unwrap(),
+                    );
+                    let cur_pkg_exes = if pkg_rules.is_empty() {
+                        Vec::new()
+                    } else {
+                        let extra_protected_exe =
+                            eng2.mihomo.active_binary_path().filter(|p| p.is_file());
+                        match tokio::task::spawn_blocking(move || {
+                            resolve_protected_package_family_exes(pkg_rules, extra_protected_exe)
+                        })
+                        .await
+                        {
+                            Ok(exes) => exes,
+                            Err(e) => {
+                                warn!("Failed snapshotting MSIX PackageFamily executables: {}", e);
+                                continue;
+                            }
+                        }
+                    };
+                    let has_wfp_err = eng2.wfp_error.read().unwrap().is_some();
+                    let needs_resync = last_pkg_exes.as_ref() != Some(&cur_pkg_exes)
+                        || (!cur_pkg_exes.is_empty() && has_wfp_err);
+                    if needs_resync {
+                        if last_pkg_exes.is_some() || has_wfp_err {
+                            info!("Detected MSIX PackageFamily executable set change or prior WFP error; resyncing WFP rules");
+                        }
+                        match eng2.sync_wfp_state().await {
+                            Ok(()) => {
+                                last_pkg_exes = Some(cur_pkg_exes);
+                            }
+                            Err(e) => {
+                                warn!(
+                                    "Failed resyncing WFP after MSIX package change (will retry): {}",
+                                    e
+                                );
+                            }
+                        }
+                    }
+                }
             }
         }));
 
@@ -504,8 +578,13 @@ impl AntlaneEngine {
     }
 
     async fn sync_mihomo_runtime_to_state(&self) {
-        *self.state.mihomo_proxy.write().unwrap() = self.mihomo.runtime_proxy();
-        *self.state.mihomo_target_ports.write().unwrap() = self.mihomo.runtime_target_ports();
+        apply_mihomo_runtime_snapshot_to_state(
+            &self.state,
+            self.mihomo.runtime_proxy(),
+            self.mihomo.runtime_target_ports(),
+            self.mihomo.runtime_system_updater_port(),
+            self.mihomo.runtime_system_updater_route(),
+        );
         self.sync_dns_state();
 
         let mihomo_exe = self.mihomo.active_binary_path().filter(|p| p.is_file());
@@ -888,6 +967,89 @@ impl AntlaneEngine {
         Ok(())
     }
 
+    pub async fn save_system_updater_config(&self, mut next: SystemUpdaterProxyConfig) -> Result<()> {
+        self.ensure_config_writable()?;
+        let _rule_guard = self.rule_mutation_lock.lock().await;
+        next.target_override = next
+            .target_override
+            .take()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let (prev_updater, default_proxy_id, block_ipv6) = {
+            let cfg = self.state.config.read().unwrap();
+            if let Some(ref target) = next.target_override {
+                if !is_valid_rule_target_input(target) {
+                    return Err(anyhow!("系统应用更新通道指定的策略组或节点名称包含非法字符"));
+                }
+                if target.eq_ignore_ascii_case("REJECT")
+                    || target.eq_ignore_ascii_case("PASS")
+                    || target.eq_ignore_ascii_case("COMPATIBLE")
+                    || target.eq_ignore_ascii_case(antlane_common::SYSTEM_UPDATER_LISTENER_NAME)
+                {
+                    return Err(anyhow!(
+                        "系统应用更新通道不能指定保留目标 '{}'",
+                        target
+                    ));
+                }
+                if target
+                    .to_ascii_lowercase()
+                    .starts_with(CUSTOM_PROXY_MIHOMO_PREFIX)
+                {
+                    let Some(custom_id) = parse_custom_proxy_mihomo_name(target) else {
+                        return Err(anyhow!("系统应用更新通道指定的独立代理标识无效"));
+                    };
+                    if !cfg.proxies.iter().any(|p| p.id == custom_id) {
+                        return Err(anyhow!("系统应用更新通道指定的独立代理服务器不存在，请先添加并保存"));
+                    }
+                }
+            }
+            next.fallback_proxy_id = next
+                .fallback_proxy_id
+                .or(cfg.system_updater.fallback_proxy_id)
+                .filter(|fb_id| cfg.proxies.iter().any(|p| p.id == *fb_id));
+            (
+                cfg.system_updater.clone(),
+                cfg.default_proxy_id,
+                cfg.block_ipv6_on_proxy,
+            )
+        };
+
+        let reloaded = self
+            .mihomo
+            .set_system_updater(next.clone(), default_proxy_id, block_ipv6)
+            .await?;
+
+        let save_res = {
+            let mut cfg = self.state.config.write().unwrap();
+            cfg.system_updater = next;
+            if let Err(e) = save_config(&self.config_path, &cfg) {
+                cfg.system_updater = prev_updater.clone();
+                Err(e)
+            } else {
+                Ok(())
+            }
+        };
+        if let Err(e) = save_res {
+            let rb_reloaded = self
+                .mihomo
+                .set_system_updater(prev_updater, default_proxy_id, block_ipv6)
+                .await
+                .unwrap_or(false);
+            if reloaded || rb_reloaded {
+                self.sync_mihomo_runtime_to_state().await;
+            }
+            return Err(e);
+        }
+
+        self.state.clear_caches();
+        if reloaded {
+            self.sync_mihomo_runtime_to_state().await;
+        }
+        self.check_all_proxies_and_sync_wfp().await;
+        Ok(())
+    }
+
     fn validate_custom_proxy_loopback_conflict(
         &self,
         host: &str,
@@ -972,7 +1134,15 @@ impl AntlaneEngine {
         self.ensure_config_writable()?;
         let _rule_guard = self.rule_mutation_lock.lock().await;
         let target_name = custom_proxy_mihomo_name(proxy_id);
-        let (prev_proxies, next_proxies, prev_default, next_default, block_ipv6) = {
+        let (
+            prev_proxies,
+            next_proxies,
+            prev_default,
+            next_default,
+            prev_updater,
+            next_updater,
+            block_ipv6,
+        ) = {
             let cfg = self.state.config.read().unwrap();
             if let Some(rule) = cfg.rules.iter().find(|r| {
                 r.mihomo_target.as_deref() == Some(target_name.as_str())
@@ -993,6 +1163,17 @@ impl AntlaneEngine {
                     custom_rule
                 ));
             }
+            if cfg
+                .system_updater
+                .target_override
+                .as_deref()
+                .and_then(parse_custom_proxy_mihomo_name)
+                == Some(proxy_id)
+            {
+                return Err(anyhow!(
+                    "无法删除该代理：「系统应用更新通道」正在引用它，请先在「设置」中更改出站目标"
+                ));
+            }
             let prev = cfg.proxies.clone();
             let mut next = prev.clone();
             next.retain(|p| p.id != proxy_id);
@@ -1002,27 +1183,61 @@ impl AntlaneEngine {
             } else {
                 prev_def
             };
-            (prev, next, prev_def, next_def, cfg.block_ipv6_on_proxy)
+            let prev_upd = cfg.system_updater.clone();
+            let mut next_upd = prev_upd.clone();
+            if next_upd.fallback_proxy_id == Some(proxy_id) {
+                next_upd.fallback_proxy_id = None;
+            }
+            (
+                prev,
+                next,
+                prev_def,
+                next_def,
+                prev_upd,
+                next_upd,
+                cfg.block_ipv6_on_proxy,
+            )
         };
 
-        let reloaded = self
+        let updater_changed = next_default != prev_default || next_updater != prev_updater;
+        if updater_changed {
+            self.mihomo
+                .set_initial_system_updater(next_updater.clone(), next_default);
+        }
+        let reloaded = match self
             .mihomo
             .set_custom_proxies(next_proxies.clone(), block_ipv6)
-            .await?;
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                if updater_changed {
+                    self.mihomo
+                        .set_initial_system_updater(prev_updater, prev_default);
+                }
+                return Err(e);
+            }
+        };
 
         let save_res = {
             let mut cfg = self.state.config.write().unwrap();
             cfg.proxies = next_proxies;
             cfg.default_proxy_id = next_default;
+            cfg.system_updater = next_updater;
             if let Err(e) = save_config(&self.config_path, &cfg) {
                 cfg.proxies = prev_proxies.clone();
                 cfg.default_proxy_id = prev_default;
+                cfg.system_updater = prev_updater.clone();
                 Err(e)
             } else {
                 Ok(())
             }
         };
         if let Err(e) = save_res {
+            if updater_changed {
+                self.mihomo
+                    .set_initial_system_updater(prev_updater, prev_default);
+            }
             let rb_reloaded = self
                 .mihomo
                 .set_custom_proxies(prev_proxies, block_ipv6)
@@ -1061,6 +1276,9 @@ impl AntlaneEngine {
 
     pub async fn save_rule(&self, mut rule: AppRule) -> Result<()> {
         self.ensure_config_writable()?;
+        if rule.id == SYSTEM_UPDATER_RULE_ID {
+            return Err(anyhow!("规则 ID 为系统保留标识，不能用于普通应用规则"));
+        }
         let _rule_guard = self.rule_mutation_lock.lock().await;
         rule.pattern = AppConfig::normalize_pattern(rule.match_mode, &rule.pattern);
         if rule.pattern.is_empty() {
@@ -1076,6 +1294,12 @@ impl AntlaneEngine {
                     .unwrap_or(&rule.pattern)
                     .to_string(),
                 MatchMode::DirectoryPrefix => rule.pattern.clone(),
+                MatchMode::PackageFamily => rule
+                    .pattern
+                    .rsplit_once('_')
+                    .map(|(n, _)| n)
+                    .unwrap_or(&rule.pattern)
+                    .to_string(),
             };
         }
 
@@ -1513,13 +1737,16 @@ impl AntlaneEngine {
     pub async fn set_mihomo_mode(&self, mode: MihomoMode) -> Result<()> {
         let prev_cfg = self.mihomo.config();
         let dns_active = prev_cfg.enabled && prev_cfg.dns.scope != DnsProxyScope::Off;
+        let system_updater_active = self.state.config.read().unwrap().system_updater.enabled;
         let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
         let res = self.mihomo.set_mode(mode, block_ipv6).await;
         self.sync_mihomo_runtime_to_state().await;
-        if res.is_ok() && dns_active && prev_cfg.mode != mode {
+        if res.is_ok() && prev_cfg.mode != mode && (dns_active || system_updater_active) {
             self.state.clear_caches();
-            if let Err(e) = flush_windows_dns_cache() {
-                warn!("Auto DNS cache flush failed after mihomo mode switch: {}", e);
+            if dns_active {
+                if let Err(e) = flush_windows_dns_cache() {
+                    warn!("Auto DNS cache flush failed after mihomo mode switch: {}", e);
+                }
             }
         }
         res
@@ -1776,6 +2003,8 @@ impl AntlaneEngine {
                 profiles_arg,
                 prepared.app_config.proxies.clone(),
                 new_bindings,
+                prepared.app_config.system_updater.clone(),
+                prepared.app_config.default_proxy_id,
                 prepared.app_config.block_ipv6_on_proxy,
                 prev_app_config.block_ipv6_on_proxy,
             )
@@ -2044,14 +2273,88 @@ where
     warnings
 }
 
+fn apply_mihomo_runtime_snapshot_to_state(
+    state: &SharedInterceptorState,
+    next_proxy: Option<ProxyServerConfig>,
+    next_target_ports: HashMap<String, u16>,
+    next_updater_port: Option<u16>,
+    next_updater_route: Option<SystemUpdaterRuntimeRoute>,
+) -> bool {
+    let proxy_changed = {
+        let mut guard = state.mihomo_proxy.write().unwrap();
+        let changed = *guard != next_proxy;
+        *guard = next_proxy;
+        changed
+    };
+    let target_ports_changed = {
+        let mut guard = state.mihomo_target_ports.write().unwrap();
+        let changed = *guard != next_target_ports;
+        *guard = next_target_ports;
+        changed
+    };
+    let updater_port_changed = {
+        let mut guard = state.mihomo_system_updater_port.write().unwrap();
+        let changed = *guard != next_updater_port;
+        *guard = next_updater_port;
+        changed
+    };
+    let updater_route_changed = {
+        let mut guard = state.mihomo_system_updater_route.write().unwrap();
+        let changed = *guard != next_updater_route;
+        *guard = next_updater_route;
+        changed
+    };
+
+    let changed = proxy_changed
+        || target_ports_changed
+        || updater_port_changed
+        || updater_route_changed;
+    if changed {
+        state.clear_caches();
+    }
+    changed
+}
+
+fn collect_protected_package_family_rules(cfg: &AppConfig) -> Vec<(Uuid, String)> {
+    let mut out: Vec<(Uuid, String)> = cfg
+        .rules
+        .iter()
+        .filter(|rule| {
+            rule.enabled
+                && rule.match_mode == MatchMode::PackageFamily
+                && (rule.kill_switch || matches!(rule.action, RuleAction::Block))
+        })
+        .map(|rule| (rule.id, rule.pattern.clone()))
+        .collect();
+    out.sort_by_key(|(id, _)| *id);
+    out
+}
+
+fn resolve_protected_package_family_exes(
+    rules: Vec<(Uuid, String)>,
+    extra_protected_exe: Option<PathBuf>,
+) -> Vec<(Uuid, Vec<String>)> {
+    let mut out = Vec::with_capacity(rules.len());
+    for (id, pattern) in rules {
+        let exes = crate::wfp::snapshot_package_family_executables(
+            &pattern,
+            extra_protected_exe.as_deref(),
+        );
+        out.push((id, exes));
+    }
+    out.sort_by_key(|(id, _)| *id);
+    out
+}
+
 fn config_references_builtin_mihomo(cfg: &AppConfig) -> bool {
-    cfg.rules.iter().any(|r| {
-        r.enabled
-            && matches!(
-                r.action,
-                RuleAction::Proxy { proxy_id } if proxy_id == BUILTIN_MIHOMO_PROXY_ID
-            )
-    })
+    cfg.system_updater.enabled
+        || cfg.rules.iter().any(|r| {
+            r.enabled
+                && matches!(
+                    r.action,
+                    RuleAction::Proxy { proxy_id } if proxy_id == BUILTIN_MIHOMO_PROXY_ID
+                )
+        })
 }
 
 fn config_needs_wfp(cfg: &AppConfig, extra_protected_exe: Option<&Path>) -> bool {
@@ -2083,9 +2386,11 @@ pub(crate) fn validate_rule_target(
     let matches_custom_mihomo = extra_protected_exe
         .map(|p| crate::wfp::normalize_win_path(p) == crate::wfp::normalize_win_path(target_path))
         .unwrap_or(false);
-    if PROTECTED_PROCS.contains(&file_name)
-        || matches_custom_mihomo
-        || (!matches!(mode, MatchMode::ProcessName) && crate::wfp::is_protected_executable(target_path))
+    if !matches!(mode, MatchMode::PackageFamily)
+        && (PROTECTED_PROCS.contains(&file_name)
+            || matches_custom_mihomo
+            || (matches!(mode, MatchMode::ExecutablePath | MatchMode::DirectoryPrefix)
+                && crate::wfp::is_protected_executable(target_path)))
     {
         return Err(anyhow!(
             "为防止系统或代理自身断网死锁，禁止对关键进程 '{}' 添加规则",
@@ -2114,6 +2419,14 @@ pub(crate) fn validate_rule_target(
             }
         }
         MatchMode::ProcessName => {}
+        MatchMode::PackageFamily => {
+            if !is_valid_package_family_name(norm_pattern) {
+                return Err(anyhow!(
+                    "MSIX 应用包名 '{}' 格式无效，应形如 Name_PublisherId（如 claude_pzs8sxrjxfjjc）",
+                    norm_pattern
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -2280,6 +2593,31 @@ pub(crate) fn normalize_and_validate_custom_proxy(
     Ok(proxy)
 }
 
+pub(crate) fn sanitize_reserved_rule_ids(cfg: &mut AppConfig) -> usize {
+    let mut used_ids: HashSet<Uuid> = cfg
+        .rules
+        .iter()
+        .map(|r| r.id)
+        .filter(|id| *id != SYSTEM_UPDATER_RULE_ID)
+        .collect();
+    let mut sanitized = 0usize;
+    for rule in &mut cfg.rules {
+        if rule.id == SYSTEM_UPDATER_RULE_ID {
+            let mut replacement = Uuid::new_v4();
+            while replacement == SYSTEM_UPDATER_RULE_ID || !used_ids.insert(replacement) {
+                replacement = Uuid::new_v4();
+            }
+            warn!(
+                "Rule '{}' used reserved SYSTEM_UPDATER_RULE_ID; reassigning to {}",
+                rule.name, replacement
+            );
+            rule.id = replacement;
+            sanitized += 1;
+        }
+    }
+    sanitized
+}
+
 pub(crate) fn migrate_legacy_external_proxy_rules(cfg: &mut AppConfig) -> (usize, usize) {
     let mut total_changes = 0usize;
     let mut enabled_migrated = 0usize;
@@ -2297,7 +2635,12 @@ pub(crate) fn migrate_legacy_external_proxy_rules(cfg: &mut AppConfig) -> (usize
             }
         }
     }
-    if cfg.default_proxy_id.take().is_some() {
+    if let Some(def_id) = cfg.default_proxy_id.take() {
+        if cfg.system_updater.fallback_proxy_id.is_none()
+            && cfg.proxies.iter().any(|p| p.id == def_id)
+        {
+            cfg.system_updater.fallback_proxy_id = Some(def_id);
+        }
         total_changes += 1;
     }
     (total_changes, enabled_migrated)
@@ -2705,6 +3048,7 @@ mod tests {
             config: RwLock::new(cfg),
             health: RwLock::new(initial_health),
             process_tree,
+            service_resolver: Arc::new(ServicePidResolver::new()),
             nat_table: Arc::new(NatTable::new()),
             socket_pids: dashmap::DashMap::new(),
             tcp_bypass: dashmap::DashMap::new(),
@@ -2719,6 +3063,8 @@ mod tests {
             mihomo_pid,
             mihomo_proxy: RwLock::new(None),
             mihomo_target_ports: RwLock::new(HashMap::new()),
+            mihomo_system_updater_port: RwLock::new(None),
+            mihomo_system_updater_route: RwLock::new(None),
             ipv6_log_last: dashmap::DashMap::new(),
             dns_state: RwLock::new(RuntimeDnsState::default()),
             dns_inflight: dashmap::DashMap::new(),
@@ -3285,6 +3631,8 @@ mod tests {
         assert_eq!(total, 3);
         assert_eq!(enabled_migrated, 1);
         assert_eq!(cfg.default_proxy_id, None);
+        assert_eq!(cfg.system_updater.target_override, None);
+        assert_eq!(cfg.system_updater.fallback_proxy_id, None);
         assert_eq!(
             cfg.rules[0].action,
             RuleAction::Proxy {
@@ -3407,6 +3755,7 @@ mod tests {
             config: RwLock::new(initial_cfg),
             health: RwLock::new(HashMap::new()),
             process_tree,
+            service_resolver: Arc::new(ServicePidResolver::new()),
             nat_table: Arc::new(NatTable::new()),
             socket_pids: dashmap::DashMap::new(),
             tcp_bypass: dashmap::DashMap::new(),
@@ -3421,6 +3770,8 @@ mod tests {
             mihomo_pid: Arc::new(AtomicU32::new(0)),
             mihomo_proxy: RwLock::new(None),
             mihomo_target_ports: RwLock::new(HashMap::new()),
+            mihomo_system_updater_port: RwLock::new(None),
+            mihomo_system_updater_route: RwLock::new(None),
             ipv6_log_last: dashmap::DashMap::new(),
             dns_state: RwLock::new(RuntimeDnsState::default()),
             dns_inflight: dashmap::DashMap::new(),
@@ -3457,9 +3808,12 @@ mod tests {
             parent_pid: 4,
             exe_path: "c:\\tools\\antlane-backup-test-proc.exe".into(),
             exe_name: "antlane-backup-test-proc.exe".into(),
+            package_family_name: None,
+            kernel_package_family: false,
             matched_rule_id: None,
             root_process_name: None,
             evaluated_epoch: 0,
+            evaluated_roots_epoch: 0,
             last_seen: std::time::Instant::now(),
             exited: false,
         };
@@ -3705,5 +4059,168 @@ mod tests {
             ),
             (false, false)
         );
+    }
+
+    #[test]
+    fn migrate_legacy_preserves_default_custom_proxy_for_system_updater_when_no_subscription() {
+        let p1_id = Uuid::new_v4();
+        let p2_id = Uuid::new_v4();
+        let proxies = vec![
+            ProxyServerConfig {
+                id: p1_id,
+                name: "First".into(),
+                protocol: ProxyProtocol::Socks5,
+                host: "198.51.100.1".into(),
+                port: 1080,
+                username: None,
+                password: None,
+                udp_enabled: true,
+                probe_target: None,
+            },
+            ProxyServerConfig {
+                id: p2_id,
+                name: "SecondDefault".into(),
+                protocol: ProxyProtocol::Http,
+                host: "198.51.100.2".into(),
+                port: 8080,
+                username: None,
+                password: None,
+                udp_enabled: false,
+                probe_target: None,
+            },
+        ];
+
+        let mut cfg = AppConfig {
+            default_proxy_id: Some(p2_id),
+            proxies: proxies.clone(),
+            ..AppConfig::default()
+        };
+        let (changes, _) = migrate_legacy_external_proxy_rules(&mut cfg);
+        assert_eq!(changes, 1);
+        assert_eq!(cfg.default_proxy_id, None);
+        assert_eq!(cfg.system_updater.target_override, None);
+        assert_eq!(cfg.system_updater.fallback_proxy_id, Some(p2_id));
+    }
+
+    #[test]
+    fn sanitize_reserved_rule_ids_reassigns_system_updater_id_and_keeps_others() {
+        let normal_id = Uuid::new_v4();
+        let mut cfg = AppConfig {
+            rules: vec![
+                AppRule {
+                    id: SYSTEM_UPDATER_RULE_ID,
+                    name: "Hijack".into(),
+                    enabled: true,
+                    match_mode: MatchMode::ProcessName,
+                    pattern: "curl.exe".into(),
+                    include_children: false,
+                    kill_switch: false,
+                    action: RuleAction::Direct,
+                    mihomo_target: None,
+                },
+                AppRule {
+                    id: normal_id,
+                    name: "Normal".into(),
+                    enabled: true,
+                    match_mode: MatchMode::ProcessName,
+                    pattern: "git.exe".into(),
+                    include_children: true,
+                    kill_switch: true,
+                    action: RuleAction::Block,
+                    mihomo_target: None,
+                },
+            ],
+            ..AppConfig::default()
+        };
+
+        let sanitized = sanitize_reserved_rule_ids(&mut cfg);
+        assert_eq!(sanitized, 1);
+        assert_ne!(cfg.rules[0].id, SYSTEM_UPDATER_RULE_ID);
+        assert_ne!(cfg.rules[0].id, normal_id);
+        assert_eq!(cfg.rules[1].id, normal_id);
+        assert_eq!(sanitize_reserved_rule_ids(&mut cfg), 0);
+    }
+
+    #[test]
+    fn apply_mihomo_runtime_snapshot_notifies_policy_tx_on_subscription_switch_with_same_ports() {
+        let state = make_test_shared_state(AppConfig::default());
+        let rx = state.policy_tx.subscribe();
+        let p0 = *rx.borrow();
+
+        let proxy = Some(ProxyServerConfig {
+            id: BUILTIN_MIHOMO_PROXY_ID,
+            name: "BuiltIn".into(),
+            protocol: ProxyProtocol::Socks5,
+            host: "127.0.0.1".into(),
+            port: 19080,
+            username: None,
+            password: None,
+            udp_enabled: true,
+            probe_target: None,
+        });
+        let ports = HashMap::from([("GroupA".to_string(), 31001)]);
+
+        // Initial apply changes proxy/ports -> notifies policy_tx.
+        assert!(apply_mihomo_runtime_snapshot_to_state(
+            &state,
+            proxy.clone(),
+            ports.clone(),
+            Some(31020),
+            None,
+        ));
+        let p1 = *rx.borrow();
+        assert_ne!(p1, p0);
+
+        // Identical snapshot -> does not spuriously bump policy_tx.
+        assert!(!apply_mihomo_runtime_snapshot_to_state(
+            &state,
+            proxy.clone(),
+            ports.clone(),
+            Some(31020),
+            None,
+        ));
+        assert_eq!(*rx.borrow(), p1);
+
+        // Activating subscription A changes runtime route None -> ProfileRules(A) with identical ports -> notifies policy_tx.
+        assert!(apply_mihomo_runtime_snapshot_to_state(
+            &state,
+            proxy.clone(),
+            ports.clone(),
+            Some(31020),
+            Some(SystemUpdaterRuntimeRoute::ProfileRules(0x1111)),
+        ));
+        let p2 = *rx.borrow();
+        assert_ne!(p2, p1);
+
+        // Switching subscription A -> B while reusing the exact same ports & proxy endpoint must STILL notify policy_tx!
+        assert!(apply_mihomo_runtime_snapshot_to_state(
+            &state,
+            proxy.clone(),
+            ports.clone(),
+            Some(31020),
+            Some(SystemUpdaterRuntimeRoute::ProfileRules(0x2222)),
+        ));
+        let p3 = *rx.borrow();
+        assert_ne!(p3, p2);
+
+        // Switching Global -> Rule or switching subscription under a pinned subscription node HK must ALSO notify policy_tx!
+        assert!(apply_mihomo_runtime_snapshot_to_state(
+            &state,
+            proxy.clone(),
+            ports.clone(),
+            Some(31020),
+            Some(SystemUpdaterRuntimeRoute::PinnedSubscriptionTarget(0xaaaa)),
+        ));
+        let p4 = *rx.borrow();
+        assert_ne!(p4, p3);
+        assert!(apply_mihomo_runtime_snapshot_to_state(
+            &state,
+            proxy,
+            ports,
+            Some(31020),
+            Some(SystemUpdaterRuntimeRoute::PinnedSubscriptionTarget(0xbbbb)),
+        ));
+        let p5 = *rx.borrow();
+        assert_ne!(p5, p4);
     }
 }

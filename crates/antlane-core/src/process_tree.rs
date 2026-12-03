@@ -1,15 +1,21 @@
-use antlane_common::{AppConfig, AppRule, MatchMode, RunningProcessInfo};
-use dashmap::DashMap;
+use antlane_common::{
+    extract_package_family_from_folder_name, is_valid_package_family_name, AppConfig, AppRule,
+    MatchMode, RunningProcessInfo,
+};
+#[cfg(test)]
+use antlane_common::extract_package_family_from_windowsapps_path;
+use dashmap::{DashMap, DashSet};
 use std::collections::HashMap;
 use std::ffi::{c_void, CString};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tracing::{debug, warn};
 use uuid::Uuid;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_INSUFFICIENT_BUFFER, FILETIME, HANDLE, INVALID_HANDLE_VALUE,
+    CloseHandle, GetLastError, ERROR_INSUFFICIENT_BUFFER, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS,
+    FILETIME, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
@@ -20,6 +26,10 @@ use windows_sys::Win32::System::JobObjects::{
     JOB_OBJECT_LIMIT_BREAKAWAY_OK,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress, LoadLibraryA};
+use windows_sys::Win32::System::Registry::{
+    RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE,
+    KEY_READ, REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE,
+};
 use windows_sys::Win32::System::Threading::{
     GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
     PROCESS_SET_QUOTA, PROCESS_TERMINATE,
@@ -61,6 +71,398 @@ fn get_nt_query_info_process() -> Option<FnNtQueryInformationProcess> {
     })
 }
 
+type FnGetPackageFamilyName = unsafe extern "system" fn(
+    h_process: HANDLE,
+    package_family_name_length: *mut u32,
+    package_family_name: *mut u16,
+) -> i32;
+
+type FnGetPackagesByPackageFamily = unsafe extern "system" fn(
+    package_family_name: *const u16,
+    count: *mut u32,
+    package_full_names: *mut *mut u16,
+    buffer_length: *mut u32,
+    buffer: *mut u16,
+) -> i32;
+
+type FnGetPackagePathByFullName = unsafe extern "system" fn(
+    package_full_name: *const u16,
+    path_length: *mut u32,
+    path: *mut u16,
+) -> i32;
+
+fn get_kernel32_proc<T: Copy>(name: &str) -> Option<T> {
+    unsafe {
+        let mut h = GetModuleHandleA(b"kernel32.dll\0".as_ptr());
+        if h.is_null() {
+            h = LoadLibraryA(b"kernel32.dll\0".as_ptr());
+        }
+        if h.is_null() {
+            return None;
+        }
+        let cname = CString::new(name).ok()?;
+        let p = GetProcAddress(h, cname.as_ptr() as *const u8)?;
+        Some(std::mem::transmute_copy(&p))
+    }
+}
+
+fn get_package_family_name_fn() -> Option<FnGetPackageFamilyName> {
+    static FN_PTR: std::sync::OnceLock<Option<FnGetPackageFamilyName>> =
+        std::sync::OnceLock::new();
+    *FN_PTR.get_or_init(|| get_kernel32_proc("GetPackageFamilyName"))
+}
+
+fn get_packages_by_family_fn() -> Option<FnGetPackagesByPackageFamily> {
+    static FN_PTR: std::sync::OnceLock<Option<FnGetPackagesByPackageFamily>> =
+        std::sync::OnceLock::new();
+    *FN_PTR.get_or_init(|| get_kernel32_proc("GetPackagesByPackageFamily"))
+}
+
+fn get_package_path_by_full_name_fn() -> Option<FnGetPackagePathByFullName> {
+    static FN_PTR: std::sync::OnceLock<Option<FnGetPackagePathByFullName>> =
+        std::sync::OnceLock::new();
+    *FN_PTR.get_or_init(|| get_kernel32_proc("GetPackagePathByFullName"))
+}
+
+pub fn query_process_package_family_name(handle: HANDLE) -> Option<String> {
+    let f = get_package_family_name_fn()?;
+    let mut buf = [0u16; 128];
+    let mut len = buf.len() as u32;
+    let rc = unsafe { f(handle, &mut len, buf.as_mut_ptr()) };
+    if rc as u32 == ERROR_SUCCESS && len > 1 {
+        let s = String::from_utf16_lossy(&buf[..(len as usize - 1)])
+            .trim_end_matches('\0')
+            .to_ascii_lowercase();
+        if !s.is_empty() {
+            return Some(s);
+        }
+    }
+    None
+}
+
+fn read_reg_sz_value(hkey: HKEY, name: &str) -> Option<String> {
+    let name_w: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut reg_type: REG_VALUE_TYPE = 0;
+    let mut data_len: u32 = 0;
+    let rc = unsafe {
+        RegQueryValueExW(
+            hkey,
+            name_w.as_ptr(),
+            std::ptr::null(),
+            &mut reg_type,
+            std::ptr::null_mut(),
+            &mut data_len,
+        )
+    };
+    if rc != ERROR_SUCCESS || data_len == 0 || (reg_type != REG_SZ && reg_type != REG_EXPAND_SZ) {
+        return None;
+    }
+    let u16_len = (data_len as usize).div_ceil(2);
+    let mut buf = vec![0u16; u16_len];
+    let mut actual_len = (buf.len() * 2) as u32;
+    let rc2 = unsafe {
+        RegQueryValueExW(
+            hkey,
+            name_w.as_ptr(),
+            std::ptr::null(),
+            &mut reg_type,
+            buf.as_mut_ptr() as *mut u8,
+            &mut actual_len,
+        )
+    };
+    if rc2 != ERROR_SUCCESS || (reg_type != REG_SZ && reg_type != REG_EXPAND_SZ) {
+        return None;
+    }
+    let used_u16 = (actual_len as usize / 2).min(buf.len());
+    let s = String::from_utf16_lossy(&buf[..used_u16])
+        .trim_end_matches('\0')
+        .trim()
+        .to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+fn collect_windowsapps_roots() -> Vec<PathBuf> {
+    struct KeyGuard(HKEY);
+    impl Drop for KeyGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    RegCloseKey(self.0);
+                }
+            }
+        }
+    }
+
+    const APPX_VOLUMES_KEY: &str =
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Appx\PackageVolumes";
+    let mut wa_roots = Vec::new();
+    let mut root_seen = std::collections::HashSet::new();
+
+    let key_w: Vec<u16> = APPX_VOLUMES_KEY
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut root_hkey: HKEY = std::ptr::null_mut();
+    if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, key_w.as_ptr(), 0, KEY_READ, &mut root_hkey) }
+        == ERROR_SUCCESS
+        && !root_hkey.is_null()
+    {
+        let _root_guard = KeyGuard(root_hkey);
+        for index in 0u32..256u32 {
+            let mut sub_buf = [0u16; 256];
+            let mut sub_len = sub_buf.len() as u32;
+            let rc = unsafe {
+                RegEnumKeyExW(
+                    root_hkey,
+                    index,
+                    sub_buf.as_mut_ptr(),
+                    &mut sub_len,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            if rc == ERROR_NO_MORE_ITEMS {
+                break;
+            }
+            if rc != ERROR_SUCCESS || sub_len == 0 {
+                continue;
+            }
+            let sub_w: Vec<u16> = sub_buf[..sub_len as usize]
+                .iter()
+                .copied()
+                .chain(std::iter::once(0))
+                .collect();
+            let mut vol_hkey: HKEY = std::ptr::null_mut();
+            if unsafe { RegOpenKeyExW(root_hkey, sub_w.as_ptr(), 0, KEY_READ, &mut vol_hkey) }
+                != ERROR_SUCCESS
+                || vol_hkey.is_null()
+            {
+                continue;
+            }
+            let _vol_guard = KeyGuard(vol_hkey);
+            let candidate = if let Some(sis_path) = read_reg_sz_value(vol_hkey, "SISPath") {
+                Some(PathBuf::from(sis_path))
+            } else if let (Some(mount_point), Some(name)) = (
+                read_reg_sz_value(vol_hkey, "MountPoint"),
+                read_reg_sz_value(vol_hkey, "Name"),
+            ) {
+                Some(PathBuf::from(mount_point).join(name.trim_start_matches('\\')))
+            } else {
+                None
+            };
+            if let Some(dir) = candidate {
+                if dir.is_dir() && root_seen.insert(crate::wfp::normalize_win_path(&dir)) {
+                    wa_roots.push(dir);
+                }
+            }
+        }
+    }
+
+    let sys_wa = if let Some(pf) = std::env::var_os("ProgramFiles") {
+        PathBuf::from(pf).join("WindowsApps")
+    } else {
+        PathBuf::from(r"C:\Program Files\WindowsApps")
+    };
+    if sys_wa.is_dir() && root_seen.insert(crate::wfp::normalize_win_path(&sys_wa)) {
+        wa_roots.push(sys_wa);
+    }
+
+    wa_roots
+}
+
+static REGISTERED_WINDOWSAPPS_ROOTS_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn registered_windowsapps_roots_epoch() -> u64 {
+    REGISTERED_WINDOWSAPPS_ROOTS_EPOCH.load(Ordering::Acquire)
+}
+
+#[cfg(test)]
+pub(crate) fn bump_registered_windowsapps_roots_epoch_for_test() {
+    REGISTERED_WINDOWSAPPS_ROOTS_EPOCH.fetch_add(1, Ordering::AcqRel);
+}
+
+fn refresh_windowsapps_root_cache_with<F>(
+    cache: &Mutex<Option<(Instant, Vec<String>)>>,
+    epoch: &AtomicU64,
+    ttl: Duration,
+    now: Instant,
+    fetch_roots: F,
+) -> (Vec<String>, u64)
+where
+    F: FnOnce() -> Vec<PathBuf>,
+{
+    if let Ok(guard) = cache.lock() {
+        if let Some((ref ts, ref cached)) = *guard {
+            if now.saturating_duration_since(*ts) < ttl {
+                return (cached.clone(), epoch.load(Ordering::Acquire));
+            }
+        }
+    }
+
+    let mut prefixes: Vec<String> = fetch_roots()
+        .into_iter()
+        .filter_map(|root| {
+            let mut p = crate::wfp::normalize_win_path(&root);
+            while p.ends_with('\\') {
+                p.pop();
+            }
+            if p.is_empty() {
+                None
+            } else {
+                p.push('\\');
+                Some(p)
+            }
+        })
+        .collect();
+    prefixes.sort();
+    prefixes.dedup();
+
+    if let Ok(mut guard) = cache.lock() {
+        if let Some((_, ref prev)) = *guard {
+            if *prev != prefixes {
+                epoch.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+        *guard = Some((now, prefixes.clone()));
+    }
+    (prefixes, epoch.load(Ordering::Acquire))
+}
+
+fn get_registered_windowsapps_root_prefixes() -> Vec<String> {
+    static CACHE: std::sync::OnceLock<Mutex<Option<(Instant, Vec<String>)>>> =
+        std::sync::OnceLock::new();
+    const CACHE_TTL: Duration = Duration::from_secs(60);
+
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    let (prefixes, _) = refresh_windowsapps_root_cache_with(
+        cache,
+        &REGISTERED_WINDOWSAPPS_ROOTS_EPOCH,
+        CACHE_TTL,
+        Instant::now(),
+        collect_windowsapps_roots,
+    );
+    prefixes
+}
+
+pub(crate) fn refresh_registered_windowsapps_roots_if_expired() -> u64 {
+    let _ = get_registered_windowsapps_root_prefixes();
+    registered_windowsapps_roots_epoch()
+}
+
+pub(crate) fn extract_registered_package_family_from_path_with_roots(
+    exe_path: &str,
+    root_prefixes: &[String],
+) -> Option<String> {
+    let norm = crate::wfp::normalize_win_path(Path::new(exe_path));
+    for prefix in root_prefixes {
+        if let Some(rest) = norm.strip_prefix(prefix) {
+            if let Some((folder, tail)) = rest.split_once('\\') {
+                if !folder.is_empty() && !tail.is_empty() {
+                    if let Some(pfn) = extract_package_family_from_folder_name(folder) {
+                        return Some(pfn);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn extract_registered_package_family_from_path(exe_path: &str) -> Option<String> {
+    let prefixes = get_registered_windowsapps_root_prefixes();
+    extract_registered_package_family_from_path_with_roots(exe_path, &prefixes)
+}
+
+pub fn resolve_package_family_install_dirs(pfn: &str) -> Vec<PathBuf> {
+    let norm_pfn = pfn.trim().to_ascii_lowercase();
+    if !is_valid_package_family_name(&norm_pfn) {
+        return Vec::new();
+    }
+
+    let mut dirs = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    if let (Some(get_pkgs), Some(get_path)) =
+        (get_packages_by_family_fn(), get_package_path_by_full_name_fn())
+    {
+        let pfn_w: Vec<u16> = norm_pfn.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut count: u32 = 0;
+        let mut buf_len: u32 = 0;
+        let rc = unsafe {
+            get_pkgs(
+                pfn_w.as_ptr(),
+                &mut count,
+                std::ptr::null_mut(),
+                &mut buf_len,
+                std::ptr::null_mut(),
+            )
+        };
+        if rc as u32 == ERROR_INSUFFICIENT_BUFFER && count > 0 && buf_len > 0 {
+            let mut ptrs: Vec<*mut u16> = vec![std::ptr::null_mut(); count as usize];
+            let mut buf: Vec<u16> = vec![0u16; buf_len as usize];
+            let rc2 = unsafe {
+                get_pkgs(
+                    pfn_w.as_ptr(),
+                    &mut count,
+                    ptrs.as_mut_ptr(),
+                    &mut buf_len,
+                    buf.as_mut_ptr(),
+                )
+            };
+            if rc2 as u32 == ERROR_SUCCESS {
+                for &full_ptr in ptrs.iter().take(count as usize) {
+                    if full_ptr.is_null() {
+                        continue;
+                    }
+                    let mut path_len: u32 = 0;
+                    let prc = unsafe { get_path(full_ptr, &mut path_len, std::ptr::null_mut()) };
+                    if prc as u32 == ERROR_INSUFFICIENT_BUFFER && path_len > 1 {
+                        let mut path_buf = vec![0u16; path_len as usize];
+                        let prc2 = unsafe { get_path(full_ptr, &mut path_len, path_buf.as_mut_ptr()) };
+                        if prc2 as u32 == ERROR_SUCCESS && path_len > 1 {
+                            let s = String::from_utf16_lossy(&path_buf[..(path_len as usize - 1)])
+                                .trim_end_matches('\0')
+                                .to_string();
+                            let pb = PathBuf::from(&s);
+                            if pb.is_dir() && seen.insert(crate::wfp::normalize_win_path(&pb)) {
+                                dirs.push(pb);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback (essential when running under LocalSystem where GetPackagesByPackageFamily only sees provisioned/machine packages,
+    // and also covers MSIX packages installed on secondary fixed volumes like D:\WindowsApps)
+    let wa_roots = collect_windowsapps_roots();
+    for wa_root in wa_roots {
+        if let Ok(entries) = std::fs::read_dir(&wa_root) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
+                if extract_package_family_from_folder_name(&name_str).as_deref()
+                    == Some(norm_pfn.as_str())
+                {
+                    let p = entry.path();
+                    if p.is_dir() && seen.insert(crate::wfp::normalize_win_path(&p)) {
+                        dirs.push(p);
+                    }
+                }
+            }
+        }
+    }
+
+    dirs
+}
+
 struct OwnedJobHandle(HANDLE);
 
 unsafe impl Send for OwnedJobHandle {}
@@ -83,9 +485,12 @@ pub struct ProcessRecord {
     pub parent_pid: u32,
     pub exe_path: String,
     pub exe_name: String,
+    pub package_family_name: Option<String>,
+    pub kernel_package_family: bool,
     pub matched_rule_id: Option<Uuid>,
     pub root_process_name: Option<String>,
     pub evaluated_epoch: u64,
+    pub evaluated_roots_epoch: u64,
     pub last_seen: Instant,
     pub exited: bool,
 }
@@ -105,6 +510,7 @@ pub struct ProcessTreeTracker {
     rules: Mutex<Vec<AppRule>>,
     rules_epoch: AtomicU64,
     jobs: DashMap<Uuid, Arc<OwnedJobHandle>>,
+    job_assign_warned: DashSet<(u32, Uuid)>,
 }
 
 impl Default for ProcessTreeTracker {
@@ -121,6 +527,7 @@ impl ProcessTreeTracker {
             rules: Mutex::new(Vec::new()),
             rules_epoch: AtomicU64::new(1),
             jobs: DashMap::new(),
+            job_assign_warned: DashSet::new(),
         };
         tracker.refresh_snapshot();
         tracker
@@ -179,8 +586,20 @@ impl ProcessTreeTracker {
             rec.evaluated_epoch = 0;
         }
         self.tombstones.clear();
+        self.job_assign_warned.clear();
         self.refresh_snapshot();
         self.attach_matching_running_roots();
+    }
+
+    pub fn get_cached_exe_info(&self, pid: u32) -> Option<(String, String, Option<String>)> {
+        self.records.get(&pid).map(|r| {
+            let kernel_pfn = if r.kernel_package_family {
+                r.package_family_name.clone()
+            } else {
+                None
+            };
+            (r.exe_path.clone(), r.exe_name.clone(), kernel_pfn)
+        })
     }
 
     pub fn tracked_count(&self) -> usize {
@@ -242,17 +661,25 @@ impl ProcessTreeTracker {
                 }
             }
         }
+        if !self.job_assign_warned.is_empty() {
+            self.job_assign_warned.retain(|(p, _)| seen.contains_key(p));
+        }
 
         // Prune tombstones older than 10 minutes
         self.tombstones
             .retain(|_, v| now.duration_since(v.last_seen) < Duration::from_secs(600));
 
         // Insert or update active processes
+        let roots_epoch = registered_windowsapps_roots_epoch();
         for (pid, (ppid, name_from_snap)) in seen {
             if let Some(mut existing) = self.records.get_mut(&pid) {
                 existing.last_seen = now;
                 if existing.parent_pid == 0 {
                     existing.parent_pid = ppid;
+                }
+                if !existing.kernel_package_family && existing.evaluated_roots_epoch != roots_epoch {
+                    existing.package_family_name =
+                        extract_registered_package_family_from_path(&existing.exe_path);
                 }
                 continue;
             }
@@ -273,14 +700,21 @@ impl ProcessTreeTracker {
         if rules.is_empty() {
             return;
         }
-        let pids: Vec<(u32, String, String)> = self
+        let pids: Vec<(u32, String, String, Option<String>)> = self
             .records
             .iter()
-            .map(|r| (*r.key(), r.exe_path.clone(), r.exe_name.clone()))
+            .map(|r| {
+                (
+                    *r.key(),
+                    r.exe_path.clone(),
+                    r.exe_name.clone(),
+                    r.package_family_name.clone(),
+                )
+            })
             .collect();
 
-        for (pid, path, name) in pids {
-            if let Some(rule) = find_direct_rule(&rules, &path, &name) {
+        for (pid, path, name, pfn) in pids {
+            if let Some(rule) = find_direct_rule(&rules, &path, &name, pfn.as_deref()) {
                 if rule.include_children {
                     self.assign_pid_to_rule_job(pid, rule.id);
                 }
@@ -309,16 +743,25 @@ impl ProcessTreeTracker {
         }
 
         let rules = self.rules.lock().unwrap().clone();
+        let epoch = self.rules_epoch.load(Ordering::Acquire);
+        let roots_epoch = registered_windowsapps_roots_epoch();
         if rules.is_empty() {
+            let mut unmatched = live;
+            unmatched.evaluated_epoch = epoch;
+            unmatched.evaluated_roots_epoch = roots_epoch;
+            self.records.insert(pid, unmatched);
             return None;
         }
-        let epoch = self.rules_epoch.load(Ordering::Acquire);
         let rule_map: HashMap<Uuid, AppRule> = rules.iter().cloned().map(|r| (r.id, r)).collect();
         let creation_time = live.creation_time;
 
         // 1. Fast cache check ensuring no PID reuse mismatch
         if let Some(cached) = self.records.get(&pid) {
-            if cached.creation_time == creation_time && cached.evaluated_epoch == epoch {
+            if cached.creation_time == creation_time
+                && cached.evaluated_epoch == epoch
+                && cached.evaluated_roots_epoch == roots_epoch
+                && cached.package_family_name == live.package_family_name
+            {
                 if let Some(rule_id) = cached.matched_rule_id {
                     if let Some(rule) = rule_map.get(&rule_id) {
                         return Some(ResolvedProcess {
@@ -341,7 +784,7 @@ impl ProcessTreeTracker {
                 let root_name = self
                     .find_root_name_for_pid(&live)
                     .or_else(|| Some(rule.name.clone()));
-                self.save_matched_record(live.clone(), rule.id, root_name.clone(), epoch);
+                self.save_matched_record(live.clone(), rule.id, root_name.clone(), epoch, roots_epoch);
                 return Some(ResolvedProcess {
                     pid,
                     exe_path: live.exe_path,
@@ -353,11 +796,16 @@ impl ProcessTreeTracker {
         }
 
         // 3. Direct rule match on this executable itself
-        if let Some(rule) = find_direct_rule(&rules, &live.exe_path, &live.exe_name) {
+        if let Some(rule) = find_direct_rule(
+            &rules,
+            &live.exe_path,
+            &live.exe_name,
+            live.package_family_name.as_deref(),
+        ) {
             if rule.include_children {
                 self.assign_pid_to_rule_job(pid, rule.id);
             }
-            self.save_matched_record(live.clone(), rule.id, None, epoch);
+            self.save_matched_record(live.clone(), rule.id, None, epoch, roots_epoch);
             return Some(ResolvedProcess {
                 pid,
                 exe_path: live.exe_path,
@@ -395,7 +843,13 @@ impl ProcessTreeTracker {
                         .clone()
                         .or_else(|| Some(parent_rec.exe_name.clone()));
                     self.assign_pid_to_rule_job(pid, rule.id);
-                    self.save_matched_record(live.clone(), rule.id, root_name.clone(), epoch);
+                    self.save_matched_record(
+                        live.clone(),
+                        rule.id,
+                        root_name.clone(),
+                        epoch,
+                        roots_epoch,
+                    );
                     return Some(ResolvedProcess {
                         pid,
                         exe_path: live.exe_path,
@@ -406,15 +860,25 @@ impl ProcessTreeTracker {
                 }
             }
 
-            if let Some(rule) =
-                find_direct_rule(&rules, &parent_rec.exe_path, &parent_rec.exe_name)
-                    .filter(|r| r.include_children)
+            if let Some(rule) = find_direct_rule(
+                &rules,
+                &parent_rec.exe_path,
+                &parent_rec.exe_name,
+                parent_rec.package_family_name.as_deref(),
+            )
+            .filter(|r| r.include_children)
             {
                 let root_name = Some(parent_rec.exe_name.clone());
                 self.assign_pid_to_rule_job(parent_rec.pid, rule.id);
                 self.assign_pid_to_rule_job(pid, rule.id);
-                self.save_matched_record(parent_rec.clone(), rule.id, None, epoch);
-                self.save_matched_record(live.clone(), rule.id, root_name.clone(), epoch);
+                self.save_matched_record(parent_rec.clone(), rule.id, None, epoch, roots_epoch);
+                self.save_matched_record(
+                    live.clone(),
+                    rule.id,
+                    root_name.clone(),
+                    epoch,
+                    roots_epoch,
+                );
                 return Some(ResolvedProcess {
                     pid,
                     exe_path: live.exe_path,
@@ -431,6 +895,7 @@ impl ProcessTreeTracker {
         // Memoize negative match at current epoch so unmanaged processes resolve in O(1)
         let mut unmatched = live;
         unmatched.evaluated_epoch = epoch;
+        unmatched.evaluated_roots_epoch = roots_epoch;
         self.records.insert(pid, unmatched);
         None
     }
@@ -441,10 +906,12 @@ impl ProcessTreeTracker {
         rule_id: Uuid,
         root_process_name: Option<String>,
         epoch: u64,
+        roots_epoch: u64,
     ) {
         rec.matched_rule_id = Some(rule_id);
         rec.root_process_name = root_process_name;
         rec.evaluated_epoch = epoch;
+        rec.evaluated_roots_epoch = roots_epoch;
         rec.last_seen = Instant::now();
         self.records.insert(rec.pid, rec);
     }
@@ -526,9 +993,15 @@ impl ProcessTreeTracker {
                 return true;
             }
             let ok = AssignProcessToJobObject(job.0, proc_handle) != 0;
+            let err = if ok { 0 } else { GetLastError() };
             CloseHandle(proc_handle);
             if ok {
                 debug!("Assigned pid {} to nested JobObject for rule {}", pid, rule_id);
+            } else if self.job_assign_warned.insert((pid, rule_id)) {
+                warn!(
+                    "AssignProcessToJobObject failed for pid {} (rule {}): win32 error {}",
+                    pid, rule_id, err
+                );
             }
             ok
         }
@@ -584,9 +1057,15 @@ fn create_nested_job() -> Option<OwnedJobHandle> {
     }
 }
 
-pub fn find_direct_rule(rules: &[AppRule], exe_path: &str, exe_name: &str) -> Option<AppRule> {
+pub fn find_direct_rule(
+    rules: &[AppRule],
+    exe_path: &str,
+    exe_name: &str,
+    package_family_name: Option<&str>,
+) -> Option<AppRule> {
     let norm_path = exe_path.to_ascii_lowercase();
     let norm_name = exe_name.to_ascii_lowercase();
+    let norm_pfn = package_family_name.map(|p| p.trim().to_ascii_lowercase());
     for rule in rules {
         if !rule.enabled {
             continue;
@@ -599,6 +1078,7 @@ pub fn find_direct_rule(rules: &[AppRule], exe_path: &str, exe_name: &str) -> Op
             MatchMode::ExecutablePath => norm_path == pattern,
             MatchMode::DirectoryPrefix => norm_path.starts_with(&pattern),
             MatchMode::ProcessName => norm_name == pattern,
+            MatchMode::PackageFamily => norm_pfn.as_deref() == Some(pattern.as_str()),
         };
         if matched {
             return Some(rule.clone());
@@ -654,11 +1134,16 @@ pub fn query_live_process(pid: u32) -> Option<ProcessRecord> {
             }
         }
 
+        let pfn_from_handle = query_process_package_family_name(handle);
+
         CloseHandle(handle);
 
         if exe_path.is_empty() && creation_time == 0 {
             return None;
         }
+        let kernel_package_family = pfn_from_handle.is_some();
+        let package_family_name =
+            pfn_from_handle.or_else(|| extract_registered_package_family_from_path(&exe_path));
         let exe_name = Path::new(&exe_path)
             .file_name()
             .and_then(|s| s.to_str())
@@ -671,9 +1156,12 @@ pub fn query_live_process(pid: u32) -> Option<ProcessRecord> {
             parent_pid,
             exe_path,
             exe_name,
+            package_family_name,
+            kernel_package_family,
             matched_rule_id: None,
             root_process_name: None,
             evaluated_epoch: 0,
+            evaluated_roots_epoch: 0,
             last_seen: Instant::now(),
             exited: false,
         })
@@ -748,6 +1236,7 @@ pub fn list_running_processes() -> Vec<RunningProcessInfo> {
                     let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
                     if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
                         let image_opt = query_full_image_name(handle);
+                        let pfn_opt = query_process_package_family_name(handle);
                         CloseHandle(handle);
 
                         if let Some(exe_path) = image_opt {
@@ -763,10 +1252,16 @@ pub fn list_running_processes() -> Vec<RunningProcessInfo> {
                                     .unwrap_or("")
                                     .to_string();
                                 if !name.is_empty() {
+                                    let pfn = pfn_opt.or_else(|| {
+                                        extract_registered_package_family_from_path(&exe_path)
+                                    });
                                     by_exe
                                         .entry(key)
                                         .and_modify(|info| {
                                             info.pids.push(pid);
+                                            if info.package_family_name.is_none() {
+                                                info.package_family_name = pfn.clone();
+                                            }
                                         })
                                         .or_insert_with(|| RunningProcessInfo {
                                             pid,
@@ -774,6 +1269,7 @@ pub fn list_running_processes() -> Vec<RunningProcessInfo> {
                                             name,
                                             exe_path,
                                             instance_count: 1,
+                                            package_family_name: pfn,
                                         });
                                 }
                             }
@@ -960,9 +1456,12 @@ mod tests {
             parent_pid: 999991,
             exe_path: "c:\\windows\\system32\\cmd.exe".into(),
             exe_name: "cmd.exe".into(),
+            package_family_name: None,
+            kernel_package_family: false,
             matched_rule_id: None,
             root_process_name: None,
             evaluated_epoch: 0,
+            evaluated_roots_epoch: 0,
             last_seen: Instant::now(),
             exited: true,
         });
@@ -972,9 +1471,12 @@ mod tests {
             parent_pid: 4,
             exe_path: "c:\\users\\test\\appdata\\local\\programs\\cursor\\cursor.exe".into(),
             exe_name: "cursor.exe".into(),
+            package_family_name: None,
+            kernel_package_family: false,
             matched_rule_id: None,
             root_process_name: None,
             evaluated_epoch: 0,
+            evaluated_roots_epoch: 0,
             last_seen: Instant::now(),
             exited: true,
         });
@@ -985,9 +1487,12 @@ mod tests {
             parent_pid: 999990,
             exe_path: "c:\\windows\\system32\\curl.exe".into(),
             exe_name: "curl.exe".into(),
+            package_family_name: None,
+            kernel_package_family: false,
             matched_rule_id: None,
             root_process_name: None,
             evaluated_epoch: 0,
+            evaluated_roots_epoch: 0,
             last_seen: Instant::now(),
             exited: false,
         };
@@ -1021,9 +1526,12 @@ mod tests {
             parent_pid: 4,
             exe_path: "c:\\tools\\curl.exe".into(),
             exe_name: "curl.exe".into(),
+            package_family_name: None,
+            kernel_package_family: false,
             matched_rule_id: None,
             root_process_name: None,
             evaluated_epoch: 0,
+            evaluated_roots_epoch: 0,
             last_seen: Instant::now(),
             exited: false,
         };
@@ -1106,5 +1614,237 @@ mod tests {
         tracker.update_rules(&[retargeted_rule]);
         assert_eq!(tracker.find_job_for_pid(pid), None);
         assert!(tracker.resolve_pid(pid).is_none());
+    }
+
+    #[test]
+    fn package_family_extraction_validation_and_rule_matching() {
+        let pfn = extract_package_family_from_windowsapps_path(
+            r"C:\Program Files\WindowsApps\Claude_1.1.799.0_x64__pzs8sxrjxfjjc\app\Claude.exe",
+        );
+        assert_eq!(pfn.as_deref(), Some("claude_pzs8sxrjxfjjc"));
+        assert!(is_valid_package_family_name("claude_pzs8sxrjxfjjc"));
+        assert!(!is_valid_package_family_name("claude"));
+        assert!(!is_valid_package_family_name(r"c:\windows\claude_pzs8sxrjxfjjc"));
+
+        let tracker = ProcessTreeTracker::new();
+        let rule_id = Uuid::new_v4();
+        let rule = AppRule {
+            id: rule_id,
+            name: "Claude".into(),
+            enabled: true,
+            match_mode: MatchMode::PackageFamily,
+            pattern: "Claude_pzs8sxrjxfjjc".into(),
+            include_children: true,
+            kill_switch: true,
+            action: RuleAction::Proxy {
+                proxy_id: Uuid::new_v4(),
+            },
+            mihomo_target: None,
+        };
+        tracker.update_rules(&[rule]);
+
+        // Even after MSIX upgrades to a brand-new version directory, the same PackageFamilyName matches
+        let upgraded_rec = ProcessRecord {
+            pid: 777001,
+            creation_time: 555,
+            parent_pid: 4,
+            exe_path: r"c:\program files\windowsapps\claude_2.0.100.0_x64__pzs8sxrjxfjjc\app\claude.exe".into(),
+            exe_name: "claude.exe".into(),
+            package_family_name: Some("claude_pzs8sxrjxfjjc".into()),
+            kernel_package_family: true,
+            matched_rule_id: None,
+            root_process_name: None,
+            evaluated_epoch: 0,
+            evaluated_roots_epoch: 0,
+            last_seen: Instant::now(),
+            exited: false,
+        };
+        let resolved = tracker.resolve_record(upgraded_rec).expect("match upgraded MSIX");
+        assert_eq!(resolved.rule.id, rule_id);
+    }
+
+    #[test]
+    fn resolve_record_caches_unmanaged_exe_info_when_rules_empty() {
+        let tracker = ProcessTreeTracker::new();
+        tracker.update_rules(&[]);
+        let rec = ProcessRecord {
+            pid: 888001,
+            creation_time: 777,
+            parent_pid: 4,
+            exe_path: r"c:\windows\system32\svchost.exe".into(),
+            exe_name: "svchost.exe".into(),
+            package_family_name: None,
+            kernel_package_family: false,
+            matched_rule_id: None,
+            root_process_name: None,
+            evaluated_epoch: 0,
+            evaluated_roots_epoch: 0,
+            last_seen: Instant::now(),
+            exited: false,
+        };
+        assert!(tracker.resolve_record(rec).is_none());
+        assert_eq!(
+            tracker.get_cached_exe_info(888001),
+            Some((
+                r"c:\windows\system32\svchost.exe".to_string(),
+                "svchost.exe".to_string(),
+                None
+            ))
+        );
+    }
+
+    #[test]
+    fn windowsapps_roots_query_registered_volumes_without_panic() {
+        let roots = collect_windowsapps_roots();
+        for root in &roots {
+            assert!(root.is_dir());
+        }
+    }
+
+    #[test]
+    fn registered_windowsapps_fallback_ignores_unregistered_drive_dirs() {
+        let roots = vec![
+            r"c:\program files\windowsapps\".to_string(),
+            r"d:\wpsystem\s-1-5-21-1\windowsapps\".to_string(),
+        ];
+        assert_eq!(
+            extract_registered_package_family_from_path_with_roots(
+                r"C:\Program Files\WindowsApps\Claude_1.2.3.0_x64__pzs8sxrjxfjjc\app\Claude.exe",
+                &roots
+            )
+            .as_deref(),
+            Some("claude_pzs8sxrjxfjjc")
+        );
+        assert_eq!(
+            extract_registered_package_family_from_path_with_roots(
+                r"D:\WpSystem\S-1-5-21-1\WindowsApps\Claude_1.2.3.0_x64__pzs8sxrjxfjjc\Claude.exe",
+                &roots
+            )
+            .as_deref(),
+            Some("claude_pzs8sxrjxfjjc")
+        );
+        // Unregistered data-drive WindowsApps folder must not spoof an MSIX package identity
+        assert_eq!(
+            extract_registered_package_family_from_path_with_roots(
+                r"E:\WindowsApps\Claude_1.2.3.0_x64__pzs8sxrjxfjjc\app\Claude.exe",
+                &roots
+            ),
+            None
+        );
+        // Nested WindowsApps directory inside another folder must also be ignored
+        assert_eq!(
+            extract_registered_package_family_from_path_with_roots(
+                r"C:\Program Files\WindowsApps\Vendor\WindowsApps\Claude_1.2.3.0_x64__pzs8sxrjxfjjc\Claude.exe",
+                &roots
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn running_process_cache_re_evaluates_when_package_family_appears_after_root_refresh() {
+        let tracker = ProcessTreeTracker::new();
+        let rule_id = Uuid::new_v4();
+        let rule = AppRule {
+            id: rule_id,
+            name: "Claude".into(),
+            enabled: true,
+            match_mode: MatchMode::PackageFamily,
+            pattern: "claude_pzs8sxrjxfjjc".into(),
+            include_children: true,
+            kill_switch: true,
+            action: RuleAction::Proxy {
+                proxy_id: Uuid::new_v4(),
+            },
+            mihomo_target: None,
+        };
+        tracker.update_rules(&[rule]);
+
+        // 1. Before Appx volume refresh, path fallback yields package_family_name = None -> negative-cached.
+        let mut live = ProcessRecord {
+            pid: 777101,
+            creation_time: 999,
+            parent_pid: 4,
+            exe_path: r"d:\wpsystem\s-1-5-21-1\windowsapps\claude_1.2.3.0_x64__pzs8sxrjxfjjc\app\claude.exe".into(),
+            exe_name: "claude.exe".into(),
+            package_family_name: None,
+            kernel_package_family: false,
+            matched_rule_id: None,
+            root_process_name: None,
+            evaluated_epoch: 0,
+            evaluated_roots_epoch: 0,
+            last_seen: Instant::now(),
+            exited: false,
+        };
+        assert!(tracker.resolve_record(live.clone()).is_none());
+
+        // 2. Without restarting the process (same pid/creation_time) and without editing rules
+        //    (same rules_epoch), package_family_name becomes known after volume cache refresh -> must match!
+        live.package_family_name = Some("claude_pzs8sxrjxfjjc".into());
+        let resolved = tracker
+            .resolve_record(live)
+            .expect("cached negative match must invalidate when package_family_name changes");
+        assert_eq!(resolved.rule.id, rule_id);
+    }
+
+    #[test]
+    fn windowsapps_root_cache_refreshes_on_ttl_expiry_and_bumps_epoch_on_change() {
+        let cache = Mutex::new(None);
+        let epoch = AtomicU64::new(0);
+        let ttl = Duration::from_secs(60);
+        let t0 = Instant::now();
+
+        let (p0, e0) = refresh_windowsapps_root_cache_with(&cache, &epoch, ttl, t0, || {
+            vec![PathBuf::from(r"C:\Program Files\WindowsApps")]
+        });
+        assert_eq!(e0, 0);
+        assert_eq!(p0, vec![r"c:\program files\windowsapps\".to_string()]);
+
+        // Before TTL expires, cache returns without calling fetch_roots or bumping epoch.
+        let mut called_early = false;
+        let (p1, e1) = refresh_windowsapps_root_cache_with(
+            &cache,
+            &epoch,
+            ttl,
+            t0 + Duration::from_secs(30),
+            || {
+                called_early = true;
+                vec![]
+            },
+        );
+        assert!(!called_early);
+        assert_eq!(e1, 0);
+        assert_eq!(p1, p0);
+
+        // Once TTL expires and a new volume appears, epoch advances.
+        let (p2, e2) = refresh_windowsapps_root_cache_with(
+            &cache,
+            &epoch,
+            ttl,
+            t0 + Duration::from_secs(61),
+            || {
+                vec![
+                    PathBuf::from(r"C:\Program Files\WindowsApps"),
+                    PathBuf::from(r"D:\WpSystem\WindowsApps"),
+                ]
+            },
+        );
+        assert_eq!(e2, 1);
+        assert_eq!(p2.len(), 2);
+
+        // After next TTL with identical volumes, epoch stays unchanged.
+        let (_, e3) = refresh_windowsapps_root_cache_with(
+            &cache,
+            &epoch,
+            ttl,
+            t0 + Duration::from_secs(125),
+            || {
+                vec![
+                    PathBuf::from(r"D:\WpSystem\WindowsApps"),
+                    PathBuf::from(r"C:\Program Files\WindowsApps"),
+                ]
+            },
+        );
+        assert_eq!(e3, 1);
     }
 }

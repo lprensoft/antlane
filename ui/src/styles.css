@@ -622,6 +622,12 @@ textarea,
   color: var(--warn);
 }
 
+.setting-hint-muted {
+  margin-top: 4px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
 .row-control {
   display: flex;
   align-items: center;

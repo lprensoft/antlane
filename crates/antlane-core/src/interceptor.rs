@@ -1,6 +1,8 @@
+use crate::mihomo::SystemUpdaterRuntimeRoute;
 use crate::nat_table::{rewrite_ipv4_tcp_packet, NatFlowEntry, NatKey, NatTable, PacketRewriteOutcome};
-use crate::process_tree::ProcessTreeTracker;
+use crate::process_tree::{query_live_process, ProcessTreeTracker, ResolvedProcess};
 use crate::proxy_client::{connect_via_proxy, Socks5UdpRelay, TargetAddr};
+use crate::service_resolver::{ServicePidResolver, TcpEndpointHint};
 use crate::sniffer::{sniff_domain, tls_client_hello_expected_len};
 use crate::windivert_ffi::{
     recalc_ipv4_checksums_in_place, recalc_ipv6_tcp_checksum_in_place, WinDivertAddress,
@@ -10,9 +12,9 @@ use crate::windivert_ffi::{
     WINDIVERT_PARAM_QUEUE_LENGTH, WINDIVERT_PARAM_QUEUE_SIZE, WINDIVERT_PARAM_QUEUE_TIME,
 };
 use antlane_common::{
-    parse_custom_proxy_mihomo_name, AppConfig, ConnectionEvent, DnsEnhancedMode, DnsProxyScope,
-    MatchMode, ProxyHealthStatus, ProxyProtocol, ProxyServerConfig, RuleAction,
-    BUILTIN_MIHOMO_PROXY_ID,
+    custom_proxy_mihomo_name, parse_custom_proxy_mihomo_name, AppConfig, AppRule, ConnectionEvent,
+    DnsEnhancedMode, DnsProxyScope, MatchMode, ProxyHealthStatus, ProxyProtocol, ProxyServerConfig,
+    RuleAction, BUILTIN_MIHOMO_PROXY_ID, SYSTEM_UPDATER_LISTENER_NAME, SYSTEM_UPDATER_RULE_ID,
 };
 use anyhow::{anyhow, Result};
 use dashmap::{mapref::entry::Entry, DashMap};
@@ -54,6 +56,7 @@ pub struct UdpBindPolicy {
     pub action: RuleAction,
     pub kill_switch: bool,
     pub event_logged: bool,
+    pub roots_epoch: u64,
     #[allow(dead_code)]
     pub created_at: Instant,
 }
@@ -64,7 +67,21 @@ pub struct UdpSessionKey {
     pub client_port: u16,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UdpRelayRouteKey {
+    is_fake_ip: bool,
+    rule_id: Uuid,
+    roots_epoch: u64,
+    proxy_id: Uuid,
+    proxy_host: String,
+    proxy_port: u16,
+    proxy_username: Option<String>,
+    proxy_password: Option<String>,
+}
+
 pub struct UdpRelayChannel {
+    relay_id: u64,
+    route: UdpRelayRouteKey,
     tx: mpsc::Sender<(Ipv4Addr, u16, Vec<u8>)>,
     last_active: Instant,
 }
@@ -297,6 +314,7 @@ pub struct SharedInterceptorState {
     pub config: RwLock<AppConfig>,
     pub health: RwLock<std::collections::HashMap<Uuid, ProxyHealthStatus>>,
     pub process_tree: Arc<ProcessTreeTracker>,
+    pub service_resolver: Arc<ServicePidResolver>,
     pub nat_table: Arc<NatTable>,
     pub socket_pids: DashMap<(bool, u8, u16), u32>,
     pub tcp_bypass: DashMap<(u16, IpAddr, u16), Instant>,
@@ -311,6 +329,8 @@ pub struct SharedInterceptorState {
     pub mihomo_pid: Arc<AtomicU32>,
     pub mihomo_proxy: RwLock<Option<ProxyServerConfig>>,
     pub mihomo_target_ports: RwLock<std::collections::HashMap<String, u16>>,
+    pub mihomo_system_updater_port: RwLock<Option<u16>>,
+    pub mihomo_system_updater_route: RwLock<Option<SystemUpdaterRuntimeRoute>>,
     pub ipv6_log_last: DashMap<u32, Instant>,
     pub dns_state: RwLock<RuntimeDnsState>,
     pub dns_inflight: DashMap<u16, DnsInflightEntry>,
@@ -379,11 +399,15 @@ impl SharedInterceptorState {
         &self,
         proxy_id: Uuid,
         mihomo_target: Option<&str>,
-        _rule_id: Uuid,
+        rule_id: Uuid,
         _cfg: &AppConfig,
     ) -> Option<ProxyServerConfig> {
         if proxy_id == BUILTIN_MIHOMO_PROXY_ID {
             let mut proxy = self.mihomo_proxy.read().unwrap().clone()?;
+            if rule_id == SYSTEM_UPDATER_RULE_ID {
+                proxy.port = (*self.mihomo_system_updater_port.read().unwrap())?;
+                return Some(proxy);
+            }
             if let Some(target) = mihomo_target.map(str::trim).filter(|s| !s.is_empty()) {
                 if let Some(&port) = self.mihomo_target_ports.read().unwrap().get(target) {
                     proxy.port = port;
@@ -394,6 +418,142 @@ impl SharedInterceptorState {
             return Some(proxy);
         }
         None
+    }
+
+    pub fn system_updater_fingerprint(
+        cfg: &AppConfig,
+        runtime_route: Option<SystemUpdaterRuntimeRoute>,
+    ) -> Option<u64> {
+        if !cfg.system_updater.enabled {
+            return None;
+        }
+        let mut hasher = Sha256::new();
+        hasher.update([1u8, u8::from(cfg.system_updater.bypass_microsoft_update)]);
+        match runtime_route {
+            Some(SystemUpdaterRuntimeRoute::ProfileRules(fp)) => {
+                hasher.update([1u8]);
+                hasher.update(fp.to_le_bytes());
+            }
+            Some(SystemUpdaterRuntimeRoute::PinnedSubscriptionTarget(fp)) => {
+                hasher.update([2u8]);
+                hasher.update(fp.to_le_bytes());
+            }
+            Some(SystemUpdaterRuntimeRoute::PinnedCustomProxy(fp)) => {
+                hasher.update([3u8]);
+                hasher.update(fp.to_le_bytes());
+            }
+            None => hasher.update([0u8]),
+        }
+        match cfg
+            .system_updater
+            .target_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(t) => {
+                hasher.update([1u8]);
+                hasher.update((t.len() as u64).to_le_bytes());
+                hasher.update(t.as_bytes());
+                if let Some(fp) = Self::custom_proxy_fingerprint_for_target(Some(t), cfg) {
+                    hasher.update(fp.to_le_bytes());
+                }
+            }
+            None => {
+                hasher.update([0u8]);
+                if !matches!(
+                    runtime_route,
+                    Some(
+                        SystemUpdaterRuntimeRoute::ProfileRules(_)
+                            | SystemUpdaterRuntimeRoute::PinnedSubscriptionTarget(_)
+                    )
+                ) {
+                    let fallback = cfg
+                        .system_updater
+                        .fallback_proxy_id
+                        .or(cfg.default_proxy_id)
+                        .and_then(|id| cfg.find_proxy(id))
+                        .or_else(|| cfg.proxies.first());
+                    if let Some(p) = fallback {
+                        let cname = custom_proxy_mihomo_name(p.id);
+                        if let Some(fp) = Self::custom_proxy_fingerprint_for_target(Some(&cname), cfg)
+                        {
+                            hasher.update(fp.to_le_bytes());
+                        }
+                    }
+                }
+            }
+        }
+        let digest = hasher.finalize();
+        let mut first8 = [0u8; 8];
+        first8.copy_from_slice(&digest[..8]);
+        Some(u64::from_le_bytes(first8))
+    }
+
+    pub fn resolve_pid_with_system_updater(
+        &self,
+        pid: u32,
+        cfg: &AppConfig,
+        tcp_hint: Option<TcpEndpointHint>,
+    ) -> Option<ResolvedProcess> {
+        if let Some(resolved) = self.process_tree.resolve_pid(pid) {
+            return Some(resolved);
+        }
+        if !cfg.system_updater.enabled {
+            return None;
+        }
+        let updater_ready = self.mihomo_system_updater_port.read().unwrap().is_some();
+        if !updater_ready {
+            return None;
+        }
+        let mihomo_healthy = self
+            .health
+            .read()
+            .unwrap()
+            .get(&BUILTIN_MIHOMO_PROXY_ID)
+            .map(|h| h.healthy)
+            .unwrap_or(false);
+        if !mihomo_healthy {
+            return None;
+        }
+        let (exe_path, exe_name, kernel_pfn) = match self.process_tree.get_cached_exe_info(pid) {
+            Some(info) => info,
+            None => {
+                let live = query_live_process(pid)?;
+                let kernel_pfn = if live.kernel_package_family {
+                    live.package_family_name
+                } else {
+                    None
+                };
+                (live.exe_path, live.exe_name, kernel_pfn)
+            }
+        };
+        let matched = self.service_resolver.match_system_updater(
+            pid,
+            &exe_path,
+            &exe_name,
+            kernel_pfn.as_deref(),
+            tcp_hint,
+        )?;
+        Some(ResolvedProcess {
+            pid,
+            exe_path: matched.exe_path,
+            exe_name: matched.display_name,
+            rule: AppRule {
+                id: SYSTEM_UPDATER_RULE_ID,
+                name: "系统应用更新通道".to_string(),
+                enabled: true,
+                match_mode: MatchMode::ProcessName,
+                pattern: SYSTEM_UPDATER_LISTENER_NAME.to_string(),
+                include_children: false,
+                kill_switch: false,
+                action: RuleAction::Proxy {
+                    proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                },
+                mihomo_target: Some(SYSTEM_UPDATER_LISTENER_NAME.to_string()),
+            },
+            root_process_name: Some(matched.service_label),
+        })
     }
 
     pub fn custom_proxy_fingerprint_for_target(
@@ -883,6 +1043,24 @@ fn run_network_loop(
 
 /// Returns `true` if the packet was already handled (dropped or reflected+reinjected),
 /// or `false` if the caller should pass it through untouched.
+fn is_non_global_ipv4(ip: Ipv4Addr) -> bool {
+    ip.is_private()
+        || ip.is_link_local()
+        || ip.is_loopback()
+        || ip.is_multicast()
+        || ip.is_broadcast()
+        || ip.is_unspecified()
+        || (ip.octets()[0] == 100 && (ip.octets()[1] & 0xc0) == 64)
+}
+
+fn is_non_global_ipv6(ip: Ipv6Addr) -> bool {
+    ip.is_loopback()
+        || ip.is_multicast()
+        || ip.is_unspecified()
+        || (ip.segments()[0] & 0xffc0) == 0xfe80
+        || (ip.segments()[0] & 0xfe00) == 0xfc00
+}
+
 fn handle_ipv4_tcp_packet(
     pkt_slice: &mut [u8],
     addr: &mut WinDivertAddress,
@@ -985,7 +1163,16 @@ fn handle_ipv4_tcp_packet(
         && dns_state.enhanced_mode == DnsEnhancedMode::FakeIp
         && dns_state.mihomo_healthy;
 
-    let resolved_opt = state.process_tree.resolve_pid(pid);
+    let resolved_opt = state.resolve_pid_with_system_updater(
+        pid,
+        &cfg,
+        Some(TcpEndpointHint {
+            src_ip: IpAddr::V4(src_ip),
+            src_port,
+            dst_ip: IpAddr::V4(dst_ip),
+            dst_port,
+        }),
+    );
 
     // Block DoT (TCP/853) when DNS proxy + block_dot_853 are active (with Fail-Closed on unhealthy core)
     if dst_port == 853 {
@@ -1249,6 +1436,10 @@ fn handle_ipv4_tcp_packet(
     // For pre-existing established connections (non-SYN) belonging to Proxy/Block rules,
     // send RST to the local socket and drop the packet so it cannot bypass via old flows.
     if !is_syn {
+        if resolved.rule.id == SYSTEM_UPDATER_RULE_ID {
+            state.tcp_bypass.insert(bypass_key, Instant::now());
+            return false;
+        }
         match resolved.rule.action {
             RuleAction::Direct => {
                 state.tcp_bypass.insert(bypass_key, Instant::now());
@@ -1377,15 +1568,27 @@ fn handle_ipv4_tcp_packet(
                 return true;
             }
 
+            if resolved.rule.id == SYSTEM_UPDATER_RULE_ID && is_non_global_ipv4(dst_ip) {
+                state.tcp_bypass.insert(bypass_key, Instant::now());
+                return false;
+            }
+
             if state.is_proxy_endpoint(&proxy, dst_ip, dst_port) {
                 state.tcp_bypass.insert(bypass_key, Instant::now());
                 return false;
             }
 
-            let upstream_fingerprint = SharedInterceptorState::custom_proxy_fingerprint_for_target(
-                resolved.rule.mihomo_target.as_deref(),
-                &cfg,
-            );
+            let upstream_fingerprint = if resolved.rule.id == SYSTEM_UPDATER_RULE_ID {
+                SharedInterceptorState::system_updater_fingerprint(
+                    &cfg,
+                    *state.mihomo_system_updater_route.read().unwrap(),
+                )
+            } else {
+                SharedInterceptorState::custom_proxy_fingerprint_for_target(
+                    resolved.rule.mihomo_target.as_deref(),
+                    &cfg,
+                )
+            };
             let flow_id = state.next_flow_id.fetch_add(1, Ordering::Relaxed) + 1;
             let orig_net = *addr.network();
 
@@ -1708,6 +1911,7 @@ fn handle_outbound_ipv6_packet(
         return false;
     }
 
+    let src_ip = Ipv6Addr::from(<[u8; 16]>::try_from(&pkt_slice[8..24]).unwrap_or([0; 16]));
     let dst_ip = Ipv6Addr::from(<[u8; 16]>::try_from(&pkt_slice[24..40]).unwrap_or([0; 16]));
     if dst_ip.is_loopback() || dst_ip.is_unspecified() {
         return false;
@@ -1753,7 +1957,17 @@ fn handle_outbound_ipv6_packet(
     if state.is_ignored_pid(pid) {
         return false;
     }
-    let resolved_opt = state.process_tree.resolve_pid(pid);
+    let tcp_hint = if next_hdr == 6 {
+        Some(TcpEndpointHint {
+            src_ip: IpAddr::V6(src_ip),
+            src_port,
+            dst_ip: IpAddr::V6(dst_ip),
+            dst_port,
+        })
+    } else {
+        None
+    };
+    let resolved_opt = state.resolve_pid_with_system_updater(pid, &cfg, tcp_hint);
 
     // Block IPv6 DoT (853) or IPv6 DNS (53) for managed traffic (with Fail-Closed on unhealthy core)
     if dns_state.scope != DnsProxyScope::Off {
@@ -1842,6 +2056,10 @@ fn handle_outbound_ipv6_packet(
         return false;
     };
 
+    if resolved.rule.id == SYSTEM_UPDATER_RULE_ID && is_non_global_ipv6(dst_ip) {
+        return false;
+    }
+
     match &resolved.rule.action {
         RuleAction::Direct => false,
         RuleAction::Block => {
@@ -1918,6 +2136,57 @@ fn handle_outbound_ipv6_packet(
     }
 }
 
+fn lookup_cached_udp_policy(
+    state: &SharedInterceptorState,
+    src_port: u16,
+    live_udp_pid: Option<u32>,
+    roots_epoch: u64,
+) -> Option<UdpBindPolicy> {
+    state
+        .udp_policies
+        .get(&src_port)
+        .filter(|existing| {
+            existing.roots_epoch == roots_epoch
+                && live_udp_pid.map(|p| p == existing.pid).unwrap_or(true)
+        })
+        .map(|existing| existing.clone())
+}
+
+fn try_reuse_udp_relay(
+    state: &SharedInterceptorState,
+    key: &UdpSessionKey,
+    expected_route: &UdpRelayRouteKey,
+    pkt: (Ipv4Addr, u16, Vec<u8>),
+) -> std::result::Result<(), (Ipv4Addr, u16, Vec<u8>)> {
+    if let Some(mut existing) = state.udp_relays.get_mut(key) {
+        if existing.route == *expected_route {
+            existing.last_active = Instant::now();
+            let _ = existing.tx.try_send(pkt);
+            return Ok(());
+        }
+    }
+    Err(pkt)
+}
+
+fn remove_udp_relay_if_matching(
+    state: &SharedInterceptorState,
+    key: &UdpSessionKey,
+    relay_id: u64,
+) {
+    state.udp_relays.remove_if(key, |_, ch| ch.relay_id == relay_id);
+}
+
+fn prune_udp_relay_for_direct_packet(
+    state: &SharedInterceptorState,
+    key: &UdpSessionKey,
+    rule_id: Uuid,
+    roots_epoch: u64,
+) {
+    state.udp_relays.remove_if(key, |_, ch| {
+        !(ch.route.is_fake_ip && ch.route.rule_id == rule_id && ch.route.roots_epoch == roots_epoch)
+    });
+}
+
 fn handle_outbound_ipv4_udp(
     packet: &[u8],
     addr: &WinDivertAddress,
@@ -1964,6 +2233,7 @@ fn handle_outbound_ipv4_udp(
             dst_port,
             live_udp_pid,
             &dns_state,
+            &cfg,
             state,
         ) {
             return handled;
@@ -1979,17 +2249,15 @@ fn handle_outbound_ipv4_udp(
             dst_port,
             live_udp_pid,
             &dns_state,
+            &cfg,
             state,
         ) {
             return handled;
         }
     }
 
-    let cached_valid = state
-        .udp_policies
-        .get(&src_port)
-        .filter(|existing| live_udp_pid.map(|p| p == existing.pid).unwrap_or(true))
-        .map(|existing| existing.clone());
+    let roots_epoch = crate::process_tree::registered_windowsapps_roots_epoch();
+    let cached_valid = lookup_cached_udp_policy(state, src_port, live_udp_pid, roots_epoch);
 
     let fake_ip_hit = is_fake_ip_v4(dst_ip)
         && dns_state.scope != DnsProxyScope::Off
@@ -2006,7 +2274,7 @@ fn handle_outbound_ipv4_udp(
         if state.is_ignored_pid(pid) {
             return false;
         }
-        match state.process_tree.resolve_pid(pid) {
+        match state.resolve_pid_with_system_updater(pid, &cfg, None) {
             Some(resolved) => {
                 let new_policy = UdpBindPolicy {
                     pid,
@@ -2019,30 +2287,39 @@ fn handle_outbound_ipv4_udp(
                     action: resolved.rule.action,
                     kill_switch: resolved.rule.kill_switch,
                     event_logged: false,
+                    roots_epoch,
                     created_at: Instant::now(),
                 };
                 state.udp_policies.insert(src_port, new_policy.clone());
                 new_policy
             }
-            None if fake_ip_hit => UdpBindPolicy {
-                pid,
-                process_name: "system".to_string(),
-                process_path: String::new(),
-                root_process_name: None,
-                rule_id: Uuid::nil(),
-                rule_name: "System Fake-IP".to_string(),
-                mihomo_target: None,
-                action: RuleAction::Proxy {
-                    proxy_id: BUILTIN_MIHOMO_PROXY_ID,
-                },
-                kill_switch: false,
-                event_logged: false,
-                created_at: Instant::now(),
-            },
-            None => return false,
+            None if fake_ip_hit => {
+                state.udp_policies.remove(&src_port);
+                UdpBindPolicy {
+                    pid,
+                    process_name: "system".to_string(),
+                    process_path: String::new(),
+                    root_process_name: None,
+                    rule_id: Uuid::nil(),
+                    rule_name: "System Fake-IP".to_string(),
+                    mihomo_target: None,
+                    action: RuleAction::Proxy {
+                        proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                    },
+                    kill_switch: false,
+                    event_logged: false,
+                    roots_epoch,
+                    created_at: Instant::now(),
+                }
+            }
+            None => {
+                state.udp_policies.remove(&src_port);
+                return false;
+            }
         }
     };
 
+    let is_fake_ip_relay = fake_ip_hit && (matches!(policy.action, RuleAction::Direct) || policy.rule_id.is_nil());
     if fake_ip_hit && matches!(policy.action, RuleAction::Direct) {
         policy.action = RuleAction::Proxy {
             proxy_id: BUILTIN_MIHOMO_PROXY_ID,
@@ -2051,9 +2328,18 @@ fn handle_outbound_ipv4_udp(
         policy.mihomo_target = None;
     }
 
+    let relay_key = UdpSessionKey {
+        client_ip: src_ip,
+        client_port: src_port,
+    };
+
     match &policy.action {
-        RuleAction::Direct => false,
+        RuleAction::Direct => {
+            prune_udp_relay_for_direct_packet(state, &relay_key, policy.rule_id, policy.roots_epoch);
+            false
+        }
         RuleAction::Block => {
+            state.udp_relays.remove(&relay_key);
             state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
             if !policy.event_logged {
                 if let Some(mut entry) = state.udp_policies.get_mut(&src_port) {
@@ -2076,6 +2362,46 @@ fn handle_outbound_ipv4_udp(
             true
         }
         RuleAction::Proxy { proxy_id } => {
+            if policy.rule_id == SYSTEM_UPDATER_RULE_ID {
+                if is_non_global_ipv4(dst_ip) {
+                    return false;
+                }
+                let updater_healthy = cfg.system_updater.enabled
+                    && state.mihomo_system_updater_port.read().unwrap().is_some()
+                    && state
+                        .health
+                        .read()
+                        .unwrap()
+                        .get(&BUILTIN_MIHOMO_PROXY_ID)
+                        .map(|h| h.healthy)
+                        .unwrap_or(false);
+                if !updater_healthy {
+                    return false;
+                }
+                if dst_port == 443 {
+                    state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
+                    if !policy.event_logged {
+                        if let Some(mut entry) = state.udp_policies.get_mut(&src_port) {
+                            entry.event_logged = true;
+                        }
+                        state.emit_event(
+                            policy.pid,
+                            policy.process_name,
+                            policy.process_path,
+                            policy.root_process_name,
+                            "UDP",
+                            dst_ip.to_string(),
+                            dst_port,
+                            None,
+                            "QUIC_FALLBACK_DROP",
+                            Some(policy.rule_name),
+                            Some("System updater QUIC blocked to enforce TCP SNI proxy fallback".into()),
+                        );
+                    }
+                    return true;
+                }
+                return false;
+            }
             let proxy_opt = state.resolve_proxy_for_rule(
                 *proxy_id,
                 policy.mihomo_target.as_deref(),
@@ -2142,22 +2468,36 @@ fn handle_outbound_ipv4_udp(
             }
 
             let payload = packet[ihl + 8..].to_vec();
-            let key = UdpSessionKey {
-                client_ip: src_ip,
-                client_port: src_port,
+            let expected_route = UdpRelayRouteKey {
+                is_fake_ip: is_fake_ip_relay,
+                rule_id: policy.rule_id,
+                roots_epoch: policy.roots_epoch,
+                proxy_id: proxy.id,
+                proxy_host: proxy.host.clone(),
+                proxy_port: proxy.port,
+                proxy_username: proxy.username.clone(),
+                proxy_password: proxy.password.clone(),
             };
+            let key = relay_key;
 
-            if let Some(mut existing) = state.udp_relays.get_mut(&key) {
-                existing.last_active = Instant::now();
-                let _ = existing.tx.try_send((dst_ip, dst_port, payload));
-                return true;
-            }
+            let payload = match try_reuse_udp_relay(
+                state,
+                &key,
+                &expected_route,
+                (dst_ip, dst_port, payload),
+            ) {
+                Ok(()) => return true,
+                Err((_, _, pkt)) => pkt,
+            };
 
             let (tx, mut rx) = mpsc::channel::<(Ipv4Addr, u16, Vec<u8>)>(128);
             let _ = tx.try_send((dst_ip, dst_port, payload));
+            let relay_id = state.next_flow_id.fetch_add(1, Ordering::Relaxed) + 1;
             state.udp_relays.insert(
                 key,
                 UdpRelayChannel {
+                    relay_id,
+                    route: expected_route,
                     tx,
                     last_active: Instant::now(),
                 },
@@ -2189,7 +2529,7 @@ fn handle_outbound_ipv4_udp(
                     Ok(r) => r,
                     Err(e) => {
                         debug!("SOCKS5 UDP ASSOCIATE failed: {}", e);
-                        state_ref.udp_relays.remove(&key);
+                        remove_udp_relay_if_matching(&state_ref, &key, relay_id);
                         return;
                     }
                 };
@@ -2252,7 +2592,7 @@ fn handle_outbound_ipv4_udp(
                         }
                     }
                 }
-                state_ref.udp_relays.remove(&key);
+                remove_udp_relay_if_matching(&state_ref, &key, relay_id);
             });
 
             true
@@ -2271,6 +2611,7 @@ fn try_handle_ipv4_udp_dns(
     dst_port: u16,
     live_udp_pid: Option<u32>,
     dns_state: &RuntimeDnsState,
+    cfg: &AppConfig,
     state: &Arc<SharedInterceptorState>,
 ) -> Option<bool> {
     let payload = &packet[ihl + 8..];
@@ -2306,7 +2647,7 @@ fn try_handle_ipv4_udp_dns(
         return Some(false);
     }
 
-    let resolved_opt = state.process_tree.resolve_pid(pid);
+    let resolved_opt = state.resolve_pid_with_system_updater(pid, cfg, None);
 
     if let Some(RuleAction::Block) = resolved_opt.as_ref().map(|r| &r.rule.action) {
         if let Some(r) = resolved_opt {
@@ -2489,6 +2830,7 @@ fn try_handle_ipv4_udp_dns(
     Some(true)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn try_handle_ipv4_udp_doq_block(
     src_ip: Ipv4Addr,
     src_port: u16,
@@ -2496,6 +2838,7 @@ fn try_handle_ipv4_udp_doq_block(
     dst_port: u16,
     live_udp_pid: Option<u32>,
     dns_state: &RuntimeDnsState,
+    cfg: &AppConfig,
     state: &Arc<SharedInterceptorState>,
 ) -> Option<bool> {
     let Some(pid) = lookup_udp_pid_v4(src_ip, src_port).or(live_udp_pid) else {
@@ -2521,7 +2864,7 @@ fn try_handle_ipv4_udp_doq_block(
     if state.is_ignored_pid(pid) {
         return Some(false);
     }
-    let resolved_opt = state.process_tree.resolve_pid(pid);
+    let resolved_opt = state.resolve_pid_with_system_updater(pid, cfg, None);
     let action_opt = resolved_opt.as_ref().map(|r| &r.rule.action);
     let kill_switch = resolved_opt
         .as_ref()
@@ -3174,6 +3517,27 @@ fn is_tcp_flow_still_authorized(state: &SharedInterceptorState, flow: &NatFlowEn
             && dns.mihomo_healthy
             && state.resolve_proxy(BUILTIN_MIHOMO_PROXY_ID, &cfg).is_some();
     }
+    if flow.rule_id == SYSTEM_UPDATER_RULE_ID {
+        if state.process_tree.resolve_pid(flow.pid).is_some() {
+            return false;
+        }
+        let target_ready = state.mihomo_system_updater_port.read().unwrap().is_some();
+        let healthy = state
+            .health
+            .read()
+            .unwrap()
+            .get(&BUILTIN_MIHOMO_PROXY_ID)
+            .map(|h| h.healthy)
+            .unwrap_or(false);
+        return cfg.system_updater.enabled
+            && target_ready
+            && healthy
+            && flow.upstream_fingerprint
+                == SharedInterceptorState::system_updater_fingerprint(
+                    &cfg,
+                    *state.mihomo_system_updater_route.read().unwrap(),
+                );
+    }
     if let Some(resolved) = state.process_tree.resolve_pid(flow.pid) {
         if resolved.rule.id != flow.rule_id {
             return false;
@@ -3630,6 +3994,7 @@ mod tests {
             config: RwLock::new(cfg.clone()),
             health: RwLock::new(std::collections::HashMap::new()),
             process_tree: Arc::new(ProcessTreeTracker::new()),
+            service_resolver: Arc::new(ServicePidResolver::new()),
             nat_table: Arc::new(NatTable::new()),
             socket_pids: DashMap::new(),
             tcp_bypass: DashMap::new(),
@@ -3644,6 +4009,8 @@ mod tests {
             mihomo_pid: Arc::new(AtomicU32::new(0)),
             mihomo_proxy: RwLock::new(Some(cfg.proxies[2].clone())),
             mihomo_target_ports: RwLock::new(std::collections::HashMap::new()),
+            mihomo_system_updater_port: RwLock::new(None),
+            mihomo_system_updater_route: RwLock::new(None),
             ipv6_log_last: DashMap::new(),
             dns_state: RwLock::new(RuntimeDnsState::default()),
             dns_inflight: DashMap::new(),
@@ -3735,6 +4102,7 @@ mod tests {
             config: RwLock::new(cfg),
             health: RwLock::new(health),
             process_tree,
+            service_resolver: Arc::new(ServicePidResolver::new()),
             nat_table: Arc::new(NatTable::new()),
             socket_pids: DashMap::new(),
             tcp_bypass: DashMap::new(),
@@ -3749,6 +4117,8 @@ mod tests {
             mihomo_pid: Arc::new(AtomicU32::new(0)),
             mihomo_proxy: RwLock::new(Some(proxy)),
             mihomo_target_ports: RwLock::new(std::collections::HashMap::new()),
+            mihomo_system_updater_port: RwLock::new(None),
+            mihomo_system_updater_route: RwLock::new(None),
             ipv6_log_last: DashMap::new(),
             dns_state: RwLock::new(RuntimeDnsState::default()),
             dns_inflight: DashMap::new(),
@@ -3874,6 +4244,7 @@ mod tests {
             config: RwLock::new(cfg),
             health: RwLock::new(health),
             process_tree: Arc::new(ProcessTreeTracker::new()),
+            service_resolver: Arc::new(ServicePidResolver::new()),
             nat_table: Arc::new(NatTable::new()),
             socket_pids: DashMap::new(),
             tcp_bypass: DashMap::new(),
@@ -3888,6 +4259,8 @@ mod tests {
             mihomo_pid: Arc::new(AtomicU32::new(0)),
             mihomo_proxy: RwLock::new(Some(builtin_proxy)),
             mihomo_target_ports: RwLock::new(target_ports),
+            mihomo_system_updater_port: RwLock::new(None),
+            mihomo_system_updater_route: RwLock::new(None),
             ipv6_log_last: DashMap::new(),
             dns_state: RwLock::new(RuntimeDnsState::default()),
             dns_inflight: DashMap::new(),
@@ -3948,5 +4321,520 @@ mod tests {
         // Removing the mihomo_target_ports entry revokes the flow
         state.mihomo_target_ports.write().unwrap().clear();
         assert!(!is_tcp_flow_still_authorized(&state, &flow));
+    }
+
+    #[test]
+    fn system_updater_rule_proxy_resolution_and_flow_revocation() {
+        struct DummySink;
+        impl EventSink for DummySink {
+            fn emit(&self, _event: ConnectionEvent) {}
+        }
+
+        let builtin_proxy = ProxyServerConfig {
+            id: BUILTIN_MIHOMO_PROXY_ID,
+            name: "BuiltIn".into(),
+            protocol: ProxyProtocol::Socks5,
+            host: "127.0.0.1".into(),
+            port: 19080,
+            username: Some("antlane".into()),
+            password: Some("secret".into()),
+            udp_enabled: true,
+            probe_target: None,
+        };
+        let mut cfg = AppConfig::default();
+        cfg.system_updater.enabled = true;
+        let initial_route = Some(SystemUpdaterRuntimeRoute::ProfileRules(0x1010));
+        let fp = SharedInterceptorState::system_updater_fingerprint(&cfg, initial_route);
+        assert!(fp.is_some());
+
+        let mut health = std::collections::HashMap::new();
+        health.insert(
+            BUILTIN_MIHOMO_PROXY_ID,
+            ProxyHealthStatus {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                healthy: true,
+                latency_ms: Some(10),
+                last_checked_ms: 100,
+                last_error: None,
+            },
+        );
+        let target_ports = std::collections::HashMap::new();
+        let (policy_tx, _) = tokio::sync::watch::channel(0u64);
+        let state = SharedInterceptorState {
+            config: RwLock::new(cfg),
+            health: RwLock::new(health),
+            process_tree: Arc::new(ProcessTreeTracker::new()),
+            service_resolver: Arc::new(ServicePidResolver::new()),
+            nat_table: Arc::new(NatTable::new()),
+            socket_pids: DashMap::new(),
+            tcp_bypass: DashMap::new(),
+            udp_policies: DashMap::new(),
+            udp_relays: DashMap::new(),
+            policy_tx,
+            counters: InterceptorCounters::default(),
+            event_sink: Arc::new(DummySink),
+            next_event_id: AtomicU64::new(0),
+            next_flow_id: AtomicU64::new(0),
+            self_pid: std::process::id(),
+            mihomo_pid: Arc::new(AtomicU32::new(0)),
+            mihomo_proxy: RwLock::new(Some(builtin_proxy)),
+            mihomo_target_ports: RwLock::new(target_ports),
+            mihomo_system_updater_port: RwLock::new(Some(31020)),
+            mihomo_system_updater_route: RwLock::new(initial_route),
+            ipv6_log_last: DashMap::new(),
+            dns_state: RwLock::new(RuntimeDnsState::default()),
+            dns_inflight: DashMap::new(),
+            next_dns_tx_id: AtomicU16::new(1),
+            dns_log_last: DashMap::new(),
+            dns_forward_tx: RwLock::new(None),
+        };
+
+        let cfg_snap = state.config.read().unwrap().clone();
+        let resolved = state
+            .resolve_proxy_for_rule(
+                BUILTIN_MIHOMO_PROXY_ID,
+                Some(SYSTEM_UPDATER_LISTENER_NAME),
+                SYSTEM_UPDATER_RULE_ID,
+                &cfg_snap,
+            )
+            .expect("updater listener port must resolve");
+        assert_eq!(resolved.port, 31020);
+
+        let flow = NatFlowEntry {
+            flow_id: 99,
+            orig_dst_port: 443,
+            if_idx: 1,
+            sub_if_idx: 0,
+            proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            rule_id: SYSTEM_UPDATER_RULE_ID,
+            rule_name: "系统应用更新通道".into(),
+            mihomo_target: Some(SYSTEM_UPDATER_LISTENER_NAME.into()),
+            upstream_fingerprint: fp,
+            rule_match_mode: MatchMode::ProcessName,
+            rule_pattern: SYSTEM_UPDATER_LISTENER_NAME.into(),
+            pid: 9999,
+            process_name: "svchost.exe [AppXSvc]".into(),
+            process_path: r"c:\windows\system32\svchost.exe".into(),
+            root_process_name: Some("AppXSvc".into()),
+            direct_dns_port: None,
+            is_fake_ip_fallback: false,
+            created_at: Instant::now(),
+            relay_attached: Arc::new(AtomicBool::new(true)),
+        };
+        assert!(is_tcp_flow_still_authorized(&state, &flow));
+
+        // Switching mode (e.g. Global -> Rule updates runtime_route) must revoke active updater flows.
+        *state.mihomo_system_updater_route.write().unwrap() =
+            Some(SystemUpdaterRuntimeRoute::ProfileRules(0x2020));
+        assert!(!is_tcp_flow_still_authorized(&state, &flow));
+        *state.mihomo_system_updater_route.write().unwrap() = initial_route;
+        assert!(is_tcp_flow_still_authorized(&state, &flow));
+
+        // Disabling system_updater revokes active flows immediately
+        state.config.write().unwrap().system_updater.enabled = false;
+        assert!(!is_tcp_flow_still_authorized(&state, &flow));
+        state.config.write().unwrap().system_updater.enabled = true;
+
+        // Explicit higher-priority app rule matching the PID must revoke active updater flows
+        let self_pid = std::process::id();
+        let self_exe = std::env::current_exe()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let mut self_flow = flow.clone();
+        self_flow.pid = self_pid;
+        assert!(is_tcp_flow_still_authorized(&state, &self_flow));
+        state.process_tree.update_rules(&[AppRule {
+            id: Uuid::new_v4(),
+            name: "BlockSelf".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: self_exe,
+            include_children: false,
+            kill_switch: false,
+            action: RuleAction::Block,
+            mihomo_target: None,
+        }]);
+        assert!(!is_tcp_flow_still_authorized(&state, &self_flow));
+        state.process_tree.update_rules(&[]);
+
+        // Missing system_updater_port fails closed (None) and revokes flow
+        *state.mihomo_system_updater_port.write().unwrap() = None;
+        assert!(state
+            .resolve_proxy_for_rule(
+                BUILTIN_MIHOMO_PROXY_ID,
+                Some(SYSTEM_UPDATER_LISTENER_NAME),
+                SYSTEM_UPDATER_RULE_ID,
+                &cfg_snap,
+            )
+            .is_none());
+        assert!(!is_tcp_flow_still_authorized(&state, &flow));
+    }
+
+    #[test]
+    fn non_global_ip_helpers_classify_lan_and_public_addresses() {
+        assert!(is_non_global_ipv4(Ipv4Addr::new(10, 0, 0, 1)));
+        assert!(is_non_global_ipv4(Ipv4Addr::new(172, 16, 0, 1)));
+        assert!(is_non_global_ipv4(Ipv4Addr::new(192, 168, 1, 1)));
+        assert!(is_non_global_ipv4(Ipv4Addr::new(100, 64, 0, 1)));
+        assert!(is_non_global_ipv4(Ipv4Addr::new(169, 254, 1, 1)));
+        assert!(is_non_global_ipv4(Ipv4Addr::new(127, 0, 0, 1)));
+        assert!(is_non_global_ipv4(Ipv4Addr::new(224, 0, 0, 251)));
+        assert!(is_non_global_ipv4(Ipv4Addr::new(255, 255, 255, 255)));
+        assert!(!is_non_global_ipv4(Ipv4Addr::new(1, 1, 1, 1)));
+
+        assert!(is_non_global_ipv6("fe80::1".parse().unwrap()));
+        assert!(is_non_global_ipv6("fd00::1".parse().unwrap()));
+        assert!(is_non_global_ipv6("::1".parse().unwrap()));
+        assert!(is_non_global_ipv6("ff02::1".parse().unwrap()));
+        assert!(!is_non_global_ipv6("2606:4700::1".parse().unwrap()));
+    }
+
+    #[test]
+    fn system_updater_fingerprint_ignores_unused_fallback_proxy_when_subscription_active() {
+        let p1_id = Uuid::new_v4();
+        let p2_id = Uuid::new_v4();
+        let mut cfg = AppConfig {
+            system_updater: antlane_common::SystemUpdaterProxyConfig {
+                enabled: true,
+                target_override: None,
+                fallback_proxy_id: Some(p2_id),
+                bypass_microsoft_update: true,
+            },
+            proxies: vec![
+                ProxyServerConfig {
+                    id: p1_id,
+                    name: "P1".into(),
+                    protocol: ProxyProtocol::Socks5,
+                    host: "198.51.100.1".into(),
+                    port: 1080,
+                    username: None,
+                    password: None,
+                    udp_enabled: true,
+                    probe_target: None,
+                },
+                ProxyServerConfig {
+                    id: p2_id,
+                    name: "P2".into(),
+                    protocol: ProxyProtocol::Socks5,
+                    host: "198.51.100.2".into(),
+                    port: 1080,
+                    username: None,
+                    password: Some("old-pass".into()),
+                    udp_enabled: true,
+                    probe_target: None,
+                },
+            ],
+            ..AppConfig::default()
+        };
+
+        let fp_sub_a_before = SharedInterceptorState::system_updater_fingerprint(
+            &cfg,
+            Some(SystemUpdaterRuntimeRoute::ProfileRules(0x1111)),
+        );
+        let fp_sub_b = SharedInterceptorState::system_updater_fingerprint(
+            &cfg,
+            Some(SystemUpdaterRuntimeRoute::ProfileRules(0x2222)),
+        );
+        let fp_custom_before = SharedInterceptorState::system_updater_fingerprint(
+            &cfg,
+            Some(SystemUpdaterRuntimeRoute::PinnedCustomProxy(0x3333)),
+        );
+        assert_ne!(fp_sub_a_before, fp_custom_before);
+        assert_ne!(
+            fp_sub_a_before, fp_sub_b,
+            "switching active subscription profile A -> B must change updater flow fingerprint"
+        );
+
+        // Switching mode (e.g. Global -> Rule) or switching subscription under a pinned subscription node HK
+        // must also change the flow fingerprint even with the same target_override string.
+        cfg.system_updater.target_override = Some("HK".into());
+        let fp_pinned_sub_a = SharedInterceptorState::system_updater_fingerprint(
+            &cfg,
+            Some(SystemUpdaterRuntimeRoute::PinnedSubscriptionTarget(0xaaaa)),
+        );
+        let fp_pinned_sub_b = SharedInterceptorState::system_updater_fingerprint(
+            &cfg,
+            Some(SystemUpdaterRuntimeRoute::PinnedSubscriptionTarget(0xbbbb)),
+        );
+        assert_ne!(
+            fp_pinned_sub_a, fp_pinned_sub_b,
+            "pinned subscription node HK across different subscriptions/modes must revoke old flows"
+        );
+        cfg.system_updater.target_override = None;
+
+        // Editing the unused fallback custom proxy must NOT invalidate flows routed via ProfileRules.
+        cfg.proxies[1].port = 2080;
+        cfg.proxies[1].password = Some("new-pass".into());
+        let fp_sub_a_after = SharedInterceptorState::system_updater_fingerprint(
+            &cfg,
+            Some(SystemUpdaterRuntimeRoute::ProfileRules(0x1111)),
+        );
+        let fp_custom_after = SharedInterceptorState::system_updater_fingerprint(
+            &cfg,
+            Some(SystemUpdaterRuntimeRoute::PinnedCustomProxy(0x3333)),
+        );
+        assert_eq!(fp_sub_a_before, fp_sub_a_after);
+        assert_ne!(fp_custom_before, fp_custom_after);
+    }
+
+    #[test]
+    fn udp_policy_cache_invalidates_when_registered_package_volumes_change() {
+        struct NoopSink;
+        impl EventSink for NoopSink {
+            fn emit(&self, _event: ConnectionEvent) {}
+        }
+
+        let (policy_tx, _) = tokio::sync::watch::channel(0u64);
+        let state = SharedInterceptorState {
+            config: RwLock::new(AppConfig::default()),
+            health: RwLock::new(std::collections::HashMap::new()),
+            process_tree: Arc::new(ProcessTreeTracker::new()),
+            service_resolver: Arc::new(ServicePidResolver::new()),
+            nat_table: Arc::new(NatTable::new()),
+            socket_pids: DashMap::new(),
+            tcp_bypass: DashMap::new(),
+            udp_policies: DashMap::new(),
+            udp_relays: DashMap::new(),
+            policy_tx,
+            counters: InterceptorCounters::default(),
+            event_sink: Arc::new(NoopSink),
+            next_event_id: AtomicU64::new(0),
+            next_flow_id: AtomicU64::new(0),
+            self_pid: std::process::id(),
+            mihomo_pid: Arc::new(AtomicU32::new(0)),
+            mihomo_proxy: RwLock::new(None),
+            mihomo_target_ports: RwLock::new(std::collections::HashMap::new()),
+            mihomo_system_updater_port: RwLock::new(None),
+            mihomo_system_updater_route: RwLock::new(None),
+            ipv6_log_last: DashMap::new(),
+            dns_state: RwLock::new(RuntimeDnsState::default()),
+            dns_inflight: DashMap::new(),
+            next_dns_tx_id: AtomicU16::new(1),
+            dns_log_last: DashMap::new(),
+            dns_forward_tx: RwLock::new(None),
+        };
+
+        let old_epoch = crate::process_tree::registered_windowsapps_roots_epoch();
+        state.udp_policies.insert(
+            54321,
+            UdpBindPolicy {
+                pid: 4242,
+                process_name: "app.exe".into(),
+                process_path: r"d:\wpsystem\windowsapps\app_1.0_x64__abc\app.exe".into(),
+                root_process_name: None,
+                rule_id: Uuid::new_v4(),
+                rule_name: "DirectFallback".into(),
+                mihomo_target: None,
+                action: RuleAction::Direct,
+                kill_switch: false,
+                event_logged: true,
+                roots_epoch: old_epoch,
+                created_at: Instant::now(),
+            },
+        );
+
+        assert!(lookup_cached_udp_policy(&state, 54321, Some(4242), old_epoch).is_some());
+
+        crate::process_tree::bump_registered_windowsapps_roots_epoch_for_test();
+        let new_epoch = crate::process_tree::registered_windowsapps_roots_epoch();
+        assert_ne!(new_epoch, old_epoch);
+        assert!(lookup_cached_udp_policy(&state, 54321, Some(4242), new_epoch).is_none());
+    }
+
+    #[test]
+    fn udp_relay_reuse_requires_matching_route_and_safe_removal() {
+        struct NoopSink;
+        impl EventSink for NoopSink {
+            fn emit(&self, _event: ConnectionEvent) {}
+        }
+
+        let (policy_tx, _) = tokio::sync::watch::channel(0u64);
+        let state = SharedInterceptorState {
+            config: RwLock::new(AppConfig::default()),
+            health: RwLock::new(std::collections::HashMap::new()),
+            process_tree: Arc::new(ProcessTreeTracker::new()),
+            service_resolver: Arc::new(ServicePidResolver::new()),
+            nat_table: Arc::new(NatTable::new()),
+            socket_pids: DashMap::new(),
+            tcp_bypass: DashMap::new(),
+            udp_policies: DashMap::new(),
+            udp_relays: DashMap::new(),
+            policy_tx,
+            counters: InterceptorCounters::default(),
+            event_sink: Arc::new(NoopSink),
+            next_event_id: AtomicU64::new(0),
+            next_flow_id: AtomicU64::new(0),
+            self_pid: std::process::id(),
+            mihomo_pid: Arc::new(AtomicU32::new(0)),
+            mihomo_proxy: RwLock::new(None),
+            mihomo_target_ports: RwLock::new(std::collections::HashMap::new()),
+            mihomo_system_updater_port: RwLock::new(None),
+            mihomo_system_updater_route: RwLock::new(None),
+            ipv6_log_last: DashMap::new(),
+            dns_state: RwLock::new(RuntimeDnsState::default()),
+            dns_inflight: DashMap::new(),
+            next_dns_tx_id: AtomicU16::new(1),
+            dns_log_last: DashMap::new(),
+            dns_forward_tx: RwLock::new(None),
+        };
+
+        let key = UdpSessionKey {
+            client_ip: Ipv4Addr::new(192, 168, 1, 10),
+            client_port: 55555,
+        };
+        let route_a = UdpRelayRouteKey {
+            is_fake_ip: false,
+            rule_id: Uuid::new_v4(),
+            roots_epoch: 1,
+            proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            proxy_host: "127.0.0.1".into(),
+            proxy_port: 31001,
+            proxy_username: Some("u".into()),
+            proxy_password: Some("p".into()),
+        };
+        let (tx_a, mut rx_a) = mpsc::channel(8);
+        state.udp_relays.insert(
+            key,
+            UdpRelayChannel {
+                relay_id: 10,
+                route: route_a.clone(),
+                tx: tx_a,
+                last_active: Instant::now(),
+            },
+        );
+
+        // Matching route reuses relay A.
+        assert!(try_reuse_udp_relay(
+            &state,
+            &key,
+            &route_a,
+            (Ipv4Addr::new(1, 1, 1, 1), 443, b"pkt1".to_vec())
+        )
+        .is_ok());
+        assert_eq!(rx_a.try_recv().unwrap().2, b"pkt1");
+
+        // Changed proxy port / rule / roots_epoch rejects reuse so datagrams never go to stale relay A.
+        let mut route_b = route_a.clone();
+        route_b.proxy_port = 31002;
+        route_b.roots_epoch = 2;
+        let rejected = try_reuse_udp_relay(
+            &state,
+            &key,
+            &route_b,
+            (Ipv4Addr::new(1, 1, 1, 1), 443, b"pkt2".to_vec()),
+        );
+        assert_eq!(
+            rejected.unwrap_err().2,
+            b"pkt2".to_vec(),
+            "stale relay must not swallow packet meant for new route"
+        );
+        assert!(rx_a.try_recv().is_err());
+
+        // Replacing with relay B (id 11) and letting old relay A exit must keep relay B intact.
+        let (tx_b, _rx_b) = mpsc::channel(8);
+        state.udp_relays.insert(
+            key,
+            UdpRelayChannel {
+                relay_id: 11,
+                route: route_b,
+                tx: tx_b,
+                last_active: Instant::now(),
+            },
+        );
+        remove_udp_relay_if_matching(&state, &key, 10);
+        assert!(state.udp_relays.get(&key).is_some());
+        remove_udp_relay_if_matching(&state, &key, 11);
+        assert!(state.udp_relays.get(&key).is_none());
+    }
+
+    #[test]
+    fn direct_packet_preserves_same_rule_fake_ip_udp_relay_on_same_socket() {
+        struct NoopSink;
+        impl EventSink for NoopSink {
+            fn emit(&self, _event: ConnectionEvent) {}
+        }
+
+        let (policy_tx, _) = tokio::sync::watch::channel(0u64);
+        let state = SharedInterceptorState {
+            config: RwLock::new(AppConfig::default()),
+            health: RwLock::new(std::collections::HashMap::new()),
+            process_tree: Arc::new(ProcessTreeTracker::new()),
+            service_resolver: Arc::new(ServicePidResolver::new()),
+            nat_table: Arc::new(NatTable::new()),
+            socket_pids: DashMap::new(),
+            tcp_bypass: DashMap::new(),
+            udp_policies: DashMap::new(),
+            udp_relays: DashMap::new(),
+            policy_tx,
+            counters: InterceptorCounters::default(),
+            event_sink: Arc::new(NoopSink),
+            next_event_id: AtomicU64::new(0),
+            next_flow_id: AtomicU64::new(0),
+            self_pid: std::process::id(),
+            mihomo_pid: Arc::new(AtomicU32::new(0)),
+            mihomo_proxy: RwLock::new(None),
+            mihomo_target_ports: RwLock::new(std::collections::HashMap::new()),
+            mihomo_system_updater_port: RwLock::new(None),
+            mihomo_system_updater_route: RwLock::new(None),
+            ipv6_log_last: DashMap::new(),
+            dns_state: RwLock::new(RuntimeDnsState::default()),
+            dns_inflight: DashMap::new(),
+            next_dns_tx_id: AtomicU16::new(1),
+            dns_log_last: DashMap::new(),
+            dns_forward_tx: RwLock::new(None),
+        };
+
+        let key = UdpSessionKey {
+            client_ip: Ipv4Addr::new(192, 168, 1, 10),
+            client_port: 55666,
+        };
+        let direct_rule_id = Uuid::new_v4();
+        let fake_ip_route = UdpRelayRouteKey {
+            is_fake_ip: true,
+            rule_id: direct_rule_id,
+            roots_epoch: 5,
+            proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            proxy_host: "127.0.0.1".into(),
+            proxy_port: 19080,
+            proxy_username: None,
+            proxy_password: None,
+        };
+        let (tx, _rx) = mpsc::channel(4);
+        state.udp_relays.insert(
+            key,
+            UdpRelayChannel {
+                relay_id: 1,
+                route: fake_ip_route.clone(),
+                tx: tx.clone(),
+                last_active: Instant::now(),
+            },
+        );
+
+        // Regular LAN/direct packet matching the exact same Direct rule at the same roots_epoch
+        // must preserve the Fake-IP SOCKS5 relay on that socket.
+        prune_udp_relay_for_direct_packet(&state, &key, direct_rule_id, 5);
+        assert!(state.udp_relays.get(&key).is_some());
+
+        // Rule change or package-volume epoch change DOES prune the old relay.
+        prune_udp_relay_for_direct_packet(&state, &key, direct_rule_id, 6);
+        assert!(state.udp_relays.get(&key).is_none());
+
+        // Normal non-Fake-IP proxy relay transition to Direct also prunes the relay.
+        let mut normal_proxy_route = fake_ip_route;
+        normal_proxy_route.is_fake_ip = false;
+        state.udp_relays.insert(
+            key,
+            UdpRelayChannel {
+                relay_id: 2,
+                route: normal_proxy_route,
+                tx,
+                last_active: Instant::now(),
+            },
+        );
+        prune_udp_relay_for_direct_packet(&state, &key, direct_rule_id, 5);
+        assert!(state.udp_relays.get(&key).is_none());
     }
 }

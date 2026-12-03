@@ -8,6 +8,7 @@ pub mod mihomo_uri;
 pub mod nat_table;
 pub mod process_tree;
 pub mod proxy_client;
+pub mod service_resolver;
 pub mod sniffer;
 pub mod wfp;
 pub mod windivert_ffi;

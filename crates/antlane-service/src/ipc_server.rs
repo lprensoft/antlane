@@ -141,6 +141,14 @@ impl RequestHandler for AntlaneEngine {
                         message: e.to_string(),
                     },
                 },
+                IpcRequest::SaveSystemUpdaterConfig { config } => {
+                    match self.save_system_updater_config(config).await {
+                        Ok(()) => IpcResponse::Ok,
+                        Err(e) => IpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
                 IpcRequest::EmergencyUnlock => match self.emergency_unlock().await {
                     Ok(()) => IpcResponse::Ok,
                     Err(e) => IpcResponse::Error {

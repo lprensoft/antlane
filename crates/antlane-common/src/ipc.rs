@@ -1,6 +1,6 @@
 use crate::config::{
     AppConfig, AppRule, DnsProxyScope, MihomoConfig, MihomoLogLevel, MihomoMode, MihomoProfile,
-    ProxyServerConfig,
+    ProxyServerConfig, SystemUpdaterProxyConfig,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -74,6 +74,8 @@ pub struct RunningProcessInfo {
     pub name: String,
     pub exe_path: String,
     pub instance_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package_family_name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -164,6 +166,8 @@ pub struct MihomoStatus {
     pub last_error: Option<String>,
     #[serde(default)]
     pub stale_rule_bindings: Vec<Uuid>,
+    #[serde(default)]
+    pub system_updater_target_stale: bool,
     #[serde(default)]
     pub telemetry: MihomoTelemetry,
     pub config: MihomoConfig,
@@ -280,6 +284,7 @@ pub enum IpcRequest {
     TestProxy { proxy: ProxyServerConfig },
     SaveRule { rule: AppRule },
     DeleteRule { rule_id: Uuid },
+    SaveSystemUpdaterConfig { config: SystemUpdaterProxyConfig },
     EmergencyUnlock,
     SyncWfp,
     ListRunningProcesses,

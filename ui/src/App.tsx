@@ -1107,6 +1107,7 @@ export default function App() {
           {page === "settings" && (
             <SettingsPage
               status={status}
+              mihomoProxiesSnap={mihomoProxiesSnap}
               serviceOffline={serviceOffline}
               isStartingService={isStartingService}
               windowsServiceState={windowsServiceState}

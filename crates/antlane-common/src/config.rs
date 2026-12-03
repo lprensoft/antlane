@@ -4,6 +4,11 @@ use uuid::Uuid;
 pub const BUILTIN_MIHOMO_PROXY_ID: Uuid =
     Uuid::from_u128(0x0000_0000_0000_4000_8000_6d69_686f_6d6f);
 
+pub const SYSTEM_UPDATER_RULE_ID: Uuid =
+    Uuid::from_u128(0x0000_0000_0000_4000_8000_7379_7375_7064);
+
+pub const SYSTEM_UPDATER_LISTENER_NAME: &str = "antlane-sys-updater";
+
 pub const CUSTOM_PROXY_MIHOMO_PREFIX: &str = "antlane-custom-";
 
 /// Deterministic outbound proxy node name injected into built-in mihomo's `runtime.yaml`
@@ -298,6 +303,30 @@ pub enum MatchMode {
     ExecutablePath,
     DirectoryPrefix,
     ProcessName,
+    PackageFamily,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemUpdaterProxyConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_override: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_proxy_id: Option<Uuid>,
+    #[serde(default = "default_true")]
+    pub bypass_microsoft_update: bool,
+}
+
+impl Default for SystemUpdaterProxyConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            target_override: None,
+            fallback_proxy_id: None,
+            bypass_microsoft_update: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -339,6 +368,8 @@ pub struct AppConfig {
     pub block_ipv6_on_proxy: bool,
     #[serde(default = "default_true")]
     pub scan_app_dir_for_kill_switch: bool,
+    #[serde(default)]
+    pub system_updater: SystemUpdaterProxyConfig,
 }
 
 impl Default for AppConfig {
@@ -350,29 +381,99 @@ impl Default for AppConfig {
             rules: Vec::new(),
             block_ipv6_on_proxy: true,
             scan_app_dir_for_kill_switch: true,
+            system_updater: SystemUpdaterProxyConfig::default(),
         }
     }
 }
 
 impl AppConfig {
     pub fn normalize_pattern(mode: MatchMode, pattern: &str) -> String {
-        let trimmed = pattern.trim().replace('/', "\\");
-        let lowered = trimmed.to_ascii_lowercase();
         match mode {
             MatchMode::DirectoryPrefix => {
+                let lowered = pattern.trim().replace('/', "\\").to_ascii_lowercase();
                 if lowered.ends_with('\\') || lowered.is_empty() {
                     lowered
                 } else {
                     format!("{lowered}\\")
                 }
             }
-            _ => lowered,
+            MatchMode::PackageFamily => pattern.trim().to_ascii_lowercase(),
+            MatchMode::ExecutablePath | MatchMode::ProcessName => {
+                pattern.trim().replace('/', "\\").to_ascii_lowercase()
+            }
         }
     }
 
     pub fn find_proxy(&self, id: Uuid) -> Option<&ProxyServerConfig> {
         self.proxies.iter().find(|p| p.id == id)
     }
+}
+
+pub fn extract_package_family_from_folder_name(folder: &str) -> Option<String> {
+    let trimmed = folder.trim();
+    let parts: Vec<&str> = trimmed.split('_').collect();
+    if parts.len() < 5 {
+        return None;
+    }
+    let publisher_id = parts[parts.len() - 1];
+    let arch = parts[parts.len() - 3];
+    let version = parts[parts.len() - 4];
+    let name = parts[..parts.len() - 4].join("_");
+    if name.is_empty()
+        || publisher_id.len() != 13
+        || !publisher_id.bytes().all(|b| b.is_ascii_alphanumeric())
+        || !matches!(
+            arch.to_ascii_lowercase().as_str(),
+            "x86" | "x64" | "arm" | "arm64" | "neutral"
+        )
+        || !version.contains('.')
+        || !version.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+    {
+        return None;
+    }
+    let candidate = format!("{}_{}", name, publisher_id).to_ascii_lowercase();
+    if is_valid_package_family_name(&candidate) {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+pub fn extract_package_family_from_windowsapps_path(path: &str) -> Option<String> {
+    let mut raw = path.trim().replace('/', "\\").to_ascii_lowercase();
+    if let Some(rest) = raw.strip_prefix("\\\\?\\") {
+        raw = rest.to_string();
+    } else if let Some(rest) = raw.strip_prefix("\\\\.\\") {
+        raw = rest.to_string();
+    }
+    let (_, rest) = raw.split_once(':')?;
+    let after_wa = rest
+        .strip_prefix("\\program files\\windowsapps\\")
+        .or_else(|| rest.strip_prefix("\\windowsapps\\"))?;
+    let folder = after_wa.split('\\').next()?;
+    extract_package_family_from_folder_name(folder)
+}
+
+pub fn is_valid_package_family_name(pfn: &str) -> bool {
+    let trimmed = pfn.trim();
+    if trimmed.len() < 15
+        || trimmed.len() > 80
+        || trimmed.contains('\\')
+        || trimmed.contains('/')
+        || trimmed.contains("..")
+        || trimmed.chars().any(|c| c.is_control())
+    {
+        return false;
+    }
+    let Some((name, pub_id)) = trimmed.rsplit_once('_') else {
+        return false;
+    };
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+        && pub_id.len() == 13
+        && pub_id.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
 fn default_true() -> bool {
@@ -436,5 +537,55 @@ mod tests {
         let json = serde_json::to_string(&cfg).unwrap();
         let parsed: MihomoDnsConfig = serde_json::from_str(&json).unwrap();
         assert!(parsed.fail_closed);
+    }
+
+    #[test]
+    fn app_config_defaults_legacy_system_updater_and_normalizes_package_family() {
+        let legacy: AppConfig = serde_json::from_str("{}").unwrap();
+        assert!(!legacy.system_updater.enabled);
+        assert_eq!(legacy.system_updater.target_override, None);
+        assert!(legacy.system_updater.bypass_microsoft_update);
+
+        let mode_json = serde_json::to_string(&MatchMode::PackageFamily).unwrap();
+        assert_eq!(mode_json, "\"package_family\"");
+        let parsed_mode: MatchMode = serde_json::from_str(&mode_json).unwrap();
+        assert_eq!(parsed_mode, MatchMode::PackageFamily);
+
+        assert_eq!(
+            AppConfig::normalize_pattern(MatchMode::PackageFamily, "  Claude_pzs8sxrjxfjjc  "),
+            "claude_pzs8sxrjxfjjc"
+        );
+    }
+
+    #[test]
+    fn extract_package_family_enforces_valid_family_name_invariant() {
+        assert_eq!(
+            extract_package_family_from_folder_name("Claude_1.1.799.0_x64__pzs8sxrjxfjjc")
+                .as_deref(),
+            Some("claude_pzs8sxrjxfjjc")
+        );
+        assert_eq!(
+            extract_package_family_from_folder_name(
+                "Microsoft.DesktopAppInstaller_1.24.25200.0_x64__8wekyb3d8bbwe"
+            )
+            .as_deref(),
+            Some("microsoft.desktopappinstaller_8wekyb3d8bbwe")
+        );
+        // Underscore in package name or illegal chars must be rejected consistently with is_valid_package_family_name
+        assert_eq!(
+            extract_package_family_from_folder_name("evil_pkg_1.0.0.0_x64__8wekyb3d8bbwe"),
+            None
+        );
+        assert_eq!(
+            extract_package_family_from_folder_name("evil pkg_1.0.0.0_x64__8wekyb3d8bbwe"),
+            None
+        );
+        assert_eq!(
+            extract_package_family_from_windowsapps_path(
+                r"D:\WindowsApps\Claude_1.1.799.0_x64__pzs8sxrjxfjjc\app\Claude.exe"
+            )
+            .as_deref(),
+            Some("claude_pzs8sxrjxfjjc")
+        );
     }
 }

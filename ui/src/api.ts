@@ -22,6 +22,7 @@ import type {
   ProxyServerConfig,
   ResolvedTheme,
   RunningProcessInfo,
+  SystemUpdaterProxyConfig,
   ThemeMode,
   UpdateCheckResult,
   WindowsServiceState,
@@ -37,6 +38,8 @@ export const api = {
     invoke<void>("set_engine_enabled", { enabled }),
   setBlockIpv6OnProxy: (enabled: boolean) =>
     invoke<void>("set_block_ipv6_on_proxy", { enabled }),
+  saveSystemUpdaterConfig: (config: SystemUpdaterProxyConfig) =>
+    invoke<void>("save_system_updater_config", { config }),
   saveProxy: (proxy: ProxyServerConfig) => invoke<void>("save_proxy", { proxy }),
   deleteProxy: (proxyId: string) => invoke<void>("delete_proxy", { proxyId }),
   testProxy: (proxy: ProxyServerConfig) =>
