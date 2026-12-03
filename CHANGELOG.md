@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 > **Format Convention / 格式约定**：严格遵循 Keep a Changelog 1.1.0 规范与项目约定（见 `AGENTS.md`）。每个版本章节（`## [version] - YYYY-MM-DD`）均采用「中文在上（`### 中文说明`）、英文在下（`### English`）」的独立分栏排版，避免行内中英混编；版本内仅按顺序使用标准分类 `新增 / 变更 / 弃用 / 移除 / 修复 / 安全`（对应 `Added / Changed / Deprecated / Removed / Fixed / Security`），且禁止使用 `## [` 级标题，以便 GitHub Release 工作流自动提取完整双语发布说明。
 
+## [0.3.0] - 2026-12-04
+
+### 中文说明
+
+#### 新增
+
+- **MSIX / Microsoft Store 应用包规则（`PackageFamily`）**：在「应用规则」新增「MSIX 应用包」匹配模式，支持按 `PackageFamilyName`（如 `claude_pzs8sxrjxfjjc`）匹配应用，并在应用自动更新导致 `WindowsApps` 版本目录变更后保持代理规则、子进程继承与 WFP 内核网络锁持续有效；进程选择器与规则编辑页可自动识别 MSIX 应用并一键切换，同时仅信任已注册的 `WindowsApps` 卷目录以防路径伪造。
+- **Windows 应用更新通道代理（MSIX / AppInstaller）**：在「设置」新增独立的系统应用更新通道开关，仅针对受信任的 Windows 应用部署与传输服务（`AppXSvc`、`DoSvc`、`BITS`、`AppInstaller`）生效，无需修改系统代理且不施加网络锁，解决 Claude Desktop 等 MSIX 应用后台更新下载绕过子进程规则的问题；支持自动或指定策略组/节点出站、默认直连排除 Windows Update 域名与中国大陆流量、在检测到 MSIX 应用规则时提供一键开启横幅，并完整纳入配置备份与迁移。
+
+#### 修复
+
+- **多层级嵌套 Job Object 支持与系统日志降噪**：将每条规则的嵌套 Job Object 由单句柄扩展为多槽位管理（支持自动回收空闲 Job），解决 Electron / Chromium / Store 多实例或不同父 Job 层级进程频繁触发 `AssignProcessToJobObject` 权限拒绝（`win32 error 5`）的问题；同时缓存不可绑定进程以消除每秒重复系统调用，并将预期的权限拒绝日志降级为 `DEBUG`，避免污染系统日志。
+- **更新通道连接重评估、UDP 中继保留与进程树竞态加固**：在切换订阅、代理模式、策略组或规则配置时及时重评估活跃的更新通道连接，并保留同规则下的 `Fake-IP` UDP 中继会话；原子化发布规则列表与版本代次，阻止规则更换目标或 PID 复用期间将旧进程、已退出祖先或无关新进程误绑入规则 Job 或覆盖活动进程记录。
+
+---
+
+### English
+
+#### Added
+
+- **MSIX / Microsoft Store Package Family Rules (`PackageFamily`)**: Added an **MSIX Package Family** match mode in **App Rules** that targets apps by `PackageFamilyName` (for example, `claude_pzs8sxrjxfjjc`) so proxying, child-process inheritance, and persistent WFP Kill Switch rules survive `WindowsApps` version folder changes across updates; includes automatic MSIX detection with one-click switching in the process picker and rule editor, while restricting path fallback to registered `WindowsApps` volumes.
+- **Windows App Update Channel Proxy (MSIX / AppInstaller)**: Added a dedicated toggle in **Settings** that proxies only trusted Windows app deployment and transfer services (`AppXSvc`, `DoSvc`, `BITS`, and `AppInstaller`) without altering system proxy settings or applying Kill Switch locks, fixing MSIX background updates such as Claude Desktop bypassing child-process rules; supports automatic or pinned outbound targets, default direct bypass for Windows Update domains and Mainland China traffic, a one-click enablement banner when MSIX app rules are present, and full backup/restore migration support.
+
+#### Fixed
+
+- **Multi-Hierarchy Nested Job Objects & System Log Noise Reduction**: Expanded per-rule nested Job Object tracking from a single handle to multiple auto-pruned slots so Electron, Chromium, and Store apps spanning separate Windows parent job hierarchies can be tracked reliably instead of failing with `AssignProcessToJobObject` access denied (`win32 error 5`); cached unassignable processes to eliminate redundant 1-second syscalls and downgraded expected access-denied denials to `DEBUG`.
+- **Updater Connection Re-Evaluation, Fake-IP UDP Preservation & Process Tree Race Hardening**: Re-evaluated active update-channel connections across subscription, mode, route, and proxy-graph changes while preserving same-rule `Fake-IP` UDP relays; published rule snapshots, epochs, and per-rule job generations atomically and verified live process creation times so rule retargeting or PID reuse cannot attach stale, exited, or unrelated processes to the wrong rule job or overwrite live records.
+
 ## [0.2.1] - 2026-12-02
 
 ### 中文说明
