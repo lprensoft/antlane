@@ -40,6 +40,7 @@ Strictly use only the 6 canonical Keep a Changelog 1.1.0 categories in this orde
 ### 5. Writing Guidelines
 
 - Write for end users and operators (observable behavior, security impact, configuration or upgrade notes) rather than pasting raw `git log` commit subjects.
+- Omit changes that do not affect the end-user software itself (e.g., GitHub Actions/CI workflows, README text or screenshot updates, repository meta-files, or internal conventions/tooling).
 - Do not retroactively rewrite already-published release sections unless correcting a factual error.
 
 ### 6. Template

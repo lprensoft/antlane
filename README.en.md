@@ -125,7 +125,7 @@ If you do not want to build from source, download a release from [GitHub Release
 ### Option 2: Portable ZIP
 
 1. Download `Antlane-<version>-windows-x64.zip` and `SHA256SUMS.txt` from the latest release.
-2. Extract the archive into a dedicated **non-system folder** (e.g. `D:\Tools\Antlane\`) and verify that `antlane.exe`, `antlane-service.exe`, the built-in core binary, `geoip.metadb`, `WinDivert.dll`, and `WinDivert64.sys` sit side by side.
+2. Extract the archive into a dedicated **non-system folder** (e.g. `D:\Tools\Antlane\`) and verify that `antlane.exe`, `antlane-service.exe`, `mihomo.exe`, `geoip.metadb`, `WinDivert.dll`, and `WinDivert64.sys` sit side by side.
 3. Launch `antlane.exe`, approve the UAC prompt to start the engine, set up **Profiles** / **Proxies**, and configure **App Rules**. For UAC-free startup on boot, install the **Windows System Service** in **Settings**.
 
 > [!NOTE]

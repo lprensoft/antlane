@@ -125,7 +125,7 @@ flowchart LR
 ### 方式二：免安裝攜帶版
 
 1. 下載最新版本的 `Antlane-<version>-windows-x64.zip`（與 `SHA256SUMS.txt`）。
-2. 解壓縮至**非系統目錄**的獨立資料夾（例如 `D:\Tools\Antlane\`），確認資料夾內同時包含 `antlane.exe`、`antlane-service.exe`、內建核心二進位檔、`geoip.metadb`、`WinDivert.dll` 與 `WinDivert64.sys`。
+2. 解壓縮至**非系統目錄**的獨立資料夾（例如 `D:\Tools\Antlane\`），確認資料夾內同時包含 `antlane.exe`、`antlane-service.exe`、`mihomo.exe`、`geoip.metadb`、`WinDivert.dll` 與 `WinDivert64.sys`。
 3. 執行 `antlane.exe`（依 UAC 提示授權啟動核心服務），在 **「訂閱設定」** / **「代理節點」** 完成節點設定後，於 **「應用規則」** 加入受控應用程式；若希望開機免 UAC 自動執行，可於 **「設定」** 安裝 **Windows 系統服務**。
 
 > [!NOTE]
