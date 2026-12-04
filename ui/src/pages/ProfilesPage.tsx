@@ -27,6 +27,7 @@ import {
 interface ProfilesPageProps {
   profiles: MihomoProfile[];
   activeProfileId: string | null;
+  refreshingAll: boolean;
   serviceOffline: boolean;
   locale: Locale;
   openAddSignal: number;
@@ -77,6 +78,7 @@ function formatExpireDate(expireSecs: number, locale: Locale): string {
 export function ProfilesPage({
   profiles,
   activeProfileId,
+  refreshingAll,
   serviceOffline,
   locale,
   openAddSignal,
@@ -98,7 +100,6 @@ export function ProfilesPage({
   const [submitting, setSubmitting] = useState(false);
   const [modalError, setModalError] = useState<string | null>(null);
   const [busyProfileId, setBusyProfileId] = useState<string | null>(null);
-  const [refreshingAll, setRefreshingAll] = useState(false);
   const [pendingDelete, setPendingDelete] = useState<MihomoProfile | null>(null);
   const [shareModalOpen, setShareModalOpen] = useState(false);
   const [shareNameInput, setShareNameInput] = useState("");
@@ -294,19 +295,10 @@ export function ProfilesPage({
     const remotes = profiles.filter((p) => p.source_type === "remote");
     if (remotes.length === 0) return;
     onError(null);
-    setRefreshingAll(true);
     try {
-      for (const p of remotes) {
-        try {
-          await api.refreshMihomoProfile(p.id);
-        } catch (err) {
-          onError(String(err));
-        }
-      }
-      await onRefreshProfiles(remotes.map((p) => p.id));
-      await onStatusRefresh();
-    } finally {
-      setRefreshingAll(false);
+      await api.refreshAllMihomoProfiles(remotes.map((p) => p.id));
+    } catch (err) {
+      onError(String(err));
     }
   };
 

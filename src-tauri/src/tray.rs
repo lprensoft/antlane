@@ -4,16 +4,24 @@ use crate::service_bootstrap::{
     self, BackendStartupPhase, BackendStartupStatus, ServiceBootstrapState,
 };
 use crate::single_instance::SingleInstanceGuard;
+use crate::ui_prefs::{
+    self, DesktopUiPrefs, MonitorRect, SavedWindowBounds, DEFAULT_WINDOW_HEIGHT,
+    DEFAULT_WINDOW_WIDTH, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH,
+};
 use antlane_common::{
     custom_proxy_mihomo_name, EngineStatus, IpcRequest, IpcResponse, MihomoMode,
     MihomoProxiesSnapshot, MihomoProxyGroup,
 };
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, Window, WindowEvent, Wry};
+use tauri::{
+    AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, Position, Size, WebviewUrl,
+    WebviewWindowBuilder, Window, WindowEvent, Wry,
+};
 
 const TRAY_ID: &str = "antlane-tray";
 const CF_UNICODETEXT: u32 = 13;
@@ -40,6 +48,14 @@ impl AppLocale {
             }
         } else {
             Self::En
+        }
+    }
+
+    pub fn as_tag(self) -> &'static str {
+        match self {
+            Self::ZhCn => "zh-CN",
+            Self::ZhTw => "zh-TW",
+            Self::En => "en",
         }
     }
 
@@ -208,10 +224,26 @@ impl Default for TrayRuntimeState {
     }
 }
 
+#[derive(Default)]
+struct NavRoutingState {
+    listener_ready: bool,
+    pending: Option<String>,
+}
+
 pub struct AppLifecycleState {
     quitting: AtomicBool,
     action_in_flight: AtomicBool,
+    window_creating: AtomicBool,
+    window_ready: AtomicBool,
+    pending_maximize: AtomicBool,
+    window_generation: AtomicU64,
     locale: Mutex<AppLocale>,
+    theme_mode: Mutex<String>,
+    window_bounds: Mutex<Option<SavedWindowBounds>>,
+    last_saved_prefs: Mutex<Option<DesktopUiPrefs>>,
+    nav_state: Mutex<NavRoutingState>,
+    last_destroyed_at: Mutex<Option<Instant>>,
+    last_hover_refresh: Mutex<Option<Instant>>,
     runtime: Mutex<TrayRuntimeState>,
 }
 
@@ -220,8 +252,51 @@ impl AppLifecycleState {
         Self {
             quitting: AtomicBool::new(false),
             action_in_flight: AtomicBool::new(false),
+            window_creating: AtomicBool::new(false),
+            window_ready: AtomicBool::new(false),
+            pending_maximize: AtomicBool::new(false),
+            window_generation: AtomicU64::new(0),
             locale: Mutex::new(AppLocale::En),
+            theme_mode: Mutex::new("system".to_string()),
+            window_bounds: Mutex::new(None),
+            last_saved_prefs: Mutex::new(None),
+            nav_state: Mutex::new(NavRoutingState::default()),
+            last_destroyed_at: Mutex::new(None),
+            last_hover_refresh: Mutex::new(None),
             runtime: Mutex::new(TrayRuntimeState::default()),
+        }
+    }
+
+    pub fn init_from_prefs(&self, prefs: &DesktopUiPrefs) {
+        let locale = prefs
+            .locale
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(AppLocale::from_tag)
+            .unwrap_or_else(ui_prefs::detect_windows_ui_locale);
+        self.set_locale(locale);
+
+        let theme = prefs
+            .theme_mode
+            .as_deref()
+            .map(ui_prefs::normalize_theme_mode)
+            .unwrap_or("system")
+            .to_string();
+        self.set_theme_mode(theme);
+
+        if let Ok(mut guard) = self.window_bounds.lock() {
+            *guard = prefs.window_bounds;
+        }
+        if let Ok(mut guard) = self.last_saved_prefs.lock() {
+            let has_persisted = prefs.locale.is_some()
+                || prefs.theme_mode.is_some()
+                || prefs.window_bounds.is_some();
+            *guard = if has_persisted {
+                Some(prefs.clone())
+            } else {
+                None
+            };
         }
     }
 
@@ -231,6 +306,10 @@ impl AppLifecycleState {
 
     pub fn is_quitting(&self) -> bool {
         self.quitting.load(Ordering::SeqCst)
+    }
+
+    pub fn is_window_ready(&self) -> bool {
+        self.window_ready.load(Ordering::SeqCst)
     }
 
     pub fn locale(&self) -> AppLocale {
@@ -246,11 +325,79 @@ impl AppLifecycleState {
         }
     }
 
+    pub fn theme_mode(&self) -> String {
+        self.theme_mode
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_else(|_| "system".to_string())
+    }
+
+    pub fn set_theme_mode(&self, mode: String) {
+        let normalized = ui_prefs::normalize_theme_mode(&mode).to_string();
+        if let Ok(mut guard) = self.theme_mode.lock() {
+            *guard = normalized;
+        }
+    }
+
+    pub fn reset_nav_listener(&self) {
+        if let Ok(mut guard) = self.nav_state.lock() {
+            guard.listener_ready = false;
+        }
+    }
+
+    pub fn route_tray_navigation(&self, page: &str) -> bool {
+        if let Ok(mut guard) = self.nav_state.lock() {
+            if guard.listener_ready {
+                return true;
+            }
+            guard.pending = Some(page.to_string());
+        }
+        false
+    }
+
+    pub fn claim_nav_listener_and_take_pending(&self) -> Option<String> {
+        let mut guard = self.nav_state.lock().ok()?;
+        guard.listener_ready = true;
+        guard.pending.take()
+    }
+
+    pub fn snapshot_prefs(&self) -> DesktopUiPrefs {
+        let window_bounds = self.window_bounds.lock().ok().and_then(|g| *g);
+        DesktopUiPrefs {
+            locale: Some(self.locale().as_tag().to_string()),
+            theme_mode: Some(self.theme_mode()),
+            window_bounds,
+        }
+    }
+
+    pub fn dirty_prefs(&self) -> Option<DesktopUiPrefs> {
+        let next = self.snapshot_prefs();
+        let guard = self.last_saved_prefs.lock().ok()?;
+        if guard.as_ref() == Some(&next) {
+            return None;
+        }
+        Some(next)
+    }
+
+    pub fn mark_prefs_saved(&self, prefs: DesktopUiPrefs) {
+        if let Ok(mut guard) = self.last_saved_prefs.lock() {
+            *guard = Some(prefs);
+        }
+    }
+
     pub fn runtime_snapshot(&self) -> TrayRuntimeState {
         self.runtime
             .lock()
             .map(|guard| guard.clone())
             .unwrap_or_default()
+    }
+}
+
+fn persist_prefs_if_changed(app: &AppHandle, lifecycle: &AppLifecycleState) {
+    if let Some(prefs) = lifecycle.dirty_prefs() {
+        if ui_prefs::save_prefs(app, &prefs) {
+            lifecycle.mark_prefs_saved(prefs);
+        }
     }
 }
 
@@ -334,13 +481,217 @@ pub fn resolve_active_node_name(
     }
 }
 
-pub fn show_main_window(app: &AppHandle) {
+fn show_and_focus_window(app: &AppHandle, win: &tauri::WebviewWindow) {
+    let lifecycle = app.state::<AppLifecycleState>();
+    if win.is_minimized().unwrap_or(false) {
+        let _ = win.unminimize();
+    }
+    if lifecycle.pending_maximize.swap(false, Ordering::SeqCst) {
+        let _ = win.maximize();
+    }
+    let _ = win.show();
+    let _ = win.set_focus();
+}
+
+pub fn create_main_window_now(app: &AppHandle) -> Result<(), String> {
+    let lifecycle = app.state::<AppLifecycleState>();
+    if lifecycle.is_quitting() {
+        return Ok(());
+    }
     if let Some(win) = app.get_webview_window("main") {
-        if win.is_minimized().unwrap_or(false) {
-            let _ = win.unminimize();
+        if lifecycle.is_window_ready() || win.is_visible().unwrap_or(false) {
+            show_and_focus_window(app, &win);
         }
-        let _ = win.show();
-        let _ = win.set_focus();
+        return Ok(());
+    }
+    if lifecycle
+        .window_creating
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Ok(());
+    }
+
+    struct ResetGuard<'a>(&'a AtomicBool);
+    impl Drop for ResetGuard<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::SeqCst);
+        }
+    }
+    let _reset = ResetGuard(&lifecycle.window_creating);
+
+    if lifecycle.is_quitting() {
+        return Ok(());
+    }
+    if let Some(win) = app.get_webview_window("main") {
+        if lifecycle.is_window_ready() || win.is_visible().unwrap_or(false) {
+            show_and_focus_window(app, &win);
+        }
+        return Ok(());
+    }
+
+    lifecycle.window_ready.store(false, Ordering::SeqCst);
+    lifecycle.pending_maximize.store(false, Ordering::SeqCst);
+    lifecycle.reset_nav_listener();
+    let generation = lifecycle.window_generation.fetch_add(1, Ordering::SeqCst) + 1;
+
+    if let Some(destroyed_at) = lifecycle.last_destroyed_at.lock().ok().and_then(|g| *g) {
+        let elapsed = destroyed_at.elapsed();
+        let min_gap = Duration::from_millis(60);
+        if elapsed < min_gap {
+            std::thread::sleep(min_gap - elapsed);
+        }
+    }
+
+    let locale = lifecycle.locale();
+    let theme_mode = lifecycle.theme_mode();
+    let saved_bounds = lifecycle.window_bounds.lock().ok().and_then(|g| *g);
+
+    let mut built = None;
+    let mut last_err = String::new();
+    for attempt in 0..5 {
+        if lifecycle.is_quitting() {
+            return Ok(());
+        }
+        if let Some(win) = app.get_webview_window("main") {
+            if lifecycle.is_window_ready() || win.is_visible().unwrap_or(false) {
+                show_and_focus_window(app, &win);
+            }
+            return Ok(());
+        }
+        match WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+            .title(locale.window_title())
+            .inner_size(f64::from(DEFAULT_WINDOW_WIDTH), f64::from(DEFAULT_WINDOW_HEIGHT))
+            .min_inner_size(f64::from(MIN_WINDOW_WIDTH), f64::from(MIN_WINDOW_HEIGHT))
+            .center()
+            .visible(false)
+            .theme(ui_prefs::resolve_tauri_theme(&theme_mode))
+            .background_color(ui_prefs::resolve_background_color(&theme_mode))
+            .build()
+        {
+            Ok(win) => {
+                built = Some(win);
+                break;
+            }
+            Err(err) => {
+                last_err = err.to_string();
+                if attempt < 4 {
+                    std::thread::sleep(Duration::from_millis(80));
+                }
+            }
+        }
+    }
+
+    let Some(win) = built else {
+        return Err(last_err);
+    };
+
+    if lifecycle.is_quitting() {
+        let _ = win.destroy();
+        return Ok(());
+    }
+
+    crate::harden_main_webview_window(&win);
+
+    if let Some(sb) = saved_bounds {
+        let monitors: Vec<MonitorRect> = app
+            .available_monitors()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|m| {
+                let pos = m.position();
+                let size = m.size();
+                MonitorRect {
+                    x: pos.x,
+                    y: pos.y,
+                    width: size.width,
+                    height: size.height,
+                }
+            })
+            .collect();
+        if let Some(valid) = ui_prefs::validate_bounds_on_monitors(sb, &monitors) {
+            let _ = win.set_position(Position::Physical(PhysicalPosition::new(valid.x, valid.y)));
+            let _ = win.set_size(Size::Physical(PhysicalSize::new(valid.width, valid.height)));
+            if valid.maximized {
+                lifecycle.pending_maximize.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    let fallback_app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        let lifecycle = fallback_app.state::<AppLifecycleState>();
+        if lifecycle.is_quitting()
+            || lifecycle.window_generation.load(Ordering::SeqCst) != generation
+            || lifecycle.is_window_ready()
+        {
+            return;
+        }
+        if let Some(w) = fallback_app.get_webview_window("main") {
+            show_and_focus_window(&fallback_app, &w);
+        }
+    });
+
+    app_log::info("Main window created");
+    Ok(())
+}
+
+pub fn show_main_window(app: &AppHandle) {
+    let lifecycle = app.state::<AppLifecycleState>();
+    if let Some(win) = app.get_webview_window("main") {
+        if lifecycle.is_window_ready() || win.is_visible().unwrap_or(false) {
+            show_and_focus_window(app, &win);
+        }
+        return;
+    }
+    if lifecycle.is_quitting() {
+        return;
+    }
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        if let Err(err) = create_main_window_now(&handle) {
+            app_log::error(&format!("Failed creating main window: {err}"));
+        }
+    });
+}
+
+pub fn open_main_window_at(app: &AppHandle, page: &str) {
+    let lifecycle = app.state::<AppLifecycleState>();
+    if let Some(win) = app.get_webview_window("main") {
+        let should_emit = lifecycle.route_tray_navigation(page);
+        if lifecycle.is_window_ready() || win.is_visible().unwrap_or(false) {
+            show_and_focus_window(app, &win);
+        }
+        if should_emit {
+            let _ = app.emit("tray-navigate", page);
+        }
+        return;
+    }
+    let _ = lifecycle.route_tray_navigation(page);
+    show_main_window(app);
+}
+
+pub fn mark_window_ready(app: &AppHandle) {
+    let lifecycle = app.state::<AppLifecycleState>();
+    if lifecycle.is_quitting() {
+        return;
+    }
+    lifecycle.window_ready.store(true, Ordering::SeqCst);
+    if let Some(win) = app.get_webview_window("main") {
+        show_and_focus_window(app, &win);
+    }
+}
+
+pub fn set_window_theme_mode(app: &AppHandle, mode: &str) {
+    let normalized = ui_prefs::normalize_theme_mode(mode);
+    let lifecycle = app.state::<AppLifecycleState>();
+    lifecycle.set_theme_mode(normalized.to_string());
+    persist_prefs_if_changed(app, &lifecycle);
+
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.set_theme(ui_prefs::resolve_tauri_theme(normalized));
+        let _ = win.set_background_color(Some(ui_prefs::resolve_background_color(normalized)));
     }
 }
 
@@ -692,7 +1043,12 @@ pub fn update_tray_tooltip(app: &AppHandle, status: &BackendStartupStatus) {
 
 pub fn apply_locale(app: &AppHandle, locale: AppLocale) -> tauri::Result<()> {
     let lifecycle = app.state::<AppLifecycleState>();
+    let changed = lifecycle.locale() != locale;
     lifecycle.set_locale(locale);
+    persist_prefs_if_changed(app, &lifecycle);
+    if !changed {
+        return Ok(());
+    }
     let state = lifecycle.runtime_snapshot();
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
         let menu = build_tray_menu(app, locale, &state)?;
@@ -814,14 +1170,8 @@ pub fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {
             "show" => show_main_window(app),
-            "open_proxies" => {
-                show_main_window(app);
-                let _ = app.emit("tray-navigate", "proxies");
-            }
-            "open_connections" => {
-                show_main_window(app);
-                let _ = app.emit("tray-navigate", "connections");
-            }
+            "open_proxies" => open_main_window_at(app, "proxies"),
+            "open_connections" => open_main_window_at(app, "connections"),
             "start_service" => {
                 let handle = app.clone();
                 tauri::async_runtime::spawn(async move {
@@ -918,6 +1268,7 @@ pub fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                 }
             }
             "quit" => {
+                capture_and_persist_main_window_bounds(app);
                 app.state::<AppLifecycleState>().mark_quitting();
                 if let Some(guard) = app.try_state::<SingleInstanceGuard>() {
                     guard.signal_shutdown();
@@ -938,6 +1289,47 @@ pub fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
             } => {
                 show_main_window(tray.app_handle());
             }
+            TrayIconEvent::Enter { .. } => {
+                let handle = tray.app_handle().clone();
+                if handle.get_webview_window("main").is_none() {
+                    let should_refresh = {
+                        let lifecycle = handle.state::<AppLifecycleState>();
+                        let ok = match lifecycle.last_hover_refresh.lock() {
+                            Ok(mut guard) => {
+                                let due = guard
+                                    .map(|t| t.elapsed() >= Duration::from_secs(3))
+                                    .unwrap_or(true);
+                                if due {
+                                    *guard = Some(Instant::now());
+                                }
+                                due
+                            }
+                            Err(_) => false,
+                        };
+                        ok
+                    };
+                    if should_refresh {
+                        tauri::async_runtime::spawn(async move {
+                            refresh_from_ipc(handle).await;
+                        });
+                    }
+                }
+            }
+            TrayIconEvent::Click {
+                button: MouseButton::Right,
+                button_state: MouseButtonState::Up,
+                ..
+            } => {
+                let handle = tray.app_handle().clone();
+                if handle.get_webview_window("main").is_none() {
+                    if let Ok(mut guard) = handle.state::<AppLifecycleState>().last_hover_refresh.lock() {
+                        *guard = Some(Instant::now());
+                    }
+                    tauri::async_runtime::spawn(async move {
+                        refresh_from_ipc(handle).await;
+                    });
+                }
+            }
             _ => {}
         });
 
@@ -949,12 +1341,138 @@ pub fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     Ok(())
 }
 
-pub fn handle_window_event(window: &Window, event: &WindowEvent) {
-    if let WindowEvent::CloseRequested { api, .. } = event {
-        if window.label() == "main" && !window.state::<AppLifecycleState>().is_quitting() {
-            api.prevent_close();
-            let _ = window.hide();
+fn record_window_bounds_snapshot(
+    lifecycle: &AppLifecycleState,
+    is_max: bool,
+    is_min: bool,
+    outer_pos: Option<PhysicalPosition<i32>>,
+    inner_size: Option<PhysicalSize<u32>>,
+    monitor: Option<MonitorRect>,
+) {
+    if let Ok(mut guard) = lifecycle.window_bounds.lock() {
+        if !is_max && !is_min {
+            if let (Some(pos), Some(size)) = (outer_pos, inner_size) {
+                if pos.x > -30_000 && pos.y > -30_000 && size.width >= 320 && size.height >= 240 {
+                    *guard = Some(SavedWindowBounds {
+                        x: pos.x,
+                        y: pos.y,
+                        width: size.width,
+                        height: size.height,
+                        maximized: false,
+                    });
+                }
+            }
+        } else if is_max {
+            if let Some(ref mut existing) = *guard {
+                existing.maximized = true;
+            } else {
+                let (x, y) = monitor
+                    .map(|m| {
+                        let cx = m.x + ((m.width as i32 - DEFAULT_WINDOW_WIDTH as i32) / 2).max(0);
+                        let cy = m.y + ((m.height as i32 - DEFAULT_WINDOW_HEIGHT as i32) / 2).max(0);
+                        (cx, cy)
+                    })
+                    .unwrap_or((100, 100));
+                *guard = Some(SavedWindowBounds {
+                    x,
+                    y,
+                    width: DEFAULT_WINDOW_WIDTH,
+                    height: DEFAULT_WINDOW_HEIGHT,
+                    maximized: true,
+                });
+            }
         }
+    }
+}
+
+pub fn capture_and_persist_main_window_bounds(app: &AppHandle) {
+    let lifecycle = app.state::<AppLifecycleState>();
+    if let Some(win) = app.get_webview_window("main") {
+        let is_max = win.is_maximized().unwrap_or(false);
+        let is_min = win.is_minimized().unwrap_or(false);
+        let outer_pos = win.outer_position().ok();
+        let inner_size = win.inner_size().ok();
+        let monitor = win.current_monitor().ok().flatten().map(|m| {
+            let mp = m.position();
+            let ms = m.size();
+            MonitorRect {
+                x: mp.x,
+                y: mp.y,
+                width: ms.width,
+                height: ms.height,
+            }
+        });
+        record_window_bounds_snapshot(&lifecycle, is_max, is_min, outer_pos, inner_size, monitor);
+    }
+    persist_prefs_if_changed(app, &lifecycle);
+}
+
+pub fn handle_window_event(window: &Window, event: &WindowEvent) {
+    if window.label() != "main" {
+        return;
+    }
+    let lifecycle = window.state::<AppLifecycleState>();
+    match event {
+        WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
+            if window.is_visible().unwrap_or(false)
+                && !window.is_minimized().unwrap_or(false)
+                && !window.is_maximized().unwrap_or(false)
+            {
+                if let (Ok(pos), Ok(size)) = (window.outer_position(), window.inner_size()) {
+                    if pos.x > -30_000 && pos.y > -30_000 && size.width >= 320 && size.height >= 240
+                    {
+                        if let Ok(mut guard) = lifecycle.window_bounds.lock() {
+                            *guard = Some(SavedWindowBounds {
+                                x: pos.x,
+                                y: pos.y,
+                                width: size.width,
+                                height: size.height,
+                                maximized: false,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        WindowEvent::CloseRequested { api, .. } => {
+            let is_max = window.is_maximized().unwrap_or(false);
+            let is_min = window.is_minimized().unwrap_or(false);
+            let outer_pos = window.outer_position().ok();
+            let inner_size = window.inner_size().ok();
+            let monitor = window.current_monitor().ok().flatten().map(|m| {
+                let mp = m.position();
+                let ms = m.size();
+                MonitorRect {
+                    x: mp.x,
+                    y: mp.y,
+                    width: ms.width,
+                    height: ms.height,
+                }
+            });
+            record_window_bounds_snapshot(&lifecycle, is_max, is_min, outer_pos, inner_size, monitor);
+            persist_prefs_if_changed(window.app_handle(), &lifecycle);
+
+            if lifecycle.is_quitting() {
+                return;
+            }
+            if crate::updater::is_in_progress(window.app_handle()) {
+                api.prevent_close();
+                let _ = window.hide();
+                app_log::info("Main window hidden instead of destroyed while update is in progress");
+                return;
+            }
+            app_log::info("Main window closed; entering lightweight mode (WebView destroyed)");
+        }
+        WindowEvent::Destroyed => {
+            lifecycle.window_ready.store(false, Ordering::SeqCst);
+            lifecycle.pending_maximize.store(false, Ordering::SeqCst);
+            lifecycle.reset_nav_listener();
+            lifecycle.window_generation.fetch_add(1, Ordering::SeqCst);
+            if let Ok(mut guard) = lifecycle.last_destroyed_at.lock() {
+                *guard = Some(Instant::now());
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1128,5 +1646,148 @@ mod tests {
             Some("HK-01".to_string())
         );
         assert_eq!(resolve_friendly_tray_node_name(None, &map), None);
+    }
+
+    #[test]
+    fn pending_navigate_set_override_and_take_once() {
+        let state = AppLifecycleState::new();
+        assert_eq!(state.claim_nav_listener_and_take_pending(), None);
+
+        // New window lifecycle resets listener_ready
+        state.reset_nav_listener();
+
+        // Before listener is ready: route queues and overrides pending, returns should_emit=false
+        assert!(!state.route_tray_navigation("proxies"));
+        assert!(!state.route_tray_navigation("connections"));
+
+        // Atomically claim listener ready and drain pending
+        assert_eq!(
+            state.claim_nav_listener_and_take_pending(),
+            Some("connections".to_string())
+        );
+
+        // After listener is ready: route emits immediately (true) without leaving stale pending
+        assert!(state.route_tray_navigation("proxies"));
+
+        // Next window open must NOT replay the already-executed navigation
+        state.reset_nav_listener();
+        assert_eq!(state.claim_nav_listener_and_take_pending(), None);
+    }
+
+    #[test]
+    fn window_generation_and_ready_flags_reset_cleanly() {
+        let state = AppLifecycleState::new();
+        assert!(!state.is_window_ready());
+        assert_eq!(state.window_generation.load(Ordering::SeqCst), 0);
+
+        let gen1 = state.window_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        state.window_ready.store(true, Ordering::SeqCst);
+        state.pending_maximize.store(true, Ordering::SeqCst);
+        assert_eq!(gen1, 1);
+        assert!(state.is_window_ready());
+
+        // Simulate window destroy reset
+        state.window_ready.store(false, Ordering::SeqCst);
+        state.pending_maximize.store(false, Ordering::SeqCst);
+        let gen2 = state.window_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        assert!(!state.is_window_ready());
+        assert!(!state.pending_maximize.load(Ordering::SeqCst));
+        assert_ne!(gen1, gen2);
+    }
+
+    #[test]
+    fn persist_prefs_deduplication_skips_unchanged_snapshots_and_retries_failed_writes() {
+        let state = AppLifecycleState::new();
+        let initial = DesktopUiPrefs {
+            locale: Some("zh-CN".to_string()),
+            theme_mode: Some("dark".to_string()),
+            window_bounds: Some(SavedWindowBounds {
+                x: 100,
+                y: 100,
+                width: 1120,
+                height: 740,
+                maximized: false,
+            }),
+        };
+        state.init_from_prefs(&initial);
+        assert_eq!(state.dirty_prefs(), None);
+
+        state.set_locale(AppLocale::ZhCn);
+        assert_eq!(state.dirty_prefs(), None);
+
+        state.set_theme_mode("light".to_string());
+        let dirty = state.dirty_prefs().expect("theme change should be dirty");
+        assert_eq!(dirty.theme_mode.as_deref(), Some("light"));
+
+        // If save fails and mark_prefs_saved is not called, dirty_prefs stays non-None so it retries
+        assert!(state.dirty_prefs().is_some());
+
+        // Once save succeeds and mark_prefs_saved is called, identical snapshot is deduplicated
+        state.mark_prefs_saved(dirty);
+        assert_eq!(state.dirty_prefs(), None);
+    }
+
+    #[test]
+    fn record_window_bounds_snapshot_preserves_normal_bounds_and_synthesizes_first_run_maximize() {
+        let state = AppLifecycleState::new();
+        let mon = Some(MonitorRect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        });
+
+        // First-run maximize before any normal bounds recorded synthesizes centered bounds
+        record_window_bounds_snapshot(&state, true, false, None, None, mon);
+        assert_eq!(
+            state.snapshot_prefs().window_bounds,
+            Some(SavedWindowBounds {
+                x: 400,
+                y: 170,
+                width: DEFAULT_WINDOW_WIDTH,
+                height: DEFAULT_WINDOW_HEIGHT,
+                maximized: true,
+            })
+        );
+
+        // Normal resize/move updates bounds and clears maximized flag
+        record_window_bounds_snapshot(
+            &state,
+            false,
+            false,
+            Some(PhysicalPosition::new(150, 90)),
+            Some(PhysicalSize::new(1280, 800)),
+            mon,
+        );
+        assert_eq!(
+            state.snapshot_prefs().window_bounds,
+            Some(SavedWindowBounds {
+                x: 150,
+                y: 90,
+                width: 1280,
+                height: 800,
+                maximized: false,
+            })
+        );
+
+        // Subsequent maximize preserves normal bounds and sets maximized: true
+        record_window_bounds_snapshot(
+            &state,
+            true,
+            false,
+            Some(PhysicalPosition::new(-8, -8)),
+            Some(PhysicalSize::new(1920, 1040)),
+            mon,
+        );
+        assert_eq!(
+            state.snapshot_prefs().window_bounds,
+            Some(SavedWindowBounds {
+                x: 150,
+                y: 90,
+                width: 1280,
+                height: 800,
+                maximized: true,
+            })
+        );
     }
 }

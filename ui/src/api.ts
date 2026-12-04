@@ -87,6 +87,15 @@ export const api = {
   }) => invoke<void>("update_mihomo_profile_meta", params),
   refreshMihomoProfile: (id: string) =>
     invoke<MihomoProfile>("refresh_mihomo_profile", { id }),
+  refreshAllMihomoProfiles: (ids: string[]) =>
+    invoke<string[]>("refresh_all_mihomo_profiles", { ids }),
+  getProfilesRefreshState: () =>
+    invoke<{
+      in_progress: boolean;
+      finished: { batch_id: number; ids: string[]; errors: string[] } | null;
+    }>("get_profiles_refresh_state"),
+  ackProfilesRefresh: (batchId: number) =>
+    invoke<void>("ack_profiles_refresh", { batchId }),
   activateMihomoProfile: (id: string) =>
     invoke<void>("activate_mihomo_profile", { id }),
   deleteMihomoProfile: (id: string) =>
@@ -123,12 +132,14 @@ export const api = {
     invoke<WindowsServiceState>("uninstall_service_elevated"),
   setWindowTheme: (mode: ThemeMode) => invoke<ResolvedTheme>("set_window_theme", { mode }),
   setAppLocale: (locale: Locale) => invoke<void>("set_app_locale", { locale }),
+  takePendingNavigation: () => invoke<string | null>("take_pending_navigation"),
+  markWindowReady: () => invoke<void>("mark_window_ready"),
   getAppVersion: () => invoke<string>("get_app_version"),
   getAutostartEnabled: () => invoke<boolean>("get_autostart_enabled"),
   setAutostartEnabled: (enabled: boolean) =>
     invoke<boolean>("set_autostart_enabled", { enabled }),
-  checkForUpdates: (includePrerelease: boolean) =>
-    invoke<UpdateCheckResult>("check_for_updates", { includePrerelease }),
+  checkForUpdates: (includePrerelease: boolean, useCache = false) =>
+    invoke<UpdateCheckResult>("check_for_updates", { includePrerelease, useCache }),
   downloadAndInstallUpdate: (tag: string) =>
     invoke<void>("download_and_install_update", { tag }),
   repairBundledMihomo: () => invoke<void>("repair_bundled_mihomo"),

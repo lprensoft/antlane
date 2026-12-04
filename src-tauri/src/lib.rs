@@ -6,6 +6,7 @@ mod process_picker;
 mod service_bootstrap;
 mod single_instance;
 mod tray;
+mod ui_prefs;
 mod updater;
 
 use antlane_common::{
@@ -15,12 +16,107 @@ use antlane_common::{
     ProxyHealthStatus, ProxyServerConfig, RunningProcessInfo, SystemUpdaterProxyConfig,
 };
 use serde::Serialize;
-use std::collections::HashMap;
 use service_bootstrap::{
     BackendStartupStatus, ElevatedServiceAction, ServiceBootstrapState, WindowsServiceState,
 };
-use tauri::Manager;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
+use tauri::{Emitter, Manager};
 use uuid::Uuid;
+
+struct ProfilesRefreshState {
+    in_progress: AtomicBool,
+    next_batch_id: AtomicU64,
+    unacked_finished: Mutex<Option<ProfilesRefreshFinishedPayload>>,
+}
+
+impl ProfilesRefreshState {
+    fn new() -> Self {
+        Self {
+            in_progress: AtomicBool::new(false),
+            next_batch_id: AtomicU64::new(1),
+            unacked_finished: Mutex::new(None),
+        }
+    }
+
+    fn next_batch_id(&self) -> u64 {
+        self.next_batch_id.fetch_add(1, Ordering::SeqCst)
+    }
+
+    fn clear_unacked(&self) {
+        if let Ok(mut guard) = self.unacked_finished.lock() {
+            *guard = None;
+        }
+    }
+
+    fn record_unacked_finished(&self, payload: ProfilesRefreshFinishedPayload) {
+        if let Ok(mut guard) = self.unacked_finished.lock() {
+            *guard = Some(payload);
+        }
+    }
+
+    fn snapshot(&self) -> ProfilesRefreshSnapshot {
+        let in_progress = self.in_progress.load(Ordering::SeqCst);
+        let finished = self
+            .unacked_finished
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone());
+        ProfilesRefreshSnapshot {
+            in_progress,
+            finished,
+        }
+    }
+
+    fn ack_finished(&self, batch_id: u64) {
+        if let Ok(mut guard) = self.unacked_finished.lock() {
+            if guard.as_ref().is_some_and(|p| p.batch_id == batch_id) {
+                *guard = None;
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct ProfilesRefreshFinishedPayload {
+    batch_id: u64,
+    ids: Vec<Uuid>,
+    errors: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ProfilesRefreshSnapshot {
+    in_progress: bool,
+    finished: Option<ProfilesRefreshFinishedPayload>,
+}
+
+struct ProfilesRefreshGuard {
+    app: tauri::AppHandle,
+    active: bool,
+}
+
+impl ProfilesRefreshGuard {
+    fn new(app: tauri::AppHandle) -> Self {
+        Self { app, active: true }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for ProfilesRefreshGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.app
+                .state::<ProfilesRefreshState>()
+                .in_progress
+                .store(false, Ordering::SeqCst);
+            let _ = self.app.emit("profiles-refresh-state", false);
+        }
+    }
+}
 
 fn map_err<E: std::fmt::Display>(e: E) -> String {
     e.to_string()
@@ -387,6 +483,68 @@ async fn refresh_mihomo_profile(id: Uuid) -> Result<MihomoProfile, String> {
         IpcResponse::Error { message } => Err(message),
         _ => Err("Unexpected IPC response".into()),
     }
+}
+
+#[tauri::command]
+fn get_profiles_refresh_state(
+    state: tauri::State<'_, ProfilesRefreshState>,
+) -> ProfilesRefreshSnapshot {
+    state.snapshot()
+}
+
+#[tauri::command]
+fn ack_profiles_refresh(state: tauri::State<'_, ProfilesRefreshState>, batch_id: u64) {
+    state.ack_finished(batch_id);
+}
+
+#[tauri::command]
+async fn refresh_all_mihomo_profiles(
+    app: tauri::AppHandle,
+    ids: Vec<Uuid>,
+) -> Result<Vec<String>, String> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let refresh_state = app.state::<ProfilesRefreshState>();
+    if refresh_state
+        .in_progress
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Ok(Vec::new());
+    }
+    let batch_id = refresh_state.next_batch_id();
+    refresh_state.clear_unacked();
+    let mut guard = ProfilesRefreshGuard::new(app.clone());
+    let _ = app.emit("profiles-refresh-state", true);
+
+    let task = tauri::async_runtime::spawn(async move {
+        let mut errors = Vec::new();
+        for id in &ids {
+            match ipc_client::request(IpcRequest::RefreshMihomoProfile { id: *id }).await {
+                Ok(IpcResponse::MihomoProfileSaved { .. }) => {}
+                Ok(IpcResponse::Error { message }) => errors.push(message),
+                Ok(_) => errors.push("Unexpected IPC response".to_string()),
+                Err(err) => errors.push(map_err(err)),
+            }
+        }
+        guard.disarm();
+        let payload = ProfilesRefreshFinishedPayload {
+            batch_id,
+            ids,
+            errors: errors.clone(),
+        };
+        let refresh_state = app.state::<ProfilesRefreshState>();
+        refresh_state.record_unacked_finished(payload.clone());
+        refresh_state.in_progress.store(false, Ordering::SeqCst);
+        let _ = app.emit("profiles-refresh-state", false);
+        let _ = app.emit("profiles-refresh-finished", payload);
+        if app.get_webview_window("main").is_none() {
+            tray::refresh_from_ipc(app).await;
+        }
+        errors
+    });
+    task.await.map_err(map_err)
 }
 
 #[tauri::command]
@@ -984,20 +1142,31 @@ async fn list_running_processes() -> Result<Vec<RunningProcessInfo>, String> {
 
 #[tauri::command]
 fn set_window_theme(app: tauri::AppHandle, mode: String) -> Result<String, String> {
-    let theme = match mode.as_str() {
-        "light" => Some(tauri::Theme::Light),
-        "dark" => Some(tauri::Theme::Dark),
-        _ => None,
-    };
+    tray::set_window_theme_mode(&app, &mode);
     if let Some(win) = app.get_webview_window("main") {
-        win.set_theme(theme).map_err(map_err)?;
         let actual = match win.theme() {
             Ok(tauri::Theme::Light) => "light",
             _ => "dark",
         };
         return Ok(actual.to_string());
     }
-    Ok("dark".to_string())
+    Ok(if ui_prefs::resolve_effective_is_light(&mode) {
+        "light"
+    } else {
+        "dark"
+    }
+    .to_string())
+}
+
+#[tauri::command]
+fn take_pending_navigation(app: tauri::AppHandle) -> Option<String> {
+    app.state::<tray::AppLifecycleState>()
+        .claim_nav_listener_and_take_pending()
+}
+
+#[tauri::command]
+fn mark_window_ready(app: tauri::AppHandle) {
+    tray::mark_window_ready(&app);
 }
 
 #[tauri::command]
@@ -1051,8 +1220,9 @@ fn set_autostart_enabled(enabled: bool) -> Result<bool, String> {
 async fn check_for_updates(
     app: tauri::AppHandle,
     include_prerelease: bool,
+    use_cache: Option<bool>,
 ) -> Result<updater::UpdateCheckResult, String> {
-    updater::check_for_updates(&app, include_prerelease).await
+    updater::check_for_updates(&app, include_prerelease, use_cache.unwrap_or(false)).await
 }
 
 #[tauri::command]
@@ -1127,10 +1297,7 @@ fn is_allowed_webview_uri(uri: &str) -> bool {
     false
 }
 
-fn harden_main_webview(app: &tauri::App) {
-    let Some(window) = app.get_webview_window("main") else {
-        return;
-    };
+pub(crate) fn harden_main_webview_window(window: &tauri::WebviewWindow) {
     let _ = window.with_webview(|webview| {
         #[cfg(target_os = "windows")]
         {
@@ -1223,17 +1390,42 @@ pub fn run() {
         env!("CARGO_PKG_VERSION")
     ));
 
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .manage(instance_guard)
         .manage(tray::AppLifecycleState::new())
         .manage(ServiceBootstrapState::new())
         .manage(updater::UpdaterState::new())
+        .manage(ProfilesRefreshState::new())
         .setup(|app| {
+            let prefs = ui_prefs::load_prefs(app.handle());
+            app.state::<tray::AppLifecycleState>()
+                .init_from_prefs(&prefs);
             tray::setup_tray(app)?;
-            harden_main_webview(app);
             if !autostart::is_launched_with_autostart() {
-                tray::show_main_window(app.handle());
+                if let Err(err) = tray::create_main_window_now(app.handle()) {
+                    app_log::error(&format!("Failed creating initial main window: {err}"));
+                }
+            } else {
+                app_log::info("Launched with --autostart in lightweight mode (WebView deferred)");
             }
+            let bg_tray_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let mut interval = tokio::time::interval(std::time::Duration::from_secs(15));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                interval.tick().await;
+                loop {
+                    interval.tick().await;
+                    if bg_tray_handle
+                        .state::<tray::AppLifecycleState>()
+                        .is_quitting()
+                    {
+                        break;
+                    }
+                    if bg_tray_handle.get_webview_window("main").is_none() {
+                        tray::refresh_from_ipc(bg_tray_handle.clone()).await;
+                    }
+                }
+            });
             app.state::<single_instance::SingleInstanceGuard>()
                 .spawn_activation_listener(app.handle().clone());
             std::thread::spawn(|| {
@@ -1285,6 +1477,9 @@ pub fn run() {
             add_remote_mihomo_profile,
             update_mihomo_profile_meta,
             refresh_mihomo_profile,
+            refresh_all_mihomo_profiles,
+            get_profiles_refresh_state,
+            ack_profiles_refresh,
             activate_mihomo_profile,
             delete_mihomo_profile,
             set_mihomo_mode,
@@ -1305,6 +1500,8 @@ pub fn run() {
             uninstall_service_elevated,
             set_window_theme,
             set_app_locale,
+            take_pending_navigation,
+            mark_window_ready,
             get_app_version,
             get_autostart_enabled,
             set_autostart_enabled,
@@ -1313,13 +1510,25 @@ pub fn run() {
             repair_bundled_mihomo,
             take_last_update_error,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application");
+
+    app.run(|app_handle, event| {
+        if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
+            if code.is_none()
+                && !app_handle
+                    .state::<tray::AppLifecycleState>()
+                    .is_quitting()
+            {
+                api.prevent_exit();
+            }
+        }
+    });
 }
 
 #[cfg(test)]
 mod tests {
-    use super::is_allowed_webview_uri;
+    use super::{is_allowed_webview_uri, ProfilesRefreshFinishedPayload, ProfilesRefreshState};
 
     #[test]
     fn webview_uri_allowlist_blocks_devtools_and_untrusted_origins() {
@@ -1347,5 +1556,48 @@ mod tests {
             "data:text/html,<script></script>"
         ));
         assert!(!is_allowed_webview_uri(""));
+    }
+
+    #[test]
+    fn profiles_refresh_state_tracks_and_acks_finished_payload_by_batch_id() {
+        let state = ProfilesRefreshState::new();
+        let initial = state.snapshot();
+        assert!(!initial.in_progress);
+        assert!(initial.finished.is_none());
+
+        let id1 = uuid::Uuid::new_v4();
+        let batch1 = state.next_batch_id();
+        let payload1 = ProfilesRefreshFinishedPayload {
+            batch_id: batch1,
+            ids: vec![id1],
+            errors: vec!["network timeout".to_string()],
+        };
+        state.record_unacked_finished(payload1.clone());
+
+        // Non-destructive snapshot preserves unacked payload across repeated reads
+        let snap1 = state.snapshot();
+        let snap2 = state.snapshot();
+        assert!(!snap1.in_progress);
+        assert_eq!(snap1.finished, Some(payload1.clone()));
+        assert_eq!(snap2.finished, Some(payload1));
+
+        // Acking a mismatched batch ID does not clear the recorded payload
+        state.ack_finished(batch1 + 1);
+        assert!(state.snapshot().finished.is_some());
+
+        // Acking the matching batch ID clears it
+        state.ack_finished(batch1);
+        assert!(state.snapshot().finished.is_none());
+
+        // Starting a new batch clears any leftover unacked payload
+        let batch2 = state.next_batch_id();
+        assert!(batch2 > batch1);
+        state.record_unacked_finished(ProfilesRefreshFinishedPayload {
+            batch_id: batch2,
+            ids: vec![id1],
+            errors: vec!["old error".to_string()],
+        });
+        state.clear_unacked();
+        assert!(state.snapshot().finished.is_none());
     }
 }

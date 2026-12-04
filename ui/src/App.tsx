@@ -88,6 +88,16 @@ const DEFAULT_MIHOMO_DNS_CONFIG: MihomoDnsConfig = {
   ],
 };
 
+const VALID_TRAY_NAV_PAGES = new Set<NavPage>([
+  "dashboard",
+  "proxies",
+  "rules",
+  "profiles",
+  "connections",
+  "logs",
+  "settings",
+]);
+
 export default function App() {
   const [page, setPage] = useState<NavPage>("dashboard");
   const { themeMode, setThemeMode } = useTheme();
@@ -130,6 +140,7 @@ export default function App() {
   );
   const [mihomoProfiles, setMihomoProfiles] = useState<MihomoProfile[]>([]);
   const [activeProfileId, setActiveProfileId] = useState<string | null>(null);
+  const [refreshingAllProfiles, setRefreshingAllProfiles] = useState(false);
   const [mihomoProxiesSnap, setMihomoProxiesSnap] =
     useState<MihomoProxiesSnapshot | null>(null);
   const [mihomoProxiesLoading, setMihomoProxiesLoading] = useState(false);
@@ -345,6 +356,8 @@ export default function App() {
 
   const refreshStatusRef = useRef(refreshStatus);
   refreshStatusRef.current = refreshStatus;
+  const refreshMihomoProfilesRef = useRef(refreshMihomoProfiles);
+  refreshMihomoProfilesRef.current = refreshMihomoProfiles;
 
   useEffect(() => {
     let active = true;
@@ -434,7 +447,7 @@ export default function App() {
       setUpdateCheckError(null);
     }
     try {
-      const res = await api.checkForUpdates(includePre);
+      const res = await api.checkForUpdates(includePre, silent);
       if (seq !== updateCheckSeqRef.current) return;
       setUpdateInfo(res);
       setUpdateCheckError(null);
@@ -491,20 +504,30 @@ export default function App() {
 
   useEffect(() => {
     let active = true;
+    let sawRefreshEvent = false;
+    let lastAppliedBatchId = 0;
+    let raf1 = 0;
+    let raf2 = 0;
     const unlisteners: Array<() => void> = [];
-    const validPages = new Set<NavPage>([
-      "dashboard",
-      "proxies",
-      "rules",
-      "profiles",
-      "connections",
-      "logs",
-      "settings",
-    ]);
 
-    listen<string>("tray-navigate", (ev) => {
+    const applyFinishedPayload = (payload: {
+      batch_id: number;
+      ids: string[];
+      errors: string[];
+    }) => {
+      if (payload.batch_id <= lastAppliedBatchId) return;
+      lastAppliedBatchId = payload.batch_id;
+      if (payload.errors.length > 0) {
+        setErrorMsg(payload.errors[payload.errors.length - 1]);
+      }
+      void refreshMihomoProfilesRef.current(payload.ids);
+      void refreshStatusRef.current(true);
+      void api.ackProfilesRefresh(payload.batch_id).catch(() => {});
+    };
+
+    const navPromise = listen<string>("tray-navigate", (ev) => {
       if (!active) return;
-      if (validPages.has(ev.payload as NavPage)) {
+      if (VALID_TRAY_NAV_PAGES.has(ev.payload as NavPage)) {
         setPage(ev.payload as NavPage);
       }
     })
@@ -514,7 +537,7 @@ export default function App() {
       })
       .catch(() => {});
 
-    listen("tray-state-changed", () => {
+    const statePromise = listen("tray-state-changed", () => {
       if (!active) return;
       void refreshStatusRef.current(true);
     })
@@ -524,8 +547,75 @@ export default function App() {
       })
       .catch(() => {});
 
+    const refreshStatePromise = listen<boolean>("profiles-refresh-state", (ev) => {
+      if (!active) return;
+      sawRefreshEvent = true;
+      setRefreshingAllProfiles(Boolean(ev.payload));
+    })
+      .then((fn) => {
+        if (active) unlisteners.push(fn);
+        else fn();
+      })
+      .catch(() => {});
+
+    const refreshFinishedPromise = listen<{
+      batch_id: number;
+      ids: string[];
+      errors: string[];
+    }>("profiles-refresh-finished", (ev) => {
+      if (!active) return;
+      sawRefreshEvent = true;
+      applyFinishedPayload(ev.payload);
+    })
+      .then((fn) => {
+        if (active) unlisteners.push(fn);
+        else fn();
+      })
+      .catch(() => {});
+
+    Promise.all([
+      navPromise,
+      statePromise,
+      refreshStatePromise,
+      refreshFinishedPromise,
+    ]).finally(() => {
+      if (!active) return;
+      api
+        .getProfilesRefreshState()
+        .then((snap) => {
+          if (!active) return;
+          if (!sawRefreshEvent) {
+            setRefreshingAllProfiles(snap.in_progress);
+          }
+          if (snap.finished) {
+            applyFinishedPayload(snap.finished);
+          }
+        })
+        .catch(() => {});
+      api
+        .takePendingNavigation()
+        .then((target) => {
+          if (active && target && VALID_TRAY_NAV_PAGES.has(target as NavPage)) {
+            setPage(target as NavPage);
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (!active) return;
+          raf1 = window.requestAnimationFrame(() => {
+            raf2 = window.requestAnimationFrame(() => {
+              if (active) {
+                void api.markWindowReady().catch(() => {});
+              }
+            });
+          });
+        });
+    });
+
     return () => {
       active = false;
+      window.cancelAnimationFrame(raf1);
+      window.cancelAnimationFrame(raf2);
       for (const fn of unlisteners) {
         fn();
       }
@@ -1116,6 +1206,7 @@ export default function App() {
             <ProfilesPage
               profiles={mihomoProfiles}
               activeProfileId={activeProfileId ?? status?.mihomo?.active_profile_id ?? null}
+              refreshingAll={refreshingAllProfiles}
               serviceOffline={serviceOffline}
               locale={locale}
               openAddSignal={openAddProfileSignal}

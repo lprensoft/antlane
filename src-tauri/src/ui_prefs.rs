@@ -1,0 +1,474 @@
+use crate::tray::AppLocale;
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+use tauri::Manager;
+use uuid::Uuid;
+
+pub const DEFAULT_WINDOW_WIDTH: u32 = 1120;
+pub const DEFAULT_WINDOW_HEIGHT: u32 = 740;
+pub const MIN_WINDOW_WIDTH: u32 = 900;
+pub const MIN_WINDOW_HEIGHT: u32 = 580;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedWindowBounds {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    #[serde(default)]
+    pub maximized: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MonitorRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesktopUiPrefs {
+    #[serde(default)]
+    pub locale: Option<String>,
+    #[serde(default)]
+    pub theme_mode: Option<String>,
+    #[serde(default)]
+    pub window_bounds: Option<SavedWindowBounds>,
+}
+
+pub fn normalize_theme_mode(mode: &str) -> &'static str {
+    match mode.trim() {
+        "light" => "light",
+        "dark" => "dark",
+        _ => "system",
+    }
+}
+
+pub fn prefs_path(app: &tauri::AppHandle) -> Option<PathBuf> {
+    app.path()
+        .app_local_data_dir()
+        .ok()
+        .map(|dir| dir.join("ui-prefs.json"))
+}
+
+pub fn load_prefs_from_path(path: &Path) -> DesktopUiPrefs {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return DesktopUiPrefs::default();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+pub fn save_prefs_to_path(path: &Path, prefs: &DesktopUiPrefs) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_string_pretty(prefs).map_err(std::io::Error::other)?;
+    let tmp_name = format!(
+        "{}.{}.tmp",
+        path.file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("ui-prefs.json"),
+        Uuid::new_v4().simple()
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+    if let Err(err) = fs::write(&tmp_path, json.as_bytes()) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if fs::rename(&tmp_path, path).is_err() {
+        let _ = fs::remove_file(&tmp_path);
+        fs::write(path, json.as_bytes())?;
+    }
+    Ok(())
+}
+
+pub fn load_prefs(app: &tauri::AppHandle) -> DesktopUiPrefs {
+    let Some(path) = prefs_path(app) else {
+        return DesktopUiPrefs::default();
+    };
+    load_prefs_from_path(&path)
+}
+
+pub fn save_prefs(app: &tauri::AppHandle, prefs: &DesktopUiPrefs) -> bool {
+    let Some(path) = prefs_path(app) else {
+        return false;
+    };
+    if let Err(err) = save_prefs_to_path(&path, prefs) {
+        crate::app_log::warn(&format!("Failed persisting ui-prefs.json: {err}"));
+        return false;
+    }
+    true
+}
+
+#[cfg(target_os = "windows")]
+mod win_reg {
+    use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
+        REG_DWORD, REG_EXPAND_SZ, REG_MULTI_SZ, REG_SZ, REG_VALUE_TYPE,
+    };
+
+    struct KeyGuard(HKEY);
+
+    impl Drop for KeyGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    RegCloseKey(self.0);
+                }
+            }
+        }
+    }
+
+    fn to_wide_null(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn read_hkcu_value(subkey: &str, value_name: &str) -> Option<(REG_VALUE_TYPE, Vec<u8>)> {
+        let subkey_w = to_wide_null(subkey);
+        let value_w = to_wide_null(value_name);
+        let mut hkey: HKEY = std::ptr::null_mut();
+
+        let open_res = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                subkey_w.as_ptr(),
+                0,
+                KEY_READ,
+                &mut hkey,
+            )
+        };
+        if open_res != ERROR_SUCCESS || hkey.is_null() {
+            return None;
+        }
+        let _guard = KeyGuard(hkey);
+
+        let mut reg_type: REG_VALUE_TYPE = 0;
+        let mut size: u32 = 0;
+        let query_res = unsafe {
+            RegQueryValueExW(
+                hkey,
+                value_w.as_ptr(),
+                std::ptr::null(),
+                &mut reg_type,
+                std::ptr::null_mut(),
+                &mut size,
+            )
+        };
+        if (query_res != ERROR_SUCCESS && query_res != ERROR_MORE_DATA) || size == 0 {
+            return None;
+        }
+
+        let mut buf = vec![0u8; size as usize];
+        let mut actual_size = size;
+        let read_res = unsafe {
+            RegQueryValueExW(
+                hkey,
+                value_w.as_ptr(),
+                std::ptr::null(),
+                &mut reg_type,
+                buf.as_mut_ptr(),
+                &mut actual_size,
+            )
+        };
+        if read_res != ERROR_SUCCESS {
+            return None;
+        }
+        buf.truncate((actual_size as usize).min(buf.len()));
+        Some((reg_type, buf))
+    }
+
+    fn decode_first_utf16_string(buf: &[u8]) -> Option<String> {
+        let units: Vec<u16> = buf
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        for part in units.split(|&u| u == 0) {
+            let s = String::from_utf16_lossy(part).trim().to_string();
+            if !s.is_empty() {
+                return Some(s);
+            }
+        }
+        None
+    }
+
+    pub fn detect_ui_locale_tag() -> Option<String> {
+        if let Some((reg_type, buf)) =
+            read_hkcu_value(r"Control Panel\Desktop", "PreferredUILanguages")
+        {
+            if reg_type == REG_MULTI_SZ || reg_type == REG_SZ {
+                if let Some(tag) = decode_first_utf16_string(&buf) {
+                    return Some(tag);
+                }
+            }
+        }
+        if let Some((reg_type, buf)) =
+            read_hkcu_value(r"Control Panel\International", "LocaleName")
+        {
+            if reg_type == REG_SZ || reg_type == REG_EXPAND_SZ {
+                if let Some(tag) = decode_first_utf16_string(&buf) {
+                    return Some(tag);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn detect_apps_use_light_theme() -> bool {
+        let Some((reg_type, buf)) = read_hkcu_value(
+            r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+            "AppsUseLightTheme",
+        ) else {
+            return false;
+        };
+        if reg_type != REG_DWORD || buf.len() < 4 {
+            return false;
+        }
+        u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) != 0
+    }
+}
+
+pub fn detect_windows_ui_locale() -> AppLocale {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(tag) = win_reg::detect_ui_locale_tag() {
+            return AppLocale::from_tag(&tag);
+        }
+    }
+    AppLocale::En
+}
+
+pub fn detect_windows_apps_use_light_theme() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        win_reg::detect_apps_use_light_theme()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+pub fn resolve_effective_is_light(theme_mode: &str) -> bool {
+    match normalize_theme_mode(theme_mode) {
+        "light" => true,
+        "dark" => false,
+        _ => detect_windows_apps_use_light_theme(),
+    }
+}
+
+pub fn resolve_tauri_theme(theme_mode: &str) -> Option<tauri::Theme> {
+    match normalize_theme_mode(theme_mode) {
+        "light" => Some(tauri::Theme::Light),
+        "dark" => Some(tauri::Theme::Dark),
+        _ => None,
+    }
+}
+
+pub fn background_color_for_is_light(is_light: bool) -> tauri::window::Color {
+    if is_light {
+        tauri::window::Color(0xF7, 0xF9, 0xF8, 0xFF)
+    } else {
+        tauri::window::Color(0x15, 0x18, 0x16, 0xFF)
+    }
+}
+
+pub fn resolve_background_color(theme_mode: &str) -> tauri::window::Color {
+    background_color_for_is_light(resolve_effective_is_light(theme_mode))
+}
+
+pub fn validate_bounds_on_monitors(
+    bounds: SavedWindowBounds,
+    monitors: &[MonitorRect],
+) -> Option<SavedWindowBounds> {
+    if bounds.x <= -30_000 || bounds.y <= -30_000 || bounds.width < 320 || bounds.height < 240 {
+        return None;
+    }
+
+    let clamped = SavedWindowBounds {
+        x: bounds.x,
+        y: bounds.y,
+        width: bounds.width.clamp(MIN_WINDOW_WIDTH, 16_384),
+        height: bounds.height.clamp(MIN_WINDOW_HEIGHT, 16_384),
+        maximized: bounds.maximized,
+    };
+
+    let bx1 = clamped.x as i64;
+    let by1 = clamped.y as i64;
+    let bx2 = bx1 + clamped.width as i64;
+    let by2 = by1 + clamped.height as i64;
+
+    let visible_on_any = monitors.iter().any(|mon| {
+        if mon.width == 0 || mon.height == 0 {
+            return false;
+        }
+        let mx1 = mon.x as i64;
+        let my1 = mon.y as i64;
+        let mx2 = mx1 + mon.width as i64;
+        let my2 = my1 + mon.height as i64;
+
+        let overlap_w = (bx2.min(mx2) - bx1.max(mx1)).max(0);
+        let overlap_h = (by2.min(my2) - by1.max(my1)).max(0);
+        overlap_w >= 120 && overlap_h >= 60 && by1 >= my1 - 20 && by1 <= my2 - 40
+    });
+
+    if visible_on_any {
+        Some(clamped)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_temp_path(name: &str) -> PathBuf {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "antlane_ui_prefs_test_{}_{}_{}.json",
+            std::process::id(),
+            nonce,
+            name
+        ))
+    }
+
+    #[test]
+    fn prefs_roundtrip_and_missing_or_corrupt_fallback() {
+        let missing = unique_temp_path("missing");
+        assert_eq!(load_prefs_from_path(&missing), DesktopUiPrefs::default());
+
+        let path = unique_temp_path("roundtrip");
+        let prefs = DesktopUiPrefs {
+            locale: Some("zh-CN".to_string()),
+            theme_mode: Some("dark".to_string()),
+            window_bounds: Some(SavedWindowBounds {
+                x: 120,
+                y: 80,
+                width: 1280,
+                height: 820,
+                maximized: true,
+            }),
+        };
+        save_prefs_to_path(&path, &prefs).unwrap();
+        assert_eq!(load_prefs_from_path(&path), prefs);
+
+        fs::write(&path, "{not valid json").unwrap();
+        assert_eq!(load_prefs_from_path(&path), DesktopUiPrefs::default());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn validate_bounds_accepts_primary_and_secondary_monitors_and_rejects_offscreen_or_minimized() {
+        let monitors = vec![
+            MonitorRect {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+            MonitorRect {
+                x: -1920,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+        ];
+
+        let ok_primary = SavedWindowBounds {
+            x: 100,
+            y: 100,
+            width: 1120,
+            height: 740,
+            maximized: false,
+        };
+        assert_eq!(
+            validate_bounds_on_monitors(ok_primary, &monitors),
+            Some(ok_primary)
+        );
+
+        let ok_secondary = SavedWindowBounds {
+            x: -1600,
+            y: 120,
+            width: 1200,
+            height: 760,
+            maximized: true,
+        };
+        assert_eq!(
+            validate_bounds_on_monitors(ok_secondary, &monitors),
+            Some(ok_secondary)
+        );
+
+        // Smaller than minimum gets clamped up
+        let small_valid = SavedWindowBounds {
+            x: 200,
+            y: 200,
+            width: 400,
+            height: 300,
+            maximized: false,
+        };
+        assert_eq!(
+            validate_bounds_on_monitors(small_valid, &monitors),
+            Some(SavedWindowBounds {
+                x: 200,
+                y: 200,
+                width: MIN_WINDOW_WIDTH,
+                height: MIN_WINDOW_HEIGHT,
+                maximized: false,
+            })
+        );
+
+        // Windows minimized sentinel coordinates (-32000, -32000)
+        let minimized = SavedWindowBounds {
+            x: -32000,
+            y: -32000,
+            width: 1120,
+            height: 740,
+            maximized: false,
+        };
+        assert_eq!(validate_bounds_on_monitors(minimized, &monitors), None);
+
+        // Disconnected monitor off-screen right
+        let offscreen = SavedWindowBounds {
+            x: 3000,
+            y: 200,
+            width: 1120,
+            height: 740,
+            maximized: false,
+        };
+        assert_eq!(validate_bounds_on_monitors(offscreen, &monitors), None);
+
+        // Titlebar pushed above monitor top
+        let above_top = SavedWindowBounds {
+            x: 100,
+            y: -150,
+            width: 1120,
+            height: 740,
+            maximized: false,
+        };
+        assert_eq!(validate_bounds_on_monitors(above_top, &monitors), None);
+    }
+
+    #[test]
+    fn resolve_theme_and_background_color_match_modes() {
+        assert_eq!(resolve_tauri_theme("light"), Some(tauri::Theme::Light));
+        assert_eq!(resolve_tauri_theme("dark"), Some(tauri::Theme::Dark));
+        assert_eq!(resolve_tauri_theme("system"), None);
+        assert_eq!(resolve_tauri_theme("unknown"), None);
+
+        assert_eq!(
+            resolve_background_color("light"),
+            tauri::window::Color(0xF7, 0xF9, 0xF8, 0xFF)
+        );
+        assert_eq!(
+            resolve_background_color("dark"),
+            tauri::window::Color(0x15, 0x18, 0x16, 0xFF)
+        );
+    }
+}

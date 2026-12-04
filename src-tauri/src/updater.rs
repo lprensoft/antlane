@@ -29,6 +29,7 @@ const MAX_ZIP_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_UNCOMPRESSED_FILE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_UNCOMPRESSED_TOTAL_BYTES: u64 = 384 * 1024 * 1024;
 const LAST_ERROR_FILENAME: &str = "last-update-error.txt";
+const AUTO_CHECK_CACHE_TTL: Duration = Duration::from_secs(6 * 3600);
 
 const ALLOWED_STAGE_FILES: &[&str] = &[
     "antlane.exe",
@@ -103,9 +104,17 @@ struct CachedUpdateTarget {
     preferred_proxy: Option<ProxyServerConfig>,
 }
 
+#[derive(Debug, Clone)]
+struct CachedCheckResult {
+    include_prerelease: bool,
+    checked_at: Instant,
+    result: UpdateCheckResult,
+}
+
 pub struct UpdaterState {
     in_progress: AtomicBool,
     latest_target: Mutex<Option<CachedUpdateTarget>>,
+    cached_check: Mutex<Option<CachedCheckResult>>,
 }
 
 impl UpdaterState {
@@ -113,7 +122,28 @@ impl UpdaterState {
         Self {
             in_progress: AtomicBool::new(false),
             latest_target: Mutex::new(None),
+            cached_check: Mutex::new(None),
         }
+    }
+}
+
+pub fn is_in_progress(app: &AppHandle) -> bool {
+    app.state::<UpdaterState>()
+        .in_progress
+        .load(Ordering::SeqCst)
+}
+
+fn try_get_cached_check(
+    state: &UpdaterState,
+    include_prerelease: bool,
+    ttl: Duration,
+) -> Option<UpdateCheckResult> {
+    let guard = state.cached_check.lock().ok()?;
+    let cached = guard.as_ref()?;
+    if cached.include_prerelease == include_prerelease && cached.checked_at.elapsed() < ttl {
+        Some(cached.result.clone())
+    } else {
+        None
     }
 }
 
@@ -1218,7 +1248,18 @@ async fn download_zip_with_fallback(
 pub async fn check_for_updates(
     app: &AppHandle,
     include_prerelease: bool,
+    use_cache: bool,
 ) -> Result<UpdateCheckResult, String> {
+    if use_cache {
+        if let Some(cached) = try_get_cached_check(
+            &app.state::<UpdaterState>(),
+            include_prerelease,
+            AUTO_CHECK_CACHE_TTL,
+        ) {
+            return Ok(cached);
+        }
+    }
+
     crate::app_log::info(&format!(
         "Checking for updates (include_prerelease={include_prerelease})"
     ));
@@ -1273,7 +1314,7 @@ pub async fn check_for_updates(
         };
     }
 
-    Ok(UpdateCheckResult {
+    let result = UpdateCheckResult {
         current_version: current_ver_str,
         has_update,
         latest_version: selected.latest_version,
@@ -1283,7 +1324,17 @@ pub async fn check_for_updates(
         asset_size: selected.asset_size,
         releases: selected.releases,
         used_proxy_name: used_proxy.map(|p| p.name),
-    })
+    };
+
+    if let Ok(mut guard) = app.state::<UpdaterState>().cached_check.lock() {
+        *guard = Some(CachedCheckResult {
+            include_prerelease,
+            checked_at: Instant::now(),
+            result: result.clone(),
+        });
+    }
+
+    Ok(result)
 }
 
 pub async fn repair_bundled_mihomo(app: AppHandle) -> Result<(), String> {
@@ -1505,6 +1556,7 @@ async fn install_release_tag(
     let app_handle = app.clone();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_millis(150)).await;
+        crate::tray::capture_and_persist_main_window_bounds(&app_handle);
         app_handle
             .state::<crate::tray::AppLifecycleState>()
             .mark_quitting();
@@ -1956,5 +2008,42 @@ mod tests {
         ));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cached_update_check_respects_prerelease_flag_and_ttl() {
+        let state = UpdaterState::new();
+        assert!(try_get_cached_check(&state, false, Duration::from_secs(60)).is_none());
+
+        let sample = UpdateCheckResult {
+            current_version: "0.3.0".to_string(),
+            has_update: true,
+            latest_version: Some("0.3.1".to_string()),
+            latest_tag: Some("v0.3.1".to_string()),
+            latest_html_url: None,
+            asset_name: None,
+            asset_size: None,
+            releases: vec![],
+            used_proxy_name: None,
+        };
+        *state.cached_check.lock().unwrap() = Some(CachedCheckResult {
+            include_prerelease: false,
+            checked_at: Instant::now(),
+            result: sample.clone(),
+        });
+
+        let hit = try_get_cached_check(&state, false, Duration::from_secs(60)).unwrap();
+        assert_eq!(hit.latest_tag.as_deref(), Some("v0.3.1"));
+
+        // Mismatched prerelease channel -> miss
+        assert!(try_get_cached_check(&state, true, Duration::from_secs(60)).is_none());
+
+        // Expired TTL -> miss
+        *state.cached_check.lock().unwrap() = Some(CachedCheckResult {
+            include_prerelease: false,
+            checked_at: Instant::now() - Duration::from_secs(120),
+            result: sample,
+        });
+        assert!(try_get_cached_check(&state, false, Duration::from_secs(60)).is_none());
     }
 }
