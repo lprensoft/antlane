@@ -1222,7 +1222,7 @@ fn get_lightweight_mode(app: tauri::AppHandle) -> bool {
 }
 
 #[tauri::command]
-fn set_lightweight_mode(app: tauri::AppHandle, enabled: bool) -> bool {
+fn set_lightweight_mode(app: tauri::AppHandle, enabled: bool) -> Result<bool, String> {
     tray::set_lightweight_mode(&app, enabled)
 }
 

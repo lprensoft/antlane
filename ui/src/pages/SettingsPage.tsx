@@ -133,7 +133,7 @@ interface SettingsPageProps {
   onOpenUpdateModal: () => void;
   onToggleAutoCheckUpdate: (next: boolean) => void;
   onTogglePrerelease: (next: boolean) => void;
-  onBackupRestored: (result: BackupImportResult) => Promise<void>;
+  onBackupRestored: (result: BackupImportResult) => Promise<string | null>;
   onError: (msg: string | null) => void;
 }
 
@@ -544,10 +544,13 @@ export function SettingsPage({
         pickedBackup.info.encrypted ? decryptPass : null,
       );
       mihomoPortDirtyRef.current = false;
-      await onBackupRestored(result);
+      const uiPrefWarn = await onBackupRestored(result);
       const wfpAlert = result.warnings.find((w) => w.code === "wfp_sync_failed");
-      if (wfpAlert) {
-        onError(wfpAlert.message);
+      const restoreAlerts = [wfpAlert?.message, uiPrefWarn].filter(
+        (msg): msg is string => Boolean(msg),
+      );
+      if (restoreAlerts.length > 0) {
+        onError(restoreAlerts.join("；"));
       }
       const profilesText = result.profiles_preserved_existing
         ? t("settings.backupImportSuccessProfilesKept")

@@ -93,15 +93,21 @@ pub fn load_prefs(app: &tauri::AppHandle) -> DesktopUiPrefs {
     load_prefs_from_path(&path)
 }
 
-pub fn save_prefs(app: &tauri::AppHandle, prefs: &DesktopUiPrefs) -> bool {
+pub fn try_save_prefs(app: &tauri::AppHandle, prefs: &DesktopUiPrefs) -> Result<(), String> {
     let Some(path) = prefs_path(app) else {
-        return false;
+        let msg = "无法解析界面偏好配置文件路径".to_string();
+        crate::app_log::warn(&format!("Failed persisting ui-prefs.json: {msg}"));
+        return Err(msg);
     };
-    if let Err(err) = save_prefs_to_path(&path, prefs) {
-        crate::app_log::warn(&format!("Failed persisting ui-prefs.json: {err}"));
-        return false;
-    }
-    true
+    save_prefs_to_path(&path, prefs).map_err(|err| {
+        let msg = format!("保存界面偏好文件 ui-prefs.json 失败: {err}");
+        crate::app_log::warn(&msg);
+        msg
+    })
+}
+
+pub fn save_prefs(app: &tauri::AppHandle, prefs: &DesktopUiPrefs) -> bool {
+    try_save_prefs(app, prefs).is_ok()
 }
 
 #[cfg(target_os = "windows")]

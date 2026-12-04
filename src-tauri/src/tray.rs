@@ -242,6 +242,7 @@ pub struct AppLifecycleState {
     theme_mode: Mutex<String>,
     window_bounds: Mutex<Option<SavedWindowBounds>>,
     last_saved_prefs: Mutex<Option<DesktopUiPrefs>>,
+    prefs_save_lock: Mutex<()>,
     nav_state: Mutex<NavRoutingState>,
     last_destroyed_at: Mutex<Option<Instant>>,
     last_hover_refresh: Mutex<Option<Instant>>,
@@ -262,6 +263,7 @@ impl AppLifecycleState {
             theme_mode: Mutex::new("system".to_string()),
             window_bounds: Mutex::new(None),
             last_saved_prefs: Mutex::new(None),
+            prefs_save_lock: Mutex::new(()),
             nav_state: Mutex::new(NavRoutingState::default()),
             last_destroyed_at: Mutex::new(None),
             last_hover_refresh: Mutex::new(None),
@@ -322,6 +324,30 @@ impl AppLifecycleState {
 
     pub fn set_lightweight_mode(&self, enabled: bool) {
         self.lightweight_mode.store(enabled, Ordering::SeqCst);
+    }
+
+    pub fn set_lightweight_mode_with_saver<F>(
+        &self,
+        enabled: bool,
+        save_fn: F,
+    ) -> Result<bool, String>
+    where
+        F: FnOnce(&DesktopUiPrefs) -> Result<(), String>,
+    {
+        let _guard = self
+            .prefs_save_lock
+            .lock()
+            .map_err(|_| "偏好保存状态锁异常".to_string())?;
+        let prev = self.lightweight_mode();
+        self.set_lightweight_mode(enabled);
+        if let Some(prefs) = self.dirty_prefs() {
+            if let Err(err) = save_fn(&prefs) {
+                self.set_lightweight_mode(prev);
+                return Err(err);
+            }
+            self.mark_prefs_saved(prefs);
+        }
+        Ok(self.lightweight_mode())
     }
 
     pub fn locale(&self) -> AppLocale {
@@ -407,6 +433,9 @@ impl AppLifecycleState {
 }
 
 fn persist_prefs_if_changed(app: &AppHandle, lifecycle: &AppLifecycleState) {
+    let Ok(_guard) = lifecycle.prefs_save_lock.lock() else {
+        return;
+    };
     if let Some(prefs) = lifecycle.dirty_prefs() {
         if ui_prefs::save_prefs(app, &prefs) {
             lifecycle.mark_prefs_saved(prefs);
@@ -715,15 +744,15 @@ pub fn set_window_theme_mode(app: &AppHandle, mode: &str) {
     }
 }
 
-pub fn set_lightweight_mode(app: &AppHandle, enabled: bool) -> bool {
+pub fn set_lightweight_mode(app: &AppHandle, enabled: bool) -> Result<bool, String> {
     let lifecycle = app.state::<AppLifecycleState>();
-    lifecycle.set_lightweight_mode(enabled);
-    persist_prefs_if_changed(app, &lifecycle);
+    let next =
+        lifecycle.set_lightweight_mode_with_saver(enabled, |prefs| ui_prefs::try_save_prefs(app, prefs))?;
     app_log::info(&format!(
         "Lightweight mode {}",
-        if enabled { "enabled" } else { "disabled" }
+        if next { "enabled" } else { "disabled" }
     ));
-    lifecycle.lightweight_mode()
+    Ok(next)
 }
 
 fn build_tray_menu(
@@ -1800,6 +1829,41 @@ mod tests {
         };
         fresh.init_from_prefs(&disabled);
         assert!(!fresh.lightweight_mode());
+    }
+
+    #[test]
+    fn set_lightweight_mode_rolls_back_and_returns_err_when_save_fails() {
+        let state = AppLifecycleState::new();
+        let initial = DesktopUiPrefs {
+            locale: Some("zh-CN".to_string()),
+            theme_mode: Some("system".to_string()),
+            window_bounds: None,
+            lightweight_mode: Some(true),
+        };
+        state.init_from_prefs(&initial);
+        assert!(state.lightweight_mode());
+        assert_eq!(state.dirty_prefs(), None);
+
+        let err = state
+            .set_lightweight_mode_with_saver(false, |_| Err("disk full".to_string()))
+            .expect_err("failed persistence must return Err");
+        assert_eq!(err, "disk full");
+        assert!(
+            state.lightweight_mode(),
+            "in-memory lightweight_mode must roll back to previous value on save error"
+        );
+        assert_eq!(
+            state.dirty_prefs(),
+            None,
+            "rolled-back snapshot must match previously persisted state"
+        );
+
+        let saved = state
+            .set_lightweight_mode_with_saver(false, |_| Ok(()))
+            .expect("successful persistence must return Ok");
+        assert!(!saved);
+        assert!(!state.lightweight_mode());
+        assert_eq!(state.dirty_prefs(), None);
     }
 
     #[test]

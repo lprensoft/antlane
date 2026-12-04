@@ -651,7 +651,10 @@ export default function App() {
     void runUpdateCheck(next, false);
   };
 
-  const handleBackupRestored = async (result: BackupImportResult) => {
+  const handleBackupRestored = async (
+    result: BackupImportResult,
+  ): Promise<string | null> => {
+    let restoreWarn: string | null = null;
     const prefs = result.ui_prefs;
     if (prefs) {
       if (prefs.locale === "zh-CN" || prefs.locale === "zh-TW" || prefs.locale === "en") {
@@ -679,10 +682,16 @@ export default function App() {
         }
       }
       if (typeof prefs.lightweight_mode === "boolean") {
-        await api
-          .setLightweightMode(prefs.lightweight_mode)
-          .then(setLightweightMode)
-          .catch(() => {});
+        try {
+          const next = await api.setLightweightMode(prefs.lightweight_mode);
+          setLightweightMode(next);
+        } catch (err) {
+          restoreWarn = String(err);
+          await api
+            .getLightweightMode()
+            .then(setLightweightMode)
+            .catch(() => {});
+        }
       }
     }
     setMihomoRules(null);
@@ -692,6 +701,7 @@ export default function App() {
       refreshMihomoProxies(true),
     ]);
     setBackupRestoreSeq((prev) => prev + 1);
+    return restoreWarn;
   };
 
   const handleOpenUpdateModal = () => {
@@ -837,6 +847,10 @@ export default function App() {
       setLightweightMode(next);
     } catch (e) {
       setErrorMsg(String(e));
+      await api
+        .getLightweightMode()
+        .then(setLightweightMode)
+        .catch(() => {});
     } finally {
       setLightweightPending(false);
     }
