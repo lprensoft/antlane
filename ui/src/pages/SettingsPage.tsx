@@ -42,6 +42,7 @@ import {
   TerminalIcon,
   UnlockIcon,
   UploadIcon,
+  ZapIcon,
 } from "../components/Icons";
 import {
   Badge,
@@ -1043,15 +1044,15 @@ export function SettingsPage({
           title={t("settings.mihomoModeTitle")}
           description={t("settings.mihomoModeDesc")}
           control={
-            <CustomSelect<MihomoMode>
+            <SegmentedControl<MihomoMode>
               ariaLabel={t("settings.mihomoModeAria")}
               disabled={serviceOffline || !status || mihomoPending}
               value={status?.mihomo?.config.mode ?? "rule"}
               onChange={(mode) => void onSetMihomoMode(mode)}
               options={[
-                { value: "rule", label: t("settings.mihomoModeRule") },
-                { value: "global", label: t("settings.mihomoModeGlobal") },
-                { value: "direct", label: t("settings.mihomoModeDirect") },
+                { value: "rule", label: t("mihomo.modeRuleShort") },
+                { value: "global", label: t("mihomo.modeGlobalShort") },
+                { value: "direct", label: t("mihomo.modeDirectShort") },
               ]}
             />
           }
@@ -1181,6 +1182,24 @@ export function SettingsPage({
                 ariaLabel={t("settings.mihomoMixedAria")}
               />
             </div>
+          }
+        />
+        <SettingRow
+          icon={<ZapIcon />}
+          iconTone={
+            (status?.mihomo?.config.unified_delay ?? true) ? "accent" : "neutral"
+          }
+          title={t("settings.mihomoUnifiedDelayTitle")}
+          description={t("settings.mihomoUnifiedDelayDesc")}
+          control={
+            <ToggleSwitch
+              checked={Boolean(status?.mihomo?.config.unified_delay ?? true)}
+              disabled={serviceOffline || !status || mihomoPending}
+              onChange={(next) =>
+                void onSaveMihomoPatch({ unified_delay: next })
+              }
+              ariaLabel={t("settings.mihomoUnifiedDelayAria")}
+            />
           }
         />
         <SettingRow

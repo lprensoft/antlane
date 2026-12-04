@@ -109,6 +109,7 @@ export interface MihomoConfig {
   active_profile_name?: string | null;
   delay_test_url: string;
   delay_test_timeout_ms: number;
+  unified_delay?: boolean;
   dns?: MihomoDnsConfig;
   custom_rules?: string[];
 }

@@ -313,6 +313,7 @@ export default function App() {
     status?.mihomo?.active_profile_id,
     status?.mihomo?.profiles_count,
     status?.mihomo?.config.mode,
+    status?.mihomo?.config.unified_delay,
   ]);
 
   useEffect(() => {
@@ -725,6 +726,7 @@ export default function App() {
       active_profile_name: null,
       delay_test_url: "https://www.gstatic.com/generate_204",
       delay_test_timeout_ms: 5000,
+      unified_delay: true,
       dns: DEFAULT_MIHOMO_DNS_CONFIG,
       custom_rules: [],
     };

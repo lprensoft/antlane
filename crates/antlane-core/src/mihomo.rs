@@ -1463,6 +1463,15 @@ fn config_changes_only_interceptor_dns_flags(
     &normalized_next == existing
 }
 
+fn config_changes_only_unified_delay(
+    existing: &MihomoConfig,
+    next: &MihomoConfig,
+) -> bool {
+    let mut normalized_next = next.clone();
+    normalized_next.unified_delay = existing.unified_delay;
+    &normalized_next == existing && next.unified_delay != existing.unified_delay
+}
+
 pub(crate) fn extract_custom_rule_target(rule: &str) -> Option<&str> {
     let parts: Vec<&str> = rule.split(',').map(str::trim).collect();
     if parts.len() < 2 {
@@ -2110,6 +2119,7 @@ fn parse_and_harden_profile_mapping(
                     .any(|bad| s.eq_ignore_ascii_case(bad))
                     || s.eq_ignore_ascii_case("mode")
                     || s.eq_ignore_ascii_case("log-level")
+                    || s.eq_ignore_ascii_case("unified-delay")
                     || s.eq_ignore_ascii_case("ipv6")
                     || s.eq_ignore_ascii_case("profile")
             })
@@ -2195,6 +2205,10 @@ fn parse_and_harden_profile_mapping(
     root.insert(
         Value::String("log-level".into()),
         Value::String(cfg.log_level.as_mihomo_str().into()),
+    );
+    root.insert(
+        Value::String("unified-delay".into()),
+        Value::Bool(cfg.unified_delay),
     );
     root.insert(
         Value::String("ipv6".into()),
@@ -4688,6 +4702,31 @@ fn parse_patch_log_level_response(status: u16, body: &[u8]) -> Result<()> {
     Ok(())
 }
 
+pub async fn patch_controller_unified_delay(
+    port: u16,
+    secret: &str,
+    unified_delay: bool,
+) -> Result<()> {
+    let payload = serde_json::json!({
+        "unified-delay": unified_delay,
+    })
+    .to_string();
+    let (status, body) =
+        controller_http_request(port, secret, "PATCH", "/configs", Some(&payload)).await?;
+    parse_patch_unified_delay_response(status, &body)
+}
+
+fn parse_patch_unified_delay_response(status: u16, body: &[u8]) -> Result<()> {
+    if !(200..300).contains(&status) {
+        bail!(
+            "切换 mihomo 统一延迟模式失败 (HTTP {}): {}",
+            status,
+            String::from_utf8_lossy(body).trim()
+        );
+    }
+    Ok(())
+}
+
 fn parse_patch_mode_response(status: u16, body: &[u8]) -> Result<()> {
     if !(200..300).contains(&status) {
         bail!(
@@ -4699,19 +4738,78 @@ fn parse_patch_mode_response(status: u16, body: &[u8]) -> Result<()> {
     Ok(())
 }
 
+type DelayHistorySignature = (Option<String>, u64);
+
+fn extract_proxy_delay_signature(val: &serde_json::Value) -> Option<DelayHistorySignature> {
+    let last = val.get("history").and_then(|v| v.as_array())?.last()?;
+    let delay = last.get("delay").and_then(|d| d.as_u64()).filter(|&d| d > 0)?;
+    let time = last
+        .get("time")
+        .and_then(|t| t.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Some((time, delay))
+}
+
+async fn fetch_controller_delay_baseline(
+    port: u16,
+    secret: &str,
+) -> Result<HashMap<String, DelayHistorySignature>> {
+    let (status, body) = controller_http_request(port, secret, "GET", "/proxies", None).await?;
+    if !(200..300).contains(&status) {
+        bail!(
+            "读取 mihomo 延迟基线失败 (HTTP {}): {}",
+            status,
+            String::from_utf8_lossy(&body).trim()
+        );
+    }
+    let root: serde_json::Value =
+        serde_json::from_slice(&body).context("解析 mihomo /proxies JSON 失败")?;
+    let proxies_obj = root
+        .get("proxies")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| anyhow!("mihomo /proxies 响应缺少 proxies 字段"))?;
+    let mut baseline = HashMap::new();
+    for (name, val) in proxies_obj {
+        if let Some(sig) = extract_proxy_delay_signature(val) {
+            baseline.insert(name.clone(), sig);
+        }
+    }
+    Ok(baseline)
+}
+
 pub async fn fetch_controller_proxies(
     port: u16,
     secret: &str,
     current_mode: MihomoMode,
 ) -> Result<MihomoProxiesSnapshot> {
-    let (status, body) = controller_http_request(port, secret, "GET", "/proxies", None).await?;
-    parse_proxies_response(status, &body, current_mode)
+    fetch_controller_proxies_with_baseline(port, secret, current_mode, None).await
 }
 
+async fn fetch_controller_proxies_with_baseline(
+    port: u16,
+    secret: &str,
+    current_mode: MihomoMode,
+    stale_baseline: Option<&HashMap<String, DelayHistorySignature>>,
+) -> Result<MihomoProxiesSnapshot> {
+    let (status, body) = controller_http_request(port, secret, "GET", "/proxies", None).await?;
+    parse_proxies_response_with_baseline(status, &body, current_mode, stale_baseline)
+}
+
+#[cfg(test)]
 fn parse_proxies_response(
     status: u16,
     body: &[u8],
     current_mode: MihomoMode,
+) -> Result<MihomoProxiesSnapshot> {
+    parse_proxies_response_with_baseline(status, body, current_mode, None)
+}
+
+fn parse_proxies_response_with_baseline(
+    status: u16,
+    body: &[u8],
+    current_mode: MihomoMode,
+    stale_baseline: Option<&HashMap<String, DelayHistorySignature>>,
 ) -> Result<MihomoProxiesSnapshot> {
     if !(200..300).contains(&status) {
         bail!(
@@ -4742,13 +4840,14 @@ fn parse_proxies_response(
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        let delay_ms = val
-            .get("history")
-            .and_then(|v| v.as_array())
-            .and_then(|arr| arr.last())
-            .and_then(|item| item.get("delay"))
-            .and_then(|d| d.as_u64())
-            .filter(|&d| d > 0);
+        let delay_sig = extract_proxy_delay_signature(val);
+        let delay_ms = delay_sig.and_then(|sig| {
+            if stale_baseline.and_then(|b| b.get(name)) == Some(&sig) {
+                None
+            } else {
+                Some(sig.1)
+            }
+        });
 
         nodes.insert(
             name.clone(),
@@ -6743,6 +6842,7 @@ pub struct MihomoManager {
     has_auto_selector_groups: AtomicBool,
     has_proxy_providers: AtomicBool,
     last_dns_auto_recheck_at: Mutex<Option<Instant>>,
+    stale_delay_baseline: RwLock<HashMap<String, DelayHistorySignature>>,
 }
 
 fn hash_profile_yaml_bytes(yaml: &str) -> [u8; 32] {
@@ -6958,6 +7058,7 @@ impl MihomoManager {
             has_auto_selector_groups: AtomicBool::new(false),
             has_proxy_providers: AtomicBool::new(false),
             last_dns_auto_recheck_at: Mutex::new(None),
+            stale_delay_baseline: RwLock::new(HashMap::new()),
         });
         mgr.prepare_home_dir_and_geoip();
         mgr
@@ -7266,6 +7367,7 @@ impl MihomoManager {
         *self.published_version.write().unwrap() = None;
         *self.published_ports.write().unwrap() = (None, None, None);
         *self.published_telemetry.write().unwrap() = MihomoTelemetry::default();
+        self.stale_delay_baseline.write().unwrap().clear();
     }
 
     fn backup_corrupt_registry_if_needed(&self) {
@@ -8683,6 +8785,7 @@ impl MihomoManager {
         *self.last_dns_auto_recheck_at.lock().unwrap() = None;
         *self.group_selections.write().unwrap() = LiveProxySelections::default();
         self.provider_node_type_cache.write().unwrap().clear();
+        self.stale_delay_baseline.write().unwrap().clear();
         self.clear_published_state();
     }
 
@@ -8886,6 +8989,7 @@ impl MihomoManager {
             .await;
 
         *self.last_applied_profile_fingerprint.write().unwrap() = current_profile_fp;
+        self.stale_delay_baseline.write().unwrap().clear();
 
         if profile_changed {
             *self.group_selections.write().unwrap() = LiveProxySelections::default();
@@ -9100,6 +9204,39 @@ impl MihomoManager {
                     && !dns_config_drifted)
             {
                 return Ok(());
+            }
+        } else if config_changes_only_unified_delay(&existing_cfg, &new_cfg) && new_cfg.enabled {
+            let ctrl_opt = self.published_controller.read().unwrap().clone();
+            match ctrl_opt {
+                None => {
+                    return Ok(());
+                }
+                Some((port, secret)) => {
+                    let dns_port_mismatch = (new_cfg.dns.scope != DnsProxyScope::Off)
+                        != self.published_dns_port.read().unwrap().is_some();
+                    let dns_config_drifted =
+                        self.dns_config_drifted_from_applied(&new_cfg.dns, block_ipv6_on_proxy);
+                    if !self.dns_alignment_pending.load(Ordering::Acquire)
+                        && !dns_port_mismatch
+                        && !dns_config_drifted
+                    {
+                        let baseline_res = fetch_controller_delay_baseline(port, &secret).await;
+                        if patch_controller_unified_delay(port, &secret, new_cfg.unified_delay)
+                            .await
+                            .is_ok()
+                        {
+                            match baseline_res {
+                                Ok(baseline) => {
+                                    *self.stale_delay_baseline.write().unwrap() = baseline;
+                                }
+                                Err(e) => {
+                                    warn!("Failed to capture pre-toggle delay baseline: {}", e);
+                                }
+                            }
+                            return Ok(());
+                        }
+                    }
+                }
             }
         }
 
@@ -10167,7 +10304,14 @@ impl MihomoManager {
     pub async fn get_proxies(&self) -> Result<MihomoProxiesSnapshot> {
         let (port, secret) = self.active_controller()?;
         let mode = self.config.read().unwrap().mode;
-        let mut snap = fetch_controller_proxies(port, &secret, mode).await?;
+        let baseline = self.stale_delay_baseline.read().unwrap().clone();
+        let mut snap = fetch_controller_proxies_with_baseline(
+            port,
+            &secret,
+            mode,
+            (!baseline.is_empty()).then_some(&baseline),
+        )
+        .await?;
         snap.bindable_nodes = self
             .read_profile_yaml()
             .ok()
@@ -10685,7 +10829,9 @@ impl MihomoManager {
             .unwrap_or(&default_url);
         validate_http_url(target_url)?;
         let timeout = timeout_ms.unwrap_or(default_timeout).clamp(500, 15000);
-        test_controller_proxy_delay(port, &secret, proxy, target_url, timeout).await
+        let delay = test_controller_proxy_delay(port, &secret, proxy, target_url, timeout).await?;
+        self.stale_delay_baseline.write().unwrap().remove(proxy);
+        Ok(delay)
     }
 
     pub async fn test_group_delay(
@@ -10706,7 +10852,14 @@ impl MihomoManager {
             .unwrap_or(&default_url);
         validate_http_url(target_url)?;
         let timeout = timeout_ms.unwrap_or(default_timeout).clamp(500, 15000);
-        test_controller_group_delay(port, &secret, group, target_url, timeout).await
+        let delays = test_controller_group_delay(port, &secret, group, target_url, timeout).await?;
+        if !delays.is_empty() {
+            let mut baseline = self.stale_delay_baseline.write().unwrap();
+            for name in delays.keys() {
+                baseline.remove(name);
+            }
+        }
+        Ok(delays)
     }
 
     pub async fn get_rules(&self) -> Result<Vec<MihomoRuleItem>> {
@@ -27176,5 +27329,270 @@ rules:
 
         manager.stop().await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unified_delay_defaults_to_true_and_overrides_profile_yaml() {
+        let default_cfg = MihomoConfig::default();
+        assert!(default_cfg.unified_delay);
+
+        let legacy: MihomoConfig = serde_json::from_str("{}").unwrap();
+        assert!(legacy.unified_delay);
+
+        let user_yaml = r#"
+unified-delay: false
+UNIFIED-DELAY: false
+proxies: []
+rules:
+  - MATCH,DIRECT
+"#;
+        let out_on = build_runtime_yaml(
+            Some(user_yaml),
+            &default_cfg,
+            true,
+            23456,
+            "internal-pass",
+            23457,
+            "ctrl-secret",
+        )
+        .expect("build_runtime_yaml with unified_delay=true");
+        let val_on: Value = serde_yaml::from_str(&out_on).unwrap();
+        assert_eq!(
+            val_on
+                .as_mapping()
+                .and_then(|m| m.get(Value::String("unified-delay".into())))
+                .and_then(Value::as_bool),
+            Some(true)
+        );
+
+        let cfg_off = MihomoConfig {
+            unified_delay: false,
+            ..MihomoConfig::default()
+        };
+        let out_off = build_runtime_yaml(
+            Some("unified-delay: true\nrules:\n  - MATCH,DIRECT\n"),
+            &cfg_off,
+            true,
+            23456,
+            "internal-pass",
+            23457,
+            "ctrl-secret",
+        )
+        .expect("build_runtime_yaml with unified_delay=false");
+        let val_off: Value = serde_yaml::from_str(&out_off).unwrap();
+        assert_eq!(
+            val_off
+                .as_mapping()
+                .and_then(|m| m.get(Value::String("unified-delay".into())))
+                .and_then(Value::as_bool),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn unified_delay_helpers_and_stale_baseline_filtering() {
+        let base = MihomoConfig {
+            enabled: true,
+            unified_delay: true,
+            ..MihomoConfig::default()
+        };
+        let toggled = MihomoConfig {
+            unified_delay: false,
+            ..base.clone()
+        };
+        let also_changed_port = MihomoConfig {
+            mixed_port: 7898,
+            ..toggled.clone()
+        };
+        assert!(config_changes_only_unified_delay(&base, &toggled));
+        assert!(!config_changes_only_unified_delay(&base, &base));
+        assert!(!config_changes_only_unified_delay(&base, &also_changed_port));
+
+        assert!(parse_patch_unified_delay_response(204, b"").is_ok());
+        assert!(parse_patch_unified_delay_response(400, b"bad").is_err());
+
+        let body = serde_json::json!({
+            "proxies": {
+                "NodeA": {
+                    "type": "Shadowsocks",
+                    "udp": true,
+                    "history": [
+                        { "time": "2026-12-04T10:00:00Z", "delay": 85 }
+                    ]
+                },
+                "NodeB": {
+                    "type": "Shadowsocks",
+                    "udp": true,
+                    "history": [
+                        { "time": "2026-12-04T10:00:05Z", "delay": 85 }
+                    ]
+                },
+                "GLOBAL": {
+                    "type": "Selector",
+                    "now": "NodeA",
+                    "all": ["NodeA", "NodeB"]
+                }
+            }
+        });
+        let raw = serde_json::to_vec(&body).unwrap();
+        let mut baseline = HashMap::new();
+        baseline.insert(
+            "NodeA".to_string(),
+            (Some("2026-12-04T10:00:00Z".to_string()), 85),
+        );
+        baseline.insert(
+            "NodeB".to_string(),
+            (Some("2026-12-04T10:00:00Z".to_string()), 85),
+        );
+
+        let snap = parse_proxies_response_with_baseline(
+            200,
+            &raw,
+            MihomoMode::Rule,
+            Some(&baseline),
+        )
+        .unwrap();
+        assert_eq!(snap.nodes["NodeA"].delay_ms, None);
+        assert_eq!(snap.nodes["NodeB"].delay_ms, Some(85));
+    }
+
+    #[tokio::test]
+    async fn unified_delay_save_config_persists_cleanly_without_active_runtime() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_mihomo_unified_delay_stopped_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+
+        let mut cfg = mgr.config();
+        cfg.enabled = true;
+        cfg.dns.scope = DnsProxyScope::SystemTransparent;
+        save_mihomo_config_file(&mgr.config_file_path, &cfg).unwrap();
+        *mgr.config.write().unwrap() = cfg.clone();
+
+        cfg.unified_delay = false;
+        mgr.save_config(cfg, true, false)
+            .await
+            .expect("toggling unified_delay without active runtime should persist cleanly");
+        assert!(!mgr.config().unified_delay);
+        assert!(!load_mihomo_config(&mgr.config_file_path).unified_delay);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn unified_delay_save_config_hot_patches_controller_and_masks_stale_delays() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_mihomo_unified_delay_patch_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let history_time = Arc::new(Mutex::new("2026-12-04T10:00:00Z".to_string()));
+        let patched_payloads: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let reload_count = Arc::new(AtomicU32::new(0));
+
+        let history_time_srv = history_time.clone();
+        let patched_payloads_srv = patched_payloads.clone();
+        let reload_count_srv = reload_count.clone();
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let first_line = req.lines().next().unwrap_or("");
+                let body = req.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+
+                let (status_line, resp_body) = if first_line.starts_with("GET /proxies ") {
+                    let ts = history_time_srv.lock().unwrap().clone();
+                    let json = serde_json::json!({
+                        "proxies": {
+                            "NodeA": {
+                                "type": "Shadowsocks",
+                                "udp": true,
+                                "history": [{ "time": ts, "delay": 85 }]
+                            },
+                            "GLOBAL": {
+                                "type": "Selector",
+                                "now": "NodeA",
+                                "all": ["NodeA"]
+                            }
+                        }
+                    });
+                    ("HTTP/1.1 200 OK", json.to_string())
+                } else if first_line.starts_with("PATCH /configs ") {
+                    patched_payloads_srv.lock().unwrap().push(body);
+                    ("HTTP/1.1 204 No Content", String::new())
+                } else if first_line.starts_with("PUT /configs") {
+                    reload_count_srv.fetch_add(1, Ordering::SeqCst);
+                    ("HTTP/1.1 204 No Content", String::new())
+                } else {
+                    ("HTTP/1.1 404 Not Found", String::new())
+                };
+
+                let resp = format!(
+                    "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let mut cfg = mgr.config();
+        cfg.enabled = true;
+        cfg.unified_delay = true;
+        save_mihomo_config_file(&mgr.config_file_path, &cfg).unwrap();
+        *mgr.config.write().unwrap() = cfg.clone();
+        *mgr.published_controller.write().unwrap() = Some((port, "test-secret".to_string()));
+        *mgr.applied_dns_config.write().unwrap() = Some((cfg.dns.clone(), true));
+
+        let before = mgr.get_proxies().await.unwrap();
+        assert_eq!(before.nodes["NodeA"].delay_ms, Some(85));
+
+        cfg.unified_delay = false;
+        mgr.save_config(cfg, true, false)
+            .await
+            .expect("unified_delay toggle should hot-patch via PATCH /configs");
+
+        assert_eq!(reload_count.load(Ordering::SeqCst), 0);
+        let patches = patched_payloads.lock().unwrap().clone();
+        assert_eq!(patches.len(), 1);
+        let patch_json: serde_json::Value = serde_json::from_str(&patches[0]).unwrap();
+        assert_eq!(patch_json["unified-delay"], serde_json::Value::Bool(false));
+
+        let after_toggle = mgr.get_proxies().await.unwrap();
+        assert_eq!(
+            after_toggle.nodes["NodeA"].delay_ms, None,
+            "stale pre-toggle delay must be hidden until re-tested"
+        );
+
+        *history_time.lock().unwrap() = "2026-12-04T10:00:05Z".to_string();
+        let after_retest = mgr.get_proxies().await.unwrap();
+        assert_eq!(
+            after_retest.nodes["NodeA"].delay_ms,
+            Some(85),
+            "fresh post-toggle test with new timestamp must be displayed even if ms matches"
+        );
+
+        server_task.abort();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

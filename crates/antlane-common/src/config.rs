@@ -240,6 +240,8 @@ pub struct MihomoConfig {
     pub delay_test_url: String,
     #[serde(default = "default_delay_test_timeout_ms")]
     pub delay_test_timeout_ms: u32,
+    #[serde(default = "default_true")]
+    pub unified_delay: bool,
     #[serde(default)]
     pub dns: MihomoDnsConfig,
     #[serde(default)]
@@ -260,6 +262,7 @@ impl Default for MihomoConfig {
             active_profile_name: None,
             delay_test_url: default_delay_test_url(),
             delay_test_timeout_ms: default_delay_test_timeout_ms(),
+            unified_delay: true,
             dns: MihomoDnsConfig::default(),
             custom_rules: Vec::new(),
         }
