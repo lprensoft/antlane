@@ -7,6 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 > **Format Convention / 格式约定**：严格遵循 Keep a Changelog 1.1.0 规范与项目约定（见 `AGENTS.md`）。每个版本章节（`## [version] - YYYY-MM-DD`）均采用「中文在上（`### 中文说明`）、英文在下（`### English`）」的独立分栏排版，避免行内中英混编；版本内仅按顺序使用标准分类 `新增 / 变更 / 弃用 / 移除 / 修复 / 安全`（对应 `Added / Changed / Deprecated / Removed / Fixed / Security`），且禁止使用 `## [` 级标题，以便 GitHub Release 工作流自动提取完整双语发布说明。
 
+## [0.4.0] - 2026-12-05
+
+### 中文说明
+
+#### 新增
+
+- **桌面端轻量模式与托盘后台驻留**：新增默认开启的「轻量模式」，关闭主窗口时自动销毁 WebView2 界面进程仅驻留系统托盘，开机自启时延迟创建主窗口，显著降低常驻内存占用；同步持久化窗口位置尺寸（含多显示器边界校验）、主题与语言偏好，并在后台持续处理托盘状态同步、自动更新缓存与订阅批量刷新；用户可在「设置 → 常规与外观」随时关闭以改为隐藏窗口（秒开并保留页面状态），该偏好已纳入配置备份与还原。
+- **内置内核统一延迟测试开关（`unified-delay`）**：在「设置 → 内置代理内核」新增「统一延迟测试」开关（默认开启，纳入配置备份与还原），可按需排除首次连接与握手耗时以展示更贴近真实传输的延迟，或关闭以查看包含完整握手的测速结果。
+
+#### 变更
+
+- **常规设置重组、分段模式控件与界面文案统一**：将「开机自动启动」与「轻量模式」统一收纳至设置页顶部「常规与外观」分组，并将「代理运行模式」由下拉菜单调整为「规则 / 全局 / 直连」分段控件；同步统一安装程序与界面中的开机自启、代理引擎总开关及多处引导文案，并统一「分流规则」页面头部按钮尺寸。
+
+#### 安全
+
+- **内置内核严格 Kill Switch 防泄漏路由**：为绑定内置内核且启用 Kill Switch 的应用规则实施严格 Fail-Closed 防泄漏策略，联动 WFP、WinDivert 与内置内核专用监听器/子规则，在处于直连（`Direct`）模式、策略组或全局模式解析到 `DIRECT`、或绑定目标缺失时自动阻断直连流量；同时在规则编辑页禁止将防泄漏规则直接绑定至 `DIRECT` / `PASS` / `COMPATIBLE`，并在顶部横幅与规则列表展示实时防泄漏阻断状态与快捷恢复入口。
+
+---
+
+### English
+
+#### Added
+
+- **Desktop Lightweight Mode & Low-Memory Tray Residency**: Added an enabled-by-default **Lightweight Mode** that destroys the main WebView2 window on close to stay resident solely in the system tray and defers window creation on startup, significantly reducing idle memory usage; persists window bounds (with multi-monitor validation), theme, and language preferences locally while handling tray sync, cached update checks, and batch profile refreshes in the background; can be toggled off anytime under **Settings → General & Appearance** to hide the window for instant reopen with preserved UI state, and is included in configuration backup and restore.
+- **Built-in Core Unified Delay Toggle (`unified-delay`)**: Added a **Unified Delay Test** toggle (enabled by default and included in backup/restore) under **Settings → Built-in Proxy Core** to either exclude initial connection and handshake overhead for transport-accurate latency measurements or include full handshake time when disabled.
+
+#### Changed
+
+- **Reorganized General Settings, Segmented Mode Control & UI Consistency**: Consolidated **Launch at Startup** and **Lightweight Mode** into the top **General & Appearance** settings group, replaced the built-in core **Proxy Mode** dropdown with a segmented control (**Rule / Global / Direct**), refined startup, master switch, and hint copy across Settings and the NSIS installer, and unified header action button sizing on the **Routing Rules** page.
+
+#### Security
+
+- **Strict Kill Switch Anti-Leak Routing for Built-in Core**: Enforced fail-closed anti-leak routing across WFP, WinDivert, and dedicated built-in core listeners/sub-rules for Kill Switch app rules, automatically blocking direct outbound traffic whenever the core is in `Direct` mode, a group or `Global` selection resolves to `DIRECT`, or the pinned target is missing; prevented binding Kill Switch rules directly to `DIRECT` / `PASS` / `COMPATIBLE` in the rule editor and surfaced live protection banners with quick recovery actions plus per-rule block badges.
+
 ## [0.3.0] - 2026-12-04
 
 ### 中文说明
