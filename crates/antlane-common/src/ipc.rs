@@ -231,6 +231,8 @@ pub struct BackupUiPrefs {
     pub auto_check_update: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub include_prerelease: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lightweight_mode: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

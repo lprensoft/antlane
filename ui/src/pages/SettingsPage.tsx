@@ -102,6 +102,8 @@ interface SettingsPageProps {
   serviceOpPending: "install" | "uninstall" | null;
   autostartEnabled: boolean;
   autostartPending: boolean;
+  lightweightMode: boolean;
+  lightweightPending: boolean;
   appVersion: string;
   locale: Locale;
   setLocale: (loc: Locale) => void;
@@ -126,6 +128,7 @@ interface SettingsPageProps {
   onInstallService: () => Promise<void>;
   onUninstallService: () => Promise<void>;
   onToggleAutostart: () => Promise<void>;
+  onSetLightweightMode: (enabled: boolean) => Promise<void>;
   onCheckForUpdates: (includePre: boolean, silent: boolean) => Promise<void>;
   onOpenUpdateModal: () => void;
   onToggleAutoCheckUpdate: (next: boolean) => void;
@@ -143,6 +146,8 @@ export function SettingsPage({
   serviceOpPending,
   autostartEnabled,
   autostartPending,
+  lightweightMode,
+  lightweightPending,
   appVersion,
   locale,
   setLocale,
@@ -167,6 +172,7 @@ export function SettingsPage({
   onInstallService,
   onUninstallService,
   onToggleAutostart,
+  onSetLightweightMode,
   onCheckForUpdates,
   onOpenUpdateModal,
   onToggleAutoCheckUpdate,
@@ -452,6 +458,7 @@ export function SettingsPage({
           theme_mode: themeMode,
           auto_check_update: autoCheckUpdate,
           include_prerelease: includePrerelease,
+          lightweight_mode: lightweightMode,
         },
         defaultName: buildBackupFilename(encrypted),
       });
@@ -588,6 +595,43 @@ export function SettingsPage({
       <PageHeader title={t("settings.title")} subtitle={t("settings.subtitle")} />
 
       <SettingGroup title={t("settings.appearance")}>
+        <SettingRow
+          icon={<MonitorIcon />}
+          iconTone={autostartEnabled ? "accent" : "neutral"}
+          title={t("settings.autostartTitle")}
+          description={
+            <>
+              <div>{t("settings.autostartDesc")}</div>
+              {autostartEnabled && windowsServiceState === "not_installed" && (
+                <div className="setting-hint-warn">
+                  {t("settings.autostartNoServiceHint")}
+                </div>
+              )}
+            </>
+          }
+          control={
+            <ToggleSwitch
+              checked={autostartEnabled}
+              disabled={autostartPending}
+              onChange={() => void onToggleAutostart()}
+              ariaLabel={t("settings.autostartAria")}
+            />
+          }
+        />
+        <SettingRow
+          icon={<CpuIcon />}
+          iconTone={lightweightMode ? "accent" : "neutral"}
+          title={t("settings.lightweightModeTitle")}
+          description={t("settings.lightweightModeDesc")}
+          control={
+            <ToggleSwitch
+              checked={lightweightMode}
+              disabled={lightweightPending}
+              onChange={(next) => void onSetLightweightMode(next)}
+              ariaLabel={t("settings.lightweightModeAria")}
+            />
+          }
+        />
         <SettingRow
           icon={
             themeMode === "system" ? (
@@ -854,29 +898,6 @@ export function SettingsPage({
             </>
           );
         })()}
-        <SettingRow
-          icon={<MonitorIcon />}
-          iconTone={autostartEnabled ? "accent" : "neutral"}
-          title={t("settings.autostartTitle")}
-          description={
-            <>
-              <div>{t("settings.autostartDesc")}</div>
-              {autostartEnabled && windowsServiceState === "not_installed" && (
-                <div className="setting-hint-warn">
-                  {t("settings.autostartNoServiceHint")}
-                </div>
-              )}
-            </>
-          }
-          control={
-            <ToggleSwitch
-              checked={autostartEnabled}
-              disabled={autostartPending}
-              onChange={() => void onToggleAutostart()}
-              ariaLabel={t("settings.autostartAria")}
-            />
-          }
-        />
         <SettingRow
           icon={<ShieldIcon />}
           iconTone={

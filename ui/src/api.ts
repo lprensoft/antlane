@@ -138,6 +138,9 @@ export const api = {
   getAutostartEnabled: () => invoke<boolean>("get_autostart_enabled"),
   setAutostartEnabled: (enabled: boolean) =>
     invoke<boolean>("set_autostart_enabled", { enabled }),
+  getLightweightMode: () => invoke<boolean>("get_lightweight_mode"),
+  setLightweightMode: (enabled: boolean) =>
+    invoke<boolean>("set_lightweight_mode", { enabled }),
   checkForUpdates: (includePrerelease: boolean, useCache = false) =>
     invoke<UpdateCheckResult>("check_for_updates", { includePrerelease, useCache }),
   downloadAndInstallUpdate: (tag: string) =>

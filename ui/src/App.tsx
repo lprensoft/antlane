@@ -126,6 +126,8 @@ export default function App() {
   const [appVersion, setAppVersion] = useState<string>("");
   const [autostartEnabled, setAutostartEnabled] = useState(false);
   const [autostartPending, setAutostartPending] = useState(false);
+  const [lightweightMode, setLightweightMode] = useState(true);
+  const [lightweightPending, setLightweightPending] = useState(false);
   const [windowsServiceState, setWindowsServiceState] =
     useState<WindowsServiceState | null>(null);
   const [serviceOpPending, setServiceOpPending] = useState<
@@ -338,6 +340,7 @@ export default function App() {
   useEffect(() => {
     api.getAppVersion().then(setAppVersion).catch(() => {});
     api.getAutostartEnabled().then(setAutostartEnabled).catch(() => {});
+    api.getLightweightMode().then(setLightweightMode).catch(() => {});
     api
       .takeLastUpdateError()
       .then((msg) => {
@@ -675,6 +678,12 @@ export default function App() {
           // ignore storage access issues
         }
       }
+      if (typeof prefs.lightweight_mode === "boolean") {
+        await api
+          .setLightweightMode(prefs.lightweight_mode)
+          .then(setLightweightMode)
+          .catch(() => {});
+      }
     }
     setMihomoRules(null);
     await Promise.all([
@@ -816,6 +825,20 @@ export default function App() {
       setErrorMsg(String(e));
     } finally {
       setAutostartPending(false);
+    }
+  };
+
+  const handleSetLightweightMode = async (enabled: boolean) => {
+    if (lightweightPending) return;
+    setErrorMsg(null);
+    setLightweightPending(true);
+    try {
+      const next = await api.setLightweightMode(enabled);
+      setLightweightMode(next);
+    } catch (e) {
+      setErrorMsg(String(e));
+    } finally {
+      setLightweightPending(false);
     }
   };
 
@@ -1258,6 +1281,8 @@ export default function App() {
               serviceOpPending={serviceOpPending}
               autostartEnabled={autostartEnabled}
               autostartPending={autostartPending}
+              lightweightMode={lightweightMode}
+              lightweightPending={lightweightPending}
               appVersion={appVersion}
               locale={locale}
               setLocale={setLocale}
@@ -1282,6 +1307,7 @@ export default function App() {
               onInstallService={handleInstallService}
               onUninstallService={handleUninstallService}
               onToggleAutostart={handleToggleAutostart}
+              onSetLightweightMode={handleSetLightweightMode}
               onCheckForUpdates={runUpdateCheck}
               onOpenUpdateModal={handleOpenUpdateModal}
               onToggleAutoCheckUpdate={handleToggleAutoCheckUpdate}

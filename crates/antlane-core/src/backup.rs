@@ -885,6 +885,7 @@ fn scan_unknown_fields(payload: &Value) -> Vec<String> {
                     "theme_mode",
                     "auto_check_update",
                     "include_prerelease",
+                    "lightweight_mode",
                 ],
                 &mut out,
             );
@@ -1750,6 +1751,7 @@ mod tests {
             theme_mode: Some("dark".to_string()),
             auto_check_update: Some(true),
             include_prerelease: Some(false),
+            lightweight_mode: Some(false),
         };
 
         (app, mihomo, (reg, yamls), ui_prefs)

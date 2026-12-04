@@ -236,6 +236,7 @@ pub struct AppLifecycleState {
     window_creating: AtomicBool,
     window_ready: AtomicBool,
     pending_maximize: AtomicBool,
+    lightweight_mode: AtomicBool,
     window_generation: AtomicU64,
     locale: Mutex<AppLocale>,
     theme_mode: Mutex<String>,
@@ -255,6 +256,7 @@ impl AppLifecycleState {
             window_creating: AtomicBool::new(false),
             window_ready: AtomicBool::new(false),
             pending_maximize: AtomicBool::new(false),
+            lightweight_mode: AtomicBool::new(true),
             window_generation: AtomicU64::new(0),
             locale: Mutex::new(AppLocale::En),
             theme_mode: Mutex::new("system".to_string()),
@@ -284,6 +286,7 @@ impl AppLifecycleState {
             .unwrap_or("system")
             .to_string();
         self.set_theme_mode(theme);
+        self.set_lightweight_mode(prefs.lightweight_mode.unwrap_or(true));
 
         if let Ok(mut guard) = self.window_bounds.lock() {
             *guard = prefs.window_bounds;
@@ -291,7 +294,8 @@ impl AppLifecycleState {
         if let Ok(mut guard) = self.last_saved_prefs.lock() {
             let has_persisted = prefs.locale.is_some()
                 || prefs.theme_mode.is_some()
-                || prefs.window_bounds.is_some();
+                || prefs.window_bounds.is_some()
+                || prefs.lightweight_mode.is_some();
             *guard = if has_persisted {
                 Some(prefs.clone())
             } else {
@@ -310,6 +314,14 @@ impl AppLifecycleState {
 
     pub fn is_window_ready(&self) -> bool {
         self.window_ready.load(Ordering::SeqCst)
+    }
+
+    pub fn lightweight_mode(&self) -> bool {
+        self.lightweight_mode.load(Ordering::SeqCst)
+    }
+
+    pub fn set_lightweight_mode(&self, enabled: bool) {
+        self.lightweight_mode.store(enabled, Ordering::SeqCst);
     }
 
     pub fn locale(&self) -> AppLocale {
@@ -367,6 +379,7 @@ impl AppLifecycleState {
             locale: Some(self.locale().as_tag().to_string()),
             theme_mode: Some(self.theme_mode()),
             window_bounds,
+            lightweight_mode: Some(self.lightweight_mode()),
         }
     }
 
@@ -629,12 +642,19 @@ pub fn create_main_window_now(app: &AppHandle) -> Result<(), String> {
             return;
         }
         if let Some(w) = fallback_app.get_webview_window("main") {
+            lifecycle.window_ready.store(true, Ordering::SeqCst);
             show_and_focus_window(&fallback_app, &w);
         }
     });
 
     app_log::info("Main window created");
     Ok(())
+}
+
+pub fn is_main_window_visible(app: &AppHandle) -> bool {
+    app.get_webview_window("main")
+        .and_then(|w| w.is_visible().ok())
+        .unwrap_or(false)
 }
 
 pub fn show_main_window(app: &AppHandle) {
@@ -693,6 +713,17 @@ pub fn set_window_theme_mode(app: &AppHandle, mode: &str) {
         let _ = win.set_theme(ui_prefs::resolve_tauri_theme(normalized));
         let _ = win.set_background_color(Some(ui_prefs::resolve_background_color(normalized)));
     }
+}
+
+pub fn set_lightweight_mode(app: &AppHandle, enabled: bool) -> bool {
+    let lifecycle = app.state::<AppLifecycleState>();
+    lifecycle.set_lightweight_mode(enabled);
+    persist_prefs_if_changed(app, &lifecycle);
+    app_log::info(&format!(
+        "Lightweight mode {}",
+        if enabled { "enabled" } else { "disabled" }
+    ));
+    lifecycle.lightweight_mode()
 }
 
 fn build_tray_menu(
@@ -1291,7 +1322,7 @@ pub fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
             }
             TrayIconEvent::Enter { .. } => {
                 let handle = tray.app_handle().clone();
-                if handle.get_webview_window("main").is_none() {
+                if !is_main_window_visible(&handle) {
                     let should_refresh = {
                         let lifecycle = handle.state::<AppLifecycleState>();
                         let ok = match lifecycle.last_hover_refresh.lock() {
@@ -1321,7 +1352,7 @@ pub fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                 ..
             } => {
                 let handle = tray.app_handle().clone();
-                if handle.get_webview_window("main").is_none() {
+                if !is_main_window_visible(&handle) {
                     if let Ok(mut guard) = handle.state::<AppLifecycleState>().last_hover_refresh.lock() {
                         *guard = Some(Instant::now());
                     }
@@ -1388,21 +1419,23 @@ fn record_window_bounds_snapshot(
 pub fn capture_and_persist_main_window_bounds(app: &AppHandle) {
     let lifecycle = app.state::<AppLifecycleState>();
     if let Some(win) = app.get_webview_window("main") {
-        let is_max = win.is_maximized().unwrap_or(false);
-        let is_min = win.is_minimized().unwrap_or(false);
-        let outer_pos = win.outer_position().ok();
-        let inner_size = win.inner_size().ok();
-        let monitor = win.current_monitor().ok().flatten().map(|m| {
-            let mp = m.position();
-            let ms = m.size();
-            MonitorRect {
-                x: mp.x,
-                y: mp.y,
-                width: ms.width,
-                height: ms.height,
-            }
-        });
-        record_window_bounds_snapshot(&lifecycle, is_max, is_min, outer_pos, inner_size, monitor);
+        if win.is_visible().unwrap_or(false) {
+            let is_max = win.is_maximized().unwrap_or(false);
+            let is_min = win.is_minimized().unwrap_or(false);
+            let outer_pos = win.outer_position().ok();
+            let inner_size = win.inner_size().ok();
+            let monitor = win.current_monitor().ok().flatten().map(|m| {
+                let mp = m.position();
+                let ms = m.size();
+                MonitorRect {
+                    x: mp.x,
+                    y: mp.y,
+                    width: ms.width,
+                    height: ms.height,
+                }
+            });
+            record_window_bounds_snapshot(&lifecycle, is_max, is_min, outer_pos, inner_size, monitor);
+        }
     }
     persist_prefs_if_changed(app, &lifecycle);
 }
@@ -1459,6 +1492,12 @@ pub fn handle_window_event(window: &Window, event: &WindowEvent) {
                 api.prevent_close();
                 let _ = window.hide();
                 app_log::info("Main window hidden instead of destroyed while update is in progress");
+                return;
+            }
+            if !lifecycle.lightweight_mode() {
+                api.prevent_close();
+                let _ = window.hide();
+                app_log::info("Main window hidden to tray (lightweight mode disabled)");
                 return;
             }
             app_log::info("Main window closed; entering lightweight mode (WebView destroyed)");
@@ -1708,8 +1747,10 @@ mod tests {
                 height: 740,
                 maximized: false,
             }),
+            lightweight_mode: Some(true),
         };
         state.init_from_prefs(&initial);
+        assert!(state.lightweight_mode());
         assert_eq!(state.dirty_prefs(), None);
 
         state.set_locale(AppLocale::ZhCn);
@@ -1725,6 +1766,40 @@ mod tests {
         // Once save succeeds and mark_prefs_saved is called, identical snapshot is deduplicated
         state.mark_prefs_saved(dirty);
         assert_eq!(state.dirty_prefs(), None);
+
+        state.set_lightweight_mode(false);
+        assert!(!state.lightweight_mode());
+        let dirty_lw = state
+            .dirty_prefs()
+            .expect("lightweight_mode change should be dirty");
+        assert_eq!(dirty_lw.lightweight_mode, Some(false));
+        state.mark_prefs_saved(dirty_lw);
+        assert_eq!(state.dirty_prefs(), None);
+    }
+
+    #[test]
+    fn lightweight_mode_defaults_to_true_for_fresh_and_legacy_prefs() {
+        let fresh = AppLifecycleState::new();
+        assert!(fresh.lightweight_mode());
+
+        fresh.init_from_prefs(&DesktopUiPrefs::default());
+        assert!(fresh.lightweight_mode());
+
+        let legacy = DesktopUiPrefs {
+            locale: Some("en".to_string()),
+            theme_mode: Some("system".to_string()),
+            window_bounds: None,
+            lightweight_mode: None,
+        };
+        fresh.init_from_prefs(&legacy);
+        assert!(fresh.lightweight_mode());
+
+        let disabled = DesktopUiPrefs {
+            lightweight_mode: Some(false),
+            ..legacy
+        };
+        fresh.init_from_prefs(&disabled);
+        assert!(!fresh.lightweight_mode());
     }
 
     #[test]

@@ -539,7 +539,7 @@ async fn refresh_all_mihomo_profiles(
         refresh_state.in_progress.store(false, Ordering::SeqCst);
         let _ = app.emit("profiles-refresh-state", false);
         let _ = app.emit("profiles-refresh-finished", payload);
-        if app.get_webview_window("main").is_none() {
+        if !tray::is_main_window_visible(&app) {
             tray::refresh_from_ipc(app).await;
         }
         errors
@@ -1217,6 +1217,16 @@ fn set_autostart_enabled(enabled: bool) -> Result<bool, String> {
 }
 
 #[tauri::command]
+fn get_lightweight_mode(app: tauri::AppHandle) -> bool {
+    app.state::<tray::AppLifecycleState>().lightweight_mode()
+}
+
+#[tauri::command]
+fn set_lightweight_mode(app: tauri::AppHandle, enabled: bool) -> bool {
+    tray::set_lightweight_mode(&app, enabled)
+}
+
+#[tauri::command]
 async fn check_for_updates(
     app: tauri::AppHandle,
     include_prerelease: bool,
@@ -1421,7 +1431,7 @@ pub fn run() {
                     {
                         break;
                     }
-                    if bg_tray_handle.get_webview_window("main").is_none() {
+                    if !tray::is_main_window_visible(&bg_tray_handle) {
                         tray::refresh_from_ipc(bg_tray_handle.clone()).await;
                     }
                 }
@@ -1505,6 +1515,8 @@ pub fn run() {
             get_app_version,
             get_autostart_enabled,
             set_autostart_enabled,
+            get_lightweight_mode,
+            set_lightweight_mode,
             check_for_updates,
             download_and_install_update,
             repair_bundled_mihomo,

@@ -358,6 +358,7 @@ export interface BackupUiPrefs {
   theme_mode?: ThemeMode | string | null;
   auto_check_update?: boolean | null;
   include_prerelease?: boolean | null;
+  lightweight_mode?: boolean | null;
 }
 
 export interface BackupWarning {

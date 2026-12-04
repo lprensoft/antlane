@@ -36,6 +36,8 @@ pub struct DesktopUiPrefs {
     pub theme_mode: Option<String>,
     #[serde(default)]
     pub window_bounds: Option<SavedWindowBounds>,
+    #[serde(default)]
+    pub lightweight_mode: Option<bool>,
 }
 
 pub fn normalize_theme_mode(mode: &str) -> &'static str {
@@ -355,9 +357,15 @@ mod tests {
                 height: 820,
                 maximized: true,
             }),
+            lightweight_mode: Some(false),
         };
         save_prefs_to_path(&path, &prefs).unwrap();
         assert_eq!(load_prefs_from_path(&path), prefs);
+
+        fs::write(&path, r#"{"locale":"en","theme_mode":"light"}"#).unwrap();
+        let legacy = load_prefs_from_path(&path);
+        assert_eq!(legacy.locale.as_deref(), Some("en"));
+        assert_eq!(legacy.lightweight_mode, None);
 
         fs::write(&path, "{not valid json").unwrap();
         assert_eq!(load_prefs_from_path(&path), DesktopUiPrefs::default());
