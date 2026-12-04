@@ -51,22 +51,23 @@
 - **雙層 WinDivert 2.2 攔截**：結合 `SOCKET` 層同步閘控與 `NETWORK` 層封包重新導向，完整涵蓋 TCP 與 UDP 流量，應用程式無感知透明轉發。
 - **零 MITM 首封包嗅探**：在不解密 HTTPS、不安裝根憑證的前提下，透過首封包嗅探擷取 TLS `SNI` 與 HTTP `Host` 網域，並搭配透明 DNS 與遠端網域解析徹底避免本地明文外洩。
 - **全鏈路子程序與衍生工具繼承**：在 socket `connect()` / `bind()` 發生當下依據 `(PID, CreationTime)` 同步向上追溯；結合 Tombstone 墓碑血緣快取與 Windows 巢狀 Job Objects（`CreateJobObjectW` / `AssignProcessToJobObject` / `IsProcessInJob`），即使 `cmd.exe`、`powershell.exe` 等中繼啟動器已經結束，仍可將規則無損繼承至衍生的 CLI、MCP Server、Git、curl 等輔助程序。
-- **彈性比對模式與程序尋找**：支援 **執行檔路徑（`.exe`，建議，支援系統核心常駐網路鎖）**、**資料夾路徑（涵蓋資料夾內所有執行檔）** 與 **處理程序名稱** 三種比對方式；支援 `Proxy`（代理）/ `Block`（封鎖）/ `Direct`（直連）動作，並提供「依程序尋找」選擇器即時搜尋執行中程序並一鍵綁定其絕對路徑。
+- **彈性比對模式與 MSIX 支援**：支援 **執行檔路徑（`.exe`，建議，支援系統核心常駐網路鎖）**、**資料夾路徑（涵蓋資料夾內所有執行檔）**、**MSIX 應用程式套件（`PackageFamily`，應用自動更新更換 `WindowsApps` 目錄後規則與 WFP 網路鎖持續生效）** 與 **處理程序名稱** 四種比對方式；支援 `Proxy`（代理）/ `Block`（封鎖）/ `Direct`（直連）動作，內建「依程序尋找」選擇器可自動識別 MSIX 應用一鍵切換，並提供獨立的 **Windows 應用更新通道代理（MSIX / AppInstaller）**，解決 Claude Desktop 等 MSIX 應用背景更新繞過子程序規則的問題。
 
 ### 2. 開箱即用的內建核心、訂閱管理與分流規則
-- **受管內建核心**：由 `antlane-service.exe` 託管執行，具備 Windows Job Object 隔離、異常退避自動重啟與防迴圈自豁免；支援 `Rule`（規則分流）/ `Global`（全域代理）/ `Direct`（直連）模式，並可選開啟本地 `Mixed`（HTTP + SOCKS5）連接埠供其他工具明確取用。
+- **受管內建核心**：由 `antlane-service.exe` 託管執行，具備 Windows Job Object 隔離、異常退避自動重啟與防迴圈自豁免；支援 `Rule`（規則分流）/ `Global`（全域代理）/ `Direct`（直連）模式、預設開啟的 **統一延遲測試（`unified-delay`）** 開關，並可選開啟本地 `Mixed`（HTTP + SOCKS5）連接埠供其他工具明確取用。
 - **訂閱與多設定檔管理**：支援匯入遠端訂閱連結並定時自動更新，顯示流量用量與到期資訊；支援多份訂閱設定安全切換並在驗證失敗時自動回滾；支援 **7 種主流協定分享連結**（`vless://`、`vmess://`、`ss://`、`trojan://`、`hysteria2://`、`tuic://`、`socks5://`）與 Base64 訂閱內容批次解析匯入。
 - **應用級策略群組 / 節點綁定與自訂代理**：支援為個別應用直接綁定指定的策略群組或具體節點（TCP/UDP 與子程序統一繼承）；同時支援新增自訂 **SOCKS5**（TCP + UDP ASSOCIATE + 帳密驗證）與 **HTTP CONNECT** 代理伺服器，統一交由內建核心託管調度，並支援即時延遲測速與背景健康偵測。
 - **獨立分流規則與內建 Geo 資料庫**：提供虛擬化渲染的 **分流規則** 頁面（支援十萬級規則流暢檢索）、視覺化的前置自訂規則編輯器（`DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`IP-CIDR`、`GEOIP`、`GEOSITE` 等）以及內建 Geo 資料庫管理（`geoip.metadb`、`geoip.dat`、`geosite.dat`）。
 
 ### 3. 透明 DNS 代理、防外洩分流與三層 IPv6 防護
-- **透明 DNS 攔截**：透過 WinDivert 透明接管受控應用的 UDP 53 連接埠 DNS 查詢，無需修改 Windows 介面卡 DNS 設定即可防污染解析。
+- **透明 DNS 攔截**：透過 WinDivert 透明接管 UDP/TCP 53 連接埠 DNS 查詢，支援 **受控應用** 與 **全域系統** 兩種攔截範圍，無需修改 Windows 介面卡 DNS 設定即可防污染解析。
 - **雙模式與防外洩分流**：支援 `Redir-Host` 與 `Fake-IP` 兩種 DNS 運作模式，內建國內外防外洩分流 DNS 策略、自動清除 Windows DNS 快取，並自動封鎖 `DoT / DoQ（853 連接埠）` 加密旁路查詢。
 - **嚴格 DNS Fail-Closed 與三層 IPv6 封鎖**：支援啟用嚴格 **DNS Fail-Closed**（解析異常即阻斷直連降級）；提供 **WinDivert 封包層 + DNS `AAAA` 抑制 + WFP 核心規則** 三層聯動 IPv6 防外洩封鎖；停用 UDP 轉發或使用僅支援 TCP 的上游代理時自動阻斷 QUIC（UDP 443），迫使連線安全改用 TCP 代理通道。
 
 ### 4. 系統核心級常駐網路鎖（Persistent Kernel Kill Switch）
 - **Windows Filtering Platform (WFP) 核心強制執行**：直接呼叫 `fwpuclnt.dll` 為受控應用程式及其同資料夾輔助元件安裝 `Weight = 1` 的常駐封鎖規則（`FWPM_FILTER_FLAG_PERSISTENT`，自動豁免本地 Loopback）。
 - **動態放行與失效即阻斷（Fail-Closed）**：背景服務 `antlane-service.exe` 正常運作時持有 `FWPM_SESSION_FLAG_DYNAMIC` 動態工作階段，注入 `Weight = 10` 的放行規則（並為本地中繼保留 `Weight = 15` 自豁免）。一旦服務當機、遭 `taskkill /F` 強制結束、引擎暫停、系統重新開機或上游代理斷線，Windows 核心會立即撤銷動態放行並強制執行常駐 `BLOCK` 規則，徹底杜絕直連外洩。
+- **內建核心嚴格防外洩路由**：對綁定內建核心的 Kill Switch 規則套用嚴格 Fail-Closed 策略，在直連（`Direct`）模式、策略群組或全域模式解析至 `DIRECT`、或綁定目標缺失時自動阻斷直連流量；禁止將防外洩規則直接綁定至 `DIRECT`，並於頂部橫幅與規則清單顯示即時阻斷提示與快速恢復入口。
 - **單規則即時切換與緊急解除**：可在「應用規則」清單中依個別應用即時切換網路鎖狀態，並支援透過介面與 CLI 一鍵緊急清除所有常駐規則。
 
 ### 5. 設定加密儲存與單檔備份還原
@@ -77,7 +78,7 @@
 ### 6. 原生 Windows 桌面體驗、系統匣快控與安全更新
 - **輕量高效能架構**：採用 **Rust + Tauri v2 + React 19** 開發，完整涵蓋 **儀表板、應用規則、分流規則、代理節點、訂閱設定、連線日誌、系統日誌、設定** 八大檢視頁面，支援**淺色 / 深色 / 依系統設定**外觀主題與**简体中文 / 繁體中文 / English** 三語自動偵測切換。
 - **儀表板、連線流與診斷系統日誌**：**儀表板**即時彙整傳輸速率、記憶體佔用與核心/模式/Mixed/防護狀態；**連線日誌**以精簡單行流顯示原生程序圖示、父子血緣、`SNI / Host`、包含/排除搜尋、處置篩選、暫停記錄、連續重複摺疊（`×N`）與詳情彈窗；**系統日誌**支援常駐分級檢索與一鍵複製/匯出去敏診斷報告。
-- **快捷系統匣與背景服務生命週期**：擴充系統匣右鍵選單支援引擎總開關、`Rule / Global / Direct` 模式切換、`Mixed` 連接埠開關、一鍵複製本地代理位址、目前啟用設定/節點快捷入口與直達連線日誌；支援**開機自動啟動**（靜默常駐系統匣）、一鍵 UAC 權限提升或安裝為開機自啟 `AntlaneService` Windows 服務，以及單一執行個體視窗喚醒。
+- **輕量模式、快捷系統匣與服務生命週期**：預設開啟 **輕量模式**，關閉主視窗自動銷毀 WebView2 僅駐留低記憶體系統匣、開機自啟延遲建立視窗，並持久化視窗位置（含多螢幕邊界校驗）、主題與語言偏好（可在「設定 → 一般與外觀」隨時切換為隱藏視窗模式）；擴充系統匣右鍵選單支援引擎總開關、`Rule / Global / Direct` 模式切換、`Mixed` 連接埠開關、一鍵複製本地代理位址、目前啟用設定/節點快捷入口與直達連線日誌，並支援**開機自動啟動**、一鍵 UAC 權限提升或安裝 `AntlaneService` Windows 系統服務以及單一執行個體視窗喚醒。
 - **內建安全自動更新**：支援啟動靜默檢查 GitHub Releases（可選 Beta 測試頻道）、跨版本更新日誌彙整、優先透過上游代理檢查下載、嚴格驗證 `SHA256SUMS.txt` 與驅動雜湊、無感維持 WFP 常駐網路鎖重啟更新，並自動同步 Windows「已安裝的應用程式」解除安裝版本號。
 
 ---
@@ -105,7 +106,7 @@ flowchart LR
 | [`crates/antlane-common`](./crates/antlane-common) | 共用設定結構（應用規則、訂閱/分流/DNS/備份模型）、IPC 通訊協定與診斷資料模型 |
 | [`crates/antlane-core`](./crates/antlane-core) | 核心引擎：WinDivert FFI 與攔截器、NAT 表、程序樹與 Job Object 溯源、Zero-MITM 嗅探器、透明 DNS 代理、內建核心託管與訂閱/分享連結解析、WFP 網路鎖管理、DPAPI 持久化與單檔加密備份還原 |
 | [`crates/antlane-service`](./crates/antlane-service) | 高權限背景服務與 Windows 服務（`AntlaneService`）、Named Pipe IPC 伺服器、常駐系統日誌儲存、安全原地更新與服務遷移/解除安裝版本號同步、CLI 管理命令 |
-| [`src-tauri`](./src-tauri) | Tauri v2 桌面外殼（`antlane.exe`）：UAC 服務啟動引導、開機自動啟動登錄檔管理、快捷系統匣生命週期、單一執行個體鎖、Windows `.exe` 圖示擷取、GitHub Releases 自動更新檢查與下載 |
+| [`src-tauri`](./src-tauri) | Tauri v2 桌面外殼（`antlane.exe`）：輕量模式（關閉銷毀 WebView2 與本機介面偏好持久化）、UAC 服務啟動引導、開機自動啟動登錄檔管理、快捷系統匣生命週期、單一執行個體鎖、Windows `.exe` 圖示擷取、GitHub Releases 自動更新檢查與下載 |
 | [`ui`](./ui) | React 19 + TypeScript + Vite 前端介面（儀表板、應用規則、分流規則、代理節點、訂閱設定、連線日誌、系統日誌、設定） |
 | [`installer`](./installer) | NSIS 3 x64 三語安裝與安全解除安裝腳本（`antlane.nsi`：系統架構與 WebView2 檢查、`AntlaneService` 註冊與路徑遷移、驅動與 WFP 安全清理） |
 | [`scripts`](./scripts) | 輔助腳本：`fetch-windivert.ps1`（下載驗證 WinDivert 2.2.2）、`fetch-mihomo.ps1`（下載驗證內建核心與 GeoIP 資料庫）、`run-dev-elevated.ps1`（一鍵提權啟動）與 `package-release.ps1`（建置攜帶版、NSIS 安裝程式與雜湊清單） |
