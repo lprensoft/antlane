@@ -574,7 +574,6 @@ export function RoutingRulesPage({
         actions={
           activeSubTab === "active" ? (
             <Button
-              size="sm"
               disabled={!mihomoRunning || activeRulesLoading}
               onClick={() => void onRefreshActiveRules(false)}
             >
@@ -587,7 +586,6 @@ export function RoutingRulesPage({
                 <>
                   <Badge tone="warn">{t("routing.unsavedHint")}</Badge>
                   <Button
-                    size="sm"
                     disabled={serviceOffline || mihomoPending}
                     onClick={handleDiscardCustomRules}
                   >
@@ -597,7 +595,6 @@ export function RoutingRulesPage({
               )}
               <Button
                 variant="primary"
-                size="sm"
                 disabled={serviceOffline || mihomoPending || !customRulesDirty}
                 onClick={() => void handleSaveCustomRules()}
               >
