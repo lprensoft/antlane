@@ -132,6 +132,21 @@ export interface MihomoRuleItem {
   proxy: string;
 }
 
+export type DirectBlockReason =
+  | "direct_mode"
+  | "target_direct"
+  | "group_selected_direct"
+  | "global_selected_direct"
+  | "stale_target"
+  | "no_effective_proxy";
+
+export interface RuleDirectBlockInfo {
+  rule_id: string;
+  reason: DirectBlockReason;
+  target?: string | null;
+  detail: string;
+}
+
 export interface MihomoStatus {
   enabled: boolean;
   running: boolean;
@@ -149,6 +164,7 @@ export interface MihomoStatus {
   mixed_port?: number | null;
   last_error?: string | null;
   stale_rule_bindings?: string[];
+  direct_blocked_rules?: RuleDirectBlockInfo[];
   system_updater_target_stale?: boolean;
   telemetry?: MihomoTelemetry;
   config: MihomoConfig;

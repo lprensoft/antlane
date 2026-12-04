@@ -9,6 +9,11 @@ pub const SYSTEM_UPDATER_RULE_ID: Uuid =
 
 pub const SYSTEM_UPDATER_LISTENER_NAME: &str = "antlane-sys-updater";
 
+pub const KS_RULES_LISTENER_NAME: &str = "antlane-ks-rules";
+pub const KS_SUBRULE_NAME: &str = "antlane-ks-subrules";
+pub const KS_AUTO_GROUP_PREFIX: &str = "antlane-ks-g-";
+pub const KS_SUBRULE_PREFIX: &str = "antlane-ks-sub-";
+
 pub const CUSTOM_PROXY_MIHOMO_PREFIX: &str = "antlane-custom-";
 
 /// Deterministic outbound proxy node name injected into built-in mihomo's `runtime.yaml`

@@ -144,6 +144,26 @@ pub struct MihomoRuleItem {
     pub proxy: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DirectBlockReason {
+    DirectMode,
+    TargetDirect,
+    GroupSelectedDirect,
+    GlobalSelectedDirect,
+    StaleTarget,
+    NoEffectiveProxy,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleDirectBlockInfo {
+    pub rule_id: Uuid,
+    pub reason: DirectBlockReason,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    pub detail: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct MihomoStatus {
     pub enabled: bool,
@@ -166,6 +186,8 @@ pub struct MihomoStatus {
     pub last_error: Option<String>,
     #[serde(default)]
     pub stale_rule_bindings: Vec<Uuid>,
+    #[serde(default)]
+    pub direct_blocked_rules: Vec<RuleDirectBlockInfo>,
     #[serde(default)]
     pub system_updater_target_stale: bool,
     #[serde(default)]

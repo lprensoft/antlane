@@ -298,6 +298,7 @@ export function ProxiesPage({
           serviceOffline={serviceOffline}
           t={t}
           onRefreshSnapshot={() => onRefreshMihomoProxies(false)}
+          onRefreshStatus={onRefreshStatus}
           onEnableMihomo={async (patch) => {
             await onSaveMihomoPatch(patch);
           }}

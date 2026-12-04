@@ -3,7 +3,8 @@ use crate::interceptor::{
     SharedInterceptorState, WinDivertInterceptor, DEFAULT_RELAY_PORT,
 };
 use crate::mihomo::{
-    is_loopback_host_str, is_valid_rule_target_input, MihomoManager, RuleTargetBinding,
+    is_direct_like_outbound, is_loopback_host_str, is_valid_rule_target_input,
+    KillSwitchRulePolicy, MihomoManager, RuleTargetBinding, SelectProxyOutcome,
     SystemUpdaterRuntimeRoute,
 };
 use crate::mihomo_profiles::now_unix_ms;
@@ -19,14 +20,14 @@ use antlane_common::{
     BackupWarning, ConnectionEvent, DiagnosticsSnapshot, DnsProxyScope, EngineStatus, GeoAssetInfo,
     MatchMode, MihomoConfig, MihomoDnsConfig, MihomoMode, MihomoProfile, MihomoProxiesSnapshot,
     MihomoRuleItem, ProxyHealthStatus, ProxyProtocol, ProxyServerConfig, RuleAction,
-    RunningProcessInfo, SystemUpdaterProxyConfig, WfpFilterRecord, BUILTIN_MIHOMO_PROXY_ID,
-    CUSTOM_PROXY_MIHOMO_PREFIX, SYSTEM_UPDATER_RULE_ID,
+    RuleDirectBlockInfo, RunningProcessInfo, SystemUpdaterProxyConfig, WfpFilterRecord,
+    BUILTIN_MIHOMO_PROXY_ID, CUSTOM_PROXY_MIHOMO_PREFIX, SYSTEM_UPDATER_RULE_ID,
 };
 use anyhow::{anyhow, Result};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::sync::Mutex as AsyncMutex;
@@ -114,11 +115,32 @@ pub fn extract_mihomo_rule_bindings(rules: &[AppRule]) -> Vec<RuleTargetBinding>
             )
         })
         .filter_map(|r| {
-            let target = r.mihomo_target.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
+            let target = r.mihomo_target.as_deref().filter(|s| !s.trim().is_empty())?;
             Some(RuleTargetBinding {
                 rule_id: r.id,
                 target: target.to_string(),
             })
+        })
+        .collect()
+}
+
+pub fn extract_mihomo_kill_switch_rules(rules: &[AppRule]) -> Vec<KillSwitchRulePolicy> {
+    rules
+        .iter()
+        .filter(|r| r.enabled && r.kill_switch && r.id != SYSTEM_UPDATER_RULE_ID)
+        .filter(|r| {
+            matches!(
+                r.action,
+                RuleAction::Proxy { proxy_id } if proxy_id == BUILTIN_MIHOMO_PROXY_ID
+            )
+        })
+        .map(|r| KillSwitchRulePolicy {
+            rule_id: r.id,
+            target: r
+                .mihomo_target
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(ToString::to_string),
         })
         .collect()
 }
@@ -218,6 +240,10 @@ impl AntlaneEngine {
             mihomo_pid,
             mihomo_proxy: RwLock::new(None),
             mihomo_target_ports: RwLock::new(HashMap::new()),
+            mihomo_ks_rules_port: RwLock::new(None),
+            mihomo_ks_target_ports: RwLock::new(HashMap::new()),
+            mihomo_direct_blocked_rules: RwLock::new(HashMap::new()),
+            mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
             mihomo_system_updater_route: RwLock::new(None),
             ipv6_log_last: dashmap::DashMap::new(),
@@ -322,17 +348,26 @@ impl AntlaneEngine {
         }
 
         mihomo.set_initial_custom_proxies(config.proxies.clone());
-        mihomo.set_initial_rule_bindings(extract_mihomo_rule_bindings(&config.rules));
+        mihomo.set_initial_rule_policies(
+            extract_mihomo_rule_bindings(&config.rules),
+            extract_mihomo_kill_switch_rules(&config.rules),
+        );
         mihomo.set_initial_system_updater(config.system_updater.clone(), config.default_proxy_id);
         if mihomo.config().enabled {
             if let Err(e) = mihomo.start(config.block_ipv6_on_proxy).await {
                 warn!("Failed starting built-in mihomo sidecar: {}", e);
             }
-            *state.mihomo_proxy.write().unwrap() = mihomo.runtime_proxy();
-            *state.mihomo_target_ports.write().unwrap() = mihomo.runtime_target_ports();
-            *state.mihomo_system_updater_port.write().unwrap() = mihomo.runtime_system_updater_port();
-            *state.mihomo_system_updater_route.write().unwrap() =
-                mihomo.runtime_system_updater_route();
+            apply_mihomo_runtime_snapshot_to_state(
+                &state,
+                mihomo.runtime_proxy(),
+                mihomo.runtime_target_ports(),
+                mihomo.runtime_ks_rules_port(),
+                mihomo.runtime_ks_target_ports(),
+                mihomo.runtime_direct_blocked_rules(),
+                mihomo.runtime_ks_strict_epoch(),
+                mihomo.runtime_system_updater_port(),
+                mihomo.runtime_system_updater_route(),
+            );
         }
         if mihomo.config().enabled || config_references_builtin_mihomo(&config) {
             let mihomo_health = mihomo.probe_health().await;
@@ -345,7 +380,19 @@ impl AntlaneEngine {
 
         if let Some(wfp_mgr) = wfp_opt.as_mut() {
             let health_snapshot = state.health.read().unwrap().clone();
-            match wfp_mgr.sync_rules(&config, windivert_loaded, &health_snapshot) {
+            let direct_blocked_ids: HashSet<Uuid> = state
+                .mihomo_direct_blocked_rules
+                .read()
+                .unwrap()
+                .keys()
+                .copied()
+                .collect();
+            match wfp_mgr.sync_rules(
+                &config,
+                windivert_loaded,
+                &health_snapshot,
+                &direct_blocked_ids,
+            ) {
                 Ok(report) => {
                     persistent_count = report.persistent_count;
                     initial_wfp_filters = report.filters;
@@ -578,10 +625,21 @@ impl AntlaneEngine {
     }
 
     async fn sync_mihomo_runtime_to_state(&self) {
+        let next_blocked = self.mihomo.runtime_direct_blocked_rules();
+        let next_blocked_map: HashMap<Uuid, String> = next_blocked
+            .iter()
+            .map(|item| (item.rule_id, item.detail.clone()))
+            .collect();
+        let blocked_rules_changed =
+            *self.state.mihomo_direct_blocked_rules.read().unwrap() != next_blocked_map;
         apply_mihomo_runtime_snapshot_to_state(
             &self.state,
             self.mihomo.runtime_proxy(),
             self.mihomo.runtime_target_ports(),
+            self.mihomo.runtime_ks_rules_port(),
+            self.mihomo.runtime_ks_target_ports(),
+            next_blocked,
+            self.mihomo.runtime_ks_strict_epoch(),
             self.mihomo.runtime_system_updater_port(),
             self.mihomo.runtime_system_updater_route(),
         );
@@ -598,6 +656,10 @@ impl AntlaneEngine {
         }
 
         self.check_all_proxies_and_sync_wfp().await;
+        if blocked_rules_changed {
+            self.state.clear_caches();
+            let _ = self.sync_wfp_state().await;
+        }
     }
 
     async fn check_all_proxies_and_sync_wfp(&self) {
@@ -759,7 +821,15 @@ impl AntlaneEngine {
             }
         }
         if let Some(wfp) = wfp_guard.as_mut() {
-            match wfp.sync_rules(&cfg, self.windivert_loaded, &health) {
+            let direct_blocked_ids: HashSet<Uuid> = self
+                .state
+                .mihomo_direct_blocked_rules
+                .read()
+                .unwrap()
+                .keys()
+                .copied()
+                .collect();
+            match wfp.sync_rules(&cfg, self.windivert_loaded, &health, &direct_blocked_ids) {
                 Ok(report) => {
                     self.persistent_rules
                         .store(report.persistent_count, Ordering::Relaxed);
@@ -1319,8 +1389,7 @@ impl AntlaneEngine {
                         rule.mihomo_target = rule
                             .mihomo_target
                             .take()
-                            .map(|s| s.trim().to_string())
-                            .filter(|s| !s.is_empty());
+                            .filter(|s| !s.trim().is_empty());
                         if let Some(ref target) = rule.mihomo_target {
                             if !is_valid_rule_target_input(target) {
                                 return Err(anyhow!("所选 mihomo 策略组或节点名称包含非法字符"));
@@ -1357,17 +1426,41 @@ impl AntlaneEngine {
             rule.action,
             RuleAction::Proxy { proxy_id } if proxy_id == BUILTIN_MIHOMO_PROXY_ID
         );
-        let activates_binding = rule.enabled && uses_builtin_mihomo && rule.mihomo_target.is_some();
+        if rule.kill_switch
+            && uses_builtin_mihomo
+            && rule
+                .mihomo_target
+                .as_deref()
+                .is_some_and(is_direct_like_outbound)
+        {
+            return Err(anyhow!(
+                "已开启防泄露（Kill Switch）的代理规则不允许直接绑定 DIRECT / PASS / COMPATIBLE，请先关闭防泄露或改为有效代理组/节点"
+            ));
+        }
+        let activates_policy =
+            rule.enabled && uses_builtin_mihomo && (rule.mihomo_target.is_some() || rule.kill_switch);
         let next_bindings = extract_mihomo_rule_bindings(&next_rules_preview);
+        let prev_ks_rules = extract_mihomo_kill_switch_rules(&prev_rules);
+        let next_ks_rules = extract_mihomo_kill_switch_rules(&next_rules_preview);
 
-        // Create dedicated IN-NAME listener inside mihomo and publish port map BEFORE routing traffic to it
+        // Create dedicated IN-NAME listeners / KS strict sub-rules and publish ports+blocks BEFORE routing traffic
         let mut pre_reloaded = false;
-        if activates_binding {
+        if activates_policy {
             pre_reloaded = self
                 .mihomo
-                .set_rule_bindings(next_bindings.clone(), block_ipv6)
+                .set_rule_policies(next_bindings.clone(), next_ks_rules.clone(), block_ipv6)
                 .await?;
-            *self.state.mihomo_target_ports.write().unwrap() = self.mihomo.runtime_target_ports();
+            apply_mihomo_runtime_snapshot_to_state(
+                &self.state,
+                self.mihomo.runtime_proxy(),
+                self.mihomo.runtime_target_ports(),
+                self.mihomo.runtime_ks_rules_port(),
+                self.mihomo.runtime_ks_target_ports(),
+                self.mihomo.runtime_direct_blocked_rules(),
+                self.mihomo.runtime_ks_strict_epoch(),
+                self.mihomo.runtime_system_updater_port(),
+                self.mihomo.runtime_system_updater_route(),
+            );
         }
 
         let save_res = {
@@ -1387,17 +1480,26 @@ impl AntlaneEngine {
         let rules_snapshot = match save_res {
             Ok(snapshot) => snapshot,
             Err(e) => {
-                if activates_binding {
+                if activates_policy {
                     let rb_reloaded = self
                         .mihomo
-                        .set_rule_bindings(prev_bindings, block_ipv6)
+                        .set_rule_policies(prev_bindings, prev_ks_rules, block_ipv6)
                         .await
                         .unwrap_or(false);
                     if pre_reloaded || rb_reloaded {
                         self.sync_mihomo_runtime_to_state().await;
                     } else {
-                        *self.state.mihomo_target_ports.write().unwrap() =
-                            self.mihomo.runtime_target_ports();
+                        apply_mihomo_runtime_snapshot_to_state(
+                            &self.state,
+                            self.mihomo.runtime_proxy(),
+                            self.mihomo.runtime_target_ports(),
+                            self.mihomo.runtime_ks_rules_port(),
+                            self.mihomo.runtime_ks_target_ports(),
+                            self.mihomo.runtime_direct_blocked_rules(),
+                            self.mihomo.runtime_ks_strict_epoch(),
+                            self.mihomo.runtime_system_updater_port(),
+                            self.mihomo.runtime_system_updater_route(),
+                        );
                     }
                 }
                 return Err(e);
@@ -1409,14 +1511,37 @@ impl AntlaneEngine {
         let wfp_res = self.sync_wfp_state().await;
         if pre_reloaded {
             self.sync_mihomo_runtime_to_state().await;
-        } else if !activates_binding {
-            match self.mihomo.set_rule_bindings(next_bindings, block_ipv6).await {
+        } else if !activates_policy {
+            match self
+                .mihomo
+                .set_rule_policies(next_bindings, next_ks_rules, block_ipv6)
+                .await
+            {
                 Ok(true) => self.sync_mihomo_runtime_to_state().await,
                 Ok(false) => {
-                    *self.state.mihomo_target_ports.write().unwrap() =
-                        self.mihomo.runtime_target_ports();
+                    let next_blocked = self.mihomo.runtime_direct_blocked_rules();
+                    let next_blocked_map: HashMap<Uuid, String> = next_blocked
+                        .iter()
+                        .map(|item| (item.rule_id, item.detail.clone()))
+                        .collect();
+                    let blocked_changed =
+                        *self.state.mihomo_direct_blocked_rules.read().unwrap() != next_blocked_map;
+                    apply_mihomo_runtime_snapshot_to_state(
+                        &self.state,
+                        self.mihomo.runtime_proxy(),
+                        self.mihomo.runtime_target_ports(),
+                        self.mihomo.runtime_ks_rules_port(),
+                        self.mihomo.runtime_ks_target_ports(),
+                        next_blocked,
+                        self.mihomo.runtime_ks_strict_epoch(),
+                        self.mihomo.runtime_system_updater_port(),
+                        self.mihomo.runtime_system_updater_route(),
+                    );
+                    if blocked_changed {
+                        let _ = self.sync_wfp_state().await;
+                    }
                 }
-                Err(e) => warn!("Failed updating mihomo rule bindings after rule save: {}", e),
+                Err(e) => warn!("Failed updating mihomo rule policies after rule save: {}", e),
             }
         }
         wfp_res.map_err(|e| anyhow!("规则已保存，但 WFP 内核网络锁应用失败: {e}"))?;
@@ -1437,13 +1562,39 @@ impl AntlaneEngine {
         let wfp_res = self.sync_wfp_state().await;
         match self
             .mihomo
-            .set_rule_bindings(extract_mihomo_rule_bindings(&rules_snapshot), block_ipv6)
+            .set_rule_policies(
+                extract_mihomo_rule_bindings(&rules_snapshot),
+                extract_mihomo_kill_switch_rules(&rules_snapshot),
+                block_ipv6,
+            )
             .await
         {
             Ok(true) => self.sync_mihomo_runtime_to_state().await,
-            Ok(false) => {}
+            Ok(false) => {
+                let next_blocked = self.mihomo.runtime_direct_blocked_rules();
+                let next_blocked_map: HashMap<Uuid, String> = next_blocked
+                    .iter()
+                    .map(|item| (item.rule_id, item.detail.clone()))
+                    .collect();
+                let blocked_changed =
+                    *self.state.mihomo_direct_blocked_rules.read().unwrap() != next_blocked_map;
+                apply_mihomo_runtime_snapshot_to_state(
+                    &self.state,
+                    self.mihomo.runtime_proxy(),
+                    self.mihomo.runtime_target_ports(),
+                    self.mihomo.runtime_ks_rules_port(),
+                    self.mihomo.runtime_ks_target_ports(),
+                    next_blocked,
+                    self.mihomo.runtime_ks_strict_epoch(),
+                    self.mihomo.runtime_system_updater_port(),
+                    self.mihomo.runtime_system_updater_route(),
+                );
+                if blocked_changed {
+                    let _ = self.sync_wfp_state().await;
+                }
+            }
             Err(e) => warn!(
-                "Failed updating mihomo rule bindings after rule deletion: {}",
+                "Failed updating mihomo rule policies after rule deletion: {}",
                 e
             ),
         }
@@ -1734,11 +1885,37 @@ impl AntlaneEngine {
         res
     }
 
+    fn apply_direct_block_preview(&self, preview: &[RuleDirectBlockInfo]) -> bool {
+        if preview.is_empty() {
+            return false;
+        }
+        let mut guard = self.state.mihomo_direct_blocked_rules.write().unwrap();
+        let mut added = false;
+        for item in preview {
+            if !guard.contains_key(&item.rule_id) {
+                added = true;
+            }
+            guard.insert(item.rule_id, item.detail.clone());
+        }
+        drop(guard);
+        if added {
+            self.state
+                .mihomo_ks_strict_epoch
+                .fetch_add(1, Ordering::AcqRel);
+        }
+        added
+    }
+
     pub async fn set_mihomo_mode(&self, mode: MihomoMode) -> Result<()> {
         let prev_cfg = self.mihomo.config();
         let dns_active = prev_cfg.enabled && prev_cfg.dns.scope != DnsProxyScope::Off;
         let system_updater_active = self.state.config.read().unwrap().system_updater.enabled;
         let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
+        let preview = self.mihomo.preview_direct_blocks_for_mode(mode);
+        if self.apply_direct_block_preview(&preview) {
+            self.state.clear_caches();
+            let _ = self.sync_wfp_state().await;
+        }
         let res = self.mihomo.set_mode(mode, block_ipv6).await;
         self.sync_mihomo_runtime_to_state().await;
         if res.is_ok() && prev_cfg.mode != mode && (dns_active || system_updater_active) {
@@ -1758,13 +1935,30 @@ impl AntlaneEngine {
 
     pub async fn select_mihomo_proxy(&self, group: &str, proxy: &str) -> Result<()> {
         let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
-        if self
-            .mihomo
-            .select_proxy(group, proxy, block_ipv6)
-            .await?
+        let preview = self.mihomo.preview_direct_blocks_for_selection(group, proxy);
+        let pre_blocked = self.apply_direct_block_preview(&preview);
+        if pre_blocked {
+            self.state.clear_caches();
+            let _ = self.sync_wfp_state().await;
+        }
+        let outcome: SelectProxyOutcome =
+            match self.mihomo.select_proxy(group, proxy, block_ipv6).await {
+                Ok(outcome) => outcome,
+                Err(e) => {
+                    self.sync_mihomo_runtime_to_state().await;
+                    return Err(e);
+                }
+            };
+        if outcome.reloaded_yaml
+            || outcome.dns_changed
+            || outcome.direct_blocks_changed
+            || outcome.strict_epoch_bumped
+            || pre_blocked
         {
             self.sync_mihomo_runtime_to_state().await;
             self.state.clear_caches();
+        }
+        if outcome.reloaded_yaml || outcome.dns_changed {
             if let Err(e) = flush_windows_dns_cache() {
                 warn!(
                     "Auto DNS cache flush failed after proxy selection changed DNS strategy: {}",
@@ -1986,6 +2180,7 @@ impl AntlaneEngine {
         save_config(&self.config_path, &staged_app_config)?;
 
         let new_bindings = extract_mihomo_rule_bindings(&prepared.app_config.rules);
+        let new_ks_rules = extract_mihomo_kill_switch_rules(&prepared.app_config.rules);
         let profiles_preserved_existing = prepared.profiles.is_none();
         let profiles_imported = prepared
             .profiles
@@ -2003,6 +2198,7 @@ impl AntlaneEngine {
                 profiles_arg,
                 prepared.app_config.proxies.clone(),
                 new_bindings,
+                new_ks_rules,
                 prepared.app_config.system_updater.clone(),
                 prepared.app_config.default_proxy_id,
                 prepared.app_config.block_ipv6_on_proxy,
@@ -2028,6 +2224,19 @@ impl AntlaneEngine {
             }
             return Err(e);
         }
+
+        // Publish restored mihomo runtime snapshot (including strict direct-block status) BEFORE WFP sync
+        apply_mihomo_runtime_snapshot_to_state(
+            &self.state,
+            self.mihomo.runtime_proxy(),
+            self.mihomo.runtime_target_ports(),
+            self.mihomo.runtime_ks_rules_port(),
+            self.mihomo.runtime_ks_target_ports(),
+            self.mihomo.runtime_direct_blocked_rules(),
+            self.mihomo.runtime_ks_strict_epoch(),
+            self.mihomo.runtime_system_updater_port(),
+            self.mihomo.runtime_system_updater_route(),
+        );
 
         let rules_imported = prepared.app_config.rules.len();
         let custom_proxies_imported = prepared.app_config.proxies.len();
@@ -2277,6 +2486,10 @@ fn apply_mihomo_runtime_snapshot_to_state(
     state: &SharedInterceptorState,
     next_proxy: Option<ProxyServerConfig>,
     next_target_ports: HashMap<String, u16>,
+    next_ks_rules_port: Option<u16>,
+    next_ks_target_ports: HashMap<String, u16>,
+    next_direct_blocked_rules: Vec<RuleDirectBlockInfo>,
+    next_ks_strict_epoch: u64,
     next_updater_port: Option<u16>,
     next_updater_route: Option<SystemUpdaterRuntimeRoute>,
 ) -> bool {
@@ -2292,6 +2505,30 @@ fn apply_mihomo_runtime_snapshot_to_state(
         *guard = next_target_ports;
         changed
     };
+    let ks_rules_port_changed = {
+        let mut guard = state.mihomo_ks_rules_port.write().unwrap();
+        let changed = *guard != next_ks_rules_port;
+        *guard = next_ks_rules_port;
+        changed
+    };
+    let ks_target_ports_changed = {
+        let mut guard = state.mihomo_ks_target_ports.write().unwrap();
+        let changed = *guard != next_ks_target_ports;
+        *guard = next_ks_target_ports;
+        changed
+    };
+    let next_direct_blocked_map: HashMap<Uuid, String> = next_direct_blocked_rules
+        .into_iter()
+        .map(|item| (item.rule_id, item.detail))
+        .collect();
+    let direct_blocked_changed = {
+        let mut guard = state.mihomo_direct_blocked_rules.write().unwrap();
+        let changed = *guard != next_direct_blocked_map;
+        *guard = next_direct_blocked_map;
+        changed
+    };
+    let ks_epoch_changed =
+        state.mihomo_ks_strict_epoch.swap(next_ks_strict_epoch, Ordering::AcqRel) != next_ks_strict_epoch;
     let updater_port_changed = {
         let mut guard = state.mihomo_system_updater_port.write().unwrap();
         let changed = *guard != next_updater_port;
@@ -2307,6 +2544,10 @@ fn apply_mihomo_runtime_snapshot_to_state(
 
     let changed = proxy_changed
         || target_ports_changed
+        || ks_rules_port_changed
+        || ks_target_ports_changed
+        || direct_blocked_changed
+        || ks_epoch_changed
         || updater_port_changed
         || updater_route_changed;
     if changed {
@@ -3063,6 +3304,10 @@ mod tests {
             mihomo_pid,
             mihomo_proxy: RwLock::new(None),
             mihomo_target_ports: RwLock::new(HashMap::new()),
+            mihomo_ks_rules_port: RwLock::new(None),
+            mihomo_ks_target_ports: RwLock::new(HashMap::new()),
+            mihomo_direct_blocked_rules: RwLock::new(HashMap::new()),
+            mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
             mihomo_system_updater_route: RwLock::new(None),
             ipv6_log_last: dashmap::DashMap::new(),
@@ -3770,6 +4015,10 @@ mod tests {
             mihomo_pid: Arc::new(AtomicU32::new(0)),
             mihomo_proxy: RwLock::new(None),
             mihomo_target_ports: RwLock::new(HashMap::new()),
+            mihomo_ks_rules_port: RwLock::new(None),
+            mihomo_ks_target_ports: RwLock::new(HashMap::new()),
+            mihomo_direct_blocked_rules: RwLock::new(HashMap::new()),
+            mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
             mihomo_system_updater_route: RwLock::new(None),
             ipv6_log_last: dashmap::DashMap::new(),
@@ -4165,6 +4414,10 @@ mod tests {
             &state,
             proxy.clone(),
             ports.clone(),
+            None,
+            HashMap::new(),
+            Vec::new(),
+            0,
             Some(31020),
             None,
         ));
@@ -4176,6 +4429,10 @@ mod tests {
             &state,
             proxy.clone(),
             ports.clone(),
+            None,
+            HashMap::new(),
+            Vec::new(),
+            0,
             Some(31020),
             None,
         ));
@@ -4186,6 +4443,10 @@ mod tests {
             &state,
             proxy.clone(),
             ports.clone(),
+            None,
+            HashMap::new(),
+            Vec::new(),
+            0,
             Some(31020),
             Some(SystemUpdaterRuntimeRoute::ProfileRules(0x1111)),
         ));
@@ -4197,6 +4458,10 @@ mod tests {
             &state,
             proxy.clone(),
             ports.clone(),
+            None,
+            HashMap::new(),
+            Vec::new(),
+            0,
             Some(31020),
             Some(SystemUpdaterRuntimeRoute::ProfileRules(0x2222)),
         ));
@@ -4208,6 +4473,10 @@ mod tests {
             &state,
             proxy.clone(),
             ports.clone(),
+            None,
+            HashMap::new(),
+            Vec::new(),
+            0,
             Some(31020),
             Some(SystemUpdaterRuntimeRoute::PinnedSubscriptionTarget(0xaaaa)),
         ));
@@ -4217,10 +4486,129 @@ mod tests {
             &state,
             proxy,
             ports,
+            None,
+            HashMap::new(),
+            Vec::new(),
+            0,
             Some(31020),
             Some(SystemUpdaterRuntimeRoute::PinnedSubscriptionTarget(0xbbbb)),
         ));
         let p5 = *rx.borrow();
         assert_ne!(p5, p4);
+    }
+
+    #[tokio::test]
+    async fn save_rule_rejects_direct_target_on_kill_switch_proxy_rule() {
+        let dir = std::env::temp_dir().join(format!("antlane-ks-save-rule-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let cfg = AppConfig::default();
+        save_config(&cfg_path, &cfg).unwrap();
+
+        let process_tree = Arc::new(ProcessTreeTracker::new());
+        let events = Arc::new(RingEventSink::new(10));
+        let mihomo_pid = Arc::new(AtomicU32::new(0));
+        let mihomo = MihomoManager::new(&cfg_path, Arc::clone(&mihomo_pid));
+        let (policy_tx, _) = tokio::sync::watch::channel(0u64);
+        let state = Arc::new(SharedInterceptorState {
+            config: RwLock::new(cfg),
+            health: RwLock::new(HashMap::new()),
+            process_tree,
+            service_resolver: Arc::new(ServicePidResolver::new()),
+            nat_table: Arc::new(NatTable::new()),
+            socket_pids: dashmap::DashMap::new(),
+            tcp_bypass: dashmap::DashMap::new(),
+            udp_policies: dashmap::DashMap::new(),
+            udp_relays: dashmap::DashMap::new(),
+            policy_tx,
+            counters: InterceptorCounters::default(),
+            event_sink: events.clone(),
+            next_event_id: AtomicU64::new(0),
+            next_flow_id: AtomicU64::new(0),
+            self_pid: std::process::id(),
+            mihomo_pid,
+            mihomo_proxy: RwLock::new(None),
+            mihomo_target_ports: RwLock::new(HashMap::new()),
+            mihomo_ks_rules_port: RwLock::new(None),
+            mihomo_ks_target_ports: RwLock::new(HashMap::new()),
+            mihomo_direct_blocked_rules: RwLock::new(HashMap::new()),
+            mihomo_ks_strict_epoch: AtomicU64::new(0),
+            mihomo_system_updater_port: RwLock::new(None),
+            mihomo_system_updater_route: RwLock::new(None),
+            ipv6_log_last: dashmap::DashMap::new(),
+            dns_state: RwLock::new(RuntimeDnsState::default()),
+            dns_inflight: dashmap::DashMap::new(),
+            next_dns_tx_id: AtomicU16::new(1),
+            dns_log_last: dashmap::DashMap::new(),
+            dns_forward_tx: RwLock::new(None),
+        });
+        let engine = AntlaneEngine {
+            config_path: cfg_path,
+            state,
+            mihomo,
+            events,
+            windivert_loaded: false,
+            windivert_error: None,
+            config_error: RwLock::new(None),
+            interceptor: AsyncMutex::new(None),
+            wfp: AsyncMutex::new(None),
+            wfp_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            persistent_rules: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            wfp_error: RwLock::new(None),
+            wfp_filters: RwLock::new(Vec::new()),
+            github_bridges: AsyncMutex::new(HashMap::new()),
+            rule_mutation_lock: AsyncMutex::new(()),
+            started_at_ms: 0,
+            bg_tasks: Mutex::new(Vec::new()),
+        };
+
+        for direct_target in ["DIRECT", " direct ", "PASS", "COMPATIBLE"] {
+            let ks_rule = AppRule {
+                id: Uuid::new_v4(),
+                name: "BadKS".into(),
+                enabled: true,
+                match_mode: MatchMode::ProcessName,
+                pattern: "curl.exe".into(),
+                include_children: true,
+                kill_switch: true,
+                action: RuleAction::Proxy {
+                    proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                },
+                mihomo_target: Some(direct_target.into()),
+            };
+            let err = engine
+                .save_rule(ks_rule)
+                .await
+                .expect_err("KS rule must reject direct-like outbound target");
+            assert!(err.to_string().contains("DIRECT"));
+        }
+        assert!(engine.state.config.read().unwrap().rules.is_empty());
+
+        // Non-KS rule is still allowed to target DIRECT if explicitly desired (only un-elevated WFP sync may fail without Admin)
+        let non_ks_rule = AppRule {
+            id: Uuid::new_v4(),
+            name: "NonKS".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "curl.exe".into(),
+            include_children: true,
+            kill_switch: false,
+            action: RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+            mihomo_target: Some("DIRECT".into()),
+        };
+        match engine.save_rule(non_ks_rule).await {
+            Ok(()) => {}
+            Err(e) => assert!(
+                e.to_string().contains("WFP"),
+                "unexpected error saving non-KS rule: {e}"
+            ),
+        }
+        let saved_rules = engine.state.config.read().unwrap().rules.clone();
+        assert_eq!(saved_rules.len(), 1);
+        assert_eq!(saved_rules[0].mihomo_target.as_deref(), Some("DIRECT"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

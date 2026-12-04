@@ -9,12 +9,13 @@ use crate::mihomo_profiles::{
 };
 use antlane_common::{
     custom_proxy_mihomo_name, default_dns_default_nameservers, default_dns_fake_ip_filter,
-    default_dns_fallback, default_dns_nameservers, DnsEnhancedMode, DnsProxyScope, GeoAssetInfo,
-    MihomoConfig, MihomoDnsConfig, MihomoLogLevel, MihomoMode, MihomoProfile,
-    MihomoProxiesSnapshot, MihomoProxyGroup, MihomoProxyNode, MihomoRuleItem, MihomoStatus,
-    MihomoTelemetry, ProfileSourceType, ProxyHealthStatus, ProxyProtocol, ProxyServerConfig,
-    SystemUpdaterProxyConfig, BUILTIN_MIHOMO_PROXY_ID, CUSTOM_PROXY_MIHOMO_PREFIX,
-    SYSTEM_UPDATER_LISTENER_NAME,
+    default_dns_fallback, default_dns_nameservers, DirectBlockReason, DnsEnhancedMode,
+    DnsProxyScope, GeoAssetInfo, MihomoConfig, MihomoDnsConfig, MihomoLogLevel, MihomoMode,
+    MihomoProfile, MihomoProxiesSnapshot, MihomoProxyGroup, MihomoProxyNode, MihomoRuleItem,
+    MihomoStatus, MihomoTelemetry, ProfileSourceType, ProxyHealthStatus, ProxyProtocol,
+    ProxyServerConfig, RuleDirectBlockInfo, SystemUpdaterProxyConfig, BUILTIN_MIHOMO_PROXY_ID,
+    CUSTOM_PROXY_MIHOMO_PREFIX, KS_AUTO_GROUP_PREFIX, KS_RULES_LISTENER_NAME, KS_SUBRULE_NAME,
+    KS_SUBRULE_PREFIX, SYSTEM_UPDATER_LISTENER_NAME,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use serde_yaml::{Mapping, Value};
@@ -24,7 +25,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
@@ -396,13 +397,29 @@ fn allocate_loopback_tcp_udp_port(used: &HashSet<u16>) -> Result<u16> {
     bail!("无法在 127.0.0.1 上分配可用的 TCP/UDP 空闲端口")
 }
 
-pub fn mihomo_target_listener_name(target: &str) -> String {
-    let digest = Sha256::digest(target.as_bytes());
+fn short_sha256_hex16(input: &str) -> String {
+    let digest = Sha256::digest(input.as_bytes());
     let mut hex16 = String::with_capacity(16);
     for b in &digest[..8] {
         let _ = write!(hex16, "{b:02x}");
     }
-    format!("antlane-t-{hex16}")
+    hex16
+}
+
+pub fn mihomo_target_listener_name(target: &str) -> String {
+    format!("antlane-t-{}", short_sha256_hex16(target))
+}
+
+pub fn mihomo_ks_target_listener_name(target: &str) -> String {
+    format!("antlane-ks-t-{}", short_sha256_hex16(target))
+}
+
+pub fn mihomo_ks_auto_group_name(name: &str) -> String {
+    format!("{KS_AUTO_GROUP_PREFIX}{}", short_sha256_hex16(name))
+}
+
+pub fn mihomo_ks_subrule_name(name: &str) -> String {
+    format!("{KS_SUBRULE_PREFIX}{}", short_sha256_hex16(name))
 }
 
 fn mode_as_str(mode: MihomoMode) -> &'static str {
@@ -436,14 +453,19 @@ fn is_safe_rule_target(name: &str) -> bool {
 }
 
 pub fn is_valid_rule_target_input(name: &str) -> bool {
-    let trimmed = name.trim();
-    is_safe_rule_target(trimmed) && trimmed.chars().count() <= 512
+    !name.trim().is_empty() && is_safe_rule_target(name) && name.chars().count() <= 512
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuleTargetBinding {
     pub rule_id: Uuid,
     pub target: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KillSwitchRulePolicy {
+    pub rule_id: Uuid,
+    pub target: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -458,11 +480,142 @@ pub struct BuiltRuntimeYaml {
     pub yaml: String,
     pub stale_rule_ids: Vec<Uuid>,
     pub target_ports: HashMap<String, u16>,
+    pub ks_rules_port: Option<u16>,
+    pub ks_target_ports: HashMap<String, u16>,
+    pub direct_blocked_rules: Vec<RuleDirectBlockInfo>,
+    pub strict_yaml_signature: u64,
+    pub strict_subrules_snapshot: Vec<(String, Vec<String>)>,
+    pub ks_target_effective_outbounds: HashMap<String, String>,
+    pub ks_rules_effective_outbound: Option<String>,
+    pub strict_generated_group_members: HashMap<String, HashSet<String>>,
     pub system_updater_port: Option<u16>,
     pub(crate) system_updater_routing: SystemUpdaterRoutingMode,
     pub system_updater_target_stale: bool,
     pub(crate) dns_strategy: Option<DnsOutboundStrategy>,
     pub(crate) has_auto_selector_groups: bool,
+    pub(crate) has_proxy_providers: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct StrictLiveEvaluation {
+    direct_blocked_rules: Vec<RuleDirectBlockInfo>,
+    strict_yaml_signature: u64,
+    strict_subrules_snapshot: Vec<(String, Vec<String>)>,
+    ks_target_effective_outbounds: HashMap<String, String>,
+    ks_rules_effective_outbound: Option<String>,
+    strict_generated_group_members: HashMap<String, HashSet<String>>,
+}
+
+fn strict_rule_line_target(line: &str) -> Option<&str> {
+    let parts = split_rule_top_level_commas(line);
+    if parts.len() < 2 {
+        return None;
+    }
+    if parts[0].eq_ignore_ascii_case("SUB-RULE") {
+        return parts.last().copied().map(str::trim);
+    }
+    let mut end = parts.len();
+    while end >= 4
+        && (parts[end - 1].eq_ignore_ascii_case("no-resolve")
+            || parts[end - 1].eq_ignore_ascii_case("src"))
+    {
+        end -= 1;
+    }
+    Some(parts[end - 1].trim())
+}
+
+fn strict_outbound_loosened(prev_out: &str, next_out: &str) -> bool {
+    let prev_t = prev_out.trim();
+    let next_t = next_out.trim();
+    if is_reject_outbound(prev_t) && !is_reject_outbound(next_t) {
+        return true;
+    }
+    if prev_t.starts_with(KS_AUTO_GROUP_PREFIX)
+        && !is_reject_outbound(next_t)
+        && !next_t.starts_with(KS_AUTO_GROUP_PREFIX)
+    {
+        return true;
+    }
+    false
+}
+
+fn strict_transition_loosens_protection(
+    prev: &StrictLiveEvaluation,
+    next: &StrictLiveEvaluation,
+) -> bool {
+    let next_blocked_ids: HashSet<Uuid> =
+        next.direct_blocked_rules.iter().map(|b| b.rule_id).collect();
+    if prev
+        .direct_blocked_rules
+        .iter()
+        .any(|b| !next_blocked_ids.contains(&b.rule_id))
+    {
+        return true;
+    }
+
+    if prev.strict_subrules_snapshot.is_empty() && !next.strict_subrules_snapshot.is_empty() {
+        return true;
+    }
+    let next_subrules: HashMap<&str, &[String]> = next
+        .strict_subrules_snapshot
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_slice()))
+        .collect();
+    for (sub_name, prev_lines) in &prev.strict_subrules_snapshot {
+        let Some(next_lines) = next_subrules.get(sub_name.as_str()) else {
+            continue;
+        };
+        if prev_lines.len() != next_lines.len() {
+            return true;
+        }
+        for (p_line, n_line) in prev_lines.iter().zip(next_lines.iter()) {
+            if let (Some(p_t), Some(n_t)) =
+                (strict_rule_line_target(p_line), strict_rule_line_target(n_line))
+            {
+                if strict_outbound_loosened(p_t, n_t) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    for (target, prev_out) in &prev.ks_target_effective_outbounds {
+        if let Some(next_out) = next.ks_target_effective_outbounds.get(target) {
+            if strict_outbound_loosened(prev_out, next_out) {
+                return true;
+            }
+        }
+    }
+
+    if let (Some(prev_out), Some(next_out)) = (
+        prev.ks_rules_effective_outbound.as_deref(),
+        next.ks_rules_effective_outbound.as_deref(),
+    ) {
+        if strict_outbound_loosened(prev_out, next_out) {
+            return true;
+        }
+    }
+
+    for (clone_name, next_members) in &next.strict_generated_group_members {
+        let Some(prev_members) = prev.strict_generated_group_members.get(clone_name) else {
+            continue;
+        };
+        for member in next_members {
+            if is_reject_outbound(member) || prev_members.contains(member) {
+                continue;
+            }
+            if member.starts_with(KS_AUTO_GROUP_PREFIX)
+                && prev_members
+                    .iter()
+                    .any(|prev_m| mihomo_ks_auto_group_name(prev_m) == *member)
+            {
+                continue;
+            }
+            return true;
+        }
+    }
+
+    false
 }
 
 pub fn extract_yaml_bindable_nodes(yaml: &str) -> Vec<String> {
@@ -478,17 +631,17 @@ pub fn extract_yaml_bindable_nodes(yaml: &str) -> Vec<String> {
         if let Some(name) = item
             .as_mapping()
             .and_then(|m| mapping_get_ci(m, "name"))
-            .and_then(|v| v.as_str())
+            .and_then(yaml_mihomo_string)
         {
             if !name.trim().is_empty()
                 && !name
                     .trim()
                     .to_ascii_lowercase()
                     .starts_with(CUSTOM_PROXY_MIHOMO_PREFIX)
-                && is_safe_rule_target(name)
-                && seen.insert(name.to_string())
+                && is_safe_rule_target(&name)
+                && seen.insert(name.clone())
             {
-                out.push(name.to_string());
+                out.push(name);
             }
         }
     }
@@ -496,30 +649,13 @@ pub fn extract_yaml_bindable_nodes(yaml: &str) -> Vec<String> {
 }
 
 fn is_available_rule_target(root: &Mapping, target: &str) -> bool {
-    if matches!(target, "DIRECT" | "REJECT" | "GLOBAL" | "PASS" | "COMPATIBLE") {
+    if matches!(
+        target,
+        "DIRECT" | "REJECT" | "REJECT-DROP" | "GLOBAL" | "PASS" | "COMPATIBLE"
+    ) {
         return true;
     }
-    if let Some(Value::Sequence(groups)) = mapping_get_ci(root, "proxy-groups") {
-        if groups.iter().any(|item| {
-            item.as_mapping()
-                .and_then(|m| mapping_get_ci(m, "name"))
-                .and_then(|v| v.as_str())
-                == Some(target)
-        }) {
-            return true;
-        }
-    }
-    if let Some(Value::Sequence(proxies)) = mapping_get_ci(root, "proxies") {
-        if proxies.iter().any(|item| {
-            item.as_mapping()
-                .and_then(|m| mapping_get_ci(m, "name"))
-                .and_then(|v| v.as_str())
-                == Some(target)
-        }) {
-            return true;
-        }
-    }
-    false
+    is_named_static_group(root, target) || is_named_static_proxy(root, target)
 }
 
 fn is_safe_relative_provider_path(raw: &str) -> bool {
@@ -1002,12 +1138,86 @@ fn build_runtime_yaml_with_selections_and_updater(
         has_geosite_db,
         has_geoip_db,
         rule_bindings,
+        &[],
         custom_proxies,
         live_selections,
         system_updater,
         default_proxy_id,
         &HashMap::new(),
         None,
+        None,
+        &HashMap::new(),
+        &mut used_ports,
+        |used| {
+            let mut candidate = 31000u16;
+            while candidate == 0 || used.contains(&candidate) {
+                candidate = candidate.wrapping_add(1);
+            }
+            Ok(candidate)
+        },
+    )
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn build_runtime_yaml_with_kill_switch(
+    profile_yaml: Option<&str>,
+    cfg: &MihomoConfig,
+    block_ipv6_on_proxy: bool,
+    internal_socks_port: u16,
+    internal_socks_pass: &str,
+    controller_port: u16,
+    controller_secret: &str,
+    internal_dns_port: Option<u16>,
+    rule_bindings: &[RuleTargetBinding],
+    kill_switch_rules: &[KillSwitchRulePolicy],
+    custom_proxies: &[ProxyServerConfig],
+    live_selections: &LiveProxySelections,
+    existing_ks_rules_port: Option<u16>,
+    existing_ks_target_ports: &HashMap<String, u16>,
+) -> Result<BuiltRuntimeYaml> {
+    let mut used_ports: HashSet<u16> = HashSet::from([internal_socks_port, controller_port]);
+    if let Some(dp) = internal_dns_port {
+        used_ports.insert(dp);
+    }
+    if cfg.mixed_port_enabled && cfg.mixed_port > 0 {
+        used_ports.insert(cfg.mixed_port);
+    }
+    for p in custom_proxies {
+        if p.port > 0 && is_loopback_host_str(&p.host) {
+            used_ports.insert(p.port);
+        }
+    }
+    let mut root = parse_and_harden_profile_mapping(
+        profile_yaml,
+        cfg,
+        block_ipv6_on_proxy,
+        controller_port,
+        controller_secret,
+        internal_dns_port,
+    )?;
+    build_runtime_yaml_inner(
+        &mut root,
+        profile_yaml.is_some(),
+        cfg,
+        block_ipv6_on_proxy,
+        internal_socks_port,
+        internal_socks_pass,
+        controller_port,
+        controller_secret,
+        internal_dns_port,
+        false,
+        false,
+        rule_bindings,
+        kill_switch_rules,
+        custom_proxies,
+        live_selections,
+        &SystemUpdaterProxyConfig::default(),
+        None,
+        &HashMap::new(),
+        None,
+        existing_ks_rules_port,
+        existing_ks_target_ports,
         &mut used_ports,
         |used| {
             let mut candidate = 31000u16;
@@ -1109,12 +1319,15 @@ fn build_runtime_yaml_with_os_ports_and_updater(
         has_geosite_db,
         has_geoip_db,
         rule_bindings,
+        &[],
         custom_proxies,
         live_selections,
         system_updater,
         default_proxy_id,
         existing_target_ports,
         None,
+        None,
+        &HashMap::new(),
         &mut used_ports,
         allocate_loopback_tcp_udp_port,
     )
@@ -1354,6 +1567,9 @@ fn ensure_dns_outbound_tag(raw: &str, tag: &str) -> String {
 struct LiveProxySelections {
     selected: HashMap<String, String>,
     members: HashMap<String, HashSet<String>>,
+    node_types: HashMap<String, String>,
+    provider_node_types: HashMap<String, HashMap<String, Option<String>>>,
+    provider_enrichment_incomplete: bool,
 }
 
 impl LiveProxySelections {
@@ -1362,28 +1578,125 @@ impl LiveProxySelections {
         Self {
             selected,
             members: HashMap::new(),
+            node_types: HashMap::new(),
+            provider_node_types: HashMap::new(),
+            provider_enrichment_incomplete: false,
         }
+    }
+
+    #[cfg(test)]
+    fn with_node_types(mut self, node_types: HashMap<String, String>) -> Self {
+        self.node_types = node_types;
+        self
+    }
+
+    #[cfg(test)]
+    fn with_provider_node_types(
+        mut self,
+        provider_node_types: HashMap<String, HashMap<String, Option<String>>>,
+    ) -> Self {
+        self.provider_node_types = provider_node_types;
+        self
     }
 }
 
 fn is_builtin_non_proxy(name: &str) -> bool {
-    let upper = name.trim().to_ascii_uppercase();
     matches!(
-        upper.as_str(),
+        name,
         "DIRECT" | "REJECT" | "REJECT-DROP" | "PASS" | "COMPATIBLE"
     )
 }
 
-fn is_named_static_proxy(root: &Mapping, name: &str) -> bool {
+fn format_go_float_e(f: f64) -> String {
+    if f.is_nan() {
+        return "NaN".to_string();
+    }
+    if f.is_infinite() {
+        return if f.is_sign_negative() {
+            "-Inf".to_string()
+        } else {
+            "+Inf".to_string()
+        };
+    }
+    let s = format!("{f:E}");
+    if let Some((mantissa, exp_str)) = s.split_once('E') {
+        if let Ok(exp) = exp_str.parse::<i32>() {
+            let sign = if exp < 0 { '-' } else { '+' };
+            return format!("{mantissa}E{sign}{:02}", exp.abs());
+        }
+    }
+    s
+}
+
+fn yaml_mihomo_string(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Some(i.to_string())
+            } else if let Some(u) = n.as_u64() {
+                Some(u.to_string())
+            } else {
+                Some(
+                    n.as_f64()
+                        .map(format_go_float_e)
+                        .unwrap_or_else(|| n.to_string()),
+                )
+            }
+        }
+        Value::Bool(b) => Some(if *b {
+            "true".to_string()
+        } else {
+            "false".to_string()
+        }),
+        _ => None,
+    }
+}
+
+fn yaml_mihomo_bool(v: &Value) -> Option<bool> {
+    match v {
+        Value::Bool(b) => Some(*b),
+        Value::Number(n) => Some(
+            n.as_i64().is_some_and(|i| i != 0)
+                || n.as_u64().is_some_and(|u| u != 0)
+                || n.as_f64().is_some_and(|f| f != 0.0),
+        ),
+        Value::String(s) => match s.trim() {
+            "1" | "t" | "T" | "true" | "TRUE" | "True" => Some(true),
+            "0" | "f" | "F" | "false" | "FALSE" | "False" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn find_static_proxy_mapping<'a>(root: &'a Mapping, name: &str) -> Option<&'a Mapping> {
     let Some(Value::Sequence(proxies)) = mapping_get_ci(root, "proxies") else {
-        return false;
+        return None;
     };
-    proxies.iter().any(|item| {
-        item.as_mapping()
-            .and_then(|m| mapping_get_ci(m, "name"))
-            .and_then(|v| v.as_str())
-            == Some(name)
+    proxies.iter().find_map(|item| {
+        let map = item.as_mapping()?;
+        let item_name = mapping_get_ci(map, "name").and_then(yaml_mihomo_string)?;
+        (item_name == name).then_some(map)
     })
+}
+
+fn is_named_static_proxy(root: &Mapping, name: &str) -> bool {
+    find_static_proxy_mapping(root, name).is_some()
+}
+
+fn is_direct_static_proxy_type(proxy_type: &str) -> bool {
+    matches!(
+        proxy_type.trim().to_ascii_lowercase().as_str(),
+        "direct" | "pass" | "compatible" | "rematch"
+    )
+}
+
+fn is_direct_like_static_proxy(root: &Mapping, name: &str) -> bool {
+    find_static_proxy_mapping(root, name)
+        .and_then(|m| mapping_get_ci(m, "type"))
+        .and_then(|v| v.as_str())
+        .is_some_and(is_direct_static_proxy_type)
 }
 
 fn is_named_static_group(root: &Mapping, name: &str) -> bool {
@@ -1393,7 +1706,8 @@ fn is_named_static_group(root: &Mapping, name: &str) -> bool {
     groups.iter().any(|item| {
         item.as_mapping()
             .and_then(|m| mapping_get_ci(m, "name"))
-            .and_then(|v| v.as_str())
+            .and_then(yaml_mihomo_string)
+            .as_deref()
             == Some(name)
     })
 }
@@ -1435,23 +1749,22 @@ fn is_effective_proxy_outbound_inner(
     live: &LiveProxySelections,
     visited: &mut HashSet<String>,
 ) -> bool {
-    let trimmed = name.trim();
-    if trimmed.is_empty() || is_builtin_non_proxy(trimmed) {
+    if name.trim().is_empty() || is_builtin_non_proxy(name) {
         return false;
     }
-    if !visited.insert(trimmed.to_ascii_lowercase()) {
+    if !visited.insert(name.to_string()) {
         return false;
     }
 
-    if is_named_static_proxy(root, trimmed) {
+    if is_named_static_proxy(root, name) {
         return true;
     }
 
     if let Some(Value::Sequence(groups)) = mapping_get_ci(root, "proxy-groups") {
         if let Some(group_map) = groups.iter().find_map(|item| {
             let m = item.as_mapping()?;
-            let gname = mapping_get_ci(m, "name").and_then(|v| v.as_str())?;
-            (gname == trimmed).then_some(m)
+            let gname = mapping_get_ci(m, "name").and_then(yaml_mihomo_string)?;
+            (gname == name).then_some(m)
         }) {
             let uses_live_selection = mapping_get_ci(group_map, "type")
                 .and_then(|v| v.as_str())
@@ -1461,15 +1774,15 @@ fn is_effective_proxy_outbound_inner(
                 .and_then(|v| v.as_sequence())
                 .is_some_and(|uses| !uses.is_empty());
             let include_all = mapping_get_ci(group_map, "include-all")
-                .and_then(|v| v.as_bool())
+                .and_then(yaml_mihomo_bool)
                 .unwrap_or(false);
             let include_all_proxies = include_all
                 || mapping_get_ci(group_map, "include-all-proxies")
-                    .and_then(|v| v.as_bool())
+                    .and_then(yaml_mihomo_bool)
                     .unwrap_or(false);
             let include_all_providers = include_all
                 || mapping_get_ci(group_map, "include-all-providers")
-                    .and_then(|v| v.as_bool())
+                    .and_then(yaml_mihomo_bool)
                     .unwrap_or(false);
             let has_dynamic_proxies = include_all_proxies
                 && mapping_get_ci(root, "proxies")
@@ -1484,17 +1797,17 @@ fn is_effective_proxy_outbound_inner(
             if uses_live_selection {
                 if let Some(selected) = live
                     .selected
-                    .get(trimmed)
-                    .map(|s| s.trim())
+                    .get(name)
+                    .map(String::as_str)
                     .filter(|s| !s.is_empty())
                 {
                     let in_live_members = live
                         .members
-                        .get(trimmed)
+                        .get(name)
                         .is_some_and(|set| set.contains(selected));
                     let in_static_members = members.is_some_and(|seq| {
                         seq.iter()
-                            .any(|v| v.as_str().map(str::trim) == Some(selected))
+                            .any(|v| yaml_mihomo_string(v).as_deref() == Some(selected))
                     });
                     let in_included_proxies =
                         include_all_proxies && is_named_static_proxy(root, selected);
@@ -1520,8 +1833,8 @@ fn is_effective_proxy_outbound_inner(
             }
 
             if let Some(seq) = members {
-                if let Some(first_member) = seq.iter().find_map(|v| v.as_str()) {
-                    return is_effective_proxy_outbound_inner(root, first_member, live, visited);
+                if let Some(first_member) = seq.iter().find_map(yaml_mihomo_string) {
+                    return is_effective_proxy_outbound_inner(root, &first_member, live, visited);
                 }
             }
             if has_dynamic_proxies || has_dynamic_providers {
@@ -1564,8 +1877,8 @@ fn determine_dns_outbound_strategy(
         if let Some(selected) = live
             .selected
             .get("GLOBAL")
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
+            .map(String::as_str)
+            .filter(|s| !s.trim().is_empty())
         {
             if is_builtin_non_proxy(selected) {
                 return DnsOutboundStrategy::DirectOnly;
@@ -1600,8 +1913,8 @@ fn determine_dns_outbound_strategy(
 
     // Priority B: First per-app rule binding pointing to an effective proxy outbound.
     for binding in rule_bindings {
-        let target = binding.target.trim();
-        if is_effective_proxy_outbound(root, target, live) {
+        let target = binding.target.as_str();
+        if !target.trim().is_empty() && is_effective_proxy_outbound(root, target, live) {
             return DnsOutboundStrategy::PinnedProxy(target.to_string());
         }
     }
@@ -1834,6 +2147,37 @@ fn parse_and_harden_profile_mapping(
     sanitize_providers_section(&mut root, "proxy-providers")?;
     sanitize_providers_section(&mut root, "rule-providers")?;
 
+    // Strip any untrusted reserved Antlane Kill Switch groups / sub-rules from imported YAML
+    if let Some(groups_key) = mapping_find_key_ci(&root, "proxy-groups") {
+        if let Some(Value::Sequence(seq)) = root.get_mut(&groups_key) {
+            seq.retain(|item| {
+                let is_reserved = item
+                    .as_mapping()
+                    .and_then(|m| mapping_get_ci(m, "name"))
+                    .and_then(|v| v.as_str())
+                    .map(|n| {
+                        n.trim()
+                            .to_ascii_lowercase()
+                            .starts_with(KS_AUTO_GROUP_PREFIX)
+                    })
+                    .unwrap_or(false);
+                !is_reserved
+            });
+        }
+    }
+    if let Some(subrules_key) = mapping_find_key_ci(&root, "sub-rules") {
+        if let Some(Value::Mapping(sr_map)) = root.get_mut(&subrules_key) {
+            sr_map.retain(|k, _| {
+                !k.as_str()
+                    .map(|s| {
+                        let lower = s.trim().to_ascii_lowercase();
+                        lower == KS_SUBRULE_NAME || lower.starts_with(KS_SUBRULE_PREFIX)
+                    })
+                    .unwrap_or(false)
+            });
+        }
+    }
+
     let mut profile_map = Mapping::new();
     profile_map.insert(Value::String("store-selected".into()), Value::Bool(true));
     profile_map.insert(Value::String("store-fake-ip".into()), Value::Bool(false));
@@ -1962,6 +2306,1167 @@ fn resolve_system_updater_routing_mode(
     (SystemUpdaterRoutingMode::Disabled, false)
 }
 
+pub(crate) fn is_direct_like_outbound(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_uppercase().as_str(),
+        "DIRECT" | "PASS" | "COMPATIBLE"
+    )
+}
+
+fn is_reject_outbound(name: &str) -> bool {
+    matches!(name, "REJECT" | "REJECT-DROP")
+}
+
+fn is_auto_group_type(group_type: &str) -> bool {
+    matches!(
+        group_type.trim().to_ascii_lowercase().as_str(),
+        "url-test" | "fallback" | "load-balance"
+    )
+}
+
+fn is_inbound_rule_type(rule_type: &str) -> bool {
+    matches!(
+        rule_type.trim().to_ascii_uppercase().as_str(),
+        "IN-NAME" | "IN-USER" | "IN-PORT" | "IN-TYPE"
+    )
+}
+
+fn split_rule_top_level_commas(rule: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (idx, ch) in rule.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                parts.push(rule[start..idx].trim());
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(rule[start..].trim());
+    parts
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StrictTargetOutcome {
+    Safe(String),
+    SanitizedAutoGroup(String),
+    DirectBlocked(DirectBlockReason),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SanitizedGroupOutcome {
+    CleanOriginal,
+    Cloned(String),
+    EmptyAllDirect,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SanitizedSubRuleEntry {
+    clone_name: String,
+    any_proxy_reachable: bool,
+}
+
+#[derive(Debug, Default)]
+struct SanitizationRegistry {
+    auto_groups: HashMap<String, SanitizedGroupOutcome>,
+    provider_pin_groups: HashMap<String, String>,
+    in_progress_groups: HashSet<String>,
+    generated_groups: Vec<Mapping>,
+    sub_rules: HashMap<String, SanitizedSubRuleEntry>,
+    in_progress_subrules: HashSet<String>,
+    generated_subrules: Vec<(String, Vec<Value>)>,
+}
+
+fn find_group_mapping<'a>(root: &'a Mapping, name: &str) -> Option<&'a Mapping> {
+    mapping_get_ci(root, "proxy-groups")
+        .and_then(|v| v.as_sequence())
+        .and_then(|groups| {
+            groups.iter().find_map(|item| {
+                let m = item.as_mapping()?;
+                let gname = mapping_get_ci(m, "name").and_then(yaml_mihomo_string)?;
+                (gname == name).then_some(m)
+            })
+        })
+}
+
+fn group_has_dynamic_sources(root: &Mapping, group_map: &Mapping) -> (bool, bool, bool) {
+    let has_use_providers = mapping_get_ci(group_map, "use")
+        .and_then(|v| v.as_sequence())
+        .is_some_and(|uses| !uses.is_empty());
+    let include_all = mapping_get_ci(group_map, "include-all")
+        .and_then(yaml_mihomo_bool)
+        .unwrap_or(false);
+    let include_all_proxies = include_all
+        || mapping_get_ci(group_map, "include-all-proxies")
+            .and_then(yaml_mihomo_bool)
+            .unwrap_or(false);
+    let include_all_providers = include_all
+        || mapping_get_ci(group_map, "include-all-providers")
+            .and_then(yaml_mihomo_bool)
+            .unwrap_or(false);
+    let has_dynamic_proxies = include_all_proxies
+        && mapping_get_ci(root, "proxies")
+            .and_then(|v| v.as_sequence())
+            .is_some_and(|seq| !seq.is_empty());
+    let has_dynamic_providers = has_use_providers
+        || (include_all_providers
+            && mapping_get_ci(root, "proxy-providers")
+                .and_then(|v| v.as_mapping())
+                .is_some_and(|map| !map.is_empty()));
+    (include_all_proxies, has_dynamic_proxies, has_dynamic_providers)
+}
+
+fn group_has_non_empty_filters(group_map: &Mapping) -> bool {
+    ["filter", "exclude-filter", "exclude-type"].iter().any(|key| {
+        mapping_get_ci(group_map, key)
+            .and_then(yaml_mihomo_string)
+            .is_some_and(|s| !s.is_empty())
+    })
+}
+
+fn all_root_provider_names(root: &Mapping) -> Vec<String> {
+    let Some(providers) = mapping_get_ci(root, "proxy-providers").and_then(|v| v.as_mapping())
+    else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    let mut seen = HashSet::new();
+    for key in providers.keys() {
+        if let Some(name) = yaml_mihomo_string(key)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            if seen.insert(name.clone()) {
+                names.push(name);
+            }
+        }
+    }
+    names
+}
+
+fn group_provider_names(root: &Mapping, group_map: &Mapping) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(uses) = mapping_get_ci(group_map, "use").and_then(|v| v.as_sequence()) {
+        for item in uses {
+            if let Some(name) = yaml_mihomo_string(item)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                if seen.insert(name.clone()) {
+                    names.push(name);
+                }
+            }
+        }
+    }
+    let include_all = mapping_get_ci(group_map, "include-all")
+        .and_then(yaml_mihomo_bool)
+        .unwrap_or(false)
+        || mapping_get_ci(group_map, "include-all-providers")
+            .and_then(yaml_mihomo_bool)
+            .unwrap_or(false);
+    if include_all {
+        for name in all_root_provider_names(root) {
+            if seen.insert(name.clone()) {
+                names.push(name);
+            }
+        }
+    }
+    names
+}
+
+fn group_needs_strict_dynamic_hardening(group_map: &Mapping) -> bool {
+    let has_reject_empty_fallback = mapping_get_ci(group_map, "empty-fallback")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| matches!(s, "REJECT" | "REJECT-DROP"));
+    let existing_excluded: HashSet<String> = mapping_get_ci(group_map, "exclude-type")
+        .and_then(yaml_mihomo_string)
+        .map(|s| s.split('|').map(|tok| tok.to_ascii_lowercase()).collect())
+        .unwrap_or_default();
+    let has_all_excluded = ["direct", "pass", "compatible", "rematch"]
+        .iter()
+        .all(|req| existing_excluded.contains(*req));
+    !(has_reject_empty_fallback && has_all_excluded)
+}
+
+fn apply_strict_dynamic_hardening(cloned: &mut Mapping) {
+    if let Some(key) = mapping_find_key_ci(cloned, "empty-fallback") {
+        cloned.remove(&key);
+    }
+    cloned.insert(
+        Value::String("empty-fallback".into()),
+        Value::String("REJECT".into()),
+    );
+
+    let mut tokens: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    if let Some(existing) = mapping_get_ci(cloned, "exclude-type").and_then(yaml_mihomo_string) {
+        for raw in existing.split('|') {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            if seen.insert(lower.clone()) {
+                tokens.push(lower);
+            }
+        }
+    }
+    for req in ["direct", "pass", "compatible", "rematch"] {
+        if seen.insert(req.to_string()) {
+            tokens.push(req.to_string());
+        }
+    }
+    if let Some(key) = mapping_find_key_ci(cloned, "exclude-type") {
+        cloned.remove(&key);
+    }
+    cloned.insert(
+        Value::String("exclude-type".into()),
+        Value::String(tokens.join("|")),
+    );
+}
+
+fn escape_re2_literal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if ch == '`' {
+            // mihomo splits `filter` on backticks (`) before compiling RE2 regexes
+            out.push_str("\\x60");
+            continue;
+        }
+        if matches!(
+            ch,
+            '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$'
+        ) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn ensure_sanitized_provider_pin_group(
+    group_name: &str,
+    providers: &[String],
+    selected: &str,
+    existing_exclude_type: Option<&str>,
+    disable_udp: bool,
+    registry: &mut SanitizationRegistry,
+) -> String {
+    if let Some(cached) = registry.provider_pin_groups.get(group_name) {
+        return cached.clone();
+    }
+    let clone_name = mihomo_ks_auto_group_name(group_name);
+    let mut cloned = Mapping::new();
+    cloned.insert(
+        Value::String("name".into()),
+        Value::String(clone_name.clone()),
+    );
+    cloned.insert(
+        Value::String("type".into()),
+        Value::String("select".into()),
+    );
+    cloned.insert(Value::String("hidden".into()), Value::Bool(true));
+    if disable_udp {
+        cloned.insert(Value::String("disable-udp".into()), Value::Bool(true));
+    }
+    cloned.insert(
+        Value::String("use".into()),
+        Value::Sequence(providers.iter().cloned().map(Value::String).collect()),
+    );
+    cloned.insert(
+        Value::String("filter".into()),
+        Value::String(format!("^{}$", escape_re2_literal(selected))),
+    );
+    if let Some(et) = existing_exclude_type.map(str::trim).filter(|s| !s.is_empty()) {
+        cloned.insert(
+            Value::String("exclude-type".into()),
+            Value::String(et.to_string()),
+        );
+    }
+    apply_strict_dynamic_hardening(&mut cloned);
+
+    registry.generated_groups.push(cloned);
+    registry
+        .provider_pin_groups
+        .insert(group_name.to_string(), clone_name.clone());
+    clone_name
+}
+
+fn ensure_sanitized_auto_group(
+    root: &Mapping,
+    group_name: &str,
+    live: &LiveProxySelections,
+    registry: &mut SanitizationRegistry,
+) -> SanitizedGroupOutcome {
+    if let Some(cached) = registry.auto_groups.get(group_name) {
+        return cached.clone();
+    }
+    if !registry.in_progress_groups.insert(group_name.to_string()) {
+        return SanitizedGroupOutcome::CleanOriginal;
+    }
+
+    let outcome = (|| {
+        let Some(group_map) = find_group_mapping(root, group_name) else {
+            return SanitizedGroupOutcome::EmptyAllDirect;
+        };
+        let (_, has_dynamic_proxies, has_dynamic_providers) =
+            group_has_dynamic_sources(root, group_map);
+        let has_dynamic_sources = has_dynamic_proxies || has_dynamic_providers;
+        let has_filter = group_has_non_empty_filters(group_map);
+
+        let members_seq = mapping_get_ci(group_map, "proxies").and_then(|v| v.as_sequence());
+        if members_seq.is_none() && !has_dynamic_sources {
+            return SanitizedGroupOutcome::EmptyAllDirect;
+        }
+        let members: &[Value] = members_seq.map(Vec::as_slice).unwrap_or(&[]);
+
+        let mut changed =
+            (has_dynamic_sources || has_filter) && group_needs_strict_dynamic_hardening(group_map);
+        let mut filtered: Vec<Value> = Vec::with_capacity(members.len());
+        for item in members {
+            let Some(member_raw) = yaml_mihomo_string(item) else {
+                changed = true;
+                continue;
+            };
+            let member = member_raw.as_str();
+            if is_direct_like_outbound(member) || is_direct_like_static_proxy(root, member) {
+                changed = true;
+                continue;
+            }
+            if is_reject_outbound(member) {
+                filtered.push(Value::String(member.to_string()));
+                continue;
+            }
+            if let Some(sub_group) = find_group_mapping(root, member) {
+                let sub_type = mapping_get_ci(sub_group, "type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if is_auto_group_type(sub_type) {
+                    match ensure_sanitized_auto_group(root, member, live, registry) {
+                        SanitizedGroupOutcome::CleanOriginal => {
+                            filtered.push(Value::String(member.to_string()));
+                        }
+                        SanitizedGroupOutcome::Cloned(clone_name) => {
+                            changed = true;
+                            filtered.push(Value::String(clone_name));
+                        }
+                        SanitizedGroupOutcome::EmptyAllDirect => {
+                            changed = true;
+                        }
+                    }
+                    continue;
+                }
+            }
+            if member == "GLOBAL" || is_named_static_group(root, member) {
+                let mut sub_visited = HashSet::new();
+                match resolve_strict_outbound_inner(
+                    root,
+                    member,
+                    live,
+                    registry,
+                    &mut sub_visited,
+                    0,
+                ) {
+                    StrictTargetOutcome::DirectBlocked(_) => {
+                        changed = true;
+                    }
+                    StrictTargetOutcome::SanitizedAutoGroup(clone_name) => {
+                        changed = true;
+                        filtered.push(Value::String(clone_name));
+                    }
+                    StrictTargetOutcome::Safe(resolved) if is_reject_outbound(&resolved) => {
+                        changed = true;
+                        filtered.push(Value::String(resolved));
+                    }
+                    StrictTargetOutcome::Safe(_) => {
+                        filtered.push(Value::String(member.to_string()));
+                    }
+                }
+                continue;
+            }
+            if is_named_static_proxy(root, member) {
+                filtered.push(Value::String(member.to_string()));
+            } else {
+                changed = true;
+            }
+        }
+
+        if !changed {
+            if filtered.is_empty() && !has_dynamic_sources {
+                return SanitizedGroupOutcome::EmptyAllDirect;
+            }
+            return SanitizedGroupOutcome::CleanOriginal;
+        }
+
+        if filtered.is_empty() && !has_dynamic_sources {
+            return SanitizedGroupOutcome::EmptyAllDirect;
+        }
+
+        let clone_name = mihomo_ks_auto_group_name(group_name);
+        let mut cloned = group_map.clone();
+        if let Some(name_key) = mapping_find_key_ci(&cloned, "name") {
+            cloned.remove(&name_key);
+        }
+        cloned.insert(
+            Value::String("name".into()),
+            Value::String(clone_name.clone()),
+        );
+        if let Some(hidden_key) = mapping_find_key_ci(&cloned, "hidden") {
+            cloned.remove(&hidden_key);
+        }
+        cloned.insert(Value::String("hidden".into()), Value::Bool(true));
+
+        if let Some(proxies_key) = mapping_find_key_ci(&cloned, "proxies") {
+            if filtered.is_empty() {
+                cloned.remove(&proxies_key);
+            } else {
+                cloned.insert(proxies_key, Value::Sequence(filtered));
+            }
+        }
+        if has_dynamic_sources || has_filter {
+            apply_strict_dynamic_hardening(&mut cloned);
+        }
+
+        registry.generated_groups.push(cloned);
+        SanitizedGroupOutcome::Cloned(clone_name)
+    })();
+
+    registry.in_progress_groups.remove(group_name);
+    registry
+        .auto_groups
+        .insert(group_name.to_string(), outcome.clone());
+    outcome
+}
+
+fn any_static_proxy_is_direct_like(root: &Mapping) -> bool {
+    let Some(Value::Sequence(proxies)) = mapping_get_ci(root, "proxies") else {
+        return false;
+    };
+    proxies.iter().any(|item| {
+        item.as_mapping()
+            .and_then(|m| mapping_get_ci(m, "type"))
+            .and_then(|v| v.as_str())
+            .is_some_and(is_direct_static_proxy_type)
+    })
+}
+
+fn group_may_reach_direct_without_live_selection(
+    root: &Mapping,
+    group_name: &str,
+    visited: &mut HashSet<String>,
+    hop: usize,
+) -> bool {
+    if hop >= 12 || !visited.insert(group_name.to_string()) {
+        return true;
+    }
+    let Some(group_map) = find_group_mapping(root, group_name) else {
+        return true;
+    };
+    let (include_all_proxies, has_dynamic_proxies, has_dynamic_providers) =
+        group_has_dynamic_sources(root, group_map);
+    if has_dynamic_providers {
+        return true;
+    }
+    if group_has_non_empty_filters(group_map) {
+        let has_reject_empty_fallback = mapping_get_ci(group_map, "empty-fallback")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| matches!(s, "REJECT" | "REJECT-DROP"));
+        if !has_reject_empty_fallback {
+            return true;
+        }
+    }
+    if (include_all_proxies || has_dynamic_proxies) && any_static_proxy_is_direct_like(root) {
+        return true;
+    }
+    let members = mapping_get_ci(group_map, "proxies").and_then(|v| v.as_sequence());
+    match members {
+        None => !has_dynamic_proxies,
+        Some(seq) if seq.is_empty() => !has_dynamic_proxies,
+        Some(seq) => {
+            for item in seq {
+                let Some(raw) = yaml_mihomo_string(item) else {
+                    return true;
+                };
+                let member = raw.as_str();
+                if member.trim().is_empty()
+                    || is_direct_like_outbound(member)
+                    || is_direct_like_static_proxy(root, member)
+                    || member == "GLOBAL"
+                {
+                    return true;
+                }
+                if is_reject_outbound(member) || is_named_static_proxy(root, member) {
+                    continue;
+                }
+                if find_group_mapping(root, member).is_some() {
+                    if group_may_reach_direct_without_live_selection(root, member, visited, hop + 1)
+                    {
+                        return true;
+                    }
+                    continue;
+                }
+                return true;
+            }
+            false
+        }
+    }
+}
+
+fn resolve_strict_outbound(
+    root: &Mapping,
+    target: &str,
+    live: &LiveProxySelections,
+    registry: &mut SanitizationRegistry,
+) -> StrictTargetOutcome {
+    let mut visited = HashSet::new();
+    resolve_strict_outbound_inner(root, target, live, registry, &mut visited, 0)
+}
+
+fn resolve_strict_static_or_group_selection(
+    root: &Mapping,
+    trimmed: &str,
+    selected: &str,
+    live: &LiveProxySelections,
+    registry: &mut SanitizationRegistry,
+    visited: &mut HashSet<String>,
+    hop: usize,
+) -> StrictTargetOutcome {
+    match resolve_strict_outbound_inner(root, selected, live, registry, visited, hop + 1) {
+        StrictTargetOutcome::DirectBlocked(_) => {
+            StrictTargetOutcome::DirectBlocked(DirectBlockReason::GroupSelectedDirect)
+        }
+        StrictTargetOutcome::SanitizedAutoGroup(clone) => {
+            StrictTargetOutcome::SanitizedAutoGroup(clone)
+        }
+        StrictTargetOutcome::Safe(resolved) if is_reject_outbound(&resolved) => {
+            StrictTargetOutcome::Safe(resolved)
+        }
+        StrictTargetOutcome::Safe(_) => StrictTargetOutcome::Safe(trimmed.to_string()),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProviderSelectionCheck {
+    ConfirmedSafeProvider,
+    NotPresentInProviders,
+    BlockedDirectOrUnknown,
+}
+
+fn check_provider_selection_safety(
+    providers: &[String],
+    selected: &str,
+    live: &LiveProxySelections,
+) -> ProviderSelectionCheck {
+    let mut found_safe = false;
+    for provider in providers {
+        let Some(entry) = live
+            .provider_node_types
+            .get(provider)
+            .and_then(|nodes| nodes.get(selected))
+        else {
+            return ProviderSelectionCheck::BlockedDirectOrUnknown;
+        };
+        if let Some(ty) = entry {
+            if is_direct_static_proxy_type(ty) {
+                return ProviderSelectionCheck::BlockedDirectOrUnknown;
+            }
+            found_safe = true;
+        }
+    }
+    if found_safe {
+        ProviderSelectionCheck::ConfirmedSafeProvider
+    } else {
+        ProviderSelectionCheck::NotPresentInProviders
+    }
+}
+
+fn resolve_strict_outbound_inner(
+    root: &Mapping,
+    target: &str,
+    live: &LiveProxySelections,
+    registry: &mut SanitizationRegistry,
+    visited: &mut HashSet<String>,
+    hop: usize,
+) -> StrictTargetOutcome {
+    if target.is_empty() || is_direct_like_outbound(target) {
+        return StrictTargetOutcome::DirectBlocked(if hop == 0 {
+            DirectBlockReason::TargetDirect
+        } else {
+            DirectBlockReason::GroupSelectedDirect
+        });
+    }
+    if is_reject_outbound(target) {
+        let builtin = if target.eq_ignore_ascii_case("REJECT-DROP") {
+            "REJECT-DROP"
+        } else {
+            "REJECT"
+        };
+        return StrictTargetOutcome::Safe(builtin.to_string());
+    }
+    if !visited.insert(target.to_string()) {
+        return StrictTargetOutcome::DirectBlocked(DirectBlockReason::GroupSelectedDirect);
+    }
+
+    if target == "GLOBAL" {
+        let has_proxies = matches!(
+            mapping_get_ci(root, "proxies"),
+            Some(Value::Sequence(seq)) if !seq.is_empty()
+        );
+        let has_groups = matches!(
+            mapping_get_ci(root, "proxy-groups"),
+            Some(Value::Sequence(seq)) if !seq.is_empty()
+        );
+        let has_providers = matches!(
+            mapping_get_ci(root, "proxy-providers"),
+            Some(Value::Mapping(map)) if !map.is_empty()
+        );
+        if !(has_proxies || has_groups || has_providers) {
+            return StrictTargetOutcome::DirectBlocked(DirectBlockReason::GlobalSelectedDirect);
+        }
+        let Some(selected) = live
+            .selected
+            .get("GLOBAL")
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            // Fail-closed: mihomo's built-in GLOBAL group defaults to DIRECT when no selection is confirmed.
+            return StrictTargetOutcome::DirectBlocked(DirectBlockReason::GlobalSelectedDirect);
+        };
+        if is_direct_like_outbound(selected) || is_direct_like_static_proxy(root, selected) {
+            return StrictTargetOutcome::DirectBlocked(DirectBlockReason::GlobalSelectedDirect);
+        }
+        if is_reject_outbound(selected) {
+            let builtin = if selected.eq_ignore_ascii_case("REJECT-DROP") {
+                "REJECT-DROP"
+            } else {
+                "REJECT"
+            };
+            return StrictTargetOutcome::Safe(builtin.to_string());
+        }
+        let is_static_ref =
+            is_named_static_proxy(root, selected) || is_named_static_group(root, selected);
+        if is_static_ref {
+            let static_outcome = match resolve_strict_outbound_inner(
+                root,
+                selected,
+                live,
+                registry,
+                visited,
+                hop + 1,
+            ) {
+                StrictTargetOutcome::DirectBlocked(_) => {
+                    return StrictTargetOutcome::DirectBlocked(
+                        DirectBlockReason::GlobalSelectedDirect,
+                    );
+                }
+                StrictTargetOutcome::SanitizedAutoGroup(clone) => {
+                    StrictTargetOutcome::SanitizedAutoGroup(clone)
+                }
+                StrictTargetOutcome::Safe(resolved) if is_reject_outbound(&resolved) => {
+                    StrictTargetOutcome::Safe(resolved)
+                }
+                StrictTargetOutcome::Safe(_) => StrictTargetOutcome::Safe("GLOBAL".to_string()),
+            };
+            if has_providers {
+                let providers = all_root_provider_names(root);
+                match check_provider_selection_safety(&providers, selected, live) {
+                    ProviderSelectionCheck::BlockedDirectOrUnknown => {
+                        return StrictTargetOutcome::DirectBlocked(
+                            DirectBlockReason::GlobalSelectedDirect,
+                        );
+                    }
+                    ProviderSelectionCheck::ConfirmedSafeProvider
+                        if is_named_static_group(root, selected)
+                            || !matches!(static_outcome, StrictTargetOutcome::Safe(_)) =>
+                    {
+                        return StrictTargetOutcome::DirectBlocked(
+                            DirectBlockReason::GlobalSelectedDirect,
+                        );
+                    }
+                    ProviderSelectionCheck::ConfirmedSafeProvider
+                    | ProviderSelectionCheck::NotPresentInProviders => {}
+                }
+            }
+            return static_outcome;
+        }
+        if has_providers {
+            let providers = all_root_provider_names(root);
+            return match check_provider_selection_safety(&providers, selected, live) {
+                ProviderSelectionCheck::ConfirmedSafeProvider => {
+                    let clone_name = ensure_sanitized_provider_pin_group(
+                        "GLOBAL",
+                        &providers,
+                        selected,
+                        None,
+                        false,
+                        registry,
+                    );
+                    StrictTargetOutcome::SanitizedAutoGroup(clone_name)
+                }
+                ProviderSelectionCheck::NotPresentInProviders
+                | ProviderSelectionCheck::BlockedDirectOrUnknown => {
+                    StrictTargetOutcome::DirectBlocked(DirectBlockReason::GlobalSelectedDirect)
+                }
+            };
+        }
+        return match live.node_types.get(selected) {
+            Some(ty) if !is_direct_static_proxy_type(ty) => {
+                StrictTargetOutcome::Safe("GLOBAL".to_string())
+            }
+            _ => StrictTargetOutcome::DirectBlocked(DirectBlockReason::GlobalSelectedDirect),
+        };
+    }
+
+    if is_named_static_proxy(root, target) {
+        if is_direct_like_static_proxy(root, target) {
+            return StrictTargetOutcome::DirectBlocked(if hop == 0 {
+                DirectBlockReason::TargetDirect
+            } else {
+                DirectBlockReason::GroupSelectedDirect
+            });
+        }
+        return StrictTargetOutcome::Safe(target.to_string());
+    }
+
+    if let Some(group_map) = find_group_mapping(root, target) {
+        let group_type = mapping_get_ci(group_map, "type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if is_auto_group_type(group_type) {
+            return match ensure_sanitized_auto_group(root, target, live, registry) {
+                SanitizedGroupOutcome::CleanOriginal => {
+                    StrictTargetOutcome::Safe(target.to_string())
+                }
+                SanitizedGroupOutcome::Cloned(clone) => {
+                    StrictTargetOutcome::SanitizedAutoGroup(clone)
+                }
+                SanitizedGroupOutcome::EmptyAllDirect => {
+                    StrictTargetOutcome::DirectBlocked(DirectBlockReason::GroupSelectedDirect)
+                }
+            };
+        }
+
+        let uses_live_selection = group_type_reports_live_selection(group_type);
+        let members = mapping_get_ci(group_map, "proxies").and_then(|v| v.as_sequence());
+        let (include_all_proxies, has_dynamic_proxies, _) =
+            group_has_dynamic_sources(root, group_map);
+        let providers = group_provider_names(root, group_map);
+        let has_dynamic_providers = !providers.is_empty();
+
+        if uses_live_selection {
+            if let Some(selected) = live
+                .selected
+                .get(target)
+                .map(String::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                let in_live_members = live
+                    .members
+                    .get(target)
+                    .is_some_and(|set| set.contains(selected));
+                let in_static_members = members.is_some_and(|seq| {
+                    seq.iter()
+                        .any(|v| yaml_mihomo_string(v).as_deref() == Some(selected))
+                });
+                let in_included_proxies =
+                    include_all_proxies && is_named_static_proxy(root, selected);
+                let can_be_static_member = in_static_members || in_included_proxies;
+
+                if in_live_members || can_be_static_member || has_dynamic_providers {
+                    if is_direct_like_outbound(selected) {
+                        return StrictTargetOutcome::DirectBlocked(
+                            DirectBlockReason::GroupSelectedDirect,
+                        );
+                    }
+                    if is_reject_outbound(selected) {
+                        let builtin = if selected.eq_ignore_ascii_case("REJECT-DROP") {
+                            "REJECT-DROP"
+                        } else {
+                            "REJECT"
+                        };
+                        return StrictTargetOutcome::Safe(builtin.to_string());
+                    }
+                    if has_dynamic_providers && !can_be_static_member {
+                        return match check_provider_selection_safety(&providers, selected, live) {
+                            ProviderSelectionCheck::ConfirmedSafeProvider => {
+                                let disable_udp = mapping_get_ci(group_map, "disable-udp")
+                                    .and_then(yaml_mihomo_bool)
+                                    .unwrap_or(false);
+                                let exclude_type = mapping_get_ci(group_map, "exclude-type")
+                                    .and_then(yaml_mihomo_string);
+                                let clone_name = ensure_sanitized_provider_pin_group(
+                                    target,
+                                    &providers,
+                                    selected,
+                                    exclude_type.as_deref(),
+                                    disable_udp,
+                                    registry,
+                                );
+                                StrictTargetOutcome::SanitizedAutoGroup(clone_name)
+                            }
+                            ProviderSelectionCheck::NotPresentInProviders
+                            | ProviderSelectionCheck::BlockedDirectOrUnknown => {
+                                StrictTargetOutcome::DirectBlocked(
+                                    DirectBlockReason::GroupSelectedDirect,
+                                )
+                            }
+                        };
+                    }
+                    if has_dynamic_providers && can_be_static_member {
+                        if is_direct_like_static_proxy(root, selected) {
+                            return StrictTargetOutcome::DirectBlocked(
+                                DirectBlockReason::GroupSelectedDirect,
+                            );
+                        }
+                        let static_outcome = resolve_strict_static_or_group_selection(
+                            root,
+                            target,
+                            selected,
+                            live,
+                            registry,
+                            visited,
+                            hop,
+                        );
+                        if matches!(static_outcome, StrictTargetOutcome::DirectBlocked(_)) {
+                            return static_outcome;
+                        }
+                        match check_provider_selection_safety(&providers, selected, live) {
+                            ProviderSelectionCheck::BlockedDirectOrUnknown => {
+                                return StrictTargetOutcome::DirectBlocked(
+                                    DirectBlockReason::GroupSelectedDirect,
+                                );
+                            }
+                            ProviderSelectionCheck::ConfirmedSafeProvider
+                                if is_named_static_group(root, selected)
+                                    || !matches!(static_outcome, StrictTargetOutcome::Safe(_)) =>
+                            {
+                                return StrictTargetOutcome::DirectBlocked(
+                                    DirectBlockReason::GroupSelectedDirect,
+                                );
+                            }
+                            ProviderSelectionCheck::ConfirmedSafeProvider
+                            | ProviderSelectionCheck::NotPresentInProviders => {
+                                return static_outcome;
+                            }
+                        }
+                    }
+                    if is_direct_like_static_proxy(root, selected) {
+                        return StrictTargetOutcome::DirectBlocked(
+                            DirectBlockReason::GroupSelectedDirect,
+                        );
+                    }
+                    if is_named_static_proxy(root, selected)
+                        || is_named_static_group(root, selected)
+                    {
+                        return resolve_strict_static_or_group_selection(
+                            root,
+                            target,
+                            selected,
+                            live,
+                            registry,
+                            visited,
+                            hop,
+                        );
+                    }
+                    let Some(live_type) = live.node_types.get(selected) else {
+                        return StrictTargetOutcome::DirectBlocked(
+                            DirectBlockReason::GroupSelectedDirect,
+                        );
+                    };
+                    if is_direct_static_proxy_type(live_type) {
+                        return StrictTargetOutcome::DirectBlocked(
+                            DirectBlockReason::GroupSelectedDirect,
+                        );
+                    }
+                    return StrictTargetOutcome::Safe(target.to_string());
+                }
+            }
+
+            // Live selection is missing/unconfirmed: only allow without waiting if every reachable member is proven non-direct.
+            let mut direct_visited = HashSet::new();
+            if group_may_reach_direct_without_live_selection(root, target, &mut direct_visited, 0) {
+                return StrictTargetOutcome::DirectBlocked(DirectBlockReason::GroupSelectedDirect);
+            }
+            return StrictTargetOutcome::Safe(target.to_string());
+        }
+
+        if let Some(seq) = members {
+            if let Some(first_member) = seq.iter().find_map(yaml_mihomo_string) {
+                return match resolve_strict_outbound_inner(
+                    root,
+                    &first_member,
+                    live,
+                    registry,
+                    visited,
+                    hop + 1,
+                ) {
+                    StrictTargetOutcome::DirectBlocked(_) => StrictTargetOutcome::DirectBlocked(
+                        DirectBlockReason::GroupSelectedDirect,
+                    ),
+                    StrictTargetOutcome::SanitizedAutoGroup(clone) => {
+                        StrictTargetOutcome::SanitizedAutoGroup(clone)
+                    }
+                    StrictTargetOutcome::Safe(resolved) if is_reject_outbound(&resolved) => {
+                        StrictTargetOutcome::Safe(resolved)
+                    }
+                    StrictTargetOutcome::Safe(_) => StrictTargetOutcome::Safe(target.to_string()),
+                };
+            }
+        }
+        if has_dynamic_proxies || has_dynamic_providers {
+            return StrictTargetOutcome::Safe(target.to_string());
+        }
+        return StrictTargetOutcome::DirectBlocked(DirectBlockReason::GroupSelectedDirect);
+    }
+
+    StrictTargetOutcome::DirectBlocked(DirectBlockReason::StaleTarget)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RewrittenSubRuleBlock {
+    lines: Vec<String>,
+    any_proxy_reachable: bool,
+    match_group_direct: Option<String>,
+}
+
+fn ensure_sanitized_sub_rule(
+    root: &Mapping,
+    sub_name: &str,
+    live: &LiveProxySelections,
+    registry: &mut SanitizationRegistry,
+) -> Option<SanitizedSubRuleEntry> {
+    if let Some(cached) = registry.sub_rules.get(sub_name) {
+        return Some(cached.clone());
+    }
+    if !registry.in_progress_subrules.insert(sub_name.to_string()) {
+        return None;
+    }
+
+    let result = (|| {
+        let sub_rules_map = mapping_get_ci(root, "sub-rules").and_then(|v| v.as_mapping())?;
+        let seq = mapping_get_ci(sub_rules_map, sub_name).and_then(|v| v.as_sequence())?;
+        let raw_lines: Vec<String> = seq
+            .iter()
+            .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+            .map(str::to_string)
+            .collect();
+        let rewritten =
+            rewrite_rule_sequence_strict(root, &raw_lines, live, registry, false);
+        let clone_name = mihomo_ks_subrule_name(sub_name);
+        let yaml_seq: Vec<Value> = rewritten.lines.into_iter().map(Value::String).collect();
+        registry
+            .generated_subrules
+            .push((clone_name.clone(), yaml_seq));
+        Some(SanitizedSubRuleEntry {
+            clone_name,
+            any_proxy_reachable: rewritten.any_proxy_reachable,
+        })
+    })();
+
+    registry.in_progress_subrules.remove(sub_name);
+    if let Some(ref entry) = result {
+        registry
+            .sub_rules
+            .insert(sub_name.to_string(), entry.clone());
+    }
+    result
+}
+
+fn rewrite_rule_sequence_strict(
+    root: &Mapping,
+    raw_lines: &[String],
+    live: &LiveProxySelections,
+    registry: &mut SanitizationRegistry,
+    append_fallback_reject: bool,
+) -> RewrittenSubRuleBlock {
+    let mut out_lines: Vec<String> = Vec::with_capacity(raw_lines.len() + 1);
+    let mut any_proxy_reachable = false;
+    let mut match_group_direct: Option<String> = None;
+    let mut saw_match = false;
+
+    for raw in raw_lines {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts: Vec<String> = split_rule_top_level_commas(trimmed)
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        if parts.len() < 2 {
+            continue;
+        }
+        if is_inbound_rule_type(&parts[0]) || contains_forbidden_inbound_rule(trimmed) {
+            continue;
+        }
+
+        if parts[0].eq_ignore_ascii_case("MATCH") {
+            let orig_target = parts[1].trim().to_string();
+            let replacement = if is_direct_like_outbound(&orig_target)
+                || is_direct_like_static_proxy(root, &orig_target)
+                || is_reject_outbound(&orig_target)
+                || !is_available_rule_target(root, &orig_target)
+            {
+                "REJECT".to_string()
+            } else {
+                match resolve_strict_outbound(root, &orig_target, live, registry) {
+                    StrictTargetOutcome::DirectBlocked(_) => {
+                        if is_named_static_group(root, &orig_target) || orig_target == "GLOBAL" {
+                            match_group_direct = Some(orig_target.clone());
+                        }
+                        "REJECT".to_string()
+                    }
+                    StrictTargetOutcome::SanitizedAutoGroup(clone) => {
+                        any_proxy_reachable = true;
+                        clone
+                    }
+                    StrictTargetOutcome::Safe(safe_target) => {
+                        any_proxy_reachable = true;
+                        safe_target
+                    }
+                }
+            };
+            parts[1] = replacement;
+            out_lines.push(parts.join(","));
+            saw_match = true;
+            break;
+        }
+
+        if parts[0].eq_ignore_ascii_case("SUB-RULE") && parts.len() >= 3 {
+            let sub_name = parts.last().map(|s| s.trim().to_string()).unwrap_or_default();
+            if let Some(entry) = ensure_sanitized_sub_rule(root, &sub_name, live, registry) {
+                if entry.any_proxy_reachable {
+                    any_proxy_reachable = true;
+                }
+                if let Some(last) = parts.last_mut() {
+                    *last = entry.clone_name;
+                }
+                out_lines.push(parts.join(","));
+            }
+            continue;
+        }
+
+        let mut end = parts.len();
+        while end >= 4
+            && (parts[end - 1].eq_ignore_ascii_case("no-resolve")
+                || parts[end - 1].eq_ignore_ascii_case("src"))
+        {
+            end -= 1;
+        }
+        let target_idx = end - 1;
+        let orig_target = parts[target_idx].trim().to_string();
+        let replacement = if is_direct_like_outbound(&orig_target)
+            || is_direct_like_static_proxy(root, &orig_target)
+            || is_reject_outbound(&orig_target)
+            || !is_available_rule_target(root, &orig_target)
+        {
+            "REJECT".to_string()
+        } else {
+            match resolve_strict_outbound(root, &orig_target, live, registry) {
+                StrictTargetOutcome::DirectBlocked(_) => "REJECT".to_string(),
+                StrictTargetOutcome::SanitizedAutoGroup(clone) => {
+                    any_proxy_reachable = true;
+                    clone
+                }
+                StrictTargetOutcome::Safe(safe_target) => {
+                    any_proxy_reachable = true;
+                    safe_target
+                }
+            }
+        };
+        parts[target_idx] = replacement;
+        out_lines.push(parts.join(","));
+    }
+
+    if append_fallback_reject && !saw_match {
+        out_lines.push("MATCH,REJECT".to_string());
+    }
+
+    RewrittenSubRuleBlock {
+        lines: out_lines,
+        any_proxy_reachable,
+        match_group_direct,
+    }
+}
+
+fn direct_block_detail_for_target(target: &str, reason: &DirectBlockReason) -> String {
+    match reason {
+        DirectBlockReason::DirectMode => {
+            "内核当前处于直连 (Direct) 模式，网络锁已阻断直连".to_string()
+        }
+        DirectBlockReason::TargetDirect => {
+            format!("规则直接绑定了「{target}」直连出口，网络锁已阻断")
+        }
+        DirectBlockReason::GlobalSelectedDirect => {
+            format!("GLOBAL 策略组当前指向直连 ({target})，网络锁已阻断")
+        }
+        DirectBlockReason::GroupSelectedDirect => {
+            format!("策略组「{target}」当前指向直连或无可用代理，网络锁已阻断")
+        }
+        DirectBlockReason::StaleTarget => {
+            format!("绑定的策略组或节点「{target}」在当前订阅中缺失，网络锁已阻断")
+        }
+        DirectBlockReason::NoEffectiveProxy => {
+            "当前配置没有可用的代理分流出口（规则全部直连或未配置有效代理），网络锁已阻断".to_string()
+        }
+    }
+}
+
+fn compute_strict_yaml_signature(
+    mode: MihomoMode,
+    has_ks_rules_listener: bool,
+    sig_entries: &[String],
+    generated_groups: &[Mapping],
+    generated_subrules: &[(String, Vec<Value>)],
+    direct_blocked_rules: &[RuleDirectBlockInfo],
+) -> u64 {
+    let mut hasher = Sha256::new();
+    hasher.update(mode_as_str(mode).as_bytes());
+    hasher.update([u8::from(has_ks_rules_listener)]);
+    hasher.update((sig_entries.len() as u64).to_le_bytes());
+    for entry in sig_entries {
+        hasher.update((entry.len() as u64).to_le_bytes());
+        hasher.update(entry.as_bytes());
+    }
+    hasher.update((generated_groups.len() as u64).to_le_bytes());
+    for grp in generated_groups {
+        let s = serde_yaml::to_string(grp).unwrap_or_default();
+        hasher.update((s.len() as u64).to_le_bytes());
+        hasher.update(s.as_bytes());
+    }
+    hasher.update((generated_subrules.len() as u64).to_le_bytes());
+    for (name, seq) in generated_subrules {
+        hasher.update((name.len() as u64).to_le_bytes());
+        hasher.update(name.as_bytes());
+        let s = serde_yaml::to_string(seq).unwrap_or_default();
+        hasher.update((s.len() as u64).to_le_bytes());
+        hasher.update(s.as_bytes());
+    }
+    hasher.update((direct_blocked_rules.len() as u64).to_le_bytes());
+    for item in direct_blocked_rules {
+        hasher.update(item.rule_id.as_bytes());
+        let r = serde_json::to_string(&item.reason).unwrap_or_default();
+        hasher.update((r.len() as u64).to_le_bytes());
+        hasher.update(r.as_bytes());
+        if let Some(t) = item.target.as_deref() {
+            hasher.update([1u8]);
+            hasher.update((t.len() as u64).to_le_bytes());
+            hasher.update(t.as_bytes());
+        } else {
+            hasher.update([0u8]);
+        }
+    }
+    let digest = hasher.finalize();
+    let mut first8 = [0u8; 8];
+    first8.copy_from_slice(&digest[..8]);
+    u64::from_le_bytes(first8)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_runtime_yaml_inner(
     root: &mut Mapping,
@@ -1976,12 +3481,15 @@ fn build_runtime_yaml_inner(
     has_geosite_db: bool,
     has_geoip_db: bool,
     rule_bindings: &[RuleTargetBinding],
+    kill_switch_rules: &[KillSwitchRulePolicy],
     custom_proxies: &[ProxyServerConfig],
     live_selections: &LiveProxySelections,
     system_updater: &SystemUpdaterProxyConfig,
     default_proxy_id: Option<Uuid>,
     existing_target_ports: &HashMap<String, u16>,
     existing_system_updater_port: Option<u16>,
+    existing_ks_rules_port: Option<u16>,
+    existing_ks_target_ports: &HashMap<String, u16>,
     used_ports: &mut HashSet<u16>,
     mut alloc_port: impl FnMut(&HashSet<u16>) -> Result<u16>,
 ) -> Result<BuiltRuntimeYaml> {
@@ -2020,11 +3528,15 @@ fn build_runtime_yaml_inner(
     let mut prepended_rules: Vec<String> = Vec::new();
     let mut stale_rule_ids: Vec<Uuid> = Vec::new();
     let mut target_ports: HashMap<String, u16> = HashMap::new();
+    let ks_rule_ids: HashSet<Uuid> = kill_switch_rules.iter().map(|r| r.rule_id).collect();
 
     for binding in rule_bindings {
-        let target = binding.target.trim();
+        let target = binding.target.as_str();
         if !is_valid_rule_target_input(target) || !is_available_rule_target(root, target) {
             stale_rule_ids.push(binding.rule_id);
+            continue;
+        }
+        if ks_rule_ids.contains(&binding.rule_id) {
             continue;
         }
         if target_ports.contains_key(target) {
@@ -2044,8 +3556,356 @@ fn build_runtime_yaml_inner(
             internal_socks_pass,
             Some(target),
         ));
-        prepended_rules.push(format!("IN-NAME,{listener_name},{target}"));
+        if target.trim() == target {
+            prepended_rules.push(format!("IN-NAME,{listener_name},{target}"));
+        }
     }
+
+    let mut direct_blocked_rules: Vec<RuleDirectBlockInfo> = Vec::new();
+    let mut ks_target_ports: HashMap<String, u16> = HashMap::new();
+    let mut ks_target_outcomes: HashMap<String, StrictTargetOutcome> = HashMap::new();
+    let mut ks_target_effective_outbounds: HashMap<String, String> = HashMap::new();
+    let mut auto_ks_rule_ids: Vec<Uuid> = Vec::new();
+    let mut strict_sig_entries: Vec<String> = Vec::new();
+    let mut registry = SanitizationRegistry::default();
+
+    for ks_rule in kill_switch_rules {
+        let Some(target) = ks_rule
+            .target
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        else {
+            auto_ks_rule_ids.push(ks_rule.rule_id);
+            continue;
+        };
+
+        if !is_valid_rule_target_input(target) || !is_available_rule_target(root, target) {
+            if !stale_rule_ids.contains(&ks_rule.rule_id) {
+                stale_rule_ids.push(ks_rule.rule_id);
+            }
+            direct_blocked_rules.push(RuleDirectBlockInfo {
+                rule_id: ks_rule.rule_id,
+                reason: DirectBlockReason::StaleTarget,
+                target: Some(target.to_string()),
+                detail: direct_block_detail_for_target(target, &DirectBlockReason::StaleTarget),
+            });
+            ks_target_effective_outbounds.insert(target.to_string(), "REJECT".to_string());
+            strict_sig_entries.push(format!("ks-target:{target}:stale"));
+            continue;
+        }
+
+        if cfg.mode == MihomoMode::Direct {
+            direct_blocked_rules.push(RuleDirectBlockInfo {
+                rule_id: ks_rule.rule_id,
+                reason: DirectBlockReason::DirectMode,
+                target: Some(target.to_string()),
+                detail: direct_block_detail_for_target(target, &DirectBlockReason::DirectMode),
+            });
+            ks_target_effective_outbounds.insert(target.to_string(), "REJECT".to_string());
+            strict_sig_entries.push(format!("ks-target:{target}:DirectMode"));
+            continue;
+        }
+
+        let outcome = if let Some(cached) = ks_target_outcomes.get(target) {
+            cached.clone()
+        } else {
+            let computed = resolve_strict_outbound(root, target, live_selections, &mut registry);
+            ks_target_outcomes.insert(target.to_string(), computed.clone());
+            computed
+        };
+
+        let listener_proxy = match &outcome {
+            StrictTargetOutcome::DirectBlocked(reason) => {
+                direct_blocked_rules.push(RuleDirectBlockInfo {
+                    rule_id: ks_rule.rule_id,
+                    reason: reason.clone(),
+                    target: Some(target.to_string()),
+                    detail: direct_block_detail_for_target(target, reason),
+                });
+                ks_target_effective_outbounds.insert(target.to_string(), "REJECT".to_string());
+                strict_sig_entries.push(format!("ks-target:{target}:REJECT:{reason:?}"));
+                continue;
+            }
+            StrictTargetOutcome::SanitizedAutoGroup(clone) => {
+                ks_target_effective_outbounds.insert(target.to_string(), clone.clone());
+                strict_sig_entries.push(format!("ks-target:{target}:clone:{clone}"));
+                clone.clone()
+            }
+            StrictTargetOutcome::Safe(safe_target) => {
+                ks_target_effective_outbounds.insert(target.to_string(), safe_target.clone());
+                strict_sig_entries.push(format!("ks-target:{target}:safe:{safe_target}"));
+                safe_target.clone()
+            }
+        };
+
+        if !ks_target_ports.contains_key(target) {
+            let port = match existing_ks_target_ports.get(target).copied() {
+                Some(existing) if existing != 0 && !used_ports.contains(&existing) => existing,
+                _ => alloc_port(used_ports)?,
+            };
+            used_ports.insert(port);
+            ks_target_ports.insert(target.to_string(), port);
+            let listener_name = mihomo_ks_target_listener_name(target);
+            listeners.push(build_authenticated_socks_listener(
+                &listener_name,
+                port,
+                internal_socks_pass,
+                Some(&listener_proxy),
+            ));
+            if listener_proxy.trim() == listener_proxy {
+                prepended_rules.push(format!("IN-NAME,{listener_name},{listener_proxy}"));
+            }
+            prepended_rules.push(format!("IN-NAME,{listener_name},REJECT"));
+        }
+    }
+
+    let mut ks_rules_port: Option<u16> = None;
+    let mut ks_rules_effective_outbound: Option<String> = None;
+    let mut ks_subrule_lines: Option<Vec<String>> = None;
+    if !auto_ks_rule_ids.is_empty() {
+        match cfg.mode {
+            MihomoMode::Direct => {
+                for &rule_id in &auto_ks_rule_ids {
+                    direct_blocked_rules.push(RuleDirectBlockInfo {
+                        rule_id,
+                        reason: DirectBlockReason::DirectMode,
+                        target: None,
+                        detail: direct_block_detail_for_target(
+                            "DIRECT",
+                            &DirectBlockReason::DirectMode,
+                        ),
+                    });
+                }
+                ks_rules_effective_outbound = Some("REJECT".to_string());
+                strict_sig_entries.push("ks-rules:DirectMode".to_string());
+            }
+            MihomoMode::Global => {
+                match resolve_strict_outbound(root, "GLOBAL", live_selections, &mut registry) {
+                    StrictTargetOutcome::DirectBlocked(_) => {
+                        for &rule_id in &auto_ks_rule_ids {
+                            direct_blocked_rules.push(RuleDirectBlockInfo {
+                                rule_id,
+                                reason: DirectBlockReason::GlobalSelectedDirect,
+                                target: Some("GLOBAL".to_string()),
+                                detail: direct_block_detail_for_target(
+                                    "GLOBAL",
+                                    &DirectBlockReason::GlobalSelectedDirect,
+                                ),
+                            });
+                        }
+                        ks_rules_effective_outbound = Some("REJECT".to_string());
+                        strict_sig_entries.push("ks-rules:GlobalBlocked".to_string());
+                    }
+                    StrictTargetOutcome::SanitizedAutoGroup(clone) => {
+                        let port = match existing_ks_rules_port {
+                            Some(existing) if existing != 0 && !used_ports.contains(&existing) => {
+                                existing
+                            }
+                            _ => alloc_port(used_ports)?,
+                        };
+                        used_ports.insert(port);
+                        ks_rules_port = Some(port);
+                        ks_rules_effective_outbound = Some(clone.clone());
+                        listeners.push(build_authenticated_socks_listener(
+                            KS_RULES_LISTENER_NAME,
+                            port,
+                            internal_socks_pass,
+                            Some(&clone),
+                        ));
+                        strict_sig_entries.push(format!("ks-rules:GlobalClone:{clone}"));
+                    }
+                    StrictTargetOutcome::Safe(safe_target) if is_reject_outbound(&safe_target) => {
+                        let port = match existing_ks_rules_port {
+                            Some(existing) if existing != 0 && !used_ports.contains(&existing) => {
+                                existing
+                            }
+                            _ => alloc_port(used_ports)?,
+                        };
+                        used_ports.insert(port);
+                        ks_rules_port = Some(port);
+                        ks_rules_effective_outbound = Some(safe_target.clone());
+                        listeners.push(build_authenticated_socks_listener(
+                            KS_RULES_LISTENER_NAME,
+                            port,
+                            internal_socks_pass,
+                            Some(&safe_target),
+                        ));
+                        strict_sig_entries.push(format!("ks-rules:GlobalReject:{safe_target}"));
+                    }
+                    StrictTargetOutcome::Safe(_) => {
+                        let port = match existing_ks_rules_port {
+                            Some(existing) if existing != 0 && !used_ports.contains(&existing) => {
+                                existing
+                            }
+                            _ => alloc_port(used_ports)?,
+                        };
+                        used_ports.insert(port);
+                        ks_rules_port = Some(port);
+                        ks_rules_effective_outbound = Some("GLOBAL".to_string());
+                        listeners.push(build_authenticated_socks_listener(
+                            KS_RULES_LISTENER_NAME,
+                            port,
+                            internal_socks_pass,
+                            None,
+                        ));
+                        let global_sel = live_selections
+                            .selected
+                            .get("GLOBAL")
+                            .map(String::as_str)
+                            .unwrap_or("");
+                        strict_sig_entries.push(format!("ks-rules:GlobalSafe:{global_sel}"));
+                    }
+                }
+            }
+            MihomoMode::Rule => {
+                let mut raw_rule_lines: Vec<String> = Vec::new();
+                for custom_rule in &cfg.custom_rules {
+                    let trimmed = custom_rule.trim();
+                    if !trimmed.is_empty() {
+                        raw_rule_lines.push(trimmed.to_string());
+                    }
+                }
+                if let Some(Value::Sequence(profile_rules)) = mapping_get_ci(root, "rules") {
+                    for item in profile_rules {
+                        if let Some(rule_str) =
+                            item.as_str().map(str::trim).filter(|s| !s.is_empty())
+                        {
+                            raw_rule_lines.push(rule_str.to_string());
+                        }
+                    }
+                }
+
+                let rewritten = rewrite_rule_sequence_strict(
+                    root,
+                    &raw_rule_lines,
+                    live_selections,
+                    &mut registry,
+                    true,
+                );
+                if let Some(ref match_grp) = rewritten.match_group_direct {
+                    for &rule_id in &auto_ks_rule_ids {
+                        direct_blocked_rules.push(RuleDirectBlockInfo {
+                            rule_id,
+                            reason: DirectBlockReason::GroupSelectedDirect,
+                            target: Some(match_grp.clone()),
+                            detail: direct_block_detail_for_target(
+                                match_grp,
+                                &DirectBlockReason::GroupSelectedDirect,
+                            ),
+                        });
+                    }
+                    ks_rules_effective_outbound = Some("REJECT".to_string());
+                    strict_sig_entries
+                        .push(format!("ks-rules:RuleBlockedMatchGroup:{match_grp}"));
+                } else if !rewritten.any_proxy_reachable {
+                    for &rule_id in &auto_ks_rule_ids {
+                        direct_blocked_rules.push(RuleDirectBlockInfo {
+                            rule_id,
+                            reason: DirectBlockReason::NoEffectiveProxy,
+                            target: None,
+                            detail: direct_block_detail_for_target(
+                                "",
+                                &DirectBlockReason::NoEffectiveProxy,
+                            ),
+                        });
+                    }
+                    ks_rules_effective_outbound = Some("REJECT".to_string());
+                    strict_sig_entries.push("ks-rules:RuleBlockedNoEffectiveProxy".to_string());
+                } else {
+                    let port = match existing_ks_rules_port {
+                        Some(existing) if existing != 0 && !used_ports.contains(&existing) => {
+                            existing
+                        }
+                        _ => alloc_port(used_ports)?,
+                    };
+                    used_ports.insert(port);
+                    ks_rules_port = Some(port);
+                    ks_rules_effective_outbound = Some(KS_SUBRULE_NAME.to_string());
+                    listeners.push(build_authenticated_socks_listener(
+                        KS_RULES_LISTENER_NAME,
+                        port,
+                        internal_socks_pass,
+                        None,
+                    ));
+                    prepended_rules.push(format!(
+                        "SUB-RULE,(IN-NAME,{KS_RULES_LISTENER_NAME}),{KS_SUBRULE_NAME}"
+                    ));
+                    prepended_rules.push(format!("IN-NAME,{KS_RULES_LISTENER_NAME},REJECT"));
+                    strict_sig_entries.push(format!("ks-rules:Rule:{}", rewritten.lines.join("\n")));
+                    ks_subrule_lines = Some(rewritten.lines);
+                }
+            }
+        }
+    }
+
+    let mut strict_generated_group_members: HashMap<String, HashSet<String>> = HashMap::new();
+    if !registry.generated_groups.is_empty() {
+        let mut seen_names: HashSet<String> = HashSet::new();
+        let mut deduped: Vec<Value> = Vec::new();
+        for grp in &registry.generated_groups {
+            if let Some(name) = mapping_get_ci(grp, "name").and_then(|v| v.as_str()) {
+                if seen_names.insert(name.to_string()) {
+                    let grp_members: HashSet<String> = mapping_get_ci(grp, "proxies")
+                        .and_then(Value::as_sequence)
+                        .map(|seq| {
+                            seq.iter()
+                                .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                                .map(str::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    strict_generated_group_members.insert(name.to_string(), grp_members);
+                    deduped.push(Value::Mapping(grp.clone()));
+                }
+            }
+        }
+        if let Some(groups_key) = mapping_find_key_ci(root, "proxy-groups") {
+            if let Some(Value::Sequence(seq)) = root.get_mut(&groups_key) {
+                seq.extend(deduped);
+            } else {
+                root.insert(groups_key, Value::Sequence(deduped));
+            }
+        } else {
+            root.insert(Value::String("proxy-groups".into()), Value::Sequence(deduped));
+        }
+    }
+
+    let mut strict_subrules_snapshot: Vec<(String, Vec<String>)> = Vec::new();
+    if ks_subrule_lines.is_some() || !registry.generated_subrules.is_empty() {
+        let subrules_key = mapping_find_key_ci(root, "sub-rules")
+            .unwrap_or_else(|| Value::String("sub-rules".into()));
+        let mut sr_map = match root.remove(&subrules_key) {
+            Some(Value::Mapping(m)) => m,
+            _ => Mapping::new(),
+        };
+        for (name, seq) in &registry.generated_subrules {
+            let lines: Vec<String> = seq
+                .iter()
+                .filter_map(Value::as_str)
+                .map(ToString::to_string)
+                .collect();
+            strict_subrules_snapshot.push((name.clone(), lines));
+            sr_map.insert(Value::String(name.clone()), Value::Sequence(seq.clone()));
+        }
+        if let Some(ref lines) = ks_subrule_lines {
+            strict_subrules_snapshot.push((KS_SUBRULE_NAME.to_string(), lines.clone()));
+            sr_map.insert(
+                Value::String(KS_SUBRULE_NAME.to_string()),
+                Value::Sequence(lines.iter().cloned().map(Value::String).collect()),
+            );
+        }
+        strict_subrules_snapshot.sort_by(|a, b| a.0.cmp(&b.0));
+        root.insert(subrules_key, Value::Mapping(sr_map));
+    }
+
+    let strict_yaml_signature = compute_strict_yaml_signature(
+        cfg.mode,
+        ks_rules_port.is_some(),
+        &strict_sig_entries,
+        &registry.generated_groups,
+        &registry.generated_subrules,
+        &direct_blocked_rules,
+    );
 
     let (updater_routing, system_updater_target_stale) = resolve_system_updater_routing_mode(
         root,
@@ -2155,17 +4015,27 @@ fn build_runtime_yaml_inner(
     root.insert(Value::String("listeners".into()), Value::Sequence(listeners));
 
     let has_auto_selector_groups = root_has_auto_selector_groups(root);
+    let has_proxy_providers = !all_root_provider_names(root).is_empty();
     let yaml = serde_yaml::to_string(&Value::Mapping(root.clone()))
         .map_err(|e| anyhow!("序列化运行时 YAML 失败: {e}"))?;
     Ok(BuiltRuntimeYaml {
         yaml,
         stale_rule_ids,
         target_ports,
+        ks_rules_port,
+        ks_target_ports,
+        direct_blocked_rules,
+        strict_yaml_signature,
+        strict_subrules_snapshot,
+        ks_target_effective_outbounds,
+        ks_rules_effective_outbound,
+        strict_generated_group_members,
         system_updater_port,
         system_updater_routing: updater_routing,
         system_updater_target_stale,
         dns_strategy,
         has_auto_selector_groups,
+        has_proxy_providers,
     })
 }
 
@@ -2959,29 +4829,43 @@ fn parse_proxies_response(
 }
 
 fn extract_live_proxy_selections(snap: &MihomoProxiesSnapshot) -> LiveProxySelections {
-    let mut selected = HashMap::with_capacity(snap.groups.len());
+    let mut selected = HashMap::with_capacity(snap.groups.len() + 1);
     let mut members = HashMap::with_capacity(snap.groups.len());
     for g in &snap.groups {
-        let now = g.now.trim();
-        if !now.is_empty() {
-            selected.insert(g.name.clone(), now.to_string());
+        if !g.now.is_empty() {
+            selected.insert(g.name.clone(), g.now.clone());
         }
-        let all_set: HashSet<String> = g
-            .all
-            .iter()
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .collect();
+        let all_set: HashSet<String> = g.all.iter().filter(|s| !s.is_empty()).cloned().collect();
         if !all_set.is_empty() {
             members.insert(g.name.clone(), all_set);
         }
     }
-    LiveProxySelections { selected, members }
+    let mut node_types = HashMap::with_capacity(snap.nodes.len());
+    for (name, info) in &snap.nodes {
+        let ty = info.proxy_type.trim();
+        if !ty.is_empty() {
+            node_types.insert(name.clone(), ty.to_string());
+        }
+    }
+    if !selected.contains_key("GLOBAL") {
+        if let Some(global_node) = snap.nodes.get("GLOBAL") {
+            if let Some(now) = global_node.now.as_deref().filter(|s| !s.is_empty()) {
+                selected.insert("GLOBAL".to_string(), now.to_string());
+            }
+        }
+    }
+    LiveProxySelections {
+        selected,
+        members,
+        node_types,
+        provider_node_types: HashMap::new(),
+        provider_enrichment_incomplete: false,
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct SingleProxyGroupLiveState {
+    proxy_type: Option<String>,
     now: Option<String>,
     all: HashSet<String>,
 }
@@ -3015,10 +4899,15 @@ fn parse_single_proxy_group_response(
     let obj = root
         .as_object()
         .ok_or_else(|| anyhow!("mihomo /proxies/{{name}} 响应不是 JSON 对象"))?;
+    let proxy_type = obj
+        .get("type")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let now = obj
         .get("now")
         .and_then(|v| v.as_str())
-        .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
     let all = obj
@@ -3026,12 +4915,198 @@ fn parse_single_proxy_group_response(
         .and_then(|v| v.as_array())
         .map(|arr| {
             arr.iter()
-                .filter_map(|item| item.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                .filter_map(|item| item.as_str().filter(|s| !s.is_empty()))
                 .map(str::to_string)
                 .collect::<HashSet<String>>()
         })
         .unwrap_or_default();
-    Ok(Some(SingleProxyGroupLiveState { now, all }))
+    Ok(Some(SingleProxyGroupLiveState {
+        proxy_type,
+        now,
+        all,
+    }))
+}
+
+fn parse_provider_proxy_type_response(status: u16, body: &[u8]) -> Result<Option<String>> {
+    if status == 404 {
+        return Ok(None);
+    }
+    if !(200..300).contains(&status) {
+        bail!(
+            "读取 mihomo provider 节点状态失败 (HTTP {}): {}",
+            status,
+            String::from_utf8_lossy(body).trim()
+        );
+    }
+    let root: serde_json::Value =
+        serde_json::from_slice(body).context("解析 mihomo /providers/proxies/{provider}/{proxy} JSON 失败")?;
+    let obj = root
+        .as_object()
+        .ok_or_else(|| anyhow!("mihomo provider 节点响应不是 JSON 对象"))?;
+    let proxy_type = obj
+        .get("type")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| anyhow!("mihomo provider 节点响应缺少有效的 type 字段"))?;
+    Ok(Some(proxy_type))
+}
+
+async fn fetch_controller_provider_proxy_type(
+    port: u16,
+    secret: &str,
+    provider: &str,
+    proxy: &str,
+) -> Result<Option<String>> {
+    let path = format!(
+        "/providers/proxies/{}/{}",
+        percent_encode_component(provider),
+        percent_encode_component(proxy)
+    );
+    let (status, body) = controller_http_request(port, secret, "GET", &path, None).await?;
+    parse_provider_proxy_type_response(status, &body)
+}
+
+const PROVIDER_QUERY_CONCURRENCY: usize = 8;
+const PROVIDER_NODE_TYPE_SOFT_TTL: Duration = Duration::from_secs(25);
+const PROVIDER_NODE_TYPE_HARD_TTL: Duration = Duration::from_secs(90);
+
+async fn query_provider_pairs_concurrently(
+    port: u16,
+    secret: &str,
+    pairs: Vec<(String, String)>,
+    live: &mut LiveProxySelections,
+    newly_fetched: &mut Vec<(String, String, Option<String>)>,
+) {
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    let mut to_fetch: Vec<(String, String)> = Vec::new();
+    for (provider, selected) in pairs {
+        if selected.is_empty() || is_builtin_non_proxy(&selected) {
+            continue;
+        }
+        let already_known = live
+            .provider_node_types
+            .get(&provider)
+            .is_some_and(|nodes| nodes.contains_key(&selected));
+        if already_known {
+            continue;
+        }
+        let key = (provider, selected);
+        if seen.insert(key.clone()) {
+            to_fetch.push(key);
+        }
+    }
+    if to_fetch.is_empty() {
+        return;
+    }
+
+    let sem = Arc::new(tokio::sync::Semaphore::new(PROVIDER_QUERY_CONCURRENCY));
+    let mut join_set = tokio::task::JoinSet::new();
+    for (provider, selected) in to_fetch {
+        let permit_sem = Arc::clone(&sem);
+        let sec = secret.to_string();
+        join_set.spawn(async move {
+            let _permit = permit_sem.acquire_owned().await;
+            let res = fetch_controller_provider_proxy_type(port, &sec, &provider, &selected).await;
+            (provider, selected, res)
+        });
+    }
+
+    while let Some(joined) = join_set.join_next().await {
+        match joined {
+            Ok((provider, selected, Ok(ty_opt))) => {
+                live.provider_node_types
+                    .entry(provider.clone())
+                    .or_default()
+                    .insert(selected.clone(), ty_opt.clone());
+                newly_fetched.push((provider, selected, ty_opt));
+            }
+            Ok((provider, selected, Err(err))) => {
+                live.provider_enrichment_incomplete = true;
+                tracing::debug!(
+                    "Failed querying provider '{}' for node '{}' type: {}",
+                    provider,
+                    selected,
+                    err
+                );
+            }
+            Err(_) => {
+                live.provider_enrichment_incomplete = true;
+            }
+        }
+    }
+}
+
+async fn enrich_provider_node_types_for_selection(
+    port: u16,
+    secret: &str,
+    providers: &[String],
+    selected: &str,
+    live: &mut LiveProxySelections,
+    newly_fetched: &mut Vec<(String, String, Option<String>)>,
+) {
+    if selected.is_empty() || is_builtin_non_proxy(selected) {
+        return;
+    }
+    let pairs: Vec<(String, String)> = providers
+        .iter()
+        .map(|p| (p.clone(), selected.to_string()))
+        .collect();
+    query_provider_pairs_concurrently(port, secret, pairs, live, newly_fetched).await;
+}
+
+async fn enrich_live_provider_node_types(
+    port: u16,
+    secret: &str,
+    root: &Mapping,
+    live: &mut LiveProxySelections,
+    newly_fetched: &mut Vec<(String, String, Option<String>)>,
+) {
+    let root_providers = all_root_provider_names(root);
+    if root_providers.is_empty() {
+        return;
+    }
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    if let Some(selected_global) = live
+        .selected
+        .get("GLOBAL")
+        .filter(|s| !s.is_empty() && !is_builtin_non_proxy(s))
+        .cloned()
+    {
+        for provider in &root_providers {
+            pairs.push((provider.clone(), selected_global.clone()));
+        }
+    }
+    if let Some(groups) = mapping_get_ci(root, "proxy-groups").and_then(|v| v.as_sequence()) {
+        for item in groups {
+            let Some(group_map) = item.as_mapping() else {
+                continue;
+            };
+            let Some(gname) = mapping_get_ci(group_map, "name")
+                .and_then(yaml_mihomo_string)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let providers = group_provider_names(root, group_map);
+            if providers.is_empty() {
+                continue;
+            }
+            let Some(selected) = live
+                .selected
+                .get(&gname)
+                .filter(|s| !s.is_empty() && !is_builtin_non_proxy(s))
+                .cloned()
+            else {
+                continue;
+            };
+            for provider in providers {
+                pairs.push((provider, selected.clone()));
+            }
+        }
+    }
+    query_provider_pairs_concurrently(port, secret, pairs, live, newly_fetched).await;
 }
 
 async fn resolve_target_live_selections(
@@ -3041,29 +5116,60 @@ async fn resolve_target_live_selections(
     target: &str,
     live: &mut LiveProxySelections,
     queried: &mut HashSet<String>,
+    completed_queries: &mut usize,
 ) -> Result<()> {
     let mut visited = HashSet::new();
-    let mut current = target.trim().to_string();
+    let mut current = target.to_string();
     loop {
         if current.is_empty() || is_builtin_non_proxy(&current) {
             return Ok(());
         }
-        if !visited.insert(current.to_ascii_lowercase()) {
+        if !visited.insert(current.clone()) {
+            return Ok(());
+        }
+        if current == "GLOBAL" {
+            if queried.insert("GLOBAL".to_string()) {
+                if let Some(state) =
+                    fetch_controller_proxy_group_state(port, secret, "GLOBAL").await?
+                {
+                    *completed_queries += 1;
+                    if let Some(ty) = state.proxy_type {
+                        live.node_types.insert("GLOBAL".to_string(), ty);
+                    }
+                    if !state.all.is_empty() {
+                        live.members.insert("GLOBAL".to_string(), state.all);
+                    }
+                    if let Some(now) = state.now {
+                        live.selected.insert("GLOBAL".to_string(), now.clone());
+                        let root_providers = all_root_provider_names(root);
+                        if is_named_static_group(root, &now) {
+                            current = now;
+                            continue;
+                        }
+                        if root_providers.is_empty()
+                            && !is_builtin_non_proxy(&now)
+                            && !is_named_static_proxy(root, &now)
+                            && !live.node_types.contains_key(&now)
+                            && queried.insert(now.clone())
+                        {
+                            if let Some(node_state) =
+                                fetch_controller_proxy_group_state(port, secret, &now).await?
+                            {
+                                *completed_queries += 1;
+                                if let Some(ty) = node_state.proxy_type {
+                                    live.node_types.insert(now, ty);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             return Ok(());
         }
         if is_named_static_proxy(root, &current) {
             return Ok(());
         }
-        let Some(group_map) = mapping_get_ci(root, "proxy-groups")
-            .and_then(|v| v.as_sequence())
-            .and_then(|groups| {
-                groups.iter().find_map(|item| {
-                    let m = item.as_mapping()?;
-                    let gname = mapping_get_ci(m, "name").and_then(|v| v.as_str())?;
-                    (gname == current).then_some(m)
-                })
-            })
-        else {
+        let Some(group_map) = find_group_mapping(root, &current) else {
             return Ok(());
         };
 
@@ -3071,31 +5177,19 @@ async fn resolve_target_live_selections(
             .and_then(|v| v.as_str())
             .is_some_and(group_type_reports_live_selection);
         let members = mapping_get_ci(group_map, "proxies").and_then(|v| v.as_sequence());
-        let has_use_providers = mapping_get_ci(group_map, "use")
-            .and_then(|v| v.as_sequence())
-            .is_some_and(|uses| !uses.is_empty());
-        let include_all = mapping_get_ci(group_map, "include-all")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let include_all_proxies = include_all
-            || mapping_get_ci(group_map, "include-all-proxies")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-        let include_all_providers = include_all
-            || mapping_get_ci(group_map, "include-all-providers")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-        let has_dynamic_providers = has_use_providers
-            || (include_all_providers
-                && mapping_get_ci(root, "proxy-providers")
-                    .and_then(|v| v.as_mapping())
-                    .is_some_and(|map| !map.is_empty()));
+        let (include_all_proxies, _, _) = group_has_dynamic_sources(root, group_map);
+        let providers = group_provider_names(root, group_map);
+        let has_dynamic_providers = !providers.is_empty();
 
         if uses_live_selection {
             if queried.insert(current.clone()) {
                 if let Some(state) =
                     fetch_controller_proxy_group_state(port, secret, &current).await?
                 {
+                    *completed_queries += 1;
+                    if let Some(ty) = state.proxy_type {
+                        live.node_types.insert(current.clone(), ty);
+                    }
                     if let Some(now) = state.now {
                         live.selected.insert(current.clone(), now);
                     }
@@ -3107,8 +5201,8 @@ async fn resolve_target_live_selections(
             if let Some(selected) = live
                 .selected
                 .get(&current)
-                .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
+                .cloned()
             {
                 let in_live_members = live
                     .members
@@ -3116,7 +5210,7 @@ async fn resolve_target_live_selections(
                     .is_some_and(|set| set.contains(&selected));
                 let in_static_members = members.is_some_and(|seq| {
                     seq.iter()
-                        .any(|v| v.as_str().map(str::trim) == Some(selected.as_str()))
+                        .any(|v| yaml_mihomo_string(v).as_deref() == Some(selected.as_str()))
                 });
                 let in_included_proxies =
                     include_all_proxies && is_named_static_proxy(root, &selected);
@@ -3130,59 +5224,123 @@ async fn resolve_target_live_selections(
                         current = selected;
                         continue;
                     }
+                    if !is_builtin_non_proxy(&selected)
+                        && !is_named_static_proxy(root, &selected)
+                        && !has_dynamic_providers
+                        && !live.node_types.contains_key(&selected)
+                        && queried.insert(selected.clone())
+                    {
+                        if let Some(node_state) =
+                            fetch_controller_proxy_group_state(port, secret, &selected).await?
+                        {
+                            *completed_queries += 1;
+                            if let Some(ty) = node_state.proxy_type {
+                                live.node_types.insert(selected, ty);
+                            }
+                        }
+                    }
                     return Ok(());
                 }
             }
         }
 
-        if let Some(first_member) = members.and_then(|seq| seq.iter().find_map(|v| v.as_str())) {
-            current = first_member.trim().to_string();
+        if let Some(first_member) = members.and_then(|seq| seq.iter().find_map(yaml_mihomo_string)) {
+            current = first_member;
             continue;
         }
         return Ok(());
     }
 }
 
-async fn fetch_live_proxy_selections_by_groups(
+#[allow(clippy::too_many_arguments)]
+async fn collect_live_proxy_group_states(
     port: u16,
     secret: &str,
     root: &Mapping,
     cfg: &MihomoConfig,
     rule_bindings: &[RuleTargetBinding],
+    kill_switch_rules: &[KillSwitchRulePolicy],
     custom_proxies: &[ProxyServerConfig],
-) -> Result<(LiveProxySelections, usize)> {
+    live: &mut LiveProxySelections,
+    queried: &mut HashSet<String>,
+    completed_queries: &mut usize,
+) -> Result<()> {
+    let has_ks_rules = !kill_switch_rules.is_empty();
+    let has_ks_auto = kill_switch_rules.iter().any(|r| {
+        r.target
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none()
+    });
+
     if cfg.mode == MihomoMode::Global {
-        let mut live = LiveProxySelections::default();
-        let mut queried = HashSet::new();
         if let Some(state) = fetch_controller_proxy_group_state(port, secret, "GLOBAL").await? {
-            queried.insert("global".to_string());
+            *completed_queries += 1;
+            queried.insert("GLOBAL".to_string());
+            if let Some(ty) = state.proxy_type {
+                live.node_types.insert("GLOBAL".to_string(), ty);
+            }
             if !state.all.is_empty() {
                 live.members.insert("GLOBAL".to_string(), state.all);
             }
             if let Some(now) = state.now {
                 live.selected.insert("GLOBAL".to_string(), now.clone());
+                let root_providers = all_root_provider_names(root);
                 if is_named_static_group(root, &now) {
                     resolve_target_live_selections(
                         port,
                         secret,
                         root,
                         &now,
-                        &mut live,
-                        &mut queried,
+                        live,
+                        queried,
+                        completed_queries,
                     )
                     .await?;
+                } else if root_providers.is_empty()
+                    && !is_builtin_non_proxy(&now)
+                    && !is_named_static_proxy(root, &now)
+                    && !live.node_types.contains_key(&now)
+                    && queried.insert(now.clone())
+                {
+                    if let Some(node_state) =
+                        fetch_controller_proxy_group_state(port, secret, &now).await?
+                    {
+                        *completed_queries += 1;
+                        if let Some(ty) = node_state.proxy_type {
+                            live.node_types.insert(now, ty);
+                        }
+                    }
                 }
             }
         }
-        return Ok((live, queried.len()));
+        if has_ks_rules {
+            let mut checked = HashSet::new();
+            for ks in kill_switch_rules {
+                if let Some(target) = ks.target.as_deref().filter(|s| !s.trim().is_empty())
+                {
+                    if checked.insert(target.to_string()) {
+                        resolve_target_live_selections(
+                            port,
+                            secret,
+                            root,
+                            target,
+                            live,
+                            queried,
+                            completed_queries,
+                        )
+                        .await?;
+                    }
+                }
+            }
+        }
+        return Ok(());
     }
 
     if cfg.mode != MihomoMode::Rule {
-        return Ok((LiveProxySelections::default(), 0));
+        return Ok(());
     }
-
-    let mut live = LiveProxySelections::default();
-    let mut queried = HashSet::new();
 
     // Priority A: MATCH,<target>
     if let Some(Value::Sequence(rules)) = mapping_get_ci(root, "rules") {
@@ -3198,12 +5356,13 @@ async fn fetch_live_proxy_selections_by_groups(
                         secret,
                         root,
                         target,
-                        &mut live,
-                        &mut queried,
+                        live,
+                        queried,
+                        completed_queries,
                     )
                     .await?;
-                    if is_effective_proxy_outbound(root, target, &live) {
-                        return Ok((live, queried.len()));
+                    if !has_ks_rules && is_effective_proxy_outbound(root, target, live) {
+                        return Ok(());
                     }
                 }
             }
@@ -3212,42 +5371,69 @@ async fn fetch_live_proxy_selections_by_groups(
 
     let mut checked_targets = HashSet::new();
 
-    // Priority B: Per-app rule bindings
+    // Priority B: Per-app rule bindings & Kill Switch pinned targets
     for binding in rule_bindings {
-        let target = binding.target.trim();
-        if checked_targets.insert(target.to_string()) {
-            resolve_target_live_selections(port, secret, root, target, &mut live, &mut queried)
+        let target = binding.target.as_str();
+        if !target.trim().is_empty() && checked_targets.insert(target.to_string()) {
+            resolve_target_live_selections(
+                port,
+                secret,
+                root,
+                target,
+                live,
+                queried,
+                completed_queries,
+            )
+            .await?;
+            if !has_ks_rules && is_effective_proxy_outbound(root, target, live) {
+                return Ok(());
+            }
+        }
+    }
+    for ks in kill_switch_rules {
+        if let Some(target) = ks.target.as_deref().filter(|s| !s.trim().is_empty()) {
+            if checked_targets.insert(target.to_string()) {
+                resolve_target_live_selections(
+                    port,
+                    secret,
+                    root,
+                    target,
+                    live,
+                    queried,
+                    completed_queries,
+                )
                 .await?;
-            if is_effective_proxy_outbound(root, target, &live) {
-                return Ok((live, queried.len()));
             }
         }
     }
 
     // Priority C: Non-IN-NAME subscription rules
-    if let Some(Value::Sequence(rules)) = mapping_get_ci(root, "rules") {
-        for item in rules {
-            let Some(rule_str) = item.as_str() else {
-                continue;
-            };
-            let trimmed = rule_str.trim();
-            if trimmed.to_ascii_uppercase().starts_with("IN-NAME,") {
-                continue;
-            }
-            if let Some(target) = extract_custom_rule_target(trimmed) {
-                let target = target.trim();
-                if checked_targets.insert(target.to_string()) {
-                    resolve_target_live_selections(
-                        port,
-                        secret,
-                        root,
-                        target,
-                        &mut live,
-                        &mut queried,
-                    )
-                    .await?;
-                    if is_effective_proxy_outbound(root, target, &live) {
-                        return Ok((live, queried.len()));
+    if !has_ks_rules || has_ks_auto {
+        if let Some(Value::Sequence(rules)) = mapping_get_ci(root, "rules") {
+            for item in rules {
+                let Some(rule_str) = item.as_str() else {
+                    continue;
+                };
+                let trimmed = rule_str.trim();
+                if trimmed.to_ascii_uppercase().starts_with("IN-NAME,") {
+                    continue;
+                }
+                if let Some(target) = extract_custom_rule_target(trimmed) {
+                    let target = target.trim();
+                    if checked_targets.insert(target.to_string()) {
+                        resolve_target_live_selections(
+                            port,
+                            secret,
+                            root,
+                            target,
+                            live,
+                            queried,
+                            completed_queries,
+                        )
+                        .await?;
+                        if !has_ks_rules && is_effective_proxy_outbound(root, target, live) {
+                            return Ok(());
+                        }
                     }
                 }
             }
@@ -3255,41 +5441,600 @@ async fn fetch_live_proxy_selections_by_groups(
     }
 
     // Priority D: First dedicated custom proxy server
-    if let Some(first_custom) = custom_proxies.first() {
-        let name = custom_proxy_mihomo_name(first_custom.id);
-        if is_available_rule_target(root, &name) {
-            return Ok((live, queried.len()));
+    if !has_ks_rules {
+        if let Some(first_custom) = custom_proxies.first() {
+            let name = custom_proxy_mihomo_name(first_custom.id);
+            if is_available_rule_target(root, &name) {
+                return Ok(());
+            }
         }
     }
 
     // Priority E: Proxy groups in declaration order
-    if let Some(Value::Sequence(groups)) = mapping_get_ci(root, "proxy-groups") {
-        for item in groups {
-            if let Some(name) = item
-                .as_mapping()
-                .and_then(|m| mapping_get_ci(m, "name"))
-                .and_then(|v| v.as_str())
-            {
-                let target = name.trim();
-                if checked_targets.insert(target.to_string()) {
-                    resolve_target_live_selections(
-                        port,
-                        secret,
-                        root,
-                        target,
-                        &mut live,
-                        &mut queried,
-                    )
-                    .await?;
-                    if is_effective_proxy_outbound(root, target, &live) {
-                        return Ok((live, queried.len()));
+    if !has_ks_rules || has_ks_auto {
+        if let Some(Value::Sequence(groups)) = mapping_get_ci(root, "proxy-groups") {
+            for item in groups {
+                if let Some(name) = item
+                    .as_mapping()
+                    .and_then(|m| mapping_get_ci(m, "name"))
+                    .and_then(yaml_mihomo_string)
+                {
+                    let target = name.trim();
+                    if checked_targets.insert(target.to_string()) {
+                        resolve_target_live_selections(
+                            port,
+                            secret,
+                            root,
+                            target,
+                            live,
+                            queried,
+                            completed_queries,
+                        )
+                        .await?;
+                        if !has_ks_rules && is_effective_proxy_outbound(root, target, live) {
+                            return Ok(());
+                        }
                     }
                 }
             }
         }
     }
 
-    Ok((live, queried.len()))
+    Ok(())
+}
+
+enum PerGroupLiveUpdate {
+    GroupState {
+        group: String,
+        state: SingleProxyGroupLiveState,
+    },
+    NodeType {
+        name: String,
+        proxy_type: String,
+    },
+    ProviderType {
+        provider: String,
+        node: String,
+        ty_opt: Option<String>,
+    },
+    ProviderIncomplete,
+    GroupError(anyhow::Error),
+}
+
+fn collect_ks_per_group_initial_targets(
+    root: &Mapping,
+    cfg: &MihomoConfig,
+    rule_bindings: &[RuleTargetBinding],
+    kill_switch_rules: &[KillSwitchRulePolicy],
+) -> Vec<String> {
+    let mut targets = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push_target = |raw: &str| {
+        if raw.trim().is_empty() || is_builtin_non_proxy(raw) || is_named_static_proxy(root, raw) {
+            return;
+        }
+        if seen.insert(raw.to_string()) {
+            targets.push(raw.to_string());
+        }
+    };
+
+    if cfg.mode == MihomoMode::Global {
+        push_target("GLOBAL");
+        for ks in kill_switch_rules {
+            if let Some(target) = ks.target.as_deref() {
+                push_target(target);
+            }
+        }
+    } else if cfg.mode == MihomoMode::Rule {
+        let has_ks_auto = kill_switch_rules.iter().any(|r| {
+            r.target
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none()
+        });
+
+        // Priority A: MATCH,<target>
+        if let Some(Value::Sequence(rules)) = mapping_get_ci(root, "rules") {
+            for item in rules {
+                let Some(rule_str) = item.as_str() else {
+                    continue;
+                };
+                let mut parts = rule_str.split(',').map(str::trim);
+                if parts.next().is_some_and(|k| k.eq_ignore_ascii_case("MATCH")) {
+                    if let Some(target) = parts.next() {
+                        push_target(target);
+                    }
+                }
+            }
+        }
+
+        // Priority B: Per-app rule bindings & Kill Switch pinned targets
+        for binding in rule_bindings {
+            push_target(&binding.target);
+        }
+        for ks in kill_switch_rules {
+            if let Some(target) = ks.target.as_deref() {
+                push_target(target);
+            }
+        }
+
+        // Priority C & E: Auto rules need subscription rules & declared groups
+        if has_ks_auto {
+            if let Some(Value::Sequence(rules)) = mapping_get_ci(root, "rules") {
+                for item in rules {
+                    let Some(rule_str) = item.as_str() else {
+                        continue;
+                    };
+                    let trimmed = rule_str.trim();
+                    if trimmed.to_ascii_uppercase().starts_with("IN-NAME,") {
+                        continue;
+                    }
+                    if let Some(target) = extract_custom_rule_target(trimmed) {
+                        push_target(target);
+                    }
+                }
+            }
+            if let Some(Value::Sequence(groups)) = mapping_get_ci(root, "proxy-groups") {
+                for item in groups {
+                    if let Some(name) = item
+                        .as_mapping()
+                        .and_then(|m| mapping_get_ci(m, "name"))
+                        .and_then(yaml_mihomo_string)
+                    {
+                        if !name.is_empty()
+                            && !is_builtin_non_proxy(&name)
+                            && !is_named_static_proxy(root, &name)
+                            && seen.insert(name.clone())
+                        {
+                            targets.push(name);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Also include all member subgroups of any reachable auto-group (url-test / fallback / load-balance)
+    // so backup subgroups (e.g. alongside a DIRECT primary) get queried and can still take over traffic.
+    let mut bfs: VecDeque<String> = targets.iter().cloned().collect();
+    while let Some(group_name) = bfs.pop_front() {
+        let Some(group_map) = find_group_mapping(root, &group_name) else {
+            continue;
+        };
+        let group_type = mapping_get_ci(group_map, "type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if !is_auto_group_type(group_type) {
+            continue;
+        }
+        if let Some(members) = mapping_get_ci(group_map, "proxies").and_then(|v| v.as_sequence()) {
+            for item in members {
+                if let Some(member) = yaml_mihomo_string(item) {
+                    if (member == "GLOBAL" || is_named_static_group(root, &member))
+                        && seen.insert(member.clone())
+                    {
+                        targets.push(member.clone());
+                        bfs.push_back(member);
+                    }
+                }
+            }
+        }
+    }
+
+    targets
+}
+
+fn spawn_unclaimed_provider_queries(
+    port: u16,
+    secret: &str,
+    providers: &[String],
+    selected: &str,
+    sem: &Arc<tokio::sync::Semaphore>,
+    claimed_providers: &Arc<std::sync::Mutex<HashSet<(String, String)>>>,
+    tx: &tokio::sync::mpsc::UnboundedSender<PerGroupLiveUpdate>,
+    prov_tasks: &mut tokio::task::JoinSet<()>,
+) {
+    if selected.is_empty() || is_builtin_non_proxy(selected) {
+        return;
+    }
+    for provider in providers {
+        let key = (provider.clone(), selected.to_string());
+        if !claimed_providers.lock().unwrap().insert(key.clone()) {
+            continue;
+        }
+        let permit_sem = Arc::clone(sem);
+        let sec = secret.to_string();
+        let tx_out = tx.clone();
+        prov_tasks.spawn(async move {
+            let _permit = permit_sem.acquire_owned().await;
+            match fetch_controller_provider_proxy_type(port, &sec, &key.0, &key.1).await {
+                Ok(ty_opt) => {
+                    let _ = tx_out.send(PerGroupLiveUpdate::ProviderType {
+                        provider: key.0,
+                        node: key.1,
+                        ty_opt,
+                    });
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        "Failed querying provider '{}' for node '{}' type: {}",
+                        key.0,
+                        key.1,
+                        err
+                    );
+                    let _ = tx_out.send(PerGroupLiveUpdate::ProviderIncomplete);
+                }
+            }
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn resolve_target_chain_and_providers_task(
+    port: u16,
+    secret: String,
+    root: Arc<Mapping>,
+    target: String,
+    sem: Arc<tokio::sync::Semaphore>,
+    claimed_groups: Arc<std::sync::Mutex<HashSet<String>>>,
+    claimed_providers: Arc<std::sync::Mutex<HashSet<(String, String)>>>,
+    tx: tokio::sync::mpsc::UnboundedSender<PerGroupLiveUpdate>,
+) {
+    let mut visited = HashSet::new();
+    let mut queue = VecDeque::from([target]);
+    let mut prov_tasks = tokio::task::JoinSet::new();
+
+    while let Some(current) = queue.pop_front() {
+        if current.is_empty() || is_builtin_non_proxy(&current) {
+            continue;
+        }
+        if !visited.insert(current.clone()) {
+            continue;
+        }
+        if current == "GLOBAL" {
+            let should_query = claimed_groups.lock().unwrap().insert("GLOBAL".to_string());
+            if !should_query {
+                continue;
+            }
+            let state_res = {
+                let _permit = sem.acquire().await;
+                fetch_controller_proxy_group_state(port, &secret, "GLOBAL").await
+            };
+            let state = match state_res {
+                Ok(Some(s)) => s,
+                Ok(None) => continue,
+                Err(e) => {
+                    let _ = tx.send(PerGroupLiveUpdate::GroupError(e));
+                    continue;
+                }
+            };
+            let now_opt = state.now.clone();
+            let _ = tx.send(PerGroupLiveUpdate::GroupState {
+                group: "GLOBAL".to_string(),
+                state,
+            });
+            if let Some(now) = now_opt {
+                let root_providers = all_root_provider_names(&root);
+                if !root_providers.is_empty() && !is_builtin_non_proxy(&now) {
+                    spawn_unclaimed_provider_queries(
+                        port,
+                        &secret,
+                        &root_providers,
+                        &now,
+                        &sem,
+                        &claimed_providers,
+                        &tx,
+                        &mut prov_tasks,
+                    );
+                }
+                if is_named_static_group(&root, &now) {
+                    queue.push_back(now);
+                    continue;
+                }
+                if root_providers.is_empty()
+                    && !is_builtin_non_proxy(&now)
+                    && !is_named_static_proxy(&root, &now)
+                    && claimed_groups.lock().unwrap().insert(now.clone())
+                {
+                    let node_res = {
+                        let _permit = sem.acquire().await;
+                        fetch_controller_proxy_group_state(port, &secret, &now).await
+                    };
+                    match node_res {
+                        Ok(Some(node_state)) => {
+                            if let Some(ty) = node_state.proxy_type {
+                                let _ = tx.send(PerGroupLiveUpdate::NodeType {
+                                    name: now,
+                                    proxy_type: ty,
+                                });
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            let _ = tx.send(PerGroupLiveUpdate::GroupError(e));
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        if is_named_static_proxy(&root, &current) {
+            continue;
+        }
+        let Some(group_map) = find_group_mapping(&root, &current) else {
+            continue;
+        };
+
+        let group_type = mapping_get_ci(group_map, "type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let uses_live_selection = group_type_reports_live_selection(group_type);
+        let members = mapping_get_ci(group_map, "proxies").and_then(|v| v.as_sequence());
+        let (include_all_proxies, _, _) = group_has_dynamic_sources(&root, group_map);
+        let providers = group_provider_names(&root, group_map);
+        let has_dynamic_providers = !providers.is_empty();
+
+        if is_auto_group_type(group_type) {
+            if let Some(seq) = members {
+                for item in seq {
+                    if let Some(member) = yaml_mihomo_string(item) {
+                        if member == "GLOBAL" || is_named_static_group(&root, &member) {
+                            queue.push_back(member);
+                        }
+                    }
+                }
+            }
+        }
+
+        if uses_live_selection {
+            let should_query = claimed_groups.lock().unwrap().insert(current.clone());
+            if should_query {
+                let state_res = {
+                    let _permit = sem.acquire().await;
+                    fetch_controller_proxy_group_state(port, &secret, &current).await
+                };
+                match state_res {
+                    Ok(Some(state)) => {
+                        let live_now = state
+                            .now
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        let live_all = state.all.clone();
+                        let _ = tx.send(PerGroupLiveUpdate::GroupState {
+                            group: current.clone(),
+                            state,
+                        });
+                        if let Some(selected) = live_now {
+                            let in_live_members = live_all.contains(&selected);
+                            let in_static_members = members.is_some_and(|seq| {
+                                seq.iter()
+                                    .any(|v| yaml_mihomo_string(v).as_deref() == Some(selected.as_str()))
+                            });
+                            let in_included_proxies =
+                                include_all_proxies && is_named_static_proxy(&root, &selected);
+                            if in_live_members
+                                || in_static_members
+                                || in_included_proxies
+                                || has_dynamic_providers
+                            {
+                                if has_dynamic_providers && !is_builtin_non_proxy(&selected) {
+                                    spawn_unclaimed_provider_queries(
+                                        port,
+                                        &secret,
+                                        &providers,
+                                        &selected,
+                                        &sem,
+                                        &claimed_providers,
+                                        &tx,
+                                        &mut prov_tasks,
+                                    );
+                                }
+                                if is_named_static_group(&root, &selected) {
+                                    queue.push_back(selected);
+                                    continue;
+                                }
+                                if !is_builtin_non_proxy(&selected)
+                                    && !is_named_static_proxy(&root, &selected)
+                                    && !has_dynamic_providers
+                                    && claimed_groups.lock().unwrap().insert(selected.clone())
+                                {
+                                    let node_res = {
+                                        let _permit = sem.acquire().await;
+                                        fetch_controller_proxy_group_state(port, &secret, &selected)
+                                            .await
+                                    };
+                                    match node_res {
+                                        Ok(Some(node_state)) => {
+                                            if let Some(ty) = node_state.proxy_type {
+                                                let _ = tx.send(PerGroupLiveUpdate::NodeType {
+                                                    name: selected,
+                                                    proxy_type: ty,
+                                                });
+                                            }
+                                        }
+                                        Ok(None) => {}
+                                        Err(e) => {
+                                            let _ = tx.send(PerGroupLiveUpdate::GroupError(e));
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        let _ = tx.send(PerGroupLiveUpdate::GroupError(e));
+                        continue;
+                    }
+                }
+            } else {
+                continue;
+            }
+        }
+
+        if let Some(first_member) = members.and_then(|seq| seq.iter().find_map(yaml_mihomo_string)) {
+            queue.push_back(first_member);
+            continue;
+        }
+    }
+
+    while prov_tasks.join_next().await.is_some() {}
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_live_proxy_selections_by_groups_concurrent(
+    port: u16,
+    secret: &str,
+    root: &Mapping,
+    cfg: &MihomoConfig,
+    rule_bindings: &[RuleTargetBinding],
+    kill_switch_rules: &[KillSwitchRulePolicy],
+    live: &mut LiveProxySelections,
+    queried: &mut HashSet<String>,
+    completed_queries: &mut usize,
+    newly_fetched: &mut Vec<(String, String, Option<String>)>,
+) -> Result<()> {
+    let initial_targets =
+        collect_ks_per_group_initial_targets(root, cfg, rule_bindings, kill_switch_rules);
+    if initial_targets.is_empty() {
+        return Ok(());
+    }
+
+    let root_arc = Arc::new(root.clone());
+    let sem = Arc::new(tokio::sync::Semaphore::new(PROVIDER_QUERY_CONCURRENCY));
+    let claimed_groups = Arc::new(std::sync::Mutex::new(HashSet::new()));
+    let mut initial_claimed_providers = HashSet::new();
+    for (provider, nodes) in &live.provider_node_types {
+        for node in nodes.keys() {
+            initial_claimed_providers.insert((provider.clone(), node.clone()));
+        }
+    }
+    let claimed_providers = Arc::new(std::sync::Mutex::new(initial_claimed_providers));
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut join_set = tokio::task::JoinSet::new();
+    for target in initial_targets {
+        let sem_c = Arc::clone(&sem);
+        let groups_c = Arc::clone(&claimed_groups);
+        let provs_c = Arc::clone(&claimed_providers);
+        let root_c = Arc::clone(&root_arc);
+        let tx_c = tx.clone();
+        let sec = secret.to_string();
+        join_set.spawn(async move {
+            resolve_target_chain_and_providers_task(
+                port, sec, root_c, target, sem_c, groups_c, provs_c, tx_c,
+            )
+            .await;
+        });
+    }
+    drop(tx);
+
+    let mut first_error: Option<anyhow::Error> = None;
+    while let Some(update) = rx.recv().await {
+        match update {
+            PerGroupLiveUpdate::GroupState { group, state } => {
+                *completed_queries += 1;
+                queried.insert(group.clone());
+                if let Some(ty) = state.proxy_type {
+                    live.node_types.insert(group.clone(), ty);
+                }
+                if let Some(now) = state.now {
+                    live.selected.insert(group.clone(), now);
+                }
+                if !state.all.is_empty() {
+                    live.members.insert(group, state.all);
+                }
+            }
+            PerGroupLiveUpdate::NodeType { name, proxy_type } => {
+                *completed_queries += 1;
+                queried.insert(name.clone());
+                live.node_types.insert(name, proxy_type);
+            }
+            PerGroupLiveUpdate::ProviderType {
+                provider,
+                node,
+                ty_opt,
+            } => {
+                live.provider_node_types
+                    .entry(provider.clone())
+                    .or_default()
+                    .insert(node.clone(), ty_opt.clone());
+                newly_fetched.push((provider, node, ty_opt));
+            }
+            PerGroupLiveUpdate::ProviderIncomplete => {
+                live.provider_enrichment_incomplete = true;
+            }
+            PerGroupLiveUpdate::GroupError(err) => {
+                live.provider_enrichment_incomplete = true;
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+            }
+        }
+    }
+
+    while let Some(res) = join_set.join_next().await {
+        if res.is_err() {
+            live.provider_enrichment_incomplete = true;
+        }
+    }
+
+    if let Some(err) = first_error {
+        if *completed_queries == 0 && newly_fetched.is_empty() {
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_live_proxy_selections_by_groups(
+    port: u16,
+    secret: &str,
+    root: &Mapping,
+    cfg: &MihomoConfig,
+    rule_bindings: &[RuleTargetBinding],
+    kill_switch_rules: &[KillSwitchRulePolicy],
+    custom_proxies: &[ProxyServerConfig],
+    live: &mut LiveProxySelections,
+    queried: &mut HashSet<String>,
+    completed_queries: &mut usize,
+    newly_fetched: &mut Vec<(String, String, Option<String>)>,
+) -> Result<()> {
+    if !kill_switch_rules.is_empty() && matches!(cfg.mode, MihomoMode::Rule | MihomoMode::Global) {
+        return fetch_live_proxy_selections_by_groups_concurrent(
+            port,
+            secret,
+            root,
+            cfg,
+            rule_bindings,
+            kill_switch_rules,
+            live,
+            queried,
+            completed_queries,
+            newly_fetched,
+        )
+        .await;
+    }
+
+    collect_live_proxy_group_states(
+        port,
+        secret,
+        root,
+        cfg,
+        rule_bindings,
+        kill_switch_rules,
+        custom_proxies,
+        live,
+        queried,
+        completed_queries,
+    )
+    .await?;
+    enrich_live_provider_node_types(port, secret, root, live, newly_fetched).await;
+    Ok(())
 }
 
 pub async fn select_controller_proxy(
@@ -3403,6 +6148,14 @@ struct RuntimeEndpointParams<'a> {
     internal_dns_port: Option<u16>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SelectProxyOutcome {
+    pub reloaded_yaml: bool,
+    pub dns_changed: bool,
+    pub direct_blocks_changed: bool,
+    pub strict_epoch_bumped: bool,
+}
+
 struct MihomoRuntime {
     child: Child,
     _job: OwnedMihomoJob,
@@ -3415,6 +6168,8 @@ struct MihomoRuntime {
     internal_dns_port: Option<u16>,
     mixed_port: Option<u16>,
     target_ports: HashMap<String, u16>,
+    ks_rules_port: Option<u16>,
+    ks_target_ports: HashMap<String, u16>,
     system_updater_port: Option<u16>,
 }
 
@@ -3646,35 +6401,38 @@ fn collect_reachable_custom_proxy_ids(
         }
         let matching_group = groups.iter().copied().find(|group| {
             mapping_get_ci(group, "name")
-                .and_then(Value::as_str)
-                .map(str::trim)
+                .and_then(yaml_mihomo_string)
+                .map(|s| s.trim().to_string())
+                .as_deref()
                 == Some(target.as_str())
         });
         if let Some(group) = matching_group {
             let includes_all_proxies = mapping_get_ci(group, "include-all")
-                .and_then(Value::as_bool)
+                .and_then(yaml_mihomo_bool)
                 == Some(true)
                 || mapping_get_ci(group, "include-all-proxies")
-                    .and_then(Value::as_bool)
+                    .and_then(yaml_mihomo_bool)
                     == Some(true);
             if includes_all_proxies {
                 reachable.extend(custom_ids.iter().copied());
             }
             if let Some(members) = mapping_get_ci(group, "proxies").and_then(Value::as_sequence) {
                 for member in members {
-                    if let Some(member_name) =
-                        member.as_str().map(str::trim).filter(|s| !s.is_empty())
+                    if let Some(member_name) = yaml_mihomo_string(member)
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
                     {
-                        if visited_targets.insert(member_name.to_string()) {
-                            queue.push_back(member_name.to_string());
+                        if visited_targets.insert(member_name.clone()) {
+                            queue.push_back(member_name);
                         }
                     }
                 }
             }
         } else if let Some(proxy) = proxies.iter().copied().find(|p| {
             mapping_get_ci(p, "name")
-                .and_then(Value::as_str)
-                .map(str::trim)
+                .and_then(yaml_mihomo_string)
+                .map(|s| s.trim().to_string())
+                .as_deref()
                 == Some(target.as_str())
         }) {
             if let Some(dialer) = mapping_get_ci(proxy, "dialer-proxy")
@@ -3686,7 +6444,7 @@ fn collect_reachable_custom_proxy_ids(
                     queue.push_back(dialer.to_string());
                 }
             }
-        } else if target.eq_ignore_ascii_case("GLOBAL") {
+        } else if target == "GLOBAL" {
             reachable.extend(custom_ids.iter().copied());
         }
     }
@@ -3913,12 +6671,25 @@ fn compute_system_updater_runtime_route(
 struct GeneratedRuntimeYaml {
     path: PathBuf,
     target_ports: HashMap<String, u16>,
+    ks_rules_port: Option<u16>,
+    ks_target_ports: HashMap<String, u16>,
+    direct_blocked_rules: Vec<RuleDirectBlockInfo>,
+    strict_yaml_signature: u64,
     system_updater_port: Option<u16>,
     system_updater_runtime_route: Option<SystemUpdaterRuntimeRoute>,
     system_updater_target_stale: bool,
     dns_strategy: Option<DnsOutboundStrategy>,
     has_auto_selector_groups: bool,
+    has_proxy_providers: bool,
     stale_rule_ids: Vec<Uuid>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CachedProfileYamlHash {
+    profile_id: Uuid,
+    file_len: u64,
+    modified: Option<std::time::SystemTime>,
+    yaml_sha256: [u8; 32],
 }
 
 pub struct MihomoManager {
@@ -3934,6 +6705,11 @@ pub struct MihomoManager {
     published_proxy: RwLock<Option<ProxyServerConfig>>,
     published_dns_port: RwLock<Option<u16>>,
     published_target_ports: RwLock<HashMap<String, u16>>,
+    published_ks_rules_port: RwLock<Option<u16>>,
+    published_ks_target_ports: RwLock<HashMap<String, u16>>,
+    published_direct_blocked_rules: RwLock<Vec<RuleDirectBlockInfo>>,
+    last_strict_yaml_signature: RwLock<Option<u64>>,
+    ks_strict_epoch: Arc<AtomicU64>,
     published_system_updater_port: RwLock<Option<u16>>,
     published_system_updater_route: RwLock<Option<SystemUpdaterRuntimeRoute>>,
     system_updater_target_stale: AtomicBool,
@@ -3948,17 +6724,75 @@ pub struct MihomoManager {
     consecutive_failures: Mutex<u32>,
     next_restart_at: Mutex<Option<Instant>>,
     rule_bindings: RwLock<Vec<RuleTargetBinding>>,
+    kill_switch_rules: RwLock<Vec<KillSwitchRulePolicy>>,
     stale_rule_bindings: RwLock<Vec<Uuid>>,
     custom_proxies: RwLock<Vec<ProxyServerConfig>>,
     system_updater: RwLock<SystemUpdaterProxyConfig>,
     default_proxy_id: RwLock<Option<Uuid>>,
     group_selections: RwLock<LiveProxySelections>,
+    provider_node_type_cache: RwLock<HashMap<(Option<Uuid>, String, String), (Option<String>, Instant)>>,
     last_dns_strategy: RwLock<Option<DnsOutboundStrategy>>,
+    last_applied_mode: RwLock<Option<MihomoMode>>,
+    last_applied_profile_fingerprint: RwLock<Option<[u8; 32]>>,
+    cached_profile_yaml_hash: RwLock<Option<CachedProfileYamlHash>>,
+    #[cfg(test)]
+    profile_yaml_hash_recompute_count: AtomicU64,
     applied_dns_config: RwLock<Option<(MihomoDnsConfig, bool)>>,
     dns_alignment_pending: AtomicBool,
     prefer_per_group_dns_query: AtomicBool,
     has_auto_selector_groups: AtomicBool,
+    has_proxy_providers: AtomicBool,
     last_dns_auto_recheck_at: Mutex<Option<Instant>>,
+}
+
+fn hash_profile_yaml_bytes(yaml: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update((yaml.len() as u64).to_le_bytes());
+    hasher.update(yaml.as_bytes());
+    hasher.finalize().into()
+}
+
+fn compute_profile_fingerprint_from_yaml_hash(
+    profile_id: Option<Uuid>,
+    yaml_hash: Option<[u8; 32]>,
+    custom_proxies: &[ProxyServerConfig],
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    match profile_id {
+        Some(id) => {
+            hasher.update([1]);
+            hasher.update(id.as_bytes());
+        }
+        None => hasher.update([0]),
+    }
+    match yaml_hash {
+        Some(digest) => {
+            hasher.update([1]);
+            hasher.update(digest);
+        }
+        None => hasher.update([0]),
+    }
+    let mut sorted_custom: Vec<&ProxyServerConfig> = custom_proxies.iter().collect();
+    sorted_custom.sort_by_key(|p| p.id);
+    hasher.update((sorted_custom.len() as u64).to_le_bytes());
+    for proxy in sorted_custom {
+        hasher.update(proxy.id.as_bytes());
+        hash_custom_proxy_params(&mut hasher, proxy);
+    }
+    hasher.finalize().into()
+}
+
+#[cfg(test)]
+fn compute_profile_fingerprint(
+    profile_id: Option<Uuid>,
+    profile_yaml: Option<&str>,
+    custom_proxies: &[ProxyServerConfig],
+) -> [u8; 32] {
+    compute_profile_fingerprint_from_yaml_hash(
+        profile_id,
+        profile_yaml.map(hash_profile_yaml_bytes),
+        custom_proxies,
+    )
 }
 
 fn validate_geo_redirect_url(url: &reqwest::Url) -> std::result::Result<(), &'static str> {
@@ -4008,6 +6842,26 @@ fn validate_geo_asset_file(canonical_name: &str, path: &Path, total: u64) -> Res
         bail!("{canonical_name} 校验失败：非有效 Protobuf Geo 数据库格式，已拒绝覆盖");
     }
     Ok(())
+}
+
+fn build_post_switch_fallback_live(
+    state_invalidated: bool,
+    prev_live: &LiveProxySelections,
+    group_providers: &[String],
+    proxy: &str,
+) -> LiveProxySelections {
+    if state_invalidated {
+        return LiveProxySelections::default();
+    }
+    let mut fallback = prev_live.clone();
+    if !group_providers.is_empty() && !is_builtin_non_proxy(proxy) {
+        for provider in group_providers {
+            if let Some(nodes) = fallback.provider_node_types.get_mut(provider) {
+                nodes.remove(proxy);
+            }
+        }
+    }
+    fallback
 }
 
 impl MihomoManager {
@@ -4066,6 +6920,11 @@ impl MihomoManager {
             published_proxy: RwLock::new(None),
             published_dns_port: RwLock::new(None),
             published_target_ports: RwLock::new(HashMap::new()),
+            published_ks_rules_port: RwLock::new(None),
+            published_ks_target_ports: RwLock::new(HashMap::new()),
+            published_direct_blocked_rules: RwLock::new(Vec::new()),
+            last_strict_yaml_signature: RwLock::new(None),
+            ks_strict_epoch: Arc::new(AtomicU64::new(0)),
             published_system_updater_port: RwLock::new(None),
             published_system_updater_route: RwLock::new(None),
             system_updater_target_stale: AtomicBool::new(false),
@@ -4080,20 +6939,102 @@ impl MihomoManager {
             consecutive_failures: Mutex::new(0),
             next_restart_at: Mutex::new(None),
             rule_bindings: RwLock::new(Vec::new()),
+            kill_switch_rules: RwLock::new(Vec::new()),
             stale_rule_bindings: RwLock::new(Vec::new()),
             custom_proxies: RwLock::new(Vec::new()),
             system_updater: RwLock::new(SystemUpdaterProxyConfig::default()),
             default_proxy_id: RwLock::new(None),
             group_selections: RwLock::new(LiveProxySelections::default()),
+            provider_node_type_cache: RwLock::new(HashMap::new()),
             last_dns_strategy: RwLock::new(None),
+            last_applied_mode: RwLock::new(None),
+            last_applied_profile_fingerprint: RwLock::new(None),
+            cached_profile_yaml_hash: RwLock::new(None),
+            #[cfg(test)]
+            profile_yaml_hash_recompute_count: AtomicU64::new(0),
             applied_dns_config: RwLock::new(None),
             dns_alignment_pending: AtomicBool::new(false),
             prefer_per_group_dns_query: AtomicBool::new(false),
             has_auto_selector_groups: AtomicBool::new(false),
+            has_proxy_providers: AtomicBool::new(false),
             last_dns_auto_recheck_at: Mutex::new(None),
         });
         mgr.prepare_home_dir_and_geoip();
         mgr
+    }
+
+    fn invalidate_profile_yaml_hash_cache(&self) {
+        *self.cached_profile_yaml_hash.write().unwrap() = None;
+    }
+
+    fn current_profile_fingerprint(&self, cfg: &MihomoConfig) -> Option<[u8; 32]> {
+        if self.registry_error.read().unwrap().is_some() {
+            return None;
+        }
+        let reg_active = self.profiles.read().unwrap().active_profile_id;
+        let yaml_hash = match reg_active {
+            None => {
+                if cfg.active_profile_id.is_some() {
+                    return None;
+                }
+                None
+            }
+            Some(active_id) => {
+                let path = crate::mihomo_profiles::profile_file_path(&self.home_dir, active_id);
+                let meta = fs::metadata(&path).ok()?;
+                let file_len = meta.len();
+                let modified = meta.modified().ok();
+                let cached_hit = {
+                    let guard = self.cached_profile_yaml_hash.read().unwrap();
+                    guard.as_ref().and_then(|cached| {
+                        (cached.profile_id == active_id
+                            && cached.file_len == file_len
+                            && cached.modified == modified
+                            && modified.is_some())
+                        .then_some(cached.yaml_sha256)
+                    })
+                };
+                let digest = if let Some(hit) = cached_hit {
+                    hit
+                } else {
+                    let content = fs::read_to_string(&path).ok()?;
+                    if content.trim().is_empty() {
+                        return None;
+                    }
+                    let computed = hash_profile_yaml_bytes(&content);
+                    #[cfg(test)]
+                    self.profile_yaml_hash_recompute_count
+                        .fetch_add(1, Ordering::Relaxed);
+                    *self.cached_profile_yaml_hash.write().unwrap() =
+                        Some(CachedProfileYamlHash {
+                            profile_id: active_id,
+                            file_len,
+                            modified,
+                            yaml_sha256: computed,
+                        });
+                    computed
+                };
+                Some(digest)
+            }
+        };
+        let custom_proxies = self.custom_proxies.read().unwrap().clone();
+        Some(compute_profile_fingerprint_from_yaml_hash(
+            cfg.active_profile_id,
+            yaml_hash,
+            &custom_proxies,
+        ))
+    }
+
+    fn applied_profile_drifted(&self, cfg: &MihomoConfig) -> bool {
+        let current_fp = self.current_profile_fingerprint(cfg);
+        current_fp.is_none() || *self.last_applied_profile_fingerprint.read().unwrap() != current_fp
+    }
+
+    #[cfg(test)]
+    fn mark_current_profile_applied_for_test(&self) {
+        let cfg = self.config.read().unwrap().clone();
+        let fp = self.current_profile_fingerprint(&cfg);
+        *self.last_applied_profile_fingerprint.write().unwrap() = fp;
     }
 
     pub fn staged_custom_binary_path(&self) -> PathBuf {
@@ -4164,6 +7105,22 @@ impl MihomoManager {
 
     pub fn runtime_target_ports(&self) -> HashMap<String, u16> {
         self.published_target_ports.read().unwrap().clone()
+    }
+
+    pub fn runtime_ks_rules_port(&self) -> Option<u16> {
+        *self.published_ks_rules_port.read().unwrap()
+    }
+
+    pub fn runtime_ks_target_ports(&self) -> HashMap<String, u16> {
+        self.published_ks_target_ports.read().unwrap().clone()
+    }
+
+    pub fn runtime_direct_blocked_rules(&self) -> Vec<RuleDirectBlockInfo> {
+        self.published_direct_blocked_rules.read().unwrap().clone()
+    }
+
+    pub fn runtime_ks_strict_epoch(&self) -> u64 {
+        self.ks_strict_epoch.load(Ordering::Acquire)
     }
 
     pub fn runtime_system_updater_port(&self) -> Option<u16> {
@@ -4294,6 +7251,13 @@ impl MihomoManager {
         *self.published_proxy.write().unwrap() = None;
         *self.published_dns_port.write().unwrap() = None;
         self.published_target_ports.write().unwrap().clear();
+        *self.published_ks_rules_port.write().unwrap() = None;
+        self.published_ks_target_ports.write().unwrap().clear();
+        self.published_direct_blocked_rules.write().unwrap().clear();
+        *self.last_strict_yaml_signature.write().unwrap() = None;
+        *self.last_applied_mode.write().unwrap() = None;
+        *self.last_applied_profile_fingerprint.write().unwrap() = None;
+        self.ks_strict_epoch.fetch_add(1, Ordering::AcqRel);
         *self.published_system_updater_port.write().unwrap() = None;
         *self.published_system_updater_route.write().unwrap() = None;
         self.system_updater_target_stale
@@ -4369,6 +7333,16 @@ impl MihomoManager {
             ports.push(dp);
         }
         ports.extend(self.published_target_ports.read().unwrap().values().copied());
+        if let Some(kp) = *self.published_ks_rules_port.read().unwrap() {
+            ports.push(kp);
+        }
+        ports.extend(
+            self.published_ks_target_ports
+                .read()
+                .unwrap()
+                .values()
+                .copied(),
+        );
         if let Some(up) = *self.published_system_updater_port.read().unwrap() {
             ports.push(up);
         }
@@ -4443,6 +7417,64 @@ impl MihomoManager {
         )))
     }
 
+    fn seed_fresh_provider_types(
+        &self,
+        profile_id: Option<Uuid>,
+        live: &mut LiveProxySelections,
+    ) {
+        let now = Instant::now();
+        let cache = self.provider_node_type_cache.read().unwrap();
+        for ((cached_pid, provider, node), (ty_opt, fetched_at)) in cache.iter() {
+            if *cached_pid == profile_id
+                && now.saturating_duration_since(*fetched_at) < PROVIDER_NODE_TYPE_SOFT_TTL
+            {
+                live.provider_node_types
+                    .entry(provider.clone())
+                    .or_default()
+                    .entry(node.clone())
+                    .or_insert_with(|| ty_opt.clone());
+            }
+        }
+    }
+
+    fn fill_soft_expired_provider_types(
+        &self,
+        profile_id: Option<Uuid>,
+        live: &mut LiveProxySelections,
+    ) {
+        let now = Instant::now();
+        let cache = self.provider_node_type_cache.read().unwrap();
+        for ((cached_pid, provider, node), (ty_opt, fetched_at)) in cache.iter() {
+            if *cached_pid == profile_id
+                && now.saturating_duration_since(*fetched_at) < PROVIDER_NODE_TYPE_HARD_TTL
+            {
+                live.provider_node_types
+                    .entry(provider.clone())
+                    .or_default()
+                    .entry(node.clone())
+                    .or_insert_with(|| ty_opt.clone());
+            }
+        }
+    }
+
+    fn record_provider_types(
+        &self,
+        profile_id: Option<Uuid>,
+        newly_fetched: &[(String, String, Option<String>)],
+    ) {
+        let now = Instant::now();
+        let mut cache = self.provider_node_type_cache.write().unwrap();
+        cache.retain(|_, (_, fetched_at)| {
+            now.saturating_duration_since(*fetched_at) < PROVIDER_NODE_TYPE_HARD_TTL
+        });
+        for (provider, node, ty_opt) in newly_fetched {
+            cache.insert(
+                (profile_id, provider.clone(), node.clone()),
+                (ty_opt.clone(), now),
+            );
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn fetch_live_proxy_selections_for_dns(
         &self,
@@ -4451,6 +7483,7 @@ impl MihomoManager {
         cfg: &MihomoConfig,
         root: &Mapping,
         rule_bindings: &[RuleTargetBinding],
+        kill_switch_rules: &[KillSwitchRulePolicy],
         custom_proxies: &[ProxyServerConfig],
         timeout: Duration,
     ) -> Result<LiveProxySelections> {
@@ -4459,7 +7492,29 @@ impl MihomoManager {
             match tokio::time::timeout(timeout, fetch_controller_proxies(port, secret, cfg.mode))
                 .await
             {
-                Ok(Ok(snap)) => return Ok(extract_live_proxy_selections(&snap)),
+                Ok(Ok(snap)) => {
+                    let mut live = extract_live_proxy_selections(&snap);
+                    self.seed_fresh_provider_types(cfg.active_profile_id, &mut live);
+                    let mut newly_fetched = Vec::new();
+                    let timed_out = tokio::time::timeout(
+                        timeout,
+                        enrich_live_provider_node_types(
+                            port,
+                            secret,
+                            root,
+                            &mut live,
+                            &mut newly_fetched,
+                        ),
+                    )
+                    .await
+                    .is_err();
+                    self.record_provider_types(cfg.active_profile_id, &newly_fetched);
+                    self.fill_soft_expired_provider_types(cfg.active_profile_id, &mut live);
+                    if timed_out {
+                        live.provider_enrichment_incomplete = true;
+                    }
+                    return Ok(live);
+                }
                 Ok(Err(e)) if is_controller_response_too_large(&e) => {
                     warn!(
                         "Full /proxies controller response exceeded size limit; switching DNS alignment to targeted per-group queries: {}",
@@ -4489,7 +7544,12 @@ impl MihomoManager {
             }
         }
 
-        let (live, queried_count) = tokio::time::timeout(
+        let mut live = LiveProxySelections::default();
+        self.seed_fresh_provider_types(cfg.active_profile_id, &mut live);
+        let mut queried = HashSet::new();
+        let mut completed_queries = 0usize;
+        let mut newly_fetched = Vec::new();
+        let per_group_res = tokio::time::timeout(
             timeout,
             fetch_live_proxy_selections_by_groups(
                 port,
@@ -4497,20 +7557,134 @@ impl MihomoManager {
                 root,
                 cfg,
                 rule_bindings,
+                kill_switch_rules,
                 custom_proxies,
+                &mut live,
+                &mut queried,
+                &mut completed_queries,
+                &mut newly_fetched,
             ),
         )
-        .await
-        .map_err(|_| anyhow!("按策略组查询 mihomo 代理状态超时"))??;
+        .await;
+        self.record_provider_types(cfg.active_profile_id, &newly_fetched);
+        self.fill_soft_expired_provider_types(cfg.active_profile_id, &mut live);
 
-        if let Some(timeout_err) = fell_back_from_timeout {
-            if queried_count == 0 {
-                return Err(timeout_err);
+        match per_group_res {
+            Ok(Ok(())) => {
+                if let Some(timeout_err) = fell_back_from_timeout {
+                    if completed_queries == 0 && newly_fetched.is_empty() {
+                        return Err(timeout_err);
+                    }
+                    self.prefer_per_group_dns_query
+                        .store(true, Ordering::Release);
+                }
+                Ok(live)
             }
-            self.prefer_per_group_dns_query
-                .store(true, Ordering::Release);
+            Ok(Err(e)) => Err(e),
+            Err(_) => {
+                if completed_queries > 0 || !newly_fetched.is_empty() {
+                    live.provider_enrichment_incomplete = true;
+                    if fell_back_from_timeout.is_some() {
+                        self.prefer_per_group_dns_query
+                            .store(true, Ordering::Release);
+                    }
+                    Ok(live)
+                } else {
+                    Err(fell_back_from_timeout
+                        .unwrap_or_else(|| anyhow!("按策略组查询 mihomo 代理状态超时")))
+                }
+            }
         }
-        Ok(live)
+    }
+
+    fn evaluate_strict_state_for_live(
+        &self,
+        cfg: &MihomoConfig,
+        live: &LiveProxySelections,
+    ) -> Option<StrictLiveEvaluation> {
+        let ks_rules = self.kill_switch_rules.read().unwrap().clone();
+        if ks_rules.is_empty() {
+            return Some(StrictLiveEvaluation::default());
+        }
+        let profile = self.read_profile_yaml().ok()?;
+        let bindings = self.rule_bindings.read().unwrap().clone();
+        let custom_proxies = self.custom_proxies.read().unwrap().clone();
+        let system_updater = self.system_updater.read().unwrap().clone();
+        let default_proxy_id = *self.default_proxy_id.read().unwrap();
+        let mut used_ports: HashSet<u16> = HashSet::from([19091, 19092, 19093]);
+        let mut root = parse_and_harden_profile_mapping(
+            profile.as_deref(),
+            cfg,
+            true,
+            19092,
+            "preview-secret",
+            None,
+        )
+        .ok()?;
+        let built = build_runtime_yaml_inner(
+            &mut root,
+            profile.is_some(),
+            cfg,
+            true,
+            19091,
+            "preview-pass",
+            19092,
+            "preview-secret",
+            None,
+            self.has_geosite_database(),
+            self.has_geoip_database(),
+            &bindings,
+            &ks_rules,
+            &custom_proxies,
+            live,
+            &system_updater,
+            default_proxy_id,
+            &HashMap::new(),
+            None,
+            None,
+            &HashMap::new(),
+            &mut used_ports,
+            |used| {
+                let mut candidate = 31000u16;
+                while candidate == 0 || used.contains(&candidate) {
+                    candidate = candidate.wrapping_add(1);
+                }
+                Ok(candidate)
+            },
+        )
+        .ok()?;
+        Some(StrictLiveEvaluation {
+            direct_blocked_rules: built.direct_blocked_rules,
+            strict_yaml_signature: built.strict_yaml_signature,
+            strict_subrules_snapshot: built.strict_subrules_snapshot,
+            ks_target_effective_outbounds: built.ks_target_effective_outbounds,
+            ks_rules_effective_outbound: built.ks_rules_effective_outbound,
+            strict_generated_group_members: built.strict_generated_group_members,
+        })
+    }
+
+    pub fn preview_direct_blocks_for_selection(
+        &self,
+        group: &str,
+        proxy: &str,
+    ) -> Vec<RuleDirectBlockInfo> {
+        let cfg = self.config.read().unwrap().clone();
+        let mut projected = self.group_selections.read().unwrap().clone();
+        projected
+            .selected
+            .insert(group.trim().to_string(), proxy.trim().to_string());
+        self.evaluate_strict_state_for_live(&cfg, &projected)
+            .map(|eval| eval.direct_blocked_rules)
+            .unwrap_or_default()
+    }
+
+    pub fn preview_direct_blocks_for_mode(&self, mode: MihomoMode) -> Vec<RuleDirectBlockInfo> {
+        let mut cfg = self.config.read().unwrap().clone();
+        cfg.mode = mode;
+        let live = self.group_selections.read().unwrap().clone();
+        self.evaluate_strict_state_for_live(&cfg, &live)
+            .map(|eval| eval.direct_blocked_rules)
+            .unwrap_or_default()
     }
 
     async fn generate_and_validate_runtime_yaml(
@@ -4520,11 +7694,18 @@ impl MihomoManager {
         block_ipv6_on_proxy: bool,
         endpoints: RuntimeEndpointParams<'_>,
         existing_target_ports: &HashMap<String, u16>,
+        existing_ks_rules_port: Option<u16>,
+        existing_ks_target_ports: &HashMap<String, u16>,
+        live_override: Option<&LiveProxySelections>,
     ) -> Result<GeneratedRuntimeYaml> {
         let profile = self.read_profile_yaml()?;
         let bindings = self.rule_bindings.read().unwrap().clone();
+        let ks_rules = self.kill_switch_rules.read().unwrap().clone();
         let custom_proxies = self.custom_proxies.read().unwrap().clone();
-        let selected_proxies = self.group_selections.read().unwrap().clone();
+        let selected_proxies = match live_override {
+            Some(l) => l.clone(),
+            None => self.group_selections.read().unwrap().clone(),
+        };
         let system_updater = self.system_updater.read().unwrap().clone();
         let default_proxy_id = *self.default_proxy_id.read().unwrap();
         let existing_system_updater_port = *self.published_system_updater_port.read().unwrap();
@@ -4564,12 +7745,15 @@ impl MihomoManager {
             self.has_geosite_database(),
             self.has_geoip_database(),
             &bindings,
+            &ks_rules,
             &custom_proxies,
             &selected_proxies,
             &system_updater,
             default_proxy_id,
             existing_target_ports,
             existing_system_updater_port,
+            existing_ks_rules_port,
+            existing_ks_target_ports,
             &mut used_ports,
             allocate_loopback_tcp_udp_port,
         )?;
@@ -4600,17 +7784,31 @@ impl MihomoManager {
         Ok(GeneratedRuntimeYaml {
             path: final_path,
             target_ports: built.target_ports,
+            ks_rules_port: built.ks_rules_port,
+            ks_target_ports: built.ks_target_ports,
+            direct_blocked_rules: built.direct_blocked_rules,
+            strict_yaml_signature: built.strict_yaml_signature,
             system_updater_port: built.system_updater_port,
             system_updater_runtime_route,
             system_updater_target_stale: built.system_updater_target_stale,
             dns_strategy: built.dns_strategy,
             has_auto_selector_groups: built.has_auto_selector_groups,
+            has_proxy_providers: built.has_proxy_providers,
             stale_rule_ids: built.stale_rule_ids,
         })
     }
 
     pub fn set_initial_rule_bindings(&self, bindings: Vec<RuleTargetBinding>) {
         *self.rule_bindings.write().unwrap() = bindings;
+    }
+
+    pub fn set_initial_rule_policies(
+        &self,
+        bindings: Vec<RuleTargetBinding>,
+        ks_rules: Vec<KillSwitchRulePolicy>,
+    ) {
+        *self.rule_bindings.write().unwrap() = bindings;
+        *self.kill_switch_rules.write().unwrap() = ks_rules;
     }
 
     pub fn set_initial_custom_proxies(&self, proxies: Vec<ProxyServerConfig>) {
@@ -4804,21 +8002,35 @@ impl MihomoManager {
         bindings: Vec<RuleTargetBinding>,
         block_ipv6_on_proxy: bool,
     ) -> Result<bool> {
+        let ks_rules = self.kill_switch_rules.read().unwrap().clone();
+        self.set_rule_policies(bindings, ks_rules, block_ipv6_on_proxy)
+            .await
+    }
+
+    pub async fn set_rule_policies(
+        &self,
+        bindings: Vec<RuleTargetBinding>,
+        ks_rules: Vec<KillSwitchRulePolicy>,
+        block_ipv6_on_proxy: bool,
+    ) -> Result<bool> {
         let _life = self.lifecycle_lock.lock().await;
-        let prev = {
-            let mut guard = self.rule_bindings.write().unwrap();
-            if *guard == bindings {
+        let (prev_bindings, prev_ks) = {
+            let mut b_guard = self.rule_bindings.write().unwrap();
+            let mut k_guard = self.kill_switch_rules.write().unwrap();
+            if *b_guard == bindings && *k_guard == ks_rules {
                 return Ok(false);
             }
-            let prev = guard.clone();
-            *guard = bindings.clone();
+            let prev = (b_guard.clone(), k_guard.clone());
+            *b_guard = bindings.clone();
+            *k_guard = ks_rules;
             prev
         };
         let enabled = self.config.read().unwrap().enabled;
         let is_running = self.is_sidecar_running_locked().await;
         if enabled && is_running {
             if let Err(e) = self.reload_locked(block_ipv6_on_proxy).await {
-                *self.rule_bindings.write().unwrap() = prev;
+                *self.rule_bindings.write().unwrap() = prev_bindings;
+                *self.kill_switch_rules.write().unwrap() = prev_ks;
                 return Err(e);
             }
             return Ok(true);
@@ -4852,6 +8064,8 @@ impl MihomoManager {
         ctrl_port: u16,
         socks_port: u16,
         existing_target_ports: &HashMap<String, u16>,
+        existing_ks_rules_port: Option<u16>,
+        existing_ks_target_ports: &HashMap<String, u16>,
     ) -> Result<Option<u16>> {
         if cfg.dns.scope == DnsProxyScope::Off {
             return Ok(None);
@@ -4866,6 +8080,10 @@ impl MihomoManager {
             used.insert(cfg.mixed_port);
         }
         used.extend(existing_target_ports.values().copied());
+        if let Some(kp) = existing_ks_rules_port {
+            used.insert(kp);
+        }
+        used.extend(existing_ks_target_ports.values().copied());
         if let Some(up) = *self.published_system_updater_port.read().unwrap() {
             used.insert(up);
         }
@@ -4880,8 +8098,18 @@ impl MihomoManager {
         ctrl_port: u16,
         effective_dns_port: Option<u16>,
         generated: GeneratedRuntimeYaml,
-    ) -> (HashMap<String, u16>, Option<DnsOutboundStrategy>) {
+    ) -> (
+        HashMap<String, u16>,
+        Option<u16>,
+        HashMap<String, u16>,
+        Option<DnsOutboundStrategy>,
+        u64,
+    ) {
         let target_ports = generated.target_ports;
+        let ks_rules_port = generated.ks_rules_port;
+        let ks_target_ports = generated.ks_target_ports;
+        let direct_blocked_rules = generated.direct_blocked_rules;
+        let strict_yaml_signature = generated.strict_yaml_signature;
         let system_updater_port = generated.system_updater_port;
         let system_updater_runtime_route = generated.system_updater_runtime_route;
         let system_updater_target_stale = generated.system_updater_target_stale;
@@ -4897,14 +8125,35 @@ impl MihomoManager {
                 rt.mixed_port = mixed_effective;
                 rt.internal_dns_port = effective_dns_port;
                 rt.target_ports = target_ports.clone();
+                rt.ks_rules_port = ks_rules_port;
+                rt.ks_target_ports = ks_target_ports.clone();
                 rt.system_updater_port = system_updater_port;
             }
         }
         *self.stale_rule_bindings.write().unwrap() = generated.stale_rule_ids;
         self.has_auto_selector_groups
             .store(generated.has_auto_selector_groups, Ordering::Release);
+        self.has_proxy_providers
+            .store(generated.has_proxy_providers, Ordering::Release);
         *self.published_dns_port.write().unwrap() = effective_dns_port;
         *self.published_target_ports.write().unwrap() = target_ports.clone();
+        *self.published_ks_rules_port.write().unwrap() = ks_rules_port;
+        *self.published_ks_target_ports.write().unwrap() = ks_target_ports.clone();
+        let blocks_changed = {
+            let mut guard = self.published_direct_blocked_rules.write().unwrap();
+            let changed = *guard != direct_blocked_rules;
+            *guard = direct_blocked_rules;
+            changed
+        };
+        let sig_changed = {
+            let mut guard = self.last_strict_yaml_signature.write().unwrap();
+            let changed = *guard != Some(strict_yaml_signature);
+            *guard = Some(strict_yaml_signature);
+            changed
+        };
+        if blocks_changed || sig_changed {
+            self.ks_strict_epoch.fetch_add(1, Ordering::AcqRel);
+        }
         *self.published_system_updater_port.write().unwrap() = system_updater_port;
         *self.published_system_updater_route.write().unwrap() = system_updater_runtime_route;
         self.system_updater_target_stale
@@ -4913,50 +8162,74 @@ impl MihomoManager {
             (Some(socks_port), Some(ctrl_port), mixed_effective);
         *self.last_dns_strategy.write().unwrap() = new_dns_strategy.clone();
         *self.applied_dns_config.write().unwrap() = Some((cfg.dns.clone(), block_ipv6_on_proxy));
+        *self.last_applied_mode.write().unwrap() = Some(cfg.mode);
         *self.last_error.write().unwrap() = None;
-        (target_ports, new_dns_strategy)
+        (
+            target_ports,
+            ks_rules_port,
+            ks_target_ports,
+            new_dns_strategy,
+            strict_yaml_signature,
+        )
     }
 
-    async fn align_dns_strategy_from_controller_locked(
+    #[allow(clippy::too_many_arguments)]
+    async fn align_runtime_from_controller_locked(
         &self,
         binary_path: &Path,
         cfg: &MihomoConfig,
         block_ipv6_on_proxy: bool,
         endpoints: RuntimeEndpointParams<'_>,
         existing_target_ports: &HashMap<String, u16>,
+        existing_ks_rules_port: Option<u16>,
+        existing_ks_target_ports: &HashMap<String, u16>,
         current_strategy: &Option<DnsOutboundStrategy>,
+        current_strict_sig: Option<u64>,
         timeout: Duration,
     ) -> bool {
-        if cfg.dns.scope == DnsProxyScope::Off {
+        let has_ks_rules = !self.kill_switch_rules.read().unwrap().is_empty();
+        if cfg.dns.scope == DnsProxyScope::Off && !has_ks_rules {
             self.dns_alignment_pending.store(false, Ordering::Release);
+            return false;
+        }
+        if self.last_applied_profile_fingerprint.read().unwrap().is_some()
+            && self.applied_profile_drifted(cfg)
+        {
+            warn!(
+                "Skipping controller runtime alignment because applied profile drifted from active configuration; scheduling full reload"
+            );
+            self.dns_alignment_pending.store(true, Ordering::Release);
             return false;
         }
         *self.last_dns_auto_recheck_at.lock().unwrap() = Some(Instant::now());
 
-        let dns_port_missing = endpoints.internal_dns_port.is_none();
-        let effective_dns_port = match self.resolve_or_allocate_dns_port(
-            cfg,
-            endpoints.internal_dns_port,
-            endpoints.controller_port,
-            endpoints.internal_socks_port,
-            existing_target_ports,
-        ) {
-            Ok(Some(port)) => port,
-            Ok(None) => {
-                self.dns_alignment_pending.store(false, Ordering::Release);
-                return false;
+        let dns_port_missing =
+            cfg.dns.scope != DnsProxyScope::Off && endpoints.internal_dns_port.is_none();
+        let effective_dns_port = if cfg.dns.scope != DnsProxyScope::Off {
+            match self.resolve_or_allocate_dns_port(
+                cfg,
+                endpoints.internal_dns_port,
+                endpoints.controller_port,
+                endpoints.internal_socks_port,
+                existing_target_ports,
+                existing_ks_rules_port,
+                existing_ks_target_ports,
+            ) {
+                Ok(port) => port,
+                Err(e) => {
+                    warn!(
+                        "Failed allocating DNS port during watchdog alignment; will retry: {}",
+                        e
+                    );
+                    self.dns_alignment_pending.store(true, Ordering::Release);
+                    return false;
+                }
             }
-            Err(e) => {
-                warn!(
-                    "Failed allocating DNS port during watchdog alignment; will retry: {}",
-                    e
-                );
-                self.dns_alignment_pending.store(true, Ordering::Release);
-                return false;
-            }
+        } else {
+            None
         };
         let effective_endpoints = RuntimeEndpointParams {
-            internal_dns_port: Some(effective_dns_port),
+            internal_dns_port: effective_dns_port,
             ..endpoints
         };
 
@@ -4964,13 +8237,14 @@ impl MihomoManager {
             Ok(loaded) => loaded,
             Err(e) => {
                 warn!(
-                    "Failed loading active profile for DNS alignment; will retry in watchdog: {}",
+                    "Failed loading active profile for runtime alignment; will retry in watchdog: {}",
                     e
                 );
                 self.dns_alignment_pending.store(true, Ordering::Release);
                 return false;
             }
         };
+        let ks_rules = self.kill_switch_rules.read().unwrap().clone();
 
         let live_selections = match self
             .fetch_live_proxy_selections_for_dns(
@@ -4979,6 +8253,7 @@ impl MihomoManager {
                 cfg,
                 &root,
                 &rule_bindings,
+                &ks_rules,
                 &custom_proxies,
                 timeout,
             )
@@ -4987,7 +8262,7 @@ impl MihomoManager {
             Ok(live) => live,
             Err(e) => {
                 warn!(
-                    "Failed querying mihomo controller proxies for DNS alignment; will retry in watchdog: {}",
+                    "Failed querying mihomo controller proxies for runtime alignment; will retry in watchdog: {}",
                     e
                 );
                 self.dns_alignment_pending.store(true, Ordering::Release);
@@ -4996,17 +8271,51 @@ impl MihomoManager {
         };
 
         *self.group_selections.write().unwrap() = live_selections.clone();
-        let live_strategy = Some(determine_dns_outbound_strategy(
-            &root,
-            cfg,
-            &rule_bindings,
-            &custom_proxies,
-            &live_selections,
-        ));
+        let live_strategy = if cfg.dns.scope != DnsProxyScope::Off {
+            Some(determine_dns_outbound_strategy(
+                &root,
+                cfg,
+                &rule_bindings,
+                &custom_proxies,
+                &live_selections,
+            ))
+        } else {
+            None
+        };
         let dns_config_drifted = self.dns_config_drifted_from_applied(&cfg.dns, block_ipv6_on_proxy);
-        if !dns_port_missing && !dns_config_drifted && live_strategy == *current_strategy {
-            self.dns_alignment_pending.store(false, Ordering::Release);
-            return false;
+        let dns_needs_reload = cfg.dns.scope != DnsProxyScope::Off
+            && (dns_port_missing || dns_config_drifted || live_strategy != *current_strategy);
+
+        let strict_eval = if has_ks_rules {
+            self.evaluate_strict_state_for_live(cfg, &live_selections)
+        } else {
+            None
+        };
+        let strict_needs_reload = has_ks_rules
+            && strict_eval
+                .as_ref()
+                .is_some_and(|eval| Some(eval.strict_yaml_signature) != current_strict_sig);
+
+        if !dns_needs_reload && !strict_needs_reload {
+            let mut epoch_bumped = false;
+            if let Some(eval) = strict_eval {
+                let changed = {
+                    let mut guard = self.published_direct_blocked_rules.write().unwrap();
+                    let diff = *guard != eval.direct_blocked_rules;
+                    *guard = eval.direct_blocked_rules;
+                    diff
+                };
+                *self.last_strict_yaml_signature.write().unwrap() =
+                    Some(eval.strict_yaml_signature);
+                if changed {
+                    self.ks_strict_epoch.fetch_add(1, Ordering::AcqRel);
+                    epoch_bumped = true;
+                }
+            }
+            *self.last_applied_mode.write().unwrap() = Some(cfg.mode);
+            self.dns_alignment_pending
+                .store(live_selections.provider_enrichment_incomplete, Ordering::Release);
+            return epoch_bumped;
         }
 
         match self
@@ -5016,6 +8325,9 @@ impl MihomoManager {
                 block_ipv6_on_proxy,
                 effective_endpoints,
                 existing_target_ports,
+                existing_ks_rules_port,
+                existing_ks_target_ports,
+                Some(&live_selections),
             )
             .await
         {
@@ -5028,7 +8340,7 @@ impl MihomoManager {
                 .await
                 {
                     warn!(
-                        "Failed aligning DNS strategy with proxy selections; will retry in watchdog: {}",
+                        "Failed aligning runtime config with proxy selections; will retry in watchdog: {}",
                         e
                     );
                     *self.last_dns_strategy.write().unwrap() = None;
@@ -5040,17 +8352,18 @@ impl MihomoManager {
                         block_ipv6_on_proxy,
                         effective_endpoints.internal_socks_port,
                         effective_endpoints.controller_port,
-                        Some(effective_dns_port),
+                        effective_dns_port,
                         generated,
                     )
                     .await;
-                    self.dns_alignment_pending.store(false, Ordering::Release);
+                    self.dns_alignment_pending
+                        .store(live_selections.provider_enrichment_incomplete, Ordering::Release);
                     true
                 }
             }
             Err(e) => {
                 warn!(
-                    "Failed rebuilding runtime YAML to align DNS strategy; will retry in watchdog: {}",
+                    "Failed rebuilding runtime YAML to align strict/DNS strategy; will retry in watchdog: {}",
                     e
                 );
                 self.dns_alignment_pending.store(true, Ordering::Release);
@@ -5065,6 +8378,14 @@ impl MihomoManager {
     }
 
     async fn start_locked(&self, block_ipv6_on_proxy: bool) -> Result<()> {
+        self.start_locked_internal(block_ipv6_on_proxy, false).await
+    }
+
+    async fn start_locked_internal(
+        &self,
+        block_ipv6_on_proxy: bool,
+        defer_post_start_align: bool,
+    ) -> Result<()> {
         let mut rt_guard = self.runtime.lock().await;
         if let Some(rt) = rt_guard.as_mut() {
             if matches!(rt.child.try_wait(), Ok(None)) {
@@ -5105,6 +8426,9 @@ impl MihomoManager {
         let controller_secret = generate_high_entropy_secret();
         let internal_socks_pass = generate_high_entropy_secret();
 
+        *self.group_selections.write().unwrap() = LiveProxySelections::default();
+        self.provider_node_type_cache.write().unwrap().clear();
+        self.invalidate_profile_yaml_hash_cache();
         let empty_ports = HashMap::new();
         let generated = match self
             .generate_and_validate_runtime_yaml(
@@ -5119,6 +8443,9 @@ impl MihomoManager {
                     internal_dns_port,
                 },
                 &empty_ports,
+                None,
+                &empty_ports,
+                None,
             )
             .await
         {
@@ -5129,6 +8456,10 @@ impl MihomoManager {
             }
         };
         let target_ports = generated.target_ports;
+        let ks_rules_port = generated.ks_rules_port;
+        let ks_target_ports = generated.ks_target_ports;
+        let direct_blocked_rules = generated.direct_blocked_rules;
+        let strict_yaml_signature = generated.strict_yaml_signature;
         let system_updater_port = generated.system_updater_port;
         let system_updater_runtime_route = generated.system_updater_runtime_route;
         let system_updater_target_stale = generated.system_updater_target_stale;
@@ -5197,6 +8528,14 @@ impl MihomoManager {
         *self.published_proxy.write().unwrap() = Some(internal_proxy);
         *self.published_dns_port.write().unwrap() = internal_dns_port;
         *self.published_target_ports.write().unwrap() = target_ports.clone();
+        *self.published_ks_rules_port.write().unwrap() = ks_rules_port;
+        *self.published_ks_target_ports.write().unwrap() = ks_target_ports.clone();
+        *self.published_direct_blocked_rules.write().unwrap() = direct_blocked_rules;
+        *self.last_strict_yaml_signature.write().unwrap() = Some(strict_yaml_signature);
+        *self.last_applied_mode.write().unwrap() = Some(cfg.mode);
+        let startup_profile_fp = self.current_profile_fingerprint(&cfg);
+        *self.last_applied_profile_fingerprint.write().unwrap() = startup_profile_fp;
+        self.ks_strict_epoch.fetch_add(1, Ordering::AcqRel);
         *self.published_system_updater_port.write().unwrap() = system_updater_port;
         *self.published_system_updater_route.write().unwrap() = system_updater_runtime_route;
         self.system_updater_target_stale
@@ -5259,6 +8598,8 @@ impl MihomoManager {
         *self.stale_rule_bindings.write().unwrap() = generated.stale_rule_ids;
         self.has_auto_selector_groups
             .store(generated.has_auto_selector_groups, Ordering::Release);
+        self.has_proxy_providers
+            .store(generated.has_proxy_providers, Ordering::Release);
         *self.last_dns_strategy.write().unwrap() = initial_dns_strategy.clone();
         *self.applied_dns_config.write().unwrap() = Some((cfg.dns.clone(), block_ipv6_on_proxy));
         *self.last_error.write().unwrap() = None;
@@ -5286,27 +8627,34 @@ impl MihomoManager {
             internal_dns_port,
             mixed_port: mixed_effective,
             target_ports: target_ports.clone(),
+            ks_rules_port,
+            ks_target_ports: ks_target_ports.clone(),
             system_updater_port,
         });
         drop(rt_guard);
 
-        let _ = self
-            .align_dns_strategy_from_controller_locked(
-                &binary_path,
-                &cfg,
-                block_ipv6_on_proxy,
-                RuntimeEndpointParams {
-                    internal_socks_port,
-                    internal_socks_pass: &internal_socks_pass,
-                    controller_port,
-                    controller_secret: &controller_secret,
-                    internal_dns_port,
-                },
-                &target_ports,
-                &initial_dns_strategy,
-                Duration::from_secs(2),
-            )
-            .await;
+        if !defer_post_start_align {
+            let _ = self
+                .align_runtime_from_controller_locked(
+                    &binary_path,
+                    &cfg,
+                    block_ipv6_on_proxy,
+                    RuntimeEndpointParams {
+                        internal_socks_port,
+                        internal_socks_pass: &internal_socks_pass,
+                        controller_port,
+                        controller_secret: &controller_secret,
+                        internal_dns_port,
+                    },
+                    &target_ports,
+                    ks_rules_port,
+                    &ks_target_ports,
+                    &initial_dns_strategy,
+                    Some(strict_yaml_signature),
+                    Duration::from_secs(2),
+                )
+                .await;
+        }
 
         Ok(())
     }
@@ -5331,7 +8679,10 @@ impl MihomoManager {
             .store(false, Ordering::Release);
         self.has_auto_selector_groups
             .store(false, Ordering::Release);
+        self.has_proxy_providers.store(false, Ordering::Release);
         *self.last_dns_auto_recheck_at.lock().unwrap() = None;
+        *self.group_selections.write().unwrap() = LiveProxySelections::default();
+        self.provider_node_type_cache.write().unwrap().clear();
         self.clear_published_state();
     }
 
@@ -5341,10 +8692,30 @@ impl MihomoManager {
     }
 
     async fn reload_locked(&self, block_ipv6_on_proxy: bool) -> Result<()> {
+        self.reload_locked_with_live_override(block_ipv6_on_proxy, None)
+            .await
+    }
+
+    async fn reload_locked_with_live_override(
+        &self,
+        block_ipv6_on_proxy: bool,
+        live_override: Option<&LiveProxySelections>,
+    ) -> Result<()> {
+        self.reload_locked_internal(block_ipv6_on_proxy, live_override, false)
+            .await
+            .map(|_| ())
+    }
+
+    async fn reload_locked_internal(
+        &self,
+        block_ipv6_on_proxy: bool,
+        live_override: Option<&LiveProxySelections>,
+        defer_post_reload_align: bool,
+    ) -> Result<bool> {
         let cfg = self.config.read().unwrap().clone();
         if !cfg.enabled {
             self.stop_locked().await;
-            return Ok(());
+            return Ok(false);
         }
 
         let target_bin = resolve_binary_path(&cfg)?;
@@ -5365,8 +8736,11 @@ impl MihomoManager {
         };
 
         if need_restart {
+            let restart_profile_changed = self.applied_profile_drifted(&cfg);
             self.stop_locked().await;
-            return self.start_locked(block_ipv6_on_proxy).await;
+            self.start_locked_internal(block_ipv6_on_proxy, defer_post_reload_align)
+                .await?;
+            return Ok(restart_profile_changed);
         }
 
         {
@@ -5382,6 +8756,8 @@ impl MihomoManager {
             socks_pass,
             cur_dns_port,
             prev_target_ports,
+            cur_ks_rules_port,
+            prev_ks_target_ports,
         ) = {
             let rt_guard = self.runtime.lock().await;
             let rt = rt_guard
@@ -5395,6 +8771,8 @@ impl MihomoManager {
                 rt.internal_socks_pass.clone(),
                 rt.internal_dns_port,
                 rt.target_ports.clone(),
+                rt.ks_rules_port,
+                rt.ks_target_ports.clone(),
             )
         };
 
@@ -5404,22 +8782,51 @@ impl MihomoManager {
             ctrl_port,
             socks_port,
             &prev_target_ports,
+            cur_ks_rules_port,
+            &prev_ks_target_ports,
         )?;
 
-        if let Ok((root, rule_bindings, custom_proxies)) = self.load_effective_dns_root_mapping() {
-            if let Ok(live) = self
-                .fetch_live_proxy_selections_for_dns(
-                    ctrl_port,
-                    &ctrl_secret,
-                    &cfg,
-                    &root,
-                    &rule_bindings,
-                    &custom_proxies,
-                    Duration::from_secs(1),
-                )
-                .await
+        self.invalidate_profile_yaml_hash_cache();
+        let current_profile_fp = self.current_profile_fingerprint(&cfg);
+        let profile_changed = current_profile_fp.is_none()
+            || *self.last_applied_profile_fingerprint.read().unwrap() != current_profile_fp;
+        let unconfirmed_live = LiveProxySelections::default();
+        let effective_live_override = if profile_changed {
+            Some(&unconfirmed_live)
+        } else {
+            live_override
+        };
+
+        if !profile_changed {
+            if let Some(live) = live_override {
+                *self.group_selections.write().unwrap() = live.clone();
+                if live.provider_enrichment_incomplete {
+                    self.dns_alignment_pending.store(true, Ordering::Release);
+                }
+            } else if let Ok((root, rule_bindings, custom_proxies)) =
+                self.load_effective_dns_root_mapping()
             {
-                *self.group_selections.write().unwrap() = live;
+                self.group_selections
+                    .write()
+                    .unwrap()
+                    .provider_enrichment_incomplete = false;
+                self.provider_node_type_cache.write().unwrap().clear();
+                let ks_rules = self.kill_switch_rules.read().unwrap().clone();
+                if let Ok(live) = self
+                    .fetch_live_proxy_selections_for_dns(
+                        ctrl_port,
+                        &ctrl_secret,
+                        &cfg,
+                        &root,
+                        &rule_bindings,
+                        &ks_rules,
+                        &custom_proxies,
+                        Duration::from_secs(1),
+                    )
+                    .await
+                {
+                    *self.group_selections.write().unwrap() = live;
+                }
             }
         }
 
@@ -5436,6 +8843,9 @@ impl MihomoManager {
                     internal_dns_port: effective_dns_port,
                 },
                 &prev_target_ports,
+                cur_ks_rules_port,
+                &prev_ks_target_ports,
+                effective_live_override,
             )
             .await
             .inspect_err(|e| {
@@ -5447,6 +8857,9 @@ impl MihomoManager {
 
         if let Err(e) = hot_reload_controller_config(ctrl_port, &ctrl_secret, &generated.path).await
         {
+            if live_override.is_none() || profile_changed {
+                self.provider_node_type_cache.write().unwrap().clear();
+            }
             *self.last_error.write().unwrap() = Some(e.to_string());
             if cfg.dns.scope != DnsProxyScope::Off || cur_dns_port.is_some() {
                 *self.last_dns_strategy.write().unwrap() = None;
@@ -5455,7 +8868,13 @@ impl MihomoManager {
             return Err(e);
         }
 
-        let (target_ports, new_dns_strategy) = self
+        let (
+            target_ports,
+            ks_rules_port,
+            ks_target_ports,
+            new_dns_strategy,
+            strict_yaml_signature,
+        ) = self
             .commit_hot_reloaded_runtime_state(
                 &cfg,
                 block_ipv6_on_proxy,
@@ -5466,26 +8885,41 @@ impl MihomoManager {
             )
             .await;
 
-        let _ = self
-            .align_dns_strategy_from_controller_locked(
-                &binary_path,
-                &cfg,
-                block_ipv6_on_proxy,
-                RuntimeEndpointParams {
-                    internal_socks_port: socks_port,
-                    internal_socks_pass: &socks_pass,
-                    controller_port: ctrl_port,
-                    controller_secret: &ctrl_secret,
-                    internal_dns_port: effective_dns_port,
-                },
-                &target_ports,
-                &new_dns_strategy,
-                Duration::from_secs(1),
-            )
-            .await;
+        *self.last_applied_profile_fingerprint.write().unwrap() = current_profile_fp;
+
+        if profile_changed {
+            *self.group_selections.write().unwrap() = LiveProxySelections::default();
+        }
+        if live_override.is_none() || profile_changed {
+            // Invalidate any types recorded while probing the pre-reload controller instance
+            // under the new profile ID before confirming node types against the reloaded core.
+            self.provider_node_type_cache.write().unwrap().clear();
+            if !defer_post_reload_align {
+                let _ = self
+                    .align_runtime_from_controller_locked(
+                        &binary_path,
+                        &cfg,
+                        block_ipv6_on_proxy,
+                        RuntimeEndpointParams {
+                            internal_socks_port: socks_port,
+                            internal_socks_pass: &socks_pass,
+                            controller_port: ctrl_port,
+                            controller_secret: &ctrl_secret,
+                            internal_dns_port: effective_dns_port,
+                        },
+                        &target_ports,
+                        ks_rules_port,
+                        &ks_target_ports,
+                        &new_dns_strategy,
+                        Some(strict_yaml_signature),
+                        Duration::from_secs(1),
+                    )
+                    .await;
+            }
+        }
 
         info!("Hot-reloaded built-in mihomo configuration");
-        Ok(())
+        Ok(profile_changed)
     }
 
     pub async fn save_config(
@@ -5699,6 +9133,7 @@ impl MihomoManager {
         block_ipv6_on_proxy: bool,
     ) -> Result<()> {
         let bindings = self.rule_bindings.read().unwrap().clone();
+        let ks_rules = self.kill_switch_rules.read().unwrap().clone();
         let custom_proxies = self.custom_proxies.read().unwrap().clone();
         let system_updater = self.system_updater.read().unwrap().clone();
         let default_proxy_id = *self.default_proxy_id.read().unwrap();
@@ -5706,6 +9141,7 @@ impl MihomoManager {
             cfg,
             profile_yaml,
             &bindings,
+            &ks_rules,
             &custom_proxies,
             &system_updater,
             default_proxy_id,
@@ -5720,6 +9156,7 @@ impl MihomoManager {
         cfg: &MihomoConfig,
         profile_yaml: Option<&str>,
         bindings: &[RuleTargetBinding],
+        ks_rules: &[KillSwitchRulePolicy],
         custom_proxies: &[ProxyServerConfig],
         system_updater: &SystemUpdaterProxyConfig,
         default_proxy_id: Option<Uuid>,
@@ -5737,8 +9174,29 @@ impl MihomoManager {
         } else {
             None
         };
-        let candidate_yaml = build_runtime_yaml_with_selections_and_updater(
+        let mut used_ports: HashSet<u16> = HashSet::from([test_socks, test_ctrl]);
+        if let Some(dp) = test_dns {
+            used_ports.insert(dp);
+        }
+        if cfg.mixed_port_enabled && cfg.mixed_port > 0 {
+            used_ports.insert(cfg.mixed_port);
+        }
+        for p in custom_proxies {
+            if p.port > 0 && is_loopback_host_str(&p.host) {
+                used_ports.insert(p.port);
+            }
+        }
+        let mut root = parse_and_harden_profile_mapping(
             profile_yaml,
+            cfg,
+            block_ipv6_on_proxy,
+            test_ctrl,
+            "validate-secret",
+            test_dns,
+        )?;
+        let candidate_yaml = build_runtime_yaml_inner(
+            &mut root,
+            profile_yaml.is_some(),
             cfg,
             block_ipv6_on_proxy,
             test_socks,
@@ -5746,13 +9204,26 @@ impl MihomoManager {
             test_ctrl,
             "validate-secret",
             test_dns,
-            bindings,
-            custom_proxies,
-            &LiveProxySelections::default(),
             self.has_geosite_database(),
             self.has_geoip_database(),
+            bindings,
+            ks_rules,
+            custom_proxies,
+            &LiveProxySelections::default(),
             system_updater,
             default_proxy_id,
+            &HashMap::new(),
+            None,
+            None,
+            &HashMap::new(),
+            &mut used_ports,
+            |used| {
+                let mut candidate = 31000u16;
+                while candidate == 0 || used.contains(&candidate) {
+                    candidate = candidate.wrapping_add(1);
+                }
+                Ok(candidate)
+            },
         )?
         .yaml;
 
@@ -5813,6 +9284,7 @@ impl MihomoManager {
         new_profiles: Option<(MihomoProfileRegistry, HashMap<Uuid, String>)>,
         new_custom_proxies: Vec<ProxyServerConfig>,
         new_rule_bindings: Vec<RuleTargetBinding>,
+        new_kill_switch_rules: Vec<KillSwitchRulePolicy>,
         new_system_updater: SystemUpdaterProxyConfig,
         new_default_proxy_id: Option<Uuid>,
         block_ipv6_on_proxy: bool,
@@ -5825,6 +9297,7 @@ impl MihomoManager {
         let existing_reg_err = self.registry_error.read().unwrap().clone();
         let existing_custom_proxies = self.custom_proxies.read().unwrap().clone();
         let existing_bindings = self.rule_bindings.read().unwrap().clone();
+        let existing_ks_rules = self.kill_switch_rules.read().unwrap().clone();
         let existing_system_updater = self.system_updater.read().unwrap().clone();
         let existing_default_proxy_id = *self.default_proxy_id.read().unwrap();
 
@@ -5857,6 +9330,7 @@ impl MihomoManager {
                 &new_cfg,
                 candidate_yaml.as_deref(),
                 &new_rule_bindings,
+                &new_kill_switch_rules,
                 &new_custom_proxies,
                 &new_system_updater,
                 new_default_proxy_id,
@@ -5892,6 +9366,7 @@ impl MihomoManager {
                 Self::remove_orphan_profile_yamls(&self.home_dir, &keep_ids);
                 Ok(())
             })();
+            self.invalidate_profile_yaml_hash_cache();
             if let Err(e) = apply_profiles_res {
                 Self::rollback_profiles_state(
                     &self.home_dir,
@@ -5924,6 +9399,7 @@ impl MihomoManager {
         *self.config.write().unwrap() = new_cfg.clone();
         *self.custom_proxies.write().unwrap() = new_custom_proxies;
         *self.rule_bindings.write().unwrap() = new_rule_bindings;
+        *self.kill_switch_rules.write().unwrap() = new_kill_switch_rules;
         *self.system_updater.write().unwrap() = new_system_updater;
         *self.default_proxy_id.write().unwrap() = new_default_proxy_id;
         *self.consecutive_failures.lock().unwrap() = 0;
@@ -5940,6 +9416,7 @@ impl MihomoManager {
                         *self.config.write().unwrap() = existing_cfg.clone();
                         *self.custom_proxies.write().unwrap() = existing_custom_proxies;
                         *self.rule_bindings.write().unwrap() = existing_bindings;
+                        *self.kill_switch_rules.write().unwrap() = existing_ks_rules;
                         *self.system_updater.write().unwrap() = existing_system_updater;
                         *self.default_proxy_id.write().unwrap() = existing_default_proxy_id;
                         let _ = save_mihomo_config_file(&self.config_file_path, &existing_cfg);
@@ -6425,6 +9902,7 @@ impl MihomoManager {
         // Only replace stored YAML after validation passes and existence is verified
         self.prepare_home_dir_and_geoip();
         write_profile_yaml(&self.home_dir, id, &fetched.yaml_content)?;
+        self.invalidate_profile_yaml_hash_cache();
 
         let (updated_profile, is_active) = {
             let mut reg = self.profiles.write().unwrap();
@@ -6619,6 +10097,9 @@ impl MihomoManager {
     pub async fn set_mode(&self, mode: MihomoMode, block_ipv6_on_proxy: bool) -> Result<()> {
         let _life = self.lifecycle_lock.lock().await;
         let system_updater_active = self.system_updater.read().unwrap().enabled;
+        let has_ks_rules = !self.kill_switch_rules.read().unwrap().is_empty();
+        let last_applied_mode = *self.last_applied_mode.read().unwrap();
+        let alignment_pending = self.dns_alignment_pending.load(Ordering::Acquire);
         let (prev_mode, enabled, dns_active) = {
             let mut guard = self.config.write().unwrap();
             let prev_mode = guard.mode;
@@ -6633,15 +10114,24 @@ impl MihomoManager {
         if !enabled {
             return Ok(());
         }
-        if (!dns_active && !system_updater_active) || prev_mode == mode {
+        if (!dns_active && !system_updater_active && !has_ks_rules)
+            || (last_applied_mode == Some(mode) && !alignment_pending)
+        {
             let ctrl_opt = self.published_controller.read().unwrap().clone();
             if let Some((port, secret)) = ctrl_opt {
                 if patch_controller_mode(port, &secret, mode).await.is_ok() {
+                    *self.last_applied_mode.write().unwrap() = Some(mode);
                     return Ok(());
                 }
             }
         }
-        self.reload_locked(block_ipv6_on_proxy).await
+        if let Err(e) = self.reload_locked(block_ipv6_on_proxy).await {
+            let mut guard = self.config.write().unwrap();
+            guard.mode = prev_mode;
+            let _ = save_mihomo_config_file(&self.config_file_path, &guard);
+            return Err(e);
+        }
+        Ok(())
     }
 
     pub async fn set_log_level(
@@ -6692,54 +10182,300 @@ impl MihomoManager {
         group: &str,
         proxy: &str,
         block_ipv6_on_proxy: bool,
-    ) -> Result<bool> {
+    ) -> Result<SelectProxyOutcome> {
         let _life = self.lifecycle_lock.lock().await;
         Self::validate_controller_selector_input("策略组名称", group)?;
         Self::validate_controller_selector_input("节点名称", proxy)?;
-        let (port, secret) = self.active_controller()?;
+        let (mut port, mut secret) = self.active_controller()?;
         let cfg = self.config.read().unwrap().clone();
-        let dns_context = if cfg.dns.scope != DnsProxyScope::Off {
+        let ks_rules = self.kill_switch_rules.read().unwrap().clone();
+        let has_ks_rules = !ks_rules.is_empty();
+        let dns_active = cfg.dns.scope != DnsProxyScope::Off;
+
+        let prev_blocks = self.published_direct_blocked_rules.read().unwrap().clone();
+        let prev_strict_sig = *self.last_strict_yaml_signature.read().unwrap();
+        let prev_strategy = self.last_dns_strategy.read().unwrap().clone();
+
+        let runtime_context = if dns_active || has_ks_rules {
             Some(self.load_effective_dns_root_mapping()?)
         } else {
             None
         };
-        let prev_live = self.group_selections.read().unwrap().clone();
-        let prev_selected = match prev_live.selected.get(group).cloned() {
-            Some(sel) => Some(sel),
-            None => {
-                if let Ok(Ok(Some(state))) = tokio::time::timeout(
-                    Duration::from_millis(500),
-                    fetch_controller_proxy_group_state(port, &secret, group),
-                )
-                .await
-                {
-                    let mut fetched = prev_live.clone();
-                    if let Some(now) = state.now.clone() {
-                        fetched.selected.insert(group.to_string(), now);
-                    }
-                    if !state.all.is_empty() {
-                        fetched.members.insert(group.to_string(), state.all);
-                    }
-                    *self.group_selections.write().unwrap() = fetched;
-                    state.now
-                } else {
-                    None
+        let has_managed_runtime = self.runtime.lock().await.is_some();
+        let pre_reload_profile_changed = (has_managed_runtime
+            || self.last_applied_profile_fingerprint.read().unwrap().is_some())
+            && self.applied_profile_drifted(&cfg);
+        let (
+            prev_live,
+            prev_selected,
+            projected_live,
+            group_providers,
+            strict_reload_first,
+            initial_reloaded_yaml,
+            instance_or_profile_changed,
+        ) = if pre_reload_profile_changed {
+            self.reload_locked_internal(block_ipv6_on_proxy, None, true)
+                .await?;
+            let refreshed = self.active_controller()?;
+            port = refreshed.0;
+            secret = refreshed.1;
+            if let Err(e) = select_controller_proxy(port, &secret, group, proxy).await {
+                if dns_active || has_ks_rules {
+                    self.dns_alignment_pending.store(true, Ordering::Release);
                 }
+                return Err(e);
+            }
+            (
+                LiveProxySelections::default(),
+                None,
+                LiveProxySelections::default(),
+                Vec::new(),
+                false,
+                true,
+                true,
+            )
+        } else {
+            let mut prev_live = self.group_selections.read().unwrap().clone();
+            let prev_selected = match prev_live.selected.get(group).cloned() {
+                Some(sel) => Some(sel),
+                None => {
+                    if let Ok(Ok(Some(state))) = tokio::time::timeout(
+                        Duration::from_millis(500),
+                        fetch_controller_proxy_group_state(port, &secret, group),
+                    )
+                    .await
+                    {
+                        let mut fetched = prev_live.clone();
+                        if let Some(ty) = state.proxy_type {
+                            fetched.node_types.insert(group.to_string(), ty);
+                        }
+                        if let Some(now) = state.now.clone() {
+                            fetched.selected.insert(group.to_string(), now);
+                        }
+                        if !state.all.is_empty() {
+                            fetched.members.insert(group.to_string(), state.all);
+                        }
+                        prev_live = fetched.clone();
+                        *self.group_selections.write().unwrap() = fetched;
+                        state.now
+                    } else {
+                        None
+                    }
+                }
+            };
+
+            let mut projected_live = prev_live.clone();
+            projected_live
+                .selected
+                .insert(group.to_string(), proxy.to_string());
+            let group_providers = if let Some((ref root, _, _)) = runtime_context {
+                if group == "GLOBAL" {
+                    all_root_provider_names(root)
+                } else if let Some(group_map) = find_group_mapping(root, group) {
+                    group_provider_names(root, group_map)
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
+            if let Some((ref root, _, _)) = runtime_context {
+                if !group_providers.is_empty() && !is_builtin_non_proxy(proxy) {
+                    {
+                        let mut cache = self.provider_node_type_cache.write().unwrap();
+                        for provider in &group_providers {
+                            cache.remove(&(
+                                cfg.active_profile_id,
+                                provider.clone(),
+                                proxy.to_string(),
+                            ));
+                        }
+                    }
+                    for provider in &group_providers {
+                        if let Some(nodes) = projected_live.provider_node_types.get_mut(provider) {
+                            nodes.remove(proxy);
+                        }
+                    }
+                    let mut newly_fetched = Vec::new();
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(500),
+                        enrich_provider_node_types_for_selection(
+                            port,
+                            &secret,
+                            &group_providers,
+                            proxy,
+                            &mut projected_live,
+                            &mut newly_fetched,
+                        ),
+                    )
+                    .await;
+                    self.record_provider_types(cfg.active_profile_id, &newly_fetched);
+                } else if !is_builtin_non_proxy(proxy)
+                    && proxy != "GLOBAL"
+                    && !is_named_static_proxy(root, proxy)
+                    && !is_named_static_group(root, proxy)
+                    && !projected_live.node_types.contains_key(proxy)
+                {
+                    if let Ok(Ok(Some(node_state))) = tokio::time::timeout(
+                        Duration::from_millis(500),
+                        fetch_controller_proxy_group_state(port, &secret, proxy),
+                    )
+                    .await
+                    {
+                        if let Some(ty) = node_state.proxy_type {
+                            projected_live.node_types.insert(proxy.to_string(), ty);
+                        }
+                    }
+                }
+            }
+            let prev_strict = if has_ks_rules {
+                self.evaluate_strict_state_for_live(&cfg, &prev_live)
+            } else {
+                None
+            };
+            let projected_strict = if has_ks_rules {
+                self.evaluate_strict_state_for_live(&cfg, &projected_live)
+            } else {
+                None
+            };
+            let projected_strict_changed = has_ks_rules
+                && projected_strict
+                    .as_ref()
+                    .is_some_and(|eval| Some(eval.strict_yaml_signature) != prev_strict_sig);
+            let any_loosening = match (&prev_strict, &projected_strict) {
+                (Some(prev_eval), Some(next_eval)) => {
+                    strict_transition_loosens_protection(prev_eval, next_eval)
+                }
+                _ => true,
+            };
+            let strict_reload_first = projected_strict_changed && !any_loosening;
+            let mut state_invalidated = false;
+
+            if strict_reload_first {
+                let prev_port = port;
+                let prev_secret = secret.clone();
+                let reload_profile_changed = self
+                    .reload_locked_internal(block_ipv6_on_proxy, Some(&projected_live), true)
+                    .await?;
+                let refreshed = self.active_controller()?;
+                port = refreshed.0;
+                secret = refreshed.1;
+                let controller_restarted = port != prev_port || secret != prev_secret;
+                state_invalidated = reload_profile_changed || controller_restarted;
+                if let Err(e) = select_controller_proxy(port, &secret, group, proxy).await {
+                    let confirmed_unchanged = if state_invalidated {
+                        false
+                    } else {
+                        match tokio::time::timeout(
+                            Duration::from_millis(500),
+                            fetch_controller_proxy_group_state(port, &secret, group),
+                        )
+                        .await
+                        {
+                            Ok(Ok(Some(state))) => {
+                                let unchanged = prev_selected
+                                    .as_deref()
+                                    .is_some_and(|old| state.now.as_deref() == Some(old));
+                                if !unchanged {
+                                    let mut kept = prev_live.clone();
+                                    if state.now.as_deref() == Some(proxy)
+                                        && !group_providers.is_empty()
+                                        && !is_builtin_non_proxy(proxy)
+                                    {
+                                        for provider in &group_providers {
+                                            if let Some(nodes) =
+                                                kept.provider_node_types.get_mut(provider)
+                                            {
+                                                nodes.remove(proxy);
+                                            }
+                                            if let Some(ty_opt) = projected_live
+                                                .provider_node_types
+                                                .get(provider)
+                                                .and_then(|nodes| nodes.get(proxy))
+                                            {
+                                                kept.provider_node_types
+                                                    .entry(provider.clone())
+                                                    .or_default()
+                                                    .insert(proxy.to_string(), ty_opt.clone());
+                                            }
+                                        }
+                                    }
+                                    if let Some(ty) = state.proxy_type {
+                                        kept.node_types.insert(group.to_string(), ty);
+                                    }
+                                    if let Some(now) = state.now {
+                                        kept.selected.insert(group.to_string(), now);
+                                    }
+                                    if !state.all.is_empty() {
+                                        kept.members.insert(group.to_string(), state.all);
+                                    }
+                                    *self.group_selections.write().unwrap() = kept;
+                                }
+                                unchanged
+                            }
+                            _ => false,
+                        }
+                    };
+                    if confirmed_unchanged {
+                        *self.group_selections.write().unwrap() = prev_live.clone();
+                        if let Err(rb_err) = self
+                            .reload_locked_with_live_override(
+                                block_ipv6_on_proxy,
+                                Some(&prev_live),
+                            )
+                            .await
+                        {
+                            warn!(
+                                "Failed restoring runtime YAML after select_controller_proxy error '{}' -> '{}': {}",
+                                group, proxy, rb_err
+                            );
+                        }
+                    }
+                    if dns_active || has_ks_rules {
+                        self.dns_alignment_pending.store(true, Ordering::Release);
+                    }
+                    return Err(e);
+                }
+            } else if let Err(e) = select_controller_proxy(port, &secret, group, proxy).await {
+                if dns_active || has_ks_rules {
+                    self.dns_alignment_pending.store(true, Ordering::Release);
+                }
+                return Err(e);
+            }
+
+            if state_invalidated {
+                (
+                    LiveProxySelections::default(),
+                    None,
+                    LiveProxySelections::default(),
+                    Vec::new(),
+                    strict_reload_first,
+                    strict_reload_first,
+                    true,
+                )
+            } else {
+                (
+                    prev_live,
+                    prev_selected,
+                    projected_live,
+                    group_providers,
+                    strict_reload_first,
+                    strict_reload_first,
+                    false,
+                )
             }
         };
 
-        if let Err(e) = select_controller_proxy(port, &secret, group, proxy).await {
-            if cfg.dns.scope != DnsProxyScope::Off {
-                self.dns_alignment_pending.store(true, Ordering::Release);
-            }
-            return Err(e);
-        }
-
-        let Some((root, rule_bindings, custom_proxies)) = dns_context else {
+        let Some((root, rule_bindings, custom_proxies)) = runtime_context else {
             let mut live = prev_live;
             live.selected.insert(group.to_string(), proxy.to_string());
             *self.group_selections.write().unwrap() = live;
-            return Ok(false);
+            return Ok(SelectProxyOutcome {
+                reloaded_yaml: initial_reloaded_yaml,
+                dns_changed: false,
+                direct_blocks_changed: false,
+                strict_epoch_bumped: initial_reloaded_yaml,
+            });
         };
 
         let mut live = match self
@@ -6749,6 +10485,7 @@ impl MihomoManager {
                 &cfg,
                 &root,
                 &rule_bindings,
+                &ks_rules,
                 &custom_proxies,
                 Duration::from_secs(1),
             )
@@ -6761,63 +10498,173 @@ impl MihomoManager {
                     group, proxy, e
                 );
                 self.dns_alignment_pending.store(true, Ordering::Release);
-                prev_live.clone()
+                build_post_switch_fallback_live(
+                    instance_or_profile_changed,
+                    &prev_live,
+                    &group_providers,
+                    proxy,
+                )
             }
         };
         live.selected.insert(group.to_string(), proxy.to_string());
+        if let Some(ty) = projected_live.node_types.get(proxy) {
+            live.node_types
+                .entry(proxy.to_string())
+                .or_insert_with(|| ty.clone());
+        }
+        for (provider, nodes) in &projected_live.provider_node_types {
+            if let Some(ty_opt) = nodes.get(proxy) {
+                live.provider_node_types
+                    .entry(provider.clone())
+                    .or_default()
+                    .entry(proxy.to_string())
+                    .or_insert_with(|| ty_opt.clone());
+            }
+        }
         *self.group_selections.write().unwrap() = live.clone();
+        if live.provider_enrichment_incomplete {
+            self.dns_alignment_pending.store(true, Ordering::Release);
+        }
 
-        let next_strategy = Some(determine_dns_outbound_strategy(
-            &root,
-            &cfg,
-            &rule_bindings,
-            &custom_proxies,
-            &live,
-        ));
-        let prev_strategy = self.last_dns_strategy.read().unwrap().clone();
-        if next_strategy != prev_strategy {
-            if let Err(reload_err) = self.reload_locked(block_ipv6_on_proxy).await {
-                let dns_state_uncertain = self.last_dns_strategy.read().unwrap().is_none();
+        let next_strategy = if dns_active {
+            Some(determine_dns_outbound_strategy(
+                &root,
+                &cfg,
+                &rule_bindings,
+                &custom_proxies,
+                &live,
+            ))
+        } else {
+            None
+        };
+        let current_dns_strategy = self.last_dns_strategy.read().unwrap().clone();
+        let dns_changed = dns_active
+            && (next_strategy != prev_strategy || next_strategy != current_dns_strategy);
+
+        let current_strict_sig = *self.last_strict_yaml_signature.read().unwrap();
+        let next_strict = if has_ks_rules {
+            self.evaluate_strict_state_for_live(&cfg, &live)
+        } else {
+            None
+        };
+        let strict_changed = has_ks_rules
+            && next_strict
+                .as_ref()
+                .is_some_and(|eval| Some(eval.strict_yaml_signature) != current_strict_sig);
+
+        let mut reloaded_yaml = initial_reloaded_yaml;
+        let post_switch_profile_drifted = (has_managed_runtime
+            || self.last_applied_profile_fingerprint.read().unwrap().is_some())
+            && self.applied_profile_drifted(&cfg);
+        if dns_changed || strict_changed || post_switch_profile_drifted {
+            if let Err(reload_err) = self
+                .reload_locked_with_live_override(block_ipv6_on_proxy, Some(&live))
+                .await
+            {
+                let dns_state_uncertain =
+                    dns_active && self.last_dns_strategy.read().unwrap().is_none();
                 let mut rolled_back = false;
-                if let Some(old_proxy) = prev_selected
-                    .as_deref()
-                    .filter(|s| !s.is_empty() && *s != proxy)
-                {
-                    match select_controller_proxy(port, &secret, group, old_proxy).await {
-                        Ok(()) => {
-                            *self.group_selections.write().unwrap() = prev_live;
-                            if dns_state_uncertain {
-                                match self.reload_locked(block_ipv6_on_proxy).await {
+                if !instance_or_profile_changed {
+                    if let Some(old_proxy) = prev_selected
+                        .as_deref()
+                        .filter(|s| !s.is_empty() && *s != proxy)
+                    {
+                    if !strict_reload_first && strict_changed {
+                        match self
+                            .reload_locked_with_live_override(
+                                block_ipv6_on_proxy,
+                                Some(&prev_live),
+                            )
+                            .await
+                        {
+                            Ok(()) => {
+                                match select_controller_proxy(port, &secret, group, old_proxy).await
+                                {
                                     Ok(()) => {
+                                        *self.group_selections.write().unwrap() =
+                                            prev_live.clone();
                                         rolled_back = true;
                                     }
-                                    Err(rb_reload_err) => {
+                                    Err(rb_err) => {
+                                        *self.group_selections.write().unwrap() = live.clone();
+        if live.provider_enrichment_incomplete {
+            self.dns_alignment_pending.store(true, Ordering::Release);
+        }
                                         warn!(
-                                            "Failed re-applying original DNS config after proxy rollback '{}' -> '{}': {}",
-                                            group, old_proxy, rb_reload_err
+                                            "Failed rolling back proxy selection '{}' -> '{}' after restoring restrictive config: {}",
+                                            group, old_proxy, rb_err
                                         );
                                     }
                                 }
-                            } else {
-                                rolled_back = true;
+                            }
+                            Err(rb_reload_err) => {
+                                warn!(
+                                    "Failed restoring restrictive config before rolling back proxy selection '{}' -> '{}': {}",
+                                    group, old_proxy, rb_reload_err
+                                );
                             }
                         }
-                        Err(rb_err) => {
-                            warn!(
-                                "Failed rolling back proxy selection '{}' -> '{}' after DNS reload error: {}",
-                                group, old_proxy, rb_err
-                            );
+                    } else {
+                        match select_controller_proxy(port, &secret, group, old_proxy).await {
+                            Ok(()) => {
+                                *self.group_selections.write().unwrap() = prev_live.clone();
+                                if dns_state_uncertain || strict_reload_first {
+                                    match self
+                                        .reload_locked_with_live_override(
+                                            block_ipv6_on_proxy,
+                                            Some(&prev_live),
+                                        )
+                                        .await
+                                    {
+                                        Ok(()) => {
+                                            rolled_back = true;
+                                        }
+                                        Err(rb_reload_err) => {
+                                            warn!(
+                                                "Failed re-applying original config after proxy rollback '{}' -> '{}': {}",
+                                                group, old_proxy, rb_reload_err
+                                            );
+                                        }
+                                    }
+                                } else {
+                                    rolled_back = true;
+                                }
+                            }
+                            Err(rb_err) => {
+                                warn!(
+                                    "Failed rolling back proxy selection '{}' -> '{}' after reload error: {}",
+                                    group, old_proxy, rb_err
+                                );
+                            }
                         }
                     }
+                }
                 }
                 if !rolled_back {
                     self.dns_alignment_pending.store(true, Ordering::Release);
                 }
                 return Err(reload_err);
             }
-            return Ok(true);
+            reloaded_yaml = true;
+        } else if let Some(eval) = next_strict {
+            *self.last_strict_yaml_signature.write().unwrap() = Some(eval.strict_yaml_signature);
+            let mut guard = self.published_direct_blocked_rules.write().unwrap();
+            if *guard != eval.direct_blocked_rules {
+                *guard = eval.direct_blocked_rules;
+                self.ks_strict_epoch.fetch_add(1, Ordering::AcqRel);
+            }
         }
-        Ok(false)
+
+        let current_blocks = self.published_direct_blocked_rules.read().unwrap().clone();
+        let direct_blocks_changed = current_blocks != prev_blocks;
+        let strict_epoch_bumped =
+            reloaded_yaml || direct_blocks_changed || *self.last_strict_yaml_signature.read().unwrap() != prev_strict_sig;
+        Ok(SelectProxyOutcome {
+            reloaded_yaml,
+            dns_changed,
+            direct_blocks_changed,
+            strict_epoch_bumped,
+        })
     }
 
     pub async fn test_proxy_delay(
@@ -7171,13 +11018,16 @@ impl MihomoManager {
             return false;
         };
 
-        let (enabled, dns_enabled, auto_recheck_eligible) = {
+        let has_ks_rules = !self.kill_switch_rules.read().unwrap().is_empty();
+        let (cfg_snapshot, enabled, dns_enabled, auto_recheck_eligible) = {
             let cfg_guard = self.config.read().unwrap();
             let dns_on = cfg_guard.dns.scope != DnsProxyScope::Off;
             (
+                cfg_guard.clone(),
                 cfg_guard.enabled,
                 dns_on,
-                dns_on && matches!(cfg_guard.mode, MihomoMode::Rule | MihomoMode::Global),
+                (dns_on || has_ks_rules)
+                    && matches!(cfg_guard.mode, MihomoMode::Rule | MihomoMode::Global),
             )
         };
         if !enabled {
@@ -7189,6 +11039,7 @@ impl MihomoManager {
             return false;
         }
 
+        let mut rt_alive = false;
         let mut pending_align_rt = None;
         let mut need_full_reload = false;
         let exited_status = {
@@ -7196,6 +11047,7 @@ impl MihomoManager {
             if let Some(rt) = rt_guard.as_mut() {
                 match rt.child.try_wait() {
                     Ok(None) => {
+                        rt_alive = true;
                         let stale_dns_port = !dns_enabled && rt.internal_dns_port.is_some();
                         if stale_dns_port {
                             need_full_reload = true;
@@ -7204,9 +11056,11 @@ impl MihomoManager {
                             let missing_dns_port = dns_enabled && rt.internal_dns_port.is_none();
                             let auto_due = !pending
                                 && !missing_dns_port
-                                && rt.internal_dns_port.is_some()
+                                && (!dns_enabled || rt.internal_dns_port.is_some())
                                 && auto_recheck_eligible
-                                && self.has_auto_selector_groups.load(Ordering::Acquire)
+                                && (self.has_auto_selector_groups.load(Ordering::Acquire)
+                                    || (has_ks_rules
+                                        && self.has_proxy_providers.load(Ordering::Acquire)))
                                 && self
                                     .last_dns_auto_recheck_at
                                     .lock()
@@ -7221,6 +11075,8 @@ impl MihomoManager {
                                     rt.controller_secret.clone(),
                                     rt.internal_dns_port,
                                     rt.target_ports.clone(),
+                                    rt.ks_rules_port,
+                                    rt.ks_target_ports.clone(),
                                 ));
                             }
                         }
@@ -7239,6 +11095,11 @@ impl MihomoManager {
                 None
             }
         };
+
+        if rt_alive && !need_full_reload && self.applied_profile_drifted(&cfg_snapshot) {
+            need_full_reload = true;
+            pending_align_rt = None;
+        }
 
         if need_full_reload {
             return match self.reload_locked(block_ipv6_on_proxy).await {
@@ -7261,12 +11122,15 @@ impl MihomoManager {
             controller_secret,
             internal_dns_port,
             target_ports,
+            ks_rules_port,
+            ks_target_ports,
         )) = pending_align_rt
         {
             let cfg = self.config.read().unwrap().clone();
             let current_strategy = self.last_dns_strategy.read().unwrap().clone();
+            let current_strict_sig = *self.last_strict_yaml_signature.read().unwrap();
             return self
-                .align_dns_strategy_from_controller_locked(
+                .align_runtime_from_controller_locked(
                     &binary_path,
                     &cfg,
                     block_ipv6_on_proxy,
@@ -7278,7 +11142,10 @@ impl MihomoManager {
                         internal_dns_port,
                     },
                     &target_ports,
+                    ks_rules_port,
+                    &ks_target_ports,
                     &current_strategy,
+                    current_strict_sig,
                     Duration::from_secs(2),
                 )
                 .await;
@@ -7289,6 +11156,8 @@ impl MihomoManager {
 
         let mut state_changed = false;
         if let Some(reason) = exited_status {
+            *self.group_selections.write().unwrap() = LiveProxySelections::default();
+            self.provider_node_type_cache.write().unwrap().clear();
             self.clear_published_state();
             state_changed = true;
             let tail = self.recent_logs(3).join(" | ");
@@ -7354,6 +11223,7 @@ impl MihomoManager {
             .unwrap_or(false);
 
         let stale_rule_bindings = self.stale_rule_bindings.read().unwrap().clone();
+        let direct_blocked_rules = self.published_direct_blocked_rules.read().unwrap().clone();
         let system_updater_target_stale =
             self.system_updater_target_stale.load(Ordering::Acquire);
 
@@ -7374,10 +11244,38 @@ impl MihomoManager {
             mixed_port,
             last_error,
             stale_rule_bindings,
+            direct_blocked_rules,
             system_updater_target_stale,
             telemetry: self.published_telemetry.read().unwrap().clone(),
             config: cfg,
         }
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    async fn align_dns_strategy_from_controller_locked(
+        &self,
+        binary_path: &Path,
+        cfg: &MihomoConfig,
+        block_ipv6_on_proxy: bool,
+        endpoints: RuntimeEndpointParams<'_>,
+        existing_target_ports: &HashMap<String, u16>,
+        current_strategy: &Option<DnsOutboundStrategy>,
+        timeout: Duration,
+    ) -> bool {
+        self.align_runtime_from_controller_locked(
+            binary_path,
+            cfg,
+            block_ipv6_on_proxy,
+            endpoints,
+            existing_target_ports,
+            None,
+            &HashMap::new(),
+            current_strategy,
+            None,
+            timeout,
+        )
+        .await
     }
 }
 
@@ -10163,6 +14061,9 @@ rules:
                     "PROXY".to_string(),
                     HashSet::from(["DIRECT".to_string(), "LiveNode1".to_string()]),
                 )]),
+                node_types: HashMap::new(),
+                provider_node_types: HashMap::new(),
+                provider_enrichment_incomplete: false,
             },
             false,
         )
@@ -11824,6 +15725,7 @@ rules:
                 &root,
                 &[],
                 &[],
+                &[],
                 Duration::from_secs(2),
             )
             .await
@@ -11842,6 +15744,7 @@ rules:
                 "secret",
                 &cfg,
                 &root,
+                &[],
                 &[],
                 &[],
                 Duration::from_secs(2),
@@ -12026,6 +15929,7 @@ rules:
                 &root,
                 &[],
                 &[],
+                &[],
                 Duration::from_millis(150),
             )
             .await
@@ -12044,6 +15948,7 @@ rules:
                 "secret",
                 &cfg,
                 &root,
+                &[],
                 &[],
                 &[],
                 Duration::from_millis(150),
@@ -12558,6 +16463,8 @@ rules:
             internal_dns_port: Some(19053),
             mixed_port: None,
             target_ports: HashMap::new(),
+            ks_rules_port: None,
+            ks_target_ports: HashMap::new(),
             system_updater_port: None,
         });
 
@@ -12652,6 +16559,8 @@ rules:
             internal_dns_port: Some(19053),
             mixed_port: None,
             target_ports: HashMap::new(),
+            ks_rules_port: None,
+            ks_target_ports: HashMap::new(),
             system_updater_port: None,
         });
 
@@ -12735,6 +16644,8 @@ rules:
             internal_dns_port: Some(19053),
             mixed_port: None,
             target_ports: HashMap::new(),
+            ks_rules_port: None,
+            ks_target_ports: HashMap::new(),
             system_updater_port: None,
         });
 
@@ -13132,6 +17043,7 @@ proxy-groups:
                 &root,
                 &[],
                 &[],
+                &[],
                 Duration::from_millis(120),
             )
             .await
@@ -13148,6 +17060,7 @@ proxy-groups:
                 "secret",
                 &cfg,
                 &root,
+                &[],
                 &[],
                 &[],
                 Duration::from_millis(120),
@@ -13208,6 +17121,7 @@ proxies:
                 "secret",
                 &cfg,
                 &root,
+                &[],
                 &[],
                 &[],
                 Duration::from_millis(120),
@@ -13909,5 +17823,9358 @@ rules:
         assert!(!reloaded);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ks_strict_direct_mode_blocks_only_ks_rules() {
+        use antlane_common::DirectBlockReason;
+
+        let profile_yaml = r#"
+proxies:
+  - name: "HK-01"
+    type: socks5
+    server: 198.51.100.10
+    port: 1080
+proxy-groups:
+  - name: "Proxy"
+    type: select
+    proxies:
+      - "HK-01"
+      - "DIRECT"
+rules:
+  - MATCH,Proxy
+"#;
+        let mut cfg = MihomoConfig::default();
+        cfg.enabled = true;
+        cfg.mode = MihomoMode::Direct;
+
+        let ks_default_id = Uuid::new_v4();
+        let ks_group_id = Uuid::new_v4();
+        let non_ks_id = Uuid::new_v4();
+        let bindings = vec![
+            RuleTargetBinding {
+                rule_id: ks_group_id,
+                target: "Proxy".into(),
+            },
+            RuleTargetBinding {
+                rule_id: non_ks_id,
+                target: "Proxy".into(),
+            },
+        ];
+        let ks_rules = vec![
+            KillSwitchRulePolicy {
+                rule_id: ks_default_id,
+                target: None,
+            },
+            KillSwitchRulePolicy {
+                rule_id: ks_group_id,
+                target: Some("Proxy".into()),
+            },
+        ];
+        let built = build_runtime_yaml_with_kill_switch(
+            Some(profile_yaml),
+            &cfg,
+            true,
+            19080,
+            "pass",
+            19090,
+            "secret",
+            None,
+            &bindings,
+            &ks_rules,
+            &[],
+            &LiveProxySelections::default(),
+            None,
+            &HashMap::new(),
+        )
+        .unwrap();
+
+        assert_eq!(built.direct_blocked_rules.len(), 2);
+        assert!(built
+            .direct_blocked_rules
+            .iter()
+            .all(|b| b.reason == DirectBlockReason::DirectMode));
+        assert!(built.ks_rules_port.is_none());
+        assert!(built.ks_target_ports.is_empty());
+        // Non-KS binding still retains its normal listener port
+        assert!(built.target_ports.contains_key("Proxy"));
+    }
+
+    #[test]
+    fn ks_strict_rule_mode_rewrites_direct_and_sanitizes_auto_groups_plus_mihomo_exe_t() {
+        use antlane_common::DirectBlockReason;
+
+        let profile_yaml = r#"
+proxies:
+  - name: "HK-01"
+    type: socks5
+    server: 198.51.100.10
+    port: 1080
+proxy-groups:
+  - name: "FallbackDirect"
+    type: fallback
+    url: http://www.gstatic.com/generate_204
+    interval: 300
+    proxies:
+      - "DIRECT"
+      - "HK-01"
+  - name: "AllDirectAuto"
+    type: url-test
+    url: http://www.gstatic.com/generate_204
+    interval: 300
+    proxies:
+      - "DIRECT"
+  - name: "MidSelect"
+    type: select
+    proxies:
+      - "DIRECT"
+sub-rules:
+  SubDirect:
+    - DOMAIN-SUFFIX,a.com,DIRECT
+rules:
+  - DOMAIN-SUFFIX,d.com,DIRECT
+  - DOMAIN-SUFFIX,p.com,PASS
+  - DOMAIN-SUFFIX,c.com,COMPATIBLE
+  - SUB-RULE,(DOMAIN-SUFFIX,s.com),SubDirect
+  - DOMAIN-SUFFIX,m.com,MidSelect
+  - DOMAIN-SUFFIX,fb.com,FallbackDirect
+  - MATCH,HK-01
+"#;
+        let mut cfg = MihomoConfig::default();
+        cfg.enabled = true;
+        cfg.mode = MihomoMode::Rule;
+
+        let ks_default_id = Uuid::new_v4();
+        let ks_fallback_id = Uuid::new_v4();
+        let ks_all_direct_id = Uuid::new_v4();
+        let ks_mid_select_id = Uuid::new_v4();
+        let ks_missing_id = Uuid::new_v4();
+
+        let live = LiveProxySelections::from_selected(HashMap::from([(
+            "MidSelect".to_string(),
+            "DIRECT".to_string(),
+        )]));
+
+        let ks_rules = vec![
+            KillSwitchRulePolicy {
+                rule_id: ks_default_id,
+                target: None,
+            },
+            KillSwitchRulePolicy {
+                rule_id: ks_fallback_id,
+                target: Some("FallbackDirect".into()),
+            },
+            KillSwitchRulePolicy {
+                rule_id: ks_all_direct_id,
+                target: Some("AllDirectAuto".into()),
+            },
+            KillSwitchRulePolicy {
+                rule_id: ks_mid_select_id,
+                target: Some("MidSelect".into()),
+            },
+            KillSwitchRulePolicy {
+                rule_id: ks_missing_id,
+                target: Some("GhostGroup".into()),
+            },
+        ];
+
+        let built = build_runtime_yaml_with_kill_switch(
+            Some(profile_yaml),
+            &cfg,
+            true,
+            19080,
+            "pass",
+            19090,
+            "secret",
+            None,
+            &[],
+            &ks_rules,
+            &[],
+            &live,
+            None,
+            &HashMap::new(),
+        )
+        .unwrap();
+
+        // Default KS rule & FallbackDirect get strict listeners; the 3 direct/missing rules are blocked
+        assert!(built.ks_rules_port.is_some());
+        assert!(built.ks_target_ports.contains_key("FallbackDirect"));
+        assert!(!built.ks_target_ports.contains_key("AllDirectAuto"));
+        assert!(!built.ks_target_ports.contains_key("MidSelect"));
+        assert!(!built.ks_target_ports.contains_key("GhostGroup"));
+
+        let by_id: HashMap<Uuid, DirectBlockReason> = built
+            .direct_blocked_rules
+            .iter()
+            .map(|b| (b.rule_id, b.reason.clone()))
+            .collect();
+        assert!(!by_id.contains_key(&ks_default_id));
+        assert!(!by_id.contains_key(&ks_fallback_id));
+        assert_eq!(
+            by_id.get(&ks_all_direct_id),
+            Some(&DirectBlockReason::GroupSelectedDirect)
+        );
+        assert_eq!(
+            by_id.get(&ks_mid_select_id),
+            Some(&DirectBlockReason::GroupSelectedDirect)
+        );
+        assert_eq!(by_id.get(&ks_missing_id), Some(&DirectBlockReason::StaleTarget));
+
+        let parsed: serde_yaml::Mapping = serde_yaml::from_str(&built.yaml).unwrap();
+        let groups_seq = mapping_get_ci(&parsed, "proxy-groups")
+            .and_then(Value::as_sequence)
+            .unwrap();
+        let mirror = groups_seq
+            .iter()
+            .filter_map(Value::as_mapping)
+            .find(|g| {
+                mapping_get_ci(g, "name").and_then(Value::as_str)
+                    == Some(mihomo_ks_auto_group_name("FallbackDirect").as_str())
+            })
+            .expect("sanitized mirror group for FallbackDirect must exist");
+        assert_eq!(mapping_get_ci(mirror, "hidden").and_then(Value::as_bool), Some(true));
+        let mirror_members: Vec<&str> = mapping_get_ci(mirror, "proxies")
+            .and_then(Value::as_sequence)
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(mirror_members, vec!["HK-01"]);
+
+        let sub_rules_map = mapping_get_ci(&parsed, "sub-rules")
+            .and_then(Value::as_mapping)
+            .unwrap();
+        let ks_sub: Vec<&str> = mapping_get_ci(sub_rules_map, KS_SUBRULE_NAME)
+            .and_then(Value::as_sequence)
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(ks_sub.iter().any(|r| *r == "DOMAIN-SUFFIX,d.com,REJECT"));
+        assert!(ks_sub.iter().any(|r| *r == "DOMAIN-SUFFIX,p.com,REJECT"));
+        assert!(ks_sub.iter().any(|r| *r == "DOMAIN-SUFFIX,c.com,REJECT"));
+        assert!(ks_sub.iter().any(|r| *r == "DOMAIN-SUFFIX,m.com,REJECT"));
+        assert!(ks_sub.iter().any(|r| {
+            *r == format!(
+                "DOMAIN-SUFFIX,fb.com,{}",
+                mihomo_ks_auto_group_name("FallbackDirect")
+            )
+        }));
+        assert!(ks_sub
+            .iter()
+            .any(|r| r.starts_with(&format!("SUB-RULE,(DOMAIN-SUFFIX,s.com),{KS_SUBRULE_PREFIX}"))));
+
+        let top_rules: Vec<&str> = mapping_get_ci(&parsed, "rules")
+            .and_then(Value::as_sequence)
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(top_rules
+            .iter()
+            .any(|r| *r == format!("SUB-RULE,(IN-NAME,{KS_RULES_LISTENER_NAME}),{KS_SUBRULE_NAME}")));
+
+        // Also validate generated YAML directly with bundled mihomo.exe -t when available
+        let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("runtime")
+            .join("mihomo")
+            .join("x64")
+            .join("mihomo.exe");
+        if bin.is_file() {
+            let dir = std::env::temp_dir().join(format!("antlane-ks-yaml-t-{}", Uuid::new_v4()));
+            fs::create_dir_all(&dir).unwrap();
+            let yaml_path = dir.join("config.yaml");
+            fs::write(&yaml_path, &built.yaml).unwrap();
+            let out = std::process::Command::new(&bin)
+                .args([
+                    "-t",
+                    "-d",
+                    &dir.to_string_lossy(),
+                    "-f",
+                    &yaml_path.to_string_lossy(),
+                ])
+                .output()
+                .expect("run mihomo.exe -t");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                out.status.success(),
+                "mihomo.exe -t failed:\nstdout:\n{stdout}\nstderr:\n{stderr}\nyaml:\n{}",
+                built.yaml
+            );
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // Now verify MATCH,DIRECT blocks default KS rule cleanly
+        let match_direct_yaml = r#"
+proxies:
+  - name: "HK-01"
+    type: socks5
+    server: 198.51.100.10
+    port: 1080
+rules:
+  - MATCH,DIRECT
+"#;
+        let built_match_direct = build_runtime_yaml_with_kill_switch(
+            Some(match_direct_yaml),
+            &cfg,
+            true,
+            19080,
+            "pass",
+            19090,
+            "secret",
+            None,
+            &[],
+            &[KillSwitchRulePolicy {
+                rule_id: ks_default_id,
+                target: None,
+            }],
+            &[],
+            &LiveProxySelections::default(),
+            None,
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert!(built_match_direct.ks_rules_port.is_none());
+        assert_eq!(built_match_direct.direct_blocked_rules.len(), 1);
+        assert_eq!(
+            built_match_direct.direct_blocked_rules[0].reason,
+            DirectBlockReason::NoEffectiveProxy
+        );
+    }
+
+    #[test]
+    fn ks_strict_global_mode_blocks_unset_or_direct_and_sanitizes_auto_group() {
+        use antlane_common::DirectBlockReason;
+
+        let profile_yaml = r#"
+proxies:
+  - name: "HK-01"
+    type: socks5
+    server: 198.51.100.10
+    port: 1080
+proxy-groups:
+  - name: "FallbackDirect"
+    type: fallback
+    url: http://www.gstatic.com/generate_204
+    interval: 300
+    proxies:
+      - "DIRECT"
+      - "HK-01"
+rules:
+  - MATCH,HK-01
+"#;
+        let mut cfg = MihomoConfig::default();
+        cfg.enabled = true;
+        cfg.mode = MihomoMode::Global;
+
+        let ks_default_id = Uuid::new_v4();
+        let ks_rules = vec![KillSwitchRulePolicy {
+            rule_id: ks_default_id,
+            target: None,
+        }];
+
+        // 1) GLOBAL unset in live_selections -> fail-closed GlobalSelectedDirect
+        let built_unset = build_runtime_yaml_with_kill_switch(
+            Some(profile_yaml),
+            &cfg,
+            true,
+            19080,
+            "pass",
+            19090,
+            "secret",
+            None,
+            &[],
+            &ks_rules,
+            &[],
+            &LiveProxySelections::default(),
+            None,
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert!(built_unset.ks_rules_port.is_none());
+        assert_eq!(
+            built_unset.direct_blocked_rules[0].reason,
+            DirectBlockReason::GlobalSelectedDirect
+        );
+
+        // 2) GLOBAL selected DIRECT -> blocked GlobalSelectedDirect
+        let built_direct = build_runtime_yaml_with_kill_switch(
+            Some(profile_yaml),
+            &cfg,
+            true,
+            19080,
+            "pass",
+            19090,
+            "secret",
+            None,
+            &[],
+            &ks_rules,
+            &[],
+            &LiveProxySelections::from_selected(HashMap::from([(
+                "GLOBAL".to_string(),
+                "DIRECT".to_string(),
+            )])),
+            None,
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert!(built_direct.ks_rules_port.is_none());
+        assert_eq!(
+            built_direct.direct_blocked_rules[0].reason,
+            DirectBlockReason::GlobalSelectedDirect
+        );
+
+        // 3) GLOBAL selected FallbackDirect -> unblocked and routes antlane-ks-rules via sanitized mirror group
+        let built_fallback = build_runtime_yaml_with_kill_switch(
+            Some(profile_yaml),
+            &cfg,
+            true,
+            19080,
+            "pass",
+            19090,
+            "secret",
+            None,
+            &[],
+            &ks_rules,
+            &[],
+            &LiveProxySelections::from_selected(HashMap::from([(
+                "GLOBAL".to_string(),
+                "FallbackDirect".to_string(),
+            )])),
+            None,
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert!(built_fallback.ks_rules_port.is_some());
+        assert!(built_fallback.direct_blocked_rules.is_empty());
+        let parsed_fb: serde_yaml::Mapping = serde_yaml::from_str(&built_fallback.yaml).unwrap();
+        let listeners_fb = mapping_get_ci(&parsed_fb, "listeners")
+            .and_then(Value::as_sequence)
+            .unwrap();
+        let ks_listener = listeners_fb
+            .iter()
+            .filter_map(Value::as_mapping)
+            .find(|l| mapping_get_ci(l, "name").and_then(Value::as_str) == Some(KS_RULES_LISTENER_NAME))
+            .expect("antlane-ks-rules listener must exist when GLOBAL selects FallbackDirect");
+        assert_eq!(
+            mapping_get_ci(ks_listener, "proxy").and_then(Value::as_str),
+            Some(mihomo_ks_auto_group_name("FallbackDirect").as_str())
+        );
+    }
+
+    #[test]
+    fn ks_strict_rule_mode_appends_udp_reject_guard_and_preserves_nested_subrule_fallthrough() {
+        let profile_yaml = r#"
+proxies:
+  - name: "TcpOnly"
+    type: socks5
+    server: 198.51.100.10
+    port: 1080
+    udp: false
+proxy-groups:
+  - name: "TcpGroup"
+    type: select
+    proxies:
+      - "TcpOnly"
+sub-rules:
+  NestedSub:
+    - DOMAIN-SUFFIX,inside.example,TcpGroup
+rules:
+  - SUB-RULE,(DOMAIN-SUFFIX,example),NestedSub
+  - DOMAIN-SUFFIX,udp-fallback.example,TcpGroup
+  - MATCH,TcpOnly
+"#;
+        let mut cfg = MihomoConfig::default();
+        cfg.enabled = true;
+        cfg.mode = MihomoMode::Rule;
+
+        let ks_default_id = Uuid::new_v4();
+        let ks_targeted_id = Uuid::new_v4();
+        let ks_rules = vec![
+            KillSwitchRulePolicy {
+                rule_id: ks_default_id,
+                target: None,
+            },
+            KillSwitchRulePolicy {
+                rule_id: ks_targeted_id,
+                target: Some("TcpGroup".into()),
+            },
+        ];
+        let live = LiveProxySelections::from_selected(HashMap::from([(
+            "TcpGroup".to_string(),
+            "TcpOnly".to_string(),
+        )]));
+
+        let built = build_runtime_yaml_with_kill_switch(
+            Some(profile_yaml),
+            &cfg,
+            true,
+            19080,
+            "pass",
+            19090,
+            "secret",
+            None,
+            &[],
+            &ks_rules,
+            &[],
+            &live,
+            None,
+            &HashMap::new(),
+        )
+        .unwrap();
+
+        let parsed: serde_yaml::Mapping = serde_yaml::from_str(&built.yaml).unwrap();
+        let top_rules: Vec<&str> = mapping_get_ci(&parsed, "rules")
+            .and_then(Value::as_sequence)
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+
+        // Top-level must place IN-NAME,antlane-ks-rules,REJECT immediately after SUB-RULE,(IN-NAME,antlane-ks-rules),antlane-ks-subrules
+        let sub_idx = top_rules
+            .iter()
+            .position(|r| {
+                *r == format!("SUB-RULE,(IN-NAME,{KS_RULES_LISTENER_NAME}),{KS_SUBRULE_NAME}")
+            })
+            .expect("SUB-RULE entry for antlane-ks-rules must exist");
+        assert_eq!(
+            top_rules.get(sub_idx + 1).copied(),
+            Some(format!("IN-NAME,{KS_RULES_LISTENER_NAME},REJECT").as_str()),
+            "UDP fallback REJECT must immediately follow SUB-RULE before normal subscription rules"
+        );
+
+        // Targeted KS listener must also be followed immediately by REJECT for non-UDP fallback safety
+        let target_listener = mihomo_ks_target_listener_name("TcpGroup");
+        let tgt_idx = top_rules
+            .iter()
+            .position(|r| *r == format!("IN-NAME,{target_listener},TcpGroup"))
+            .expect("IN-NAME rule for targeted KS listener must exist");
+        assert_eq!(
+            top_rules.get(tgt_idx + 1).copied(),
+            Some(format!("IN-NAME,{target_listener},REJECT").as_str())
+        );
+
+        // Nested sub-rule without MATCH must preserve fallthrough (no MATCH,REJECT appended)
+        let sub_rules_map = mapping_get_ci(&parsed, "sub-rules")
+            .and_then(Value::as_mapping)
+            .unwrap();
+        let nested_name = mihomo_ks_subrule_name("NestedSub");
+        let nested_lines: Vec<&str> = mapping_get_ci(sub_rules_map, &nested_name)
+            .and_then(Value::as_sequence)
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(nested_lines, vec!["DOMAIN-SUFFIX,inside.example,TcpGroup"]);
+
+        // Top-level antlane-ks-subrules contains MATCH,TcpOnly (no trailing fallback needed when MATCH exists)
+        let ks_sub: Vec<&str> = mapping_get_ci(sub_rules_map, KS_SUBRULE_NAME)
+            .and_then(Value::as_sequence)
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(ks_sub.last().copied(), Some("MATCH,TcpOnly"));
+
+        // Validate generated config with bundled mihomo.exe -t if present
+        let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("runtime")
+            .join("mihomo")
+            .join("x64")
+            .join("mihomo.exe");
+        if bin.is_file() {
+            let dir = std::env::temp_dir().join(format!("antlane-ks-udp-t-{}", Uuid::new_v4()));
+            fs::create_dir_all(&dir).unwrap();
+            let yaml_path = dir.join("config.yaml");
+            fs::write(&yaml_path, &built.yaml).unwrap();
+            let out = std::process::Command::new(&bin)
+                .args([
+                    "-t",
+                    "-d",
+                    &dir.to_string_lossy(),
+                    "-f",
+                    &yaml_path.to_string_lossy(),
+                ])
+                .output()
+                .expect("run mihomo.exe -t");
+            assert!(
+                out.status.success(),
+                "mihomo.exe -t failed:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn ks_strict_blocks_named_type_direct_proxy_and_strips_from_auto_group() {
+        use antlane_common::DirectBlockReason;
+
+        let profile_yaml = r#"
+proxies:
+  - name: "MyDirect"
+    type: direct
+  - name: "HK-01"
+    type: socks5
+    server: 198.51.100.10
+    port: 1080
+proxy-groups:
+  - name: "FallbackNamedDirect"
+    type: fallback
+    url: http://www.gstatic.com/generate_204
+    interval: 300
+    proxies:
+      - "MyDirect"
+      - "HK-01"
+  - name: "SelectNamedDirect"
+    type: select
+    proxies:
+      - "MyDirect"
+      - "HK-01"
+rules:
+  - DOMAIN-SUFFIX,leak.example,MyDirect
+  - DOMAIN-SUFFIX,fb.example,FallbackNamedDirect
+  - MATCH,HK-01
+"#;
+        let mut cfg = MihomoConfig::default();
+        cfg.enabled = true;
+        cfg.mode = MihomoMode::Rule;
+
+        let ks_default_id = Uuid::new_v4();
+        let ks_direct_node_id = Uuid::new_v4();
+        let ks_select_id = Uuid::new_v4();
+        let ks_fallback_id = Uuid::new_v4();
+        let ks_rules = vec![
+            KillSwitchRulePolicy {
+                rule_id: ks_default_id,
+                target: None,
+            },
+            KillSwitchRulePolicy {
+                rule_id: ks_direct_node_id,
+                target: Some("MyDirect".into()),
+            },
+            KillSwitchRulePolicy {
+                rule_id: ks_select_id,
+                target: Some("SelectNamedDirect".into()),
+            },
+            KillSwitchRulePolicy {
+                rule_id: ks_fallback_id,
+                target: Some("FallbackNamedDirect".into()),
+            },
+        ];
+        let live = LiveProxySelections::from_selected(HashMap::from([(
+            "SelectNamedDirect".to_string(),
+            "MyDirect".to_string(),
+        )]));
+
+        let built = build_runtime_yaml_with_kill_switch(
+            Some(profile_yaml),
+            &cfg,
+            true,
+            19080,
+            "pass",
+            19090,
+            "secret",
+            None,
+            &[],
+            &ks_rules,
+            &[],
+            &live,
+            None,
+            &HashMap::new(),
+        )
+        .unwrap();
+
+        let by_id: HashMap<Uuid, DirectBlockReason> = built
+            .direct_blocked_rules
+            .iter()
+            .map(|b| (b.rule_id, b.reason.clone()))
+            .collect();
+        assert_eq!(by_id.get(&ks_direct_node_id), Some(&DirectBlockReason::TargetDirect));
+        assert_eq!(
+            by_id.get(&ks_select_id),
+            Some(&DirectBlockReason::GroupSelectedDirect)
+        );
+        assert!(!by_id.contains_key(&ks_fallback_id));
+        assert!(!by_id.contains_key(&ks_default_id));
+        assert!(!built.ks_target_ports.contains_key("MyDirect"));
+        assert!(!built.ks_target_ports.contains_key("SelectNamedDirect"));
+        assert!(built.ks_target_ports.contains_key("FallbackNamedDirect"));
+
+        let parsed: serde_yaml::Mapping = serde_yaml::from_str(&built.yaml).unwrap();
+        let groups_seq = mapping_get_ci(&parsed, "proxy-groups")
+            .and_then(Value::as_sequence)
+            .unwrap();
+        let mirror = groups_seq
+            .iter()
+            .filter_map(Value::as_mapping)
+            .find(|g| {
+                mapping_get_ci(g, "name").and_then(Value::as_str)
+                    == Some(mihomo_ks_auto_group_name("FallbackNamedDirect").as_str())
+            })
+            .expect("sanitized mirror group must exist for FallbackNamedDirect");
+        let members: Vec<&str> = mapping_get_ci(mirror, "proxies")
+            .and_then(Value::as_sequence)
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(members, vec!["HK-01"]);
+
+        let sub_rules_map = mapping_get_ci(&parsed, "sub-rules")
+            .and_then(Value::as_mapping)
+            .unwrap();
+        let ks_sub: Vec<&str> = mapping_get_ci(sub_rules_map, KS_SUBRULE_NAME)
+            .and_then(Value::as_sequence)
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(ks_sub.iter().any(|r| *r == "DOMAIN-SUFFIX,leak.example,REJECT"));
+    }
+
+    #[test]
+    fn ks_strict_unconfirmed_select_group_blocks_when_direct_reachable_and_allows_pure_proxy() {
+        use antlane_common::DirectBlockReason;
+
+        let profile_yaml = r#"
+proxies:
+  - name: "HK-01"
+    type: socks5
+    server: 198.51.100.10
+    port: 1080
+  - name: "US-01"
+    type: socks5
+    server: 198.51.100.11
+    port: 1080
+proxy-groups:
+  - name: "SelectWithDirect"
+    type: select
+    proxies:
+      - "HK-01"
+      - "DIRECT"
+  - name: "FallbackDirect"
+    type: fallback
+    url: http://www.gstatic.com/generate_204
+    interval: 300
+    proxies:
+      - "DIRECT"
+      - "HK-01"
+  - name: "SelectWithFallbackDirect"
+    type: select
+    proxies:
+      - "HK-01"
+      - "FallbackDirect"
+  - name: "PureSelect"
+    type: select
+    proxies:
+      - "HK-01"
+      - "US-01"
+rules:
+  - MATCH,PureSelect
+"#;
+        let mut cfg = MihomoConfig::default();
+        cfg.enabled = true;
+        cfg.mode = MihomoMode::Rule;
+
+        let ks_direct_sel_id = Uuid::new_v4();
+        let ks_fb_sel_id = Uuid::new_v4();
+        let ks_pure_sel_id = Uuid::new_v4();
+        let ks_rules = vec![
+            KillSwitchRulePolicy {
+                rule_id: ks_direct_sel_id,
+                target: Some("SelectWithDirect".into()),
+            },
+            KillSwitchRulePolicy {
+                rule_id: ks_fb_sel_id,
+                target: Some("SelectWithFallbackDirect".into()),
+            },
+            KillSwitchRulePolicy {
+                rule_id: ks_pure_sel_id,
+                target: Some("PureSelect".into()),
+            },
+        ];
+
+        // Empty live selections simulates startup / controller timeout with store-selected active
+        let built = build_runtime_yaml_with_kill_switch(
+            Some(profile_yaml),
+            &cfg,
+            true,
+            19080,
+            "pass",
+            19090,
+            "secret",
+            None,
+            &[],
+            &ks_rules,
+            &[],
+            &LiveProxySelections::default(),
+            None,
+            &HashMap::new(),
+        )
+        .unwrap();
+
+        let by_id: HashMap<Uuid, DirectBlockReason> = built
+            .direct_blocked_rules
+            .iter()
+            .map(|b| (b.rule_id, b.reason.clone()))
+            .collect();
+        assert_eq!(
+            by_id.get(&ks_direct_sel_id),
+            Some(&DirectBlockReason::GroupSelectedDirect)
+        );
+        assert_eq!(
+            by_id.get(&ks_fb_sel_id),
+            Some(&DirectBlockReason::GroupSelectedDirect)
+        );
+        assert!(!by_id.contains_key(&ks_pure_sel_id));
+        assert!(!built.ks_target_ports.contains_key("SelectWithDirect"));
+        assert!(!built.ks_target_ports.contains_key("SelectWithFallbackDirect"));
+        assert!(built.ks_target_ports.contains_key("PureSelect"));
+    }
+
+    #[tokio::test]
+    async fn ks_strict_select_proxy_reloads_before_controller_when_switching_to_sanitized_auto_group()
+    {
+        let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("runtime")
+            .join("mihomo")
+            .join("x64")
+            .join("mihomo.exe");
+        if !bin.is_file() {
+            println!("SKIP: bundled mihomo.exe not present");
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!("antlane-ks-select-order-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config.json");
+        let manager = MihomoManager::new(&config_path, Arc::new(AtomicU32::new(0)));
+        std::fs::create_dir_all(manager.home_dir()).unwrap();
+        let staged_bin = manager.staged_custom_binary_path();
+        std::fs::copy(&bin, &staged_bin).unwrap();
+
+        let profile_yaml = r#"
+proxies:
+  - name: "HK-01"
+    type: socks5
+    server: 198.51.100.10
+    port: 1080
+proxy-groups:
+  - name: "FallbackDirect"
+    type: fallback
+    url: http://www.gstatic.com/generate_204
+    interval: 300
+    proxies:
+      - "DIRECT"
+      - "HK-01"
+  - name: "Proxy"
+    type: select
+    proxies:
+      - "HK-01"
+      - "FallbackDirect"
+rules:
+  - MATCH,Proxy
+"#;
+        let profile_id = Uuid::new_v4();
+        let profile_path = crate::mihomo_profiles::profile_file_path(manager.home_dir(), profile_id);
+        std::fs::create_dir_all(profile_path.parent().unwrap()).unwrap();
+        std::fs::write(&profile_path, profile_yaml).unwrap();
+        manager.profiles.write().unwrap().active_profile_id = Some(profile_id);
+
+        let req_log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let req_log_srv = Arc::clone(&req_log);
+        let mock = MockControllerServerGuard::spawn(move |mut sock| {
+            let log_conn = Arc::clone(&req_log_srv);
+            tokio::spawn(async move {
+                let mut req_buf = Vec::new();
+                let mut chunk = [0u8; 2048];
+                loop {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            req_buf.extend_from_slice(&chunk[..n]);
+                            if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&req_buf);
+                let first_line = req_str.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("").to_string();
+                let path = parts.next().unwrap_or("").to_string();
+                log_conn.lock().unwrap().push(format!("{method} {path}"));
+
+                if method == "PUT" && path.starts_with("/configs") {
+                    let resp = "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else if method == "PUT" && path == "/proxies/Proxy" {
+                    let resp = "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else if method == "GET" && path == "/proxies" {
+                    let body = r#"{"proxies":{"GLOBAL":{"type":"Selector","now":"Proxy","all":["Proxy"]},"Proxy":{"type":"Selector","now":"FallbackDirect","all":["HK-01","FallbackDirect"]},"FallbackDirect":{"type":"Fallback","now":"HK-01","all":["DIRECT","HK-01"]},"HK-01":{"type":"Shadowsocks"}}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else {
+                    let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+                let _ = sock.shutdown().await;
+            });
+        });
+
+        let mut base_cfg = manager.config();
+        base_cfg.enabled = true;
+        base_cfg.mode = MihomoMode::Rule;
+        base_cfg.dns.scope = DnsProxyScope::Off;
+        base_cfg.active_profile_id = Some(profile_id);
+        base_cfg.custom_binary_path = Some(staged_bin.to_string_lossy().into_owned());
+        *manager.config.write().unwrap() = base_cfg.clone();
+
+        let ks_id = Uuid::new_v4();
+        let ks_rules = vec![KillSwitchRulePolicy {
+            rule_id: ks_id,
+            target: Some("Proxy".into()),
+        }];
+        *manager.kill_switch_rules.write().unwrap() = ks_rules;
+
+        let initial_live = LiveProxySelections::from_selected(HashMap::from([(
+            "Proxy".to_string(),
+            "HK-01".to_string(),
+        )]));
+        *manager.group_selections.write().unwrap() = initial_live.clone();
+        let init_sig = manager
+            .evaluate_strict_state_for_live(&base_cfg, &initial_live)
+            .unwrap()
+            .strict_yaml_signature;
+        *manager.last_strict_yaml_signature.write().unwrap() = Some(init_sig);
+        *manager.last_applied_mode.write().unwrap() = Some(MihomoMode::Rule);
+
+        let job = create_kill_on_close_job().unwrap();
+        let child = Command::new("cmd")
+            .args(["/c", "pause"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .unwrap();
+        assign_child_to_job(&job, &child).unwrap();
+        let pid = child.id().unwrap_or(1);
+        manager.published_pid.store(pid, Ordering::SeqCst);
+        *manager.published_controller.write().unwrap() = Some((mock.port, "secret".to_string()));
+        *manager.published_ports.write().unwrap() = (Some(19080), Some(mock.port), None);
+        manager.mark_current_profile_applied_for_test();
+        *manager.runtime.lock().await = Some(MihomoRuntime {
+            child,
+            _job: job,
+            pid,
+            binary_path: staged_bin,
+            controller_port: mock.port,
+            controller_secret: "secret".to_string(),
+            internal_socks_port: 19080,
+            internal_socks_pass: "pass".to_string(),
+            internal_dns_port: None,
+            mixed_port: None,
+            target_ports: HashMap::new(),
+            ks_rules_port: None,
+            ks_target_ports: HashMap::from([("Proxy".to_string(), 31050)]),
+            system_updater_port: None,
+        });
+
+        let outcome = manager
+            .select_proxy("Proxy", "FallbackDirect", true)
+            .await
+            .expect("switching Proxy to FallbackDirect should succeed");
+        assert!(outcome.reloaded_yaml);
+
+        let calls = req_log.lock().unwrap().clone();
+        let reload_idx = calls
+            .iter()
+            .position(|c| c.starts_with("PUT /configs"))
+            .expect("PUT /configs must be called");
+        let select_idx = calls
+            .iter()
+            .position(|c| c == "PUT /proxies/Proxy")
+            .expect("PUT /proxies/Proxy must be called");
+        assert!(
+            reload_idx < select_idx,
+            "strict sanitized YAML must reload BEFORE controller switches Proxy -> FallbackDirect; calls={calls:?}"
+        );
+
+        manager.stop().await;
+        drop(mock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ks_strict_set_mode_failure_retry_reloads_instead_of_patching() {
+        use std::sync::atomic::AtomicUsize;
+
+        let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("runtime")
+            .join("mihomo")
+            .join("x64")
+            .join("mihomo.exe");
+        if !bin.is_file() {
+            println!("SKIP: bundled mihomo.exe not present");
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!("antlane-ks-mode-retry-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config.json");
+        let manager = MihomoManager::new(&config_path, Arc::new(AtomicU32::new(0)));
+        std::fs::create_dir_all(manager.home_dir()).unwrap();
+        let staged_bin = manager.staged_custom_binary_path();
+        std::fs::copy(&bin, &staged_bin).unwrap();
+
+        let profile_yaml = r#"
+proxies:
+  - name: "HK-01"
+    type: socks5
+    server: 198.51.100.10
+    port: 1080
+rules:
+  - MATCH,HK-01
+"#;
+        let profile_id = Uuid::new_v4();
+        let profile_path = crate::mihomo_profiles::profile_file_path(manager.home_dir(), profile_id);
+        std::fs::create_dir_all(profile_path.parent().unwrap()).unwrap();
+        std::fs::write(&profile_path, profile_yaml).unwrap();
+        manager.profiles.write().unwrap().active_profile_id = Some(profile_id);
+
+        let fail_reload = Arc::new(AtomicBool::new(true));
+        let fail_reload_srv = Arc::clone(&fail_reload);
+        let patch_hits = Arc::new(AtomicUsize::new(0));
+        let patch_hits_srv = Arc::clone(&patch_hits);
+        let put_hits = Arc::new(AtomicUsize::new(0));
+        let put_hits_srv = Arc::clone(&put_hits);
+
+        let mock = MockControllerServerGuard::spawn(move |mut sock| {
+            let fail_conn = Arc::clone(&fail_reload_srv);
+            let patch_conn = Arc::clone(&patch_hits_srv);
+            let put_conn = Arc::clone(&put_hits_srv);
+            tokio::spawn(async move {
+                let mut req_buf = Vec::new();
+                let mut chunk = [0u8; 2048];
+                loop {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            req_buf.extend_from_slice(&chunk[..n]);
+                            if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&req_buf);
+                let first_line = req_str.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+
+                if method == "PUT" && path.starts_with("/configs") {
+                    put_conn.fetch_add(1, Ordering::SeqCst);
+                    let resp = if fail_conn.load(Ordering::SeqCst) {
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfail"
+                    } else {
+                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else if method == "PATCH" && path.starts_with("/configs") {
+                    patch_conn.fetch_add(1, Ordering::SeqCst);
+                    let resp = "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else {
+                    let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+                let _ = sock.shutdown().await;
+            });
+        });
+
+        let mut base_cfg = manager.config();
+        base_cfg.enabled = true;
+        base_cfg.mode = MihomoMode::Rule;
+        base_cfg.dns.scope = DnsProxyScope::Off;
+        base_cfg.active_profile_id = Some(profile_id);
+        base_cfg.custom_binary_path = Some(staged_bin.to_string_lossy().into_owned());
+        *manager.config.write().unwrap() = base_cfg;
+
+        let ks_id = Uuid::new_v4();
+        *manager.kill_switch_rules.write().unwrap() = vec![KillSwitchRulePolicy {
+            rule_id: ks_id,
+            target: None,
+        }];
+        *manager.last_applied_mode.write().unwrap() = Some(MihomoMode::Rule);
+
+        let job = create_kill_on_close_job().unwrap();
+        let child = Command::new("cmd")
+            .args(["/c", "pause"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .unwrap();
+        assign_child_to_job(&job, &child).unwrap();
+        let pid = child.id().unwrap_or(1);
+        manager.published_pid.store(pid, Ordering::SeqCst);
+        *manager.published_controller.write().unwrap() = Some((mock.port, "secret".to_string()));
+        *manager.published_ports.write().unwrap() = (Some(19080), Some(mock.port), None);
+        *manager.published_ks_rules_port.write().unwrap() = Some(31050);
+        *manager.runtime.lock().await = Some(MihomoRuntime {
+            child,
+            _job: job,
+            pid,
+            binary_path: staged_bin,
+            controller_port: mock.port,
+            controller_secret: "secret".to_string(),
+            internal_socks_port: 19080,
+            internal_socks_pass: "pass".to_string(),
+            internal_dns_port: None,
+            mixed_port: None,
+            target_ports: HashMap::new(),
+            ks_rules_port: Some(31050),
+            ks_target_ports: HashMap::new(),
+            system_updater_port: None,
+        });
+
+        // 1) First attempt to switch to Direct fails reload -> config.mode must roll back to Rule
+        assert!(manager.set_mode(MihomoMode::Direct, true).await.is_err());
+        assert_eq!(put_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(patch_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(manager.config().mode, MihomoMode::Rule);
+        assert_eq!(*manager.last_applied_mode.read().unwrap(), Some(MihomoMode::Rule));
+
+        // 2) Retry switching to Direct must perform a full reload (PUT /configs), NEVER PATCH /configs
+        fail_reload.store(false, Ordering::SeqCst);
+        manager
+            .set_mode(MihomoMode::Direct, true)
+            .await
+            .expect("retry set_mode(Direct) should reload cleanly");
+        assert_eq!(put_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(patch_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(manager.config().mode, MihomoMode::Direct);
+        assert_eq!(*manager.last_applied_mode.read().unwrap(), Some(MihomoMode::Direct));
+        assert!(manager.runtime_ks_rules_port().is_none());
+        assert_eq!(manager.runtime_direct_blocked_rules().len(), 1);
+
+        manager.stop().await;
+        drop(mock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ks_strict_blocks_rematch_static_proxy_and_strips_from_auto_group() {
+        let profile_yaml = r#"
+proxies:
+  - name: "HK-01"
+    type: socks5
+    server: 198.51.100.10
+    port: 1080
+  - name: "MyRematch"
+    type: rematch
+    target-sub-rule: "s1"
+proxy-groups:
+  - name: "AutoWithRematch"
+    type: fallback
+    url: http://www.gstatic.com/generate_204
+    interval: 300
+    proxies:
+      - "MyRematch"
+      - "HK-01"
+sub-rules:
+  s1:
+    - MATCH,DIRECT
+rules:
+  - DOMAIN-SUFFIX,rm.example,MyRematch
+  - MATCH,HK-01
+"#;
+        let mut cfg = MihomoConfig::default();
+        cfg.enabled = true;
+        cfg.mode = MihomoMode::Rule;
+
+        let ks_rematch_id = Uuid::new_v4();
+        let ks_auto_id = Uuid::new_v4();
+        let ks_rules_id = Uuid::new_v4();
+        let ks_rules = vec![
+            KillSwitchRulePolicy {
+                rule_id: ks_rematch_id,
+                target: Some("MyRematch".into()),
+            },
+            KillSwitchRulePolicy {
+                rule_id: ks_auto_id,
+                target: Some("AutoWithRematch".into()),
+            },
+            KillSwitchRulePolicy {
+                rule_id: ks_rules_id,
+                target: None,
+            },
+        ];
+
+        let built = build_runtime_yaml_with_kill_switch(
+            Some(profile_yaml),
+            &cfg,
+            true,
+            19080,
+            "pass",
+            19090,
+            "secret",
+            None,
+            &[],
+            &ks_rules,
+            &[],
+            &LiveProxySelections::default(),
+            None,
+            &HashMap::new(),
+        )
+        .unwrap();
+
+        let by_id: HashMap<Uuid, DirectBlockReason> = built
+            .direct_blocked_rules
+            .iter()
+            .map(|b| (b.rule_id, b.reason.clone()))
+            .collect();
+        assert_eq!(by_id.get(&ks_rematch_id), Some(&DirectBlockReason::TargetDirect));
+        assert!(!by_id.contains_key(&ks_auto_id));
+        assert!(!by_id.contains_key(&ks_rules_id));
+        assert!(!built.ks_target_ports.contains_key("MyRematch"));
+        assert!(built.ks_target_ports.contains_key("AutoWithRematch"));
+        assert!(built.ks_rules_port.is_some());
+
+        let parsed: Value = serde_yaml::from_str(&built.yaml).unwrap();
+        let root = parsed.as_mapping().unwrap();
+        let auto_sanitized = root
+            .get(&Value::String("proxy-groups".into()))
+            .and_then(Value::as_sequence)
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_mapping)
+            .find(|g| {
+                g.get(&Value::String("name".into())).and_then(Value::as_str)
+                    == Some(mihomo_ks_auto_group_name("AutoWithRematch").as_str())
+            })
+            .expect("sanitized AutoWithRematch clone must exist");
+        let members: Vec<&str> = auto_sanitized
+            .get(&Value::String("proxies".into()))
+            .and_then(Value::as_sequence)
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(members, vec!["HK-01"]);
+
+        let ks_subrules: Vec<&str> = root
+            .get(&Value::String("sub-rules".into()))
+            .and_then(Value::as_mapping)
+            .and_then(|m| m.get(&Value::String(KS_SUBRULE_NAME.into())))
+            .and_then(Value::as_sequence)
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            ks_subrules
+                .iter()
+                .any(|r| *r == "DOMAIN-SUFFIX,rm.example,REJECT"),
+            "rematch rule in strict subrules must be rewritten to REJECT: {ks_subrules:?}"
+        );
+    }
+
+    #[test]
+    fn ks_strict_hardens_dynamic_auto_group_with_exclude_type_and_empty_fallback_reject() {
+        let profile_yaml = r#"
+proxies:
+  - name: "HK-01"
+    type: socks5
+    server: 198.51.100.10
+    port: 1080
+proxy-providers:
+  sub1:
+    type: file
+    path: ./sub1.yaml
+proxy-groups:
+  - name: "AutoDyn"
+    type: fallback
+    url: http://www.gstatic.com/generate_204
+    interval: 300
+    include-all-proxies: true
+    filter: "NOMATCH"
+  - name: "AutoProvider"
+    type: url-test
+    url: http://www.gstatic.com/generate_204
+    interval: 300
+    use:
+      - sub1
+rules:
+  - MATCH,AutoDyn
+"#;
+        let mut cfg = MihomoConfig::default();
+        cfg.enabled = true;
+        cfg.mode = MihomoMode::Rule;
+
+        let ks_dyn_id = Uuid::new_v4();
+        let ks_prov_id = Uuid::new_v4();
+        let ks_rules = vec![
+            KillSwitchRulePolicy {
+                rule_id: ks_dyn_id,
+                target: Some("AutoDyn".into()),
+            },
+            KillSwitchRulePolicy {
+                rule_id: ks_prov_id,
+                target: Some("AutoProvider".into()),
+            },
+        ];
+
+        let built = build_runtime_yaml_with_kill_switch(
+            Some(profile_yaml),
+            &cfg,
+            true,
+            19080,
+            "pass",
+            19090,
+            "secret",
+            None,
+            &[],
+            &ks_rules,
+            &[],
+            &LiveProxySelections::default(),
+            None,
+            &HashMap::new(),
+        )
+        .unwrap();
+
+        assert!(built.direct_blocked_rules.is_empty());
+        assert!(built.ks_target_ports.contains_key("AutoDyn"));
+        assert!(built.ks_target_ports.contains_key("AutoProvider"));
+
+        let parsed: Value = serde_yaml::from_str(&built.yaml).unwrap();
+        let groups = parsed
+            .as_mapping()
+            .unwrap()
+            .get(&Value::String("proxy-groups".into()))
+            .and_then(Value::as_sequence)
+            .unwrap();
+        for group_name in ["AutoDyn", "AutoProvider"] {
+            let clone_name = mihomo_ks_auto_group_name(group_name);
+            let clone = groups
+                .iter()
+                .filter_map(Value::as_mapping)
+                .find(|g| {
+                    g.get(&Value::String("name".into())).and_then(Value::as_str)
+                        == Some(clone_name.as_str())
+                })
+                .unwrap_or_else(|| panic!("missing hardened clone {clone_name}"));
+            assert_eq!(
+                clone
+                    .get(&Value::String("hidden".into()))
+                    .and_then(Value::as_bool),
+                Some(true)
+            );
+            assert_eq!(
+                clone
+                    .get(&Value::String("empty-fallback".into()))
+                    .and_then(Value::as_str),
+                Some("REJECT")
+            );
+            let exclude_type = clone
+                .get(&Value::String("exclude-type".into()))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            for required in ["direct", "pass", "compatible", "rematch"] {
+                assert!(
+                    exclude_type.contains(required),
+                    "{clone_name} exclude-type '{exclude_type}' missing '{required}'"
+                );
+            }
+        }
+
+        let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("runtime")
+            .join("mihomo")
+            .join("x64")
+            .join("mihomo.exe");
+        if bin.is_file() {
+            let valid_profile_yaml = r#"
+proxies:
+  - name: "HK-01"
+    type: socks5
+    server: 198.51.100.10
+    port: 1080
+proxy-groups:
+  - name: "AutoDyn"
+    type: fallback
+    url: http://www.gstatic.com/generate_204
+    interval: 300
+    include-all-proxies: true
+    filter: "NOMATCH"
+rules:
+  - MATCH,AutoDyn
+"#;
+            let built_valid = build_runtime_yaml_with_kill_switch(
+                Some(valid_profile_yaml),
+                &cfg,
+                true,
+                19080,
+                "pass",
+                19090,
+                "secret",
+                None,
+                &[],
+                &[KillSwitchRulePolicy {
+                    rule_id: ks_dyn_id,
+                    target: Some("AutoDyn".into()),
+                }],
+                &[],
+                &LiveProxySelections::default(),
+                None,
+                &HashMap::new(),
+            )
+            .unwrap();
+            let dir = std::env::temp_dir().join(format!("antlane-ks-dyn-t-{}", Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let cfg_file = dir.join("config.yaml");
+            std::fs::write(&cfg_file, &built_valid.yaml).unwrap();
+            let output = std::process::Command::new(&bin)
+                .arg("-t")
+                .arg("-d")
+                .arg(&dir)
+                .arg("-f")
+                .arg(&cfg_file)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "mihomo -t failed for hardened dynamic auto-group: stdout={} stderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn ks_strict_provider_node_checks_live_node_type_and_fails_closed_when_unknown() {
+        let profile_yaml = r#"
+proxies:
+  - name: "HK-01"
+    type: socks5
+    server: 198.51.100.10
+    port: 1080
+  - name: "StaticSameName"
+    type: socks5
+    server: 198.51.100.11
+    port: 1080
+proxy-providers:
+  sub1:
+    type: file
+    path: ./sub.yaml
+proxy-groups:
+  - name: "Proxy"
+    type: select
+    use:
+      - sub1
+  - name: "MixedProxy"
+    type: select
+    proxies:
+      - "StaticSameName"
+    use:
+      - sub1
+rules:
+  - MATCH,Proxy
+"#;
+        let mut cfg = MihomoConfig::default();
+        cfg.enabled = true;
+        cfg.mode = MihomoMode::Rule;
+
+        let ks_id = Uuid::new_v4();
+        let ks_rules = vec![KillSwitchRulePolicy {
+            rule_id: ks_id,
+            target: Some("Proxy".into()),
+        }];
+
+        // Case 1-5: `Proxy` (use-only) checks `provider_node_types["sub1"]["ProvNode"]`
+        for (prov_entry, expect_blocked) in [
+            (None, true),                  // unverified provider -> block
+            (Some(None), true),            // HTTP 404 (not in provider) -> block
+            (Some(Some("Direct")), true),  // Direct -> block
+            (Some(Some("Rematch")), true), // Rematch -> block
+            (Some(Some("Socks5")), false), // Safe provider proxy -> allow
+        ] {
+            let mut live = LiveProxySelections::from_selected(HashMap::from([(
+                "Proxy".to_string(),
+                "ProvNode".to_string(),
+            )]));
+            if let Some(entry) = prov_entry {
+                live = live.with_provider_node_types(HashMap::from([(
+                    "sub1".to_string(),
+                    HashMap::from([("ProvNode".to_string(), entry.map(str::to_string))]),
+                )]));
+            }
+            let built = build_runtime_yaml_with_kill_switch(
+                Some(profile_yaml),
+                &cfg,
+                true,
+                19080,
+                "pass",
+                19090,
+                "secret",
+                None,
+                &[],
+                &ks_rules,
+                &[],
+                &live,
+                None,
+                &HashMap::new(),
+            )
+            .unwrap();
+            if expect_blocked {
+                assert_eq!(
+                    built.direct_blocked_rules.first().map(|b| b.reason.clone()),
+                    Some(DirectBlockReason::GroupSelectedDirect),
+                    "prov_entry={prov_entry:?} must fail closed"
+                );
+                assert!(!built.ks_target_ports.contains_key("Proxy"));
+            } else {
+                assert!(
+                    built.direct_blocked_rules.is_empty(),
+                    "Socks5 provider node must pass"
+                );
+                assert!(built.ks_target_ports.contains_key("Proxy"));
+            }
+        }
+
+        // Case 6: `use`-only selector CANNOT trust top-level static `StaticSameName` socks5 proxy
+        let live_colliding_use_only = LiveProxySelections::from_selected(HashMap::from([(
+            "Proxy".to_string(),
+            "StaticSameName".to_string(),
+        )]))
+        .with_provider_node_types(HashMap::from([(
+            "sub1".to_string(),
+            HashMap::from([("StaticSameName".to_string(), Some("Direct".to_string()))]),
+        )]));
+        let built_collision = build_runtime_yaml_with_kill_switch(
+            Some(profile_yaml),
+            &cfg,
+            true,
+            19080,
+            "pass",
+            19090,
+            "secret",
+            None,
+            &[],
+            &ks_rules,
+            &[],
+            &live_colliding_use_only,
+            None,
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            built_collision.direct_blocked_rules.first().map(|b| b.reason.clone()),
+            Some(DirectBlockReason::GroupSelectedDirect)
+        );
+        assert!(!built_collision.ks_target_ports.contains_key("Proxy"));
+
+        // Case 7: Mixed `proxies: [StaticSameName]` + `use: [sub1]` fails closed when unverified or Direct in provider,
+        // and allows when provider confirms 404 (not present in sub1).
+        let mixed_ks = vec![KillSwitchRulePolicy {
+            rule_id: Uuid::new_v4(),
+            target: Some("MixedProxy".into()),
+        }];
+        for (prov_entry, expect_blocked) in [
+            (None, true),
+            (Some(Some("Direct")), true),
+            (Some(None), false),
+        ] {
+            let mut live = LiveProxySelections::from_selected(HashMap::from([(
+                "MixedProxy".to_string(),
+                "StaticSameName".to_string(),
+            )]));
+            if let Some(entry) = prov_entry {
+                live = live.with_provider_node_types(HashMap::from([(
+                    "sub1".to_string(),
+                    HashMap::from([("StaticSameName".to_string(), entry.map(str::to_string))]),
+                )]));
+            }
+            let built = build_runtime_yaml_with_kill_switch(
+                Some(profile_yaml),
+                &cfg,
+                true,
+                19080,
+                "pass",
+                19090,
+                "secret",
+                None,
+                &[],
+                &mixed_ks,
+                &[],
+                &live,
+                None,
+                &HashMap::new(),
+            )
+            .unwrap();
+            if expect_blocked {
+                assert_eq!(
+                    built.direct_blocked_rules.first().map(|b| b.reason.clone()),
+                    Some(DirectBlockReason::GroupSelectedDirect),
+                    "mixed prov_entry={prov_entry:?} must fail closed"
+                );
+            } else {
+                assert!(
+                    built.direct_blocked_rules.is_empty(),
+                    "mixed static member confirmed absent from provider must pass"
+                );
+                assert!(built.ks_target_ports.contains_key("MixedProxy"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ks_strict_select_proxy_switches_controller_before_reload_when_unblocking_partial_subrule()
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("runtime")
+            .join("mihomo")
+            .join("x64")
+            .join("mihomo.exe");
+        if !bin.is_file() {
+            println!("SKIP: bundled mihomo.exe not present");
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!("antlane-ks-subrule-order-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config.json");
+        let manager = MihomoManager::new(&config_path, Arc::new(AtomicU32::new(0)));
+        std::fs::create_dir_all(manager.home_dir()).unwrap();
+        let staged_bin = manager.staged_custom_binary_path();
+        std::fs::copy(&bin, &staged_bin).unwrap();
+
+        let profile_yaml = r#"
+proxies:
+  - name: "HK-01"
+    type: socks5
+    server: 198.51.100.10
+    port: 1080
+proxy-groups:
+  - name: "AI"
+    type: select
+    proxies:
+      - "DIRECT"
+      - "HK-01"
+  - name: "Proxy"
+    type: select
+    proxies:
+      - "HK-01"
+      - "DIRECT"
+rules:
+  - DOMAIN-SUFFIX,openai.com,AI
+  - MATCH,Proxy
+"#;
+        let profile_id = Uuid::new_v4();
+        let profile_path = crate::mihomo_profiles::profile_file_path(manager.home_dir(), profile_id);
+        std::fs::create_dir_all(profile_path.parent().unwrap()).unwrap();
+        std::fs::write(&profile_path, profile_yaml).unwrap();
+        manager.profiles.write().unwrap().active_profile_id = Some(profile_id);
+
+        let req_log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let req_log_srv = Arc::clone(&req_log);
+        let switched_ai = Arc::new(AtomicBool::new(false));
+        let switched_ai_srv = Arc::clone(&switched_ai);
+        let mock = MockControllerServerGuard::spawn(move |mut sock| {
+            let log_conn = Arc::clone(&req_log_srv);
+            let switched_conn = Arc::clone(&switched_ai_srv);
+            tokio::spawn(async move {
+                let mut req_buf = Vec::new();
+                let mut chunk = [0u8; 2048];
+                loop {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            req_buf.extend_from_slice(&chunk[..n]);
+                            if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&req_buf);
+                let first_line = req_str.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("").to_string();
+                let path = parts.next().unwrap_or("").to_string();
+                log_conn.lock().unwrap().push(format!("{method} {path}"));
+
+                if method == "PUT" && (path.starts_with("/configs") || path == "/proxies/AI") {
+                    if path == "/proxies/AI" {
+                        switched_conn.store(true, Ordering::SeqCst);
+                    }
+                    let resp = "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else if method == "GET" && path == "/proxies" {
+                    let ai_now = if switched_conn.load(Ordering::SeqCst) {
+                        "HK-01"
+                    } else {
+                        "DIRECT"
+                    };
+                    let body = format!(
+                        r#"{{"proxies":{{"GLOBAL":{{"type":"Selector","now":"Proxy","all":["Proxy","AI"]}},"Proxy":{{"type":"Selector","now":"HK-01","all":["HK-01","DIRECT"]}},"AI":{{"type":"Selector","now":"{ai_now}","all":["DIRECT","HK-01"]}},"HK-01":{{"type":"Shadowsocks"}}}}}}"#
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else {
+                    let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+                let _ = sock.shutdown().await;
+            });
+        });
+
+        let mut base_cfg = manager.config();
+        base_cfg.enabled = true;
+        base_cfg.mode = MihomoMode::Rule;
+        base_cfg.dns.scope = DnsProxyScope::Off;
+        base_cfg.active_profile_id = Some(profile_id);
+        base_cfg.custom_binary_path = Some(staged_bin.to_string_lossy().into_owned());
+        *manager.config.write().unwrap() = base_cfg.clone();
+
+        let ks_rules = vec![KillSwitchRulePolicy {
+            rule_id: Uuid::new_v4(),
+            target: None,
+        }];
+        let initial_live = LiveProxySelections::from_selected(HashMap::from([
+            ("Proxy".to_string(), "HK-01".to_string()),
+            ("AI".to_string(), "DIRECT".to_string()),
+        ]))
+        .with_node_types(HashMap::from([("HK-01".to_string(), "Shadowsocks".to_string())]));
+        let initial_built = build_runtime_yaml_with_kill_switch(
+            Some(profile_yaml),
+            &base_cfg,
+            true,
+            19080,
+            "pass",
+            mock.port,
+            "secret",
+            None,
+            &[],
+            &ks_rules,
+            &[],
+            &initial_live,
+            Some(19081),
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert!(initial_built.direct_blocked_rules.is_empty());
+
+        *manager.kill_switch_rules.write().unwrap() = ks_rules;
+        *manager.group_selections.write().unwrap() = initial_live;
+        *manager.last_strict_yaml_signature.write().unwrap() = Some(initial_built.strict_yaml_signature);
+        *manager.last_applied_mode.write().unwrap() = Some(MihomoMode::Rule);
+
+        let job = create_kill_on_close_job().unwrap();
+        let child = Command::new("cmd")
+            .args(["/c", "pause"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .unwrap();
+        assign_child_to_job(&job, &child).unwrap();
+        let pid = child.id().unwrap_or(1);
+        manager.published_pid.store(pid, Ordering::SeqCst);
+        *manager.published_controller.write().unwrap() = Some((mock.port, "secret".to_string()));
+        *manager.published_ports.write().unwrap() = (Some(19080), Some(mock.port), None);
+        *manager.published_ks_rules_port.write().unwrap() = Some(19081);
+        manager.mark_current_profile_applied_for_test();
+        *manager.runtime.lock().await = Some(MihomoRuntime {
+            child,
+            _job: job,
+            pid,
+            binary_path: staged_bin,
+            controller_port: mock.port,
+            controller_secret: "secret".to_string(),
+            internal_socks_port: 19080,
+            internal_socks_pass: "pass".to_string(),
+            internal_dns_port: None,
+            mixed_port: None,
+            target_ports: HashMap::new(),
+            ks_rules_port: Some(19081),
+            ks_target_ports: HashMap::new(),
+            system_updater_port: None,
+        });
+
+        let outcome = manager.select_proxy("AI", "HK-01", true).await.unwrap();
+        assert!(outcome.reloaded_yaml);
+        assert!(outcome.strict_epoch_bumped);
+
+        let log = req_log.lock().unwrap().clone();
+        let put_proxy_idx = log
+            .iter()
+            .position(|entry| entry == "PUT /proxies/AI")
+            .unwrap_or_else(|| panic!("missing PUT /proxies/AI in {log:?}"));
+        let put_cfg_idx = log
+            .iter()
+            .position(|entry| entry.starts_with("PUT /configs"))
+            .unwrap_or_else(|| panic!("missing PUT /configs in {log:?}"));
+        assert!(
+            put_proxy_idx < put_cfg_idx,
+            "controller switch must precede YAML reload when unblocking partial sub-rule; log={log:?}"
+        );
+
+        manager.stop().await;
+        drop(mock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ks_strict_select_proxy_keeps_protective_yaml_when_controller_response_is_lost() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("runtime")
+            .join("mihomo")
+            .join("x64")
+            .join("mihomo.exe");
+        if !bin.is_file() {
+            println!("SKIP: bundled mihomo.exe not present");
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!("antlane-ks-lost-ctrl-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config.json");
+        let manager = MihomoManager::new(&config_path, Arc::new(AtomicU32::new(0)));
+        std::fs::create_dir_all(manager.home_dir()).unwrap();
+        let staged_bin = manager.staged_custom_binary_path();
+        std::fs::copy(&bin, &staged_bin).unwrap();
+
+        let profile_yaml = r#"
+proxies:
+  - name: "HK-01"
+    type: socks5
+    server: 198.51.100.10
+    port: 1080
+proxy-groups:
+  - name: "FallbackDirect"
+    type: fallback
+    url: http://www.gstatic.com/generate_204
+    interval: 300
+    proxies:
+      - "DIRECT"
+      - "HK-01"
+  - name: "Proxy"
+    type: select
+    proxies:
+      - "HK-01"
+      - "FallbackDirect"
+rules:
+  - MATCH,Proxy
+"#;
+        let profile_id = Uuid::new_v4();
+        let profile_path = crate::mihomo_profiles::profile_file_path(manager.home_dir(), profile_id);
+        std::fs::create_dir_all(profile_path.parent().unwrap()).unwrap();
+        std::fs::write(&profile_path, profile_yaml).unwrap();
+        manager.profiles.write().unwrap().active_profile_id = Some(profile_id);
+
+        let put_configs_count = Arc::new(AtomicUsize::new(0));
+        let put_configs_srv = Arc::clone(&put_configs_count);
+        let mock = MockControllerServerGuard::spawn(move |mut sock| {
+            let cfg_count = Arc::clone(&put_configs_srv);
+            tokio::spawn(async move {
+                let mut req_buf = Vec::new();
+                let mut chunk = [0u8; 2048];
+                loop {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            req_buf.extend_from_slice(&chunk[..n]);
+                            if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&req_buf);
+                let first_line = req_str.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+
+                if method == "PUT" && path.starts_with("/configs") {
+                    cfg_count.fetch_add(1, Ordering::SeqCst);
+                    let resp = "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                } else if method == "PUT" && path == "/proxies/Proxy" {
+                    // Simulate switch committed in mihomo before response dropped
+                    drop(sock);
+                } else if method == "GET" && path == "/proxies/Proxy" {
+                    let now_val = if cfg_count.load(Ordering::SeqCst) > 0 {
+                        "FallbackDirect"
+                    } else {
+                        "HK-01"
+                    };
+                    let body = format!(
+                        r#"{{"type":"Selector","now":"{now_val}","all":["HK-01","FallbackDirect"]}}"#
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                } else if method == "GET" && path == "/proxies" {
+                    let body = r#"{"proxies":{"GLOBAL":{"type":"Selector","now":"Proxy","all":["Proxy"]},"Proxy":{"type":"Selector","now":"FallbackDirect","all":["HK-01","FallbackDirect"]},"FallbackDirect":{"type":"Fallback","now":"HK-01","all":["DIRECT","HK-01"]},"HK-01":{"type":"Shadowsocks"}}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                } else {
+                    let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                }
+            });
+        });
+
+        let mut base_cfg = manager.config();
+        base_cfg.enabled = true;
+        base_cfg.mode = MihomoMode::Rule;
+        base_cfg.dns.scope = DnsProxyScope::Off;
+        base_cfg.active_profile_id = Some(profile_id);
+        base_cfg.custom_binary_path = Some(staged_bin.to_string_lossy().into_owned());
+        *manager.config.write().unwrap() = base_cfg.clone();
+
+        let ks_rules = vec![KillSwitchRulePolicy {
+            rule_id: Uuid::new_v4(),
+            target: Some("Proxy".into()),
+        }];
+        let initial_live = LiveProxySelections::from_selected(HashMap::from([(
+            "Proxy".to_string(),
+            "HK-01".to_string(),
+        )]))
+        .with_node_types(HashMap::from([("HK-01".to_string(), "Shadowsocks".to_string())]));
+        let initial_built = build_runtime_yaml_with_kill_switch(
+            Some(profile_yaml),
+            &base_cfg,
+            true,
+            19080,
+            "pass",
+            mock.port,
+            "secret",
+            None,
+            &[],
+            &ks_rules,
+            &[],
+            &initial_live,
+            None,
+            &HashMap::from([("Proxy".to_string(), 19082)]),
+        )
+        .unwrap();
+
+        *manager.kill_switch_rules.write().unwrap() = ks_rules;
+        *manager.group_selections.write().unwrap() = initial_live;
+        *manager.last_strict_yaml_signature.write().unwrap() = Some(initial_built.strict_yaml_signature);
+        *manager.last_applied_mode.write().unwrap() = Some(MihomoMode::Rule);
+
+        let job = create_kill_on_close_job().unwrap();
+        let child = Command::new("cmd")
+            .args(["/c", "pause"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .unwrap();
+        assign_child_to_job(&job, &child).unwrap();
+        let pid = child.id().unwrap_or(1);
+        manager.published_pid.store(pid, Ordering::SeqCst);
+        *manager.published_controller.write().unwrap() = Some((mock.port, "secret".to_string()));
+        *manager.published_ports.write().unwrap() = (Some(19080), Some(mock.port), None);
+        *manager.published_ks_target_ports.write().unwrap() =
+            HashMap::from([("Proxy".to_string(), 19082)]);
+        manager.mark_current_profile_applied_for_test();
+        *manager.runtime.lock().await = Some(MihomoRuntime {
+            child,
+            _job: job,
+            pid,
+            binary_path: staged_bin,
+            controller_port: mock.port,
+            controller_secret: "secret".to_string(),
+            internal_socks_port: 19080,
+            internal_socks_pass: "pass".to_string(),
+            internal_dns_port: None,
+            mixed_port: None,
+            target_ports: HashMap::new(),
+            ks_rules_port: None,
+            ks_target_ports: HashMap::from([("Proxy".to_string(), 19082)]),
+            system_updater_port: None,
+        });
+
+        let res = manager.select_proxy("Proxy", "FallbackDirect", true).await;
+        assert!(res.is_err());
+        assert_eq!(
+            put_configs_count.load(Ordering::SeqCst),
+            1,
+            "protective pre-reload YAML must not be rolled back when controller response is lost"
+        );
+        assert!(manager.dns_alignment_pending.load(Ordering::Acquire));
+
+        manager.stop().await;
+        drop(mock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ks_strict_hardens_exclude_type_only_auto_group_with_empty_fallback_reject() {
+        let profile_yaml = r#"
+proxies:
+  - name: "HK-01"
+    type: socks5
+    server: 198.51.100.10
+    port: 1080
+proxy-groups:
+  - name: "AutoExcludeType"
+    type: fallback
+    url: http://www.gstatic.com/generate_204
+    interval: 300
+    exclude-type: "socks5"
+    proxies:
+      - "HK-01"
+rules:
+  - MATCH,AutoExcludeType
+"#;
+        let mut cfg = MihomoConfig::default();
+        cfg.enabled = true;
+        cfg.mode = MihomoMode::Rule;
+
+        let ks_rules = vec![KillSwitchRulePolicy {
+            rule_id: Uuid::new_v4(),
+            target: Some("AutoExcludeType".into()),
+        }];
+
+        let built = build_runtime_yaml_with_kill_switch(
+            Some(profile_yaml),
+            &cfg,
+            true,
+            19080,
+            "pass",
+            19090,
+            "secret",
+            None,
+            &[],
+            &ks_rules,
+            &[],
+            &LiveProxySelections::default(),
+            None,
+            &HashMap::new(),
+        )
+        .unwrap();
+
+        assert!(built.direct_blocked_rules.is_empty());
+        assert!(built.ks_target_ports.contains_key("AutoExcludeType"));
+
+        let parsed: Value = serde_yaml::from_str(&built.yaml).unwrap();
+        let groups = parsed
+            .as_mapping()
+            .unwrap()
+            .get(&Value::String("proxy-groups".into()))
+            .and_then(Value::as_sequence)
+            .unwrap();
+        let clone_name = mihomo_ks_auto_group_name("AutoExcludeType");
+        let clone = groups
+            .iter()
+            .filter_map(Value::as_mapping)
+            .find(|g| {
+                g.get(&Value::String("name".into())).and_then(Value::as_str)
+                    == Some(clone_name.as_str())
+            })
+            .expect("exclude-type auto-group must produce hardened clone");
+        assert_eq!(
+            clone
+                .get(&Value::String("empty-fallback".into()))
+                .and_then(Value::as_str),
+            Some("REJECT")
+        );
+        let exclude_type = clone
+            .get(&Value::String("exclude-type".into()))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        for required in ["socks5", "direct", "pass", "compatible", "rematch"] {
+            assert!(
+                exclude_type.contains(required),
+                "exclude-type '{exclude_type}' missing '{required}'"
+            );
+        }
+
+        let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("runtime")
+            .join("mihomo")
+            .join("x64")
+            .join("mihomo.exe");
+        if bin.is_file() {
+            let dir = std::env::temp_dir().join(format!("antlane-ks-extype-{}", Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let cfg_file = dir.join("config.yaml");
+            std::fs::write(&cfg_file, &built.yaml).unwrap();
+            let output = std::process::Command::new(&bin)
+                .arg("-t")
+                .arg("-d")
+                .arg(&dir)
+                .arg("-f")
+                .arg(&cfg_file)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "mihomo -t failed: stdout={} stderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn ks_strict_select_proxy_switches_controller_before_reload_when_auto_group_clone_gains_member()
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("runtime")
+            .join("mihomo")
+            .join("x64")
+            .join("mihomo.exe");
+        if !bin.is_file() {
+            println!("SKIP: bundled mihomo.exe not present");
+            return;
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("antlane-ks-clone-member-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config.json");
+        let manager = MihomoManager::new(&config_path, Arc::new(AtomicU32::new(0)));
+        std::fs::create_dir_all(manager.home_dir()).unwrap();
+        let staged_bin = manager.staged_custom_binary_path();
+        std::fs::copy(&bin, &staged_bin).unwrap();
+
+        let profile_yaml = r#"
+proxies:
+  - name: "HK-01"
+    type: socks5
+    server: 198.51.100.10
+    port: 1080
+  - name: "US-01"
+    type: socks5
+    server: 198.51.100.11
+    port: 1080
+proxy-groups:
+  - name: "SelectA"
+    type: select
+    proxies:
+      - "DIRECT"
+      - "US-01"
+  - name: "Auto"
+    type: fallback
+    url: http://www.gstatic.com/generate_204
+    interval: 300
+    proxies:
+      - "DIRECT"
+      - "SelectA"
+      - "HK-01"
+rules:
+  - MATCH,Auto
+"#;
+        let profile_id = Uuid::new_v4();
+        let profile_path = crate::mihomo_profiles::profile_file_path(manager.home_dir(), profile_id);
+        std::fs::create_dir_all(profile_path.parent().unwrap()).unwrap();
+        std::fs::write(&profile_path, profile_yaml).unwrap();
+        manager.profiles.write().unwrap().active_profile_id = Some(profile_id);
+
+        let req_log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let req_log_srv = Arc::clone(&req_log);
+        let switched_sel = Arc::new(AtomicBool::new(false));
+        let switched_sel_srv = Arc::clone(&switched_sel);
+        let mock = MockControllerServerGuard::spawn(move |mut sock| {
+            let log_conn = Arc::clone(&req_log_srv);
+            let switched_conn = Arc::clone(&switched_sel_srv);
+            tokio::spawn(async move {
+                let mut req_buf = Vec::new();
+                let mut chunk = [0u8; 2048];
+                loop {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            req_buf.extend_from_slice(&chunk[..n]);
+                            if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&req_buf);
+                let first_line = req_str.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("").to_string();
+                let path = parts.next().unwrap_or("").to_string();
+                log_conn.lock().unwrap().push(format!("{method} {path}"));
+
+                if method == "PUT" && (path.starts_with("/configs") || path == "/proxies/SelectA") {
+                    if path == "/proxies/SelectA" {
+                        switched_conn.store(true, Ordering::SeqCst);
+                    }
+                    let resp =
+                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else if method == "GET" && path == "/proxies" {
+                    let sel_now = if switched_conn.load(Ordering::SeqCst) {
+                        "US-01"
+                    } else {
+                        "DIRECT"
+                    };
+                    let body = format!(
+                        r#"{{"proxies":{{"GLOBAL":{{"type":"Selector","now":"Auto","all":["Auto","SelectA"]}},"SelectA":{{"type":"Selector","now":"{sel_now}","all":["DIRECT","US-01"]}},"Auto":{{"type":"Fallback","now":"HK-01","all":["DIRECT","SelectA","HK-01"]}},"HK-01":{{"type":"Shadowsocks"}},"US-01":{{"type":"Shadowsocks"}}}}}}"#
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else {
+                    let resp =
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+                let _ = sock.shutdown().await;
+            });
+        });
+
+        let mut base_cfg = manager.config();
+        base_cfg.enabled = true;
+        base_cfg.mode = MihomoMode::Rule;
+        base_cfg.dns.scope = DnsProxyScope::Off;
+        base_cfg.active_profile_id = Some(profile_id);
+        base_cfg.custom_binary_path = Some(staged_bin.to_string_lossy().into_owned());
+        *manager.config.write().unwrap() = base_cfg.clone();
+
+        let ks_rules = vec![KillSwitchRulePolicy {
+            rule_id: Uuid::new_v4(),
+            target: Some("Auto".into()),
+        }];
+        let initial_live = LiveProxySelections::from_selected(HashMap::from([(
+            "SelectA".to_string(),
+            "DIRECT".to_string(),
+        )]))
+        .with_node_types(HashMap::from([
+            ("HK-01".to_string(), "Shadowsocks".to_string()),
+            ("US-01".to_string(), "Shadowsocks".to_string()),
+        ]));
+        let initial_built = build_runtime_yaml_with_kill_switch(
+            Some(profile_yaml),
+            &base_cfg,
+            true,
+            19080,
+            "pass",
+            mock.port,
+            "secret",
+            None,
+            &[],
+            &ks_rules,
+            &[],
+            &initial_live,
+            None,
+            &HashMap::from([("Auto".to_string(), 19082)]),
+        )
+        .unwrap();
+        assert!(initial_built.direct_blocked_rules.is_empty());
+
+        *manager.kill_switch_rules.write().unwrap() = ks_rules;
+        *manager.group_selections.write().unwrap() = initial_live;
+        *manager.last_strict_yaml_signature.write().unwrap() =
+            Some(initial_built.strict_yaml_signature);
+        *manager.last_applied_mode.write().unwrap() = Some(MihomoMode::Rule);
+
+        let job = create_kill_on_close_job().unwrap();
+        let child = Command::new("cmd")
+            .args(["/c", "pause"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .unwrap();
+        assign_child_to_job(&job, &child).unwrap();
+        let pid = child.id().unwrap_or(1);
+        manager.published_pid.store(pid, Ordering::SeqCst);
+        *manager.published_controller.write().unwrap() = Some((mock.port, "secret".to_string()));
+        *manager.published_ports.write().unwrap() = (Some(19080), Some(mock.port), None);
+        *manager.published_ks_target_ports.write().unwrap() =
+            HashMap::from([("Auto".to_string(), 19082)]);
+        manager.mark_current_profile_applied_for_test();
+        *manager.runtime.lock().await = Some(MihomoRuntime {
+            child,
+            _job: job,
+            pid,
+            binary_path: staged_bin,
+            controller_port: mock.port,
+            controller_secret: "secret".to_string(),
+            internal_socks_port: 19080,
+            internal_socks_pass: "pass".to_string(),
+            internal_dns_port: None,
+            mixed_port: None,
+            target_ports: HashMap::new(),
+            ks_rules_port: None,
+            ks_target_ports: HashMap::from([("Auto".to_string(), 19082)]),
+            system_updater_port: None,
+        });
+
+        let outcome = manager.select_proxy("SelectA", "US-01", true).await.unwrap();
+        assert!(outcome.reloaded_yaml);
+
+        let calls = req_log.lock().unwrap().clone();
+        let put_sel_idx = calls
+            .iter()
+            .position(|c| c == "PUT /proxies/SelectA")
+            .unwrap_or_else(|| panic!("missing PUT /proxies/SelectA in {calls:?}"));
+        let put_cfg_idx = calls
+            .iter()
+            .position(|c| c.starts_with("PUT /configs"))
+            .unwrap_or_else(|| panic!("missing PUT /configs in {calls:?}"));
+        assert!(
+            put_sel_idx < put_cfg_idx,
+            "controller switch must precede YAML reload when sanitized clone gains a member; calls={calls:?}"
+        );
+
+        manager.stop().await;
+        drop(mock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ks_strict_select_proxy_restores_restrictive_yaml_before_reverting_controller_on_reload_error()
+    {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("runtime")
+            .join("mihomo")
+            .join("x64")
+            .join("mihomo.exe");
+        if !bin.is_file() {
+            println!("SKIP: bundled mihomo.exe not present");
+            return;
+        }
+
+        let profile_yaml = r#"
+proxies:
+  - name: "HK-01"
+    type: socks5
+    server: 198.51.100.10
+    port: 1080
+proxy-groups:
+  - name: "AI"
+    type: select
+    proxies:
+      - "DIRECT"
+      - "HK-01"
+  - name: "Proxy"
+    type: select
+    proxies:
+      - "HK-01"
+      - "DIRECT"
+rules:
+  - DOMAIN-SUFFIX,openai.com,AI
+  - MATCH,Proxy
+"#;
+
+        for fail_all_configs in [false, true] {
+            let dir = std::env::temp_dir().join(format!("antlane-ks-rb-order-{}", Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let config_path = dir.join("config.json");
+            let manager = MihomoManager::new(&config_path, Arc::new(AtomicU32::new(0)));
+            std::fs::create_dir_all(manager.home_dir()).unwrap();
+            let staged_bin = manager.staged_custom_binary_path();
+            std::fs::copy(&bin, &staged_bin).unwrap();
+
+            let profile_id = Uuid::new_v4();
+            let profile_path =
+                crate::mihomo_profiles::profile_file_path(manager.home_dir(), profile_id);
+            std::fs::create_dir_all(profile_path.parent().unwrap()).unwrap();
+            std::fs::write(&profile_path, profile_yaml).unwrap();
+            manager.profiles.write().unwrap().active_profile_id = Some(profile_id);
+
+            let req_log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+            let req_log_srv = Arc::clone(&req_log);
+            let cfg_calls = Arc::new(AtomicUsize::new(0));
+            let cfg_calls_srv = Arc::clone(&cfg_calls);
+            let mock = MockControllerServerGuard::spawn(move |mut sock| {
+                let log_conn = Arc::clone(&req_log_srv);
+                let cfg_cnt = Arc::clone(&cfg_calls_srv);
+                tokio::spawn(async move {
+                    let mut req_buf = Vec::new();
+                    let mut chunk = [0u8; 2048];
+                    loop {
+                        match sock.read(&mut chunk).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                req_buf.extend_from_slice(&chunk[..n]);
+                                if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let req_str = String::from_utf8_lossy(&req_buf);
+                    let first_line = req_str.lines().next().unwrap_or("");
+                    let mut parts = first_line.split_whitespace();
+                    let method = parts.next().unwrap_or("").to_string();
+                    let path = parts.next().unwrap_or("").to_string();
+                    log_conn.lock().unwrap().push(format!("{method} {path}"));
+
+                    if method == "PUT" && path.starts_with("/configs") {
+                        let idx = cfg_cnt.fetch_add(1, Ordering::SeqCst);
+                        if fail_all_configs || idx == 0 {
+                            drop(sock);
+                            return;
+                        }
+                        let resp =
+                            "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if method == "PUT" && path == "/proxies/AI" {
+                        let resp =
+                            "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if method == "GET" && path == "/proxies" {
+                        let body = r#"{"proxies":{"GLOBAL":{"type":"Selector","now":"Proxy","all":["Proxy","AI"]},"Proxy":{"type":"Selector","now":"HK-01","all":["HK-01","DIRECT"]},"AI":{"type":"Selector","now":"HK-01","all":["DIRECT","HK-01"]},"HK-01":{"type":"Shadowsocks"}}}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else {
+                        let resp =
+                            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                    let _ = sock.shutdown().await;
+                });
+            });
+
+            let mut base_cfg = manager.config();
+            base_cfg.enabled = true;
+            base_cfg.mode = MihomoMode::Rule;
+            base_cfg.dns.scope = DnsProxyScope::Off;
+            base_cfg.active_profile_id = Some(profile_id);
+            base_cfg.custom_binary_path = Some(staged_bin.to_string_lossy().into_owned());
+            *manager.config.write().unwrap() = base_cfg.clone();
+
+            let ks_rules = vec![KillSwitchRulePolicy {
+                rule_id: Uuid::new_v4(),
+                target: None,
+            }];
+            let initial_live = LiveProxySelections::from_selected(HashMap::from([
+                ("Proxy".to_string(), "HK-01".to_string()),
+                ("AI".to_string(), "DIRECT".to_string()),
+            ]))
+            .with_node_types(HashMap::from([("HK-01".to_string(), "Shadowsocks".to_string())]));
+            let initial_built = build_runtime_yaml_with_kill_switch(
+                Some(profile_yaml),
+                &base_cfg,
+                true,
+                19080,
+                "pass",
+                mock.port,
+                "secret",
+                None,
+                &[],
+                &ks_rules,
+                &[],
+                &initial_live,
+                Some(19081),
+                &HashMap::new(),
+            )
+            .unwrap();
+
+            *manager.kill_switch_rules.write().unwrap() = ks_rules;
+            *manager.group_selections.write().unwrap() = initial_live;
+            *manager.last_strict_yaml_signature.write().unwrap() =
+                Some(initial_built.strict_yaml_signature);
+            *manager.last_applied_mode.write().unwrap() = Some(MihomoMode::Rule);
+
+            let job = create_kill_on_close_job().unwrap();
+            let child = Command::new("cmd")
+                .args(["/c", "pause"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .kill_on_drop(true)
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+                .unwrap();
+            assign_child_to_job(&job, &child).unwrap();
+            let pid = child.id().unwrap_or(1);
+            manager.published_pid.store(pid, Ordering::SeqCst);
+            *manager.published_controller.write().unwrap() =
+                Some((mock.port, "secret".to_string()));
+            *manager.published_ports.write().unwrap() = (Some(19080), Some(mock.port), None);
+            *manager.published_ks_rules_port.write().unwrap() = Some(19081);
+            manager.mark_current_profile_applied_for_test();
+            *manager.runtime.lock().await = Some(MihomoRuntime {
+                child,
+                _job: job,
+                pid,
+                binary_path: staged_bin,
+                controller_port: mock.port,
+                controller_secret: "secret".to_string(),
+                internal_socks_port: 19080,
+                internal_socks_pass: "pass".to_string(),
+                internal_dns_port: None,
+                mixed_port: None,
+                target_ports: HashMap::new(),
+                ks_rules_port: Some(19081),
+                ks_target_ports: HashMap::new(),
+                system_updater_port: None,
+            });
+
+            let res = manager.select_proxy("AI", "HK-01", true).await;
+            assert!(res.is_err());
+
+            let calls = req_log.lock().unwrap().clone();
+            let put_ai_positions: Vec<usize> = calls
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, c)| (c == "PUT /proxies/AI").then_some(idx))
+                .collect();
+            let put_cfg_positions: Vec<usize> = calls
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, c)| c.starts_with("PUT /configs").then_some(idx))
+                .collect();
+
+            if !fail_all_configs {
+                assert_eq!(put_cfg_positions.len(), 2, "calls={calls:?}");
+                assert_eq!(put_ai_positions.len(), 2, "calls={calls:?}");
+                assert!(
+                    put_cfg_positions[1] < put_ai_positions[1],
+                    "restrictive YAML must be restored BEFORE reverting controller to DIRECT; calls={calls:?}"
+                );
+            } else {
+                assert_eq!(
+                    put_ai_positions.len(),
+                    1,
+                    "must NOT revert controller to DIRECT if restrictive YAML restore fails; calls={calls:?}"
+                );
+                assert!(manager.dns_alignment_pending.load(Ordering::Acquire));
+            }
+
+            manager.stop().await;
+            drop(mock);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn verify_real_mihomo_provider_node_type_lookup_and_collision_blocking() {
+        let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("runtime")
+            .join("mihomo")
+            .join("x64")
+            .join("mihomo.exe");
+        let in_ci = std::env::var_os("CI").is_some();
+        if !bin.is_file() {
+            if in_ci {
+                panic!("Expected bundled runtime/mihomo/x64/mihomo.exe in CI");
+            }
+            return;
+        }
+
+        let tcp_probe = match tokio::net::TcpListener::bind("127.0.0.1:0").await {
+            Ok(l) => l,
+            Err(e) if !in_ci && e.kind() == std::io::ErrorKind::PermissionDenied => return,
+            Err(e) => panic!("TCP probe bind failed: {e}"),
+        };
+        let probe_port = tcp_probe.local_addr().unwrap().port();
+        let accept_task = tokio::spawn(async move {
+            let _ = tcp_probe.accept().await;
+        });
+        match TcpStream::connect(("127.0.0.1", probe_port)).await {
+            Ok(mut probe) => {
+                let _ = probe.shutdown().await;
+            }
+            Err(e) if !in_ci && e.kind() == std::io::ErrorKind::PermissionDenied => {
+                accept_task.abort();
+                return;
+            }
+            Err(e) => panic!("TCP probe connect failed: {e}"),
+        }
+        accept_task.abort();
+
+        let dir = std::env::temp_dir().join(format!("antlane-real-prov-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let manager = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+        std::fs::create_dir_all(manager.home_dir()).unwrap();
+
+        let provider_yaml = r#"
+proxies:
+  - name: "ProvSocks"
+    type: socks5
+    server: 198.51.100.10
+    port: 1080
+  - name: "ProvDirect"
+    type: direct
+  - name: "SameName"
+    type: direct
+  - name: "Prov`Tick"
+    type: socks5
+    server: 198.51.100.12
+    port: 1080
+  - name: "Prov"
+    type: socks5
+    server: 198.51.100.13
+    port: 1080
+  - name: "Tick"
+    type: socks5
+    server: 198.51.100.14
+    port: 1080
+"#;
+        let profile_yaml = r#"
+proxies:
+  - name: "SameName"
+    type: socks5
+    server: 198.51.100.11
+    port: 1080
+proxy-providers:
+  sub1:
+    type: file
+    path: ./sub1.yaml
+proxy-groups:
+  - name: "Proxy"
+    type: select
+    use:
+      - sub1
+rules:
+  - MATCH,Proxy
+"#;
+        let mut cfg = MihomoConfig::default();
+        cfg.enabled = true;
+        cfg.mode = MihomoMode::Rule;
+        cfg.dns.scope = DnsProxyScope::Off;
+
+        let ctrl_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let ctrl_port = ctrl_listener.local_addr().unwrap().port();
+        drop(ctrl_listener);
+        let socks_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let socks_port = socks_listener.local_addr().unwrap().port();
+        drop(socks_listener);
+
+        let initial_built = build_runtime_yaml_with_kill_switch(
+            Some(profile_yaml),
+            &cfg,
+            true,
+            socks_port,
+            "pass",
+            ctrl_port,
+            "secret",
+            None,
+            &[],
+            &[],
+            &[],
+            &LiveProxySelections::default(),
+            None,
+            &HashMap::new(),
+        )
+        .unwrap();
+
+        let parsed: Value = serde_yaml::from_str(&initial_built.yaml).unwrap();
+        let rel_prov_path = parsed
+            .as_mapping()
+            .and_then(|m| mapping_get_ci(m, "proxy-providers"))
+            .and_then(Value::as_mapping)
+            .and_then(|pm| mapping_get_ci(pm, "sub1"))
+            .and_then(Value::as_mapping)
+            .and_then(|s| mapping_get_ci(s, "path"))
+            .and_then(Value::as_str)
+            .expect("sanitized sub1 path must exist");
+        let prov_file = manager.home_dir().join(rel_prov_path);
+        std::fs::create_dir_all(prov_file.parent().unwrap()).unwrap();
+        std::fs::write(&prov_file, provider_yaml).unwrap();
+
+        let runtime_yaml_path = manager.home_dir().join("runtime.yaml");
+        std::fs::write(&runtime_yaml_path, &initial_built.yaml).unwrap();
+
+        let job = create_kill_on_close_job().unwrap();
+        let child = Command::new(&bin)
+            .arg("-d")
+            .arg(manager.home_dir())
+            .arg("-f")
+            .arg(&runtime_yaml_path)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .unwrap();
+        assign_child_to_job(&job, &child).unwrap();
+
+        let mut ready = false;
+        for _ in 0..40 {
+            if fetch_controller_proxy_group_state(ctrl_port, "secret", "Proxy")
+                .await
+                .ok()
+                .flatten()
+                .is_some()
+            {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(ready, "real mihomo controller did not become ready on {ctrl_port}");
+
+        // Confirm real mihomo returns 404 on /proxies/ProvSocks, while /providers/proxies/sub1/ProvSocks returns Socks5
+        assert_eq!(
+            fetch_controller_proxy_group_state(ctrl_port, "secret", "ProvSocks")
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            fetch_controller_provider_proxy_type(ctrl_port, "secret", "sub1", "ProvSocks")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("Socks5")
+        );
+
+        let Value::Mapping(root_map) = serde_yaml::from_str::<Value>(profile_yaml).unwrap() else {
+            panic!("expected mapping");
+        };
+        let ks_rules = vec![KillSwitchRulePolicy {
+            rule_id: Uuid::new_v4(),
+            target: Some("Proxy".into()),
+        }];
+
+        // 1) ProvSocks -> ALLOWED
+        select_controller_proxy(ctrl_port, "secret", "Proxy", "ProvSocks")
+            .await
+            .unwrap();
+        let live_socks = manager
+            .fetch_live_proxy_selections_for_dns(
+                ctrl_port,
+                "secret",
+                &cfg,
+                &root_map,
+                &[],
+                &ks_rules,
+                &[],
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+        let built_socks = build_runtime_yaml_with_kill_switch(
+            Some(profile_yaml),
+            &cfg,
+            true,
+            socks_port,
+            "pass",
+            ctrl_port,
+            "secret",
+            None,
+            &[],
+            &ks_rules,
+            &[],
+            &live_socks,
+            None,
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert!(
+            built_socks.direct_blocked_rules.is_empty(),
+            "real ProvSocks provider node must be allowed: {:?}",
+            built_socks.direct_blocked_rules
+        );
+        assert!(built_socks.ks_target_ports.contains_key("Proxy"));
+        let pin_clone_name = mihomo_ks_auto_group_name("Proxy");
+        let parsed_socks: Value = serde_yaml::from_str(&built_socks.yaml).unwrap();
+        let proxy_listener_name = mihomo_ks_target_listener_name("Proxy");
+        let listener_proxy = parsed_socks
+            .as_mapping()
+            .and_then(|m| mapping_get_ci(m, "listeners"))
+            .and_then(Value::as_sequence)
+            .and_then(|seq| {
+                seq.iter().filter_map(Value::as_mapping).find(|l| {
+                    mapping_get_ci(l, "name").and_then(Value::as_str)
+                        == Some(proxy_listener_name.as_str())
+                })
+            })
+            .and_then(|l| mapping_get_ci(l, "proxy"))
+            .and_then(Value::as_str);
+        assert_eq!(
+            listener_proxy,
+            Some(pin_clone_name.as_str()),
+            "KS listener must bind to hardened provider-pin clone, not mutable Proxy"
+        );
+        let t_check_path = dir.join("built_socks_check.yaml");
+        std::fs::write(&t_check_path, &built_socks.yaml).unwrap();
+        let t_out = std::process::Command::new(&bin)
+            .arg("-t")
+            .arg("-d")
+            .arg(manager.home_dir())
+            .arg("-f")
+            .arg(&t_check_path)
+            .output()
+            .unwrap();
+        assert!(
+            t_out.status.success(),
+            "built_socks.yaml failed mihomo -t: stdout={} stderr={}",
+            String::from_utf8_lossy(&t_out.stdout),
+            String::from_utf8_lossy(&t_out.stderr)
+        );
+
+        // 2) ProvDirect -> BLOCKED
+        select_controller_proxy(ctrl_port, "secret", "Proxy", "ProvDirect")
+            .await
+            .unwrap();
+        let live_direct = manager
+            .fetch_live_proxy_selections_for_dns(
+                ctrl_port,
+                "secret",
+                &cfg,
+                &root_map,
+                &[],
+                &ks_rules,
+                &[],
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+        let built_direct = build_runtime_yaml_with_kill_switch(
+            Some(profile_yaml),
+            &cfg,
+            true,
+            socks_port,
+            "pass",
+            ctrl_port,
+            "secret",
+            None,
+            &[],
+            &ks_rules,
+            &[],
+            &live_direct,
+            None,
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            built_direct.direct_blocked_rules.first().map(|b| b.reason.clone()),
+            Some(DirectBlockReason::GroupSelectedDirect)
+        );
+        assert!(!built_direct.ks_target_ports.contains_key("Proxy"));
+
+        // 3) SameName colliding with top-level static socks5 proxy -> BLOCKED because Proxy uses `sub1` (Direct)
+        select_controller_proxy(ctrl_port, "secret", "Proxy", "SameName")
+            .await
+            .unwrap();
+        let live_collision = manager
+            .fetch_live_proxy_selections_for_dns(
+                ctrl_port,
+                "secret",
+                &cfg,
+                &root_map,
+                &[],
+                &ks_rules,
+                &[],
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+        let built_collision = build_runtime_yaml_with_kill_switch(
+            Some(profile_yaml),
+            &cfg,
+            true,
+            socks_port,
+            "pass",
+            ctrl_port,
+            "secret",
+            None,
+            &[],
+            &ks_rules,
+            &[],
+            &live_collision,
+            None,
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            built_collision.direct_blocked_rules.first().map(|b| b.reason.clone()),
+            Some(DirectBlockReason::GroupSelectedDirect)
+        );
+        assert!(!built_collision.ks_target_ports.contains_key("Proxy"));
+
+        // 3.5) Backtick-named node ("Prov`Tick") must match ONLY itself in real mihomo filter (no "Prov" / "Tick" match)
+        select_controller_proxy(ctrl_port, "secret", "Proxy", "Prov`Tick")
+            .await
+            .unwrap();
+        let live_tick = manager
+            .fetch_live_proxy_selections_for_dns(
+                ctrl_port,
+                "secret",
+                &cfg,
+                &root_map,
+                &[],
+                &ks_rules,
+                &[],
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+        let built_tick = build_runtime_yaml_with_kill_switch(
+            Some(profile_yaml),
+            &cfg,
+            true,
+            socks_port,
+            "pass",
+            ctrl_port,
+            "secret",
+            None,
+            &[],
+            &ks_rules,
+            &[],
+            &live_tick,
+            None,
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert!(built_tick.direct_blocked_rules.is_empty());
+        let built_tick_yaml_path = manager.home_dir().join("runtime_tick.yaml");
+        std::fs::write(&built_tick_yaml_path, &built_tick.yaml).unwrap();
+        hot_reload_controller_config(ctrl_port, "secret", &built_tick_yaml_path)
+            .await
+            .unwrap();
+        let pin_tick = fetch_controller_proxy_group_state(ctrl_port, "secret", &pin_clone_name)
+            .await
+            .unwrap()
+            .expect("pin clone must exist for backtick node");
+        assert_eq!(
+            pin_tick.all,
+            HashSet::from(["Prov`Tick".to_string()]),
+            "backtick node filter must match exclusively Prov`Tick: {:?}",
+            pin_tick.all
+        );
+
+        // 4) Live provider eviction verification on running real mihomo:
+        // Reload running mihomo with hardened provider-pin clone, then remove ProvSocks from sub1.yaml
+        // and refresh provider to confirm clone falls back to REJECT.
+        let built_socks_yaml_path = manager.home_dir().join("runtime_pin.yaml");
+        std::fs::write(&built_socks_yaml_path, &built_socks.yaml).unwrap();
+        hot_reload_controller_config(ctrl_port, "secret", &built_socks_yaml_path)
+            .await
+            .unwrap();
+        let pin_before = fetch_controller_proxy_group_state(ctrl_port, "secret", &pin_clone_name)
+            .await
+            .unwrap()
+            .expect("pin clone must exist in live controller after reload");
+        assert!(
+            pin_before.all.contains("ProvSocks"),
+            "pin clone must match ProvSocks before provider eviction: {:?}",
+            pin_before.all
+        );
+        let evicted_provider_yaml = r#"
+proxies:
+  - name: "ProvDirect"
+    type: direct
+"#;
+        std::fs::write(&prov_file, evicted_provider_yaml).unwrap();
+        let (upd_status, upd_body) = controller_http_request(
+            ctrl_port,
+            "secret",
+            "PUT",
+            "/providers/proxies/sub1",
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            (200..300).contains(&upd_status),
+            "PUT /providers/proxies/sub1 failed ({upd_status}): {}",
+            String::from_utf8_lossy(&upd_body)
+        );
+        let pin_after = fetch_controller_proxy_group_state(ctrl_port, "secret", &pin_clone_name)
+            .await
+            .unwrap()
+            .expect("pin clone must remain inspectable after provider refresh");
+        assert_eq!(
+            pin_after.all,
+            HashSet::from(["REJECT".to_string()]),
+            "after ProvSocks removal, hardened provider-pin clone must fall back to REJECT, not DIRECT"
+        );
+
+        drop(child);
+        drop(job);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ks_strict_hardens_space_padded_exclude_type_auto_group() {
+        let profile_yaml = r#"
+proxies:
+  - name: "HK-01"
+    type: socks5
+    server: 198.51.100.10
+    port: 1080
+proxy-groups:
+  - name: "AutoSpaced"
+    type: fallback
+    url: http://www.gstatic.com/generate_204
+    interval: 300
+    include-all-proxies: true
+    empty-fallback: REJECT
+    exclude-type: "direct | pass | compatible | rematch"
+rules:
+  - MATCH,AutoSpaced
+"#;
+        let mut cfg = MihomoConfig::default();
+        cfg.enabled = true;
+        cfg.mode = MihomoMode::Rule;
+
+        let ks_rules = vec![KillSwitchRulePolicy {
+            rule_id: Uuid::new_v4(),
+            target: Some("AutoSpaced".into()),
+        }];
+        let built = build_runtime_yaml_with_kill_switch(
+            Some(profile_yaml),
+            &cfg,
+            true,
+            19080,
+            "pass",
+            19090,
+            "secret",
+            None,
+            &[],
+            &ks_rules,
+            &[],
+            &LiveProxySelections::default(),
+            None,
+            &HashMap::new(),
+        )
+        .unwrap();
+
+        assert!(built.direct_blocked_rules.is_empty());
+        assert!(built.ks_target_ports.contains_key("AutoSpaced"));
+
+        let clone_name = mihomo_ks_auto_group_name("AutoSpaced");
+        let parsed: Value = serde_yaml::from_str(&built.yaml).unwrap();
+        let clone = parsed
+            .as_mapping()
+            .and_then(|m| mapping_get_ci(m, "proxy-groups"))
+            .and_then(Value::as_sequence)
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_mapping)
+            .find(|g| mapping_get_ci(g, "name").and_then(Value::as_str) == Some(clone_name.as_str()))
+            .expect("space-padded exclude-type must still trigger hardened clone");
+        assert_eq!(
+            mapping_get_ci(clone, "empty-fallback").and_then(Value::as_str),
+            Some("REJECT")
+        );
+        let exclude_type = mapping_get_ci(clone, "exclude-type")
+            .and_then(Value::as_str)
+            .expect("clone must have exclude-type");
+        assert!(
+            !exclude_type.contains(' '),
+            "normalized exclude-type must not contain spaces: '{exclude_type}'"
+        );
+        for req in ["direct", "pass", "compatible", "rematch"] {
+            assert!(
+                exclude_type.split('|').any(|tok| tok == req),
+                "normalized exclude-type '{exclude_type}' missing '{req}'"
+            );
+        }
+
+        let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("runtime")
+            .join("mihomo")
+            .join("x64")
+            .join("mihomo.exe");
+        if bin.is_file() {
+            let dir = std::env::temp_dir().join(format!("antlane-ks-spaced-{}", Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let cfg_file = dir.join("config.yaml");
+            std::fs::write(&cfg_file, &built.yaml).unwrap();
+            let out = std::process::Command::new(&bin)
+                .arg("-t")
+                .arg("-d")
+                .arg(&dir)
+                .arg("-f")
+                .arg(&cfg_file)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "mihomo -t failed: stdout={} stderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn ks_strict_reject_named_provider_node_uses_builtin_reject_not_mutable_selector() {
+        let profile_yaml = r#"
+proxies:
+  - name: "HK-01"
+    type: socks5
+    server: 198.51.100.10
+    port: 1080
+proxy-providers:
+  sub1:
+    type: file
+    path: ./sub1.yaml
+proxy-groups:
+  - name: "Proxy"
+    type: select
+    use:
+      - sub1
+rules:
+  - DOMAIN-SUFFIX,foo.example,Proxy
+  - MATCH,HK-01
+"#;
+        let mut cfg = MihomoConfig::default();
+        cfg.enabled = true;
+        cfg.mode = MihomoMode::Rule;
+
+        let ks_rules = vec![
+            KillSwitchRulePolicy {
+                rule_id: Uuid::new_v4(),
+                target: Some("Proxy".into()),
+            },
+            KillSwitchRulePolicy {
+                rule_id: Uuid::new_v4(),
+                target: None,
+            },
+        ];
+        // Even if Proxy has selected "REJECT" (possibly a direct node labeled "REJECT" in provider),
+        // strict routing must bind directly to built-in REJECT rather than routing through mutable Proxy.
+        let live = LiveProxySelections::from_selected(HashMap::from([(
+            "Proxy".to_string(),
+            "REJECT".to_string(),
+        )]));
+
+        let built = build_runtime_yaml_with_kill_switch(
+            Some(profile_yaml),
+            &cfg,
+            true,
+            19080,
+            "pass",
+            19090,
+            "secret",
+            None,
+            &[],
+            &ks_rules,
+            &[],
+            &live,
+            None,
+            &HashMap::new(),
+        )
+        .unwrap();
+
+        assert!(built.direct_blocked_rules.is_empty());
+        assert!(built.ks_target_ports.contains_key("Proxy"));
+
+        let parsed: Value = serde_yaml::from_str(&built.yaml).unwrap();
+        let root = parsed.as_mapping().unwrap();
+        let listener_name = mihomo_ks_target_listener_name("Proxy");
+        let listener_proxy = mapping_get_ci(root, "listeners")
+            .and_then(Value::as_sequence)
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_mapping)
+            .find(|l| {
+                mapping_get_ci(l, "name").and_then(Value::as_str) == Some(listener_name.as_str())
+            })
+            .and_then(|l| mapping_get_ci(l, "proxy"))
+            .and_then(Value::as_str);
+        assert_eq!(listener_proxy, Some("REJECT"));
+
+        let ks_sub: Vec<&str> = mapping_get_ci(root, "sub-rules")
+            .and_then(Value::as_mapping)
+            .and_then(|sr| mapping_get_ci(sr, KS_SUBRULE_NAME))
+            .and_then(Value::as_sequence)
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            ks_sub.iter().any(|r| *r == "DOMAIN-SUFFIX,foo.example,REJECT"),
+            "sub-rule targeting selector with REJECT label must rewrite to built-in REJECT: {ks_sub:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ks_strict_select_proxy_reloads_before_controller_when_nested_auto_group_tightens_to_clone()
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("runtime")
+            .join("mihomo")
+            .join("x64")
+            .join("mihomo.exe");
+        if !bin.is_file() {
+            println!("SKIP: bundled mihomo.exe not present");
+            return;
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("antlane-ks-nested-tighten-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config.json");
+        let manager = MihomoManager::new(&config_path, Arc::new(AtomicU32::new(0)));
+        std::fs::create_dir_all(manager.home_dir()).unwrap();
+        let staged_bin = manager.staged_custom_binary_path();
+        std::fs::copy(&bin, &staged_bin).unwrap();
+
+        let profile_yaml = r#"
+proxies:
+  - name: "HK-01"
+    type: socks5
+    server: 198.51.100.10
+    port: 1080
+  - name: "US-01"
+    type: socks5
+    server: 198.51.100.11
+    port: 1080
+proxy-groups:
+  - name: "SelectB"
+    type: select
+    proxies:
+      - "US-01"
+      - "DIRECT"
+  - name: "InnerAuto"
+    type: fallback
+    url: http://www.gstatic.com/generate_204
+    interval: 300
+    proxies:
+      - "SelectB"
+      - "HK-01"
+  - name: "OuterAuto"
+    type: fallback
+    url: http://www.gstatic.com/generate_204
+    interval: 300
+    proxies:
+      - "DIRECT"
+      - "InnerAuto"
+      - "HK-01"
+rules:
+  - MATCH,OuterAuto
+"#;
+        let profile_id = Uuid::new_v4();
+        let profile_path =
+            crate::mihomo_profiles::profile_file_path(manager.home_dir(), profile_id);
+        std::fs::create_dir_all(profile_path.parent().unwrap()).unwrap();
+        std::fs::write(&profile_path, profile_yaml).unwrap();
+        manager.profiles.write().unwrap().active_profile_id = Some(profile_id);
+
+        let req_log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let req_log_srv = Arc::clone(&req_log);
+        let switched_b = Arc::new(AtomicBool::new(false));
+        let switched_b_srv = Arc::clone(&switched_b);
+        let mock = MockControllerServerGuard::spawn(move |mut sock| {
+            let log_conn = Arc::clone(&req_log_srv);
+            let switched_conn = Arc::clone(&switched_b_srv);
+            tokio::spawn(async move {
+                let mut req_buf = Vec::new();
+                let mut chunk = [0u8; 2048];
+                loop {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            req_buf.extend_from_slice(&chunk[..n]);
+                            if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&req_buf);
+                let first_line = req_str.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("").to_string();
+                let path = parts.next().unwrap_or("").to_string();
+                log_conn.lock().unwrap().push(format!("{method} {path}"));
+
+                if method == "PUT" && (path.starts_with("/configs") || path == "/proxies/SelectB") {
+                    if path == "/proxies/SelectB" {
+                        switched_conn.store(true, Ordering::SeqCst);
+                    }
+                    let resp =
+                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else if method == "GET" && path == "/proxies" {
+                    let b_now = if switched_conn.load(Ordering::SeqCst) {
+                        "DIRECT"
+                    } else {
+                        "US-01"
+                    };
+                    let body = format!(
+                        r#"{{"proxies":{{"GLOBAL":{{"type":"Selector","now":"OuterAuto","all":["OuterAuto","SelectB"]}},"SelectB":{{"type":"Selector","now":"{b_now}","all":["US-01","DIRECT"]}},"InnerAuto":{{"type":"Fallback","now":"HK-01","all":["SelectB","HK-01"]}},"OuterAuto":{{"type":"Fallback","now":"HK-01","all":["DIRECT","InnerAuto","HK-01"]}},"HK-01":{{"type":"Shadowsocks"}},"US-01":{{"type":"Shadowsocks"}}}}}}"#
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else {
+                    let resp =
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+                let _ = sock.shutdown().await;
+            });
+        });
+
+        let mut base_cfg = manager.config();
+        base_cfg.enabled = true;
+        base_cfg.mode = MihomoMode::Rule;
+        base_cfg.dns.scope = DnsProxyScope::Off;
+        base_cfg.active_profile_id = Some(profile_id);
+        base_cfg.custom_binary_path = Some(staged_bin.to_string_lossy().into_owned());
+        *manager.config.write().unwrap() = base_cfg.clone();
+
+        let ks_rules = vec![KillSwitchRulePolicy {
+            rule_id: Uuid::new_v4(),
+            target: Some("OuterAuto".into()),
+        }];
+        let initial_live = LiveProxySelections::from_selected(HashMap::from([(
+            "SelectB".to_string(),
+            "US-01".to_string(),
+        )]))
+        .with_node_types(HashMap::from([
+            ("HK-01".to_string(), "Shadowsocks".to_string()),
+            ("US-01".to_string(), "Shadowsocks".to_string()),
+        ]));
+        let initial_built = build_runtime_yaml_with_kill_switch(
+            Some(profile_yaml),
+            &base_cfg,
+            true,
+            19080,
+            "pass",
+            mock.port,
+            "secret",
+            None,
+            &[],
+            &ks_rules,
+            &[],
+            &initial_live,
+            None,
+            &HashMap::from([("OuterAuto".to_string(), 19082)]),
+        )
+        .unwrap();
+
+        *manager.kill_switch_rules.write().unwrap() = ks_rules;
+        *manager.group_selections.write().unwrap() = initial_live;
+        *manager.last_strict_yaml_signature.write().unwrap() =
+            Some(initial_built.strict_yaml_signature);
+        *manager.last_applied_mode.write().unwrap() = Some(MihomoMode::Rule);
+
+        let job = create_kill_on_close_job().unwrap();
+        let child = Command::new("cmd")
+            .args(["/c", "pause"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .unwrap();
+        assign_child_to_job(&job, &child).unwrap();
+        let pid = child.id().unwrap_or(1);
+        manager.published_pid.store(pid, Ordering::SeqCst);
+        *manager.published_controller.write().unwrap() = Some((mock.port, "secret".to_string()));
+        *manager.published_ports.write().unwrap() = (Some(19080), Some(mock.port), None);
+        *manager.published_ks_target_ports.write().unwrap() =
+            HashMap::from([("OuterAuto".to_string(), 19082)]);
+        manager.mark_current_profile_applied_for_test();
+        *manager.runtime.lock().await = Some(MihomoRuntime {
+            child,
+            _job: job,
+            pid,
+            binary_path: staged_bin,
+            controller_port: mock.port,
+            controller_secret: "secret".to_string(),
+            internal_socks_port: 19080,
+            internal_socks_pass: "pass".to_string(),
+            internal_dns_port: None,
+            mixed_port: None,
+            target_ports: HashMap::new(),
+            ks_rules_port: None,
+            ks_target_ports: HashMap::from([("OuterAuto".to_string(), 19082)]),
+            system_updater_port: None,
+        });
+
+        let outcome = manager.select_proxy("SelectB", "DIRECT", true).await.unwrap();
+        assert!(outcome.reloaded_yaml);
+
+        let calls = req_log.lock().unwrap().clone();
+        let put_cfg_idx = calls
+            .iter()
+            .position(|c| c.starts_with("PUT /configs"))
+            .unwrap_or_else(|| panic!("missing PUT /configs in {calls:?}"));
+        let put_sel_idx = calls
+            .iter()
+            .position(|c| c == "PUT /proxies/SelectB")
+            .unwrap_or_else(|| panic!("missing PUT /proxies/SelectB in {calls:?}"));
+        assert!(
+            put_cfg_idx < put_sel_idx,
+            "tightening nested InnerAuto into clone must reload YAML BEFORE switching SelectB to DIRECT; calls={calls:?}"
+        );
+
+        manager.stop().await;
+        drop(mock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ks_strict_global_mode_allows_static_group_when_providers_exist_and_retries_on_provider_timeout()
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("runtime")
+            .join("mihomo")
+            .join("x64")
+            .join("mihomo.exe");
+        if !bin.is_file() {
+            println!("SKIP: bundled mihomo.exe not present");
+            return;
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("antlane-ks-global-prov-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config.json");
+        let manager = MihomoManager::new(&config_path, Arc::new(AtomicU32::new(0)));
+        std::fs::create_dir_all(manager.home_dir()).unwrap();
+        let staged_bin = manager.staged_custom_binary_path();
+        std::fs::copy(&bin, &staged_bin).unwrap();
+
+        let profile_yaml = r#"
+proxies:
+  - name: "HK-01"
+    type: socks5
+    server: 198.51.100.10
+    port: 1080
+proxy-providers:
+  sub1:
+    type: file
+    path: ./sub1.yaml
+proxy-groups:
+  - name: "Proxy"
+    type: select
+    proxies:
+      - "HK-01"
+rules:
+  - MATCH,Proxy
+"#;
+        let profile_id = Uuid::new_v4();
+        let profile_path =
+            crate::mihomo_profiles::profile_file_path(manager.home_dir(), profile_id);
+        std::fs::create_dir_all(profile_path.parent().unwrap()).unwrap();
+        std::fs::write(&profile_path, profile_yaml).unwrap();
+        manager.profiles.write().unwrap().active_profile_id = Some(profile_id);
+
+        // Mode 0: GLOBAL -> Proxy (404 on /providers/proxies/sub1/Proxy)
+        // Mode 1: GLOBAL -> ProvSocks (500 on /providers/proxies/sub1/ProvSocks -> incomplete retry)
+        let mode_flag = Arc::new(AtomicU32::new(0));
+        let mode_flag_srv = Arc::clone(&mode_flag);
+        let mock = MockControllerServerGuard::spawn(move |mut sock| {
+            let mode_conn = Arc::clone(&mode_flag_srv);
+            tokio::spawn(async move {
+                let mut req_buf = Vec::new();
+                let mut chunk = [0u8; 2048];
+                loop {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            req_buf.extend_from_slice(&chunk[..n]);
+                            if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&req_buf);
+                let first_line = req_str.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+                let m = mode_conn.load(Ordering::SeqCst);
+
+                if method == "PUT" && path.starts_with("/configs") {
+                    let resp =
+                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else if method == "GET" && path == "/proxies" {
+                    let g_now = if m == 0 { "Proxy" } else { "ProvSocks" };
+                    let body = format!(
+                        r#"{{"proxies":{{"GLOBAL":{{"type":"Selector","now":"{g_now}","all":["Proxy","ProvSocks"]}},"Proxy":{{"type":"Selector","now":"HK-01","all":["HK-01"]}},"HK-01":{{"type":"Shadowsocks"}}}}}}"#
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else if method == "GET" && path == "/proxies/GLOBAL" {
+                    let g_now = if m == 0 { "Proxy" } else { "ProvSocks" };
+                    let body = format!(
+                        r#"{{"type":"Selector","now":"{g_now}","all":["Proxy","ProvSocks"]}}"#
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else if method == "GET" && path == "/proxies/Proxy" {
+                    let body = r#"{"type":"Selector","now":"HK-01","all":["HK-01"]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else if method == "GET" && path == "/providers/proxies/sub1/ProvSocks" {
+                    let resp =
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfail";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else {
+                    let resp =
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+                let _ = sock.shutdown().await;
+            });
+        });
+
+        let mut cfg = manager.config();
+        cfg.enabled = true;
+        cfg.mode = MihomoMode::Global;
+        cfg.dns.scope = DnsProxyScope::Off;
+        cfg.active_profile_id = Some(profile_id);
+        cfg.custom_binary_path = Some(staged_bin.to_string_lossy().into_owned());
+        *manager.config.write().unwrap() = cfg.clone();
+
+        *manager.kill_switch_rules.write().unwrap() = vec![KillSwitchRulePolicy {
+            rule_id: Uuid::new_v4(),
+            target: None,
+        }];
+        *manager.published_ports.write().unwrap() = (Some(19080), Some(mock.port), None);
+        *manager.published_controller.write().unwrap() = Some((mock.port, "secret".to_string()));
+        *manager.last_applied_mode.write().unwrap() = Some(MihomoMode::Global);
+
+        // Subcase A: Full /proxies AND per-group path allow GLOBAL -> Proxy with providers present
+        for per_group in [false, true] {
+            manager
+                .prefer_per_group_dns_query
+                .store(per_group, Ordering::Release);
+            manager.dns_alignment_pending.store(true, Ordering::Release);
+            manager
+                .align_dns_strategy_from_controller_locked(
+                    &staged_bin,
+                    &cfg,
+                    true,
+                    RuntimeEndpointParams {
+                        internal_socks_port: 19080,
+                        internal_socks_pass: "pass",
+                        controller_port: mock.port,
+                        controller_secret: "secret",
+                        internal_dns_port: None,
+                    },
+                    &HashMap::new(),
+                    &None,
+                    Duration::from_secs(2),
+                )
+                .await;
+            assert!(
+                manager.runtime_direct_blocked_rules().is_empty(),
+                "per_group={per_group}: GLOBAL selecting static Proxy with providers must not block: {:?}",
+                manager.runtime_direct_blocked_rules()
+            );
+            assert!(!manager.dns_alignment_pending.load(Ordering::Acquire));
+        }
+
+        // Subcase B: Provider query failure fails closed on ProvSocks AND keeps dns_alignment_pending = true
+        mode_flag.store(1, Ordering::SeqCst);
+        manager
+            .prefer_per_group_dns_query
+            .store(false, Ordering::Release);
+        manager
+            .align_dns_strategy_from_controller_locked(
+                &staged_bin,
+                &cfg,
+                true,
+                RuntimeEndpointParams {
+                    internal_socks_port: 19080,
+                    internal_socks_pass: "pass",
+                    controller_port: mock.port,
+                    controller_secret: "secret",
+                    internal_dns_port: None,
+                },
+                &HashMap::new(),
+                &None,
+                Duration::from_secs(2),
+            )
+            .await;
+        assert_eq!(
+            manager
+                .runtime_direct_blocked_rules()
+                .first()
+                .map(|b| b.reason.clone()),
+            Some(DirectBlockReason::GlobalSelectedDirect)
+        );
+        assert!(
+            manager.dns_alignment_pending.load(Ordering::Acquire),
+            "incomplete provider enrichment must keep dns_alignment_pending = true for watchdog retry"
+        );
+
+        manager.stop().await;
+        drop(mock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ks_strict_propagates_builtin_reject_through_nested_selectors_auto_groups_and_global() {
+        let profile_yaml = r#"
+proxies:
+  - name: "HK-01"
+    type: socks5
+    server: 198.51.100.10
+    port: 1080
+proxy-providers:
+  sub1:
+    type: file
+    path: ./sub1.yaml
+proxy-groups:
+  - name: "Inner"
+    type: select
+    use:
+      - sub1
+  - name: "Outer"
+    type: select
+    proxies:
+      - "Inner"
+  - name: "Auto"
+    type: fallback
+    url: http://www.gstatic.com/generate_204
+    interval: 300
+    proxies:
+      - "Inner"
+      - "HK-01"
+rules:
+  - MATCH,Outer
+"#;
+        let live = LiveProxySelections::from_selected(HashMap::from([
+            ("Inner".to_string(), "REJECT".to_string()),
+            ("Outer".to_string(), "Inner".to_string()),
+            ("GLOBAL".to_string(), "Outer".to_string()),
+        ]))
+        .with_provider_node_types(HashMap::from([(
+            "sub1".to_string(),
+            HashMap::from([("Outer".to_string(), None)]),
+        )]));
+
+        // Rule mode: pinned Outer binds directly to REJECT, and Auto clone replaces Inner with REJECT
+        let mut cfg_rule = MihomoConfig::default();
+        cfg_rule.enabled = true;
+        cfg_rule.mode = MihomoMode::Rule;
+        let ks_rule_mode = vec![
+            KillSwitchRulePolicy {
+                rule_id: Uuid::new_v4(),
+                target: Some("Outer".into()),
+            },
+            KillSwitchRulePolicy {
+                rule_id: Uuid::new_v4(),
+                target: Some("Auto".into()),
+            },
+        ];
+        let built_rule = build_runtime_yaml_with_kill_switch(
+            Some(profile_yaml),
+            &cfg_rule,
+            true,
+            19080,
+            "pass",
+            19090,
+            "secret",
+            None,
+            &[],
+            &ks_rule_mode,
+            &[],
+            &live,
+            None,
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert!(built_rule.direct_blocked_rules.is_empty());
+
+        let parsed_rule: Value = serde_yaml::from_str(&built_rule.yaml).unwrap();
+        let root_rule = parsed_rule.as_mapping().unwrap();
+        let outer_listener = mihomo_ks_target_listener_name("Outer");
+        let outer_proxy = mapping_get_ci(root_rule, "listeners")
+            .and_then(Value::as_sequence)
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_mapping)
+            .find(|l| {
+                mapping_get_ci(l, "name").and_then(Value::as_str) == Some(outer_listener.as_str())
+            })
+            .and_then(|l| mapping_get_ci(l, "proxy"))
+            .and_then(Value::as_str);
+        assert_eq!(outer_proxy, Some("REJECT"));
+
+        let auto_clone_name = mihomo_ks_auto_group_name("Auto");
+        let auto_members: Vec<&str> = mapping_get_ci(root_rule, "proxy-groups")
+            .and_then(Value::as_sequence)
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_mapping)
+            .find(|g| {
+                mapping_get_ci(g, "name").and_then(Value::as_str) == Some(auto_clone_name.as_str())
+            })
+            .and_then(|g| mapping_get_ci(g, "proxies"))
+            .and_then(Value::as_sequence)
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(auto_members, vec!["REJECT", "HK-01"]);
+
+        // Global mode: unpinned KS listener binds directly to REJECT rather than None (GLOBAL)
+        let mut cfg_global = MihomoConfig::default();
+        cfg_global.enabled = true;
+        cfg_global.mode = MihomoMode::Global;
+        let built_global = build_runtime_yaml_with_kill_switch(
+            Some(profile_yaml),
+            &cfg_global,
+            true,
+            19080,
+            "pass",
+            19090,
+            "secret",
+            None,
+            &[],
+            &[KillSwitchRulePolicy {
+                rule_id: Uuid::new_v4(),
+                target: None,
+            }],
+            &[],
+            &live,
+            None,
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert!(built_global.direct_blocked_rules.is_empty());
+        assert!(built_global.ks_rules_port.is_some());
+        let parsed_global: Value = serde_yaml::from_str(&built_global.yaml).unwrap();
+        let ks_global_proxy = mapping_get_ci(parsed_global.as_mapping().unwrap(), "listeners")
+            .and_then(Value::as_sequence)
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_mapping)
+            .find(|l| {
+                mapping_get_ci(l, "name").and_then(Value::as_str) == Some(KS_RULES_LISTENER_NAME)
+            })
+            .and_then(|l| mapping_get_ci(l, "proxy"))
+            .and_then(Value::as_str);
+        assert_eq!(ks_global_proxy, Some("REJECT"));
+    }
+
+    #[test]
+    fn ks_strict_clones_lowercase_reject_empty_fallback_to_exact_builtin_reject() {
+        let profile_yaml = r#"
+proxies:
+  - name: "HK-01"
+    type: socks5
+    server: 198.51.100.10
+    port: 1080
+  - name: "reject"
+    type: direct
+proxy-groups:
+  - name: "AutoLowerFallback"
+    type: fallback
+    url: http://www.gstatic.com/generate_204
+    interval: 300
+    include-all-proxies: true
+    empty-fallback: "reject"
+    exclude-type: "direct|pass|compatible|rematch"
+rules:
+  - MATCH,AutoLowerFallback
+"#;
+        let mut cfg = MihomoConfig::default();
+        cfg.enabled = true;
+        cfg.mode = MihomoMode::Rule;
+
+        let built = build_runtime_yaml_with_kill_switch(
+            Some(profile_yaml),
+            &cfg,
+            true,
+            19080,
+            "pass",
+            19090,
+            "secret",
+            None,
+            &[],
+            &[KillSwitchRulePolicy {
+                rule_id: Uuid::new_v4(),
+                target: Some("AutoLowerFallback".into()),
+            }],
+            &[],
+            &LiveProxySelections::default(),
+            None,
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert!(built.direct_blocked_rules.is_empty());
+
+        let clone_name = mihomo_ks_auto_group_name("AutoLowerFallback");
+        let parsed: Value = serde_yaml::from_str(&built.yaml).unwrap();
+        let root = parsed.as_mapping().unwrap();
+        let listener_name = mihomo_ks_target_listener_name("AutoLowerFallback");
+        let listener_proxy = mapping_get_ci(root, "listeners")
+            .and_then(Value::as_sequence)
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_mapping)
+            .find(|l| {
+                mapping_get_ci(l, "name").and_then(Value::as_str) == Some(listener_name.as_str())
+            })
+            .and_then(|l| mapping_get_ci(l, "proxy"))
+            .and_then(Value::as_str);
+        assert_eq!(listener_proxy, Some(clone_name.as_str()));
+
+        let clone = mapping_get_ci(root, "proxy-groups")
+            .and_then(Value::as_sequence)
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_mapping)
+            .find(|g| mapping_get_ci(g, "name").and_then(Value::as_str) == Some(clone_name.as_str()))
+            .expect("lowercase empty-fallback must still trigger clone");
+        assert_eq!(
+            mapping_get_ci(clone, "empty-fallback").and_then(Value::as_str),
+            Some("REJECT")
+        );
+    }
+
+    #[test]
+    fn ks_strict_provider_pin_group_preserves_disable_udp_and_escapes_backtick_names() {
+        let profile_yaml = r#"
+proxies:
+  - name: "HK-01"
+    type: socks5
+    server: 198.51.100.10
+    port: 1080
+proxy-providers:
+  sub1:
+    type: file
+    path: ./sub1.yaml
+proxy-groups:
+  - name: "Proxy"
+    type: select
+    disable-udp: true
+    use:
+      - sub1
+rules:
+  - MATCH,Proxy
+"#;
+        let mut cfg = MihomoConfig::default();
+        cfg.enabled = true;
+        cfg.mode = MihomoMode::Rule;
+
+        let node_name = "HK`01";
+        let live = LiveProxySelections::from_selected(HashMap::from([(
+            "Proxy".to_string(),
+            node_name.to_string(),
+        )]))
+        .with_provider_node_types(HashMap::from([(
+            "sub1".to_string(),
+            HashMap::from([(node_name.to_string(), Some("Socks5".to_string()))]),
+        )]));
+
+        let built = build_runtime_yaml_with_kill_switch(
+            Some(profile_yaml),
+            &cfg,
+            true,
+            19080,
+            "pass",
+            19090,
+            "secret",
+            None,
+            &[],
+            &[KillSwitchRulePolicy {
+                rule_id: Uuid::new_v4(),
+                target: Some("Proxy".into()),
+            }],
+            &[],
+            &live,
+            None,
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert!(built.direct_blocked_rules.is_empty());
+
+        let clone_name = mihomo_ks_auto_group_name("Proxy");
+        let parsed: Value = serde_yaml::from_str(&built.yaml).unwrap();
+        let clone = mapping_get_ci(parsed.as_mapping().unwrap(), "proxy-groups")
+            .and_then(Value::as_sequence)
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_mapping)
+            .find(|g| mapping_get_ci(g, "name").and_then(Value::as_str) == Some(clone_name.as_str()))
+            .expect("provider pin clone must exist");
+        assert_eq!(
+            mapping_get_ci(clone, "disable-udp").and_then(Value::as_bool),
+            Some(true),
+            "provider pin clone must inherit disable-udp: true"
+        );
+        let filter = mapping_get_ci(clone, "filter")
+            .and_then(Value::as_str)
+            .expect("provider pin clone must define filter");
+        assert!(!filter.contains('`'), "filter must escape backtick: '{filter}'");
+        assert_eq!(filter, "^HK\\x6001$");
+    }
+
+    #[tokio::test]
+    async fn ks_strict_watchdog_rechecks_provider_backed_select_profile_without_auto_groups() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("runtime")
+            .join("mihomo")
+            .join("x64")
+            .join("mihomo.exe");
+        if !bin.is_file() {
+            println!("SKIP: bundled mihomo.exe not present");
+            return;
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("antlane-ks-wd-prov-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config.json");
+        let manager = MihomoManager::new(&config_path, Arc::new(AtomicU32::new(0)));
+        std::fs::create_dir_all(manager.home_dir()).unwrap();
+        let staged_bin = manager.staged_custom_binary_path();
+        std::fs::copy(&bin, &staged_bin).unwrap();
+
+        let profile_yaml = r#"
+proxy-providers:
+  sub1:
+    type: file
+    path: ./sub1.yaml
+proxy-groups:
+  - name: "Proxy"
+    type: select
+    use:
+      - sub1
+rules:
+  - MATCH,Proxy
+"#;
+        let profile_id = Uuid::new_v4();
+        let profile_path =
+            crate::mihomo_profiles::profile_file_path(manager.home_dir(), profile_id);
+        std::fs::create_dir_all(profile_path.parent().unwrap()).unwrap();
+        std::fs::write(&profile_path, profile_yaml).unwrap();
+        manager.profiles.write().unwrap().active_profile_id = Some(profile_id);
+
+        let put_cfg_count = Arc::new(AtomicUsize::new(0));
+        let put_cfg_srv = Arc::clone(&put_cfg_count);
+        let mock = MockControllerServerGuard::spawn(move |mut sock| {
+            let cfg_cnt = Arc::clone(&put_cfg_srv);
+            tokio::spawn(async move {
+                let mut req_buf = Vec::new();
+                let mut chunk = [0u8; 2048];
+                loop {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            req_buf.extend_from_slice(&chunk[..n]);
+                            if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&req_buf);
+                let first_line = req_str.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+
+                if method == "PUT" && path.starts_with("/configs") {
+                    cfg_cnt.fetch_add(1, Ordering::SeqCst);
+                    let resp =
+                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else if method == "GET" && path == "/proxies" {
+                    let body = r#"{"proxies":{"GLOBAL":{"type":"Selector","now":"Proxy","all":["Proxy"]},"Proxy":{"type":"Selector","now":"ProvSocks2","all":["ProvSocks2"]}}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else if method == "GET" && path == "/providers/proxies/sub1/ProvSocks2" {
+                    let body = r#"{"name":"ProvSocks2","provider-name":"sub1","type":"Socks5"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else {
+                    let resp =
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+                let _ = sock.shutdown().await;
+            });
+        });
+
+        let mut cfg = manager.config();
+        cfg.enabled = true;
+        cfg.mode = MihomoMode::Rule;
+        cfg.dns.scope = DnsProxyScope::Off;
+        cfg.active_profile_id = Some(profile_id);
+        cfg.custom_binary_path = Some(staged_bin.to_string_lossy().into_owned());
+        *manager.config.write().unwrap() = cfg.clone();
+
+        let ks_rules = vec![KillSwitchRulePolicy {
+            rule_id: Uuid::new_v4(),
+            target: Some("Proxy".into()),
+        }];
+        let old_live = LiveProxySelections::from_selected(HashMap::from([(
+            "Proxy".to_string(),
+            "ProvSocks1".to_string(),
+        )]))
+        .with_provider_node_types(HashMap::from([(
+            "sub1".to_string(),
+            HashMap::from([("ProvSocks1".to_string(), Some("Socks5".to_string()))]),
+        )]));
+        let initial_built = build_runtime_yaml_with_kill_switch(
+            Some(profile_yaml),
+            &cfg,
+            true,
+            19080,
+            "pass",
+            mock.port,
+            "secret",
+            None,
+            &[],
+            &ks_rules,
+            &[],
+            &old_live,
+            None,
+            &HashMap::from([("Proxy".to_string(), 19082)]),
+        )
+        .unwrap();
+        assert!(!initial_built.has_auto_selector_groups);
+        assert!(initial_built.has_proxy_providers);
+
+        *manager.kill_switch_rules.write().unwrap() = ks_rules;
+        *manager.group_selections.write().unwrap() = old_live;
+        *manager.last_strict_yaml_signature.write().unwrap() =
+            Some(initial_built.strict_yaml_signature);
+        *manager.last_applied_mode.write().unwrap() = Some(MihomoMode::Rule);
+        manager
+            .has_auto_selector_groups
+            .store(false, Ordering::Release);
+        manager
+            .has_proxy_providers
+            .store(true, Ordering::Release);
+        manager
+            .dns_alignment_pending
+            .store(false, Ordering::Release);
+        *manager.last_dns_auto_recheck_at.lock().unwrap() = None;
+
+        let job = create_kill_on_close_job().unwrap();
+        let child = Command::new("cmd")
+            .args(["/c", "pause"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .unwrap();
+        assign_child_to_job(&job, &child).unwrap();
+        let pid = child.id().unwrap_or(1);
+        manager.published_pid.store(pid, Ordering::SeqCst);
+        *manager.published_controller.write().unwrap() = Some((mock.port, "secret".to_string()));
+        *manager.published_ports.write().unwrap() = (Some(19080), Some(mock.port), None);
+        *manager.published_ks_target_ports.write().unwrap() =
+            HashMap::from([("Proxy".to_string(), 19082)]);
+        manager.mark_current_profile_applied_for_test();
+        *manager.runtime.lock().await = Some(MihomoRuntime {
+            child,
+            _job: job,
+            pid,
+            binary_path: staged_bin,
+            controller_port: mock.port,
+            controller_secret: "secret".to_string(),
+            internal_socks_port: 19080,
+            internal_socks_pass: "pass".to_string(),
+            internal_dns_port: None,
+            mixed_port: None,
+            target_ports: HashMap::new(),
+            ks_rules_port: None,
+            ks_target_ports: HashMap::from([("Proxy".to_string(), 19082)]),
+            system_updater_port: None,
+        });
+
+        let changed = manager.reconcile_watchdog(true).await;
+        assert!(
+            changed,
+            "watchdog must recheck provider-backed select-only KS profile and reload updated pin filter"
+        );
+        assert_eq!(put_cfg_count.load(Ordering::SeqCst), 1);
+        assert!(manager.runtime_direct_blocked_rules().is_empty());
+
+        manager.stop().await;
+        drop(mock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ks_strict_unconfirmed_filtered_select_group_blocks_without_reject_empty_fallback() {
+        let profile_yaml = r#"
+proxies:
+  - name: "HK-01"
+    type: socks5
+    server: 198.51.100.10
+    port: 1080
+proxy-groups:
+  - name: "FilteredNoFallback"
+    type: select
+    exclude-type: "socks5"
+    proxies:
+      - "HK-01"
+  - name: "SelectSpaceExclude"
+    type: select
+    exclude-filter: " "
+    proxies:
+      - "HK-01"
+  - name: "SelectNumericExclude"
+    type: select
+    exclude-filter: 1
+    proxies:
+      - "HK-01"
+  - name: "AutoSpaceExclude"
+    type: fallback
+    url: http://www.gstatic.com/generate_204
+    interval: 300
+    exclude-filter: " "
+    proxies:
+      - "HK-01"
+  - name: "AutoNumericExclude"
+    type: url-test
+    url: http://www.gstatic.com/generate_204
+    interval: 300
+    exclude-filter: 1
+    exclude-type: 1
+    proxies:
+      - "HK-01"
+  - name: "FilteredRejectFallback"
+    type: select
+    exclude-type: "socks5"
+    empty-fallback: "REJECT"
+    proxies:
+      - "HK-01"
+  - name: "UnfilteredPure"
+    type: select
+    proxies:
+      - "HK-01"
+rules:
+  - MATCH,UnfilteredPure
+"#;
+        let mut cfg = MihomoConfig::default();
+        cfg.enabled = true;
+        cfg.mode = MihomoMode::Rule;
+
+        let ks_no_fb_id = Uuid::new_v4();
+        let ks_space_sel_id = Uuid::new_v4();
+        let ks_num_sel_id = Uuid::new_v4();
+        let ks_space_auto_id = Uuid::new_v4();
+        let ks_num_auto_id = Uuid::new_v4();
+        let ks_reject_fb_id = Uuid::new_v4();
+        let ks_unfiltered_id = Uuid::new_v4();
+        let ks_rules = vec![
+            KillSwitchRulePolicy {
+                rule_id: ks_no_fb_id,
+                target: Some("FilteredNoFallback".into()),
+            },
+            KillSwitchRulePolicy {
+                rule_id: ks_space_sel_id,
+                target: Some("SelectSpaceExclude".into()),
+            },
+            KillSwitchRulePolicy {
+                rule_id: ks_num_sel_id,
+                target: Some("SelectNumericExclude".into()),
+            },
+            KillSwitchRulePolicy {
+                rule_id: ks_space_auto_id,
+                target: Some("AutoSpaceExclude".into()),
+            },
+            KillSwitchRulePolicy {
+                rule_id: ks_num_auto_id,
+                target: Some("AutoNumericExclude".into()),
+            },
+            KillSwitchRulePolicy {
+                rule_id: ks_reject_fb_id,
+                target: Some("FilteredRejectFallback".into()),
+            },
+            KillSwitchRulePolicy {
+                rule_id: ks_unfiltered_id,
+                target: Some("UnfilteredPure".into()),
+            },
+        ];
+
+        // Unconfirmed live selections (simulating startup / controller timeout)
+        let built = build_runtime_yaml_with_kill_switch(
+            Some(profile_yaml),
+            &cfg,
+            true,
+            19080,
+            "pass",
+            19090,
+            "secret",
+            None,
+            &[],
+            &ks_rules,
+            &[],
+            &LiveProxySelections::default(),
+            None,
+            &HashMap::new(),
+        )
+        .unwrap();
+
+        let by_id: HashMap<Uuid, DirectBlockReason> = built
+            .direct_blocked_rules
+            .iter()
+            .map(|b| (b.rule_id, b.reason.clone()))
+            .collect();
+        assert_eq!(
+            by_id.get(&ks_no_fb_id),
+            Some(&DirectBlockReason::GroupSelectedDirect),
+            "filtered select group without REJECT empty-fallback must block when unconfirmed"
+        );
+        assert_eq!(
+            by_id.get(&ks_space_sel_id),
+            Some(&DirectBlockReason::GroupSelectedDirect),
+            "select group with space-only exclude-filter must block when unconfirmed"
+        );
+        assert_eq!(
+            by_id.get(&ks_num_sel_id),
+            Some(&DirectBlockReason::GroupSelectedDirect),
+            "select group with numeric exclude-filter must block when unconfirmed"
+        );
+        assert!(!built.ks_target_ports.contains_key("FilteredNoFallback"));
+        assert!(!built.ks_target_ports.contains_key("SelectSpaceExclude"));
+        assert!(!built.ks_target_ports.contains_key("SelectNumericExclude"));
+        assert!(!by_id.contains_key(&ks_space_auto_id));
+        assert!(!by_id.contains_key(&ks_num_auto_id));
+        assert!(!by_id.contains_key(&ks_reject_fb_id));
+        assert!(!by_id.contains_key(&ks_unfiltered_id));
+        assert!(built.ks_target_ports.contains_key("AutoSpaceExclude"));
+        assert!(built.ks_target_ports.contains_key("AutoNumericExclude"));
+        assert!(built.ks_target_ports.contains_key("FilteredRejectFallback"));
+        assert!(built.ks_target_ports.contains_key("UnfilteredPure"));
+
+        let auto_clone = mihomo_ks_auto_group_name("AutoSpaceExclude");
+        let num_auto_clone = mihomo_ks_auto_group_name("AutoNumericExclude");
+        let parsed: Value = serde_yaml::from_str(&built.yaml).unwrap();
+        let groups_seq = mapping_get_ci(parsed.as_mapping().unwrap(), "proxy-groups")
+            .and_then(Value::as_sequence)
+            .unwrap();
+        let clone = groups_seq
+            .iter()
+            .filter_map(Value::as_mapping)
+            .find(|g| mapping_get_ci(g, "name").and_then(Value::as_str) == Some(auto_clone.as_str()))
+            .expect("auto group with space-only exclude-filter must generate hardened clone");
+        assert_eq!(
+            mapping_get_ci(clone, "empty-fallback").and_then(Value::as_str),
+            Some("REJECT")
+        );
+        let num_clone = groups_seq
+            .iter()
+            .filter_map(Value::as_mapping)
+            .find(|g| {
+                mapping_get_ci(g, "name").and_then(Value::as_str) == Some(num_auto_clone.as_str())
+            })
+            .expect("auto group with numeric exclude-filter/type must generate hardened clone");
+        assert_eq!(
+            mapping_get_ci(num_clone, "empty-fallback").and_then(Value::as_str),
+            Some("REJECT")
+        );
+        let num_et = mapping_get_ci(num_clone, "exclude-type")
+            .and_then(Value::as_str)
+            .expect("hardened numeric exclude-type clone must keep exclude-type");
+        assert!(
+            num_et.split('|').any(|tok| tok == "1"),
+            "numeric exclude-type must be preserved alongside hardened direct types: {num_et}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ks_strict_provider_enrichment_retry_resumes_remaining_groups_without_starvation() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("runtime")
+            .join("mihomo")
+            .join("x64")
+            .join("mihomo.exe");
+        if !bin.is_file() {
+            println!("SKIP: bundled mihomo.exe not present");
+            return;
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("antlane-ks-prov-resume-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config.json");
+        let manager = MihomoManager::new(&config_path, Arc::new(AtomicU32::new(0)));
+        std::fs::create_dir_all(manager.home_dir()).unwrap();
+        let staged_bin = manager.staged_custom_binary_path();
+        std::fs::copy(&bin, &staged_bin).unwrap();
+
+        let profile_yaml = r#"
+proxy-providers:
+  sub1:
+    type: file
+    path: ./sub1.yaml
+proxy-groups:
+  - name: "GroupA"
+    type: select
+    use:
+      - sub1
+  - name: "GroupB"
+    type: select
+    use:
+      - sub1
+rules:
+  - MATCH,GroupB
+"#;
+        let profile_id = Uuid::new_v4();
+        let profile_path =
+            crate::mihomo_profiles::profile_file_path(manager.home_dir(), profile_id);
+        std::fs::create_dir_all(profile_path.parent().unwrap()).unwrap();
+        std::fs::write(&profile_path, profile_yaml).unwrap();
+        manager.profiles.write().unwrap().active_profile_id = Some(profile_id);
+
+        // Phase 0: NodeA stalls 500ms (> 180ms budget) while NodeB returns Socks5 fast -> GroupB unblocks in Round 1
+        // Phase 1: NodeA returns Direct (fast), NodeB returns 500 error (fast) -> NodeA cached Direct, dns_alignment_pending stays true
+        // Phase 2: NodeA switches to Socks5 while NodeB STILL returns 500 -> after NodeA's TTL expires, GroupA unblocks without flapping
+        let phase = Arc::new(AtomicU32::new(0));
+        let phase_srv = Arc::clone(&phase);
+        let mock = MockControllerServerGuard::spawn(move |mut sock| {
+            let phase_conn = Arc::clone(&phase_srv);
+            tokio::spawn(async move {
+                let mut req_buf = Vec::new();
+                let mut chunk = [0u8; 2048];
+                loop {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            req_buf.extend_from_slice(&chunk[..n]);
+                            if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&req_buf);
+                let first_line = req_str.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+                let cur_phase = phase_conn.load(Ordering::SeqCst);
+
+                if method == "PUT" && path.starts_with("/configs") {
+                    let resp =
+                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else if method == "GET" && path == "/proxies" {
+                    let body = r#"{"proxies":{"GLOBAL":{"type":"Selector","now":"GroupA","all":["GroupA","GroupB"]},"GroupA":{"type":"Selector","now":"NodeA","all":["NodeA","NodeB"]},"GroupB":{"type":"Selector","now":"NodeB","all":["NodeA","NodeB"]}}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else if method == "GET" && path == "/providers/proxies/sub1/NodeA" {
+                    if cur_phase == 0 {
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                    }
+                    let ty = if cur_phase == 1 { "Direct" } else { "Socks5" };
+                    let body = format!(
+                        r#"{{"name":"NodeA","provider-name":"sub1","type":"{ty}"}}"#
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else if method == "GET" && path == "/providers/proxies/sub1/NodeB" {
+                    if cur_phase == 0 {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        let body = r#"{"name":"NodeB","provider-name":"sub1","type":"Socks5"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else {
+                        let resp =
+                            "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfail";
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                } else {
+                    let resp =
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+                let _ = sock.shutdown().await;
+            });
+        });
+
+        let mut cfg = manager.config();
+        cfg.enabled = true;
+        cfg.mode = MihomoMode::Rule;
+        cfg.dns.scope = DnsProxyScope::Off;
+        cfg.active_profile_id = Some(profile_id);
+        cfg.custom_binary_path = Some(staged_bin.to_string_lossy().into_owned());
+        *manager.config.write().unwrap() = cfg.clone();
+
+        *manager.kill_switch_rules.write().unwrap() = vec![
+            KillSwitchRulePolicy {
+                rule_id: Uuid::new_v4(),
+                target: Some("GroupA".into()),
+            },
+            KillSwitchRulePolicy {
+                rule_id: Uuid::new_v4(),
+                target: Some("GroupB".into()),
+            },
+        ];
+        *manager.published_ports.write().unwrap() = (Some(19080), Some(mock.port), None);
+        *manager.published_controller.write().unwrap() = Some((mock.port, "secret".to_string()));
+        *manager.last_applied_mode.write().unwrap() = Some(MihomoMode::Rule);
+
+        let blocked_targets = |mgr: &MihomoManager| -> HashSet<String> {
+            mgr.runtime_direct_blocked_rules()
+                .into_iter()
+                .filter_map(|b| b.target)
+                .collect()
+        };
+
+        // Round 1 (Phase 0): Slow NodeA (500ms) times out, fast NodeB (10ms) unblocks GroupB immediately
+        let budget = Duration::from_millis(180);
+        manager
+            .align_dns_strategy_from_controller_locked(
+                &staged_bin,
+                &cfg,
+                true,
+                RuntimeEndpointParams {
+                    internal_socks_port: 19080,
+                    internal_socks_pass: "pass",
+                    controller_port: mock.port,
+                    controller_secret: "secret",
+                    internal_dns_port: None,
+                },
+                &HashMap::new(),
+                &None,
+                budget,
+            )
+            .await;
+        assert_eq!(
+            blocked_targets(&manager),
+            HashSet::from(["GroupA".to_string()]),
+            "slow NodeA must not starve healthy GroupB"
+        );
+        assert!(manager.dns_alignment_pending.load(Ordering::Acquire));
+
+        // Phase 1: Clear cache so NodeA caches as Direct while NodeB keeps failing (500)
+        phase.store(1, Ordering::SeqCst);
+        manager.provider_node_type_cache.write().unwrap().clear();
+        manager
+            .align_dns_strategy_from_controller_locked(
+                &staged_bin,
+                &cfg,
+                true,
+                RuntimeEndpointParams {
+                    internal_socks_port: 19080,
+                    internal_socks_pass: "pass",
+                    controller_port: mock.port,
+                    controller_secret: "secret",
+                    internal_dns_port: None,
+                },
+                &HashMap::new(),
+                &None,
+                budget,
+            )
+            .await;
+        assert_eq!(
+            blocked_targets(&manager),
+            HashSet::from(["GroupA".to_string(), "GroupB".to_string()])
+        );
+        assert!(manager.dns_alignment_pending.load(Ordering::Acquire));
+
+        // Phase 2: Switch NodeA to Socks5 while NodeB keeps failing (500);
+        // expire ONLY NodeA's cache timestamp to verify independent TTL expiry even when NodeB stays failing.
+        phase.store(2, Ordering::SeqCst);
+        {
+            let mut cache = manager.provider_node_type_cache.write().unwrap();
+            let entry = cache
+                .get_mut(&(Some(profile_id), "sub1".to_string(), "NodeA".to_string()))
+                .expect("NodeA must be in cache");
+            entry.1 = Instant::now() - (PROVIDER_NODE_TYPE_HARD_TTL + Duration::from_secs(1));
+        }
+        for round in 3..=4 {
+            manager
+                .align_dns_strategy_from_controller_locked(
+                    &staged_bin,
+                    &cfg,
+                    true,
+                    RuntimeEndpointParams {
+                        internal_socks_port: 19080,
+                        internal_socks_pass: "pass",
+                        controller_port: mock.port,
+                        controller_secret: "secret",
+                        internal_dns_port: None,
+                    },
+                    &HashMap::new(),
+                    &None,
+                    budget,
+                )
+                .await;
+            assert_eq!(
+                blocked_targets(&manager),
+                HashSet::from(["GroupB".to_string()]),
+                "Round {round}: GroupA must unblock independently of failing NodeB and stay unblocked"
+            );
+            assert!(manager.dns_alignment_pending.load(Ordering::Acquire));
+        }
+
+        manager.stop().await;
+        drop(mock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ks_strict_per_group_fallback_preserves_partial_provider_progress_on_timeout() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("runtime")
+            .join("mihomo")
+            .join("x64")
+            .join("mihomo.exe");
+        if !bin.is_file() {
+            println!("SKIP: bundled mihomo.exe not present");
+            return;
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("antlane-ks-pergrp-resume-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config.json");
+        let manager = MihomoManager::new(&config_path, Arc::new(AtomicU32::new(0)));
+        std::fs::create_dir_all(manager.home_dir()).unwrap();
+        let staged_bin = manager.staged_custom_binary_path();
+        std::fs::copy(&bin, &staged_bin).unwrap();
+
+        let profile_yaml = r#"
+proxy-providers:
+  sub1:
+    type: file
+    path: ./sub1.yaml
+proxy-groups:
+  - name: "GroupA"
+    type: select
+    use:
+      - sub1
+  - name: "GroupB"
+    type: select
+    use:
+      - sub1
+rules:
+  - MATCH,GroupA
+"#;
+        let profile_id = Uuid::new_v4();
+        let profile_path =
+            crate::mihomo_profiles::profile_file_path(manager.home_dir(), profile_id);
+        std::fs::create_dir_all(profile_path.parent().unwrap()).unwrap();
+        std::fs::write(&profile_path, profile_yaml).unwrap();
+        manager.profiles.write().unwrap().active_profile_id = Some(profile_id);
+
+        // node_a_stall: 1 -> NodeA stalls 500ms (> 210ms budget), 0 -> fast 10ms Socks5
+        let node_a_stall = Arc::new(AtomicU32::new(1));
+        let node_a_queries = Arc::new(AtomicUsize::new(0));
+        let node_a_srv = Arc::clone(&node_a_queries);
+        let node_a_stall_srv = Arc::clone(&node_a_stall);
+        let mock = MockControllerServerGuard::spawn(move |mut sock| {
+            let a_cnt = Arc::clone(&node_a_srv);
+            let a_stall = Arc::clone(&node_a_stall_srv);
+            tokio::spawn(async move {
+                let mut req_buf = Vec::new();
+                let mut chunk = [0u8; 2048];
+                loop {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            req_buf.extend_from_slice(&chunk[..n]);
+                            if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&req_buf);
+                let first_line = req_str.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+
+                if method == "PUT" && path.starts_with("/configs") {
+                    let resp =
+                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else if method == "GET" && path == "/proxies/GroupA" {
+                    let body = r#"{"type":"Selector","now":"NodeA","all":["NodeA","NodeB"]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else if method == "GET" && path == "/proxies/GroupB" {
+                    let body = r#"{"type":"Selector","now":"NodeB","all":["NodeA","NodeB"]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else if method == "GET" && path == "/providers/proxies/sub1/NodeA" {
+                    a_cnt.fetch_add(1, Ordering::SeqCst);
+                    if a_stall.load(Ordering::SeqCst) != 0 {
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                    } else {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    let body = r#"{"name":"NodeA","provider-name":"sub1","type":"Socks5"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else if method == "GET" && path == "/providers/proxies/sub1/NodeB" {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    let body = r#"{"name":"NodeB","provider-name":"sub1","type":"Socks5"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else {
+                    let resp =
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+                let _ = sock.shutdown().await;
+            });
+        });
+
+        let mut cfg = manager.config();
+        cfg.enabled = true;
+        cfg.mode = MihomoMode::Rule;
+        cfg.dns.scope = DnsProxyScope::Off;
+        cfg.active_profile_id = Some(profile_id);
+        cfg.custom_binary_path = Some(staged_bin.to_string_lossy().into_owned());
+        *manager.config.write().unwrap() = cfg.clone();
+
+        *manager.kill_switch_rules.write().unwrap() = vec![
+            KillSwitchRulePolicy {
+                rule_id: Uuid::new_v4(),
+                target: Some("GroupA".into()),
+            },
+            KillSwitchRulePolicy {
+                rule_id: Uuid::new_v4(),
+                target: Some("GroupB".into()),
+            },
+        ];
+        *manager.published_ports.write().unwrap() = (Some(19080), Some(mock.port), None);
+        *manager.published_controller.write().unwrap() = Some((mock.port, "secret".to_string()));
+        *manager.last_applied_mode.write().unwrap() = Some(MihomoMode::Rule);
+        manager
+            .prefer_per_group_dns_query
+            .store(true, Ordering::Release);
+
+        let budget = Duration::from_millis(210);
+        let blocked_targets = |mgr: &MihomoManager| -> HashSet<String> {
+            mgr.runtime_direct_blocked_rules()
+                .into_iter()
+                .filter_map(|b| b.target)
+                .collect()
+        };
+
+        // Phase 1 (P2-1): GroupA's slow provider lookup stalls 500ms, yet GroupB still resolves and unblocks on Round 1
+        manager
+            .align_dns_strategy_from_controller_locked(
+                &staged_bin,
+                &cfg,
+                true,
+                RuntimeEndpointParams {
+                    internal_socks_port: 19080,
+                    internal_socks_pass: "pass",
+                    controller_port: mock.port,
+                    controller_secret: "secret",
+                    internal_dns_port: None,
+                },
+                &HashMap::new(),
+                &None,
+                budget,
+            )
+            .await;
+        assert_eq!(
+            blocked_targets(&manager),
+            HashSet::from(["GroupA".to_string()]),
+            "slow GroupA provider query must not starve healthy GroupB in per-group fallback"
+        );
+        assert!(manager.dns_alignment_pending.load(Ordering::Acquire));
+
+        // Phase 2: NodeA recovers -> both GroupA and GroupB unblock and soft cache avoids redundant re-queries
+        node_a_stall.store(0, Ordering::SeqCst);
+        for round in 2..=3 {
+            manager
+                .align_dns_strategy_from_controller_locked(
+                    &staged_bin,
+                    &cfg,
+                    true,
+                    RuntimeEndpointParams {
+                        internal_socks_port: 19080,
+                        internal_socks_pass: "pass",
+                        controller_port: mock.port,
+                        controller_secret: "secret",
+                        internal_dns_port: None,
+                    },
+                    &HashMap::new(),
+                    &None,
+                    budget,
+                )
+                .await;
+            assert!(
+                manager.runtime_direct_blocked_rules().is_empty(),
+                "Round {round}: both GroupA and GroupB must stay unblocked: {:?}",
+                manager.runtime_direct_blocked_rules()
+            );
+            assert!(!manager.dns_alignment_pending.load(Ordering::Acquire));
+        }
+        let queries_after_recovery = node_a_queries.load(Ordering::SeqCst);
+
+        // Phase 3 (P2-3): Both entries cross soft TTL (< hard TTL); NodeA stalls 500ms on refresh while NodeB refreshes fast.
+        // GroupA must NOT flap back to blocked within the soft->hard TTL grace window, while dns_alignment_pending stays true.
+        node_a_stall.store(1, Ordering::SeqCst);
+        {
+            let mut cache = manager.provider_node_type_cache.write().unwrap();
+            let soft_aged = Instant::now() - (PROVIDER_NODE_TYPE_SOFT_TTL + Duration::from_secs(1));
+            for node in ["NodeA", "NodeB"] {
+                let entry = cache
+                    .get_mut(&(Some(profile_id), "sub1".to_string(), node.to_string()))
+                    .expect("node must be in cache");
+                entry.1 = soft_aged;
+            }
+        }
+        manager
+            .align_dns_strategy_from_controller_locked(
+                &staged_bin,
+                &cfg,
+                true,
+                RuntimeEndpointParams {
+                    internal_socks_port: 19080,
+                    internal_socks_pass: "pass",
+                    controller_port: mock.port,
+                    controller_secret: "secret",
+                    internal_dns_port: None,
+                },
+                &HashMap::new(),
+                &None,
+                budget,
+            )
+            .await;
+        assert!(
+            node_a_queries.load(Ordering::SeqCst) > queries_after_recovery,
+            "soft-expired NodeA must trigger a refresh attempt"
+        );
+        assert!(
+            manager.runtime_direct_blocked_rules().is_empty(),
+            "soft-expired GroupA must retain cached safe type and not flap during refresh timeout"
+        );
+        assert!(
+            manager.dns_alignment_pending.load(Ordering::Acquire),
+            "incomplete refresh during soft grace window must schedule retry"
+        );
+
+        // Phase 4 (P2-3): NodeA crosses hard TTL while still stalling -> must fail closed and block GroupA while GroupB stays unblocked
+        {
+            let mut cache = manager.provider_node_type_cache.write().unwrap();
+            let entry = cache
+                .get_mut(&(Some(profile_id), "sub1".to_string(), "NodeA".to_string()))
+                .expect("NodeA must still be in cache before hard TTL expiry");
+            entry.1 = Instant::now() - (PROVIDER_NODE_TYPE_HARD_TTL + Duration::from_secs(1));
+        }
+        manager
+            .align_dns_strategy_from_controller_locked(
+                &staged_bin,
+                &cfg,
+                true,
+                RuntimeEndpointParams {
+                    internal_socks_port: 19080,
+                    internal_socks_pass: "pass",
+                    controller_port: mock.port,
+                    controller_secret: "secret",
+                    internal_dns_port: None,
+                },
+                &HashMap::new(),
+                &None,
+                budget,
+            )
+            .await;
+        assert_eq!(
+            blocked_targets(&manager),
+            HashSet::from(["GroupA".to_string()]),
+            "hard-expired GroupA that times out must fail closed while healthy GroupB stays unblocked"
+        );
+
+        manager.stop().await;
+        drop(mock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ks_strict_per_group_fallback_first_request_timeout_does_not_latch_or_publish_empty() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir =
+            std::env::temp_dir().join(format!("antlane-ks-first-to-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config.json");
+        let manager = MihomoManager::new(&config_path, Arc::new(AtomicU32::new(0)));
+
+        let profile_yaml = r#"
+proxies:
+  - name: "HK-01"
+    type: socks5
+    server: 198.51.100.10
+    port: 1080
+proxy-groups:
+  - name: "GroupA"
+    type: select
+    proxies:
+      - "HK-01"
+rules:
+  - MATCH,GroupA
+"#;
+        let root: Mapping = serde_yaml::from_str(profile_yaml).unwrap();
+
+        let mock = MockControllerServerGuard::spawn(move |mut sock| {
+            tokio::spawn(async move {
+                let mut req_buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                loop {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            req_buf.extend_from_slice(&chunk[..n]);
+                            if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                // Stall both /proxies and /proxies/GroupA beyond the 120ms budget
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        });
+
+        let mut cfg = manager.config();
+        cfg.enabled = true;
+        cfg.mode = MihomoMode::Rule;
+        let ks_rules = vec![KillSwitchRulePolicy {
+            rule_id: Uuid::new_v4(),
+            target: Some("GroupA".into()),
+        }];
+
+        assert!(!manager.prefer_per_group_dns_query.load(Ordering::Acquire));
+        let res = manager
+            .fetch_live_proxy_selections_for_dns(
+                mock.port,
+                "secret",
+                &cfg,
+                &root,
+                &[],
+                &ks_rules,
+                &[],
+                Duration::from_millis(120),
+            )
+            .await;
+        assert!(
+            res.is_err(),
+            "first per-group query timing out with zero responses must fail instead of returning empty LiveProxySelections: {res:?}"
+        );
+        assert!(
+            !manager.prefer_per_group_dns_query.load(Ordering::Acquire),
+            "zero-progress per-group timeout must not permanently latch prefer_per_group_dns_query"
+        );
+
+        drop(mock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ks_strict_select_proxy_evicts_projected_live_and_fails_closed_on_post_switch_error() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("runtime")
+            .join("mihomo")
+            .join("x64")
+            .join("mihomo.exe");
+        if !bin.is_file() {
+            println!("SKIP: bundled mihomo.exe not present");
+            return;
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("antlane-ks-select-evict-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config.json");
+        let manager = MihomoManager::new(&config_path, Arc::new(AtomicU32::new(0)));
+        std::fs::create_dir_all(manager.home_dir()).unwrap();
+        let staged_bin = manager.staged_custom_binary_path();
+        std::fs::copy(&bin, &staged_bin).unwrap();
+
+        let profile_yaml = r#"
+proxy-providers:
+  sub1:
+    type: file
+    path: ./sub1.yaml
+proxy-groups:
+  - name: "GroupA"
+    type: select
+    use:
+      - sub1
+rules:
+  - MATCH,GroupA
+"#;
+        let profile_id = Uuid::new_v4();
+        let profile_path =
+            crate::mihomo_profiles::profile_file_path(manager.home_dir(), profile_id);
+        std::fs::create_dir_all(profile_path.parent().unwrap()).unwrap();
+        std::fs::write(&profile_path, profile_yaml).unwrap();
+        manager.profiles.write().unwrap().active_profile_id = Some(profile_id);
+
+        // phase 0: /providers/proxies/sub1/NodeA returns Direct, /proxies returns 500
+        // phase 1: BOTH /providers/proxies/sub1/NodeA and /proxies return 500
+        let phase = Arc::new(AtomicU32::new(0));
+        let req_log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let phase_srv = Arc::clone(&phase);
+        let log_srv = Arc::clone(&req_log);
+        let mock = MockControllerServerGuard::spawn(move |mut sock| {
+            let p_conn = Arc::clone(&phase_srv);
+            let l_conn = Arc::clone(&log_srv);
+            tokio::spawn(async move {
+                let mut req_buf = Vec::new();
+                let mut chunk = [0u8; 2048];
+                loop {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            req_buf.extend_from_slice(&chunk[..n]);
+                            if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&req_buf);
+                let first_line = req_str.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("").to_string();
+                let path = parts.next().unwrap_or("").to_string();
+                l_conn.lock().unwrap().push(format!("{method} {path}"));
+
+                if method == "PUT" && (path.starts_with("/configs") || path == "/proxies/GroupA") {
+                    let resp =
+                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else if method == "GET" && path == "/providers/proxies/sub1/NodeA" {
+                    if p_conn.load(Ordering::SeqCst) == 0 {
+                        let body = r#"{"name":"NodeA","provider-name":"sub1","type":"Direct"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else {
+                        let resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfail";
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                } else if method == "GET" && path == "/proxies" {
+                    let resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfail";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else {
+                    let resp =
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+                let _ = sock.shutdown().await;
+            });
+        });
+
+        let mut base_cfg = manager.config();
+        base_cfg.enabled = true;
+        base_cfg.mode = MihomoMode::Rule;
+        base_cfg.dns.scope = DnsProxyScope::Off;
+        base_cfg.active_profile_id = Some(profile_id);
+        base_cfg.custom_binary_path = Some(staged_bin.to_string_lossy().into_owned());
+        *manager.config.write().unwrap() = base_cfg.clone();
+
+        *manager.kill_switch_rules.write().unwrap() = vec![KillSwitchRulePolicy {
+            rule_id: Uuid::new_v4(),
+            target: Some("GroupA".into()),
+        }];
+
+        let mut stale_live = LiveProxySelections::from_selected(HashMap::from([(
+            "GroupA".to_string(),
+            "NodeOther".to_string(),
+        )]));
+        stale_live.provider_node_types.insert(
+            "sub1".to_string(),
+            HashMap::from([
+                ("NodeOther".to_string(), Some("Socks5".to_string())),
+                ("NodeA".to_string(), Some("Socks5".to_string())),
+            ]),
+        );
+
+        let reset_stale_state = |mgr: &MihomoManager| {
+            *mgr.group_selections.write().unwrap() = stale_live.clone();
+            {
+                let mut cache = mgr.provider_node_type_cache.write().unwrap();
+                cache.clear();
+                cache.insert(
+                    (Some(profile_id), "sub1".to_string(), "NodeA".to_string()),
+                    (Some("Socks5".to_string()), Instant::now()),
+                );
+            }
+            let init_sig = mgr
+                .evaluate_strict_state_for_live(&base_cfg, &stale_live)
+                .unwrap()
+                .strict_yaml_signature;
+            *mgr.last_strict_yaml_signature.write().unwrap() = Some(init_sig);
+            *mgr.published_direct_blocked_rules.write().unwrap() = Vec::new();
+        };
+
+        reset_stale_state(&manager);
+        *manager.last_applied_mode.write().unwrap() = Some(MihomoMode::Rule);
+
+        let job = create_kill_on_close_job().unwrap();
+        let child = Command::new("cmd")
+            .args(["/c", "pause"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .unwrap();
+        assign_child_to_job(&job, &child).unwrap();
+        let pid = child.id().unwrap_or(1);
+        manager.published_pid.store(pid, Ordering::SeqCst);
+        *manager.published_controller.write().unwrap() = Some((mock.port, "secret".to_string()));
+        *manager.published_ports.write().unwrap() = (Some(19080), Some(mock.port), None);
+        manager.mark_current_profile_applied_for_test();
+        *manager.runtime.lock().await = Some(MihomoRuntime {
+            child,
+            _job: job,
+            pid,
+            binary_path: staged_bin,
+            controller_port: mock.port,
+            controller_secret: "secret".to_string(),
+            internal_socks_port: 19080,
+            internal_socks_pass: "pass".to_string(),
+            internal_dns_port: None,
+            mixed_port: None,
+            target_ports: HashMap::new(),
+            ks_rules_port: None,
+            ks_target_ports: HashMap::from([("GroupA".to_string(), 31050)]),
+            system_updater_port: None,
+        });
+
+        // Part A: pre-probe must evict stale NodeA->Socks5 from projected_live, probe Direct, and pre-reload blocking YAML BEFORE PUT /proxies/GroupA
+        let outcome_a = manager
+            .select_proxy("GroupA", "NodeA", true)
+            .await
+            .expect("select_proxy part A should succeed");
+        assert!(outcome_a.reloaded_yaml);
+        let calls_a = req_log.lock().unwrap().clone();
+        let reload_idx = calls_a
+            .iter()
+            .position(|c| c.starts_with("PUT /configs"))
+            .expect("PUT /configs must run");
+        let select_idx = calls_a
+            .iter()
+            .position(|c| c == "PUT /proxies/GroupA")
+            .expect("PUT /proxies/GroupA must run");
+        assert!(
+            reload_idx < select_idx,
+            "fresh Direct probe must reload blocking YAML BEFORE switching controller; calls={calls_a:?}"
+        );
+        assert_eq!(
+            manager
+                .group_selections
+                .read()
+                .unwrap()
+                .provider_node_types
+                .get("sub1")
+                .and_then(|m| m.get("NodeA"))
+                .cloned(),
+            Some(Some("Direct".to_string())),
+            "failed post-switch /proxies fetch must not restore stale Socks5 over probed Direct"
+        );
+        assert_eq!(
+            manager
+                .runtime_direct_blocked_rules()
+                .into_iter()
+                .filter_map(|b| b.target)
+                .collect::<HashSet<_>>(),
+            HashSet::from(["GroupA".to_string()])
+        );
+
+        // Part B: Both pre-probe and post-switch /proxies fail -> must evict stale Socks5 from prev_live fallback and fail closed
+        phase.store(1, Ordering::SeqCst);
+        req_log.lock().unwrap().clear();
+        reset_stale_state(&manager);
+        let _ = manager
+            .select_proxy("GroupA", "NodeA", true)
+            .await
+            .expect("select_proxy part B should complete");
+        assert_eq!(
+            manager
+                .group_selections
+                .read()
+                .unwrap()
+                .provider_node_types
+                .get("sub1")
+                .and_then(|m| m.get("NodeA")),
+            None,
+            "failed pre-probe and post-switch fetch must evict stale NodeA type from fallback"
+        );
+        assert_eq!(
+            manager
+                .runtime_direct_blocked_rules()
+                .into_iter()
+                .filter_map(|b| b.target)
+                .collect::<HashSet<_>>(),
+            HashSet::from(["GroupA".to_string()]),
+            "GroupA must fail closed when NodeA type could not be verified"
+        );
+
+        manager.stop().await;
+        drop(mock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ks_strict_sanitizes_numeric_members_numeric_include_all_and_lowercase_reject_group() {
+        let profile_yaml = r#"
+proxies:
+  - name: 123
+    type: direct
+  - name: "HK-01"
+    type: socks5
+    server: 198.51.100.10
+    port: 1080
+proxy-providers:
+  sub1:
+    type: file
+    path: ./sub1.yaml
+proxy-groups:
+  - name: "reject"
+    type: select
+    proxies:
+      - "DIRECT"
+  - name: "AutoNumericMember"
+    type: fallback
+    url: http://www.gstatic.com/generate_204
+    interval: 300
+    proxies:
+      - 123
+      - "HK-01"
+  - name: "AutoNumericIncludeAll"
+    type: url-test
+    url: http://www.gstatic.com/generate_204
+    interval: 300
+    include-all-proxies: 1
+    proxies:
+      - "HK-01"
+  - name: "SelectNumericIncludeAllProviders"
+    type: select
+    include-all-providers: 1
+    proxies:
+      - "HK-01"
+  - name: "AutoLowercaseReject"
+    type: fallback
+    url: http://www.gstatic.com/generate_204
+    interval: 300
+    proxies:
+      - "reject"
+      - "HK-01"
+  - name: "SelectLowercaseReject"
+    type: select
+    proxies:
+      - "reject"
+rules:
+  - MATCH,AutoNumericMember
+"#;
+        let root: Mapping = serde_yaml::from_str(profile_yaml).unwrap();
+        let sel_inc_prov = find_group_mapping(&root, "SelectNumericIncludeAllProviders").unwrap();
+        assert_eq!(
+            group_provider_names(&root, sel_inc_prov),
+            vec!["sub1".to_string()],
+            "numeric `include-all-providers: 1` must enumerate root proxy providers"
+        );
+
+        let mut cfg = MihomoConfig::default();
+        cfg.enabled = true;
+        cfg.mode = MihomoMode::Rule;
+
+        let ks_num_member_id = Uuid::new_v4();
+        let ks_num_inc_all_id = Uuid::new_v4();
+        let ks_num_inc_prov_id = Uuid::new_v4();
+        let ks_auto_lc_reject_id = Uuid::new_v4();
+        let ks_sel_lc_reject_id = Uuid::new_v4();
+        let ks_rules = vec![
+            KillSwitchRulePolicy {
+                rule_id: ks_num_member_id,
+                target: Some("AutoNumericMember".into()),
+            },
+            KillSwitchRulePolicy {
+                rule_id: ks_num_inc_all_id,
+                target: Some("AutoNumericIncludeAll".into()),
+            },
+            KillSwitchRulePolicy {
+                rule_id: ks_num_inc_prov_id,
+                target: Some("SelectNumericIncludeAllProviders".into()),
+            },
+            KillSwitchRulePolicy {
+                rule_id: ks_auto_lc_reject_id,
+                target: Some("AutoLowercaseReject".into()),
+            },
+            KillSwitchRulePolicy {
+                rule_id: ks_sel_lc_reject_id,
+                target: Some("SelectLowercaseReject".into()),
+            },
+        ];
+
+        // 1) With confirmed live selection for `reject -> DIRECT`, check all three P1 rules
+        let live_confirmed =
+            LiveProxySelections::from_selected(HashMap::from([("reject".to_string(), "DIRECT".to_string())]));
+        let built = build_runtime_yaml_with_kill_switch(
+            Some(profile_yaml),
+            &cfg,
+            true,
+            19080,
+            "pass",
+            19090,
+            "secret",
+            None,
+            &[],
+            &ks_rules,
+            &[],
+            &live_confirmed,
+            None,
+            &HashMap::new(),
+        )
+        .unwrap();
+
+        let by_id: HashMap<Uuid, DirectBlockReason> = built
+            .direct_blocked_rules
+            .iter()
+            .map(|b| (b.rule_id, b.reason.clone()))
+            .collect();
+        assert_eq!(
+            by_id.get(&ks_num_inc_prov_id),
+            Some(&DirectBlockReason::GroupSelectedDirect),
+            "select group with `include-all-providers: 1` and unconfirmed selection must block"
+        );
+        assert_eq!(
+            by_id.get(&ks_sel_lc_reject_id),
+            Some(&DirectBlockReason::GroupSelectedDirect),
+            "select group pointing to lowercase custom `reject` group (selected DIRECT) must block"
+        );
+
+        let parsed: Value = serde_yaml::from_str(&built.yaml).unwrap();
+        let groups_seq = mapping_get_ci(parsed.as_mapping().unwrap(), "proxy-groups")
+            .and_then(Value::as_sequence)
+            .unwrap();
+
+        let num_member_clone_name = mihomo_ks_auto_group_name("AutoNumericMember");
+        let num_member_clone = groups_seq
+            .iter()
+            .filter_map(Value::as_mapping)
+            .find(|g| {
+                mapping_get_ci(g, "name").and_then(Value::as_str)
+                    == Some(num_member_clone_name.as_str())
+            })
+            .expect("AutoNumericMember must generate hardened clone stripping numeric direct node");
+        let num_members: Vec<&str> = mapping_get_ci(num_member_clone, "proxies")
+            .and_then(Value::as_sequence)
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(
+            num_members,
+            vec!["HK-01"],
+            "numeric direct node `123` must be stripped from sanitized auto group"
+        );
+
+        let num_inc_clone_name = mihomo_ks_auto_group_name("AutoNumericIncludeAll");
+        let num_inc_clone = groups_seq
+            .iter()
+            .filter_map(Value::as_mapping)
+            .find(|g| {
+                mapping_get_ci(g, "name").and_then(Value::as_str)
+                    == Some(num_inc_clone_name.as_str())
+            })
+            .expect("AutoNumericIncludeAll with `include-all-proxies: 1` must generate hardened clone");
+        assert_eq!(
+            mapping_get_ci(num_inc_clone, "empty-fallback").and_then(Value::as_str),
+            Some("REJECT")
+        );
+        let et = mapping_get_ci(num_inc_clone, "exclude-type")
+            .and_then(Value::as_str)
+            .unwrap();
+        for req in ["direct", "pass", "compatible", "rematch"] {
+            assert!(et.split('|').any(|tok| tok == req));
+        }
+
+        let lc_reject_clone_name = mihomo_ks_auto_group_name("AutoLowercaseReject");
+        let lc_reject_clone = groups_seq
+            .iter()
+            .filter_map(Value::as_mapping)
+            .find(|g| {
+                mapping_get_ci(g, "name").and_then(Value::as_str)
+                    == Some(lc_reject_clone_name.as_str())
+            })
+            .expect("AutoLowercaseReject must strip custom lowercase `reject` group");
+        let lc_members: Vec<&str> = mapping_get_ci(lc_reject_clone, "proxies")
+            .and_then(Value::as_sequence)
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(
+            lc_members,
+            vec!["HK-01"],
+            "lowercase custom `reject` group selecting DIRECT must be stripped from auto group"
+        );
+
+        // 2) With empty (unconfirmed) live selections, SelectLowercaseReject must STILL block
+        let built_unconfirmed = build_runtime_yaml_with_kill_switch(
+            Some(profile_yaml),
+            &cfg,
+            true,
+            19080,
+            "pass",
+            19090,
+            "secret",
+            None,
+            &[],
+            &[KillSwitchRulePolicy {
+                rule_id: ks_sel_lc_reject_id,
+                target: Some("SelectLowercaseReject".into()),
+            }],
+            &[],
+            &LiveProxySelections::default(),
+            None,
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            built_unconfirmed
+                .direct_blocked_rules
+                .iter()
+                .map(|b| (b.rule_id, b.reason.clone()))
+                .collect::<HashMap<_, _>>()
+                .get(&ks_sel_lc_reject_id),
+            Some(&DirectBlockReason::GroupSelectedDirect),
+            "unconfirmed SelectLowercaseReject must block instead of treating lowercase `reject` as built-in REJECT"
+        );
+    }
+
+    #[tokio::test]
+    async fn ks_strict_per_group_fallback_slow_group_state_does_not_block_healthy_provider_enrichment()
+    {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("runtime")
+            .join("mihomo")
+            .join("x64")
+            .join("mihomo.exe");
+        if !bin.is_file() {
+            println!("SKIP: bundled mihomo.exe not present");
+            return;
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("antlane-ks-slow-grpstate-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config.json");
+        let manager = MihomoManager::new(&config_path, Arc::new(AtomicU32::new(0)));
+        std::fs::create_dir_all(manager.home_dir()).unwrap();
+        let staged_bin = manager.staged_custom_binary_path();
+        std::fs::copy(&bin, &staged_bin).unwrap();
+
+        let profile_yaml = r#"
+proxy-providers:
+  sub1:
+    type: file
+    path: ./sub1.yaml
+proxy-groups:
+  - name: "GroupA"
+    type: select
+    use:
+      - sub1
+  - name: "GroupB"
+    type: select
+    use:
+      - sub1
+rules:
+  - MATCH,GroupB
+"#;
+        let profile_id = Uuid::new_v4();
+        let profile_path =
+            crate::mihomo_profiles::profile_file_path(manager.home_dir(), profile_id);
+        std::fs::create_dir_all(profile_path.parent().unwrap()).unwrap();
+        std::fs::write(&profile_path, profile_yaml).unwrap();
+        manager.profiles.write().unwrap().active_profile_id = Some(profile_id);
+
+        let node_a_queries = Arc::new(AtomicUsize::new(0));
+        let node_a_srv = Arc::clone(&node_a_queries);
+        let mock = MockControllerServerGuard::spawn(move |mut sock| {
+            let a_cnt = Arc::clone(&node_a_srv);
+            tokio::spawn(async move {
+                let mut req_buf = Vec::new();
+                let mut chunk = [0u8; 2048];
+                loop {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            req_buf.extend_from_slice(&chunk[..n]);
+                            if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&req_buf);
+                let first_line = req_str.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+
+                if method == "PUT" && path.starts_with("/configs") {
+                    let resp =
+                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else if method == "GET" && path == "/proxies/GroupA" {
+                    let body = r#"{"type":"Selector","now":"NodeA","all":["NodeA"]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else if method == "GET" && path == "/proxies/GroupB" {
+                    // Simulate a stalled /proxies/{group} endpoint for GroupB exceeding the per-round budget
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    let body = r#"{"type":"Selector","now":"NodeB","all":["NodeB"]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else if method == "GET" && path == "/providers/proxies/sub1/NodeA" {
+                    a_cnt.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    let body = r#"{"name":"NodeA","provider-name":"sub1","type":"Socks5"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else {
+                    let resp =
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+                let _ = sock.shutdown().await;
+            });
+        });
+
+        let mut cfg = manager.config();
+        cfg.enabled = true;
+        cfg.mode = MihomoMode::Rule;
+        cfg.dns.scope = DnsProxyScope::Off;
+        cfg.active_profile_id = Some(profile_id);
+        cfg.custom_binary_path = Some(staged_bin.to_string_lossy().into_owned());
+        *manager.config.write().unwrap() = cfg.clone();
+
+        *manager.kill_switch_rules.write().unwrap() = vec![
+            KillSwitchRulePolicy {
+                rule_id: Uuid::new_v4(),
+                target: Some("GroupA".into()),
+            },
+            KillSwitchRulePolicy {
+                rule_id: Uuid::new_v4(),
+                target: Some("GroupB".into()),
+            },
+        ];
+        *manager.published_ports.write().unwrap() = (Some(19080), Some(mock.port), None);
+        *manager.published_controller.write().unwrap() = Some((mock.port, "secret".to_string()));
+        *manager.last_applied_mode.write().unwrap() = Some(MihomoMode::Rule);
+        manager
+            .prefer_per_group_dns_query
+            .store(true, Ordering::Release);
+
+        manager
+            .align_dns_strategy_from_controller_locked(
+                &staged_bin,
+                &cfg,
+                true,
+                RuntimeEndpointParams {
+                    internal_socks_port: 19080,
+                    internal_socks_pass: "pass",
+                    controller_port: mock.port,
+                    controller_secret: "secret",
+                    internal_dns_port: None,
+                },
+                &HashMap::new(),
+                &None,
+                Duration::from_millis(210),
+            )
+            .await;
+
+        assert!(
+            node_a_queries.load(Ordering::SeqCst) >= 1,
+            "NodeA provider query must run independently without waiting for stalled /proxies/GroupB"
+        );
+        assert_eq!(
+            manager
+                .runtime_direct_blocked_rules()
+                .into_iter()
+                .filter_map(|b| b.target)
+                .collect::<HashSet<_>>(),
+            HashSet::from(["GroupB".to_string()]),
+            "GroupA must unblock on Round 1 despite /proxies/GroupB timing out"
+        );
+        assert!(manager.dns_alignment_pending.load(Ordering::Acquire));
+
+        manager.stop().await;
+        drop(mock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ks_strict_activate_profile_clears_old_instance_provider_cache_after_hot_reload() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("runtime")
+            .join("mihomo")
+            .join("x64")
+            .join("mihomo.exe");
+        if !bin.is_file() {
+            println!("SKIP: bundled mihomo.exe not present");
+            return;
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("antlane-ks-activate-reload-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config.json");
+        let manager = MihomoManager::new(&config_path, Arc::new(AtomicU32::new(0)));
+        std::fs::create_dir_all(manager.home_dir()).unwrap();
+        let staged_bin = manager.staged_custom_binary_path();
+        std::fs::copy(&bin, &staged_bin).unwrap();
+
+        // Write valid sub1.yaml for `mihomo.exe -t` candidate profile validation
+        std::fs::write(
+            manager.home_dir().join("sub1.yaml"),
+            "proxies:\n  - name: NodeA\n    type: socks5\n    server: 198.51.100.10\n    port: 1080\n",
+        )
+        .unwrap();
+
+        let profile_yaml = r#"
+proxy-providers:
+  sub1:
+    type: file
+    path: ./sub1.yaml
+proxy-groups:
+  - name: "GroupA"
+    type: select
+    use:
+      - sub1
+rules:
+  - MATCH,GroupA
+"#;
+        let profile_a = Uuid::new_v4();
+        let profile_b = Uuid::new_v4();
+        write_profile_yaml(manager.home_dir(), profile_a, profile_yaml).unwrap();
+        write_profile_yaml(manager.home_dir(), profile_b, profile_yaml).unwrap();
+        {
+            let mut reg = manager.profiles.write().unwrap();
+            reg.active_profile_id = Some(profile_a);
+            reg.profiles = vec![profile_a, profile_b]
+                .into_iter()
+                .enumerate()
+                .map(|(idx, id)| MihomoProfile {
+                    id,
+                    name: format!("Sub{idx}"),
+                    source_type: ProfileSourceType::Local,
+                    url: None,
+                    user_agent: None,
+                    update_interval_minutes: 0,
+                    use_proxy_for_update: false,
+                    updated_at_ms: 1000,
+                    subscription_info: None,
+                    home_page: None,
+                    last_error: None,
+                })
+                .collect();
+            save_registry(manager.home_dir(), &reg).unwrap();
+        }
+
+        // Mock controller transitions from old instance (NodeA -> Direct) to reloaded instance (NodeA -> Socks5)
+        // on the first PUT /configs hot-reload call for profile_b.
+        let reloaded = Arc::new(AtomicU32::new(0));
+        let reloaded_srv = Arc::clone(&reloaded);
+        let mock = MockControllerServerGuard::spawn(move |mut sock| {
+            let rel = Arc::clone(&reloaded_srv);
+            tokio::spawn(async move {
+                let mut req_buf = Vec::new();
+                let mut chunk = [0u8; 2048];
+                loop {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            req_buf.extend_from_slice(&chunk[..n]);
+                            if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&req_buf);
+                let first_line = req_str.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+
+                if method == "PUT" && path.starts_with("/configs") {
+                    rel.store(1, Ordering::SeqCst);
+                    let resp =
+                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else if method == "GET" && path == "/proxies" {
+                    let body = r#"{"proxies":{"GLOBAL":{"type":"Selector","now":"GroupA","all":["GroupA"]},"GroupA":{"type":"Selector","now":"NodeA","all":["NodeA"]}}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else if method == "GET" && path == "/providers/proxies/sub1/NodeA" {
+                    let ty = if rel.load(Ordering::SeqCst) == 0 {
+                        "Direct"
+                    } else {
+                        "Socks5"
+                    };
+                    let body = format!(
+                        r#"{{"name":"NodeA","provider-name":"sub1","type":"{ty}"}}"#
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else {
+                    let resp =
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+                let _ = sock.shutdown().await;
+            });
+        });
+
+        let mut cfg = manager.config();
+        cfg.enabled = true;
+        cfg.mode = MihomoMode::Rule;
+        cfg.dns.scope = DnsProxyScope::Off;
+        cfg.active_profile_id = Some(profile_a);
+        cfg.custom_binary_path = Some(staged_bin.to_string_lossy().into_owned());
+        *manager.config.write().unwrap() = cfg.clone();
+
+        *manager.kill_switch_rules.write().unwrap() = vec![KillSwitchRulePolicy {
+            rule_id: Uuid::new_v4(),
+            target: Some("GroupA".into()),
+        }];
+
+        let job = create_kill_on_close_job().unwrap();
+        let child = Command::new("cmd")
+            .args(["/c", "pause"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .unwrap();
+        assign_child_to_job(&job, &child).unwrap();
+        let pid = child.id().unwrap_or(1);
+        manager.published_pid.store(pid, Ordering::SeqCst);
+        *manager.published_controller.write().unwrap() = Some((mock.port, "secret".to_string()));
+        *manager.published_ports.write().unwrap() = (Some(19080), Some(mock.port), None);
+        *manager.last_applied_mode.write().unwrap() = Some(MihomoMode::Rule);
+        *manager.runtime.lock().await = Some(MihomoRuntime {
+            child,
+            _job: job,
+            pid,
+            binary_path: staged_bin,
+            controller_port: mock.port,
+            controller_secret: "secret".to_string(),
+            internal_socks_port: 19080,
+            internal_socks_pass: "pass".to_string(),
+            internal_dns_port: None,
+            mixed_port: None,
+            target_ports: HashMap::new(),
+            ks_rules_port: None,
+            ks_target_ports: HashMap::from([("GroupA".to_string(), 31050)]),
+            system_updater_port: None,
+        });
+
+        manager
+            .activate_profile(profile_b, true)
+            .await
+            .expect("activate_profile should succeed");
+
+        assert!(
+            manager.runtime_direct_blocked_rules().is_empty(),
+            "post-reload alignment must re-query new instance and unblock GroupA instead of reusing stale Direct cache: {:?}",
+            manager.runtime_direct_blocked_rules()
+        );
+        let cached_after = manager
+            .provider_node_type_cache
+            .read()
+            .unwrap()
+            .get(&(Some(profile_b), "sub1".to_string(), "NodeA".to_string()))
+            .map(|(ty, _)| ty.clone());
+        assert_eq!(
+            cached_after,
+            Some(Some("Socks5".to_string())),
+            "provider_node_type_cache must record post-reload Socks5 rather than pre-reload Direct"
+        );
+
+        manager.stop().await;
+        drop(mock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ks_strict_handles_lowercase_global_spaced_and_float_members_and_numeric_rule_target() {
+        let profile_yaml = r#"
+proxies:
+  - name: " direct-spaced "
+    type: direct
+  - name: "1.5E+00"
+    type: direct
+  - name: 101
+    type: socks5
+    server: 198.51.100.10
+    port: 1080
+  - name: "HK-01"
+    type: socks5
+    server: 198.51.100.11
+    port: 1081
+proxy-groups:
+  - name: "global"
+    type: select
+    proxies:
+      - "DIRECT"
+  - name: "AutoLowerGlobal"
+    type: fallback
+    url: http://www.gstatic.com/generate_204
+    interval: 300
+    proxies:
+      - "global"
+      - "HK-01"
+  - name: "AutoSpacedAndFloat"
+    type: fallback
+    url: http://www.gstatic.com/generate_204
+    interval: 300
+    proxies:
+      - " direct-spaced "
+      - 1.5
+      - "HK-01"
+rules:
+  - MATCH,101
+"#;
+        let mut cfg = MihomoConfig::default();
+        cfg.enabled = true;
+        cfg.mode = MihomoMode::Rule;
+
+        let live = LiveProxySelections::from_selected(HashMap::from([
+            ("GLOBAL".to_string(), "HK-01".to_string()),
+            ("global".to_string(), "DIRECT".to_string()),
+        ]));
+
+        let ks_rules = vec![
+            KillSwitchRulePolicy {
+                rule_id: Uuid::new_v4(),
+                target: Some("AutoLowerGlobal".into()),
+            },
+            KillSwitchRulePolicy {
+                rule_id: Uuid::new_v4(),
+                target: Some("AutoSpacedAndFloat".into()),
+            },
+            KillSwitchRulePolicy {
+                rule_id: Uuid::new_v4(),
+                target: None,
+            },
+        ];
+
+        let built = build_runtime_yaml_with_kill_switch(
+            Some(profile_yaml),
+            &cfg,
+            true,
+            19080,
+            "pass",
+            19090,
+            "secret",
+            None,
+            &[],
+            &ks_rules,
+            &[],
+            &live,
+            None,
+            &HashMap::new(),
+        )
+        .unwrap();
+
+        assert!(
+            built.direct_blocked_rules.is_empty(),
+            "none of the targets should be direct-blocked: {:?}",
+            built.direct_blocked_rules
+        );
+
+        let parsed: Value = serde_yaml::from_str(&built.yaml).unwrap();
+        let root_map = parsed.as_mapping().unwrap();
+        let groups_seq = mapping_get_ci(root_map, "proxy-groups")
+            .and_then(Value::as_sequence)
+            .unwrap();
+
+        let lower_global_clone_name = mihomo_ks_auto_group_name("AutoLowerGlobal");
+        let lower_global_clone = groups_seq
+            .iter()
+            .filter_map(Value::as_mapping)
+            .find(|g| {
+                mapping_get_ci(g, "name").and_then(Value::as_str)
+                    == Some(lower_global_clone_name.as_str())
+            })
+            .expect("AutoLowerGlobal must generate hardened clone stripping custom `global` group");
+        let lower_global_members: Vec<&str> = mapping_get_ci(lower_global_clone, "proxies")
+            .and_then(Value::as_sequence)
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(
+            lower_global_members,
+            vec!["HK-01"],
+            "custom lowercase `global` group must be resolved as its own group and stripped, not confused with built-in GLOBAL"
+        );
+
+        let spaced_float_clone_name = mihomo_ks_auto_group_name("AutoSpacedAndFloat");
+        let spaced_float_clone = groups_seq
+            .iter()
+            .filter_map(Value::as_mapping)
+            .find(|g| {
+                mapping_get_ci(g, "name").and_then(Value::as_str)
+                    == Some(spaced_float_clone_name.as_str())
+            })
+            .expect("AutoSpacedAndFloat must generate hardened clone stripping spaced and float direct members");
+        let spaced_float_members: Vec<&str> = mapping_get_ci(spaced_float_clone, "proxies")
+            .and_then(Value::as_sequence)
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(
+            spaced_float_members,
+            vec!["HK-01"],
+            "spaced direct proxy and Go-formatted float direct proxy 1.5 -> 1.5E+00 must be stripped"
+        );
+
+        let ks_sub: Vec<&str> = mapping_get_ci(root_map, "sub-rules")
+            .and_then(Value::as_mapping)
+            .and_then(|sr| mapping_get_ci(sr, KS_SUBRULE_NAME))
+            .and_then(Value::as_sequence)
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            ks_sub.contains(&"MATCH,101"),
+            "MATCH,101 targeting numeric static proxy `101` must be preserved in strict KS sub-rules: {ks_sub:?}"
+        );
+
+        // Also verify unconfirmed/unmatched auto-group members (e.g. UnknownGhost) are stripped fail-closed.
+        let unknown_profile_yaml = r#"
+proxies:
+  - name: "HK-01"
+    type: socks5
+    server: 198.51.100.11
+    port: 1081
+proxy-groups:
+  - name: "AutoWithUnknown"
+    type: fallback
+    url: http://www.gstatic.com/generate_204
+    interval: 300
+    proxies:
+      - "UnknownGhost"
+      - "HK-01"
+rules:
+  - MATCH,AutoWithUnknown
+"#;
+        let built_unknown = build_runtime_yaml_with_kill_switch(
+            Some(unknown_profile_yaml),
+            &cfg,
+            true,
+            19080,
+            "pass",
+            19090,
+            "secret",
+            None,
+            &[],
+            &[KillSwitchRulePolicy {
+                rule_id: Uuid::new_v4(),
+                target: Some("AutoWithUnknown".into()),
+            }],
+            &[],
+            &LiveProxySelections::default(),
+            None,
+            &HashMap::new(),
+        )
+        .unwrap();
+        let unknown_parsed: Value = serde_yaml::from_str(&built_unknown.yaml).unwrap();
+        let unknown_clone_name = mihomo_ks_auto_group_name("AutoWithUnknown");
+        let unknown_clone = mapping_get_ci(unknown_parsed.as_mapping().unwrap(), "proxy-groups")
+            .and_then(Value::as_sequence)
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_mapping)
+            .find(|g| {
+                mapping_get_ci(g, "name").and_then(Value::as_str)
+                    == Some(unknown_clone_name.as_str())
+            })
+            .expect("AutoWithUnknown must strip unconfirmed member UnknownGhost");
+        let unknown_members: Vec<&str> = mapping_get_ci(unknown_clone, "proxies")
+            .and_then(Value::as_sequence)
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(unknown_members, vec!["HK-01"]);
+
+        let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("runtime")
+            .join("mihomo")
+            .join("x64")
+            .join("mihomo.exe");
+        if bin.is_file() {
+            let dir =
+                std::env::temp_dir().join(format!("antlane-ks-edge-yaml-{}", Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let yaml_path = dir.join("runtime.yaml");
+            std::fs::write(&yaml_path, &built.yaml).unwrap();
+            let output = std::process::Command::new(&bin)
+                .arg("-t")
+                .arg("-d")
+                .arg(&dir)
+                .arg("-f")
+                .arg(&yaml_path)
+                .output()
+                .expect("run mihomo.exe -t");
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(
+                output.status.success(),
+                "generated runtime YAML must pass mihomo -t: stdout={}, stderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn ks_strict_per_group_fallback_queries_backup_subgroup_when_auto_group_selects_direct()
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("runtime")
+            .join("mihomo")
+            .join("x64")
+            .join("mihomo.exe");
+        if !bin.is_file() {
+            println!("SKIP: bundled mihomo.exe not present");
+            return;
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("antlane-ks-auto-backup-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config.json");
+        let manager = MihomoManager::new(&config_path, Arc::new(AtomicU32::new(0)));
+        std::fs::create_dir_all(manager.home_dir()).unwrap();
+        let staged_bin = manager.staged_custom_binary_path();
+        std::fs::copy(&bin, &staged_bin).unwrap();
+
+        let profile_yaml = r#"
+proxy-providers:
+  sub1:
+    type: file
+    path: ./sub1.yaml
+proxy-groups:
+  - name: "BackupSelect"
+    type: select
+    use:
+      - sub1
+  - name: "AutoFallback"
+    type: fallback
+    url: http://www.gstatic.com/generate_204
+    interval: 300
+    proxies:
+      - "DIRECT"
+      - "BackupSelect"
+rules:
+  - MATCH,AutoFallback
+"#;
+        let profile_id = Uuid::new_v4();
+        let profile_path =
+            crate::mihomo_profiles::profile_file_path(manager.home_dir(), profile_id);
+        std::fs::create_dir_all(profile_path.parent().unwrap()).unwrap();
+        std::fs::write(&profile_path, profile_yaml).unwrap();
+        manager.profiles.write().unwrap().active_profile_id = Some(profile_id);
+
+        let req_log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let req_log_srv = Arc::clone(&req_log);
+        let mock = MockControllerServerGuard::spawn(move |mut sock| {
+            let log_conn = Arc::clone(&req_log_srv);
+            tokio::spawn(async move {
+                let mut req_buf = Vec::new();
+                let mut chunk = [0u8; 2048];
+                loop {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            req_buf.extend_from_slice(&chunk[..n]);
+                            if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&req_buf);
+                let first_line = req_str.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("").to_string();
+                let path = parts.next().unwrap_or("").to_string();
+                log_conn.lock().unwrap().push(format!("{method} {path}"));
+
+                if method == "PUT" && path.starts_with("/configs") {
+                    let resp =
+                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else if method == "GET" && path == "/proxies/AutoFallback" {
+                    let body = r#"{"type":"Fallback","now":"DIRECT","all":["DIRECT","BackupSelect"]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else if method == "GET" && path == "/proxies/BackupSelect" {
+                    let body = r#"{"type":"Selector","now":"NodeB","all":["NodeB"]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else if method == "GET" && path == "/providers/proxies/sub1/NodeB" {
+                    let body = r#"{"name":"NodeB","provider-name":"sub1","type":"Socks5"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else {
+                    let resp =
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+                let _ = sock.shutdown().await;
+            });
+        });
+
+        let mut cfg = manager.config();
+        cfg.enabled = true;
+        cfg.mode = MihomoMode::Rule;
+        cfg.dns.scope = DnsProxyScope::Off;
+        cfg.active_profile_id = Some(profile_id);
+        cfg.custom_binary_path = Some(staged_bin.to_string_lossy().into_owned());
+        *manager.config.write().unwrap() = cfg.clone();
+
+        *manager.kill_switch_rules.write().unwrap() = vec![KillSwitchRulePolicy {
+            rule_id: Uuid::new_v4(),
+            target: Some("AutoFallback".into()),
+        }];
+        *manager.published_ports.write().unwrap() = (Some(19080), Some(mock.port), None);
+        *manager.published_controller.write().unwrap() = Some((mock.port, "secret".to_string()));
+        *manager.last_applied_mode.write().unwrap() = Some(MihomoMode::Rule);
+        manager
+            .prefer_per_group_dns_query
+            .store(true, Ordering::Release);
+
+        manager
+            .align_dns_strategy_from_controller_locked(
+                &staged_bin,
+                &cfg,
+                true,
+                RuntimeEndpointParams {
+                    internal_socks_port: 19080,
+                    internal_socks_pass: "pass",
+                    controller_port: mock.port,
+                    controller_secret: "secret",
+                    internal_dns_port: None,
+                },
+                &HashMap::new(),
+                &None,
+                Duration::from_millis(500),
+            )
+            .await;
+
+        assert!(
+            manager.runtime_direct_blocked_rules().is_empty(),
+            "healthy backup subgroup BackupSelect must allow AutoFallback clone to stay unblocked even when AutoFallback currently selects DIRECT: {:?}",
+            manager.runtime_direct_blocked_rules()
+        );
+        let calls = req_log.lock().unwrap().clone();
+        assert!(
+            calls.contains(&"GET /proxies/BackupSelect".to_string())
+                && calls.contains(&"GET /providers/proxies/sub1/NodeB".to_string()),
+            "per-group fallback must query BackupSelect and its provider NodeB: {calls:?}"
+        );
+
+        manager.stop().await;
+        drop(mock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ks_strict_activate_profile_blocks_initial_reload_before_new_instance_confirms_selection()
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("runtime")
+            .join("mihomo")
+            .join("x64")
+            .join("mihomo.exe");
+        if !bin.is_file() {
+            println!("SKIP: bundled mihomo.exe not present");
+            return;
+        }
+
+        let dir = std::env::temp_dir()
+            .join(format!("antlane-ks-reload-unconf-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config.json");
+        let manager = MihomoManager::new(&config_path, Arc::new(AtomicU32::new(0)));
+        std::fs::create_dir_all(manager.home_dir()).unwrap();
+        let staged_bin = manager.staged_custom_binary_path();
+        std::fs::copy(&bin, &staged_bin).unwrap();
+
+        let profile_a_yaml = r#"
+proxies:
+  - name: "ProxyA"
+    type: socks5
+    server: 198.51.100.10
+    port: 1080
+proxy-groups:
+  - name: "GroupA"
+    type: select
+    proxies:
+      - "ProxyA"
+      - "DIRECT"
+rules:
+  - MATCH,GroupA
+"#;
+        // Profile B keeps ProxyA in top-level `proxies`, while GroupA only has DIRECT!
+        let profile_b_yaml = r#"
+proxies:
+  - name: "ProxyA"
+    type: socks5
+    server: 198.51.100.10
+    port: 1080
+proxy-groups:
+  - name: "GroupA"
+    type: select
+    proxies:
+      - "DIRECT"
+rules:
+  - MATCH,GroupA
+"#;
+        let profile_a = Uuid::new_v4();
+        let profile_b = Uuid::new_v4();
+        write_profile_yaml(manager.home_dir(), profile_a, profile_a_yaml).unwrap();
+        write_profile_yaml(manager.home_dir(), profile_b, profile_b_yaml).unwrap();
+        {
+            let mut reg = manager.profiles.write().unwrap();
+            reg.active_profile_id = Some(profile_a);
+            reg.profiles = vec![profile_a, profile_b]
+                .into_iter()
+                .enumerate()
+                .map(|(idx, id)| MihomoProfile {
+                    id,
+                    name: format!("Profile{idx}"),
+                    source_type: ProfileSourceType::Local,
+                    url: None,
+                    user_agent: None,
+                    update_interval_minutes: 0,
+                    use_proxy_for_update: false,
+                    updated_at_ms: 1000,
+                    subscription_info: None,
+                    home_page: None,
+                    last_error: None,
+                })
+                .collect();
+            save_registry(manager.home_dir(), &reg).unwrap();
+        }
+
+        let reloaded = Arc::new(AtomicU32::new(0));
+        let reload_yamls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let reloaded_srv = Arc::clone(&reloaded);
+        let reload_yamls_srv = Arc::clone(&reload_yamls);
+        let runtime_yaml_path_srv = manager.runtime_yaml_path();
+        let mock = MockControllerServerGuard::spawn(move |mut sock| {
+            let rel = Arc::clone(&reloaded_srv);
+            let yamls = Arc::clone(&reload_yamls_srv);
+            let rt_path = runtime_yaml_path_srv.clone();
+            tokio::spawn(async move {
+                let mut req_buf = Vec::new();
+                let mut chunk = [0u8; 2048];
+                loop {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            req_buf.extend_from_slice(&chunk[..n]);
+                            if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&req_buf);
+                let first_line = req_str.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+
+                if method == "PUT" && path.starts_with("/configs") {
+                    rel.store(1, Ordering::SeqCst);
+                    if let Ok(content) = std::fs::read_to_string(&rt_path) {
+                        yamls.lock().unwrap().push(content);
+                    }
+                    let resp =
+                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else if method == "GET" && path == "/proxies" {
+                    let body = if rel.load(Ordering::SeqCst) == 0 {
+                        r#"{"proxies":{"GLOBAL":{"type":"Selector","now":"GroupA","all":["GroupA"]},"GroupA":{"type":"Selector","now":"ProxyA","all":["ProxyA","DIRECT"]},"ProxyA":{"type":"Socks5"}}}"#
+                    } else {
+                        r#"{"proxies":{"GLOBAL":{"type":"Selector","now":"GroupA","all":["GroupA"]},"GroupA":{"type":"Selector","now":"DIRECT","all":["DIRECT"]},"ProxyA":{"type":"Socks5"}}}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else {
+                    let resp =
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+                let _ = sock.shutdown().await;
+            });
+        });
+
+        let mut cfg = manager.config();
+        cfg.enabled = true;
+        cfg.mode = MihomoMode::Rule;
+        cfg.dns.scope = DnsProxyScope::Off;
+        cfg.active_profile_id = Some(profile_a);
+        cfg.custom_binary_path = Some(staged_bin.to_string_lossy().into_owned());
+        *manager.config.write().unwrap() = cfg.clone();
+
+        *manager.kill_switch_rules.write().unwrap() = vec![KillSwitchRulePolicy {
+            rule_id: Uuid::new_v4(),
+            target: Some("GroupA".into()),
+        }];
+        *manager.group_selections.write().unwrap() =
+            LiveProxySelections::from_selected(HashMap::from([(
+                "GroupA".to_string(),
+                "ProxyA".to_string(),
+            )]));
+        *manager.last_applied_profile_fingerprint.write().unwrap() = Some(
+            compute_profile_fingerprint(Some(profile_a), Some(profile_a_yaml), &[]),
+        );
+
+        let job = create_kill_on_close_job().unwrap();
+        let child = Command::new("cmd")
+            .args(["/c", "pause"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .unwrap();
+        assign_child_to_job(&job, &child).unwrap();
+        let pid = child.id().unwrap_or(1);
+        manager.published_pid.store(pid, Ordering::SeqCst);
+        *manager.published_controller.write().unwrap() = Some((mock.port, "secret".to_string()));
+        *manager.published_ports.write().unwrap() = (Some(19080), Some(mock.port), None);
+        *manager.last_applied_mode.write().unwrap() = Some(MihomoMode::Rule);
+        *manager.runtime.lock().await = Some(MihomoRuntime {
+            child,
+            _job: job,
+            pid,
+            binary_path: staged_bin,
+            controller_port: mock.port,
+            controller_secret: "secret".to_string(),
+            internal_socks_port: 19080,
+            internal_socks_pass: "pass".to_string(),
+            internal_dns_port: None,
+            mixed_port: None,
+            target_ports: HashMap::new(),
+            ks_rules_port: None,
+            ks_target_ports: HashMap::from([("GroupA".to_string(), 31050)]),
+            system_updater_port: None,
+        });
+
+        manager
+            .activate_profile(profile_b, true)
+            .await
+            .expect("activate_profile should succeed");
+
+        let snapshots = reload_yamls.lock().unwrap().clone();
+        assert!(
+            !snapshots.is_empty(),
+            "hot-reload must send at least one PUT /configs"
+        );
+        let first_yaml: Value = serde_yaml::from_str(&snapshots[0]).unwrap();
+        let first_listeners = mapping_get_ci(first_yaml.as_mapping().unwrap(), "listeners")
+            .and_then(Value::as_sequence)
+            .cloned()
+            .unwrap_or_default();
+        let has_group_a_listener = first_listeners.iter().any(|l| {
+            l.as_mapping()
+                .and_then(|m| mapping_get_ci(m, "proxy"))
+                .and_then(Value::as_str)
+                == Some("GroupA")
+        });
+        assert!(
+            !has_group_a_listener,
+            "initial hot-reload YAML for profile B must keep GroupA blocked instead of trusting profile A's old ProxyA selection"
+        );
+        assert_eq!(
+            manager
+                .runtime_direct_blocked_rules()
+                .into_iter()
+                .filter_map(|b| b.target)
+                .collect::<HashSet<_>>(),
+            HashSet::from(["GroupA".to_string()]),
+            "GroupA must remain blocked after confirming profile B selects DIRECT"
+        );
+
+        manager.stop().await;
+        drop(mock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ks_strict_preserves_spaced_node_names_across_full_and_per_group_queries() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let profile_yaml = r#"
+proxies:
+  - name: 101
+    type: socks5
+    server: 198.51.100.9
+    port: 1080
+  - name: "HK-01"
+    type: socks5
+    server: 198.51.100.10
+    port: 1080
+  - name: " HK-01 "
+    type: direct
+proxy-providers:
+  sub1:
+    type: file
+    path: ./sub1.yaml
+proxy-groups:
+  - name: "Proxy"
+    type: select
+    proxies:
+      - "HK-01"
+      - " HK-01 "
+  - name: "ProvGroup"
+    type: select
+    use:
+      - sub1
+rules:
+  - MATCH,Proxy
+"#;
+        // P2-1: numeric static node 101 must appear in extract_yaml_bindable_nodes
+        assert_eq!(
+            extract_yaml_bindable_nodes(profile_yaml),
+            vec!["101".to_string(), "HK-01".to_string(), " HK-01 ".to_string()],
+            "extract_yaml_bindable_nodes must include numeric node `101` alongside string proxies"
+        );
+
+        let dir =
+            std::env::temp_dir().join(format!("antlane-ks-spaced-live-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config.json");
+        let manager = MihomoManager::new(&config_path, Arc::new(AtomicU32::new(0)));
+
+        let root: Mapping = serde_yaml::from_str(profile_yaml).unwrap();
+        let mock = MockControllerServerGuard::spawn(move |mut sock| {
+            tokio::spawn(async move {
+                let mut req_buf = Vec::new();
+                let mut chunk = [0u8; 2048];
+                loop {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            req_buf.extend_from_slice(&chunk[..n]);
+                            if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&req_buf);
+                let first_line = req_str.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+
+                if method == "GET" && path == "/proxies" {
+                    let body = r#"{"proxies":{"GLOBAL":{"type":"Selector","now":"Proxy","all":["Proxy","ProvGroup"]},"Proxy":{"type":"Selector","now":" HK-01 ","all":["HK-01"," HK-01 "]},"ProvGroup":{"type":"Selector","now":" ProvNode ","all":["ProvNode"," ProvNode "]},"HK-01":{"type":"Socks5"}," HK-01 ":{"type":"Direct"}}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else if method == "GET" && path == "/proxies/Proxy" {
+                    let body = r#"{"type":"Selector","now":" HK-01 ","all":["HK-01"," HK-01 "]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else if method == "GET" && path == "/proxies/ProvGroup" {
+                    let body = r#"{"type":"Selector","now":" ProvNode ","all":["ProvNode"," ProvNode "]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else if method == "GET" && path == "/providers/proxies/sub1/ProvNode" {
+                    let body = r#"{"name":"ProvNode","provider-name":"sub1","type":"Socks5"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else if method == "GET" && path == "/providers/proxies/sub1/%20ProvNode%20" {
+                    let body = r#"{"name":" ProvNode ","provider-name":"sub1","type":"Direct"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else {
+                    let resp =
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+                let _ = sock.shutdown().await;
+            });
+        });
+
+        let mut cfg = manager.config();
+        cfg.enabled = true;
+        cfg.mode = MihomoMode::Rule;
+        let ks_rules = vec![
+            KillSwitchRulePolicy {
+                rule_id: Uuid::new_v4(),
+                target: Some("Proxy".into()),
+            },
+            KillSwitchRulePolicy {
+                rule_id: Uuid::new_v4(),
+                target: Some("ProvGroup".into()),
+            },
+        ];
+
+        for per_group in [false, true] {
+            manager.provider_node_type_cache.write().unwrap().clear();
+            manager
+                .prefer_per_group_dns_query
+                .store(per_group, Ordering::Release);
+
+            let live = manager
+                .fetch_live_proxy_selections_for_dns(
+                    mock.port,
+                    "secret",
+                    &cfg,
+                    &root,
+                    &[],
+                    &ks_rules,
+                    &[],
+                    Duration::from_secs(1),
+                )
+                .await
+                .expect("live query should succeed");
+
+            assert_eq!(
+                live.selected.get("Proxy").map(String::as_str),
+                Some(" HK-01 "),
+                "per_group={per_group}: exact leading/trailing spaces must be preserved for static node selection"
+            );
+            assert_eq!(
+                live.selected.get("ProvGroup").map(String::as_str),
+                Some(" ProvNode "),
+                "per_group={per_group}: exact leading/trailing spaces must be preserved for provider selection"
+            );
+
+            let built = build_runtime_yaml_with_kill_switch(
+                Some(profile_yaml),
+                &cfg,
+                true,
+                19080,
+                "pass",
+                19090,
+                "secret",
+                None,
+                &[],
+                &ks_rules,
+                &[],
+                &live,
+                None,
+                &HashMap::new(),
+            )
+            .unwrap();
+            let blocked: HashSet<String> = built
+                .direct_blocked_rules
+                .into_iter()
+                .filter_map(|b| b.target)
+                .collect();
+            assert_eq!(
+                blocked,
+                HashSet::from(["Proxy".to_string(), "ProvGroup".to_string()]),
+                "per_group={per_group}: both spaced direct static node and spaced direct provider node must be blocked"
+            );
+        }
+
+        drop(mock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ks_strict_deleting_selected_custom_proxy_invalidates_fingerprint_and_blocks_initial_reload(
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("runtime")
+            .join("mihomo")
+            .join("x64")
+            .join("mihomo.exe");
+        if !bin.is_file() {
+            println!("SKIP: bundled mihomo.exe not present");
+            return;
+        }
+
+        let dir = std::env::temp_dir()
+            .join(format!("antlane-ks-del-custom-fp-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config.json");
+        let manager = MihomoManager::new(&config_path, Arc::new(AtomicU32::new(0)));
+        std::fs::create_dir_all(manager.home_dir()).unwrap();
+        let staged_bin = manager.staged_custom_binary_path();
+        std::fs::copy(&bin, &staged_bin).unwrap();
+
+        let profile_yaml = r#"
+proxy-groups:
+  - name: "GroupA"
+    type: select
+    include-all-proxies: true
+    proxies:
+      - "DIRECT"
+rules:
+  - MATCH,GroupA
+"#;
+        let profile_id = Uuid::new_v4();
+        write_profile_yaml(manager.home_dir(), profile_id, profile_yaml).unwrap();
+        {
+            let mut reg = manager.profiles.write().unwrap();
+            reg.active_profile_id = Some(profile_id);
+            reg.profiles = vec![MihomoProfile {
+                id: profile_id,
+                name: "Test".into(),
+                source_type: ProfileSourceType::Local,
+                url: None,
+                user_agent: None,
+                update_interval_minutes: 0,
+                use_proxy_for_update: false,
+                updated_at_ms: 1000,
+                subscription_info: None,
+                home_page: None,
+                last_error: None,
+            }];
+            save_registry(manager.home_dir(), &reg).unwrap();
+        }
+
+        let custom_id = Uuid::new_v4();
+        let custom_name = custom_proxy_mihomo_name(custom_id);
+        let custom_proxy = ProxyServerConfig {
+            id: custom_id,
+            name: "Custom1".into(),
+            protocol: ProxyProtocol::Socks5,
+            host: "198.51.100.20".into(),
+            port: 1080,
+            username: None,
+            password: None,
+            udp_enabled: true,
+            probe_target: None,
+        };
+
+        let reloaded = Arc::new(AtomicU32::new(0));
+        let reload_yamls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let reloaded_srv = Arc::clone(&reloaded);
+        let reload_yamls_srv = Arc::clone(&reload_yamls);
+        let runtime_yaml_path_srv = manager.runtime_yaml_path();
+        let custom_name_srv = custom_name.clone();
+        let mock = MockControllerServerGuard::spawn(move |mut sock| {
+            let rel = Arc::clone(&reloaded_srv);
+            let yamls = Arc::clone(&reload_yamls_srv);
+            let rt_path = runtime_yaml_path_srv.clone();
+            let c_name = custom_name_srv.clone();
+            tokio::spawn(async move {
+                let mut req_buf = Vec::new();
+                let mut chunk = [0u8; 2048];
+                loop {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            req_buf.extend_from_slice(&chunk[..n]);
+                            if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&req_buf);
+                let first_line = req_str.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+
+                if method == "PUT" && path.starts_with("/configs") {
+                    rel.store(1, Ordering::SeqCst);
+                    if let Ok(content) = std::fs::read_to_string(&rt_path) {
+                        yamls.lock().unwrap().push(content);
+                    }
+                    let resp =
+                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else if method == "GET" && path == "/proxies" {
+                    let body = if rel.load(Ordering::SeqCst) == 0 {
+                        format!(
+                            r#"{{"proxies":{{"GLOBAL":{{"type":"Selector","now":"GroupA","all":["GroupA"]}},"GroupA":{{"type":"Selector","now":"{c_name}","all":["{c_name}","DIRECT"]}}}}}}"#
+                        )
+                    } else {
+                        r#"{"proxies":{"GLOBAL":{"type":"Selector","now":"GroupA","all":["GroupA"]},"GroupA":{"type":"Selector","now":"DIRECT","all":["DIRECT"]}}}"#.to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else {
+                    let resp =
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+                let _ = sock.shutdown().await;
+            });
+        });
+
+        let mut cfg = manager.config();
+        cfg.enabled = true;
+        cfg.mode = MihomoMode::Rule;
+        cfg.dns.scope = DnsProxyScope::Off;
+        cfg.active_profile_id = Some(profile_id);
+        cfg.custom_binary_path = Some(staged_bin.to_string_lossy().into_owned());
+        *manager.config.write().unwrap() = cfg.clone();
+
+        *manager.custom_proxies.write().unwrap() = vec![custom_proxy.clone()];
+        *manager.kill_switch_rules.write().unwrap() = vec![KillSwitchRulePolicy {
+            rule_id: Uuid::new_v4(),
+            target: Some("GroupA".into()),
+        }];
+        *manager.group_selections.write().unwrap() =
+            LiveProxySelections::from_selected(HashMap::from([(
+                "GroupA".to_string(),
+                custom_name,
+            )]));
+        *manager.last_applied_profile_fingerprint.write().unwrap() =
+            Some(compute_profile_fingerprint(
+                Some(profile_id),
+                Some(profile_yaml),
+                &[custom_proxy],
+            ));
+
+        let job = create_kill_on_close_job().unwrap();
+        let child = Command::new("cmd")
+            .args(["/c", "pause"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .unwrap();
+        assign_child_to_job(&job, &child).unwrap();
+        let pid = child.id().unwrap_or(1);
+        manager.published_pid.store(pid, Ordering::SeqCst);
+        *manager.published_controller.write().unwrap() = Some((mock.port, "secret".to_string()));
+        *manager.published_ports.write().unwrap() = (Some(19080), Some(mock.port), None);
+        *manager.last_applied_mode.write().unwrap() = Some(MihomoMode::Rule);
+        *manager.runtime.lock().await = Some(MihomoRuntime {
+            child,
+            _job: job,
+            pid,
+            binary_path: staged_bin,
+            controller_port: mock.port,
+            controller_secret: "secret".to_string(),
+            internal_socks_port: 19080,
+            internal_socks_pass: "pass".to_string(),
+            internal_dns_port: None,
+            mixed_port: None,
+            target_ports: HashMap::new(),
+            ks_rules_port: None,
+            ks_target_ports: HashMap::from([("GroupA".to_string(), 31050)]),
+            system_updater_port: None,
+        });
+
+        let reloaded_flag = manager
+            .set_custom_proxies(Vec::new(), true)
+            .await
+            .expect("deleting custom proxy must reload running runtime");
+        assert!(reloaded_flag);
+
+        let snapshots = reload_yamls.lock().unwrap().clone();
+        assert!(!snapshots.is_empty());
+        let first_yaml: Value = serde_yaml::from_str(&snapshots[0]).unwrap();
+        let first_listeners = mapping_get_ci(first_yaml.as_mapping().unwrap(), "listeners")
+            .and_then(Value::as_sequence)
+            .cloned()
+            .unwrap_or_default();
+        let has_group_a_listener = first_listeners.iter().any(|l| {
+            l.as_mapping()
+                .and_then(|m| mapping_get_ci(m, "proxy"))
+                .and_then(Value::as_str)
+                == Some("GroupA")
+        });
+        assert!(
+            !has_group_a_listener,
+            "deleting a custom proxy must invalidate the profile fingerprint and keep GroupA blocked on the initial hot-reload YAML"
+        );
+        assert_eq!(
+            manager
+                .runtime_direct_blocked_rules()
+                .into_iter()
+                .filter_map(|b| b.target)
+                .collect::<HashSet<_>>(),
+            HashSet::from(["GroupA".to_string()])
+        );
+
+        manager.stop().await;
+        drop(mock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ks_strict_select_proxy_after_failed_profile_switch_does_not_bypass_profile_changed_guard(
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("runtime")
+            .join("mihomo")
+            .join("x64")
+            .join("mihomo.exe");
+        if !bin.is_file() {
+            println!("SKIP: bundled mihomo.exe not present");
+            return;
+        }
+
+        let dir = std::env::temp_dir()
+            .join(format!("antlane-ks-sel-profchg-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config.json");
+        let manager = MihomoManager::new(&config_path, Arc::new(AtomicU32::new(0)));
+        std::fs::create_dir_all(manager.home_dir()).unwrap();
+        let staged_bin = manager.staged_custom_binary_path();
+        std::fs::copy(&bin, &staged_bin).unwrap();
+
+        let profile_a_yaml = r#"
+proxies:
+  - name: "ProxyA"
+    type: socks5
+    server: 198.51.100.10
+    port: 1080
+  - name: "ProxyB"
+    type: socks5
+    server: 198.51.100.11
+    port: 1081
+proxy-groups:
+  - name: "GroupA"
+    type: select
+    proxies:
+      - "ProxyA"
+      - "ProxyB"
+      - "DIRECT"
+rules:
+  - MATCH,GroupA
+"#;
+        // Simulate profile_b saved as active after activate_profile failed hot-reload:
+        // GroupA now only contains DIRECT, though old runtime still had ProxyA/ProxyB in members.
+        let profile_b_yaml = r#"
+proxies:
+  - name: "ProxyA"
+    type: socks5
+    server: 198.51.100.10
+    port: 1080
+  - name: "ProxyB"
+    type: socks5
+    server: 198.51.100.11
+    port: 1081
+proxy-groups:
+  - name: "GroupA"
+    type: select
+    proxies:
+      - "DIRECT"
+rules:
+  - MATCH,GroupA
+"#;
+        let profile_a = Uuid::new_v4();
+        let profile_b = Uuid::new_v4();
+        write_profile_yaml(manager.home_dir(), profile_a, profile_a_yaml).unwrap();
+        write_profile_yaml(manager.home_dir(), profile_b, profile_b_yaml).unwrap();
+        {
+            let mut reg = manager.profiles.write().unwrap();
+            reg.active_profile_id = Some(profile_b);
+            reg.profiles = vec![profile_a, profile_b]
+                .into_iter()
+                .enumerate()
+                .map(|(idx, id)| MihomoProfile {
+                    id,
+                    name: format!("Sub{idx}"),
+                    source_type: ProfileSourceType::Local,
+                    url: None,
+                    user_agent: None,
+                    update_interval_minutes: 0,
+                    use_proxy_for_update: false,
+                    updated_at_ms: 1000,
+                    subscription_info: None,
+                    home_page: None,
+                    last_error: None,
+                })
+                .collect();
+            save_registry(manager.home_dir(), &reg).unwrap();
+        }
+
+        let reloaded = Arc::new(AtomicU32::new(0));
+        let reload_yamls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let reloaded_srv = Arc::clone(&reloaded);
+        let reload_yamls_srv = Arc::clone(&reload_yamls);
+        let runtime_yaml_path_srv = manager.runtime_yaml_path();
+        let mock = MockControllerServerGuard::spawn(move |mut sock| {
+            let rel = Arc::clone(&reloaded_srv);
+            let yamls = Arc::clone(&reload_yamls_srv);
+            let rt_path = runtime_yaml_path_srv.clone();
+            tokio::spawn(async move {
+                let mut req_buf = Vec::new();
+                let mut chunk = [0u8; 2048];
+                loop {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            req_buf.extend_from_slice(&chunk[..n]);
+                            if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&req_buf);
+                let first_line = req_str.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+
+                if method == "PUT" && path.starts_with("/configs") {
+                    rel.store(1, Ordering::SeqCst);
+                    if let Ok(content) = std::fs::read_to_string(&rt_path) {
+                        yamls.lock().unwrap().push(content);
+                    }
+                    let resp =
+                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else if method == "PUT" && path == "/proxies/GroupA" {
+                    let resp =
+                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else if method == "GET" && path == "/proxies" {
+                    let body = if rel.load(Ordering::SeqCst) == 0 {
+                        r#"{"proxies":{"GLOBAL":{"type":"Selector","now":"GroupA","all":["GroupA"]},"GroupA":{"type":"Selector","now":"ProxyB","all":["ProxyA","ProxyB","DIRECT"]},"ProxyA":{"type":"Socks5"},"ProxyB":{"type":"Socks5"}}}"#
+                    } else {
+                        r#"{"proxies":{"GLOBAL":{"type":"Selector","now":"GroupA","all":["GroupA"]},"GroupA":{"type":"Selector","now":"DIRECT","all":["DIRECT"]},"ProxyA":{"type":"Socks5"},"ProxyB":{"type":"Socks5"}}}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else {
+                    let resp =
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+                let _ = sock.shutdown().await;
+            });
+        });
+
+        let mut cfg = manager.config();
+        cfg.enabled = true;
+        cfg.mode = MihomoMode::Rule;
+        cfg.dns.scope = DnsProxyScope::Off;
+        cfg.active_profile_id = Some(profile_b);
+        cfg.custom_binary_path = Some(staged_bin.to_string_lossy().into_owned());
+        *manager.config.write().unwrap() = cfg.clone();
+
+        *manager.kill_switch_rules.write().unwrap() = vec![KillSwitchRulePolicy {
+            rule_id: Uuid::new_v4(),
+            target: Some("GroupA".into()),
+        }];
+        let mut old_live = LiveProxySelections::from_selected(HashMap::from([(
+            "GroupA".to_string(),
+            "ProxyA".to_string(),
+        )]));
+        old_live.members.insert(
+            "GroupA".to_string(),
+            HashSet::from([
+                "ProxyA".to_string(),
+                "ProxyB".to_string(),
+                "DIRECT".to_string(),
+            ]),
+        );
+        *manager.group_selections.write().unwrap() = old_live;
+        *manager.last_applied_profile_fingerprint.write().unwrap() =
+            Some(compute_profile_fingerprint(
+                Some(profile_a),
+                Some(profile_a_yaml),
+                &[],
+            ));
+        // Force projected_strict_changed = true so select_proxy invokes reload_locked_with_live_override(Some(&projected_live)) before switching
+        *manager.last_strict_yaml_signature.write().unwrap() = Some(0);
+        *manager.last_applied_mode.write().unwrap() = Some(MihomoMode::Rule);
+
+        let job = create_kill_on_close_job().unwrap();
+        let child = Command::new("cmd")
+            .args(["/c", "pause"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .unwrap();
+        assign_child_to_job(&job, &child).unwrap();
+        let pid = child.id().unwrap_or(1);
+        manager.published_pid.store(pid, Ordering::SeqCst);
+        *manager.published_controller.write().unwrap() = Some((mock.port, "secret".to_string()));
+        *manager.published_ports.write().unwrap() = (Some(19080), Some(mock.port), None);
+        *manager.runtime.lock().await = Some(MihomoRuntime {
+            child,
+            _job: job,
+            pid,
+            binary_path: staged_bin,
+            controller_port: mock.port,
+            controller_secret: "secret".to_string(),
+            internal_socks_port: 19080,
+            internal_socks_pass: "pass".to_string(),
+            internal_dns_port: None,
+            mixed_port: None,
+            target_ports: HashMap::new(),
+            ks_rules_port: None,
+            ks_target_ports: HashMap::from([("GroupA".to_string(), 31050)]),
+            system_updater_port: None,
+        });
+
+        let _ = manager
+            .select_proxy("GroupA", "ProxyB", true)
+            .await
+            .expect("select_proxy should complete reload");
+
+        let snapshots = reload_yamls.lock().unwrap().clone();
+        assert!(!snapshots.is_empty());
+        let first_yaml: Value = serde_yaml::from_str(&snapshots[0]).unwrap();
+        let first_listeners = mapping_get_ci(first_yaml.as_mapping().unwrap(), "listeners")
+            .and_then(Value::as_sequence)
+            .cloned()
+            .unwrap_or_default();
+        let has_group_a_listener = first_listeners.iter().any(|l| {
+            l.as_mapping()
+                .and_then(|m| mapping_get_ci(m, "proxy"))
+                .and_then(Value::as_str)
+                == Some("GroupA")
+        });
+        assert!(
+            !has_group_a_listener,
+            "manual select_proxy after a failed profile switch must NOT let live_override bypass profile_changed and unblock GroupA on initial reload"
+        );
+        assert_eq!(
+            manager
+                .runtime_direct_blocked_rules()
+                .into_iter()
+                .filter_map(|b| b.target)
+                .collect::<HashSet<_>>(),
+            HashSet::from(["GroupA".to_string()]),
+            "GroupA must remain blocked after confirming reloaded profile_B selects DIRECT"
+        );
+
+        manager.stop().await;
+        drop(mock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ks_strict_editing_custom_proxy_protocol_invalidates_fingerprint_and_blocks_initial_reload(
+    ) {
+        let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("runtime")
+            .join("mihomo")
+            .join("x64")
+            .join("mihomo.exe");
+        if !bin.is_file() {
+            println!("SKIP: bundled mihomo.exe not present");
+            return;
+        }
+
+        let dir = std::env::temp_dir()
+            .join(format!("antlane-ks-edit-proto-fp-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config.json");
+        let manager = MihomoManager::new(&config_path, Arc::new(AtomicU32::new(0)));
+        std::fs::create_dir_all(manager.home_dir()).unwrap();
+        let staged_bin = manager.staged_custom_binary_path();
+        std::fs::copy(&bin, &staged_bin).unwrap();
+
+        let profile_yaml = r#"
+proxy-groups:
+  - name: "GroupA"
+    type: select
+    include-all-proxies: true
+    exclude-type: "http"
+    proxies:
+      - "DIRECT"
+rules:
+  - MATCH,GroupA
+"#;
+        let profile_id = Uuid::new_v4();
+        write_profile_yaml(manager.home_dir(), profile_id, profile_yaml).unwrap();
+        {
+            let mut reg = manager.profiles.write().unwrap();
+            reg.active_profile_id = Some(profile_id);
+            reg.profiles = vec![MihomoProfile {
+                id: profile_id,
+                name: "Test".into(),
+                source_type: ProfileSourceType::Local,
+                url: None,
+                user_agent: None,
+                update_interval_minutes: 0,
+                use_proxy_for_update: false,
+                updated_at_ms: 1000,
+                subscription_info: None,
+                home_page: None,
+                last_error: None,
+            }];
+            save_registry(manager.home_dir(), &reg).unwrap();
+        }
+
+        let custom_id = Uuid::new_v4();
+        let custom_name = custom_proxy_mihomo_name(custom_id);
+        let initial_proxy = ProxyServerConfig {
+            id: custom_id,
+            name: "Custom1".into(),
+            protocol: ProxyProtocol::Socks5,
+            host: "198.51.100.20".into(),
+            port: 1080,
+            username: None,
+            password: None,
+            udp_enabled: true,
+            probe_target: None,
+        };
+        let mut edited_proxy = initial_proxy.clone();
+        edited_proxy.protocol = ProxyProtocol::Http;
+
+        let reloaded = Arc::new(AtomicU32::new(0));
+        let reload_yamls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let reloaded_srv = Arc::clone(&reloaded);
+        let reload_yamls_srv = Arc::clone(&reload_yamls);
+        let runtime_yaml_path_srv = manager.runtime_yaml_path();
+        let custom_name_srv = custom_name.clone();
+        let mock = MockControllerServerGuard::spawn(move |mut sock| {
+            let rel = Arc::clone(&reloaded_srv);
+            let yamls = Arc::clone(&reload_yamls_srv);
+            let rt_path = runtime_yaml_path_srv.clone();
+            let c_name = custom_name_srv.clone();
+            tokio::spawn(async move {
+                let mut req_buf = Vec::new();
+                let mut chunk = [0u8; 2048];
+                loop {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            req_buf.extend_from_slice(&chunk[..n]);
+                            if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&req_buf);
+                let first_line = req_str.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+
+                if method == "PUT" && path.starts_with("/configs") {
+                    rel.fetch_add(1, Ordering::SeqCst);
+                    if let Ok(content) = std::fs::read_to_string(&rt_path) {
+                        yamls.lock().unwrap().push(content);
+                    }
+                    let resp =
+                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else if method == "GET" && path == "/proxies" {
+                    let body = if rel.load(Ordering::SeqCst) == 0 {
+                        format!(
+                            r#"{{"proxies":{{"GLOBAL":{{"type":"Selector","now":"GroupA","all":["GroupA"]}},"GroupA":{{"type":"Selector","now":"{c_name}","all":["{c_name}","DIRECT"]}}}}}}"#
+                        )
+                    } else {
+                        r#"{"proxies":{"GLOBAL":{"type":"Selector","now":"GroupA","all":["GroupA"]},"GroupA":{"type":"Selector","now":"DIRECT","all":["DIRECT"]}}}"#.to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else {
+                    let resp =
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+                let _ = sock.shutdown().await;
+            });
+        });
+
+        let mut cfg = manager.config();
+        cfg.enabled = true;
+        cfg.mode = MihomoMode::Rule;
+        cfg.dns.scope = DnsProxyScope::Off;
+        cfg.active_profile_id = Some(profile_id);
+        cfg.custom_binary_path = Some(staged_bin.to_string_lossy().into_owned());
+        *manager.config.write().unwrap() = cfg.clone();
+
+        *manager.kill_switch_rules.write().unwrap() = vec![KillSwitchRulePolicy {
+            rule_id: Uuid::new_v4(),
+            target: Some("GroupA".into()),
+        }];
+        *manager.group_selections.write().unwrap() =
+            LiveProxySelections::from_selected(HashMap::from([(
+                "GroupA".to_string(),
+                custom_name,
+            )]));
+        *manager.last_applied_profile_fingerprint.write().unwrap() =
+            Some(compute_profile_fingerprint(
+                Some(profile_id),
+                Some(profile_yaml),
+                &[initial_proxy],
+            ));
+        *manager.custom_proxies.write().unwrap() = vec![edited_proxy];
+        *manager.last_applied_mode.write().unwrap() = Some(MihomoMode::Rule);
+
+        let job = create_kill_on_close_job().unwrap();
+        let child = Command::new("cmd")
+            .args(["/c", "pause"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .unwrap();
+        assign_child_to_job(&job, &child).unwrap();
+        let pid = child.id().unwrap_or(1);
+        manager.published_pid.store(pid, Ordering::SeqCst);
+        *manager.published_controller.write().unwrap() = Some((mock.port, "secret".to_string()));
+        *manager.published_ports.write().unwrap() = (Some(19080), Some(mock.port), None);
+        *manager.runtime.lock().await = Some(MihomoRuntime {
+            child,
+            _job: job,
+            pid,
+            binary_path: staged_bin,
+            controller_port: mock.port,
+            controller_secret: "secret".to_string(),
+            internal_socks_port: 19080,
+            internal_socks_pass: "pass".to_string(),
+            internal_dns_port: None,
+            mixed_port: None,
+            target_ports: HashMap::new(),
+            ks_rules_port: None,
+            ks_target_ports: HashMap::from([("GroupA".to_string(), 31050)]),
+            system_updater_port: None,
+        });
+
+        manager
+            .reload(true)
+            .await
+            .expect("reload after editing custom proxy protocol should succeed");
+
+        let snapshots = reload_yamls.lock().unwrap().clone();
+        assert!(!snapshots.is_empty());
+        let first_yaml: Value = serde_yaml::from_str(&snapshots[0]).unwrap();
+        let first_listeners = mapping_get_ci(first_yaml.as_mapping().unwrap(), "listeners")
+            .and_then(Value::as_sequence)
+            .cloned()
+            .unwrap_or_default();
+        let has_group_a_listener = first_listeners.iter().any(|l| {
+            l.as_mapping()
+                .and_then(|m| mapping_get_ci(m, "proxy"))
+                .and_then(Value::as_str)
+                == Some("GroupA")
+        });
+        assert!(
+            !has_group_a_listener,
+            "editing custom proxy protocol in-place must invalidate profile fingerprint and keep GroupA blocked on initial reload"
+        );
+        assert_eq!(
+            manager
+                .runtime_direct_blocked_rules()
+                .into_iter()
+                .filter_map(|b| b.target)
+                .collect::<HashSet<_>>(),
+            HashSet::from(["GroupA".to_string()]),
+            "GroupA must stay blocked after confirming HTTP proxy is excluded by exclude-type"
+        );
+
+        manager.stop().await;
+        drop(mock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ks_strict_watchdog_detects_profile_drift_and_blocks_before_confirming_new_instance() {
+        let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("runtime")
+            .join("mihomo")
+            .join("x64")
+            .join("mihomo.exe");
+        if !bin.is_file() {
+            println!("SKIP: bundled mihomo.exe not present");
+            return;
+        }
+
+        let dir = std::env::temp_dir()
+            .join(format!("antlane-ks-watchdog-drift-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config.json");
+        let manager = MihomoManager::new(&config_path, Arc::new(AtomicU32::new(0)));
+        std::fs::create_dir_all(manager.home_dir()).unwrap();
+        let staged_bin = manager.staged_custom_binary_path();
+        std::fs::copy(&bin, &staged_bin).unwrap();
+
+        let profile_a_yaml = r#"
+proxies:
+  - name: "SafeNodeA"
+    type: ss
+    server: 198.51.100.31
+    port: 443
+    cipher: aes-128-gcm
+    password: secret
+proxy-groups:
+  - name: "GroupA"
+    type: select
+    proxies:
+      - "SafeNodeA"
+      - "DIRECT"
+rules:
+  - MATCH,GroupA
+"#;
+        let profile_b_yaml = r#"
+proxies:
+  - name: "SafeNodeA"
+    type: ss
+    server: 198.51.100.31
+    port: 443
+    cipher: aes-128-gcm
+    password: secret
+proxy-groups:
+  - name: "GroupA"
+    type: select
+    proxies:
+      - "DIRECT"
+rules:
+  - MATCH,GroupA
+"#;
+        let profile_a = Uuid::new_v4();
+        let profile_b = Uuid::new_v4();
+        write_profile_yaml(manager.home_dir(), profile_a, profile_a_yaml).unwrap();
+        write_profile_yaml(manager.home_dir(), profile_b, profile_b_yaml).unwrap();
+        {
+            let mut reg = manager.profiles.write().unwrap();
+            reg.active_profile_id = Some(profile_b);
+            reg.profiles = vec![
+                MihomoProfile {
+                    id: profile_a,
+                    name: "A".into(),
+                    source_type: ProfileSourceType::Local,
+                    url: None,
+                    user_agent: None,
+                    update_interval_minutes: 0,
+                    use_proxy_for_update: false,
+                    updated_at_ms: 1000,
+                    subscription_info: None,
+                    home_page: None,
+                    last_error: None,
+                },
+                MihomoProfile {
+                    id: profile_b,
+                    name: "B".into(),
+                    source_type: ProfileSourceType::Local,
+                    url: None,
+                    user_agent: None,
+                    update_interval_minutes: 0,
+                    use_proxy_for_update: false,
+                    updated_at_ms: 2000,
+                    subscription_info: None,
+                    home_page: None,
+                    last_error: None,
+                },
+            ];
+            save_registry(manager.home_dir(), &reg).unwrap();
+        }
+
+        let put_count = Arc::new(AtomicU32::new(0));
+        let get_before_put = Arc::new(AtomicU32::new(0));
+        let reload_yamls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let put_srv = Arc::clone(&put_count);
+        let get_before_put_srv = Arc::clone(&get_before_put);
+        let reload_yamls_srv = Arc::clone(&reload_yamls);
+        let runtime_yaml_path_srv = manager.runtime_yaml_path();
+        let mock = MockControllerServerGuard::spawn(move |mut sock| {
+            let put_cnt = Arc::clone(&put_srv);
+            let get_pre = Arc::clone(&get_before_put_srv);
+            let yamls = Arc::clone(&reload_yamls_srv);
+            let rt_path = runtime_yaml_path_srv.clone();
+            tokio::spawn(async move {
+                let mut req_buf = Vec::new();
+                let mut chunk = [0u8; 2048];
+                loop {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            req_buf.extend_from_slice(&chunk[..n]);
+                            if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&req_buf);
+                let first_line = req_str.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+
+                if method == "PUT" && path.starts_with("/configs") {
+                    put_cnt.fetch_add(1, Ordering::SeqCst);
+                    if let Ok(content) = std::fs::read_to_string(&rt_path) {
+                        yamls.lock().unwrap().push(content);
+                    }
+                    let resp =
+                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else if method == "GET" && path == "/proxies" {
+                    let body = if put_cnt.load(Ordering::SeqCst) == 0 {
+                        get_pre.fetch_add(1, Ordering::SeqCst);
+                        r#"{"proxies":{"GLOBAL":{"type":"Selector","now":"GroupA","all":["GroupA"]},"GroupA":{"type":"Selector","now":"SafeNodeA","all":["SafeNodeA","DIRECT"]},"SafeNodeA":{"type":"Shadowsocks"}}}"#
+                    } else {
+                        r#"{"proxies":{"GLOBAL":{"type":"Selector","now":"GroupA","all":["GroupA"]},"GroupA":{"type":"Selector","now":"DIRECT","all":["DIRECT"]}}}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else {
+                    let resp =
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+                let _ = sock.shutdown().await;
+            });
+        });
+
+        let mut cfg = manager.config();
+        cfg.enabled = true;
+        cfg.mode = MihomoMode::Rule;
+        cfg.dns.scope = DnsProxyScope::Off;
+        cfg.active_profile_id = Some(profile_b);
+        cfg.custom_binary_path = Some(staged_bin.to_string_lossy().into_owned());
+        *manager.config.write().unwrap() = cfg;
+
+        *manager.kill_switch_rules.write().unwrap() = vec![KillSwitchRulePolicy {
+            rule_id: Uuid::new_v4(),
+            target: Some("GroupA".into()),
+        }];
+        *manager.last_applied_profile_fingerprint.write().unwrap() =
+            Some(compute_profile_fingerprint(
+                Some(profile_a),
+                Some(profile_a_yaml),
+                &[],
+            ));
+        *manager.last_applied_mode.write().unwrap() = Some(MihomoMode::Rule);
+        manager.dns_alignment_pending.store(true, Ordering::Release);
+
+        let job = create_kill_on_close_job().unwrap();
+        let child = Command::new("cmd")
+            .args(["/c", "pause"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .unwrap();
+        assign_child_to_job(&job, &child).unwrap();
+        let pid = child.id().unwrap_or(1);
+        manager.published_pid.store(pid, Ordering::SeqCst);
+        *manager.published_controller.write().unwrap() = Some((mock.port, "secret".to_string()));
+        *manager.published_ports.write().unwrap() = (Some(19080), Some(mock.port), None);
+        *manager.runtime.lock().await = Some(MihomoRuntime {
+            child,
+            _job: job,
+            pid,
+            binary_path: staged_bin,
+            controller_port: mock.port,
+            controller_secret: "secret".to_string(),
+            internal_socks_port: 19080,
+            internal_socks_pass: "pass".to_string(),
+            internal_dns_port: None,
+            mixed_port: None,
+            target_ports: HashMap::new(),
+            ks_rules_port: None,
+            ks_target_ports: HashMap::from([("GroupA".to_string(), 31050)]),
+            system_updater_port: None,
+        });
+
+        let changed = manager.reconcile_watchdog(true).await;
+        assert!(changed, "watchdog must trigger full reload on profile drift");
+        assert_eq!(put_count.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            get_before_put.load(Ordering::SeqCst),
+            0,
+            "watchdog must NOT query old profile controller before full reload"
+        );
+        let snapshots = reload_yamls.lock().unwrap().clone();
+        assert!(!snapshots.is_empty());
+        let first_yaml: Value = serde_yaml::from_str(&snapshots[0]).unwrap();
+        let first_listeners = mapping_get_ci(first_yaml.as_mapping().unwrap(), "listeners")
+            .and_then(Value::as_sequence)
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            !first_listeners.iter().any(|l| {
+                l.as_mapping()
+                    .and_then(|m| mapping_get_ci(m, "proxy"))
+                    .and_then(Value::as_str)
+                    == Some("GroupA")
+            }),
+            "initial watchdog reload for drifted profile B must block GroupA before querying controller"
+        );
+        assert_eq!(
+            manager
+                .runtime_direct_blocked_rules()
+                .into_iter()
+                .filter_map(|b| b.target)
+                .collect::<HashSet<_>>(),
+            HashSet::from(["GroupA".to_string()])
+        );
+
+        manager.stop().await;
+        drop(mock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ks_strict_select_proxy_to_direct_after_profile_drift_does_not_reopen_before_switch() {
+        let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("runtime")
+            .join("mihomo")
+            .join("x64")
+            .join("mihomo.exe");
+        if !bin.is_file() {
+            println!("SKIP: bundled mihomo.exe not present");
+            return;
+        }
+
+        let dir = std::env::temp_dir()
+            .join(format!("antlane-ks-select-drift-no-reopen-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config.json");
+        let manager = MihomoManager::new(&config_path, Arc::new(AtomicU32::new(0)));
+        std::fs::create_dir_all(manager.home_dir()).unwrap();
+        let staged_bin = manager.staged_custom_binary_path();
+        std::fs::copy(&bin, &staged_bin).unwrap();
+
+        let profile_a_yaml = r#"
+proxies:
+  - name: "SafeA"
+    type: ss
+    server: 198.51.100.41
+    port: 443
+    cipher: aes-128-gcm
+    password: secret
+proxy-groups:
+  - name: "GroupA"
+    type: select
+    proxies:
+      - "SafeA"
+      - "DIRECT"
+rules:
+  - MATCH,GroupA
+"#;
+        let profile_b_yaml = r#"
+proxies:
+  - name: "SafeA"
+    type: ss
+    server: 198.51.100.41
+    port: 443
+    cipher: aes-128-gcm
+    password: secret
+proxy-groups:
+  - name: "GroupA"
+    type: select
+    proxies:
+      - "SafeA"
+      - "DIRECT"
+rules:
+  - MATCH,GroupA
+"#;
+        let profile_a = Uuid::new_v4();
+        let profile_b = Uuid::new_v4();
+        write_profile_yaml(manager.home_dir(), profile_a, profile_a_yaml).unwrap();
+        write_profile_yaml(manager.home_dir(), profile_b, profile_b_yaml).unwrap();
+        {
+            let mut reg = manager.profiles.write().unwrap();
+            reg.active_profile_id = Some(profile_b);
+            reg.profiles = vec![
+                MihomoProfile {
+                    id: profile_a,
+                    name: "A".into(),
+                    source_type: ProfileSourceType::Local,
+                    url: None,
+                    user_agent: None,
+                    update_interval_minutes: 0,
+                    use_proxy_for_update: false,
+                    updated_at_ms: 1000,
+                    subscription_info: None,
+                    home_page: None,
+                    last_error: None,
+                },
+                MihomoProfile {
+                    id: profile_b,
+                    name: "B".into(),
+                    source_type: ProfileSourceType::Local,
+                    url: None,
+                    user_agent: None,
+                    update_interval_minutes: 0,
+                    use_proxy_for_update: false,
+                    updated_at_ms: 2000,
+                    subscription_info: None,
+                    home_page: None,
+                    last_error: None,
+                },
+            ];
+            save_registry(manager.home_dir(), &reg).unwrap();
+        }
+
+        let switched = Arc::new(AtomicBool::new(false));
+        let trace: Arc<Mutex<Vec<(String, Option<bool>)>>> = Arc::new(Mutex::new(Vec::new()));
+        let switched_srv = Arc::clone(&switched);
+        let trace_srv = Arc::clone(&trace);
+        let runtime_yaml_path_srv = manager.runtime_yaml_path();
+        let mock = MockControllerServerGuard::spawn(move |mut sock| {
+            let sw = Arc::clone(&switched_srv);
+            let tr = Arc::clone(&trace_srv);
+            let rt_path = runtime_yaml_path_srv.clone();
+            tokio::spawn(async move {
+                let mut req_buf = Vec::new();
+                let mut chunk = [0u8; 2048];
+                loop {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            req_buf.extend_from_slice(&chunk[..n]);
+                            if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&req_buf);
+                let first_line = req_str.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+
+                if method == "PUT" && path.starts_with("/configs") {
+                    let has_listener = std::fs::read_to_string(&rt_path)
+                        .ok()
+                        .and_then(|s| serde_yaml::from_str::<Value>(&s).ok())
+                        .and_then(|v| {
+                            v.as_mapping()
+                                .and_then(|m| mapping_get_ci(m, "listeners"))
+                                .and_then(Value::as_sequence)
+                                .map(|seq| {
+                                    seq.iter().any(|l| {
+                                        l.as_mapping()
+                                            .and_then(|m| mapping_get_ci(m, "proxy"))
+                                            .and_then(Value::as_str)
+                                            == Some("GroupA")
+                                    })
+                                })
+                        });
+                    tr.lock().unwrap().push(("PUT /configs".into(), has_listener));
+                    let resp =
+                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else if method == "PUT" && path.starts_with("/proxies/") {
+                    sw.store(true, Ordering::SeqCst);
+                    tr.lock().unwrap().push(("PUT /proxies".into(), None));
+                    let resp =
+                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else if method == "GET" && path.starts_with("/proxies") {
+                    tr.lock().unwrap().push((format!("GET {path}"), None));
+                    let now = if sw.load(Ordering::SeqCst) {
+                        "DIRECT"
+                    } else {
+                        "SafeA"
+                    };
+                    let body = if path == "/proxies" {
+                        format!(
+                            r#"{{"proxies":{{"GLOBAL":{{"type":"Selector","now":"GroupA","all":["GroupA"]}},"GroupA":{{"type":"Selector","now":"{now}","all":["SafeA","DIRECT"]}},"SafeA":{{"type":"Shadowsocks"}}}}}}"#
+                        )
+                    } else {
+                        format!(
+                            r#"{{"type":"Selector","now":"{now}","all":["SafeA","DIRECT"]}}"#
+                        )
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else {
+                    let resp =
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+                let _ = sock.shutdown().await;
+            });
+        });
+
+        let mut cfg = manager.config();
+        cfg.enabled = true;
+        cfg.mode = MihomoMode::Rule;
+        cfg.dns.scope = DnsProxyScope::Off;
+        cfg.active_profile_id = Some(profile_b);
+        cfg.custom_binary_path = Some(staged_bin.to_string_lossy().into_owned());
+        *manager.config.write().unwrap() = cfg;
+
+        *manager.kill_switch_rules.write().unwrap() = vec![KillSwitchRulePolicy {
+            rule_id: Uuid::new_v4(),
+            target: Some("GroupA".into()),
+        }];
+        *manager.group_selections.write().unwrap() =
+            LiveProxySelections::from_selected(HashMap::from([(
+                "GroupA".to_string(),
+                "SafeA".to_string(),
+            )]));
+        *manager.last_applied_profile_fingerprint.write().unwrap() =
+            Some(compute_profile_fingerprint(
+                Some(profile_a),
+                Some(profile_a_yaml),
+                &[],
+            ));
+        *manager.last_strict_yaml_signature.write().unwrap() = Some(0);
+        *manager.last_applied_mode.write().unwrap() = Some(MihomoMode::Rule);
+
+        let job = create_kill_on_close_job().unwrap();
+        let child = Command::new("cmd")
+            .args(["/c", "pause"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .unwrap();
+        assign_child_to_job(&job, &child).unwrap();
+        let pid = child.id().unwrap_or(1);
+        manager.published_pid.store(pid, Ordering::SeqCst);
+        *manager.published_controller.write().unwrap() = Some((mock.port, "secret".to_string()));
+        *manager.published_ports.write().unwrap() = (Some(19080), Some(mock.port), None);
+        *manager.runtime.lock().await = Some(MihomoRuntime {
+            child,
+            _job: job,
+            pid,
+            binary_path: staged_bin,
+            controller_port: mock.port,
+            controller_secret: "secret".to_string(),
+            internal_socks_port: 19080,
+            internal_socks_pass: "pass".to_string(),
+            internal_dns_port: None,
+            mixed_port: None,
+            target_ports: HashMap::new(),
+            ks_rules_port: None,
+            ks_target_ports: HashMap::from([("GroupA".to_string(), 31050)]),
+            system_updater_port: None,
+        });
+
+        let outcome = manager
+            .select_proxy("GroupA", "DIRECT", true)
+            .await
+            .expect("select_proxy(GroupA -> DIRECT) should succeed");
+        assert!(outcome.reloaded_yaml);
+
+        let events = trace.lock().unwrap().clone();
+        let put_cfg_indices: Vec<usize> = events
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, (op, _))| (op == "PUT /configs").then_some(idx))
+            .collect();
+        let put_proxy_idx = events
+            .iter()
+            .position(|(op, _)| op == "PUT /proxies")
+            .expect("must submit PUT /proxies");
+        assert_eq!(
+            put_cfg_indices.len(),
+            1,
+            "switching drifted profile to DIRECT must perform a single blocking PUT /configs without reopening GroupA before PUT /proxies; trace={:?}",
+            events
+        );
+        assert!(put_cfg_indices[0] < put_proxy_idx);
+        assert_eq!(
+            events[put_cfg_indices[0]].1,
+            Some(false),
+            "GroupA must be blocked in PUT /configs before PUT /proxies/GroupA"
+        );
+        assert_eq!(
+            manager
+                .runtime_direct_blocked_rules()
+                .into_iter()
+                .filter_map(|b| b.target)
+                .collect::<HashSet<_>>(),
+            HashSet::from(["GroupA".to_string()])
+        );
+
+        manager.stop().await;
+        drop(mock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ks_strict_rule_binding_preserves_leading_and_trailing_spaces() {
+        use antlane_common::config::{AppRule, MatchMode, RuleAction};
+
+        let non_ks_id = Uuid::new_v4();
+        let ks_id = Uuid::new_v4();
+        let blank_id = Uuid::new_v4();
+        let rules = vec![
+            AppRule {
+                id: non_ks_id,
+                name: "SpaceNode".into(),
+                enabled: true,
+                match_mode: MatchMode::ProcessName,
+                pattern: "app1.exe".into(),
+                include_children: false,
+                kill_switch: false,
+                action: RuleAction::Proxy {
+                    proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                },
+                mihomo_target: Some(" NodeLead ".into()),
+            },
+            AppRule {
+                id: ks_id,
+                name: "SpaceGroupKS".into(),
+                enabled: true,
+                match_mode: MatchMode::ProcessName,
+                pattern: "app2.exe".into(),
+                include_children: false,
+                kill_switch: true,
+                action: RuleAction::Proxy {
+                    proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                },
+                mihomo_target: Some(" GroupSpace ".into()),
+            },
+            AppRule {
+                id: blank_id,
+                name: "BlankKS".into(),
+                enabled: true,
+                match_mode: MatchMode::ProcessName,
+                pattern: "app3.exe".into(),
+                include_children: false,
+                kill_switch: true,
+                action: RuleAction::Proxy {
+                    proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                },
+                mihomo_target: Some("   ".into()),
+            },
+        ];
+
+        assert!(is_valid_rule_target_input(" NodeLead "));
+        assert!(!is_valid_rule_target_input("   "));
+
+        let bindings = crate::engine::extract_mihomo_rule_bindings(&rules);
+        assert_eq!(bindings.len(), 2);
+        assert_eq!(bindings[0].target, " NodeLead ");
+        assert_eq!(bindings[1].target, " GroupSpace ");
+
+        let ks_rules = crate::engine::extract_mihomo_kill_switch_rules(&rules);
+        assert_eq!(ks_rules.len(), 2);
+        assert_eq!(ks_rules[0].target.as_deref(), Some(" GroupSpace "));
+        assert_eq!(ks_rules[1].target, None);
+
+        let profile_yaml = r#"
+proxies:
+  - name: " NodeLead "
+    type: ss
+    server: 198.51.100.51
+    port: 443
+    cipher: aes-128-gcm
+    password: secret
+proxy-groups:
+  - name: " GroupSpace "
+    type: select
+    proxies:
+      - " NodeLead "
+rules:
+  - MATCH,REJECT
+"#;
+        let mut cfg = MihomoConfig::default();
+        cfg.mode = MihomoMode::Rule;
+        let live = LiveProxySelections::from_selected(HashMap::from([(
+            " GroupSpace ".to_string(),
+            " NodeLead ".to_string(),
+        )]));
+
+        let built = build_runtime_yaml_with_kill_switch(
+            Some(profile_yaml),
+            &cfg,
+            true,
+            19080,
+            "pass",
+            19090,
+            "secret",
+            None,
+            &bindings,
+            &[ks_rules[0].clone()],
+            &[],
+            &live,
+            None,
+            &HashMap::new(),
+        )
+        .unwrap();
+
+        assert!(
+            built.stale_rule_ids.is_empty(),
+            "whitespace-padded targets must match exact YAML names without being marked stale: {:?}",
+            built.stale_rule_ids
+        );
+        assert!(built.direct_blocked_rules.is_empty());
+        assert!(built.target_ports.contains_key(" NodeLead "));
+        assert!(built.ks_target_ports.contains_key(" GroupSpace "));
+
+        let parsed: Value = serde_yaml::from_str(&built.yaml).unwrap();
+        let root = parsed.as_mapping().unwrap();
+        let listener_proxies: HashSet<String> = mapping_get_ci(root, "listeners")
+            .and_then(Value::as_sequence)
+            .into_iter()
+            .flatten()
+            .filter_map(|v| {
+                v.as_mapping()
+                    .and_then(|m| mapping_get_ci(m, "proxy"))
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
+            })
+            .collect();
+        assert!(listener_proxies.contains(" NodeLead "));
+        assert!(listener_proxies.contains(" GroupSpace "));
+
+        let top_rules: Vec<&str> = mapping_get_ci(root, "rules")
+            .and_then(Value::as_sequence)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        let non_ks_listener = mihomo_target_listener_name(" NodeLead ");
+        let ks_listener = mihomo_ks_target_listener_name(" GroupSpace ");
+        assert!(
+            !top_rules
+                .iter()
+                .any(|r| r.starts_with(&format!("IN-NAME,{non_ks_listener},"))),
+            "whitespace-padded non-KS binding must rely on listener proxy without IN-NAME rule: {:?}",
+            top_rules
+        );
+        assert!(
+            !top_rules
+                .iter()
+                .any(|r| *r == format!("IN-NAME,{ks_listener}, GroupSpace ")),
+            "whitespace-padded KS binding must not emit untrimmable IN-NAME proxy rule: {:?}",
+            top_rules
+        );
+        assert!(
+            top_rules
+                .iter()
+                .any(|r| *r == format!("IN-NAME,{ks_listener},REJECT")),
+            "whitespace-padded KS binding must still retain IN-NAME,...,REJECT guard: {:?}",
+            top_rules
+        );
+
+        let profile_root: Value = serde_yaml::from_str(profile_yaml).unwrap();
+        assert_eq!(
+            determine_dns_outbound_strategy(
+                profile_root.as_mapping().unwrap(),
+                &cfg,
+                &bindings[..1],
+                &[],
+                &live,
+            ),
+            DnsOutboundStrategy::PinnedProxy(" NodeLead ".to_string())
+        );
+
+        // Validate generated YAML end-to-end with bundled mihomo.exe -t
+        let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("runtime")
+            .join("mihomo")
+            .join("x64")
+            .join("mihomo.exe");
+        if bin.is_file() {
+            let dir = std::env::temp_dir().join(format!("antlane-ks-ws-t-{}", Uuid::new_v4()));
+            fs::create_dir_all(&dir).unwrap();
+            let geoip_src = bin.parent().unwrap().join("geoip.metadb");
+            if geoip_src.is_file() {
+                let _ = fs::copy(&geoip_src, dir.join("geoip.metadb"));
+            }
+            let yaml_path = dir.join("config.yaml");
+            fs::write(&yaml_path, &built.yaml).unwrap();
+            let out = std::process::Command::new(&bin)
+                .args([
+                    "-t",
+                    "-d",
+                    &dir.to_string_lossy(),
+                    "-f",
+                    &yaml_path.to_string_lossy(),
+                ])
+                .output()
+                .expect("run mihomo.exe -t");
+            assert!(
+                out.status.success(),
+                "mihomo.exe -t failed:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn ks_strict_select_proxy_reloads_drifted_profile_before_switching_even_without_strict_tightening(
+    ) {
+        let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("runtime")
+            .join("mihomo")
+            .join("x64")
+            .join("mihomo.exe");
+        if !bin.is_file() {
+            println!("SKIP: bundled mihomo.exe not present");
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-ks-select-drift-no-tighten-{}",
+            Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config.json");
+        let manager = MihomoManager::new(&config_path, Arc::new(AtomicU32::new(0)));
+        std::fs::create_dir_all(manager.home_dir()).unwrap();
+        let staged_bin = manager.staged_custom_binary_path();
+        std::fs::copy(&bin, &staged_bin).unwrap();
+
+        let profile_a_yaml = r#"
+proxies:
+  - name: "NodeX"
+    type: direct
+proxy-groups:
+  - name: "GroupA"
+    type: select
+    proxies:
+      - "NodeX"
+      - "DIRECT"
+rules:
+  - MATCH,GroupA
+"#;
+        let profile_b_yaml = r#"
+proxies:
+  - name: "NodeX"
+    type: ss
+    server: 198.51.100.61
+    port: 443
+    cipher: aes-128-gcm
+    password: secret
+proxy-groups:
+  - name: "GroupA"
+    type: select
+    proxies:
+      - "NodeX"
+      - "DIRECT"
+rules:
+  - MATCH,GroupA
+"#;
+        let profile_a = Uuid::new_v4();
+        let profile_b = Uuid::new_v4();
+        write_profile_yaml(manager.home_dir(), profile_a, profile_a_yaml).unwrap();
+        write_profile_yaml(manager.home_dir(), profile_b, profile_b_yaml).unwrap();
+        {
+            let mut reg = manager.profiles.write().unwrap();
+            reg.active_profile_id = Some(profile_b);
+            reg.profiles = vec![
+                MihomoProfile {
+                    id: profile_a,
+                    name: "A".into(),
+                    source_type: ProfileSourceType::Local,
+                    url: None,
+                    user_agent: None,
+                    update_interval_minutes: 0,
+                    use_proxy_for_update: false,
+                    updated_at_ms: 1000,
+                    subscription_info: None,
+                    home_page: None,
+                    last_error: None,
+                },
+                MihomoProfile {
+                    id: profile_b,
+                    name: "B".into(),
+                    source_type: ProfileSourceType::Local,
+                    url: None,
+                    user_agent: None,
+                    update_interval_minutes: 0,
+                    use_proxy_for_update: false,
+                    updated_at_ms: 2000,
+                    subscription_info: None,
+                    home_page: None,
+                    last_error: None,
+                },
+            ];
+            save_registry(manager.home_dir(), &reg).unwrap();
+        }
+
+        let switched = Arc::new(AtomicBool::new(false));
+        let trace: Arc<Mutex<Vec<(String, Option<bool>)>>> = Arc::new(Mutex::new(Vec::new()));
+        let switched_srv = Arc::clone(&switched);
+        let trace_srv = Arc::clone(&trace);
+        let runtime_yaml_path_srv = manager.runtime_yaml_path();
+        let mock = MockControllerServerGuard::spawn(move |mut sock| {
+            let sw = Arc::clone(&switched_srv);
+            let tr = Arc::clone(&trace_srv);
+            let rt_path = runtime_yaml_path_srv.clone();
+            tokio::spawn(async move {
+                let mut req_buf = Vec::new();
+                let mut chunk = [0u8; 2048];
+                loop {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            req_buf.extend_from_slice(&chunk[..n]);
+                            if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&req_buf);
+                let first_line = req_str.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+
+                if method == "PUT" && path.starts_with("/configs") {
+                    let has_listener = std::fs::read_to_string(&rt_path)
+                        .ok()
+                        .and_then(|s| serde_yaml::from_str::<Value>(&s).ok())
+                        .and_then(|v| {
+                            v.as_mapping()
+                                .and_then(|m| mapping_get_ci(m, "listeners"))
+                                .and_then(Value::as_sequence)
+                                .map(|seq| {
+                                    seq.iter().any(|l| {
+                                        l.as_mapping()
+                                            .and_then(|m| mapping_get_ci(m, "proxy"))
+                                            .and_then(Value::as_str)
+                                            == Some("GroupA")
+                                    })
+                                })
+                        });
+                    tr.lock().unwrap().push(("PUT /configs".into(), has_listener));
+                    let resp =
+                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else if method == "PUT" && path.starts_with("/proxies/") {
+                    sw.store(true, Ordering::SeqCst);
+                    tr.lock().unwrap().push(("PUT /proxies".into(), None));
+                    let resp =
+                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else if method == "GET" && path == "/proxies" {
+                    tr.lock().unwrap().push(("GET /proxies".into(), None));
+                    let now = if sw.load(Ordering::SeqCst) {
+                        "NodeX"
+                    } else {
+                        "DIRECT"
+                    };
+                    let body = format!(
+                        r#"{{"proxies":{{"GLOBAL":{{"type":"Selector","now":"GroupA","all":["GroupA"]}},"GroupA":{{"type":"Selector","now":"{now}","all":["NodeX","DIRECT"]}},"NodeX":{{"type":"Shadowsocks"}}}}}}"#
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else {
+                    let resp =
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+                let _ = sock.shutdown().await;
+            });
+        });
+
+        let mut cfg = manager.config();
+        cfg.enabled = true;
+        cfg.mode = MihomoMode::Rule;
+        cfg.dns.scope = DnsProxyScope::Off;
+        cfg.active_profile_id = Some(profile_b);
+        cfg.custom_binary_path = Some(staged_bin.to_string_lossy().into_owned());
+        *manager.config.write().unwrap() = cfg;
+
+        *manager.kill_switch_rules.write().unwrap() = vec![KillSwitchRulePolicy {
+            rule_id: Uuid::new_v4(),
+            target: Some("GroupA".into()),
+        }];
+        *manager.group_selections.write().unwrap() =
+            LiveProxySelections::from_selected(HashMap::from([(
+                "GroupA".to_string(),
+                "DIRECT".to_string(),
+            )]));
+        *manager.last_applied_profile_fingerprint.write().unwrap() =
+            Some(compute_profile_fingerprint(
+                Some(profile_a),
+                Some(profile_a_yaml),
+                &[],
+            ));
+        *manager.last_strict_yaml_signature.write().unwrap() = Some(0);
+        *manager.last_applied_mode.write().unwrap() = Some(MihomoMode::Rule);
+
+        let job = create_kill_on_close_job().unwrap();
+        let child = Command::new("cmd")
+            .args(["/c", "pause"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .unwrap();
+        assign_child_to_job(&job, &child).unwrap();
+        let pid = child.id().unwrap_or(1);
+        manager.published_pid.store(pid, Ordering::SeqCst);
+        *manager.published_controller.write().unwrap() = Some((mock.port, "secret".to_string()));
+        *manager.published_ports.write().unwrap() = (Some(19080), Some(mock.port), None);
+        *manager.runtime.lock().await = Some(MihomoRuntime {
+            child,
+            _job: job,
+            pid,
+            binary_path: staged_bin,
+            controller_port: mock.port,
+            controller_secret: "secret".to_string(),
+            internal_socks_port: 19080,
+            internal_socks_pass: "pass".to_string(),
+            internal_dns_port: None,
+            mixed_port: None,
+            target_ports: HashMap::new(),
+            ks_rules_port: None,
+            ks_target_ports: HashMap::new(),
+            system_updater_port: None,
+        });
+
+        manager
+            .select_proxy("GroupA", "NodeX", true)
+            .await
+            .expect("select_proxy after drift must reload profile B before switching");
+
+        let events = trace.lock().unwrap().clone();
+        let first_put_cfg_idx = events
+            .iter()
+            .position(|(op, _)| op == "PUT /configs")
+            .expect("must reload drifted profile");
+        let put_proxy_idx = events
+            .iter()
+            .position(|(op, _)| op == "PUT /proxies")
+            .expect("must submit PUT /proxies");
+        assert!(
+            first_put_cfg_idx < put_proxy_idx,
+            "drifted profile must reload before PUT /proxies even when strict check does not tighten; trace={:?}",
+            events
+        );
+        assert_eq!(
+            events[first_put_cfg_idx].1,
+            Some(false),
+            "initial PUT /configs on drifted profile must block GroupA before switching"
+        );
+        assert!(manager.runtime_direct_blocked_rules().is_empty());
+
+        manager.stop().await;
+        drop(mock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ks_strict_select_proxy_after_profile_drift_does_not_reuse_old_live_on_query_failure() {
+        let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("runtime")
+            .join("mihomo")
+            .join("x64")
+            .join("mihomo.exe");
+        if !bin.is_file() {
+            println!("SKIP: bundled mihomo.exe not present");
+            return;
+        }
+
+        let dir = std::env::temp_dir()
+            .join(format!("antlane-ks-select-drift-query-fail-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config.json");
+        let manager = MihomoManager::new(&config_path, Arc::new(AtomicU32::new(0)));
+        std::fs::create_dir_all(manager.home_dir()).unwrap();
+        let staged_bin = manager.staged_custom_binary_path();
+        std::fs::copy(&bin, &staged_bin).unwrap();
+
+        let profile_a_yaml = r#"
+proxies:
+  - name: "SafeA"
+    type: ss
+    server: 198.51.100.71
+    port: 443
+    cipher: aes-128-gcm
+    password: secret
+  - name: "SafeB"
+    type: ss
+    server: 198.51.100.72
+    port: 443
+    cipher: aes-128-gcm
+    password: secret
+proxy-groups:
+  - name: "GroupA"
+    type: select
+    proxies:
+      - "SafeA"
+      - "DIRECT"
+  - name: "GroupB"
+    type: select
+    proxies:
+      - "SafeB"
+      - "DIRECT"
+rules:
+  - MATCH,GroupA
+"#;
+        let profile_b_yaml = r#"
+proxies:
+  - name: "SafeA"
+    type: ss
+    server: 198.51.100.71
+    port: 443
+    cipher: aes-128-gcm
+    password: secret
+  - name: "SafeB"
+    type: ss
+    server: 198.51.100.72
+    port: 443
+    cipher: aes-128-gcm
+    password: secret
+proxy-groups:
+  - name: "GroupA"
+    type: select
+    proxies:
+      - "SafeA"
+      - "DIRECT"
+  - name: "GroupB"
+    type: select
+    proxies:
+      - "DIRECT"
+rules:
+  - MATCH,GroupA
+"#;
+        let profile_a = Uuid::new_v4();
+        let profile_b = Uuid::new_v4();
+        write_profile_yaml(manager.home_dir(), profile_a, profile_a_yaml).unwrap();
+        write_profile_yaml(manager.home_dir(), profile_b, profile_b_yaml).unwrap();
+        {
+            let mut reg = manager.profiles.write().unwrap();
+            reg.active_profile_id = Some(profile_b);
+            reg.profiles = vec![
+                MihomoProfile {
+                    id: profile_a,
+                    name: "A".into(),
+                    source_type: ProfileSourceType::Local,
+                    url: None,
+                    user_agent: None,
+                    update_interval_minutes: 0,
+                    use_proxy_for_update: false,
+                    updated_at_ms: 1000,
+                    subscription_info: None,
+                    home_page: None,
+                    last_error: None,
+                },
+                MihomoProfile {
+                    id: profile_b,
+                    name: "B".into(),
+                    source_type: ProfileSourceType::Local,
+                    url: None,
+                    user_agent: None,
+                    update_interval_minutes: 0,
+                    use_proxy_for_update: false,
+                    updated_at_ms: 2000,
+                    subscription_info: None,
+                    home_page: None,
+                    last_error: None,
+                },
+            ];
+            save_registry(manager.home_dir(), &reg).unwrap();
+        }
+
+        let mock = MockControllerServerGuard::spawn(move |mut sock| {
+            tokio::spawn(async move {
+                let mut req_buf = Vec::new();
+                let mut chunk = [0u8; 2048];
+                loop {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            req_buf.extend_from_slice(&chunk[..n]);
+                            if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&req_buf);
+                let first_line = req_str.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+
+                let resp = if method == "PUT"
+                    && (path.starts_with("/configs") || path.starts_with("/proxies/"))
+                {
+                    "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else {
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        });
+
+        let mut cfg = manager.config();
+        cfg.enabled = true;
+        cfg.mode = MihomoMode::Rule;
+        cfg.dns.scope = DnsProxyScope::Off;
+        cfg.active_profile_id = Some(profile_b);
+        cfg.custom_binary_path = Some(staged_bin.to_string_lossy().into_owned());
+        *manager.config.write().unwrap() = cfg;
+
+        *manager.kill_switch_rules.write().unwrap() = vec![
+            KillSwitchRulePolicy {
+                rule_id: Uuid::new_v4(),
+                target: Some("GroupA".into()),
+            },
+            KillSwitchRulePolicy {
+                rule_id: Uuid::new_v4(),
+                target: Some("GroupB".into()),
+            },
+        ];
+        *manager.group_selections.write().unwrap() = LiveProxySelections::from_selected(
+            HashMap::from([
+                ("GroupA".to_string(), "SafeA".to_string()),
+                ("GroupB".to_string(), "SafeB".to_string()),
+            ]),
+        );
+        *manager.last_applied_profile_fingerprint.write().unwrap() =
+            Some(compute_profile_fingerprint(
+                Some(profile_a),
+                Some(profile_a_yaml),
+                &[],
+            ));
+        *manager.last_strict_yaml_signature.write().unwrap() = Some(0);
+        *manager.last_applied_mode.write().unwrap() = Some(MihomoMode::Rule);
+
+        let job = create_kill_on_close_job().unwrap();
+        let child = Command::new("cmd")
+            .args(["/c", "pause"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .unwrap();
+        assign_child_to_job(&job, &child).unwrap();
+        let pid = child.id().unwrap_or(1);
+        manager.published_pid.store(pid, Ordering::SeqCst);
+        *manager.published_controller.write().unwrap() = Some((mock.port, "secret".to_string()));
+        *manager.published_ports.write().unwrap() = (Some(19080), Some(mock.port), None);
+        *manager.runtime.lock().await = Some(MihomoRuntime {
+            child,
+            _job: job,
+            pid,
+            binary_path: staged_bin,
+            controller_port: mock.port,
+            controller_secret: "secret".to_string(),
+            internal_socks_port: 19080,
+            internal_socks_pass: "pass".to_string(),
+            internal_dns_port: None,
+            mixed_port: None,
+            target_ports: HashMap::new(),
+            ks_rules_port: None,
+            ks_target_ports: HashMap::new(),
+            system_updater_port: None,
+        });
+
+        manager
+            .select_proxy("GroupA", "SafeA", true)
+            .await
+            .expect("select_proxy must tolerate post-switch GET /proxies failure safely");
+
+        let blocked_targets: HashSet<String> = manager
+            .runtime_direct_blocked_rules()
+            .into_iter()
+            .filter_map(|b| b.target)
+            .collect();
+        assert!(
+            blocked_targets.contains("GroupB"),
+            "GroupB must stay blocked when GET /proxies fails after cross-profile switch: {:?}",
+            blocked_targets
+        );
+        let live_selected = manager.group_selections.read().unwrap().selected.clone();
+        assert_eq!(live_selected.get("GroupA").map(String::as_str), Some("SafeA"));
+        assert!(
+            !live_selected.contains_key("GroupB"),
+            "post-switch fallback after profile drift must NOT carry over old GroupB selection: {:?}",
+            live_selected
+        );
+        assert!(manager.dns_alignment_pending.load(Ordering::Acquire));
+
+        manager.stop().await;
+        drop(mock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn watchdog_skips_profile_hashing_when_disabled_and_caches_unchanged_yaml() {
+        let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("runtime")
+            .join("mihomo")
+            .join("x64")
+            .join("mihomo.exe");
+        if !bin.is_file() {
+            println!("SKIP: bundled mihomo.exe not present");
+            return;
+        }
+
+        let dir = std::env::temp_dir()
+            .join(format!("antlane-wd-hash-cache-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config.json");
+        let manager = MihomoManager::new(&config_path, Arc::new(AtomicU32::new(0)));
+        std::fs::create_dir_all(manager.home_dir()).unwrap();
+        let staged_bin = manager.staged_custom_binary_path();
+        std::fs::copy(&bin, &staged_bin).unwrap();
+
+        let profile_yaml_1 = r#"
+proxies:
+  - name: "Node1"
+    type: ss
+    server: 198.51.100.81
+    port: 443
+    cipher: aes-128-gcm
+    password: secret
+proxy-groups:
+  - name: "GroupA"
+    type: select
+    proxies:
+      - "Node1"
+rules:
+  - MATCH,GroupA
+"#;
+        let profile_yaml_2 = r#"
+proxies:
+  - name: "Node2"
+    type: ss
+    server: 198.51.100.82
+    port: 443
+    cipher: aes-128-gcm
+    password: secret
+proxy-groups:
+  - name: "GroupA"
+    type: select
+    proxies:
+      - "Node2"
+rules:
+  - MATCH,GroupA
+"#;
+        let profile_id = Uuid::new_v4();
+        write_profile_yaml(manager.home_dir(), profile_id, profile_yaml_1).unwrap();
+        {
+            let mut reg = manager.profiles.write().unwrap();
+            reg.active_profile_id = Some(profile_id);
+            reg.profiles = vec![MihomoProfile {
+                id: profile_id,
+                name: "Cached".into(),
+                source_type: ProfileSourceType::Local,
+                url: None,
+                user_agent: None,
+                update_interval_minutes: 0,
+                use_proxy_for_update: false,
+                updated_at_ms: 1000,
+                subscription_info: None,
+                home_page: None,
+                last_error: None,
+            }];
+            save_registry(manager.home_dir(), &reg).unwrap();
+        }
+
+        let mut cfg = manager.config();
+        cfg.enabled = false;
+        cfg.mode = MihomoMode::Rule;
+        cfg.dns.scope = DnsProxyScope::Off;
+        cfg.active_profile_id = Some(profile_id);
+        cfg.custom_binary_path = Some(staged_bin.to_string_lossy().into_owned());
+        *manager.config.write().unwrap() = cfg.clone();
+
+        assert!(!manager.reconcile_watchdog(true).await);
+        assert!(!manager.reconcile_watchdog(true).await);
+        assert_eq!(
+            manager
+                .profile_yaml_hash_recompute_count
+                .load(Ordering::Relaxed),
+            0,
+            "disabled watchdog must not read or hash profile YAML"
+        );
+
+        let put_count = Arc::new(AtomicU32::new(0));
+        let put_srv = Arc::clone(&put_count);
+        let mock = MockControllerServerGuard::spawn(move |mut sock| {
+            let puts = Arc::clone(&put_srv);
+            tokio::spawn(async move {
+                let mut req_buf = Vec::new();
+                let mut chunk = [0u8; 2048];
+                loop {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            req_buf.extend_from_slice(&chunk[..n]);
+                            if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&req_buf);
+                let first_line = req_str.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+
+                let resp = if method == "PUT" && path.starts_with("/configs") {
+                    puts.fetch_add(1, Ordering::SeqCst);
+                    "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        });
+
+        cfg.enabled = true;
+        *manager.config.write().unwrap() = cfg;
+        manager.mark_current_profile_applied_for_test();
+        assert_eq!(
+            manager
+                .profile_yaml_hash_recompute_count
+                .load(Ordering::Relaxed),
+            1
+        );
+
+        let job = create_kill_on_close_job().unwrap();
+        let child = Command::new("cmd")
+            .args(["/c", "pause"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .unwrap();
+        assign_child_to_job(&job, &child).unwrap();
+        let pid = child.id().unwrap_or(1);
+        manager.published_pid.store(pid, Ordering::SeqCst);
+        *manager.published_controller.write().unwrap() = Some((mock.port, "secret".to_string()));
+        *manager.published_ports.write().unwrap() = (Some(19080), Some(mock.port), None);
+        *manager.runtime.lock().await = Some(MihomoRuntime {
+            child,
+            _job: job,
+            pid,
+            binary_path: staged_bin,
+            controller_port: mock.port,
+            controller_secret: "secret".to_string(),
+            internal_socks_port: 19080,
+            internal_socks_pass: "pass".to_string(),
+            internal_dns_port: None,
+            mixed_port: None,
+            target_ports: HashMap::new(),
+            ks_rules_port: None,
+            ks_target_ports: HashMap::new(),
+            system_updater_port: None,
+        });
+
+        assert!(!manager.reconcile_watchdog(true).await);
+        assert!(!manager.reconcile_watchdog(true).await);
+        assert_eq!(
+            manager
+                .profile_yaml_hash_recompute_count
+                .load(Ordering::Relaxed),
+            1,
+            "unchanged profile YAML must hit metadata/SHA cache across watchdog polls"
+        );
+        assert_eq!(put_count.load(Ordering::SeqCst), 0);
+
+        write_profile_yaml(manager.home_dir(), profile_id, profile_yaml_2).unwrap();
+        manager.invalidate_profile_yaml_hash_cache();
+        assert!(
+            manager.reconcile_watchdog(true).await,
+            "watchdog must detect changed profile YAML and trigger reload"
+        );
+        assert!(
+            manager
+                .profile_yaml_hash_recompute_count
+                .load(Ordering::Relaxed)
+                >= 2
+        );
+        assert_eq!(put_count.load(Ordering::SeqCst), 1);
+
+        manager.stop().await;
+        drop(mock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ks_strict_start_locked_clears_stale_selections_and_defers_align_when_requested() {
+        let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("runtime")
+            .join("mihomo")
+            .join("x64")
+            .join("mihomo.exe");
+        if !bin.is_file() {
+            println!("SKIP: bundled mihomo.exe not present");
+            return;
+        }
+
+        let dir = std::env::temp_dir()
+            .join(format!("antlane-ks-start-defer-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config.json");
+        let manager = MihomoManager::new(&config_path, Arc::new(AtomicU32::new(0)));
+        std::fs::create_dir_all(manager.home_dir()).unwrap();
+        let staged_bin = manager.staged_custom_binary_path();
+        std::fs::copy(&bin, &staged_bin).unwrap();
+        let geoip_src = bin.parent().unwrap().join("geoip.metadb");
+        if geoip_src.is_file() {
+            let _ = std::fs::copy(&geoip_src, manager.home_dir().join("geoip.metadb"));
+        }
+
+        let profile_yaml = r#"
+proxies:
+  - name: "SafeA"
+    type: ss
+    server: 198.51.100.91
+    port: 443
+    cipher: aes-128-gcm
+    password: secret
+proxy-groups:
+  - name: "GroupA"
+    type: select
+    proxies:
+      - "SafeA"
+      - "DIRECT"
+rules:
+  - MATCH,GroupA
+"#;
+        let profile_id = Uuid::new_v4();
+        write_profile_yaml(manager.home_dir(), profile_id, profile_yaml).unwrap();
+        {
+            let mut reg = manager.profiles.write().unwrap();
+            reg.active_profile_id = Some(profile_id);
+            reg.profiles = vec![MihomoProfile {
+                id: profile_id,
+                name: "StartDefer".into(),
+                source_type: ProfileSourceType::Local,
+                url: None,
+                user_agent: None,
+                update_interval_minutes: 0,
+                use_proxy_for_update: false,
+                updated_at_ms: 1000,
+                subscription_info: None,
+                home_page: None,
+                last_error: None,
+            }];
+            save_registry(manager.home_dir(), &reg).unwrap();
+        }
+
+        let mut cfg = manager.config();
+        cfg.enabled = true;
+        cfg.mode = MihomoMode::Rule;
+        cfg.dns.scope = DnsProxyScope::Off;
+        cfg.active_profile_id = Some(profile_id);
+        cfg.custom_binary_path = Some(staged_bin.to_string_lossy().into_owned());
+        *manager.config.write().unwrap() = cfg;
+
+        *manager.kill_switch_rules.write().unwrap() = vec![KillSwitchRulePolicy {
+            rule_id: Uuid::new_v4(),
+            target: Some("GroupA".into()),
+        }];
+        let mut stale_live = LiveProxySelections::from_selected(HashMap::from([(
+            "GroupA".to_string(),
+            "SafeA".to_string(),
+        )]));
+        stale_live.members.insert(
+            "GroupA".to_string(),
+            HashSet::from(["SafeA".to_string(), "DIRECT".to_string()]),
+        );
+        *manager.group_selections.write().unwrap() = stale_live;
+
+        manager
+            .start_locked_internal(true, true)
+            .await
+            .expect("start_locked_internal with defer_post_start_align=true should succeed");
+
+        assert!(
+            manager.group_selections.read().unwrap().selected.is_empty(),
+            "starting new process must clear stale selections before generating initial YAML"
+        );
+        let runtime_yaml = std::fs::read_to_string(manager.runtime_yaml_path()).unwrap();
+        let parsed: Value = serde_yaml::from_str(&runtime_yaml).unwrap();
+        let listeners = mapping_get_ci(parsed.as_mapping().unwrap(), "listeners")
+            .and_then(Value::as_sequence)
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            !listeners.iter().any(|l| {
+                l.as_mapping()
+                    .and_then(|m| mapping_get_ci(m, "proxy"))
+                    .and_then(Value::as_str)
+                    == Some("GroupA")
+            }),
+            "initial runtime.yaml must keep GroupA blocked when stale selections are cleared and alignment is deferred"
+        );
+        assert_eq!(
+            manager
+                .runtime_direct_blocked_rules()
+                .into_iter()
+                .filter_map(|b| b.target)
+                .collect::<HashSet<_>>(),
+            HashSet::from(["GroupA".to_string()])
+        );
+
+        manager.stop().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ks_strict_select_proxy_refreshes_controller_credentials_after_restart_on_strict_reload_first(
+    ) {
+        let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("runtime")
+            .join("mihomo")
+            .join("x64")
+            .join("mihomo.exe");
+        if !bin.is_file() {
+            println!("SKIP: bundled mihomo.exe not present");
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-ks-select-restart-creds-{}",
+            Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config.json");
+        let manager = MihomoManager::new(&config_path, Arc::new(AtomicU32::new(0)));
+        std::fs::create_dir_all(manager.home_dir()).unwrap();
+        let staged_bin = manager.staged_custom_binary_path();
+        std::fs::copy(&bin, &staged_bin).unwrap();
+        let geoip_src = bin.parent().unwrap().join("geoip.metadb");
+        if geoip_src.is_file() {
+            let _ = std::fs::copy(&geoip_src, manager.home_dir().join("geoip.metadb"));
+        }
+
+        let profile_yaml = r#"
+proxies:
+  - name: "SafeA"
+    type: ss
+    server: 198.51.100.92
+    port: 443
+    cipher: aes-128-gcm
+    password: secret
+proxy-groups:
+  - name: "GroupA"
+    type: select
+    proxies:
+      - "SafeA"
+      - "DIRECT"
+rules:
+  - MATCH,GroupA
+"#;
+        let profile_id = Uuid::new_v4();
+        write_profile_yaml(manager.home_dir(), profile_id, profile_yaml).unwrap();
+        {
+            let mut reg = manager.profiles.write().unwrap();
+            reg.active_profile_id = Some(profile_id);
+            reg.profiles = vec![MihomoProfile {
+                id: profile_id,
+                name: "RestartCreds".into(),
+                source_type: ProfileSourceType::Local,
+                url: None,
+                user_agent: None,
+                update_interval_minutes: 0,
+                use_proxy_for_update: false,
+                updated_at_ms: 1000,
+                subscription_info: None,
+                home_page: None,
+                last_error: None,
+            }];
+            save_registry(manager.home_dir(), &reg).unwrap();
+        }
+
+        let mut cfg = manager.config();
+        cfg.enabled = true;
+        cfg.mode = MihomoMode::Rule;
+        cfg.dns.scope = DnsProxyScope::Off;
+        cfg.active_profile_id = Some(profile_id);
+        cfg.custom_binary_path = Some(staged_bin.to_string_lossy().into_owned());
+        *manager.config.write().unwrap() = cfg;
+
+        *manager.kill_switch_rules.write().unwrap() = vec![KillSwitchRulePolicy {
+            rule_id: Uuid::new_v4(),
+            target: Some("GroupA".into()),
+        }];
+        *manager.group_selections.write().unwrap() =
+            LiveProxySelections::from_selected(HashMap::from([(
+                "GroupA".to_string(),
+                "SafeA".to_string(),
+            )]));
+        *manager.last_strict_yaml_signature.write().unwrap() = Some(0);
+        *manager.last_applied_mode.write().unwrap() = Some(MihomoMode::Rule);
+        manager.mark_current_profile_applied_for_test();
+
+        let stale_ctrl_port = allocate_loopback_port().unwrap();
+        let job = create_kill_on_close_job().unwrap();
+        let mut dead_child = Command::new("cmd")
+            .args(["/c", "exit", "0"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .unwrap();
+        let _ = dead_child.wait().await;
+        let dead_pid = dead_child.id().unwrap_or(1);
+        manager.published_pid.store(dead_pid, Ordering::SeqCst);
+        *manager.published_controller.write().unwrap() =
+            Some((stale_ctrl_port, "stale-secret".to_string()));
+        *manager.published_ports.write().unwrap() = (Some(19080), Some(stale_ctrl_port), None);
+        *manager.runtime.lock().await = Some(MihomoRuntime {
+            child: dead_child,
+            _job: job,
+            pid: dead_pid,
+            binary_path: staged_bin,
+            controller_port: stale_ctrl_port,
+            controller_secret: "stale-secret".to_string(),
+            internal_socks_port: 19080,
+            internal_socks_pass: "pass".to_string(),
+            internal_dns_port: None,
+            mixed_port: None,
+            target_ports: HashMap::new(),
+            ks_rules_port: None,
+            ks_target_ports: HashMap::from([("GroupA".to_string(), 31050)]),
+            system_updater_port: None,
+        });
+
+        let outcome = manager
+            .select_proxy("GroupA", "DIRECT", true)
+            .await
+            .expect("select_proxy must refresh credentials after restart inside strict_reload_first");
+        assert!(outcome.reloaded_yaml);
+
+        let (live_port, live_secret) = manager.active_controller().unwrap();
+        assert_ne!(
+            (live_port, live_secret.as_str()),
+            (stale_ctrl_port, "stale-secret"),
+            "controller credentials must be refreshed to the restarted sidecar instance"
+        );
+        let group_state = fetch_controller_proxy_group_state(live_port, &live_secret, "GroupA")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(group_state.now.as_deref(), Some("DIRECT"));
+        assert_eq!(
+            manager
+                .runtime_direct_blocked_rules()
+                .into_iter()
+                .filter_map(|b| b.target)
+                .collect::<HashSet<_>>(),
+            HashSet::from(["GroupA".to_string()])
+        );
+
+        manager.stop().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ks_strict_select_proxy_restart_during_strict_reload_first_discards_old_live_on_switch_error_and_fallback(
+    ) {
+        let mut prev_live = LiveProxySelections::from_selected(HashMap::from([
+            ("GroupA".to_string(), "SafeA".to_string()),
+            ("GroupB".to_string(), "SafeB".to_string()),
+        ]))
+        .with_provider_node_types(HashMap::from([(
+            "prov1".to_string(),
+            HashMap::from([("SafeA".to_string(), Some("Socks5".to_string()))]),
+        )]));
+        prev_live.members.insert(
+            "GroupB".to_string(),
+            HashSet::from(["SafeB".to_string(), "DIRECT".to_string()]),
+        );
+
+        let cleared =
+            build_post_switch_fallback_live(true, &prev_live, &["prov1".to_string()], "SafeA");
+        assert!(
+            cleared.selected.is_empty() && cleared.members.is_empty(),
+            "post-switch fallback after restart/profile change must discard prior instance selections"
+        );
+
+        let preserved =
+            build_post_switch_fallback_live(false, &prev_live, &["prov1".to_string()], "SafeA");
+        assert_eq!(
+            preserved.selected.get("GroupB").map(String::as_str),
+            Some("SafeB")
+        );
+        assert!(
+            !preserved
+                .provider_node_types
+                .get("prov1")
+                .is_some_and(|m| m.contains_key("SafeA")),
+            "same-instance fallback should still strip newly selected provider node type"
+        );
+
+        let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("runtime")
+            .join("mihomo")
+            .join("x64")
+            .join("mihomo.exe");
+        if !bin.is_file() {
+            println!("SKIP: bundled mihomo.exe not present");
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-ks-select-restart-discard-{}",
+            Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config.json");
+        let manager = MihomoManager::new(&config_path, Arc::new(AtomicU32::new(0)));
+        std::fs::create_dir_all(manager.home_dir()).unwrap();
+        let staged_bin = manager.staged_custom_binary_path();
+        std::fs::copy(&bin, &staged_bin).unwrap();
+        let geoip_src = bin.parent().unwrap().join("geoip.metadb");
+        if geoip_src.is_file() {
+            let _ = std::fs::copy(&geoip_src, manager.home_dir().join("geoip.metadb"));
+        }
+
+        let profile_yaml = r#"
+proxies:
+  - name: "SafeA"
+    type: ss
+    server: 198.51.100.93
+    port: 443
+    cipher: aes-128-gcm
+    password: secret
+  - name: "SafeB"
+    type: ss
+    server: 198.51.100.94
+    port: 443
+    cipher: aes-128-gcm
+    password: secret
+proxy-groups:
+  - name: "GroupA"
+    type: select
+    proxies:
+      - "SafeA"
+      - "DIRECT"
+  - name: "GroupB"
+    type: select
+    proxies:
+      - "DIRECT"
+rules:
+  - MATCH,GroupA
+"#;
+        let profile_id = Uuid::new_v4();
+        write_profile_yaml(manager.home_dir(), profile_id, profile_yaml).unwrap();
+        {
+            let mut reg = manager.profiles.write().unwrap();
+            reg.active_profile_id = Some(profile_id);
+            reg.profiles = vec![MihomoProfile {
+                id: profile_id,
+                name: "RestartDiscard".into(),
+                source_type: ProfileSourceType::Local,
+                url: None,
+                user_agent: None,
+                update_interval_minutes: 0,
+                use_proxy_for_update: false,
+                updated_at_ms: 1000,
+                subscription_info: None,
+                home_page: None,
+                last_error: None,
+            }];
+            save_registry(manager.home_dir(), &reg).unwrap();
+        }
+
+        let mut cfg = manager.config();
+        cfg.enabled = true;
+        cfg.mode = MihomoMode::Rule;
+        cfg.dns.scope = DnsProxyScope::Off;
+        cfg.active_profile_id = Some(profile_id);
+        cfg.custom_binary_path = Some(staged_bin.to_string_lossy().into_owned());
+        *manager.config.write().unwrap() = cfg;
+
+        *manager.kill_switch_rules.write().unwrap() = vec![
+            KillSwitchRulePolicy {
+                rule_id: Uuid::new_v4(),
+                target: Some("GroupA".into()),
+            },
+            KillSwitchRulePolicy {
+                rule_id: Uuid::new_v4(),
+                target: Some("GroupB".into()),
+            },
+        ];
+        *manager.group_selections.write().unwrap() = prev_live;
+        *manager.last_strict_yaml_signature.write().unwrap() = Some(0);
+        *manager.last_applied_mode.write().unwrap() = Some(MihomoMode::Rule);
+        manager.mark_current_profile_applied_for_test();
+
+        let stale_ctrl_port = allocate_loopback_port().unwrap();
+        let job = create_kill_on_close_job().unwrap();
+        let old_child = Command::new("cmd")
+            .args(["/c", "pause"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .unwrap();
+        assign_child_to_job(&job, &old_child).unwrap();
+        let old_pid = old_child.id().unwrap_or(1);
+        manager.published_pid.store(old_pid, Ordering::SeqCst);
+        *manager.published_controller.write().unwrap() =
+            Some((stale_ctrl_port, "stale-secret".to_string()));
+        *manager.published_ports.write().unwrap() = (Some(19080), Some(stale_ctrl_port), None);
+        *manager.runtime.lock().await = Some(MihomoRuntime {
+            child: old_child,
+            _job: job,
+            pid: old_pid,
+            binary_path: dir.join("old-mihomo.exe"),
+            controller_port: stale_ctrl_port,
+            controller_secret: "stale-secret".to_string(),
+            internal_socks_port: 19080,
+            internal_socks_pass: "pass".to_string(),
+            internal_dns_port: None,
+            mixed_port: None,
+            target_ports: HashMap::new(),
+            ks_rules_port: None,
+            ks_target_ports: HashMap::new(),
+            system_updater_port: None,
+        });
+
+        let err = manager
+            .select_proxy("GroupA", "NonExistentNode", true)
+            .await
+            .expect_err("switching to nonexistent node after restart must return error");
+        let (live_port, live_secret) = manager.active_controller().unwrap();
+        assert_ne!(
+            (live_port, live_secret.as_str()),
+            (stale_ctrl_port, "stale-secret"),
+            "restart due to binary_path change must refresh active controller credentials"
+        );
+        let err_msg = err.to_string();
+        assert!(
+            err_msg.starts_with("切换代理节点失败 (HTTP 400):"),
+            "unexpected error from restarted controller: {err_msg}"
+        );
+
+        let blocked: HashSet<String> = manager
+            .runtime_direct_blocked_rules()
+            .into_iter()
+            .filter_map(|b| b.target)
+            .collect();
+        assert!(
+            blocked.contains("GroupB"),
+            "GroupB must stay blocked when restart happens before failed switch: {:?}",
+            blocked
+        );
+        assert!(
+            !manager
+                .group_selections
+                .read()
+                .unwrap()
+                .selected
+                .contains_key("GroupB"),
+            "stale pre-restart GroupB selection must not be restored on restarted process"
+        );
+        assert!(manager.dns_alignment_pending.load(Ordering::Acquire));
+
+        manager.stop().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

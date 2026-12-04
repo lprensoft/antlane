@@ -308,7 +308,20 @@ export function RulesPage({
     }
 
     const mihomoTarget =
-      action.type === "proxy" ? ruleMihomoTarget.trim() || null : null;
+      action.type === "proxy" && ruleMihomoTarget.trim().length > 0
+        ? ruleMihomoTarget
+        : null;
+    const finalKillSwitch =
+      actionType === "direct" ? false : actionType === "block" ? true : killSwitch;
+    if (
+      action.type === "proxy" &&
+      finalKillSwitch &&
+      mihomoTarget &&
+      ["DIRECT", "PASS", "COMPATIBLE"].includes(mihomoTarget.trim().toUpperCase())
+    ) {
+      onError(t("rules.errKillSwitchDirectTarget"));
+      return;
+    }
 
     const rule: AppRule = {
       id: ruleId,
@@ -317,8 +330,7 @@ export function RulesPage({
       match_mode: matchMode,
       pattern: pattern.trim(),
       include_children: includeChildren,
-      kill_switch:
-        actionType === "direct" ? false : actionType === "block" ? true : killSwitch,
+      kill_switch: finalKillSwitch,
       action,
       mihomo_target: mihomoTarget,
     };
@@ -600,10 +612,13 @@ export function RulesPage({
                 "DIRECT",
                 "REJECT",
               ]);
-              const savedTarget = ruleMihomoTarget.trim();
+              const hasSavedTarget = ruleMihomoTarget.trim().length > 0;
+              const savedTarget = hasSavedTarget ? ruleMihomoTarget : "";
               const customSavedId = parseCustomProxyMihomoName(savedTarget);
               const hasMissingSaved =
-                savedTarget.length > 0 && !knownNames.has(savedTarget);
+                hasSavedTarget && !knownNames.has(savedTarget);
+              const allowDirectTargetOption =
+                !killSwitch || savedTarget.trim().toUpperCase() === "DIRECT";
 
               const targetOptions: SelectOption[] = [
                 { value: "", label: t("rules.mihomoTargetAuto") },
@@ -622,11 +637,15 @@ export function RulesPage({
                   group: t("rules.mihomoGroupOptGroup"),
                   label: "GLOBAL",
                 },
-                {
-                  value: "DIRECT",
-                  group: t("rules.mihomoGroupOptGroup"),
-                  label: "DIRECT",
-                },
+                ...(allowDirectTargetOption
+                  ? [
+                      {
+                        value: "DIRECT",
+                        group: t("rules.mihomoGroupOptGroup"),
+                        label: "DIRECT",
+                      },
+                    ]
+                  : []),
                 {
                   value: "REJECT",
                   group: t("rules.mihomoGroupOptGroup"),
@@ -913,6 +932,10 @@ export function RulesPage({
                               (r.mihomo_target &&
                                 status?.mihomo?.stale_rule_bindings?.includes(r.id)),
                           );
+                          const directBlockInfo =
+                            status?.mihomo?.direct_blocked_rules?.find(
+                              (item) => item.rule_id === r.id,
+                            );
                           return (
                             <div className="rule-proxy-cell-wrap">
                               <span
@@ -925,7 +948,16 @@ export function RulesPage({
                                 <span className="rule-proxy-sub" title={boundTarget}>
                                   {boundTarget}
                                 </span>
-                                {isStaleBinding && (
+                                {directBlockInfo && (
+                                  <Badge
+                                    tone="danger"
+                                    className="rule-stale-badge"
+                                    title={directBlockInfo.detail}
+                                  >
+                                    {t("rules.directBlockedBadge")}
+                                  </Badge>
+                                )}
+                                {isStaleBinding && !directBlockInfo && (
                                   <Badge
                                     tone="warn"
                                     className="rule-stale-badge"

@@ -33,6 +33,7 @@ interface MihomoProxiesPanelProps {
   serviceOffline: boolean;
   t: (key: TranslationKey, params?: Record<string, string | number>) => string;
   onRefreshSnapshot: () => Promise<void>;
+  onRefreshStatus: (force?: boolean) => Promise<void>;
   onEnableMihomo: (patch: Partial<MihomoConfig>) => Promise<void>;
   onSetMode: (mode: MihomoMode) => Promise<void>;
   onGoProfiles: () => void;
@@ -82,6 +83,7 @@ export function MihomoProxiesPanel({
   serviceOffline,
   t,
   onRefreshSnapshot,
+  onRefreshStatus,
   onEnableMihomo,
   onSetMode,
   onGoProfiles,
@@ -169,7 +171,7 @@ export function MihomoProxiesPanel({
     setSwitchingKey(`${groupName}::${nodeName}`);
     try {
       await api.selectMihomoProxy(groupName, nodeName);
-      await onRefreshSnapshot();
+      await Promise.all([onRefreshSnapshot(), onRefreshStatus(true)]);
     } catch (err) {
       onError(String(err));
     } finally {

@@ -270,10 +270,12 @@ impl WfpManager {
         config: &AppConfig,
         windivert_active: bool,
         health: &HashMap<Uuid, ProxyHealthStatus>,
+        direct_blocked_rule_ids: &HashSet<Uuid>,
     ) -> Result<WfpSyncReport> {
         let collection = collect_wfp_sync_targets_with_extra(
             config,
             Some(health),
+            Some(direct_blocked_rule_ids),
             self.extra_exempt_exe.as_deref(),
             &mut read_dir_entries_std,
         );
@@ -1294,14 +1296,28 @@ where
 }
 
 pub fn collect_kill_switch_targets(config: &AppConfig) -> WfpTargetsCollection {
-    collect_wfp_sync_targets_with_extra(config, None, None, &mut read_dir_entries_std)
+    collect_wfp_sync_targets_with_extra(config, None, None, None, &mut read_dir_entries_std)
 }
 
 pub fn collect_wfp_sync_targets(
     config: &AppConfig,
     health: &HashMap<Uuid, ProxyHealthStatus>,
 ) -> WfpTargetsCollection {
-    collect_wfp_sync_targets_with_extra(config, Some(health), None, &mut read_dir_entries_std)
+    collect_wfp_sync_targets_with_extra(config, Some(health), None, None, &mut read_dir_entries_std)
+}
+
+pub fn collect_wfp_sync_targets_with_blocks(
+    config: &AppConfig,
+    health: &HashMap<Uuid, ProxyHealthStatus>,
+    direct_blocked_rule_ids: &HashSet<Uuid>,
+) -> WfpTargetsCollection {
+    collect_wfp_sync_targets_with_extra(
+        config,
+        Some(health),
+        Some(direct_blocked_rule_ids),
+        None,
+        &mut read_dir_entries_std,
+    )
 }
 
 #[cfg(test)]
@@ -1312,7 +1328,7 @@ fn collect_kill_switch_targets_with<FRead>(
 where
     FRead: FnMut(&Path) -> std::io::Result<Vec<std::io::Result<ScannedDirEntry>>>,
 {
-    collect_wfp_sync_targets_with_extra(config, None, None, read_dir_fn)
+    collect_wfp_sync_targets_with_extra(config, None, None, None, read_dir_fn)
 }
 
 #[cfg(test)]
@@ -1324,12 +1340,13 @@ fn collect_wfp_sync_targets_with<FRead>(
 where
     FRead: FnMut(&Path) -> std::io::Result<Vec<std::io::Result<ScannedDirEntry>>>,
 {
-    collect_wfp_sync_targets_with_extra(config, health, None, read_dir_fn)
+    collect_wfp_sync_targets_with_extra(config, health, None, None, read_dir_fn)
 }
 
 fn collect_wfp_sync_targets_with_extra<FRead>(
     config: &AppConfig,
     health: Option<&HashMap<Uuid, ProxyHealthStatus>>,
+    direct_blocked_rule_ids: Option<&HashSet<Uuid>>,
     extra_protected_exe: Option<&Path>,
     read_dir_fn: &mut FRead,
 ) -> WfpTargetsCollection
@@ -1368,7 +1385,10 @@ where
             read_dir_fn,
         );
 
+        let rule_direct_blocked =
+            direct_blocked_rule_ids.is_some_and(|ids| ids.contains(&rule.id));
         let permit_healthy_proxy = rule.kill_switch
+            && !rule_direct_blocked
             && matches!(
                 rule.action,
                 RuleAction::Proxy { proxy_id }
@@ -1405,8 +1425,14 @@ pub fn config_has_persistent_wfp_targets_with_extra(
     config: &AppConfig,
     extra_protected_exe: Option<&Path>,
 ) -> bool {
-    collect_wfp_sync_targets_with_extra(config, None, extra_protected_exe, &mut read_dir_entries_std)
-        .has_targets_or_failures()
+    collect_wfp_sync_targets_with_extra(
+        config,
+        None,
+        None,
+        extra_protected_exe,
+        &mut read_dir_entries_std,
+    )
+    .has_targets_or_failures()
 }
 
 fn collect_rule_executables_detailed<FRead>(
@@ -2706,6 +2732,86 @@ mod tests {
         let populated = snapshot_package_family_executables_in_dirs(std::slice::from_ref(&dir), None);
         assert_ne!(populated, initial);
         assert_eq!(populated, vec![normalize_win_path(&exe)]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_wfp_sync_targets_with_blocks_revokes_blocked_ks_dynamic_permits() {
+        use antlane_common::BUILTIN_MIHOMO_PROXY_ID;
+
+        let dir = std::env::temp_dir().join(format!("antlane-wfp-direct-block-{}", Uuid::new_v4()));
+        let blocked_dir = dir.join("blocked");
+        let allowed_dir = dir.join("allowed");
+        std::fs::create_dir_all(&blocked_dir).unwrap();
+        std::fs::create_dir_all(&allowed_dir).unwrap();
+        let blocked_exe = blocked_dir.join("ks_blocked.exe");
+        let allowed_exe = allowed_dir.join("ks_allowed.exe");
+        std::fs::write(&blocked_exe, b"MZ").unwrap();
+        std::fs::write(&allowed_exe, b"MZ").unwrap();
+
+        let blocked_rule_id = Uuid::new_v4();
+        let allowed_rule_id = Uuid::new_v4();
+        let mut health = HashMap::new();
+        health.insert(
+            BUILTIN_MIHOMO_PROXY_ID,
+            ProxyHealthStatus {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                healthy: true,
+                latency_ms: Some(12),
+                last_checked_ms: 100,
+                last_error: None,
+            },
+        );
+
+        let mut cfg = AppConfig::default();
+        cfg.rules.push(AppRule {
+            id: blocked_rule_id,
+            name: "BlockedKS".into(),
+            enabled: true,
+            match_mode: MatchMode::ExecutablePath,
+            pattern: blocked_exe.to_string_lossy().into_owned(),
+            include_children: true,
+            kill_switch: true,
+            mihomo_target: None,
+            action: RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+        });
+        cfg.rules.push(AppRule {
+            id: allowed_rule_id,
+            name: "AllowedKS".into(),
+            enabled: true,
+            match_mode: MatchMode::ExecutablePath,
+            pattern: allowed_exe.to_string_lossy().into_owned(),
+            include_children: true,
+            kill_switch: true,
+            mihomo_target: None,
+            action: RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+        });
+
+        let blocked_ids = HashSet::from([blocked_rule_id]);
+        let collected = collect_wfp_sync_targets_with_blocks(&cfg, &health, &blocked_ids);
+        let norm_blocked = normalize_win_path(&blocked_exe);
+        let norm_allowed = normalize_win_path(&allowed_exe);
+        assert!(collected
+            .executables
+            .iter()
+            .any(|p| normalize_win_path(p) == norm_blocked));
+        assert!(collected
+            .executables
+            .iter()
+            .any(|p| normalize_win_path(p) == norm_allowed));
+        assert!(!collected
+            .healthy_permit_executables
+            .iter()
+            .any(|p| normalize_win_path(p) == norm_blocked));
+        assert!(collected
+            .healthy_permit_executables
+            .iter()
+            .any(|p| normalize_win_path(p) == norm_allowed));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

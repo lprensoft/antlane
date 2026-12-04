@@ -954,6 +954,57 @@ export default function App() {
             />
           )}
 
+          {(status?.mihomo?.direct_blocked_rules?.length ?? 0) > 0 && status && (
+            <Banner
+              tone="warn"
+              icon={<AlertIcon />}
+              title={t("banner.directBlockTitle")}
+              description={(() => {
+                const blocked = status.mihomo?.direct_blocked_rules ?? [];
+                const ruleNameById = new Map(
+                  status.config.rules.map((rule) => [rule.id, rule.name]),
+                );
+                const names = blocked
+                  .map((item) => ruleNameById.get(item.rule_id) ?? item.rule_id)
+                  .join("、");
+                const detail = blocked[0]?.detail ?? "";
+                return status.mihomo?.config.mode === "direct"
+                  ? t("banner.directBlockDescDirectMode", { rules: names })
+                  : t("banner.directBlockDescSelection", {
+                      rules: names,
+                      detail,
+                    });
+              })()}
+              actions={
+                status.mihomo?.config.mode === "direct" ? (
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    onClick={() => void handleSetMihomoMode("rule")}
+                  >
+                    {t("banner.directBlockSwitchToRule")}
+                  </Button>
+                ) : (
+                  <>
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      onClick={() => {
+                        setProxySubTab("mihomo");
+                        setPage("proxies");
+                      }}
+                    >
+                      {t("banner.directBlockOpenProxies")}
+                    </Button>
+                    <Button size="sm" onClick={() => setPage("rules")}>
+                      {t("banner.directBlockOpenRules")}
+                    </Button>
+                  </>
+                )
+              }
+            />
+          )}
+
           {lastUpdateError && (
             <Banner
               tone="danger"
