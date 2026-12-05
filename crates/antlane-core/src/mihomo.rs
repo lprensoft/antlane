@@ -12307,9 +12307,17 @@ rules:
             while let Ok((mut s, _)) = tcp_echo.accept().await {
                 tokio::spawn(async move {
                     let mut buf = [0u8; 64];
-                    if let Ok(n) = s.read(&mut buf).await {
-                        let _ = s.write_all(&buf[..n]).await;
+                    loop {
+                        match s.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if s.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
                     }
+                    let _ = s.shutdown().await;
                 });
             }
         });
@@ -12465,30 +12473,131 @@ rules:
             ..direct_proxy.clone()
         };
 
-        // 1. Per-target listener must allow TCP via IN-NAME -> DIRECT
-        let mut tcp_stream = crate::proxy_client::connect_via_proxy(
-            &direct_proxy,
-            &crate::proxy_client::TargetAddr::Ip(
-                std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-                tcp_echo_port,
-            ),
-            Duration::from_secs(3),
-        )
-        .await
-        .expect("TCP via per-target IN-NAME listener should succeed");
-        tcp_stream.write_all(b"ping-tcp-in-name").await.unwrap();
-        let mut tcp_buf = [0u8; 32];
-        let tn = tcp_stream.read(&mut tcp_buf).await.unwrap();
-        assert_eq!(&tcp_buf[..tn], b"ping-tcp-in-name");
+        async fn fail_with_mihomo_logs(
+            child: &mut tokio::process::Child,
+            dir: &Path,
+            logs: &Mutex<VecDeque<String>>,
+            msg: String,
+        ) -> ! {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            let log_text = logs
+                .lock()
+                .unwrap()
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" | ");
+            let _ = fs::remove_dir_all(dir);
+            panic!("{msg} logs={log_text}");
+        }
+
+        // 1. Per-target listener must allow TCP via IN-NAME -> DIRECT.
+        // Mihomo's external controller `/version` can answer before `ApplyConfig` finishes
+        // transitioning the tunnel to Running, so retry transient startup aborts/resets up to 6s.
+        let tcp_target = crate::proxy_client::TargetAddr::Ip(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            tcp_echo_port,
+        );
+        let tcp_deadline = Instant::now() + Duration::from_secs(6);
+        let mut attempts: u32 = 0;
+        let mut tcp_ok = false;
+        let mut last_err: Option<String> = None;
+        let mut child_status: Option<std::process::ExitStatus> = None;
+        loop {
+            if let Ok(Some(status)) = child.try_wait() {
+                child_status = Some(status);
+                break;
+            }
+            attempts += 1;
+            match crate::proxy_client::connect_via_proxy(
+                &direct_proxy,
+                &tcp_target,
+                Duration::from_secs(3),
+            )
+            .await
+            {
+                Ok(mut tcp_stream) => {
+                    if let Err(e) = tcp_stream.write_all(b"ping-tcp-in-name").await {
+                        last_err = Some(format!("write_all failed: {e}"));
+                    } else {
+                        let mut tcp_buf = [0u8; 16];
+                        match tokio::time::timeout(
+                            Duration::from_secs(2),
+                            tcp_stream.read_exact(&mut tcp_buf),
+                        )
+                        .await
+                        {
+                            Ok(Ok(_)) if &tcp_buf == b"ping-tcp-in-name" => {
+                                let _ = tcp_stream.shutdown().await;
+                                tcp_ok = true;
+                                break;
+                            }
+                            Ok(Ok(_)) => {
+                                last_err = Some(format!(
+                                    "unexpected echo payload: {:?}",
+                                    String::from_utf8_lossy(&tcp_buf)
+                                ));
+                            }
+                            Ok(Err(e)) => {
+                                last_err = Some(format!("read_exact failed: {e}"));
+                            }
+                            Err(_) => {
+                                last_err = Some("read_exact timed out".to_string());
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    last_err = Some(format!("connect_via_proxy failed: {e:#}"));
+                }
+            }
+            if let Ok(Some(status)) = child.try_wait() {
+                child_status = Some(status);
+                break;
+            }
+            if Instant::now() >= tcp_deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
+        if !tcp_ok {
+            let final_status = if child_status.is_some() {
+                child_status
+            } else {
+                let _ = child.kill().await;
+                child.wait().await.ok()
+            };
+            fail_with_mihomo_logs(
+                &mut child,
+                &dir,
+                &logs,
+                format!(
+                    "TCP via per-target IN-NAME listener failed after {attempts} attempts: last_err={last_err:?} child_status={final_status:?}"
+                ),
+            )
+            .await;
+        }
 
         // 2. Per-target listener must allow UDP ASSOCIATE via IN-NAME -> DIRECT
-        let udp_relay = crate::proxy_client::Socks5UdpRelay::establish(
+        let udp_relay = match crate::proxy_client::Socks5UdpRelay::establish(
             &direct_proxy,
             Duration::from_secs(3),
         )
         .await
-        .expect("UDP relay on per-target listener should establish");
-        udp_relay
+        {
+            Ok(relay) => relay,
+            Err(e) => {
+                fail_with_mihomo_logs(
+                    &mut child,
+                    &dir,
+                    &logs,
+                    format!("UDP relay on per-target listener failed to establish: {e:#}"),
+                )
+                .await;
+            }
+        };
+        if let Err(e) = udp_relay
             .send_to(
                 &crate::proxy_client::TargetAddr::Ip(
                     std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
@@ -12497,12 +12606,42 @@ rules:
                 b"ping-udp-in-name",
             )
             .await
-            .unwrap();
+        {
+            fail_with_mihomo_logs(
+                &mut child,
+                &dir,
+                &logs,
+                format!("UDP send_to via IN-NAME DIRECT failed: {e:#}"),
+            )
+            .await;
+        }
         let mut udp_buf = [0u8; 128];
-        let (_, un) = tokio::time::timeout(Duration::from_secs(3), udp_relay.recv_from(&mut udp_buf))
-            .await
-            .expect("UDP echo via IN-NAME DIRECT should not time out")
-            .unwrap();
+        let un = match tokio::time::timeout(
+            Duration::from_secs(3),
+            udp_relay.recv_from(&mut udp_buf),
+        )
+        .await
+        {
+            Ok(Ok((_, n))) => n,
+            Ok(Err(e)) => {
+                fail_with_mihomo_logs(
+                    &mut child,
+                    &dir,
+                    &logs,
+                    format!("UDP recv_from via IN-NAME DIRECT failed: {e:#}"),
+                )
+                .await;
+            }
+            Err(_) => {
+                fail_with_mihomo_logs(
+                    &mut child,
+                    &dir,
+                    &logs,
+                    "UDP echo via IN-NAME DIRECT timed out".to_string(),
+                )
+                .await;
+            }
+        };
         assert_eq!(&udp_buf[..un], b"ping-udp-in-name");
 
         // 3. Default listener uses MATCH,REJECT and must block UDP datagrams
