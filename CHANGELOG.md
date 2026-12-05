@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 > **Format Convention / 格式约定**：严格遵循 Keep a Changelog 1.1.0 规范与项目约定（见 `AGENTS.md`）。每个版本章节（`## [version] - YYYY-MM-DD`）均采用「中文在上（`### 中文说明`）、英文在下（`### English`）」的独立分栏排版，避免行内中英混编；版本内仅按顺序使用标准分类 `新增 / 变更 / 弃用 / 移除 / 修复 / 安全`（对应 `Added / Changed / Deprecated / Removed / Fixed / Security`），且禁止使用 `## [` 级标题，以便 GitHub Release 工作流自动提取完整双语发布说明。
 
+## [0.5.0] - 2026-12-05
+
+### 中文说明
+
+#### 新增
+
+- **代理流量统计与监控页面**：新增后台代理流量采集器与侧边栏「流量统计」监控页，仅统计经代理出站的 TCP 与 UDP 流量（含混合端口外部代理接入与系统应用更新通道，自动排除直连、虚拟出站与被拦截连接）；支持本地按小时持久化留存最近 65 天记录（设 32 MiB 存储上限并排除出配置备份），提供「今天 / 昨天 / 最近 24 小时 / 本月 / 上月 / 最近 30 天」6 个时间维度、交互式上传/下载堆叠柱状图、按「规则 / 代理 / 应用」分类的可排序明细表，以及带二次确认的一键清除功能。
+- **MSIX / Microsoft Store 应用图标解析**：新增基于 Windows Shell 接口与 `AppxManifest.xml` 回退机制的 MSIX 应用包图标提取与缓存能力，在「应用规则」（含进程选择器）、「连接日志」与「流量统计」页面中为 `PackageFamily` 规则及商店应用完整展示真实应用图标。
+- **离线国旗图标字体内置**：内置离线彩色国旗 Emoji 字体（Twemoji Country Flags）并限定字符子集按需加载，解决 Windows WebView2 下节点与策略组名称中的国家/地区国旗仅显示双字母缩写的问题。
+
+#### 变更
+
+- **仪表盘状态项直达设置并高亮定位**：点击仪表盘中的内置代理内核、IPv6 防泄漏及透明 DNS 代理状态项时，自动跳转至「设置」页面对应配置行、平滑滚动定位并短暂高亮提示。
+- **界面控件视觉与三语交互文案统一**：统一搜索框、分段控件与交互按钮高度、仪表盘卡片间距、状态徽章圆角及侧边栏计数排版；全面统一简体中文、繁體中文与英文三语的术语、措辞、标点及测试版更新与代理总流量等标签文案。
+
+---
+
+### English
+
+#### Added
+
+- **Proxied Traffic Statistics & Monitoring Page**: Added a background proxied-traffic collector and a **Traffic Stats** monitoring view that tracks outbound proxied TCP and UDP traffic (including mixed-port external proxy clients and the system app update channel, while excluding direct, virtual, and blocked outbounds); persists up to 65 days of hourly aggregates locally within a 32 MiB budget (excluded from configuration backups) and provides 6 time ranges (**Today**, **Yesterday**, **Last 24 Hours**, **This Month**, **Last Month**, **Last 30 Days**), an interactive stacked upload/download bar chart, sortable **Rules / Proxies / Apps** breakdown tables, and one-click reset with confirmation.
+- **MSIX / Microsoft Store App Icon Resolution**: Added native MSIX package icon extraction and caching via Windows Shell APIs with an `AppxManifest.xml` fallback, rendering authentic app icons for `PackageFamily` rules and Store apps across **App Rules** (including the process picker), **Connection Logs**, and **Traffic Stats**.
+- **Bundled Offline Country Flag Font**: Bundled an offline Twemoji country flag color font scoped to regional indicator codepoints so node and group names display crisp flag icons in Windows WebView2 instead of two-letter country codes.
+
+#### Changed
+
+- **Dashboard-to-Settings Deep Linking & Row Highlighting**: Clicking the Built-in Proxy Core, IPv6 Leak Guard, or Transparent DNS Proxy status rows on the **Dashboard** now navigates directly to the matching row in **Settings**, scrolling it into view with a brief highlight.
+- **UI Control Polish & Trilingual Terminology Unification**: Standardized search input, segmented control, and button heights, dashboard card spacing, status badge radii, and sidebar counter typography, while unifying terminology, phrasing, punctuation, pre-release update channel titles, and proxied traffic summary labels across Simplified Chinese, Traditional Chinese, and English.
+
 ## [0.4.0] - 2026-12-05
 
 ### 中文说明
