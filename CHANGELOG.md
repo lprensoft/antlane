@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 > **Format Convention / 格式约定**：严格遵循 Keep a Changelog 1.1.0 规范与项目约定（见 `AGENTS.md`）。每个版本章节（`## [version] - YYYY-MM-DD`）均采用「中文在上（`### 中文说明`）、英文在下（`### English`）」的独立分栏排版，避免行内中英混编；版本内仅按顺序使用标准分类 `新增 / 变更 / 弃用 / 移除 / 修复 / 安全`（对应 `Added / Changed / Deprecated / Removed / Fixed / Security`），且禁止使用 `## [` 级标题，以便 GitHub Release 工作流自动提取完整双语发布说明。
 
+## [0.6.0] - 2026-12-06
+
+### 中文说明
+
+#### 新增
+
+- **自定义 HTTP / SOCKS5 代理 TLS 传输支持**：为自定义独立代理新增基于系统证书库严格校验的 TLS（最低 TLS 1.2）传输加密开关，并为 HTTP 代理提供自定义 SNI 配置；在「代理节点」页面展示 TLS 徽标与非回环地址明文认证风险提示，且完整贯通内置内核转发、应用内更新通道与配置备份/还原。
+- **仪表盘代理出口 IP 与归属地卡片**：在仪表盘右侧新增「代理出口」卡片，经主出站通道自动及手动探测公网出口 IPv4/IPv6 地址、国家/地区国旗与归属地及 ASN/运营商信息（内置 `api.ip.sb`、`ipwho.is` 与 Cloudflare 三源自动回退和短期缓存）；支持点击复制完整地址、持久化打码隐藏开关，以及自定义代理名称与直连模式警示徽标。
+- **非管理员只读状态模式与一键提权接管**：以普通用户身份打开桌面端时自动进入「只读状态模式」，安全展示服务、引擎、驱动、WFP 持久锁、内置内核及混合端口状态，并在界面与系统托盘提供一键 UAC 管理员提权接管入口；「设置」页同步支持已禁用系统服务状态识别与重新安装/临时提权引导。
+
+#### 安全
+
+- **管理控制管道权限隔离与最小只读状态通道**：将 `AntlaneControl` 管理控制命名管道 ACL 严格限定为 `SYSTEM` 与本地管理员组，并拆分仅暴露最小运行状态的 `AntlaneStatus` 只读管道（拒绝远端管道连接并施加并发与载荷上限），阻断普通权限进程越权修改配置或操控服务；同时限制只读模式下的脱敏明文备份导出仅允许管理员执行。
+- **服务安装目录安全校验、不安全旧服务禁用与安装器加固**：在注册、更新与启动 `AntlaneService` 前严格校验可执行路径所在磁盘类型、重解析点、`subst` 映射、NTFS 所有者与 DACL，自动禁用位于非受保护目录的旧版系统服务以防二进制劫持；同步加固 NSIS 安装程序的自定义目录权限与路径检查。
+- **自定义代理与备份还原防 TLS 降级保护**：在配置保存、备份导入/导出与内置内核配置生成链路中强制保持 TLS 证书校验（`skip-cert-verify: false`）与传输安全属性，防止配置合并或更新时被意外降级为明文传输。
+
+---
+
+### English
+
+#### Added
+
+- **TLS Transport Support for Custom HTTP & SOCKS5 Proxies**: Added a TLS transport encryption toggle (enforcing TLS 1.2+ with strict OS certificate verification) for custom standalone proxies plus optional custom SNI for HTTP proxies; surfaces TLS badges and non-loopback plaintext credential warnings on the **Proxies** page, with full integration across built-in core forwarding, the in-app updater, and configuration backup/restore.
+- **Dashboard Proxy Exit IP & Geolocation Card**: Added a **Proxy Exit** card to the right column of the **Dashboard** that automatically and manually probes the primary outbound's public IPv4/IPv6 address, country/region flag and location, and ASN/ISP details (with 3-provider fallback across `api.ip.sb`, `ipwho.is`, and Cloudflare plus short-lived caching); supports click-to-copy, persistent IP masking, and non-redundant badges for custom proxy names and Direct mode warnings.
+- **Read-Only Status Mode & One-Click Elevated Takeover**: Launching the desktop UI without administrator privileges now enters **Read-Only Status Mode**, safely displaying service, engine, driver, persistent WFP lock, built-in core, and mixed-port status with one-click UAC elevation from both the window and system tray; **Settings** now recognizes disabled Windows services and guides users to reinstall or start a temporary elevated daemon.
+
+#### Security
+
+- **Admin-Only Control Pipe Isolation & Minimal Read-Only Status Pipe**: Restricted the `AntlaneControl` named pipe ACL strictly to `SYSTEM` and local Administrators while introducing a separate minimal `AntlaneStatus` read-only pipe (rejecting remote named-pipe clients with concurrency and payload bounds) to prevent non-elevated processes from modifying configuration or controlling the service; also restricted sanitized plaintext backup export in read-only mode to elevated sessions.
+- **Service Install-Path ACL Validation, Legacy Unsafe Service Disabling & Installer Hardening**: Enforced strict fixed-drive, reparse-point, `subst`, NTFS owner, and DACL checks before registering, updating, or starting `AntlaneService`, automatically disabling legacy services installed in unprotected directories to prevent binary hijacking, alongside hardened custom directory ACL and path checks in the NSIS installer.
+- **TLS Downgrade Protection Across Proxy Configuration & Backup Restore**: Preserved strict TLS verification (`skip-cert-verify: false`) and transport security attributes when saving proxies, restoring backups, and generating built-in core configurations so updates or merges cannot silently downgrade encrypted proxies to plaintext.
+
 ## [0.5.0] - 2026-12-05
 
 ### 中文说明

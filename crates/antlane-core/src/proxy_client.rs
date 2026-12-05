@@ -1117,8 +1117,9 @@ async fn https_get_over_proxy(
         .with_context(|| format!("TLS handshake to {host} timed out"))?
         .with_context(|| format!("TLS handshake to {host} failed"))?;
 
+    let user_agent = concat!("Antlane/", env!("CARGO_PKG_VERSION"));
     let req = format!(
-        "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Antlane/0.5.0\r\nAccept: application/json, text/plain\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
+        "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: {user_agent}\r\nAccept: application/json, text/plain\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
     );
     timeout_at(deadline, tls_stream.write_all(req.as_bytes()))
         .await

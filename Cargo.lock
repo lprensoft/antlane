@@ -43,7 +43,7 @@ dependencies = [
 
 [[package]]
 name = "antlane"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "antlane-common",
  "anyhow",
@@ -70,7 +70,7 @@ dependencies = [
 
 [[package]]
 name = "antlane-common"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -79,7 +79,7 @@ dependencies = [
 
 [[package]]
 name = "antlane-core"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "antlane-common",
  "anyhow",
@@ -103,7 +103,7 @@ dependencies = [
 
 [[package]]
 name = "antlane-service"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "antlane-common",
  "antlane-core",
