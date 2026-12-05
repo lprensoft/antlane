@@ -1299,7 +1299,13 @@ export default function App() {
                     <span className="dash-kv-key">{t("readOnly.coreLabel")}</span>
                     <Badge tone={minimalStatus.mihomo_running ? "accent" : "neutral"}>
                       {minimalStatus.mihomo_enabled
-                        ? `${minimalStatus.mihomo_running ? t("readOnly.stateRunning") : t("readOnly.statePaused")} (${minimalStatus.mihomo_mode.toUpperCase()})`
+                        ? `${minimalStatus.mihomo_running ? t("readOnly.stateRunning") : t("readOnly.statePaused")} (${
+                            minimalStatus.mihomo_mode === "rule"
+                              ? t("mihomo.modeRuleShort")
+                              : minimalStatus.mihomo_mode === "global"
+                                ? t("mihomo.modeGlobalShort")
+                                : t("mihomo.modeDirectShort")
+                          })`
                         : t("readOnly.stateDisabled")}
                     </Badge>
                   </div>
