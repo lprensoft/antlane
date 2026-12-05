@@ -15,7 +15,9 @@ use ipc_server::{
 };
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::Duration;
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
@@ -26,6 +28,11 @@ use windows_service::service::{
 use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 use windows_service::{define_windows_service, service_dispatcher};
+use windows_sys::Win32::System::Services::{
+    ChangeServiceConfigW, CloseServiceHandle, OpenSCManagerW, OpenServiceW, SC_MANAGER_CONNECT,
+    SERVICE_CHANGE_CONFIG, SERVICE_DISABLED, SERVICE_NO_CHANGE,
+};
+use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, DETACHED_PROCESS};
 
 const SERVICE_NAME: &str = "AntlaneService";
 const SERVICE_DISPLAY_NAME: &str = "Antlane Per-App Proxy & Kill Switch Service";
@@ -60,20 +67,34 @@ fn main() -> Result<()> {
         }
         "install-service" => {
             init_logging();
-            if let Err(e) = install_windows_service() {
-                if e.downcast_ref::<service_security::UnsafeServicePathError>()
-                    .is_some()
-                {
-                    error!("{e}");
-                    eprintln!("{e}");
-                    std::process::exit(service_security::EXIT_CODE_UNSAFE_INSTALL_DIR);
-                }
-                return Err(e);
+            let target_exe = parse_install_service_target_exe(&args[2..])?;
+            if let Err(e) = install_windows_service_for_path(target_exe.as_deref()) {
+                exit_if_unsafe_service_path_error(e)?;
+            }
+        }
+        "verify-install-dir" => {
+            init_logging();
+            let (target_dir, opts) = parse_verify_install_dir_args(&args[2..])?;
+            if let Err(e) = service_security::validate_service_install_dir_security(&target_dir, opts)
+            {
+                let wrapped = handle_unsafe_service_path_error(e);
+                exit_if_unsafe_service_path_error(wrapped)?;
             }
         }
         "start-service" => {
             init_logging();
-            start_windows_service()?;
+            start_windows_service_or_daemon_if_disabled()?;
+        }
+        "disable-unsafe-service" => {
+            if !args[2..].is_empty() {
+                bail!("Usage: antlane-service disable-unsafe-service");
+            }
+            init_logging();
+            if let Err(e) = disable_existing_service_if_unsafe() {
+                error!("{e}");
+                eprintln!("{e}");
+                std::process::exit(service_security::EXIT_CODE_UNSAFE_DIR_DISABLE_FAILED);
+            }
         }
         "uninstall-service" => {
             init_logging();
@@ -118,7 +139,7 @@ fn main() -> Result<()> {
         }
         other => {
             eprintln!(
-                "Unknown subcommand '{other}'. Usage: antlane-service.exe [daemon|service|install-service|start-service|uninstall-service|unlock-all|wfp-status|status|stop|apply-update|set-mihomo-binary|export-backup]"
+                "Unknown subcommand '{other}'. Usage: antlane-service.exe [daemon|service|verify-install-dir|disable-unsafe-service|install-service|start-service|uninstall-service|unlock-all|wfp-status|status|stop|apply-update|set-mihomo-binary|export-backup]"
             );
             std::process::exit(2);
         }
@@ -700,10 +721,228 @@ fn merge_service_dependencies(existing: &[ServiceDependency]) -> Vec<ServiceDepe
     merged
 }
 
-fn install_windows_service() -> Result<()> {
-    let exe_path = std::env::current_exe()?;
+fn parse_install_service_target_exe(args: &[String]) -> Result<Option<PathBuf>> {
+    match args {
+        [] => Ok(None),
+        [flag, path] if flag == "--target-exe" => {
+            let trimmed = path.trim();
+            if trimmed.is_empty() {
+                bail!("--target-exe requires a non-empty executable path");
+            }
+            Ok(Some(PathBuf::from(trimmed)))
+        }
+        _ => bail!("Usage: antlane-service install-service [--target-exe <path>]"),
+    }
+}
+
+fn parse_verify_install_dir_args(
+    args: &[String],
+) -> Result<(PathBuf, service_security::InstallDirValidationOptions)> {
+    let mut target_dir: Option<PathBuf> = None;
+    let mut opts = service_security::InstallDirValidationOptions::default();
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--target-dir" => {
+                if target_dir.is_some() {
+                    bail!("Duplicate --target-dir flag");
+                }
+                let path = args
+                    .get(i + 1)
+                    .ok_or_else(|| anyhow!("--target-dir requires a directory path"))?;
+                let trimmed = path.trim();
+                if trimmed.is_empty() {
+                    bail!("--target-dir requires a non-empty directory path");
+                }
+                target_dir = Some(PathBuf::from(trimmed));
+                i += 2;
+            }
+            "--require-exists" => {
+                if opts.require_exists {
+                    bail!("Duplicate --require-exists flag");
+                }
+                opts.require_exists = true;
+                i += 1;
+            }
+            "--allow-unhardened-leaf" => {
+                if opts.allow_unhardened_leaf {
+                    bail!("Duplicate --allow-unhardened-leaf flag");
+                }
+                opts.allow_unhardened_leaf = true;
+                i += 1;
+            }
+            other => {
+                bail!(
+                    "Unknown flag '{other}'. Usage: antlane-service verify-install-dir --target-dir <dir> [--require-exists] [--allow-unhardened-leaf]"
+                );
+            }
+        }
+    }
+    let dir = target_dir.ok_or_else(|| {
+        anyhow!("Usage: antlane-service verify-install-dir --target-dir <dir> [--require-exists] [--allow-unhardened-leaf]")
+    })?;
+    Ok((dir, opts))
+}
+
+fn exit_if_unsafe_service_path_error(err: anyhow::Error) -> Result<()> {
+    if err
+        .downcast_ref::<service_security::UnsafeServicePathDisableFailedError>()
+        .is_some()
+    {
+        error!("{err}");
+        eprintln!("{err}");
+        std::process::exit(service_security::EXIT_CODE_UNSAFE_DIR_DISABLE_FAILED);
+    }
+    if err
+        .downcast_ref::<service_security::UnsafeServicePathError>()
+        .is_some()
+    {
+        error!("{err}");
+        eprintln!("{err}");
+        std::process::exit(service_security::EXIT_CODE_UNSAFE_INSTALL_DIR);
+    }
+    Err(err)
+}
+
+fn disable_service_start_type_only(service_name: &str) -> Result<()> {
+    unsafe {
+        let scm = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
+        if scm.is_null() {
+            return Err(anyhow!(
+                "OpenSCManagerW failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let name_w: Vec<u16> = service_name
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let svc = OpenServiceW(scm, name_w.as_ptr(), SERVICE_CHANGE_CONFIG);
+        if svc.is_null() {
+            let err = std::io::Error::last_os_error();
+            CloseServiceHandle(scm);
+            return Err(anyhow!("OpenServiceW('{service_name}') failed: {err}"));
+        }
+        // Only change dwStartType to SERVICE_DISABLED; pass null/SERVICE_NO_CHANGE for all
+        // other fields so the existing ImagePath (including CLI arguments) stays verbatim.
+        let ok = ChangeServiceConfigW(
+            svc,
+            SERVICE_NO_CHANGE,
+            SERVICE_DISABLED,
+            SERVICE_NO_CHANGE,
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+        );
+        let err = if ok == 0 {
+            Some(std::io::Error::last_os_error())
+        } else {
+            None
+        };
+        CloseServiceHandle(svc);
+        CloseServiceHandle(scm);
+        if let Some(e) = err {
+            return Err(anyhow!("ChangeServiceConfigW('{service_name}') failed: {e}"));
+        }
+        Ok(())
+    }
+}
+
+fn disable_existing_service_if_unsafe() -> Result<()> {
+    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
+    let service = match manager.open_service(
+        SERVICE_NAME,
+        ServiceAccess::QUERY_STATUS | ServiceAccess::QUERY_CONFIG | ServiceAccess::STOP,
+    ) {
+        Ok(svc) => svc,
+        Err(windows_service::Error::Winapi(e)) if e.raw_os_error() == Some(1060) => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+
+    let cfg = service.query_config()?;
+    let configured_exe = updater::parse_service_binary_exe(&cfg.executable_path);
+    if service_security::validate_service_binary_security(&configured_exe).is_ok() {
+        return Ok(());
+    }
+
+    warn!(
+        "Existing service '{}' points to unsafe path '{}'; disabling auto-start to prevent LocalSystem privilege escalation",
+        SERVICE_NAME,
+        configured_exe.display()
+    );
+
+    let mut still_running = false;
+    let st = service.query_status()?;
+    if matches!(
+        st.current_state,
+        ServiceState::Running | ServiceState::StartPending | ServiceState::StopPending
+    ) {
+        if st.current_state == ServiceState::Running {
+            let _ = service.stop();
+        }
+        let mut stopped = false;
+        for _ in 0..40 {
+            if let Ok(cur) = service.query_status() {
+                if cur.current_state == ServiceState::Stopped {
+                    stopped = true;
+                    break;
+                }
+                if cur.current_state == ServiceState::Running {
+                    let _ = service.stop();
+                }
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        if !stopped {
+            still_running = service
+                .query_status()
+                .map(|cur| cur.current_state != ServiceState::Stopped)
+                .unwrap_or(true);
+        }
+    }
+
+    if cfg.start_type != ServiceStartType::Disabled {
+        disable_service_start_type_only(SERVICE_NAME)?;
+    }
+
+    if still_running {
+        return Err(anyhow!(
+            "Existing unsafe service '{}' did not reach Stopped state within timeout",
+            SERVICE_NAME
+        ));
+    }
+
+    Ok(())
+}
+
+fn handle_unsafe_service_path_error(err: anyhow::Error) -> anyhow::Error {
+    if let Err(disable_err) = disable_existing_service_if_unsafe() {
+        warn!(
+            "Failed disabling unsafe existing service '{}': {disable_err}",
+            SERVICE_NAME
+        );
+        return service_security::UnsafeServicePathDisableFailedError(format!(
+            "{err}；此外，禁用指向不安全目录的旧版系统服务 '{}' 也失败：{disable_err}",
+            SERVICE_NAME
+        ))
+        .into();
+    }
+    err
+}
+
+fn install_windows_service_for_path(target_exe: Option<&Path>) -> Result<()> {
+    let exe_path = match target_exe {
+        Some(p) => p.to_path_buf(),
+        None => std::env::current_exe()?,
+    };
     let clean_exe_path = updater::strip_verbatim_prefix(&exe_path);
-    service_security::validate_service_binary_security(&clean_exe_path)?;
+    if let Err(err) = service_security::validate_service_binary_security(&clean_exe_path) {
+        return Err(handle_unsafe_service_path_error(err));
+    }
     let manager = ServiceManager::local_computer(
         None::<&str>,
         ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE,
@@ -841,6 +1080,77 @@ fn install_windows_service() -> Result<()> {
     start_windows_service()?;
     println!("Service '{SERVICE_NAME}' installed and started.");
     Ok(())
+}
+
+fn is_service_disabled_error(err: &anyhow::Error) -> bool {
+    const ERROR_SERVICE_DISABLED: i32 = 1058;
+    matches!(
+        err.downcast_ref::<windows_service::Error>(),
+        Some(windows_service::Error::Winapi(io_err))
+            if io_err.raw_os_error() == Some(ERROR_SERVICE_DISABLED)
+    )
+}
+
+fn build_detached_daemon_command(exe: &Path) -> Command {
+    let mut cmd = Command::new(exe);
+    cmd.arg("daemon")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+    if let Some(dir) = exe.parent() {
+        cmd.current_dir(dir);
+    }
+    cmd
+}
+
+fn spawn_detached_daemon_process() -> Result<()> {
+    let exe = std::env::current_exe()?;
+    let mut child = build_detached_daemon_command(&exe).spawn()?;
+    std::thread::sleep(Duration::from_millis(150));
+    if let Some(status) = child.try_wait()? {
+        if !status.success() {
+            return Err(anyhow!(
+                "Fallback daemon process '{}' exited prematurely with status {}",
+                exe.display(),
+                status
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn start_windows_service_or_daemon_if_disabled() -> Result<()> {
+    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
+    match manager.open_service(SERVICE_NAME, ServiceAccess::QUERY_CONFIG) {
+        Ok(service) => {
+            if let Ok(cfg) = service.query_config() {
+                if cfg.start_type == ServiceStartType::Disabled {
+                    warn!(
+                        "Service '{}' is Disabled; spawning detached 'daemon' process instead of StartService",
+                        SERVICE_NAME
+                    );
+                    drop(service);
+                    drop(manager);
+                    return spawn_detached_daemon_process();
+                }
+            }
+        }
+        Err(_) => {}
+    }
+    drop(manager);
+
+    match start_windows_service() {
+        Ok(()) => Ok(()),
+        Err(e) if is_service_disabled_error(&e) => {
+            warn!(
+                "StartService for '{}' failed with ERROR_SERVICE_DISABLED (1058); spawning detached 'daemon' process",
+                SERVICE_NAME
+            );
+            spawn_detached_daemon_process()
+        }
+        Err(e) => Err(e),
+    }
 }
 
 fn start_windows_service() -> Result<()> {
@@ -1205,6 +1515,94 @@ mod tests {
                 ServiceDependency::Service(OsString::from("tcpip")),
                 ServiceDependency::Service(OsString::from("BFE")),
             ]
+        );
+    }
+
+    #[test]
+    fn parse_install_service_target_exe_validates_flags() {
+        assert_eq!(parse_install_service_target_exe(&[]).unwrap(), None);
+        assert_eq!(
+            parse_install_service_target_exe(&[
+                "--target-exe".to_string(),
+                r"C:\Program Files\Antlane\antlane-service.exe".to_string(),
+            ])
+            .unwrap(),
+            Some(PathBuf::from(r"C:\Program Files\Antlane\antlane-service.exe"))
+        );
+        assert!(parse_install_service_target_exe(&["--target-exe".to_string()]).is_err());
+        assert!(parse_install_service_target_exe(&[
+            "--target-exe".to_string(),
+            "   ".to_string(),
+        ])
+        .is_err());
+        assert!(parse_install_service_target_exe(&[
+            "--unknown".to_string(),
+            "C:\\a.exe".to_string(),
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn parse_verify_install_dir_args_validates_flags() {
+        let (dir, opts) = parse_verify_install_dir_args(&[
+            "--target-dir".to_string(),
+            r"D:\Antlane".to_string(),
+            "--allow-unhardened-leaf".to_string(),
+            "--require-exists".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(dir, PathBuf::from(r"D:\Antlane"));
+        assert!(opts.allow_unhardened_leaf);
+        assert!(opts.require_exists);
+
+        let (dir2, opts2) = parse_verify_install_dir_args(&[
+            "--target-dir".to_string(),
+            r"C:\Program Files\Antlane".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(dir2, PathBuf::from(r"C:\Program Files\Antlane"));
+        assert!(!opts2.allow_unhardened_leaf);
+        assert!(!opts2.require_exists);
+
+        assert!(parse_verify_install_dir_args(&[]).is_err());
+        assert!(parse_verify_install_dir_args(&["--target-dir".to_string()]).is_err());
+        assert!(parse_verify_install_dir_args(&[
+            "--target-dir".to_string(),
+            "   ".to_string(),
+        ])
+        .is_err());
+        assert!(parse_verify_install_dir_args(&[
+            "--target-dir".to_string(),
+            r"D:\Antlane".to_string(),
+            "--unknown".to_string(),
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn is_service_disabled_error_matches_win32_error_1058_only() {
+        let disabled_err: anyhow::Error =
+            windows_service::Error::Winapi(std::io::Error::from_raw_os_error(1058)).into();
+        assert!(is_service_disabled_error(&disabled_err));
+
+        let other_winapi_err: anyhow::Error =
+            windows_service::Error::Winapi(std::io::Error::from_raw_os_error(1060)).into();
+        assert!(!is_service_disabled_error(&other_winapi_err));
+
+        let generic_err = anyhow!("some other failure");
+        assert!(!is_service_disabled_error(&generic_err));
+    }
+
+    #[test]
+    fn build_detached_daemon_command_passes_daemon_arg_and_parent_dir() {
+        let exe = Path::new(r"C:\Program Files\Antlane\antlane-service.exe");
+        let cmd = build_detached_daemon_command(exe);
+        assert_eq!(cmd.get_program(), exe.as_os_str());
+        let args: Vec<_> = cmd.get_args().collect();
+        assert_eq!(args, vec![std::ffi::OsStr::new("daemon")]);
+        assert_eq!(
+            cmd.get_current_dir(),
+            Some(Path::new(r"C:\Program Files\Antlane"))
         );
     }
 }

@@ -32,7 +32,8 @@ use windows_sys::Win32::System::Pipes::{
     CreateNamedPipeW, GetNamedPipeClientProcessId, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_WAIT,
 };
 use windows_sys::Win32::System::Services::{
-    CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus, SC_MANAGER_CONNECT,
+    CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceConfigW, QueryServiceStatus,
+    QUERY_SERVICE_CONFIGW, SC_HANDLE, SC_MANAGER_CONNECT, SERVICE_DISABLED, SERVICE_QUERY_CONFIG,
     SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STOPPED,
     SERVICE_STOP_PENDING,
 };
@@ -176,6 +177,7 @@ pub enum WindowsServiceState {
     StartPending,
     StopPending,
     Stopped,
+    Disabled,
     Other,
 }
 
@@ -389,6 +391,19 @@ pub(crate) fn run_elevated_service_args_and_wait(
             }
         });
     }
+    if exit_code == 21 {
+        return Err(match locale {
+            AppLocale::ZhCn => {
+                "拒绝注册系统服务（所在目录存在本地提权风险），且自动禁用指向不安全目录的旧版 AntlaneService 失败。请立即以管理员身份运行命令行执行 'sc stop AntlaneService' 与 'sc delete AntlaneService' 清理旧服务。".to_string()
+            }
+            AppLocale::ZhTw => {
+                "拒絕註冊系統服務（所在資料夾存在本機提權風險），且自動停用指向不安全目錄的舊版 AntlaneService 失敗。請立即以系統管理員身分執行 'sc stop AntlaneService' 與 'sc delete AntlaneService' 清理舊服務。".to_string()
+            }
+            AppLocale::En => {
+                "Refused registering Windows Service (unsafe directory permissions) AND disabling the existing unsafe AntlaneService failed. Please run 'sc stop AntlaneService' and 'sc delete AntlaneService' as Administrator.".to_string()
+            }
+        });
+    }
     if exit_code != 0 {
         return Err(match locale {
             AppLocale::ZhCn => {
@@ -406,6 +421,27 @@ pub(crate) fn run_elevated_service_args_and_wait(
     Ok(())
 }
 
+unsafe fn query_service_is_disabled(svc: SC_HANDLE) -> bool {
+    let mut bytes_needed: u32 = 0;
+    QueryServiceConfigW(svc, std::ptr::null_mut(), 0, &mut bytes_needed);
+    if bytes_needed == 0 || bytes_needed > 64 * 1024 {
+        return false;
+    }
+    let words = (bytes_needed as usize).div_ceil(std::mem::size_of::<u64>());
+    let mut aligned_buf = vec![0u64; words];
+    let ok = QueryServiceConfigW(
+        svc,
+        aligned_buf.as_mut_ptr() as *mut QUERY_SERVICE_CONFIGW,
+        (words * std::mem::size_of::<u64>()) as u32,
+        &mut bytes_needed,
+    );
+    if ok == 0 {
+        return false;
+    }
+    let cfg = &*(aligned_buf.as_ptr() as *const QUERY_SERVICE_CONFIGW);
+    cfg.dwStartType == SERVICE_DISABLED
+}
+
 pub(crate) fn query_windows_service_state() -> WindowsServiceState {
     unsafe {
         let scm = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
@@ -416,17 +452,33 @@ pub(crate) fn query_windows_service_state() -> WindowsServiceState {
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
-        let svc = OpenServiceW(scm, service_name_w.as_ptr(), SERVICE_QUERY_STATUS);
+        let mut has_query_config = true;
+        let mut svc = OpenServiceW(
+            scm,
+            service_name_w.as_ptr(),
+            SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG,
+        );
+        if svc.is_null() {
+            has_query_config = false;
+            svc = OpenServiceW(scm, service_name_w.as_ptr(), SERVICE_QUERY_STATUS);
+        }
         if svc.is_null() {
             CloseServiceHandle(scm);
             return WindowsServiceState::NotInstalled;
         }
         let mut status: SERVICE_STATUS = std::mem::zeroed();
         let ok = QueryServiceStatus(svc, &mut status);
+        let is_disabled = ok != 0
+            && status.dwCurrentState == SERVICE_STOPPED
+            && has_query_config
+            && query_service_is_disabled(svc);
         CloseServiceHandle(svc);
         CloseServiceHandle(scm);
         if ok == 0 {
             return WindowsServiceState::NotInstalled;
+        }
+        if is_disabled {
+            return WindowsServiceState::Disabled;
         }
         match status.dwCurrentState {
             SERVICE_RUNNING => WindowsServiceState::Running,
@@ -569,6 +621,11 @@ pub async fn ensure_service_running(app: AppHandle) -> Result<(), String> {
     }
 
     // 3. Not running -> request UAC elevation to launch either installed service or daemon
+    if latest_svc_state == WindowsServiceState::Disabled {
+        crate::app_log::info(
+            "Detected AntlaneService is Disabled; launching temporary elevated daemon instead of StartService",
+        );
+    }
     let action = if matches!(
         latest_svc_state,
         WindowsServiceState::Stopped | WindowsServiceState::StopPending
@@ -1149,6 +1206,10 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&WindowsServiceState::Stopped).unwrap(),
             r#""stopped""#
+        );
+        assert_eq!(
+            serde_json::to_string(&WindowsServiceState::Disabled).unwrap(),
+            r#""disabled""#
         );
     }
 

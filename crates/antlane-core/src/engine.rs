@@ -1291,6 +1291,14 @@ impl AntlaneEngine {
     }
 
     pub async fn save_proxy(&self, proxy: ProxyServerConfig) -> Result<()> {
+        self.save_proxy_with_tls_policy(proxy, true).await
+    }
+
+    pub async fn save_proxy_with_tls_policy(
+        &self,
+        proxy: ProxyServerConfig,
+        allow_tls_mutation: bool,
+    ) -> Result<()> {
         self.ensure_config_writable()?;
         let mut proxy = normalize_and_validate_custom_proxy(proxy)?;
         let relay_port = self
@@ -1305,6 +1313,13 @@ impl AntlaneEngine {
         let _rule_guard = self.rule_mutation_lock.lock().await;
         let (prev_proxies, next_proxies, block_ipv6) = {
             let cfg = self.state.config.read().unwrap();
+            if !allow_tls_mutation
+                && cfg.proxies.iter().any(|p| p.id == proxy.id && p.tls)
+            {
+                return Err(anyhow!(
+                    "拒绝保存：该代理已启用 TLS，旧版客户端请求不包含 TLS 字段，为防止静默降级为明文已拒绝操作，请使用新版 Antlane 界面保存"
+                ));
+            }
             resolve_masked_password(&mut proxy, &cfg.proxies)?;
             validate_custom_proxy_fields(&proxy)?;
             let prev = cfg.proxies.clone();
@@ -1481,6 +1496,14 @@ impl AntlaneEngine {
     }
 
     pub async fn test_proxy(&self, proxy: &ProxyServerConfig) -> Result<ProxyHealthStatus> {
+        self.test_proxy_with_tls_policy(proxy, true).await
+    }
+
+    pub async fn test_proxy_with_tls_policy(
+        &self,
+        proxy: &ProxyServerConfig,
+        allow_tls_mutation: bool,
+    ) -> Result<ProxyHealthStatus> {
         let mut resolved = normalize_and_validate_custom_proxy(proxy.clone())?;
         let relay_port = self
             .interceptor
@@ -1492,6 +1515,13 @@ impl AntlaneEngine {
         self.validate_custom_proxy_loopback_conflict(&resolved.host, resolved.port, relay_port)?;
         {
             let cfg = self.state.config.read().unwrap();
+            if !allow_tls_mutation
+                && cfg.proxies.iter().any(|p| p.id == resolved.id && p.tls)
+            {
+                return Err(anyhow!(
+                    "拒绝测试：该代理已启用 TLS，旧版客户端请求不包含 TLS 字段，为防止通过明文发起测试已拒绝操作，请使用新版 Antlane 界面测试"
+                ));
+            }
             resolve_masked_password(&mut resolved, &cfg.proxies)?;
             validate_custom_proxy_fields(&resolved)?;
         }
@@ -4933,6 +4963,167 @@ mod tests {
         let saved_rules = engine.state.config.read().unwrap().rules.clone();
         assert_eq!(saved_rules.len(), 1);
         assert_eq!(saved_rules[0].mihomo_target.as_deref(), Some("DIRECT"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn legacy_proxy_ipc_cannot_downgrade_existing_tls_proxy() {
+        let dir = std::env::temp_dir().join(format!("antlane-engine-tls-policy-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+
+        let tls_id = Uuid::new_v4();
+        let plain_id = Uuid::new_v4();
+        let initial_tls = ProxyServerConfig {
+            id: tls_id,
+            name: "TLS Proxy".into(),
+            protocol: ProxyProtocol::Http,
+            host: "198.51.100.10".into(),
+            port: 8443,
+            username: Some("alice".into()),
+            password: None,
+            udp_enabled: false,
+            probe_target: None,
+            tls: true,
+            tls_server_name: Some("proxy.example.com".into()),
+        };
+        let initial_plain = ProxyServerConfig {
+            id: plain_id,
+            name: "Plain Proxy".into(),
+            protocol: ProxyProtocol::Http,
+            host: "198.51.100.11".into(),
+            port: 8080,
+            username: None,
+            password: None,
+            udp_enabled: false,
+            probe_target: None,
+            tls: false,
+            tls_server_name: None,
+        };
+
+        let mut cfg = AppConfig::default();
+        cfg.proxies = vec![initial_tls.clone(), initial_plain.clone()];
+        save_config(&cfg_path, &cfg).unwrap();
+
+        let process_tree = Arc::new(ProcessTreeTracker::new());
+        let events = Arc::new(RingEventSink::new(10));
+        let mihomo_pid = Arc::new(AtomicU32::new(0));
+        let mihomo = MihomoManager::new(&cfg_path, Arc::clone(&mihomo_pid));
+        let (policy_tx, _) = tokio::sync::watch::channel(0u64);
+        let state = Arc::new(SharedInterceptorState {
+            config: RwLock::new(cfg),
+            health: RwLock::new(HashMap::new()),
+            process_tree,
+            service_resolver: Arc::new(ServicePidResolver::new()),
+            nat_table: Arc::new(NatTable::new()),
+            socket_pids: dashmap::DashMap::new(),
+            tcp_bypass: dashmap::DashMap::new(),
+            udp_policies: dashmap::DashMap::new(),
+            udp_relays: dashmap::DashMap::new(),
+            policy_tx,
+            counters: InterceptorCounters::default(),
+            event_sink: events.clone(),
+            next_event_id: AtomicU64::new(0),
+            next_flow_id: AtomicU64::new(0),
+            self_pid: std::process::id(),
+            mihomo_pid,
+            mihomo_proxy: RwLock::new(None),
+            mihomo_target_ports: RwLock::new(HashMap::new()),
+            mihomo_ks_rules_port: RwLock::new(None),
+            mihomo_ks_target_ports: RwLock::new(HashMap::new()),
+            mihomo_direct_blocked_rules: RwLock::new(HashMap::new()),
+            mihomo_ks_strict_epoch: AtomicU64::new(0),
+            mihomo_system_updater_port: RwLock::new(None),
+            mihomo_system_updater_route: RwLock::new(None),
+            ipv6_log_last: dashmap::DashMap::new(),
+            dns_state: RwLock::new(RuntimeDnsState::default()),
+            dns_inflight: dashmap::DashMap::new(),
+            next_dns_tx_id: AtomicU16::new(1),
+            dns_log_last: dashmap::DashMap::new(),
+            dns_forward_tx: RwLock::new(None),
+            traffic_stats: TrafficStatsCollector::new_in_memory(),
+        });
+        let engine = AntlaneEngine {
+            config_path: cfg_path,
+            traffic_stats: Arc::clone(&state.traffic_stats),
+            state,
+            mihomo,
+            events,
+            windivert_loaded: false,
+            windivert_error: None,
+            config_error: RwLock::new(None),
+            interceptor: AsyncMutex::new(None),
+            wfp: AsyncMutex::new(None),
+            wfp_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            persistent_rules: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            wfp_error: RwLock::new(None),
+            wfp_filters: RwLock::new(Vec::new()),
+            github_bridges: AsyncMutex::new(HashMap::new()),
+            rule_mutation_lock: AsyncMutex::new(()),
+            started_at_ms: 0,
+            bg_tasks: Mutex::new(Vec::new()),
+        };
+
+        // Simulates old GUI deserializing SaveProxy with tls defaulted to false and re-entered password
+        let legacy_downgrade_edit = ProxyServerConfig {
+            name: "Renamed TLS Proxy".into(),
+            password: Some("retyped-secret".into()),
+            tls: false,
+            tls_server_name: None,
+            ..initial_tls.clone()
+        };
+        let save_err = engine
+            .save_proxy_with_tls_policy(legacy_downgrade_edit.clone(), false)
+            .await
+            .expect_err("legacy SaveProxy must be rejected on existing TLS proxy");
+        assert!(save_err.to_string().contains("TLS"));
+        let still_tls = engine
+            .state
+            .config
+            .read()
+            .unwrap()
+            .proxies
+            .iter()
+            .find(|p| p.id == tls_id)
+            .unwrap()
+            .clone();
+        assert!(still_tls.tls);
+        assert_eq!(still_tls.name, "TLS Proxy");
+
+        let test_err = engine
+            .test_proxy_with_tls_policy(&legacy_downgrade_edit, false)
+            .await
+            .expect_err("legacy TestProxy must be rejected on existing TLS proxy");
+        assert!(test_err.to_string().contains("TLS"));
+
+        // Legacy GUI can still edit an existing non-TLS proxy
+        let legacy_plain_edit = ProxyServerConfig {
+            name: "Plain Proxy Edited".into(),
+            ..initial_plain
+        };
+        engine
+            .save_proxy_with_tls_policy(legacy_plain_edit, false)
+            .await
+            .expect("legacy SaveProxy should work for existing plain proxy");
+
+        // V2 GUI can explicitly disable TLS on an existing TLS proxy
+        engine
+            .save_proxy_with_tls_policy(legacy_downgrade_edit, true)
+            .await
+            .expect("V2 SaveProxyV2 should allow explicit TLS disable");
+        let disabled_tls = engine
+            .state
+            .config
+            .read()
+            .unwrap()
+            .proxies
+            .iter()
+            .find(|p| p.id == tls_id)
+            .unwrap()
+            .clone();
+        assert!(!disabled_tls.tls);
+        assert_eq!(disabled_tls.name, "Renamed TLS Proxy");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

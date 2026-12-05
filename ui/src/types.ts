@@ -303,6 +303,7 @@ export type WindowsServiceState =
   | "start_pending"
   | "stop_pending"
   | "stopped"
+  | "disabled"
   | "other";
 
 export interface BackendStartupStatus {

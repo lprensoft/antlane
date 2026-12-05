@@ -90,6 +90,8 @@ LangString STR_FINISH_LAUNCH ${LANG_ENGLISH} "Launch Antlane now"
 LangString STR_ERR_X64_ONLY ${LANG_ENGLISH} "Antlane requires a native 64-bit x64 (AMD64) version of Windows. 32-bit and ARM64 Windows are not supported."
 LangString STR_INSTALL_SERVICE_WARN ${LANG_ENGLISH} "Antlane files were installed, but registering or starting AntlaneService failed (it may have been blocked by security software).$\r$\n$\r$\nYou can open Antlane and retry installing the Windows Service from Settings."
 LangString STR_INSTALL_SERVICE_UNSAFE_DIR ${LANG_ENGLISH} "Antlane files were installed, but AntlaneService (LocalSystem) was NOT registered because the installation folder or its parent directory is writable by standard users.$\r$\n$\r$\nTo enable the Windows Service safely, reinstall Antlane into a protected directory such as C:\Program Files\Antlane."
+LangString STR_INSTALL_ABORT_UNSAFE_DIR ${LANG_ENGLISH} "Installation was aborted BEFORE writing files because the selected folder or a parent directory is writable by standard users, contains a symlink/junction, or could not be secured.$\r$\n$\r$\nPlease choose a protected directory such as C:\Program Files\Antlane."
+LangString STR_INSTALL_SERVICE_DISABLE_FAILED ${LANG_ENGLISH} "The selected folder or an existing AntlaneService directory is unsafe, AND disabling the existing AntlaneService (LocalSystem) failed.$\r$\n$\r$\nPlease run 'sc stop AntlaneService' and 'sc delete AntlaneService' in an Administrator terminal, then reinstall Antlane into C:\Program Files\Antlane."
 LangString STR_ERR_DRIVE_ROOT_INSTDIR ${LANG_ENGLISH} "Installing Antlane directly into a drive root (such as C:\ or D:\) is not supported. Please choose a dedicated folder such as C:\Program Files\Antlane."
 LangString STR_ERR_REPARSE_INSTDIR ${LANG_ENGLISH} "The selected installation folder is a symbolic link or junction point, which is not allowed for security reasons. Please choose a real local directory."
 LangString STR_INSTALL_FILES_FAILED ${LANG_ENGLISH} "Failed to write one or more Antlane files to the installation folder (a file may be locked by a running process or security software).$\r$\n$\r$\nInstallation was aborted. Please close any running Antlane processes and retry."
@@ -121,6 +123,8 @@ LangString STR_FINISH_LAUNCH ${LANG_SIMPCHINESE} "立即启动 Antlane"
 LangString STR_ERR_X64_ONLY ${LANG_SIMPCHINESE} "Antlane 仅支持原生 64 位 x64（AMD64）Windows 系统，不支持 32 位或 ARM64 系统。"
 LangString STR_INSTALL_SERVICE_WARN ${LANG_SIMPCHINESE} "Antlane 文件已安装完成，但注册或启动 AntlaneService 系统服务失败（可能被安全软件拦截）。$\r$\n$\r$\n您可以启动 Antlane 后，在「设置」中重试安装系统服务。"
 LangString STR_INSTALL_SERVICE_UNSAFE_DIR ${LANG_SIMPCHINESE} "Antlane 文件已安装完成，但未注册 AntlaneService（LocalSystem）系统服务：所选安装目录或其上级目录允许普通用户写入，存在本地提权风险。$\r$\n$\r$\n如需注册系统服务，请重新安装到受管理员保护的目录（推荐 C:\Program Files\Antlane）。"
+LangString STR_INSTALL_ABORT_UNSAFE_DIR ${LANG_SIMPCHINESE} "已在写入安装文件前中止安装：所选目标目录或其上级目录允许普通用户写入、包含符号链接/联接点，或无法完成权限加固（以管理员写入不安全目录存在本地提权或文件覆盖风险）。$\r$\n$\r$\n请选择受管理员保护的目录（推荐 C:\Program Files\Antlane）。"
+LangString STR_INSTALL_SERVICE_DISABLE_FAILED ${LANG_SIMPCHINESE} "目标目录不安全，且自动禁用指向不安全目录的旧版 AntlaneService（LocalSystem）服务失败！旧服务仍可能存在安全风险。$\r$\n$\r$\n请立即以管理员身份运行命令行执行 'sc stop AntlaneService' 与 'sc delete AntlaneService' 清除旧服务，然后重新安装到 C:\Program Files\Antlane。"
 LangString STR_ERR_DRIVE_ROOT_INSTDIR ${LANG_SIMPCHINESE} "不支持将 Antlane 直接安装到磁盘根目录（如 C:\ 或 D:\）。请选择专用安装目录（推荐 C:\Program Files\Antlane）。"
 LangString STR_ERR_REPARSE_INSTDIR ${LANG_SIMPCHINESE} "所选安装目录是符号链接或目录联接点（Reparse Point），出于安全原因已禁止安装。请选择真实的本地目录。"
 LangString STR_INSTALL_FILES_FAILED ${LANG_SIMPCHINESE} "写入一个或多个 Antlane 文件到安装目录失败（文件可能被运行中的进程或安全软件占用）。$\r$\n$\r$\n已中止安装，请关闭正在运行的 Antlane 进程后重试。"
@@ -152,6 +156,8 @@ LangString STR_FINISH_LAUNCH ${LANG_TRADCHINESE} "立即啟動 Antlane"
 LangString STR_ERR_X64_ONLY ${LANG_TRADCHINESE} "Antlane 僅支援原生 64 位元 x64（AMD64）Windows 系統，不支援 32 位元或 ARM64 系統。"
 LangString STR_INSTALL_SERVICE_WARN ${LANG_TRADCHINESE} "Antlane 檔案已安裝完成，但註冊或啟動 AntlaneService 系統服務失敗（可能遭安全軟體攔截）。$\r$\n$\r$\n您可開啟 Antlane 後於「設定」中重試安裝系統服務。"
 LangString STR_INSTALL_SERVICE_UNSAFE_DIR ${LANG_TRADCHINESE} "Antlane 檔案已安裝完成，但未註冊 AntlaneService（LocalSystem）系統服務：所選安裝資料夾或其上層目錄允許一般使用者寫入，存在本機提權風險。$\r$\n$\r$\n如需註冊系統服務，請重新安裝至受系統管理員保護的目錄（建議 C:\Program Files\Antlane）。"
+LangString STR_INSTALL_ABORT_UNSAFE_DIR ${LANG_TRADCHINESE} "已在寫入安裝檔案前中止安裝：所選目標資料夾或其上層目錄允許一般使用者寫入、包含符號連結/目錄連接點，或無法完成權限防護。$\r$\n$\r$\n請選擇受系統管理員保護的目錄（建議 C:\Program Files\Antlane）。"
+LangString STR_INSTALL_SERVICE_DISABLE_FAILED ${LANG_TRADCHINESE} "目標目錄不安全，且自動停用指向不安全目錄的舊版 AntlaneService（LocalSystem）服務失敗！舊服務仍可能存在安全風險。$\r$\n$\r$\n請立即以系統管理員身分執行命令提示字元，執行 'sc stop AntlaneService' 與 'sc delete AntlaneService' 清除舊服務後，再重新安裝至 C:\Program Files\Antlane。"
 LangString STR_ERR_DRIVE_ROOT_INSTDIR ${LANG_TRADCHINESE} "不支援將 Antlane 直接安裝至磁碟機根目錄（例如 C:\ 或 D:\）。請選擇專用安裝資料夾（建議 C:\Program Files\Antlane）。"
 LangString STR_ERR_REPARSE_INSTDIR ${LANG_TRADCHINESE} "所選安裝資料夾為符號連結或目錄連接點（Reparse Point），基於安全原因已禁止安裝。請選擇真實的本機資料夾。"
 LangString STR_INSTALL_FILES_FAILED ${LANG_TRADCHINESE} "寫入一個或多個 Antlane 檔案至安裝資料夾失敗（檔案可能正被執行中的程序或安全軟體鎖定）。$\r$\n$\r$\n已中止安裝，請關閉正在執行的 Antlane 程序後重試。"
@@ -485,8 +491,59 @@ Var MUTATION_MUTEX
   ${If} ${FileExists} "${FILE_PATH}"
     nsExec::ExecToLog '"$SYSDIR\icacls.exe" "${FILE_PATH}" /reset /L /Q'
     Pop $0
+    ${If} $0 != 0
+      DetailPrint "Warning: icacls /reset failed for ${FILE_PATH} (exit=$0)."
+    ${EndIf}
     nsExec::ExecToLog '"$SYSDIR\icacls.exe" "${FILE_PATH}" /setowner "*S-1-5-32-544" /L /Q'
     Pop $0
+    ${If} $0 != 0
+      DetailPrint "Warning: icacls /setowner failed for ${FILE_PATH} (exit=$0)."
+    ${EndIf}
+  ${EndIf}
+!macroend
+
+!macro AbortUnsafeDirAfterDisarmingLegacy DETAIL_MSG
+  DetailPrint "${DETAIL_MSG}"
+  nsExec::ExecToLog '"$PLUGINSDIR\antlane-service.exe" disable-unsafe-service'
+  Pop $1
+  SetErrorLevel 1
+  ${If} $1 == 0
+    ${IfNot} ${Silent}
+      MessageBox MB_OK|MB_ICONSTOP "$(STR_INSTALL_ABORT_UNSAFE_DIR)"
+    ${EndIf}
+  ${Else}
+    DetailPrint "Error: disabling legacy unsafe AntlaneService did not complete cleanly (exit=$1)."
+    ${IfNot} ${Silent}
+      MessageBox MB_OK|MB_ICONSTOP "$(STR_INSTALL_SERVICE_DISABLE_FAILED)"
+    ${EndIf}
+  ${EndIf}
+  Abort
+!macroend
+
+!macro VerifyInstallDirStrict STAGE_DESC
+  nsExec::ExecToLog '"$PLUGINSDIR\antlane-service.exe" verify-install-dir --target-dir "$R8" --require-exists'
+  Pop $0
+  ${If} $0 == 21
+    DetailPrint "Error: ${STAGE_DESC} failed and disabling legacy AntlaneService failed (exit=21)."
+    SetErrorLevel 1
+    ${IfNot} ${Silent}
+      MessageBox MB_OK|MB_ICONSTOP "$(STR_INSTALL_SERVICE_DISABLE_FAILED)"
+    ${EndIf}
+    Abort
+  ${ElseIf} $0 == 20
+    DetailPrint "Error: ${STAGE_DESC} failed (exit=20); aborting installation."
+    SetErrorLevel 1
+    ${IfNot} ${Silent}
+      MessageBox MB_OK|MB_ICONSTOP "$(STR_INSTALL_ABORT_UNSAFE_DIR)"
+    ${EndIf}
+    Abort
+  ${ElseIf} $0 != 0
+    DetailPrint "Error: ${STAGE_DESC} failed (exit=$0); aborting installation."
+    SetErrorLevel 1
+    ${IfNot} ${Silent}
+      MessageBox MB_OK|MB_ICONSTOP "$(STR_INSTALL_FILES_FAILED)"
+    ${EndIf}
+    Abort
   ${EndIf}
 !macroend
 
@@ -530,12 +587,75 @@ Section "$(STR_SEC_CORE_NAME)" SecCore
 
   ; Extract trusted service binary & helper script into NSIS private plugins dir before touching $INSTDIR
   InitPluginsDir
+  !insertmacro AbortIfReparsePoint "$PLUGINSDIR"
+  nsExec::ExecToLog '"$SYSDIR\icacls.exe" "$PLUGINSDIR" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" /grant:r "*S-1-5-32-544:(OI)(CI)F" /L /Q'
+  Pop $0
+  ${If} $0 != 0
+    DetailPrint "Error: failed hardening private installer directory $PLUGINSDIR (icacls exit=$0)."
+    SetErrorLevel 1
+    ${IfNot} ${Silent}
+      MessageBox MB_OK|MB_ICONSTOP "$(STR_INSTALL_FILES_FAILED)"
+    ${EndIf}
+    Abort
+  ${EndIf}
   SetOutPath "$PLUGINSDIR"
   File "${STAGE_DIR}\antlane-service.exe"
   !insertmacro WriteProcHelperScript
 
   !insertmacro RunProcHelper "check-updater" "" 10000
 
+  ; Phase A: Validate, create, harden, and strictly verify target directory BEFORE stopping
+  ; existing GUI / AntlaneService / WinDivert so rejecting a bad path keeps healthy installs running.
+  ${If} $R3 == 1
+    nsExec::ExecToLog '"$PLUGINSDIR\antlane-service.exe" verify-install-dir --target-dir "$R8" --allow-unhardened-leaf'
+  ${Else}
+    nsExec::ExecToLog '"$PLUGINSDIR\antlane-service.exe" verify-install-dir --target-dir "$R8"'
+  ${EndIf}
+  Pop $0
+  ${If} $0 == 21
+    DetailPrint "Error: target directory unsafe and disabling legacy AntlaneService failed (exit=21)."
+    SetErrorLevel 1
+    ${IfNot} ${Silent}
+      MessageBox MB_OK|MB_ICONSTOP "$(STR_INSTALL_SERVICE_DISABLE_FAILED)"
+    ${EndIf}
+    Abort
+  ${ElseIf} $0 == 20
+    DetailPrint "Error: aborted before stopping existing services or writing files due to unsafe target or ancestor path (exit=20)."
+    SetErrorLevel 1
+    ${IfNot} ${Silent}
+      MessageBox MB_OK|MB_ICONSTOP "$(STR_INSTALL_ABORT_UNSAFE_DIR)"
+    ${EndIf}
+    Abort
+  ${ElseIf} $0 != 0
+    DetailPrint "Error: pre-write directory verification failed (exit=$0)."
+    SetErrorLevel 1
+    ${IfNot} ${Silent}
+      MessageBox MB_OK|MB_ICONSTOP "$(STR_INSTALL_FILES_FAILED)"
+    ${EndIf}
+    Abort
+  ${EndIf}
+
+  ${If} $R3 == 1
+    CreateDirectory "$R8"
+    !insertmacro AbortIfReparsePoint "$R8"
+    nsExec::ExecToLog '"$SYSDIR\icacls.exe" "$R8" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" /grant:r "*S-1-5-32-544:(OI)(CI)F" /grant:r "*S-1-5-32-545:(OI)(CI)RX" /L /Q'
+    Pop $0
+    ${If} $0 != 0
+      !insertmacro AbortUnsafeDirAfterDisarmingLegacy "Error: icacls ACL hardening failed for $R8 (exit=$0); aborting before stopping services."
+    ${EndIf}
+    nsExec::ExecToLog '"$SYSDIR\icacls.exe" "$R8" /setowner "*S-1-5-32-544" /L /Q'
+    Pop $0
+    ${If} $0 != 0
+      !insertmacro AbortUnsafeDirAfterDisarmingLegacy "Error: icacls /setowner failed for $R8 (exit=$0); aborting before stopping services."
+    ${EndIf}
+  ${Else}
+    CreateDirectory "$R8"
+    !insertmacro AbortIfReparsePoint "$R8"
+  ${EndIf}
+
+  !insertmacro VerifyInstallDirStrict "pre-stop strict directory verification"
+
+  ; Phase B: Stop running Antlane components and clear stale WinDivert registration
   DetailPrint "$(STR_STOPPING_RUNNING)"
   nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /IM antlane.exe'
   Pop $0
@@ -573,15 +693,8 @@ Section "$(STR_SEC_CORE_NAME)" SecCore
   Pop $0
   Sleep 300
 
-  ; Harden dedicated custom Antlane directory BEFORE extracting files (no /T traversal)
-  ${If} $R3 == 1
-    CreateDirectory "$R8"
-    !insertmacro AbortIfReparsePoint "$R8"
-    nsExec::ExecToLog '"$SYSDIR\icacls.exe" "$R8" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" /grant:r "*S-1-5-32-544:(OI)(CI)F" /grant:r "*S-1-5-32-545:(OI)(CI)RX" /L /Q'
-    Pop $0
-    nsExec::ExecToLog '"$SYSDIR\icacls.exe" "$R8" /setowner "*S-1-5-32-544" /L /Q'
-    Pop $0
-  ${EndIf}
+  ; Phase C: Re-verify hardened directory and target files right before extracting binaries
+  !insertmacro VerifyInstallDirStrict "pre-extraction strict directory verification"
 
   ClearErrors
   SetOutPath "$INSTDIR"
@@ -609,6 +722,9 @@ Section "$(STR_SEC_CORE_NAME)" SecCore
   ${If} $R3 == 1
     nsExec::ExecToLog '"$SYSDIR\icacls.exe" "$R8" /setowner "*S-1-5-32-544" /L /Q'
     Pop $0
+    ${If} $0 != 0
+      DetailPrint "Warning: icacls /setowner failed for $R8 after extraction (exit=$0)."
+    ${EndIf}
     !insertmacro ResetKnownFileAcl "$R8\antlane.exe"
     !insertmacro ResetKnownFileAcl "$R8\antlane-service.exe"
     !insertmacro ResetKnownFileAcl "$R8\WinDivert.dll"
@@ -619,9 +735,17 @@ Section "$(STR_SEC_CORE_NAME)" SecCore
   ${EndIf}
 
   DetailPrint "$(STR_INSTALLING_SERVICE)"
-  nsExec::ExecToLog '"$INSTDIR\antlane-service.exe" install-service'
+  ; Validate target path and binaries using the trusted helper inside private $PLUGINSDIR before
+  ; running or registering anything inside $INSTDIR.
+  nsExec::ExecToLog '"$PLUGINSDIR\antlane-service.exe" install-service --target-exe "$R8\antlane-service.exe"'
   Pop $0
-  ${If} $0 == 20
+  ${If} $0 == 21
+    DetailPrint "Error: unsafe directory and failed disabling existing AntlaneService (exit=21)."
+    SetErrorLevel 1
+    ${IfNot} ${Silent}
+      MessageBox MB_OK|MB_ICONSTOP "$(STR_INSTALL_SERVICE_DISABLE_FAILED)"
+    ${EndIf}
+  ${ElseIf} $0 == 20
     DetailPrint "Warning: antlane-service.exe refused service registration due to unsafe directory permissions (exit=20)."
     SetErrorLevel 1
     ${IfNot} ${Silent}

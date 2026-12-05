@@ -42,8 +42,9 @@ use windows_sys::Win32::Security::Cryptography::{
 use zeroize::Zeroizing;
 
 pub const BACKUP_FORMAT_ID: &str = "antlane-backup";
-pub const CURRENT_BACKUP_SCHEMA_VERSION: u32 = 1;
+pub const CURRENT_BACKUP_SCHEMA_VERSION: u32 = 2;
 pub const MIN_READER_SCHEMA_VERSION: u32 = 1;
+pub const TLS_PROXY_MIN_READER_SCHEMA_VERSION: u32 = 2;
 pub const BACKUP_PBKDF2_ITERATIONS: u32 = 310_000;
 pub const MIN_PBKDF2_ITERATIONS: u32 = 100_000;
 pub const MAX_PBKDF2_ITERATIONS: u32 = 1_000_000;
@@ -478,6 +479,12 @@ pub fn build_backup_json(
         ui_prefs,
     };
 
+    let min_reader_schema = if payload.app_config.proxies.iter().any(|p| p.tls) {
+        TLS_PROXY_MIN_READER_SCHEMA_VERSION
+    } else {
+        MIN_READER_SCHEMA_VERSION
+    };
+
     let exported_at_ms = now_unix_ms();
     let app_version = env!("CARGO_PKG_VERSION").to_string();
 
@@ -499,13 +506,13 @@ pub fn build_backup_json(
             .try_into()
             .map_err(|_| anyhow!("生成随机 Nonce 失败"))?;
         let key = derive_key_pbkdf2_sha256(pass, &salt_vec, BACKUP_PBKDF2_ITERATIONS)?;
-        let aad = envelope_aad(CURRENT_BACKUP_SCHEMA_VERSION, MIN_READER_SCHEMA_VERSION, true);
+        let aad = envelope_aad(CURRENT_BACKUP_SCHEMA_VERSION, min_reader_schema, true);
         let (ciphertext, tag) = aes_256_gcm_encrypt(&key, &nonce, &aad, &compressed)?;
 
         BackupEnvelope {
             format: BACKUP_FORMAT_ID.to_string(),
             schema_version: CURRENT_BACKUP_SCHEMA_VERSION,
-            min_reader_schema: MIN_READER_SCHEMA_VERSION,
+            min_reader_schema,
             app_version,
             exported_at_ms,
             encrypted: true,
@@ -526,7 +533,7 @@ pub fn build_backup_json(
         BackupEnvelope {
             format: BACKUP_FORMAT_ID.to_string(),
             schema_version: CURRENT_BACKUP_SCHEMA_VERSION,
-            min_reader_schema: MIN_READER_SCHEMA_VERSION,
+            min_reader_schema,
             app_version,
             exported_at_ms,
             encrypted: false,
@@ -2585,5 +2592,60 @@ mod tests {
         );
         assert!(prepared.app_config.proxies[1].tls);
         assert_eq!(prepared.app_config.proxies[1].tls_server_name, None);
+    }
+
+    #[test]
+    fn tls_proxy_backup_raises_min_reader_schema_and_binds_aad_against_downgrade() {
+        let (plain_app, mihomo, profiles, ui) = sample_configs();
+        let non_tls_json =
+            build_backup_json(&plain_app, &mihomo, Some(profiles.clone()), Some(ui.clone()), false, None)
+                .unwrap();
+        let non_tls_info = inspect_backup_json(&non_tls_json).unwrap();
+        assert_eq!(non_tls_info.schema_version, CURRENT_BACKUP_SCHEMA_VERSION);
+        assert_eq!(non_tls_info.min_reader_schema, MIN_READER_SCHEMA_VERSION);
+
+        let mut tls_app = plain_app;
+        tls_app.proxies[0].protocol = antlane_common::ProxyProtocol::Http;
+        tls_app.proxies[0].udp_enabled = false;
+        tls_app.proxies[0].tls = true;
+        tls_app.proxies[0].tls_server_name = Some("edge.example.com".into());
+
+        // Encrypted TLS backup bumps min_reader_schema so v1 readers reject it instead of stripping TLS
+        let enc_tls_json = build_backup_json(
+            &tls_app,
+            &mihomo,
+            Some(profiles),
+            Some(ui),
+            true,
+            Some("strong-backup-pass"),
+        )
+        .unwrap();
+        let tls_info = inspect_backup_json(&enc_tls_json).unwrap();
+        assert_eq!(tls_info.schema_version, CURRENT_BACKUP_SCHEMA_VERSION);
+        assert_eq!(tls_info.min_reader_schema, TLS_PROXY_MIN_READER_SCHEMA_VERSION);
+        assert!(tls_info.min_reader_schema > 1, "legacy v1 readers must reject TLS backups");
+
+        // Simulated v1 reader compatibility gate (`env.min_reader_schema <= 1`) rejects it cleanly
+        assert!(tls_info.min_reader_schema > 1);
+
+        // Tampering min_reader_schema back to 1 must fail AES-GCM AAD verification
+        let mut tampered: Value = serde_json::from_str(&enc_tls_json).unwrap();
+        tampered["min_reader_schema"] = Value::Number(1u64.into());
+        let tampered_json = serde_json::to_string(&tampered).unwrap();
+        assert!(
+            prepare_backup_import(&tampered_json, Some("strong-backup-pass"), 19081, &[], None)
+                .is_err(),
+            "downgrading min_reader_schema on encrypted TLS backup must fail AAD auth"
+        );
+
+        // Valid encrypted TLS backup still imports cleanly on v2 reader
+        let prepared =
+            prepare_backup_import(&enc_tls_json, Some("strong-backup-pass"), 19081, &[], None)
+                .unwrap();
+        assert!(prepared.app_config.proxies[0].tls);
+        assert_eq!(
+            prepared.app_config.proxies[0].password.as_deref(),
+            Some("s3cr3t-pass!")
+        );
     }
 }

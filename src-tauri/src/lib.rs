@@ -264,14 +264,55 @@ async fn flush_dns_cache() -> Result<(), String> {
     }
 }
 
+fn proxy_requires_v2_ipc(proxy: &ProxyServerConfig) -> bool {
+    proxy.tls
+        || proxy
+            .tls_server_name
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+}
+
+fn is_unknown_v2_proxy_variant_error(message: &str) -> bool {
+    message.contains("unknown variant")
+        || (message.contains("Invalid IPC request")
+            && (message.contains("save_proxy_v2") || message.contains("test_proxy_v2")))
+}
+
+fn should_fallback_to_legacy_proxy_ipc(proxy: &ProxyServerConfig, err_message: &str) -> bool {
+    !proxy_requires_v2_ipc(proxy) && is_unknown_v2_proxy_variant_error(err_message)
+}
+
+fn map_proxy_v2_ipc_error(is_v2: bool, message: String) -> String {
+    if is_v2 && is_unknown_v2_proxy_variant_error(&message) {
+        return "当前运行的后台服务版本过旧，不支持 TLS 代理，请先升级并重启 Antlane 服务后再保存或测试 TLS 代理"
+            .to_string();
+    }
+    message
+}
+
 #[tauri::command]
 async fn save_proxy(proxy: ProxyServerConfig) -> Result<(), String> {
-    match ipc_client::request(IpcRequest::SaveProxy { proxy })
-        .await
-        .map_err(map_err)?
+    match ipc_client::request(IpcRequest::SaveProxyV2 {
+        proxy: proxy.clone(),
+    })
+    .await
+    .map_err(map_err)?
     {
         IpcResponse::Ok => Ok(()),
-        IpcResponse::Error { message } => Err(message),
+        IpcResponse::Error { message } => {
+            if should_fallback_to_legacy_proxy_ipc(&proxy, &message) {
+                match ipc_client::request(IpcRequest::SaveProxy { proxy })
+                    .await
+                    .map_err(map_err)?
+                {
+                    IpcResponse::Ok => Ok(()),
+                    IpcResponse::Error { message } => Err(message),
+                    _ => Err("Unexpected IPC response".into()),
+                }
+            } else {
+                Err(map_proxy_v2_ipc_error(true, message))
+            }
+        }
         _ => Err("Unexpected IPC response".into()),
     }
 }
@@ -290,12 +331,27 @@ async fn delete_proxy(proxy_id: Uuid) -> Result<(), String> {
 
 #[tauri::command]
 async fn test_proxy(proxy: ProxyServerConfig) -> Result<ProxyHealthStatus, String> {
-    match ipc_client::request(IpcRequest::TestProxy { proxy })
-        .await
-        .map_err(map_err)?
+    match ipc_client::request(IpcRequest::TestProxyV2 {
+        proxy: proxy.clone(),
+    })
+    .await
+    .map_err(map_err)?
     {
         IpcResponse::ProxyTested { result } => Ok(result),
-        IpcResponse::Error { message } => Err(message),
+        IpcResponse::Error { message } => {
+            if should_fallback_to_legacy_proxy_ipc(&proxy, &message) {
+                match ipc_client::request(IpcRequest::TestProxy { proxy })
+                    .await
+                    .map_err(map_err)?
+                {
+                    IpcResponse::ProxyTested { result } => Ok(result),
+                    IpcResponse::Error { message } => Err(message),
+                    _ => Err("Unexpected IPC response".into()),
+                }
+            } else {
+                Err(map_proxy_v2_ipc_error(true, message))
+            }
+        }
         _ => Err("Unexpected IPC response".into()),
     }
 }
@@ -1620,7 +1676,10 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_allowed_webview_uri, ProfilesRefreshFinishedPayload, ProfilesRefreshState};
+    use super::{
+        is_allowed_webview_uri, map_proxy_v2_ipc_error, should_fallback_to_legacy_proxy_ipc,
+        ProfilesRefreshFinishedPayload, ProfilesRefreshState, ProxyServerConfig,
+    };
 
     #[test]
     fn webview_uri_allowlist_blocks_devtools_and_untrusted_origins() {
@@ -1691,5 +1750,50 @@ mod tests {
         });
         state.clear_unacked();
         assert!(state.snapshot().finished.is_none());
+    }
+
+    #[test]
+    fn tls_proxy_requests_use_v2_first_and_only_fallback_for_plain_proxies() {
+        let plain = ProxyServerConfig {
+            id: uuid::Uuid::new_v4(),
+            name: "Plain".into(),
+            protocol: antlane_common::ProxyProtocol::Http,
+            host: "198.51.100.1".into(),
+            port: 8080,
+            username: None,
+            password: None,
+            udp_enabled: false,
+            probe_target: None,
+            tls: false,
+            tls_server_name: None,
+        };
+        let old_save_err = "Invalid IPC request: unknown variant `save_proxy_v2`, expected one of ...";
+        let old_test_err = "Invalid IPC request: unknown variant `test_proxy_v2`, expected one of ...";
+
+        assert!(should_fallback_to_legacy_proxy_ipc(&plain, old_save_err));
+        assert!(should_fallback_to_legacy_proxy_ipc(&plain, old_test_err));
+        assert!(!should_fallback_to_legacy_proxy_ipc(&plain, "permission denied"));
+
+        let tls_proxy = ProxyServerConfig {
+            tls: true,
+            tls_server_name: Some("proxy.example.com".into()),
+            ..plain.clone()
+        };
+        assert!(!should_fallback_to_legacy_proxy_ipc(&tls_proxy, old_save_err));
+        assert!(!should_fallback_to_legacy_proxy_ipc(&tls_proxy, old_test_err));
+
+        let sni_only = ProxyServerConfig {
+            tls: false,
+            tls_server_name: Some("proxy.example.com".into()),
+            ..plain
+        };
+        assert!(!should_fallback_to_legacy_proxy_ipc(&sni_only, old_save_err));
+
+        let mapped = map_proxy_v2_ipc_error(true, old_test_err.to_string());
+        assert!(mapped.contains("不支持 TLS 代理"), "got: {mapped}");
+        assert_eq!(
+            map_proxy_v2_ipc_error(true, "other error".to_string()),
+            "other error"
+        );
     }
 }

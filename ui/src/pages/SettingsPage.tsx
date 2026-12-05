@@ -109,6 +109,7 @@ interface SettingsPageProps {
   status: EngineStatus | null;
   mihomoProxiesSnap: MihomoProxiesSnapshot | null;
   serviceOffline: boolean;
+  controlUnavailable: boolean;
   isStartingService: boolean;
   windowsServiceState: WindowsServiceState | null;
   serviceOpPending: "install" | "uninstall" | null;
@@ -155,6 +156,7 @@ export function SettingsPage({
   status,
   mihomoProxiesSnap,
   serviceOffline,
+  controlUnavailable,
   isStartingService,
   windowsServiceState,
   serviceOpPending,
@@ -250,8 +252,15 @@ export function SettingsPage({
 
   const isWindowsServiceInstalled =
     windowsServiceState !== null && windowsServiceState !== "not_installed";
+  const isWindowsServiceDisabled = windowsServiceState === "disabled";
   const isWindowsServiceRunning =
     windowsServiceState === "running" || windowsServiceState === "start_pending";
+
+  useEffect(() => {
+    if (showExportModal && controlUnavailable && exportMode === "plaintext") {
+      setExportMode("encrypted");
+    }
+  }, [showExportModal, controlUnavailable, exportMode]);
 
   useEffect(() => {
     if (!mihomoPortDirtyRef.current && status?.mihomo?.config.mixed_port) {
@@ -270,21 +279,21 @@ export function SettingsPage({
   }, [status?.mihomo?.config.dns, showDnsAdvanced]);
 
   const refreshGeoAssets = async () => {
-    if (serviceOffline || !status) return;
+    if (controlUnavailable || !status) return;
     try {
       const list = await api.listGeoAssets();
       setGeoAssets(list);
     } catch {
-      // ignore background refresh error when service offline
+      // ignore background refresh error when control pipe is unavailable
     }
   };
 
   useEffect(() => {
-    if (!serviceOffline && status) {
+    if (!controlUnavailable && status) {
       void refreshGeoAssets();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [serviceOffline, Boolean(status)]);
+  }, [controlUnavailable, Boolean(status)]);
 
   useEffect(() => {
     return () => {
@@ -378,7 +387,7 @@ export function SettingsPage({
   };
 
   const handleUpdateGeoAsset = async (name: string) => {
-    if (serviceOffline || updatingGeoName) return;
+    if (controlUnavailable || updatingGeoName) return;
     onError(null);
     setGeoNotice(null);
     setUpdatingGeoName(name);
@@ -426,7 +435,7 @@ export function SettingsPage({
   };
 
   const handleFlushDnsCache = async () => {
-    if (dnsFlushPending) return;
+    if (controlUnavailable || dnsFlushPending) return;
     onError(null);
     setDnsActionNotice(null);
     setDnsFlushPending(true);
@@ -492,6 +501,10 @@ export function SettingsPage({
 
   const handleSubmitExport = async () => {
     if (exportPending) return;
+    if (exportMode === "plaintext" && controlUnavailable) {
+      setExportModalError(t("settings.backupPlaintextAdminOnlyHint"));
+      return;
+    }
     const encrypted = exportMode === "encrypted";
     if (encrypted) {
       if ([...exportPass].length < 6) {
@@ -543,7 +556,7 @@ export function SettingsPage({
   };
 
   const handlePickImportFile = async () => {
-    if (backupPicking || serviceOffline) return;
+    if (backupPicking || controlUnavailable) return;
     onError(null);
     setBackupNotice(null);
     setBackupPicking(true);
@@ -661,7 +674,9 @@ export function SettingsPage({
           description={
             <>
               <div>{t("settings.autostartDesc")}</div>
-              {autostartEnabled && windowsServiceState === "not_installed" && (
+              {autostartEnabled &&
+                (windowsServiceState === "not_installed" ||
+                  windowsServiceState === "disabled") && (
                 <div className="setting-hint-warn">
                   {t("settings.autostartNoServiceHint")}
                 </div>
@@ -746,7 +761,7 @@ export function SettingsPage({
           control={
             <ToggleSwitch
               checked={Boolean(status?.config.engine_enabled)}
-              disabled={serviceOffline || !status}
+              disabled={controlUnavailable || !status}
               onChange={() => void onToggleEngine()}
               ariaLabel={t("settings.masterSwitchAria")}
             />
@@ -762,7 +777,7 @@ export function SettingsPage({
           control={
             <ToggleSwitch
               checked={Boolean(status?.config.block_ipv6_on_proxy)}
-              disabled={serviceOffline || !status || ipv6Pending}
+              disabled={controlUnavailable || !status || ipv6Pending}
               onChange={(next) => {
                 if (ipv6Pending) return;
                 onError(null);
@@ -904,7 +919,7 @@ export function SettingsPage({
                 control={
                   <ToggleSwitch
                     checked={curUpdater.enabled}
-                    disabled={serviceOffline || !status || systemUpdaterPending}
+                    disabled={controlUnavailable || !status || systemUpdaterPending}
                     onChange={(next) => saveSystemUpdater({ enabled: next })}
                     ariaLabel={t("settings.sysUpdaterAria")}
                   />
@@ -920,7 +935,7 @@ export function SettingsPage({
                     control={
                       <CustomSelect
                         value={savedTarget}
-                        disabled={serviceOffline || !status || systemUpdaterPending}
+                        disabled={controlUnavailable || !status || systemUpdaterPending}
                         onChange={(next) =>
                           saveSystemUpdater({ target_override: next || null })
                         }
@@ -946,7 +961,7 @@ export function SettingsPage({
                     control={
                       <ToggleSwitch
                         checked={curUpdater.bypass_microsoft_update}
-                        disabled={serviceOffline || !status || systemUpdaterPending}
+                        disabled={controlUnavailable || !status || systemUpdaterPending}
                         onChange={(next) =>
                           saveSystemUpdater({ bypass_microsoft_update: next })
                         }
@@ -964,19 +979,25 @@ export function SettingsPage({
           iconTone={
             isWindowsServiceRunning
               ? "accent"
-              : isWindowsServiceInstalled || !serviceOffline
-                ? "info"
-                : "warn"
+              : isWindowsServiceDisabled
+                ? "warn"
+                : isWindowsServiceInstalled || !serviceOffline
+                  ? "info"
+                  : "warn"
           }
           title={t("settings.daemonTitle")}
           description={
             isWindowsServiceRunning
               ? t("settings.serviceInstalledRunningDesc")
-              : isWindowsServiceInstalled
-                ? t("settings.serviceInstalledStoppedDesc")
-                : !serviceOffline
-                  ? t("settings.serviceTempDaemonDesc")
-                  : t("settings.serviceNotInstalledOfflineDesc")
+              : isWindowsServiceDisabled
+                ? !serviceOffline
+                  ? t("settings.serviceDisabledTempDaemonDesc")
+                  : t("settings.serviceDisabledOfflineDesc")
+                : isWindowsServiceInstalled
+                  ? t("settings.serviceInstalledStoppedDesc")
+                  : !serviceOffline
+                    ? t("settings.serviceTempDaemonDesc")
+                    : t("settings.serviceNotInstalledOfflineDesc")
           }
           control={
             <>
@@ -984,20 +1005,24 @@ export function SettingsPage({
                 className={`badge ${
                   isWindowsServiceRunning
                     ? "ok"
-                    : isWindowsServiceInstalled
-                      ? "warn"
-                      : !serviceOffline
-                        ? "proxy"
-                        : "neutral"
+                    : isWindowsServiceDisabled
+                      ? "danger"
+                      : isWindowsServiceInstalled
+                        ? "warn"
+                        : !serviceOffline
+                          ? "proxy"
+                          : "neutral"
                 }`}
               >
                 {isWindowsServiceRunning
                   ? t("settings.serviceBadgeRunning")
-                  : isWindowsServiceInstalled
-                    ? t("settings.serviceBadgeStopped")
-                    : !serviceOffline
-                      ? t("settings.serviceBadgeTempDaemon")
-                      : t("settings.serviceBadgeNotInstalled")}
+                  : isWindowsServiceDisabled
+                    ? t("settings.serviceBadgeDisabled")
+                    : isWindowsServiceInstalled
+                      ? t("settings.serviceBadgeStopped")
+                      : !serviceOffline
+                        ? t("settings.serviceBadgeTempDaemon")
+                        : t("settings.serviceBadgeNotInstalled")}
               </span>
               {serviceOffline && (
                 <Button
@@ -1008,12 +1033,33 @@ export function SettingsPage({
                 >
                   {isStartingService
                     ? t("settings.startingBtn")
-                    : isWindowsServiceInstalled
+                    : isWindowsServiceInstalled && !isWindowsServiceDisabled
                       ? t("settings.startServiceBtn")
                       : t("settings.startDaemonBtn")}
                 </Button>
               )}
-              {isWindowsServiceInstalled ? (
+              {isWindowsServiceDisabled ? (
+                <>
+                  <Button
+                    size="sm"
+                    disabled={serviceOpPending !== null}
+                    onClick={() => void onInstallService()}
+                  >
+                    {serviceOpPending === "install"
+                      ? t("settings.installingServiceBtn")
+                      : t("settings.reinstallServiceBtn")}
+                  </Button>
+                  <Button
+                    size="sm"
+                    disabled={serviceOpPending !== null}
+                    onClick={() => void onUninstallService()}
+                  >
+                    {serviceOpPending === "uninstall"
+                      ? t("settings.uninstallingServiceBtn")
+                      : t("settings.uninstallServiceBtn")}
+                  </Button>
+                </>
+              ) : isWindowsServiceInstalled ? (
                 <Button
                   size="sm"
                   disabled={serviceOpPending !== null}
@@ -1106,7 +1152,7 @@ export function SettingsPage({
               {status?.mihomo?.enabled && (
                 <Button
                   size="sm"
-                  disabled={serviceOffline || mihomoPending}
+                  disabled={controlUnavailable || mihomoPending}
                   onClick={() => void onReloadMihomo()}
                 >
                   <RefreshIcon />
@@ -1115,7 +1161,7 @@ export function SettingsPage({
               )}
               <ToggleSwitch
                 checked={Boolean(status?.mihomo?.enabled)}
-                disabled={serviceOffline || !status || mihomoPending}
+                disabled={controlUnavailable || !status || mihomoPending}
                 onChange={(next) => void onSaveMihomoPatch({ enabled: next })}
                 ariaLabel={t("settings.mihomoEnableAria")}
               />
@@ -1130,7 +1176,7 @@ export function SettingsPage({
           control={
             <SegmentedControl<MihomoMode>
               ariaLabel={t("settings.mihomoModeAria")}
-              disabled={serviceOffline || !status || mihomoPending}
+              disabled={controlUnavailable || !status || mihomoPending}
               value={status?.mihomo?.config.mode ?? "rule"}
               onChange={(mode) => void onSetMihomoMode(mode)}
               options={[
@@ -1155,7 +1201,7 @@ export function SettingsPage({
           control={
             <Button
               size="sm"
-              disabled={serviceOffline || mihomoPending}
+              disabled={controlUnavailable || mihomoPending}
               onClick={() => void handleImportMihomoYaml()}
             >
               <span>{t("settings.mihomoImportYamlBtn")}</span>
@@ -1204,7 +1250,7 @@ export function SettingsPage({
               {status?.mihomo?.config.custom_binary_path && (
                 <Button
                   size="sm"
-                  disabled={serviceOffline || mihomoPending}
+                  disabled={controlUnavailable || mihomoPending}
                   onClick={() =>
                     void onSaveMihomoPatch({ custom_binary_path: null })
                   }
@@ -1214,7 +1260,7 @@ export function SettingsPage({
               )}
               <Button
                 size="sm"
-                disabled={serviceOffline || mihomoPending}
+                disabled={mihomoPending}
                 onClick={() => void handlePickCustomMihomoBinary()}
               >
                 <span>{t("settings.mihomoPickBinaryBtn")}</span>
@@ -1234,7 +1280,7 @@ export function SettingsPage({
                 min={1}
                 max={65535}
                 className="input is-sm mono mihomo-port-input"
-                disabled={serviceOffline || mihomoPending}
+                disabled={controlUnavailable || mihomoPending}
                 value={mihomoMixedPortInput}
                 onChange={(e) => {
                   mihomoPortDirtyRef.current = true;
@@ -1243,14 +1289,14 @@ export function SettingsPage({
               />
               <Button
                 size="sm"
-                disabled={serviceOffline || mihomoPending}
+                disabled={controlUnavailable || mihomoPending}
                 onClick={() => void handleApplyMihomoMixedPort()}
               >
                 <span>{t("settings.mihomoMixedSaveBtn")}</span>
               </Button>
               <ToggleSwitch
                 checked={Boolean(status?.mihomo?.config.mixed_port_enabled)}
-                disabled={serviceOffline || !status || mihomoPending}
+                disabled={controlUnavailable || !status || mihomoPending}
                 onChange={(next) => {
                   const parsed = Number(mihomoMixedPortInput.trim());
                   const port =
@@ -1278,7 +1324,7 @@ export function SettingsPage({
           control={
             <ToggleSwitch
               checked={Boolean(status?.mihomo?.config.unified_delay ?? true)}
-              disabled={serviceOffline || !status || mihomoPending}
+              disabled={controlUnavailable || !status || mihomoPending}
               onChange={(next) =>
                 void onSaveMihomoPatch({ unified_delay: next })
               }
@@ -1294,7 +1340,7 @@ export function SettingsPage({
           control={
             <CustomSelect<MihomoLogLevel>
               ariaLabel={t("settings.mihomoLogLevelAria")}
-              disabled={serviceOffline || mihomoPending}
+              disabled={controlUnavailable || mihomoPending}
               value={status?.mihomo?.config.log_level ?? "info"}
               onChange={(level) => void onChangeMihomoLogLevel(level)}
               options={[
@@ -1356,7 +1402,7 @@ export function SettingsPage({
           control={
             <SegmentedControl<DnsProxyScope>
               value={status?.mihomo?.config.dns?.scope ?? "off"}
-              disabled={serviceOffline || !status || mihomoPending}
+              disabled={controlUnavailable || !status || mihomoPending}
               ariaLabel={t("settings.dnsScopeTitle")}
               onChange={(val) => void saveDnsConfigPatch({ scope: val })}
               options={[
@@ -1379,7 +1425,7 @@ export function SettingsPage({
           control={
             <SegmentedControl<DnsEnhancedMode>
               value={status?.mihomo?.config.dns?.enhanced_mode ?? "redir_host"}
-              disabled={serviceOffline || !status || mihomoPending}
+              disabled={controlUnavailable || !status || mihomoPending}
               ariaLabel={t("settings.dnsModeTitle")}
               onChange={(val) => void saveDnsConfigPatch({ enhanced_mode: val })}
               options={[
@@ -1399,7 +1445,7 @@ export function SettingsPage({
           control={
             <ToggleSwitch
               checked={Boolean(status?.mihomo?.config.dns?.block_dot_853 ?? true)}
-              disabled={serviceOffline || !status || mihomoPending}
+              disabled={controlUnavailable || !status || mihomoPending}
               onChange={(next) => void saveDnsConfigPatch({ block_dot_853: next })}
               ariaLabel={t("settings.dnsBlockDotAria")}
             />
@@ -1416,7 +1462,7 @@ export function SettingsPage({
             control={
               <ToggleSwitch
                 checked={Boolean(status?.mihomo?.config.dns?.fail_closed ?? false)}
-                disabled={serviceOffline || !status || mihomoPending}
+                disabled={controlUnavailable || !status || mihomoPending}
                 onChange={(next) => void saveDnsConfigPatch({ fail_closed: next })}
                 ariaLabel={t("settings.dnsFailClosedAria")}
               />
@@ -1431,7 +1477,7 @@ export function SettingsPage({
           control={
             <Button
               size="sm"
-              disabled={serviceOffline || dnsFlushPending}
+              disabled={controlUnavailable || dnsFlushPending}
               onClick={() => void handleFlushDnsCache()}
             >
               <RefreshIcon />
@@ -1447,7 +1493,7 @@ export function SettingsPage({
           control={
             <Button
               size="sm"
-              disabled={serviceOffline || !status}
+              disabled={controlUnavailable || !status}
               onClick={() => {
                 const d = currentDnsConfig();
                 if (!showDnsAdvanced) {
@@ -1475,7 +1521,7 @@ export function SettingsPage({
                 <textarea
                   className="input mono dns-advanced-textarea"
                   value={dnsDefaultNsInput}
-                  disabled={serviceOffline || mihomoPending}
+                  disabled={controlUnavailable || mihomoPending}
                   onChange={(e) => setDnsDefaultNsInput(e.target.value)}
                 />
               </label>
@@ -1484,7 +1530,7 @@ export function SettingsPage({
                 <textarea
                   className="input mono dns-advanced-textarea"
                   value={dnsNsInput}
-                  disabled={serviceOffline || mihomoPending}
+                  disabled={controlUnavailable || mihomoPending}
                   onChange={(e) => setDnsNsInput(e.target.value)}
                 />
               </label>
@@ -1495,7 +1541,7 @@ export function SettingsPage({
                 <textarea
                   className="input mono dns-advanced-textarea"
                   value={dnsFallbackInput}
-                  disabled={serviceOffline || mihomoPending}
+                  disabled={controlUnavailable || mihomoPending}
                   onChange={(e) => setDnsFallbackInput(e.target.value)}
                 />
               </label>
@@ -1506,7 +1552,7 @@ export function SettingsPage({
                 <textarea
                   className="input mono dns-advanced-textarea"
                   value={dnsFakeIpFilterInput}
-                  disabled={serviceOffline || mihomoPending}
+                  disabled={controlUnavailable || mihomoPending}
                   onChange={(e) => setDnsFakeIpFilterInput(e.target.value)}
                 />
               </label>
@@ -1520,7 +1566,7 @@ export function SettingsPage({
               <Button
                 variant="primary"
                 size="sm"
-                disabled={serviceOffline || mihomoPending}
+                disabled={controlUnavailable || mihomoPending}
                 onClick={() => void handleSaveDnsLists()}
               >
                 {t("settings.dnsSaveUpstreamsBtn")}
@@ -1552,7 +1598,7 @@ export function SettingsPage({
           control={
             <ToggleSwitch
               checked={geoUseProxy}
-              disabled={serviceOffline || Boolean(updatingGeoName)}
+              disabled={controlUnavailable || Boolean(updatingGeoName)}
               onChange={setGeoUseProxy}
               ariaLabel={t("settings.geoUseProxyTitle")}
             />
@@ -1586,7 +1632,7 @@ export function SettingsPage({
               control={
                 <Button
                   size="sm"
-                  disabled={serviceOffline || Boolean(updatingGeoName)}
+                  disabled={controlUnavailable || Boolean(updatingGeoName)}
                   onClick={() => void handleUpdateGeoAsset(asset.name)}
                 >
                   <DownloadIcon />
@@ -1743,7 +1789,7 @@ export function SettingsPage({
           control={
             <Button
               size="sm"
-              disabled={serviceOffline || backupPicking}
+              disabled={controlUnavailable || backupPicking}
               onClick={() => void handlePickImportFile()}
             >
               <DownloadIcon />
@@ -1968,9 +2014,21 @@ export function SettingsPage({
             }}
             options={[
               { value: "encrypted", label: t("settings.backupModeEncrypted") },
-              { value: "plaintext", label: t("settings.backupModePlaintext") },
+              {
+                value: "plaintext",
+                label: t("settings.backupModePlaintext"),
+                disabled: controlUnavailable,
+                title: controlUnavailable
+                  ? t("settings.backupPlaintextAdminOnlyHint")
+                  : undefined,
+              },
             ]}
           />
+          {controlUnavailable && (
+            <div className="setting-hint-muted">
+              {t("settings.backupPlaintextAdminOnlyHint")}
+            </div>
+          )}
         </div>
 
         <div className="backup-callout">

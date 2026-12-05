@@ -28251,7 +28251,10 @@ rules:
         let (http_tx, http_rx) = tokio::sync::oneshot::channel::<Vec<u8>>();
         let http_srv = tokio::spawn(async move {
             use tokio::io::AsyncReadExt;
-            let (mut sock, _) = http_listener.accept().await.unwrap();
+            let (mut sock, _) = tokio::time::timeout(Duration::from_secs(4), http_listener.accept())
+                .await
+                .expect("timed out accepting HTTP+TLS connection from mihomo")
+                .unwrap();
             let mut buf = vec![0u8; 2048];
             let n = tokio::time::timeout(Duration::from_secs(3), sock.read(&mut buf))
                 .await
@@ -28267,9 +28270,12 @@ rules:
             .get(http_delay_url)
             .header("Authorization", "Bearer tls-test-sec")
             .send();
-        let (http_wire_res, _) = tokio::join!(http_rx, http_req);
+        let (http_wire_res, _) =
+            tokio::join!(tokio::time::timeout(Duration::from_secs(5), http_rx), http_req);
         http_srv.await.unwrap();
-        let http_wire = http_wire_res.unwrap();
+        let http_wire = http_wire_res
+            .expect("timed out waiting for HTTP+TLS wire bytes")
+            .unwrap();
         assert!(
             http_wire.len() > 5 && http_wire[0] == 0x16 && http_wire[1] == 0x03,
             "mihomo HTTP+TLS must start with TLS ClientHello"
@@ -28284,7 +28290,10 @@ rules:
         let (socks_tx, socks_rx) = tokio::sync::oneshot::channel::<Vec<u8>>();
         let socks_srv = tokio::spawn(async move {
             use tokio::io::AsyncReadExt;
-            let (mut sock, _) = socks_listener.accept().await.unwrap();
+            let (mut sock, _) = tokio::time::timeout(Duration::from_secs(4), socks_listener.accept())
+                .await
+                .expect("timed out accepting SOCKS5+TLS connection from mihomo")
+                .unwrap();
             let mut buf = vec![0u8; 2048];
             let n = tokio::time::timeout(Duration::from_secs(3), sock.read(&mut buf))
                 .await
@@ -28300,9 +28309,12 @@ rules:
             .get(socks_delay_url)
             .header("Authorization", "Bearer tls-test-sec")
             .send();
-        let (socks_wire_res, _) = tokio::join!(socks_rx, socks_req);
+        let (socks_wire_res, _) =
+            tokio::join!(tokio::time::timeout(Duration::from_secs(5), socks_rx), socks_req);
         socks_srv.await.unwrap();
-        let socks_wire = socks_wire_res.unwrap();
+        let socks_wire = socks_wire_res
+            .expect("timed out waiting for SOCKS5+TLS wire bytes")
+            .unwrap();
         assert!(
             socks_wire.len() > 5 && socks_wire[0] == 0x16 && socks_wire[1] == 0x03,
             "mihomo SOCKS5+TLS must start with TLS ClientHello (not plaintext SOCKS5 greeting)"

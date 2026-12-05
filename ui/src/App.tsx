@@ -1119,7 +1119,8 @@ export default function App() {
                   >
                     {isStartingService ? t("banner.startingBtn") : t("banner.startNow")}
                   </Button>
-                  {!isWindowsServiceInstalled && (
+                  {(!isWindowsServiceInstalled ||
+                    windowsServiceState === "disabled") && (
                     <Button
                       size="sm"
                       disabled={serviceOpPending !== null}
@@ -1466,6 +1467,7 @@ export default function App() {
               status={status}
               mihomoProxiesSnap={mihomoProxiesSnap}
               serviceOffline={serviceOffline}
+              controlUnavailable={controlUnavailable}
               isStartingService={isStartingService}
               windowsServiceState={windowsServiceState}
               serviceOpPending={serviceOpPending}

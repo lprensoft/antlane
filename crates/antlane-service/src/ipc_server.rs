@@ -31,10 +31,13 @@ use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
 pub(crate) const CONTROL_PIPE_SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(D;;GA;;;NU)";
 
 // Read-only status pipe SDDL: Allow full control to SYSTEM (SY) and Built-in Admins (BA),
-// read+write to local Authenticated Users (AU) ONLY for minimal non-sensitive status/ping,
+// grant local Authenticated Users (AU) only the specific access rights needed for client I/O
+// (READ_CONTROL | SYNCHRONIZE | FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_EA | FILE_WRITE_EA
+// | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES = 0x0012019B), explicitly OMITTING bit 0x0004
+// (FILE_CREATE_PIPE_INSTANCE / FILE_APPEND_DATA) so standard users cannot create server instances,
 // and explicitly deny Network Logon (NU).
 pub(crate) const STATUS_PIPE_SDDL: &str =
-    "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)(D;;GA;;;NU)";
+    "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019b;;;AU)(D;;GA;;;NU)";
 
 const MAX_IPC_LINE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_STATUS_IPC_LINE_BYTES: usize = 16 * 1024;
@@ -173,24 +176,44 @@ impl RequestHandler for AntlaneEngine {
                         },
                     }
                 }
-                IpcRequest::SaveProxy { proxy } => match self.save_proxy(proxy).await {
-                    Ok(()) => IpcResponse::Ok,
-                    Err(e) => IpcResponse::Error {
-                        message: e.to_string(),
-                    },
-                },
+                IpcRequest::SaveProxy { proxy } => {
+                    match self.save_proxy_with_tls_policy(proxy, false).await {
+                        Ok(()) => IpcResponse::Ok,
+                        Err(e) => IpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
+                IpcRequest::SaveProxyV2 { proxy } => {
+                    match self.save_proxy_with_tls_policy(proxy, true).await {
+                        Ok(()) => IpcResponse::Ok,
+                        Err(e) => IpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
                 IpcRequest::DeleteProxy { proxy_id } => match self.delete_proxy(proxy_id).await {
                     Ok(()) => IpcResponse::Ok,
                     Err(e) => IpcResponse::Error {
                         message: e.to_string(),
                     },
                 },
-                IpcRequest::TestProxy { proxy } => match self.test_proxy(&proxy).await {
-                    Ok(result) => IpcResponse::ProxyTested { result },
-                    Err(e) => IpcResponse::Error {
-                        message: e.to_string(),
-                    },
-                },
+                IpcRequest::TestProxy { proxy } => {
+                    match self.test_proxy_with_tls_policy(&proxy, false).await {
+                        Ok(result) => IpcResponse::ProxyTested { result },
+                        Err(e) => IpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
+                IpcRequest::TestProxyV2 { proxy } => {
+                    match self.test_proxy_with_tls_policy(&proxy, true).await {
+                        Ok(result) => IpcResponse::ProxyTested { result },
+                        Err(e) => IpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
                 IpcRequest::SaveRule { rule } => match self.save_rule(rule).await {
                     Ok(()) => IpcResponse::Ok,
                     Err(e) => IpcResponse::Error {
@@ -929,13 +952,40 @@ pub fn default_status_pipe_name() -> &'static str {
 }
 
 #[cfg(test)]
-async fn send_raw_pipe_line(pipe_name: &str, raw_json: &str) -> Result<String> {
-    use tokio::net::windows::named_pipe::ClientOptions;
+fn open_pipe_client_narrow(pipe_name: &str) -> std::io::Result<tokio::net::windows::named_pipe::NamedPipeClient> {
+    use tokio::net::windows::named_pipe::NamedPipeClient;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA,
+        OPEN_EXISTING, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT, SYNCHRONIZE,
+    };
 
+    let wide_name: Vec<u16> = pipe_name.encode_utf16().chain(std::iter::once(0)).collect();
+    let desired_access =
+        FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE;
+    let flags = FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION;
+    let handle = unsafe {
+        CreateFileW(
+            wide_name.as_ptr(),
+            desired_access,
+            0,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            flags,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    unsafe { NamedPipeClient::from_raw_handle(handle as RawHandle) }
+}
+
+#[cfg(test)]
+async fn send_raw_pipe_line(pipe_name: &str, raw_json: &str) -> Result<String> {
     const ERROR_PIPE_BUSY: i32 = 231;
     let mut attempts = 0usize;
     let client = loop {
-        match ClientOptions::new().open(pipe_name) {
+        match open_pipe_client_narrow(pipe_name) {
             Ok(c) => break c,
             Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) && attempts < 5 => {
                 attempts += 1;
@@ -1093,7 +1143,8 @@ mod tests {
         assert!(!CONTROL_PIPE_SDDL.contains(";;;WD)"));
         assert!(!CONTROL_PIPE_SDDL.contains(";;;BU)"));
 
-        assert!(STATUS_PIPE_SDDL.contains("(A;;GRGW;;;AU)"));
+        assert!(STATUS_PIPE_SDDL.contains("(A;;0x0012019b;;;AU)"));
+        assert!(!STATUS_PIPE_SDDL.contains("GRGW"));
         assert!(STATUS_PIPE_SDDL.contains("(D;;GA;;;NU)"));
     }
 
@@ -1285,13 +1336,158 @@ mod tests {
 
     #[tokio::test]
     async fn status_pipe_creation_with_sddl_and_reject_remote_clients_succeeds() {
+        use windows_sys::Win32::Security::{
+            AclSizeInformation, EqualSid, GetAce, GetAclInformation, GetSecurityDescriptorDacl,
+            WinAuthenticatedUserSid, ACCESS_ALLOWED_ACE, ACL, ACL_SIZE_INFORMATION,
+        };
+        use windows_sys::Win32::Storage::FileSystem::{FILE_READ_DATA, FILE_WRITE_DATA};
+
+        // 1. Inspect parsed STATUS_PIPE_SDDL to verify AU lacks FILE_CREATE_PIPE_INSTANCE (0x4) and GENERIC_WRITE
+        let wide_sddl: Vec<u16> = STATUS_PIPE_SDDL
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        let ok_sd = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                wide_sddl.as_ptr(),
+                1,
+                &mut sd,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_ne!(ok_sd, 0, "STATUS_PIPE_SDDL must parse");
+
+        let mut dacl_present: i32 = 0;
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut dacl_defaulted: i32 = 0;
+        let ok_dacl = unsafe {
+            GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut dacl, &mut dacl_defaulted)
+        };
+        assert!(ok_dacl != 0 && dacl_present != 0 && !dacl.is_null());
+
+        let mut au_sid = [0u8; 68];
+        let mut au_len = au_sid.len() as u32;
+        assert_ne!(
+            unsafe {
+                CreateWellKnownSid(
+                    WinAuthenticatedUserSid,
+                    std::ptr::null_mut(),
+                    au_sid.as_mut_ptr() as *mut c_void,
+                    &mut au_len,
+                )
+            },
+            0
+        );
+
+        let mut size_info = ACL_SIZE_INFORMATION {
+            AceCount: 0,
+            AclBytesInUse: 0,
+            AclBytesFree: 0,
+        };
+        assert_ne!(
+            unsafe {
+                GetAclInformation(
+                    dacl,
+                    &mut size_info as *mut _ as *mut c_void,
+                    std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+                    AclSizeInformation,
+                )
+            },
+            0
+        );
+
+        let mut found_au_mask: Option<u32> = None;
+        for idx in 0..size_info.AceCount {
+            let mut ace_ptr: *mut c_void = std::ptr::null_mut();
+            if unsafe { GetAce(dacl, idx, &mut ace_ptr) } != 0 && !ace_ptr.is_null() {
+                let ace = unsafe { &*(ace_ptr as *const ACCESS_ALLOWED_ACE) };
+                if ace.Header.AceType == 0 {
+                    let sid_ptr = (&ace.SidStart as *const u32) as *mut c_void;
+                    if unsafe { EqualSid(sid_ptr, au_sid.as_mut_ptr() as *mut c_void) } != 0 {
+                        found_au_mask = Some(ace.Mask);
+                    }
+                }
+            }
+        }
+        unsafe { LocalFree(sd as *mut c_void) };
+
+        let au_mask = found_au_mask.expect("AU ACE must be present in STATUS_PIPE_SDDL");
+        const FILE_CREATE_PIPE_INSTANCE_BIT: u32 = 0x0004;
+        const GENERIC_WRITE_BIT: u32 = 0x4000_0000;
+        assert_eq!(
+            au_mask & FILE_CREATE_PIPE_INSTANCE_BIT,
+            0,
+            "AU must NOT have FILE_CREATE_PIPE_INSTANCE (mask=0x{au_mask:08x})"
+        );
+        assert_eq!(
+            au_mask & GENERIC_WRITE_BIT,
+            0,
+            "AU must NOT have GENERIC_WRITE (mask=0x{au_mask:08x})"
+        );
+        assert_eq!(
+            au_mask & (FILE_READ_DATA | FILE_WRITE_DATA),
+            FILE_READ_DATA | FILE_WRITE_DATA,
+            "AU must have FILE_READ_DATA | FILE_WRITE_DATA"
+        );
+
+        // 2. Create a single SDDL-protected server instance, confirm narrow-access Ping/Pong succeeds,
+        //    and (when non-elevated) verify creating a 2nd server instance or opening with GENERIC_WRITE fails.
         let pipe = format!(
             r"\\.\pipe\AntlaneTestStatusSddl_{}_{}",
             std::process::id(),
             uuid::Uuid::new_v4().simple()
         );
         let server = create_status_pipe_server(&pipe, Some(STATUS_PIPE_SDDL), true)
-            .expect("status pipe with SDDL and PIPE_REJECT_REMOTE_CLIENTS must succeed");
-        drop(server);
+            .expect("initial status pipe creation with SDDL must succeed");
+
+        let is_elevated = unsafe {
+            let mut token: HANDLE = std::ptr::null_mut();
+            let ok_tok = windows_sys::Win32::System::Threading::OpenProcessToken(
+                windows_sys::Win32::System::Threading::GetCurrentProcess(),
+                TOKEN_QUERY,
+                &mut token,
+            );
+            if ok_tok != 0 && !token.is_null() {
+                let mut elev = TOKEN_ELEVATION { TokenIsElevated: 0 };
+                let mut ret = 0u32;
+                let ok_q = GetTokenInformation(
+                    token,
+                    TokenElevation,
+                    &mut elev as *mut _ as *mut c_void,
+                    std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                    &mut ret,
+                );
+                CloseHandle(token);
+                ok_q != 0 && elev.TokenIsElevated != 0
+            } else {
+                false
+            }
+        };
+
+        if !is_elevated {
+            let second_err = create_status_pipe_server(&pipe, Some(STATUS_PIPE_SDDL), false)
+                .err()
+                .expect("non-elevated user must not be allowed to create 2nd status pipe instance");
+            assert!(
+                second_err.to_string().contains(" 5")
+                    || second_err.to_string().contains("Access is denied"),
+                "expected ERROR_ACCESS_DENIED creating 2nd pipe instance, got: {second_err}"
+            );
+        }
+
+        let h = Arc::new(MockStatusHandler {
+            blocked_pid: u32::MAX,
+        });
+        let srv = tokio::spawn(async move {
+            server.connect().await.unwrap();
+            let _ = handle_status_pipe_client(server, h).await;
+        });
+
+        let pong = send_single_status_ipc_request(&pipe, &StatusIpcRequest::Ping)
+            .await
+            .expect("narrow-access client should succeed against STATUS_PIPE_SDDL");
+        assert!(matches!(pong, StatusIpcResponse::Pong));
+        let _ = srv.await;
     }
 }

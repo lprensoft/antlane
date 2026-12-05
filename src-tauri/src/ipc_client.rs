@@ -3,9 +3,16 @@ use antlane_common::{
     CONTROL_PIPE_NAME, STATUS_PIPE_NAME,
 };
 use anyhow::{anyhow, bail, Result};
+use std::os::windows::io::RawHandle;
 use std::time::Duration;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::windows::named_pipe::ClientOptions;
+use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
+use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_FLAG_OVERLAPPED, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
+    FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, OPEN_EXISTING, SECURITY_IDENTIFICATION,
+    SECURITY_SQOS_PRESENT, SYNCHRONIZE,
+};
 
 const ERROR_ACCESS_DENIED: i32 = 5;
 const ERROR_PIPE_BUSY: i32 = 231;
@@ -85,13 +92,35 @@ pub async fn request(req: IpcRequest) -> Result<IpcResponse> {
     request_with_timeout(req, IPC_REQUEST_TIMEOUT).await
 }
 
+fn open_status_pipe_client(pipe_name: &str) -> std::io::Result<NamedPipeClient> {
+    let wide_name: Vec<u16> = pipe_name.encode_utf16().chain(std::iter::once(0)).collect();
+    let desired_access =
+        FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE;
+    let flags = FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION;
+    let handle = unsafe {
+        CreateFileW(
+            wide_name.as_ptr(),
+            desired_access,
+            0,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            flags,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    unsafe { NamedPipeClient::from_raw_handle(handle as RawHandle) }
+}
+
 pub async fn request_status_with_timeout(
     req: StatusIpcRequest,
     timeout: Duration,
 ) -> Result<StatusIpcResponse> {
     let mut attempts = 0;
     let client = loop {
-        match ClientOptions::new().open(STATUS_PIPE_NAME) {
+        match open_status_pipe_client(STATUS_PIPE_NAME) {
             Ok(c) => break c,
             Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) && attempts < 5 => {
                 attempts += 1;

@@ -1371,7 +1371,10 @@ mod tests {
             let (tx, rx) = tokio::sync::oneshot::channel::<Vec<u8>>();
 
             let server = tokio::spawn(async move {
-                let (mut sock, _) = listener.accept().await.unwrap();
+                let (mut sock, _) = timeout(Duration::from_secs(3), listener.accept())
+                    .await
+                    .expect("timed out waiting for TLS proxy test connection")
+                    .unwrap();
                 let mut buf = vec![0u8; 2048];
                 let n = timeout(Duration::from_secs(2), sock.read(&mut buf))
                     .await
@@ -1403,7 +1406,17 @@ mod tests {
             let status = probe_proxy(&proxy).await;
             assert!(!status.healthy, "TLS handshake against closing dummy server must fail");
 
-            let client_bytes = rx.await.unwrap();
+            let client_bytes = match timeout(Duration::from_secs(3), rx).await {
+                Ok(Ok(bytes)) => bytes,
+                Ok(Err(e)) => {
+                    server.abort();
+                    panic!("server task dropped sender without capturing ClientHello: {e}");
+                }
+                Err(_) => {
+                    server.abort();
+                    panic!("timed out waiting for ClientHello bytes from proxy probe");
+                }
+            };
             server.await.unwrap();
             assert!(
                 client_bytes.len() > 5 && client_bytes[0] == 0x16 && client_bytes[1] == 0x03,

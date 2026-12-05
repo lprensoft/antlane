@@ -4,7 +4,9 @@ use std::fmt;
 use std::fs;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf, Prefix};
-use windows_sys::Win32::Foundation::{LocalFree, ERROR_SUCCESS};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, LocalFree, ERROR_SUCCESS, HANDLE, INVALID_HANDLE_VALUE,
+};
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT,
 };
@@ -13,11 +15,28 @@ use windows_sys::Win32::Security::{
     DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    GetDriveTypeW, QueryDosDeviceW, FILE_APPEND_DATA, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_DELETE_CHILD, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA,
+    CreateFileW, GetDriveTypeW, GetFileInformationByHandle, QueryDosDeviceW,
+    BY_HANDLE_FILE_INFORMATION, FILE_APPEND_DATA, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DELETE_CHILD,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, OPEN_EXISTING,
 };
 
 pub const EXIT_CODE_UNSAFE_INSTALL_DIR: i32 = 20;
+pub const EXIT_CODE_UNSAFE_DIR_DISABLE_FAILED: i32 = 21;
+
+const INSTALLER_TARGET_FILES: &[&str] = &[
+    "antlane.exe",
+    "antlane-service.exe",
+    "WinDivert.dll",
+    "WinDivert64.sys",
+    "mihomo.exe",
+    "geoip.metadb",
+    "uninstall.exe",
+    "LICENSE",
+    "README.md",
+    "README.zh-TW.md",
+    "README.en.md",
+];
 
 const SID_LOCAL_SYSTEM: &str = "S-1-5-18";
 const SID_BUILTIN_ADMINISTRATORS: &str = "S-1-5-32-544";
@@ -67,6 +86,23 @@ impl fmt::Display for UnsafeServicePathError {
 }
 
 impl std::error::Error for UnsafeServicePathError {}
+
+#[derive(Debug, Clone)]
+pub struct UnsafeServicePathDisableFailedError(pub String);
+
+impl fmt::Display for UnsafeServicePathDisableFailedError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for UnsafeServicePathDisableFailedError {}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InstallDirValidationOptions {
+    pub require_exists: bool,
+    pub allow_unhardened_leaf: bool,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PathSecurityTier {
@@ -163,6 +199,74 @@ impl Drop for LocalFreeStrGuard {
             }
         }
     }
+}
+
+struct FileHandleGuard(HANDLE);
+
+impl Drop for FileHandleGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+pub(crate) fn check_single_hard_link(path: &Path) -> Result<()> {
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return Err(UnsafeServicePathError(format!(
+            "无法打开目标文件 '{}' 校验 NTFS 硬链接计数：{}",
+            path.display(),
+            std::io::Error::last_os_error()
+        ))
+        .into());
+    }
+    let _guard = FileHandleGuard(handle);
+
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    let ok = unsafe { GetFileInformationByHandle(handle, &mut info) };
+    if ok == 0 {
+        return Err(UnsafeServicePathError(format!(
+            "无法读取目标文件 '{}' 信息：{}",
+            path.display(),
+            std::io::Error::last_os_error()
+        ))
+        .into());
+    }
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return Err(UnsafeServicePathError(format!(
+            "拒绝安装：既有目标文件 '{}' 包含符号链接或重解析点",
+            path.display()
+        ))
+        .into());
+    }
+    if info.nNumberOfLinks != 1 {
+        return Err(UnsafeServicePathError(format!(
+            "拒绝安装：既有目标文件 '{}' 包含多个 NTFS 硬链接 (links={})，可能覆盖安装目录外文件",
+            path.display(),
+            info.nNumberOfLinks
+        ))
+        .into());
+    }
+    Ok(())
 }
 
 unsafe fn sid_to_string(psid: PSID) -> Result<String> {
@@ -510,6 +614,180 @@ pub fn validate_service_binary_security(exe_path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn validate_ancestor_chain(start_dir: &Path, require_all_ancestors_exist: bool) -> Result<()> {
+    let mut cur_opt = start_dir.parent();
+    let mut checked_canon_for_deepest = false;
+    while let Some(ancestor) = cur_opt {
+        match fs::symlink_metadata(ancestor) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if require_all_ancestors_exist {
+                    return Err(UnsafeServicePathError(format!(
+                        "无法检查父路径属性 '{}'：{e}",
+                        ancestor.display()
+                    ))
+                    .into());
+                }
+                cur_opt = ancestor.parent();
+                continue;
+            }
+            Err(e) => {
+                return Err(UnsafeServicePathError(format!(
+                    "无法检查父路径属性 '{}'：{e}",
+                    ancestor.display()
+                ))
+                .into());
+            }
+            Ok(meta) => {
+                if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                    return Err(UnsafeServicePathError(format!(
+                        "拒绝注册服务：父路径 '{}' 包含符号链接或重解析点",
+                        ancestor.display()
+                    ))
+                    .into());
+                }
+                if !meta.is_dir() {
+                    return Err(UnsafeServicePathError(format!(
+                        "拒绝注册服务：父路径 '{}' 不是目录",
+                        ancestor.display()
+                    ))
+                    .into());
+                }
+                if !checked_canon_for_deepest {
+                    let canon = fs::canonicalize(ancestor).map_err(|e| {
+                        UnsafeServicePathError(format!(
+                            "无法规范化父路径 '{}'：{e}",
+                            ancestor.display()
+                        ))
+                    })?;
+                    let canon_clean = crate::updater::strip_verbatim_prefix(&canon);
+                    if crate::updater::normalize_path_key(&canon_clean)
+                        != crate::updater::normalize_path_key(ancestor)
+                    {
+                        return Err(UnsafeServicePathError(format!(
+                            "拒绝注册服务：父路径 '{}' 与规范路径 '{}' 不一致（可能包含短文件名或隐藏重解析点）",
+                            ancestor.display(),
+                            canon_clean.display()
+                        ))
+                        .into());
+                    }
+                    checked_canon_for_deepest = true;
+                }
+                let tier = if ancestor.parent().is_none() {
+                    PathSecurityTier::DriveRoot
+                } else {
+                    PathSecurityTier::IntermediateAncestor
+                };
+                validate_path_acl(ancestor, tier)?;
+                cur_opt = ancestor.parent();
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validates a target installation directory before any privileged file extraction occurs.
+pub fn validate_service_install_dir_security(
+    dir_path: &Path,
+    opts: InstallDirValidationOptions,
+) -> Result<()> {
+    let clean_dir = ensure_local_disk_absolute_path(dir_path)?;
+    if clean_dir.parent().is_none() {
+        return Err(UnsafeServicePathError(format!(
+            "拒绝安装：不允许直接将磁盘根目录 '{}' 作为服务安装目录",
+            clean_dir.display()
+        ))
+        .into());
+    }
+
+    match fs::symlink_metadata(&clean_dir) {
+        Ok(dir_meta) => {
+            if (dir_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                return Err(UnsafeServicePathError(format!(
+                    "拒绝安装：目标目录 '{}' 包含符号链接或重解析点",
+                    clean_dir.display()
+                ))
+                .into());
+            }
+            if !dir_meta.is_dir() {
+                return Err(UnsafeServicePathError(format!(
+                    "拒绝安装：目标路径 '{}' 不是有效目录",
+                    clean_dir.display()
+                ))
+                .into());
+            }
+            let canon_dir = fs::canonicalize(&clean_dir).map_err(|e| {
+                UnsafeServicePathError(format!(
+                    "无法规范化目标安装目录 '{}'：{e}",
+                    clean_dir.display()
+                ))
+            })?;
+            let canon_clean = crate::updater::strip_verbatim_prefix(&canon_dir);
+            if crate::updater::normalize_path_key(&canon_clean)
+                != crate::updater::normalize_path_key(&clean_dir)
+            {
+                return Err(UnsafeServicePathError(format!(
+                    "拒绝安装：目标目录 '{}' 与规范路径 '{}' 不一致（可能包含短文件名或隐藏重解析点）",
+                    clean_dir.display(),
+                    canon_clean.display()
+                ))
+                .into());
+            }
+            if !opts.allow_unhardened_leaf {
+                validate_path_acl(&clean_dir, PathSecurityTier::LeafOrBinary)?;
+            }
+            for file_name in INSTALLER_TARGET_FILES {
+                let target_file = clean_dir.join(file_name);
+                match fs::symlink_metadata(&target_file) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => {
+                        return Err(UnsafeServicePathError(format!(
+                            "无法检查目标文件 '{}' 属性：{e}",
+                            target_file.display()
+                        ))
+                        .into());
+                    }
+                    Ok(file_meta) => {
+                        if (file_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                            return Err(UnsafeServicePathError(format!(
+                                "拒绝安装：既有目标文件 '{}' 包含符号链接或重解析点",
+                                target_file.display()
+                            ))
+                            .into());
+                        }
+                        if !file_meta.is_file() {
+                            return Err(UnsafeServicePathError(format!(
+                                "拒绝安装：既有目标路径 '{}' 不是常规文件",
+                                target_file.display()
+                            ))
+                            .into());
+                        }
+                        check_single_hard_link(&target_file)?;
+                    }
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if opts.require_exists {
+                return Err(UnsafeServicePathError(format!(
+                    "拒绝安装：目标安装目录 '{}' 不存在",
+                    clean_dir.display()
+                ))
+                .into());
+            }
+        }
+        Err(e) => {
+            return Err(UnsafeServicePathError(format!(
+                "无法检查目标安装目录 '{}' 属性：{e}",
+                clean_dir.display()
+            ))
+            .into());
+        }
+    }
+
+    validate_ancestor_chain(&clean_dir, opts.require_exists)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -683,5 +961,96 @@ mod tests {
             err.downcast_ref::<UnsafeServicePathError>().is_some(),
             "expected UnsafeServicePathError, got: {err}"
         );
+    }
+
+    #[test]
+    fn validate_service_install_dir_security_enforces_pre_extraction_checks() {
+        assert_eq!(EXIT_CODE_UNSAFE_DIR_DISABLE_FAILED, 21);
+
+        let unc = validate_service_install_dir_security(
+            Path::new(r"\\server\share\Antlane"),
+            InstallDirValidationOptions::default(),
+        );
+        assert!(unc.unwrap_err().downcast_ref::<UnsafeServicePathError>().is_some());
+
+        let root = validate_service_install_dir_security(
+            Path::new(r"C:\"),
+            InstallDirValidationOptions::default(),
+        );
+        assert!(root.unwrap_err().downcast_ref::<UnsafeServicePathError>().is_some());
+
+        let traversal = validate_service_install_dir_security(
+            Path::new(r"C:\Program Files\..\Antlane"),
+            InstallDirValidationOptions::default(),
+        );
+        assert!(traversal
+            .unwrap_err()
+            .downcast_ref::<UnsafeServicePathError>()
+            .is_some());
+
+        let missing_dir = std::env::temp_dir().join(format!(
+            "antlane-install-dir-missing-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&missing_dir);
+        let require_exists_err = validate_service_install_dir_security(
+            &missing_dir,
+            InstallDirValidationOptions {
+                require_exists: true,
+                allow_unhardened_leaf: true,
+            },
+        )
+        .unwrap_err();
+        assert!(require_exists_err
+            .downcast_ref::<UnsafeServicePathError>()
+            .is_some());
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "antlane-install-dir-writable-{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&temp_dir);
+        let leaf_res = validate_service_install_dir_security(
+            &temp_dir,
+            InstallDirValidationOptions {
+                require_exists: true,
+                allow_unhardened_leaf: false,
+            },
+        );
+        let _ = fs::remove_dir_all(&temp_dir);
+        assert!(leaf_res
+            .unwrap_err()
+            .downcast_ref::<UnsafeServicePathError>()
+            .is_some());
+
+        let wrapped: anyhow::Error = UnsafeServicePathDisableFailedError("disable failed".into()).into();
+        assert!(wrapped
+            .downcast_ref::<UnsafeServicePathDisableFailedError>()
+            .is_some());
+    }
+
+    #[test]
+    fn check_single_hard_link_rejects_multi_linked_target_files() {
+        let dir = std::env::temp_dir().join(format!("antlane-hardlink-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let target = dir.join("antlane.exe");
+        fs::write(&target, b"single").unwrap();
+        check_single_hard_link(&target).expect("single link file must pass");
+
+        let outside = dir.join("outside.txt");
+        fs::hard_link(&target, &outside).unwrap();
+
+        let hardlink_err = check_single_hard_link(&target)
+            .expect_err("file with multiple NTFS hard links must be rejected");
+        assert!(
+            hardlink_err
+                .downcast_ref::<UnsafeServicePathError>()
+                .is_some(),
+            "expected UnsafeServicePathError, got: {hardlink_err}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
