@@ -395,7 +395,7 @@ export function DashboardPage({
             <div className="dash-pill-row">
               <span className="dash-pill-label">{t("dash.coreModeLabel")}</span>
               <SegmentedControl<MihomoMode>
-                size="sm"
+                size="xs"
                 tone="accent"
                 value={mihomoMode}
                 disabled={serviceOffline || !mihomoCfg || mihomoPending}

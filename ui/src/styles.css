@@ -232,7 +232,7 @@ textarea,
   font-size: 10px;
   font-weight: 600;
   line-height: 1.4;
-  font-family: ui-monospace, "Cascadia Mono", "Consolas", monospace;
+  font-family: var(--font-mono);
   color: var(--muted);
   background: var(--icon-badge-bg);
   border: 1px solid var(--border);
@@ -338,6 +338,8 @@ textarea,
 }
 
 .nav-count {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
   font-size: 11px;
   font-weight: 600;
   padding: 1px 7px;
@@ -2401,28 +2403,12 @@ tbody tr:hover td {
   cursor: not-allowed;
 }
 
-.seg-control.is-sm {
-  gap: 2px;
-  padding: 2px;
-  border-radius: 8px;
-}
-
-.seg-control.is-sm .seg-btn {
-  padding: 4px 10px;
-  font-size: 11.5px;
-}
-
 .seg-control.is-surface {
   background: var(--card-bg);
-  gap: 4px;
-  padding: 3px;
-  border-radius: 8px;
 }
 
 .seg-control.is-surface .seg-btn {
   color: var(--muted);
-  font-size: 12px;
-  padding: 4px 10px;
 }
 
 .seg-control.is-surface .seg-btn:hover:not(:disabled):not(.active) {
@@ -2434,6 +2420,30 @@ tbody tr:hover td {
   background: var(--nav-active-bg);
   color: var(--text);
   font-weight: 600;
+}
+
+.seg-control.is-sm {
+  gap: 2px;
+  padding: 2px;
+  border-radius: 8px;
+}
+
+.seg-control.is-sm .seg-btn {
+  padding: 4px 10px;
+  font-size: 11.5px;
+}
+
+.seg-control.is-xs {
+  gap: 2px;
+  padding: 2px;
+  border-radius: 7px;
+}
+
+.seg-control.is-xs .seg-btn {
+  padding: 2px 9px;
+  font-size: 11.5px;
+  line-height: 16px;
+  border-radius: 5px;
 }
 
 /* Custom Rounded Select (CustomSelect) */
@@ -3205,7 +3215,7 @@ tbody tr:hover td {
   justify-content: space-between;
   gap: 8px;
   min-height: 38px;
-  padding: 6px 10px;
+  padding: 4px 10px;
   border-radius: 10px;
   background: var(--pane-bg);
   border: 1px solid var(--border);

@@ -12,7 +12,7 @@ export interface SegmentedControlProps<T extends string = string> {
   options: SegmentedOption<T>[];
   onChange: (next: T) => void;
   tone?: "accent" | "surface";
-  size?: "default" | "sm";
+  size?: "default" | "sm" | "xs";
   disabled?: boolean;
   ariaLabel?: string;
   role?: "group" | "radiogroup";
@@ -34,7 +34,7 @@ export function SegmentedControl<T extends string = string>({
   const classes = [
     "seg-control",
     tone === "surface" ? "is-surface" : "",
-    size === "sm" ? "is-sm" : "",
+    size === "sm" ? "is-sm" : size === "xs" ? "is-xs" : "",
     className,
   ]
     .filter(Boolean)
