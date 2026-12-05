@@ -20,7 +20,8 @@ use antlane_common::{
     AppConfig, AppRule, BackupEnvelopeInfo, BackupImportResult, BackupPreview, BackupUiPrefs,
     BackupWarning, ConnectionEvent, DiagnosticsSnapshot, DnsProxyScope, EngineStatus, GeoAssetInfo,
     MatchMode, MihomoConfig, MihomoDnsConfig, MihomoMode, MihomoProfile, MihomoProxiesSnapshot,
-    MihomoRuleItem, ProxyHealthStatus, ProxyProtocol, ProxyServerConfig, RuleAction,
+    MihomoRuleItem, MinimalEngineStatus, ProxyHealthStatus, ProxyProtocol, ProxyServerConfig,
+    RuleAction,
     RuleDirectBlockInfo, RunningProcessInfo, SystemUpdaterProxyConfig, TrafficBucketWindow,
     TrafficStatsSnapshot, WfpFilterRecord, BUILTIN_MIHOMO_PROXY_ID, CUSTOM_PROXY_MIHOMO_PREFIX,
     SYSTEM_UPDATER_RULE_ID,
@@ -987,6 +988,25 @@ impl AntlaneEngine {
             }),
             started_at_ms: self.started_at_ms,
             mihomo,
+        }
+    }
+
+    pub async fn get_minimal_status(&self) -> MinimalEngineStatus {
+        let engine_enabled = self.state.config.read().unwrap().engine_enabled;
+        let mihomo = self.mihomo.status().await;
+
+        MinimalEngineStatus {
+            service_running: true,
+            engine_enabled,
+            windivert_loaded: self.windivert_loaded,
+            wfp_active: self.wfp_active.load(Ordering::Relaxed),
+            persistent_kill_switch_rules: self.persistent_rules.load(Ordering::Relaxed),
+            mihomo_enabled: mihomo.config.enabled,
+            mihomo_running: mihomo.running,
+            mihomo_mode: mihomo.config.mode,
+            mixed_port_enabled: mihomo.config.mixed_port_enabled,
+            mixed_port: mihomo.mixed_port.or(Some(mihomo.config.mixed_port)),
+            started_at_ms: self.started_at_ms,
         }
     }
 

@@ -1,15 +1,17 @@
 mod ipc_server;
 mod log_store;
+mod service_security;
 mod single_instance;
 mod updater;
 
-use antlane_common::{BackupUiPrefs, IpcRequest, IpcResponse, CONTROL_PIPE_NAME};
+use antlane_common::{BackupUiPrefs, IpcRequest, IpcResponse, CONTROL_PIPE_NAME, STATUS_PIPE_NAME};
 use antlane_core::wfp::WfpManager;
 use antlane_core::AntlaneEngine;
 use anyhow::{anyhow, bail, Result};
 use ipc_server::{
-    create_pipe_server, read_bounded_line, send_single_ipc_request, serve_ipc_server,
-    ServiceIpcHandler,
+    create_pipe_server, create_status_pipe_server, read_bounded_line, send_single_ipc_request,
+    serve_ipc_server, serve_status_ipc_server, ServiceIpcHandler, ServiceStatusIpcHandler,
+    CONTROL_PIPE_SDDL, STATUS_PIPE_SDDL,
 };
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
@@ -58,7 +60,16 @@ fn main() -> Result<()> {
         }
         "install-service" => {
             init_logging();
-            install_windows_service()?;
+            if let Err(e) = install_windows_service() {
+                if e.downcast_ref::<service_security::UnsafeServicePathError>()
+                    .is_some()
+                {
+                    error!("{e}");
+                    eprintln!("{e}");
+                    std::process::exit(service_security::EXIT_CODE_UNSAFE_INSTALL_DIR);
+                }
+                return Err(e);
+            }
         }
         "start-service" => {
             init_logging();
@@ -289,13 +300,19 @@ fn run_daemon_blocking() -> Result<()> {
     let _instance_guard = single_instance::ServiceInstanceGuard::try_acquire()?;
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async {
-        let first_pipe = create_pipe_server(CONTROL_PIPE_NAME, true, true)?;
+        let first_pipe = create_pipe_server(CONTROL_PIPE_NAME, Some(CONTROL_PIPE_SDDL), true)?;
+        let first_status_pipe =
+            create_status_pipe_server(STATUS_PIPE_NAME, Some(STATUS_PIPE_SDDL), true)?;
         let engine = AntlaneEngine::start(None).await?;
         let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
 
         let handler = std::sync::Arc::new(ServiceIpcHandler {
             engine: engine.clone(),
             shutdown_tx: shutdown_tx.clone(),
+            require_elevation: true,
+        });
+        let status_handler = std::sync::Arc::new(ServiceStatusIpcHandler {
+            engine: engine.clone(),
         });
         let ipc_shutdown = shutdown_rx.clone();
         let ipc_err_tx = shutdown_tx.clone();
@@ -304,13 +321,29 @@ fn run_daemon_blocking() -> Result<()> {
                 handler,
                 first_pipe,
                 CONTROL_PIPE_NAME.to_string(),
-                true,
+                Some(CONTROL_PIPE_SDDL),
                 ipc_shutdown,
             )
             .await
             {
                 error!("IPC server error: {}", e);
                 let _ = ipc_err_tx.send(true);
+            }
+        });
+        let status_shutdown = shutdown_rx.clone();
+        let status_err_tx = shutdown_tx.clone();
+        let status_ipc_task = tokio::spawn(async move {
+            if let Err(e) = serve_status_ipc_server(
+                status_handler,
+                first_status_pipe,
+                STATUS_PIPE_NAME.to_string(),
+                Some(STATUS_PIPE_SDDL),
+                status_shutdown,
+            )
+            .await
+            {
+                error!("Status IPC server error: {}", e);
+                let _ = status_err_tx.send(true);
             }
         });
 
@@ -323,6 +356,7 @@ fn run_daemon_blocking() -> Result<()> {
         let _ = shutdown_tx.send(true);
         engine.shutdown().await;
         ipc_task.abort();
+        status_ipc_task.abort();
         Ok::<(), anyhow::Error>(())
     })
 }
@@ -380,26 +414,48 @@ fn run_windows_service() -> Result<()> {
 
     let rt = tokio::runtime::Runtime::new()?;
     let result = rt.block_on(async {
-        let first_pipe = create_pipe_server(CONTROL_PIPE_NAME, true, true)?;
+        let first_pipe = create_pipe_server(CONTROL_PIPE_NAME, Some(CONTROL_PIPE_SDDL), true)?;
+        let first_status_pipe =
+            create_status_pipe_server(STATUS_PIPE_NAME, Some(STATUS_PIPE_SDDL), true)?;
         let engine = AntlaneEngine::start(None).await?;
         let handler = std::sync::Arc::new(ServiceIpcHandler {
             engine: engine.clone(),
             shutdown_tx: ipc_shutdown_tx.clone(),
+            require_elevation: true,
+        });
+        let status_handler = std::sync::Arc::new(ServiceStatusIpcHandler {
+            engine: engine.clone(),
         });
         let ipc_shutdown = shutdown_rx.clone();
-        let ipc_err_tx = ipc_shutdown_tx;
+        let ipc_err_tx = ipc_shutdown_tx.clone();
         let ipc_task = tokio::spawn(async move {
             if let Err(e) = serve_ipc_server(
                 handler,
                 first_pipe,
                 CONTROL_PIPE_NAME.to_string(),
-                true,
+                Some(CONTROL_PIPE_SDDL),
                 ipc_shutdown,
             )
             .await
             {
                 error!("Service IPC server error: {}", e);
                 let _ = ipc_err_tx.send(true);
+            }
+        });
+        let status_shutdown = shutdown_rx.clone();
+        let status_err_tx = ipc_shutdown_tx;
+        let status_ipc_task = tokio::spawn(async move {
+            if let Err(e) = serve_status_ipc_server(
+                status_handler,
+                first_status_pipe,
+                STATUS_PIPE_NAME.to_string(),
+                Some(STATUS_PIPE_SDDL),
+                status_shutdown,
+            )
+            .await
+            {
+                error!("Service Status IPC server error: {}", e);
+                let _ = status_err_tx.send(true);
             }
         });
 
@@ -434,6 +490,7 @@ fn run_windows_service() -> Result<()> {
 
         engine.shutdown().await;
         ipc_task.abort();
+        status_ipc_task.abort();
         Ok::<(), anyhow::Error>(())
     });
 
@@ -646,6 +703,7 @@ fn merge_service_dependencies(existing: &[ServiceDependency]) -> Vec<ServiceDepe
 fn install_windows_service() -> Result<()> {
     let exe_path = std::env::current_exe()?;
     let clean_exe_path = updater::strip_verbatim_prefix(&exe_path);
+    service_security::validate_service_binary_security(&clean_exe_path)?;
     let manager = ServiceManager::local_computer(
         None::<&str>,
         ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE,
@@ -1079,7 +1137,7 @@ mod tests {
         let server_thread = std::thread::spawn(move || {
             let rt = tokio::runtime::Runtime::new().unwrap();
             rt.block_on(async move {
-                let server = create_pipe_server(&pipe_for_server, false, true).unwrap();
+                let server = create_pipe_server(&pipe_for_server, None, true).unwrap();
                 let _ = ready_tx.send(());
                 if matches!(
                     tokio::time::timeout(Duration::from_secs(5), server.connect()).await,

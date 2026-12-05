@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use uuid::Uuid;
 
 pub const CONTROL_PIPE_NAME: &str = r"\\.\pipe\AntlaneControl";
+pub const STATUS_PIPE_NAME: &str = r"\\.\pipe\AntlaneStatus";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProxyHealthStatus {
@@ -219,6 +220,21 @@ pub struct EngineStatus {
     pub started_at_ms: u64,
     #[serde(default)]
     pub mihomo: MihomoStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MinimalEngineStatus {
+    pub service_running: bool,
+    pub engine_enabled: bool,
+    pub windivert_loaded: bool,
+    pub wfp_active: bool,
+    pub persistent_kill_switch_rules: usize,
+    pub mihomo_enabled: bool,
+    pub mihomo_running: bool,
+    pub mihomo_mode: MihomoMode,
+    pub mixed_port_enabled: bool,
+    pub mixed_port: Option<u16>,
+    pub started_at_ms: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -494,5 +510,20 @@ pub enum IpcResponse {
     TrafficStats {
         data: Box<TrafficStatsSnapshot>,
     },
+    Error { message: String },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum StatusIpcRequest {
+    Ping,
+    GetMinimalStatus,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum StatusIpcResponse {
+    Pong,
+    MinimalStatus { data: MinimalEngineStatus },
     Error { message: String },
 }

@@ -280,6 +280,20 @@ export interface EngineStatus {
   mihomo?: MihomoStatus;
 }
 
+export interface MinimalEngineStatus {
+  service_running: boolean;
+  engine_enabled: boolean;
+  windivert_loaded: boolean;
+  wfp_active: boolean;
+  persistent_kill_switch_rules: number;
+  mihomo_enabled: boolean;
+  mihomo_running: boolean;
+  mihomo_mode: MihomoMode;
+  mixed_port_enabled: boolean;
+  mixed_port?: number | null;
+  started_at_ms: number;
+}
+
 export type BackendStartupPhase = "checking" | "starting" | "running" | "failed";
 export type WindowsServiceState =
   | "not_installed"

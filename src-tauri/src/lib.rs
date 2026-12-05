@@ -13,8 +13,8 @@ use antlane_common::{
     AppRule, BackupEnvelopeInfo, BackupImportResult, BackupPreview, BackupUiPrefs,
     ConnectionEvent, EngineStatus, GeoAssetInfo, IpcRequest, IpcResponse, MihomoConfig,
     MihomoLogLevel, MihomoMode, MihomoProfile, MihomoProxiesSnapshot, MihomoRuleItem,
-    ProxyHealthStatus, ProxyServerConfig, RunningProcessInfo, SystemUpdaterProxyConfig,
-    TrafficBucketWindow, TrafficStatsSnapshot,
+    MinimalEngineStatus, ProxyHealthStatus, ProxyServerConfig, RunningProcessInfo,
+    SystemUpdaterProxyConfig, TrafficBucketWindow, TrafficStatsSnapshot,
 };
 use serde::Serialize;
 use service_bootstrap::{
@@ -121,6 +121,33 @@ impl Drop for ProfilesRefreshGuard {
 
 fn map_err<E: std::fmt::Display>(e: E) -> String {
     e.to_string()
+}
+
+#[tauri::command]
+fn is_gui_elevated() -> bool {
+    service_bootstrap::is_current_process_elevated()
+}
+
+#[tauri::command]
+async fn get_minimal_status(app: tauri::AppHandle) -> Result<MinimalEngineStatus, String> {
+    match ipc_client::get_minimal_status().await {
+        Ok(data) => {
+            tray::sync_from_minimal_status(&app, &data);
+            Ok(data)
+        }
+        Err(err) => {
+            tray::mark_service_offline(&app);
+            Err(map_err(err))
+        }
+    }
+}
+
+#[tauri::command]
+async fn relaunch_as_admin(app: tauri::AppHandle) -> Result<(), String> {
+    let locale = app.state::<tray::AppLifecycleState>().locale();
+    tokio::task::spawn_blocking(move || service_bootstrap::relaunch_gui_as_admin(&app, locale))
+        .await
+        .map_err(map_err)?
 }
 
 #[tauri::command]
@@ -299,15 +326,19 @@ async fn delete_rule(rule_id: Uuid) -> Result<(), String> {
 
 #[tauri::command]
 async fn emergency_unlock(app: tauri::AppHandle) -> Result<(), String> {
-    if let Ok(resp) = ipc_client::request(IpcRequest::EmergencyUnlock).await {
-        return match resp {
-            IpcResponse::Ok => Ok(()),
-            IpcResponse::Error { message } => Err(message),
-            _ => Err("Unexpected IPC response".into()),
-        };
+    if service_bootstrap::is_current_process_elevated() {
+        if let Ok(resp) = ipc_client::request(IpcRequest::EmergencyUnlock).await {
+            return match resp {
+                IpcResponse::Ok => Ok(()),
+                IpcResponse::Error { message } => Err(message),
+                _ => Err("Unexpected IPC response".into()),
+            };
+        }
     }
     let locale = app.state::<tray::AppLifecycleState>().locale();
-    app_log::warn("Service IPC unreachable during emergency_unlock; falling back to elevated unlock-all");
+    app_log::warn(
+        "Using elevated unlock-all helper for emergency_unlock (non-elevated GUI or service offline)",
+    );
     // Service offline -> run elevated unlock-all directly via UAC and wait for exit code
     let res = tokio::task::spawn_blocking(move || {
         service_bootstrap::run_elevated_service_action_and_wait(
@@ -1161,13 +1192,15 @@ async fn get_package_icon(package_family: String) -> Result<Option<String>, Stri
 
 #[tauri::command]
 async fn list_running_processes() -> Result<Vec<RunningProcessInfo>, String> {
-    if let Ok(Ok(IpcResponse::RunningProcesses { items })) = tokio::time::timeout(
-        std::time::Duration::from_secs(3),
-        ipc_client::request(IpcRequest::ListRunningProcesses),
-    )
-    .await
-    {
-        return Ok(items);
+    if service_bootstrap::is_current_process_elevated() {
+        if let Ok(Ok(IpcResponse::RunningProcesses { items })) = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            ipc_client::request(IpcRequest::ListRunningProcesses),
+        )
+        .await
+        {
+            return Ok(items);
+        }
     }
     tokio::task::spawn_blocking(process_picker::list_running_processes_local)
         .await
@@ -1424,7 +1457,14 @@ pub(crate) fn harden_main_webview_window(window: &tauri::WebviewWindow) {
 pub fn run() {
     sanitize_webview_env();
 
-    let Some(instance_guard) = single_instance::SingleInstanceGuard::try_acquire() else {
+    let takeover = std::env::args().any(|a| a == "--takeover-instance");
+    let Some(instance_guard) = (if takeover {
+        single_instance::SingleInstanceGuard::try_acquire_with_takeover(
+            std::time::Duration::from_secs(5),
+        )
+    } else {
+        single_instance::SingleInstanceGuard::try_acquire()
+    }) else {
         return;
     };
 
@@ -1484,6 +1524,9 @@ pub fn run() {
         })
         .on_window_event(tray::handle_window_event)
         .invoke_handler(tauri::generate_handler![
+            is_gui_elevated,
+            get_minimal_status,
+            relaunch_as_admin,
             get_status,
             get_startup_state,
             get_recent_events,

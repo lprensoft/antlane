@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { api } from "./api";
-import { AlertIcon, RefreshIcon } from "./components/Icons";
+import { AlertIcon, RefreshIcon, ShieldIcon } from "./components/Icons";
 import { Sidebar, type NavPage } from "./components/Sidebar";
-import { Banner, Button } from "./components/ui";
+import { Badge, Banner, Button } from "./components/ui";
 import { UpdateModal } from "./components/UpdateModal";
 import { useI18n } from "./i18n";
 import { ConnectionsPage } from "./pages/ConnectionsPage";
@@ -32,6 +32,7 @@ import {
   type MihomoProfile,
   type MihomoProxiesSnapshot,
   type MihomoRuleItem,
+  type MinimalEngineStatus,
   type UpdateCheckResult,
   type UpdateProgressEvent,
   type WindowsServiceState,
@@ -111,6 +112,7 @@ export default function App() {
   const workspaceRef = useRef<HTMLElement | null>(null);
   const wasOfflineRef = useRef(false);
   const statusReqSeqRef = useRef(0);
+  const isElevatedRef = useRef<boolean | null>(null);
   const mihomoRulesReqSeqRef = useRef(0);
   const updateCheckSeqRef = useRef(0);
   const startupUpdateTimerRef = useRef<number | null>(null);
@@ -121,6 +123,9 @@ export default function App() {
   const ignoredInitialProfileErrorsRef = useRef<Map<string, string>>(new Map());
 
   const [status, setStatus] = useState<EngineStatus | null>(null);
+  const [isElevated, setIsElevated] = useState<boolean | null>(null);
+  const [minimalStatus, setMinimalStatus] = useState<MinimalEngineStatus | null>(null);
+  const [relaunchingAdmin, setRelaunchingAdmin] = useState(false);
   const [backupRestoreSeq, setBackupRestoreSeq] = useState(0);
   const [serviceOffline, setServiceOffline] = useState(false);
   const [startupState, setStartupState] = useState<BackendStartupStatus | null>(null);
@@ -272,11 +277,42 @@ export default function App() {
     }
     const seq = ++statusReqSeqRef.current;
     try {
+      let elevated = isElevatedRef.current;
+      if (elevated === null) {
+        elevated = await api.isGuiElevated().catch(() => false);
+        if (seq !== statusReqSeqRef.current) {
+          return;
+        }
+        isElevatedRef.current = elevated;
+        setIsElevated(elevated);
+      }
+
+      if (!elevated) {
+        const ms = await api.getMinimalStatus();
+        if (seq !== statusReqSeqRef.current) {
+          return;
+        }
+        setMinimalStatus(ms);
+        setServiceOffline(false);
+        setTrafficHistory((prev) => [...prev.slice(-29), { up: 0, down: 0 }]);
+        if (wasOfflineRef.current) {
+          wasOfflineRef.current = false;
+          setErrorMsg(null);
+        }
+        setStartupState((prev) =>
+          prev?.phase === "running"
+            ? prev
+            : { seq: prev?.seq ?? 0, phase: "running", message: null },
+        );
+        return;
+      }
+
       const s = await api.getStatus();
       if (seq !== statusReqSeqRef.current) {
         return;
       }
       setStatus(s);
+      setMinimalStatus(null);
       setServiceOffline(false);
       const nextUp = s.mihomo?.running ? (s.mihomo.telemetry?.up_bytes_per_sec ?? 0) : 0;
       const nextDown = s.mihomo?.running ? (s.mihomo.telemetry?.down_bytes_per_sec ?? 0) : 0;
@@ -308,8 +344,8 @@ export default function App() {
     .join("\n");
 
   useEffect(() => {
-    if (serviceOffline || !status) {
-      if (serviceOffline) {
+    if (isElevated !== true || serviceOffline || !status) {
+      if (serviceOffline || isElevated === false) {
         setMihomoProxiesSnap(null);
       }
       return;
@@ -321,6 +357,7 @@ export default function App() {
       setMihomoProxiesSnap(null);
     }
   }, [
+    isElevated,
     serviceOffline,
     page,
     status?.mihomo?.running,
@@ -331,7 +368,7 @@ export default function App() {
   ]);
 
   useEffect(() => {
-    if (serviceOffline || !status?.mihomo?.running) {
+    if (isElevated !== true || serviceOffline || !status?.mihomo?.running) {
       mihomoRulesReqSeqRef.current += 1;
       setMihomoRules(null);
       setMihomoRulesLoading(false);
@@ -340,6 +377,7 @@ export default function App() {
     void refreshMihomoRules(true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
+    isElevated,
     serviceOffline,
     status?.mihomo?.running,
     status?.mihomo?.active_profile_id,
@@ -412,7 +450,7 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (serviceOffline || !recordingLogs) return;
+    if (isElevated !== true || serviceOffline || !recordingLogs) return;
     let active = true;
     let inFlight = false;
     const poll = async () => {
@@ -450,7 +488,7 @@ export default function App() {
       active = false;
       clearInterval(tmr);
     };
-  }, [serviceOffline, recordingLogs]);
+  }, [isElevated, serviceOffline, recordingLogs]);
 
   const runUpdateCheck = async (includePre: boolean, silent: boolean) => {
     if (startupUpdateTimerRef.current !== null) {
@@ -935,6 +973,18 @@ export default function App() {
     }
   };
 
+  const handleRelaunchAsAdmin = async () => {
+    if (relaunchingAdmin) return;
+    setErrorMsg(null);
+    setRelaunchingAdmin(true);
+    try {
+      await api.relaunchAsAdmin();
+    } catch (err) {
+      setErrorMsg(String(err));
+      setRelaunchingAdmin(false);
+    }
+  };
+
   const handleUninstallService = async () => {
     if (serviceOpPending) return;
     setErrorMsg(null);
@@ -954,6 +1004,7 @@ export default function App() {
     startupState?.phase === "checking" || startupState?.phase === "starting";
   const isWindowsServiceInstalled =
     windowsServiceState !== null && windowsServiceState !== "not_installed";
+  const controlUnavailable = serviceOffline || isElevated !== true;
 
   const rules = status?.config.rules ?? [];
   const proxies = status?.config.proxies ?? [];
@@ -988,6 +1039,8 @@ export default function App() {
         onSelectPage={setPage}
         appVersion={appVersion}
         status={status}
+        minimalStatus={minimalStatus}
+        isElevated={isElevated}
         serviceOffline={serviceOffline}
         isStartingService={isStartingService}
         proxiesCount={proxies.length}
@@ -1018,6 +1071,27 @@ export default function App() {
             isFillHeightPage ? "is-fill-height" : ""
           }`}
         >
+          {isElevated === false && !serviceOffline && (
+            <Banner
+              tone="info"
+              icon={<ShieldIcon />}
+              title={t("banner.readOnlyTitle")}
+              description={t("banner.readOnlyDesc")}
+              actions={
+                <Button
+                  variant="primary"
+                  size="sm"
+                  disabled={relaunchingAdmin}
+                  onClick={() => void handleRelaunchAsAdmin()}
+                >
+                  {relaunchingAdmin
+                    ? t("banner.relaunchingAdminBtn")
+                    : t("banner.relaunchAdminBtn")}
+                </Button>
+              }
+            />
+          )}
+
           {serviceOffline && (
             <Banner
               tone={isStartingService ? "info" : "warn"}
@@ -1177,43 +1251,113 @@ export default function App() {
             />
           )}
 
-          {page === "dashboard" && (
-            <DashboardPage
-              status={status}
-              serviceOffline={serviceOffline}
-              isStartingService={isStartingService}
-              profiles={mihomoProfiles}
-              proxiesSnapshot={mihomoProxiesSnap}
-              trafficHistory={trafficHistory}
-              mihomoPending={mihomoPending}
-              t={t}
-              onToggleEngine={() => void handleToggleEngine()}
-              onStartDaemon={() => void handleStartDaemon()}
-              onSaveMihomoPatch={(patch) => void saveMihomoConfigPatch(patch)}
-              onSetMihomoMode={(mode) => void handleSetMihomoMode(mode)}
-              onNavigate={(targetPage, opts) => {
-                setPage(targetPage);
-                if (opts?.openNewRule) {
-                  setOpenNewRuleSignal((prev) => prev + 1);
-                }
-                if (opts?.openAddSub) {
-                  setOpenAddProfileSignal((prev) => prev + 1);
-                }
-                if (opts?.settingsTarget) {
-                  settingsFocusSeqRef.current += 1;
-                  setSettingsFocusRequest({
-                    target: opts.settingsTarget,
-                    seq: settingsFocusSeqRef.current,
-                  });
-                }
-              }}
-            />
-          )}
+          {page === "dashboard" &&
+            (isElevated === false && !serviceOffline && status === null && minimalStatus ? (
+              <section className="dash-card" aria-label={t("readOnly.cardTitle")}>
+                <div className="dash-card-head">
+                  <div className="dash-card-title-wrap">
+                    <span className="dash-card-title">{t("readOnly.cardTitle")}</span>
+                  </div>
+                </div>
+                <div className="dash-kv-list">
+                  <div className="dash-kv-row">
+                    <span className="dash-kv-key">{t("readOnly.serviceLabel")}</span>
+                    <Badge tone={minimalStatus.service_running ? "accent" : "danger"}>
+                      {minimalStatus.service_running
+                        ? t("readOnly.stateRunning")
+                        : t("readOnly.statePaused")}
+                    </Badge>
+                  </div>
+                  <div className="dash-kv-row">
+                    <span className="dash-kv-key">{t("readOnly.engineLabel")}</span>
+                    <Badge tone={minimalStatus.engine_enabled ? "accent" : "warn"}>
+                      {minimalStatus.engine_enabled
+                        ? t("readOnly.stateRunning")
+                        : t("readOnly.statePaused")}
+                    </Badge>
+                  </div>
+                  <div className="dash-kv-row">
+                    <span className="dash-kv-key">{t("readOnly.driverLabel")}</span>
+                    <Badge tone={minimalStatus.windivert_loaded ? "accent" : "neutral"}>
+                      {minimalStatus.windivert_loaded
+                        ? t("readOnly.stateLoaded")
+                        : t("readOnly.stateUnloaded")}
+                    </Badge>
+                  </div>
+                  <div className="dash-kv-row">
+                    <span className="dash-kv-key">{t("readOnly.wfpLabel")}</span>
+                    <Badge tone={minimalStatus.wfp_active ? "accent" : "neutral"} mono>
+                      {minimalStatus.wfp_active
+                        ? t("readOnly.stateActive", {
+                            count: minimalStatus.persistent_kill_switch_rules,
+                          })
+                        : t("readOnly.stateInactive")}
+                    </Badge>
+                  </div>
+                  <div className="dash-kv-row">
+                    <span className="dash-kv-key">{t("readOnly.coreLabel")}</span>
+                    <Badge tone={minimalStatus.mihomo_running ? "accent" : "neutral"}>
+                      {minimalStatus.mihomo_enabled
+                        ? `${minimalStatus.mihomo_running ? t("readOnly.stateRunning") : t("readOnly.statePaused")} (${minimalStatus.mihomo_mode.toUpperCase()})`
+                        : t("readOnly.stateDisabled")}
+                    </Badge>
+                  </div>
+                  <div className="dash-kv-row">
+                    <span className="dash-kv-key">{t("readOnly.mixedPortLabel")}</span>
+                    <Badge
+                      tone={
+                        minimalStatus.mihomo_enabled && minimalStatus.mixed_port_enabled
+                          ? "info"
+                          : "neutral"
+                      }
+                      mono
+                    >
+                      {minimalStatus.mihomo_enabled &&
+                      minimalStatus.mixed_port_enabled &&
+                      minimalStatus.mixed_port
+                        ? `127.0.0.1:${minimalStatus.mixed_port}`
+                        : t("readOnly.stateDisabled")}
+                    </Badge>
+                  </div>
+                </div>
+              </section>
+            ) : (
+              <DashboardPage
+                status={status}
+                serviceOffline={serviceOffline}
+                isStartingService={isStartingService}
+                profiles={mihomoProfiles}
+                proxiesSnapshot={mihomoProxiesSnap}
+                trafficHistory={trafficHistory}
+                mihomoPending={mihomoPending}
+                t={t}
+                onToggleEngine={() => void handleToggleEngine()}
+                onStartDaemon={() => void handleStartDaemon()}
+                onSaveMihomoPatch={(patch) => void saveMihomoConfigPatch(patch)}
+                onSetMihomoMode={(mode) => void handleSetMihomoMode(mode)}
+                onNavigate={(targetPage, opts) => {
+                  setPage(targetPage);
+                  if (opts?.openNewRule) {
+                    setOpenNewRuleSignal((prev) => prev + 1);
+                  }
+                  if (opts?.openAddSub) {
+                    setOpenAddProfileSignal((prev) => prev + 1);
+                  }
+                  if (opts?.settingsTarget) {
+                    settingsFocusSeqRef.current += 1;
+                    setSettingsFocusRequest({
+                      target: opts.settingsTarget,
+                      seq: settingsFocusSeqRef.current,
+                    });
+                  }
+                }}
+              />
+            ))}
 
           {page === "rules" && (
             <RulesPage
               status={status}
-              serviceOffline={serviceOffline}
+              serviceOffline={controlUnavailable}
               mihomoProxiesSnap={mihomoProxiesSnap}
               openNewRuleSignal={openNewRuleSignal}
               onConsumeOpenNewRule={() => setOpenNewRuleSignal(0)}
@@ -1231,7 +1375,7 @@ export default function App() {
               activeSubTab={routingSubTab}
               onSubTabChange={setRoutingSubTab}
               status={status}
-              serviceOffline={serviceOffline}
+              serviceOffline={controlUnavailable}
               mihomoProxiesSnap={mihomoProxiesSnap}
               mihomoPending={mihomoPending}
               activeRules={mihomoRules ?? []}
@@ -1247,7 +1391,7 @@ export default function App() {
           {page === "proxies" && (
             <ProxiesPage
               status={status}
-              serviceOffline={serviceOffline}
+              serviceOffline={controlUnavailable}
               proxySubTab={proxySubTab}
               onSubTabChange={setProxySubTab}
               mihomoProxiesSnap={mihomoProxiesSnap}
@@ -1268,7 +1412,7 @@ export default function App() {
               profiles={mihomoProfiles}
               activeProfileId={activeProfileId ?? status?.mihomo?.active_profile_id ?? null}
               refreshingAll={refreshingAllProfiles}
-              serviceOffline={serviceOffline}
+              serviceOffline={controlUnavailable}
               locale={locale}
               openAddSignal={openAddProfileSignal}
               onConsumeOpenAdd={() => setOpenAddProfileSignal(0)}
@@ -1295,7 +1439,7 @@ export default function App() {
           {page === "traffic" && (
             <TrafficStatsPage
               status={status}
-              serviceOffline={serviceOffline}
+              serviceOffline={controlUnavailable}
               locale={locale}
               t={t}
               onError={setErrorMsg}
@@ -1307,7 +1451,7 @@ export default function App() {
               activeSubTab={systemLogsTab}
               onSubTabChange={setSystemLogsTab}
               status={status}
-              serviceOffline={serviceOffline}
+              serviceOffline={controlUnavailable}
               windowsServiceState={windowsServiceState}
               appVersion={appVersion}
               locale={locale}

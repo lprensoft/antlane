@@ -270,7 +270,7 @@ export function SettingsPage({
   }, [status?.mihomo?.config.dns, showDnsAdvanced]);
 
   const refreshGeoAssets = async () => {
-    if (serviceOffline) return;
+    if (serviceOffline || !status) return;
     try {
       const list = await api.listGeoAssets();
       setGeoAssets(list);
@@ -280,11 +280,11 @@ export function SettingsPage({
   };
 
   useEffect(() => {
-    if (!serviceOffline) {
+    if (!serviceOffline && status) {
       void refreshGeoAssets();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [serviceOffline]);
+  }, [serviceOffline, Boolean(status)]);
 
   useEffect(() => {
     return () => {

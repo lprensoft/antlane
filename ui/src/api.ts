@@ -17,6 +17,7 @@ import type {
   MihomoProfilesResult,
   MihomoProxiesSnapshot,
   MihomoRuleItem,
+  MinimalEngineStatus,
   PickedBackupFile,
   ProxyHealthStatus,
   ProxyServerConfig,
@@ -31,6 +32,9 @@ import type {
 } from "./types";
 
 export const api = {
+  isGuiElevated: () => invoke<boolean>("is_gui_elevated"),
+  getMinimalStatus: () => invoke<MinimalEngineStatus>("get_minimal_status"),
+  relaunchAsAdmin: () => invoke<void>("relaunch_as_admin"),
   getStatus: () => invoke<EngineStatus>("get_status"),
   getStartupState: () => invoke<BackendStartupStatus>("get_startup_state"),
   getRecentEvents: (sinceId: number, limit = 200) =>

@@ -1,4 +1,7 @@
-use antlane_common::{IpcRequest, IpcResponse, CONTROL_PIPE_NAME};
+use antlane_common::{
+    IpcRequest, IpcResponse, StatusIpcRequest, StatusIpcResponse, CONTROL_PIPE_NAME,
+    STATUS_PIPE_NAME,
+};
 use antlane_core::AntlaneEngine;
 use anyhow::{anyhow, Result};
 use std::ffi::c_void;
@@ -19,16 +22,27 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::Pipes::{
     CreateNamedPipeW, GetNamedPipeClientProcessId, ImpersonateNamedPipeClient, PIPE_READMODE_BYTE,
-    PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
 
-// SDDL: Allow full control to SYSTEM (SY) and Built-in Admins (BA),
-// read+write to Authenticated Users (AU) so standard-user GUI can talk to SYSTEM/Admin service,
+// Control pipe SDDL: Allow full control ONLY to SYSTEM (SY) and Built-in Admins (BA),
+// and explicitly deny Network Logon (NU). Standard users (AU) are NOT granted access.
+pub(crate) const CONTROL_PIPE_SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(D;;GA;;;NU)";
+
+// Read-only status pipe SDDL: Allow full control to SYSTEM (SY) and Built-in Admins (BA),
+// read+write to local Authenticated Users (AU) ONLY for minimal non-sensitive status/ping,
 // and explicitly deny Network Logon (NU).
-const PIPE_SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)(D;;GA;;;NU)";
+pub(crate) const STATUS_PIPE_SDDL: &str =
+    "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)(D;;GA;;;NU)";
 
 const MAX_IPC_LINE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_STATUS_IPC_LINE_BYTES: usize = 16 * 1024;
+const CONTROL_PIPE_BUFFER_BYTES: u32 = 65536;
+const STATUS_PIPE_BUFFER_BYTES: u32 = 4096;
+const MAX_CONCURRENT_STATUS_CLIENTS: usize = 32;
+const STATUS_PIPE_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const MAX_STATUS_REQUESTS_PER_CONN: usize = 64;
 
 pub trait RequestHandler: Send + Sync + 'static {
     fn handle<'a>(
@@ -42,6 +56,7 @@ pub trait RequestHandler: Send + Sync + 'static {
 pub struct ServiceIpcHandler {
     pub engine: Arc<AntlaneEngine>,
     pub shutdown_tx: tokio::sync::watch::Sender<bool>,
+    pub require_elevation: bool,
 }
 
 impl RequestHandler for ServiceIpcHandler {
@@ -58,6 +73,15 @@ impl RequestHandler for ServiceIpcHandler {
                     message: "拒绝访问：受控进程或其子进程无权访问 Antlane 控制通道".into(),
                 };
             }
+            if self.require_elevation && !client_elevated {
+                warn!(
+                    "Blocked non-elevated control IPC request from PID {}",
+                    client_pid
+                );
+                return IpcResponse::Error {
+                    message: "拒绝访问：Antlane 控制通道仅允许管理员权限访问".into(),
+                };
+            }
             if matches!(req, IpcRequest::Shutdown) {
                 let _ = self.shutdown_tx.send(true);
                 return IpcResponse::Ok;
@@ -71,6 +95,44 @@ impl RequestHandler for ServiceIpcHandler {
                     IpcResponse::Ok
                 }
                 other => self.engine.handle(other, client_pid, client_elevated).await,
+            }
+        })
+    }
+}
+
+pub trait StatusRequestHandler: Send + Sync + 'static {
+    fn handle<'a>(
+        &'a self,
+        req: StatusIpcRequest,
+        client_pid: u32,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = StatusIpcResponse> + Send + 'a>>;
+}
+
+pub struct ServiceStatusIpcHandler {
+    pub engine: Arc<AntlaneEngine>,
+}
+
+impl StatusRequestHandler for ServiceStatusIpcHandler {
+    fn handle<'a>(
+        &'a self,
+        req: StatusIpcRequest,
+        client_pid: u32,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = StatusIpcResponse> + Send + 'a>> {
+        Box::pin(async move {
+            if self.engine.is_pid_controlled(client_pid) {
+                warn!(
+                    "Blocked status IPC request from controlled PID {}",
+                    client_pid
+                );
+                return StatusIpcResponse::Error {
+                    message: "拒绝访问：受控进程或其子进程无权访问 Antlane 状态通道".into(),
+                };
+            }
+            match req {
+                StatusIpcRequest::Ping => StatusIpcResponse::Pong,
+                StatusIpcRequest::GetMinimalStatus => StatusIpcResponse::MinimalStatus {
+                    data: self.engine.get_minimal_status().await,
+                },
             }
         })
     }
@@ -460,8 +522,25 @@ impl RequestHandler for AntlaneEngine {
 
 pub fn create_pipe_server(
     pipe_name: &str,
-    use_sddl: bool,
+    sddl: Option<&str>,
     first_instance: bool,
+) -> Result<NamedPipeServer> {
+    create_pipe_server_with_buffers(pipe_name, sddl, first_instance, CONTROL_PIPE_BUFFER_BYTES)
+}
+
+pub fn create_status_pipe_server(
+    pipe_name: &str,
+    sddl: Option<&str>,
+    first_instance: bool,
+) -> Result<NamedPipeServer> {
+    create_pipe_server_with_buffers(pipe_name, sddl, first_instance, STATUS_PIPE_BUFFER_BYTES)
+}
+
+pub fn create_pipe_server_with_buffers(
+    pipe_name: &str,
+    sddl: Option<&str>,
+    first_instance: bool,
+    buf_size: u32,
 ) -> Result<NamedPipeServer> {
     let wide_name: Vec<u16> = pipe_name.encode_utf16().chain(std::iter::once(0)).collect();
     let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
@@ -471,8 +550,8 @@ pub fn create_pipe_server(
         bInheritHandle: 0,
     };
 
-    let sa_ptr = if use_sddl {
-        let wide_sddl: Vec<u16> = PIPE_SDDL.encode_utf16().chain(std::iter::once(0)).collect();
+    let sa_ptr = if let Some(sddl_str) = sddl {
+        let wide_sddl: Vec<u16> = sddl_str.encode_utf16().chain(std::iter::once(0)).collect();
         let ok = unsafe {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
                 wide_sddl.as_ptr(),
@@ -503,10 +582,10 @@ pub fn create_pipe_server(
         CreateNamedPipeW(
             wide_name.as_ptr(),
             open_mode,
-            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
             PIPE_UNLIMITED_INSTANCES,
-            65536,
-            65536,
+            buf_size,
+            buf_size,
             0,
             sa_ptr,
         )
@@ -531,7 +610,7 @@ pub async fn serve_ipc_server<H: RequestHandler>(
     handler: Arc<H>,
     mut server: NamedPipeServer,
     pipe_name: String,
-    use_sddl: bool,
+    sddl: Option<&'static str>,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
     info!("Named Pipe IPC listening on {}", pipe_name);
@@ -548,7 +627,7 @@ pub async fn serve_ipc_server<H: RequestHandler>(
                 match res {
                     Ok(()) => {
                         let connected = server;
-                        server = match create_pipe_server(&pipe_name, use_sddl, false) {
+                        server = match create_pipe_server(&pipe_name, sddl, false) {
                             Ok(s) => s,
                             Err(e) => {
                                 error!("Failed creating next pipe instance: {}", e);
@@ -576,11 +655,74 @@ pub async fn serve_ipc_server<H: RequestHandler>(
 pub async fn run_ipc_server<H: RequestHandler>(
     handler: Arc<H>,
     pipe_name: String,
-    use_sddl: bool,
+    sddl: Option<&'static str>,
     shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
-    let server = create_pipe_server(&pipe_name, use_sddl, true)?;
-    serve_ipc_server(handler, server, pipe_name, use_sddl, shutdown_rx).await
+    let server = create_pipe_server(&pipe_name, sddl, true)?;
+    serve_ipc_server(handler, server, pipe_name, sddl, shutdown_rx).await
+}
+
+pub async fn serve_status_ipc_server<H: StatusRequestHandler>(
+    handler: Arc<H>,
+    mut server: NamedPipeServer,
+    pipe_name: String,
+    sddl: Option<&'static str>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) -> Result<()> {
+    info!("Read-only Status Named Pipe IPC listening on {}", pipe_name);
+    let concurrency_limit = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_STATUS_CLIENTS));
+
+    loop {
+        tokio::select! {
+            biased;
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            res = server.connect() => {
+                match res {
+                    Ok(()) => {
+                        let connected = server;
+                        server = match create_status_pipe_server(&pipe_name, sddl, false) {
+                            Ok(s) => s,
+                            Err(e) => {
+                                error!("Failed creating next status pipe instance: {}", e);
+                                return Err(e);
+                            }
+                        };
+                        let Ok(permit) = concurrency_limit.clone().try_acquire_owned() else {
+                            warn!("Status IPC concurrency limit reached ({}); dropping client", MAX_CONCURRENT_STATUS_CLIENTS);
+                            drop(connected);
+                            continue;
+                        };
+                        let h = Arc::clone(&handler);
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            if let Err(e) = handle_status_pipe_client(connected, h).await {
+                                debug!("Status IPC client disconnected: {}", e);
+                            }
+                        });
+                    }
+                    Err(e) => {
+                        warn!("Status named pipe connect error: {}", e);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub async fn run_status_ipc_server<H: StatusRequestHandler>(
+    handler: Arc<H>,
+    pipe_name: String,
+    sddl: Option<&'static str>,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) -> Result<()> {
+    let server = create_status_pipe_server(&pipe_name, sddl, true)?;
+    serve_status_ipc_server(handler, server, pipe_name, sddl, shutdown_rx).await
 }
 
 pub(crate) async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
@@ -702,6 +844,51 @@ async fn handle_pipe_client<H: RequestHandler>(
     Ok(())
 }
 
+async fn handle_status_pipe_client<H: StatusRequestHandler>(
+    stream: NamedPipeServer,
+    handler: Arc<H>,
+) -> Result<()> {
+    let mut client_pid: u32 = 0;
+    let raw_handle_val = stream.as_raw_handle() as isize;
+    let ok = unsafe { GetNamedPipeClientProcessId(raw_handle_val as HANDLE, &mut client_pid) };
+    if ok == 0 || client_pid == 0 {
+        return Err(anyhow!("Failed resolving Status Named Pipe client PID"));
+    }
+    let (reader, mut writer) = tokio::io::split(stream);
+    let mut buf_reader = BufReader::new(reader);
+
+    for _ in 0..MAX_STATUS_REQUESTS_PER_CONN {
+        let Some(line) = tokio::time::timeout(
+            STATUS_PIPE_IO_TIMEOUT,
+            read_bounded_line(&mut buf_reader, MAX_STATUS_IPC_LINE_BYTES),
+        )
+        .await
+        .map_err(|_| anyhow!("Status IPC client read timed out"))??
+        else {
+            break;
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let resp = match serde_json::from_str::<StatusIpcRequest>(trimmed) {
+            Ok(req) => handler.handle(req, client_pid).await,
+            Err(e) => StatusIpcResponse::Error {
+                message: format!("Invalid status IPC request: {e}"),
+            },
+        };
+        let mut out = serde_json::to_string(&resp)?;
+        out.push('\n');
+        tokio::time::timeout(STATUS_PIPE_IO_TIMEOUT, async {
+            writer.write_all(out.as_bytes()).await?;
+            writer.flush().await
+        })
+        .await
+        .map_err(|_| anyhow!("Status IPC client write timed out"))??;
+    }
+    Ok(())
+}
+
 pub async fn send_single_ipc_request(pipe_name: &str, req: &IpcRequest) -> Result<IpcResponse> {
     use tokio::net::windows::named_pipe::ClientOptions;
 
@@ -734,6 +921,53 @@ pub async fn send_single_ipc_request(pipe_name: &str, req: &IpcRequest) -> Resul
 #[allow(dead_code)]
 pub fn default_pipe_name() -> &'static str {
     CONTROL_PIPE_NAME
+}
+
+#[allow(dead_code)]
+pub fn default_status_pipe_name() -> &'static str {
+    STATUS_PIPE_NAME
+}
+
+#[cfg(test)]
+async fn send_raw_pipe_line(pipe_name: &str, raw_json: &str) -> Result<String> {
+    use tokio::net::windows::named_pipe::ClientOptions;
+
+    const ERROR_PIPE_BUSY: i32 = 231;
+    let mut attempts = 0usize;
+    let client = loop {
+        match ClientOptions::new().open(pipe_name) {
+            Ok(c) => break c,
+            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) && attempts < 5 => {
+                attempts += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    };
+    let (reader, mut writer) = tokio::io::split(client);
+    let mut payload = raw_json.to_string();
+    if !payload.ends_with('\n') {
+        payload.push('\n');
+    }
+    writer.write_all(payload.as_bytes()).await?;
+    writer.flush().await?;
+
+    let mut buf_reader = BufReader::new(reader);
+    let line = read_bounded_line(&mut buf_reader, MAX_STATUS_IPC_LINE_BYTES)
+        .await?
+        .ok_or_else(|| anyhow!("Empty IPC response"))?;
+    Ok(line)
+}
+
+#[cfg(test)]
+async fn send_single_status_ipc_request(
+    pipe_name: &str,
+    req: &StatusIpcRequest,
+) -> Result<StatusIpcResponse> {
+    let payload = serde_json::to_string(req)?;
+    let line = send_raw_pipe_line(pipe_name, &payload).await?;
+    let resp: StatusIpcResponse = serde_json::from_str(&line)?;
+    Ok(resp)
 }
 
 #[cfg(test)]
@@ -775,7 +1009,7 @@ mod tests {
             blocked_pid: u32::MAX,
         });
         let srv1 = tokio::spawn(async move {
-            let _ = run_ipc_server(h_ok, p_ok, false, rx1).await;
+            let _ = run_ipc_server(h_ok, p_ok, None, rx1).await;
         });
 
         tokio::time::sleep(std::time::Duration::from_millis(80)).await;
@@ -809,7 +1043,7 @@ mod tests {
             blocked_pid: std::process::id(),
         });
         let srv2 = tokio::spawn(async move {
-            let _ = run_ipc_server(h_blk, p_blk, false, rx2).await;
+            let _ = run_ipc_server(h_blk, p_blk, None, rx2).await;
         });
 
         tokio::time::sleep(std::time::Duration::from_millis(80)).await;
@@ -830,5 +1064,234 @@ mod tests {
     #[test]
     fn elevation_probe_fails_safely_on_null_pipe_handle() {
         assert!(!is_pipe_client_elevated(std::ptr::null_mut()));
+    }
+
+    #[test]
+    fn control_and_status_sddl_strings_parse_and_enforce_expected_principals() {
+        for sddl in [CONTROL_PIPE_SDDL, STATUS_PIPE_SDDL] {
+            let wide: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+            let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+            let ok = unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    wide.as_ptr(),
+                    1,
+                    &mut sd,
+                    std::ptr::null_mut(),
+                )
+            };
+            assert_ne!(ok, 0, "Failed parsing SDDL: {sddl}");
+            assert!(!sd.is_null());
+            unsafe {
+                LocalFree(sd as *mut c_void);
+            }
+        }
+
+        assert!(CONTROL_PIPE_SDDL.contains("(A;;GA;;;SY)"));
+        assert!(CONTROL_PIPE_SDDL.contains("(A;;GA;;;BA)"));
+        assert!(CONTROL_PIPE_SDDL.contains("(D;;GA;;;NU)"));
+        assert!(!CONTROL_PIPE_SDDL.contains(";;;AU)"));
+        assert!(!CONTROL_PIPE_SDDL.contains(";;;WD)"));
+        assert!(!CONTROL_PIPE_SDDL.contains(";;;BU)"));
+
+        assert!(STATUS_PIPE_SDDL.contains("(A;;GRGW;;;AU)"));
+        assert!(STATUS_PIPE_SDDL.contains("(D;;GA;;;NU)"));
+    }
+
+    struct ElevationGateHandler {
+        require_elevation: bool,
+        simulated_elevated: bool,
+    }
+
+    impl RequestHandler for ElevationGateHandler {
+        fn handle<'a>(
+            &'a self,
+            req: IpcRequest,
+            _client_pid: u32,
+            client_elevated: bool,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = IpcResponse> + Send + 'a>>
+        {
+            let effective_elevated = client_elevated && self.simulated_elevated;
+            Box::pin(async move {
+                if self.require_elevation && !effective_elevated {
+                    return IpcResponse::Error {
+                        message: "拒绝访问：Antlane 控制通道仅允许管理员权限访问".into(),
+                    };
+                }
+                match req {
+                    IpcRequest::Ping => IpcResponse::Pong,
+                    _ => IpcResponse::Ok,
+                }
+            })
+        }
+    }
+
+    struct MockStatusHandler {
+        blocked_pid: u32,
+    }
+
+    impl StatusRequestHandler for MockStatusHandler {
+        fn handle<'a>(
+            &'a self,
+            req: StatusIpcRequest,
+            client_pid: u32,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = StatusIpcResponse> + Send + 'a>>
+        {
+            Box::pin(async move {
+                if client_pid == self.blocked_pid {
+                    return StatusIpcResponse::Error {
+                        message: "blocked controlled pid".into(),
+                    };
+                }
+                match req {
+                    StatusIpcRequest::Ping => StatusIpcResponse::Pong,
+                    StatusIpcRequest::GetMinimalStatus => StatusIpcResponse::MinimalStatus {
+                        data: antlane_common::MinimalEngineStatus {
+                            service_running: true,
+                            engine_enabled: true,
+                            windivert_loaded: true,
+                            wfp_active: true,
+                            persistent_kill_switch_rules: 2,
+                            mihomo_enabled: true,
+                            mihomo_running: true,
+                            mihomo_mode: antlane_common::MihomoMode::Rule,
+                            mixed_port_enabled: false,
+                            mixed_port: Some(7897),
+                            started_at_ms: 12345,
+                        },
+                    },
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn control_pipe_elevation_gate_rejects_non_elevated_clients() {
+        let pipe = format!(
+            r"\\.\pipe\AntlaneTestElevGate_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        );
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let p = pipe.clone();
+        let h = Arc::new(ElevationGateHandler {
+            require_elevation: true,
+            simulated_elevated: false,
+        });
+        let srv = tokio::spawn(async move {
+            let _ = run_ipc_server(h, p, None, rx).await;
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        for req in [
+            IpcRequest::Ping,
+            IpcRequest::Shutdown,
+            IpcRequest::EmergencyUnlock,
+            IpcRequest::GetRecentEvents {
+                since_id: 0,
+                limit: 10,
+            },
+            IpcRequest::SetEngineEnabled { enabled: false },
+            IpcRequest::DeleteRule {
+                rule_id: uuid::Uuid::new_v4(),
+            },
+        ] {
+            let resp = send_single_ipc_request(&pipe, &req).await.unwrap();
+            match resp {
+                IpcResponse::Error { message } => {
+                    assert!(message.contains("管理员权限"), "unexpected error: {message}");
+                }
+                other => panic!("expected Error for non-elevated client, got {other:?}"),
+            }
+        }
+
+        let _ = tx.send(true);
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn status_pipe_allows_minimal_queries_and_rejects_control_or_controlled_pid() {
+        let pipe = format!(
+            r"\\.\pipe\AntlaneTestStatus_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        );
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let p = pipe.clone();
+        let h = Arc::new(MockStatusHandler {
+            blocked_pid: u32::MAX,
+        });
+        let srv = tokio::spawn(async move {
+            let _ = run_status_ipc_server(h, p, None, rx).await;
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        let pong = send_single_status_ipc_request(&pipe, &StatusIpcRequest::Ping)
+            .await
+            .unwrap();
+        assert!(matches!(pong, StatusIpcResponse::Pong));
+
+        let minimal = send_single_status_ipc_request(&pipe, &StatusIpcRequest::GetMinimalStatus)
+            .await
+            .unwrap();
+        match minimal {
+            StatusIpcResponse::MinimalStatus { data } => {
+                assert!(data.service_running);
+                assert!(data.engine_enabled);
+                assert_eq!(data.persistent_kill_switch_rules, 2);
+            }
+            other => panic!("expected MinimalStatus, got {other:?}"),
+        }
+
+        for raw_cmd in [
+            r#"{"cmd":"emergency_unlock"}"#,
+            r#"{"cmd":"shutdown"}"#,
+            r#"{"cmd":"get_recent_events","since_id":0,"limit":10}"#,
+        ] {
+            let line = send_raw_pipe_line(&pipe, raw_cmd).await.unwrap();
+            let parsed: StatusIpcResponse = serde_json::from_str(&line).unwrap();
+            assert!(
+                matches!(parsed, StatusIpcResponse::Error { .. }),
+                "expected Error for {raw_cmd}, got {parsed:?}"
+            );
+        }
+
+        let _ = tx.send(true);
+        let _ = srv.await;
+
+        // Controlled PID is rejected on status pipe too
+        let pipe_blk = format!(
+            r"\\.\pipe\AntlaneTestStatusBlk_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        );
+        let (tx2, rx2) = tokio::sync::watch::channel(false);
+        let p2 = pipe_blk.clone();
+        let h2 = Arc::new(MockStatusHandler {
+            blocked_pid: std::process::id(),
+        });
+        let srv2 = tokio::spawn(async move {
+            let _ = run_status_ipc_server(h2, p2, None, rx2).await;
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        let blk_resp = send_single_status_ipc_request(&pipe_blk, &StatusIpcRequest::GetMinimalStatus)
+            .await
+            .unwrap();
+        assert!(matches!(blk_resp, StatusIpcResponse::Error { .. }));
+
+        let _ = tx2.send(true);
+        let _ = srv2.await;
+    }
+
+    #[tokio::test]
+    async fn status_pipe_creation_with_sddl_and_reject_remote_clients_succeeds() {
+        let pipe = format!(
+            r"\\.\pipe\AntlaneTestStatusSddl_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        );
+        let server = create_status_pipe_server(&pipe, Some(STATUS_PIPE_SDDL), true)
+            .expect("status pipe with SDDL and PIPE_REJECT_REMOTE_CLIENTS must succeed");
+        drop(server);
     }
 }

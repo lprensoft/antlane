@@ -531,14 +531,15 @@ struct BackendServiceSnapshot {
 fn ensure_service_binary_path(
     service: &windows_service::service::Service,
     expected_svc_exe: &Path,
-) {
+) -> Result<()> {
     let clean_svc_exe = strip_verbatim_prefix(expected_svc_exe);
+    crate::service_security::validate_service_binary_security(&clean_svc_exe)?;
     let Ok(cfg) = service.query_config() else {
-        return;
+        return Ok(());
     };
     let configured_exe = parse_service_binary_exe(&cfg.executable_path);
     if normalize_path_key(&configured_exe) == normalize_path_key(&clean_svc_exe) {
-        return;
+        return Ok(());
     }
 
     info!(
@@ -561,6 +562,7 @@ fn ensure_service_binary_path(
     if let Err(e) = service.change_config(&updated) {
         warn!("Failed updating AntlaneService binary path: {e}");
     }
+    Ok(())
 }
 
 fn stop_backend_gracefully(target_dir: &Path) -> Result<BackendServiceSnapshot> {
@@ -1414,7 +1416,7 @@ fn restart_backend_after_update(
                 | ServiceAccess::CHANGE_CONFIG,
         )?;
         let expected_svc_exe = clean_target.join("antlane-service.exe");
-        ensure_service_binary_path(&service, &expected_svc_exe);
+        ensure_service_binary_path(&service, &expected_svc_exe)?;
         info!("Restarting Windows service '{SERVICE_NAME}'...");
         service.start(&[] as &[&str])?;
         for _ in 0..60 {

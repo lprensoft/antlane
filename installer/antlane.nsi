@@ -89,6 +89,9 @@ LangString STR_SEC_AUTOSTART_DESC ${LANG_ENGLISH} "Automatically start Antlane s
 LangString STR_FINISH_LAUNCH ${LANG_ENGLISH} "Launch Antlane now"
 LangString STR_ERR_X64_ONLY ${LANG_ENGLISH} "Antlane requires a native 64-bit x64 (AMD64) version of Windows. 32-bit and ARM64 Windows are not supported."
 LangString STR_INSTALL_SERVICE_WARN ${LANG_ENGLISH} "Antlane files were installed, but registering or starting AntlaneService failed (it may have been blocked by security software).$\r$\n$\r$\nYou can open Antlane and retry installing the Windows Service from Settings."
+LangString STR_INSTALL_SERVICE_UNSAFE_DIR ${LANG_ENGLISH} "Antlane files were installed, but AntlaneService (LocalSystem) was NOT registered because the installation folder or its parent directory is writable by standard users.$\r$\n$\r$\nTo enable the Windows Service safely, reinstall Antlane into a protected directory such as C:\Program Files\Antlane."
+LangString STR_ERR_DRIVE_ROOT_INSTDIR ${LANG_ENGLISH} "Installing Antlane directly into a drive root (such as C:\ or D:\) is not supported. Please choose a dedicated folder such as C:\Program Files\Antlane."
+LangString STR_ERR_REPARSE_INSTDIR ${LANG_ENGLISH} "The selected installation folder is a symbolic link or junction point, which is not allowed for security reasons. Please choose a real local directory."
 LangString STR_INSTALL_FILES_FAILED ${LANG_ENGLISH} "Failed to write one or more Antlane files to the installation folder (a file may be locked by a running process or security software).$\r$\n$\r$\nInstallation was aborted. Please close any running Antlane processes and retry."
 LangString STR_UPDATE_IN_PROGRESS ${LANG_ENGLISH} "Another Antlane installation, uninstallation, or in-app update is currently in progress. To avoid file conflicts or incomplete files, please wait a moment for it to finish and then retry."
 LangString STR_PROC_CHECK_FAILED ${LANG_ENGLISH} "Failed to verify whether an Antlane update or target process is currently running (Windows process inspection failed or timed out).$\r$\n$\r$\nOperation was aborted to avoid corrupting active files. Please close Antlane and retry as Administrator."
@@ -117,6 +120,9 @@ LangString STR_SEC_AUTOSTART_DESC ${LANG_SIMPCHINESE} "开机后自动静默启�
 LangString STR_FINISH_LAUNCH ${LANG_SIMPCHINESE} "立即启动 Antlane"
 LangString STR_ERR_X64_ONLY ${LANG_SIMPCHINESE} "Antlane 仅支持原生 64 位 x64（AMD64）Windows 系统，不支持 32 位或 ARM64 系统。"
 LangString STR_INSTALL_SERVICE_WARN ${LANG_SIMPCHINESE} "Antlane 文件已安装完成，但注册或启动 AntlaneService 系统服务失败（可能被安全软件拦截）。$\r$\n$\r$\n您可以启动 Antlane 后，在「设置」中重试安装系统服务。"
+LangString STR_INSTALL_SERVICE_UNSAFE_DIR ${LANG_SIMPCHINESE} "Antlane 文件已安装完成，但未注册 AntlaneService（LocalSystem）系统服务：所选安装目录或其上级目录允许普通用户写入，存在本地提权风险。$\r$\n$\r$\n如需注册系统服务，请重新安装到受管理员保护的目录（推荐 C:\Program Files\Antlane）。"
+LangString STR_ERR_DRIVE_ROOT_INSTDIR ${LANG_SIMPCHINESE} "不支持将 Antlane 直接安装到磁盘根目录（如 C:\ 或 D:\）。请选择专用安装目录（推荐 C:\Program Files\Antlane）。"
+LangString STR_ERR_REPARSE_INSTDIR ${LANG_SIMPCHINESE} "所选安装目录是符号链接或目录联接点（Reparse Point），出于安全原因已禁止安装。请选择真实的本地目录。"
 LangString STR_INSTALL_FILES_FAILED ${LANG_SIMPCHINESE} "写入一个或多个 Antlane 文件到安装目录失败（文件可能被运行中的进程或安全软件占用）。$\r$\n$\r$\n已中止安装，请关闭正在运行的 Antlane 进程后重试。"
 LangString STR_UPDATE_IN_PROGRESS ${LANG_SIMPCHINESE} "检测到另一个 Antlane 安装、卸载或应用内更新正在进行。为避免文件冲突或留下不完整文件，请稍候片刻待其完成后再重试。"
 LangString STR_PROC_CHECK_FAILED ${LANG_SIMPCHINESE} "无法确认当前是否存在正在运行的 Antlane 更新或目标进程（Windows 进程查询失败或超时）。$\r$\n$\r$\n为避免损坏正在使用的文件已中止操作，请关闭 Antlane 后以管理员身份重试。"
@@ -145,6 +151,9 @@ LangString STR_SEC_AUTOSTART_DESC ${LANG_TRADCHINESE} "開機後自動靜默啟�
 LangString STR_FINISH_LAUNCH ${LANG_TRADCHINESE} "立即啟動 Antlane"
 LangString STR_ERR_X64_ONLY ${LANG_TRADCHINESE} "Antlane 僅支援原生 64 位元 x64（AMD64）Windows 系統，不支援 32 位元或 ARM64 系統。"
 LangString STR_INSTALL_SERVICE_WARN ${LANG_TRADCHINESE} "Antlane 檔案已安裝完成，但註冊或啟動 AntlaneService 系統服務失敗（可能遭安全軟體攔截）。$\r$\n$\r$\n您可開啟 Antlane 後於「設定」中重試安裝系統服務。"
+LangString STR_INSTALL_SERVICE_UNSAFE_DIR ${LANG_TRADCHINESE} "Antlane 檔案已安裝完成，但未註冊 AntlaneService（LocalSystem）系統服務：所選安裝資料夾或其上層目錄允許一般使用者寫入，存在本機提權風險。$\r$\n$\r$\n如需註冊系統服務，請重新安裝至受系統管理員保護的目錄（建議 C:\Program Files\Antlane）。"
+LangString STR_ERR_DRIVE_ROOT_INSTDIR ${LANG_TRADCHINESE} "不支援將 Antlane 直接安裝至磁碟機根目錄（例如 C:\ 或 D:\）。請選擇專用安裝資料夾（建議 C:\Program Files\Antlane）。"
+LangString STR_ERR_REPARSE_INSTDIR ${LANG_TRADCHINESE} "所選安裝資料夾為符號連結或目錄連接點（Reparse Point），基於安全原因已禁止安裝。請選擇真實的本機資料夾。"
 LangString STR_INSTALL_FILES_FAILED ${LANG_TRADCHINESE} "寫入一個或多個 Antlane 檔案至安裝資料夾失敗（檔案可能正被執行中的程序或安全軟體鎖定）。$\r$\n$\r$\n已中止安裝，請關閉正在執行的 Antlane 程序後重試。"
 LangString STR_UPDATE_IN_PROGRESS ${LANG_TRADCHINESE} "偵測到另一個 Antlane 安裝、解除安裝或應用程式內更新正在進行。為避免檔案衝突或留下不完整檔案，請稍候片刻待其完成後再重試。"
 LangString STR_PROC_CHECK_FAILED ${LANG_TRADCHINESE} "無法確認目前是否存在正在執行的 Antlane 更新或目標程序（Windows 程序查詢失敗或逾時）。$\r$\n$\r$\n為避免損壞正在使用的檔案已中止操作，請關閉 Antlane 後以系統管理員身分重試。"
@@ -443,11 +452,79 @@ Var MUTATION_MUTEX
   Delete "$SMPROGRAMS\${PRODUCT_NAME}\解除安裝 Antlane.lnk"
 !macroend
 
+!macro ExcludeInstDirPrefix PREFIX_RAW
+  !insertmacro StripTrailingSlash $1 "${PREFIX_RAW}"
+  ${If} $1 != ""
+    StrLen $2 $1
+    StrCpy $3 $R8 $2
+    ${If} $3 == $1
+      StrCpy $4 $R8 1 $2
+      ${If} $4 == ""
+      ${OrIf} $4 == "\"
+        StrCpy $R3 0
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
+!macroend
+
+!macro AbortIfReparsePoint TARGET_PATH
+  System::Call 'kernel32::GetFileAttributesW(w "${TARGET_PATH}") i .r0'
+  ${If} $0 != -1
+    IntOp $1 $0 & 0x400
+    ${If} $1 != 0
+      SetErrorLevel 1
+      ${IfNot} ${Silent}
+        MessageBox MB_OK|MB_ICONSTOP "$(STR_ERR_REPARSE_INSTDIR)"
+      ${EndIf}
+      Abort
+    ${EndIf}
+  ${EndIf}
+!macroend
+
+!macro ResetKnownFileAcl FILE_PATH
+  ${If} ${FileExists} "${FILE_PATH}"
+    nsExec::ExecToLog '"$SYSDIR\icacls.exe" "${FILE_PATH}" /reset /L /Q'
+    Pop $0
+    nsExec::ExecToLog '"$SYSDIR\icacls.exe" "${FILE_PATH}" /setowner "*S-1-5-32-544" /L /Q'
+    Pop $0
+  ${EndIf}
+!macroend
+
 Section "$(STR_SEC_CORE_NAME)" SecCore
   SectionIn RO
 
   SetRegView 64
   SetShellVarContext all
+
+  !insertmacro StripTrailingSlash $R8 "$INSTDIR"
+  StrLen $1 $R8
+  ${If} $1 <= 2
+    SetErrorLevel 1
+    ${IfNot} ${Silent}
+      MessageBox MB_OK|MB_ICONSTOP "$(STR_ERR_DRIVE_ROOT_INSTDIR)"
+    ${EndIf}
+    Abort
+  ${EndIf}
+  !insertmacro AbortIfReparsePoint "$R8"
+
+  ; Determine whether $R8 is a dedicated custom ...\Antlane folder outside protected/user trees
+  StrCpy $R3 1
+  !insertmacro ExcludeInstDirPrefix "$PROGRAMFILES64"
+  !insertmacro ExcludeInstDirPrefix "$WINDIR"
+  ReadEnvStr $0 "USERPROFILE"
+  ${If} $0 != ""
+    !insertmacro ExcludeInstDirPrefix "$0"
+  ${EndIf}
+  ReadEnvStr $0 "SystemDrive"
+  ${If} $0 != ""
+    !insertmacro ExcludeInstDirPrefix "$0\Users"
+  ${EndIf}
+  ${If} $R3 == 1
+    StrCpy $3 $R8 "" -8
+    ${If} $3 != "\Antlane"
+      StrCpy $R3 0
+    ${EndIf}
+  ${EndIf}
 
   !insertmacro AcquireMutationMutex
 
@@ -496,6 +573,16 @@ Section "$(STR_SEC_CORE_NAME)" SecCore
   Pop $0
   Sleep 300
 
+  ; Harden dedicated custom Antlane directory BEFORE extracting files (no /T traversal)
+  ${If} $R3 == 1
+    CreateDirectory "$R8"
+    !insertmacro AbortIfReparsePoint "$R8"
+    nsExec::ExecToLog '"$SYSDIR\icacls.exe" "$R8" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" /grant:r "*S-1-5-32-544:(OI)(CI)F" /grant:r "*S-1-5-32-545:(OI)(CI)RX" /L /Q'
+    Pop $0
+    nsExec::ExecToLog '"$SYSDIR\icacls.exe" "$R8" /setowner "*S-1-5-32-544" /L /Q'
+    Pop $0
+  ${EndIf}
+
   ClearErrors
   SetOutPath "$INSTDIR"
   File "${STAGE_DIR}\antlane.exe"
@@ -518,10 +605,29 @@ Section "$(STR_SEC_CORE_NAME)" SecCore
     Abort
   ${EndIf}
 
+  ; Reset inherited ACL and owner ONLY on the directory and known Antlane binaries
+  ${If} $R3 == 1
+    nsExec::ExecToLog '"$SYSDIR\icacls.exe" "$R8" /setowner "*S-1-5-32-544" /L /Q'
+    Pop $0
+    !insertmacro ResetKnownFileAcl "$R8\antlane.exe"
+    !insertmacro ResetKnownFileAcl "$R8\antlane-service.exe"
+    !insertmacro ResetKnownFileAcl "$R8\WinDivert.dll"
+    !insertmacro ResetKnownFileAcl "$R8\WinDivert64.sys"
+    !insertmacro ResetKnownFileAcl "$R8\mihomo.exe"
+    !insertmacro ResetKnownFileAcl "$R8\geoip.metadb"
+    !insertmacro ResetKnownFileAcl "$R8\uninstall.exe"
+  ${EndIf}
+
   DetailPrint "$(STR_INSTALLING_SERVICE)"
   nsExec::ExecToLog '"$INSTDIR\antlane-service.exe" install-service'
   Pop $0
-  ${If} $0 != 0
+  ${If} $0 == 20
+    DetailPrint "Warning: antlane-service.exe refused service registration due to unsafe directory permissions (exit=20)."
+    SetErrorLevel 1
+    ${IfNot} ${Silent}
+      MessageBox MB_OK|MB_ICONEXCLAMATION "$(STR_INSTALL_SERVICE_UNSAFE_DIR)"
+    ${EndIf}
+  ${ElseIf} $0 != 0
     DetailPrint "Error: antlane-service.exe install-service exited with code $0"
     SetErrorLevel 1
     ${IfNot} ${Silent}

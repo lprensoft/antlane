@@ -1,5 +1,9 @@
 import type { TranslationKey } from "../i18n";
-import type { EngineStatus, MihomoProxiesSnapshot } from "../types";
+import type {
+  EngineStatus,
+  MihomoProxiesSnapshot,
+  MinimalEngineStatus,
+} from "../types";
 import { countRealMihomoNodes } from "../pages/DashboardPage";
 import {
   ActivityIcon,
@@ -34,6 +38,8 @@ interface SidebarProps {
   onSelectPage: (page: NavPage) => void;
   appVersion: string;
   status: EngineStatus | null;
+  minimalStatus?: MinimalEngineStatus | null;
+  isElevated?: boolean | null;
   serviceOffline: boolean;
   isStartingService: boolean;
   proxiesCount: number;
@@ -51,6 +57,8 @@ export function Sidebar({
   onSelectPage,
   appVersion,
   status,
+  minimalStatus,
+  isElevated,
   serviceOffline,
   isStartingService,
   proxiesCount,
@@ -62,11 +70,16 @@ export function Sidebar({
   hasUpdate,
   t,
 }: SidebarProps) {
+  const isReadOnlyOnline = isElevated === false && !serviceOffline && Boolean(minimalStatus);
+  const effectiveEngineEnabled = isReadOnlyOnline
+    ? Boolean(minimalStatus?.engine_enabled)
+    : Boolean(status?.config.engine_enabled);
+
   const statusDotClass = serviceOffline
     ? isStartingService
       ? "warn"
       : "err"
-    : status?.config.engine_enabled
+    : effectiveEngineEnabled
       ? "ok"
       : "warn";
 
@@ -74,9 +87,13 @@ export function Sidebar({
     ? isStartingService
       ? t("sidebar.statusStarting")
       : t("sidebar.statusOffline")
-    : status?.config.engine_enabled
-      ? t("sidebar.statusRunning")
-      : t("sidebar.statusPaused");
+    : isReadOnlyOnline
+      ? effectiveEngineEnabled
+        ? t("sidebar.statusRunningReadOnly")
+        : t("sidebar.statusPausedReadOnly")
+      : effectiveEngineEnabled
+        ? t("sidebar.statusRunning")
+        : t("sidebar.statusPaused");
 
   return (
     <aside className="sidebar">

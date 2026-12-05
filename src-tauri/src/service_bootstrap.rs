@@ -42,7 +42,7 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::Win32::UI::Shell::{
     ShellExecuteExW, ShellExecuteW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
+use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNORMAL};
 
 const SERVICE_NAME: &str = "AntlaneService";
 const SERVICE_EXE_NAME: &str = "antlane-service.exe";
@@ -374,6 +374,19 @@ pub(crate) fn run_elevated_service_args_and_wait(
             AppLocale::ZhCn => "无法读取提权命令的退出状态码".to_string(),
             AppLocale::ZhTw => "無法讀取權限提升命令的結束狀態碼".to_string(),
             AppLocale::En => "Failed reading elevated process exit code.".to_string(),
+        });
+    }
+    if exit_code == 20 {
+        return Err(match locale {
+            AppLocale::ZhCn => {
+                "拒绝注册系统服务：当前所在目录或其上级目录允许普通用户写入，存在本地提权风险。请使用安装包将 Antlane 安装到 C:\\Program Files\\Antlane 等受保护目录后再启用系统服务；当前目录仅支持以临时后台模式运行。".to_string()
+            }
+            AppLocale::ZhTw => {
+                "拒絕註冊系統服務：目前所在資料夾或其上層目錄允許一般使用者寫入，存在本機提權風險。請使用安裝程式將 Antlane 安裝至 C:\\Program Files\\Antlane 等受保護目錄後再啟用系統服務；目前資料夾僅支援以暫時背景模式執行。".to_string()
+            }
+            AppLocale::En => {
+                "Refused registering Windows Service: the current directory or one of its parent directories is writable by standard users (LocalSystem privilege-escalation risk). Please install Antlane into a protected directory such as C:\\Program Files\\Antlane, or run in temporary daemon mode.".to_string()
+            }
         });
     }
     if exit_code != 0 {
@@ -787,6 +800,76 @@ pub(crate) fn is_current_process_elevated() -> bool {
 
         is_system || (is_admin && ok_elev != 0 && elevation.TokenIsElevated != 0)
     }
+}
+
+static RELAUNCH_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn relaunch_gui_as_admin(app: &AppHandle, locale: AppLocale) -> Result<(), String> {
+    if is_current_process_elevated() {
+        return Ok(());
+    }
+    if RELAUNCH_IN_PROGRESS
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Ok(());
+    }
+
+    let current_exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => {
+            RELAUNCH_IN_PROGRESS.store(false, Ordering::SeqCst);
+            return Err(format!("Failed resolving current executable path: {e}"));
+        }
+    };
+    let workdir = current_exe
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    let verb: Vec<u16> = "runas\0".encode_utf16().collect();
+    let file: Vec<u16> = current_exe
+        .as_os_str()
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let params: Vec<u16> = "--takeover-instance\0".encode_utf16().collect();
+    let dir: Vec<u16> = workdir
+        .as_os_str()
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let mut sei: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+    sei.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+    sei.fMask = 0;
+    sei.lpVerb = verb.as_ptr();
+    sei.lpFile = file.as_ptr();
+    sei.lpParameters = params.as_ptr();
+    sei.lpDirectory = dir.as_ptr();
+    sei.nShow = SW_SHOWNORMAL;
+
+    let ok = unsafe { ShellExecuteExW(&mut sei) };
+    if ok == 0 {
+        RELAUNCH_IN_PROGRESS.store(false, Ordering::SeqCst);
+        let err = unsafe { GetLastError() };
+        if err == ERROR_CANCELLED {
+            return Err(localized_uac_cancelled_msg(locale, err as isize));
+        }
+        return Err(localized_uac_failed_msg(locale, err as isize));
+    }
+
+    crate::app_log::info("Elevated Antlane GUI launched; handing over single-instance lock and exiting");
+    crate::tray::capture_and_persist_main_window_bounds(app);
+    app.state::<crate::tray::AppLifecycleState>().mark_quitting();
+    if let Some(guard) = app.try_state::<crate::single_instance::SingleInstanceGuard>() {
+        guard.signal_shutdown();
+        guard.release();
+    }
+    app.exit(0);
+    Ok(())
 }
 
 fn create_ephemeral_export_pipe(
