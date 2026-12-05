@@ -3,6 +3,7 @@ import type { EngineStatus, MihomoProxiesSnapshot } from "../types";
 import { countRealMihomoNodes } from "../pages/DashboardPage";
 import {
   ActivityIcon,
+  BarChartIcon,
   DashboardIcon,
   LayersIcon,
   RouteIcon,
@@ -19,6 +20,7 @@ export type NavPage =
   | "routing"
   | "profiles"
   | "connections"
+  | "traffic"
   | "logs"
   | "settings";
 
@@ -185,6 +187,16 @@ export function Sidebar({
                 <ActivityIcon />
               </span>
               <span className="nav-item-label">{t("sidebar.navConnections")}</span>
+            </button>
+            <button
+              type="button"
+              className={`nav-item ${page === "traffic" ? "active" : ""}`}
+              onClick={() => onSelectPage("traffic")}
+            >
+              <span className="nav-item-icon">
+                <BarChartIcon />
+              </span>
+              <span className="nav-item-label">{t("sidebar.navTraffic")}</span>
             </button>
             <button
               type="button"

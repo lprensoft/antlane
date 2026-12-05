@@ -3,15 +3,16 @@ use crate::interceptor::{
     SharedInterceptorState, WinDivertInterceptor, DEFAULT_RELAY_PORT,
 };
 use crate::mihomo::{
-    is_direct_like_outbound, is_loopback_host_str, is_valid_rule_target_input,
-    KillSwitchRulePolicy, MihomoManager, RuleTargetBinding, SelectProxyOutcome,
-    SystemUpdaterRuntimeRoute,
+    fetch_controller_connections, is_direct_like_outbound, is_loopback_host_str,
+    is_valid_rule_target_input, KillSwitchRulePolicy, MihomoManager, RuleTargetBinding,
+    SelectProxyOutcome, SystemUpdaterRuntimeRoute,
 };
 use crate::mihomo_profiles::now_unix_ms;
 use crate::nat_table::NatTable;
 use crate::process_tree::ProcessTreeTracker;
 use crate::proxy_client::probe_proxy;
 use crate::service_resolver::ServicePidResolver;
+use crate::traffic_stats::{traffic_stats_path, TrafficStatsCollector};
 use crate::wfp::{write_wfp_audit_manifest, WfpManager};
 use crate::windivert_ffi::WinDivertApi;
 use antlane_common::{
@@ -20,8 +21,9 @@ use antlane_common::{
     BackupWarning, ConnectionEvent, DiagnosticsSnapshot, DnsProxyScope, EngineStatus, GeoAssetInfo,
     MatchMode, MihomoConfig, MihomoDnsConfig, MihomoMode, MihomoProfile, MihomoProxiesSnapshot,
     MihomoRuleItem, ProxyHealthStatus, ProxyProtocol, ProxyServerConfig, RuleAction,
-    RuleDirectBlockInfo, RunningProcessInfo, SystemUpdaterProxyConfig, WfpFilterRecord,
-    BUILTIN_MIHOMO_PROXY_ID, CUSTOM_PROXY_MIHOMO_PREFIX, SYSTEM_UPDATER_RULE_ID,
+    RuleDirectBlockInfo, RunningProcessInfo, SystemUpdaterProxyConfig, TrafficBucketWindow,
+    TrafficStatsSnapshot, WfpFilterRecord, BUILTIN_MIHOMO_PROXY_ID, CUSTOM_PROXY_MIHOMO_PREFIX,
+    SYSTEM_UPDATER_RULE_ID,
 };
 use anyhow::{anyhow, Result};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -149,6 +151,7 @@ pub struct AntlaneEngine {
     config_path: PathBuf,
     state: Arc<SharedInterceptorState>,
     mihomo: Arc<MihomoManager>,
+    traffic_stats: Arc<TrafficStatsCollector>,
     events: Arc<RingEventSink>,
     windivert_loaded: bool,
     windivert_error: Option<String>,
@@ -217,6 +220,7 @@ impl AntlaneEngine {
 
         let events = Arc::new(RingEventSink::new(1000));
         let event_sink: Arc<dyn EventSink> = events.clone();
+        let traffic_stats = TrafficStatsCollector::load_or_new(traffic_stats_path(&config_path));
 
         let initial_health = HashMap::new();
         let (policy_tx, _) = tokio::sync::watch::channel(0u64);
@@ -252,6 +256,7 @@ impl AntlaneEngine {
             next_dns_tx_id: AtomicU16::new(1),
             dns_log_last: dashmap::DashMap::new(),
             dns_forward_tx: RwLock::new(None),
+            traffic_stats: Arc::clone(&traffic_stats),
         });
 
         let mut windivert_loaded = false;
@@ -425,6 +430,7 @@ impl AntlaneEngine {
             config_path,
             state,
             mihomo,
+            traffic_stats,
             events,
             windivert_loaded,
             windivert_error,
@@ -587,6 +593,87 @@ impl AntlaneEngine {
                     if let Err(e) = eng4.refresh_mihomo_profile(id).await {
                         warn!("Scheduled mihomo profile refresh failed ({}): {}", id, e);
                     }
+                }
+            }
+        }));
+
+        // 5. Traffic statistics reconciliation (1000ms) and periodic disk persistence (30s)
+        let eng5 = Arc::clone(self);
+        tasks.push(tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_millis(1000));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut ticks: u64 = 0;
+            let mut last_proxy_seed_tick: Option<u64> = None;
+            let mut last_conn_err_log_tick: Option<u64> = None;
+            let mut cached_custom_proxies = Arc::new(Vec::<ProxyServerConfig>::new());
+            loop {
+                ticker.tick().await;
+                ticks = ticks.wrapping_add(1);
+
+                let (mihomo_enabled, mihomo_mode, mixed_port_enabled) =
+                    eng5.mihomo.runtime_traffic_flags();
+                let controller = eng5.mihomo.runtime_controller();
+
+                if controller.is_some() && mihomo_enabled {
+                    if eng5.mihomo.has_cached_proxies_snapshot() {
+                        last_proxy_seed_tick = None;
+                    } else if last_proxy_seed_tick
+                        .map(|prev| ticks.saturating_sub(prev) >= 30)
+                        .unwrap_or(true)
+                    {
+                        last_proxy_seed_tick = Some(ticks);
+                        let _ = eng5.mihomo.get_proxies().await;
+                    }
+                } else {
+                    last_proxy_seed_tick = None;
+                }
+
+                {
+                    let cfg_guard = eng5.state.config.read().unwrap();
+                    if *cached_custom_proxies != cfg_guard.proxies {
+                        cached_custom_proxies = Arc::new(cfg_guard.proxies.clone());
+                    }
+                }
+
+                let cached_proxies_snap = eng5.mihomo.cached_proxies_snapshot();
+                eng5.traffic_stats.update_routing_context(
+                    mihomo_mode,
+                    cached_proxies_snap,
+                    Arc::clone(&cached_custom_proxies),
+                );
+
+                if let Some((port, secret)) = controller {
+                    if eng5.traffic_stats.has_active_flows()
+                        || mixed_port_enabled
+                        || eng5.traffic_stats.has_active_mixed_conns()
+                    {
+                        match fetch_controller_connections(port, &secret).await {
+                            Ok(snap) => {
+                                last_conn_err_log_tick = None;
+                                eng5.traffic_stats
+                                    .reconcile_mihomo_connections(&snap, &cached_custom_proxies);
+                            }
+                            Err(e) => {
+                                let should_log = last_conn_err_log_tick
+                                    .map(|prev| ticks.saturating_sub(prev) >= 60)
+                                    .unwrap_or(true);
+                                if should_log {
+                                    last_conn_err_log_tick = Some(ticks);
+                                    warn!("Failed polling mihomo /connections for traffic stats: {}", e);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if ticks % 30 == 0 && eng5.traffic_stats.is_dirty() {
+                    let ts = Arc::clone(&eng5.traffic_stats);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if let Err(e) = ts.flush_if_dirty() {
+                            warn!("Failed flushing traffic stats to disk: {}", e);
+                        }
+                    })
+                    .await;
                 }
             }
         }));
@@ -909,6 +996,18 @@ impl AntlaneEngine {
 
     pub fn clear_events(&self) {
         self.events.clear();
+    }
+
+    pub fn get_traffic_stats(
+        &self,
+        buckets: Vec<TrafficBucketWindow>,
+    ) -> Result<TrafficStatsSnapshot> {
+        let cfg = self.state.config.read().unwrap().clone();
+        self.traffic_stats.query(&buckets, &cfg)
+    }
+
+    pub fn clear_traffic_stats(&self) -> Result<()> {
+        self.traffic_stats.clear()
     }
 
     pub async fn list_running_processes(&self) -> Vec<RunningProcessInfo> {
@@ -2303,6 +2402,9 @@ impl AntlaneEngine {
         if let Some(mut interceptor) = self.interceptor.lock().await.take() {
             interceptor.stop();
         }
+        if let Err(e) = self.traffic_stats.flush_now() {
+            warn!("Traffic stats flush on shutdown failed: {}", e);
+        }
         if had_active_dns {
             if let Err(e) = flush_windows_dns_cache() {
                 warn!("DNS cache flush on shutdown failed: {}", e);
@@ -3316,11 +3418,13 @@ mod tests {
             next_dns_tx_id: AtomicU16::new(1),
             dns_log_last: dashmap::DashMap::new(),
             dns_forward_tx: RwLock::new(None),
+            traffic_stats: TrafficStatsCollector::new_in_memory(),
         });
         let engine = AntlaneEngine {
             config_path: cfg_path,
             state: Arc::clone(&state),
             mihomo,
+            traffic_stats: Arc::clone(&state.traffic_stats),
             events,
             windivert_loaded: false,
             windivert_error: None,
@@ -4027,6 +4131,7 @@ mod tests {
             next_dns_tx_id: AtomicU16::new(1),
             dns_log_last: dashmap::DashMap::new(),
             dns_forward_tx: RwLock::new(None),
+            traffic_stats: TrafficStatsCollector::new_in_memory(),
         })
     }
 
@@ -4541,9 +4646,11 @@ mod tests {
             next_dns_tx_id: AtomicU16::new(1),
             dns_log_last: dashmap::DashMap::new(),
             dns_forward_tx: RwLock::new(None),
+            traffic_stats: TrafficStatsCollector::new_in_memory(),
         });
         let engine = AntlaneEngine {
             config_path: cfg_path,
+            traffic_stats: Arc::clone(&state.traffic_stats),
             state,
             mihomo,
             events,

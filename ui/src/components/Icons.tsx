@@ -391,3 +391,22 @@ export function HelpCircleIcon(props: IconProps) {
     </IconBase>
   );
 }
+
+export function BarChartIcon(props: IconProps) {
+  return (
+    <IconBase {...props}>
+      <path d="M4 19h16" />
+      <rect x="6" y="11" width="3" height="5" rx="0.8" />
+      <rect x="10.5" y="6" width="3" height="10" rx="0.8" />
+      <rect x="15" y="9" width="3" height="7" rx="0.8" />
+    </IconBase>
+  );
+}
+
+export function ChevronRightIcon(props: IconProps) {
+  return (
+    <IconBase {...props}>
+      <path d="M9 6l6 6-6 6" />
+    </IconBase>
+  );
+}

@@ -343,6 +343,10 @@ impl Socks5UdpRelay {
         self.relay_addr
     }
 
+    pub fn local_udp_port(&self) -> Option<u16> {
+        self.udp_socket.local_addr().ok().map(|a| a.port())
+    }
+
     pub async fn wait_control_closed(&self) {
         let mut buf = [0u8; 1];
         loop {

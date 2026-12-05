@@ -1,0 +1,2260 @@
+use crate::engine::{harden_program_data_dir, harden_program_data_path};
+use crate::mihomo::MihomoConnectionsSnapshot;
+use antlane_common::{
+    parse_custom_proxy_mihomo_name, AppConfig, MihomoMode, MihomoProxiesSnapshot,
+    ProxyServerConfig, TrafficAppStat, TrafficBucketPoint, TrafficBucketWindow, TrafficProxyStat,
+    TrafficRuleStat, TrafficStatsSnapshot, KS_AUTO_GROUP_PREFIX, MIXED_PORT_LISTENER_NAME,
+    SYSTEM_UPDATER_LISTENER_NAME, TRAFFIC_MIXED_PORT_KEY, TRAFFIC_SYSTEM_UPDATER_KEY,
+};
+use anyhow::{bail, Result};
+use dashmap::DashMap;
+use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::os::windows::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+use tracing::warn;
+use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+const TRAFFIC_STATS_SCHEMA_VERSION: u32 = 1;
+pub const TRAFFIC_RETENTION_HOURS: i64 = 65 * 24;
+const MAX_TRAFFIC_STATS_FILE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_QUERY_BUCKETS: usize = 64;
+const MAX_QUERY_SPAN_HOURS: i64 = 90 * 24;
+const MAX_RULES_PER_HOUR: usize = 512;
+const MAX_PROXIES_PER_HOUR: usize = 512;
+const MAX_APPS_PER_RULE_HOUR: usize = 512;
+
+const VIRTUAL_OUTBOUNDS: &[&str] = &["DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE"];
+
+pub fn traffic_stats_path(config_path: &Path) -> PathBuf {
+    config_path
+        .parent()
+        .map(|p| p.join("traffic_stats.json"))
+        .unwrap_or_else(|| PathBuf::from("traffic_stats.json"))
+}
+
+pub fn current_utc_hour_epoch() -> i64 {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    secs / 3600
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FlowProto {
+    Tcp,
+    Udp,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrafficCounter {
+    #[serde(default)]
+    pub upload_bytes: u64,
+    #[serde(default)]
+    pub download_bytes: u64,
+    #[serde(default)]
+    pub connections: u64,
+}
+
+impl TrafficCounter {
+    fn add_delta(&mut self, up: u64, down: u64, conns: u64) {
+        self.upload_bytes = self.upload_bytes.saturating_add(up);
+        self.download_bytes = self.download_bytes.saturating_add(down);
+        self.connections = self.connections.saturating_add(conns);
+    }
+
+    fn is_zero(&self) -> bool {
+        self.upload_bytes == 0 && self.download_bytes == 0 && self.connections == 0
+    }
+
+    fn has_bytes(&self) -> bool {
+        self.upload_bytes > 0 || self.download_bytes > 0
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AppBucketEntry {
+    #[serde(default)]
+    pub app_name: String,
+    #[serde(default)]
+    pub exe_path: String,
+    #[serde(default)]
+    pub total: TrafficCounter,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RuleBucketEntry {
+    #[serde(default)]
+    pub rule_name: String,
+    #[serde(default)]
+    pub total: TrafficCounter,
+    #[serde(default)]
+    pub apps: HashMap<String, AppBucketEntry>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HourBucket {
+    pub hour_epoch: i64,
+    #[serde(default)]
+    pub total: TrafficCounter,
+    #[serde(default)]
+    pub rules: HashMap<String, RuleBucketEntry>,
+    #[serde(default)]
+    pub proxies: HashMap<String, TrafficCounter>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedTrafficStats {
+    #[serde(default = "default_schema_version")]
+    schema_version: u32,
+    #[serde(default)]
+    hours: Vec<HourBucket>,
+}
+
+#[derive(Serialize)]
+struct PersistedTrafficStatsRef<'a> {
+    schema_version: u32,
+    hours: &'a [HourBucket],
+}
+
+impl Default for PersistedTrafficStats {
+    fn default() -> Self {
+        Self {
+            schema_version: TRAFFIC_STATS_SCHEMA_VERSION,
+            hours: Vec::new(),
+        }
+    }
+}
+
+fn default_schema_version() -> u32 {
+    TRAFFIC_STATS_SCHEMA_VERSION
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FlowOutbound {
+    Proxy(String),
+    Excluded,
+}
+
+#[derive(Debug, Clone, Default)]
+struct RoutingContext {
+    mihomo_mode: MihomoMode,
+    proxies_snap: Option<Arc<MihomoProxiesSnapshot>>,
+    custom_proxies: Arc<Vec<ProxyServerConfig>>,
+}
+
+#[derive(Debug)]
+pub struct FlowByteCounters {
+    pub up: AtomicU64,
+    pub down: AtomicU64,
+}
+
+impl FlowByteCounters {
+    fn new() -> Self {
+        Self {
+            up: AtomicU64::new(0),
+            down: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    pub fn add_up(&self, bytes: u64) {
+        if bytes > 0 {
+            self.up.fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub fn add_down(&self, bytes: u64) {
+        if bytes > 0 {
+            self.down.fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ActiveRelayFlow {
+    flow_id: u64,
+    rule_key: String,
+    rule_name: String,
+    app_key: String,
+    app_name: String,
+    exe_path: String,
+    mihomo_target: Option<String>,
+    kill_switch: bool,
+    counters: Arc<FlowByteCounters>,
+    committed_up: AtomicU64,
+    committed_down: AtomicU64,
+    connection_counted: AtomicBool,
+    udp_seen_by_mihomo: AtomicBool,
+    outbound: RwLock<Option<FlowOutbound>>,
+    commit_lock: Mutex<()>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct MixedConnTracker {
+    last_up: u64,
+    last_down: u64,
+    counted: bool,
+}
+
+pub struct FlowTrafficGuard {
+    collector: Arc<TrafficStatsCollector>,
+    proto: FlowProto,
+    local_port: Option<u16>,
+    flow_id: u64,
+    flow: Arc<ActiveRelayFlow>,
+    finished: bool,
+}
+
+impl FlowTrafficGuard {
+    pub fn counters(&self) -> Arc<FlowByteCounters> {
+        Arc::clone(&self.flow.counters)
+    }
+
+    #[inline]
+    pub fn add_up(&self, bytes: u64) {
+        self.flow.counters.add_up(bytes);
+    }
+
+    #[inline]
+    pub fn add_down(&self, bytes: u64) {
+        self.flow.counters.add_down(bytes);
+    }
+}
+
+impl Drop for FlowTrafficGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.finished = true;
+            self.collector
+                .finish_flow(self.proto, self.local_port, self.flow_id, &self.flow);
+        }
+    }
+}
+
+pub struct TrafficStatsCollector {
+    storage_path: Option<PathBuf>,
+    buckets: Mutex<BTreeMap<i64, HourBucket>>,
+    active_flows: DashMap<(FlowProto, u16), Arc<ActiveRelayFlow>>,
+    active_mixed_conns: Mutex<HashMap<String, MixedConnTracker>>,
+    active_udp_conns: Mutex<HashMap<String, MixedConnTracker>>,
+    routing_context: RwLock<RoutingContext>,
+    next_flow_id: AtomicU64,
+    clear_epoch: AtomicU64,
+    dirty: AtomicBool,
+    persist_lock: Mutex<()>,
+}
+
+impl TrafficStatsCollector {
+    pub fn new_in_memory() -> Arc<Self> {
+        Arc::new(Self {
+            storage_path: None,
+            buckets: Mutex::new(BTreeMap::new()),
+            active_flows: DashMap::new(),
+            active_mixed_conns: Mutex::new(HashMap::new()),
+            active_udp_conns: Mutex::new(HashMap::new()),
+            routing_context: RwLock::new(RoutingContext::default()),
+            next_flow_id: AtomicU64::new(1),
+            clear_epoch: AtomicU64::new(0),
+            dirty: AtomicBool::new(false),
+            persist_lock: Mutex::new(()),
+        })
+    }
+
+    pub fn load_or_new(path: PathBuf) -> Arc<Self> {
+        let mut map = BTreeMap::new();
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            if meta.file_type().is_symlink()
+                || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            {
+                warn!(
+                    "Refusing to read traffic stats from symlink/reparse point {}",
+                    path.display()
+                );
+            } else if meta.len() > MAX_TRAFFIC_STATS_FILE_BYTES {
+                warn!(
+                    "Traffic stats file {} exceeds size limit ({} bytes); starting fresh",
+                    path.display(),
+                    meta.len()
+                );
+            } else {
+                match fs::read_to_string(&path) {
+                    Ok(text) => match serde_json::from_str::<PersistedTrafficStats>(&text) {
+                        Ok(parsed) => {
+                            let min_hour = current_utc_hour_epoch() - TRAFFIC_RETENTION_HOURS;
+                            for hour in parsed.hours {
+                                if hour.hour_epoch >= min_hour && !hour.total.is_zero() {
+                                    map.insert(hour.hour_epoch, hour);
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            warn!(
+                                "Failed parsing traffic stats {}; starting fresh: {}",
+                                path.display(),
+                                e
+                            );
+                        }
+                    },
+                    Err(e) => {
+                        warn!(
+                            "Failed reading traffic stats {}; starting fresh: {}",
+                            path.display(),
+                            e
+                        );
+                    }
+                }
+            }
+        }
+        Arc::new(Self {
+            storage_path: Some(path),
+            buckets: Mutex::new(map),
+            active_flows: DashMap::new(),
+            active_mixed_conns: Mutex::new(HashMap::new()),
+            active_udp_conns: Mutex::new(HashMap::new()),
+            routing_context: RwLock::new(RoutingContext::default()),
+            next_flow_id: AtomicU64::new(1),
+            clear_epoch: AtomicU64::new(0),
+            dirty: AtomicBool::new(false),
+            persist_lock: Mutex::new(()),
+        })
+    }
+
+    pub fn update_routing_context(
+        &self,
+        mihomo_mode: MihomoMode,
+        proxies_snap: Option<Arc<MihomoProxiesSnapshot>>,
+        custom_proxies: Arc<Vec<ProxyServerConfig>>,
+    ) {
+        {
+            let ctx = self.routing_context.read().unwrap();
+            let same_proxies_snap = match (&ctx.proxies_snap, &proxies_snap) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            };
+            if ctx.mihomo_mode == mihomo_mode
+                && same_proxies_snap
+                && Arc::ptr_eq(&ctx.custom_proxies, &custom_proxies)
+            {
+                return;
+            }
+        }
+        let mut ctx = self.routing_context.write().unwrap();
+        ctx.mihomo_mode = mihomo_mode;
+        ctx.proxies_snap = proxies_snap;
+        ctx.custom_proxies = custom_proxies;
+    }
+
+    pub fn clear_cached_proxies_snapshot(&self) {
+        self.routing_context.write().unwrap().proxies_snap = None;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_flow(
+        self: &Arc<Self>,
+        proto: FlowProto,
+        local_port: Option<u16>,
+        rule_key: String,
+        rule_name: String,
+        app_key: String,
+        app_name: String,
+        exe_path: String,
+        mihomo_target: Option<String>,
+        kill_switch: bool,
+    ) -> FlowTrafficGuard {
+        let flow_id = self.next_flow_id.fetch_add(1, Ordering::Relaxed);
+        let flow = Arc::new(ActiveRelayFlow {
+            flow_id,
+            rule_key,
+            rule_name,
+            app_key,
+            app_name,
+            exe_path,
+            mihomo_target,
+            kill_switch,
+            counters: Arc::new(FlowByteCounters::new()),
+            committed_up: AtomicU64::new(0),
+            committed_down: AtomicU64::new(0),
+            connection_counted: AtomicBool::new(false),
+            udp_seen_by_mihomo: AtomicBool::new(false),
+            outbound: RwLock::new(None),
+            commit_lock: Mutex::new(()),
+        });
+        if let Some(port) = local_port.filter(|&p| p > 0) {
+            self.active_flows.insert((proto, port), Arc::clone(&flow));
+        }
+        FlowTrafficGuard {
+            collector: Arc::clone(self),
+            proto,
+            local_port,
+            flow_id,
+            flow,
+            finished: false,
+        }
+    }
+
+    pub fn has_active_flows(&self) -> bool {
+        !self.active_flows.is_empty()
+    }
+
+    pub fn has_active_mixed_conns(&self) -> bool {
+        !self.active_mixed_conns.lock().unwrap().is_empty()
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.dirty.load(Ordering::Acquire)
+    }
+
+    pub fn reconcile_mihomo_connections(
+        &self,
+        snapshot: &MihomoConnectionsSnapshot,
+        custom_proxies: &[ProxyServerConfig],
+    ) {
+        self.reconcile_at_hour(snapshot, custom_proxies, current_utc_hour_epoch());
+    }
+
+    fn reconcile_at_hour(
+        &self,
+        snapshot: &MihomoConnectionsSnapshot,
+        custom_proxies: &[ProxyServerConfig],
+        hour_epoch: i64,
+    ) {
+        let start_epoch = self.clear_epoch.load(Ordering::Acquire);
+        let proxies_snap = self.routing_context.read().unwrap().proxies_snap.clone();
+        let mut seen_mixed_ids = HashSet::new();
+        let mut seen_udp_ids = HashSet::new();
+        let mut pending_deltas: Vec<(String, String, String, String, String, String, u64, u64, u64)> =
+            Vec::new();
+
+        for conn in &snapshot.connections {
+            let proto = match conn.metadata.network.as_str() {
+                "tcp" => Some(FlowProto::Tcp),
+                "udp" => Some(FlowProto::Udp),
+                _ => None,
+            };
+
+            let matched_flow = proto
+                .zip(conn.metadata.source_port)
+                .and_then(|(p, port)| self.active_flows.get(&(p, port)).map(|e| Arc::clone(e.value())));
+
+            if let Some(flow) = matched_flow {
+                if proto == Some(FlowProto::Udp) {
+                    flow.udp_seen_by_mihomo.store(true, Ordering::Release);
+                    seen_udp_ids.insert(conn.id.clone());
+                    let Some(proxy_name) = classify_mihomo_chains(
+                        &conn.chains,
+                        proxies_snap.as_deref(),
+                        custom_proxies,
+                    ) else {
+                        continue;
+                    };
+                    let mut udp_guard = self.active_udp_conns.lock().unwrap();
+                    let entry = udp_guard.entry(conn.id.clone()).or_default();
+                    let delta_up = conn.upload.saturating_sub(entry.last_up);
+                    let delta_down = conn.download.saturating_sub(entry.last_down);
+                    if conn.upload > entry.last_up {
+                        entry.last_up = conn.upload;
+                    }
+                    if conn.download > entry.last_down {
+                        entry.last_down = conn.download;
+                    }
+                    let has_bytes = entry.last_up > 0 || entry.last_down > 0;
+                    let delta_conn = if has_bytes && !entry.counted {
+                        entry.counted = true;
+                        1
+                    } else {
+                        0
+                    };
+                    drop(udp_guard);
+
+                    if delta_up > 0 || delta_down > 0 || delta_conn > 0 {
+                        pending_deltas.push((
+                            flow.rule_key.clone(),
+                            flow.rule_name.clone(),
+                            flow.app_key.clone(),
+                            flow.app_name.clone(),
+                            flow.exe_path.clone(),
+                            proxy_name,
+                            delta_up,
+                            delta_down,
+                            delta_conn,
+                        ));
+                    }
+                    continue;
+                }
+
+                let classified = classify_mihomo_chains_borrowed(
+                    &conn.chains,
+                    proxies_snap.as_deref(),
+                    custom_proxies,
+                );
+                let _guard = flow.commit_lock.lock().unwrap();
+                match classified {
+                    Some(proxy_name) => {
+                        let proxy_ref = proxy_name.as_ref();
+                        let needs_outbound_update = match &*flow.outbound.read().unwrap() {
+                            Some(FlowOutbound::Proxy(existing)) => existing != proxy_ref,
+                            _ => true,
+                        };
+                        if needs_outbound_update {
+                            *flow.outbound.write().unwrap() =
+                                Some(FlowOutbound::Proxy(proxy_ref.to_string()));
+                        }
+                        let cur_up = flow.counters.up.load(Ordering::Relaxed);
+                        let cur_down = flow.counters.down.load(Ordering::Relaxed);
+                        if cur_up == 0 && cur_down == 0 {
+                            continue;
+                        }
+                        let prev_up = flow.committed_up.load(Ordering::Relaxed);
+                        let prev_down = flow.committed_down.load(Ordering::Relaxed);
+                        let already_counted = flow.connection_counted.load(Ordering::Relaxed);
+                        if cur_up == prev_up && cur_down == prev_down && already_counted {
+                            continue;
+                        }
+                        flow.committed_up.store(cur_up, Ordering::Release);
+                        flow.committed_down.store(cur_down, Ordering::Release);
+                        let delta_up = cur_up.saturating_sub(prev_up);
+                        let delta_down = cur_down.saturating_sub(prev_down);
+                        let delta_conn = if !flow.connection_counted.swap(true, Ordering::AcqRel) {
+                            1
+                        } else {
+                            0
+                        };
+                        if delta_up > 0 || delta_down > 0 || delta_conn > 0 {
+                            pending_deltas.push((
+                                flow.rule_key.clone(),
+                                flow.rule_name.clone(),
+                                flow.app_key.clone(),
+                                flow.app_name.clone(),
+                                flow.exe_path.clone(),
+                                proxy_name.into_owned(),
+                                delta_up,
+                                delta_down,
+                                delta_conn,
+                            ));
+                        }
+                    }
+                    None => {
+                        let already_excluded = matches!(
+                            &*flow.outbound.read().unwrap(),
+                            Some(FlowOutbound::Excluded)
+                        );
+                        if !already_excluded {
+                            *flow.outbound.write().unwrap() = Some(FlowOutbound::Excluded);
+                        }
+                    }
+                }
+                continue;
+            }
+
+            if conn.metadata.inbound_name == MIXED_PORT_LISTENER_NAME {
+                seen_mixed_ids.insert(conn.id.clone());
+                let Some(proxy_name) = classify_mihomo_chains(
+                    &conn.chains,
+                    proxies_snap.as_deref(),
+                    custom_proxies,
+                ) else {
+                    continue;
+                };
+                let mut mixed_guard = self.active_mixed_conns.lock().unwrap();
+                let entry = mixed_guard.entry(conn.id.clone()).or_default();
+                let delta_up = conn.upload.saturating_sub(entry.last_up);
+                let delta_down = conn.download.saturating_sub(entry.last_down);
+                if conn.upload > entry.last_up {
+                    entry.last_up = conn.upload;
+                }
+                if conn.download > entry.last_down {
+                    entry.last_down = conn.download;
+                }
+                let has_bytes = entry.last_up > 0 || entry.last_down > 0;
+                let delta_conn = if has_bytes && !entry.counted {
+                    entry.counted = true;
+                    1
+                } else {
+                    0
+                };
+                drop(mixed_guard);
+
+                if delta_up > 0 || delta_down > 0 || delta_conn > 0 {
+                    pending_deltas.push((
+                        TRAFFIC_MIXED_PORT_KEY.to_string(),
+                        TRAFFIC_MIXED_PORT_KEY.to_string(),
+                        TRAFFIC_MIXED_PORT_KEY.to_string(),
+                        TRAFFIC_MIXED_PORT_KEY.to_string(),
+                        String::new(),
+                        proxy_name,
+                        delta_up,
+                        delta_down,
+                        delta_conn,
+                    ));
+                }
+            }
+        }
+
+        {
+            let mut mixed_guard = self.active_mixed_conns.lock().unwrap();
+            mixed_guard.retain(|id, _| seen_mixed_ids.contains(id));
+        }
+        {
+            let mut udp_guard = self.active_udp_conns.lock().unwrap();
+            udp_guard.retain(|id, _| seen_udp_ids.contains(id));
+        }
+
+        if !pending_deltas.is_empty() {
+            let mut buckets = self.buckets.lock().unwrap();
+            if self.clear_epoch.load(Ordering::Acquire) != start_epoch {
+                return;
+            }
+            for (rule_key, rule_name, app_key, app_name, exe_path, proxy_name, up, down, conns) in
+                pending_deltas
+            {
+                record_delta_locked(
+                    &mut buckets,
+                    hour_epoch,
+                    &rule_key,
+                    &rule_name,
+                    &app_key,
+                    &app_name,
+                    &exe_path,
+                    &proxy_name,
+                    up,
+                    down,
+                    conns,
+                );
+            }
+            prune_old_buckets_locked(&mut buckets, hour_epoch);
+            self.dirty.store(true, Ordering::Release);
+        }
+    }
+
+    fn finish_flow(
+        &self,
+        proto: FlowProto,
+        local_port: Option<u16>,
+        flow_id: u64,
+        flow: &Arc<ActiveRelayFlow>,
+    ) {
+        self.finish_flow_at_hour(proto, local_port, flow_id, flow, current_utc_hour_epoch());
+    }
+
+    fn finish_flow_at_hour(
+        &self,
+        proto: FlowProto,
+        local_port: Option<u16>,
+        flow_id: u64,
+        flow: &Arc<ActiveRelayFlow>,
+        hour_epoch: i64,
+    ) {
+        let start_epoch = self.clear_epoch.load(Ordering::Acquire);
+        if let Some(port) = local_port.filter(|&p| p > 0) {
+            self.active_flows
+                .remove_if(&(proto, port), |_, existing| existing.flow_id == flow_id);
+        }
+
+        if proto == FlowProto::Udp && flow.udp_seen_by_mihomo.load(Ordering::Acquire) {
+            return;
+        }
+
+        let _guard = flow.commit_lock.lock().unwrap();
+
+        let outbound = flow.outbound.read().unwrap().clone();
+        let proxy_name = match outbound {
+            Some(FlowOutbound::Excluded) => return,
+            Some(FlowOutbound::Proxy(name)) => Some(name),
+            None => {
+                let ctx = self.routing_context.read().unwrap();
+                resolve_fallback_proxy_name(
+                    flow.mihomo_target.as_deref(),
+                    flow.kill_switch,
+                    ctx.mihomo_mode,
+                    ctx.proxies_snap.as_deref(),
+                    &ctx.custom_proxies,
+                )
+            }
+        };
+        let Some(proxy_name) = proxy_name else {
+            return;
+        };
+
+        let cur_up = flow.counters.up.load(Ordering::Relaxed);
+        let cur_down = flow.counters.down.load(Ordering::Relaxed);
+        if cur_up == 0 && cur_down == 0 {
+            return;
+        }
+        let prev_up = flow.committed_up.swap(cur_up, Ordering::AcqRel);
+        let prev_down = flow.committed_down.swap(cur_down, Ordering::AcqRel);
+        let delta_up = cur_up.saturating_sub(prev_up);
+        let delta_down = cur_down.saturating_sub(prev_down);
+        let delta_conn = if !flow.connection_counted.swap(true, Ordering::AcqRel) {
+            1
+        } else {
+            0
+        };
+
+        if delta_up == 0 && delta_down == 0 && delta_conn == 0 {
+            return;
+        }
+
+        let mut buckets = self.buckets.lock().unwrap();
+        if self.clear_epoch.load(Ordering::Acquire) != start_epoch {
+            return;
+        }
+        record_delta_locked(
+            &mut buckets,
+            hour_epoch,
+            &flow.rule_key,
+            &flow.rule_name,
+            &flow.app_key,
+            &flow.app_name,
+            &flow.exe_path,
+            &proxy_name,
+            delta_up,
+            delta_down,
+            delta_conn,
+        );
+        prune_old_buckets_locked(&mut buckets, hour_epoch);
+        self.dirty.store(true, Ordering::Release);
+    }
+
+    pub fn flush_if_dirty(&self) -> Result<()> {
+        if !self.dirty.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        self.flush_now()
+    }
+
+    pub fn flush_now(&self) -> Result<()> {
+        self.flush_now_with_budget(MAX_TRAFFIC_STATS_FILE_BYTES as usize)
+    }
+
+    fn flush_now_with_budget(&self, max_bytes: usize) -> Result<()> {
+        let Some(path) = self.storage_path.as_ref() else {
+            self.dirty.store(false, Ordering::Release);
+            return Ok(());
+        };
+        let _persist_guard = self.persist_lock.lock().unwrap();
+        let mut hours = {
+            let mut buckets = self.buckets.lock().unwrap();
+            prune_old_buckets_locked(&mut buckets, current_utc_hour_epoch());
+            let list: Vec<HourBucket> = buckets.values().cloned().collect();
+            self.dirty.store(false, Ordering::Release);
+            list
+        };
+        let (json, removed_epochs, compacted_hour) =
+            serialize_stats_within_budget(&mut hours, max_bytes)?;
+        if !removed_epochs.is_empty() || compacted_hour.is_some() {
+            let mut buckets = self.buckets.lock().unwrap();
+            for epoch in removed_epochs {
+                buckets.remove(&epoch);
+            }
+            if let Some(compacted_epoch) = compacted_hour {
+                if let Some(bucket) = buckets.get_mut(&compacted_epoch) {
+                    bucket.rules.clear();
+                    bucket.proxies.clear();
+                }
+            }
+        }
+        let res = write_raw_json_atomic(path, &json);
+        if res.is_err() {
+            self.dirty.store(true, Ordering::Release);
+        }
+        res
+    }
+
+    pub fn clear(&self) -> Result<()> {
+        let flows: Vec<Arc<ActiveRelayFlow>> = self
+            .active_flows
+            .iter()
+            .map(|entry| Arc::clone(entry.value()))
+            .collect();
+        for flow in flows {
+            let _guard = flow.commit_lock.lock().unwrap();
+            let cur_up = flow.counters.up.load(Ordering::Relaxed);
+            let cur_down = flow.counters.down.load(Ordering::Relaxed);
+            flow.committed_up.store(cur_up, Ordering::Release);
+            flow.committed_down.store(cur_down, Ordering::Release);
+            flow.connection_counted.store(true, Ordering::Release);
+        }
+
+        {
+            let mut mixed_guard = self.active_mixed_conns.lock().unwrap();
+            for tracker in mixed_guard.values_mut() {
+                tracker.counted = true;
+            }
+        }
+        {
+            let mut udp_guard = self.active_udp_conns.lock().unwrap();
+            for tracker in udp_guard.values_mut() {
+                tracker.counted = true;
+            }
+        }
+
+        let _persist_guard = self.persist_lock.lock().unwrap();
+        {
+            let mut buckets = self.buckets.lock().unwrap();
+            self.clear_epoch.fetch_add(1, Ordering::AcqRel);
+            buckets.clear();
+            self.dirty.store(false, Ordering::Release);
+        }
+
+        if let Some(path) = self.storage_path.as_ref() {
+            write_persisted_stats_atomic(path, &PersistedTrafficStats::default())?;
+        }
+        Ok(())
+    }
+
+    pub fn query(
+        &self,
+        windows: &[TrafficBucketWindow],
+        cfg: &AppConfig,
+    ) -> Result<TrafficStatsSnapshot> {
+        if windows.len() > MAX_QUERY_BUCKETS {
+            bail!("请求的统计分桶数量过多");
+        }
+        for w in windows {
+            if w.start_hour_epoch > w.end_hour_epoch {
+                bail!("无效的统计时间窗口");
+            }
+            if w.end_hour_epoch.saturating_sub(w.start_hour_epoch) > MAX_QUERY_SPAN_HOURS {
+                bail!("统计分桶时间跨度过大");
+            }
+        }
+
+        let live_rule_names: HashMap<String, String> = cfg
+            .rules
+            .iter()
+            .map(|r| (r.id.to_string(), r.name.clone()))
+            .collect();
+
+        let buckets_guard = self.buckets.lock().unwrap();
+
+        let mut bucket_points = Vec::with_capacity(windows.len());
+        let mut matched_hours: HashSet<i64> = HashSet::new();
+
+        for w in windows {
+            let mut point = TrafficBucketPoint {
+                start_hour_epoch: w.start_hour_epoch,
+                end_hour_epoch: w.end_hour_epoch,
+                ..Default::default()
+            };
+            if w.start_hour_epoch < w.end_hour_epoch {
+                for (&hour_epoch, bucket) in
+                    buckets_guard.range(w.start_hour_epoch..w.end_hour_epoch)
+                {
+                    point.upload_bytes = point.upload_bytes.saturating_add(bucket.total.upload_bytes);
+                    point.download_bytes = point
+                        .download_bytes
+                        .saturating_add(bucket.total.download_bytes);
+                    point.connections = point.connections.saturating_add(bucket.total.connections);
+                    matched_hours.insert(hour_epoch);
+                }
+            }
+            bucket_points.push(point);
+        }
+
+        let mut total_upload_bytes = 0u64;
+        let mut total_download_bytes = 0u64;
+        let mut total_connections = 0u64;
+
+        struct AggApp {
+            app_name: String,
+            exe_path: String,
+            counter: TrafficCounter,
+        }
+        struct AggRule {
+            rule_name: String,
+            counter: TrafficCounter,
+            apps: HashMap<String, AggApp>,
+        }
+
+        let mut rules_map: HashMap<String, AggRule> = HashMap::new();
+        let mut proxies_map: HashMap<String, TrafficCounter> = HashMap::new();
+        let mut apps_map: HashMap<String, AggApp> = HashMap::new();
+
+        for hour_epoch in matched_hours {
+            let Some(hour) = buckets_guard.get(&hour_epoch) else {
+                continue;
+            };
+            total_upload_bytes = total_upload_bytes.saturating_add(hour.total.upload_bytes);
+            total_download_bytes = total_download_bytes.saturating_add(hour.total.download_bytes);
+            total_connections = total_connections.saturating_add(hour.total.connections);
+
+            for (proxy_name, counter) in &hour.proxies {
+                if !counter.has_bytes() {
+                    continue;
+                }
+                proxies_map
+                    .entry(proxy_name.clone())
+                    .or_default()
+                    .add_delta(counter.upload_bytes, counter.download_bytes, counter.connections);
+            }
+
+            for (rule_key, rule_entry) in &hour.rules {
+                if !rule_entry.total.has_bytes() {
+                    continue;
+                }
+                let resolved_rule_name = if rule_key == TRAFFIC_MIXED_PORT_KEY
+                    || rule_key == TRAFFIC_SYSTEM_UPDATER_KEY
+                {
+                    rule_key.clone()
+                } else {
+                    live_rule_names
+                        .get(rule_key)
+                        .cloned()
+                        .unwrap_or_else(|| rule_entry.rule_name.clone())
+                };
+                let agg_rule = rules_map.entry(rule_key.clone()).or_insert_with(|| AggRule {
+                    rule_name: resolved_rule_name.clone(),
+                    counter: TrafficCounter::default(),
+                    apps: HashMap::new(),
+                });
+                agg_rule.rule_name = resolved_rule_name;
+                agg_rule.counter.add_delta(
+                    rule_entry.total.upload_bytes,
+                    rule_entry.total.download_bytes,
+                    rule_entry.total.connections,
+                );
+
+                for (app_key, app_entry) in &rule_entry.apps {
+                    if !app_entry.total.has_bytes() {
+                        continue;
+                    }
+                    let rule_app = agg_rule
+                        .apps
+                        .entry(app_key.clone())
+                        .or_insert_with(|| AggApp {
+                            app_name: app_entry.app_name.clone(),
+                            exe_path: app_entry.exe_path.clone(),
+                            counter: TrafficCounter::default(),
+                        });
+                    if !app_entry.app_name.is_empty() {
+                        rule_app.app_name = app_entry.app_name.clone();
+                    }
+                    if !app_entry.exe_path.is_empty() {
+                        rule_app.exe_path = app_entry.exe_path.clone();
+                    }
+                    rule_app.counter.add_delta(
+                        app_entry.total.upload_bytes,
+                        app_entry.total.download_bytes,
+                        app_entry.total.connections,
+                    );
+
+                    let global_app = apps_map
+                        .entry(app_key.clone())
+                        .or_insert_with(|| AggApp {
+                            app_name: app_entry.app_name.clone(),
+                            exe_path: app_entry.exe_path.clone(),
+                            counter: TrafficCounter::default(),
+                        });
+                    if !app_entry.app_name.is_empty() {
+                        global_app.app_name = app_entry.app_name.clone();
+                    }
+                    if !app_entry.exe_path.is_empty() {
+                        global_app.exe_path = app_entry.exe_path.clone();
+                    }
+                    global_app.counter.add_delta(
+                        app_entry.total.upload_bytes,
+                        app_entry.total.download_bytes,
+                        app_entry.total.connections,
+                    );
+                }
+            }
+        }
+
+        drop(buckets_guard);
+
+        let mut rules: Vec<TrafficRuleStat> = rules_map
+            .into_iter()
+            .filter(|(_, r)| r.counter.has_bytes())
+            .map(|(rule_key, r)| {
+                let mut child_apps: Vec<TrafficAppStat> = r
+                    .apps
+                    .into_iter()
+                    .filter(|(_, a)| a.counter.has_bytes())
+                    .map(|(app_key, a)| TrafficAppStat {
+                        app_key,
+                        app_name: a.app_name,
+                        exe_path: a.exe_path,
+                        upload_bytes: a.counter.upload_bytes,
+                        download_bytes: a.counter.download_bytes,
+                        connections: a.counter.connections,
+                    })
+                    .collect();
+                sort_apps(&mut child_apps);
+                TrafficRuleStat {
+                    rule_key,
+                    rule_name: r.rule_name,
+                    upload_bytes: r.counter.upload_bytes,
+                    download_bytes: r.counter.download_bytes,
+                    connections: r.counter.connections,
+                    apps: child_apps,
+                }
+            })
+            .collect();
+        rules.sort_by(|a, b| {
+            b.download_bytes
+                .cmp(&a.download_bytes)
+                .then_with(|| b.upload_bytes.cmp(&a.upload_bytes))
+                .then_with(|| a.rule_name.cmp(&b.rule_name))
+        });
+
+        let mut proxies: Vec<TrafficProxyStat> = proxies_map
+            .into_iter()
+            .filter(|(_, c)| c.has_bytes())
+            .map(|(proxy_name, c)| TrafficProxyStat {
+                proxy_name,
+                upload_bytes: c.upload_bytes,
+                download_bytes: c.download_bytes,
+                connections: c.connections,
+            })
+            .collect();
+        proxies.sort_by(|a, b| {
+            b.download_bytes
+                .cmp(&a.download_bytes)
+                .then_with(|| b.upload_bytes.cmp(&a.upload_bytes))
+                .then_with(|| a.proxy_name.cmp(&b.proxy_name))
+        });
+
+        let mut apps: Vec<TrafficAppStat> = apps_map
+            .into_iter()
+            .filter(|(_, a)| a.counter.has_bytes())
+            .map(|(app_key, a)| TrafficAppStat {
+                app_key,
+                app_name: a.app_name,
+                exe_path: a.exe_path,
+                upload_bytes: a.counter.upload_bytes,
+                download_bytes: a.counter.download_bytes,
+                connections: a.counter.connections,
+            })
+            .collect();
+        sort_apps(&mut apps);
+
+        Ok(TrafficStatsSnapshot {
+            total_upload_bytes,
+            total_download_bytes,
+            total_connections,
+            buckets: bucket_points,
+            rules,
+            proxies,
+            apps,
+        })
+    }
+}
+
+fn sort_apps(apps: &mut [TrafficAppStat]) {
+    apps.sort_by(|a, b| {
+        b.download_bytes
+            .cmp(&a.download_bytes)
+            .then_with(|| b.upload_bytes.cmp(&a.upload_bytes))
+            .then_with(|| a.app_name.cmp(&b.app_name))
+    });
+}
+
+fn serialize_stats_within_budget(
+    hours: &mut Vec<HourBucket>,
+    max_bytes: usize,
+) -> Result<(String, Vec<i64>, Option<i64>)> {
+    let mut json = serde_json::to_string(&PersistedTrafficStatsRef {
+        schema_version: TRAFFIC_STATS_SCHEMA_VERSION,
+        hours: hours.as_slice(),
+    })?;
+    if json.len() <= max_bytes {
+        return Ok((json, Vec::new(), None));
+    }
+
+    let mut removed_epochs = Vec::new();
+    while hours.len() > 1 && json.len() > max_bytes {
+        let step = (hours.len() / 8).max(1).min(hours.len() - 1);
+        for removed in hours.drain(..step) {
+            removed_epochs.push(removed.hour_epoch);
+        }
+        json = serde_json::to_string(&PersistedTrafficStatsRef {
+            schema_version: TRAFFIC_STATS_SCHEMA_VERSION,
+            hours: hours.as_slice(),
+        })?;
+    }
+
+    let mut compacted_hour = None;
+    if hours.len() == 1 && json.len() > max_bytes {
+        compacted_hour = Some(hours[0].hour_epoch);
+        hours[0].rules.clear();
+        hours[0].proxies.clear();
+        json = serde_json::to_string(&PersistedTrafficStatsRef {
+            schema_version: TRAFFIC_STATS_SCHEMA_VERSION,
+            hours: hours.as_slice(),
+        })?;
+    }
+
+    Ok((json, removed_epochs, compacted_hour))
+}
+
+fn write_raw_json_atomic(path: &Path, json: &str) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+        harden_program_data_dir(parent);
+    }
+    let tmp = path.with_extension(format!("{}.json.tmp", std::process::id()));
+    fs::write(&tmp, json)?;
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    harden_program_data_path(path);
+    Ok(())
+}
+
+fn write_persisted_stats_atomic(path: &Path, stats: &PersistedTrafficStats) -> Result<()> {
+    let json = serde_json::to_string(stats)?;
+    write_raw_json_atomic(path, &json)
+}
+
+fn prune_old_buckets_locked(buckets: &mut BTreeMap<i64, HourBucket>, current_hour: i64) {
+    let min_hour = current_hour - TRAFFIC_RETENTION_HOURS;
+    buckets.retain(|&hour, bucket| hour >= min_hour && !bucket.total.is_zero());
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_delta_locked(
+    buckets: &mut BTreeMap<i64, HourBucket>,
+    hour_epoch: i64,
+    rule_key: &str,
+    rule_name: &str,
+    app_key: &str,
+    app_name: &str,
+    exe_path: &str,
+    proxy_name: &str,
+    up: u64,
+    down: u64,
+    conns: u64,
+) {
+    if up == 0 && down == 0 && conns == 0 {
+        return;
+    }
+    let hour = buckets
+        .entry(hour_epoch)
+        .or_insert_with(|| HourBucket {
+            hour_epoch,
+            ..Default::default()
+        });
+    hour.total.add_delta(up, down, conns);
+
+    let effective_rule_key = if hour.rules.contains_key(rule_key) || hour.rules.len() < MAX_RULES_PER_HOUR {
+        rule_key
+    } else {
+        "__other_rules__"
+    };
+    let effective_rule_name = if effective_rule_key == "__other_rules__" {
+        "Other Rules"
+    } else {
+        rule_name
+    };
+    let rule_entry = hour
+        .rules
+        .entry(effective_rule_key.to_string())
+        .or_insert_with(|| RuleBucketEntry {
+            rule_name: effective_rule_name.to_string(),
+            ..Default::default()
+        });
+    if !effective_rule_name.is_empty() {
+        rule_entry.rule_name = effective_rule_name.to_string();
+    }
+    rule_entry.total.add_delta(up, down, conns);
+
+    let effective_app_key = if rule_entry.apps.contains_key(app_key)
+        || rule_entry.apps.len() < MAX_APPS_PER_RULE_HOUR
+    {
+        app_key
+    } else {
+        "__other_apps__"
+    };
+    let effective_app_name = if effective_app_key == "__other_apps__" {
+        "Other Apps"
+    } else {
+        app_name
+    };
+    let app_entry = rule_entry
+        .apps
+        .entry(effective_app_key.to_string())
+        .or_insert_with(|| AppBucketEntry {
+            app_name: effective_app_name.to_string(),
+            exe_path: exe_path.to_string(),
+            ..Default::default()
+        });
+    if !effective_app_name.is_empty() {
+        app_entry.app_name = effective_app_name.to_string();
+    }
+    if !exe_path.is_empty() {
+        app_entry.exe_path = exe_path.to_string();
+    }
+    app_entry.total.add_delta(up, down, conns);
+
+    let effective_proxy_name =
+        if hour.proxies.contains_key(proxy_name) || hour.proxies.len() < MAX_PROXIES_PER_HOUR {
+            proxy_name
+        } else {
+            "Other Proxies"
+        };
+    hour.proxies
+        .entry(effective_proxy_name.to_string())
+        .or_default()
+        .add_delta(up, down, conns);
+}
+
+pub fn is_virtual_non_proxy_outbound(name: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed.is_empty()
+        || VIRTUAL_OUTBOUNDS
+            .iter()
+            .any(|v| v.eq_ignore_ascii_case(trimmed))
+}
+
+pub fn is_virtual_non_proxy_type(proxy_type: &str) -> bool {
+    let trimmed = proxy_type.trim();
+    trimmed.eq_ignore_ascii_case("direct")
+        || trimmed.eq_ignore_ascii_case("reject")
+        || trimmed.eq_ignore_ascii_case("rejectdrop")
+        || trimmed.eq_ignore_ascii_case("reject-drop")
+        || trimmed.eq_ignore_ascii_case("pass")
+        || trimmed.eq_ignore_ascii_case("compatible")
+}
+
+fn is_reject_proxy_type(proxy_type: &str) -> bool {
+    let trimmed = proxy_type.trim();
+    trimmed.eq_ignore_ascii_case("reject")
+        || trimmed.eq_ignore_ascii_case("rejectdrop")
+        || trimmed.eq_ignore_ascii_case("reject-drop")
+}
+
+fn classify_mihomo_chains_borrowed<'a>(
+    chains: &'a [String],
+    proxies_snap: Option<&MihomoProxiesSnapshot>,
+    custom_proxies: &'a [ProxyServerConfig],
+) -> Option<Cow<'a, str>> {
+    if chains.is_empty() {
+        return None;
+    }
+    for hop in chains {
+        let trimmed = hop.trim();
+        if trimmed.eq_ignore_ascii_case("REJECT") || trimmed.eq_ignore_ascii_case("REJECT-DROP") {
+            return None;
+        }
+        if let Some(node) = proxies_snap.and_then(|snap| snap.nodes.get(trimmed)) {
+            if is_reject_proxy_type(&node.proxy_type) {
+                return None;
+            }
+        }
+    }
+
+    let mut chosen: Option<&'a str> = None;
+    for hop in chains {
+        let trimmed = hop.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if is_virtual_non_proxy_outbound(trimmed) {
+            return None;
+        }
+        if let Some(node) = proxies_snap.and_then(|snap| snap.nodes.get(trimmed)) {
+            if is_virtual_non_proxy_type(&node.proxy_type) {
+                return None;
+            }
+        }
+        if trimmed.starts_with(KS_AUTO_GROUP_PREFIX) {
+            continue;
+        }
+        chosen = Some(trimmed);
+        break;
+    }
+
+    let leaf = chosen?;
+    if let Some(custom_id) = parse_custom_proxy_mihomo_name(leaf) {
+        let name = custom_proxies
+            .iter()
+            .find(|p| p.id == custom_id)
+            .map(|p| p.name.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Custom Proxy");
+        return Some(Cow::Borrowed(name));
+    }
+    Some(Cow::Borrowed(leaf))
+}
+
+pub fn classify_mihomo_chains(
+    chains: &[String],
+    proxies_snap: Option<&MihomoProxiesSnapshot>,
+    custom_proxies: &[ProxyServerConfig],
+) -> Option<String> {
+    classify_mihomo_chains_borrowed(chains, proxies_snap, custom_proxies).map(Cow::into_owned)
+}
+
+pub fn resolve_fallback_proxy_name(
+    target: Option<&str>,
+    kill_switch: bool,
+    mode: MihomoMode,
+    proxies_snap: Option<&MihomoProxiesSnapshot>,
+    custom_proxies: &[ProxyServerConfig],
+) -> Option<String> {
+    if mode == MihomoMode::Direct {
+        return None;
+    }
+    let trimmed_target = target.map(str::trim).filter(|s| !s.is_empty());
+    if trimmed_target.is_none() && !kill_switch && mode != MihomoMode::Global {
+        return None;
+    }
+
+    if let Some(t) = trimmed_target {
+        if t == SYSTEM_UPDATER_LISTENER_NAME || t == MIXED_PORT_LISTENER_NAME {
+            return None;
+        }
+        if parse_custom_proxy_mihomo_name(t).is_some() {
+            return classify_mihomo_chains(&[t.to_string()], proxies_snap, custom_proxies);
+        }
+    }
+
+    let snap = proxies_snap?;
+    let initial = if let Some(t) = trimmed_target {
+        t.to_string()
+    } else if mode == MihomoMode::Global {
+        "GLOBAL".to_string()
+    } else {
+        let visible_groups: Vec<_> = snap
+            .groups
+            .iter()
+            .filter(|g| !g.hidden && !g.name.eq_ignore_ascii_case("GLOBAL"))
+            .collect();
+        visible_groups
+            .iter()
+            .find(|g| {
+                let gt = g.group_type.to_ascii_lowercase();
+                gt == "selector" || gt == "select"
+            })
+            .or_else(|| visible_groups.first())
+            .map(|g| g.name.clone())?
+    };
+
+    let mut current = initial;
+    let mut visited = HashSet::new();
+    for _ in 0..8 {
+        if !visited.insert(current.clone()) {
+            break;
+        }
+        let next = snap
+            .groups
+            .iter()
+            .find(|g| g.name == current)
+            .map(|g| g.now.trim())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                snap.nodes
+                    .get(&current)
+                    .and_then(|n| n.now.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            });
+        match next {
+            Some(n) if n != current => current = n.to_string(),
+            _ => break,
+        }
+    }
+
+    if parse_custom_proxy_mihomo_name(&current).is_none() {
+        let still_group = snap.groups.iter().any(|g| g.name == current);
+        let known_node = snap.nodes.contains_key(&current);
+        if still_group || !known_node {
+            return None;
+        }
+    }
+
+    classify_mihomo_chains(&[current], Some(snap), custom_proxies)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mihomo::{MihomoConnectionItem, MihomoConnectionMetadata};
+    use antlane_common::{
+        custom_proxy_mihomo_name, AppRule, MatchMode, MihomoProxyGroup, MihomoProxyNode,
+        ProxyProtocol, RuleAction, BUILTIN_MIHOMO_PROXY_ID,
+    };
+    use uuid::Uuid;
+
+    fn sample_custom_proxy(id: Uuid, name: &str) -> ProxyServerConfig {
+        ProxyServerConfig {
+            id,
+            name: name.to_string(),
+            protocol: ProxyProtocol::Socks5,
+            host: "127.0.0.1".to_string(),
+            port: 1080,
+            username: None,
+            password: None,
+            udp_enabled: true,
+            probe_target: None,
+        }
+    }
+
+    fn make_conn(
+        id: &str,
+        network: &str,
+        source_port: u16,
+        inbound_name: &str,
+        chains: Vec<&str>,
+        upload: u64,
+        download: u64,
+    ) -> MihomoConnectionItem {
+        MihomoConnectionItem {
+            id: id.to_string(),
+            upload,
+            download,
+            chains: chains.into_iter().map(ToString::to_string).collect(),
+            metadata: MihomoConnectionMetadata {
+                network: network.to_string(),
+                source_port: Some(source_port),
+                inbound_name: inbound_name.to_string(),
+                inbound_port: None,
+            },
+        }
+    }
+
+    #[test]
+    fn classify_chains_excludes_virtual_outbounds_and_resolves_custom_proxies() {
+        let cid = Uuid::new_v4();
+        let custom = vec![sample_custom_proxy(cid, "My Office SOCKS5")];
+        let encoded = custom_proxy_mihomo_name(cid);
+
+        assert_eq!(classify_mihomo_chains(&[], None, &custom), None);
+        assert_eq!(
+            classify_mihomo_chains(&["DIRECT".into(), "Proxy".into()], None, &custom),
+            None
+        );
+        assert_eq!(
+            classify_mihomo_chains(&["REJECT".into(), "Proxy".into()], None, &custom),
+            None
+        );
+        assert_eq!(
+            classify_mihomo_chains(&["reject-drop".into()], None, &custom),
+            None
+        );
+        assert_eq!(
+            classify_mihomo_chains(&["HK-01".into(), "Proxy".into()], None, &custom),
+            Some("HK-01".to_string())
+        );
+        assert_eq!(
+            classify_mihomo_chains(&[encoded, "GLOBAL".into()], None, &custom),
+            Some("My Office SOCKS5".to_string())
+        );
+    }
+
+    #[test]
+    fn classify_chains_excludes_custom_named_direct_and_reject_nodes_by_proxy_type() {
+        let snap = MihomoProxiesSnapshot {
+            mode: MihomoMode::Rule,
+            groups: vec![],
+            nodes: HashMap::from([
+                (
+                    "Local".to_string(),
+                    MihomoProxyNode {
+                        name: "Local".to_string(),
+                        proxy_type: "Direct".to_string(),
+                        udp: true,
+                        delay_ms: None,
+                        now: None,
+                    },
+                ),
+                (
+                    "Blackhole".to_string(),
+                    MihomoProxyNode {
+                        name: "Blackhole".to_string(),
+                        proxy_type: "RejectDrop".to_string(),
+                        udp: false,
+                        delay_ms: None,
+                        now: None,
+                    },
+                ),
+                (
+                    "HK-01".to_string(),
+                    MihomoProxyNode {
+                        name: "HK-01".to_string(),
+                        proxy_type: "Shadowsocks".to_string(),
+                        udp: true,
+                        delay_ms: None,
+                        now: None,
+                    },
+                ),
+            ]),
+            bindable_nodes: vec![],
+        };
+
+        assert_eq!(
+            classify_mihomo_chains(&["Local".into(), "Proxy".into()], Some(&snap), &[]),
+            None
+        );
+        assert_eq!(
+            classify_mihomo_chains(&["Blackhole".into(), "Proxy".into()], Some(&snap), &[]),
+            None
+        );
+        assert_eq!(
+            classify_mihomo_chains(&["HK-01".into(), "Proxy".into()], Some(&snap), &[]),
+            Some("HK-01".to_string())
+        );
+    }
+
+    #[test]
+    fn active_flow_reconciles_deltas_and_flushes_tail_on_drop() {
+        let collector = TrafficStatsCollector::new_in_memory();
+        let rule_id = Uuid::new_v4();
+        let rule_key = rule_id.to_string();
+
+        let guard = collector.register_flow(
+            FlowProto::Tcp,
+            Some(50001),
+            rule_key.clone(),
+            "Chrome".to_string(),
+            "c:\\chrome.exe".to_string(),
+            "chrome.exe".to_string(),
+            "C:\\chrome.exe".to_string(),
+            Some("Proxy".to_string()),
+            true,
+        );
+        guard.add_up(120);
+        guard.add_down(500);
+
+        let snap = MihomoConnectionsSnapshot {
+            connections: vec![make_conn(
+                "c1",
+                "tcp",
+                50001,
+                "antlane-t-1",
+                vec!["JP-02", "Proxy"],
+                120,
+                500,
+            )],
+        };
+        let hour = current_utc_hour_epoch();
+        collector.reconcile_at_hour(&snap, &[], hour);
+
+        guard.add_up(80);
+        guard.add_down(300);
+        drop(guard);
+
+        let cfg = AppConfig {
+            rules: vec![AppRule {
+                id: rule_id,
+                name: "Chrome Renamed".to_string(),
+                enabled: true,
+                match_mode: MatchMode::ExecutablePath,
+                pattern: "C:\\chrome.exe".to_string(),
+                include_children: true,
+                kill_switch: true,
+                action: RuleAction::Proxy {
+                    proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                },
+                mihomo_target: Some("Proxy".to_string()),
+            }],
+            ..Default::default()
+        };
+
+        let res = collector
+            .query(
+                &[TrafficBucketWindow {
+                    start_hour_epoch: hour,
+                    end_hour_epoch: hour + 1,
+                }],
+                &cfg,
+            )
+            .unwrap();
+
+        assert_eq!(res.total_upload_bytes, 200);
+        assert_eq!(res.total_download_bytes, 800);
+        assert_eq!(res.total_connections, 1);
+        assert_eq!(res.rules.len(), 1);
+        assert_eq!(res.rules[0].rule_name, "Chrome Renamed");
+        assert_eq!(res.rules[0].apps.len(), 1);
+        assert_eq!(res.proxies.len(), 1);
+        assert_eq!(res.proxies[0].proxy_name, "JP-02");
+        assert_eq!(res.apps.len(), 1);
+    }
+
+    #[test]
+    fn direct_outbound_flow_is_excluded_even_after_drop() {
+        let collector = TrafficStatsCollector::new_in_memory();
+        let guard = collector.register_flow(
+            FlowProto::Tcp,
+            Some(50002),
+            "r1".to_string(),
+            "App".to_string(),
+            "app.exe".to_string(),
+            "app.exe".to_string(),
+            "C:\\app.exe".to_string(),
+            None,
+            false,
+        );
+        guard.add_up(1000);
+        guard.add_down(2000);
+
+        let snap = MihomoConnectionsSnapshot {
+            connections: vec![make_conn(
+                "c2",
+                "tcp",
+                50002,
+                "antlane-internal-socks",
+                vec!["DIRECT"],
+                1000,
+                2000,
+            )],
+        };
+        let hour = current_utc_hour_epoch();
+        collector.reconcile_at_hour(&snap, &[], hour);
+        drop(guard);
+
+        let res = collector
+            .query(
+                &[TrafficBucketWindow {
+                    start_hour_epoch: hour,
+                    end_hour_epoch: hour + 1,
+                }],
+                &AppConfig::default(),
+            )
+            .unwrap();
+        assert_eq!(res.total_upload_bytes, 0);
+        assert_eq!(res.total_download_bytes, 0);
+        assert_eq!(res.total_connections, 0);
+        assert!(res.rules.is_empty());
+        assert!(res.proxies.is_empty());
+        assert!(res.apps.is_empty());
+    }
+
+    #[test]
+    fn short_lived_pinned_flow_falls_back_when_missed_by_polling() {
+        let collector = TrafficStatsCollector::new_in_memory();
+        let proxies_snap = MihomoProxiesSnapshot {
+            mode: MihomoMode::Rule,
+            groups: vec![MihomoProxyGroup {
+                name: "Proxy".to_string(),
+                group_type: "Selector".to_string(),
+                now: "SG-01".to_string(),
+                all: vec!["SG-01".to_string()],
+                udp: true,
+                hidden: false,
+                icon: None,
+            }],
+            nodes: HashMap::from([(
+                "SG-01".to_string(),
+                MihomoProxyNode {
+                    name: "SG-01".to_string(),
+                    proxy_type: "Shadowsocks".to_string(),
+                    udp: true,
+                    delay_ms: None,
+                    now: None,
+                },
+            )]),
+            bindable_nodes: vec![],
+        };
+        collector.update_routing_context(
+            MihomoMode::Rule,
+            Some(Arc::new(proxies_snap)),
+            Arc::new(vec![]),
+        );
+
+        let guard = collector.register_flow(
+            FlowProto::Udp,
+            Some(51000),
+            "r-short".to_string(),
+            "ShortApp".to_string(),
+            "short.exe".to_string(),
+            "short.exe".to_string(),
+            "C:\\short.exe".to_string(),
+            Some("Proxy".to_string()),
+            true,
+        );
+        guard.add_up(64);
+        guard.add_down(256);
+        drop(guard);
+
+        let hour = current_utc_hour_epoch();
+        let res = collector
+            .query(
+                &[TrafficBucketWindow {
+                    start_hour_epoch: hour,
+                    end_hour_epoch: hour + 1,
+                }],
+                &AppConfig::default(),
+            )
+            .unwrap();
+        assert_eq!(res.total_upload_bytes, 64);
+        assert_eq!(res.total_download_bytes, 256);
+        assert_eq!(res.total_connections, 1);
+        assert_eq!(res.proxies[0].proxy_name, "SG-01");
+    }
+
+    #[test]
+    fn mixed_port_connections_use_mixed_sentinel_and_ignore_direct() {
+        let collector = TrafficStatsCollector::new_in_memory();
+        let hour = current_utc_hour_epoch();
+
+        let snap1 = MihomoConnectionsSnapshot {
+            connections: vec![
+                make_conn(
+                    "m1",
+                    "tcp",
+                    61001,
+                    MIXED_PORT_LISTENER_NAME,
+                    vec!["US-01", "Proxy"],
+                    100,
+                    400,
+                ),
+                make_conn(
+                    "m2",
+                    "tcp",
+                    61002,
+                    MIXED_PORT_LISTENER_NAME,
+                    vec!["DIRECT"],
+                    999,
+                    999,
+                ),
+            ],
+        };
+        collector.reconcile_at_hour(&snap1, &[], hour);
+
+        let snap2 = MihomoConnectionsSnapshot {
+            connections: vec![make_conn(
+                "m1",
+                "tcp",
+                61001,
+                MIXED_PORT_LISTENER_NAME,
+                vec!["US-01", "Proxy"],
+                150,
+                900,
+            )],
+        };
+        collector.reconcile_at_hour(&snap2, &[], hour);
+
+        let res = collector
+            .query(
+                &[TrafficBucketWindow {
+                    start_hour_epoch: hour,
+                    end_hour_epoch: hour + 1,
+                }],
+                &AppConfig::default(),
+            )
+            .unwrap();
+        assert_eq!(res.total_upload_bytes, 150);
+        assert_eq!(res.total_download_bytes, 900);
+        assert_eq!(res.total_connections, 1);
+        assert_eq!(res.rules[0].rule_key, TRAFFIC_MIXED_PORT_KEY);
+        assert_eq!(res.apps[0].app_key, TRAFFIC_MIXED_PORT_KEY);
+        assert_eq!(res.proxies[0].proxy_name, "US-01");
+    }
+
+    #[test]
+    fn clear_resets_history_and_prevents_pre_clear_recommit() {
+        let dir = std::env::temp_dir().join(format!("antlane-traffic-{}", Uuid::new_v4()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("traffic_stats.json");
+        let collector = TrafficStatsCollector::load_or_new(path.clone());
+        let hour = current_utc_hour_epoch();
+
+        let guard = collector.register_flow(
+            FlowProto::Tcp,
+            Some(52000),
+            "r1".to_string(),
+            "App".to_string(),
+            "app.exe".to_string(),
+            "app.exe".to_string(),
+            "C:\\app.exe".to_string(),
+            Some("Proxy".to_string()),
+            true,
+        );
+        guard.add_up(100);
+        guard.add_down(500);
+
+        let snap = MihomoConnectionsSnapshot {
+            connections: vec![make_conn(
+                "c3",
+                "tcp",
+                52000,
+                "antlane-t-1",
+                vec!["TW-01", "Proxy"],
+                100,
+                500,
+            )],
+        };
+        collector.reconcile_at_hour(&snap, &[], hour);
+        collector.clear().unwrap();
+
+        guard.add_up(40);
+        guard.add_down(60);
+        drop(guard);
+        collector.flush_now().unwrap();
+
+        let reloaded = TrafficStatsCollector::load_or_new(path.clone());
+        let res = reloaded
+            .query(
+                &[TrafficBucketWindow {
+                    start_hour_epoch: hour,
+                    end_hour_epoch: hour + 1,
+                }],
+                &AppConfig::default(),
+            )
+            .unwrap();
+        assert_eq!(res.total_upload_bytes, 40);
+        assert_eq!(res.total_download_bytes, 60);
+        assert_eq!(res.total_connections, 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persistence_retains_65_days_and_prunes_older_hours() {
+        let dir = std::env::temp_dir().join(format!("antlane-traffic-ret-{}", Uuid::new_v4()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("traffic_stats.json");
+        let now_h = current_utc_hour_epoch();
+        let old_h = now_h - TRAFFIC_RETENTION_HOURS - 5;
+        let kept_h = now_h - 40 * 24;
+
+        let mut map = BTreeMap::new();
+        record_delta_locked(&mut map, old_h, "r", "R", "a", "A", "", "P", 10, 20, 1);
+        record_delta_locked(&mut map, kept_h, "r", "R", "a", "A", "", "P", 30, 40, 1);
+        let persisted = PersistedTrafficStats {
+            schema_version: TRAFFIC_STATS_SCHEMA_VERSION,
+            hours: map.into_values().collect(),
+        };
+        write_persisted_stats_atomic(&path, &persisted).unwrap();
+
+        let loaded = TrafficStatsCollector::load_or_new(path.clone());
+        let res = loaded
+            .query(
+                &[
+                    TrafficBucketWindow {
+                        start_hour_epoch: old_h,
+                        end_hour_epoch: old_h + 1,
+                    },
+                    TrafficBucketWindow {
+                        start_hour_epoch: kept_h,
+                        end_hour_epoch: kept_h + 1,
+                    },
+                ],
+                &AppConfig::default(),
+            )
+            .unwrap();
+        assert_eq!(res.buckets[0].upload_bytes, 0);
+        assert_eq!(res.buckets[1].upload_bytes, 30);
+        assert_eq!(res.buckets[1].download_bytes, 40);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn udp_multi_destination_direct_does_not_poison_proxied_and_no_double_count_on_drop() {
+        let collector = TrafficStatsCollector::new_in_memory();
+        let guard = collector.register_flow(
+            FlowProto::Udp,
+            Some(53000),
+            "r-udp".to_string(),
+            "Game".to_string(),
+            "game.exe".to_string(),
+            "game.exe".to_string(),
+            "C:\\game.exe".to_string(),
+            Some("Proxy".to_string()),
+            true,
+        );
+        guard.add_up(999);
+        guard.add_down(999);
+
+        let hour = current_utc_hour_epoch();
+        let snap = MihomoConnectionsSnapshot {
+            connections: vec![
+                make_conn(
+                    "u-direct",
+                    "udp",
+                    53000,
+                    "antlane-t-1",
+                    vec!["DIRECT"],
+                    111,
+                    222,
+                ),
+                make_conn(
+                    "u-proxy-a",
+                    "udp",
+                    53000,
+                    "antlane-t-1",
+                    vec!["HK-01", "Proxy"],
+                    100,
+                    300,
+                ),
+                make_conn(
+                    "u-proxy-b",
+                    "udp",
+                    53000,
+                    "antlane-t-1",
+                    vec!["JP-01", "Proxy"],
+                    50,
+                    150,
+                ),
+            ],
+        };
+        collector.reconcile_at_hour(&snap, &[], hour);
+        drop(guard);
+
+        let res = collector
+            .query(
+                &[TrafficBucketWindow {
+                    start_hour_epoch: hour,
+                    end_hour_epoch: hour + 1,
+                }],
+                &AppConfig::default(),
+            )
+            .unwrap();
+        assert_eq!(res.total_upload_bytes, 150);
+        assert_eq!(res.total_download_bytes, 450);
+        assert_eq!(res.total_connections, 2);
+        assert_eq!(res.proxies.len(), 2);
+    }
+
+    #[test]
+    fn fallback_rejects_system_updater_listener_and_unresolved_group_or_unknown_node() {
+        let snap = MihomoProxiesSnapshot {
+            mode: MihomoMode::Rule,
+            groups: vec![MihomoProxyGroup {
+                name: "EmptyGroup".to_string(),
+                group_type: "Selector".to_string(),
+                now: String::new(),
+                all: vec![],
+                udp: true,
+                hidden: false,
+                icon: None,
+            }],
+            nodes: HashMap::from([(
+                "EmptyGroup".to_string(),
+                MihomoProxyNode {
+                    name: "EmptyGroup".to_string(),
+                    proxy_type: "Selector".to_string(),
+                    udp: true,
+                    delay_ms: None,
+                    now: None,
+                },
+            )]),
+            bindable_nodes: vec![],
+        };
+
+        assert_eq!(
+            resolve_fallback_proxy_name(
+                Some(SYSTEM_UPDATER_LISTENER_NAME),
+                false,
+                MihomoMode::Rule,
+                Some(&snap),
+                &[],
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_fallback_proxy_name(
+                Some("EmptyGroup"),
+                true,
+                MihomoMode::Rule,
+                Some(&snap),
+                &[],
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_fallback_proxy_name(
+                Some("NonExistentNode"),
+                true,
+                MihomoMode::Rule,
+                Some(&snap),
+                &[],
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn zero_byte_connections_are_not_counted_and_zero_traffic_rules_omitted() {
+        let collector = TrafficStatsCollector::new_in_memory();
+        let hour = current_utc_hour_epoch();
+
+        let guard = collector.register_flow(
+            FlowProto::Tcp,
+            Some(54000),
+            "r-zero".to_string(),
+            "ZeroRule".to_string(),
+            "zero.exe".to_string(),
+            "zero.exe".to_string(),
+            "C:\\zero.exe".to_string(),
+            Some("Proxy".to_string()),
+            true,
+        );
+        let snap = MihomoConnectionsSnapshot {
+            connections: vec![
+                make_conn(
+                    "z1",
+                    "tcp",
+                    54000,
+                    "antlane-t-1",
+                    vec!["HK-01", "Proxy"],
+                    0,
+                    0,
+                ),
+                make_conn(
+                    "zm",
+                    "tcp",
+                    61005,
+                    MIXED_PORT_LISTENER_NAME,
+                    vec!["US-01", "Proxy"],
+                    0,
+                    0,
+                ),
+            ],
+        };
+        collector.reconcile_at_hour(&snap, &[], hour);
+        drop(guard);
+
+        let res = collector
+            .query(
+                &[TrafficBucketWindow {
+                    start_hour_epoch: hour,
+                    end_hour_epoch: hour + 1,
+                }],
+                &AppConfig::default(),
+            )
+            .unwrap();
+        assert_eq!(res.total_upload_bytes, 0);
+        assert_eq!(res.total_download_bytes, 0);
+        assert_eq!(res.total_connections, 0);
+        assert!(res.rules.is_empty());
+        assert!(res.proxies.is_empty());
+        assert!(res.apps.is_empty());
+    }
+
+    #[test]
+    fn clear_epoch_prevents_stale_commit_after_clear() {
+        let collector = TrafficStatsCollector::new_in_memory();
+        let hour = current_utc_hour_epoch();
+        let before = collector.clear_epoch.load(Ordering::Acquire);
+        collector.clear().unwrap();
+        let after = collector.clear_epoch.load(Ordering::Acquire);
+        assert_eq!(after, before + 1);
+
+        let guard = collector.register_flow(
+            FlowProto::Tcp,
+            Some(55000),
+            "r1".to_string(),
+            "App".to_string(),
+            "app.exe".to_string(),
+            "app.exe".to_string(),
+            "C:\\app.exe".to_string(),
+            Some("Proxy".to_string()),
+            true,
+        );
+        guard.add_up(100);
+        guard.add_down(200);
+        let snap = MihomoConnectionsSnapshot {
+            connections: vec![make_conn(
+                "c-epoch",
+                "tcp",
+                55000,
+                "antlane-t-1",
+                vec!["HK-01", "Proxy"],
+                100,
+                200,
+            )],
+        };
+        collector.reconcile_at_hour(&snap, &[], hour);
+        collector.clear().unwrap();
+        drop(guard);
+
+        let res = collector
+            .query(
+                &[TrafficBucketWindow {
+                    start_hour_epoch: hour,
+                    end_hour_epoch: hour + 1,
+                }],
+                &AppConfig::default(),
+            )
+            .unwrap();
+        assert_eq!(res.total_upload_bytes, 0);
+        assert_eq!(res.total_download_bytes, 0);
+        assert_eq!(res.total_connections, 0);
+    }
+
+    #[test]
+    fn serialize_stats_within_budget_trims_oldest_hours_first() {
+        let base_h = current_utc_hour_epoch() - 20;
+        let mut hours = Vec::new();
+        for offset in 0..10 {
+            let mut map = BTreeMap::new();
+            record_delta_locked(
+                &mut map,
+                base_h + offset,
+                &format!("rule-{offset}"),
+                "RuleName",
+                &format!("app-{offset}"),
+                "app.exe",
+                "C:\\app.exe",
+                "HK-01",
+                100 + offset as u64,
+                200 + offset as u64,
+                1,
+            );
+            hours.extend(map.into_values());
+        }
+
+        let single_len = serde_json::to_string(&PersistedTrafficStats {
+            schema_version: TRAFFIC_STATS_SCHEMA_VERSION,
+            hours: vec![hours.last().unwrap().clone()],
+        })
+        .unwrap()
+        .len();
+        let budget = single_len * 3;
+        let (json, removed, compacted) = serialize_stats_within_budget(&mut hours, budget).unwrap();
+        assert!(!removed.is_empty());
+        assert_eq!(compacted, None);
+        assert!(json.len() <= budget);
+        assert!(!hours.is_empty());
+        assert_eq!(hours.last().unwrap().hour_epoch, base_h + 9);
+        assert!(removed.iter().all(|&h| h < hours.first().unwrap().hour_epoch));
+    }
+
+    #[test]
+    fn serialize_stats_within_budget_preserves_single_oversized_hour_total() {
+        let hour = current_utc_hour_epoch();
+        let mut map = BTreeMap::new();
+        for idx in 0..20 {
+            record_delta_locked(
+                &mut map,
+                hour,
+                &format!("rule-{idx}"),
+                "RuleName",
+                &format!("app-{idx}"),
+                "app.exe",
+                "C:\\app.exe",
+                &format!("Node-{idx}"),
+                100,
+                200,
+                1,
+            );
+        }
+        let mut hours: Vec<HourBucket> = map.into_values().collect();
+        let (json, removed, compacted) = serialize_stats_within_budget(&mut hours, 256).unwrap();
+        assert!(removed.is_empty());
+        assert_eq!(compacted, Some(hour));
+        assert_eq!(hours.len(), 1);
+        assert!(hours[0].rules.is_empty());
+        assert!(hours[0].proxies.is_empty());
+        assert_eq!(hours[0].total.upload_bytes, 2000);
+        assert_eq!(hours[0].total.download_bytes, 4000);
+        assert_eq!(hours[0].total.connections, 20);
+        let reparsed: PersistedTrafficStats = serde_json::from_str(&json).unwrap();
+        assert_eq!(reparsed.hours.len(), 1);
+        assert_eq!(reparsed.hours[0].total.download_bytes, 4000);
+    }
+
+    #[test]
+    fn flush_syncs_compacted_oversized_hour_to_memory_across_consecutive_hours() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_traffic_stats_compact_{}",
+            Uuid::new_v4()
+        ));
+        let path = dir.join("traffic_stats.json");
+        let collector = TrafficStatsCollector::load_or_new(path.clone());
+        let hour_1 = current_utc_hour_epoch() - 1;
+        let hour_2 = current_utc_hour_epoch();
+
+        {
+            let mut buckets = collector.buckets.lock().unwrap();
+            for idx in 0..20 {
+                record_delta_locked(
+                    &mut buckets,
+                    hour_1,
+                    &format!("rule-{idx}"),
+                    "RuleName",
+                    &format!("app-{idx}"),
+                    "app.exe",
+                    "C:\\app.exe",
+                    &format!("Node-{idx}"),
+                    100,
+                    200,
+                    1,
+                );
+            }
+            let uncompacted_len = serde_json::to_string(&PersistedTrafficStatsRef {
+                schema_version: TRAFFIC_STATS_SCHEMA_VERSION,
+                hours: &[buckets.get(&hour_1).unwrap().clone()],
+            })
+            .unwrap()
+            .len();
+            assert!(uncompacted_len > 1024);
+        }
+
+        let budget = 1024;
+        collector.flush_now_with_budget(budget).unwrap();
+        {
+            let buckets = collector.buckets.lock().unwrap();
+            let b1 = buckets.get(&hour_1).unwrap();
+            assert!(b1.rules.is_empty());
+            assert!(b1.proxies.is_empty());
+            assert_eq!(b1.total.upload_bytes, 2000);
+            assert_eq!(b1.total.download_bytes, 4000);
+            assert_eq!(b1.total.connections, 20);
+        }
+
+        {
+            let mut buckets = collector.buckets.lock().unwrap();
+            record_delta_locked(
+                &mut buckets,
+                hour_2,
+                "rule-next",
+                "NextRule",
+                "next.exe",
+                "next.exe",
+                "C:\\next.exe",
+                "JP-01",
+                300,
+                700,
+                2,
+            );
+        }
+        collector.flush_now_with_budget(budget).unwrap();
+
+        let disk_len = fs::metadata(&path).unwrap().len() as usize;
+        assert!(disk_len <= budget);
+
+        let reloaded = TrafficStatsCollector::load_or_new(path);
+        let snapshot = reloaded
+            .query(
+                &[
+                    TrafficBucketWindow {
+                        start_hour_epoch: hour_1,
+                        end_hour_epoch: hour_1 + 1,
+                    },
+                    TrafficBucketWindow {
+                        start_hour_epoch: hour_2,
+                        end_hour_epoch: hour_2 + 1,
+                    },
+                ],
+                &AppConfig::default(),
+            )
+            .unwrap();
+        assert_eq!(snapshot.buckets.len(), 2);
+        assert_eq!(snapshot.buckets[0].download_bytes, 4000);
+        assert_eq!(snapshot.buckets[1].download_bytes, 700);
+        assert_eq!(snapshot.total_upload_bytes, 2300);
+        assert_eq!(snapshot.total_download_bytes, 4700);
+        assert_eq!(snapshot.total_connections, 22);
+        assert_eq!(snapshot.rules.len(), 1);
+        assert_eq!(snapshot.rules[0].rule_key, "rule-next");
+        assert_eq!(snapshot.proxies.len(), 1);
+        assert_eq!(snapshot.proxies[0].proxy_name, "JP-01");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

@@ -8,6 +8,9 @@ pub const SYSTEM_UPDATER_RULE_ID: Uuid =
     Uuid::from_u128(0x0000_0000_0000_4000_8000_7379_7375_7064);
 
 pub const SYSTEM_UPDATER_LISTENER_NAME: &str = "antlane-sys-updater";
+pub const MIXED_PORT_LISTENER_NAME: &str = "antlane-mixed";
+pub const TRAFFIC_MIXED_PORT_KEY: &str = "__mixed_port__";
+pub const TRAFFIC_SYSTEM_UPDATER_KEY: &str = "__system_updater__";
 
 pub const KS_RULES_LISTENER_NAME: &str = "antlane-ks-rules";
 pub const KS_SUBRULE_NAME: &str = "antlane-ks-subrules";

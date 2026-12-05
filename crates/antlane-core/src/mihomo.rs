@@ -51,6 +51,7 @@ const MAX_STORED_LOG_LINE_BYTES: usize = 4096;
 const MAX_RETURN_LOG_BYTES: usize = 2 * 1024 * 1024;
 const ROTATE_RETRY_BACKOFF_BYTES: u64 = 64 * 1024;
 const MAX_CONTROLLER_RESP_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CONTROLLER_CONNECTIONS_RESP_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CONTROLLER_RULES_RESP_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CONTROLLER_RULES_COUNT: usize = 100_000;
 pub const MAX_LOCAL_YAML_BYTES: usize = 6 * 1024 * 1024;
@@ -4454,6 +4455,167 @@ fn parse_version_response(status: u16, body: &[u8]) -> Result<String> {
     Ok(ver)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MihomoConnectionMetadata {
+    pub network: String,
+    pub source_port: Option<u16>,
+    pub inbound_name: String,
+    pub inbound_port: Option<u16>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MihomoConnectionItem {
+    pub id: String,
+    pub upload: u64,
+    pub download: u64,
+    pub chains: Vec<String>,
+    pub metadata: MihomoConnectionMetadata,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MihomoConnectionsSnapshot {
+    pub connections: Vec<MihomoConnectionItem>,
+}
+
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    T: Default + serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    let opt = <Option<T> as serde::Deserialize>::deserialize(deserializer)?;
+    Ok(opt.unwrap_or_default())
+}
+
+fn deserialize_opt_port<'de, D>(deserializer: D) -> std::result::Result<Option<u16>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct OptPortVisitor;
+    impl<'de> serde::de::Visitor<'de> for OptPortVisitor {
+        type Value = Option<u16>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an optional u16 port number or string")
+        }
+
+        fn visit_none<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D2: serde::Deserializer<'de>>(
+            self,
+            d: D2,
+        ) -> std::result::Result<Self::Value, D2::Error> {
+            d.deserialize_any(self)
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, v: u64) -> std::result::Result<Self::Value, E> {
+            Ok(u16::try_from(v).ok().filter(|&p| p > 0))
+        }
+
+        fn visit_i64<E: serde::de::Error>(self, v: i64) -> std::result::Result<Self::Value, E> {
+            Ok(u16::try_from(v).ok().filter(|&p| p > 0))
+        }
+
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> std::result::Result<Self::Value, E> {
+            Ok(v.trim().parse::<u16>().ok().filter(|&p| p > 0))
+        }
+    }
+    deserializer.deserialize_option(OptPortVisitor)
+}
+
+#[derive(serde::Deserialize)]
+struct RawConnectionsResponse {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    connections: Vec<RawConnectionItem>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawConnectionItem {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    id: String,
+    #[serde(default)]
+    upload: u64,
+    #[serde(default)]
+    download: u64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    chains: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    metadata: RawConnectionMetadata,
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawConnectionMetadata {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    network: String,
+    #[serde(default, deserialize_with = "deserialize_opt_port")]
+    source_port: Option<u16>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    inbound_name: String,
+    #[serde(default, deserialize_with = "deserialize_opt_port")]
+    inbound_port: Option<u16>,
+}
+
+pub async fn fetch_controller_connections(
+    port: u16,
+    secret: &str,
+) -> Result<MihomoConnectionsSnapshot> {
+    let (status, body) = controller_http_request_with_limits(
+        port,
+        secret,
+        "GET",
+        "/connections",
+        None,
+        Duration::from_secs(3),
+        MAX_CONTROLLER_CONNECTIONS_RESP_BYTES,
+    )
+    .await?;
+    parse_connections_response(status, &body)
+}
+
+fn parse_connections_response(status: u16, body: &[u8]) -> Result<MihomoConnectionsSnapshot> {
+    if !(200..300).contains(&status) {
+        bail!(
+            "mihomo /connections 返回异常状态 {}: {}",
+            status,
+            String::from_utf8_lossy(body).trim()
+        );
+    }
+    let raw: RawConnectionsResponse =
+        serde_json::from_slice(body).context("解析 mihomo /connections JSON 失败")?;
+    let mut connections = Vec::with_capacity(raw.connections.len());
+    for item in raw.connections {
+        let id = item.id.trim().to_string();
+        if id.is_empty() {
+            continue;
+        }
+        let chains = item
+            .chains
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        connections.push(MihomoConnectionItem {
+            id,
+            upload: item.upload,
+            download: item.download,
+            chains,
+            metadata: MihomoConnectionMetadata {
+                network: item.metadata.network.trim().to_ascii_lowercase(),
+                source_port: item.metadata.source_port,
+                inbound_name: item.metadata.inbound_name.trim().to_string(),
+                inbound_port: item.metadata.inbound_port,
+            },
+        });
+    }
+    Ok(MihomoConnectionsSnapshot { connections })
+}
+
 pub async fn hot_reload_controller_config(
     port: u16,
     secret: &str,
@@ -6758,6 +6920,8 @@ pub struct MihomoManager {
     has_auto_selector_groups: AtomicBool,
     has_proxy_providers: AtomicBool,
     last_dns_auto_recheck_at: Mutex<Option<Instant>>,
+    cached_proxies_snap: RwLock<Option<Arc<MihomoProxiesSnapshot>>>,
+    proxies_cache_epoch: AtomicU64,
 }
 
 fn hash_profile_yaml_bytes(yaml: &str) -> [u8; 32] {
@@ -6974,6 +7138,8 @@ impl MihomoManager {
             has_auto_selector_groups: AtomicBool::new(false),
             has_proxy_providers: AtomicBool::new(false),
             last_dns_auto_recheck_at: Mutex::new(None),
+            cached_proxies_snap: RwLock::new(None),
+            proxies_cache_epoch: AtomicU64::new(0),
         });
         mgr.prepare_home_dir_and_geoip();
         mgr
@@ -7154,6 +7320,46 @@ impl MihomoManager {
         *self.published_system_updater_route.read().unwrap()
     }
 
+    pub fn runtime_controller(&self) -> Option<(u16, String)> {
+        self.published_controller.read().unwrap().clone()
+    }
+
+    pub fn runtime_traffic_flags(&self) -> (bool, MihomoMode, bool) {
+        let cfg = self.config.read().unwrap();
+        (cfg.enabled, cfg.mode, cfg.mixed_port_enabled)
+    }
+
+    pub fn has_cached_proxies_snapshot(&self) -> bool {
+        self.cached_proxies_snap.read().unwrap().is_some()
+    }
+
+    pub fn cached_proxies_snapshot(&self) -> Option<Arc<MihomoProxiesSnapshot>> {
+        self.cached_proxies_snap.read().unwrap().clone()
+    }
+
+    pub fn update_cached_proxies_snapshot(&self, snap: MihomoProxiesSnapshot) {
+        *self.cached_proxies_snap.write().unwrap() = Some(Arc::new(snap));
+    }
+
+    fn invalidate_cached_proxies_snapshot(&self) {
+        let mut guard = self.cached_proxies_snap.write().unwrap();
+        self.proxies_cache_epoch.fetch_add(1, Ordering::AcqRel);
+        *guard = None;
+    }
+
+    pub fn update_cached_proxies_snapshot_if_epoch(
+        &self,
+        expected_epoch: u64,
+        snap: MihomoProxiesSnapshot,
+    ) -> bool {
+        let mut guard = self.cached_proxies_snap.write().unwrap();
+        if self.proxies_cache_epoch.load(Ordering::Acquire) != expected_epoch {
+            return false;
+        }
+        *guard = Some(Arc::new(snap));
+        true
+    }
+
     pub fn is_in_reload_grace(&self) -> bool {
         let guard = self.reload_grace_until.lock().unwrap();
         guard
@@ -7290,6 +7496,7 @@ impl MihomoManager {
         *self.published_version.write().unwrap() = None;
         *self.published_ports.write().unwrap() = (None, None, None);
         *self.published_telemetry.write().unwrap() = MihomoTelemetry::default();
+        self.invalidate_cached_proxies_snapshot();
     }
 
     fn backup_corrupt_registry_if_needed(&self) {
@@ -8188,6 +8395,7 @@ impl MihomoManager {
         *self.applied_dns_config.write().unwrap() = Some((cfg.dns.clone(), block_ipv6_on_proxy));
         *self.last_applied_mode.write().unwrap() = Some(cfg.mode);
         *self.last_applied_unified_delay.write().unwrap() = Some(cfg.unified_delay);
+        self.invalidate_cached_proxies_snapshot();
         *self.last_error.write().unwrap() = None;
         (
             target_ports,
@@ -10205,6 +10413,7 @@ impl MihomoManager {
     pub async fn get_proxies(&self) -> Result<MihomoProxiesSnapshot> {
         let (port, secret) = self.active_controller()?;
         let mode = self.config.read().unwrap().mode;
+        let cache_epoch = self.proxies_cache_epoch.load(Ordering::Acquire);
         let mut snap = fetch_controller_proxies(port, &secret, mode).await?;
         snap.bindable_nodes = self
             .read_profile_yaml()
@@ -10212,6 +10421,7 @@ impl MihomoManager {
             .flatten()
             .map(|y| extract_yaml_bindable_nodes(&y))
             .unwrap_or_default();
+        self.update_cached_proxies_snapshot_if_epoch(cache_epoch, snap.clone());
         Ok(snap)
     }
 
@@ -10697,6 +10907,17 @@ impl MihomoManager {
         let direct_blocks_changed = current_blocks != prev_blocks;
         let strict_epoch_bumped =
             reloaded_yaml || direct_blocks_changed || *self.last_strict_yaml_signature.read().unwrap() != prev_strict_sig;
+        if let Some(cached_arc) = self.cached_proxies_snap.write().unwrap().as_mut() {
+            let cached = Arc::make_mut(cached_arc);
+            for grp in &mut cached.groups {
+                if grp.name == group {
+                    grp.now = proxy.to_string();
+                }
+            }
+            if let Some(node) = cached.nodes.get_mut(group) {
+                node.now = Some(proxy.to_string());
+            }
+        }
         Ok(SelectProxyOutcome {
             reloaded_yaml,
             dns_changed,
@@ -27549,6 +27770,87 @@ rules:
 
         mgr.stop().await;
         server_task.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_connections_response_handles_string_and_numeric_ports_and_null_list() {
+        let payload = br#"{
+            "connections": [
+                {
+                    "id": "conn-1",
+                    "upload": 1234,
+                    "download": 5678,
+                    "chains": ["HK-01", "Proxy"],
+                    "metadata": {
+                        "network": "TCP",
+                        "sourcePort": "54321",
+                        "inboundName": "antlane-t-1",
+                        "inboundPort": "20001"
+                    }
+                },
+                {
+                    "id": "conn-2",
+                    "upload": 90,
+                    "download": 180,
+                    "chains": ["DIRECT"],
+                    "metadata": {
+                        "network": "udp",
+                        "sourcePort": 60002,
+                        "inboundName": "antlane-mixed",
+                        "inboundPort": 7897
+                    }
+                }
+            ]
+        }"#;
+        let parsed = parse_connections_response(200, payload).unwrap();
+        assert_eq!(parsed.connections.len(), 2);
+        assert_eq!(parsed.connections[0].id, "conn-1");
+        assert_eq!(parsed.connections[0].upload, 1234);
+        assert_eq!(parsed.connections[0].download, 5678);
+        assert_eq!(parsed.connections[0].chains, vec!["HK-01", "Proxy"]);
+        assert_eq!(parsed.connections[0].metadata.network, "tcp");
+        assert_eq!(parsed.connections[0].metadata.source_port, Some(54321));
+        assert_eq!(parsed.connections[0].metadata.inbound_name, "antlane-t-1");
+        assert_eq!(parsed.connections[0].metadata.inbound_port, Some(20001));
+
+        assert_eq!(parsed.connections[1].metadata.network, "udp");
+        assert_eq!(parsed.connections[1].metadata.source_port, Some(60002));
+        assert_eq!(parsed.connections[1].metadata.inbound_name, "antlane-mixed");
+        assert_eq!(parsed.connections[1].metadata.inbound_port, Some(7897));
+
+        let null_payload = br#"{"connections": null}"#;
+        let empty = parse_connections_response(200, null_payload).unwrap();
+        assert!(empty.connections.is_empty());
+    }
+
+    #[test]
+    fn cached_proxies_snapshot_ignores_stale_epoch_after_invalidation() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_proxy_cache_epoch_{}",
+            Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+
+        let old_epoch = mgr.proxies_cache_epoch.load(Ordering::Acquire);
+        mgr.invalidate_cached_proxies_snapshot();
+
+        let snap = MihomoProxiesSnapshot {
+            mode: MihomoMode::Rule,
+            groups: Vec::new(),
+            nodes: HashMap::new(),
+            bindable_nodes: Vec::new(),
+        };
+        assert!(!mgr.update_cached_proxies_snapshot_if_epoch(old_epoch, snap.clone()));
+        assert!(!mgr.has_cached_proxies_snapshot());
+
+        let cur_epoch = mgr.proxies_cache_epoch.load(Ordering::Acquire);
+        assert_ne!(cur_epoch, old_epoch);
+        assert!(mgr.update_cached_proxies_snapshot_if_epoch(cur_epoch, snap));
+        assert!(mgr.has_cached_proxies_snapshot());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

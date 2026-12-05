@@ -10,6 +10,7 @@ pub mod process_tree;
 pub mod proxy_client;
 pub mod service_resolver;
 pub mod sniffer;
+pub mod traffic_stats;
 pub mod wfp;
 pub mod windivert_ffi;
 

@@ -439,6 +439,20 @@ impl RequestHandler for AntlaneEngine {
                         message: e.to_string(),
                     },
                 },
+                IpcRequest::GetTrafficStats { buckets } => match self.get_traffic_stats(buckets) {
+                    Ok(data) => IpcResponse::TrafficStats {
+                        data: Box::new(data),
+                    },
+                    Err(e) => IpcResponse::Error {
+                        message: e.to_string(),
+                    },
+                },
+                IpcRequest::ClearTrafficStats => match self.clear_traffic_stats() {
+                    Ok(()) => IpcResponse::Ok,
+                    Err(e) => IpcResponse::Error {
+                        message: e.to_string(),
+                    },
+                },
             }
         })
     }

@@ -14,6 +14,7 @@ use antlane_common::{
     ConnectionEvent, EngineStatus, GeoAssetInfo, IpcRequest, IpcResponse, MihomoConfig,
     MihomoLogLevel, MihomoMode, MihomoProfile, MihomoProxiesSnapshot, MihomoRuleItem,
     ProxyHealthStatus, ProxyServerConfig, RunningProcessInfo, SystemUpdaterProxyConfig,
+    TrafficBucketWindow, TrafficStatsSnapshot,
 };
 use serde::Serialize;
 use service_bootstrap::{
@@ -153,6 +154,32 @@ async fn get_recent_events(since_id: u64, limit: usize) -> Result<Vec<Connection
 #[tauri::command]
 async fn clear_events() -> Result<(), String> {
     match ipc_client::request(IpcRequest::ClearEvents)
+        .await
+        .map_err(map_err)?
+    {
+        IpcResponse::Ok => Ok(()),
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected IPC response".into()),
+    }
+}
+
+#[tauri::command]
+async fn get_traffic_stats(
+    buckets: Vec<TrafficBucketWindow>,
+) -> Result<TrafficStatsSnapshot, String> {
+    match ipc_client::request(IpcRequest::GetTrafficStats { buckets })
+        .await
+        .map_err(map_err)?
+    {
+        IpcResponse::TrafficStats { data } => Ok(*data),
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected IPC response".into()),
+    }
+}
+
+#[tauri::command]
+async fn clear_traffic_stats() -> Result<(), String> {
+    match ipc_client::request(IpcRequest::ClearTrafficStats)
         .await
         .map_err(map_err)?
     {
@@ -1454,6 +1481,8 @@ pub fn run() {
             get_startup_state,
             get_recent_events,
             clear_events,
+            get_traffic_stats,
+            clear_traffic_stats,
             set_engine_enabled,
             set_block_ipv6_on_proxy,
             save_system_updater_config,

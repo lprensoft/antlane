@@ -296,6 +296,65 @@ pub struct BackupImportResult {
     pub warnings: Vec<BackupWarning>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrafficBucketWindow {
+    pub start_hour_epoch: i64,
+    pub end_hour_epoch: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct TrafficBucketPoint {
+    pub start_hour_epoch: i64,
+    pub end_hour_epoch: i64,
+    pub upload_bytes: u64,
+    pub download_bytes: u64,
+    pub connections: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct TrafficAppStat {
+    pub app_key: String,
+    pub app_name: String,
+    pub exe_path: String,
+    pub upload_bytes: u64,
+    pub download_bytes: u64,
+    pub connections: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct TrafficRuleStat {
+    pub rule_key: String,
+    pub rule_name: String,
+    pub upload_bytes: u64,
+    pub download_bytes: u64,
+    pub connections: u64,
+    #[serde(default)]
+    pub apps: Vec<TrafficAppStat>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct TrafficProxyStat {
+    pub proxy_name: String,
+    pub upload_bytes: u64,
+    pub download_bytes: u64,
+    pub connections: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct TrafficStatsSnapshot {
+    pub total_upload_bytes: u64,
+    pub total_download_bytes: u64,
+    pub total_connections: u64,
+    #[serde(default)]
+    pub buckets: Vec<TrafficBucketPoint>,
+    #[serde(default)]
+    pub rules: Vec<TrafficRuleStat>,
+    #[serde(default)]
+    pub proxies: Vec<TrafficProxyStat>,
+    #[serde(default)]
+    pub apps: Vec<TrafficAppStat>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum IpcRequest {
@@ -383,6 +442,10 @@ pub enum IpcRequest {
         json_content: String,
         passphrase: Option<String>,
     },
+    GetTrafficStats {
+        buckets: Vec<TrafficBucketWindow>,
+    },
+    ClearTrafficStats,
     Shutdown,
     Ping,
 }
@@ -427,6 +490,9 @@ pub enum IpcResponse {
     },
     BackupImported {
         result: Box<BackupImportResult>,
+    },
+    TrafficStats {
+        data: Box<TrafficStatsSnapshot>,
     },
     Error { message: String },
 }

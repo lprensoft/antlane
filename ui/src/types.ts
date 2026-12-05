@@ -412,3 +412,62 @@ export interface BackupImportResult {
   rollback_backup_path?: string | null;
   warnings: BackupWarning[];
 }
+
+export const TRAFFIC_MIXED_PORT_KEY = "__mixed_port__";
+export const TRAFFIC_SYSTEM_UPDATER_KEY = "__system_updater__";
+
+export type TrafficRange =
+  | "today"
+  | "yesterday"
+  | "last_24h"
+  | "this_month"
+  | "last_month"
+  | "last_30d";
+
+export interface TrafficBucketWindow {
+  start_hour_epoch: number;
+  end_hour_epoch: number;
+}
+
+export interface TrafficBucketPoint {
+  start_hour_epoch: number;
+  end_hour_epoch: number;
+  upload_bytes: number;
+  download_bytes: number;
+  connections: number;
+}
+
+export interface TrafficAppStat {
+  app_key: string;
+  app_name: string;
+  exe_path: string;
+  upload_bytes: number;
+  download_bytes: number;
+  connections: number;
+}
+
+export interface TrafficRuleStat {
+  rule_key: string;
+  rule_name: string;
+  upload_bytes: number;
+  download_bytes: number;
+  connections: number;
+  apps: TrafficAppStat[];
+}
+
+export interface TrafficProxyStat {
+  proxy_name: string;
+  upload_bytes: number;
+  download_bytes: number;
+  connections: number;
+}
+
+export interface TrafficStatsSnapshot {
+  total_upload_bytes: number;
+  total_download_bytes: number;
+  total_connections: number;
+  buckets: TrafficBucketPoint[];
+  rules: TrafficRuleStat[];
+  proxies: TrafficProxyStat[];
+  apps: TrafficAppStat[];
+}

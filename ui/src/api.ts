@@ -24,6 +24,8 @@ import type {
   RunningProcessInfo,
   SystemUpdaterProxyConfig,
   ThemeMode,
+  TrafficBucketWindow,
+  TrafficStatsSnapshot,
   UpdateCheckResult,
   WindowsServiceState,
 } from "./types";
@@ -34,6 +36,9 @@ export const api = {
   getRecentEvents: (sinceId: number, limit = 200) =>
     invoke<ConnectionEvent[]>("get_recent_events", { sinceId, limit }),
   clearEvents: () => invoke<void>("clear_events"),
+  getTrafficStats: (buckets: TrafficBucketWindow[]) =>
+    invoke<TrafficStatsSnapshot>("get_traffic_stats", { buckets }),
+  clearTrafficStats: () => invoke<void>("clear_traffic_stats"),
   setEngineEnabled: (enabled: boolean) =>
     invoke<void>("set_engine_enabled", { enabled }),
   setBlockIpv6OnProxy: (enabled: boolean) =>

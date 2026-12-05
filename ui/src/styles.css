@@ -4379,3 +4379,328 @@ tbody tr:hover td {
   min-width: 0;
   word-break: break-all;
 }
+
+/* ============================================================================
+   Traffic Statistics Page
+   ============================================================================ */
+
+.traffic-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+  flex-wrap: wrap;
+}
+
+.traffic-toolbar-left,
+.traffic-toolbar-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.traffic-notice-text {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.traffic-chart-card {
+  background: var(--card-bg);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 16px 18px 14px;
+  margin-bottom: 14px;
+  box-shadow: var(--shadow-card);
+}
+
+.traffic-summary-block {
+  margin-bottom: 14px;
+}
+
+.traffic-summary-label {
+  font-size: 12px;
+  color: var(--muted);
+  margin-bottom: 4px;
+}
+
+.traffic-summary-values {
+  display: flex;
+  align-items: baseline;
+  gap: 16px;
+  font-size: 18px;
+  font-weight: 600;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
+.traffic-summary-metric {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+}
+
+.traffic-summary-arrow.is-up {
+  color: var(--traffic-up);
+}
+
+.traffic-summary-arrow.is-down {
+  color: var(--traffic-down);
+}
+
+.traffic-chart-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 8px;
+}
+
+.traffic-chart-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.traffic-chart-legend {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.traffic-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.traffic-legend-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  display: inline-block;
+  flex-shrink: 0;
+}
+
+.traffic-legend-dot.is-down {
+  background: var(--traffic-down);
+}
+
+.traffic-legend-dot.is-up {
+  background: var(--traffic-up);
+}
+
+.traffic-chart-wrap {
+  position: relative;
+  width: 100%;
+  height: 196px;
+  user-select: none;
+}
+
+.traffic-chart-svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+  overflow: visible;
+}
+
+.traffic-axis-text {
+  fill: var(--muted);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.traffic-tooltip {
+  position: absolute;
+  top: 8px;
+  transform: translateX(8px);
+  min-width: 168px;
+  padding: 9px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--border-strong);
+  background: var(--card-bg);
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.24);
+  pointer-events: none;
+  z-index: 20;
+  font-size: 12px;
+}
+
+.traffic-tooltip.align-right {
+  transform: translateX(calc(-100% - 8px));
+}
+
+.traffic-tooltip-title {
+  font-weight: 600;
+  color: var(--text);
+  margin-bottom: 6px;
+  white-space: nowrap;
+}
+
+.traffic-tooltip-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  line-height: 1.55;
+}
+
+.traffic-tooltip-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-secondary);
+}
+
+.traffic-tooltip-val {
+  color: var(--text);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+.traffic-table-card {
+  background: var(--card-bg);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  overflow: hidden;
+  box-shadow: var(--shadow-card);
+}
+
+.traffic-table-header {
+  display: grid;
+  grid-template-columns: minmax(180px, 1fr) 110px 110px 88px;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--table-header-sep);
+  background: var(--card-bg);
+}
+
+.traffic-table-tabs {
+  display: flex;
+  align-items: center;
+}
+
+.traffic-sort-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  background: transparent;
+  border: none;
+  padding: 4px 2px;
+  margin: 0;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted);
+  cursor: pointer;
+  transition: color 120ms ease;
+}
+
+.traffic-sort-btn:hover,
+.traffic-sort-btn.is-active {
+  color: var(--text);
+}
+
+.traffic-sort-arrow {
+  display: inline-flex;
+  align-items: center;
+  color: var(--accent);
+}
+
+.traffic-table-body {
+  display: flex;
+  flex-direction: column;
+}
+
+.traffic-table-row {
+  display: grid;
+  grid-template-columns: minmax(180px, 1fr) 110px 110px 88px;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 16px;
+  border-bottom: 1px solid var(--divider);
+  font-size: 12.75px;
+  transition: background 120ms ease;
+}
+
+.traffic-rule-group:last-child .traffic-table-row:last-child,
+.traffic-table-body > .traffic-table-row:last-child {
+  border-bottom: none;
+}
+
+.traffic-table-row.is-expandable {
+  cursor: pointer;
+}
+
+.traffic-table-row:hover {
+  background: var(--card-hover);
+}
+
+.traffic-table-row.is-child {
+  background: var(--table-stripe-bg);
+}
+
+.traffic-table-row.is-child:hover {
+  background: var(--card-hover);
+}
+
+.traffic-row-name {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.traffic-row-name.is-child-indent {
+  padding-left: 24px;
+}
+
+.traffic-chevron {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  color: var(--muted);
+  flex-shrink: 0;
+  transition: transform 140ms ease;
+}
+
+.traffic-chevron.is-open {
+  transform: rotate(90deg);
+}
+
+.traffic-chevron.is-hidden {
+  visibility: hidden;
+}
+
+.traffic-row-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+  font-weight: 500;
+}
+
+.traffic-table-row.is-child .traffic-row-label {
+  font-weight: 400;
+  color: var(--text-secondary);
+}
+
+.traffic-row-num {
+  text-align: right;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.traffic-modal-desc {
+  margin: 0;
+  padding: 16px 20px 6px;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--text-secondary);
+}

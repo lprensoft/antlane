@@ -4,6 +4,7 @@ use crate::process_tree::{query_live_process, ProcessTreeTracker, ResolvedProces
 use crate::proxy_client::{connect_via_proxy, Socks5UdpRelay, TargetAddr};
 use crate::service_resolver::{ServicePidResolver, TcpEndpointHint};
 use crate::sniffer::{sniff_domain, tls_client_hello_expected_len};
+use crate::traffic_stats::{FlowByteCounters, FlowProto, TrafficStatsCollector};
 use crate::windivert_ffi::{
     recalc_ipv4_checksums_in_place, recalc_ipv6_tcp_checksum_in_place, WinDivertAddress,
     WinDivertApi, WinDivertHandle, WINDIVERT_EVENT_SOCKET_BIND, WINDIVERT_EVENT_SOCKET_CLOSE,
@@ -15,6 +16,7 @@ use antlane_common::{
     custom_proxy_mihomo_name, parse_custom_proxy_mihomo_name, AppConfig, AppRule, ConnectionEvent,
     DnsEnhancedMode, DnsProxyScope, MatchMode, ProxyHealthStatus, ProxyProtocol, ProxyServerConfig,
     RuleAction, BUILTIN_MIHOMO_PROXY_ID, SYSTEM_UPDATER_LISTENER_NAME, SYSTEM_UPDATER_RULE_ID,
+    TRAFFIC_SYSTEM_UPDATER_KEY,
 };
 use anyhow::{anyhow, Result};
 use dashmap::{mapref::entry::Entry, DashMap};
@@ -354,6 +356,7 @@ pub struct SharedInterceptorState {
     pub next_dns_tx_id: AtomicU16,
     pub dns_log_last: DashMap<(u32, String), Instant>,
     pub dns_forward_tx: RwLock<Option<mpsc::Sender<PendingDnsUdpQuery>>>,
+    pub traffic_stats: Arc<TrafficStatsCollector>,
 }
 
 pub fn is_fake_ip_v4(ip: Ipv4Addr) -> bool {
@@ -2654,6 +2657,13 @@ fn handle_outbound_ipv4_udp(
             let if_idx = addr.network().if_idx;
             let sub_if_idx = addr.network().sub_if_idx;
 
+            let udp_rule_id = policy.rule_id;
+            let udp_rule_name = policy.rule_name.clone();
+            let udp_process_name = policy.process_name.clone();
+            let udp_process_path = policy.process_path.clone();
+            let udp_mihomo_target = policy.mihomo_target.clone();
+            let udp_kill_switch = policy.kill_switch;
+
             state.emit_event(
                 policy.pid,
                 policy.process_name.clone(),
@@ -2677,6 +2687,24 @@ fn handle_outbound_ipv4_udp(
                         return;
                     }
                 };
+                let (rule_key, rule_name) = traffic_rule_identity(udp_rule_id, &udp_rule_name);
+                let app_key = traffic_app_key(&udp_process_name, &udp_process_path);
+                let traffic_target = if udp_rule_id == SYSTEM_UPDATER_RULE_ID {
+                    None
+                } else {
+                    udp_mihomo_target
+                };
+                let traffic_guard = state_ref.traffic_stats.register_flow(
+                    FlowProto::Udp,
+                    relay.local_udp_port(),
+                    rule_key,
+                    rule_name,
+                    app_key,
+                    udp_process_name,
+                    udp_process_path,
+                    traffic_target,
+                    udp_kill_switch,
+                );
                 let mut recv_buf = vec![0u8; 65535];
                 let mut recent_targets = std::collections::HashMap::<u16, Ipv4Addr>::new();
                 recent_targets.insert(dst_port, dst_ip);
@@ -2695,7 +2723,13 @@ fn handle_outbound_ipv4_udp(
                                     }
                                     recent_targets.insert(d_port, d_ip);
                                     last_target_ip = Some(d_ip);
-                                    let _ = relay.send_to(&TargetAddr::Ip(IpAddr::V4(d_ip), d_port), &data).await;
+                                    if relay
+                                        .send_to(&TargetAddr::Ip(IpAddr::V4(d_ip), d_port), &data)
+                                        .await
+                                        .is_ok()
+                                    {
+                                        traffic_guard.add_up(data.len() as u64);
+                                    }
                                 }
                                 None => break,
                             }
@@ -2703,6 +2737,7 @@ fn handle_outbound_ipv4_udp(
                         res = tokio::time::timeout(Duration::from_secs(60), relay.recv_from(&mut recv_buf)) => {
                             match res {
                                 Ok(Ok((target_addr, n))) => {
+                                    traffic_guard.add_down(n as u64);
                                     let remote_pair = match target_addr {
                                         TargetAddr::Ip(IpAddr::V4(remote_ip), remote_port) => {
                                             Some((remote_ip, remote_port))
@@ -3358,6 +3393,97 @@ impl Drop for NatFlowCleanupGuard {
     }
 }
 
+fn traffic_rule_identity(rule_id: Uuid, rule_name: &str) -> (String, String) {
+    if rule_id == SYSTEM_UPDATER_RULE_ID {
+        (
+            TRAFFIC_SYSTEM_UPDATER_KEY.to_string(),
+            TRAFFIC_SYSTEM_UPDATER_KEY.to_string(),
+        )
+    } else {
+        (rule_id.to_string(), rule_name.to_string())
+    }
+}
+
+fn traffic_app_key(process_name: &str, process_path: &str) -> String {
+    let trimmed_path = process_path.trim();
+    if !trimmed_path.is_empty() {
+        trimmed_path.replace('/', "\\").to_ascii_lowercase()
+    } else {
+        process_name.trim().to_ascii_lowercase()
+    }
+}
+
+struct CountingStream<S> {
+    inner: S,
+    counters: Arc<FlowByteCounters>,
+}
+
+impl<S> CountingStream<S> {
+    fn new(inner: S, counters: Arc<FlowByteCounters>) -> Self {
+        Self { inner, counters }
+    }
+}
+
+impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for CountingStream<S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let res = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
+        if matches!(res, std::task::Poll::Ready(Ok(()))) {
+            let delta = buf.filled().len().saturating_sub(before);
+            self.counters.add_down(delta as u64);
+        }
+        res
+    }
+}
+
+impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for CountingStream<S> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let res = std::pin::Pin::new(&mut self.inner).poll_write(cx, buf);
+        if let std::task::Poll::Ready(Ok(n)) = &res {
+            self.counters.add_up(*n as u64);
+        }
+        res
+    }
+
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let res = std::pin::Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
+        if let std::task::Poll::Ready(Ok(n)) = &res {
+            self.counters.add_up(*n as u64);
+        }
+        res
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
 async fn handle_relayed_tcp(
     mut client_stream: TcpStream,
     peer_addr: SocketAddr,
@@ -3563,9 +3689,30 @@ async fn handle_relayed_tcp(
                 Some(flow.rule_name.clone()),
                 None,
             );
+            let local_port = upstream.local_addr().ok().map(|a| a.port());
+            let (rule_key, rule_name) = traffic_rule_identity(flow.rule_id, &flow.rule_name);
+            let app_key = traffic_app_key(&flow.process_name, &flow.process_path);
+            let traffic_target = if flow.rule_id == SYSTEM_UPDATER_RULE_ID {
+                None
+            } else {
+                flow.mihomo_target.clone()
+            };
+            let traffic_guard = state.traffic_stats.register_flow(
+                FlowProto::Tcp,
+                local_port,
+                rule_key,
+                rule_name,
+                app_key,
+                flow.process_name.clone(),
+                flow.process_path.clone(),
+                traffic_target,
+                flow.kill_switch,
+            );
             if first_len > 0 {
                 upstream.write_all(&first_buf[..first_len]).await?;
+                traffic_guard.add_up(first_len as u64);
             }
+            let mut counted_upstream = CountingStream::new(upstream, traffic_guard.counters());
             let wait_revoked = async {
                 while policy_rx.changed().await.is_ok() {
                     if !is_tcp_flow_still_authorized(&state, &flow) {
@@ -3574,7 +3721,7 @@ async fn handle_relayed_tcp(
                 }
             };
             tokio::select! {
-                _ = tokio::io::copy_bidirectional(&mut client_stream, &mut upstream) => {}
+                _ = tokio::io::copy_bidirectional(&mut client_stream, &mut counted_upstream) => {}
                 _ = wait_revoked => {
                     debug!("Revoked active relayed TCP flow {} after policy/health update", flow.flow_id);
                 }
@@ -4205,6 +4352,7 @@ mod tests {
             next_dns_tx_id: AtomicU16::new(1),
             dns_log_last: DashMap::new(),
             dns_forward_tx: RwLock::new(None),
+            traffic_stats: TrafficStatsCollector::new_in_memory(),
         };
         assert!(state.resolve_proxy(http_id, &cfg).is_none());
         assert!(state.resolve_proxy(BUILTIN_MIHOMO_PROXY_ID, &cfg).is_some());
@@ -4335,6 +4483,7 @@ mod tests {
             next_dns_tx_id: AtomicU16::new(1),
             dns_log_last: DashMap::new(),
             dns_forward_tx: RwLock::new(None),
+            traffic_stats: TrafficStatsCollector::new_in_memory(),
         };
 
         let live_flow = NatFlowEntry {
@@ -4483,6 +4632,7 @@ mod tests {
             next_dns_tx_id: AtomicU16::new(1),
             dns_log_last: DashMap::new(),
             dns_forward_tx: RwLock::new(None),
+            traffic_stats: TrafficStatsCollector::new_in_memory(),
         };
 
         let flow = NatFlowEntry {
@@ -4610,6 +4760,7 @@ mod tests {
             next_dns_tx_id: AtomicU16::new(1),
             dns_log_last: DashMap::new(),
             dns_forward_tx: RwLock::new(None),
+            traffic_stats: TrafficStatsCollector::new_in_memory(),
         };
 
         let cfg_snap = state.config.read().unwrap().clone();
@@ -4846,6 +4997,7 @@ mod tests {
             next_dns_tx_id: AtomicU16::new(1),
             dns_log_last: DashMap::new(),
             dns_forward_tx: RwLock::new(None),
+            traffic_stats: TrafficStatsCollector::new_in_memory(),
         };
 
         let old_epoch = crate::process_tree::registered_windowsapps_roots_epoch();
@@ -4914,6 +5066,7 @@ mod tests {
             next_dns_tx_id: AtomicU16::new(1),
             dns_log_last: DashMap::new(),
             dns_forward_tx: RwLock::new(None),
+            traffic_stats: TrafficStatsCollector::new_in_memory(),
         };
 
         let key = UdpSessionKey {
@@ -5025,6 +5178,7 @@ mod tests {
             next_dns_tx_id: AtomicU16::new(1),
             dns_log_last: DashMap::new(),
             dns_forward_tx: RwLock::new(None),
+            traffic_stats: TrafficStatsCollector::new_in_memory(),
         };
 
         let key = UdpSessionKey {
@@ -5132,6 +5286,7 @@ mod tests {
             next_dns_tx_id: AtomicU16::new(1),
             dns_log_last: DashMap::new(),
             dns_forward_tx: RwLock::new(None),
+            traffic_stats: TrafficStatsCollector::new_in_memory(),
         };
 
         let rule_id = Uuid::new_v4();
@@ -5289,6 +5444,7 @@ mod tests {
             next_dns_tx_id: AtomicU16::new(1),
             dns_log_last: DashMap::new(),
             dns_forward_tx: RwLock::new(None),
+            traffic_stats: TrafficStatsCollector::new_in_memory(),
         };
         let flow = NatFlowEntry {
             flow_id: 1,

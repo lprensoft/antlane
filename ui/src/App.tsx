@@ -14,6 +14,7 @@ import { RoutingRulesPage, type RoutingSubTab } from "./pages/RoutingRulesPage";
 import { RulesPage } from "./pages/RulesPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { SystemLogsPage, type SystemLogsTab } from "./pages/SystemLogsPage";
+import { TrafficStatsPage } from "./pages/TrafficStatsPage";
 import { useTheme } from "./theme";
 import {
   type AppRule,
@@ -94,6 +95,7 @@ const VALID_TRAY_NAV_PAGES = new Set<NavPage>([
   "rules",
   "profiles",
   "connections",
+  "traffic",
   "logs",
   "settings",
 ]);
@@ -996,6 +998,7 @@ export default function App() {
         <div
           className={`workspace-inner ${
             page === "connections" ||
+            page === "traffic" ||
             page === "rules" ||
             page === "routing" ||
             page === "logs"
@@ -1266,6 +1269,16 @@ export default function App() {
               t={t}
               onToggleRecordingLogs={setRecordingLogs}
               onClearEvents={() => setEvents([])}
+              onError={setErrorMsg}
+            />
+          )}
+
+          {page === "traffic" && (
+            <TrafficStatsPage
+              status={status}
+              serviceOffline={serviceOffline}
+              locale={locale}
+              t={t}
               onError={setErrorMsg}
             />
           )}
