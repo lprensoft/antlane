@@ -93,6 +93,18 @@ const DEFAULT_MIHOMO_DNS_CONFIG: MihomoDnsConfig = {
   ],
 };
 
+export type SettingsFocusTarget =
+  | "block-ipv6"
+  | "dns-scope"
+  | "mihomo-enable";
+
+export interface SettingsFocusRequest {
+  target: SettingsFocusTarget;
+  seq: number;
+}
+
+const settingRowId = (target: SettingsFocusTarget) => `setting-row-${target}`;
+
 interface SettingsPageProps {
   status: EngineStatus | null;
   mihomoProxiesSnap: MihomoProxiesSnapshot | null;
@@ -135,6 +147,8 @@ interface SettingsPageProps {
   onTogglePrerelease: (next: boolean) => void;
   onBackupRestored: (result: BackupImportResult) => Promise<string | null>;
   onError: (msg: string | null) => void;
+  focusRequest?: SettingsFocusRequest | null;
+  onConsumeFocusRequest?: () => void;
 }
 
 export function SettingsPage({
@@ -179,7 +193,13 @@ export function SettingsPage({
   onTogglePrerelease,
   onBackupRestored,
   onError,
+  focusRequest,
+  onConsumeFocusRequest,
 }: SettingsPageProps) {
+  const [highlightedTarget, setHighlightedTarget] =
+    useState<SettingsFocusTarget | null>(null);
+  const scrollRafRef = useRef<number | null>(null);
+  const highlightTimerRef = useRef<number | null>(null);
   const mihomoPortDirtyRef = useRef(false);
   const [mihomoMixedPortInput, setMihomoMixedPortInput] = useState("7897");
   const [ipv6Pending, setIpv6Pending] = useState(false);
@@ -265,6 +285,42 @@ export function SettingsPage({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [serviceOffline]);
+
+  useEffect(() => {
+    return () => {
+      if (scrollRafRef.current !== null) {
+        window.cancelAnimationFrame(scrollRafRef.current);
+        scrollRafRef.current = null;
+      }
+      if (highlightTimerRef.current !== null) {
+        window.clearTimeout(highlightTimerRef.current);
+        highlightTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!focusRequest) return;
+    const { target } = focusRequest;
+    if (scrollRafRef.current !== null) {
+      window.cancelAnimationFrame(scrollRafRef.current);
+    }
+    if (highlightTimerRef.current !== null) {
+      window.clearTimeout(highlightTimerRef.current);
+    }
+    scrollRafRef.current = window.requestAnimationFrame(() => {
+      scrollRafRef.current = null;
+      document
+        .getElementById(settingRowId(target))
+        ?.scrollIntoView({ behavior: "smooth", block: "center" });
+    });
+    setHighlightedTarget(target);
+    highlightTimerRef.current = window.setTimeout(() => {
+      highlightTimerRef.current = null;
+      setHighlightedTarget(null);
+    }, 1800);
+    onConsumeFocusRequest?.();
+  }, [focusRequest, onConsumeFocusRequest]);
 
   const currentDnsConfig = (): MihomoDnsConfig =>
     status?.mihomo?.config.dns ?? DEFAULT_MIHOMO_DNS_CONFIG;
@@ -697,6 +753,8 @@ export function SettingsPage({
           }
         />
         <SettingRow
+          id={settingRowId("block-ipv6")}
+          highlighted={highlightedTarget === "block-ipv6"}
           icon={<ShieldIcon />}
           iconTone={status?.config.block_ipv6_on_proxy ? "accent" : "neutral"}
           title={t("settings.blockIpv6Title")}
@@ -999,6 +1057,8 @@ export function SettingsPage({
 
       <SettingGroup title={t("settings.mihomoGroup")}>
         <SettingRow
+          id={settingRowId("mihomo-enable")}
+          highlighted={highlightedTarget === "mihomo-enable"}
           icon={<ServerIcon />}
           iconTone={
             status?.mihomo?.running
@@ -1283,6 +1343,8 @@ export function SettingsPage({
           </div>
         )}
         <SettingRow
+          id={settingRowId("dns-scope")}
+          highlighted={highlightedTarget === "dns-scope"}
           icon={<GlobeIcon />}
           iconTone={
             (status?.mihomo?.config.dns?.scope ?? "off") !== "off"

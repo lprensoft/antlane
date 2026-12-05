@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { api } from "./api";
 import { AlertIcon, RefreshIcon } from "./components/Icons";
@@ -12,7 +12,10 @@ import { ProfilesPage } from "./pages/ProfilesPage";
 import { ProxiesPage, type ProxySubTab } from "./pages/ProxiesPage";
 import { RoutingRulesPage, type RoutingSubTab } from "./pages/RoutingRulesPage";
 import { RulesPage } from "./pages/RulesPage";
-import { SettingsPage } from "./pages/SettingsPage";
+import {
+  SettingsPage,
+  type SettingsFocusRequest,
+} from "./pages/SettingsPage";
 import { SystemLogsPage, type SystemLogsTab } from "./pages/SystemLogsPage";
 import { TrafficStatsPage } from "./pages/TrafficStatsPage";
 import { useTheme } from "./theme";
@@ -154,6 +157,13 @@ export default function App() {
   const [mihomoRulesLoading, setMihomoRulesLoading] = useState(false);
   const [openAddProfileSignal, setOpenAddProfileSignal] = useState(0);
   const [openNewRuleSignal, setOpenNewRuleSignal] = useState(0);
+  const settingsFocusSeqRef = useRef(0);
+  const [settingsFocusRequest, setSettingsFocusRequest] =
+    useState<SettingsFocusRequest | null>(null);
+  const handleConsumeSettingsFocus = useCallback(
+    () => setSettingsFocusRequest(null),
+    [],
+  );
 
   // Auto-update state
   const [autoCheckUpdate, setAutoCheckUpdate] = useState<boolean>(
@@ -1187,6 +1197,13 @@ export default function App() {
                 if (opts?.openAddSub) {
                   setOpenAddProfileSignal((prev) => prev + 1);
                 }
+                if (opts?.settingsTarget) {
+                  settingsFocusSeqRef.current += 1;
+                  setSettingsFocusRequest({
+                    target: opts.settingsTarget,
+                    seq: settingsFocusSeqRef.current,
+                  });
+                }
               }}
             />
           )}
@@ -1341,6 +1358,8 @@ export default function App() {
               onTogglePrerelease={handleTogglePrerelease}
               onBackupRestored={handleBackupRestored}
               onError={setErrorMsg}
+              focusRequest={settingsFocusRequest}
+              onConsumeFocusRequest={handleConsumeSettingsFocus}
             />
           )}
         </div>

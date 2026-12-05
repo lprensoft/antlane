@@ -65,6 +65,8 @@ export function SettingGroup({ title, action, children }: SettingGroupProps) {
 export type IconTone = "neutral" | "accent" | "warn" | "danger" | "info";
 
 interface SettingRowProps {
+  id?: string;
+  highlighted?: boolean;
   icon: ReactNode;
   iconTone?: IconTone;
   title: ReactNode;
@@ -73,6 +75,8 @@ interface SettingRowProps {
 }
 
 export function SettingRow({
+  id,
+  highlighted = false,
   icon,
   iconTone = "neutral",
   title,
@@ -80,7 +84,10 @@ export function SettingRow({
   control,
 }: SettingRowProps) {
   return (
-    <div className="setting-row">
+    <div
+      id={id}
+      className={`setting-row${highlighted ? " is-focus-highlight" : ""}`}
+    >
       <div className={`row-icon tone-${iconTone}`}>{icon}</div>
       <div className="row-main">
         <div className="row-title">{title}</div>

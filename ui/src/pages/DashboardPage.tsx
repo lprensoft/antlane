@@ -1,5 +1,6 @@
 import { useEffect, useId, useMemo, useState } from "react";
 import type { TranslationKey } from "../i18n";
+import type { SettingsFocusTarget } from "./SettingsPage";
 import {
   BUILTIN_MIHOMO_PROXY_ID,
   parseCustomProxyMihomoName,
@@ -53,7 +54,11 @@ interface DashboardPageProps {
   onSetMihomoMode: (mode: MihomoMode) => void;
   onNavigate: (
     page: "proxies" | "rules" | "profiles" | "settings",
-    opts?: { openNewRule?: boolean; openAddSub?: boolean },
+    opts?: {
+      openNewRule?: boolean;
+      openAddSub?: boolean;
+      settingsTarget?: SettingsFocusTarget;
+    },
   ) => void;
 }
 
@@ -495,7 +500,9 @@ export function DashboardPage({
                     ? `${t("settings.mihomoStatusRunning")} (${mihomo.version})`
                     : undefined
               }
-              onClick={() => onNavigate("settings")}
+              onClick={() =>
+                onNavigate("settings", { settingsTarget: "mihomo-enable" })
+              }
             >
               <span
                 className={`status-dot ${
@@ -525,7 +532,20 @@ export function DashboardPage({
                 {status ? status.persistent_kill_switch_rules : "-"}
               </Badge>
             </div>
-            <div className="dash-kv-row">
+            <div
+              className="dash-kv-row is-clickable"
+              role="button"
+              tabIndex={0}
+              onClick={() =>
+                onNavigate("settings", { settingsTarget: "block-ipv6" })
+              }
+              onKeyDown={(e) => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  onNavigate("settings", { settingsTarget: "block-ipv6" });
+                }
+              }}
+            >
               <span className="dash-kv-key">{t("dash.ipv6GuardLabel")}</span>
               <Badge
                 tone={status?.config.block_ipv6_on_proxy ? "accent" : "neutral"}
@@ -539,7 +559,17 @@ export function DashboardPage({
             </div>
             <div
               className="dash-kv-row is-clickable"
-              onClick={() => onNavigate("settings")}
+              role="button"
+              tabIndex={0}
+              onClick={() =>
+                onNavigate("settings", { settingsTarget: "dns-scope" })
+              }
+              onKeyDown={(e) => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  onNavigate("settings", { settingsTarget: "dns-scope" });
+                }
+              }}
             >
               <span className="dash-kv-key">{t("dash.dnsGuardLabel")}</span>
               {(() => {

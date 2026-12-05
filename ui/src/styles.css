@@ -583,6 +583,25 @@ textarea,
   background: var(--card-hover);
 }
 
+.setting-row.is-focus-highlight {
+  animation: settingRowFocusHighlight 1.8s ease-out;
+}
+
+@keyframes settingRowFocusHighlight {
+  0% {
+    background: var(--accent-soft);
+    box-shadow: inset 3px 0 0 var(--accent);
+  }
+  65% {
+    background: var(--accent-soft);
+    box-shadow: inset 3px 0 0 var(--accent);
+  }
+  100% {
+    background: transparent;
+    box-shadow: inset 3px 0 0 transparent;
+  }
+}
+
 .row-icon {
   width: 32px;
   height: 32px;
