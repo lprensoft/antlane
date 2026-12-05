@@ -12,6 +12,10 @@
   color-scheme: dark;
   --font-sans: "Twemoji Country Flags", "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
   --font-mono: "Twemoji Country Flags", "Cascadia Mono", Consolas, monospace;
+  --control-height-md: 34px;
+  --control-height-sm: 30px;
+  --control-radius-md: 8px;
+  --control-radius-sm: 7px;
   --shell-bg: #1b1e1c;
   --pane-bg: #151816;
   --card-bg: #1b1f1c;
@@ -391,6 +395,14 @@ textarea,
   max-width: 1080px;
 }
 
+.workspace-inner.is-dashboard {
+  padding: 22px 32px 20px;
+}
+
+.workspace-inner.is-dashboard .page-header {
+  margin-bottom: 16px;
+}
+
 .workspace-inner.is-fill-height {
   width: 100%;
   flex: 1;
@@ -736,13 +748,15 @@ textarea,
   align-items: center;
   justify-content: center;
   gap: 6px;
-  padding: 7px 13px;
-  border-radius: 8px;
+  height: var(--control-height-md);
+  padding: 0 13px;
+  border-radius: var(--control-radius-md);
   border: 1px solid var(--border);
   background: var(--input-bg);
   color: var(--text);
   font-size: 12.5px;
   font-weight: 500;
+  line-height: 1;
   cursor: pointer;
   white-space: nowrap;
   transition: background-color 0.14s ease, border-color 0.14s ease, opacity 0.14s ease;
@@ -759,13 +773,20 @@ textarea,
 }
 
 .btn.is-sm {
-  padding: 5px 10px;
+  height: var(--control-height-sm);
+  padding: 0 10px;
   font-size: 12px;
-  border-radius: 7px;
+  border-radius: var(--control-radius-sm);
 }
 
 .btn.is-icon {
-  padding: 6px 8px;
+  width: var(--control-height-md);
+  padding: 0;
+}
+
+.btn.is-sm.is-icon {
+  width: var(--control-height-sm);
+  padding: 0;
 }
 
 .btn.is-primary {
@@ -913,11 +934,24 @@ textarea,
   background: var(--input-bg);
   border: 1px solid var(--border);
   color: var(--text);
-  border-radius: 8px;
+  border-radius: var(--control-radius-md);
   padding: 8px 10px;
   font-size: 12.5px;
   outline: none;
   transition: border-color 0.14s ease;
+}
+
+.input:not(textarea),
+.field select {
+  height: var(--control-height-md);
+  padding: 0 10px;
+}
+
+.input:not(textarea).is-sm {
+  height: var(--control-height-sm);
+  padding: 0 8px;
+  font-size: 12px;
+  border-radius: var(--control-radius-sm);
 }
 
 .input:focus,
@@ -1085,8 +1119,9 @@ textarea,
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 5px 8px 5px 10px;
-  border-radius: 7px;
+  height: var(--control-height-sm);
+  padding: 0 8px 0 10px;
+  border-radius: var(--control-radius-sm);
   border: 1px solid var(--border);
   background: var(--card-bg);
   font-size: 12px;
@@ -1489,7 +1524,7 @@ textarea,
 }
 
 .dash-telemetry-row {
-  margin-top: 8px;
+  margin-top: 0;
   padding-top: 8px;
   border-top: 1px solid var(--border);
   display: flex;
@@ -1600,8 +1635,9 @@ select option {
 
 .search-input {
   width: 100%;
-  padding: 7px 10px 7px 32px;
-  border-radius: 8px;
+  height: var(--control-height-md);
+  padding: 0 10px 0 32px;
+  border-radius: var(--control-radius-md);
   border: 1px solid var(--border);
   background: var(--card-bg);
   color: var(--text);
@@ -1611,6 +1647,22 @@ select option {
 
 .search-input:focus {
   border-color: var(--accent);
+}
+
+.search-box.is-sm .search-input {
+  height: var(--control-height-sm);
+  padding: 0 9px 0 30px;
+  border-radius: var(--control-radius-sm);
+  font-size: 12px;
+}
+
+.search-box.is-sm .search-box-icon {
+  left: 9px;
+}
+
+.search-box.is-sm .search-box-icon svg {
+  width: 14px;
+  height: 14px;
 }
 
 .filter-pills {
@@ -1710,9 +1762,9 @@ select option {
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  height: 33px;
+  height: var(--control-height-sm);
   padding: 0 10px;
-  border-radius: 8px;
+  border-radius: var(--control-radius-sm);
   border: 1px solid var(--border);
   background: var(--card-bg);
 }
@@ -2377,8 +2429,6 @@ tbody tr:hover td {
 
 .mihomo-port-input {
   width: 88px;
-  padding: 5px 8px;
-  font-size: 12px;
 }
 
 /* Segmented Controls (Settings DNS & Mode) */
@@ -2386,20 +2436,26 @@ tbody tr:hover td {
   display: inline-flex;
   align-items: center;
   gap: 3px;
+  height: var(--control-height-md);
   padding: 3px;
-  border-radius: 9px;
+  border-radius: var(--control-radius-md);
   background: var(--input-bg);
   border: 1px solid var(--border);
   flex-shrink: 0;
 }
 
 .seg-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 100%;
   border: none;
   background: transparent;
   color: var(--text-secondary);
   font-size: 12px;
   font-weight: 500;
-  padding: 5px 11px;
+  line-height: 1;
+  padding: 0 11px;
   border-radius: 6px;
   cursor: pointer;
   white-space: nowrap;
@@ -2443,23 +2499,26 @@ tbody tr:hover td {
 
 .seg-control.is-sm {
   gap: 2px;
+  height: var(--control-height-sm);
   padding: 2px;
-  border-radius: 8px;
+  border-radius: var(--control-radius-sm);
 }
 
 .seg-control.is-sm .seg-btn {
-  padding: 4px 10px;
+  padding: 0 10px;
   font-size: 11.5px;
+  border-radius: 5px;
 }
 
 .seg-control.is-xs {
   gap: 2px;
+  height: 26px;
   padding: 2px;
   border-radius: 7px;
 }
 
 .seg-control.is-xs .seg-btn {
-  padding: 2px 9px;
+  padding: 0 9px;
   font-size: 11.5px;
   line-height: 16px;
   border-radius: 5px;
@@ -2469,9 +2528,9 @@ tbody tr:hover td {
 .cselect-trigger {
   appearance: none;
   min-width: 152px;
-  height: 34px;
+  height: var(--control-height-md);
   padding: 0 10px 0 12px;
-  border-radius: 8px;
+  border-radius: var(--control-radius-md);
   border: 1px solid var(--border);
   background: var(--input-bg);
   color: var(--text);
@@ -2488,9 +2547,10 @@ tbody tr:hover td {
 }
 
 .cselect-trigger.is-sm {
-  height: 32px;
+  height: var(--control-height-sm);
   min-width: 108px;
   padding: 0 9px 0 10px;
+  border-radius: var(--control-radius-sm);
   font-size: 12px;
 }
 
@@ -2501,7 +2561,6 @@ tbody tr:hover td {
 
 .cselect-trigger.conn-match-select-box {
   min-width: 96px;
-  height: 33px;
   background: var(--card-bg);
   color: var(--text-secondary);
 }
@@ -3004,6 +3063,10 @@ tbody tr:hover td {
     padding: 18px 20px 14px;
   }
 
+  .workspace-inner.is-dashboard {
+    padding: 18px 20px 18px;
+  }
+
   .conn-log-app {
     max-width: 150px;
   }
@@ -3116,7 +3179,7 @@ tbody tr:hover td {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 14px;
-  margin-bottom: 14px;
+  margin-bottom: 0;
 }
 
 .dash-card {
@@ -3192,12 +3255,14 @@ tbody tr:hover td {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 4px 10px;
-  border-radius: 999px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 6px;
   border: 1px solid var(--border);
   background: var(--pane-bg);
   color: var(--text-secondary);
   font-size: 11.5px;
+  line-height: 1;
   cursor: pointer;
   transition: background 0.15s ease, border-color 0.15s ease;
 }
@@ -3423,10 +3488,14 @@ tbody tr:hover td {
 }
 
 .dash-uptime-pill {
-  padding: 3px 9px;
-  border-radius: 999px;
-  font-size: 11px;
+  display: inline-flex;
+  align-items: center;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 6px;
+  font-size: 11.5px;
   font-weight: 500;
+  line-height: 1;
 }
 
 .dash-uptime-pill.is-on {

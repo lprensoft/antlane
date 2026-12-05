@@ -386,6 +386,7 @@ export function ConnectionsPage({
             ]}
           />
           <SearchInput
+            size="sm"
             value={eventSearch}
             onChange={setEventSearch}
             placeholder={t("conn.searchPlaceholder")}

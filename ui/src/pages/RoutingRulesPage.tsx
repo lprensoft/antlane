@@ -650,6 +650,7 @@ export function RoutingRulesPage({
             <>
               <div className="toolbar">
                 <SearchInput
+                  size="sm"
                   value={search}
                   onChange={setSearch}
                   placeholder={t("routing.searchPlaceholder")}

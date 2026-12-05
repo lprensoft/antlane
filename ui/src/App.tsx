@@ -1014,7 +1014,9 @@ export default function App() {
             page === "logs"
               ? "is-wide"
               : ""
-          } ${isFillHeightPage ? "is-fill-height" : ""}`}
+          } ${page === "dashboard" ? "is-dashboard" : ""} ${
+            isFillHeightPage ? "is-fill-height" : ""
+          }`}
         >
           {serviceOffline && (
             <Banner

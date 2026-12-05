@@ -13,7 +13,11 @@ export { EmptyState, type EmptyStateProps } from "./EmptyState";
 export { HelpTooltip, type HelpTooltipProps } from "./HelpTooltip";
 export { Modal, type ModalProps } from "./Modal";
 export { PageHeader, type PageHeaderProps } from "./PageHeader";
-export { SearchInput, type SearchInputProps } from "./SearchInput";
+export {
+  SearchInput,
+  type SearchInputProps,
+  type SearchInputSize,
+} from "./SearchInput";
 export {
   SegmentedControl,
   type SegmentedControlProps,

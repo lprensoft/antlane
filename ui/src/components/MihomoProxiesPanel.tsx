@@ -278,6 +278,7 @@ export function MihomoProxiesPanel({
 
         <div className="mihomo-proxies-filters">
           <SearchInput
+            size="sm"
             className="mihomo-search-box"
             value={search}
             onChange={setSearch}

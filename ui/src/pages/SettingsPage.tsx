@@ -1233,7 +1233,7 @@ export function SettingsPage({
                 type="number"
                 min={1}
                 max={65535}
-                className="input mono mihomo-port-input"
+                className="input is-sm mono mihomo-port-input"
                 disabled={serviceOffline || mihomoPending}
                 value={mihomoMixedPortInput}
                 onChange={(e) => {

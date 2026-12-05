@@ -664,6 +664,7 @@ export function SystemLogsPage({
 
       <div className="toolbar">
         <SearchInput
+          size="sm"
           value={search}
           onChange={setSearch}
           placeholder={t("logs.searchPlaceholder")}
