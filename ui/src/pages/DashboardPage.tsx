@@ -852,6 +852,7 @@ export function DashboardPage({
                 y2="6"
                 stroke="var(--divider)"
                 strokeWidth="1"
+                vectorEffect="non-scaling-stroke"
               />
               <line
                 x1="0"
@@ -860,6 +861,7 @@ export function DashboardPage({
                 y2="37"
                 stroke="var(--divider)"
                 strokeWidth="1"
+                vectorEffect="non-scaling-stroke"
               />
               <line
                 x1="0"
@@ -868,6 +870,7 @@ export function DashboardPage({
                 y2="68"
                 stroke="var(--divider)"
                 strokeWidth="1"
+                vectorEffect="non-scaling-stroke"
               />
               {chartPaths.up.area && (
                 <path d={chartPaths.up.area} fill={`url(#${gradUid}-up)`} />
