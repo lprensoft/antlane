@@ -10,7 +10,7 @@ use crate::mihomo::{
 use crate::mihomo_profiles::now_unix_ms;
 use crate::nat_table::NatTable;
 use crate::process_tree::ProcessTreeTracker;
-use crate::proxy_client::probe_proxy;
+use crate::proxy_client::{lookup_exit_ip_via_proxy, probe_proxy};
 use crate::service_resolver::ServicePidResolver;
 use crate::traffic_stats::{traffic_stats_path, TrafficStatsCollector};
 use crate::wfp::{write_wfp_audit_manifest, WfpManager};
@@ -18,13 +18,12 @@ use crate::windivert_ffi::WinDivertApi;
 use antlane_common::{
     custom_proxy_mihomo_name, is_valid_package_family_name, parse_custom_proxy_mihomo_name,
     AppConfig, AppRule, BackupEnvelopeInfo, BackupImportResult, BackupPreview, BackupUiPrefs,
-    BackupWarning, ConnectionEvent, DiagnosticsSnapshot, DnsProxyScope, EngineStatus, GeoAssetInfo,
-    MatchMode, MihomoConfig, MihomoDnsConfig, MihomoMode, MihomoProfile, MihomoProxiesSnapshot,
-    MihomoRuleItem, MinimalEngineStatus, ProxyHealthStatus, ProxyProtocol, ProxyServerConfig,
-    RuleAction,
-    RuleDirectBlockInfo, RunningProcessInfo, SystemUpdaterProxyConfig, TrafficBucketWindow,
-    TrafficStatsSnapshot, WfpFilterRecord, BUILTIN_MIHOMO_PROXY_ID, CUSTOM_PROXY_MIHOMO_PREFIX,
-    SYSTEM_UPDATER_RULE_ID,
+    BackupWarning, ConnectionEvent, DiagnosticsSnapshot, DnsProxyScope, EngineStatus, ExitIpInfo,
+    GeoAssetInfo, MatchMode, MihomoConfig, MihomoDnsConfig, MihomoMode, MihomoProfile,
+    MihomoProxiesSnapshot, MihomoRuleItem, MinimalEngineStatus, ProxyHealthStatus, ProxyProtocol,
+    ProxyServerConfig, RuleAction, RuleDirectBlockInfo, RunningProcessInfo,
+    SystemUpdaterProxyConfig, TrafficBucketWindow, TrafficStatsSnapshot, WfpFilterRecord,
+    BUILTIN_MIHOMO_PROXY_ID, CUSTOM_PROXY_MIHOMO_PREFIX, SYSTEM_UPDATER_RULE_ID,
 };
 use anyhow::{anyhow, Result};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -1109,6 +1108,38 @@ impl AntlaneEngine {
             },
         );
         Ok((port, token))
+    }
+
+    pub async fn check_exit_ip(&self) -> Result<ExitIpInfo> {
+        let mihomo_status = self.mihomo.status().await;
+        if mihomo_status.config.enabled {
+            if !mihomo_status.running {
+                return Err(anyhow!("内置代理内核未运行，无法探测代理出口"));
+            }
+            let proxy = self
+                .mihomo
+                .runtime_proxy()
+                .ok_or_else(|| anyhow!("内置代理内核监听端口尚未就绪"))?;
+            return lookup_exit_ip_via_proxy(
+                &proxy,
+                "mihomo".to_string(),
+                String::new(),
+                Some(mihomo_status.config.mode),
+            )
+            .await;
+        }
+
+        let custom_proxy = {
+            let cfg = self.state.config.read().unwrap();
+            cfg.default_proxy_id
+                .and_then(|id| cfg.find_proxy(id))
+                .or_else(|| cfg.proxies.first())
+                .cloned()
+        };
+        let proxy = custom_proxy
+            .ok_or_else(|| anyhow!("未配置可用的代理服务器，请先启用内置内核或添加独立代理"))?;
+        let via_label = proxy.name.clone();
+        lookup_exit_ip_via_proxy(&proxy, "custom_proxy".to_string(), via_label, None).await
     }
 
     pub async fn set_engine_enabled(&self, enabled: bool) -> Result<()> {

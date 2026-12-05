@@ -538,6 +538,14 @@ impl RequestHandler for AntlaneEngine {
                         message: e.to_string(),
                     },
                 },
+                IpcRequest::CheckExitIp => match self.check_exit_ip().await {
+                    Ok(data) => IpcResponse::ExitIp {
+                        data: Box::new(data),
+                    },
+                    Err(e) => IpcResponse::Error {
+                        message: e.to_string(),
+                    },
+                },
             }
         })
     }

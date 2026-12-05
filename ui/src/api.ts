@@ -7,6 +7,7 @@ import type {
   BackupUiPrefs,
   ConnectionEvent,
   EngineStatus,
+  ExitIpInfo,
   GeoAssetInfo,
   Locale,
   MihomoConfig,
@@ -43,6 +44,7 @@ export const api = {
   getTrafficStats: (buckets: TrafficBucketWindow[]) =>
     invoke<TrafficStatsSnapshot>("get_traffic_stats", { buckets }),
   clearTrafficStats: () => invoke<void>("clear_traffic_stats"),
+  checkExitIp: () => invoke<ExitIpInfo>("check_exit_ip"),
   setEngineEnabled: (enabled: boolean) =>
     invoke<void>("set_engine_enabled", { enabled }),
   setBlockIpv6OnProxy: (enabled: boolean) =>

@@ -158,6 +158,7 @@ export interface MihomoStatus {
   has_profile: boolean;
   active_profile_id?: string | null;
   active_profile_name?: string | null;
+  runtime_config_generation?: number;
   profiles_count: number;
   internal_socks_port?: number | null;
   internal_dns_port?: number | null;
@@ -230,6 +231,23 @@ export interface ProxyHealthStatus {
   latency_ms?: number | null;
   last_checked_ms: number;
   last_error?: string | null;
+}
+
+export interface ExitIpInfo {
+  ip: string;
+  country?: string | null;
+  country_code?: string | null;
+  region?: string | null;
+  city?: string | null;
+  isp?: string | null;
+  asn?: number | null;
+  organization?: string | null;
+  via_kind: string;
+  via_label: string;
+  mihomo_mode?: MihomoMode | null;
+  provider: string;
+  latency_ms: number;
+  checked_at_ms: number;
 }
 
 export interface DiagnosticsSnapshot {

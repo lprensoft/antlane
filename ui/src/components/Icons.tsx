@@ -410,3 +410,23 @@ export function ChevronRightIcon(props: IconProps) {
     </IconBase>
   );
 }
+
+export function EyeIcon(props: IconProps) {
+  return (
+    <IconBase {...props}>
+      <path d="M2 12s3.8-6.5 10-6.5S22 12 22 12s-3.8 6.5-10 6.5S2 12 2 12z" />
+      <circle cx="12" cy="12" r="2.8" />
+    </IconBase>
+  );
+}
+
+export function EyeOffIcon(props: IconProps) {
+  return (
+    <IconBase {...props}>
+      <path d="M17.94 17.94A10.94 10.94 0 0 1 12 18.5C5.8 18.5 2 12 2 12a18.5 18.5 0 0 1 4.22-5.12" />
+      <path d="M9.88 5.7A10.6 10.6 0 0 1 12 5.5c6.2 0 10 6.5 10 6.5a18.6 18.6 0 0 1-2.55 3.45" />
+      <path d="M14.12 14.12a3 3 0 0 1-4.24-4.24" />
+      <path d="M3 3l18 18" />
+    </IconBase>
+  );
+}

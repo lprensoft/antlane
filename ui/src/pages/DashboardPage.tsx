@@ -1,10 +1,12 @@
-import { useEffect, useId, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type { TranslationKey } from "../i18n";
 import type { SettingsFocusTarget } from "./SettingsPage";
 import {
   BUILTIN_MIHOMO_PROXY_ID,
   parseCustomProxyMihomoName,
   type EngineStatus,
+  type ExitIpInfo,
+  type Locale,
   type MihomoConfig,
   type MihomoMode,
   type MihomoProfile,
@@ -16,11 +18,16 @@ import {
   ActivityIcon,
   AlertCircleIcon,
   CheckCircleIcon,
+  CheckIcon,
+  CopyIcon,
+  EyeIcon,
+  EyeOffIcon,
   GlobeIcon,
   LayersIcon,
   PlayIcon,
   PlusIcon,
   PowerIcon,
+  RefreshIcon,
   RulesIcon,
   ServerIcon,
   ShieldIcon,
@@ -47,6 +54,11 @@ interface DashboardPageProps {
   proxiesSnapshot: MihomoProxiesSnapshot | null;
   trafficHistory: TrafficPoint[];
   mihomoPending: boolean;
+  locale: Locale;
+  exitIpInfo: ExitIpInfo | null;
+  exitIpLoading: boolean;
+  exitIpError: string | null;
+  onRefreshExitIp: () => void;
   t: (key: TranslationKey, params?: Record<string, string | number>) => string;
   onToggleEngine: () => void;
   onStartDaemon: () => void;
@@ -90,6 +102,79 @@ function formatMemMb(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+function countryCodeToFlag(code?: string | null): string {
+  if (!code) return "";
+  const upper = code.trim().toUpperCase();
+  if (!/^[A-Z]{2}$/.test(upper)) return "";
+  return String.fromCodePoint(
+    0x1f1e6 + upper.charCodeAt(0) - 65,
+    0x1f1e6 + upper.charCodeAt(1) - 65,
+  );
+}
+
+function formatExitLocation(
+  info: ExitIpInfo,
+  locale: Locale,
+  unknownFallback: string,
+): string {
+  const code = info.country_code?.trim().toUpperCase();
+  let countryLabel = info.country?.trim() ?? "";
+  if (code) {
+    try {
+      const displayNames = new Intl.DisplayNames([locale], { type: "region" });
+      const localized = displayNames.of(code);
+      if (localized && localized !== code) {
+        countryLabel = localized;
+      }
+    } catch {
+      // ignore Intl errors on unsupported platforms
+    }
+    if (!countryLabel) {
+      countryLabel = code;
+    }
+  }
+  const city = info.city?.trim() ?? "";
+  const region = info.region?.trim() ?? "";
+  const sub =
+    city && city.toLowerCase() !== countryLabel.toLowerCase()
+      ? city
+      : region && region.toLowerCase() !== countryLabel.toLowerCase()
+        ? region
+        : "";
+  if (countryLabel && sub) {
+    return `${countryLabel} · ${sub}`;
+  }
+  return countryLabel || sub || unknownFallback;
+}
+
+function maskIpAddress(ip: string): string {
+  const trimmed = ip.trim();
+  if (trimmed.includes(".")) {
+    const parts = trimmed.split(".");
+    if (parts.length === 4) {
+      return `${parts[0]}.${parts[1]}.*.*`;
+    }
+  }
+  if (trimmed.includes(":")) {
+    const segs = trimmed.split(":");
+    if (segs.length >= 2) {
+      return `${segs[0] || "0"}:${segs[1] || "0"}:****`;
+    }
+  }
+  return "***.***.***";
+}
+
+function formatExitOrg(info: ExitIpInfo): string {
+  const orgRaw = info.organization?.trim() || info.isp?.trim() || "";
+  if (info.asn && orgRaw) {
+    return `AS${info.asn} ${orgRaw}`;
+  }
+  if (info.asn) {
+    return `AS${info.asn}`;
+  }
+  return orgRaw;
+}
+
 export function countRealMihomoNodes(snapshot: MihomoProxiesSnapshot | null): number {
   if (!snapshot) return 0;
   const groupNames = new Set(snapshot.groups.map((g) => g.name));
@@ -101,14 +186,12 @@ export function countRealMihomoNodes(snapshot: MihomoProxiesSnapshot | null): nu
   }).length;
 }
 
-function resolveActiveNodeName(
+export function resolveActiveNodeKey(
   snapshot: MihomoProxiesSnapshot | null,
   mode: MihomoMode,
-  customProxies: ProxyServerConfig[] | undefined,
-  t: (key: TranslationKey, params?: Record<string, string | number>) => string,
 ): string | null {
   if (mode === "direct") {
-    return t("mihomo.modeDirectShort");
+    return "__direct__";
   }
   if (!snapshot) {
     return null;
@@ -149,13 +232,26 @@ function resolveActiveNodeName(
     current = next;
   }
 
-  if (!current) return null;
-  const customId = parseCustomProxyMihomoName(current);
+  return current || null;
+}
+
+export function resolveActiveNodeName(
+  snapshot: MihomoProxiesSnapshot | null,
+  mode: MihomoMode,
+  customProxies: ProxyServerConfig[] | undefined,
+  t: (key: TranslationKey, params?: Record<string, string | number>) => string,
+): string | null {
+  const key = resolveActiveNodeKey(snapshot, mode);
+  if (!key) return null;
+  if (key === "__direct__") {
+    return t("mihomo.modeDirectShort");
+  }
+  const customId = parseCustomProxyMihomoName(key);
   if (customId && customProxies) {
     const found = customProxies.find((p) => p.id.toLowerCase() === customId);
     if (found) return found.name;
   }
-  return current;
+  return key;
 }
 
 function formatUptime(
@@ -223,6 +319,16 @@ function buildSmoothTrafficPaths(
   return { line, area };
 }
 
+const MASK_EXIT_IP_STORAGE_KEY = "antlane.mask_exit_ip";
+
+function readStoredMaskExitIp(): boolean {
+  try {
+    return localStorage.getItem(MASK_EXIT_IP_STORAGE_KEY) === "true";
+  } catch {
+    return false;
+  }
+}
+
 export function DashboardPage({
   status,
   serviceOffline,
@@ -231,6 +337,11 @@ export function DashboardPage({
   proxiesSnapshot,
   trafficHistory,
   mihomoPending,
+  locale,
+  exitIpInfo,
+  exitIpLoading,
+  exitIpError,
+  onRefreshExitIp,
   t,
   onToggleEngine,
   onStartDaemon,
@@ -239,11 +350,22 @@ export function DashboardPage({
   onNavigate,
 }: DashboardPageProps) {
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [maskExitIp, setMaskExitIp] = useState(readStoredMaskExitIp);
+  const [copiedExitIp, setCopiedExitIp] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
   const gradUid = useId().replace(/:/g, "");
 
   useEffect(() => {
     const id = window.setInterval(() => setNowMs(Date.now()), 30000);
     return () => window.clearInterval(id);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
   }, []);
 
   const engineEnabled = Boolean(status?.config.engine_enabled);
@@ -270,6 +392,33 @@ export function DashboardPage({
 
   const rulesCount = status?.config.rules.length ?? 0;
   const externalProxyCount = status?.config.proxies.length ?? 0;
+  const hasDefaultCustomProxy = Boolean(
+    !mihomoCfg?.enabled &&
+      (status?.config.proxies.some((p) => p.id === status.config.default_proxy_id) ||
+        externalProxyCount > 0),
+  );
+  const exitProbeAvailable = Boolean(
+    !serviceOffline && (mihomoCfg?.enabled ? mihomo?.running : hasDefaultCustomProxy),
+  );
+  const exitUnavailableReason = serviceOffline
+    ? t("dash.exitIpOffline")
+    : mihomoCfg?.enabled
+      ? t("dash.exitIpCoreStopped")
+      : t("dash.exitIpNoOutbound");
+
+  const handleCopyExitIp = () => {
+    if (!exitIpInfo?.ip) return;
+    void navigator.clipboard?.writeText(exitIpInfo.ip).then(() => {
+      setCopiedExitIp(true);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopiedExitIp(false);
+        copyTimerRef.current = null;
+      }, 1500);
+    });
+  };
   const mihomoNodeCount = countRealMihomoNodes(proxiesSnapshot);
   const totalProxiesMetric =
     mihomoNodeCount > 0 ? mihomoNodeCount : externalProxyCount;
@@ -765,8 +914,187 @@ export function DashboardPage({
           </div>
         </div>
 
-        {/* Row 2 Right: 3 Stacked Metric Cards */}
+        {/* Row 2 Right: Exit IP Card + 3 Stacked Metric Cards */}
         <div className="dash-metrics-stack">
+          <div className="dash-exit-card">
+            <div className="dash-exit-head">
+              <div className="dash-card-title-wrap">
+                <span className="dash-tile-icon is-teal is-sm">
+                  <GlobeIcon width={15} height={15} />
+                </span>
+                <span className="dash-card-title">{t("dash.exitIpTitle")}</span>
+              </div>
+              <div className="dash-exit-actions">
+                {exitIpInfo &&
+                  (() => {
+                    const isDirectMode =
+                      exitIpInfo.via_kind === "mihomo" &&
+                      exitIpInfo.mihomo_mode === "direct";
+                    const showBadge =
+                      exitIpInfo.via_kind !== "mihomo" || isDirectMode;
+                    if (!showBadge) {
+                      return null;
+                    }
+                    const badgeText = isDirectMode
+                      ? t("mihomo.modeDirectShort")
+                      : exitIpInfo.via_label;
+                    return (
+                      <span
+                        className={`dash-exit-via ${isDirectMode ? "is-warn" : ""}`}
+                        title={
+                          isDirectMode
+                            ? t("dash.exitIpViaDirectHint")
+                            : badgeText
+                        }
+                      >
+                        {badgeText}
+                      </span>
+                    );
+                  })()}
+                {exitIpInfo && (
+                  <button
+                    type="button"
+                    className="dash-icon-btn"
+                    aria-label={
+                      maskExitIp
+                        ? t("dash.exitIpUnmaskAria")
+                        : t("dash.exitIpMaskAria")
+                    }
+                    title={
+                      maskExitIp
+                        ? t("dash.exitIpUnmaskAria")
+                        : t("dash.exitIpMaskAria")
+                    }
+                    onClick={() =>
+                      setMaskExitIp((v) => {
+                        const next = !v;
+                        try {
+                          localStorage.setItem(
+                            MASK_EXIT_IP_STORAGE_KEY,
+                            String(next),
+                          );
+                        } catch {
+                          // ignore storage errors
+                        }
+                        return next;
+                      })
+                    }
+                  >
+                    {maskExitIp ? (
+                      <EyeOffIcon width={13} height={13} />
+                    ) : (
+                      <EyeIcon width={13} height={13} />
+                    )}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="dash-icon-btn"
+                  disabled={!exitProbeAvailable || exitIpLoading}
+                  aria-label={t("dash.exitIpRefreshAria")}
+                  title={t("dash.exitIpRefreshAria")}
+                  onClick={onRefreshExitIp}
+                >
+                  <RefreshIcon
+                    width={13}
+                    height={13}
+                    className={exitIpLoading ? "dash-spin" : undefined}
+                  />
+                </button>
+              </div>
+            </div>
+
+            {exitIpInfo ? (
+              <div className="dash-exit-body">
+                <div className="dash-exit-main">
+                  <button
+                    type="button"
+                    className="dash-exit-ip-btn mono"
+                    aria-label={t("dash.exitIpCopyAria")}
+                    title={
+                      maskExitIp
+                        ? t("dash.exitIpCopyAria")
+                        : `${exitIpInfo.ip} · ${t("dash.exitIpCopyAria")}`
+                    }
+                    onClick={handleCopyExitIp}
+                  >
+                    <span className="dash-exit-ip-text">
+                      {maskExitIp ? maskIpAddress(exitIpInfo.ip) : exitIpInfo.ip}
+                    </span>
+                    <span className="dash-exit-copy-ind">
+                      {copiedExitIp ? (
+                        <>
+                          <CheckIcon width={12} height={12} />
+                          <span>{t("dash.exitIpCopied")}</span>
+                        </>
+                      ) : (
+                        <CopyIcon width={12} height={12} />
+                      )}
+                    </span>
+                  </button>
+                </div>
+                <div className="dash-exit-meta">
+                  <span
+                    className="dash-exit-org"
+                    title={formatExitOrg(exitIpInfo) || exitIpInfo.provider}
+                  >
+                    {formatExitOrg(exitIpInfo) || exitIpInfo.provider}
+                  </span>
+                  {exitIpError ? (
+                    <span className="dash-exit-err-inline" title={exitIpError}>
+                      {exitIpError}
+                    </span>
+                  ) : (
+                    <span
+                      className="dash-exit-loc"
+                      title={formatExitLocation(
+                        exitIpInfo,
+                        locale,
+                        t("dash.exitIpUnknownLoc"),
+                      )}
+                    >
+                      {countryCodeToFlag(exitIpInfo.country_code) ? (
+                        <span className="dash-exit-flag">
+                          {countryCodeToFlag(exitIpInfo.country_code)}
+                        </span>
+                      ) : null}
+                      <span className="dash-exit-loc-text">
+                        {formatExitLocation(
+                          exitIpInfo,
+                          locale,
+                          t("dash.exitIpUnknownLoc"),
+                        )}
+                      </span>
+                    </span>
+                  )}
+                </div>
+              </div>
+            ) : (
+              <div className="dash-exit-empty">
+                {!exitProbeAvailable ? (
+                  <span className="dash-exit-placeholder">
+                    {exitUnavailableReason}
+                  </span>
+                ) : exitIpLoading ? (
+                  <span className="dash-exit-placeholder">
+                    {t("dash.exitIpChecking")}
+                  </span>
+                ) : exitIpError ? (
+                  <span
+                    className="dash-exit-placeholder is-err"
+                    title={exitIpError}
+                  >
+                    {exitIpError}
+                  </span>
+                ) : (
+                  <span className="dash-exit-placeholder">
+                    {t("dash.exitIpIdle")}
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
+
           <div
             className="dash-metric-card is-stacked"
             onClick={() => onNavigate("proxies")}

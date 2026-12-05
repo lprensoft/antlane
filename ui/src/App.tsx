@@ -25,6 +25,7 @@ import {
   type BackupImportResult,
   type ConnectionEvent,
   type EngineStatus,
+  type ExitIpInfo,
   type MihomoConfig,
   type MihomoDnsConfig,
   type MihomoLogLevel,
@@ -113,6 +114,8 @@ export default function App() {
   const wasOfflineRef = useRef(false);
   const statusReqSeqRef = useRef(0);
   const isElevatedRef = useRef<boolean | null>(null);
+  const mihomoProxiesReqSeqRef = useRef(0);
+  const mihomoProfilesReqSeqRef = useRef(0);
   const mihomoRulesReqSeqRef = useRef(0);
   const updateCheckSeqRef = useRef(0);
   const startupUpdateTimerRef = useRef<number | null>(null);
@@ -121,6 +124,7 @@ export default function App() {
   const lastEventIdRef = useRef(0);
   const initialProfileErrorsCapturedRef = useRef(false);
   const ignoredInitialProfileErrorsRef = useRef<Map<string, string>>(new Map());
+  const pendingClearedProfileErrorIdsRef = useRef<Set<string>>(new Set());
 
   const [status, setStatus] = useState<EngineStatus | null>(null);
   const [isElevated, setIsElevated] = useState<boolean | null>(null);
@@ -146,6 +150,21 @@ export default function App() {
   const [wfpSyncPending, setWfpSyncPending] = useState(false);
 
   const [mihomoPending, setMihomoPending] = useState(false);
+  const [exitIpInfo, setExitIpInfo] = useState<ExitIpInfo | null>(null);
+  const [exitIpLoading, setExitIpLoading] = useState(false);
+  const [exitIpError, setExitIpError] = useState<string | null>(null);
+  const [exitIpCacheVersion, setExitIpCacheVersion] = useState(0);
+  const exitIpReqSeqRef = useRef(0);
+  const exitIpCacheRef = useRef<Map<string, { info: ExitIpInfo; fetchedAt: number }>>(
+    new Map(),
+  );
+  const exitIpActiveKeyRef = useRef<string | null>(null);
+  const exitIpLastFailedKeyRef = useRef<string | null>(null);
+  const exitIpLastFailedAtRef = useRef(0);
+  const [mihomoProxiesSnapToken, setMihomoProxiesSnapToken] = useState<string | null>(
+    null,
+  );
+  const [mihomoProfilesSettled, setMihomoProfilesSettled] = useState(false);
   const [systemLogsTab, setSystemLogsTab] = useState<SystemLogsTab>("antlane");
   const [trafficHistory, setTrafficHistory] = useState<TrafficPoint[]>(() =>
     Array.from({ length: 30 }, () => ({ up: 0, down: 0 })),
@@ -190,13 +209,22 @@ export default function App() {
   };
 
   const refreshMihomoProfiles = async (clearIgnoredIds?: string[]) => {
+    const seq = ++mihomoProfilesReqSeqRef.current;
+    if (clearIgnoredIds) {
+      for (const id of clearIgnoredIds) {
+        ignoredInitialProfileErrorsRef.current.delete(id);
+        pendingClearedProfileErrorIdsRef.current.add(id);
+      }
+    }
     try {
       const res = await api.listMihomoProfiles();
-      const clearedSet = new Set(clearIgnoredIds ?? []);
-      if (clearIgnoredIds) {
-        for (const id of clearIgnoredIds) {
-          ignoredInitialProfileErrorsRef.current.delete(id);
-        }
+      if (seq !== mihomoProfilesReqSeqRef.current) {
+        return;
+      }
+      const clearedSet = new Set(pendingClearedProfileErrorIdsRef.current);
+      pendingClearedProfileErrorIdsRef.current.clear();
+      for (const id of clearedSet) {
+        ignoredInitialProfileErrorsRef.current.delete(id);
       }
       if (!initialProfileErrorsCapturedRef.current) {
         initialProfileErrorsCapturedRef.current = true;
@@ -220,20 +248,46 @@ export default function App() {
       setActiveProfileId(res.active_profile_id ?? null);
     } catch {
       // ignore if service offline
+    } finally {
+      if (seq === mihomoProfilesReqSeqRef.current) {
+        setMihomoProfilesSettled(true);
+      }
     }
   };
 
-  const refreshMihomoProxies = async (silent = false) => {
+  const currentMihomoSnapToken = `${status?.mihomo?.active_profile_id ?? ""}:${status?.mihomo?.runtime_config_generation ?? 0}:${status?.mihomo?.config.mode ?? "rule"}`;
+  const currentMihomoSnapTokenRef = useRef(currentMihomoSnapToken);
+  currentMihomoSnapTokenRef.current = currentMihomoSnapToken;
+
+  const refreshMihomoProxies = async (
+    silent = false,
+    explicitSnapToken?: string,
+  ) => {
+    const seq = ++mihomoProxiesReqSeqRef.current;
+    const targetSnapToken = explicitSnapToken ?? currentMihomoSnapTokenRef.current;
     if (!silent) {
       setMihomoProxiesLoading(true);
     }
     try {
       const snap = await api.getMihomoProxies();
-      setMihomoProxiesSnap(snap);
+      if (
+        seq === mihomoProxiesReqSeqRef.current &&
+        targetSnapToken === currentMihomoSnapTokenRef.current
+      ) {
+        setMihomoProxiesSnap(snap);
+      }
     } catch {
-      setMihomoProxiesSnap(null);
+      if (
+        seq === mihomoProxiesReqSeqRef.current &&
+        targetSnapToken === currentMihomoSnapTokenRef.current
+      ) {
+        setMihomoProxiesSnap(null);
+      }
     } finally {
-      if (!silent) {
+      if (seq === mihomoProxiesReqSeqRef.current) {
+        if (targetSnapToken === currentMihomoSnapTokenRef.current) {
+          setMihomoProxiesSnapToken(targetSnapToken);
+        }
         setMihomoProxiesLoading(false);
       }
     }
@@ -261,7 +315,7 @@ export default function App() {
         setErrorMsg(String(e));
       }
     } finally {
-      if (seq === mihomoRulesReqSeqRef.current && !silent) {
+      if (seq === mihomoRulesReqSeqRef.current) {
         setMihomoRulesLoading(false);
       }
     }
@@ -346,15 +400,23 @@ export default function App() {
   useEffect(() => {
     if (isElevated !== true || serviceOffline || !status) {
       if (serviceOffline || isElevated === false) {
+        mihomoProxiesReqSeqRef.current += 1;
+        mihomoProfilesReqSeqRef.current += 1;
         setMihomoProxiesSnap(null);
+        setMihomoProxiesSnapToken(null);
+        setMihomoProxiesLoading(false);
+        setMihomoProfilesSettled(false);
       }
       return;
     }
     void refreshMihomoProfiles();
     if (status.mihomo?.running) {
-      void refreshMihomoProxies(true);
+      void refreshMihomoProxies(true, currentMihomoSnapToken);
     } else {
+      mihomoProxiesReqSeqRef.current += 1;
       setMihomoProxiesSnap(null);
+      setMihomoProxiesSnapToken(null);
+      setMihomoProxiesLoading(false);
     }
   }, [
     isElevated,
@@ -362,6 +424,7 @@ export default function App() {
     page,
     status?.mihomo?.running,
     status?.mihomo?.active_profile_id,
+    status?.mihomo?.runtime_config_generation,
     status?.mihomo?.profiles_count,
     status?.mihomo?.config.mode,
     status?.mihomo?.config.unified_delay,
@@ -381,10 +444,182 @@ export default function App() {
     serviceOffline,
     status?.mihomo?.running,
     status?.mihomo?.active_profile_id,
+    status?.mihomo?.runtime_config_generation,
     status?.mihomo?.config.mode,
     mihomoCustomRulesKey,
     appRuleBindingsKey,
     backupRestoreSeq,
+  ]);
+
+  const mihomoModeForExit: MihomoMode = status?.mihomo?.config.mode ?? "rule";
+  const mihomoGroupsKey = (mihomoProxiesSnap?.groups ?? [])
+    .map((g) => `${g.name}=${g.now}`)
+    .join("|");
+  const waitingMihomoSnap = Boolean(
+    !serviceOffline &&
+      isElevated === true &&
+      status?.mihomo?.config.enabled &&
+      status.mihomo.running &&
+      mihomoModeForExit !== "direct" &&
+      (mihomoProxiesSnapToken !== currentMihomoSnapToken ||
+        (status.mihomo.runtime_config_generation === undefined &&
+          !mihomoProfilesSettled)),
+  );
+  const canCacheExitIp = !(
+    status?.mihomo?.config.enabled &&
+    mihomoModeForExit !== "direct" &&
+    mihomoProxiesSnap === null
+  );
+
+  let exitIpTriggerKey: string | null = null;
+  if (!serviceOffline && isElevated === true && status) {
+    if (status.mihomo?.config.enabled) {
+      if (status.mihomo.running) {
+        if (mihomoModeForExit === "direct") {
+          exitIpTriggerKey = "mihomo:direct";
+        } else if (!waitingMihomoSnap) {
+          const activeProfileIdForExit = status.mihomo.active_profile_id ?? "";
+          const runtimeConfigGen =
+            status.mihomo.runtime_config_generation ??
+            mihomoProfiles.find((p) => p.id === activeProfileIdForExit)
+              ?.updated_at_ms ??
+            0;
+          exitIpTriggerKey = `mihomo:${mihomoModeForExit}:${activeProfileIdForExit}:${runtimeConfigGen}:${mihomoGroupsKey}:${mihomoCustomRulesKey}`;
+        }
+      }
+    } else {
+      const targetProxy =
+        status.config.proxies.find(
+          (p) => p.id === status.config.default_proxy_id,
+        ) ?? status.config.proxies[0];
+      if (targetProxy) {
+        exitIpTriggerKey = `proxy:${targetProxy.id}:${targetProxy.protocol}:${targetProxy.host}:${targetProxy.port}:${targetProxy.username ?? ""}:${targetProxy.tls}:${targetProxy.tls_server_name ?? ""}`;
+      }
+    }
+  }
+
+  const invalidateExitIpCache = useCallback(() => {
+    exitIpCacheRef.current.clear();
+    exitIpLastFailedKeyRef.current = null;
+    exitIpLastFailedAtRef.current = 0;
+    exitIpReqSeqRef.current += 1;
+    setExitIpLoading(false);
+    setExitIpInfo(null);
+    setExitIpError(null);
+    setExitIpCacheVersion((v) => v + 1);
+  }, []);
+
+  const fetchExitIp = useCallback(async (targetKey: string | null, cacheable = true) => {
+    if (!targetKey) {
+      return;
+    }
+    const seq = ++exitIpReqSeqRef.current;
+    if (!cacheable || !exitIpCacheRef.current.has(targetKey)) {
+      setExitIpInfo(null);
+    }
+    setExitIpLoading(true);
+    setExitIpError(null);
+    try {
+      const info = await api.checkExitIp();
+      if (seq !== exitIpReqSeqRef.current) {
+        return;
+      }
+      if (cacheable) {
+        const cache = exitIpCacheRef.current;
+        cache.delete(targetKey);
+        cache.set(targetKey, { info, fetchedAt: Date.now() });
+        while (cache.size > 8) {
+          const oldestKey = cache.keys().next().value;
+          if (oldestKey === undefined) break;
+          cache.delete(oldestKey);
+        }
+      }
+      setExitIpInfo(info);
+      exitIpLastFailedKeyRef.current = null;
+      exitIpLastFailedAtRef.current = 0;
+    } catch (e) {
+      if (seq !== exitIpReqSeqRef.current) {
+        return;
+      }
+      if (!cacheable || !exitIpCacheRef.current.has(targetKey)) {
+        setExitIpInfo(null);
+      }
+      if (cacheable) {
+        exitIpLastFailedKeyRef.current = targetKey;
+        exitIpLastFailedAtRef.current = Date.now();
+      }
+      setExitIpError(String(e));
+    } finally {
+      if (seq === exitIpReqSeqRef.current) {
+        setExitIpLoading(false);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    if (waitingMihomoSnap) {
+      exitIpReqSeqRef.current += 1;
+      exitIpActiveKeyRef.current = null;
+      setExitIpLoading(false);
+      setExitIpInfo(null);
+      setExitIpError(null);
+      return;
+    }
+    if (exitIpTriggerKey === null) {
+      exitIpReqSeqRef.current += 1;
+      exitIpActiveKeyRef.current = null;
+      exitIpCacheRef.current.clear();
+      exitIpLastFailedKeyRef.current = null;
+      exitIpLastFailedAtRef.current = 0;
+      setExitIpLoading(false);
+      setExitIpError(null);
+      setExitIpInfo(null);
+      return;
+    }
+    if (exitIpActiveKeyRef.current !== exitIpTriggerKey) {
+      exitIpReqSeqRef.current += 1;
+      exitIpActiveKeyRef.current = exitIpTriggerKey;
+      setExitIpLoading(false);
+      const cachedOnSwitch = canCacheExitIp
+        ? exitIpCacheRef.current.get(exitIpTriggerKey)
+        : undefined;
+      if (cachedOnSwitch && Date.now() - cachedOnSwitch.fetchedAt < 60_000) {
+        setExitIpInfo(cachedOnSwitch.info);
+        setExitIpError(null);
+      } else {
+        setExitIpInfo(null);
+        setExitIpError(null);
+      }
+    }
+    if (page !== "dashboard") {
+      return;
+    }
+    const cached = canCacheExitIp
+      ? exitIpCacheRef.current.get(exitIpTriggerKey)
+      : undefined;
+    if (cached && Date.now() - cached.fetchedAt < 60_000) {
+      setExitIpInfo(cached.info);
+      setExitIpError(null);
+      return;
+    }
+    const recentFailureBackoff =
+      canCacheExitIp &&
+      exitIpLastFailedKeyRef.current === exitIpTriggerKey &&
+      Date.now() - exitIpLastFailedAtRef.current < 10_000;
+    if (recentFailureBackoff) {
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      void fetchExitIp(exitIpTriggerKey, canCacheExitIp);
+    }, 350);
+    return () => window.clearTimeout(timer);
+  }, [
+    page,
+    exitIpTriggerKey,
+    waitingMihomoSnap,
+    canCacheExitIp,
+    exitIpCacheVersion,
+    fetchExitIp,
   ]);
 
   useEffect(() => {
@@ -745,6 +980,7 @@ export default function App() {
       }
     }
     setMihomoRules(null);
+    invalidateExitIpCache();
     await Promise.all([
       refreshStatus(true),
       refreshMihomoProfiles(),
@@ -809,6 +1045,7 @@ export default function App() {
         ...currentMihomoConfig(),
         ...patch,
       });
+      invalidateExitIpCache();
       await refreshStatus(true);
       return true;
     } catch (e) {
@@ -1333,6 +1570,11 @@ export default function App() {
                 proxiesSnapshot={mihomoProxiesSnap}
                 trafficHistory={trafficHistory}
                 mihomoPending={mihomoPending}
+                locale={locale}
+                exitIpInfo={exitIpInfo}
+                exitIpLoading={exitIpLoading || waitingMihomoSnap}
+                exitIpError={exitIpError}
+                onRefreshExitIp={() => void fetchExitIp(exitIpTriggerKey, canCacheExitIp)}
                 t={t}
                 onToggleEngine={() => void handleToggleEngine()}
                 onStartDaemon={() => void handleStartDaemon()}
@@ -1404,6 +1646,7 @@ export default function App() {
               onSaveMihomoPatch={saveMihomoConfigPatch}
               onSetMihomoMode={handleSetMihomoMode}
               onRefreshStatus={refreshStatus}
+              onProxyMutated={invalidateExitIpCache}
               onGoProfiles={() => setPage("profiles")}
               onScrollTop={scrollWorkspaceTop}
               onError={setErrorMsg}

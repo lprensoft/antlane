@@ -11,9 +11,9 @@ mod updater;
 
 use antlane_common::{
     AppRule, BackupEnvelopeInfo, BackupImportResult, BackupPreview, BackupUiPrefs,
-    ConnectionEvent, EngineStatus, GeoAssetInfo, IpcRequest, IpcResponse, MihomoConfig,
-    MihomoLogLevel, MihomoMode, MihomoProfile, MihomoProxiesSnapshot, MihomoRuleItem,
-    MinimalEngineStatus, ProxyHealthStatus, ProxyServerConfig, RunningProcessInfo,
+    ConnectionEvent, EngineStatus, ExitIpInfo, GeoAssetInfo, IpcRequest, IpcResponse,
+    MihomoConfig, MihomoLogLevel, MihomoMode, MihomoProfile, MihomoProxiesSnapshot,
+    MihomoRuleItem, MinimalEngineStatus, ProxyHealthStatus, ProxyServerConfig, RunningProcessInfo,
     SystemUpdaterProxyConfig, TrafficBucketWindow, TrafficStatsSnapshot,
 };
 use serde::Serialize;
@@ -212,6 +212,31 @@ async fn clear_traffic_stats() -> Result<(), String> {
     {
         IpcResponse::Ok => Ok(()),
         IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected IPC response".into()),
+    }
+}
+
+fn map_check_exit_ip_error(message: String) -> String {
+    if message.contains("unknown variant")
+        || (message.contains("Invalid IPC request") && message.contains("check_exit_ip"))
+    {
+        return "当前运行的后台服务版本过旧，不支持代理出口 IP 探测，请先升级并重启 Antlane 服务"
+            .to_string();
+    }
+    message
+}
+
+#[tauri::command]
+async fn check_exit_ip() -> Result<ExitIpInfo, String> {
+    match ipc_client::request_with_timeout(
+        IpcRequest::CheckExitIp,
+        std::time::Duration::from_secs(20),
+    )
+    .await
+    .map_err(map_err)?
+    {
+        IpcResponse::ExitIp { data } => Ok(*data),
+        IpcResponse::Error { message } => Err(map_check_exit_ip_error(message)),
         _ => Err("Unexpected IPC response".into()),
     }
 }
@@ -1589,6 +1614,7 @@ pub fn run() {
             clear_events,
             get_traffic_stats,
             clear_traffic_stats,
+            check_exit_ip,
             set_engine_enabled,
             set_block_ipv6_on_proxy,
             save_system_updater_config,
@@ -1677,8 +1703,9 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::{
-        is_allowed_webview_uri, map_proxy_v2_ipc_error, should_fallback_to_legacy_proxy_ipc,
-        ProfilesRefreshFinishedPayload, ProfilesRefreshState, ProxyServerConfig,
+        is_allowed_webview_uri, map_check_exit_ip_error, map_proxy_v2_ipc_error,
+        should_fallback_to_legacy_proxy_ipc, ProfilesRefreshFinishedPayload, ProfilesRefreshState,
+        ProxyServerConfig,
     };
 
     #[test]
@@ -1794,6 +1821,14 @@ mod tests {
         assert_eq!(
             map_proxy_v2_ipc_error(true, "other error".to_string()),
             "other error"
+        );
+
+        let old_exit_err = "Invalid IPC request: unknown variant `check_exit_ip`, expected one of ...";
+        let mapped_exit = map_check_exit_ip_error(old_exit_err.to_string());
+        assert!(mapped_exit.contains("不支持代理出口 IP 探测"), "got: {mapped_exit}");
+        assert_eq!(
+            map_check_exit_ip_error("network timeout".to_string()),
+            "network timeout"
         );
     }
 }

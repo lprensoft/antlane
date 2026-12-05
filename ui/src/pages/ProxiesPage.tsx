@@ -56,6 +56,7 @@ interface ProxiesPageProps {
   onSaveMihomoPatch: (patch: Partial<MihomoConfig>) => Promise<boolean>;
   onSetMihomoMode: (mode: MihomoMode) => Promise<void>;
   onRefreshStatus: (force?: boolean) => Promise<void>;
+  onProxyMutated?: () => void;
   onGoProfiles: () => void;
   onScrollTop: () => void;
   onError: (msg: string | null) => void;
@@ -73,6 +74,7 @@ export function ProxiesPage({
   onSaveMihomoPatch,
   onSetMihomoMode,
   onRefreshStatus,
+  onProxyMutated,
   onGoProfiles,
   onScrollTop,
   onError,
@@ -151,6 +153,7 @@ export function ProxiesPage({
     const proxy = buildProxyPayload(portNum, `${proxyHost.trim()}:${portNum}`);
     try {
       await api.saveProxy(proxy);
+      onProxyMutated?.();
       setRowTestResults((prev) => {
         const next = { ...prev };
         delete next[proxy.id];
@@ -647,6 +650,7 @@ export function ProxiesPage({
                             onError(null);
                             try {
                               await api.deleteProxy(p.id);
+                              onProxyMutated?.();
                               setRowTestResults((prev) => {
                                 const next = { ...prev };
                                 delete next[p.id];

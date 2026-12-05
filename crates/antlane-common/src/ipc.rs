@@ -20,6 +20,32 @@ pub struct ProxyHealthStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExitIpInfo {
+    pub ip: String,
+    #[serde(default)]
+    pub country: Option<String>,
+    #[serde(default)]
+    pub country_code: Option<String>,
+    #[serde(default)]
+    pub region: Option<String>,
+    #[serde(default)]
+    pub city: Option<String>,
+    #[serde(default)]
+    pub isp: Option<String>,
+    #[serde(default)]
+    pub asn: Option<u32>,
+    #[serde(default)]
+    pub organization: Option<String>,
+    pub via_kind: String,
+    pub via_label: String,
+    #[serde(default)]
+    pub mihomo_mode: Option<MihomoMode>,
+    pub provider: String,
+    pub latency_ms: u64,
+    pub checked_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConnectionEvent {
     pub id: u64,
     pub timestamp_ms: u64,
@@ -177,6 +203,8 @@ pub struct MihomoStatus {
     #[serde(default)]
     pub active_profile_id: Option<Uuid>,
     pub active_profile_name: Option<String>,
+    #[serde(default)]
+    pub runtime_config_generation: u64,
     #[serde(default)]
     pub profiles_count: usize,
     pub internal_socks_port: Option<u16>,
@@ -464,6 +492,7 @@ pub enum IpcRequest {
         buckets: Vec<TrafficBucketWindow>,
     },
     ClearTrafficStats,
+    CheckExitIp,
     Shutdown,
     Ping,
 }
@@ -511,6 +540,9 @@ pub enum IpcResponse {
     },
     TrafficStats {
         data: Box<TrafficStatsSnapshot>,
+    },
+    ExitIp {
+        data: Box<ExitIpInfo>,
     },
     Error { message: String },
 }

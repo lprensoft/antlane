@@ -1,4 +1,6 @@
-use antlane_common::{ProxyHealthStatus, ProxyProtocol, ProxyServerConfig};
+use antlane_common::{
+    ExitIpInfo, MihomoMode, ProxyHealthStatus, ProxyProtocol, ProxyServerConfig,
+};
 use anyhow::{anyhow, Context, Result};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
@@ -773,6 +775,415 @@ pub async fn probe_proxy(proxy: &ProxyServerConfig) -> ProxyHealthStatus {
     }
 }
 
+const MAX_EXIT_IP_HEADER_BYTES: usize = 16 * 1024;
+const MAX_EXIT_IP_RESP_BYTES: usize = 64 * 1024;
+const EXIT_IP_PROVIDER_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ChunkDecodeStatus {
+    Complete(Vec<u8>),
+    Incomplete,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedHttpHeaders {
+    is_chunked: bool,
+    content_length: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedExitIp {
+    ip: String,
+    country: Option<String>,
+    country_code: Option<String>,
+    region: Option<String>,
+    city: Option<String>,
+    isp: Option<String>,
+    asn: Option<u32>,
+    organization: Option<String>,
+}
+
+fn sanitize_geo_text(input: Option<&str>, max_chars: usize) -> Option<String> {
+    let raw = input?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(max_chars)
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn sanitize_country_code(input: Option<&str>) -> Option<String> {
+    let raw = input?.trim();
+    if raw.len() != 2 || !raw.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return None;
+    }
+    let upper = raw.to_ascii_uppercase();
+    if matches!(upper.as_str(), "XX" | "T1") {
+        return None;
+    }
+    Some(upper)
+}
+
+fn validate_ip_string(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    let addr: IpAddr = trimmed
+        .parse()
+        .map_err(|_| anyhow!("GeoIP provider returned invalid IP address '{trimmed}'"))?;
+    Ok(addr.to_string())
+}
+
+fn try_decode_chunked_body(raw: &[u8]) -> Result<ChunkDecodeStatus> {
+    let mut out = Vec::new();
+    let mut rest = raw;
+    loop {
+        let Some(crlf_pos) = rest.windows(2).position(|w| w == b"\r\n") else {
+            return Ok(ChunkDecodeStatus::Incomplete);
+        };
+        let size_line = std::str::from_utf8(&rest[..crlf_pos])
+            .map_err(|_| anyhow!("Invalid UTF-8 in chunk size header"))?;
+        let hex_part = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(hex_part, 16)
+            .map_err(|_| anyhow!("Invalid HTTP chunk length '{hex_part}'"))?;
+        rest = &rest[crlf_pos + 2..];
+        if chunk_len == 0 {
+            if rest.starts_with(b"\r\n") || rest.windows(4).any(|w| w == b"\r\n\r\n") {
+                return Ok(ChunkDecodeStatus::Complete(out));
+            }
+            return Ok(ChunkDecodeStatus::Incomplete);
+        }
+        if chunk_len > MAX_EXIT_IP_RESP_BYTES
+            || out.len().saturating_add(chunk_len) > MAX_EXIT_IP_RESP_BYTES
+        {
+            return Err(anyhow!("Chunked response body exceeded limit"));
+        }
+        let needed = chunk_len
+            .checked_add(2)
+            .ok_or_else(|| anyhow!("HTTP chunk length overflow"))?;
+        if rest.len() < needed {
+            return Ok(ChunkDecodeStatus::Incomplete);
+        }
+        out.extend_from_slice(&rest[..chunk_len]);
+        if &rest[chunk_len..needed] != b"\r\n" {
+            return Err(anyhow!("Malformed HTTP chunk terminator"));
+        }
+        rest = &rest[needed..];
+    }
+}
+
+fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>> {
+    match try_decode_chunked_body(raw)? {
+        ChunkDecodeStatus::Complete(bytes) => Ok(bytes),
+        ChunkDecodeStatus::Incomplete => Err(anyhow!("Malformed or truncated HTTP chunked response")),
+    }
+}
+
+fn parse_http_headers(header_bytes: &[u8], host: &str) -> Result<ParsedHttpHeaders> {
+    let header_str =
+        std::str::from_utf8(header_bytes).map_err(|_| anyhow!("Non-UTF8 HTTP headers from {host}"))?;
+    let mut lines = header_str.split("\r\n");
+    let status_line = lines.next().unwrap_or("");
+    let status_code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or_else(|| anyhow!("Invalid HTTP status line from {host}: {status_line}"))?;
+    if !(200..300).contains(&status_code) {
+        return Err(anyhow!("HTTP {status_code} from {host}"));
+    }
+
+    let mut is_chunked = false;
+    let mut content_length: Option<usize> = None;
+    for line in lines {
+        let Some((name, val)) = line.split_once(':') else {
+            continue;
+        };
+        let header_name = name.trim();
+        let header_val = val.trim();
+        if header_name.eq_ignore_ascii_case("transfer-encoding")
+            && header_val.to_ascii_lowercase().contains("chunked")
+        {
+            is_chunked = true;
+        } else if header_name.eq_ignore_ascii_case("content-length") {
+            let parsed_len = header_val
+                .parse::<usize>()
+                .map_err(|_| anyhow!("Invalid Content-Length '{header_val}' from {host}"))?;
+            if parsed_len > MAX_EXIT_IP_RESP_BYTES {
+                return Err(anyhow!(
+                    "Content-Length {parsed_len} from {host} exceeded {MAX_EXIT_IP_RESP_BYTES} byte limit"
+                ));
+            }
+            content_length = Some(parsed_len);
+        } else if header_name.eq_ignore_ascii_case("content-encoding")
+            && !header_val.is_empty()
+            && !header_val.eq_ignore_ascii_case("identity")
+        {
+            return Err(anyhow!(
+                "Unsupported Content-Encoding '{header_val}' from {host}"
+            ));
+        }
+    }
+
+    Ok(ParsedHttpHeaders {
+        is_chunked,
+        content_length,
+    })
+}
+
+async fn read_http_response_body_until<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    host: &str,
+    deadline: TokioInstant,
+) -> Result<String> {
+    let mut raw = Vec::with_capacity(2048);
+    let mut buf = [0u8; 4096];
+    let mut parsed_headers: Option<(usize, ParsedHttpHeaders)> = None;
+
+    loop {
+        if let Some((body_start, ref hdrs)) = parsed_headers {
+            let body_slice = &raw[body_start..];
+            if hdrs.is_chunked {
+                if let ChunkDecodeStatus::Complete(bytes) = try_decode_chunked_body(body_slice)? {
+                    return String::from_utf8(bytes)
+                        .map_err(|_| anyhow!("Non-UTF8 response body from {host}"));
+                }
+            } else if let Some(expected_len) = hdrs.content_length {
+                if body_slice.len() >= expected_len {
+                    let bytes = body_slice[..expected_len].to_vec();
+                    return String::from_utf8(bytes)
+                        .map_err(|_| anyhow!("Non-UTF8 response body from {host}"));
+                }
+            }
+        }
+
+        let n = timeout_at(deadline, stream.read(&mut buf))
+            .await
+            .context("Timed out reading GeoIP HTTP response")??;
+        if n == 0 {
+            let Some((body_start, hdrs)) = parsed_headers else {
+                return Err(anyhow!(
+                    "Malformed HTTP response from {host}: missing header terminator"
+                ));
+            };
+            let body_slice = &raw[body_start..];
+            let body_bytes = if hdrs.is_chunked {
+                decode_chunked_body(body_slice)?
+            } else if let Some(expected_len) = hdrs.content_length {
+                if body_slice.len() < expected_len {
+                    return Err(anyhow!(
+                        "Truncated HTTP response from {host}: got {} of {expected_len} bytes",
+                        body_slice.len()
+                    ));
+                }
+                body_slice[..expected_len].to_vec()
+            } else {
+                body_slice.to_vec()
+            };
+            return String::from_utf8(body_bytes)
+                .map_err(|_| anyhow!("Non-UTF8 response body from {host}"));
+        }
+
+        if raw.len().saturating_add(n) > MAX_EXIT_IP_RESP_BYTES {
+            return Err(anyhow!(
+                "GeoIP HTTP response exceeded {MAX_EXIT_IP_RESP_BYTES} byte limit"
+            ));
+        }
+        raw.extend_from_slice(&buf[..n]);
+
+        if parsed_headers.is_none() {
+            if let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                let hdrs = parse_http_headers(&raw[..hdr_end], host)?;
+                parsed_headers = Some((hdr_end + 4, hdrs));
+            } else if raw.len() > MAX_EXIT_IP_HEADER_BYTES {
+                return Err(anyhow!(
+                    "HTTP response headers from {host} exceeded {MAX_EXIT_IP_HEADER_BYTES} byte limit"
+                ));
+            }
+        }
+    }
+}
+
+fn parse_ipsb_geoip(body: &str) -> Result<ParsedExitIp> {
+    let v: serde_json::Value =
+        serde_json::from_str(body.trim()).context("Invalid JSON from api.ip.sb")?;
+    let ip_str = v
+        .get("ip")
+        .and_then(|x| x.as_str())
+        .ok_or_else(|| anyhow!("Missing 'ip' in api.ip.sb response"))?;
+    let ip = validate_ip_string(ip_str)?;
+    let asn = v
+        .get("asn")
+        .and_then(|x| x.as_u64())
+        .and_then(|n| u32::try_from(n).ok());
+    Ok(ParsedExitIp {
+        ip,
+        country: sanitize_geo_text(v.get("country").and_then(|x| x.as_str()), 80),
+        country_code: sanitize_country_code(v.get("country_code").and_then(|x| x.as_str())),
+        region: sanitize_geo_text(v.get("region").and_then(|x| x.as_str()), 80),
+        city: sanitize_geo_text(v.get("city").and_then(|x| x.as_str()), 80),
+        isp: sanitize_geo_text(v.get("isp").and_then(|x| x.as_str()), 120),
+        asn,
+        organization: sanitize_geo_text(v.get("organization").and_then(|x| x.as_str()), 120),
+    })
+}
+
+fn parse_ipwhois_geoip(body: &str) -> Result<ParsedExitIp> {
+    let v: serde_json::Value =
+        serde_json::from_str(body.trim()).context("Invalid JSON from ipwho.is")?;
+    if v.get("success").and_then(|x| x.as_bool()) == Some(false) {
+        let msg = sanitize_geo_text(v.get("message").and_then(|x| x.as_str()), 120)
+            .unwrap_or_else(|| "lookup failed".to_string());
+        return Err(anyhow!("ipwho.is returned error: {msg}"));
+    }
+    let ip_str = v
+        .get("ip")
+        .and_then(|x| x.as_str())
+        .ok_or_else(|| anyhow!("Missing 'ip' in ipwho.is response"))?;
+    let ip = validate_ip_string(ip_str)?;
+    let conn = v.get("connection");
+    let asn = conn
+        .and_then(|c| c.get("asn"))
+        .and_then(|x| x.as_u64())
+        .and_then(|n| u32::try_from(n).ok());
+    Ok(ParsedExitIp {
+        ip,
+        country: sanitize_geo_text(v.get("country").and_then(|x| x.as_str()), 80),
+        country_code: sanitize_country_code(v.get("country_code").and_then(|x| x.as_str())),
+        region: sanitize_geo_text(v.get("region").and_then(|x| x.as_str()), 80),
+        city: sanitize_geo_text(v.get("city").and_then(|x| x.as_str()), 80),
+        isp: sanitize_geo_text(conn.and_then(|c| c.get("isp")).and_then(|x| x.as_str()), 120),
+        asn,
+        organization: sanitize_geo_text(
+            conn.and_then(|c| c.get("org")).and_then(|x| x.as_str()),
+            120,
+        ),
+    })
+}
+
+fn parse_cloudflare_trace(body: &str) -> Result<ParsedExitIp> {
+    let mut ip_raw: Option<&str> = None;
+    let mut loc_raw: Option<&str> = None;
+    for line in body.lines() {
+        if let Some(val) = line.strip_prefix("ip=") {
+            ip_raw = Some(val.trim());
+        } else if let Some(val) = line.strip_prefix("loc=") {
+            loc_raw = Some(val.trim());
+        }
+    }
+    let ip = validate_ip_string(
+        ip_raw.ok_or_else(|| anyhow!("Missing 'ip=' in Cloudflare trace response"))?,
+    )?;
+    Ok(ParsedExitIp {
+        ip,
+        country: None,
+        country_code: sanitize_country_code(loc_raw),
+        region: None,
+        city: None,
+        isp: None,
+        asn: None,
+        organization: None,
+    })
+}
+
+async fn https_get_over_proxy(
+    proxy: &ProxyServerConfig,
+    host: &str,
+    path: &str,
+    req_timeout: Duration,
+) -> Result<String> {
+    let deadline = TokioInstant::now() + req_timeout;
+    let remaining = deadline.saturating_duration_since(TokioInstant::now());
+    if remaining.is_zero() {
+        return Err(anyhow!("Exit IP request timed out before connecting"));
+    }
+    let tunnel = connect_via_proxy(proxy, &TargetAddr::Domain(host.to_string(), 443), remaining)
+        .await
+        .with_context(|| format!("Failed tunneling HTTPS to {host}:443"))?;
+
+    let native_connector = native_tls::TlsConnector::builder()
+        .build()
+        .context("Failed creating TLS connector")?;
+    let tls_connector = tokio_native_tls::TlsConnector::from(native_connector);
+    let mut tls_stream = timeout_at(deadline, tls_connector.connect(host, tunnel))
+        .await
+        .with_context(|| format!("TLS handshake to {host} timed out"))?
+        .with_context(|| format!("TLS handshake to {host} failed"))?;
+
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Antlane/0.5.0\r\nAccept: application/json, text/plain\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
+    );
+    timeout_at(deadline, tls_stream.write_all(req.as_bytes()))
+        .await
+        .context("Timed out writing HTTP request")??;
+    timeout_at(deadline, tls_stream.flush())
+        .await
+        .context("Timed out flushing HTTP request")??;
+
+    read_http_response_body_until(&mut tls_stream, host, deadline).await
+}
+
+pub async fn lookup_exit_ip_via_proxy(
+    proxy: &ProxyServerConfig,
+    via_kind: String,
+    via_label: String,
+    mihomo_mode: Option<MihomoMode>,
+) -> Result<ExitIpInfo> {
+    type ParserFn = fn(&str) -> Result<ParsedExitIp>;
+    let providers: &[(&str, &str, &str, ParserFn)] = &[
+        ("api.ip.sb", "api.ip.sb", "/geoip", parse_ipsb_geoip),
+        ("ipwho.is", "ipwho.is", "/", parse_ipwhois_geoip),
+        (
+            "cloudflare",
+            "www.cloudflare.com",
+            "/cdn-cgi/trace",
+            parse_cloudflare_trace,
+        ),
+    ];
+
+    let mut errors = Vec::new();
+    for (name, host, path, parser) in providers {
+        let started = Instant::now();
+        match https_get_over_proxy(proxy, host, path, EXIT_IP_PROVIDER_TIMEOUT).await {
+            Ok(body) => match parser(&body) {
+                Ok(parsed) => {
+                    let checked_at_ms = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0);
+                    return Ok(ExitIpInfo {
+                        ip: parsed.ip,
+                        country: parsed.country,
+                        country_code: parsed.country_code,
+                        region: parsed.region,
+                        city: parsed.city,
+                        isp: parsed.isp,
+                        asn: parsed.asn,
+                        organization: parsed.organization,
+                        via_kind,
+                        via_label,
+                        mihomo_mode,
+                        provider: (*name).to_string(),
+                        latency_ms: started.elapsed().as_millis() as u64,
+                        checked_at_ms,
+                    });
+                }
+                Err(e) => errors.push(format!("{name}: {e}")),
+            },
+            Err(e) => errors.push(format!("{name}: {e}")),
+        }
+    }
+
+    Err(anyhow!("出口 IP 查询失败（{}）", errors.join("；")))
+}
+
 fn base64_encode(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
@@ -1504,5 +1915,139 @@ mod tests {
             .await
             .expect("wait_control_closed should trip promptly when control channel floods");
         accept_task.await.unwrap();
+    }
+
+    #[test]
+    fn decode_chunked_body_parses_single_and_multi_chunks_and_rejects_malformed() {
+        let body = b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+        assert_eq!(decode_chunked_body(body).unwrap(), b"hello world");
+
+        let with_ext = b"4;ext=1\r\nping\r\n0\r\n\r\n";
+        assert_eq!(decode_chunked_body(with_ext).unwrap(), b"ping");
+
+        assert!(decode_chunked_body(b"zz\r\nbad\r\n0\r\n\r\n").is_err());
+        assert!(decode_chunked_body(b"5\r\nhi").is_err());
+        assert!(decode_chunked_body(b"2\r\nhix\r\n0\r\n\r\n").is_err());
+        assert!(decode_chunked_body(b"ffffffffffffffff\r\nab\r\n").is_err());
+        assert!(decode_chunked_body(b"fffffffffffffffe\r\nab\r\n").is_err());
+    }
+
+    #[test]
+    fn exit_ip_provider_parsers_validate_ip_and_extract_geo_fields() {
+        let ipsb_json = r#"{
+            "ip": "104.28.14.88",
+            "country": "Japan",
+            "country_code": "jp",
+            "region": "Tokyo",
+            "city": "Tokyo",
+            "asn": 13335,
+            "isp": "Cloudflare, Inc.",
+            "organization": "Cloudflare, Inc."
+        }"#;
+        let parsed = parse_ipsb_geoip(ipsb_json).unwrap();
+        assert_eq!(parsed.ip, "104.28.14.88");
+        assert_eq!(parsed.country_code.as_deref(), Some("JP"));
+        assert_eq!(parsed.city.as_deref(), Some("Tokyo"));
+        assert_eq!(parsed.asn, Some(13335));
+        assert_eq!(parsed.isp.as_deref(), Some("Cloudflare, Inc."));
+
+        let ipwhois_ok = r#"{
+            "ip": "2001:4860:4860::8888",
+            "success": true,
+            "country": "United States",
+            "country_code": "US",
+            "region": "California",
+            "city": "Mountain View",
+            "connection": {
+                "asn": 15169,
+                "org": "Google LLC",
+                "isp": "Google LLC"
+            }
+        }"#;
+        let parsed_v6 = parse_ipwhois_geoip(ipwhois_ok).unwrap();
+        assert_eq!(parsed_v6.ip, "2001:4860:4860::8888");
+        assert_eq!(parsed_v6.country_code.as_deref(), Some("US"));
+        assert_eq!(parsed_v6.asn, Some(15169));
+        assert_eq!(parsed_v6.organization.as_deref(), Some("Google LLC"));
+
+        let ipwhois_fail = r#"{"ip":"1.2.3.4","success":false,"message":"reserved range"}"#;
+        assert!(parse_ipwhois_geoip(ipwhois_fail).is_err());
+
+        let cf_trace = "fl=21f123\nh=www.cloudflare.com\nip=198.51.100.7\nloc=SG\ntls=TLSv1.3\n";
+        let cf_parsed = parse_cloudflare_trace(cf_trace).unwrap();
+        assert_eq!(cf_parsed.ip, "198.51.100.7");
+        assert_eq!(cf_parsed.country_code.as_deref(), Some("SG"));
+
+        let cf_unknown_loc = "ip=198.51.100.7\nloc=XX\n";
+        let cf_parsed2 = parse_cloudflare_trace(cf_unknown_loc).unwrap();
+        assert_eq!(cf_parsed2.country_code, None);
+
+        assert!(parse_ipsb_geoip(r#"{"ip":"not-an-ip"}"#).is_err());
+        assert!(parse_cloudflare_trace("ip=bad-ip\nloc=US\n").is_err());
+    }
+
+    #[tokio::test]
+    async fn read_http_response_body_completes_without_eof_for_content_length_and_chunked() {
+        // 1. Keep-alive HTTP/1.1 response with Content-Length where server holds socket open
+        let (mut client, mut server) = tokio::io::duplex(4096);
+        let payload = r#"{"ip":"104.28.14.88"}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+            payload.len(),
+            payload
+        );
+        server.write_all(resp.as_bytes()).await.unwrap();
+        let body = timeout(
+            Duration::from_millis(300),
+            read_http_response_body_until(&mut client, "api.ip.sb", TokioInstant::now() + Duration::from_secs(2)),
+        )
+        .await
+        .expect("Content-Length response must return without waiting for EOF")
+        .unwrap();
+        assert_eq!(body, payload);
+        drop(server);
+
+        // 2. Keep-alive HTTP/1.1 Transfer-Encoding: chunked without EOF
+        let (mut client2, mut server2) = tokio::io::duplex(4096);
+        let chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n6\r\n{\"ip\":\r\n8\r\n\"1.1.1\"}\r\n0\r\n\r\n";
+        server2.write_all(chunked.as_bytes()).await.unwrap();
+        let body2 = timeout(
+            Duration::from_millis(300),
+            read_http_response_body_until(&mut client2, "ipwho.is", TokioInstant::now() + Duration::from_secs(2)),
+        )
+        .await
+        .expect("Chunked response must return on 0-chunk terminator without waiting for EOF")
+        .unwrap();
+        assert_eq!(body2, r#"{"ip":"1.1.1"}"#);
+        drop(server2);
+
+        // 3. Reject unsupported Content-Encoding and oversized Content-Length
+        let (mut client3, mut server3) = tokio::io::duplex(4096);
+        server3
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 4\r\n\r\nabcd")
+            .await
+            .unwrap();
+        let gzip_err = read_http_response_body_until(
+            &mut client3,
+            "api.ip.sb",
+            TokioInstant::now() + Duration::from_secs(2),
+        )
+        .await
+        .unwrap_err();
+        assert!(gzip_err.to_string().contains("Content-Encoding"));
+
+        let (mut client4, mut server4) = tokio::io::duplex(4096);
+        server4
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 9999999\r\n\r\n")
+            .await
+            .unwrap();
+        let big_err = read_http_response_body_until(
+            &mut client4,
+            "api.ip.sb",
+            TokioInstant::now() + Duration::from_secs(2),
+        )
+        .await
+        .unwrap_err();
+        assert!(big_err.to_string().contains("Content-Length"));
     }
 }

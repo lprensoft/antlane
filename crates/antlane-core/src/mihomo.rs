@@ -6964,6 +6964,7 @@ pub struct MihomoManager {
     last_dns_auto_recheck_at: Mutex<Option<Instant>>,
     cached_proxies_snap: RwLock<Option<Arc<MihomoProxiesSnapshot>>>,
     proxies_cache_epoch: AtomicU64,
+    runtime_config_generation: AtomicU64,
 }
 
 fn hash_profile_yaml_bytes(yaml: &str) -> [u8; 32] {
@@ -7182,6 +7183,7 @@ impl MihomoManager {
             last_dns_auto_recheck_at: Mutex::new(None),
             cached_proxies_snap: RwLock::new(None),
             proxies_cache_epoch: AtomicU64::new(0),
+            runtime_config_generation: AtomicU64::new(0),
         });
         mgr.prepare_home_dir_and_geoip();
         mgr
@@ -8438,6 +8440,7 @@ impl MihomoManager {
         *self.last_applied_mode.write().unwrap() = Some(cfg.mode);
         *self.last_applied_unified_delay.write().unwrap() = Some(cfg.unified_delay);
         self.invalidate_cached_proxies_snapshot();
+        self.runtime_config_generation.fetch_add(1, Ordering::AcqRel);
         *self.last_error.write().unwrap() = None;
         (
             target_ports,
@@ -8880,6 +8883,7 @@ impl MihomoManager {
         *self.last_dns_strategy.write().unwrap() = initial_dns_strategy.clone();
         *self.applied_dns_config.write().unwrap() = Some((cfg.dns.clone(), block_ipv6_on_proxy));
         *self.last_applied_unified_delay.write().unwrap() = Some(cfg.unified_delay);
+        self.runtime_config_generation.fetch_add(1, Ordering::AcqRel);
         *self.last_error.write().unwrap() = None;
         *self.consecutive_failures.lock().unwrap() = 0;
         *self.next_restart_at.lock().unwrap() = None;
@@ -11540,6 +11544,7 @@ impl MihomoManager {
             has_profile,
             active_profile_id,
             active_profile_name,
+            runtime_config_generation: self.runtime_config_generation.load(Ordering::Acquire),
             profiles_count,
             internal_socks_port,
             internal_dns_port: *self.published_dns_port.read().unwrap(),
