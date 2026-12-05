@@ -1153,6 +1153,13 @@ async fn get_exe_icon(path: String) -> Result<Option<String>, String> {
 }
 
 #[tauri::command]
+async fn get_package_icon(package_family: String) -> Result<Option<String>, String> {
+    tokio::task::spawn_blocking(move || exe_icon::get_package_icon_data_url(&package_family))
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
 async fn list_running_processes() -> Result<Vec<RunningProcessInfo>, String> {
     if let Ok(Ok(IpcResponse::RunningProcesses { items })) = tokio::time::timeout(
         std::time::Duration::from_secs(3),
@@ -1532,6 +1539,7 @@ pub fn run() {
             update_geo_asset,
             open_external_url,
             get_exe_icon,
+            get_package_icon,
             list_running_processes,
             start_daemon_elevated,
             get_windows_service_state,

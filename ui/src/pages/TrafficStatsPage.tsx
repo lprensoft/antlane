@@ -391,10 +391,12 @@ export function TrafficStatsPage({
   );
 
   const ruleMetaById = useMemo(() => {
-    const map = new Map<string, { exePath?: string }>();
+    const map = new Map<string, { exePath?: string; packageFamily?: string }>();
     for (const r of status?.config.rules ?? []) {
       if (r.match_mode === "executable_path") {
         map.set(r.id, { exePath: r.pattern });
+      } else if (r.match_mode === "package_family") {
+        map.set(r.id, { packageFamily: r.pattern });
       } else {
         map.set(r.id, {});
       }
@@ -996,7 +998,10 @@ export function TrafficStatsPage({
                             <LayersIcon width={12} height={12} />
                           </span>
                         ) : (
-                          <CompactProcessIcon exePath={iconExePath} />
+                          <CompactProcessIcon
+                            exePath={iconExePath}
+                            packageFamily={meta?.packageFamily}
+                          />
                         )}
                         <span className="traffic-row-label" title={resolveRuleLabel(rule)}>
                           {resolveRuleLabel(rule)}

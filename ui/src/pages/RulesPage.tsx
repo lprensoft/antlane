@@ -1086,6 +1086,7 @@ export function RulesPage({
                     matchMode="executable_path"
                     pattern={proc.exe_path}
                     iconTone="info"
+                    fallbackPackageFamily={proc.package_family_name}
                   />
                   <div className="process-picker-main">
                     <div className="process-picker-head">

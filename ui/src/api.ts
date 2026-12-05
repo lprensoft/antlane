@@ -126,6 +126,8 @@ export const api = {
     invoke<GeoAssetInfo[]>("update_geo_asset", { name, useProxy }),
   openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
   getExeIcon: (path: string) => invoke<string | null>("get_exe_icon", { path }),
+  getPackageIcon: (packageFamily: string) =>
+    invoke<string | null>("get_package_icon", { packageFamily }),
   listRunningProcesses: () =>
     invoke<RunningProcessInfo[]>("list_running_processes"),
   startDaemonElevated: () => invoke<void>("start_daemon_elevated"),

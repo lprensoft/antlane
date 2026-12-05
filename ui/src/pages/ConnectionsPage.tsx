@@ -247,11 +247,30 @@ export function ConnectionsPage({
   const [decisionFilter, setDecisionFilter] = useState<DecisionFilter>("all");
   const [selectedLogRow, setSelectedLogRow] = useState<CompactConnectionRow | null>(null);
 
-  const ruleExePathByName = useMemo(() => {
-    const map = new Map<string, string>();
+  const ruleIconByName = useMemo(() => {
+    const map = new Map<
+      string,
+      { exePath?: string; packageFamily?: string } | null
+    >();
     for (const r of status?.config.rules ?? []) {
-      if (r.match_mode === "executable_path" && !map.has(r.name)) {
-        map.set(r.name, r.pattern);
+      const icon =
+        r.match_mode === "executable_path"
+          ? { exePath: r.pattern }
+          : r.match_mode === "package_family"
+            ? { packageFamily: r.pattern }
+            : null;
+      if (!map.has(r.name)) {
+        map.set(r.name, icon);
+        continue;
+      }
+      const prev = map.get(r.name);
+      if (
+        !prev ||
+        !icon ||
+        prev.exePath !== icon.exePath ||
+        prev.packageFamily !== icon.packageFamily
+      ) {
+        map.set(r.name, null);
       }
     }
     return map;
@@ -445,10 +464,13 @@ export function ConnectionsPage({
                   ev.root_process_name.toLowerCase() !==
                     ev.process_name.toLowerCase(),
               );
+              const ruleIcon = ev.rule_name
+                ? (ruleIconByName.get(ev.rule_name) ?? undefined)
+                : undefined;
               const iconExePath =
-                (hasDistinctRoot && ev.rule_name
-                  ? ruleExePathByName.get(ev.rule_name)
-                  : undefined) ?? ev.process_path;
+                (hasDistinctRoot ? ruleIcon?.exePath : undefined) ??
+                ev.process_path;
+              const iconPackageFamily = ruleIcon?.packageFamily;
               const isDnsProxy = ev.decision.trim().toLowerCase() === "dns_proxy";
               const targetDisplay = ev.domain_sni
                 ? `${ev.domain_sni}:${ev.dst_port}`
@@ -495,7 +517,10 @@ export function ConnectionsPage({
                     {protoUpper}
                   </span>
                   <span className="conn-log-app" title={processTitle}>
-                    <CompactProcessIcon exePath={iconExePath} />
+                    <CompactProcessIcon
+                      exePath={iconExePath}
+                      packageFamily={iconPackageFamily}
+                    />
                     {hasDistinctRoot ? (
                       <>
                         <span className="conn-app-primary">
@@ -571,6 +596,12 @@ export function ConnectionsPage({
               matchMode="executable_path"
               pattern={detail.ev.process_path}
               iconTone="info"
+              fallbackPackageFamily={
+                detail.ev.rule_name
+                  ? (ruleIconByName.get(detail.ev.rule_name)?.packageFamily ??
+                    undefined)
+                  : undefined
+              }
             />
           ) : undefined
         }
