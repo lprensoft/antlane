@@ -1288,11 +1288,7 @@ export default function App() {
                   <div className="dash-kv-row">
                     <span className="dash-kv-key">{t("readOnly.wfpLabel")}</span>
                     <Badge tone={minimalStatus.wfp_active ? "accent" : "neutral"} mono>
-                      {minimalStatus.wfp_active
-                        ? t("readOnly.stateActive", {
-                            count: minimalStatus.persistent_kill_switch_rules,
-                          })
-                        : t("readOnly.stateInactive")}
+                      {minimalStatus.persistent_kill_switch_rules}
                     </Badge>
                   </div>
                   <div className="dash-kv-row">
