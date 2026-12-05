@@ -1,6 +1,17 @@
+@font-face {
+  font-family: "Twemoji Country Flags";
+  src: url("country-flag-emoji-polyfill/dist/TwemojiCountryFlags.woff2") format("woff2");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+1F1E6-1F1FF, U+1F3F4, U+E0061-E007F;
+}
+
 :root,
 [data-theme="dark"] {
   color-scheme: dark;
+  --font-sans: "Twemoji Country Flags", "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+  --font-mono: "Twemoji Country Flags", "Cascadia Mono", Consolas, monospace;
   --shell-bg: #1b1e1c;
   --pane-bg: #151816;
   --card-bg: #1b1f1c;
@@ -96,12 +107,19 @@ body,
 body {
   background: var(--shell-bg);
   color: var(--text);
-  font-family: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+  font-family: var(--font-sans);
   font-size: 13px;
   line-height: 1.45;
   -webkit-font-smoothing: antialiased;
   -webkit-user-select: none;
   user-select: none;
+}
+
+button,
+input,
+select,
+textarea {
+  font-family: inherit;
 }
 
 /* Re-enable selection only on inputs and copyable diagnostic/data regions.
@@ -1466,7 +1484,7 @@ textarea,
 }
 
 .mono {
-  font-family: "Cascadia Mono", Consolas, monospace;
+  font-family: var(--font-mono);
   font-size: 11.5px;
 }
 
@@ -1488,7 +1506,7 @@ textarea,
 
 .conn-note {
   margin-top: 2px;
-  font-family: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+  font-family: var(--font-sans);
   font-size: 11.5px;
   line-height: 1.35;
   overflow-wrap: anywhere;
@@ -2849,7 +2867,7 @@ tbody tr:hover td {
 }
 
 .update-md-code {
-  font-family: "Cascadia Mono", Consolas, monospace;
+  font-family: var(--font-mono);
   font-size: 11.5px;
   padding: 1px 5px;
   border-radius: 5px;
@@ -2865,7 +2883,7 @@ tbody tr:hover td {
   border-radius: 8px;
   border: 1px solid var(--border);
   background: var(--card-bg);
-  font-family: "Cascadia Mono", Consolas, monospace;
+  font-family: var(--font-mono);
   font-size: 11.5px;
   line-height: 1.45;
   color: var(--text);
