@@ -273,31 +273,40 @@ pub fn validate_release_tag(
     validate_release_tag_inner(tag, current_ver, false)
 }
 
-async fn resolve_proxy_spec(
-    proxy: &ProxyServerConfig,
-) -> Result<(String, Option<(String, String)>), String> {
-    if proxy.password.as_deref() == Some(PASSWORD_MASK) {
-        let resp = tokio::time::timeout(
-            Duration::from_secs(3),
-            ipc_client::request(IpcRequest::OpenGitHubProxyBridge { proxy_id: proxy.id }),
-        )
-        .await
-        .map_err(|_| format!("Timed out opening proxy bridge for {}", proxy.name))?
-        .map_err(|e| format!("Failed opening proxy bridge for {}: {e}", proxy.name))?;
+fn should_use_github_proxy_bridge(proxy: &ProxyServerConfig) -> bool {
+    proxy.password.as_deref() == Some(PASSWORD_MASK) || proxy.tls
+}
 
-        return match resp {
-            IpcResponse::GitHubProxyBridge { port, token } => Ok((
-                format!("http://127.0.0.1:{port}"),
-                Some(("antlane".to_string(), token)),
-            )),
-            IpcResponse::Error { message } => Err(message),
-            _ => Err("Unexpected IPC response when opening proxy bridge".to_string()),
-        };
-    }
-
+fn direct_reqwest_proxy_url(proxy: &ProxyServerConfig) -> Result<String, String> {
     let scheme = match proxy.protocol {
-        ProxyProtocol::Socks5 => "socks5h",
-        ProxyProtocol::Http => "http",
+        ProxyProtocol::Socks5 => {
+            if proxy.tls {
+                return Err(format!(
+                    "TLS SOCKS5 代理 {} 需要通过本地服务桥接进行更新",
+                    proxy.name
+                ));
+            }
+            "socks5h"
+        }
+        ProxyProtocol::Http => {
+            if proxy.tls {
+                let has_custom_sni = proxy
+                    .tls_server_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_some();
+                if has_custom_sni {
+                    return Err(format!(
+                        "带自定义 SNI 的 TLS HTTP 代理 {} 需要通过本地服务桥接进行更新",
+                        proxy.name
+                    ));
+                }
+                "https"
+            } else {
+                "http"
+            }
+        }
     };
     let host = proxy.host.trim();
     let formatted_host = if host.contains(':') && !host.starts_with('[') {
@@ -305,7 +314,50 @@ async fn resolve_proxy_spec(
     } else {
         host.to_string()
     };
-    let proxy_url = format!("{scheme}://{formatted_host}:{}", proxy.port);
+    Ok(format!("{scheme}://{formatted_host}:{}", proxy.port))
+}
+
+async fn resolve_proxy_spec(
+    proxy: &ProxyServerConfig,
+) -> Result<(String, Option<(String, String)>), String> {
+    if should_use_github_proxy_bridge(proxy) {
+        let resp = tokio::time::timeout(
+            Duration::from_secs(3),
+            ipc_client::request(IpcRequest::OpenGitHubProxyBridge { proxy_id: proxy.id }),
+        )
+        .await;
+
+        match resp {
+            Ok(Ok(IpcResponse::GitHubProxyBridge { port, token })) => {
+                return Ok((
+                    format!("http://127.0.0.1:{port}"),
+                    Some(("antlane".to_string(), token)),
+                ));
+            }
+            Ok(Ok(IpcResponse::Error { message })) => {
+                if proxy.password.as_deref() == Some(PASSWORD_MASK) {
+                    return Err(message);
+                }
+            }
+            Ok(Err(e)) => {
+                if proxy.password.as_deref() == Some(PASSWORD_MASK) {
+                    return Err(format!("Failed opening proxy bridge for {}: {e}", proxy.name));
+                }
+            }
+            Err(_) => {
+                if proxy.password.as_deref() == Some(PASSWORD_MASK) {
+                    return Err(format!("Timed out opening proxy bridge for {}", proxy.name));
+                }
+            }
+            Ok(Ok(_)) => {
+                if proxy.password.as_deref() == Some(PASSWORD_MASK) {
+                    return Err("Unexpected IPC response when opening proxy bridge".to_string());
+                }
+            }
+        }
+    }
+
+    let proxy_url = direct_reqwest_proxy_url(proxy)?;
     let auth = proxy
         .username
         .as_deref()
@@ -318,6 +370,7 @@ async fn resolve_proxy_spec(
 async fn build_http_client(proxy: Option<&ProxyServerConfig>) -> Result<reqwest::Client, String> {
     let mut builder = reqwest::Client::builder()
         .user_agent(format!("Antlane/{}", env!("CARGO_PKG_VERSION")))
+        .min_tls_version(reqwest::tls::Version::TLS_1_2)
         .connect_timeout(Duration::from_secs(10))
         .read_timeout(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
@@ -361,6 +414,8 @@ fn order_proxy_candidates_from_status(data: &EngineStatus) -> Vec<ProxyServerCon
                 password: Some(PASSWORD_MASK.to_string()),
                 udp_enabled: true,
                 probe_target: None,
+                tls: false,
+                tls_server_name: None,
             });
         }
     }
@@ -1907,6 +1962,8 @@ mod tests {
             password: None,
             udp_enabled: true,
             probe_target: None,
+            tls: false,
+            tls_server_name: None,
         };
         let mut status = EngineStatus {
             service_running: true,
@@ -2045,5 +2102,53 @@ mod tests {
             result: sample,
         });
         assert!(try_get_cached_check(&state, false, Duration::from_secs(60)).is_none());
+    }
+
+    #[test]
+    fn tls_proxies_route_through_github_bridge_and_direct_fallback_respects_protocol() {
+        let base = ProxyServerConfig {
+            id: uuid::Uuid::new_v4(),
+            name: "Edge".into(),
+            protocol: ProxyProtocol::Http,
+            host: "proxy.example.com".into(),
+            port: 8443,
+            username: Some("alice".into()),
+            password: Some("secret".into()),
+            udp_enabled: false,
+            probe_target: None,
+            tls: false,
+            tls_server_name: None,
+        };
+        assert!(!should_use_github_proxy_bridge(&base));
+        assert_eq!(
+            direct_reqwest_proxy_url(&base).unwrap(),
+            "http://proxy.example.com:8443"
+        );
+
+        let tls_http = ProxyServerConfig {
+            tls: true,
+            ..base.clone()
+        };
+        assert!(should_use_github_proxy_bridge(&tls_http));
+        assert_eq!(
+            direct_reqwest_proxy_url(&tls_http).unwrap(),
+            "https://proxy.example.com:8443"
+        );
+
+        let tls_http_custom_sni = ProxyServerConfig {
+            tls: true,
+            tls_server_name: Some("sni.example.com".into()),
+            ..base.clone()
+        };
+        assert!(should_use_github_proxy_bridge(&tls_http_custom_sni));
+        assert!(direct_reqwest_proxy_url(&tls_http_custom_sni).is_err());
+
+        let tls_socks = ProxyServerConfig {
+            protocol: ProxyProtocol::Socks5,
+            tls: true,
+            ..base
+        };
+        assert!(should_use_github_proxy_bridge(&tls_socks));
+        assert!(direct_reqwest_proxy_url(&tls_socks).is_err());
     }
 }

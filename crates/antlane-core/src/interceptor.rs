@@ -613,7 +613,26 @@ impl SharedInterceptorState {
         hasher.update(host_norm.as_bytes());
 
         hasher.update(proxy.port.to_le_bytes());
-        hasher.update([u8::from(proxy.udp_enabled)]);
+        hasher.update([u8::from(proxy.udp_enabled), u8::from(proxy.tls)]);
+
+        let norm_sni = if proxy.tls && proxy.protocol == ProxyProtocol::Http {
+            proxy
+                .tls_server_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_ascii_lowercase)
+        } else {
+            None
+        };
+        match norm_sni.as_deref() {
+            Some(sni) => {
+                hasher.update([1u8]);
+                hasher.update((sni.len() as u64).to_le_bytes());
+                hasher.update(sni.as_bytes());
+            }
+            None => hasher.update([0u8]),
+        }
 
         match proxy.username.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
             Some(user) => {
@@ -4276,6 +4295,8 @@ mod tests {
                 password: None,
                 udp_enabled: false,
                 probe_target: None,
+                tls: false,
+                tls_server_name: None,
             },
             ProxyServerConfig {
                 id: socks_tcp_only_id,
@@ -4287,6 +4308,8 @@ mod tests {
                 password: None,
                 udp_enabled: false,
                 probe_target: None,
+                tls: false,
+                tls_server_name: None,
             },
             ProxyServerConfig {
                 id: socks_udp_id,
@@ -4298,6 +4321,8 @@ mod tests {
                 password: None,
                 udp_enabled: true,
                 probe_target: None,
+                tls: false,
+                tls_server_name: None,
             },
         ];
 
@@ -4423,6 +4448,8 @@ mod tests {
             password: Some("secret".into()),
             udp_enabled: true,
             probe_target: None,
+            tls: false,
+            tls_server_name: None,
         };
         let rule = AppRule {
             id: rule_id,
@@ -4553,6 +4580,8 @@ mod tests {
             password: Some("secret".into()),
             udp_enabled: true,
             probe_target: None,
+            tls: false,
+            tls_server_name: None,
         };
         let custom_proxy = ProxyServerConfig {
             id: custom_id,
@@ -4564,6 +4593,8 @@ mod tests {
             password: Some("pw1".into()),
             udp_enabled: true,
             probe_target: None,
+            tls: false,
+            tls_server_name: None,
         };
         let rule = AppRule {
             id: rule_id,
@@ -4668,13 +4699,14 @@ mod tests {
         }
         assert!(is_tcp_flow_still_authorized(&state, &flow));
 
-        // Changing host/port/password/udp_enabled revokes the flow
+        // Changing host/port/password/udp_enabled/tls revokes the flow
         for mutate in [
             Box::new(|p: &mut ProxyServerConfig| p.host = "198.51.100.11".into())
                 as Box<dyn FnOnce(&mut ProxyServerConfig)>,
             Box::new(|p: &mut ProxyServerConfig| p.port = 1081),
             Box::new(|p: &mut ProxyServerConfig| p.password = Some("pw2".into())),
             Box::new(|p: &mut ProxyServerConfig| p.udp_enabled = false),
+            Box::new(|p: &mut ProxyServerConfig| p.tls = true),
         ] {
             let prev = state.config.read().unwrap().proxies[0].clone();
             {
@@ -4685,6 +4717,31 @@ mod tests {
             state.config.write().unwrap().proxies[0] = prev;
             assert!(is_tcp_flow_still_authorized(&state, &flow));
         }
+
+        // Changing HTTP+TLS SNI revokes the flow, while cosmetic case/whitespace does not
+        {
+            let mut cfg_guard = state.config.write().unwrap();
+            cfg_guard.proxies[0].protocol = ProxyProtocol::Http;
+            cfg_guard.proxies[0].tls = true;
+            cfg_guard.proxies[0].tls_server_name = Some("sni-a.example.com".into());
+        }
+        let mut tls_flow = flow.clone();
+        tls_flow.upstream_fingerprint = {
+            let cfg_guard = state.config.read().unwrap();
+            SharedInterceptorState::custom_proxy_fingerprint_for_target(
+                Some(&custom_target),
+                &cfg_guard,
+            )
+        };
+        assert!(is_tcp_flow_still_authorized(&state, &tls_flow));
+
+        state.config.write().unwrap().proxies[0].tls_server_name =
+            Some("  SNI-A.Example.Com  ".into());
+        assert!(is_tcp_flow_still_authorized(&state, &tls_flow));
+
+        state.config.write().unwrap().proxies[0].tls_server_name =
+            Some("sni-b.example.com".into());
+        assert!(!is_tcp_flow_still_authorized(&state, &tls_flow));
 
         // Removing the mihomo_target_ports / mihomo_ks_target_ports entry revokes the flow
         state.mihomo_target_ports.write().unwrap().clear();
@@ -4709,6 +4766,8 @@ mod tests {
             password: Some("secret".into()),
             udp_enabled: true,
             probe_target: None,
+            tls: false,
+            tls_server_name: None,
         };
         let mut cfg = AppConfig::default();
         cfg.system_updater.enabled = true;
@@ -4892,6 +4951,8 @@ mod tests {
                     password: None,
                     udp_enabled: true,
                     probe_target: None,
+                    tls: false,
+                    tls_server_name: None,
                 },
                 ProxyServerConfig {
                     id: p2_id,
@@ -4903,6 +4964,8 @@ mod tests {
                     password: Some("old-pass".into()),
                     udp_enabled: true,
                     probe_target: None,
+                    tls: false,
+                    tls_server_name: None,
                 },
             ],
             ..AppConfig::default()
@@ -5251,6 +5314,8 @@ mod tests {
             password: Some("secret".into()),
             udp_enabled: true,
             probe_target: None,
+            tls: false,
+            tls_server_name: None,
         };
         cfg.proxies.push(builtin.clone());
 
@@ -5411,6 +5476,8 @@ mod tests {
             password: Some("secret".into()),
             udp_enabled: true,
             probe_target: None,
+            tls: false,
+            tls_server_name: None,
         };
         let (policy_tx, _) = tokio::sync::watch::channel(0u64);
         let state = SharedInterceptorState {

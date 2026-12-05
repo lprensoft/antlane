@@ -774,6 +774,8 @@ fn scan_unknown_fields(payload: &Value) -> Vec<String> {
                         "password",
                         "udp_enabled",
                         "probe_target",
+                        "tls",
+                        "tls_server_name",
                     ],
                     &mut out,
                 );
@@ -1697,6 +1699,8 @@ mod tests {
                 password: Some("s3cr3t-pass!".to_string()),
                 udp_enabled: true,
                 probe_target: None,
+                tls: false,
+                tls_server_name: None,
             }],
             rules: vec![AppRule {
                 id: Uuid::new_v4(),
@@ -2509,6 +2513,8 @@ mod tests {
             password: None,
             udp_enabled: true,
             probe_target: None,
+            tls: false,
+            tls_server_name: None,
         };
         app2.proxies.push(second_proxy.clone());
         app2.default_proxy_id = Some(second_proxy.id);
@@ -2545,5 +2551,39 @@ mod tests {
             prepared3.app_config.system_updater.fallback_proxy_id,
             Some(second_proxy.id)
         );
+    }
+
+    #[test]
+    fn backup_round_trips_tls_proxy_fields_without_unknown_fields() {
+        let (mut app, mihomo, profiles, ui) = sample_configs();
+        app.proxies[0].protocol = ProxyProtocol::Http;
+        app.proxies[0].udp_enabled = false;
+        app.proxies[0].tls = true;
+        app.proxies[0].tls_server_name = Some("Edge.Example.Com".into());
+        app.proxies.push(ProxyServerConfig {
+            id: Uuid::new_v4(),
+            name: "TLS-SOCKS5".into(),
+            protocol: ProxyProtocol::Socks5,
+            host: "socks.example.com".into(),
+            port: 1080,
+            username: None,
+            password: None,
+            udp_enabled: true,
+            probe_target: None,
+            tls: true,
+            tls_server_name: None,
+        });
+
+        let exported =
+            build_backup_json(&app, &mihomo, Some(profiles), Some(ui), false, None).unwrap();
+        let prepared = prepare_backup_import(&exported, None, 19081, &[], None).unwrap();
+        assert!(prepared.preview.unknown_fields.is_empty());
+        assert!(prepared.app_config.proxies[0].tls);
+        assert_eq!(
+            prepared.app_config.proxies[0].tls_server_name.as_deref(),
+            Some("edge.example.com")
+        );
+        assert!(prepared.app_config.proxies[1].tls);
+        assert_eq!(prepared.app_config.proxies[1].tls_server_name, None);
     }
 }

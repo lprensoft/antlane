@@ -181,6 +181,8 @@ export interface ProxyServerConfig {
   password?: string | null;
   udp_enabled: boolean;
   probe_target?: string | null;
+  tls?: boolean;
+  tls_server_name?: string | null;
 }
 
 export type MatchMode =

@@ -892,6 +892,26 @@ fn build_custom_proxy_mapping(proxy: &ProxyServerConfig) -> Mapping {
     if proxy.protocol == ProxyProtocol::Socks5 {
         m.insert(Value::String("udp".into()), Value::Bool(proxy.udp_enabled));
     }
+    if proxy.tls {
+        m.insert(Value::String("tls".into()), Value::Bool(true));
+        m.insert(
+            Value::String("skip-cert-verify".into()),
+            Value::Bool(false),
+        );
+        if proxy.protocol == ProxyProtocol::Http {
+            if let Some(sni) = proxy
+                .tls_server_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                m.insert(
+                    Value::String("sni".into()),
+                    Value::String(sni.to_ascii_lowercase()),
+                );
+            }
+        }
+    }
     if let Some(user) = proxy.username.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         m.insert(
             Value::String("username".into()),
@@ -6515,10 +6535,32 @@ fn hash_custom_proxy_params(hasher: &mut Sha256, proxy: &ProxyServerConfig) {
         ProxyProtocol::Http => 1u8,
     };
     let norm_host = proxy.host.trim().to_ascii_lowercase();
-    hasher.update([proto_tag, u8::from(proxy.udp_enabled)]);
+    hasher.update([
+        proto_tag,
+        u8::from(proxy.udp_enabled),
+        u8::from(proxy.tls),
+    ]);
     hasher.update((norm_host.len() as u64).to_le_bytes());
     hasher.update(norm_host.as_bytes());
     hasher.update(proxy.port.to_le_bytes());
+    let norm_sni = if proxy.tls && proxy.protocol == ProxyProtocol::Http {
+        proxy
+            .tls_server_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase)
+    } else {
+        None
+    };
+    match norm_sni.as_deref() {
+        Some(sni) => {
+            hasher.update([1u8]);
+            hasher.update((sni.len() as u64).to_le_bytes());
+            hasher.update(sni.as_bytes());
+        }
+        None => hasher.update([0u8]),
+    }
     match proxy.username.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
         Some(u) => {
             hasher.update([1u8]);
@@ -8757,6 +8799,8 @@ impl MihomoManager {
             password: Some(internal_socks_pass.clone()),
             udp_enabled: true,
             probe_target: None,
+            tls: false,
+            tls_server_name: None,
         };
         *self.published_proxy.write().unwrap() = Some(internal_proxy);
         *self.published_dns_port.write().unwrap() = internal_dns_port;
@@ -12007,6 +12051,8 @@ rules:
             password: None,
             udp_enabled: true,
             probe_target: None,
+            tls: false,
+            tls_server_name: None,
         }];
         let built_custom_updater = build_runtime_yaml_with_selections_and_updater(
             None,
@@ -12467,6 +12513,8 @@ rules:
             password: Some(pass.into()),
             udp_enabled: true,
             probe_target: None,
+            tls: false,
+            tls_server_name: None,
         };
         let default_proxy = ProxyServerConfig {
             port: default_socks_port,
@@ -13844,6 +13892,8 @@ rules:
             password: None,
             udp_enabled: true,
             probe_target: None,
+            tls: false,
+            tls_server_name: None,
         };
         let mut pinned_cfg = MihomoConfig::default();
         pinned_cfg.dns.scope = DnsProxyScope::SystemTransparent;
@@ -14569,6 +14619,8 @@ rules:
             password: None,
             udp_enabled: true,
             probe_target: None,
+            tls: false,
+            tls_server_name: None,
         };
 
         let cases = [
@@ -15307,6 +15359,8 @@ rules:
                 password: Some("s3cr3t".into()),
                 udp_enabled: true,
                 probe_target: None,
+                tls: false,
+                tls_server_name: None,
             },
             ProxyServerConfig {
                 id: http_id,
@@ -15318,6 +15372,8 @@ rules:
                 password: None,
                 udp_enabled: false,
                 probe_target: Some("cp.cloudflare.com:443".into()),
+                tls: false,
+                tls_server_name: None,
             },
         ];
 
@@ -15382,6 +15438,8 @@ rules:
             password: Some("orphan-secret".into()),
             udp_enabled: true,
             probe_target: None,
+            tls: false,
+            tls_server_name: None,
         };
         let mapped_orphan = build_custom_proxy_mapping(&orphan_pass_proxy);
         assert!(!mapped_orphan.contains_key(Value::String("username".into())));
@@ -15431,6 +15489,8 @@ rules:
             password: None,
             udp_enabled: true,
             probe_target: None,
+            tls: false,
+            tls_server_name: None,
         };
         let extra_proxy = ProxyServerConfig {
             id: Uuid::new_v4(),
@@ -15442,6 +15502,8 @@ rules:
             password: None,
             udp_enabled: true,
             probe_target: None,
+            tls: false,
+            tls_server_name: None,
         };
 
         // Case 1: Existing loopback custom proxy blocks enabling mixed_port on the same port
@@ -15522,6 +15584,8 @@ rules:
             password: None,
             udp_enabled: true,
             probe_target: None,
+            tls: false,
+            tls_server_name: None,
         };
 
         // Reject saving a custom rule referencing a nonexistent antlane-custom-* server
@@ -17553,6 +17617,8 @@ proxies:
                 password: None,
                 udp_enabled: true,
                 probe_target: None,
+                tls: false,
+                tls_server_name: None,
             },
             ProxyServerConfig {
                 id: p2_id,
@@ -17564,6 +17630,8 @@ proxies:
                 password: None,
                 udp_enabled: true,
                 probe_target: None,
+                tls: false,
+                tls_server_name: None,
             },
         ];
         let updater_cfg = SystemUpdaterProxyConfig {
@@ -17752,6 +17820,8 @@ proxies:
                 password: Some("p".into()),
                 udp_enabled: true,
                 probe_target: None,
+                tls: false,
+                tls_server_name: None,
             },
             ProxyServerConfig {
                 id: p_other_id,
@@ -17763,6 +17833,8 @@ proxies:
                 password: None,
                 udp_enabled: true,
                 probe_target: None,
+                tls: false,
+                tls_server_name: None,
             },
         ];
         let mut proxies_renamed_and_other_changed = proxies_v1.clone();
@@ -24997,6 +25069,8 @@ rules:
             password: None,
             udp_enabled: true,
             probe_target: None,
+            tls: false,
+            tls_server_name: None,
         };
 
         let reloaded = Arc::new(AtomicU32::new(0));
@@ -25483,6 +25557,8 @@ rules:
             password: None,
             udp_enabled: true,
             probe_target: None,
+            tls: false,
+            tls_server_name: None,
         };
         let mut edited_proxy = initial_proxy.clone();
         edited_proxy.protocol = ProxyProtocol::Http;
@@ -27990,6 +28066,254 @@ rules:
         assert!(mgr.update_cached_proxies_snapshot_if_epoch(cur_epoch, snap));
         assert!(mgr.has_cached_proxies_snapshot());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn custom_tls_proxies_emit_yaml_update_fingerprint_and_pass_mihomo_schema_check() {
+        let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_port = http_listener.local_addr().unwrap().port();
+        let socks_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socks_port = socks_listener.local_addr().unwrap().port();
+
+        let socks_tls = ProxyServerConfig {
+            id: Uuid::new_v4(),
+            name: "TLS-SOCKS5".into(),
+            protocol: ProxyProtocol::Socks5,
+            host: "127.0.0.1".into(),
+            port: socks_port,
+            username: Some("alice".into()),
+            password: Some("secret".into()),
+            udp_enabled: true,
+            probe_target: None,
+            tls: true,
+            tls_server_name: None,
+        };
+        let http_tls = ProxyServerConfig {
+            id: Uuid::new_v4(),
+            name: "TLS-HTTP".into(),
+            protocol: ProxyProtocol::Http,
+            host: "127.0.0.1".into(),
+            port: http_port,
+            username: Some("bob".into()),
+            password: Some("secret2".into()),
+            udp_enabled: false,
+            probe_target: None,
+            tls: true,
+            tls_server_name: Some("  Http-Proxy.Example.Com  ".into()),
+        };
+
+        let mapped_socks = build_custom_proxy_mapping(&socks_tls);
+        assert_eq!(
+            mapped_socks.get(Value::String("tls".into())).and_then(Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            mapped_socks
+                .get(Value::String("skip-cert-verify".into()))
+                .and_then(Value::as_bool),
+            Some(false)
+        );
+        assert!(!mapped_socks.contains_key(Value::String("sni".into())));
+
+        let mapped_http = build_custom_proxy_mapping(&http_tls);
+        assert_eq!(
+            mapped_http.get(Value::String("tls".into())).and_then(Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            mapped_http
+                .get(Value::String("skip-cert-verify".into()))
+                .and_then(Value::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            mapped_http.get(Value::String("sni".into())).and_then(Value::as_str),
+            Some("http-proxy.example.com")
+        );
+
+        let mut plain_socks = socks_tls.clone();
+        plain_socks.tls = false;
+        let mapped_plain = build_custom_proxy_mapping(&plain_socks);
+        assert!(!mapped_plain.contains_key(Value::String("tls".into())));
+        assert!(!mapped_plain.contains_key(Value::String("sni".into())));
+        assert!(!mapped_plain.contains_key(Value::String("skip-cert-verify".into())));
+
+        let fp_socks_tls = compute_profile_fingerprint(None, None, &[socks_tls.clone()]);
+        let fp_socks_plain = compute_profile_fingerprint(None, None, &[plain_socks]);
+        assert_ne!(fp_socks_tls, fp_socks_plain);
+
+        let fp_http_tls = compute_profile_fingerprint(None, None, &[http_tls.clone()]);
+        let mut changed_http_sni = http_tls.clone();
+        changed_http_sni.tls_server_name = Some("other.example.com".into());
+        let fp_other_http_sni = compute_profile_fingerprint(None, None, &[changed_http_sni]);
+        assert_ne!(fp_http_tls, fp_other_http_sni);
+
+        // Verify with bundled mihomo.exe (-t and live TLS ClientHello wire behavior) when available
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let bin = repo_root
+            .join("runtime")
+            .join("mihomo")
+            .join("x64")
+            .join("mihomo.exe");
+        if !bin.is_file() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_mihomo_tls_schema_{}_{}",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let socks_name = custom_proxy_mihomo_name(socks_tls.id);
+        let http_name = custom_proxy_mihomo_name(http_tls.id);
+        let custom_proxies = vec![socks_tls, http_tls];
+        let bindings = vec![
+            RuleTargetBinding {
+                rule_id: Uuid::new_v4(),
+                target: socks_name.clone(),
+            },
+            RuleTargetBinding {
+                rule_id: Uuid::new_v4(),
+                target: http_name.clone(),
+            },
+        ];
+        let pick_free_port = || {
+            std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port()
+        };
+        let ctrl_port = pick_free_port();
+        let socks_in_port = pick_free_port();
+        let built = build_runtime_yaml_with_custom_proxies(
+            None,
+            &MihomoConfig::default(),
+            true,
+            socks_in_port,
+            "tls-test-pass",
+            ctrl_port,
+            "tls-test-sec",
+            None,
+            &bindings,
+            &custom_proxies,
+        )
+        .unwrap();
+        let cfg_path = dir.join("runtime.custom_tls.yaml");
+        validate_yaml_with_binary(&bin, &dir, &cfg_path, &built.yaml)
+            .await
+            .expect("mihomo -t should accept custom HTTP+TLS and SOCKS5+TLS proxy entries with sni");
+
+        // Live wire-check against real mihomo.exe: confirm HTTP+TLS sends SNI and SOCKS5+TLS initiates TLS
+        let job = create_kill_on_close_job().unwrap();
+        let mut child = tokio::process::Command::new(&bin)
+            .arg("-d")
+            .arg(&dir)
+            .arg("-f")
+            .arg(&cfg_path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .expect("spawn mihomo for live TLS wire check");
+        assign_child_to_job(&job, &child).unwrap();
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let mut ready = false;
+        for _ in 0..30 {
+            if let Ok(resp) = client
+                .get(format!("http://127.0.0.1:{ctrl_port}/version"))
+                .header("Authorization", "Bearer tls-test-sec")
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    ready = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
+        assert!(ready, "live mihomo controller did not become ready");
+
+        let (http_tx, http_rx) = tokio::sync::oneshot::channel::<Vec<u8>>();
+        let http_srv = tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            let (mut sock, _) = http_listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 2048];
+            let n = tokio::time::timeout(Duration::from_secs(3), sock.read(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            buf.truncate(n);
+            let _ = http_tx.send(buf);
+        });
+        let http_delay_url = format!(
+            "http://127.0.0.1:{ctrl_port}/proxies/{http_name}/delay?url=http://example.com&timeout=2000"
+        );
+        let http_req = client
+            .get(http_delay_url)
+            .header("Authorization", "Bearer tls-test-sec")
+            .send();
+        let (http_wire_res, _) = tokio::join!(http_rx, http_req);
+        http_srv.await.unwrap();
+        let http_wire = http_wire_res.unwrap();
+        assert!(
+            http_wire.len() > 5 && http_wire[0] == 0x16 && http_wire[1] == 0x03,
+            "mihomo HTTP+TLS must start with TLS ClientHello"
+        );
+        assert!(
+            http_wire
+                .windows(b"http-proxy.example.com".len())
+                .any(|w| w == b"http-proxy.example.com"),
+            "mihomo HTTP+TLS must send configured SNI in TLS ClientHello"
+        );
+
+        let (socks_tx, socks_rx) = tokio::sync::oneshot::channel::<Vec<u8>>();
+        let socks_srv = tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            let (mut sock, _) = socks_listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 2048];
+            let n = tokio::time::timeout(Duration::from_secs(3), sock.read(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            buf.truncate(n);
+            let _ = socks_tx.send(buf);
+        });
+        let socks_delay_url = format!(
+            "http://127.0.0.1:{ctrl_port}/proxies/{socks_name}/delay?url=http://example.com&timeout=2000"
+        );
+        let socks_req = client
+            .get(socks_delay_url)
+            .header("Authorization", "Bearer tls-test-sec")
+            .send();
+        let (socks_wire_res, _) = tokio::join!(socks_rx, socks_req);
+        socks_srv.await.unwrap();
+        let socks_wire = socks_wire_res.unwrap();
+        assert!(
+            socks_wire.len() > 5 && socks_wire[0] == 0x16 && socks_wire[1] == 0x03,
+            "mihomo SOCKS5+TLS must start with TLS ClientHello (not plaintext SOCKS5 greeting)"
+        );
+        assert!(
+            !socks_wire.windows(b"alice".len()).any(|w| w == b"alice"),
+            "mihomo SOCKS5+TLS must not leak plaintext username before TLS handshake"
+        );
+
+        let _ = child.kill().await;
+        let _ = child.wait().await;
         let _ = fs::remove_dir_all(&dir);
     }
 }

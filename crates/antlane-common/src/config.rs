@@ -306,6 +306,10 @@ pub struct ProxyServerConfig {
     pub udp_enabled: bool,
     #[serde(default)]
     pub probe_target: Option<String>,
+    #[serde(default)]
+    pub tls: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_server_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -598,5 +602,40 @@ mod tests {
             .as_deref(),
             Some("claude_pzs8sxrjxfjjc")
         );
+    }
+
+    #[test]
+    fn proxy_server_config_defaults_legacy_tls_fields_and_roundtrips() {
+        let id = Uuid::new_v4();
+        let legacy_json = format!(
+            r#"{{
+                "id": "{id}",
+                "name": "legacy-socks",
+                "protocol": "socks5",
+                "host": "proxy.example.com",
+                "port": 1080
+            }}"#
+        );
+        let parsed: ProxyServerConfig = serde_json::from_str(&legacy_json).unwrap();
+        assert!(!parsed.tls);
+        assert_eq!(parsed.tls_server_name, None);
+        assert!(parsed.udp_enabled);
+
+        let tls_proxy = ProxyServerConfig {
+            id,
+            name: "tls-socks".into(),
+            protocol: ProxyProtocol::Socks5,
+            host: "203.0.113.10".into(),
+            port: 443,
+            username: Some("alice".into()),
+            password: Some("secret".into()),
+            udp_enabled: true,
+            probe_target: None,
+            tls: true,
+            tls_server_name: Some("proxy.example.com".into()),
+        };
+        let encoded = serde_json::to_string(&tls_proxy).unwrap();
+        let roundtrip: ProxyServerConfig = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(roundtrip, tls_proxy);
     }
 }

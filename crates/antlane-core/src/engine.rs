@@ -98,6 +98,39 @@ struct CachedGitHubBridge {
     expires_at: std::time::Instant,
 }
 
+fn normalized_tls_server_name(proxy: &ProxyServerConfig) -> Option<String> {
+    if !proxy.tls || proxy.protocol != ProxyProtocol::Http {
+        return None;
+    }
+    proxy
+        .tls_server_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+}
+
+fn is_valid_tls_sni(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return false;
+    }
+    if host.starts_with('.') || host.ends_with('.') {
+        return false;
+    }
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
 fn proxy_bridge_config_eq(a: &ProxyServerConfig, b: &ProxyServerConfig) -> bool {
     a.protocol == b.protocol
         && a.host == b.host
@@ -105,6 +138,8 @@ fn proxy_bridge_config_eq(a: &ProxyServerConfig, b: &ProxyServerConfig) -> bool 
         && a.username == b.username
         && a.password == b.password
         && a.udp_enabled == b.udp_enabled
+        && a.tls == b.tls
+        && normalized_tls_server_name(a) == normalized_tls_server_name(b)
 }
 
 pub fn extract_mihomo_rule_bindings(rules: &[AppRule]) -> Vec<RuleTargetBinding> {
@@ -2849,6 +2884,8 @@ fn proxy_credential_identity_matches(a: &ProxyServerConfig, b: &ProxyServerConfi
     a.protocol == b.protocol
         && a.host.trim().eq_ignore_ascii_case(b.host.trim())
         && a.port == b.port
+        && a.tls == b.tls
+        && normalized_tls_server_name(a) == normalized_tls_server_name(b)
         && norm_user(&a.username) == norm_user(&b.username)
 }
 
@@ -2863,7 +2900,7 @@ fn resolve_masked_password(
             .ok_or_else(|| anyhow!("未找到原有代理凭据，请重新输入密码"))?;
         if !proxy_credential_identity_matches(incoming, found) {
             return Err(anyhow!(
-                "代理协议、地址、端口或用户名已变更，为防止旧凭据发送到新节点，请重新输入密码"
+                "代理协议、地址、端口、TLS 设置或用户名已变更，为防止旧凭据发送到新节点，请重新输入密码"
             ));
         }
         incoming.password = found.password.clone();
@@ -2906,6 +2943,33 @@ fn validate_custom_proxy_fields(proxy: &ProxyServerConfig) -> Result<()> {
     }
     if proxy.name.chars().any(|c| c.is_control()) {
         return Err(anyhow!("代理服务器名称包含非法控制字符"));
+    }
+    if proxy
+        .tls_server_name
+        .as_deref()
+        .is_some_and(|s| s.chars().any(|c| c.is_control()))
+    {
+        return Err(anyhow!("TLS SNI 域名包含非法控制字符"));
+    }
+    if proxy.tls {
+        if let Some(sni) = proxy
+            .tls_server_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if proxy.protocol == ProxyProtocol::Socks5 {
+                return Err(anyhow!(
+                    "内置内核的 SOCKS5 over TLS 暂不支持自定义 SNI，请直接将证书域名填写在服务器地址中"
+                ));
+            }
+            if !is_valid_tls_sni(sni) {
+                return Err(anyhow!(
+                    "TLS SNI 域名 \"{}\" 格式无效，请填写纯域名（不含协议、路径、端口或 IP）",
+                    sni
+                ));
+            }
+        }
     }
     if proxy
         .username
@@ -2953,6 +3017,7 @@ pub(crate) fn normalize_and_validate_custom_proxy(
     } else {
         None
     };
+    proxy.tls_server_name = normalized_tls_server_name(&proxy);
     Ok(proxy)
 }
 
@@ -3294,6 +3359,8 @@ mod tests {
             password: Some("super-secret-password".into()),
             udp_enabled: true,
             probe_target: None,
+            tls: false,
+            tls_server_name: None,
         };
         let mut cfg = AppConfig::default();
         cfg.proxies.push(stored.clone());
@@ -3327,6 +3394,42 @@ mod tests {
         let mut diff_user = redacted.proxies[0].clone();
         diff_user.username = Some("other".into());
         assert!(resolve_masked_password(&mut diff_user, &cfg.proxies).is_err());
+
+        // TLS downgrade (or enabling TLS / changing HTTP SNI) must also reject mask reuse
+        let mut socks_tls_stored = stored.clone();
+        socks_tls_stored.tls = true;
+        let socks_tls_redacted = redact_config_passwords(AppConfig {
+            proxies: vec![socks_tls_stored.clone()],
+            ..AppConfig::default()
+        });
+        let mut socks_downgraded = socks_tls_redacted.proxies[0].clone();
+        socks_downgraded.tls = false;
+        assert!(resolve_masked_password(&mut socks_downgraded, &[socks_tls_stored]).is_err());
+
+        let mut tls_stored = stored;
+        tls_stored.protocol = ProxyProtocol::Http;
+        tls_stored.tls = true;
+        tls_stored.tls_server_name = Some("Edge.Example.Com".into());
+        let tls_redacted = redact_config_passwords(AppConfig {
+            proxies: vec![tls_stored.clone()],
+            ..AppConfig::default()
+        });
+        let mut same_tls_case = tls_redacted.proxies[0].clone();
+        same_tls_case.tls_server_name = Some("  edge.example.com  ".into());
+        resolve_masked_password(&mut same_tls_case, &[tls_stored.clone()]).unwrap();
+        assert_eq!(
+            same_tls_case.password.as_deref(),
+            Some("super-secret-password")
+        );
+
+        let mut downgraded_tls = tls_redacted.proxies[0].clone();
+        downgraded_tls.tls = false;
+        downgraded_tls.tls_server_name = None;
+        assert!(resolve_masked_password(&mut downgraded_tls, &[tls_stored.clone()]).is_err());
+
+        let mut changed_sni = tls_redacted.proxies[0].clone();
+        changed_sni.tls_server_name = Some("other.example.com".into());
+        assert!(resolve_masked_password(&mut changed_sni, &[tls_stored]).is_err());
 
         // Unknown proxy ID with mask must also reject
         let mut unknown_id = redacted.proxies[0].clone();
@@ -3386,6 +3489,8 @@ mod tests {
             password: None,
             udp_enabled: false,
             probe_target: None,
+            tls: false,
+            tls_server_name: None,
         };
         let mut cfg = AppConfig::default();
         cfg.proxies.push(stored_proxy.clone());
@@ -3568,6 +3673,8 @@ mod tests {
             password: Some("dpapi:ZmFrZWNpcGhlcg==".into()),
             udp_enabled: true,
             probe_target: None,
+            tls: false,
+            tls_server_name: None,
         });
         cfg.rules.push(AppRule {
             id: Uuid::new_v4(),
@@ -4042,6 +4149,8 @@ mod tests {
             password: Some("pass".into()),
             udp_enabled: true,
             probe_target: None,
+            tls: false,
+            tls_server_name: None,
         };
         assert!(validate_custom_proxy_fields(&valid_v4).is_ok());
 
@@ -4108,12 +4217,95 @@ mod tests {
             host: "  198.51.100.10  ".into(),
             name: "  MyServer  ".into(),
             username: Some("  alice  ".into()),
-            ..valid_v4
+            ..valid_v4.clone()
         };
         let normalized = normalize_and_validate_custom_proxy(spaces_trimmed).unwrap();
         assert_eq!(normalized.host, "198.51.100.10");
         assert_eq!(normalized.name, "MyServer");
         assert_eq!(normalized.username.as_deref(), Some("alice"));
+
+        let http_tls_normalized = normalize_and_validate_custom_proxy(ProxyServerConfig {
+            protocol: ProxyProtocol::Http,
+            tls: true,
+            tls_server_name: Some("  Edge.Example.COM  ".into()),
+            ..valid_v4.clone()
+        })
+        .unwrap();
+        assert!(http_tls_normalized.tls);
+        assert_eq!(
+            http_tls_normalized.tls_server_name.as_deref(),
+            Some("edge.example.com")
+        );
+
+        let socks_tls_custom_sni = ProxyServerConfig {
+            protocol: ProxyProtocol::Socks5,
+            tls: true,
+            tls_server_name: Some("Edge.Example.COM".into()),
+            ..valid_v4.clone()
+        };
+        assert!(
+            normalize_and_validate_custom_proxy(socks_tls_custom_sni).is_err(),
+            "SOCKS5 over TLS must reject custom SNI because mihomo ignores it"
+        );
+
+        let socks_tls_host_only = normalize_and_validate_custom_proxy(ProxyServerConfig {
+            protocol: ProxyProtocol::Socks5,
+            host: "socks.example.com".into(),
+            tls: true,
+            tls_server_name: Some("   ".into()),
+            ..valid_v4.clone()
+        })
+        .unwrap();
+        assert!(socks_tls_host_only.tls);
+        assert_eq!(socks_tls_host_only.tls_server_name, None);
+
+        let tls_disabled_clears_sni = normalize_and_validate_custom_proxy(ProxyServerConfig {
+            protocol: ProxyProtocol::Http,
+            tls: false,
+            tls_server_name: Some("ignored.example.com".into()),
+            ..valid_v4.clone()
+        })
+        .unwrap();
+        assert!(!tls_disabled_clears_sni.tls);
+        assert_eq!(tls_disabled_clears_sni.tls_server_name, None);
+
+        for bad_sni in [
+            "1.2.3.4",
+            "https://edge.example.com",
+            "edge.example.com:443",
+            "edge.example.com/path",
+            "edge example.com",
+            "-bad.example.com",
+            "bad\n.example.com",
+        ] {
+            let candidate = ProxyServerConfig {
+                protocol: ProxyProtocol::Http,
+                tls: true,
+                tls_server_name: Some(bad_sni.into()),
+                ..valid_v4.clone()
+            };
+            assert!(
+                normalize_and_validate_custom_proxy(candidate).is_err(),
+                "expected invalid SNI {bad_sni:?} to fail validation"
+            );
+        }
+
+        let b_plain = ProxyServerConfig {
+            protocol: ProxyProtocol::Http,
+            ..valid_v4.clone()
+        };
+        let b_tls = ProxyServerConfig {
+            tls: true,
+            tls_server_name: Some("Edge.Example.Com".into()),
+            ..b_plain.clone()
+        };
+        let b_tls_norm = ProxyServerConfig {
+            tls: true,
+            tls_server_name: Some("  edge.example.com ".into()),
+            ..b_plain.clone()
+        };
+        assert!(!proxy_bridge_config_eq(&b_plain, &b_tls));
+        assert!(proxy_bridge_config_eq(&b_tls, &b_tls_norm));
     }
 
     fn make_test_shared_state(initial_cfg: AppConfig) -> Arc<SharedInterceptorState> {
@@ -4450,6 +4642,8 @@ mod tests {
                 password: None,
                 udp_enabled: true,
                 probe_target: None,
+                tls: false,
+                tls_server_name: None,
             },
             ProxyServerConfig {
                 id: p2_id,
@@ -4461,6 +4655,8 @@ mod tests {
                 password: None,
                 udp_enabled: false,
                 probe_target: None,
+                tls: false,
+                tls_server_name: None,
             },
         ];
 
@@ -4531,6 +4727,8 @@ mod tests {
             password: None,
             udp_enabled: true,
             probe_target: None,
+            tls: false,
+            tls_server_name: None,
         });
         let ports = HashMap::from([("GroupA".to_string(), 31001)]);
 

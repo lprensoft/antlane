@@ -87,6 +87,8 @@ export function ProxiesPage({
   const [proxyUser, setProxyUser] = useState("");
   const [proxyPass, setProxyPass] = useState("");
   const [proxyUdp, setProxyUdp] = useState(true);
+  const [proxyTls, setProxyTls] = useState(false);
+  const [proxyTlsSni, setProxyTlsSni] = useState("");
   const [proxyProbeTarget, setProxyProbeTarget] = useState("");
   const [probeResult, setProbeResult] = useState<ProxyHealthStatus | null>(null);
   const [testingRowIds, setTestingRowIds] = useState<Record<string, boolean>>({});
@@ -108,6 +110,8 @@ export function ProxiesPage({
     setProxyUser("");
     setProxyPass("");
     setProxyUdp(true);
+    setProxyTls(false);
+    setProxyTlsSni("");
     setProxyProbeTarget("");
     setProbeResult(null);
   };
@@ -117,6 +121,20 @@ export function ProxiesPage({
       setProxyPass("");
     }
   };
+
+  const buildProxyPayload = (portNum: number, nameFallback: string): ProxyServerConfig => ({
+    id: proxyId,
+    name: proxyName.trim() || nameFallback,
+    protocol: proxyProto,
+    host: proxyHost.trim(),
+    port: portNum,
+    username: proxyUser.trim() || null,
+    password: proxyPass || null,
+    udp_enabled: proxyProto === "socks5" ? proxyUdp : false,
+    probe_target: proxyProto === "http" ? (proxyProbeTarget.trim() || null) : null,
+    tls: proxyTls,
+    tls_server_name: proxyProto === "http" && proxyTls ? (proxyTlsSni.trim() || null) : null,
+  });
 
   const handleSaveProxy = async (e: FormEvent) => {
     e.preventDefault();
@@ -130,17 +148,7 @@ export function ProxiesPage({
       onError(t("proxies.errInvalidPort"));
       return;
     }
-    const proxy: ProxyServerConfig = {
-      id: proxyId,
-      name: proxyName.trim() || `${proxyHost}:${portNum}`,
-      protocol: proxyProto,
-      host: proxyHost.trim(),
-      port: portNum,
-      username: proxyUser.trim() || null,
-      password: proxyPass || null,
-      udp_enabled: proxyProto === "socks5" ? proxyUdp : false,
-      probe_target: proxyProto === "http" ? (proxyProbeTarget.trim() || null) : null,
-    };
+    const proxy = buildProxyPayload(portNum, `${proxyHost.trim()}:${portNum}`);
     try {
       await api.saveProxy(proxy);
       setRowTestResults((prev) => {
@@ -170,6 +178,8 @@ export function ProxiesPage({
     setProxyUser(proxy.username ?? "");
     setProxyPass(proxy.password ?? "");
     setProxyUdp(proxy.udp_enabled);
+    setProxyTls(Boolean(proxy.tls));
+    setProxyTlsSni(proxy.tls_server_name ?? "");
     setProxyProbeTarget(proxy.probe_target ?? "");
     setProbeResult(null);
     onScrollTop();
@@ -186,17 +196,7 @@ export function ProxiesPage({
       onError(t("proxies.errInvalidPort"));
       return;
     }
-    const proxy: ProxyServerConfig = {
-      id: proxyId,
-      name: proxyName,
-      protocol: proxyProto,
-      host: proxyHost.trim(),
-      port: portNum,
-      username: proxyUser.trim() || null,
-      password: proxyPass || null,
-      udp_enabled: proxyUdp,
-      probe_target: proxyProto === "http" ? (proxyProbeTarget.trim() || null) : null,
-    };
+    const proxy = buildProxyPayload(portNum, proxyName);
     try {
       const res = await api.testProxy(proxy);
       setProbeResult(res);
@@ -429,8 +429,24 @@ export function ProxiesPage({
                 </div>
               </div>
 
-              {proxyProto === "socks5" && (
-                <div className="form-toggles">
+              <div className="form-toggles">
+                <SettingRow
+                  icon={<ServerIcon />}
+                  iconTone="info"
+                  title={t("proxies.tlsTitle")}
+                  description={t("proxies.tlsDesc")}
+                  control={
+                    <ToggleSwitch
+                      checked={proxyTls}
+                      onChange={(next) => {
+                        clearMaskedPasswordOnIdentityChange();
+                        setProxyTls(next);
+                      }}
+                      ariaLabel={t("proxies.tlsAria")}
+                    />
+                  }
+                />
+                {proxyProto === "socks5" && (
                   <SettingRow
                     icon={<ServerIcon />}
                     iconTone="info"
@@ -444,7 +460,28 @@ export function ProxiesPage({
                       />
                     }
                   />
+                )}
+              </div>
+
+              {proxyTls && proxyProto === "http" && (
+                <div className="field">
+                  <label>{t("proxies.tlsSniLabel")}</label>
+                  <input
+                    className="input mono"
+                    type="text"
+                    placeholder={proxyHost.trim() || "proxy.example.com"}
+                    value={proxyTlsSni}
+                    onChange={(e) => {
+                      clearMaskedPasswordOnIdentityChange();
+                      setProxyTlsSni(e.target.value);
+                    }}
+                  />
+                  <div className="inline-hint">{t("proxies.tlsSniHint")}</div>
                 </div>
+              )}
+
+              {proxyTls && proxyProto === "socks5" && (
+                <div className="inline-hint">{t("proxies.socksTlsHint")}</div>
               )}
 
               {proxyProto === "http" && (
@@ -460,6 +497,13 @@ export function ProxiesPage({
                   <div className="inline-hint">{t("proxies.probeTargetHint")}</div>
                 </div>
               )}
+
+              {!proxyTls &&
+                proxyHost.trim() !== "" &&
+                !isLoopbackHost(proxyHost) &&
+                (proxyUser.trim() !== "" || proxyPass !== "") && (
+                  <div className="inline-hint warn">{t("proxies.plaintextAuthWarn")}</div>
+                )}
 
               {isLoopbackHost(proxyHost) && (
                 <div className="inline-hint warn">{t("proxies.loopbackWarn")}</div>
@@ -543,6 +587,7 @@ export function ProxiesPage({
                       <>
                         <span>{p.name}</span>
                         <Badge tone="info">{p.protocol.toUpperCase()}</Badge>
+                        {p.tls && <Badge tone="info">{t("proxies.tlsBadge")}</Badge>}
                         {p.protocol === "socks5" && (
                           <Badge tone="neutral">
                             {p.udp_enabled ? t("proxies.udpOn") : t("proxies.tcpOnly")}
@@ -553,6 +598,9 @@ export function ProxiesPage({
                     description={
                       <span className="mono">
                         {p.host}:{p.port}
+                        {p.protocol === "http" && p.tls && p.tls_server_name
+                          ? ` · SNI: ${p.tls_server_name}`
+                          : ""}
                         {p.username ? ` · user: ${p.username}` : ""}
                       </span>
                     }

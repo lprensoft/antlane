@@ -1397,6 +1397,8 @@ mod tests {
             password: None,
             udp_enabled: true,
             probe_target: None,
+            tls: false,
+            tls_server_name: None,
         }
     }
 

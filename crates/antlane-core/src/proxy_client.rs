@@ -1,13 +1,161 @@
 use antlane_common::{ProxyHealthStatus, ProxyProtocol, ProxyServerConfig};
 use anyhow::{anyhow, Context, Result};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::Semaphore;
-use tokio::time::timeout;
+use tokio::sync::{watch, Semaphore};
+use tokio::time::{timeout, timeout_at, Instant as TokioInstant};
 use uuid::Uuid;
+
+pub enum ProxyStream {
+    Plain(TcpStream),
+    Tls {
+        stream: Box<tokio_native_tls::TlsStream<TcpStream>>,
+        local_addr: Option<SocketAddr>,
+        peer_addr: Option<SocketAddr>,
+    },
+}
+
+impl ProxyStream {
+    pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        match self {
+            ProxyStream::Plain(tcp) => tcp.local_addr(),
+            ProxyStream::Tls { local_addr, .. } => local_addr.ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::NotConnected,
+                    "TLS proxy stream has no local address",
+                )
+            }),
+        }
+    }
+
+    pub fn peer_addr(&self) -> std::io::Result<SocketAddr> {
+        match self {
+            ProxyStream::Plain(tcp) => tcp.peer_addr(),
+            ProxyStream::Tls { peer_addr, .. } => peer_addr.ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::NotConnected,
+                    "TLS proxy stream has no peer address",
+                )
+            }),
+        }
+    }
+}
+
+impl AsyncRead for ProxyStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            ProxyStream::Plain(tcp) => Pin::new(tcp).poll_read(cx, buf),
+            ProxyStream::Tls { stream, .. } => Pin::new(&mut **stream).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for ProxyStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            ProxyStream::Plain(tcp) => Pin::new(tcp).poll_write(cx, buf),
+            ProxyStream::Tls { stream, .. } => Pin::new(&mut **stream).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            ProxyStream::Plain(tcp) => Pin::new(tcp).poll_flush(cx),
+            ProxyStream::Tls { stream, .. } => Pin::new(&mut **stream).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            ProxyStream::Plain(tcp) => Pin::new(tcp).poll_shutdown(cx),
+            ProxyStream::Tls { stream, .. } => Pin::new(&mut **stream).poll_shutdown(cx),
+        }
+    }
+}
+
+pub(crate) fn format_proxy_socket_addr(host: &str, port: u16) -> String {
+    let trimmed = host.trim();
+    if trimmed.contains(':') && !trimmed.starts_with('[') && !trimmed.ends_with(']') {
+        format!("[{trimmed}]:{port}")
+    } else {
+        format!("{trimmed}:{port}")
+    }
+}
+
+pub(crate) fn resolve_tls_server_name(proxy: &ProxyServerConfig) -> Result<String> {
+    if proxy.protocol == ProxyProtocol::Http {
+        let custom_sni = proxy
+            .tls_server_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(sni) = custom_sni {
+            return Ok(sni.to_string());
+        }
+    }
+    let fallback = proxy
+        .host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim();
+    if fallback.is_empty() {
+        return Err(anyhow!("TLS proxy host/SNI is empty"));
+    }
+    Ok(fallback.to_string())
+}
+
+async fn connect_proxy_transport_until(
+    proxy: &ProxyServerConfig,
+    deadline: TokioInstant,
+) -> Result<ProxyStream> {
+    let proxy_addr = format_proxy_socket_addr(&proxy.host, proxy.port);
+    let tcp = timeout_at(deadline, TcpStream::connect(&proxy_addr))
+        .await
+        .with_context(|| format!("Timed out connecting to proxy {proxy_addr}"))?
+        .with_context(|| format!("Failed connecting to proxy {proxy_addr}"))?;
+    let _ = tcp.set_nodelay(true);
+
+    if !proxy.tls {
+        return Ok(ProxyStream::Plain(tcp));
+    }
+
+    let local_addr = tcp.local_addr().ok();
+    let peer_addr = tcp.peer_addr().ok();
+    let server_name = resolve_tls_server_name(proxy)?;
+    let connector = native_tls::TlsConnector::builder()
+        .min_protocol_version(Some(native_tls::Protocol::Tlsv12))
+        .build()
+        .context("Failed to initialize TLS connector")?;
+    let tokio_connector = tokio_native_tls::TlsConnector::from(connector);
+    let tls_stream = timeout_at(deadline, tokio_connector.connect(&server_name, tcp))
+        .await
+        .with_context(|| {
+            format!("Timed out during TLS handshake with proxy {proxy_addr} (SNI: {server_name})")
+        })?
+        .with_context(|| {
+            format!("TLS handshake failed with proxy {proxy_addr} (SNI: {server_name})")
+        })?;
+
+    Ok(ProxyStream::Tls {
+        stream: Box::new(tls_stream),
+        local_addr,
+        peer_addr,
+    })
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TargetAddr {
@@ -35,26 +183,22 @@ pub async fn connect_via_proxy(
     proxy: &ProxyServerConfig,
     target: &TargetAddr,
     connect_timeout: Duration,
-) -> Result<TcpStream> {
-    let proxy_addr = format!("{}:{}", proxy.host, proxy.port);
-    let mut stream = timeout(connect_timeout, TcpStream::connect(&proxy_addr))
-        .await
-        .with_context(|| format!("Timed out connecting to proxy {proxy_addr}"))?
-        .with_context(|| format!("Failed connecting to proxy {proxy_addr}"))?;
-    let _ = stream.set_nodelay(true);
+) -> Result<ProxyStream> {
+    let deadline = TokioInstant::now() + connect_timeout;
+    let mut stream = connect_proxy_transport_until(proxy, deadline).await?;
 
     match proxy.protocol {
         ProxyProtocol::Socks5 => {
-            timeout(
-                connect_timeout,
+            timeout_at(
+                deadline,
                 socks5_handshake_and_connect(&mut stream, proxy, target),
             )
             .await
             .context("SOCKS5 handshake timed out")??;
         }
         ProxyProtocol::Http => {
-            timeout(
-                connect_timeout,
+            timeout_at(
+                deadline,
                 http_connect_handshake(&mut stream, proxy, target),
             )
             .await
@@ -295,33 +439,68 @@ async fn resolve_socks5_udp_relay_addr(
 }
 
 pub struct Socks5UdpRelay {
-    _control_tcp: TcpStream,
+    control_closed_rx: watch::Receiver<bool>,
+    control_watcher: tokio::task::JoinHandle<()>,
     udp_socket: UdpSocket,
     relay_addr: SocketAddr,
 }
 
-impl Socks5UdpRelay {
-    pub async fn establish(proxy: &ProxyServerConfig, connect_timeout: Duration) -> Result<Self> {
-        let proxy_addr = format!("{}:{}", proxy.host, proxy.port);
-        let mut control = timeout(connect_timeout, TcpStream::connect(&proxy_addr))
-            .await
-            .context("Timed out connecting SOCKS5 UDP control")??;
-        let _ = control.set_nodelay(true);
+impl Drop for Socks5UdpRelay {
+    fn drop(&mut self) {
+        self.control_watcher.abort();
+    }
+}
 
-        timeout(connect_timeout, socks5_auth_negotiate(&mut control, proxy))
+const MAX_UNEXPECTED_SOCKS5_CONTROL_BYTES: usize = 1024;
+
+impl Socks5UdpRelay {
+    fn spawn_control_watcher(
+        mut control: ProxyStream,
+    ) -> (watch::Receiver<bool>, tokio::task::JoinHandle<()>) {
+        let (tx, rx) = watch::channel(false);
+        let handle = tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            let mut unexpected_bytes: usize = 0;
+            loop {
+                match control.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        unexpected_bytes = unexpected_bytes.saturating_add(n);
+                        if unexpected_bytes > MAX_UNEXPECTED_SOCKS5_CONTROL_BYTES {
+                            break;
+                        }
+                    }
+                }
+            }
+            let _ = tx.send(true);
+        });
+        (rx, handle)
+    }
+
+    pub async fn establish(proxy: &ProxyServerConfig, connect_timeout: Duration) -> Result<Self> {
+        let deadline = TokioInstant::now() + connect_timeout;
+        let mut control = connect_proxy_transport_until(proxy, deadline)
+            .await
+            .context("Failed connecting SOCKS5 UDP control")?;
+
+        timeout_at(deadline, socks5_auth_negotiate(&mut control, proxy))
             .await
             .context("SOCKS5 UDP auth timed out")??;
 
         // CMD = 0x03 (UDP ASSOCIATE) with 0.0.0.0:0
-        control
-            .write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-            .await?;
+        timeout_at(
+            deadline,
+            control.write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0]),
+        )
+        .await
+        .context("SOCKS5 UDP ASSOCIATE send timed out")??;
 
-        let bound_relay = timeout(connect_timeout, read_socks5_reply(&mut control))
+        let bound_relay = timeout_at(deadline, read_socks5_reply(&mut control))
             .await
             .context("SOCKS5 UDP ASSOCIATE reply timed out")??;
+        let remaining = deadline.saturating_duration_since(TokioInstant::now());
         let relay_addr =
-            resolve_socks5_udp_relay_addr(bound_relay, control.peer_addr()?, connect_timeout)
+            resolve_socks5_udp_relay_addr(bound_relay, control.peer_addr()?, remaining)
                 .await?;
 
         let bind_ip = if relay_addr.is_ipv4() {
@@ -332,8 +511,11 @@ impl Socks5UdpRelay {
         let udp_socket = UdpSocket::bind(bind_ip).await?;
         udp_socket.connect(relay_addr).await?;
 
+        let (control_closed_rx, control_watcher) = Self::spawn_control_watcher(control);
+
         Ok(Self {
-            _control_tcp: control,
+            control_closed_rx,
+            control_watcher,
             udp_socket,
             relay_addr,
         })
@@ -348,18 +530,8 @@ impl Socks5UdpRelay {
     }
 
     pub async fn wait_control_closed(&self) {
-        let mut buf = [0u8; 1];
-        loop {
-            if self._control_tcp.readable().await.is_err() {
-                break;
-            }
-            match self._control_tcp.try_read(&mut buf) {
-                Ok(0) => break,
-                Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
-                Err(_) => break,
-            }
-        }
+        let mut rx = self.control_closed_rx.clone();
+        let _ = rx.wait_for(|&closed| closed).await;
     }
 
     pub async fn send_to(&self, target: &TargetAddr, payload: &[u8]) -> Result<usize> {
@@ -519,9 +691,10 @@ pub fn resolve_http_probe_target(proxy: &ProxyServerConfig) -> Result<String> {
         .unwrap_or_else(|| DEFAULT_HTTP_PROBE_TARGET.to_string()))
 }
 
-async fn probe_http_connect_stream<S: AsyncRead + AsyncWrite + Unpin>(
+async fn probe_http_connect_stream_until<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     proxy: &ProxyServerConfig,
+    deadline: TokioInstant,
 ) -> Result<()> {
     let target = resolve_http_probe_target(proxy)?;
     let mut conn_req = format!(
@@ -531,9 +704,11 @@ async fn probe_http_connect_stream<S: AsyncRead + AsyncWrite + Unpin>(
         conn_req.push_str(&hdr);
     }
     conn_req.push_str("\r\n");
-    stream.write_all(conn_req.as_bytes()).await?;
+    timeout_at(deadline, stream.write_all(conn_req.as_bytes()))
+        .await
+        .context("HTTP CONNECT probe write timeout")??;
 
-    let (conn_code, conn_line) = timeout(Duration::from_secs(3), read_http_status_line(stream))
+    let (conn_code, conn_line) = timeout_at(deadline, read_http_status_line(stream))
         .await
         .context("HTTP CONNECT probe response timeout")??;
     if conn_code == 401 || conn_code == 407 {
@@ -547,8 +722,13 @@ async fn probe_http_connect_stream<S: AsyncRead + AsyncWrite + Unpin>(
     Err(anyhow!("HTTP proxy CONNECT rejected: {conn_line}"))
 }
 
-async fn probe_http_proxy(proxy: &ProxyServerConfig, mut stream: TcpStream) -> Result<()> {
-    probe_http_connect_stream(&mut stream, proxy).await
+#[cfg(test)]
+async fn probe_http_connect_stream<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    proxy: &ProxyServerConfig,
+) -> Result<()> {
+    probe_http_connect_stream_until(stream, proxy, TokioInstant::now() + Duration::from_secs(3))
+        .await
 }
 
 pub async fn probe_proxy(proxy: &ProxyServerConfig) -> ProxyHealthStatus {
@@ -558,20 +738,17 @@ pub async fn probe_proxy(proxy: &ProxyServerConfig) -> ProxyHealthStatus {
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
 
-    let proxy_addr = format!("{}:{}", proxy.host, proxy.port);
+    let deadline = TokioInstant::now() + Duration::from_secs(5);
     let res: Result<()> = async {
-        let mut stream = timeout(Duration::from_secs(3), TcpStream::connect(&proxy_addr))
-            .await
-            .context("Connect timeout")?
-            .context("TCP connect failed")?;
+        let mut stream = connect_proxy_transport_until(proxy, deadline).await?;
         match proxy.protocol {
             ProxyProtocol::Socks5 => {
-                timeout(Duration::from_secs(3), socks5_auth_negotiate(&mut stream, proxy))
+                timeout_at(deadline, socks5_auth_negotiate(&mut stream, proxy))
                     .await
                     .context("SOCKS5 auth timeout")??;
             }
             ProxyProtocol::Http => {
-                probe_http_proxy(proxy, stream).await?;
+                probe_http_connect_stream_until(&mut stream, proxy, deadline).await?;
             }
         }
         Ok(())
@@ -847,6 +1024,8 @@ mod tests {
             password: Some("secret".into()),
             udp_enabled: true,
             probe_target: None,
+            tls: false,
+            tls_server_name: None,
         };
 
         socks5_handshake_and_connect(
@@ -902,6 +1081,8 @@ mod tests {
             password: Some("pass".into()),
             udp_enabled: false,
             probe_target: None,
+            tls: false,
+            tls_server_name: None,
         };
 
         http_connect_handshake(
@@ -926,6 +1107,8 @@ mod tests {
             password: Some("real-secret".into()),
             udp_enabled: false,
             probe_target: None,
+            tls: false,
+            tls_server_name: None,
         };
         let token = "test-bridge-token".to_string();
         let expected_auth = Arc::new(format!(
@@ -1034,6 +1217,8 @@ mod tests {
                 password: pass.map(str::to_string),
                 udp_enabled: false,
                 probe_target: probe_target.map(str::to_string),
+                tls: false,
+                tls_server_name: None,
             }
         };
 
@@ -1127,5 +1312,184 @@ mod tests {
                 "expected {invalid:?} to fail validation"
             );
         }
+    }
+
+    #[test]
+    fn tls_sni_and_socket_addr_helpers_handle_ipv6_and_custom_sni() {
+        assert_eq!(format_proxy_socket_addr("::1", 443), "[::1]:443");
+        assert_eq!(format_proxy_socket_addr(" [::1] ", 443), "[::1]:443");
+        assert_eq!(
+            format_proxy_socket_addr("proxy.example.com", 8443),
+            "proxy.example.com:8443"
+        );
+
+        let with_custom_sni = ProxyServerConfig {
+            id: Uuid::new_v4(),
+            name: "tls-sni".into(),
+            protocol: ProxyProtocol::Http,
+            host: "[2001:db8::1]".into(),
+            port: 443,
+            username: None,
+            password: None,
+            udp_enabled: false,
+            probe_target: None,
+            tls: true,
+            tls_server_name: Some("  edge.example.com  ".into()),
+        };
+        assert_eq!(
+            resolve_tls_server_name(&with_custom_sni).unwrap(),
+            "edge.example.com"
+        );
+
+        let socks_ignores_custom_sni = ProxyServerConfig {
+            protocol: ProxyProtocol::Socks5,
+            host: "socks-host.example.com".into(),
+            tls_server_name: Some("ignored-sni.example.com".into()),
+            ..with_custom_sni.clone()
+        };
+        assert_eq!(
+            resolve_tls_server_name(&socks_ignores_custom_sni).unwrap(),
+            "socks-host.example.com"
+        );
+
+        let fallback_host = ProxyServerConfig {
+            tls_server_name: None,
+            host: " proxy.example.org ".into(),
+            ..with_custom_sni
+        };
+        assert_eq!(
+            resolve_tls_server_name(&fallback_host).unwrap(),
+            "proxy.example.org"
+        );
+    }
+
+    #[tokio::test]
+    async fn tls_proxy_sends_client_hello_with_custom_sni_and_never_leaks_plaintext_credentials() {
+        for protocol in [ProxyProtocol::Http, ProxyProtocol::Socks5] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let (tx, rx) = tokio::sync::oneshot::channel::<Vec<u8>>();
+
+            let server = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 2048];
+                let n = timeout(Duration::from_secs(2), sock.read(&mut buf))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                buf.truncate(n);
+                let _ = tx.send(buf);
+                drop(sock);
+            });
+
+            let proxy = ProxyServerConfig {
+                id: Uuid::new_v4(),
+                name: "tls-test".into(),
+                protocol,
+                host: "127.0.0.1".into(),
+                port,
+                username: Some("alice".into()),
+                password: Some("super-secret-pass".into()),
+                udp_enabled: false,
+                probe_target: None,
+                tls: true,
+                tls_server_name: if protocol == ProxyProtocol::Http {
+                    Some("custom-sni.example.test".into())
+                } else {
+                    None
+                },
+            };
+
+            let status = probe_proxy(&proxy).await;
+            assert!(!status.healthy, "TLS handshake against closing dummy server must fail");
+
+            let client_bytes = rx.await.unwrap();
+            server.await.unwrap();
+            assert!(
+                client_bytes.len() > 5 && client_bytes[0] == 0x16 && client_bytes[1] == 0x03,
+                "expected TLS ClientHello record header for {protocol:?}, got: {:?}",
+                &client_bytes[..client_bytes.len().min(16)]
+            );
+            if protocol == ProxyProtocol::Http {
+                assert!(
+                    client_bytes
+                        .windows(b"custom-sni.example.test".len())
+                        .any(|w| w == b"custom-sni.example.test"),
+                    "expected SNI extension to carry custom-sni.example.test for HTTP+TLS"
+                );
+            }
+            assert!(
+                !client_bytes
+                    .windows(b"super-secret-pass".len())
+                    .any(|w| w == b"super-secret-pass"),
+                "plaintext password must never appear before TLS handshake completes"
+            );
+            assert!(
+                !client_bytes
+                    .windows(b"CONNECT".len())
+                    .any(|w| w == b"CONNECT"),
+                "HTTP CONNECT must not be sent in plaintext before TLS handshake"
+            );
+            assert!(
+                !client_bytes.starts_with(&[0x05, 0x02]),
+                "SOCKS5 greeting must not be sent in plaintext before TLS handshake"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn socks5_udp_relay_wait_control_closed_wakes_on_eof() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let accept_task = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            drop(sock);
+        });
+
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let (rx, watcher) = Socks5UdpRelay::spawn_control_watcher(ProxyStream::Plain(tcp));
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let relay = Socks5UdpRelay {
+            control_closed_rx: rx,
+            control_watcher: watcher,
+            udp_socket: udp,
+            relay_addr: addr,
+        };
+
+        timeout(Duration::from_secs(2), relay.wait_control_closed())
+            .await
+            .expect("wait_control_closed should wake when control socket closes");
+        accept_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn socks5_udp_relay_control_watcher_closes_on_unexpected_data_flood() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let accept_task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let flood = vec![b'A'; MAX_UNEXPECTED_SOCKS5_CONTROL_BYTES + 256];
+            let _ = sock.write_all(&flood).await;
+            // Keep socket open briefly to prove closure came from the flood guard, not EOF
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        });
+
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let (rx, watcher) = Socks5UdpRelay::spawn_control_watcher(ProxyStream::Plain(tcp));
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let relay = Socks5UdpRelay {
+            control_closed_rx: rx,
+            control_watcher: watcher,
+            udp_socket: udp,
+            relay_addr: addr,
+        };
+
+        timeout(Duration::from_millis(350), relay.wait_control_closed())
+            .await
+            .expect("wait_control_closed should trip promptly when control channel floods");
+        accept_task.await.unwrap();
     }
 }
