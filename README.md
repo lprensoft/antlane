@@ -39,9 +39,40 @@
 
 ## 界面预览
 
-| 应用规则（规则配置与 WFP 网络锁） | 连接日志（紧凑单行流、子进程溯源与 SNI 嗅探） |
+> 预览图支持自动随 GitHub **浅色 / 深色** 主题切换；下方折叠区亦可分别查看双主题完整截图。
+
+| 仪表盘（运行总览、模式切换与防护状态） | 应用规则（透明路由、MSIX 包与网络锁） |
 | :---: | :---: |
-| ![Antlane App Rules](docs/screenshots/rules.png) | ![Antlane Connections](docs/screenshots/connections.png) |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/dashboard.png" /><source media="(prefers-color-scheme: light)" srcset="docs/screenshots/dashboard-light.png" /><img src="docs/screenshots/dashboard.png" alt="Antlane Dashboard" /></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/rules.png" /><source media="(prefers-color-scheme: light)" srcset="docs/screenshots/rules-light.png" /><img src="docs/screenshots/rules.png" alt="Antlane App Rules" /></picture> |
+
+| 连接日志（紧凑单行流、子进程溯源与 SNI 嗅探） | 流量统计（代理出站流量趋势与多维明细） |
+| :---: | :---: |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/connections.png" /><source media="(prefers-color-scheme: light)" srcset="docs/screenshots/connections-light.png" /><img src="docs/screenshots/connections.png" alt="Antlane Connections" /></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/traffic-stats.png" /><source media="(prefers-color-scheme: light)" srcset="docs/screenshots/traffic-stats-light.png" /><img src="docs/screenshots/traffic-stats.png" alt="Antlane Traffic Stats" /></picture> |
+
+<details>
+<summary>展开查看浅色模式与深色模式全部截图</summary>
+
+#### 浅色模式（Light）
+
+| 仪表盘 | 应用规则 |
+| :---: | :---: |
+| ![Antlane Dashboard Light](docs/screenshots/dashboard-light.png) | ![Antlane App Rules Light](docs/screenshots/rules-light.png) |
+
+| 连接日志 | 流量统计 |
+| :---: | :---: |
+| ![Antlane Connections Light](docs/screenshots/connections-light.png) | ![Antlane Traffic Stats Light](docs/screenshots/traffic-stats-light.png) |
+
+#### 深色模式（Dark）
+
+| 仪表盘 | 应用规则 |
+| :---: | :---: |
+| ![Antlane Dashboard Dark](docs/screenshots/dashboard.png) | ![Antlane App Rules Dark](docs/screenshots/rules.png) |
+
+| 连接日志 | 流量统计 |
+| :---: | :---: |
+| ![Antlane Connections Dark](docs/screenshots/connections.png) | ![Antlane Traffic Stats Dark](docs/screenshots/traffic-stats.png) |
+
+</details>
 
 ---
 
@@ -76,8 +107,9 @@
 - **安全预览与恢复快照**：导入恢复前支持内容预览与校验，恢复前自动创建快照备份（在 `%ProgramData%\Antlane\backups\` 中保留最近 3 份），并支持跨版本配置兼容。
 
 ### 6. 原生 Windows 桌面体验、托盘快控与安全更新
-- **轻量高性能技术栈**：基于 **Rust + Tauri v2 + React 19** 构建，完整涵盖 **仪表盘、应用规则、分流规则、代理节点、订阅配置、连接日志、系统日志、设置** 八大视图，支持**浅色 / 深色 / 跟随系统**主题与**简体中文 / 繁體中文 / English** 三语自动识别切换。
-- **仪表盘、连接流与诊断系统日志**：**仪表盘**实时汇总吞吐速率、内存占用与内核/模式/Mixed/防护状态；**连接日志**以紧凑单行流展示原生进程图标、父子血缘、`SNI / Host`、Include/Exclude 搜索、裁决筛选、暂停记录、连续重复折叠（`×N`）与详情弹窗；**系统日志**支持持久化分级检索及一键复制/导出脱敏诊断报告。
+- **轻量高性能技术栈**：基于 **Rust + Tauri v2 + React 19** 构建，完整涵盖 **仪表盘、应用规则、分流规则、代理节点、订阅配置、连接日志、流量统计、系统日志、设置** 九大视图，支持**浅色 / 深色 / 跟随系统**主题与**简体中文 / 繁體中文 / English** 三语自动识别切换；内置离线彩色国旗字体（Twemoji Country Flags），解决 Windows WebView2 下节点与策略组国旗显示双字母缩写的问题。
+- **仪表盘、应用图标与连接/系统日志**：**仪表盘**实时汇总吞吐速率、内存占用与内核/模式/Mixed/防护状态（点击内核、IPv6 与 DNS 状态项可直达「设置」对应行并高亮定位）；支持原生态 `.exe` 与 **MSIX / Microsoft Store** 应用图标提取；**连接日志**以紧凑单行流展示原生应用图标、父子血缘、`SNI / Host`、Include/Exclude 搜索、裁决筛选、暂停记录、连续重复折叠（`×N`）与详情弹窗；**系统日志**支持持久化分级检索及一键复制/导出脱敏诊断报告。
+- **代理流量统计与多维明细**：内置后台流量采集器与 **流量统计** 页面，仅统计经代理出站的 TCP/UDP 流量（含混合端口外部代理接入与系统应用更新通道，自动排除直连、虚拟出站与被拦截连接）；支持本地按小时持久化留存最近 65 天记录（设 32 MiB 存储上限并排除出配置备份），提供「今天 / 昨天 / 最近 24 小时 / 本月 / 上月 / 最近 30 天」6 个时间维度、交互式上传/下载堆叠柱状图、按「规则 / 代理 / 应用」分类的可排序明细表，以及带确认的一键清除功能。
 - **轻量模式、快捷系统托盘与服务生命周期**：默认开启 **轻量模式**，关闭主窗口自动销毁 WebView2 仅驻留低内存系统托盘、开机自启延迟创建窗口，并持久化窗口位置（含多显示器校验）、主题与语言偏好（可在「设置 → 常规与外观」随时切换为隐藏窗口模式）；扩展托盘菜单支持引擎总开关、`Rule / Global / Direct` 模式切换、`Mixed` 端口开关、一键复制本地代理地址、当前激活配置/节点快捷入口与直达连接日志，并支持**开机自动启动**、一键 UAC 提权或注册 `AntlaneService` Windows 系统服务以及单实例窗口唤醒。
 - **内置安全自动更新**：支持启动静默检查 GitHub Releases（可选 Beta 测试通道）、跨版本更新日志汇总、优先借道上游代理检查下载、严格校验 `SHA256SUMS.txt` 与驱动哈希、无感保持 WFP 持久网络锁重启更新，并自动同步 Windows「安装的应用」卸载条目版本号。
 
@@ -104,10 +136,10 @@ flowchart LR
 | 路径 | 说明 |
 | :--- | :--- |
 | [`crates/antlane-common`](./crates/antlane-common) | 共享配置模型（应用规则、订阅/分流/DNS/备份结构）、IPC 协议与诊断数据结构 |
-| [`crates/antlane-core`](./crates/antlane-core) | 核心引擎：WinDivert FFI 与拦截器、NAT 表、进程树与 Job Object 溯源、Zero-MITM 嗅探器、透明 DNS 代理、内置内核托管与订阅/分享链接解析、WFP 网络锁管理、DPAPI 持久化与单文件加密备份恢复 |
+| [`crates/antlane-core`](./crates/antlane-core) | 核心引擎：WinDivert FFI 与拦截器、NAT 表、进程树与 Job Object 溯源、Zero-MITM 嗅探器、透明 DNS 代理、代理流量统计采集与持久化、内置内核托管与订阅/分享链接解析、WFP 网络锁管理、DPAPI 持久化与单文件加密备份恢复 |
 | [`crates/antlane-service`](./crates/antlane-service) | 提权后台守护进程与 Windows 服务（`AntlaneService`）、Named Pipe IPC 服务端、持久化系统日志存储、安全原地更新与服务迁移/卸载版本号同步、CLI 管理命令 |
-| [`src-tauri`](./src-tauri) | Tauri v2 桌面外壳（`antlane.exe`）：轻量模式（关闭销毁 WebView2 与本地界面偏好持久化）、UAC 服务引导、开机自动启动注册表管理、快捷系统托盘生命周期、单实例唤醒、Windows `.exe` 图标提取、GitHub Releases 自动更新检查与下载 |
-| [`ui`](./ui) | React 19 + TypeScript + Vite 前端界面（仪表盘、应用规则、分流规则、代理节点、订阅配置、连接日志、系统日志、设置） |
+| [`src-tauri`](./src-tauri) | Tauri v2 桌面外壳（`antlane.exe`）：轻量模式（关闭销毁 WebView2 与本地界面偏好持久化）、UAC 服务引导、开机自动启动注册表管理、快捷系统托盘生命周期、单实例唤醒、Windows `.exe` 与 MSIX 应用包图标提取、GitHub Releases 自动更新检查与下载 |
+| [`ui`](./ui) | React 19 + TypeScript + Vite 前端界面（仪表盘、应用规则、分流规则、代理节点、订阅配置、连接日志、流量统计、系统日志、设置） |
 | [`installer`](./installer) | NSIS 3 x64 三语安装与安全卸载脚本（`antlane.nsi`：系统架构与 WebView2 检测、`AntlaneService` 注册与路径迁移、驱动与 WFP 安全清理） |
 | [`scripts`](./scripts) | 辅助脚本：`fetch-windivert.ps1`（下载校验 WinDivert 2.2.2）、`fetch-mihomo.ps1`（下载校验内置内核与 GeoIP 数据库）、`run-dev-elevated.ps1`（一键提权启动）与 `package-release.ps1`（构建便携包、NSIS 安装包与校验清单） |
 
@@ -204,6 +236,13 @@ powershell -ExecutionPolicy Bypass -File scripts\run-dev-elevated.ps1
 >    ```powershell
 >    .\target\release\antlane-service.exe unlock-all
 >    ```
+
+---
+
+## 社区与交流
+
+- **问题反馈与建议**：欢迎通过 [GitHub Issues](https://github.com/lprensoft/antlane/issues) 提交缺陷报告或功能需求。
+- **友情链接 · 技术社区**：欢迎在 [LINUX DO](https://linux.do) 社区交流讨论与分享 Antlane 的使用体验。
 
 ---
 

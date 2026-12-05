@@ -39,9 +39,40 @@ Running AI IDEs, Coding Agents (such as Cursor, Claude Desktop, VS Code, or CLI 
 
 ## Screenshots
 
-| App Rules (Per-App Policy & WFP Kill Switch) | Connection Logs (Compact Single-Line Stream & SNI Sniffing) |
+> Previews automatically adapt to your GitHub **Light / Dark** theme; expand the section below to inspect both themes side by side.
+
+| Dashboard (Overview, Mode Switch & Guard Status) | App Rules (Transparent Routing, MSIX & Kill Switch) |
 | :---: | :---: |
-| ![Antlane App Rules](docs/screenshots/rules.png) | ![Antlane Connections](docs/screenshots/connections.png) |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/dashboard.png" /><source media="(prefers-color-scheme: light)" srcset="docs/screenshots/dashboard-light.png" /><img src="docs/screenshots/dashboard.png" alt="Antlane Dashboard" /></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/rules.png" /><source media="(prefers-color-scheme: light)" srcset="docs/screenshots/rules-light.png" /><img src="docs/screenshots/rules.png" alt="Antlane App Rules" /></picture> |
+
+| Connection Logs (Single-Line Stream & SNI Sniffing) | Traffic Stats (Proxied Traffic Trends & Breakdown) |
+| :---: | :---: |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/connections.png" /><source media="(prefers-color-scheme: light)" srcset="docs/screenshots/connections-light.png" /><img src="docs/screenshots/connections.png" alt="Antlane Connections" /></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/traffic-stats.png" /><source media="(prefers-color-scheme: light)" srcset="docs/screenshots/traffic-stats-light.png" /><img src="docs/screenshots/traffic-stats.png" alt="Antlane Traffic Stats" /></picture> |
+
+<details>
+<summary>View all Light &amp; Dark mode screenshots</summary>
+
+#### Light Mode
+
+| Dashboard | App Rules |
+| :---: | :---: |
+| ![Antlane Dashboard Light](docs/screenshots/dashboard-light.png) | ![Antlane App Rules Light](docs/screenshots/rules-light.png) |
+
+| Connection Logs | Traffic Stats |
+| :---: | :---: |
+| ![Antlane Connections Light](docs/screenshots/connections-light.png) | ![Antlane Traffic Stats Light](docs/screenshots/traffic-stats-light.png) |
+
+#### Dark Mode
+
+| Dashboard | App Rules |
+| :---: | :---: |
+| ![Antlane Dashboard Dark](docs/screenshots/dashboard.png) | ![Antlane App Rules Dark](docs/screenshots/rules.png) |
+
+| Connection Logs | Traffic Stats |
+| :---: | :---: |
+| ![Antlane Connections Dark](docs/screenshots/connections.png) | ![Antlane Traffic Stats Dark](docs/screenshots/traffic-stats.png) |
+
+</details>
 
 ---
 
@@ -76,8 +107,9 @@ Running AI IDEs, Coding Agents (such as Cursor, Claude Desktop, VS Code, or CLI 
 - **Pre-Restore Preview & Automatic Snapshots**: Preview backup contents before applying, retain the latest 3 automatic pre-restore snapshots under `%ProgramData%\Antlane\backups\`, and restore safely across versions.
 
 ### 6. Native Windows Desktop Experience, Quick Tray & Safe Updates
-- **Lightweight Native Stack**: Built with **Rust + Tauri v2 + React 19** across 8 full views (**Dashboard, App Rules, Routing Rules, Proxies, Profiles, Connection Logs, System Logs, Settings**), supporting **Light / Dark / System** themes and automatic **简体中文 / 繁體中文 / English** localization.
-- **Dashboard, Connection Stream & System Logs**: Live **Dashboard** tracks throughput, memory usage, and core/mode/Mixed/protection status; compact single-line **Connection Logs** display native process icons, parent/child lineage, `SNI / Host`, Include/Exclude search, verdict filters, pause toggle, consecutive `×N` folding, and a detail modal; persistent **System Logs** provide filtered inspection and one-click sanitized diagnostic report copy/export.
+- **Lightweight Native Stack**: Built with **Rust + Tauri v2 + React 19** across 9 full views (**Dashboard, App Rules, Routing Rules, Proxies, Profiles, Connection Logs, Traffic Stats, System Logs, Settings**), supporting **Light / Dark / System** themes and automatic **简体中文 / 繁體中文 / English** localization; bundles an offline Twemoji country flag color font so node and group names display crisp flag icons in Windows WebView2 instead of two-letter codes.
+- **Dashboard, App Icons & Connection / System Logs**: Live **Dashboard** tracks throughput, memory usage, and core/mode/Mixed/protection status (clicking Built-in Core, IPv6 Guard, or Transparent DNS rows jumps directly to and highlights the matching row in **Settings**); extracts authentic icons for both `.exe` and **MSIX / Microsoft Store** packages; compact single-line **Connection Logs** display native app icons, parent/child lineage, `SNI / Host`, Include/Exclude search, verdict filters, pause toggle, consecutive `×N` folding, and a detail modal; persistent **System Logs** provide filtered inspection and one-click sanitized diagnostic report copy/export.
+- **Proxied Traffic Statistics & Breakdowns**: Background traffic collector and **Traffic Stats** page count outbound proxied TCP and UDP traffic only (including mixed-port external proxy clients and the system app update channel, excluding direct, virtual, and blocked outbounds); persists up to 65 days of hourly aggregates locally within a 32 MiB budget (excluded from configuration backups), featuring 6 time ranges (**Today, Yesterday, Last 24 Hours, This Month, Last Month, Last 30 Days**), an interactive stacked upload/download bar chart, sortable **Rules / Proxies / Apps** breakdown tables, and one-click clear with confirmation.
 - **Lightweight Mode, System Tray & Service Lifecycle**: Enabled-by-default **Lightweight Mode** destroys the WebView2 window on close to stay resident in the tray with minimal memory, defers window creation at startup, and persists window bounds (with multi-monitor validation), theme, and language preferences (switchable anytime to hide-on-close under **Settings → General & Appearance**); the tray menu offers quick engine toggle, `Rule / Global / Direct` mode switch, `Mixed` port toggle, one-click copy local proxy address, active profile/node shortcut, and jump to Connection Logs, alongside **Launch at Startup**, one-click UAC elevation or `AntlaneService` installation, and single-instance window wake.
 - **Safe Auto-Updater**: Silently checks GitHub Releases on startup (with an opt-in Beta channel), displays cumulative multi-release notes, falls back through configured upstream proxies when needed, verifies `SHA256SUMS.txt` and driver hashes, preserves persistent WFP Kill Switch rules across restarts, and automatically syncs the Windows Installed Apps version entry.
 
@@ -104,10 +136,10 @@ flowchart LR
 | Path | Description |
 | :--- | :--- |
 | [`crates/antlane-common`](./crates/antlane-common) | Shared config schema (app rules, profiles, routing, DNS, backup), IPC protocol, and diagnostics models |
-| [`crates/antlane-core`](./crates/antlane-core) | Core engine: WinDivert FFI & interceptor, NAT table, ProcessTree & Job Object lineage, Zero-MITM SNI/Host sniffer, transparent DNS proxy, built-in core supervision & subscription/share-link parser, WFP Kill Switch manager, DPAPI persistence & encrypted backup/restore |
+| [`crates/antlane-core`](./crates/antlane-core) | Core engine: WinDivert FFI & interceptor, NAT table, ProcessTree & Job Object lineage, Zero-MITM SNI/Host sniffer, transparent DNS proxy, proxied traffic statistics collector & hourly persistence, built-in core supervision & subscription/share-link parser, WFP Kill Switch manager, DPAPI persistence & encrypted backup/restore |
 | [`crates/antlane-service`](./crates/antlane-service) | Elevated daemon & Windows Service (`AntlaneService`), Named Pipe IPC server, persistent system log store, safe self-update swap & service migration / Uninstall registry sync, and CLI subcommands |
-| [`src-tauri`](./src-tauri) | Tauri v2 desktop shell (`antlane.exe`): Lightweight Mode (close-to-destroy WebView2 & persisted UI preferences), UAC service bootstrap, Windows startup registration, expanded system tray lifecycle, single-instance guard, native `.exe` icon extractor, and GitHub Releases auto-updater |
-| [`ui`](./ui) | React 19 + TypeScript + Vite frontend (Dashboard, App Rules, Routing Rules, Proxies, Profiles, Connection Logs, System Logs, Settings) |
+| [`src-tauri`](./src-tauri) | Tauri v2 desktop shell (`antlane.exe`): Lightweight Mode (close-to-destroy WebView2 & persisted UI preferences), UAC service bootstrap, Windows startup registration, expanded system tray lifecycle, single-instance guard, native `.exe` & MSIX package icon extractor, and GitHub Releases auto-updater |
+| [`ui`](./ui) | React 19 + TypeScript + Vite frontend (Dashboard, App Rules, Routing Rules, Proxies, Profiles, Connection Logs, Traffic Stats, System Logs, Settings) |
 | [`installer`](./installer) | NSIS 3 x64 trilingual installer & safe uninstaller (`antlane.nsi`: architecture & WebView2 checks, `AntlaneService` setup/migration, safe WFP & driver cleanup) |
 | [`scripts`](./scripts) | Helper scripts: `fetch-windivert.ps1` (downloads & SHA-256 verifies WinDivert 2.2.2), `fetch-mihomo.ps1` (downloads & SHA-256 verifies the built-in core & GeoIP database), `run-dev-elevated.ps1` (elevated dev launcher), and `package-release.ps1` (builds Portable ZIP, NSIS installer, and `SHA256SUMS.txt`) |
 
@@ -204,6 +236,13 @@ powershell -ExecutionPolicy Bypass -File scripts\run-dev-elevated.ps1
 >    ```powershell
 >    .\target\release\antlane-service.exe unlock-all
 >    ```
+
+---
+
+## Community
+
+- **Issues & Feedback**: Report bugs or request features via [GitHub Issues](https://github.com/lprensoft/antlane/issues).
+- **Friend Link · Tech Community**: Join discussions and share feedback with fellow developers on [LINUX DO](https://linux.do) (a vibrant Chinese tech & developer community).
 
 ---
 
