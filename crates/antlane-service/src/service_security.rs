@@ -23,6 +23,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 
 pub const EXIT_CODE_UNSAFE_INSTALL_DIR: i32 = 20;
 pub const EXIT_CODE_UNSAFE_DIR_DISABLE_FAILED: i32 = 21;
+pub const EXIT_CODE_UNSAFE_SERVICE_START: i32 = 22;
 
 const INSTALLER_TARGET_FILES: &[&str] = &[
     "antlane.exe",
@@ -97,6 +98,17 @@ impl fmt::Display for UnsafeServicePathDisableFailedError {
 }
 
 impl std::error::Error for UnsafeServicePathDisableFailedError {}
+
+#[derive(Debug, Clone)]
+pub struct UnsafeServiceStartError(pub String);
+
+impl fmt::Display for UnsafeServiceStartError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for UnsafeServiceStartError {}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct InstallDirValidationOptions {
@@ -614,6 +626,24 @@ pub fn validate_service_binary_security(exe_path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Validates the executable path registered for an already-installed service before the service is
+/// started. A legacy service may still point at a directory that standard users can write to, so
+/// starting it would let a replaced binary run with `LocalSystem` rights.
+pub fn validate_registered_service_start_path(configured_exe: &Path) -> Result<()> {
+    if let Err(detail) = validate_service_binary_security(configured_exe) {
+        tracing::warn!(
+            "Refusing to start service: registered executable '{}' failed security validation: {detail}",
+            configured_exe.display()
+        );
+        return Err(UnsafeServiceStartError(format!(
+            "拒绝启动系统服务：已注册的服务可执行路径 '{}' 未通过安全校验，该路径可能允许普通用户替换服务程序。请使用安装包将 Antlane 安装到受管理员保护的目录（例如 C:\\Program Files\\Antlane）后重新安装服务。",
+            configured_exe.display()
+        ))
+        .into());
+    }
+    Ok(())
+}
+
 fn validate_ancestor_chain(start_dir: &Path, require_all_ancestors_exist: bool) -> Result<()> {
     let mut cur_opt = start_dir.parent();
     let mut checked_canon_for_deepest = false;
@@ -961,6 +991,14 @@ mod tests {
             err.downcast_ref::<UnsafeServicePathError>().is_some(),
             "expected UnsafeServicePathError, got: {err}"
         );
+    }
+
+    #[test]
+    fn validate_registered_service_start_path_wraps_unsafe_paths() {
+        let err = validate_registered_service_start_path(Path::new(r"antlane-service.exe"))
+            .expect_err("relative service paths must be rejected");
+        assert!(err.downcast_ref::<UnsafeServiceStartError>().is_some());
+        assert_eq!(EXIT_CODE_UNSAFE_SERVICE_START, 22);
     }
 
     #[test]

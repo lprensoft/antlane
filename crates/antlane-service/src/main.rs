@@ -83,7 +83,9 @@ fn main() -> Result<()> {
         }
         "start-service" => {
             init_logging();
-            start_windows_service_or_daemon_if_disabled()?;
+            if let Err(e) = start_windows_service_or_daemon_if_disabled() {
+                exit_if_unsafe_service_start_error(e)?;
+            }
         }
         "disable-unsafe-service" => {
             if !args[2..].is_empty() {
@@ -804,6 +806,18 @@ fn exit_if_unsafe_service_path_error(err: anyhow::Error) -> Result<()> {
     Err(err)
 }
 
+fn exit_if_unsafe_service_start_error(err: anyhow::Error) -> Result<()> {
+    if err
+        .downcast_ref::<service_security::UnsafeServiceStartError>()
+        .is_some()
+    {
+        error!("{err}");
+        eprintln!("{err}");
+        std::process::exit(service_security::EXIT_CODE_UNSAFE_SERVICE_START);
+    }
+    Err(err)
+}
+
 fn disable_service_start_type_only(service_name: &str) -> Result<()> {
     unsafe {
         let scm = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
@@ -1157,7 +1171,7 @@ fn start_windows_service() -> Result<()> {
     let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
     let service = manager.open_service(
         SERVICE_NAME,
-        ServiceAccess::START | ServiceAccess::QUERY_STATUS,
+        ServiceAccess::START | ServiceAccess::QUERY_STATUS | ServiceAccess::QUERY_CONFIG,
     )?;
 
     let mut status = service.query_status()?;
@@ -1190,6 +1204,12 @@ fn start_windows_service() -> Result<()> {
     }
 
     if status.current_state == ServiceState::Stopped {
+        // Validate the registered executable before asking SCM to launch it. A legacy service can
+        // still point at a standard-user-writable directory, where a replaced binary would run as
+        // LocalSystem. Refuse to start such a service and surface a migration hint instead.
+        let cfg = service.query_config()?;
+        let configured_exe = updater::parse_service_binary_exe(&cfg.executable_path);
+        service_security::validate_registered_service_start_path(&configured_exe)?;
         service.start(&[] as &[&str])?;
     }
 

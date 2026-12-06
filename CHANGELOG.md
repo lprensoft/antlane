@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 > **Format Convention / 格式约定**：严格遵循 Keep a Changelog 1.1.0 规范与项目约定（见 `AGENTS.md`）。每个版本章节（`## [version] - YYYY-MM-DD`）均采用「中文在上（`### 中文说明`）、英文在下（`### English`）」的独立分栏排版，避免行内中英混编；版本内仅按顺序使用标准分类 `新增 / 变更 / 弃用 / 移除 / 修复 / 安全`（对应 `Added / Changed / Deprecated / Removed / Fixed / Security`），且禁止使用 `## [` 级标题，以便 GitHub Release 工作流自动提取完整双语发布说明。
 
+## [Unreleased]
+
+### 中文说明
+
+#### 安全
+
+- **启动已注册服务前的路径复核**：桌面端请求启动已安装的 `AntlaneService` 时，服务端会在调用 Windows 服务启动接口前重新读取 SCM 注册的可执行路径并执行固定磁盘、重解析点、所有者与写权限校验；校验失败时拒绝以 `LocalSystem` 权限启动，并提示将 Antlane 重新安装到受管理员保护的目录，避免旧版服务指向普通用户可写目录时被替换程序劫持提权。
+- **管理控制管道对端身份校验**：桌面端在向 `AntlaneControl` 管理管道写入请求前，校验管道服务端必须以 `SYSTEM` 或管理员权限运行，且其映像路径为已安装的 `antlane-service.exe`（或应用同目录的服务程序）；同时以 `SECURITY_IDENTIFICATION` 模拟级别打开管道，防止服务端反向冒充客户端。无法验证对端身份时立即断开并报错，避免本地伪造服务读取代理密码与订阅令牌。
+
+---
+
+### English
+
+#### Security
+
+- **Registered Service Path Re-Validation Before Start**: Before asking Windows to start an installed `AntlaneService`, the service now re-reads the SCM-registered executable path and repeats the fixed-drive, reparse-point, owner, and write-permission checks; on failure it refuses to start the service with `LocalSystem` privileges and prompts the user to reinstall Antlane into an administrator-protected directory, preventing privilege escalation through a replaced binary in a legacy standard-user-writable location.
+- **Control Pipe Server Identity Verification**: Before writing requests to the `AntlaneControl` management pipe, the desktop verifies that the pipe server runs as `SYSTEM` or an elevated administrator and that its image is the installed `antlane-service.exe` (or the service binary shipped next to the app); the pipe is also opened with `SECURITY_IDENTIFICATION` impersonation level so the server cannot impersonate the client. Unverifiable peers are disconnected with an error, preventing a local impersonating process from reading proxy passwords and subscription tokens.
+
 ## [0.6.0] - 2026-12-06
 
 ### 中文说明
