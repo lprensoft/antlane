@@ -1,8 +1,10 @@
-import { useState, type FormEvent } from "react";
+import { useMemo, useState, type FormEvent } from "react";
 import { api } from "../api";
 import type { TranslationKey } from "../i18n";
 import {
+  BUILTIN_MIHOMO_PROXY_ID,
   customProxyMihomoName,
+  parseCustomProxyMihomoName,
   type EngineStatus,
   type MihomoConfig,
   type MihomoMode,
@@ -47,6 +49,7 @@ function isLoopbackHost(host: string): boolean {
 interface ProxiesPageProps {
   status: EngineStatus | null;
   serviceOffline: boolean;
+  adminUnavailable: boolean;
   proxySubTab: ProxySubTab;
   onSubTabChange: (tab: ProxySubTab) => void;
   mihomoProxiesSnap: MihomoProxiesSnapshot | null;
@@ -65,6 +68,7 @@ interface ProxiesPageProps {
 export function ProxiesPage({
   status,
   serviceOffline,
+  adminUnavailable,
   proxySubTab,
   onSubTabChange,
   mihomoProxiesSnap,
@@ -101,6 +105,32 @@ export function ProxiesPage({
   const proxies = status?.config.proxies ?? [];
   const proxyEditorOpen = showProxyForm || editingProxy;
   const mihomoRunning = Boolean(!serviceOffline && status?.mihomo?.running);
+  const privilegedBoundProxyIds = useMemo(() => {
+    const bound = new Set<string>();
+    for (const rule of status?.config.rules ?? []) {
+      if (
+        rule.action.type === "proxy" &&
+        rule.action.proxy_id !== BUILTIN_MIHOMO_PROXY_ID
+      ) {
+        bound.add(rule.action.proxy_id.toLowerCase());
+      }
+      const mihomoCustomId = parseCustomProxyMihomoName(rule.mihomo_target);
+      if (mihomoCustomId) {
+        bound.add(mihomoCustomId.toLowerCase());
+      }
+    }
+    const upd = status?.config.system_updater;
+    if (upd?.enabled) {
+      const updTargetId = parseCustomProxyMihomoName(upd.target_override);
+      if (updTargetId) {
+        bound.add(updTargetId.toLowerCase());
+      }
+      if (upd.fallback_proxy_id) {
+        bound.add(upd.fallback_proxy_id.toLowerCase());
+      }
+    }
+    return bound;
+  }, [status?.config.rules, status?.config.system_updater]);
 
   const resetProxyForm = () => {
     setProxyId(crypto.randomUUID());
@@ -259,6 +289,7 @@ export function ProxiesPage({
           proxySubTab === "external" ? (
             <Button
               variant="primary"
+              disabled={serviceOffline}
               onClick={() => {
                 if (proxyEditorOpen && !editingProxy) {
                   setShowProxyForm(false);
@@ -299,6 +330,7 @@ export function ProxiesPage({
           customProxies={proxies}
           loading={mihomoProxiesLoading}
           serviceOffline={serviceOffline}
+          adminUnavailable={adminUnavailable}
           t={t}
           onRefreshSnapshot={() => onRefreshMihomoProxies(false)}
           onRefreshStatus={onRefreshStatus}
@@ -324,6 +356,8 @@ export function ProxiesPage({
                   <Button
                     variant="primary"
                     size="sm"
+                    disabled={adminUnavailable}
+                    title={adminUnavailable ? t("mihomoProxies.enableCoreAdminTip") : undefined}
                     onClick={() => void onSaveMihomoPatch({ enabled: true })}
                   >
                     {t("mihomoProxies.enableCoreBtn")}
@@ -576,6 +610,12 @@ export function ProxiesPage({
                       : null;
                 const hasTestError = Boolean(rowTest?.error);
                 const isTestingRow = Boolean(testingRowIds[p.id]);
+                const isRuleBound = privilegedBoundProxyIds.has(p.id.toLowerCase());
+                const mutateLocked = serviceOffline || (adminUnavailable && isRuleBound);
+                const mutateLockTip =
+                  adminUnavailable && isRuleBound
+                    ? t("proxies.boundToRuleAdminTip")
+                    : undefined;
                 const iconTone = hasTestError
                   ? "danger"
                   : effectiveLatency != null || mihomoRunning
@@ -595,6 +635,9 @@ export function ProxiesPage({
                           <Badge tone="neutral">
                             {p.udp_enabled ? t("proxies.udpOn") : t("proxies.tcpOnly")}
                           </Badge>
+                        )}
+                        {isRuleBound && (
+                          <Badge tone="warn">{t("proxies.boundToRuleBadge")}</Badge>
                         )}
                       </>
                     }
@@ -636,7 +679,8 @@ export function ProxiesPage({
                         <Button
                           size="sm"
                           iconOnly
-                          title={t("proxies.editTitle")}
+                          disabled={mutateLocked}
+                          title={mutateLockTip ?? t("proxies.editTitle")}
                           onClick={() => handleEditProxy(p)}
                         >
                           <EditIcon />
@@ -645,7 +689,8 @@ export function ProxiesPage({
                           variant="danger"
                           size="sm"
                           iconOnly
-                          title={t("proxies.deleteTitle")}
+                          disabled={mutateLocked}
+                          title={mutateLockTip ?? t("proxies.deleteTitle")}
                           onClick={async () => {
                             onError(null);
                             try {

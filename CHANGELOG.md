@@ -11,7 +11,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### 中文说明
 
+#### 新增
+
+- **从管理员一键返回普通用户模式**：在侧边栏底部权限栏、「设置」页与系统托盘菜单新增「返回普通用户」入口；以管理员身份运行界面时，可直接复用当前桌面 Explorer 普通用户令牌与环境重启并通过单实例接管切换回普通用户会话（若桌面外壳本身处于提权状态则明确提示并拒绝）。
+
+#### 变更
+
+- **分层权限模型（仅应用规则与高危安全功能需管理员权限）**：普通用户模式不再锁定为全只读视图，现可完整管理订阅配置、切换代理节点与延迟测速、调整流量模式与 Mixed 端口、编辑自定义分流规则、管理未绑定应用规则的独立代理、探测出口 IP 与更新 Geo 数据库及刷新 DNS 缓存；应用规则与 WFP 网络锁、引擎总开关、内置内核启停与自定义内核路径、IPv6 防泄漏、DNS 透明劫持策略、连接历史、流量统计、服务/内核日志及配置还原与明文导出仍严格要求管理员权限。
+
 #### 安全
+
+- **普通用户操作管道隔离与对端身份校验**：新增 `AntlaneUser` 命名管道，沿用不含创建服务端实例权限及拒绝网络/远端连接的受限非管理员 DACL，继续拦截受控进程及其子进程访问，并在服务端强制校验普通用户请求白名单、高危核心字段不可变守卫以及已绑定应用规则或系统更新代理的独立服务器防篡改保护；同时桌面端在普通用户身份发送订阅链接或代理凭据前，通过内核管道对象所有者 SID（`SYSTEM` 或管理员组）与 SCM 服务进程 PID 双重校验对端服务身份。
 
 - **启动、更新重启与开机自启阶段的严格服务路径防护**：在启动已安装的 `AntlaneService` 及应用内更新（包括更新前服务处于停止状态的场景）完成提交前，严格校验 SCM 注册的命令行格式与可执行路径（拒绝含空格未加引号或格式异常的歧义 `ImagePath`，并在重装、服务重启或受保护目录更新迁移时重写规范引号路径）；若发现旧服务指向不安全或存在歧义的路径，除阻止以 `LocalSystem` 权限启动外还会自动禁用其开机自启（禁用失败时由服务端、桌面端与安装程序一致提示管理员手动清理步骤），同时在更新器读取或改写服务配置失败、未确认禁用结果或重读配置未确认指向已校验文件时中止启动与更新提交，防止旧版注册在更新后或开机时继续运行。
 - **管理控制管道对端身份校验**：桌面端在向 `AntlaneControl` 管理管道写入请求前，校验管道服务端必须具备 `SYSTEM` 身份或已启用的本地 `Administrators` 组提权管理员令牌（与服务端授权条件保持一致），且其映像路径为已安装的 `antlane-service.exe`（或应用同目录的服务程序）；同时以 `SECURITY_IDENTIFICATION` 模拟级别打开管道，防止服务端反向冒充客户端。无法验证对端身份时立即断开并报错，避免本地伪造服务读取代理密码与订阅令牌。
@@ -20,7 +30,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### English
 
+#### Added
+
+- **One-Click Return to Standard User Mode**: Added a **Return to Standard User** action across the sidebar privilege footer, **Settings**, and the system tray menu so an elevated Administrator UI session can de-elevate back to a non-elevated desktop session using the active Explorer user token and single-instance takeover (failing cleanly if the desktop shell itself is elevated).
+
+#### Changed
+
+- **Two-Tier Privilege Model (Admin Required Only for App Rules & Security Controls)**: Standard-user desktop sessions are no longer locked into a full read-only summary view and can now manage subscriptions/profiles, select proxy nodes and run latency tests, switch proxy modes and toggle Mixed port, edit custom routing rules, manage standalone custom proxies not referenced by privileged policies, probe public exit IP, update Geo databases, and flush DNS cache; App Rules and WFP Kill Switch locks, master engine toggle, built-in core start/stop and custom kernel paths, IPv6 leak guard, DNS hijack policy, connection/traffic telemetry, service/core logs, and backup import/plaintext export remain strictly Administrator-only.
+
 #### Security
+
+- **Restricted Standard-User Operation Pipe & Non-Elevated Peer Verification**: Added the `AntlaneUser` named pipe with a non-admin DACL that omits pipe-instance creation rights and blocks network/remote pipe clients, continues blocking controlled processes and their child trees, and enforces server-side command allowlists, immutable admin core-field guards, and protection against modifying rule- or updater-bound custom proxies; non-elevated desktop clients also verify the pipe server kernel owner (`SYSTEM` or `Administrators`) plus SCM service PID / binary identity before transmitting subscription tokens or proxy credentials.
 
 - **Strict Service Path Enforcement Across Startup, In-App Updates, and Auto-Start**: Before starting an installed `AntlaneService` or committing an in-app update (including when an existing auto-start service was stopped prior to the update), strictly validates the SCM-registered command line and executable path (rejecting ambiguous unquoted paths containing spaces or malformed quoting, and rewriting properly quoted paths on reinstall, service restart, or protected-directory update migration); when an unsafe or ambiguous legacy registration is detected, refuses `LocalSystem` startup and automatically disables auto-start (with manual cleanup guidance surfaced consistently across the service, desktop UI, and installer if disabling fails), while propagating updater SCM read/write failures, verifying disable persistence, and re-verifying the persisted SCM `ImagePath` so an un-migrated registration cannot launch after updates or on Windows reboot.
 - **Control Pipe Server Identity Verification**: Before writing requests to the `AntlaneControl` management pipe, the desktop verifies that the pipe server holds a `SYSTEM` token or an elevated token with enabled local `Administrators` group membership (matching server-side authorization) and that its image is the installed `antlane-service.exe` (or the service binary shipped next to the app); the pipe is also opened with `SECURITY_IDENTIFICATION` impersonation level so the server cannot impersonate the client. Unverifiable peers are disconnected with an error, preventing a local impersonating process from reading proxy passwords and subscription tokens.

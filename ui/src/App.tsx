@@ -130,6 +130,7 @@ export default function App() {
   const [isElevated, setIsElevated] = useState<boolean | null>(null);
   const [minimalStatus, setMinimalStatus] = useState<MinimalEngineStatus | null>(null);
   const [relaunchingAdmin, setRelaunchingAdmin] = useState(false);
+  const [relaunchingStandard, setRelaunchingStandard] = useState(false);
   const [backupRestoreSeq, setBackupRestoreSeq] = useState(0);
   const [serviceOffline, setServiceOffline] = useState(false);
   const [startupState, setStartupState] = useState<BackendStartupStatus | null>(null);
@@ -341,17 +342,25 @@ export default function App() {
         setIsElevated(elevated);
       }
 
-      if (!elevated) {
-        const ms = await api.getMinimalStatus();
+      try {
+        const s = await api.getStatus();
         if (seq !== statusReqSeqRef.current) {
           return;
         }
-        setMinimalStatus(ms);
+        setStatus(s);
+        setMinimalStatus(null);
         setServiceOffline(false);
-        setTrafficHistory((prev) => [...prev.slice(-29), { up: 0, down: 0 }]);
+        const nextUp = s.mihomo?.running
+          ? (s.mihomo.telemetry?.up_bytes_per_sec ?? 0)
+          : 0;
+        const nextDown = s.mihomo?.running
+          ? (s.mihomo.telemetry?.down_bytes_per_sec ?? 0)
+          : 0;
+        setTrafficHistory((prev) => [...prev.slice(-29), { up: nextUp, down: nextDown }]);
         if (wasOfflineRef.current) {
           wasOfflineRef.current = false;
           setErrorMsg(null);
+          lastEventIdRef.current = 0;
         }
         setStartupState((prev) =>
           prev?.phase === "running"
@@ -359,28 +368,33 @@ export default function App() {
             : { seq: prev?.seq ?? 0, phase: "running", message: null },
         );
         return;
+      } catch (statusErr) {
+        if (seq !== statusReqSeqRef.current) {
+          return;
+        }
+        if (!elevated) {
+          // Compatibility fallback for older background service without AntlaneUser pipe.
+          const ms = await api.getMinimalStatus();
+          if (seq !== statusReqSeqRef.current) {
+            return;
+          }
+          setStatus(null);
+          setMinimalStatus(ms);
+          setServiceOffline(false);
+          setTrafficHistory((prev) => [...prev.slice(-29), { up: 0, down: 0 }]);
+          if (wasOfflineRef.current) {
+            wasOfflineRef.current = false;
+            setErrorMsg(null);
+          }
+          setStartupState((prev) =>
+            prev?.phase === "running"
+              ? prev
+              : { seq: prev?.seq ?? 0, phase: "running", message: null },
+          );
+          return;
+        }
+        throw statusErr;
       }
-
-      const s = await api.getStatus();
-      if (seq !== statusReqSeqRef.current) {
-        return;
-      }
-      setStatus(s);
-      setMinimalStatus(null);
-      setServiceOffline(false);
-      const nextUp = s.mihomo?.running ? (s.mihomo.telemetry?.up_bytes_per_sec ?? 0) : 0;
-      const nextDown = s.mihomo?.running ? (s.mihomo.telemetry?.down_bytes_per_sec ?? 0) : 0;
-      setTrafficHistory((prev) => [...prev.slice(-29), { up: nextUp, down: nextDown }]);
-      if (wasOfflineRef.current) {
-        wasOfflineRef.current = false;
-        setErrorMsg(null);
-        lastEventIdRef.current = 0;
-      }
-      setStartupState((prev) =>
-        prev?.phase === "running"
-          ? prev
-          : { seq: prev?.seq ?? 0, phase: "running", message: null },
-      );
     } catch {
       if (seq !== statusReqSeqRef.current) {
         return;
@@ -398,15 +412,13 @@ export default function App() {
     .join("\n");
 
   useEffect(() => {
-    if (isElevated !== true || serviceOffline || !status) {
-      if (serviceOffline || isElevated === false) {
-        mihomoProxiesReqSeqRef.current += 1;
-        mihomoProfilesReqSeqRef.current += 1;
-        setMihomoProxiesSnap(null);
-        setMihomoProxiesSnapToken(null);
-        setMihomoProxiesLoading(false);
-        setMihomoProfilesSettled(false);
-      }
+    if (serviceOffline || !status) {
+      mihomoProxiesReqSeqRef.current += 1;
+      mihomoProfilesReqSeqRef.current += 1;
+      setMihomoProxiesSnap(null);
+      setMihomoProxiesSnapToken(null);
+      setMihomoProxiesLoading(false);
+      setMihomoProfilesSettled(false);
       return;
     }
     void refreshMihomoProfiles();
@@ -419,7 +431,7 @@ export default function App() {
       setMihomoProxiesLoading(false);
     }
   }, [
-    isElevated,
+    Boolean(status),
     serviceOffline,
     page,
     status?.mihomo?.running,
@@ -431,7 +443,7 @@ export default function App() {
   ]);
 
   useEffect(() => {
-    if (isElevated !== true || serviceOffline || !status?.mihomo?.running) {
+    if (serviceOffline || !status?.mihomo?.running) {
       mihomoRulesReqSeqRef.current += 1;
       setMihomoRules(null);
       setMihomoRulesLoading(false);
@@ -440,7 +452,6 @@ export default function App() {
     void refreshMihomoRules(true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
-    isElevated,
     serviceOffline,
     status?.mihomo?.running,
     status?.mihomo?.active_profile_id,
@@ -457,7 +468,6 @@ export default function App() {
     .join("|");
   const waitingMihomoSnap = Boolean(
     !serviceOffline &&
-      isElevated === true &&
       status?.mihomo?.config.enabled &&
       status.mihomo.running &&
       mihomoModeForExit !== "direct" &&
@@ -472,7 +482,7 @@ export default function App() {
   );
 
   let exitIpTriggerKey: string | null = null;
-  if (!serviceOffline && isElevated === true && status) {
+  if (!serviceOffline && status) {
     if (status.mihomo?.config.enabled) {
       if (status.mihomo.running) {
         if (mihomoModeForExit === "direct") {
@@ -1222,6 +1232,18 @@ export default function App() {
     }
   };
 
+  const handleRelaunchAsStandardUser = async () => {
+    if (relaunchingStandard) return;
+    setErrorMsg(null);
+    setRelaunchingStandard(true);
+    try {
+      await api.relaunchAsStandardUser();
+    } catch (err) {
+      setErrorMsg(String(err));
+      setRelaunchingStandard(false);
+    }
+  };
+
   const handleUninstallService = async () => {
     if (serviceOpPending) return;
     setErrorMsg(null);
@@ -1241,7 +1263,8 @@ export default function App() {
     startupState?.phase === "checking" || startupState?.phase === "starting";
   const isWindowsServiceInstalled =
     windowsServiceState !== null && windowsServiceState !== "not_installed";
-  const controlUnavailable = serviceOffline || isElevated !== true;
+  const adminUnavailable = serviceOffline || isElevated !== true;
+  const userUnavailable = serviceOffline || !status;
 
   const rules = status?.config.rules ?? [];
   const proxies = status?.config.proxies ?? [];
@@ -1287,6 +1310,10 @@ export default function App() {
         profilesCount={mihomoProfiles.length}
         mihomoProxiesSnap={mihomoProxiesSnap}
         hasUpdate={Boolean(updateInfo?.has_update)}
+        relaunchingAdmin={relaunchingAdmin}
+        relaunchingStandard={relaunchingStandard}
+        onRelaunchAsAdmin={() => void handleRelaunchAsAdmin()}
+        onRelaunchAsStandardUser={() => void handleRelaunchAsStandardUser()}
         t={t}
       />
 
@@ -1308,7 +1335,10 @@ export default function App() {
             isFillHeightPage ? "is-fill-height" : ""
           }`}
         >
-          {isElevated === false && !serviceOffline && (
+          {isElevated === false &&
+            !serviceOffline &&
+            status === null &&
+            minimalStatus !== null && (
             <Banner
               tone="info"
               icon={<ShieldIcon />}
@@ -1398,14 +1428,29 @@ export default function App() {
               title={t("banner.wfpErrTitle")}
               description={<span className="mono">{status.wfp_error}</span>}
               actions={
-                <Button
-                  variant="primary"
-                  size="sm"
-                  disabled={wfpSyncPending}
-                  onClick={() => void handleRetryWfpSync()}
-                >
-                  {t("banner.wfpRetryBtn")}
-                </Button>
+                adminUnavailable ? (
+                  isElevated === false ? (
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      disabled={relaunchingAdmin}
+                      onClick={() => void handleRelaunchAsAdmin()}
+                    >
+                      {relaunchingAdmin
+                        ? t("banner.relaunchingAdminBtn")
+                        : t("banner.relaunchAdminBtn")}
+                    </Button>
+                  ) : undefined
+                ) : (
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    disabled={wfpSyncPending}
+                    onClick={() => void handleRetryWfpSync()}
+                  >
+                    {t("banner.wfpRetryBtn")}
+                  </Button>
+                )
               }
             />
           )}
@@ -1565,6 +1610,7 @@ export default function App() {
               <DashboardPage
                 status={status}
                 serviceOffline={serviceOffline}
+                adminUnavailable={adminUnavailable}
                 isStartingService={isStartingService}
                 profiles={mihomoProfiles}
                 proxiesSnapshot={mihomoProxiesSnap}
@@ -1602,7 +1648,11 @@ export default function App() {
           {page === "rules" && (
             <RulesPage
               status={status}
-              serviceOffline={controlUnavailable}
+              serviceOffline={userUnavailable}
+              adminUnavailable={adminUnavailable}
+              isElevated={isElevated}
+              relaunchingAdmin={relaunchingAdmin}
+              onRelaunchAsAdmin={() => void handleRelaunchAsAdmin()}
               mihomoProxiesSnap={mihomoProxiesSnap}
               openNewRuleSignal={openNewRuleSignal}
               onConsumeOpenNewRule={() => setOpenNewRuleSignal(0)}
@@ -1620,7 +1670,8 @@ export default function App() {
               activeSubTab={routingSubTab}
               onSubTabChange={setRoutingSubTab}
               status={status}
-              serviceOffline={controlUnavailable}
+              serviceOffline={userUnavailable}
+              adminUnavailable={adminUnavailable}
               mihomoProxiesSnap={mihomoProxiesSnap}
               mihomoPending={mihomoPending}
               activeRules={mihomoRules ?? []}
@@ -1636,7 +1687,8 @@ export default function App() {
           {page === "proxies" && (
             <ProxiesPage
               status={status}
-              serviceOffline={controlUnavailable}
+              serviceOffline={userUnavailable}
+              adminUnavailable={adminUnavailable}
               proxySubTab={proxySubTab}
               onSubTabChange={setProxySubTab}
               mihomoProxiesSnap={mihomoProxiesSnap}
@@ -1658,7 +1710,7 @@ export default function App() {
               profiles={mihomoProfiles}
               activeProfileId={activeProfileId ?? status?.mihomo?.active_profile_id ?? null}
               refreshingAll={refreshingAllProfiles}
-              serviceOffline={controlUnavailable}
+              serviceOffline={userUnavailable}
               locale={locale}
               openAddSignal={openAddProfileSignal}
               onConsumeOpenAdd={() => setOpenAddProfileSignal(0)}
@@ -1674,6 +1726,10 @@ export default function App() {
               status={status}
               events={events}
               recordingLogs={recordingLogs}
+              serviceOffline={serviceOffline}
+              isElevated={isElevated}
+              relaunchingAdmin={relaunchingAdmin}
+              onRelaunchAsAdmin={() => void handleRelaunchAsAdmin()}
               locale={locale}
               t={t}
               onToggleRecordingLogs={setRecordingLogs}
@@ -1685,7 +1741,11 @@ export default function App() {
           {page === "traffic" && (
             <TrafficStatsPage
               status={status}
-              serviceOffline={controlUnavailable}
+              serviceOffline={adminUnavailable}
+              serviceActuallyOffline={serviceOffline}
+              isElevated={isElevated}
+              relaunchingAdmin={relaunchingAdmin}
+              onRelaunchAsAdmin={() => void handleRelaunchAsAdmin()}
               locale={locale}
               t={t}
               onError={setErrorMsg}
@@ -1697,7 +1757,11 @@ export default function App() {
               activeSubTab={systemLogsTab}
               onSubTabChange={setSystemLogsTab}
               status={status}
-              serviceOffline={controlUnavailable}
+              serviceOffline={adminUnavailable}
+              serviceActuallyOffline={serviceOffline}
+              isElevated={isElevated}
+              relaunchingAdmin={relaunchingAdmin}
+              onRelaunchAsAdmin={() => void handleRelaunchAsAdmin()}
               windowsServiceState={windowsServiceState}
               appVersion={appVersion}
               locale={locale}
@@ -1712,7 +1776,13 @@ export default function App() {
               status={status}
               mihomoProxiesSnap={mihomoProxiesSnap}
               serviceOffline={serviceOffline}
-              controlUnavailable={controlUnavailable}
+              userUnavailable={userUnavailable}
+              controlUnavailable={adminUnavailable}
+              isElevated={isElevated}
+              relaunchingAdmin={relaunchingAdmin}
+              relaunchingStandard={relaunchingStandard}
+              onRelaunchAsAdmin={() => void handleRelaunchAsAdmin()}
+              onRelaunchAsStandardUser={() => void handleRelaunchAsStandardUser()}
               isStartingService={isStartingService}
               windowsServiceState={windowsServiceState}
               serviceOpPending={serviceOpPending}

@@ -3,7 +3,7 @@ use crate::tray::AppLocale;
 use antlane_common::BackupUiPrefs;
 use serde::{Deserialize, Serialize};
 use std::ffi::c_void;
-use std::os::windows::ffi::OsStringExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawHandle, RawHandle};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -14,15 +14,19 @@ use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::windows::named_pipe::NamedPipeServer;
 use uuid::Uuid;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, LocalFree, ERROR_CANCELLED, HANDLE, INVALID_HANDLE_VALUE,
-    WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, GetLastError, LocalFree, ERROR_CANCELLED, ERROR_SUCCESS, HANDLE,
+    INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
-use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
+use windows_sys::Win32::Security::Authorization::{
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SE_KERNEL_OBJECT,
+};
 use windows_sys::Win32::Security::{
-    CheckTokenMembership, CreateWellKnownSid, EqualSid, GetTokenInformation, IsTokenRestricted,
-    TokenElevation, TokenGroups, TokenRestrictedSids, TokenUser, WinBuiltinAdministratorsSid,
-    WinLocalSystemSid, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, SID_AND_ATTRIBUTES,
-    TOKEN_ELEVATION, TOKEN_GROUPS, TOKEN_INFORMATION_CLASS, TOKEN_QUERY, TOKEN_USER,
+    CheckTokenMembership, CreateWellKnownSid, DuplicateTokenEx, EqualSid, GetTokenInformation,
+    IsTokenRestricted, SecurityImpersonation, TokenElevation, TokenGroups, TokenPrimary,
+    TokenRestrictedSids, TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+    OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
+    SID_AND_ATTRIBUTES, TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_GROUPS, TOKEN_INFORMATION_CLASS,
+    TOKEN_QUERY, TOKEN_USER,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
@@ -30,29 +34,35 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
+use windows_sys::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
 use windows_sys::Win32::System::Pipes::{
     CreateNamedPipeW, GetNamedPipeClientProcessId, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_WAIT,
 };
 use windows_sys::Win32::System::Services::{
     CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceConfigW, QueryServiceStatus,
-    QUERY_SERVICE_CONFIGW, SC_HANDLE, SC_MANAGER_CONNECT, SERVICE_DISABLED, SERVICE_QUERY_CONFIG,
-    SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STOPPED,
-    SERVICE_STOP_PENDING,
+    QueryServiceStatusEx, QUERY_SERVICE_CONFIGW, SC_HANDLE, SC_MANAGER_CONNECT,
+    SC_STATUS_PROCESS_INFO, SERVICE_DISABLED, SERVICE_QUERY_CONFIG, SERVICE_QUERY_STATUS,
+    SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_PROCESS,
+    SERVICE_STOPPED, SERVICE_STOP_PENDING,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetExitCodeProcess, GetProcessId, OpenProcess, OpenProcessToken,
-    QueryFullProcessImageNameW, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
+    CreateProcessWithTokenW, GetCurrentProcess, GetExitCodeProcess, GetProcessId, OpenProcess,
+    OpenProcessToken, QueryFullProcessImageNameW, WaitForSingleObject, CREATE_UNICODE_ENVIRONMENT,
+    PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, STARTUPINFOW,
 };
 use windows_sys::Win32::UI::Shell::{
     ShellExecuteExW, ShellExecuteW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNORMAL};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetShellWindow, GetWindowThreadProcessId, SW_HIDE, SW_SHOWNORMAL,
+};
 
 const SERVICE_NAME: &str = "AntlaneService";
 const SERVICE_EXE_NAME: &str = "antlane-service.exe";
 const SE_ERR_ACCESSDENIED: isize = 5;
 const SE_GROUP_ENABLED: u32 = 0x0000_0004;
 const SE_GROUP_USE_FOR_DENY_ONLY: u32 = 0x0000_0010;
+const TOKEN_MAXIMUM_ALLOWED: u32 = 0x0200_0000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ElevatedServiceAction {
@@ -896,6 +906,188 @@ pub(crate) fn verify_service_server_process(server_pid: u32) -> Result<PathBuf, 
     }
 }
 
+struct SecurityDescriptorGuard(PSECURITY_DESCRIPTOR);
+
+impl Drop for SecurityDescriptorGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                LocalFree(self.0 as *mut c_void);
+            }
+        }
+    }
+}
+
+fn query_windows_service_running_pid() -> Option<u32> {
+    unsafe {
+        let scm = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
+        if scm.is_null() {
+            return None;
+        }
+        let service_name_w: Vec<u16> = SERVICE_NAME
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let svc = OpenServiceW(scm, service_name_w.as_ptr(), SERVICE_QUERY_STATUS);
+        let mut pid = None;
+        if !svc.is_null() {
+            let mut ssp: SERVICE_STATUS_PROCESS = std::mem::zeroed();
+            let mut bytes_needed: u32 = 0;
+            if QueryServiceStatusEx(
+                svc,
+                SC_STATUS_PROCESS_INFO,
+                &mut ssp as *mut _ as *mut u8,
+                std::mem::size_of::<SERVICE_STATUS_PROCESS>() as u32,
+                &mut bytes_needed,
+            ) != 0
+                && ssp.dwProcessId != 0
+                && matches!(
+                    ssp.dwCurrentState,
+                    SERVICE_RUNNING | SERVICE_START_PENDING
+                )
+            {
+                pid = Some(ssp.dwProcessId);
+            }
+            CloseServiceHandle(svc);
+        }
+        CloseServiceHandle(scm);
+        pid
+    }
+}
+
+fn is_pid_service_exe_via_toolhelp(target_pid: u32) -> bool {
+    if target_pid == 0 {
+        return false;
+    }
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+            return false;
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut found = false;
+        if Process32FirstW(snap, &mut entry) != 0 {
+            loop {
+                if entry.th32ProcessID == target_pid {
+                    let len = entry
+                        .szExeFile
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(entry.szExeFile.len());
+                    let exe_name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+                    found = exe_name.eq_ignore_ascii_case(SERVICE_EXE_NAME);
+                    break;
+                }
+                if Process32NextW(snap, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snap);
+        found
+    }
+}
+
+fn query_process_image_path(pid: u32) -> Option<PathBuf> {
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() || process == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let mut image_buf = vec![0u16; 32768];
+        let mut image_len = image_buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(process, 0, image_buf.as_mut_ptr(), &mut image_len);
+        CloseHandle(process);
+        if ok == 0 || image_len == 0 {
+            return None;
+        }
+        Some(PathBuf::from(String::from_utf16_lossy(
+            &image_buf[..image_len as usize],
+        )))
+    }
+}
+
+/// Verifies the IPC pipe server for both elevated and non-elevated callers.
+/// For elevated callers, performs strict process token & image path verification.
+/// For non-elevated callers connecting to `LocalSystem` or elevated `AntlaneService`
+/// (where `OpenProcessToken` fails with `ACCESS_DENIED`), verifies kernel pipe owner
+/// (`SYSTEM` or `Administrators`) plus SCM service PID / image identity.
+pub(crate) fn verify_pipe_handle_server_for_current_privilege(
+    pipe_handle: HANDLE,
+    server_pid: u32,
+) -> Result<(), String> {
+    if pipe_handle.is_null() || pipe_handle == INVALID_HANDLE_VALUE || server_pid == 0 {
+        return Err("无法确认服务通道对端句柄或服务端进程 PID".to_string());
+    }
+    if verify_service_server_process(server_pid).is_ok() {
+        return Ok(());
+    }
+    if is_current_process_elevated() {
+        return verify_service_server_process(server_pid).map(|_| ());
+    }
+
+    unsafe {
+        let mut owner_sid: PSID = std::ptr::null_mut();
+        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        let rc = GetSecurityInfo(
+            pipe_handle,
+            SE_KERNEL_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner_sid,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut sd,
+        );
+        let _sd_guard = SecurityDescriptorGuard(sd);
+        if rc != ERROR_SUCCESS || sd.is_null() || owner_sid.is_null() {
+            return Err(format!(
+                "无法读取服务通道所有权安全信息 (win32={rc})，已拒绝发送请求以防止凭据泄露"
+            ));
+        }
+
+        let owner_is_system = create_well_known_sid_bytes(WinLocalSystemSid)
+            .is_some_and(|mut sid| EqualSid(owner_sid, sid.as_mut_ptr() as *mut c_void) != 0);
+        let owner_is_admin = create_well_known_sid_bytes(WinBuiltinAdministratorsSid)
+            .is_some_and(|mut sid| EqualSid(owner_sid, sid.as_mut_ptr() as *mut c_void) != 0);
+
+        if !owner_is_system && !owner_is_admin {
+            return Err(
+                "服务通道服务端所有者既非 SYSTEM 亦非管理员，可能存在本地伪造监听进程，已拒绝通信"
+                    .to_string(),
+            );
+        }
+
+        if let Some(image_path) = query_process_image_path(server_pid) {
+            if !expected_service_server_paths()
+                .iter()
+                .any(|expected| same_windows_path(expected, &image_path))
+            {
+                return Err(format!(
+                    "服务通道对端进程 '{}' 不是已安装的 Antlane 服务程序",
+                    image_path.display()
+                ));
+            }
+            return Ok(());
+        }
+
+        if owner_is_system && query_windows_service_running_pid() == Some(server_pid) {
+            return Ok(());
+        }
+        if owner_is_admin && is_pid_service_exe_via_toolhelp(server_pid) {
+            return Ok(());
+        }
+
+        Err(format!(
+            "无法验证服务通道对端进程 (PID {server_pid}) 为受信任的 Antlane 服务实例，已拒绝发送请求"
+        ))
+    }
+}
+
 fn is_service_process_alive() -> bool {
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -1353,6 +1545,251 @@ pub(crate) fn relaunch_gui_as_admin(app: &AppHandle, locale: AppLocale) -> Resul
     }
 
     crate::app_log::info("Elevated Antlane GUI launched; handing over single-instance lock and exiting");
+    crate::tray::capture_and_persist_main_window_bounds(app);
+    app.state::<crate::tray::AppLifecycleState>().mark_quitting();
+    if let Some(guard) = app.try_state::<crate::single_instance::SingleInstanceGuard>() {
+        guard.signal_shutdown();
+        guard.release();
+    }
+    app.exit(0);
+    Ok(())
+}
+
+fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        if rest.get(..4).is_some_and(|p| p.eq_ignore_ascii_case(r"unc\")) {
+            return PathBuf::from(format!(r"\\{}", &rest[4..]));
+        }
+        return PathBuf::from(rest);
+    }
+    path.to_path_buf()
+}
+
+fn format_takeover_command_line(exe_path: &Path) -> String {
+    let clean = strip_verbatim_prefix(exe_path);
+    format!(r#""{}" --takeover-instance"#, clean.to_string_lossy())
+}
+
+fn to_wide_null(os: &std::ffi::OsStr) -> Vec<u16> {
+    os.encode_wide().chain(std::iter::once(0)).collect()
+}
+
+pub(crate) fn relaunch_gui_as_standard_user(
+    app: &AppHandle,
+    locale: AppLocale,
+) -> Result<(), String> {
+    if !is_current_process_elevated() {
+        return Ok(());
+    }
+    if RELAUNCH_IN_PROGRESS
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Ok(());
+    }
+
+    let current_exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => {
+            RELAUNCH_IN_PROGRESS.store(false, Ordering::SeqCst);
+            return Err(format!("Failed resolving current executable path: {e}"));
+        }
+    };
+    let clean_exe = strip_verbatim_prefix(&current_exe);
+    let workdir = clean_exe
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    let spawn_res: Result<(), String> = unsafe {
+        let shell_hwnd = GetShellWindow();
+        if shell_hwnd.is_null() {
+            Err(match locale {
+                AppLocale::ZhCn => "无法定位桌面 Explorer 窗口，无法切换为普通用户模式".to_string(),
+                AppLocale::ZhTw => "無法定位桌面 Explorer 視窗，無法切換為一般使用者模式".to_string(),
+                AppLocale::En => {
+                    "Could not locate the desktop Explorer shell window to switch to standard user mode."
+                        .to_string()
+                }
+            })
+        } else {
+            let mut shell_pid: u32 = 0;
+            GetWindowThreadProcessId(shell_hwnd, &mut shell_pid);
+            if shell_pid == 0 {
+                Err(match locale {
+                    AppLocale::ZhCn => "无法解析桌面 Explorer 进程 PID".to_string(),
+                    AppLocale::ZhTw => "無法解析桌面 Explorer 程序 PID".to_string(),
+                    AppLocale::En => "Failed resolving desktop Explorer shell PID.".to_string(),
+                })
+            } else {
+                let proc_handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, shell_pid);
+                if proc_handle.is_null() || proc_handle == INVALID_HANDLE_VALUE {
+                    let err = GetLastError();
+                    Err(match locale {
+                        AppLocale::ZhCn => {
+                            format!("无法打开桌面 Explorer 进程以获取普通用户令牌 (win32={err})")
+                        }
+                        AppLocale::ZhTw => {
+                            format!("無法開啟桌面 Explorer 程序以取得一般使用者權杖 (win32={err})")
+                        }
+                        AppLocale::En => {
+                            format!("Failed opening desktop Explorer process (win32={err}).")
+                        }
+                    })
+                } else {
+                    let mut shell_token: HANDLE = std::ptr::null_mut();
+                    let ok_tok = OpenProcessToken(
+                        proc_handle,
+                        TOKEN_DUPLICATE | TOKEN_QUERY,
+                        &mut shell_token,
+                    );
+                    let tok_err = if ok_tok == 0 { GetLastError() } else { 0 };
+                    CloseHandle(proc_handle);
+
+                    if ok_tok == 0 || shell_token.is_null() {
+                        Err(match locale {
+                            AppLocale::ZhCn => {
+                                format!("读取桌面 Explorer 令牌失败 (win32={tok_err})")
+                            }
+                            AppLocale::ZhTw => {
+                                format!("讀取桌面 Explorer 權杖失敗 (win32={tok_err})")
+                            }
+                            AppLocale::En => {
+                                format!("OpenProcessToken(shell) failed (win32={tok_err}).")
+                            }
+                        })
+                    } else {
+                        let mut shell_elev = TOKEN_ELEVATION { TokenIsElevated: 0 };
+                        let mut ret_len: u32 = 0;
+                        let ok_elev = GetTokenInformation(
+                            shell_token,
+                            TokenElevation,
+                            &mut shell_elev as *mut _ as *mut c_void,
+                            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                            &mut ret_len,
+                        );
+                        if ok_elev != 0 && shell_elev.TokenIsElevated != 0 {
+                            CloseHandle(shell_token);
+                            Err(match locale {
+                                AppLocale::ZhCn => {
+                                    "当前桌面会话（Explorer）本身已处于提权状态，无法降权返回普通用户模式"
+                                        .to_string()
+                                }
+                                AppLocale::ZhTw => {
+                                    "目前桌面工作階段（Explorer）本身已處於提權狀態，無法降權返回一般使用者模式"
+                                        .to_string()
+                                }
+                                AppLocale::En => {
+                                    "The active desktop shell (Explorer) is itself elevated, so Antlane cannot de-elevate to a standard user session."
+                                        .to_string()
+                                }
+                            })
+                        } else {
+                            let mut primary_token: HANDLE = std::ptr::null_mut();
+                            let ok_dup = DuplicateTokenEx(
+                                shell_token,
+                                TOKEN_MAXIMUM_ALLOWED,
+                                std::ptr::null(),
+                                SecurityImpersonation,
+                                TokenPrimary,
+                                &mut primary_token,
+                            );
+                            let dup_err = if ok_dup == 0 { GetLastError() } else { 0 };
+                            CloseHandle(shell_token);
+
+                            if ok_dup == 0 || primary_token.is_null() {
+                                Err(match locale {
+                                    AppLocale::ZhCn => {
+                                        format!("复制桌面普通用户令牌失败 (win32={dup_err})")
+                                    }
+                                    AppLocale::ZhTw => {
+                                        format!("複製桌面一般使用者權杖失敗 (win32={dup_err})")
+                                    }
+                                    AppLocale::En => {
+                                        format!("DuplicateTokenEx failed (win32={dup_err}).")
+                                    }
+                                })
+                            } else {
+                                let mut env_block: *mut c_void = std::ptr::null_mut();
+                                let ok_env = CreateEnvironmentBlock(&mut env_block, primary_token, 0);
+                                if ok_env == 0 || env_block.is_null() {
+                                    let err = GetLastError();
+                                    CloseHandle(primary_token);
+                                    Err(match locale {
+                                        AppLocale::ZhCn => {
+                                            format!("创建普通用户环境块失败 (win32={err})")
+                                        }
+                                        AppLocale::ZhTw => {
+                                            format!("建立一般使用者環境區塊失敗 (win32={err})")
+                                        }
+                                        AppLocale::En => {
+                                            format!("CreateEnvironmentBlock failed (win32={err}).")
+                                        }
+                                    })
+                                } else {
+                                    let exe_w = to_wide_null(clean_exe.as_os_str());
+                                    let cmd_str = format_takeover_command_line(&clean_exe);
+                                    let mut cmd_w: Vec<u16> =
+                                        cmd_str.encode_utf16().chain(std::iter::once(0)).collect();
+                                    let dir_w = to_wide_null(workdir.as_os_str());
+
+                                    let mut si: STARTUPINFOW = std::mem::zeroed();
+                                    si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+                                    let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
+
+                                    let ok_proc = CreateProcessWithTokenW(
+                                        primary_token,
+                                        0,
+                                        exe_w.as_ptr(),
+                                        cmd_w.as_mut_ptr(),
+                                        CREATE_UNICODE_ENVIRONMENT,
+                                        env_block,
+                                        dir_w.as_ptr(),
+                                        &si,
+                                        &mut pi,
+                                    );
+                                    let proc_err = if ok_proc == 0 { GetLastError() } else { 0 };
+
+                                    DestroyEnvironmentBlock(env_block);
+                                    CloseHandle(primary_token);
+
+                                    if ok_proc == 0 {
+                                        Err(match locale {
+                                            AppLocale::ZhCn => {
+                                                format!("以普通用户身份重启界面失败 (win32={proc_err})")
+                                            }
+                                            AppLocale::ZhTw => {
+                                                format!("以一般使用者身分重新啟動介面失敗 (win32={proc_err})")
+                                            }
+                                            AppLocale::En => {
+                                                format!(
+                                                    "CreateProcessWithTokenW failed (win32={proc_err})."
+                                                )
+                                            }
+                                        })
+                                    } else {
+                                        CloseHandle(pi.hThread);
+                                        CloseHandle(pi.hProcess);
+                                        Ok(())
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    if let Err(err) = spawn_res {
+        RELAUNCH_IN_PROGRESS.store(false, Ordering::SeqCst);
+        return Err(err);
+    }
+
+    crate::app_log::info(
+        "Standard-user Antlane GUI launched; handing over single-instance lock and exiting",
+    );
     crate::tray::capture_and_persist_main_window_bounds(app);
     app.state::<crate::tray::AppLifecycleState>().mark_quitting();
     if let Some(guard) = app.try_state::<crate::single_instance::SingleInstanceGuard>() {
@@ -1830,6 +2267,26 @@ mod tests {
     fn service_server_identity_check_fails_closed_for_invalid_pids() {
         assert!(verify_service_server_process(0).is_err());
         assert!(verify_service_server_process(u32::MAX).is_err());
+        assert!(verify_pipe_handle_server_for_current_privilege(std::ptr::null_mut(), 0).is_err());
+        assert!(
+            verify_pipe_handle_server_for_current_privilege(INVALID_HANDLE_VALUE, 1234).is_err()
+        );
+    }
+
+    #[test]
+    fn takeover_command_line_strips_verbatim_prefix_and_quotes_spaces() {
+        assert_eq!(
+            format_takeover_command_line(Path::new(r"\\?\C:\Program Files\Antlane\antlane.exe")),
+            r#""C:\Program Files\Antlane\antlane.exe" --takeover-instance"#
+        );
+        assert_eq!(
+            format_takeover_command_line(Path::new(r"C:\Antlane\antlane.exe")),
+            r#""C:\Antlane\antlane.exe" --takeover-instance"#
+        );
+        assert_eq!(
+            format_takeover_command_line(Path::new(r"\\?\UNC\server\share\antlane.exe")),
+            r#""\\server\share\antlane.exe" --takeover-instance"#
+        );
     }
 
     #[test]

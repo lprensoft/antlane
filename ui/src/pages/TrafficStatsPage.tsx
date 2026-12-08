@@ -21,10 +21,12 @@ import {
   GlobeIcon,
   LayersIcon,
   ServerIcon,
+  ShieldIcon,
   TrashIcon,
 } from "../components/Icons";
 import { CompactProcessIcon } from "../components/RuleAppIcon";
 import {
+  Banner,
   Button,
   CustomSelect,
   EmptyState,
@@ -48,6 +50,10 @@ interface BucketSpec extends TrafficBucketWindow {
 interface TrafficStatsPageProps {
   status: EngineStatus | null;
   serviceOffline: boolean;
+  serviceActuallyOffline: boolean;
+  isElevated: boolean | null;
+  relaunchingAdmin: boolean;
+  onRelaunchAsAdmin: () => void;
   locale: Locale;
   t: (key: TranslationKey, params?: Record<string, string | number>) => string;
   onError: (msg: string | null) => void;
@@ -243,6 +249,10 @@ function compareMetrics(
 export function TrafficStatsPage({
   status,
   serviceOffline,
+  serviceActuallyOffline,
+  isElevated,
+  relaunchingAdmin,
+  onRelaunchAsAdmin,
   locale,
   t,
   onError,
@@ -594,6 +604,28 @@ export function TrafficStatsPage({
   return (
     <>
       <PageHeader title={t("traffic.title")} />
+
+      {!serviceActuallyOffline && isElevated === false && (
+        <Banner
+          tone="info"
+          compact
+          icon={<ShieldIcon />}
+          title={t("banner.adminMonitorTitle")}
+          description={t("banner.adminMonitorDesc")}
+          actions={
+            <Button
+              variant="primary"
+              size="sm"
+              disabled={relaunchingAdmin}
+              onClick={onRelaunchAsAdmin}
+            >
+              {relaunchingAdmin
+                ? t("banner.relaunchingAdminBtn")
+                : t("banner.relaunchAdminBtn")}
+            </Button>
+          }
+        />
+      )}
 
       {/* Top Toolbar */}
       <div className="traffic-toolbar">

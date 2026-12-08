@@ -109,7 +109,13 @@ interface SettingsPageProps {
   status: EngineStatus | null;
   mihomoProxiesSnap: MihomoProxiesSnapshot | null;
   serviceOffline: boolean;
+  userUnavailable: boolean;
   controlUnavailable: boolean;
+  isElevated: boolean | null;
+  relaunchingAdmin: boolean;
+  relaunchingStandard: boolean;
+  onRelaunchAsAdmin: () => void;
+  onRelaunchAsStandardUser: () => void;
   isStartingService: boolean;
   windowsServiceState: WindowsServiceState | null;
   serviceOpPending: "install" | "uninstall" | null;
@@ -156,7 +162,13 @@ export function SettingsPage({
   status,
   mihomoProxiesSnap,
   serviceOffline,
+  userUnavailable,
   controlUnavailable,
+  isElevated,
+  relaunchingAdmin,
+  relaunchingStandard,
+  onRelaunchAsAdmin,
+  onRelaunchAsStandardUser,
   isStartingService,
   windowsServiceState,
   serviceOpPending,
@@ -279,21 +291,21 @@ export function SettingsPage({
   }, [status?.mihomo?.config.dns, showDnsAdvanced]);
 
   const refreshGeoAssets = async () => {
-    if (controlUnavailable || !status) return;
+    if (userUnavailable || !status) return;
     try {
       const list = await api.listGeoAssets();
       setGeoAssets(list);
     } catch {
-      // ignore background refresh error when control pipe is unavailable
+      // ignore background refresh error when service user pipe is unavailable
     }
   };
 
   useEffect(() => {
-    if (!controlUnavailable && status) {
+    if (!userUnavailable && status) {
       void refreshGeoAssets();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [controlUnavailable, Boolean(status)]);
+  }, [userUnavailable, Boolean(status)]);
 
   useEffect(() => {
     return () => {
@@ -387,7 +399,7 @@ export function SettingsPage({
   };
 
   const handleUpdateGeoAsset = async (name: string) => {
-    if (controlUnavailable || updatingGeoName) return;
+    if (userUnavailable || updatingGeoName) return;
     onError(null);
     setGeoNotice(null);
     setUpdatingGeoName(name);
@@ -435,7 +447,7 @@ export function SettingsPage({
   };
 
   const handleFlushDnsCache = async () => {
-    if (controlUnavailable || dnsFlushPending) return;
+    if (userUnavailable || dnsFlushPending) return;
     onError(null);
     setDnsActionNotice(null);
     setDnsFlushPending(true);
@@ -666,7 +678,72 @@ export function SettingsPage({
     <>
       <PageHeader title={t("settings.title")} subtitle={t("settings.subtitle")} />
 
+      {!serviceOffline && isElevated === false && (
+        <Banner
+          tone="info"
+          compact
+          icon={<ShieldIcon />}
+          title={t("banner.adminSettingsTitle")}
+          description={t("banner.adminSettingsDesc")}
+          actions={
+            <Button
+              variant="primary"
+              size="sm"
+              disabled={relaunchingAdmin}
+              onClick={onRelaunchAsAdmin}
+            >
+              {relaunchingAdmin
+                ? t("banner.relaunchingAdminBtn")
+                : t("banner.relaunchAdminBtn")}
+            </Button>
+          }
+        />
+      )}
+
       <SettingGroup title={t("settings.appearance")}>
+        {isElevated !== null && (
+          <SettingRow
+            icon={<ShieldIcon />}
+            iconTone={isElevated ? "warn" : "info"}
+            title={
+              <>
+                <span>{t("settings.privilegeTitle")}</span>
+                <Badge tone={isElevated ? "warn" : "info"}>
+                  {isElevated ? t("sidebar.modeAdmin") : t("sidebar.modeStandard")}
+                </Badge>
+              </>
+            }
+            description={
+              isElevated
+                ? t("settings.privilegeAdminDesc")
+                : t("settings.privilegeStandardDesc")
+            }
+            control={
+              isElevated ? (
+                <Button
+                  size="sm"
+                  disabled={relaunchingStandard}
+                  onClick={onRelaunchAsStandardUser}
+                >
+                  {relaunchingStandard
+                    ? t("settings.returningStandardBtn")
+                    : t("settings.returnStandardBtn")}
+                </Button>
+              ) : (
+                <Button
+                  variant="primary"
+                  size="sm"
+                  disabled={relaunchingAdmin}
+                  onClick={onRelaunchAsAdmin}
+                >
+                  {relaunchingAdmin
+                    ? t("banner.relaunchingAdminBtn")
+                    : t("banner.relaunchAdminBtn")}
+                </Button>
+              )
+            }
+          />
+        )}
         <SettingRow
           icon={<MonitorIcon />}
           iconTone={autostartEnabled ? "accent" : "neutral"}
@@ -1152,7 +1229,7 @@ export function SettingsPage({
               {status?.mihomo?.enabled && (
                 <Button
                   size="sm"
-                  disabled={controlUnavailable || mihomoPending}
+                  disabled={userUnavailable || mihomoPending}
                   onClick={() => void onReloadMihomo()}
                 >
                   <RefreshIcon />
@@ -1176,7 +1253,7 @@ export function SettingsPage({
           control={
             <SegmentedControl<MihomoMode>
               ariaLabel={t("settings.mihomoModeAria")}
-              disabled={controlUnavailable || !status || mihomoPending}
+              disabled={userUnavailable || !status || mihomoPending}
               value={status?.mihomo?.config.mode ?? "rule"}
               onChange={(mode) => void onSetMihomoMode(mode)}
               options={[
@@ -1201,7 +1278,7 @@ export function SettingsPage({
           control={
             <Button
               size="sm"
-              disabled={controlUnavailable || mihomoPending}
+              disabled={userUnavailable || mihomoPending}
               onClick={() => void handleImportMihomoYaml()}
             >
               <span>{t("settings.mihomoImportYamlBtn")}</span>
@@ -1280,7 +1357,7 @@ export function SettingsPage({
                 min={1}
                 max={65535}
                 className="input is-sm mono mihomo-port-input"
-                disabled={controlUnavailable || mihomoPending}
+                disabled={userUnavailable || mihomoPending}
                 value={mihomoMixedPortInput}
                 onChange={(e) => {
                   mihomoPortDirtyRef.current = true;
@@ -1289,14 +1366,14 @@ export function SettingsPage({
               />
               <Button
                 size="sm"
-                disabled={controlUnavailable || mihomoPending}
+                disabled={userUnavailable || mihomoPending}
                 onClick={() => void handleApplyMihomoMixedPort()}
               >
                 <span>{t("settings.mihomoMixedSaveBtn")}</span>
               </Button>
               <ToggleSwitch
                 checked={Boolean(status?.mihomo?.config.mixed_port_enabled)}
-                disabled={controlUnavailable || !status || mihomoPending}
+                disabled={userUnavailable || !status || mihomoPending}
                 onChange={(next) => {
                   const parsed = Number(mihomoMixedPortInput.trim());
                   const port =
@@ -1324,7 +1401,7 @@ export function SettingsPage({
           control={
             <ToggleSwitch
               checked={Boolean(status?.mihomo?.config.unified_delay ?? true)}
-              disabled={controlUnavailable || !status || mihomoPending}
+              disabled={userUnavailable || !status || mihomoPending}
               onChange={(next) =>
                 void onSaveMihomoPatch({ unified_delay: next })
               }
@@ -1477,7 +1554,7 @@ export function SettingsPage({
           control={
             <Button
               size="sm"
-              disabled={controlUnavailable || dnsFlushPending}
+              disabled={userUnavailable || dnsFlushPending}
               onClick={() => void handleFlushDnsCache()}
             >
               <RefreshIcon />
@@ -1598,7 +1675,7 @@ export function SettingsPage({
           control={
             <ToggleSwitch
               checked={geoUseProxy}
-              disabled={controlUnavailable || Boolean(updatingGeoName)}
+              disabled={userUnavailable || Boolean(updatingGeoName)}
               onChange={setGeoUseProxy}
               ariaLabel={t("settings.geoUseProxyTitle")}
             />
@@ -1632,7 +1709,7 @@ export function SettingsPage({
               control={
                 <Button
                   size="sm"
-                  disabled={controlUnavailable || Boolean(updatingGeoName)}
+                  disabled={userUnavailable || Boolean(updatingGeoName)}
                   onClick={() => void handleUpdateGeoAsset(asset.name)}
                 >
                   <DownloadIcon />

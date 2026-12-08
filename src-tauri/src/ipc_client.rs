@@ -1,16 +1,16 @@
 use antlane_common::{
     IpcRequest, IpcResponse, MinimalEngineStatus, StatusIpcRequest, StatusIpcResponse,
-    CONTROL_PIPE_NAME, STATUS_PIPE_NAME,
+    CONTROL_PIPE_NAME, STATUS_PIPE_NAME, USER_PIPE_NAME,
 };
 use anyhow::{anyhow, bail, Result};
 use std::os::windows::io::{AsRawHandle, RawHandle};
 use std::time::Duration;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::windows::named_pipe::NamedPipeClient;
-use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_OVERLAPPED, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
-    FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, OPEN_EXISTING, SECURITY_IDENTIFICATION,
+    FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, OPEN_EXISTING, READ_CONTROL, SECURITY_IDENTIFICATION,
     SECURITY_SQOS_PRESENT, SYNCHRONIZE,
 };
 use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
@@ -54,23 +54,37 @@ pub(crate) async fn read_bounded_response_line<R: AsyncBufRead + Unpin>(
 }
 
 pub async fn request_with_timeout(req: IpcRequest, timeout: Duration) -> Result<IpcResponse> {
+    let elevated = crate::service_bootstrap::is_current_process_elevated();
+    if !elevated && !req.is_standard_user_allowed() {
+        return Err(anyhow!(
+            "该操作需要管理员权限，请以管理员身份重启 Antlane 后重试"
+        ));
+    }
+    let pipe_name = if elevated {
+        CONTROL_PIPE_NAME
+    } else {
+        USER_PIPE_NAME
+    };
+
     let mut attempts = 0;
     let client = loop {
-        match open_pipe_client(CONTROL_PIPE_NAME) {
+        match open_pipe_client(pipe_name) {
             Ok(c) => break c,
             Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) && attempts < 5 => {
                 attempts += 1;
                 tokio::time::sleep(Duration::from_millis(40)).await;
             }
             Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED) => {
-                return Err(anyhow!(
+                return Err(anyhow!(if elevated {
                     "需要管理员权限才能访问 Antlane 控制通道，请以管理员身份重启应用"
-                ))
+                } else {
+                    "无权访问 Antlane 用户操作通道，请确认后台服务正常运行且当前进程未受代理规则管控"
+                }))
             }
             Err(e) => return Err(anyhow!("Service offline or pipe unavailable ({e})")),
         }
     };
-    verify_control_pipe_server(&client)?;
+    verify_ipc_pipe_server(&client)?;
 
     tokio::time::timeout(timeout, async move {
         let (reader, mut writer) = tokio::io::split(client);
@@ -96,8 +110,12 @@ pub async fn request(req: IpcRequest) -> Result<IpcResponse> {
 
 fn open_pipe_client(pipe_name: &str) -> std::io::Result<NamedPipeClient> {
     let wide_name: Vec<u16> = pipe_name.encode_utf16().chain(std::iter::once(0)).collect();
-    let desired_access =
-        FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE;
+    let desired_access = FILE_READ_DATA
+        | FILE_WRITE_DATA
+        | FILE_READ_ATTRIBUTES
+        | FILE_WRITE_ATTRIBUTES
+        | READ_CONTROL
+        | SYNCHRONIZE;
     let flags = FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION;
     let handle = unsafe {
         CreateFileW(
@@ -116,19 +134,21 @@ fn open_pipe_client(pipe_name: &str) -> std::io::Result<NamedPipeClient> {
     unsafe { NamedPipeClient::from_raw_handle(handle as RawHandle) }
 }
 
-/// Rejects a control-pipe server that is not the installed Antlane service (or its elevated
-/// daemon). Without this check a local process that pre-creates the pipe could impersonate the
-/// service and read the proxy passwords and subscription tokens the UI sends.
-fn verify_control_pipe_server(client: &NamedPipeClient) -> Result<()> {
+/// Rejects a pipe server that is not the installed Antlane service (or its elevated daemon).
+/// Without this check a local process that pre-creates the pipe could impersonate the service and
+/// read the proxy passwords and subscription tokens the UI sends.
+fn verify_ipc_pipe_server(client: &NamedPipeClient) -> Result<()> {
     let mut server_pid: u32 = 0;
     let ok =
         unsafe { GetNamedPipeServerProcessId(client.as_raw_handle(), &mut server_pid) };
     if ok == 0 || server_pid == 0 {
-        bail!("无法确认控制通道服务端进程身份，已关闭连接以防止凭据泄露");
+        bail!("无法确认服务通道服务端进程身份，已关闭连接以防止凭据泄露");
     }
-    crate::service_bootstrap::verify_service_server_process(server_pid)
-        .map(|_| ())
-        .map_err(|msg| anyhow!("{msg}；已拒绝发送请求以防止凭据泄露"))
+    crate::service_bootstrap::verify_pipe_handle_server_for_current_privilege(
+        client.as_raw_handle() as HANDLE,
+        server_pid,
+    )
+    .map_err(|msg| anyhow!("{msg}；已拒绝发送请求以防止凭据泄露"))
 }
 
 pub async fn request_status_with_timeout(

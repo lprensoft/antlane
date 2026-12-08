@@ -12,6 +12,7 @@ import {
   CopyIcon,
   InfoIcon,
   RefreshIcon,
+  ShieldIcon,
   TrashIcon,
   UploadIcon,
 } from "../components/Icons";
@@ -48,6 +49,10 @@ interface SystemLogsPageProps {
   onSubTabChange: (tab: SystemLogsTab) => void;
   status: EngineStatus | null;
   serviceOffline: boolean;
+  serviceActuallyOffline: boolean;
+  isElevated: boolean | null;
+  relaunchingAdmin: boolean;
+  onRelaunchAsAdmin: () => void;
   windowsServiceState: WindowsServiceState | null;
   appVersion: string;
   locale: Locale;
@@ -258,6 +263,10 @@ export function SystemLogsPage({
   onSubTabChange,
   status,
   serviceOffline,
+  serviceActuallyOffline,
+  isElevated,
+  relaunchingAdmin,
+  onRelaunchAsAdmin,
   windowsServiceState,
   appVersion,
   locale,
@@ -632,12 +641,34 @@ export function SystemLogsPage({
         />
       )}
 
-      {serviceOffline && (
+      {serviceActuallyOffline && (
         <Banner
           compact
           tone="warn"
           icon={<AlertIcon width={14} height={14} />}
           description={t("logs.serviceOfflineHint")}
+        />
+      )}
+
+      {!serviceActuallyOffline && isElevated === false && (
+        <Banner
+          compact
+          tone="info"
+          icon={<ShieldIcon width={14} height={14} />}
+          title={t("banner.adminMonitorTitle")}
+          description={t("banner.adminMonitorDesc")}
+          actions={
+            <Button
+              variant="primary"
+              size="sm"
+              disabled={relaunchingAdmin}
+              onClick={onRelaunchAsAdmin}
+            >
+              {relaunchingAdmin
+                ? t("banner.relaunchingAdminBtn")
+                : t("banner.relaunchAdminBtn")}
+            </Button>
+          }
         />
       )}
 

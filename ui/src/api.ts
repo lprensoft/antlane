@@ -36,6 +36,7 @@ export const api = {
   isGuiElevated: () => invoke<boolean>("is_gui_elevated"),
   getMinimalStatus: () => invoke<MinimalEngineStatus>("get_minimal_status"),
   relaunchAsAdmin: () => invoke<void>("relaunch_as_admin"),
+  relaunchAsStandardUser: () => invoke<void>("relaunch_as_standard_user"),
   getStatus: () => invoke<EngineStatus>("get_status"),
   getStartupState: () => invoke<BackendStartupStatus>("get_startup_state"),
   getRecentEvents: (sinceId: number, limit = 200) =>

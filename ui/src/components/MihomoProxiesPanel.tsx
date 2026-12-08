@@ -31,6 +31,7 @@ interface MihomoProxiesPanelProps {
   customProxies?: ProxyServerConfig[];
   loading: boolean;
   serviceOffline: boolean;
+  adminUnavailable: boolean;
   t: (key: TranslationKey, params?: Record<string, string | number>) => string;
   onRefreshSnapshot: () => Promise<void>;
   onRefreshStatus: (force?: boolean) => Promise<void>;
@@ -81,6 +82,7 @@ export function MihomoProxiesPanel({
   customProxies,
   loading,
   serviceOffline,
+  adminUnavailable,
   t,
   onRefreshSnapshot,
   onRefreshStatus,
@@ -244,6 +246,8 @@ export function MihomoProxiesPanel({
             {!serviceOffline && !mihomoStatus?.enabled && (
               <Button
                 variant="primary"
+                disabled={adminUnavailable}
+                title={adminUnavailable ? t("mihomoProxies.enableCoreAdminTip") : undefined}
                 onClick={() => void onEnableMihomo({ enabled: true })}
               >
                 {t("mihomoProxies.enableCoreBtn")}

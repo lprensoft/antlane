@@ -49,6 +49,7 @@ export interface TrafficPoint {
 interface DashboardPageProps {
   status: EngineStatus | null;
   serviceOffline: boolean;
+  adminUnavailable: boolean;
   isStartingService: boolean;
   profiles: MihomoProfile[];
   proxiesSnapshot: MihomoProxiesSnapshot | null;
@@ -332,6 +333,7 @@ function readStoredMaskExitIp(): boolean {
 export function DashboardPage({
   status,
   serviceOffline,
+  adminUnavailable,
   isStartingService,
   profiles,
   proxiesSnapshot,
@@ -523,6 +525,8 @@ export function DashboardPage({
           ) : (
             <Button
               variant={engineEnabled ? "warn" : "primary"}
+              disabled={adminUnavailable}
+              title={adminUnavailable ? t("dash.engineToggleAdminTip") : undefined}
               onClick={onToggleEngine}
             >
               {engineEnabled ? <StopIcon /> : <PlayIcon />}
@@ -1152,7 +1156,7 @@ export function DashboardPage({
                 aria-label={t("rules.newRule")}
                 onClick={(e) => {
                   e.stopPropagation();
-                  onNavigate("rules", { openNewRule: true });
+                  onNavigate("rules", adminUnavailable ? undefined : { openNewRule: true });
                 }}
               >
                 <PlusIcon width={14} height={14} />

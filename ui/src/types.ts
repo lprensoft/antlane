@@ -195,6 +195,7 @@ export type MatchMode =
 export interface SystemUpdaterProxyConfig {
   enabled: boolean;
   target_override?: string | null;
+  fallback_proxy_id?: string | null;
   bypass_microsoft_update: boolean;
 }
 

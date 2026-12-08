@@ -42,6 +42,7 @@ interface RoutingRulesPageProps {
   onSubTabChange: (tab: RoutingSubTab) => void;
   status: EngineStatus | null;
   serviceOffline: boolean;
+  adminUnavailable: boolean;
   mihomoProxiesSnap: MihomoProxiesSnapshot | null;
   mihomoPending: boolean;
   activeRules: MihomoRuleItem[];
@@ -170,6 +171,7 @@ export function RoutingRulesPage({
   onSubTabChange,
   status,
   serviceOffline,
+  adminUnavailable,
   mihomoProxiesSnap,
   mihomoPending,
   activeRules,
@@ -634,7 +636,10 @@ export function RoutingRulesPage({
                   <>
                     <Button
                       variant="primary"
-                      disabled={mihomoPending}
+                      disabled={adminUnavailable || mihomoPending}
+                      title={
+                        adminUnavailable ? t("mihomoProxies.enableCoreAdminTip") : undefined
+                      }
                       onClick={() => void onSaveMihomoPatch({ enabled: true })}
                     >
                       {t("routing.enableCoreBtn")}

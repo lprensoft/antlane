@@ -4,14 +4,17 @@ mod service_security;
 mod single_instance;
 mod updater;
 
-use antlane_common::{BackupUiPrefs, IpcRequest, IpcResponse, CONTROL_PIPE_NAME, STATUS_PIPE_NAME};
+use antlane_common::{
+    BackupUiPrefs, IpcRequest, IpcResponse, CONTROL_PIPE_NAME, STATUS_PIPE_NAME, USER_PIPE_NAME,
+};
 use antlane_core::wfp::WfpManager;
 use antlane_core::AntlaneEngine;
 use anyhow::{anyhow, bail, Result};
 use ipc_server::{
-    create_pipe_server, create_status_pipe_server, read_bounded_line, send_single_ipc_request,
-    serve_ipc_server, serve_status_ipc_server, ServiceIpcHandler, ServiceStatusIpcHandler,
-    CONTROL_PIPE_SDDL, STATUS_PIPE_SDDL,
+    create_pipe_server, create_status_pipe_server, create_user_pipe_server, read_bounded_line,
+    send_single_ipc_request, serve_ipc_server, serve_status_ipc_server, serve_user_ipc_server,
+    ServiceIpcHandler, ServiceStatusIpcHandler, ServiceUserIpcHandler, CONTROL_PIPE_SDDL,
+    STATUS_PIPE_SDDL, USER_PIPE_SDDL,
 };
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
@@ -326,6 +329,8 @@ fn run_daemon_blocking() -> Result<()> {
         let first_pipe = create_pipe_server(CONTROL_PIPE_NAME, Some(CONTROL_PIPE_SDDL), true)?;
         let first_status_pipe =
             create_status_pipe_server(STATUS_PIPE_NAME, Some(STATUS_PIPE_SDDL), true)?;
+        let first_user_pipe =
+            create_user_pipe_server(USER_PIPE_NAME, Some(USER_PIPE_SDDL), true)?;
         let engine = AntlaneEngine::start(None).await?;
         let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
 
@@ -335,6 +340,9 @@ fn run_daemon_blocking() -> Result<()> {
             require_elevation: true,
         });
         let status_handler = std::sync::Arc::new(ServiceStatusIpcHandler {
+            engine: engine.clone(),
+        });
+        let user_handler = std::sync::Arc::new(ServiceUserIpcHandler {
             engine: engine.clone(),
         });
         let ipc_shutdown = shutdown_rx.clone();
@@ -369,6 +377,22 @@ fn run_daemon_blocking() -> Result<()> {
                 let _ = status_err_tx.send(true);
             }
         });
+        let user_shutdown = shutdown_rx.clone();
+        let user_err_tx = shutdown_tx.clone();
+        let user_ipc_task = tokio::spawn(async move {
+            if let Err(e) = serve_user_ipc_server(
+                user_handler,
+                first_user_pipe,
+                USER_PIPE_NAME.to_string(),
+                Some(USER_PIPE_SDDL),
+                user_shutdown,
+            )
+            .await
+            {
+                error!("Standard-user IPC server error: {}", e);
+                let _ = user_err_tx.send(true);
+            }
+        });
 
         info!("Antlane daemon running. Press Ctrl+C to stop (persistent Kill Switch stays armed).");
         tokio::select! {
@@ -380,6 +404,7 @@ fn run_daemon_blocking() -> Result<()> {
         engine.shutdown().await;
         ipc_task.abort();
         status_ipc_task.abort();
+        user_ipc_task.abort();
         Ok::<(), anyhow::Error>(())
     })
 }
@@ -440,6 +465,8 @@ fn run_windows_service() -> Result<()> {
         let first_pipe = create_pipe_server(CONTROL_PIPE_NAME, Some(CONTROL_PIPE_SDDL), true)?;
         let first_status_pipe =
             create_status_pipe_server(STATUS_PIPE_NAME, Some(STATUS_PIPE_SDDL), true)?;
+        let first_user_pipe =
+            create_user_pipe_server(USER_PIPE_NAME, Some(USER_PIPE_SDDL), true)?;
         let engine = AntlaneEngine::start(None).await?;
         let handler = std::sync::Arc::new(ServiceIpcHandler {
             engine: engine.clone(),
@@ -447,6 +474,9 @@ fn run_windows_service() -> Result<()> {
             require_elevation: true,
         });
         let status_handler = std::sync::Arc::new(ServiceStatusIpcHandler {
+            engine: engine.clone(),
+        });
+        let user_handler = std::sync::Arc::new(ServiceUserIpcHandler {
             engine: engine.clone(),
         });
         let ipc_shutdown = shutdown_rx.clone();
@@ -466,7 +496,7 @@ fn run_windows_service() -> Result<()> {
             }
         });
         let status_shutdown = shutdown_rx.clone();
-        let status_err_tx = ipc_shutdown_tx;
+        let status_err_tx = ipc_shutdown_tx.clone();
         let status_ipc_task = tokio::spawn(async move {
             if let Err(e) = serve_status_ipc_server(
                 status_handler,
@@ -479,6 +509,22 @@ fn run_windows_service() -> Result<()> {
             {
                 error!("Service Status IPC server error: {}", e);
                 let _ = status_err_tx.send(true);
+            }
+        });
+        let user_shutdown = shutdown_rx.clone();
+        let user_err_tx = ipc_shutdown_tx;
+        let user_ipc_task = tokio::spawn(async move {
+            if let Err(e) = serve_user_ipc_server(
+                user_handler,
+                first_user_pipe,
+                USER_PIPE_NAME.to_string(),
+                Some(USER_PIPE_SDDL),
+                user_shutdown,
+            )
+            .await
+            {
+                error!("Service Standard-user IPC server error: {}", e);
+                let _ = user_err_tx.send(true);
             }
         });
 
@@ -514,6 +560,7 @@ fn run_windows_service() -> Result<()> {
         engine.shutdown().await;
         ipc_task.abort();
         status_ipc_task.abort();
+        user_ipc_task.abort();
         Ok::<(), anyhow::Error>(())
     });
 

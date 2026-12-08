@@ -2,10 +2,11 @@ import { useMemo, useState } from "react";
 import { api } from "../api";
 import type { TranslationKey } from "../i18n";
 import type { ConnectionEvent, EngineStatus, Locale } from "../types";
-import { InfoIcon, TrashIcon } from "../components/Icons";
+import { InfoIcon, ShieldIcon, TrashIcon } from "../components/Icons";
 import { CompactProcessIcon, RuleAppIcon } from "../components/RuleAppIcon";
 import {
   Badge,
+  Banner,
   Button,
   CustomSelect,
   EmptyState,
@@ -225,6 +226,10 @@ interface ConnectionsPageProps {
   status: EngineStatus | null;
   events: ConnectionEvent[];
   recordingLogs: boolean;
+  serviceOffline: boolean;
+  isElevated: boolean | null;
+  relaunchingAdmin: boolean;
+  onRelaunchAsAdmin: () => void;
   locale: Locale;
   t: (key: TranslationKey, params?: Record<string, string | number>) => string;
   onToggleRecordingLogs: (next: boolean) => void;
@@ -236,6 +241,10 @@ export function ConnectionsPage({
   status,
   events,
   recordingLogs,
+  serviceOffline,
+  isElevated,
+  relaunchingAdmin,
+  onRelaunchAsAdmin,
   locale,
   t,
   onToggleRecordingLogs,
@@ -354,6 +363,7 @@ export function ConnectionsPage({
         subtitle={t("conn.subtitle")}
         actions={
           <Button
+            disabled={serviceOffline || isElevated !== true}
             onClick={async () => {
               onError(null);
               try {
@@ -370,6 +380,28 @@ export function ConnectionsPage({
           </Button>
         }
       />
+
+      {!serviceOffline && isElevated === false && (
+        <Banner
+          tone="info"
+          compact
+          icon={<ShieldIcon />}
+          title={t("banner.adminMonitorTitle")}
+          description={t("banner.adminMonitorDesc")}
+          actions={
+            <Button
+              variant="primary"
+              size="sm"
+              disabled={relaunchingAdmin}
+              onClick={onRelaunchAsAdmin}
+            >
+              {relaunchingAdmin
+                ? t("banner.relaunchingAdminBtn")
+                : t("banner.relaunchAdminBtn")}
+            </Button>
+          }
+        />
+      )}
 
       {status?.diagnostics && (
         <div className="diag-strip">
@@ -435,6 +467,7 @@ export function ConnectionsPage({
             <ToggleSwitch
               size="sm"
               checked={recordingLogs}
+              disabled={serviceOffline || isElevated !== true}
               onChange={onToggleRecordingLogs}
               ariaLabel={t("conn.recordingAria")}
             />

@@ -10,12 +10,15 @@ import {
   BarChartIcon,
   DashboardIcon,
   LayersIcon,
+  RefreshIcon,
   RouteIcon,
   RulesIcon,
   ServerIcon,
   SettingsIcon,
+  ShieldIcon,
   TerminalIcon,
 } from "./Icons";
+import { Button } from "./ui";
 
 export type NavPage =
   | "dashboard"
@@ -49,6 +52,10 @@ interface SidebarProps {
   profilesCount: number;
   mihomoProxiesSnap: MihomoProxiesSnapshot | null;
   hasUpdate: boolean;
+  relaunchingAdmin: boolean;
+  relaunchingStandard: boolean;
+  onRelaunchAsAdmin: () => void;
+  onRelaunchAsStandardUser: () => void;
   t: (key: TranslationKey, params?: Record<string, string | number>) => string;
 }
 
@@ -68,9 +75,17 @@ export function Sidebar({
   profilesCount,
   mihomoProxiesSnap,
   hasUpdate,
+  relaunchingAdmin,
+  relaunchingStandard,
+  onRelaunchAsAdmin,
+  onRelaunchAsStandardUser,
   t,
 }: SidebarProps) {
-  const isReadOnlyOnline = isElevated === false && !serviceOffline && Boolean(minimalStatus);
+  const isReadOnlyOnline =
+    isElevated === false &&
+    !serviceOffline &&
+    status === null &&
+    Boolean(minimalStatus);
   const effectiveEngineEnabled = isReadOnlyOnline
     ? Boolean(minimalStatus?.engine_enabled)
     : Boolean(status?.config.engine_enabled);
@@ -247,6 +262,53 @@ export function Sidebar({
           </div>
         </div>
       </nav>
+
+      {isElevated !== null && (
+        <div className="sidebar-footer">
+          <div className="sidebar-priv-row">
+            <span
+              className={`sidebar-priv-icon ${isElevated ? "is-admin" : ""}`}
+            >
+              {isElevated ? (
+                <ShieldIcon width={14} height={14} />
+              ) : (
+                <RefreshIcon width={13} height={13} />
+              )}
+            </span>
+            <span className="sidebar-priv-label">
+              {isElevated ? t("sidebar.modeAdmin") : t("sidebar.modeStandard")}
+            </span>
+          </div>
+          {isElevated ? (
+            <Button
+              size="sm"
+              className="sidebar-priv-btn"
+              disabled={relaunchingStandard}
+              onClick={onRelaunchAsStandardUser}
+            >
+              <span>
+                {relaunchingStandard
+                  ? t("sidebar.returningStandardBtn")
+                  : t("sidebar.returnStandardBtn")}
+              </span>
+            </Button>
+          ) : (
+            <Button
+              variant="primary"
+              size="sm"
+              className="sidebar-priv-btn"
+              disabled={relaunchingAdmin}
+              onClick={onRelaunchAsAdmin}
+            >
+              <span>
+                {relaunchingAdmin
+                  ? t("banner.relaunchingAdminBtn")
+                  : t("sidebar.relaunchAdminShortBtn")}
+              </span>
+            </Button>
+          )}
+        </div>
+      )}
     </aside>
   );
 }

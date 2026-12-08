@@ -151,6 +151,16 @@ async fn relaunch_as_admin(app: tauri::AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn relaunch_as_standard_user(app: tauri::AppHandle) -> Result<(), String> {
+    let locale = app.state::<tray::AppLifecycleState>().locale();
+    tokio::task::spawn_blocking(move || {
+        service_bootstrap::relaunch_gui_as_standard_user(&app, locale)
+    })
+    .await
+    .map_err(map_err)?
+}
+
+#[tauri::command]
 async fn get_status(app: tauri::AppHandle) -> Result<EngineStatus, String> {
     match ipc_client::request(IpcRequest::GetStatus).await {
         Ok(IpcResponse::Status { data }) => {
@@ -1608,6 +1618,7 @@ pub fn run() {
             is_gui_elevated,
             get_minimal_status,
             relaunch_as_admin,
+            relaunch_as_standard_user,
             get_status,
             get_startup_state,
             get_recent_events,
