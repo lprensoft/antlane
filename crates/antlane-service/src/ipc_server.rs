@@ -310,6 +310,12 @@ impl RequestHandler for AntlaneEngine {
                         message: e.to_string(),
                     },
                 },
+                IpcRequest::ReloadWinDivert => match self.reload_windivert().await {
+                    Ok(()) => IpcResponse::Ok,
+                    Err(e) => IpcResponse::Error {
+                        message: e.to_string(),
+                    },
+                },
                 IpcRequest::ListRunningProcesses => IpcResponse::RunningProcesses {
                     items: self.list_running_processes().await,
                 },
@@ -1436,6 +1442,8 @@ mod tests {
             IpcRequest::Ping,
             IpcRequest::Shutdown,
             IpcRequest::EmergencyUnlock,
+            IpcRequest::SyncWfp,
+            IpcRequest::ReloadWinDivert,
             IpcRequest::GetRecentEvents {
                 since_id: 0,
                 limit: 10,
@@ -1787,6 +1795,8 @@ mod tests {
             IpcRequest::SetEngineEnabled { enabled: false },
             IpcRequest::Shutdown,
             IpcRequest::EmergencyUnlock,
+            IpcRequest::SyncWfp,
+            IpcRequest::ReloadWinDivert,
             IpcRequest::GetRecentEvents {
                 since_id: 0,
                 limit: 10,

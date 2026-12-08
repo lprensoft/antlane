@@ -584,6 +584,18 @@ textarea,
   margin-top: 2px;
 }
 
+.banner-desc-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.banner-desc-raw {
+  font-size: 11px;
+  opacity: 0.85;
+  word-break: break-all;
+}
+
 .banner-actions {
   display: flex;
   align-items: center;

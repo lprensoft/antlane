@@ -29,7 +29,7 @@ use anyhow::{anyhow, Result};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::sync::Mutex as AsyncMutex;
@@ -188,8 +188,8 @@ pub struct AntlaneEngine {
     mihomo: Arc<MihomoManager>,
     traffic_stats: Arc<TrafficStatsCollector>,
     events: Arc<RingEventSink>,
-    windivert_loaded: bool,
-    windivert_error: Option<String>,
+    windivert_loaded: AtomicBool,
+    windivert_error: RwLock<Option<String>>,
     config_error: RwLock<Option<String>>,
     interceptor: AsyncMutex<Option<WinDivertInterceptor>>,
     wfp: AsyncMutex<Option<WfpManager>>,
@@ -467,8 +467,8 @@ impl AntlaneEngine {
             mihomo,
             traffic_stats,
             events,
-            windivert_loaded,
-            windivert_error,
+            windivert_loaded: AtomicBool::new(windivert_loaded),
+            windivert_error: RwLock::new(windivert_error),
             config_error: RwLock::new(config_error),
             interceptor: AsyncMutex::new(interceptor_opt),
             wfp: AsyncMutex::new(wfp_opt),
@@ -867,6 +867,59 @@ impl AntlaneEngine {
         }
     }
 
+    pub fn is_windivert_loaded(&self) -> bool {
+        self.windivert_loaded.load(Ordering::Acquire)
+    }
+
+    async fn try_load_windivert_locked(&self) -> Result<u16> {
+        let mut interceptor_guard = self.interceptor.lock().await;
+        if let Some(existing) = interceptor_guard.as_ref() {
+            let port = existing.relay_port();
+            self.windivert_loaded.store(true, Ordering::Release);
+            *self.windivert_error.write().unwrap() = None;
+            return Ok(port);
+        }
+
+        let load_res = match WinDivertApi::load() {
+            Ok(api) => {
+                info!("Loaded WinDivert.dll from {}", api.loaded_path().display());
+                WinDivertInterceptor::start(api, Arc::clone(&self.state)).await
+            }
+            Err(e) => Err(e),
+        };
+
+        match load_res {
+            Ok(interceptor) => {
+                let relay_port = interceptor.relay_port();
+                *interceptor_guard = Some(interceptor);
+                self.windivert_loaded.store(true, Ordering::Release);
+                *self.windivert_error.write().unwrap() = None;
+                Ok(relay_port)
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                error!("Failed reloading WinDivert interceptor: {}", msg);
+                self.windivert_loaded.store(false, Ordering::Release);
+                *self.windivert_error.write().unwrap() = Some(msg);
+                Err(e)
+            }
+        }
+    }
+
+    pub async fn reload_windivert(&self) -> Result<()> {
+        let _rule_guard = self.rule_mutation_lock.lock().await;
+        let relay_port = self.try_load_windivert_locked().await?;
+        self.state.clear_caches();
+        self.sync_dns_state();
+        if self.config_error.read().unwrap().is_none() {
+            let mut wfp_guard = self.wfp.lock().await;
+            if let Err(e) = self.sync_wfp_state_locked(&mut wfp_guard, relay_port) {
+                warn!("WFP resync after WinDivert reload failed: {}", e);
+            }
+        }
+        Ok(())
+    }
+
     pub async fn sync_wfp_state(&self) -> Result<()> {
         if self.config_error.read().unwrap().is_some() {
             return Err(anyhow!("配置文件加载失败，已跳过 WFP 同步以保留现有内核规则"));
@@ -943,6 +996,13 @@ impl AntlaneEngine {
             }
         }
         if let Some(wfp) = wfp_guard.as_mut() {
+            if let Err(e) = wfp.set_relay_port(relay_port) {
+                let msg = e.to_string();
+                warn!("WFP relay port exemption update failed: {}", msg);
+                *self.wfp_error.write().unwrap() = Some(msg);
+                self.refresh_wfp_state_from_bfe(&[]);
+                return Err(e);
+            }
             let direct_blocked_ids: HashSet<Uuid> = self
                 .state
                 .mihomo_direct_blocked_rules
@@ -951,7 +1011,12 @@ impl AntlaneEngine {
                 .keys()
                 .copied()
                 .collect();
-            match wfp.sync_rules(&cfg, self.windivert_loaded, &health, &direct_blocked_ids) {
+            match wfp.sync_rules(
+                &cfg,
+                self.is_windivert_loaded(),
+                &health,
+                &direct_blocked_ids,
+            ) {
                 Ok(report) => {
                     self.persistent_rules
                         .store(report.persistent_count, Ordering::Relaxed);
@@ -1000,8 +1065,8 @@ impl AntlaneEngine {
         EngineStatus {
             service_running: true,
             engine_enabled,
-            windivert_loaded: self.windivert_loaded,
-            windivert_error: self.windivert_error.clone(),
+            windivert_loaded: self.is_windivert_loaded(),
+            windivert_error: self.windivert_error.read().unwrap().clone(),
             config_error,
             wfp_active: self.wfp_active.load(Ordering::Relaxed),
             persistent_kill_switch_rules: self.persistent_rules.load(Ordering::Relaxed),
@@ -1032,7 +1097,7 @@ impl AntlaneEngine {
         MinimalEngineStatus {
             service_running: true,
             engine_enabled,
-            windivert_loaded: self.windivert_loaded,
+            windivert_loaded: self.is_windivert_loaded(),
             wfp_active: self.wfp_active.load(Ordering::Relaxed),
             persistent_kill_switch_rules: self.persistent_rules.load(Ordering::Relaxed),
             mihomo_enabled: mihomo.config.enabled,
@@ -1145,6 +1210,14 @@ impl AntlaneEngine {
     pub async fn set_engine_enabled(&self, enabled: bool) -> Result<()> {
         let _rule_guard = self.rule_mutation_lock.lock().await;
         self.ensure_config_writable()?;
+        if enabled
+            && !self.is_windivert_loaded()
+            && self.windivert_error.read().unwrap().is_some()
+        {
+            if let Err(e) = self.try_load_windivert_locked().await {
+                warn!("Automatic WinDivert reload on engine enable failed: {}", e);
+            }
+        }
         let relay_port = self
             .interceptor
             .lock()
@@ -2537,6 +2610,7 @@ impl AntlaneEngine {
         if let Some(mut interceptor) = self.interceptor.lock().await.take() {
             interceptor.stop();
         }
+        self.windivert_loaded.store(false, Ordering::Release);
         if let Err(e) = self.traffic_stats.flush_now() {
             warn!("Traffic stats flush on shutdown failed: {}", e);
         }
@@ -3702,8 +3776,8 @@ mod tests {
             mihomo,
             traffic_stats: Arc::clone(&state.traffic_stats),
             events,
-            windivert_loaded: false,
-            windivert_error: None,
+            windivert_loaded: AtomicBool::new(false),
+            windivert_error: RwLock::new(None),
             config_error: RwLock::new(None),
             interceptor: AsyncMutex::new(None),
             wfp: AsyncMutex::new(None),
@@ -5023,8 +5097,8 @@ mod tests {
             state,
             mihomo,
             events,
-            windivert_loaded: false,
-            windivert_error: None,
+            windivert_loaded: AtomicBool::new(false),
+            windivert_error: RwLock::new(None),
             config_error: RwLock::new(None),
             interceptor: AsyncMutex::new(None),
             wfp: AsyncMutex::new(None),
@@ -5171,8 +5245,8 @@ mod tests {
             state,
             mihomo,
             events,
-            windivert_loaded: false,
-            windivert_error: None,
+            windivert_loaded: AtomicBool::new(false),
+            windivert_error: RwLock::new(None),
             config_error: RwLock::new(None),
             interceptor: AsyncMutex::new(None),
             wfp: AsyncMutex::new(None),
@@ -5386,8 +5460,8 @@ mod tests {
             state,
             mihomo,
             events,
-            windivert_loaded: false,
-            windivert_error: None,
+            windivert_loaded: AtomicBool::new(false),
+            windivert_error: RwLock::new(None),
             config_error: RwLock::new(None),
             interceptor: AsyncMutex::new(None),
             wfp: AsyncMutex::new(None),
@@ -5434,6 +5508,97 @@ mod tests {
             .save_proxy_with_tls_policy_for_caller(new_proxy, true, false)
             .await
             .expect("non-elevated creation of new proxy should succeed");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn engine_status_reflects_windivert_error_and_reload_state_transitions() {
+        let dir = std::env::temp_dir().join(format!("antlane-wd-status-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let cfg = AppConfig::default();
+        save_config(&cfg_path, &cfg).unwrap();
+
+        let process_tree = Arc::new(ProcessTreeTracker::new());
+        let events = Arc::new(RingEventSink::new(10));
+        let mihomo_pid = Arc::new(AtomicU32::new(0));
+        let mihomo = MihomoManager::new(&cfg_path, Arc::clone(&mihomo_pid));
+        let (policy_tx, _) = tokio::sync::watch::channel(0u64);
+        let state = Arc::new(SharedInterceptorState {
+            config: RwLock::new(cfg),
+            health: RwLock::new(HashMap::new()),
+            process_tree,
+            service_resolver: Arc::new(ServicePidResolver::new()),
+            nat_table: Arc::new(NatTable::new()),
+            socket_pids: dashmap::DashMap::new(),
+            tcp_bypass: dashmap::DashMap::new(),
+            udp_policies: dashmap::DashMap::new(),
+            udp_relays: dashmap::DashMap::new(),
+            policy_tx,
+            counters: InterceptorCounters::default(),
+            event_sink: events.clone(),
+            next_event_id: AtomicU64::new(0),
+            next_flow_id: AtomicU64::new(0),
+            self_pid: std::process::id(),
+            mihomo_pid,
+            mihomo_proxy: RwLock::new(None),
+            mihomo_target_ports: RwLock::new(HashMap::new()),
+            mihomo_ks_rules_port: RwLock::new(None),
+            mihomo_ks_target_ports: RwLock::new(HashMap::new()),
+            mihomo_direct_blocked_rules: RwLock::new(HashMap::new()),
+            mihomo_ks_strict_epoch: AtomicU64::new(0),
+            mihomo_system_updater_port: RwLock::new(None),
+            mihomo_system_updater_route: RwLock::new(None),
+            ipv6_log_last: dashmap::DashMap::new(),
+            dns_state: RwLock::new(RuntimeDnsState::default()),
+            dns_inflight: dashmap::DashMap::new(),
+            next_dns_tx_id: AtomicU16::new(1),
+            dns_log_last: dashmap::DashMap::new(),
+            dns_forward_tx: RwLock::new(None),
+            traffic_stats: TrafficStatsCollector::new_in_memory(),
+        });
+        let engine = AntlaneEngine {
+            config_path: cfg_path,
+            traffic_stats: Arc::clone(&state.traffic_stats),
+            events,
+            mihomo,
+            state,
+            windivert_loaded: AtomicBool::new(false),
+            windivert_error: RwLock::new(Some(
+                "WinDivertOpen failed (layer=3, filter='!loopback and (tcp or udp)', win32 error=1450)".into(),
+            )),
+            config_error: RwLock::new(None),
+            interceptor: AsyncMutex::new(None),
+            wfp: AsyncMutex::new(None),
+            wfp_active: Arc::new(AtomicBool::new(false)),
+            persistent_rules: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            wfp_error: RwLock::new(None),
+            wfp_filters: RwLock::new(Vec::new()),
+            github_bridges: AsyncMutex::new(HashMap::new()),
+            rule_mutation_lock: AsyncMutex::new(()),
+            started_at_ms: 42,
+            bg_tasks: Mutex::new(Vec::new()),
+        };
+
+        let initial_full = engine.get_status().await;
+        let initial_min = engine.get_minimal_status().await;
+        assert!(!initial_full.windivert_loaded);
+        assert!(!initial_min.windivert_loaded);
+        assert!(initial_full
+            .windivert_error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("1450"));
+
+        engine.windivert_loaded.store(true, Ordering::Release);
+        *engine.windivert_error.write().unwrap() = None;
+
+        let recovered_full = engine.get_status().await;
+        let recovered_min = engine.get_minimal_status().await;
+        assert!(recovered_full.windivert_loaded);
+        assert!(recovered_min.windivert_loaded);
+        assert_eq!(recovered_full.windivert_error, None);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -417,6 +417,7 @@ pub enum IpcRequest {
     SaveSystemUpdaterConfig { config: SystemUpdaterProxyConfig },
     EmergencyUnlock,
     SyncWfp,
+    ReloadWinDivert,
     ListRunningProcesses,
     OpenGitHubProxyBridge { proxy_id: Uuid },
     SaveMihomoConfig { config: MihomoConfig },
@@ -544,6 +545,7 @@ impl IpcRequest {
             | Self::Shutdown
             | Self::EmergencyUnlock
             | Self::SyncWfp
+            | Self::ReloadWinDivert
             | Self::SetBlockIpv6OnProxy { .. }
             | Self::SaveSystemUpdaterConfig { .. }
             | Self::SetMihomoLogLevel { .. }
@@ -754,6 +756,7 @@ mod tests {
             IpcRequest::Shutdown,
             IpcRequest::EmergencyUnlock,
             IpcRequest::SyncWfp,
+            IpcRequest::ReloadWinDivert,
             IpcRequest::SetBlockIpv6OnProxy { enabled: true },
             IpcRequest::SaveSystemUpdaterConfig {
                 config: SystemUpdaterProxyConfig::default(),

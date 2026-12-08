@@ -14,10 +14,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 #### 新增
 
 - **从管理员一键返回普通用户模式**：在侧边栏底部权限栏、「设置」页与系统托盘菜单新增「返回普通用户」入口；以管理员身份运行界面时，可直接复用当前桌面 Explorer 普通用户令牌与环境重启并通过单实例接管切换回普通用户会话（若桌面外壳本身处于提权状态则明确提示并拒绝）。
+- **WinDivert 驱动运行时热重载与错误码诊断提示**：为 WinDivert 加载告警横幅与「设置」页驱动诊断行新增面向常见 Win32 错误码（包括杀毒拦截/资源不足 `1450`、文件缺失 `2`、权限拒绝 `5`、签名/内存完整性拦截 `577`/`1275`、驱动服务占用或禁用 `1058`/`1072` 及 `BFE` 未就绪 `1753`）的可操作中文排查指引，并提供管理员「重新加载驱动」按钮，支持在不重启服务的情况下完成驱动重载并自动同步新的本地中继端口与 WFP 自放行规则。
 
 #### 变更
 
 - **分层权限模型（仅应用规则与高危安全功能需管理员权限）**：普通用户模式不再锁定为全只读视图，现可完整管理订阅配置、切换代理节点与延迟测速、调整流量模式与 Mixed 端口、编辑自定义分流规则、管理未绑定应用规则的独立代理、探测出口 IP 与更新 Geo 数据库及刷新 DNS 缓存；应用规则与 WFP 网络锁、引擎总开关、内置内核启停与自定义内核路径、IPv6 防泄漏、DNS 透明劫持策略、连接历史、流量统计、服务/内核日志及配置还原与明文导出仍严格要求管理员权限。
+
+#### 修复
+
+- **修复 WinDivert 驱动加载失败时仪表盘仍误报「代理已启用」的问题**：当引擎已开启但 WinDivert 驱动未能成功加载时，仪表盘顶部状态横幅现诚实展示琥珀色「透明代理驱动未就绪」告警而非绿色正常状态；并在重新启用代理引擎时自动尝试一次驱动恢复。
+- **修复安装残留禁用驱动状态与驱动卸载瞬态竞争导致的 WinDivert 启动失败**：对 `WinDivertOpen` 仅因卸载/共享竞争导致的瞬态错误（`32` / `1058` / `1072`）增加短时退避重试，同时确保不自动重试 `1450` 等策略拦截以免反复触发安全软件弹窗；服务安装与迁移前若检测到处于已停止且被禁用状态的 `WinDivert` 驱动服务注册，也会自动清理重建。
 
 #### 安全
 
@@ -33,10 +39,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 #### Added
 
 - **One-Click Return to Standard User Mode**: Added a **Return to Standard User** action across the sidebar privilege footer, **Settings**, and the system tray menu so an elevated Administrator UI session can de-elevate back to a non-elevated desktop session using the active Explorer user token and single-instance takeover (failing cleanly if the desktop shell itself is elevated).
+- **Runtime WinDivert Driver Reload & Win32 Error Diagnostics**: Added localized troubleshooting hints across the top WinDivert warning banner and **Settings** diagnostics row for common Win32 failure codes (`1450`, `2`, `5`, `577`/`1275`, `1058`/`1072`, and `1753`), plus a one-click Administrator **Reload Driver** action that reloads WinDivert without restarting the service and resynchronizes the active relay port with WFP self-exemptions.
 
 #### Changed
 
 - **Two-Tier Privilege Model (Admin Required Only for App Rules & Security Controls)**: Standard-user desktop sessions are no longer locked into a full read-only summary view and can now manage subscriptions/profiles, select proxy nodes and run latency tests, switch proxy modes and toggle Mixed port, edit custom routing rules, manage standalone custom proxies not referenced by privileged policies, probe public exit IP, update Geo databases, and flush DNS cache; App Rules and WFP Kill Switch locks, master engine toggle, built-in core start/stop and custom kernel paths, IPv6 leak guard, DNS hijack policy, connection/traffic telemetry, service/core logs, and backup import/plaintext export remain strictly Administrator-only.
+
+#### Fixed
+
+- **Fixed Misleading Active Status on Dashboard When WinDivert Fails to Load**: When the engine is enabled while WinDivert failed to load, the Dashboard hero card now displays an amber **Transparent Driver Unavailable** warning instead of a green active card, and enabling the engine triggers a one-shot driver recovery attempt when a prior startup error is present.
+- **Fixed Transient Driver Unload Races & Stale Disabled Driver Cleanup**: Added short startup backoff retries in `WinDivertInterceptor` strictly for transient driver-unload/sharing races (`32`, `1058`, `1072`) while deliberately skipping automatic retries on policy/antivirus blocks such as `1450`, and cleaned up stale stopped+disabled `WinDivert` driver registrations during service install/migration.
 
 #### Security
 

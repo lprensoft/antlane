@@ -809,12 +809,38 @@ impl WinDivertInterceptor {
 
         // WINDIVERT_LAYER_SOCKET requires WINDIVERT_FLAG_RECV_ONLY; we open with SNIFF | RECV_ONLY
         // to track (protocol, local_port) -> PID in real time while NETWORK layer enforces blocking & NAT.
-        let socket_handle = Arc::new(api.open(
-            SOCKET_LAYER_FILTER,
-            WINDIVERT_LAYER_SOCKET,
-            100,
-            WINDIVERT_FLAG_SNIFF | WINDIVERT_FLAG_RECV_ONLY,
-        )?);
+        const TRANSIENT_RETRY_DELAYS_MS: [u64; 3] = [300, 600, 900];
+        let socket_handle = {
+            let mut retry_idx = 0usize;
+            loop {
+                match api.open_with_win32_error(
+                    SOCKET_LAYER_FILTER,
+                    WINDIVERT_LAYER_SOCKET,
+                    100,
+                    WINDIVERT_FLAG_SNIFF | WINDIVERT_FLAG_RECV_ONLY,
+                ) {
+                    Ok(handle) => break Arc::new(handle),
+                    Err((win32_err, err)) => {
+                        if crate::windivert_ffi::is_transient_windivert_open_error(win32_err)
+                            && retry_idx < TRANSIENT_RETRY_DELAYS_MS.len()
+                        {
+                            let delay_ms = TRANSIENT_RETRY_DELAYS_MS[retry_idx];
+                            retry_idx += 1;
+                            warn!(
+                                "Transient WinDivertOpen error (win32={}); retrying driver open ({}/{}) after {}ms",
+                                win32_err,
+                                retry_idx,
+                                TRANSIENT_RETRY_DELAYS_MS.len(),
+                                delay_ms
+                            );
+                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+        };
         let _ = socket_handle.set_param(WINDIVERT_PARAM_QUEUE_LENGTH, 8192);
         let _ = socket_handle.set_param(WINDIVERT_PARAM_QUEUE_TIME, 2000);
 

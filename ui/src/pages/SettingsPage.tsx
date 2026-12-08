@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import type { TranslationKey } from "../i18n";
+import { getWinDivertErrorHintKey } from "../windivertHints";
 import {
   customProxyMihomoName,
   parseCustomProxyMihomoName,
@@ -119,6 +120,8 @@ interface SettingsPageProps {
   isStartingService: boolean;
   windowsServiceState: WindowsServiceState | null;
   serviceOpPending: "install" | "uninstall" | null;
+  windivertReloadPending: boolean;
+  onReloadWinDivert: () => void;
   autostartEnabled: boolean;
   autostartPending: boolean;
   lightweightMode: boolean;
@@ -172,6 +175,8 @@ export function SettingsPage({
   isStartingService,
   windowsServiceState,
   serviceOpPending,
+  windivertReloadPending,
+  onReloadWinDivert,
   autostartEnabled,
   autostartPending,
   lightweightMode,
@@ -1733,20 +1738,49 @@ export function SettingsPage({
           iconTone={status?.windivert_loaded ? "accent" : "warn"}
           title={t("settings.windivertTitle")}
           description={
-            status?.windivert_error ? (
-              <span className="selectable">{status.windivert_error}</span>
-            ) : (
+            status?.windivert_error ? (() => {
+              const wdHintKey = getWinDivertErrorHintKey(status.windivert_error);
+              return (
+                <div className="banner-desc-stack">
+                  {wdHintKey && <span>{t(wdHintKey)}</span>}
+                  <span className="mono banner-desc-raw selectable">
+                    {status.windivert_error}
+                  </span>
+                </div>
+              );
+            })() : (
               t("settings.windivertDesc")
             )
           }
           control={
-            <Badge tone={status?.windivert_loaded ? "accent" : "warn"}>
-              {status
-                ? status.windivert_loaded
-                  ? t("sidebar.driverLoaded")
-                  : t("sidebar.driverUnloaded")
-                : t("common.unknown")}
-            </Badge>
+            <>
+              <Badge tone={status?.windivert_loaded ? "accent" : "warn"}>
+                {status
+                  ? status.windivert_loaded
+                    ? t("sidebar.driverLoaded")
+                    : t("sidebar.driverUnloaded")
+                  : t("common.unknown")}
+              </Badge>
+              {status && !status.windivert_loaded && (
+                <Button
+                  size="sm"
+                  disabled={controlUnavailable || windivertReloadPending}
+                  title={
+                    controlUnavailable && isElevated === false
+                      ? t("settings.windivertAdminTip")
+                      : undefined
+                  }
+                  onClick={onReloadWinDivert}
+                >
+                  <RefreshIcon />
+                  <span>
+                    {windivertReloadPending
+                      ? t("banner.windivertRetryingBtn")
+                      : t("banner.windivertRetryBtn")}
+                  </span>
+                </Button>
+              )}
+            </>
           }
         />
         <SettingRow

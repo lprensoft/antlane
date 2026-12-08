@@ -425,7 +425,14 @@ export function DashboardPage({
   const totalProxiesMetric =
     mihomoNodeCount > 0 ? mihomoNodeCount : externalProxyCount;
 
-  const heroTone = serviceOffline ? "err" : engineEnabled ? "ok" : "warn";
+  const driverDegraded = Boolean(
+    !serviceOffline && engineEnabled && status && !status.windivert_loaded,
+  );
+  const heroTone = serviceOffline
+    ? "err"
+    : !engineEnabled || driverDegraded
+      ? "warn"
+      : "ok";
   const mixedSuffix =
     !serviceOffline && mihomo?.running && mixedEnabled
       ? t("dash.heroMixedSuffix", { port: mihomo.mixed_port ?? mixedPort })
@@ -438,15 +445,19 @@ export function DashboardPage({
 
   const heroTitle = serviceOffline
     ? t("dash.heroOfflineTitle")
-    : engineEnabled
-      ? t("dash.heroActiveTitle")
-      : t("dash.heroPausedTitle");
+    : driverDegraded
+      ? t("dash.heroDriverDegradedTitle")
+      : engineEnabled
+        ? t("dash.heroActiveTitle")
+        : t("dash.heroPausedTitle");
 
   const heroDesc = serviceOffline
     ? t("dash.heroOfflineDesc")
-    : engineEnabled
-      ? t("dash.heroActiveDesc", { rules: rulesCount, mixed: mixedSuffix })
-      : t("dash.heroPausedDesc");
+    : driverDegraded
+      ? t("dash.heroDriverDegradedDesc", { mixed: mixedSuffix })
+      : engineEnabled
+        ? t("dash.heroActiveDesc", { rules: rulesCount, mixed: mixedSuffix })
+        : t("dash.heroPausedDesc");
 
   const uptimeText = serviceOffline
     ? t("dash.uptimeOffline")
@@ -502,7 +513,7 @@ export function DashboardPage({
           <div className={`dash-hero-icon is-${heroTone}`}>
             {serviceOffline ? (
               <PowerIcon width={22} height={22} />
-            ) : engineEnabled ? (
+            ) : engineEnabled && !driverDegraded ? (
               <CheckCircleIcon width={22} height={22} />
             ) : (
               <AlertCircleIcon width={22} height={22} />

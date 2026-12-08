@@ -656,6 +656,14 @@ fn windivert_driver_path_differs(configured: &Path, expected_sys: &Path) -> bool
         != updater::normalize_path_key(&updater::strip_verbatim_prefix(expected_sys))
 }
 
+fn should_reset_windivert_driver_service(
+    path_differs: bool,
+    state: ServiceState,
+    start_type: ServiceStartType,
+) -> bool {
+    path_differs || (state == ServiceState::Stopped && start_type == ServiceStartType::Disabled)
+}
+
 fn reset_foreign_windivert_driver_service_best_effort(expected_exe_path: &Path) {
     let Some(expected_sys) = updater::strip_verbatim_prefix(expected_exe_path)
         .parent()
@@ -679,16 +687,26 @@ fn reset_foreign_windivert_driver_service_best_effort(expected_exe_path: &Path) 
     let Ok(cfg) = driver.query_config() else {
         return;
     };
-    if !windivert_driver_path_differs(&cfg.executable_path, &expected_sys) {
+    let path_differs = windivert_driver_path_differs(&cfg.executable_path, &expected_sys);
+    let status = driver.query_status().ok();
+    let should_reset = match status.as_ref() {
+        Some(st) => {
+            should_reset_windivert_driver_service(path_differs, st.current_state, cfg.start_type)
+        }
+        None => path_differs,
+    };
+    if !should_reset {
         return;
     }
 
     info!(
-        "Resetting stale WinDivert driver service (configured={}, expected={})",
+        "Resetting stale WinDivert driver service (configured={}, expected={}, path_differs={}, start_type={:?})",
         cfg.executable_path.display(),
-        expected_sys.display()
+        expected_sys.display(),
+        path_differs,
+        cfg.start_type
     );
-    if let Ok(st) = driver.query_status() {
+    if let Some(st) = status {
         if matches!(
             st.current_state,
             ServiceState::Running | ServiceState::StartPending | ServiceState::StopPending
@@ -1807,6 +1825,30 @@ mod tests {
         assert!(!registered_service_path_needs_migration(
             Path::new(r"C:\Antlane\antlane-service.exe service"),
             target_nospace,
+        ));
+    }
+
+    #[test]
+    fn should_reset_windivert_driver_service_checks_path_and_disabled_stopped_state() {
+        assert!(should_reset_windivert_driver_service(
+            true,
+            ServiceState::Running,
+            ServiceStartType::OnDemand,
+        ));
+        assert!(should_reset_windivert_driver_service(
+            false,
+            ServiceState::Stopped,
+            ServiceStartType::Disabled,
+        ));
+        assert!(!should_reset_windivert_driver_service(
+            false,
+            ServiceState::Running,
+            ServiceStartType::Disabled,
+        ));
+        assert!(!should_reset_windivert_driver_service(
+            false,
+            ServiceState::Stopped,
+            ServiceStartType::OnDemand,
         ));
     }
 }

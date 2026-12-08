@@ -280,6 +280,14 @@ impl Drop for WinDivertApi {
     }
 }
 
+/// Returns `true` only for transient Win32 errors caused by an in-flight kernel driver unload or
+/// sharing race (`ERROR_SHARING_VIOLATION`, `ERROR_SERVICE_DISABLED`,
+/// `ERROR_SERVICE_MARKED_FOR_DELETE`), deliberately excluding policy/resource blocks such as
+/// `1450`, `5`, `577`, and `1275` so antivirus interception prompts are never spammed by retries.
+pub fn is_transient_windivert_open_error(err: u32) -> bool {
+    matches!(err, 32 | 1058 | 1072)
+}
+
 impl WinDivertApi {
     pub fn load() -> Result<Arc<Self>> {
         let candidates = Self::candidate_dll_paths();
@@ -396,6 +404,35 @@ impl WinDivertApi {
         &self.loaded_path
     }
 
+    pub fn open_with_win32_error(
+        self: &Arc<Self>,
+        filter: &str,
+        layer: u32,
+        priority: i16,
+        flags: u64,
+    ) -> std::result::Result<WinDivertHandle, (u32, anyhow::Error)> {
+        let c_filter = CString::new(filter)
+            .context("Invalid WinDivert filter string")
+            .map_err(|e| (0, e))?;
+        let raw = unsafe { (self.open_fn)(c_filter.as_ptr(), layer, priority, flags) };
+        if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+            let err = unsafe { GetLastError() };
+            return Err((
+                err,
+                anyhow!(
+                    "WinDivertOpen failed (layer={}, filter='{}', win32 error={})",
+                    layer,
+                    filter,
+                    err
+                ),
+            ));
+        }
+        Ok(WinDivertHandle {
+            api: Arc::clone(self),
+            raw,
+        })
+    }
+
     pub fn open(
         self: &Arc<Self>,
         filter: &str,
@@ -403,21 +440,8 @@ impl WinDivertApi {
         priority: i16,
         flags: u64,
     ) -> Result<WinDivertHandle> {
-        let c_filter = CString::new(filter).context("Invalid WinDivert filter string")?;
-        let raw = unsafe { (self.open_fn)(c_filter.as_ptr(), layer, priority, flags) };
-        if raw.is_null() || raw == INVALID_HANDLE_VALUE {
-            let err = unsafe { GetLastError() };
-            return Err(anyhow!(
-                "WinDivertOpen failed (layer={}, filter='{}', win32 error={})",
-                layer,
-                filter,
-                err
-            ));
-        }
-        Ok(WinDivertHandle {
-            api: Arc::clone(self),
-            raw,
-        })
+        self.open_with_win32_error(filter, layer, priority, flags)
+            .map_err(|(_, e)| e)
     }
 
     pub fn calc_checksums(
@@ -751,5 +775,21 @@ mod tests {
             api.format_ipv6_host_words(&words_v6).unwrap(),
             "2001:4860:4860::8888"
         );
+    }
+
+    #[test]
+    fn transient_windivert_open_error_matches_only_unload_and_sharing_races() {
+        for transient in [32, 1058, 1072] {
+            assert!(
+                is_transient_windivert_open_error(transient),
+                "expected win32 error {transient} to be transient"
+            );
+        }
+        for non_transient in [0, 2, 5, 577, 1275, 1450, 1753] {
+            assert!(
+                !is_transient_windivert_open_error(non_transient),
+                "expected win32 error {non_transient} NOT to be retried automatically"
+            );
+        }
     }
 }

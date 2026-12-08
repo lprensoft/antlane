@@ -60,6 +60,7 @@ export const api = {
   deleteRule: (ruleId: string) => invoke<void>("delete_rule", { ruleId }),
   emergencyUnlock: () => invoke<void>("emergency_unlock"),
   syncWfp: () => invoke<void>("sync_wfp"),
+  reloadWinDivert: () => invoke<void>("reload_windivert"),
   pickExecutable: () => invoke<string | null>("pick_executable"),
   pickDirectory: () => invoke<string | null>("pick_directory"),
   saveMihomoConfig: (config: MihomoConfig) =>

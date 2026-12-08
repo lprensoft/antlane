@@ -19,6 +19,7 @@ import {
 import { SystemLogsPage, type SystemLogsTab } from "./pages/SystemLogsPage";
 import { TrafficStatsPage } from "./pages/TrafficStatsPage";
 import { useTheme } from "./theme";
+import { getWinDivertErrorHintKey } from "./windivertHints";
 import {
   type AppRule,
   type BackendStartupStatus,
@@ -149,6 +150,7 @@ export default function App() {
     "install" | "uninstall" | null
   >(null);
   const [wfpSyncPending, setWfpSyncPending] = useState(false);
+  const [windivertReloadPending, setWindivertReloadPending] = useState(false);
 
   const [mihomoPending, setMihomoPending] = useState(false);
   const [exitIpInfo, setExitIpInfo] = useState<ExitIpInfo | null>(null);
@@ -1193,6 +1195,21 @@ export default function App() {
     }
   };
 
+  const handleReloadWinDivert = async () => {
+    if (windivertReloadPending) return;
+    setErrorMsg(null);
+    setWindivertReloadPending(true);
+    try {
+      await api.reloadWinDivert();
+      await refreshStatus(true);
+    } catch (err) {
+      setErrorMsg(String(err));
+      await refreshStatus(true);
+    } finally {
+      setWindivertReloadPending(false);
+    }
+  };
+
   const handleStartDaemon = async () => {
     setErrorMsg(null);
     try {
@@ -1403,14 +1420,51 @@ export default function App() {
             />
           )}
 
-          {status?.windivert_error && (
-            <Banner
-              tone="warn"
-              icon={<AlertIcon />}
-              title={t("banner.windivertWarnTitle")}
-              description={<span className="mono">{status.windivert_error}</span>}
-            />
-          )}
+          {status?.windivert_error && (() => {
+            const wdHintKey = getWinDivertErrorHintKey(status.windivert_error);
+            return (
+              <Banner
+                tone="warn"
+                icon={<AlertIcon />}
+                title={t("banner.windivertWarnTitle")}
+                description={
+                  <div className="banner-desc-stack">
+                    {wdHintKey && <span>{t(wdHintKey)}</span>}
+                    <span className="mono banner-desc-raw selectable">
+                      {status.windivert_error}
+                    </span>
+                  </div>
+                }
+                actions={
+                  adminUnavailable ? (
+                    isElevated === false ? (
+                      <Button
+                        variant="primary"
+                        size="sm"
+                        disabled={relaunchingAdmin}
+                        onClick={() => void handleRelaunchAsAdmin()}
+                      >
+                        {relaunchingAdmin
+                          ? t("banner.relaunchingAdminBtn")
+                          : t("banner.relaunchAdminBtn")}
+                      </Button>
+                    ) : undefined
+                  ) : (
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      disabled={windivertReloadPending}
+                      onClick={() => void handleReloadWinDivert()}
+                    >
+                      {windivertReloadPending
+                        ? t("banner.windivertRetryingBtn")
+                        : t("banner.windivertRetryBtn")}
+                    </Button>
+                  )
+                }
+              />
+            );
+          })()}
 
           {status?.config_error && (
             <Banner
@@ -1786,6 +1840,8 @@ export default function App() {
               isStartingService={isStartingService}
               windowsServiceState={windowsServiceState}
               serviceOpPending={serviceOpPending}
+              windivertReloadPending={windivertReloadPending}
+              onReloadWinDivert={() => void handleReloadWinDivert()}
               autostartEnabled={autostartEnabled}
               autostartPending={autostartPending}
               lightweightMode={lightweightMode}
