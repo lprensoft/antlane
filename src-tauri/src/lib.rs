@@ -13,8 +13,9 @@ use antlane_common::{
     AppRule, BackupEnvelopeInfo, BackupImportResult, BackupPreview, BackupUiPrefs,
     ConnectionEvent, EngineStatus, ExitIpInfo, GeoAssetInfo, IpcRequest, IpcResponse,
     MihomoConfig, MihomoLogLevel, MihomoMode, MihomoProfile, MihomoProxiesSnapshot,
-    MihomoRuleItem, MinimalEngineStatus, ProxyHealthStatus, ProxyServerConfig, RunningProcessInfo,
-    SystemUpdaterProxyConfig, TrafficBucketWindow, TrafficStatsSnapshot, UserMihomoConfigPatch,
+    MihomoRuleItem, MinimalEngineStatus, ProxyHealthStatus, ProxyServerConfig, RoutingTemplate,
+    RoutingTemplateDetail, RunningProcessInfo, SystemUpdaterProxyConfig, TrafficBucketWindow,
+    TrafficStatsSnapshot, UserMihomoConfigPatch,
 };
 use serde::Serialize;
 use service_bootstrap::{
@@ -522,11 +523,47 @@ struct MihomoDelayResultDto {
     error: Option<String>,
 }
 
-#[tauri::command]
-async fn pick_and_import_mihomo_yaml() -> Result<Option<MihomoProfile>, String> {
-    const MAX_YAML_BYTES: u64 = 6 * 1024 * 1024;
-    let picked = tokio::task::spawn_blocking(|| {
+#[derive(Serialize)]
+struct RoutingTemplatesResult {
+    items: Vec<RoutingTemplate>,
+    active_template_id: Option<Uuid>,
+}
+
+#[derive(Serialize)]
+struct ExtractedRoutingTemplateResult {
+    yaml_content: String,
+    stripped_keys: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct SavedRoutingTemplateResult {
+    template: RoutingTemplate,
+    stripped_keys: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct PickedYamlFile {
+    file_name: String,
+    content: String,
+}
+
+async fn request_ok(req: IpcRequest) -> Result<(), String> {
+    match ipc_client::request(req).await.map_err(map_err)? {
+        IpcResponse::Ok => Ok(()),
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected IPC response".into()),
+    }
+}
+
+async fn pick_regular_yaml_file(
+    title: &str,
+    max_bytes: u64,
+    default_name: &str,
+) -> Result<Option<(String, String)>, String> {
+    let dialog_title = title.to_string();
+    let picked = tokio::task::spawn_blocking(move || {
         rfd::FileDialog::new()
+            .set_title(&dialog_title)
             .add_filter("Clash YAML Config", &["yaml", "yml"])
             .pick_file()
     })
@@ -550,8 +587,9 @@ async fn pick_and_import_mihomo_yaml() -> Result<Option<MihomoProfile>, String> 
         {
             return Err("Selected path must be a regular non-symlink YAML file".into());
         }
-        if meta.len() > MAX_YAML_BYTES {
-            return Err("YAML file exceeds 6 MB size limit".into());
+        if meta.len() > max_bytes {
+            let max_mb = max_bytes / (1024 * 1024);
+            return Err(format!("YAML file exceeds {max_mb} MB size limit"));
         }
     }
 
@@ -561,8 +599,20 @@ async fn pick_and_import_mihomo_yaml() -> Result<Option<MihomoProfile>, String> 
     let name = path_buf
         .file_name()
         .and_then(|s| s.to_str())
-        .unwrap_or("profile.yaml")
+        .unwrap_or(default_name)
         .to_string();
+
+    Ok(Some((name, yaml_content)))
+}
+
+#[tauri::command]
+async fn pick_and_import_mihomo_yaml() -> Result<Option<MihomoProfile>, String> {
+    const MAX_YAML_BYTES: u64 = 6 * 1024 * 1024;
+    let Some((name, yaml_content)) =
+        pick_regular_yaml_file("Import Clash YAML", MAX_YAML_BYTES, "profile.yaml").await?
+    else {
+        return Ok(None);
+    };
 
     match ipc_client::request(IpcRequest::ImportMihomoLocalYaml { name, yaml_content })
         .await
@@ -572,6 +622,18 @@ async fn pick_and_import_mihomo_yaml() -> Result<Option<MihomoProfile>, String> 
         IpcResponse::Error { message } => Err(message),
         _ => Err("Unexpected IPC response".into()),
     }
+}
+
+#[tauri::command]
+async fn pick_routing_template_yaml_file() -> Result<Option<PickedYamlFile>, String> {
+    const MAX_TEMPLATE_BYTES: u64 = 2 * 1024 * 1024;
+    let Some((file_name, content)) =
+        pick_regular_yaml_file("Select Routing Template YAML", MAX_TEMPLATE_BYTES, "template.yaml")
+            .await?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(PickedYamlFile { file_name, content }))
 }
 
 #[tauri::command]
@@ -740,6 +802,117 @@ async fn delete_mihomo_profile(id: Uuid) -> Result<(), String> {
         IpcResponse::Error { message } => Err(message),
         _ => Err("Unexpected IPC response".into()),
     }
+}
+
+#[tauri::command]
+async fn list_routing_templates() -> Result<RoutingTemplatesResult, String> {
+    match ipc_client::request(IpcRequest::ListRoutingTemplates)
+        .await
+        .map_err(map_err)?
+    {
+        IpcResponse::RoutingTemplates {
+            items,
+            active_template_id,
+        } => Ok(RoutingTemplatesResult {
+            items,
+            active_template_id,
+        }),
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected IPC response".into()),
+    }
+}
+
+#[tauri::command]
+async fn get_routing_template(id: Option<Uuid>) -> Result<RoutingTemplateDetail, String> {
+    match ipc_client::request(IpcRequest::GetRoutingTemplate { id })
+        .await
+        .map_err(map_err)?
+    {
+        IpcResponse::RoutingTemplateDetail { detail } => Ok(*detail),
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected IPC response".into()),
+    }
+}
+
+#[tauri::command]
+async fn preview_extract_routing_template(
+    yaml_content: String,
+) -> Result<ExtractedRoutingTemplateResult, String> {
+    match ipc_client::request(IpcRequest::PreviewExtractRoutingTemplate { yaml_content })
+        .await
+        .map_err(map_err)?
+    {
+        IpcResponse::ExtractedRoutingTemplate {
+            yaml_content,
+            stripped_keys,
+        } => Ok(ExtractedRoutingTemplateResult {
+            yaml_content,
+            stripped_keys,
+        }),
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected IPC response".into()),
+    }
+}
+
+#[tauri::command]
+async fn save_routing_template(
+    id: Option<Uuid>,
+    name: String,
+    description: String,
+    yaml_content: String,
+    apply: bool,
+) -> Result<SavedRoutingTemplateResult, String> {
+    match ipc_client::request(IpcRequest::SaveRoutingTemplate {
+        id,
+        name,
+        description,
+        yaml_content,
+        apply,
+    })
+    .await
+    .map_err(map_err)?
+    {
+        IpcResponse::RoutingTemplateSaved {
+            template,
+            stripped_keys,
+        } => Ok(SavedRoutingTemplateResult {
+            template: *template,
+            stripped_keys,
+        }),
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected IPC response".into()),
+    }
+}
+
+#[tauri::command]
+async fn duplicate_routing_template(
+    source_id: Option<Uuid>,
+    name: Option<String>,
+) -> Result<SavedRoutingTemplateResult, String> {
+    match ipc_client::request(IpcRequest::DuplicateRoutingTemplate { source_id, name })
+        .await
+        .map_err(map_err)?
+    {
+        IpcResponse::RoutingTemplateSaved {
+            template,
+            stripped_keys,
+        } => Ok(SavedRoutingTemplateResult {
+            template: *template,
+            stripped_keys,
+        }),
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected IPC response".into()),
+    }
+}
+
+#[tauri::command]
+async fn apply_routing_template(id: Option<Uuid>) -> Result<(), String> {
+    request_ok(IpcRequest::ApplyRoutingTemplate { id }).await
+}
+
+#[tauri::command]
+async fn delete_routing_template(id: Uuid) -> Result<(), String> {
+    request_ok(IpcRequest::DeleteRoutingTemplate { id }).await
 }
 
 #[tauri::command]
@@ -1688,6 +1861,14 @@ pub fn run() {
             ack_profiles_refresh,
             activate_mihomo_profile,
             delete_mihomo_profile,
+            list_routing_templates,
+            get_routing_template,
+            preview_extract_routing_template,
+            save_routing_template,
+            duplicate_routing_template,
+            apply_routing_template,
+            delete_routing_template,
+            pick_routing_template_yaml_file,
             set_mihomo_mode,
             get_mihomo_proxies,
             select_mihomo_proxy,

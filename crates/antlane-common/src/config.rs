@@ -20,6 +20,11 @@ pub const KS_SUBRULE_PREFIX: &str = "antlane-ks-sub-";
 pub const CUSTOM_PROXY_MIHOMO_PREFIX: &str = "antlane-custom-";
 pub const PASSWORD_MASK: &str = "********";
 
+pub const BUILTIN_TEMPLATE_CLASH_FILTER_ID: Uuid =
+    Uuid::from_u128(0x0000_0000_0000_4000_8000_7470_6c66_696c);
+pub const BUILTIN_TEMPLATE_CLASH_MINIMAL_ID: Uuid =
+    Uuid::from_u128(0x0000_0000_0000_4000_8000_7470_6c6d_696e);
+
 /// Deterministic outbound proxy node name injected into built-in mihomo's `runtime.yaml`
 /// for a user-managed dedicated SOCKS5/HTTP server.
 pub fn custom_proxy_mihomo_name(proxy_id: Uuid) -> String {
@@ -220,6 +225,38 @@ pub struct MihomoProfile {
     pub last_error: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoutingTemplateKind {
+    Builtin,
+    Custom,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoutingTemplate {
+    pub id: Uuid,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub kind: RoutingTemplateKind,
+    #[serde(default)]
+    pub updated_at_ms: u64,
+    #[serde(default)]
+    pub group_count: usize,
+    #[serde(default)]
+    pub rule_provider_count: usize,
+    #[serde(default)]
+    pub rule_count: usize,
+    #[serde(default)]
+    pub has_sniffer: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoutingTemplateDetail {
+    pub template: RoutingTemplate,
+    pub yaml_content: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MihomoConfig {
     #[serde(default)]
@@ -240,6 +277,10 @@ pub struct MihomoConfig {
     pub active_profile_id: Option<Uuid>,
     #[serde(default)]
     pub active_profile_name: Option<String>,
+    #[serde(default)]
+    pub active_routing_template_id: Option<Uuid>,
+    #[serde(default)]
+    pub active_routing_template_name: Option<String>,
     #[serde(default = "default_delay_test_url")]
     pub delay_test_url: String,
     #[serde(default = "default_delay_test_timeout_ms")]
@@ -264,6 +305,8 @@ impl Default for MihomoConfig {
             mixed_default_policy: MixedDefaultPolicy::Rule,
             active_profile_id: None,
             active_profile_name: None,
+            active_routing_template_id: None,
+            active_routing_template_name: None,
             delay_test_url: default_delay_test_url(),
             delay_test_timeout_ms: default_delay_test_timeout_ms(),
             unified_delay: true,

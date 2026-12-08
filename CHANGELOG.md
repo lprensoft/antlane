@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### 新增
 
+- **分流规则模板选择、管理与内置默认模板**：在「分流规则」新增「规则模板」页签（默认即提供「订阅自带分流」与基于 `clash-filter` 精细分流、`clash` 精简分流的两套开箱即用默认模板），支持一键切换应用、查看完整规则内容，以及新建、导入本地 YAML、自动提取与剔除不适用配置项（如 `external-ui`、`tun`、`dns` 等）、编辑、复制与删除自定义模板，自动与当前激活订阅的代理节点合并生成运行时配置。
 - **从管理员一键返回普通用户模式**：在侧边栏底部权限栏、「设置」页与系统托盘菜单新增「返回普通用户」入口；以管理员身份运行界面时，可直接复用当前桌面 Explorer 普通用户令牌与环境重启并通过单实例接管切换回普通用户会话（若桌面外壳本身处于提权状态则明确提示并拒绝）。
 - **WinDivert 驱动运行时热重载与错误码诊断提示**：为 WinDivert 加载告警横幅与「设置」页驱动诊断行新增面向常见 Win32 错误码（包括杀毒拦截/资源不足 `1450`、文件缺失 `2`、权限拒绝 `5`、签名/内存完整性拦截 `577`/`1275`、驱动服务占用或禁用 `1058`/`1072` 及 `BFE` 未就绪 `1753`）的可操作中文排查指引，并提供管理员「重新加载驱动」按钮，支持在不重启服务的情况下完成驱动重载并自动同步新的本地中继端口与 WFP 自放行规则。
 
@@ -38,6 +39,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### Added
 
+- **Routing Rule Templates Management & Built-in Presets**: Added a **Templates** tab under **Routing Rules** shipping with **Subscription Built-in** alongside two curated default presets (**Detailed Routing (`clash-filter`)** and **Minimal Routing (`clash`)**); supports one-click apply, YAML inspection, create/edit/duplicate/delete for custom templates, local YAML import, and automatic extraction/cleaning of unsuitable top-level keys (such as `external-ui`, `tun`, and `dns`) before merging template routing with active subscription nodes.
 - **One-Click Return to Standard User Mode**: Added a **Return to Standard User** action across the sidebar privilege footer, **Settings**, and the system tray menu so an elevated Administrator UI session can de-elevate back to a non-elevated desktop session using the active Explorer user token and single-instance takeover (failing cleanly if the desktop shell itself is elevated).
 - **Runtime WinDivert Driver Reload & Win32 Error Diagnostics**: Added localized troubleshooting hints across the top WinDivert warning banner and **Settings** diagnostics row for common Win32 failure codes (`1450`, `2`, `5`, `577`/`1275`, `1058`/`1072`, and `1753`), plus a one-click Administrator **Reload Driver** action that reloads WinDivert without restarting the service and resynchronizes the active relay port with WFP self-exemptions.
 

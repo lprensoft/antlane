@@ -8,6 +8,7 @@ import type {
   ConnectionEvent,
   EngineStatus,
   ExitIpInfo,
+  ExtractedRoutingTemplateResult,
   GeoAssetInfo,
   Locale,
   MihomoConfig,
@@ -20,10 +21,14 @@ import type {
   MihomoRuleItem,
   MinimalEngineStatus,
   PickedBackupFile,
+  PickedYamlFile,
   ProxyHealthStatus,
   ProxyServerConfig,
   ResolvedTheme,
+  RoutingTemplateDetail,
+  RoutingTemplatesResult,
   RunningProcessInfo,
+  SavedRoutingTemplateResult,
   SystemUpdaterProxyConfig,
   ThemeMode,
   TrafficBucketWindow,
@@ -116,6 +121,35 @@ export const api = {
     invoke<void>("activate_mihomo_profile", { id }),
   deleteMihomoProfile: (id: string) =>
     invoke<void>("delete_mihomo_profile", { id }),
+  listRoutingTemplates: () =>
+    invoke<RoutingTemplatesResult>("list_routing_templates"),
+  getRoutingTemplate: (id: string | null) =>
+    invoke<RoutingTemplateDetail>("get_routing_template", { id }),
+  previewExtractRoutingTemplate: (yamlContent: string) =>
+    invoke<ExtractedRoutingTemplateResult>("preview_extract_routing_template", {
+      yamlContent,
+    }),
+  saveRoutingTemplate: (params: {
+    id: string | null;
+    name: string;
+    description: string;
+    yamlContent: string;
+    apply: boolean;
+  }) => invoke<SavedRoutingTemplateResult>("save_routing_template", params),
+  duplicateRoutingTemplate: (params: {
+    sourceId: string | null;
+    name?: string | null;
+  }) =>
+    invoke<SavedRoutingTemplateResult>("duplicate_routing_template", {
+      sourceId: params.sourceId,
+      name: params.name ?? null,
+    }),
+  applyRoutingTemplate: (id: string | null) =>
+    invoke<void>("apply_routing_template", { id }),
+  deleteRoutingTemplate: (id: string) =>
+    invoke<void>("delete_routing_template", { id }),
+  pickRoutingTemplateYamlFile: () =>
+    invoke<PickedYamlFile | null>("pick_routing_template_yaml_file"),
   setMihomoMode: (mode: MihomoMode) =>
     invoke<void>("set_mihomo_mode", { mode }),
   getMihomoProxies: () =>

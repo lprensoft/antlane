@@ -1,0 +1,250 @@
+sniffer:
+  enable: true
+  parse-pure-ip: true
+  sniff:
+    HTTP:
+      ports: [80, 8080-8880]
+      override-destination: true
+    TLS:
+      ports: [443, 8443]
+    QUIC:
+      ports: [443, 8443]
+
+proxy-groups:
+  - name: 🟣 Default
+    type: select
+    proxies:
+      - 🔵 SELECT
+      - 🇭🇰 HK
+      - 🇹🇼 TW
+      - 🇯🇵 JP
+      - 🇸🇬 SG
+      - 🇺🇸 US
+      - 🟡 AUTO
+
+  - name: 🔵 SELECT
+    type: select
+    include-all: true
+
+  - name: 🟡 AUTO
+    type: url-test
+    include-all: true
+    exclude-filter: "官网|套餐|流量|到期|重置|剩余|过期|有效|网址|订阅"
+    url: https://www.gstatic.com/generate_204
+    interval: 300
+    tolerance: 80
+
+  - name: 🪩 AI
+    type: select
+    proxies:
+      - 🟣 Default
+      - 🔵 SELECT
+      - 🇺🇸 US
+      - 🇯🇵 JP
+      - 🇸🇬 SG
+      - 🇹🇼 TW
+
+  - name: 💬 Telegram
+    type: select
+    proxies:
+      - 🟣 Default
+      - 🇸🇬 SG
+      - 🇭🇰 HK
+      - 🇹🇼 TW
+      - 🇯🇵 JP
+      - 🇺🇸 US
+      - 🔵 SELECT
+      - 🟡 AUTO
+
+  - name: 👥 Social Media
+    type: select
+    proxies:
+      - 🟣 Default
+      - 🔵 SELECT
+      - 🟡 AUTO
+      - 🇭🇰 HK
+      - 🇹🇼 TW
+      - 🇯🇵 JP
+      - 🇸🇬 SG
+      - 🇺🇸 US
+
+  - name: 🎶 TikTok
+    type: select
+    proxies:
+      - 🟣 Default
+      - 🔵 SELECT
+      - 🇯🇵 JP
+      - 🇺🇸 US
+      - 🇸🇬 SG
+      - 🇹🇼 TW
+      - 🟡 AUTO
+
+  - name: 📺 Bilibili
+    type: select
+    proxies:
+      - 🟢 DIRECT
+      - 🇭🇰 HK
+      - 🇹🇼 TW
+      - 🟣 Default
+      - 🔵 SELECT
+
+  - name: 🎵 Spotify
+    type: select
+    proxies:
+      - 🟣 Default
+      - 🔵 SELECT
+      - 🟡 AUTO
+      - 🇭🇰 HK
+      - 🇹🇼 TW
+      - 🇯🇵 JP
+      - 🇸🇬 SG
+      - 🇺🇸 US
+      - 🟢 DIRECT
+
+  - name: 📹 Netflix
+    type: select
+    proxies:
+      - 🟣 Default
+      - 🔵 SELECT
+      - 🇸🇬 SG
+      - 🇭🇰 HK
+      - 🇹🇼 TW
+      - 🇺🇸 US
+      - 🇯🇵 JP
+      - 🟡 AUTO
+
+  - name: ♣️ Games
+    type: select
+    proxies:
+      - 🟢 DIRECT
+      - 🟣 Default
+      - 🔵 SELECT
+      - 🇭🇰 HK
+      - 🇯🇵 JP
+      - 🇹🇼 TW
+      - 🇸🇬 SG
+      - 🇺🇸 US
+
+  - name: 📩 Games Download
+    type: select
+    proxies:
+      - 🟢 DIRECT
+      - 🟣 Default
+      - 🔵 SELECT
+      - 🟡 AUTO
+
+  - name: 🔔 Google CN
+    type: select
+    proxies:
+      - 🟢 DIRECT
+      - 🟣 Default
+      - 🔵 SELECT
+      - 🟡 AUTO
+
+  - name: Ⓜ️ Microsoft
+    type: select
+    proxies:
+      - 🟢 DIRECT
+      - 🟣 Default
+      - 🔵 SELECT
+      - 🟡 AUTO
+
+  - name: 🍎 Apple
+    type: select
+    proxies:
+      - 🟢 DIRECT
+      - 🟣 Default
+      - 🔵 SELECT
+      - 🟡 AUTO
+
+  - name: 🇭🇰 HK
+    type: select
+    include-all: true
+    filter: "(?i)🇭🇰|香港|港|hong ?kong|(^|[^a-z])hkg?([^a-z]|$)"
+
+  - name: 🇹🇼 TW
+    type: select
+    include-all: true
+    filter: "(?i)🇹🇼|台|臺|taiwan|taipei|(^|[^a-z])tw([^a-z]|$)"
+
+  - name: 🇯🇵 JP
+    type: select
+    include-all: true
+    filter: "(?i)🇯🇵|日本|japan|tokyo|osaka|(^|[^a-z])jpn?([^a-z]|$)"
+
+  - name: 🇸🇬 SG
+    type: select
+    include-all: true
+    filter: "(?i)🇸🇬|新加坡|狮城|獅城|singapore|(^|[^a-z])sgp?([^a-z]|$)"
+
+  - name: 🇺🇸 US
+    type: select
+    include-all: true
+    filter: "(?i)🇺🇸|美国|美國|美西|美东|美東|united ?states|america|(^|[^a-z])usa?([^a-z]|$)"
+
+  - name: 🟢 DIRECT
+    type: select
+    hidden: true
+    proxies:
+      - DIRECT
+
+rule-providers:
+  Anti-AD: { type: http, behavior: domain, format: mrs, interval: 86400, proxy: "🟣 Default", url: "https://raw.githubusercontent.com/privacy-protection-tools/anti-ad.github.io/master/docs/mihomo.mrs" }
+  ACL4SSR-SteamRegionCheck: { type: http, behavior: classical, format: text, interval: 86400, proxy: "🟣 Default", url: "https://raw.githubusercontent.com/ACL4SSR/ACL4SSR/master/Clash/Ruleset/SteamRegionCheck.list" }
+  GeoSite-Bilibili: { type: http, behavior: domain, format: mrs, interval: 86400, proxy: "🟣 Default", url: "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/bilibili.mrs" }
+  GeoSite-TikTok: { type: http, behavior: domain, format: mrs, interval: 86400, proxy: "🟣 Default", url: "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/tiktok.mrs" }
+  GeoSite-Github: { type: http, behavior: domain, format: mrs, interval: 86400, proxy: "🟣 Default", url: "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/github.mrs" }
+  GeoSite-Telegram: { type: http, behavior: domain, format: mrs, interval: 86400, proxy: "🟣 Default", url: "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/telegram.mrs" }
+  GeoIP-Telegram: { type: http, behavior: ipcidr, format: mrs, interval: 86400, proxy: "🟣 Default", url: "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geoip/telegram.mrs" }
+  GeoSite-Netflix: { type: http, behavior: domain, format: mrs, interval: 86400, proxy: "🟣 Default", url: "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/netflix.mrs" }
+  GeoIP-Netflix: { type: http, behavior: ipcidr, format: mrs, interval: 86400, proxy: "🟣 Default", url: "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geoip/netflix.mrs" }
+  Category-AI-!CN: { type: http, behavior: domain, format: mrs, interval: 86400, proxy: "🟣 Default", url: "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/category-ai-!cn.mrs" }
+  Category-Games-!CN@cn: { type: http, behavior: domain, format: mrs, interval: 86400, proxy: "🟣 Default", url: "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/category-games-!cn@cn.mrs" }
+  Category-Games-!CN: { type: http, behavior: domain, format: mrs, interval: 86400, proxy: "🟣 Default", url: "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/category-games-!cn.mrs" }
+  Category-Social-Media-!CN: { type: http, behavior: domain, format: mrs, interval: 86400, proxy: "🟣 Default", url: "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/category-social-media-!cn.mrs" }
+  Category-Social-Media-!CN@cn: { type: http, behavior: domain, format: mrs, interval: 86400, proxy: "🟣 Default", url: "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/category-social-media-!cn@cn.mrs" }
+  GeoSite-Spotify: { type: http, behavior: domain, format: mrs, interval: 86400, proxy: "🟣 Default", url: "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/spotify.mrs" }
+  Category-Game-Platforms-Download: { type: http, behavior: domain, format: mrs, interval: 86400, proxy: "🟣 Default", url: "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/category-game-platforms-download.mrs" }
+  GeoSite-Microsoft@cn: { type: http, behavior: domain, format: mrs, interval: 86400, proxy: "🟣 Default", url: "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/microsoft@cn.mrs" }
+  GeoSite-Microsoft: { type: http, behavior: domain, format: mrs, interval: 86400, proxy: "🟣 Default", url: "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/microsoft.mrs" }
+  GeoSite-Apple@cn: { type: http, behavior: domain, format: mrs, interval: 86400, proxy: "🟣 Default", url: "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/apple@cn.mrs" }
+  GeoSite-Apple: { type: http, behavior: domain, format: mrs, interval: 86400, proxy: "🟣 Default", url: "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/apple.mrs" }
+  GeoSite-Google@cn: { type: http, behavior: domain, format: mrs, interval: 86400, proxy: "🟣 Default", url: "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/google@cn.mrs" }
+  GeoSite-GoogleFCM: { type: http, behavior: domain, format: mrs, interval: 86400, proxy: "🟣 Default", url: "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/googlefcm.mrs" }
+  GeoSite-Private: { type: http, behavior: domain, format: mrs, interval: 86400, proxy: "🟣 Default", url: "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/private.mrs" }
+  GeoIP-Private: { type: http, behavior: ipcidr, format: mrs, interval: 86400, proxy: "🟣 Default", url: "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geoip/private.mrs" }
+  GeoIP-CN: { type: http, behavior: ipcidr, format: mrs, interval: 86400, proxy: "🟣 Default", url: "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geoip/cn.mrs" }
+  GeoSite-CN: { type: http, behavior: domain, format: mrs, interval: 86400, proxy: "🟣 Default", url: "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/cn.mrs" }
+  GeoLocation-!CN: { type: http, behavior: domain, format: mrs, interval: 86400, proxy: "🟣 Default", url: "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/geolocation-!cn.mrs" }
+
+rules:
+  - RULE-SET,GeoSite-Private,🟢 DIRECT
+  - RULE-SET,GeoIP-Private,🟢 DIRECT,no-resolve
+  - RULE-SET,Anti-AD,REJECT
+  - RULE-SET,GeoSite-Bilibili,📺 Bilibili
+  - RULE-SET,Category-Game-Platforms-Download,📩 Games Download
+  - RULE-SET,GeoSite-GoogleFCM,🔔 Google CN
+  - RULE-SET,GeoSite-Google@cn,🔔 Google CN
+  - RULE-SET,Category-Games-!CN@cn,🟢 DIRECT
+  - RULE-SET,ACL4SSR-SteamRegionCheck,🟢 DIRECT
+  - RULE-SET,GeoSite-Microsoft@cn,🟢 DIRECT
+  - RULE-SET,GeoSite-Apple@cn,🟢 DIRECT
+  - RULE-SET,Category-Social-Media-!CN@cn,🟢 DIRECT
+  - RULE-SET,GeoSite-CN,🟢 DIRECT
+  - AND,((NETWORK,UDP),(DST-PORT,443)),REJECT
+  - RULE-SET,Category-AI-!CN,🪩 AI
+  - RULE-SET,GeoSite-Github,🟣 Default
+  - RULE-SET,GeoSite-Spotify,🎵 Spotify
+  - RULE-SET,GeoSite-TikTok,🎶 TikTok
+  - RULE-SET,Category-Games-!CN,♣️ Games
+  - RULE-SET,GeoSite-Telegram,💬 Telegram
+  - RULE-SET,Category-Social-Media-!CN,👥 Social Media
+  - RULE-SET,GeoSite-Netflix,📹 Netflix
+  - RULE-SET,GeoSite-Microsoft,Ⓜ️ Microsoft
+  - RULE-SET,GeoSite-Apple,🍎 Apple
+  - RULE-SET,GeoLocation-!CN,🟣 Default
+  - RULE-SET,GeoIP-Private,🟢 DIRECT
+  - RULE-SET,GeoIP-Telegram,💬 Telegram
+  - RULE-SET,GeoIP-Netflix,📹 Netflix
+  - RULE-SET,GeoIP-CN,🟢 DIRECT
+  - MATCH,🟣 Default

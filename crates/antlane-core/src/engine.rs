@@ -22,9 +22,9 @@ use antlane_common::{
     BackupWarning, ConnectionEvent, DiagnosticsSnapshot, DnsProxyScope, EngineStatus, ExitIpInfo,
     GeoAssetInfo, MatchMode, MihomoConfig, MihomoDnsConfig, MihomoMode, MihomoProfile,
     MihomoProxiesSnapshot, MihomoRuleItem, MinimalEngineStatus, ProxyHealthStatus, ProxyProtocol,
-    ProxyServerConfig, RuleAction, RuleDirectBlockInfo, RunningProcessInfo,
-    SystemUpdaterProxyConfig, TrafficBucketWindow, TrafficStatsSnapshot, UserEngineStatus,
-    UserMihomoConfigPatch, UserMihomoStatus, UserProxyInfo, WfpFilterRecord,
+    ProxyServerConfig, RoutingTemplate, RoutingTemplateDetail, RuleAction, RuleDirectBlockInfo,
+    RunningProcessInfo, SystemUpdaterProxyConfig, TrafficBucketWindow, TrafficStatsSnapshot,
+    UserEngineStatus, UserMihomoConfigPatch, UserMihomoStatus, UserProxyInfo, WfpFilterRecord,
     BUILTIN_MIHOMO_PROXY_ID, CUSTOM_PROXY_MIHOMO_PREFIX, SYSTEM_UPDATER_RULE_ID,
 };
 use anyhow::{anyhow, Result};
@@ -1192,6 +1192,8 @@ impl AntlaneEngine {
                 has_profile: mihomo.has_profile,
                 active_profile_id: mihomo.active_profile_id,
                 active_profile_name: mihomo.active_profile_name,
+                active_routing_template_id: mihomo.active_routing_template_id,
+                active_routing_template_name: mihomo.active_routing_template_name,
                 runtime_config_generation: mihomo.runtime_config_generation,
                 profiles_count: mihomo.profiles_count,
                 mixed_port: mihomo.mixed_port,
@@ -2363,6 +2365,80 @@ impl AntlaneEngine {
         let res = self.mihomo.delete_profile(id, block_ipv6).await;
         self.sync_mihomo_runtime_to_state().await;
         res
+    }
+
+    pub fn list_routing_templates(&self) -> (Vec<RoutingTemplate>, Option<Uuid>) {
+        self.mihomo.list_routing_templates()
+    }
+
+    pub fn get_routing_template(&self, id: Option<Uuid>) -> Result<RoutingTemplateDetail> {
+        self.mihomo.get_routing_template(id)
+    }
+
+    pub fn preview_extract_routing_template(
+        &self,
+        yaml_content: &str,
+    ) -> Result<(String, Vec<String>)> {
+        self.mihomo.preview_extract_routing_template(yaml_content)
+    }
+
+    async fn finalize_routing_template_reload(&self) {
+        self.sync_mihomo_runtime_to_state().await;
+        self.state.clear_caches();
+        let cfg = self.mihomo.config();
+        if cfg.enabled && cfg.dns.scope != DnsProxyScope::Off {
+            if let Err(e) = flush_windows_dns_cache() {
+                warn!("Auto DNS cache flush failed after routing template change: {}", e);
+            }
+        }
+    }
+
+    pub async fn save_routing_template(
+        &self,
+        id: Option<Uuid>,
+        name: String,
+        description: String,
+        yaml_content: String,
+        apply: bool,
+    ) -> Result<(RoutingTemplate, Vec<String>)> {
+        let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
+        let (tpl, stripped, reloaded) = self
+            .mihomo
+            .save_routing_template(id, name, description, yaml_content, apply, block_ipv6)
+            .await?;
+        if reloaded {
+            self.finalize_routing_template_reload().await;
+        }
+        Ok((tpl, stripped))
+    }
+
+    pub async fn duplicate_routing_template(
+        &self,
+        source_id: Option<Uuid>,
+        name: Option<String>,
+    ) -> Result<(RoutingTemplate, Vec<String>)> {
+        let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
+        self.mihomo
+            .duplicate_routing_template(source_id, name, block_ipv6)
+            .await
+    }
+
+    pub async fn apply_routing_template(&self, id: Option<Uuid>) -> Result<()> {
+        let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
+        let res = self.mihomo.apply_routing_template(id, block_ipv6).await;
+        if res.is_ok() {
+            self.finalize_routing_template_reload().await;
+        }
+        res.map(|_| ())
+    }
+
+    pub async fn delete_routing_template(&self, id: Uuid) -> Result<()> {
+        let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
+        let res = self.mihomo.delete_routing_template(id, block_ipv6).await;
+        if matches!(res, Ok(true)) {
+            self.finalize_routing_template_reload().await;
+        }
+        res.map(|_| ())
     }
 
     fn apply_direct_block_preview(&self, preview: &[RuleDirectBlockInfo]) -> bool {

@@ -1,4 +1,6 @@
 export const BUILTIN_MIHOMO_PROXY_ID = "00000000-0000-4000-8000-6d69686f6d6f";
+export const BUILTIN_TEMPLATE_CLASH_FILTER_ID = "00000000-0000-4000-8000-74706c66696c";
+export const BUILTIN_TEMPLATE_CLASH_MINIMAL_ID = "00000000-0000-4000-8000-74706c6d696e";
 
 export const CUSTOM_PROXY_MIHOMO_PREFIX = "antlane-custom-";
 
@@ -50,6 +52,45 @@ export interface MihomoProfile {
 export interface MihomoProfilesResult {
   items: MihomoProfile[];
   active_profile_id?: string | null;
+}
+
+export type RoutingTemplateKind = "builtin" | "custom";
+
+export interface RoutingTemplate {
+  id: string;
+  name: string;
+  description: string;
+  kind: RoutingTemplateKind;
+  updated_at_ms: number;
+  group_count: number;
+  rule_provider_count: number;
+  rule_count: number;
+  has_sniffer: boolean;
+}
+
+export interface RoutingTemplateDetail {
+  template: RoutingTemplate;
+  yaml_content: string;
+}
+
+export interface RoutingTemplatesResult {
+  items: RoutingTemplate[];
+  active_template_id?: string | null;
+}
+
+export interface ExtractedRoutingTemplateResult {
+  yaml_content: string;
+  stripped_keys: string[];
+}
+
+export interface SavedRoutingTemplateResult {
+  template: RoutingTemplate;
+  stripped_keys: string[];
+}
+
+export interface PickedYamlFile {
+  file_name: string;
+  content: string;
 }
 
 export interface MihomoProxyNode {
@@ -107,6 +148,8 @@ export interface MihomoConfig {
   mixed_default_policy: MixedDefaultPolicy;
   active_profile_id?: string | null;
   active_profile_name?: string | null;
+  active_routing_template_id?: string | null;
+  active_routing_template_name?: string | null;
   delay_test_url: string;
   delay_test_timeout_ms: number;
   unified_delay?: boolean;
@@ -169,6 +212,8 @@ export interface MihomoStatus {
   has_profile: boolean;
   active_profile_id?: string | null;
   active_profile_name?: string | null;
+  active_routing_template_id?: string | null;
+  active_routing_template_name?: string | null;
   runtime_config_generation?: number;
   profiles_count: number;
   internal_socks_port?: number | null;

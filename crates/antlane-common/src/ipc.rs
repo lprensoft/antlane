@@ -1,7 +1,8 @@
 use crate::config::{
     AppConfig, AppRule, DnsEnhancedMode, DnsProxyScope, MihomoConfig, MihomoDnsConfig,
     MihomoLogLevel, MihomoMode, MihomoProfile, MixedDefaultPolicy, ProxyProtocol,
-    ProxyServerConfig, SystemUpdaterProxyConfig, PASSWORD_MASK,
+    ProxyServerConfig, RoutingTemplate, RoutingTemplateDetail, SystemUpdaterProxyConfig,
+    PASSWORD_MASK,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -206,6 +207,10 @@ pub struct MihomoStatus {
     pub active_profile_id: Option<Uuid>,
     pub active_profile_name: Option<String>,
     #[serde(default)]
+    pub active_routing_template_id: Option<Uuid>,
+    #[serde(default)]
+    pub active_routing_template_name: Option<String>,
+    #[serde(default)]
     pub runtime_config_generation: u64,
     #[serde(default)]
     pub profiles_count: usize,
@@ -321,6 +326,10 @@ pub struct UserMihomoStatus {
     #[serde(default)]
     pub active_profile_id: Option<Uuid>,
     pub active_profile_name: Option<String>,
+    #[serde(default)]
+    pub active_routing_template_id: Option<Uuid>,
+    #[serde(default)]
+    pub active_routing_template_name: Option<String>,
     #[serde(default)]
     pub runtime_config_generation: u64,
     #[serde(default)]
@@ -459,6 +468,8 @@ impl EngineStatus {
                 has_profile: mihomo.has_profile,
                 active_profile_id: mihomo.active_profile_id,
                 active_profile_name: mihomo.active_profile_name.clone(),
+                active_routing_template_id: mihomo.active_routing_template_id,
+                active_routing_template_name: mihomo.active_routing_template_name.clone(),
                 runtime_config_generation: mihomo.runtime_config_generation,
                 profiles_count: mihomo.profiles_count,
                 internal_socks_port: None,
@@ -482,6 +493,8 @@ impl EngineStatus {
                     mixed_default_policy: mihomo.mixed_default_policy,
                     active_profile_id: mihomo.active_profile_id,
                     active_profile_name: mihomo.active_profile_name,
+                    active_routing_template_id: mihomo.active_routing_template_id,
+                    active_routing_template_name: mihomo.active_routing_template_name,
                     delay_test_url: mihomo.delay_test_url,
                     delay_test_timeout_ms: mihomo.delay_test_timeout_ms,
                     unified_delay: mihomo.unified_delay,
@@ -701,6 +714,30 @@ pub enum IpcRequest {
     RefreshMihomoProfile { id: Uuid },
     ActivateMihomoProfile { id: Uuid },
     DeleteMihomoProfile { id: Uuid },
+    ListRoutingTemplates,
+    GetRoutingTemplate {
+        id: Option<Uuid>,
+    },
+    PreviewExtractRoutingTemplate {
+        yaml_content: String,
+    },
+    SaveRoutingTemplate {
+        id: Option<Uuid>,
+        name: String,
+        description: String,
+        yaml_content: String,
+        apply: bool,
+    },
+    DuplicateRoutingTemplate {
+        source_id: Option<Uuid>,
+        name: Option<String>,
+    },
+    ApplyRoutingTemplate {
+        id: Option<Uuid>,
+    },
+    DeleteRoutingTemplate {
+        id: Uuid,
+    },
     SetMihomoMode { mode: MihomoMode },
     GetMihomoProxies,
     SelectMihomoProxy { group: String, proxy: String },
@@ -770,6 +807,14 @@ impl IpcRequest {
             | Self::DeleteMihomoProfile { .. }
             | Self::ImportMihomoLocalYaml { .. }
             | Self::ImportMihomoShareLinks { .. }
+            // Routing Templates
+            | Self::ListRoutingTemplates
+            | Self::GetRoutingTemplate { .. }
+            | Self::PreviewExtractRoutingTemplate { .. }
+            | Self::SaveRoutingTemplate { .. }
+            | Self::DuplicateRoutingTemplate { .. }
+            | Self::ApplyRoutingTemplate { .. }
+            | Self::DeleteRoutingTemplate { .. }
             // Proxy nodes, mode switching, routing & health/IP checks
             | Self::GetMihomoProxies
             | Self::SelectMihomoProxy { .. }
@@ -840,6 +885,21 @@ pub enum IpcResponse {
         active_profile_id: Option<Uuid>,
     },
     MihomoProfileSaved { profile: Box<MihomoProfile> },
+    RoutingTemplates {
+        items: Vec<RoutingTemplate>,
+        active_template_id: Option<Uuid>,
+    },
+    RoutingTemplateDetail {
+        detail: Box<RoutingTemplateDetail>,
+    },
+    ExtractedRoutingTemplate {
+        yaml_content: String,
+        stripped_keys: Vec<String>,
+    },
+    RoutingTemplateSaved {
+        template: Box<RoutingTemplate>,
+        stripped_keys: Vec<String>,
+    },
     MihomoProxies { data: Box<MihomoProxiesSnapshot> },
     MihomoRules { rules: Vec<MihomoRuleItem> },
     GeoAssets { assets: Vec<GeoAssetInfo> },
@@ -958,6 +1018,24 @@ mod tests {
                 links_text: String::new(),
                 activate: true,
             },
+            IpcRequest::ListRoutingTemplates,
+            IpcRequest::GetRoutingTemplate { id: None },
+            IpcRequest::PreviewExtractRoutingTemplate {
+                yaml_content: "rules:\n  - MATCH,DIRECT".to_string(),
+            },
+            IpcRequest::SaveRoutingTemplate {
+                id: None,
+                name: "tpl".to_string(),
+                description: String::new(),
+                yaml_content: "rules:\n  - MATCH,DIRECT".to_string(),
+                apply: false,
+            },
+            IpcRequest::DuplicateRoutingTemplate {
+                source_id: None,
+                name: None,
+            },
+            IpcRequest::ApplyRoutingTemplate { id: Some(dummy_id) },
+            IpcRequest::DeleteRoutingTemplate { id: dummy_id },
             IpcRequest::GetMihomoProxies,
             IpcRequest::SelectMihomoProxy {
                 group: "Proxy".to_string(),

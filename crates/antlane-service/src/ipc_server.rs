@@ -464,6 +464,79 @@ impl RequestHandler for AntlaneEngine {
                         },
                     }
                 }
+                IpcRequest::ListRoutingTemplates => {
+                    let (items, active_template_id) = self.list_routing_templates();
+                    IpcResponse::RoutingTemplates {
+                        items,
+                        active_template_id,
+                    }
+                }
+                IpcRequest::GetRoutingTemplate { id } => match self.get_routing_template(id) {
+                    Ok(detail) => IpcResponse::RoutingTemplateDetail {
+                        detail: Box::new(detail),
+                    },
+                    Err(e) => IpcResponse::Error {
+                        message: e.to_string(),
+                    },
+                },
+                IpcRequest::PreviewExtractRoutingTemplate { yaml_content } => {
+                    match self.preview_extract_routing_template(&yaml_content) {
+                        Ok((yaml_content, stripped_keys)) => IpcResponse::ExtractedRoutingTemplate {
+                            yaml_content,
+                            stripped_keys,
+                        },
+                        Err(e) => IpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
+                IpcRequest::SaveRoutingTemplate {
+                    id,
+                    name,
+                    description,
+                    yaml_content,
+                    apply,
+                } => {
+                    match self
+                        .save_routing_template(id, name, description, yaml_content, apply)
+                        .await
+                    {
+                        Ok((template, stripped_keys)) => IpcResponse::RoutingTemplateSaved {
+                            template: Box::new(template),
+                            stripped_keys,
+                        },
+                        Err(e) => IpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
+                IpcRequest::DuplicateRoutingTemplate { source_id, name } => {
+                    match self.duplicate_routing_template(source_id, name).await {
+                        Ok((template, stripped_keys)) => IpcResponse::RoutingTemplateSaved {
+                            template: Box::new(template),
+                            stripped_keys,
+                        },
+                        Err(e) => IpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
+                IpcRequest::ApplyRoutingTemplate { id } => {
+                    match self.apply_routing_template(id).await {
+                        Ok(()) => IpcResponse::Ok,
+                        Err(e) => IpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
+                IpcRequest::DeleteRoutingTemplate { id } => {
+                    match self.delete_routing_template(id).await {
+                        Ok(()) => IpcResponse::Ok,
+                        Err(e) => IpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
                 IpcRequest::SetMihomoMode { mode } => match self.set_mihomo_mode(mode).await {
                     Ok(()) => IpcResponse::Ok,
                     Err(e) => IpcResponse::Error {
@@ -1759,6 +1832,10 @@ mod tests {
                         items: vec![],
                         active_profile_id: None,
                     },
+                    IpcRequest::ListRoutingTemplates => IpcResponse::RoutingTemplates {
+                        items: vec![],
+                        active_template_id: None,
+                    },
                     _ => IpcResponse::Ok,
                 }
             })
@@ -1814,6 +1891,18 @@ mod tests {
                 .await
                 .unwrap(),
             IpcResponse::MihomoProfiles { .. }
+        ));
+        assert!(matches!(
+            send_single_ipc_request(&pipe, &IpcRequest::ListRoutingTemplates)
+                .await
+                .unwrap(),
+            IpcResponse::RoutingTemplates { .. }
+        ));
+        assert!(matches!(
+            send_single_ipc_request(&pipe, &IpcRequest::ApplyRoutingTemplate { id: None })
+                .await
+                .unwrap(),
+            IpcResponse::Ok
         ));
         assert!(matches!(
             send_single_ipc_request(

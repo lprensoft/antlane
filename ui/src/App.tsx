@@ -35,6 +35,7 @@ import {
   type MihomoProxiesSnapshot,
   type MihomoRuleItem,
   type MinimalEngineStatus,
+  type RoutingTemplate,
   type UpdateCheckResult,
   type UpdateProgressEvent,
   type UserMihomoConfigPatch,
@@ -118,6 +119,7 @@ export default function App() {
   const isElevatedRef = useRef<boolean | null>(null);
   const mihomoProxiesReqSeqRef = useRef(0);
   const mihomoProfilesReqSeqRef = useRef(0);
+  const routingTemplatesReqSeqRef = useRef(0);
   const mihomoRulesReqSeqRef = useRef(0);
   const updateCheckSeqRef = useRef(0);
   const startupUpdateTimerRef = useRef<number | null>(null);
@@ -175,6 +177,8 @@ export default function App() {
   );
   const [mihomoProfiles, setMihomoProfiles] = useState<MihomoProfile[]>([]);
   const [activeProfileId, setActiveProfileId] = useState<string | null>(null);
+  const [routingTemplates, setRoutingTemplates] = useState<RoutingTemplate[]>([]);
+  const [activeRoutingTemplateId, setActiveRoutingTemplateId] = useState<string | null>(null);
   const [refreshingAllProfiles, setRefreshingAllProfiles] = useState(false);
   const [mihomoProxiesSnap, setMihomoProxiesSnap] =
     useState<MihomoProxiesSnapshot | null>(null);
@@ -259,7 +263,21 @@ export default function App() {
     }
   };
 
-  const currentMihomoSnapToken = `${status?.mihomo?.active_profile_id ?? ""}:${status?.mihomo?.runtime_config_generation ?? 0}:${status?.mihomo?.config.mode ?? "rule"}`;
+  const refreshRoutingTemplates = async () => {
+    const seq = ++routingTemplatesReqSeqRef.current;
+    try {
+      const res = await api.listRoutingTemplates();
+      if (seq !== routingTemplatesReqSeqRef.current) {
+        return;
+      }
+      setRoutingTemplates(res.items);
+      setActiveRoutingTemplateId(res.active_template_id ?? null);
+    } catch {
+      // ignore if service offline
+    }
+  };
+
+  const currentMihomoSnapToken = `${status?.mihomo?.active_profile_id ?? ""}:${status?.mihomo?.active_routing_template_id ?? ""}:${status?.mihomo?.runtime_config_generation ?? 0}:${status?.mihomo?.config.mode ?? "rule"}`;
   const currentMihomoSnapTokenRef = useRef(currentMihomoSnapToken);
   currentMihomoSnapTokenRef.current = currentMihomoSnapToken;
 
@@ -418,6 +436,7 @@ export default function App() {
     if (serviceOffline || !status) {
       mihomoProxiesReqSeqRef.current += 1;
       mihomoProfilesReqSeqRef.current += 1;
+      routingTemplatesReqSeqRef.current += 1;
       setMihomoProxiesSnap(null);
       setMihomoProxiesSnapToken(null);
       setMihomoProxiesLoading(false);
@@ -425,6 +444,7 @@ export default function App() {
       return;
     }
     void refreshMihomoProfiles();
+    void refreshRoutingTemplates();
     if (status.mihomo?.running) {
       void refreshMihomoProxies(true, currentMihomoSnapToken);
     } else {
@@ -439,6 +459,7 @@ export default function App() {
     page,
     status?.mihomo?.running,
     status?.mihomo?.active_profile_id,
+    status?.mihomo?.active_routing_template_id,
     status?.mihomo?.runtime_config_generation,
     status?.mihomo?.profiles_count,
     status?.mihomo?.config.mode,
@@ -458,6 +479,7 @@ export default function App() {
     serviceOffline,
     status?.mihomo?.running,
     status?.mihomo?.active_profile_id,
+    status?.mihomo?.active_routing_template_id,
     status?.mihomo?.runtime_config_generation,
     status?.mihomo?.config.mode,
     mihomoCustomRulesKey,
@@ -492,12 +514,13 @@ export default function App() {
           exitIpTriggerKey = "mihomo:direct";
         } else if (!waitingMihomoSnap) {
           const activeProfileIdForExit = status.mihomo.active_profile_id ?? "";
+          const activeTemplateIdForExit = status.mihomo.active_routing_template_id ?? "";
           const runtimeConfigGen =
             status.mihomo.runtime_config_generation ??
             mihomoProfiles.find((p) => p.id === activeProfileIdForExit)
               ?.updated_at_ms ??
             0;
-          exitIpTriggerKey = `mihomo:${mihomoModeForExit}:${activeProfileIdForExit}:${runtimeConfigGen}:${mihomoGroupsKey}:${mihomoCustomRulesKey}`;
+          exitIpTriggerKey = `mihomo:${mihomoModeForExit}:${activeProfileIdForExit}:${activeTemplateIdForExit}:${runtimeConfigGen}:${mihomoGroupsKey}:${mihomoCustomRulesKey}`;
         }
       }
     } else {
@@ -1760,9 +1783,20 @@ export default function App() {
               mihomoPending={mihomoPending}
               activeRules={mihomoRules ?? []}
               activeRulesLoading={mihomoRulesLoading}
+              routingTemplates={routingTemplates}
+              activeRoutingTemplateId={activeRoutingTemplateId}
+              locale={locale}
               t={t}
               onRefreshActiveRules={refreshMihomoRules}
               onSaveMihomoPatch={saveMihomoConfigPatch}
+              onTemplatesChanged={async () => {
+                invalidateExitIpCache();
+                await Promise.all([refreshRoutingTemplates(), refreshStatus(true)]);
+                await Promise.all([
+                  refreshMihomoProxies(true),
+                  refreshMihomoRules(true),
+                ]);
+              }}
               onGoProfiles={() => setPage("profiles")}
               onError={setErrorMsg}
             />
