@@ -37,6 +37,7 @@ import {
   type MinimalEngineStatus,
   type UpdateCheckResult,
   type UpdateProgressEvent,
+  type UserMihomoConfigPatch,
   type WindowsServiceState,
 } from "./types";
 
@@ -1053,10 +1054,39 @@ export default function App() {
     setErrorMsg(null);
     setMihomoPending(true);
     try {
-      await api.saveMihomoConfig({
-        ...currentMihomoConfig(),
-        ...patch,
-      });
+      const touchesAdminField =
+        "enabled" in patch ||
+        "custom_binary_path" in patch ||
+        "dns" in patch ||
+        "log_level" in patch;
+      if (touchesAdminField) {
+        await api.saveMihomoConfig({
+          ...currentMihomoConfig(),
+          ...patch,
+        });
+      } else {
+        const userPatch: UserMihomoConfigPatch = {
+          ...(patch.mode !== undefined ? { mode: patch.mode } : {}),
+          ...(patch.mixed_port_enabled !== undefined
+            ? { mixed_port_enabled: patch.mixed_port_enabled }
+            : {}),
+          ...(patch.mixed_port !== undefined ? { mixed_port: patch.mixed_port } : {}),
+          ...(patch.mixed_default_policy !== undefined
+            ? { mixed_default_policy: patch.mixed_default_policy }
+            : {}),
+          ...(patch.delay_test_url !== undefined
+            ? { delay_test_url: patch.delay_test_url }
+            : {}),
+          ...(patch.delay_test_timeout_ms !== undefined
+            ? { delay_test_timeout_ms: patch.delay_test_timeout_ms }
+            : {}),
+          ...(patch.unified_delay !== undefined
+            ? { unified_delay: patch.unified_delay }
+            : {}),
+          ...(patch.custom_rules !== undefined ? { custom_rules: patch.custom_rules } : {}),
+        };
+        await api.saveUserMihomoConfig(userPatch);
+      }
       invalidateExitIpCache();
       await refreshStatus(true);
       return true;
@@ -1321,7 +1351,7 @@ export default function App() {
         serviceOffline={serviceOffline}
         isStartingService={isStartingService}
         proxiesCount={proxies.length}
-        rulesCount={rules.length}
+        rulesCount={status?.rules_count ?? rules.length}
         routingRulesCount={mihomoRules ? mihomoRules.length : null}
         customRulesCount={status?.mihomo?.config.custom_rules?.length ?? 0}
         profilesCount={mihomoProfiles.length}

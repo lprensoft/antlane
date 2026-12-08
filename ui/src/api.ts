@@ -29,6 +29,7 @@ import type {
   TrafficBucketWindow,
   TrafficStatsSnapshot,
   UpdateCheckResult,
+  UserMihomoConfigPatch,
   WindowsServiceState,
 } from "./types";
 
@@ -65,6 +66,8 @@ export const api = {
   pickDirectory: () => invoke<string | null>("pick_directory"),
   saveMihomoConfig: (config: MihomoConfig) =>
     invoke<void>("save_mihomo_config", { config }),
+  saveUserMihomoConfig: (patch: UserMihomoConfigPatch) =>
+    invoke<void>("save_user_mihomo_config", { patch }),
   pickAndImportMihomoYaml: () =>
     invoke<MihomoProfile | null>("pick_and_import_mihomo_yaml"),
   pickAndSetCustomMihomoBinary: () =>

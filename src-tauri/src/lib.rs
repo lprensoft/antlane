@@ -14,7 +14,7 @@ use antlane_common::{
     ConnectionEvent, EngineStatus, ExitIpInfo, GeoAssetInfo, IpcRequest, IpcResponse,
     MihomoConfig, MihomoLogLevel, MihomoMode, MihomoProfile, MihomoProxiesSnapshot,
     MihomoRuleItem, MinimalEngineStatus, ProxyHealthStatus, ProxyServerConfig, RunningProcessInfo,
-    SystemUpdaterProxyConfig, TrafficBucketWindow, TrafficStatsSnapshot,
+    SystemUpdaterProxyConfig, TrafficBucketWindow, TrafficStatsSnapshot, UserMihomoConfigPatch,
 };
 use serde::Serialize;
 use service_bootstrap::{
@@ -162,13 +162,11 @@ async fn relaunch_as_standard_user(app: tauri::AppHandle) -> Result<(), String> 
 
 #[tauri::command]
 async fn get_status(app: tauri::AppHandle) -> Result<EngineStatus, String> {
-    match ipc_client::request(IpcRequest::GetStatus).await {
-        Ok(IpcResponse::Status { data }) => {
+    match ipc_client::get_status_for_current_privilege().await {
+        Ok(data) => {
             tray::sync_from_engine_status(&app, &data);
-            Ok(*data)
+            Ok(data)
         }
-        Ok(IpcResponse::Error { message }) => Err(message),
-        Ok(_) => Err("Unexpected IPC response".into()),
         Err(err) => {
             tray::mark_service_offline(&app);
             Err(map_err(err))
@@ -490,6 +488,18 @@ fn pick_directory() -> Option<String> {
 #[tauri::command]
 async fn save_mihomo_config(config: MihomoConfig) -> Result<(), String> {
     match ipc_client::request(IpcRequest::SaveMihomoConfig { config })
+        .await
+        .map_err(map_err)?
+    {
+        IpcResponse::Ok => Ok(()),
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected IPC response".into()),
+    }
+}
+
+#[tauri::command]
+async fn save_user_mihomo_config(patch: UserMihomoConfigPatch) -> Result<(), String> {
+    match ipc_client::request(IpcRequest::SaveUserMihomoConfig { patch })
         .await
         .map_err(map_err)?
     {
@@ -1653,6 +1663,7 @@ pub fn run() {
             pick_executable,
             pick_directory,
             save_mihomo_config,
+            save_user_mihomo_config,
             pick_and_import_mihomo_yaml,
             pick_and_set_custom_mihomo_binary,
             reload_mihomo,

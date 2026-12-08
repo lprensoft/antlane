@@ -4,9 +4,10 @@ use crate::interceptor::{
 };
 use crate::mihomo::{
     fetch_controller_connections, is_direct_like_outbound, is_loopback_host_str,
-    is_valid_rule_target_input, KillSwitchRulePolicy, MihomoManager, RuleTargetBinding,
-    SelectProxyOutcome, SystemUpdaterRuntimeRoute,
+    is_valid_rule_target_input, resolve_system_updater_fallback_proxy_id, KillSwitchRulePolicy,
+    MihomoManager, RuleTargetBinding, SelectProxyOutcome, SystemUpdaterRuntimeRoute,
 };
+pub use crate::mihomo::validate_standard_user_mihomo_config_change;
 use crate::mihomo_profiles::now_unix_ms;
 use crate::nat_table::NatTable;
 use crate::process_tree::ProcessTreeTracker;
@@ -22,7 +23,8 @@ use antlane_common::{
     GeoAssetInfo, MatchMode, MihomoConfig, MihomoDnsConfig, MihomoMode, MihomoProfile,
     MihomoProxiesSnapshot, MihomoRuleItem, MinimalEngineStatus, ProxyHealthStatus, ProxyProtocol,
     ProxyServerConfig, RuleAction, RuleDirectBlockInfo, RunningProcessInfo,
-    SystemUpdaterProxyConfig, TrafficBucketWindow, TrafficStatsSnapshot, WfpFilterRecord,
+    SystemUpdaterProxyConfig, TrafficBucketWindow, TrafficStatsSnapshot, UserEngineStatus,
+    UserMihomoConfigPatch, UserMihomoStatus, UserProxyInfo, WfpFilterRecord,
     BUILTIN_MIHOMO_PROXY_ID, CUSTOM_PROXY_MIHOMO_PREFIX, SYSTEM_UPDATER_RULE_ID,
 };
 use anyhow::{anyhow, Result};
@@ -46,7 +48,7 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
-pub const PASSWORD_MASK: &str = "********";
+pub use antlane_common::PASSWORD_MASK;
 
 struct RingEventSink {
     events: Mutex<VecDeque<ConnectionEvent>>,
@@ -1061,6 +1063,10 @@ impl AntlaneEngine {
             .unwrap_or(0);
 
         let mihomo = self.mihomo.status().await;
+        let rules_count = Some(redacted_cfg.rules.len());
+        let privileged_proxy_ids = collect_privileged_proxy_ids(&redacted_cfg)
+            .into_iter()
+            .collect();
 
         EngineStatus {
             service_running: true,
@@ -1074,6 +1080,9 @@ impl AntlaneEngine {
             wfp_filters,
             upstream_health: health,
             active_tracked_pids: self.state.process_tree.tracked_count(),
+            rules_count,
+            privileged_proxy_ids,
+            user_scoped: false,
             config: redacted_cfg,
             diagnostics: Some(DiagnosticsSnapshot {
                 relay_port,
@@ -1087,6 +1096,123 @@ impl AntlaneEngine {
             }),
             started_at_ms: self.started_at_ms,
             mihomo,
+        }
+    }
+
+    pub async fn get_user_status(&self) -> UserEngineStatus {
+        let (
+            engine_enabled,
+            block_ipv6_on_proxy,
+            system_updater_enabled,
+            rules_count,
+            default_proxy_id,
+            privileged_ids,
+            raw_proxies,
+        ) = {
+            let cfg = self.state.config.read().unwrap();
+            let priv_ids = collect_privileged_proxy_ids(&cfg);
+            (
+                cfg.engine_enabled,
+                cfg.block_ipv6_on_proxy,
+                cfg.system_updater.enabled,
+                cfg.rules.len(),
+                cfg.default_proxy_id,
+                priv_ids,
+                cfg.proxies.clone(),
+            )
+        };
+
+        let proxies: Vec<UserProxyInfo> = raw_proxies
+            .into_iter()
+            .map(|p| {
+                let has_username = p
+                    .username
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty());
+                let has_password = p.password.as_deref().is_some_and(|s| !s.is_empty());
+                let privileged_bound = privileged_ids.contains(&p.id);
+                UserProxyInfo {
+                    id: p.id,
+                    name: p.name,
+                    protocol: p.protocol,
+                    host: p.host,
+                    port: p.port,
+                    has_username,
+                    has_password,
+                    udp_enabled: p.udp_enabled,
+                    probe_target: p.probe_target,
+                    tls: p.tls,
+                    tls_server_name: p.tls_server_name,
+                    privileged_bound,
+                }
+            })
+            .collect();
+
+        let visible_proxy_ids: HashSet<Uuid> = proxies
+            .iter()
+            .map(|p| p.id)
+            .chain(std::iter::once(BUILTIN_MIHOMO_PROXY_ID))
+            .collect();
+        let upstream_health: HashMap<Uuid, ProxyHealthStatus> = self
+            .state
+            .health
+            .read()
+            .unwrap()
+            .iter()
+            .filter(|(id, _)| visible_proxy_ids.contains(id))
+            .map(|(k, v)| (*k, v.clone()))
+            .collect();
+
+        let config_error = self.config_error.read().unwrap().clone();
+        let has_wfp_error = self.wfp_error.read().unwrap().is_some();
+        let mihomo = self.mihomo.status().await;
+
+        UserEngineStatus {
+            service_running: true,
+            engine_enabled,
+            windivert_loaded: self.is_windivert_loaded(),
+            windivert_error: self.windivert_error.read().unwrap().clone(),
+            config_error,
+            wfp_active: self.wfp_active.load(Ordering::Relaxed),
+            persistent_kill_switch_rules: self.persistent_rules.load(Ordering::Relaxed),
+            has_wfp_error,
+            block_ipv6_on_proxy,
+            system_updater_enabled,
+            rules_count,
+            default_proxy_id,
+            proxies,
+            upstream_health,
+            started_at_ms: self.started_at_ms,
+            mihomo: UserMihomoStatus {
+                enabled: mihomo.enabled,
+                running: mihomo.running,
+                version: mihomo.version,
+                binary_exists: mihomo.binary_exists,
+                has_profile: mihomo.has_profile,
+                active_profile_id: mihomo.active_profile_id,
+                active_profile_name: mihomo.active_profile_name,
+                runtime_config_generation: mihomo.runtime_config_generation,
+                profiles_count: mihomo.profiles_count,
+                mixed_port: mihomo.mixed_port,
+                internal_dns_ready: mihomo.internal_dns_ready,
+                last_error: mihomo.last_error,
+                telemetry: mihomo.telemetry,
+                mode: mihomo.config.mode,
+                mixed_port_enabled: mihomo.config.mixed_port_enabled,
+                configured_mixed_port: mihomo.config.mixed_port,
+                mixed_default_policy: mihomo.config.mixed_default_policy,
+                delay_test_url: mihomo.config.delay_test_url,
+                delay_test_timeout_ms: mihomo.config.delay_test_timeout_ms,
+                unified_delay: mihomo.config.unified_delay,
+                custom_rules: mihomo.config.custom_rules,
+                dns_scope: mihomo.config.dns.scope,
+                dns_enhanced_mode: mihomo.config.dns.enhanced_mode,
+                dns_block_dot_853: mihomo.config.dns.block_dot_853,
+                dns_fail_closed: mihomo.config.dns.fail_closed,
+                has_custom_binary: mihomo.has_custom_binary,
+                log_level: mihomo.config.log_level,
+            },
         }
     }
 
@@ -1428,9 +1554,30 @@ impl AntlaneEngine {
         let _rule_guard = self.rule_mutation_lock.lock().await;
         let (prev_proxies, next_proxies, block_ipv6) = {
             let cfg = self.state.config.read().unwrap();
-            if !caller_elevated && cfg.proxies.iter().any(|p| p.id == proxy.id) {
-                if let Some(reason) = proxy_referenced_by_privileged_policy(&cfg, proxy.id) {
-                    return Err(anyhow!(reason));
+            let existing_match = cfg.proxies.iter().any(|p| p.id == proxy.id);
+            if !caller_elevated {
+                if existing_match {
+                    if let Some(reason) =
+                        proxy_referenced_by_privileged_policy(&cfg, proxy.id, "修改")
+                    {
+                        return Err(anyhow!(reason));
+                    }
+                } else {
+                    let no_explicit_target_override = cfg
+                        .system_updater
+                        .target_override
+                        .as_deref()
+                        .map(str::trim)
+                        .map(str::is_empty)
+                        .unwrap_or(true);
+                    if cfg.proxies.is_empty()
+                        && cfg.system_updater.enabled
+                        && no_explicit_target_override
+                    {
+                        return Err(anyhow!(
+                            "当前已开启「系统应用更新通道」自动选路且尚无代理节点，首个新增节点将被作为更新通道回退代理，请以管理员身份添加或先指定固定更新目标"
+                        ));
+                    }
                 }
             }
             if !allow_tls_mutation
@@ -1440,7 +1587,7 @@ impl AntlaneEngine {
                     "拒绝保存：该代理已启用 TLS，旧版客户端请求不包含 TLS 字段，为防止静默降级为明文已拒绝操作，请使用新版 Antlane 界面保存"
                 ));
             }
-            resolve_masked_password(&mut proxy, &cfg.proxies)?;
+            resolve_masked_credentials(&mut proxy, &cfg.proxies)?;
             validate_custom_proxy_fields(&proxy)?;
             let prev = cfg.proxies.clone();
             let mut next = prev.clone();
@@ -1487,6 +1634,14 @@ impl AntlaneEngine {
     }
 
     pub async fn delete_proxy(&self, proxy_id: Uuid) -> Result<()> {
+        self.delete_proxy_for_caller(proxy_id, true).await
+    }
+
+    pub async fn delete_proxy_for_caller(
+        &self,
+        proxy_id: Uuid,
+        caller_elevated: bool,
+    ) -> Result<()> {
         if proxy_id == BUILTIN_MIHOMO_PROXY_ID {
             return Err(anyhow!("内置 mihomo 代理通道不可删除，可在设置中停用"));
         }
@@ -1532,6 +1687,12 @@ impl AntlaneEngine {
                 return Err(anyhow!(
                     "无法删除该代理：「系统应用更新通道」正在引用它，请先在「设置」中更改出站目标"
                 ));
+            }
+            if !caller_elevated {
+                if let Some(reason) = proxy_referenced_by_privileged_policy(&cfg, proxy_id, "删除")
+                {
+                    return Err(anyhow!(reason));
+                }
             }
             let prev = cfg.proxies.clone();
             let mut next = prev.clone();
@@ -1642,7 +1803,7 @@ impl AntlaneEngine {
                     "拒绝测试：该代理已启用 TLS，旧版客户端请求不包含 TLS 字段，为防止通过明文发起测试已拒绝操作，请使用新版 Antlane 界面测试"
                 ));
             }
-            resolve_masked_password(&mut resolved, &cfg.proxies)?;
+            resolve_masked_credentials(&mut resolved, &cfg.proxies)?;
             validate_custom_proxy_fields(&resolved)?;
         }
         Ok(probe_proxy(&resolved).await)
@@ -1989,28 +2150,15 @@ impl AntlaneEngine {
         config: MihomoConfig,
         caller_elevated: bool,
     ) -> Result<()> {
-        if config.mixed_port_enabled && config.mixed_port > 0 {
-            let relay_port = self
-                .interceptor
-                .lock()
-                .await
-                .as_ref()
-                .map(|i| i.relay_port())
-                .unwrap_or(DEFAULT_RELAY_PORT);
-            if config.mixed_port == relay_port {
-                return Err(anyhow!(
-                    "Mixed 端口 {} 与 Antlane 内部中继端口冲突，请更换端口",
-                    config.mixed_port
-                ));
-            }
-        }
-        let prev_cfg = self.mihomo.config();
-        if !caller_elevated {
-            validate_standard_user_mihomo_config_change(&prev_cfg, &config)?;
-        }
+        let relay_port = self
+            .interceptor
+            .lock()
+            .await
+            .as_ref()
+            .map(|i| i.relay_port())
+            .unwrap_or(DEFAULT_RELAY_PORT);
         let prev_dns_port = self.mihomo.runtime_dns_port();
         let prev_applied_dns = self.mihomo.applied_dns_state();
-        let next_cfg_snapshot = config.clone();
         let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
         if config.custom_binary_path.is_some() && caller_elevated {
             let staged = self.mihomo.staged_custom_binary_path();
@@ -2019,22 +2167,22 @@ impl AntlaneEngine {
                 let _ = wfp.set_extra_exempt_executable(Some(staged));
             }
         }
-        let res = self
+        let (prev_cfg, next_cfg) = self
             .mihomo
-            .save_config(config, block_ipv6, caller_elevated)
-            .await;
+            .save_config_for_engine(config, block_ipv6, caller_elevated, Some(relay_port))
+            .await?;
         self.sync_mihomo_runtime_to_state().await;
         let next_dns_port = self.mihomo.runtime_dns_port();
         let next_applied_dns = self.mihomo.applied_dns_state();
         let (clear_caches, flush_windows_dns) = should_refresh_dns_caches_after_mihomo_save(
             &prev_cfg,
-            &next_cfg_snapshot,
+            &next_cfg,
             prev_dns_port,
             next_dns_port,
             prev_applied_dns.as_ref(),
             next_applied_dns.as_ref(),
         );
-        if res.is_ok() && clear_caches {
+        if clear_caches {
             self.state.clear_caches();
             if flush_windows_dns {
                 if let Err(e) = flush_windows_dns_cache() {
@@ -2042,7 +2190,32 @@ impl AntlaneEngine {
                 }
             }
         }
-        res
+        Ok(())
+    }
+
+    pub async fn save_user_mihomo_config(&self, patch: UserMihomoConfigPatch) -> Result<()> {
+        let relay_port = self
+            .interceptor
+            .lock()
+            .await
+            .as_ref()
+            .map(|i| i.relay_port())
+            .unwrap_or(DEFAULT_RELAY_PORT);
+        let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
+        let (prev_cfg, next_cfg) = self
+            .mihomo
+            .save_user_config_patch(patch, block_ipv6, Some(relay_port))
+            .await?;
+        self.sync_mihomo_runtime_to_state().await;
+        if prev_cfg.mode != next_cfg.mode {
+            self.state.clear_caches();
+            if next_cfg.dns.scope != DnsProxyScope::Off {
+                if let Err(e) = flush_windows_dns_cache() {
+                    warn!("Auto DNS cache flush failed after mode update: {}", e);
+                }
+            }
+        }
+        Ok(())
     }
 
     pub async fn import_mihomo_local_yaml(
@@ -2682,44 +2855,63 @@ where
     sync_after_commit(&mut guard)
 }
 
-fn normalized_optional_win_path(raw: Option<&str>) -> Option<String> {
-    raw.map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| crate::wfp::normalize_win_path(Path::new(s)))
-}
-
-/// Validates that a standard-user (`!caller_elevated`) `SaveMihomoConfig` call only modifies
-/// non-privileged runtime options (`mode`, `mixed_port*`, `delay_test_*`, `unified_delay`,
-/// `custom_rules`) and leaves admin-protected fields (`enabled`, `custom_binary_path`, `dns`,
-/// `log_level`) untouched.
-pub fn validate_standard_user_mihomo_config_change(
-    existing: &MihomoConfig,
-    next: &MihomoConfig,
-) -> Result<()> {
-    if next.enabled != existing.enabled {
-        return Err(anyhow!(
-            "启停内置代理内核需要管理员权限，请以管理员身份重启 Antlane"
-        ));
+pub(crate) fn collect_privileged_proxy_ids(cfg: &AppConfig) -> HashSet<Uuid> {
+    let mut ids = HashSet::new();
+    for r in &cfg.rules {
+        if let Some(id) = r
+            .mihomo_target
+            .as_deref()
+            .and_then(parse_custom_proxy_mihomo_name)
+        {
+            ids.insert(id);
+        }
+        if let RuleAction::Proxy { proxy_id } = r.action {
+            if proxy_id != BUILTIN_MIHOMO_PROXY_ID {
+                ids.insert(proxy_id);
+            }
+        }
     }
-    if normalized_optional_win_path(existing.custom_binary_path.as_deref())
-        != normalized_optional_win_path(next.custom_binary_path.as_deref())
+    if let Some(id) = cfg
+        .system_updater
+        .target_override
+        .as_deref()
+        .and_then(parse_custom_proxy_mihomo_name)
     {
-        return Err(anyhow!(
-            "修改或重置自定义 mihomo 内核路径需要管理员权限"
-        ));
+        ids.insert(id);
     }
-    if next.dns != existing.dns {
-        return Err(anyhow!(
-            "修改 DNS 防泄漏与透明劫持设置需要管理员权限"
-        ));
+    if let Some(fb_id) = cfg.system_updater.fallback_proxy_id {
+        ids.insert(fb_id);
     }
-    if next.log_level != existing.log_level {
-        return Err(anyhow!("修改内核日志级别需要管理员权限"));
+    if cfg.system_updater.enabled {
+        if let Some(def_id) = cfg.default_proxy_id {
+            if cfg.proxies.iter().any(|p| p.id == def_id) {
+                ids.insert(def_id);
+            }
+        }
+        let has_override = cfg
+            .system_updater
+            .target_override
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        if !has_override {
+            if let Some(active_fallback_id) = resolve_system_updater_fallback_proxy_id(
+                &cfg.system_updater,
+                cfg.default_proxy_id,
+                &cfg.proxies,
+            ) {
+                ids.insert(active_fallback_id);
+            }
+        }
     }
-    Ok(())
+    ids
 }
 
-fn proxy_referenced_by_privileged_policy(cfg: &AppConfig, proxy_id: Uuid) -> Option<String> {
+fn proxy_referenced_by_privileged_policy(
+    cfg: &AppConfig,
+    proxy_id: Uuid,
+    action_verb: &str,
+) -> Option<String> {
     let target_name = custom_proxy_mihomo_name(proxy_id);
     if let Some(rule) = cfg.rules.iter().find(|r| {
         r.mihomo_target
@@ -2732,23 +2924,15 @@ fn proxy_referenced_by_privileged_policy(cfg: &AppConfig, proxy_id: Uuid) -> Opt
             || matches!(r.action, RuleAction::Proxy { proxy_id: pid } if pid == proxy_id)
     }) {
         return Some(format!(
-            "该独立代理正被应用规则「{}」引用，非管理员模式禁止修改，请以管理员身份重启 Antlane 后修改",
-            rule.name
+            "该独立代理正被应用规则「{}」引用，非管理员模式禁止{}，请以管理员身份重启 Antlane 后{}",
+            rule.name, action_verb, action_verb
         ));
     }
-    if cfg.system_updater.enabled
-        && (cfg
-            .system_updater
-            .target_override
-            .as_deref()
-            .and_then(parse_custom_proxy_mihomo_name)
-            == Some(proxy_id)
-            || cfg.system_updater.fallback_proxy_id == Some(proxy_id))
-    {
-        return Some(
-            "该独立代理正被「系统应用更新通道」引用，非管理员模式禁止修改，请以管理员身份重启 Antlane 后修改"
-                .to_string(),
-        );
+    if collect_privileged_proxy_ids(cfg).contains(&proxy_id) {
+        return Some(format!(
+            "该独立代理正被「系统应用更新通道」引用或作为其默认/回退代理，非管理员模式禁止{}，请以管理员身份重启 Antlane 后{}",
+            action_verb, action_verb
+        ));
     }
     None
 }
@@ -3099,6 +3283,14 @@ fn redact_config_passwords(mut cfg: AppConfig) -> AppConfig {
     cfg
 }
 
+fn proxy_endpoint_identity_matches(a: &ProxyServerConfig, b: &ProxyServerConfig) -> bool {
+    a.protocol == b.protocol
+        && a.host.trim().eq_ignore_ascii_case(b.host.trim())
+        && a.port == b.port
+        && a.tls == b.tls
+        && normalized_tls_server_name(a) == normalized_tls_server_name(b)
+}
+
 fn proxy_credential_identity_matches(a: &ProxyServerConfig, b: &ProxyServerConfig) -> bool {
     let norm_user = |u: &Option<String>| {
         u.as_deref()
@@ -3106,12 +3298,26 @@ fn proxy_credential_identity_matches(a: &ProxyServerConfig, b: &ProxyServerConfi
             .filter(|s| !s.is_empty())
             .map(str::to_string)
     };
-    a.protocol == b.protocol
-        && a.host.trim().eq_ignore_ascii_case(b.host.trim())
-        && a.port == b.port
-        && a.tls == b.tls
-        && normalized_tls_server_name(a) == normalized_tls_server_name(b)
-        && norm_user(&a.username) == norm_user(&b.username)
+    proxy_endpoint_identity_matches(a, b) && norm_user(&a.username) == norm_user(&b.username)
+}
+
+fn resolve_masked_credentials(
+    incoming: &mut ProxyServerConfig,
+    existing: &[ProxyServerConfig],
+) -> Result<()> {
+    if incoming.username.as_deref().map(str::trim) == Some(PASSWORD_MASK) {
+        let found = existing
+            .iter()
+            .find(|p| p.id == incoming.id)
+            .ok_or_else(|| anyhow!("未找到原有代理用户名凭据，请重新输入用户名"))?;
+        if !proxy_endpoint_identity_matches(incoming, found) {
+            return Err(anyhow!(
+                "代理协议、地址、端口或 TLS 设置已变更，为防止旧凭据发送到新节点，请重新输入用户名与密码"
+            ));
+        }
+        incoming.username = found.username.clone();
+    }
+    resolve_masked_password(incoming, existing)
 }
 
 fn resolve_masked_password(
@@ -5601,5 +5807,425 @@ mod tests {
         assert_eq!(recovered_full.windivert_error, None);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn standard_user_cannot_delete_or_hijack_system_updater_fallback_or_default_proxy() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-user-updater-fallback-{}",
+            Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+
+        let first_id = Uuid::new_v4();
+        let fallback_id = Uuid::new_v4();
+        let default_id = Uuid::new_v4();
+        let free_id = Uuid::new_v4();
+        let make_proxy = |id: Uuid, name: &str, port: u16| ProxyServerConfig {
+            id,
+            name: name.into(),
+            protocol: ProxyProtocol::Socks5,
+            host: "198.51.100.20".into(),
+            port,
+            username: None,
+            password: None,
+            udp_enabled: true,
+            probe_target: None,
+            tls: false,
+            tls_server_name: None,
+        };
+
+        let mut cfg = AppConfig::default();
+        cfg.proxies = vec![
+            make_proxy(first_id, "First Auto Proxy", 2101),
+            make_proxy(fallback_id, "Updater Fallback", 2102),
+            make_proxy(default_id, "Default Proxy", 2103),
+            make_proxy(free_id, "Secondary Free Proxy", 2104),
+        ];
+        cfg.default_proxy_id = Some(default_id);
+        // Even with system_updater.enabled == false, explicit fallback_proxy_id stays protected
+        cfg.system_updater = SystemUpdaterProxyConfig {
+            enabled: false,
+            target_override: None,
+            fallback_proxy_id: Some(fallback_id),
+            bypass_microsoft_update: true,
+        };
+        save_config(&cfg_path, &cfg).unwrap();
+
+        let process_tree = Arc::new(ProcessTreeTracker::new());
+        let events = Arc::new(RingEventSink::new(10));
+        let mihomo_pid = Arc::new(AtomicU32::new(0));
+        let mihomo = MihomoManager::new(&cfg_path, Arc::clone(&mihomo_pid));
+        let (policy_tx, _) = tokio::sync::watch::channel(0u64);
+        let state = Arc::new(SharedInterceptorState {
+            config: RwLock::new(cfg),
+            health: RwLock::new(HashMap::new()),
+            process_tree,
+            service_resolver: Arc::new(ServicePidResolver::new()),
+            nat_table: Arc::new(NatTable::new()),
+            socket_pids: dashmap::DashMap::new(),
+            tcp_bypass: dashmap::DashMap::new(),
+            udp_policies: dashmap::DashMap::new(),
+            udp_relays: dashmap::DashMap::new(),
+            policy_tx,
+            counters: InterceptorCounters::default(),
+            event_sink: events.clone(),
+            next_event_id: AtomicU64::new(0),
+            next_flow_id: AtomicU64::new(0),
+            self_pid: std::process::id(),
+            mihomo_pid,
+            mihomo_proxy: RwLock::new(None),
+            mihomo_target_ports: RwLock::new(HashMap::new()),
+            mihomo_ks_rules_port: RwLock::new(None),
+            mihomo_ks_target_ports: RwLock::new(HashMap::new()),
+            mihomo_direct_blocked_rules: RwLock::new(HashMap::new()),
+            mihomo_ks_strict_epoch: AtomicU64::new(0),
+            mihomo_system_updater_port: RwLock::new(None),
+            mihomo_system_updater_route: RwLock::new(None),
+            ipv6_log_last: dashmap::DashMap::new(),
+            dns_state: RwLock::new(RuntimeDnsState::default()),
+            dns_inflight: dashmap::DashMap::new(),
+            next_dns_tx_id: AtomicU16::new(1),
+            dns_log_last: dashmap::DashMap::new(),
+            dns_forward_tx: RwLock::new(None),
+            traffic_stats: TrafficStatsCollector::new_in_memory(),
+        });
+        let engine = AntlaneEngine {
+            config_path: cfg_path,
+            traffic_stats: Arc::clone(&state.traffic_stats),
+            state,
+            mihomo,
+            events,
+            windivert_loaded: AtomicBool::new(false),
+            windivert_error: RwLock::new(None),
+            config_error: RwLock::new(None),
+            interceptor: AsyncMutex::new(None),
+            wfp: AsyncMutex::new(None),
+            wfp_active: Arc::new(AtomicBool::new(false)),
+            persistent_rules: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            wfp_error: RwLock::new(None),
+            wfp_filters: RwLock::new(Vec::new()),
+            github_bridges: AsyncMutex::new(HashMap::new()),
+            rule_mutation_lock: AsyncMutex::new(()),
+            started_at_ms: 0,
+            bg_tasks: Mutex::new(Vec::new()),
+        };
+
+        // 1. Explicit fallback_proxy_id is protected from both save AND delete even when updater is disabled
+        assert!(engine
+            .save_proxy_with_tls_policy_for_caller(
+                make_proxy(fallback_id, "Hijack", 9999),
+                true,
+                false
+            )
+            .await
+            .is_err());
+        assert!(engine
+            .delete_proxy_for_caller(fallback_id, false)
+            .await
+            .is_err());
+
+        // 2. Enable system_updater without target_override -> default_proxy_id is protected
+        {
+            let mut w = engine.state.config.write().unwrap();
+            w.system_updater.enabled = true;
+            w.system_updater.fallback_proxy_id = None;
+        }
+        assert!(engine
+            .save_proxy_with_tls_policy_for_caller(
+                make_proxy(default_id, "Hijack Default", 9998),
+                true,
+                false
+            )
+            .await
+            .is_err());
+        assert!(engine
+            .delete_proxy_for_caller(default_id, false)
+            .await
+            .is_err());
+
+        // 3. Elevated caller CAN delete default_proxy_id; next fallback becomes proxies.first() (first_id)
+        engine
+            .delete_proxy_for_caller(default_id, true)
+            .await
+            .expect("admin should be able to delete default_proxy_id");
+        // Clear explicit fallback_proxy_id (Admin already deleted default_id), now first_id is list fallback!
+        assert!(engine
+            .save_proxy_with_tls_policy_for_caller(
+                make_proxy(first_id, "Hijack First", 9997),
+                true,
+                false
+            )
+            .await
+            .is_err());
+        assert!(engine
+            .delete_proxy_for_caller(first_id, false)
+            .await
+            .is_err());
+
+        // 4. Secondary unbound proxy CAN still be edited and deleted by standard user
+        engine
+            .save_proxy_with_tls_policy_for_caller(
+                make_proxy(free_id, "Edited Free Proxy", 2199),
+                true,
+                false,
+            )
+            .await
+            .expect("standard user should edit unbound secondary proxy");
+        engine
+            .delete_proxy_for_caller(free_id, false)
+            .await
+            .expect("standard user should delete unbound secondary proxy");
+
+        // 5. Once empty, standard user cannot insert a new first proxy when auto system updater is enabled
+        engine
+            .delete_proxy_for_caller(fallback_id, true)
+            .await
+            .unwrap();
+        engine
+            .delete_proxy_for_caller(first_id, true)
+            .await
+            .unwrap();
+        let insert_first_err = engine
+            .save_proxy_with_tls_policy_for_caller(
+                make_proxy(Uuid::new_v4(), "Hijack Empty Slot", 3333),
+                true,
+                false,
+            )
+            .await
+            .expect_err("non-elevated user must not claim empty first-proxy updater slot");
+        assert!(insert_first_err.to_string().contains("系统应用更新通道"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn get_user_status_omits_rules_credentials_wfp_and_machine_diagnostics() {
+        let dir = std::env::temp_dir().join(format!("antlane-user-status-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+
+        let bound_proxy_id = Uuid::new_v4();
+        let unbound_proxy_id = Uuid::new_v4();
+        let rule_id = Uuid::new_v4();
+        let mut cfg = AppConfig::default();
+        cfg.proxies = vec![
+            ProxyServerConfig {
+                id: bound_proxy_id,
+                name: "Corp Proxy".into(),
+                protocol: ProxyProtocol::Socks5,
+                host: "10.0.0.50".into(),
+                port: 1080,
+                username: Some("alice-secret-user".into()),
+                password: Some("top-secret-pass".into()),
+                udp_enabled: true,
+                probe_target: None,
+                tls: false,
+                tls_server_name: None,
+            },
+            ProxyServerConfig {
+                id: unbound_proxy_id,
+                name: "User Proxy".into(),
+                protocol: ProxyProtocol::Http,
+                host: "proxy.example.com".into(),
+                port: 443,
+                username: None,
+                password: None,
+                udp_enabled: false,
+                probe_target: None,
+                tls: true,
+                tls_server_name: Some("proxy.example.com".into()),
+            },
+        ];
+        cfg.rules.push(AppRule {
+            id: rule_id,
+            name: "Cursor Secret Workspace".into(),
+            enabled: true,
+            match_mode: MatchMode::ExecutablePath,
+            pattern: r"c:\users\alice\secret-tool.exe".into(),
+            include_children: true,
+            kill_switch: true,
+            action: RuleAction::Proxy {
+                proxy_id: bound_proxy_id,
+            },
+            mihomo_target: None,
+        });
+        save_config(&cfg_path, &cfg).unwrap();
+
+        let process_tree = Arc::new(ProcessTreeTracker::new());
+        let events = Arc::new(RingEventSink::new(10));
+        let mihomo_pid = Arc::new(AtomicU32::new(0));
+        let mut mihomo_cfg = MihomoConfig::default();
+        mihomo_cfg.custom_binary_path = Some(r"C:\ProgramData\Antlane\custom-secret-core.exe".into());
+        mihomo_cfg.dns.scope = DnsProxyScope::SystemTransparent;
+        mihomo_cfg.dns.default_nameservers = vec!["192.0.2.53".into()];
+        mihomo_cfg.dns.fake_ip_filter = vec!["internal.corp.secret".into()];
+        crate::mihomo::save_mihomo_config_file(&crate::mihomo::mihomo_config_path(&cfg_path), &mihomo_cfg)
+            .unwrap();
+        let mihomo = MihomoManager::new(&cfg_path, Arc::clone(&mihomo_pid));
+
+        let (policy_tx, _) = tokio::sync::watch::channel(0u64);
+        let state = Arc::new(SharedInterceptorState {
+            config: RwLock::new(cfg),
+            health: RwLock::new(HashMap::new()),
+            process_tree,
+            service_resolver: Arc::new(ServicePidResolver::new()),
+            nat_table: Arc::new(NatTable::new()),
+            socket_pids: dashmap::DashMap::new(),
+            tcp_bypass: dashmap::DashMap::new(),
+            udp_policies: dashmap::DashMap::new(),
+            udp_relays: dashmap::DashMap::new(),
+            policy_tx,
+            counters: InterceptorCounters::default(),
+            event_sink: events.clone(),
+            next_event_id: AtomicU64::new(0),
+            next_flow_id: AtomicU64::new(0),
+            self_pid: std::process::id(),
+            mihomo_pid,
+            mihomo_proxy: RwLock::new(None),
+            mihomo_target_ports: RwLock::new(HashMap::new()),
+            mihomo_ks_rules_port: RwLock::new(None),
+            mihomo_ks_target_ports: RwLock::new(HashMap::new()),
+            mihomo_direct_blocked_rules: RwLock::new(HashMap::new()),
+            mihomo_ks_strict_epoch: AtomicU64::new(0),
+            mihomo_system_updater_port: RwLock::new(None),
+            mihomo_system_updater_route: RwLock::new(None),
+            ipv6_log_last: dashmap::DashMap::new(),
+            dns_state: RwLock::new(RuntimeDnsState::default()),
+            dns_inflight: dashmap::DashMap::new(),
+            next_dns_tx_id: AtomicU16::new(1),
+            dns_log_last: dashmap::DashMap::new(),
+            dns_forward_tx: RwLock::new(None),
+            traffic_stats: TrafficStatsCollector::new_in_memory(),
+        });
+        let engine = AntlaneEngine {
+            config_path: cfg_path,
+            traffic_stats: Arc::clone(&state.traffic_stats),
+            state,
+            mihomo,
+            events,
+            windivert_loaded: AtomicBool::new(true),
+            windivert_error: RwLock::new(None),
+            config_error: RwLock::new(None),
+            interceptor: AsyncMutex::new(None),
+            wfp: AsyncMutex::new(None),
+            wfp_active: Arc::new(AtomicBool::new(true)),
+            persistent_rules: Arc::new(std::sync::atomic::AtomicUsize::new(2)),
+            wfp_error: RwLock::new(Some(r"WFP failed at C:\Secret\bin.exe".into())),
+            wfp_filters: RwLock::new(vec![WfpFilterRecord {
+                filter_id: 99,
+                name: "SecretWfpFilterName".into(),
+                layer: "ALE".into(),
+                action: "BLOCK".into(),
+                persistent: true,
+                boottime: false,
+                dynamic: false,
+                weight: Some(1),
+                legacy: false,
+            }]),
+            github_bridges: AsyncMutex::new(HashMap::new()),
+            rule_mutation_lock: AsyncMutex::new(()),
+            started_at_ms: 999,
+            bg_tasks: Mutex::new(Vec::new()),
+        };
+
+        let user_status = engine.get_user_status().await;
+        let json = serde_json::to_string(&user_status).unwrap();
+        for forbidden in [
+            "Cursor Secret Workspace",
+            "secret-tool.exe",
+            "alice-secret-user",
+            "top-secret-pass",
+            "SecretWfpFilterName",
+            "C:\\\\Secret\\\\bin.exe",
+            "custom-secret-core.exe",
+            "192.0.2.53",
+            "internal.corp.secret",
+            "relay_port",
+            "active_tracked_pids",
+        ] {
+            assert!(
+                !json.contains(forbidden),
+                "UserEngineStatus must omit sensitive string '{forbidden}', got: {json}"
+            );
+        }
+        assert_eq!(user_status.rules_count, 1);
+        assert!(user_status.has_wfp_error);
+        assert!(user_status.mihomo.has_custom_binary);
+        assert_eq!(user_status.proxies.len(), 2);
+        assert!(user_status.proxies[0].has_username);
+        assert!(user_status.proxies[0].has_password);
+        assert!(user_status.proxies[0].privileged_bound);
+        assert!(!user_status.proxies[1].has_username);
+        assert!(!user_status.proxies[1].privileged_bound);
+
+        // Mapping into EngineStatus preserves safe masked placeholders & privileged bounds
+        let mapped = EngineStatus::from_user_status(user_status);
+        assert!(mapped.user_scoped);
+        assert_eq!(mapped.rules_count, Some(1));
+        assert!(mapped.config.rules.is_empty());
+        assert!(mapped.wfp_filters.is_empty());
+        assert!(mapped.diagnostics.is_none());
+        assert_eq!(mapped.privileged_proxy_ids, vec![bound_proxy_id]);
+        assert_eq!(
+            mapped.config.proxies[0].username.as_deref(),
+            Some(PASSWORD_MASK)
+        );
+        assert_eq!(
+            mapped.config.proxies[0].password.as_deref(),
+            Some(PASSWORD_MASK)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_masked_credentials_restores_username_and_password_safely() {
+        let proxy_id = Uuid::new_v4();
+        let existing = vec![ProxyServerConfig {
+            id: proxy_id,
+            name: "AuthProxy".into(),
+            protocol: ProxyProtocol::Http,
+            host: "proxy.example.com".into(),
+            port: 8443,
+            username: Some("alice".into()),
+            password: Some("s3cr3t".into()),
+            udp_enabled: false,
+            probe_target: None,
+            tls: true,
+            tls_server_name: Some("sni.example.com".into()),
+        }];
+
+        // Editing name on same endpoint with both username & password masked restores both secrets
+        let mut same = ProxyServerConfig {
+            id: proxy_id,
+            name: "Renamed".into(),
+            protocol: ProxyProtocol::Http,
+            host: "PROXY.EXAMPLE.COM".into(),
+            port: 8443,
+            username: Some(PASSWORD_MASK.into()),
+            password: Some(PASSWORD_MASK.into()),
+            udp_enabled: false,
+            probe_target: Some("http://www.gstatic.com/generate_204".into()),
+            tls: true,
+            tls_server_name: Some("sni.example.com".into()),
+        };
+        resolve_masked_credentials(&mut same, &existing).expect("matching endpoint restores both");
+        assert_eq!(same.username.as_deref(), Some("alice"));
+        assert_eq!(same.password.as_deref(), Some("s3cr3t"));
+
+        // Changing host with masked username must reject reuse
+        let mut diff_host = same.clone();
+        diff_host.host = "evil.example.com".into();
+        diff_host.username = Some(PASSWORD_MASK.into());
+        diff_host.password = Some(PASSWORD_MASK.into());
+        assert!(resolve_masked_credentials(&mut diff_host, &existing).is_err());
+
+        // Changing username while leaving password masked must reject password reuse
+        let mut diff_user = same.clone();
+        diff_user.username = Some("mallory".into());
+        diff_user.password = Some(PASSWORD_MASK.into());
+        assert!(resolve_masked_credentials(&mut diff_user, &existing).is_err());
     }
 }

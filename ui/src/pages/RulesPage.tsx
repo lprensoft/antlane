@@ -802,9 +802,11 @@ export function RulesPage({
       )}
 
       <SettingGroup
-        title={t("rules.listTitle", { count: rules.length })}
+        title={t("rules.listTitle", {
+          count: status?.rules_count ?? rules.length,
+        })}
         action={
-          status ? (
+          status && status.diagnostics ? (
             <Badge tone="neutral">
               {t("rules.trackedPids", { count: status.active_tracked_pids })}
             </Badge>
@@ -812,26 +814,51 @@ export function RulesPage({
         }
       >
         {rules.length === 0 ? (
-          <EmptyState
-            description={t("rules.emptyText")}
-            actions={
-              !ruleEditorOpen ? (
+          !serviceOffline && isElevated === false ? (
+            <EmptyState
+              icon={<ShieldIcon width={24} height={24} />}
+              description={
+                (status?.rules_count ?? 0) > 0
+                  ? t("rules.adminOnlyEmpty", {
+                      count: status?.rules_count ?? 0,
+                    })
+                  : t("rules.adminOnlyEmptyZero")
+              }
+              actions={
                 <Button
                   variant="primary"
                   size="sm"
-                  disabled={adminUnavailable}
-                  onClick={() => {
-                    resetRuleForm();
-                    setShowRuleForm(true);
-                    onScrollTop();
-                  }}
+                  disabled={relaunchingAdmin}
+                  onClick={onRelaunchAsAdmin}
                 >
-                  <PlusIcon />
-                  <span>{t("rules.createFirst")}</span>
+                  {relaunchingAdmin
+                    ? t("banner.relaunchingAdminBtn")
+                    : t("banner.relaunchAdminBtn")}
                 </Button>
-              ) : undefined
-            }
-          />
+              }
+            />
+          ) : (
+            <EmptyState
+              description={t("rules.emptyText")}
+              actions={
+                !ruleEditorOpen ? (
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    disabled={adminUnavailable}
+                    onClick={() => {
+                      resetRuleForm();
+                      setShowRuleForm(true);
+                      onScrollTop();
+                    }}
+                  >
+                    <PlusIcon />
+                    <span>{t("rules.createFirst")}</span>
+                  </Button>
+                ) : undefined
+              }
+            />
+          )
         ) : (
           <div className="rules-table-wrap">
             <table className="rules-table">

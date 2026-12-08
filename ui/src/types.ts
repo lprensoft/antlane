@@ -114,6 +114,17 @@ export interface MihomoConfig {
   custom_rules?: string[];
 }
 
+export interface UserMihomoConfigPatch {
+  mode?: MihomoMode;
+  mixed_port_enabled?: boolean;
+  mixed_port?: number;
+  mixed_default_policy?: MixedDefaultPolicy;
+  delay_test_url?: string;
+  delay_test_timeout_ms?: number;
+  unified_delay?: boolean;
+  custom_rules?: string[];
+}
+
 export interface MihomoTelemetry {
   up_bytes_per_sec: number;
   down_bytes_per_sec: number;
@@ -162,12 +173,14 @@ export interface MihomoStatus {
   profiles_count: number;
   internal_socks_port?: number | null;
   internal_dns_port?: number | null;
+  internal_dns_ready?: boolean;
   controller_port?: number | null;
   mixed_port?: number | null;
   last_error?: string | null;
   stale_rule_bindings?: string[];
   direct_blocked_rules?: RuleDirectBlockInfo[];
   system_updater_target_stale?: boolean;
+  has_custom_binary?: boolean;
   telemetry?: MihomoTelemetry;
   config: MihomoConfig;
 }
@@ -295,6 +308,9 @@ export interface EngineStatus {
   wfp_filters?: WfpFilterRecord[];
   upstream_health: Record<string, ProxyHealthStatus>;
   active_tracked_pids: number;
+  rules_count?: number | null;
+  privileged_proxy_ids?: string[];
+  user_scoped?: boolean;
   config: AppConfig;
   diagnostics?: DiagnosticsSnapshot | null;
   started_at_ms?: number;

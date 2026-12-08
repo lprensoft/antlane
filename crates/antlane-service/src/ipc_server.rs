@@ -219,6 +219,9 @@ impl RequestHandler for AntlaneEngine {
                 IpcRequest::GetStatus => IpcResponse::Status {
                     data: Box::new(self.get_status().await),
                 },
+                IpcRequest::GetUserStatus => IpcResponse::UserStatus {
+                    data: Box::new(self.get_user_status().await),
+                },
                 IpcRequest::GetRecentEvents { since_id, limit } => IpcResponse::Events {
                     items: self.get_recent_events(since_id, limit),
                 },
@@ -256,12 +259,14 @@ impl RequestHandler for AntlaneEngine {
                         },
                     }
                 }
-                IpcRequest::DeleteProxy { proxy_id } => match self.delete_proxy(proxy_id).await {
-                    Ok(()) => IpcResponse::Ok,
-                    Err(e) => IpcResponse::Error {
-                        message: e.to_string(),
-                    },
-                },
+                IpcRequest::DeleteProxy { proxy_id } => {
+                    match self.delete_proxy_for_caller(proxy_id, client_elevated).await {
+                        Ok(()) => IpcResponse::Ok,
+                        Err(e) => IpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
                 IpcRequest::TestProxy { proxy } => {
                     match self.test_proxy_with_tls_policy(&proxy, false).await {
                         Ok(result) => IpcResponse::ProxyTested { result },
@@ -329,6 +334,14 @@ impl RequestHandler for AntlaneEngine {
                 }
                 IpcRequest::SaveMihomoConfig { config } => {
                     match self.save_mihomo_config(config, client_elevated).await {
+                        Ok(()) => IpcResponse::Ok,
+                        Err(e) => IpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
+                IpcRequest::SaveUserMihomoConfig { patch } => {
+                    match self.save_user_mihomo_config(patch).await {
                         Ok(()) => IpcResponse::Ok,
                         Err(e) => IpcResponse::Error {
                             message: e.to_string(),
@@ -1722,6 +1735,26 @@ mod tests {
                 }
                 match req {
                     IpcRequest::Ping => IpcResponse::Pong,
+                    IpcRequest::GetUserStatus => IpcResponse::UserStatus {
+                        data: Box::new(antlane_common::UserEngineStatus {
+                            service_running: true,
+                            engine_enabled: true,
+                            windivert_loaded: true,
+                            windivert_error: None,
+                            config_error: None,
+                            wfp_active: false,
+                            persistent_kill_switch_rules: 0,
+                            has_wfp_error: false,
+                            block_ipv6_on_proxy: true,
+                            system_updater_enabled: false,
+                            rules_count: 2,
+                            default_proxy_id: None,
+                            proxies: vec![],
+                            upstream_health: std::collections::HashMap::new(),
+                            started_at_ms: 1,
+                            mihomo: Default::default(),
+                        }),
+                    },
                     IpcRequest::ListMihomoProfiles => IpcResponse::MihomoProfiles {
                         items: vec![],
                         active_profile_id: None,
@@ -1757,6 +1790,26 @@ mod tests {
             IpcResponse::Pong
         ));
         assert!(matches!(
+            send_single_ipc_request(&pipe, &IpcRequest::GetUserStatus)
+                .await
+                .unwrap(),
+            IpcResponse::UserStatus { .. }
+        ));
+        assert!(matches!(
+            send_single_ipc_request(
+                &pipe,
+                &IpcRequest::SaveUserMihomoConfig {
+                    patch: antlane_common::UserMihomoConfigPatch {
+                        mode: Some(antlane_common::MihomoMode::Global),
+                        ..Default::default()
+                    }
+                }
+            )
+            .await
+            .unwrap(),
+            IpcResponse::Ok
+        ));
+        assert!(matches!(
             send_single_ipc_request(&pipe, &IpcRequest::ListMihomoProfiles)
                 .await
                 .unwrap(),
@@ -1776,6 +1829,10 @@ mod tests {
         ));
 
         for admin_req in [
+            IpcRequest::GetStatus,
+            IpcRequest::SaveMihomoConfig {
+                config: antlane_common::MihomoConfig::default(),
+            },
             IpcRequest::SaveRule {
                 rule: antlane_common::AppRule {
                     id: uuid::Uuid::new_v4(),

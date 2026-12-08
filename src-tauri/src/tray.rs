@@ -1176,8 +1176,8 @@ pub fn mark_service_offline(app: &AppHandle) {
 }
 
 pub async fn refresh_from_ipc(app: AppHandle) {
-    match ipc_client::request(IpcRequest::GetStatus).await {
-        Ok(IpcResponse::Status { data }) => {
+    match ipc_client::get_status_for_current_privilege().await {
+        Ok(data) => {
             sync_from_engine_status(&app, &data);
             if data.mihomo.running {
                 if let Ok(IpcResponse::MihomoProxies { data: snap }) =
@@ -1197,7 +1197,6 @@ pub async fn refresh_from_ipc(app: AppHandle) {
                 mark_service_offline(&app);
             }
         }
-        _ => {}
     }
 }
 
@@ -1425,21 +1424,19 @@ pub fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
             }
             "toggle_mixed" => {
                 spawn_guarded_tray_action(app, "toggle_mixed", |_handle| async {
-                    let status = match ipc_client::request(IpcRequest::GetStatus).await {
-                        Ok(IpcResponse::Status { data }) => data,
-                        Ok(IpcResponse::Error { message }) => return Err(message),
-                        Ok(_) => return Err("Unexpected IPC response".into()),
-                        Err(e) => return Err(e.to_string()),
-                    };
-                    let mut cfg = status.mihomo.config;
-                    cfg.mixed_port_enabled = !cfg.mixed_port_enabled;
-                    match ipc_client::request(IpcRequest::SaveMihomoConfig { config: cfg.clone() })
+                    let status = ipc_client::get_status_for_current_privilege()
                         .await
-                    {
+                        .map_err(|e| e.to_string())?;
+                    let next_enabled = !status.mihomo.config.mixed_port_enabled;
+                    let patch = antlane_common::UserMihomoConfigPatch {
+                        mixed_port_enabled: Some(next_enabled),
+                        ..Default::default()
+                    };
+                    match ipc_client::request(IpcRequest::SaveUserMihomoConfig { patch }).await {
                         Ok(IpcResponse::Ok) => {
                             app_log::info(&format!(
                                 "Mixed port {} from tray menu",
-                                if cfg.mixed_port_enabled {
+                                if next_enabled {
                                     "enabled"
                                 } else {
                                     "disabled"

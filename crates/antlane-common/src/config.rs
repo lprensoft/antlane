@@ -18,6 +18,7 @@ pub const KS_AUTO_GROUP_PREFIX: &str = "antlane-ks-g-";
 pub const KS_SUBRULE_PREFIX: &str = "antlane-ks-sub-";
 
 pub const CUSTOM_PROXY_MIHOMO_PREFIX: &str = "antlane-custom-";
+pub const PASSWORD_MASK: &str = "********";
 
 /// Deterministic outbound proxy node name injected into built-in mihomo's `runtime.yaml`
 /// for a user-managed dedicated SOCKS5/HTTP server.

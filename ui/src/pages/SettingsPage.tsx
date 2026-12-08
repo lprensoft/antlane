@@ -1297,17 +1297,23 @@ export function SettingsPage({
           description={
             <>
               <span className="mono selectable">
-                {status?.mihomo?.config.custom_binary_path
-                  ? t("settings.mihomoBinaryCustom", {
-                      path: status.mihomo.config.custom_binary_path,
-                    })
-                  : t("settings.mihomoBinaryBundled", {
-                      path: status?.mihomo?.binary_path ?? "-",
-                    })}
+                {status?.user_scoped ||
+                (isElevated === false && !status?.mihomo?.binary_path)
+                  ? status?.mihomo?.has_custom_binary
+                    ? t("settings.mihomoBinaryCustomMasked")
+                    : t("settings.mihomoBinaryBundledMasked")
+                  : status?.mihomo?.config.custom_binary_path
+                    ? t("settings.mihomoBinaryCustom", {
+                        path: status.mihomo.config.custom_binary_path,
+                      })
+                    : t("settings.mihomoBinaryBundled", {
+                        path: status?.mihomo?.binary_path ?? "-",
+                      })}
               </span>
               {status?.mihomo &&
                 !status.mihomo.binary_exists &&
-                !status.mihomo.config.custom_binary_path && (
+                !status.mihomo.config.custom_binary_path &&
+                !status.mihomo.has_custom_binary && (
                   <div className="setting-hint-warn">
                     {t("settings.mihomoMissingUpgradeHint")}
                   </div>
@@ -1318,11 +1324,12 @@ export function SettingsPage({
             <>
               {status?.mihomo &&
                 !status.mihomo.binary_exists &&
-                !status.mihomo.config.custom_binary_path && (
+                !status.mihomo.config.custom_binary_path &&
+                !status.mihomo.has_custom_binary && (
                   <Button
                     variant="primary"
                     size="sm"
-                    disabled={mihomoPending || updateRunning}
+                    disabled={controlUnavailable || mihomoPending || updateRunning}
                     onClick={() => void handleRepairBundledMihomo()}
                   >
                     <DownloadIcon />
@@ -1342,7 +1349,7 @@ export function SettingsPage({
               )}
               <Button
                 size="sm"
-                disabled={mihomoPending}
+                disabled={controlUnavailable || mihomoPending}
                 onClick={() => void handlePickCustomMihomoBinary()}
               >
                 <span>{t("settings.mihomoPickBinaryBtn")}</span>
@@ -1865,7 +1872,9 @@ export function SettingsPage({
                   proxied: status.diagnostics.total_proxied,
                   blocked: status.diagnostics.total_blocked,
                 })
-              : t("settings.statsOffline")
+              : !serviceOffline && isElevated === false
+                ? t("settings.statsAdminOnly")
+                : t("settings.statsOffline")
           }
           control={
             <span className="badge neutral mono selectable">

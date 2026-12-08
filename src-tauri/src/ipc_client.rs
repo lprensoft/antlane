@@ -1,5 +1,5 @@
 use antlane_common::{
-    IpcRequest, IpcResponse, MinimalEngineStatus, StatusIpcRequest, StatusIpcResponse,
+    EngineStatus, IpcRequest, IpcResponse, MinimalEngineStatus, StatusIpcRequest, StatusIpcResponse,
     CONTROL_PIPE_NAME, STATUS_PIPE_NAME, USER_PIPE_NAME,
 };
 use anyhow::{anyhow, bail, Result};
@@ -106,6 +106,22 @@ pub async fn request_with_timeout(req: IpcRequest, timeout: Duration) -> Result<
 
 pub async fn request(req: IpcRequest) -> Result<IpcResponse> {
     request_with_timeout(req, IPC_REQUEST_TIMEOUT).await
+}
+
+pub async fn get_status_for_current_privilege() -> Result<EngineStatus> {
+    if crate::service_bootstrap::is_current_process_elevated() {
+        match request(IpcRequest::GetStatus).await? {
+            IpcResponse::Status { data } => Ok(*data),
+            IpcResponse::Error { message } => Err(anyhow!(message)),
+            _ => Err(anyhow!("Unexpected IPC response")),
+        }
+    } else {
+        match request(IpcRequest::GetUserStatus).await? {
+            IpcResponse::UserStatus { data } => Ok(EngineStatus::from_user_status(*data)),
+            IpcResponse::Error { message } => Err(anyhow!(message)),
+            _ => Err(anyhow!("Unexpected IPC response")),
+        }
+    }
 }
 
 fn open_pipe_client(pipe_name: &str) -> std::io::Result<NamedPipeClient> {

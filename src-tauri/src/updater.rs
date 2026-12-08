@@ -1977,6 +1977,9 @@ mod tests {
             wfp_filters: vec![],
             upstream_health: HashMap::new(),
             active_tracked_pids: 0,
+            rules_count: None,
+            privileged_proxy_ids: vec![],
+            user_scoped: false,
             config: antlane_common::AppConfig {
                 proxies: vec![custom.clone()],
                 ..Default::default()

@@ -13,9 +13,9 @@ use antlane_common::{
     DnsProxyScope, GeoAssetInfo, MihomoConfig, MihomoDnsConfig, MihomoLogLevel, MihomoMode,
     MihomoProfile, MihomoProxiesSnapshot, MihomoProxyGroup, MihomoProxyNode, MihomoRuleItem,
     MihomoStatus, MihomoTelemetry, ProfileSourceType, ProxyHealthStatus, ProxyProtocol,
-    ProxyServerConfig, RuleDirectBlockInfo, SystemUpdaterProxyConfig, BUILTIN_MIHOMO_PROXY_ID,
-    CUSTOM_PROXY_MIHOMO_PREFIX, KS_AUTO_GROUP_PREFIX, KS_RULES_LISTENER_NAME, KS_SUBRULE_NAME,
-    KS_SUBRULE_PREFIX, SYSTEM_UPDATER_LISTENER_NAME,
+    ProxyServerConfig, RuleDirectBlockInfo, SystemUpdaterProxyConfig, UserMihomoConfigPatch,
+    BUILTIN_MIHOMO_PROXY_ID, CUSTOM_PROXY_MIHOMO_PREFIX, KS_AUTO_GROUP_PREFIX,
+    KS_RULES_LISTENER_NAME, KS_SUBRULE_NAME, KS_SUBRULE_PREFIX, SYSTEM_UPDATER_LISTENER_NAME,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use serde_yaml::{Mapping, Value};
@@ -2285,6 +2285,88 @@ fn build_authenticated_socks_listener(
     Value::Mapping(listener)
 }
 
+pub(crate) fn resolve_system_updater_fallback_proxy_id(
+    system_updater: &SystemUpdaterProxyConfig,
+    default_proxy_id: Option<Uuid>,
+    custom_proxies: &[ProxyServerConfig],
+) -> Option<Uuid> {
+    system_updater
+        .fallback_proxy_id
+        .or(default_proxy_id)
+        .and_then(|id| custom_proxies.iter().find(|p| p.id == id))
+        .or_else(|| custom_proxies.first())
+        .map(|p| p.id)
+}
+
+fn normalized_optional_win_path(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| crate::wfp::normalize_win_path(Path::new(s)))
+}
+
+/// Validates that a standard-user (`!caller_elevated`) full-config `SaveMihomoConfig` call only
+/// modifies non-privileged runtime options (`mode`, `mixed_port*`, `delay_test_*`, `unified_delay`,
+/// `custom_rules`) and leaves admin-protected fields (`enabled`, `custom_binary_path`, `dns`,
+/// `log_level`) untouched.
+pub fn validate_standard_user_mihomo_config_change(
+    existing: &MihomoConfig,
+    next: &MihomoConfig,
+) -> Result<()> {
+    if next.enabled != existing.enabled {
+        return Err(anyhow!(
+            "启停内置代理内核需要管理员权限，请以管理员身份重启 Antlane"
+        ));
+    }
+    if normalized_optional_win_path(existing.custom_binary_path.as_deref())
+        != normalized_optional_win_path(next.custom_binary_path.as_deref())
+    {
+        return Err(anyhow!(
+            "修改或重置自定义 mihomo 内核路径需要管理员权限"
+        ));
+    }
+    if next.dns != existing.dns {
+        return Err(anyhow!(
+            "修改 DNS 防泄漏与透明劫持设置需要管理员权限"
+        ));
+    }
+    if next.log_level != existing.log_level {
+        return Err(anyhow!("修改内核日志级别需要管理员权限"));
+    }
+    Ok(())
+}
+
+pub fn apply_user_mihomo_patch(
+    existing: &MihomoConfig,
+    patch: &UserMihomoConfigPatch,
+) -> MihomoConfig {
+    let mut next = existing.clone();
+    if let Some(mode) = patch.mode {
+        next.mode = mode;
+    }
+    if let Some(mixed_port_enabled) = patch.mixed_port_enabled {
+        next.mixed_port_enabled = mixed_port_enabled;
+    }
+    if let Some(mixed_port) = patch.mixed_port {
+        next.mixed_port = mixed_port;
+    }
+    if let Some(mixed_default_policy) = patch.mixed_default_policy {
+        next.mixed_default_policy = mixed_default_policy;
+    }
+    if let Some(ref delay_test_url) = patch.delay_test_url {
+        next.delay_test_url = delay_test_url.clone();
+    }
+    if let Some(delay_test_timeout_ms) = patch.delay_test_timeout_ms {
+        next.delay_test_timeout_ms = delay_test_timeout_ms;
+    }
+    if let Some(unified_delay) = patch.unified_delay {
+        next.unified_delay = unified_delay;
+    }
+    if let Some(ref custom_rules) = patch.custom_rules {
+        next.custom_rules = custom_rules.clone();
+    }
+    next
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SystemUpdaterRoutingMode {
     Disabled,
@@ -2327,13 +2409,10 @@ fn resolve_system_updater_routing_mode(
     if has_profile {
         return (SystemUpdaterRoutingMode::ProfileRules, false);
     }
-    let chosen = system_updater
-        .fallback_proxy_id
-        .or(default_proxy_id)
-        .and_then(|id| custom_proxies.iter().find(|p| p.id == id))
-        .or_else(|| custom_proxies.first());
-    if let Some(proxy) = chosen {
-        let name = custom_proxy_mihomo_name(proxy.id);
+    if let Some(chosen_id) =
+        resolve_system_updater_fallback_proxy_id(system_updater, default_proxy_id, custom_proxies)
+    {
+        let name = custom_proxy_mihomo_name(chosen_id);
         if is_available_rule_target(root, &name) {
             return (SystemUpdaterRoutingMode::PinnedTarget(name), false);
         }
@@ -9207,14 +9286,97 @@ impl MihomoManager {
 
     pub async fn save_config(
         &self,
-        mut new_cfg: MihomoConfig,
+        new_cfg: MihomoConfig,
         block_ipv6_on_proxy: bool,
         caller_elevated: bool,
     ) -> Result<()> {
         let _life = self.lifecycle_lock.lock().await;
+        let existing_cfg = self.config.read().unwrap().clone();
+        self.save_config_locked_inner(
+            new_cfg,
+            existing_cfg,
+            block_ipv6_on_proxy,
+            caller_elevated,
+            false,
+            None,
+        )
+        .await?;
+        Ok(())
+    }
 
+    pub async fn save_config_for_engine(
+        &self,
+        incoming: MihomoConfig,
+        block_ipv6_on_proxy: bool,
+        caller_elevated: bool,
+        relay_port: Option<u16>,
+    ) -> Result<(MihomoConfig, MihomoConfig)> {
+        let _life = self.lifecycle_lock.lock().await;
+        let existing_cfg = self.config.read().unwrap().clone();
+        let (target_cfg, skip_binary_management) = if caller_elevated {
+            (incoming, false)
+        } else {
+            validate_standard_user_mihomo_config_change(&existing_cfg, &incoming)?;
+            let patch = UserMihomoConfigPatch {
+                mode: Some(incoming.mode),
+                mixed_port_enabled: Some(incoming.mixed_port_enabled),
+                mixed_port: Some(incoming.mixed_port),
+                mixed_default_policy: Some(incoming.mixed_default_policy),
+                delay_test_url: Some(incoming.delay_test_url),
+                delay_test_timeout_ms: Some(incoming.delay_test_timeout_ms),
+                unified_delay: Some(incoming.unified_delay),
+                custom_rules: Some(incoming.custom_rules),
+            };
+            (apply_user_mihomo_patch(&existing_cfg, &patch), true)
+        };
+        self.save_config_locked_inner(
+            target_cfg,
+            existing_cfg,
+            block_ipv6_on_proxy,
+            caller_elevated,
+            skip_binary_management,
+            relay_port,
+        )
+        .await
+    }
+
+    pub async fn save_user_config_patch(
+        &self,
+        patch: UserMihomoConfigPatch,
+        block_ipv6_on_proxy: bool,
+        relay_port: Option<u16>,
+    ) -> Result<(MihomoConfig, MihomoConfig)> {
+        let _life = self.lifecycle_lock.lock().await;
+        let existing_cfg = self.config.read().unwrap().clone();
+        let target_cfg = apply_user_mihomo_patch(&existing_cfg, &patch);
+        self.save_config_locked_inner(
+            target_cfg,
+            existing_cfg,
+            block_ipv6_on_proxy,
+            false,
+            true,
+            relay_port,
+        )
+        .await
+    }
+
+    async fn save_config_locked_inner(
+        &self,
+        mut new_cfg: MihomoConfig,
+        existing_cfg: MihomoConfig,
+        block_ipv6_on_proxy: bool,
+        caller_elevated: bool,
+        skip_binary_management: bool,
+        relay_port: Option<u16>,
+    ) -> Result<(MihomoConfig, MihomoConfig)> {
         if new_cfg.mixed_port_enabled && new_cfg.mixed_port == 0 {
             bail!("Mixed 端口必须在 1..=65535 之间");
+        }
+        if new_cfg.mixed_port_enabled && relay_port.is_some_and(|rp| new_cfg.mixed_port == rp) {
+            bail!(
+                "Mixed 端口 {} 与 Antlane 内部中继端口冲突，请更换端口",
+                new_cfg.mixed_port
+            );
         }
         if new_cfg.mixed_port_enabled
             && self
@@ -9256,7 +9418,6 @@ impl MihomoManager {
             }
         }
 
-        let existing_cfg = self.config.read().unwrap().clone();
         // Keep active profile metadata synced with registry as source of truth,
         // unless registry loading failed (preserve stored active evidence so restart stays fail-closed).
         if self.registry_error.read().unwrap().is_some() {
@@ -9271,77 +9432,86 @@ impl MihomoManager {
                 .map(|p| p.name.clone());
         }
 
-        let incoming_custom = new_cfg
-            .custom_binary_path
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-
         let staged_path = self.staged_custom_binary_path();
-        let staged_norm = crate::wfp::normalize_win_path(&staged_path);
-        let existing_norm = existing_cfg
-            .custom_binary_path
-            .as_deref()
-            .map(|s| crate::wfp::normalize_win_path(Path::new(s)));
-
         let mut remove_staged_after_stop = false;
 
-        match incoming_custom {
-            Some(ref src_raw) => {
-                let src_norm = crate::wfp::normalize_win_path(Path::new(src_raw));
-                let matches_existing = existing_norm.as_deref() == Some(src_norm.as_str());
-                let matches_staged = src_norm == staged_norm && staged_path.is_file();
+        if skip_binary_management {
+            new_cfg.custom_binary_path = existing_cfg.custom_binary_path.clone();
+        } else {
+            let incoming_custom = new_cfg
+                .custom_binary_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
 
-                if matches_existing && matches_staged {
-                    new_cfg.custom_binary_path = Some(staged_path.to_string_lossy().into_owned());
-                } else {
-                    if !caller_elevated {
-                        bail!("设置或更换自定义 mihomo 内核需要管理员权限，请通过 UAC 授权");
-                    }
-                    let validated_src = validate_custom_binary_path(src_raw)?;
-                    self.prepare_home_dir_and_geoip();
-                    let candidate_bin = self
-                        .home_dir
-                        .join(format!("custom-mihomo.{}.exe.tmp", Uuid::new_v4().simple()));
-                    fs::copy(&validated_src, &candidate_bin).with_context(|| {
-                        format!(
-                            "复制自定义内核文件失败 ({} -> {})",
-                            validated_src.display(),
-                            candidate_bin.display()
-                        )
-                    })?;
-                    harden_program_data_path(&candidate_bin);
+            let staged_norm = crate::wfp::normalize_win_path(&staged_path);
+            let existing_norm = existing_cfg
+                .custom_binary_path
+                .as_deref()
+                .map(|s| crate::wfp::normalize_win_path(Path::new(s)));
 
-                    if let Err(e) = verify_mihomo_binary_version(&candidate_bin).await {
-                        let _ = fs::remove_file(&candidate_bin);
-                        return Err(e);
-                    }
+            match incoming_custom {
+                Some(ref src_raw) => {
+                    let src_norm = crate::wfp::normalize_win_path(Path::new(src_raw));
+                    let matches_existing = existing_norm.as_deref() == Some(src_norm.as_str());
+                    let matches_staged = src_norm == staged_norm && staged_path.is_file();
 
-                    // Stop current sidecar if it holds the target staged binary before replacing
-                    let holding_staged = {
-                        let rt_guard = self.runtime.lock().await;
-                        rt_guard
-                            .as_ref()
-                            .map(|rt| crate::wfp::normalize_win_path(&rt.binary_path) == staged_norm)
-                            .unwrap_or(false)
-                    };
-                    if holding_staged {
-                        self.stop_locked().await;
-                    }
+                    if matches_existing && matches_staged {
+                        new_cfg.custom_binary_path =
+                            Some(staged_path.to_string_lossy().into_owned());
+                    } else {
+                        if !caller_elevated {
+                            bail!("设置或更换自定义 mihomo 内核需要管理员权限，请通过 UAC 授权");
+                        }
+                        let validated_src = validate_custom_binary_path(src_raw)?;
+                        self.prepare_home_dir_and_geoip();
+                        let candidate_bin = self.home_dir.join(format!(
+                            "custom-mihomo.{}.exe.tmp",
+                            Uuid::new_v4().simple()
+                        ));
+                        fs::copy(&validated_src, &candidate_bin).with_context(|| {
+                            format!(
+                                "复制自定义内核文件失败 ({} -> {})",
+                                validated_src.display(),
+                                candidate_bin.display()
+                            )
+                        })?;
+                        harden_program_data_path(&candidate_bin);
 
-                    if let Err(e) = fs::rename(&candidate_bin, &staged_path) {
-                        let _ = fs::remove_file(&candidate_bin);
-                        return Err(anyhow!("安装自定义 mihomo 内核失败: {e}"));
+                        if let Err(e) = verify_mihomo_binary_version(&candidate_bin).await {
+                            let _ = fs::remove_file(&candidate_bin);
+                            return Err(e);
+                        }
+
+                        // Stop current sidecar if it holds the target staged binary before replacing
+                        let holding_staged = {
+                            let rt_guard = self.runtime.lock().await;
+                            rt_guard
+                                .as_ref()
+                                .map(|rt| {
+                                    crate::wfp::normalize_win_path(&rt.binary_path) == staged_norm
+                                })
+                                .unwrap_or(false)
+                        };
+                        if holding_staged {
+                            self.stop_locked().await;
+                        }
+
+                        if let Err(e) = fs::rename(&candidate_bin, &staged_path) {
+                            let _ = fs::remove_file(&candidate_bin);
+                            return Err(anyhow!("安装自定义 mihomo 内核失败: {e}"));
+                        }
+                        harden_program_data_path(&staged_path);
+                        new_cfg.custom_binary_path =
+                            Some(staged_path.to_string_lossy().into_owned());
                     }
-                    harden_program_data_path(&staged_path);
-                    new_cfg.custom_binary_path = Some(staged_path.to_string_lossy().into_owned());
                 }
-            }
-            None => {
-                new_cfg.custom_binary_path = None;
-                if existing_cfg.custom_binary_path.is_some() || staged_path.exists() {
-                    remove_staged_after_stop = true;
+                None => {
+                    new_cfg.custom_binary_path = None;
+                    if existing_cfg.custom_binary_path.is_some() || staged_path.exists() {
+                        remove_staged_after_stop = true;
+                    }
                 }
             }
         }
@@ -9386,7 +9556,7 @@ impl MihomoManager {
                     && !dns_config_drifted
                     && !unified_delay_drifted)
             {
-                return Ok(());
+                return Ok((existing_cfg, new_cfg));
             }
         } else if only_unified_delay_changed
             && new_cfg.enabled
@@ -9394,7 +9564,7 @@ impl MihomoManager {
         {
             // Core is enabled in config but currently has no active running instance;
             // unified-delay will be applied on the next start/reload without triggering a cold start now.
-            return Ok(());
+            return Ok((existing_cfg, new_cfg));
         }
 
         if new_cfg.enabled {
@@ -9404,7 +9574,7 @@ impl MihomoManager {
             self.stale_rule_bindings.write().unwrap().clear();
             *self.last_error.write().unwrap() = None;
         }
-        Ok(())
+        Ok((existing_cfg, new_cfg))
     }
 
     async fn validate_candidate_profile_yaml(
@@ -11533,6 +11703,12 @@ impl MihomoManager {
         let direct_blocked_rules = self.published_direct_blocked_rules.read().unwrap().clone();
         let system_updater_target_stale =
             self.system_updater_target_stale.load(Ordering::Acquire);
+        let internal_dns_port = *self.published_dns_port.read().unwrap();
+        let has_custom_binary = cfg
+            .custom_binary_path
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
 
         MihomoStatus {
             enabled: cfg.enabled,
@@ -11547,13 +11723,15 @@ impl MihomoManager {
             runtime_config_generation: self.runtime_config_generation.load(Ordering::Acquire),
             profiles_count,
             internal_socks_port,
-            internal_dns_port: *self.published_dns_port.read().unwrap(),
+            internal_dns_port,
+            internal_dns_ready: internal_dns_port.is_some(),
             controller_port,
             mixed_port,
             last_error,
             stale_rule_bindings,
             direct_blocked_rules,
             system_updater_target_stale,
+            has_custom_binary,
             telemetry: self.published_telemetry.read().unwrap().clone(),
             config: cfg,
         }
@@ -28331,6 +28509,137 @@ rules:
 
         let _ = child.kill().await;
         let _ = child.wait().await;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn save_user_config_patch_preserves_concurrent_admin_fields_and_staged_binary() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-mihomo-atomic-patch-{}",
+            Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let pid = Arc::new(AtomicU32::new(0));
+        let mgr = MihomoManager::new(&cfg_path, pid);
+
+        let staged = mgr.staged_custom_binary_path();
+
+        // Admin enables DNS fail_closed and Warning log level first (holding lifecycle_lock during save)
+        let mut admin_cfg = MihomoConfig::default();
+        admin_cfg.log_level = MihomoLogLevel::Warning;
+        admin_cfg.dns.block_dot_853 = false;
+        admin_cfg.dns.fail_closed = true;
+        mgr.save_config_for_engine(admin_cfg.clone(), true, true, None)
+            .await
+            .expect("admin save should succeed");
+
+        fs::create_dir_all(staged.parent().unwrap()).unwrap();
+        fs::write(&staged, b"staged-binary-marker").unwrap();
+
+        // Stale non-elevated full config snapshot missing admin changes MUST be rejected inside lock
+        let mut stale_full = MihomoConfig::default();
+        stale_full.mode = MihomoMode::Global;
+        let stale_err = mgr
+            .save_config_for_engine(stale_full, true, false, None)
+            .await
+            .expect_err("stale non-elevated full save must fail inside lifecycle_lock");
+        assert!(stale_err.to_string().contains("管理员权限"));
+
+        // Standard-user partial patch merges ONLY user fields onto latest Admin config atomically
+        let patch = UserMihomoConfigPatch {
+            mode: Some(MihomoMode::Global),
+            mixed_port_enabled: Some(true),
+            mixed_port: Some(18999),
+            unified_delay: Some(false),
+            ..Default::default()
+        };
+        let (prev, next) = mgr
+            .save_user_config_patch(patch, true, Some(27890))
+            .await
+            .expect("standard-user partial patch should succeed");
+        assert_eq!(prev.mode, MihomoMode::Rule);
+        assert_eq!(next.mode, MihomoMode::Global);
+        assert!(next.mixed_port_enabled);
+        assert_eq!(next.mixed_port, 18999);
+        assert!(!next.unified_delay);
+        // Admin-protected fields preserved verbatim
+        assert_eq!(next.log_level, MihomoLogLevel::Warning);
+        assert!(!next.dns.block_dot_853);
+        assert!(next.dns.fail_closed);
+        // Staged binary on disk is NEVER deleted by standard-user patch
+        assert!(staged.exists());
+
+        // Conflicting relay_port must be rejected inside lifecycle_lock
+        let conflict = mgr
+            .save_user_config_patch(
+                UserMihomoConfigPatch {
+                    mixed_port_enabled: Some(true),
+                    mixed_port: Some(27890),
+                    ..Default::default()
+                },
+                true,
+                Some(27890),
+            )
+            .await
+            .expect_err("mixed_port colliding with relay_port must be rejected");
+        assert!(conflict.to_string().contains("内部中继端口冲突"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn concurrent_admin_and_user_mihomo_saves_do_not_clobber_admin_settings() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-mihomo-race-patch-{}",
+            Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let mgr = Arc::new(MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0))));
+
+        let mut base = MihomoConfig::default();
+        base.mixed_port = 17900;
+        mgr.save_config_for_engine(base, true, true, None)
+            .await
+            .unwrap();
+
+        let mgr_admin = Arc::clone(&mgr);
+        let mgr_user = Arc::clone(&mgr);
+        let mut admin_update = MihomoConfig::default();
+        admin_update.mixed_port = 17900;
+        admin_update.log_level = MihomoLogLevel::Debug;
+        admin_update.dns.fail_closed = true;
+
+        let admin_task = tokio::spawn(async move {
+            mgr_admin
+                .save_config_for_engine(admin_update, true, true, None)
+                .await
+        });
+        let user_task = tokio::spawn(async move {
+            mgr_user
+                .save_user_config_patch(
+                    UserMihomoConfigPatch {
+                        mode: Some(MihomoMode::Direct),
+                        unified_delay: Some(false),
+                        ..Default::default()
+                    },
+                    true,
+                    None,
+                )
+                .await
+        });
+
+        let (a_res, u_res) = tokio::join!(admin_task, user_task);
+        a_res.unwrap().expect("admin save succeeded");
+        u_res.unwrap().expect("user patch succeeded");
+
+        let final_cfg = mgr.config();
+        assert_eq!(final_cfg.log_level, MihomoLogLevel::Debug);
+        assert!(final_cfg.dns.fail_closed);
+        assert_eq!(final_cfg.mode, MihomoMode::Direct);
+        assert!(!final_cfg.unified_delay);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -392,7 +392,7 @@ export function DashboardPage({
       : activeProfileName
     : undefined;
 
-  const rulesCount = status?.config.rules.length ?? 0;
+  const rulesCount = status?.rules_count ?? status?.config.rules.length ?? 0;
   const externalProxyCount = status?.config.proxies.length ?? 0;
   const hasDefaultCustomProxy = Boolean(
     !mihomoCfg?.enabled &&
@@ -752,7 +752,9 @@ export function DashboardPage({
                   dnsCfg.enhanced_mode === "fake_ip"
                     ? t("dash.dnsFakeIp")
                     : t("dash.dnsRedirHost");
-                const dnsPortReady = Boolean(mihomo?.internal_dns_port);
+                const dnsPortReady = Boolean(
+                  mihomo?.internal_dns_ready ?? mihomo?.internal_dns_port,
+                );
                 const dnsIntercepting = Boolean(
                   !serviceOffline &&
                     engineEnabled &&
@@ -833,13 +835,13 @@ export function DashboardPage({
             <div className="dash-live-subtile">
               <div className="dash-live-sublabel">{t("dash.liveConnections")}</div>
               <div className="dash-live-num is-blue mono">
-                {status?.diagnostics?.total_proxied ?? 0}
+                {status?.diagnostics ? status.diagnostics.total_proxied : "-"}
               </div>
             </div>
             <div className="dash-live-subtile">
               <div className="dash-live-sublabel">{t("dash.liveApps")}</div>
               <div className="dash-live-num is-purple mono">
-                {status?.active_tracked_pids ?? 0}
+                {status?.diagnostics ? status.active_tracked_pids : "-"}
               </div>
             </div>
           </div>
