@@ -11,7 +11,9 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tracing::{info, warn};
-use windows_service::service::{ServiceAccess, ServiceConfig, ServiceInfo, ServiceState};
+use windows_service::service::{
+    ServiceAccess, ServiceConfig, ServiceInfo, ServiceStartType, ServiceState,
+};
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS, HANDLE,
@@ -654,6 +656,85 @@ fn ensure_service_binary_path(
     )
 }
 
+fn reconcile_stopped_service_registration_with<H: ServiceConfigHandle>(
+    service: &H,
+    expected_svc_exe: &Path,
+    validate_binary: impl Fn(&Path) -> Result<()>,
+    disable_unsafe_service: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let clean_svc_exe = strip_verbatim_prefix(expected_svc_exe);
+    let expected_key = normalize_path_key(&clean_svc_exe);
+
+    let cfg = service
+        .query_config()
+        .context("Failed querying stopped AntlaneService configuration before completing update")?;
+    if cfg.start_type == ServiceStartType::Disabled {
+        return Ok(());
+    }
+
+    let existing_exe = parse_service_binary_exe_strict(&cfg.executable_path);
+    let existing_is_safe = existing_exe
+        .as_ref()
+        .is_ok_and(|exe| validate_binary(exe).is_ok());
+
+    if validate_binary(&clean_svc_exe).is_ok() {
+        let already_matches = existing_exe
+            .as_ref()
+            .is_ok_and(|exe| normalize_path_key(exe) == expected_key);
+        if existing_is_safe && already_matches {
+            return Ok(());
+        }
+        if let Err(err) =
+            ensure_service_binary_path_with(service, &clean_svc_exe, &validate_binary)
+        {
+            if !existing_is_safe {
+                if let Err(disable_err) = disable_unsafe_service() {
+                    return Err(anyhow!(
+                        "{err}; additionally failed disabling unsafe stopped AntlaneService: {disable_err}"
+                    ));
+                }
+            }
+            return Err(err);
+        }
+        return Ok(());
+    }
+
+    if !existing_is_safe {
+        warn!(
+            "Stopped service '{}' has unsafe or ambiguous ImagePath '{}' and update target '{}' is not a protected service path; disabling service auto-start before completing update",
+            SERVICE_NAME,
+            cfg.executable_path.display(),
+            clean_svc_exe.display()
+        );
+        disable_unsafe_service().context(
+            "Failed disabling unsafe stopped AntlaneService before completing update",
+        )?;
+        let verified_cfg = service.query_config().context(
+            "Failed re-reading AntlaneService configuration after disabling unsafe service",
+        )?;
+        if verified_cfg.start_type != ServiceStartType::Disabled {
+            bail!(
+                "Refusing to commit update: unsafe AntlaneService start type is {:?} instead of Disabled",
+                verified_cfg.start_type
+            );
+        }
+    }
+
+    Ok(())
+}
+
+fn reconcile_stopped_service_registration(
+    service: &windows_service::service::Service,
+    expected_svc_exe: &Path,
+) -> Result<()> {
+    reconcile_stopped_service_registration_with(
+        service,
+        expected_svc_exe,
+        crate::service_security::validate_service_binary_security,
+        crate::disable_existing_service_if_unsafe,
+    )
+}
+
 fn stop_backend_gracefully(target_dir: &Path) -> Result<BackendServiceSnapshot> {
     let self_pid = std::process::id();
     let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
@@ -661,7 +742,7 @@ fn stop_backend_gracefully(target_dir: &Path) -> Result<BackendServiceSnapshot> 
     let mut was_service_installed = false;
     let mut was_service_running = false;
 
-    if let Ok(service) = manager.open_service(
+    match manager.open_service(
         SERVICE_NAME,
         ServiceAccess::QUERY_STATUS
             | ServiceAccess::QUERY_CONFIG
@@ -669,8 +750,11 @@ fn stop_backend_gracefully(target_dir: &Path) -> Result<BackendServiceSnapshot> 
             | ServiceAccess::STOP
             | ServiceAccess::START,
     ) {
-        was_service_installed = true;
-        if let Ok(st) = service.query_status() {
+        Ok(service) => {
+            was_service_installed = true;
+            let st = service
+                .query_status()
+                .context("Failed querying AntlaneService status before update")?;
             was_service_running = matches!(
                 st.current_state,
                 ServiceState::Running | ServiceState::StartPending
@@ -687,6 +771,10 @@ fn stop_backend_gracefully(target_dir: &Path) -> Result<BackendServiceSnapshot> 
                     std::thread::sleep(Duration::from_millis(250));
                 }
             }
+        }
+        Err(windows_service::Error::Winapi(e)) if e.raw_os_error() == Some(1060) => {}
+        Err(e) => {
+            return Err(anyhow!("Failed opening AntlaneService before update: {e}"));
         }
     }
 
@@ -1530,6 +1618,25 @@ fn restart_backend_after_update(
             std::thread::sleep(Duration::from_millis(250));
         }
         bail!("Timed out waiting for Windows service '{SERVICE_NAME}' to restart.");
+    }
+
+    if snap.was_service_installed && !snap.was_service_running {
+        let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
+        match manager.open_service(
+            SERVICE_NAME,
+            ServiceAccess::QUERY_CONFIG | ServiceAccess::CHANGE_CONFIG,
+        ) {
+            Ok(service) => {
+                let expected_svc_exe = clean_target.join("antlane-service.exe");
+                reconcile_stopped_service_registration(&service, &expected_svc_exe)?;
+            }
+            Err(windows_service::Error::Winapi(e)) if e.raw_os_error() == Some(1060) => {}
+            Err(e) => {
+                return Err(anyhow!(
+                    "Failed opening stopped AntlaneService before completing update: {e}"
+                ));
+            }
+        }
     }
 
     if snap.was_standalone_daemon_running {
@@ -3157,5 +3264,265 @@ mod tests {
         assert_eq!(fs::read_to_string(&ready).unwrap(), "READY\n");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reconcile_stopped_service_registration_handles_disabled_unsafe_migration_and_disarm() {
+        use std::cell::{Cell, RefCell};
+        use std::collections::VecDeque;
+        use windows_service::service::{ServiceErrorControl, ServiceType};
+
+        struct MockStoppedService {
+            query_results: RefCell<VecDeque<Result<ServiceConfig>>>,
+            change_result: RefCell<Option<Result<()>>>,
+            changed_infos: RefCell<Vec<ServiceInfo>>,
+            change_calls: Cell<usize>,
+        }
+
+        impl MockStoppedService {
+            fn make_cfg(executable_path: &str, start_type: ServiceStartType) -> ServiceConfig {
+                ServiceConfig {
+                    service_type: ServiceType::OWN_PROCESS,
+                    start_type,
+                    error_control: ServiceErrorControl::Normal,
+                    executable_path: PathBuf::from(executable_path),
+                    load_order_group: None,
+                    tag_id: 0,
+                    dependencies: vec![],
+                    account_name: None,
+                    display_name: OsString::from("Antlane Service"),
+                }
+            }
+        }
+
+        impl ServiceConfigHandle for MockStoppedService {
+            fn query_config(&self) -> Result<ServiceConfig> {
+                self.query_results
+                    .borrow_mut()
+                    .pop_front()
+                    .expect("unexpected query_config call")
+            }
+
+            fn change_config(&self, info: &ServiceInfo) -> Result<()> {
+                self.change_calls.set(self.change_calls.get() + 1);
+                self.changed_infos.borrow_mut().push(info.clone());
+                self.change_result
+                    .borrow_mut()
+                    .take()
+                    .unwrap_or(Ok(()))
+            }
+        }
+
+        let safe_target = Path::new(r"C:\Program Files\Antlane\antlane-service.exe");
+        let unsafe_target = Path::new(r"C:\Users\alice\Antlane\antlane-service.exe");
+        let is_safe_path = |p: &Path| {
+            let s = p.to_string_lossy().to_ascii_lowercase();
+            if s.starts_with(r"c:\program files\") {
+                Ok(())
+            } else {
+                bail!("unsafe user-writable directory")
+            }
+        };
+
+        // 1. Disabled service -> no-op even when existing and target paths are unsafe.
+        let mock_disabled = MockStoppedService {
+            query_results: RefCell::new(VecDeque::from([Ok(MockStoppedService::make_cfg(
+                r#""C:\Users\alice\Old\antlane-service.exe" service"#,
+                ServiceStartType::Disabled,
+            ))])),
+            change_result: RefCell::new(None),
+            changed_infos: RefCell::new(Vec::new()),
+            change_calls: Cell::new(0),
+        };
+        let mut disable_calls = 0usize;
+        reconcile_stopped_service_registration_with(
+            &mock_disabled,
+            unsafe_target,
+            is_safe_path,
+            || {
+                disable_calls += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(mock_disabled.change_calls.get(), 0);
+        assert_eq!(disable_calls, 0);
+
+        // 2. AutoStart unsafe/ambiguous stopped service + safe target -> migrates to quoted safe target without disabling.
+        let mock_migrate = MockStoppedService {
+            query_results: RefCell::new(VecDeque::from([
+                Ok(MockStoppedService::make_cfg(
+                    r"C:\Program Files\Antlane\antlane-service.exe service",
+                    ServiceStartType::AutoStart,
+                )),
+                Ok(MockStoppedService::make_cfg(
+                    r"C:\Program Files\Antlane\antlane-service.exe service",
+                    ServiceStartType::AutoStart,
+                )),
+                Ok(MockStoppedService::make_cfg(
+                    r#""C:\Program Files\Antlane\antlane-service.exe" service"#,
+                    ServiceStartType::AutoStart,
+                )),
+            ])),
+            change_result: RefCell::new(Some(Ok(()))),
+            changed_infos: RefCell::new(Vec::new()),
+            change_calls: Cell::new(0),
+        };
+        let mut disable_calls = 0usize;
+        reconcile_stopped_service_registration_with(
+            &mock_migrate,
+            safe_target,
+            is_safe_path,
+            || {
+                disable_calls += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(mock_migrate.change_calls.get(), 1);
+        assert_eq!(disable_calls, 0);
+        assert_eq!(mock_migrate.changed_infos.borrow()[0].executable_path, safe_target);
+
+        // 3. AutoStart unsafe stopped service + safe target where change_config fails -> attempts disable and returns Err.
+        let mock_migrate_fail = MockStoppedService {
+            query_results: RefCell::new(VecDeque::from([
+                Ok(MockStoppedService::make_cfg(
+                    r#""C:\Users\alice\Old\antlane-service.exe" service"#,
+                    ServiceStartType::AutoStart,
+                )),
+                Ok(MockStoppedService::make_cfg(
+                    r#""C:\Users\alice\Old\antlane-service.exe" service"#,
+                    ServiceStartType::AutoStart,
+                )),
+            ])),
+            change_result: RefCell::new(Some(Err(anyhow!("scm write denied")))),
+            changed_infos: RefCell::new(Vec::new()),
+            change_calls: Cell::new(0),
+        };
+        let mut disable_calls = 0usize;
+        let err = reconcile_stopped_service_registration_with(
+            &mock_migrate_fail,
+            safe_target,
+            is_safe_path,
+            || {
+                disable_calls += 1;
+                Err(anyhow!("disable also denied"))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(disable_calls, 1);
+        assert!(err.to_string().contains("Failed updating AntlaneService binary path"));
+        assert!(err.to_string().contains("disable also denied"));
+
+        // 4. AutoStart unsafe stopped service + unsafe portable target -> disables auto-start and re-reads Disabled.
+        let mock_disarm_ok = MockStoppedService {
+            query_results: RefCell::new(VecDeque::from([
+                Ok(MockStoppedService::make_cfg(
+                    r#""C:\Users\alice\Old\antlane-service.exe" service"#,
+                    ServiceStartType::AutoStart,
+                )),
+                Ok(MockStoppedService::make_cfg(
+                    r#""C:\Users\alice\Old\antlane-service.exe" service"#,
+                    ServiceStartType::Disabled,
+                )),
+            ])),
+            change_result: RefCell::new(None),
+            changed_infos: RefCell::new(Vec::new()),
+            change_calls: Cell::new(0),
+        };
+        let mut disable_calls = 0usize;
+        reconcile_stopped_service_registration_with(
+            &mock_disarm_ok,
+            unsafe_target,
+            is_safe_path,
+            || {
+                disable_calls += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(mock_disarm_ok.change_calls.get(), 0);
+        assert_eq!(disable_calls, 1);
+
+        // 5. AutoStart unsafe stopped service + unsafe target where disable fails or SCM remains AutoStart -> fails closed.
+        let mock_disarm_fail = MockStoppedService {
+            query_results: RefCell::new(VecDeque::from([Ok(MockStoppedService::make_cfg(
+                r#""C:\Users\alice\Old\antlane-service.exe" service"#,
+                ServiceStartType::AutoStart,
+            ))])),
+            change_result: RefCell::new(None),
+            changed_infos: RefCell::new(Vec::new()),
+            change_calls: Cell::new(0),
+        };
+        assert!(reconcile_stopped_service_registration_with(
+            &mock_disarm_fail,
+            unsafe_target,
+            is_safe_path,
+            || Err(anyhow!("scm lock failure")),
+        )
+        .is_err());
+
+        let mock_disarm_not_persisted = MockStoppedService {
+            query_results: RefCell::new(VecDeque::from([
+                Ok(MockStoppedService::make_cfg(
+                    r#""C:\Users\alice\Old\antlane-service.exe" service"#,
+                    ServiceStartType::AutoStart,
+                )),
+                Ok(MockStoppedService::make_cfg(
+                    r#""C:\Users\alice\Old\antlane-service.exe" service"#,
+                    ServiceStartType::AutoStart,
+                )),
+            ])),
+            change_result: RefCell::new(None),
+            changed_infos: RefCell::new(Vec::new()),
+            change_calls: Cell::new(0),
+        };
+        let err = reconcile_stopped_service_registration_with(
+            &mock_disarm_not_persisted,
+            unsafe_target,
+            is_safe_path,
+            || Ok(()),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("instead of Disabled"));
+
+        // 6. AutoStart safe stopped service + unsafe portable target -> preserves safe service untouched.
+        let mock_safe_preserved = MockStoppedService {
+            query_results: RefCell::new(VecDeque::from([Ok(MockStoppedService::make_cfg(
+                r#""C:\Program Files\Antlane\antlane-service.exe" service"#,
+                ServiceStartType::AutoStart,
+            ))])),
+            change_result: RefCell::new(None),
+            changed_infos: RefCell::new(Vec::new()),
+            change_calls: Cell::new(0),
+        };
+        let mut disable_calls = 0usize;
+        reconcile_stopped_service_registration_with(
+            &mock_safe_preserved,
+            unsafe_target,
+            is_safe_path,
+            || {
+                disable_calls += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(mock_safe_preserved.change_calls.get(), 0);
+        assert_eq!(disable_calls, 0);
+
+        // 7. Initial query_config failure -> propagates error.
+        let mock_query_err = MockStoppedService {
+            query_results: RefCell::new(VecDeque::from([Err(anyhow!("scm read error"))])),
+            change_result: RefCell::new(None),
+            changed_infos: RefCell::new(Vec::new()),
+            change_calls: Cell::new(0),
+        };
+        assert!(reconcile_stopped_service_registration_with(
+            &mock_query_err,
+            safe_target,
+            is_safe_path,
+            || Ok(()),
+        )
+        .is_err());
     }
 }

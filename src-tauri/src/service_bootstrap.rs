@@ -738,6 +738,36 @@ unsafe fn token_user_matches_sid(token: HANDLE, target_sid: *mut c_void) -> bool
         && EqualSid(user.User.Sid, target_sid) != 0
 }
 
+/// Safely parses the variable-length `SID_AND_ATTRIBUTES` array from a raw `TOKEN_GROUPS`
+/// buffer returned by `GetTokenInformation`, without constructing an `&TOKEN_GROUPS`
+/// reference before verifying the buffer covers the header and all entries.
+unsafe fn parse_token_groups_entries<'a>(
+    buf: &'a [u64],
+    valid_bytes: usize,
+) -> Option<&'a [SID_AND_ATTRIBUTES]> {
+    let buf_bytes = buf.len().checked_mul(std::mem::size_of::<u64>())?;
+    if valid_bytes > buf_bytes || valid_bytes < std::mem::size_of::<u32>() {
+        return None;
+    }
+    let base_ptr = buf.as_ptr() as *const u8;
+    let count = *(base_ptr as *const u32) as usize;
+    if count == 0 {
+        return Some(&[]);
+    }
+    let groups_offset = std::mem::offset_of!(TOKEN_GROUPS, Groups);
+    let required_bytes = count
+        .checked_mul(std::mem::size_of::<SID_AND_ATTRIBUTES>())
+        .and_then(|n| n.checked_add(groups_offset))?;
+    if required_bytes > valid_bytes {
+        return None;
+    }
+    let entries_ptr = base_ptr.add(groups_offset) as *const SID_AND_ATTRIBUTES;
+    if (entries_ptr as usize) % std::mem::align_of::<SID_AND_ATTRIBUTES>() != 0 {
+        return None;
+    }
+    Some(std::slice::from_raw_parts(entries_ptr, count))
+}
+
 unsafe fn token_group_list_matches_sid(
     token: HANDLE,
     info_class: TOKEN_INFORMATION_CLASS,
@@ -759,27 +789,12 @@ unsafe fn token_group_list_matches_sid(
         (words * std::mem::size_of::<u64>()) as u32,
         &mut needed,
     ) == 0
-        || needed < std::mem::size_of::<u32>() as u32
     {
         return false;
     }
-    let groups = &*(buf.as_ptr() as *const TOKEN_GROUPS);
-    let count = groups.GroupCount as usize;
-    if count == 0 {
-        return false;
-    }
-    let header_offset =
-        std::ptr::addr_of!(groups.Groups) as usize - (groups as *const TOKEN_GROUPS as usize);
-    let Some(required_bytes) = count
-        .checked_mul(std::mem::size_of::<SID_AND_ATTRIBUTES>())
-        .and_then(|n| n.checked_add(header_offset))
-    else {
+    let Some(entries) = parse_token_groups_entries(&buf, needed as usize) else {
         return false;
     };
-    if required_bytes > needed as usize {
-        return false;
-    }
-    let entries = std::slice::from_raw_parts(groups.Groups.as_ptr(), count);
     entries.iter().any(|entry| {
         if entry.Sid.is_null() {
             return false;
@@ -1838,6 +1853,58 @@ mod tests {
                 Err(ERROR_NO_IMPERSONATION_TOKEN)
             );
             CloseHandle(primary_token);
+        }
+    }
+
+    #[test]
+    fn parse_token_groups_entries_validates_bounds_and_handles_short_empty_and_multi_entry_buffers() {
+        unsafe {
+            // Short empty buffer (8 bytes < size_of::<TOKEN_GROUPS>()) must succeed with 0 entries
+            // without constructing an out-of-bounds &TOKEN_GROUPS reference.
+            let empty_buf = [0u64; 1];
+            assert!(parse_token_groups_entries(&empty_buf, 0).is_none());
+            assert!(parse_token_groups_entries(&empty_buf, 2).is_none());
+            assert!(parse_token_groups_entries(&empty_buf, 9).is_none());
+            assert_eq!(
+                parse_token_groups_entries(&empty_buf, 4).map(|s| s.len()),
+                Some(0)
+            );
+            assert_eq!(
+                parse_token_groups_entries(&empty_buf, 8).map(|s| s.len()),
+                Some(0)
+            );
+
+            // Overflowing GroupCount must fail safely.
+            let mut overflow_buf = [0u64; 4];
+            *(overflow_buf.as_mut_ptr() as *mut u32) = u32::MAX;
+            assert!(parse_token_groups_entries(&overflow_buf, 32).is_none());
+
+            // Truncated multi-entry buffer must be rejected.
+            let groups_offset = std::mem::offset_of!(TOKEN_GROUPS, Groups);
+            let entry_size = std::mem::size_of::<SID_AND_ATTRIBUTES>();
+            let two_entry_bytes = groups_offset + 2 * entry_size;
+            let mut raw = vec![0u64; two_entry_bytes.div_ceil(std::mem::size_of::<u64>())];
+            let base = raw.as_mut_ptr() as *mut u8;
+            *(base as *mut u32) = 2;
+            let entries_ptr = base.add(groups_offset) as *mut SID_AND_ATTRIBUTES;
+            let mut dummy_sid1: u32 = 1;
+            let mut dummy_sid2: u32 = 2;
+            *entries_ptr.add(0) = SID_AND_ATTRIBUTES {
+                Sid: (&mut dummy_sid1 as *mut u32).cast(),
+                Attributes: SE_GROUP_ENABLED,
+            };
+            *entries_ptr.add(1) = SID_AND_ATTRIBUTES {
+                Sid: (&mut dummy_sid2 as *mut u32).cast(),
+                Attributes: SE_GROUP_USE_FOR_DENY_ONLY,
+            };
+
+            assert!(parse_token_groups_entries(&raw, groups_offset + entry_size).is_none());
+            let parsed = parse_token_groups_entries(&raw, two_entry_bytes).unwrap();
+            assert_eq!(parsed.len(), 2);
+            assert_eq!(parsed[0].Sid, (&mut dummy_sid1 as *mut u32).cast());
+            assert_eq!(parsed[0].Attributes, SE_GROUP_ENABLED);
+            assert_eq!(parsed[1].Sid, (&mut dummy_sid2 as *mut u32).cast());
+            assert_eq!(parsed[1].Attributes, SE_GROUP_USE_FOR_DENY_ONLY);
         }
     }
 }
