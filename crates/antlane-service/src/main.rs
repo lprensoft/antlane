@@ -69,7 +69,7 @@ fn main() -> Result<()> {
             init_logging();
             let target_exe = parse_install_service_target_exe(&args[2..])?;
             if let Err(e) = install_windows_service_for_path(target_exe.as_deref()) {
-                exit_if_unsafe_service_path_error(e)?;
+                exit_if_unsafe_service_path_error(e).or_else(exit_if_unsafe_service_start_error)?;
             }
         }
         "verify-install-dir" => {
@@ -808,6 +808,14 @@ fn exit_if_unsafe_service_path_error(err: anyhow::Error) -> Result<()> {
 
 fn exit_if_unsafe_service_start_error(err: anyhow::Error) -> Result<()> {
     if err
+        .downcast_ref::<service_security::UnsafeServiceStartDisableFailedError>()
+        .is_some()
+    {
+        error!("{err}");
+        eprintln!("{err}");
+        std::process::exit(service_security::EXIT_CODE_UNSAFE_SERVICE_START_DISABLE_FAILED);
+    }
+    if err
         .downcast_ref::<service_security::UnsafeServiceStartError>()
         .is_some()
     {
@@ -866,7 +874,7 @@ fn disable_service_start_type_only(service_name: &str) -> Result<()> {
     }
 }
 
-fn disable_existing_service_if_unsafe() -> Result<()> {
+pub(crate) fn disable_existing_service_if_unsafe() -> Result<()> {
     let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
     let service = match manager.open_service(
         SERVICE_NAME,
@@ -878,15 +886,20 @@ fn disable_existing_service_if_unsafe() -> Result<()> {
     };
 
     let cfg = service.query_config()?;
-    let configured_exe = updater::parse_service_binary_exe(&cfg.executable_path);
-    if service_security::validate_service_binary_security(&configured_exe).is_ok() {
+    let is_safe = match updater::parse_service_binary_exe_strict(&cfg.executable_path) {
+        Ok(configured_exe) => {
+            service_security::validate_service_binary_security(&configured_exe).is_ok()
+        }
+        Err(_) => false,
+    };
+    if is_safe {
         return Ok(());
     }
 
     warn!(
-        "Existing service '{}' points to unsafe path '{}'; disabling auto-start to prevent LocalSystem privilege escalation",
+        "Existing service '{}' has unsafe or ambiguous ImagePath '{}'; disabling auto-start to prevent LocalSystem privilege escalation",
         SERVICE_NAME,
-        configured_exe.display()
+        cfg.executable_path.display()
     );
 
     let mut still_running = false;
@@ -948,6 +961,62 @@ fn handle_unsafe_service_path_error(err: anyhow::Error) -> anyhow::Error {
     err
 }
 
+fn handle_unsafe_service_start_error_with<F>(
+    err: anyhow::Error,
+    disable_fn: F,
+) -> anyhow::Error
+where
+    F: FnOnce() -> Result<()>,
+{
+    if let Err(disable_err) = disable_fn() {
+        warn!(
+            "Failed disabling unsafe existing service '{}' during start refusal: {disable_err}",
+            SERVICE_NAME
+        );
+        return service_security::UnsafeServiceStartDisableFailedError(format!(
+            "{err}；此外，自动禁用不安全旧版系统服务 '{}' 的开机自启失败：{disable_err}",
+            SERVICE_NAME
+        ))
+        .into();
+    }
+    err
+}
+
+fn handle_unsafe_service_start_error(err: anyhow::Error) -> anyhow::Error {
+    handle_unsafe_service_start_error_with(err, disable_existing_service_if_unsafe)
+}
+
+fn registered_service_path_needs_migration(
+    raw_image_path: &Path,
+    clean_exe_path: &Path,
+) -> bool {
+    match updater::parse_service_binary_exe_strict(raw_image_path) {
+        Ok(configured_exe) => {
+            updater::normalize_path_key(&configured_exe)
+                != updater::normalize_path_key(clean_exe_path)
+        }
+        Err(_) => true,
+    }
+}
+
+fn disarm_unsafe_service_after_migration_failure(migration_err: anyhow::Error) -> anyhow::Error {
+    if let Err(disable_err) = disable_existing_service_if_unsafe() {
+        warn!(
+            "Failed disabling unsafe existing service '{}' after migration failure: {disable_err}",
+            SERVICE_NAME
+        );
+        return service_security::UnsafeServicePathDisableFailedError(format!(
+            "迁移不安全旧版系统服务 '{}' 失败（{migration_err}），且自动禁用其开机自启也失败：{disable_err}",
+            SERVICE_NAME
+        ))
+        .into();
+    }
+    anyhow!(
+        "迁移不安全旧版系统服务 '{}' 失败（{migration_err}），已自动禁用旧服务的开机自启。",
+        SERVICE_NAME
+    )
+}
+
 fn install_windows_service_for_path(target_exe: Option<&Path>) -> Result<()> {
     let exe_path = match target_exe {
         Some(p) => p.to_path_buf(),
@@ -972,9 +1041,12 @@ fn install_windows_service_for_path(target_exe: Option<&Path>) -> Result<()> {
     ) {
         Ok(service) => {
             let cfg = service.query_config()?;
-            let configured_exe = updater::parse_service_binary_exe(&cfg.executable_path);
-            let path_differs = updater::normalize_path_key(&configured_exe)
-                != updater::normalize_path_key(&clean_exe_path);
+            let existing_is_safe = updater::parse_service_binary_exe_strict(&cfg.executable_path)
+                .ok()
+                .as_deref()
+                .is_some_and(|exe| service_security::validate_service_binary_security(exe).is_ok());
+            let path_differs =
+                registered_service_path_needs_migration(&cfg.executable_path, &clean_exe_path);
             let start_differs = cfg.start_type != ServiceStartType::AutoStart;
             let deps_differ = !service_dependencies_match(&cfg.dependencies);
             if path_differs || start_differs || deps_differ {
@@ -1015,14 +1087,22 @@ fn install_windows_service_for_path(target_exe: Option<&Path>) -> Result<()> {
                     }
                     let final_status = service.query_status()?;
                     if final_status.current_state != ServiceState::Stopped {
-                        return Err(anyhow!(
+                        let migration_err = anyhow!(
                             "Existing AntlaneService did not reach Stopped state before path migration (state={:?})",
                             final_status.current_state
-                        ));
+                        );
+                        if !existing_is_safe {
+                            drop(service);
+                            drop(manager);
+                            return Err(disarm_unsafe_service_after_migration_failure(
+                                migration_err,
+                            ));
+                        }
+                        return Err(migration_err);
                     }
                     info!(
                         "Migrating AntlaneService binary path from {} to {}",
-                        configured_exe.display(),
+                        cfg.executable_path.display(),
                         clean_exe_path.display()
                     );
                 } else {
@@ -1040,7 +1120,17 @@ fn install_windows_service_for_path(target_exe: Option<&Path>) -> Result<()> {
                     account_name: None,
                     account_password: None,
                 };
-                service.change_config(&updated)?;
+                if let Err(e) = service.change_config(&updated) {
+                    let migration_err: anyhow::Error = e.into();
+                    if !existing_is_safe {
+                        drop(service);
+                        drop(manager);
+                        return Err(disarm_unsafe_service_after_migration_failure(
+                            migration_err,
+                        ));
+                    }
+                    return Err(migration_err);
+                }
                 configure_service_failure_recovery();
             }
             let status = service.query_status()?;
@@ -1174,6 +1264,14 @@ fn start_windows_service() -> Result<()> {
         ServiceAccess::START | ServiceAccess::QUERY_STATUS | ServiceAccess::QUERY_CONFIG,
     )?;
 
+    let cfg = service.query_config()?;
+    if let Err(err) = service_security::validate_registered_service_image_path(&cfg.executable_path)
+    {
+        drop(service);
+        drop(manager);
+        return Err(handle_unsafe_service_start_error(err));
+    }
+
     let mut status = service.query_status()?;
     match status.current_state {
         ServiceState::Running => {
@@ -1204,12 +1302,6 @@ fn start_windows_service() -> Result<()> {
     }
 
     if status.current_state == ServiceState::Stopped {
-        // Validate the registered executable before asking SCM to launch it. A legacy service can
-        // still point at a standard-user-writable directory, where a replaced binary would run as
-        // LocalSystem. Refuse to start such a service and surface a migration hint instead.
-        let cfg = service.query_config()?;
-        let configured_exe = updater::parse_service_binary_exe(&cfg.executable_path);
-        service_security::validate_registered_service_start_path(&configured_exe)?;
         service.start(&[] as &[&str])?;
     }
 
@@ -1624,5 +1716,50 @@ mod tests {
             cmd.get_current_dir(),
             Some(Path::new(r"C:\Program Files\Antlane"))
         );
+    }
+
+    #[test]
+    fn handle_unsafe_service_start_error_preserves_or_escalates_disable_failure() {
+        let orig: anyhow::Error =
+            service_security::UnsafeServiceStartError("unsafe start".into()).into();
+        let preserved = handle_unsafe_service_start_error_with(orig, || Ok(()));
+        assert!(preserved
+            .downcast_ref::<service_security::UnsafeServiceStartError>()
+            .is_some());
+
+        let orig2: anyhow::Error =
+            service_security::UnsafeServiceStartError("unsafe start".into()).into();
+        let escalated = handle_unsafe_service_start_error_with(orig2, || {
+            Err(anyhow!("access denied modifying SCM"))
+        });
+        assert!(escalated
+            .downcast_ref::<service_security::UnsafeServiceStartDisableFailedError>()
+            .is_some());
+        assert!(escalated
+            .to_string()
+            .contains("access denied modifying SCM"));
+    }
+
+    #[test]
+    fn registered_service_path_needs_migration_flags_ambiguous_and_mismatched_paths() {
+        let target_spaced = Path::new(r"C:\Program Files\Antlane\antlane-service.exe");
+        assert!(registered_service_path_needs_migration(
+            Path::new(r"C:\Program Files\Antlane\antlane-service.exe service"),
+            target_spaced,
+        ));
+        assert!(!registered_service_path_needs_migration(
+            Path::new(r#""C:\Program Files\Antlane\antlane-service.exe" service"#),
+            target_spaced,
+        ));
+        assert!(registered_service_path_needs_migration(
+            Path::new(r#""C:\Old\Antlane\antlane-service.exe" service"#),
+            target_spaced,
+        ));
+
+        let target_nospace = Path::new(r"C:\Antlane\antlane-service.exe");
+        assert!(!registered_service_path_needs_migration(
+            Path::new(r"C:\Antlane\antlane-service.exe service"),
+            target_nospace,
+        ));
     }
 }

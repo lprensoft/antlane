@@ -11,7 +11,7 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tracing::{info, warn};
-use windows_service::service::{ServiceAccess, ServiceInfo, ServiceState};
+use windows_service::service::{ServiceAccess, ServiceConfig, ServiceInfo, ServiceState};
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS, HANDLE,
@@ -272,22 +272,56 @@ pub(crate) fn strip_verbatim_prefix(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-pub(crate) fn parse_service_binary_exe(raw: &Path) -> PathBuf {
+pub(crate) fn parse_service_binary_exe_strict(raw: &Path) -> Result<PathBuf> {
     let s = raw.to_string_lossy();
-    let trimmed = s.trim();
-    if let Some(rest) = trimmed.strip_prefix('"') {
-        if let Some(end_quote) = rest.find('"') {
-            return PathBuf::from(&rest[..end_quote]);
-        }
+    let trimmed_end = s.trim_end();
+    if trimmed_end.is_empty() {
+        bail!("Service ImagePath is empty");
     }
-    if let Some(idx) = trimmed.to_ascii_lowercase().find(".exe") {
-        let exe_end = idx + 4;
-        let tail = &trimmed[exe_end..];
-        if tail.is_empty() || tail.starts_with(char::is_whitespace) {
-            return PathBuf::from(&trimmed[..exe_end]);
-        }
+    if trimmed_end.starts_with(char::is_whitespace) {
+        bail!("Service ImagePath has leading whitespace");
     }
-    PathBuf::from(trimmed.split_whitespace().next().unwrap_or(trimmed))
+    if let Some(rest) = trimmed_end.strip_prefix('"') {
+        let Some(end_quote) = rest.find('"') else {
+            bail!("Service ImagePath has an unclosed quote");
+        };
+        let exe_str = &rest[..end_quote];
+        if exe_str.trim().is_empty()
+            || exe_str.ends_with('\\')
+            || !exe_str.to_ascii_lowercase().ends_with(".exe")
+        {
+            bail!(
+                "Service ImagePath quoted target '{}' is not a valid .exe path",
+                exe_str
+            );
+        }
+        let tail = &rest[end_quote + 1..];
+        if !tail.is_empty() && !tail.starts_with(char::is_whitespace) {
+            bail!(
+                "Service ImagePath has unexpected trailing text '{}' after closing quote",
+                tail
+            );
+        }
+        return Ok(PathBuf::from(exe_str));
+    }
+
+    let (first_token, _tail) = match trimmed_end.find(char::is_whitespace) {
+        Some(idx) => (&trimmed_end[..idx], Some(&trimmed_end[idx..])),
+        None => (trimmed_end, None),
+    };
+    if first_token.contains('"') {
+        bail!(
+            "Service ImagePath unquoted token '{}' contains a quote",
+            first_token
+        );
+    }
+    if !first_token.to_ascii_lowercase().ends_with(".exe") {
+        bail!(
+            "Service ImagePath '{}' is ambiguous or does not end with .exe",
+            first_token
+        );
+    }
+    Ok(PathBuf::from(first_token))
 }
 
 fn bytes_to_hex(bytes: &[u8]) -> String {
@@ -528,41 +562,96 @@ struct BackendServiceSnapshot {
     was_standalone_daemon_running: bool,
 }
 
+trait ServiceConfigHandle {
+    fn query_config(&self) -> Result<ServiceConfig>;
+    fn change_config(&self, info: &ServiceInfo) -> Result<()>;
+}
+
+impl ServiceConfigHandle for windows_service::service::Service {
+    fn query_config(&self) -> Result<ServiceConfig> {
+        self.query_config().map_err(Into::into)
+    }
+
+    fn change_config(&self, info: &ServiceInfo) -> Result<()> {
+        self.change_config(info).map_err(Into::into)
+    }
+}
+
+fn ensure_service_binary_path_with<H: ServiceConfigHandle>(
+    service: &H,
+    expected_svc_exe: &Path,
+    validate_binary: impl Fn(&Path) -> Result<()>,
+) -> Result<()> {
+    let clean_svc_exe = strip_verbatim_prefix(expected_svc_exe);
+    validate_binary(&clean_svc_exe)?;
+    let expected_key = normalize_path_key(&clean_svc_exe);
+
+    let cfg = service
+        .query_config()
+        .context("Failed querying AntlaneService configuration before restart")?;
+    let already_matches = match parse_service_binary_exe_strict(&cfg.executable_path) {
+        Ok(configured_exe) => normalize_path_key(&configured_exe) == expected_key,
+        Err(err) => {
+            warn!(
+                "Existing AntlaneService ImagePath '{}' is invalid or ambiguous ({err}); rewriting configuration before restart",
+                cfg.executable_path.display()
+            );
+            false
+        }
+    };
+
+    if !already_matches {
+        info!(
+            "Updating AntlaneService binary path from {} to {}",
+            cfg.executable_path.display(),
+            clean_svc_exe.display()
+        );
+        let updated = ServiceInfo {
+            name: OsString::from(SERVICE_NAME),
+            display_name: cfg.display_name,
+            service_type: cfg.service_type,
+            start_type: cfg.start_type,
+            error_control: cfg.error_control,
+            executable_path: clean_svc_exe.clone(),
+            launch_arguments: vec![OsString::from("service")],
+            dependencies: cfg.dependencies,
+            account_name: None,
+            account_password: None,
+        };
+        service
+            .change_config(&updated)
+            .context("Failed updating AntlaneService binary path before restart")?;
+    }
+
+    let verified_cfg = service
+        .query_config()
+        .context("Failed re-reading AntlaneService configuration before restart")?;
+    let verified_exe = parse_service_binary_exe_strict(&verified_cfg.executable_path).map_err(|err| {
+        anyhow!(
+            "Refusing to start AntlaneService: verified SCM ImagePath '{}' is invalid or ambiguous ({err})",
+            verified_cfg.executable_path.display()
+        )
+    })?;
+    if normalize_path_key(&verified_exe) != expected_key {
+        bail!(
+            "Refusing to start AntlaneService: SCM ImagePath '{}' does not point to validated executable '{}'",
+            verified_exe.display(),
+            clean_svc_exe.display()
+        );
+    }
+    validate_binary(&verified_exe)?;
+    Ok(())
+}
+
 fn ensure_service_binary_path(
     service: &windows_service::service::Service,
     expected_svc_exe: &Path,
 ) -> Result<()> {
-    let clean_svc_exe = strip_verbatim_prefix(expected_svc_exe);
-    crate::service_security::validate_service_binary_security(&clean_svc_exe)?;
-    let Ok(cfg) = service.query_config() else {
-        return Ok(());
-    };
-    let configured_exe = parse_service_binary_exe(&cfg.executable_path);
-    if normalize_path_key(&configured_exe) == normalize_path_key(&clean_svc_exe) {
-        return Ok(());
-    }
-
-    info!(
-        "Updating AntlaneService binary path from {} to {}",
-        configured_exe.display(),
-        clean_svc_exe.display()
-    );
-    let updated = ServiceInfo {
-        name: OsString::from(SERVICE_NAME),
-        display_name: cfg.display_name,
-        service_type: cfg.service_type,
-        start_type: cfg.start_type,
-        error_control: cfg.error_control,
-        executable_path: clean_svc_exe,
-        launch_arguments: vec![OsString::from("service")],
-        dependencies: cfg.dependencies,
-        account_name: None,
-        account_password: None,
-    };
-    if let Err(e) = service.change_config(&updated) {
-        warn!("Failed updating AntlaneService binary path: {e}");
-    }
-    Ok(())
+    ensure_service_binary_path_with(
+        service,
+        expected_svc_exe,
+        crate::service_security::validate_service_binary_security,
+    )
 }
 
 fn stop_backend_gracefully(target_dir: &Path) -> Result<BackendServiceSnapshot> {
@@ -1416,7 +1505,16 @@ fn restart_backend_after_update(
                 | ServiceAccess::CHANGE_CONFIG,
         )?;
         let expected_svc_exe = clean_target.join("antlane-service.exe");
-        ensure_service_binary_path(&service, &expected_svc_exe)?;
+        if let Err(err) = ensure_service_binary_path(&service, &expected_svc_exe) {
+            drop(service);
+            drop(manager);
+            if let Err(disable_err) = crate::disable_existing_service_if_unsafe() {
+                return Err(anyhow!(
+                    "{err}; additionally failed disabling unsafe AntlaneService auto-start: {disable_err}"
+                ));
+            }
+            return Err(err);
+        }
         info!("Restarting Windows service '{SERVICE_NAME}'...");
         service.start(&[] as &[&str])?;
         for _ in 0..60 {
@@ -1961,17 +2059,235 @@ mod tests {
     }
 
     #[test]
-    fn parse_service_binary_exe_extracts_quoted_and_unquoted_paths() {
+    fn parse_service_binary_exe_strict_validates_quoted_and_unambiguous_paths() {
         assert_eq!(
-            parse_service_binary_exe(Path::new(
+            parse_service_binary_exe_strict(Path::new(
                 r#""C:\Program Files\Antlane\antlane-service.exe" service"#
-            )),
+            ))
+            .unwrap(),
             PathBuf::from(r"C:\Program Files\Antlane\antlane-service.exe")
         );
         assert_eq!(
-            parse_service_binary_exe(Path::new(r"C:\Antlane\antlane-service.exe service")),
+            parse_service_binary_exe_strict(Path::new(
+                r#""C:\Program Files\Antlane\antlane-service.exe""#
+            ))
+            .unwrap(),
+            PathBuf::from(r"C:\Program Files\Antlane\antlane-service.exe")
+        );
+        assert_eq!(
+            parse_service_binary_exe_strict(Path::new(r"C:\Antlane\antlane-service.exe service"))
+                .unwrap(),
             PathBuf::from(r"C:\Antlane\antlane-service.exe")
         );
+        assert_eq!(
+            parse_service_binary_exe_strict(Path::new(r"C:\Antlane\antlane-service.exe"))
+                .unwrap(),
+            PathBuf::from(r"C:\Antlane\antlane-service.exe")
+        );
+
+        for bad in [
+            r"C:\Program Files\Antlane\antlane-service.exe service",
+            r"C:\Program Files\Antlane\antlane-service.exe",
+            r#""C:\Program Files\Antlane\antlane-service.exe service"#,
+            r#""C:\Program Files\Antlane\antlane-service.exe"service"#,
+            r#""C:\Program" Files\Antlane\antlane-service.exe"#,
+            r#" "C:\Program Files\Antlane\antlane-service.exe" service"#,
+            r#""" service"#,
+            r"C:\Antlane\antlane-service service",
+            r#"C:\Antlane\"antlane-service.exe""#,
+            "   ",
+        ] {
+            assert!(
+                parse_service_binary_exe_strict(Path::new(bad)).is_err(),
+                "expected strict parser to reject '{bad}'"
+            );
+        }
+    }
+
+    #[test]
+    fn ensure_service_binary_path_propagates_errors_rewrites_ambiguous_paths_and_rechecks_scm() {
+        use std::cell::{Cell, RefCell};
+        use std::collections::VecDeque;
+        use windows_service::service::{ServiceErrorControl, ServiceStartType, ServiceType};
+
+        struct MockServiceConfigHandle {
+            query_results: RefCell<VecDeque<Result<ServiceConfig>>>,
+            change_result: RefCell<Option<Result<()>>>,
+            changed_infos: RefCell<Vec<ServiceInfo>>,
+            change_calls: Cell<usize>,
+        }
+
+        impl MockServiceConfigHandle {
+            fn make_cfg(executable_path: &str) -> ServiceConfig {
+                ServiceConfig {
+                    service_type: ServiceType::OWN_PROCESS,
+                    start_type: ServiceStartType::AutoStart,
+                    error_control: ServiceErrorControl::Normal,
+                    executable_path: PathBuf::from(executable_path),
+                    load_order_group: None,
+                    tag_id: 0,
+                    dependencies: vec![],
+                    account_name: None,
+                    display_name: OsString::from("Antlane Service"),
+                }
+            }
+        }
+
+        impl ServiceConfigHandle for MockServiceConfigHandle {
+            fn query_config(&self) -> Result<ServiceConfig> {
+                self.query_results
+                    .borrow_mut()
+                    .pop_front()
+                    .expect("unexpected query_config call")
+            }
+
+            fn change_config(&self, info: &ServiceInfo) -> Result<()> {
+                self.change_calls.set(self.change_calls.get() + 1);
+                self.changed_infos.borrow_mut().push(info.clone());
+                self.change_result
+                    .borrow_mut()
+                    .take()
+                    .unwrap_or(Ok(()))
+            }
+        }
+
+        let expected = Path::new(r"C:\Program Files\Antlane\antlane-service.exe");
+
+        // 1. Fails immediately when target binary validation fails without touching SCM.
+        let mock_never_touched = MockServiceConfigHandle {
+            query_results: RefCell::new(VecDeque::new()),
+            change_result: RefCell::new(None),
+            changed_infos: RefCell::new(Vec::new()),
+            change_calls: Cell::new(0),
+        };
+        let err = ensure_service_binary_path_with(&mock_never_touched, expected, |_| {
+            bail!("unsafe target binary")
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("unsafe target binary"));
+        assert_eq!(mock_never_touched.change_calls.get(), 0);
+
+        // 2. Propagates initial query_config failure without calling change_config.
+        let mock_initial_query_fail = MockServiceConfigHandle {
+            query_results: RefCell::new(VecDeque::from([Err(anyhow!("scm read denied"))])),
+            change_result: RefCell::new(None),
+            changed_infos: RefCell::new(Vec::new()),
+            change_calls: Cell::new(0),
+        };
+        let err = ensure_service_binary_path_with(&mock_initial_query_fail, expected, |_| Ok(()))
+            .unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("Failed querying AntlaneService configuration before restart"));
+        assert_eq!(mock_initial_query_fail.change_calls.get(), 0);
+
+        // 3. Propagates change_config failure.
+        let mock_change_fail = MockServiceConfigHandle {
+            query_results: RefCell::new(VecDeque::from([Ok(
+                MockServiceConfigHandle::make_cfg(r#""C:\Old\antlane-service.exe" service"#),
+            )])),
+            change_result: RefCell::new(Some(Err(anyhow!("scm write failed")))),
+            changed_infos: RefCell::new(Vec::new()),
+            change_calls: Cell::new(0),
+        };
+        let err =
+            ensure_service_binary_path_with(&mock_change_fail, expected, |_| Ok(())).unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("Failed updating AntlaneService binary path before restart"));
+        assert_eq!(mock_change_fail.change_calls.get(), 1);
+
+        // 4. Propagates post-write query_config failure.
+        let mock_post_read_fail = MockServiceConfigHandle {
+            query_results: RefCell::new(VecDeque::from([
+                Ok(MockServiceConfigHandle::make_cfg(
+                    r#""C:\Old\antlane-service.exe" service"#,
+                )),
+                Err(anyhow!("post-write query failed")),
+            ])),
+            change_result: RefCell::new(Some(Ok(()))),
+            changed_infos: RefCell::new(Vec::new()),
+            change_calls: Cell::new(0),
+        };
+        let err = ensure_service_binary_path_with(&mock_post_read_fail, expected, |_| Ok(()))
+            .unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("Failed re-reading AntlaneService configuration before restart"));
+
+        // 5. Fails when post-write SCM still points to old path or ambiguous unquoted path.
+        let mock_stale_after_write = MockServiceConfigHandle {
+            query_results: RefCell::new(VecDeque::from([
+                Ok(MockServiceConfigHandle::make_cfg(
+                    r#""C:\Old\antlane-service.exe" service"#,
+                )),
+                Ok(MockServiceConfigHandle::make_cfg(
+                    r#""C:\Old\antlane-service.exe" service"#,
+                )),
+            ])),
+            change_result: RefCell::new(Some(Ok(()))),
+            changed_infos: RefCell::new(Vec::new()),
+            change_calls: Cell::new(0),
+        };
+        let err = ensure_service_binary_path_with(&mock_stale_after_write, expected, |_| Ok(()))
+            .unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("does not point to validated executable"));
+
+        let mock_ambiguous_after_write = MockServiceConfigHandle {
+            query_results: RefCell::new(VecDeque::from([
+                Ok(MockServiceConfigHandle::make_cfg(
+                    r#""C:\Old\antlane-service.exe" service"#,
+                )),
+                Ok(MockServiceConfigHandle::make_cfg(
+                    r"C:\Program Files\Antlane\antlane-service.exe service",
+                )),
+            ])),
+            change_result: RefCell::new(Some(Ok(()))),
+            changed_infos: RefCell::new(Vec::new()),
+            change_calls: Cell::new(0),
+        };
+        let err = ensure_service_binary_path_with(&mock_ambiguous_after_write, expected, |_| Ok(()))
+            .unwrap_err();
+        assert!(err.to_string().contains("invalid or ambiguous"));
+
+        // 6. Rewrites an ambiguous unquoted ImagePath and succeeds once post-write re-read confirms.
+        let mock_rewrites_ambiguous = MockServiceConfigHandle {
+            query_results: RefCell::new(VecDeque::from([
+                Ok(MockServiceConfigHandle::make_cfg(
+                    r"C:\Program Files\Antlane\antlane-service.exe service",
+                )),
+                Ok(MockServiceConfigHandle::make_cfg(
+                    r#""C:\Program Files\Antlane\antlane-service.exe" service"#,
+                )),
+            ])),
+            change_result: RefCell::new(Some(Ok(()))),
+            changed_infos: RefCell::new(Vec::new()),
+            change_calls: Cell::new(0),
+        };
+        ensure_service_binary_path_with(&mock_rewrites_ambiguous, expected, |_| Ok(())).unwrap();
+        assert_eq!(mock_rewrites_ambiguous.change_calls.get(), 1);
+        let written = &mock_rewrites_ambiguous.changed_infos.borrow()[0];
+        assert_eq!(written.executable_path, expected);
+        assert_eq!(written.launch_arguments, vec![OsString::from("service")]);
+
+        // 7. Skips change_config when already matching, but still re-reads SCM to verify.
+        let mock_already_good = MockServiceConfigHandle {
+            query_results: RefCell::new(VecDeque::from([
+                Ok(MockServiceConfigHandle::make_cfg(
+                    r#""C:\Program Files\Antlane\antlane-service.exe" service"#,
+                )),
+                Ok(MockServiceConfigHandle::make_cfg(
+                    r#""C:\Program Files\Antlane\antlane-service.exe" service"#,
+                )),
+            ])),
+            change_result: RefCell::new(None),
+            changed_infos: RefCell::new(Vec::new()),
+            change_calls: Cell::new(0),
+        };
+        ensure_service_binary_path_with(&mock_already_good, expected, |_| Ok(())).unwrap();
+        assert_eq!(mock_already_good.change_calls.get(), 0);
     }
 
     #[test]

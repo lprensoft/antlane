@@ -19,9 +19,10 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
 use windows_sys::Win32::Security::{
-    CheckTokenMembership, CreateWellKnownSid, EqualSid, GetTokenInformation, TokenElevation,
-    TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid, PSECURITY_DESCRIPTOR,
-    SECURITY_ATTRIBUTES, TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER,
+    CheckTokenMembership, CreateWellKnownSid, EqualSid, GetTokenInformation, IsTokenRestricted,
+    TokenElevation, TokenGroups, TokenRestrictedSids, TokenUser, WinBuiltinAdministratorsSid,
+    WinLocalSystemSid, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, SID_AND_ATTRIBUTES,
+    TOKEN_ELEVATION, TOKEN_GROUPS, TOKEN_INFORMATION_CLASS, TOKEN_QUERY, TOKEN_USER,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
@@ -50,6 +51,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNORMAL};
 const SERVICE_NAME: &str = "AntlaneService";
 const SERVICE_EXE_NAME: &str = "antlane-service.exe";
 const SE_ERR_ACCESSDENIED: isize = 5;
+const SE_GROUP_ENABLED: u32 = 0x0000_0004;
+const SE_GROUP_USE_FOR_DENY_ONLY: u32 = 0x0000_0010;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ElevatedServiceAction {
@@ -321,6 +324,70 @@ pub(crate) fn run_elevated_service_start_and_wait(
     )
 }
 
+fn map_elevated_exit_code(exit_code: u32, locale: AppLocale) -> Option<(&'static str, String)> {
+    match exit_code {
+        20 => Some((
+            "unsafe_install_dir",
+            match locale {
+                AppLocale::ZhCn => {
+                    "拒绝注册系统服务：当前所在目录或其上级目录允许普通用户写入，存在本地提权风险。请使用安装包将 Antlane 安装到 C:\\Program Files\\Antlane 等受保护目录后再启用系统服务；当前目录仅支持以临时后台模式运行。".to_string()
+                }
+                AppLocale::ZhTw => {
+                    "拒絕註冊系統服務：目前所在資料夾或其上層目錄允許一般使用者寫入，存在本機提權風險。請使用安裝程式將 Antlane 安裝至 C:\\Program Files\\Antlane 等受保護目錄後再啟用系統服務；目前資料夾僅支援以暫時背景模式執行。".to_string()
+                }
+                AppLocale::En => {
+                    "Refused registering Windows Service: the current directory or one of its parent directories is writable by standard users (LocalSystem privilege-escalation risk). Please install Antlane into a protected directory such as C:\\Program Files\\Antlane, or run in temporary daemon mode.".to_string()
+                }
+            },
+        )),
+        21 => Some((
+            "unsafe_dir_disable_failed",
+            match locale {
+                AppLocale::ZhCn => {
+                    "拒绝注册系统服务（所在目录存在本地提权风险），且自动禁用指向不安全目录的旧版 AntlaneService 失败。请立即以管理员身份运行命令行执行 'sc stop AntlaneService' 与 'sc delete AntlaneService' 清理旧服务。".to_string()
+                }
+                AppLocale::ZhTw => {
+                    "拒絕註冊系統服務（所在資料夾存在本機提權風險），且自動停用指向不安全目錄的舊版 AntlaneService 失敗。請立即以系統管理員身分執行 'sc stop AntlaneService' 與 'sc delete AntlaneService' 清理舊服務。".to_string()
+                }
+                AppLocale::En => {
+                    "Refused registering Windows Service (unsafe directory permissions) AND disabling the existing unsafe AntlaneService failed. Please run 'sc stop AntlaneService' and 'sc delete AntlaneService' as Administrator.".to_string()
+                }
+            },
+        )),
+        // Mirrors service_security::EXIT_CODE_UNSAFE_SERVICE_START in the antlane-service crate.
+        22 => Some((
+            "unsafe_service_start",
+            match locale {
+                AppLocale::ZhCn => {
+                    "已注册的 Antlane 服务指向普通用户可写、不可信或路径存在歧义的目录，已阻止以 LocalSystem 权限启动并自动禁用其开机自启。请使用安装包将 Antlane 安装到受管理员保护的目录（如 C:\\Program Files\\Antlane）后重新安装服务。".to_string()
+                }
+                AppLocale::ZhTw => {
+                    "已註冊的 Antlane 服務指向一般使用者可寫入、不受信任或路徑存在歧義的資料夾，已阻止以 LocalSystem 權限啟動並自動停用其開機自啟。請使用安裝程式將 Antlane 安裝至受系統管理員保護的資料夾（例如 C:\\Program Files\\Antlane）後重新安裝服務。".to_string()
+                }
+                AppLocale::En => {
+                    "The registered Antlane service points to a standard-user-writable, untrusted, or ambiguous path, so starting it with LocalSystem privileges was blocked and its auto-start has been disabled. Please install Antlane into a protected directory such as C:\\Program Files\\Antlane and reinstall the service.".to_string()
+                }
+            },
+        )),
+        // Mirrors service_security::EXIT_CODE_UNSAFE_SERVICE_START_DISABLE_FAILED in the antlane-service crate.
+        23 => Some((
+            "unsafe_service_start_disable_failed",
+            match locale {
+                AppLocale::ZhCn => {
+                    "已阻止启动指向不安全或存在歧义路径的 Antlane 服务，且自动禁用其开机自启失败。请立即以管理员身份运行命令行执行 'sc stop AntlaneService' 与 'sc delete AntlaneService' 清理旧服务，并使用安装包将 Antlane 安装到受管理员保护的目录（如 C:\\Program Files\\Antlane）后重新安装服务。".to_string()
+                }
+                AppLocale::ZhTw => {
+                    "已阻止啟動指向不安全或存在歧義路徑的 Antlane 服務，且自動停用其開機自啟失敗。請立即以系統管理員身分執行 'sc stop AntlaneService' 與 'sc delete AntlaneService' 清理舊服務，並使用安裝程式將 Antlane 安裝至受系統管理員保護的資料夾（例如 C:\\Program Files\\Antlane）後重新安裝服務。".to_string()
+                }
+                AppLocale::En => {
+                    "Blocked starting an Antlane service with an unsafe or ambiguous path, AND disabling its auto-start failed. Please run 'sc stop AntlaneService' and 'sc delete AntlaneService' as Administrator immediately, then install Antlane into a protected directory such as C:\\Program Files\\Antlane and reinstall the service.".to_string()
+                }
+            },
+        )),
+        _ => None,
+    }
+}
+
 fn run_elevated_service_args_and_wait_coded(
     args: &str,
     locale: AppLocale,
@@ -417,54 +484,8 @@ fn run_elevated_service_args_and_wait_coded(
             },
         ));
     }
-    if exit_code == 20 {
-        return Err((
-            "unsafe_install_dir",
-            match locale {
-                AppLocale::ZhCn => {
-                    "拒绝注册系统服务：当前所在目录或其上级目录允许普通用户写入，存在本地提权风险。请使用安装包将 Antlane 安装到 C:\\Program Files\\Antlane 等受保护目录后再启用系统服务；当前目录仅支持以临时后台模式运行。".to_string()
-                }
-                AppLocale::ZhTw => {
-                    "拒絕註冊系統服務：目前所在資料夾或其上層目錄允許一般使用者寫入，存在本機提權風險。請使用安裝程式將 Antlane 安裝至 C:\\Program Files\\Antlane 等受保護目錄後再啟用系統服務；目前資料夾僅支援以暫時背景模式執行。".to_string()
-                }
-                AppLocale::En => {
-                    "Refused registering Windows Service: the current directory or one of its parent directories is writable by standard users (LocalSystem privilege-escalation risk). Please install Antlane into a protected directory such as C:\\Program Files\\Antlane, or run in temporary daemon mode.".to_string()
-                }
-            },
-        ));
-    }
-    if exit_code == 21 {
-        return Err((
-            "unsafe_dir_disable_failed",
-            match locale {
-                AppLocale::ZhCn => {
-                    "拒绝注册系统服务（所在目录存在本地提权风险），且自动禁用指向不安全目录的旧版 AntlaneService 失败。请立即以管理员身份运行命令行执行 'sc stop AntlaneService' 与 'sc delete AntlaneService' 清理旧服务。".to_string()
-                }
-                AppLocale::ZhTw => {
-                    "拒絕註冊系統服務（所在資料夾存在本機提權風險），且自動停用指向不安全目錄的舊版 AntlaneService 失敗。請立即以系統管理員身分執行 'sc stop AntlaneService' 與 'sc delete AntlaneService' 清理舊服務。".to_string()
-                }
-                AppLocale::En => {
-                    "Refused registering Windows Service (unsafe directory permissions) AND disabling the existing unsafe AntlaneService failed. Please run 'sc stop AntlaneService' and 'sc delete AntlaneService' as Administrator.".to_string()
-                }
-            },
-        ));
-    }
-    // Mirrors service_security::EXIT_CODE_UNSAFE_SERVICE_START in the antlane-service crate.
-    if exit_code == 22 {
-        return Err((
-            "unsafe_service_start",
-            match locale {
-                AppLocale::ZhCn => {
-                    "已注册的 Antlane 服务指向普通用户可写或不可信目录，已阻止以 LocalSystem 权限启动。请使用安装包将 Antlane 安装到受管理员保护的目录（如 C:\\Program Files\\Antlane）后重新安装服务。".to_string()
-                }
-                AppLocale::ZhTw => {
-                    "已註冊的 Antlane 服務指向一般使用者可寫入或不受信任的資料夾，已阻止以 LocalSystem 權限啟動。請使用安裝程式將 Antlane 安裝至受系統管理員保護的資料夾（例如 C:\\Program Files\\Antlane）後重新安裝服務。".to_string()
-                }
-                AppLocale::En => {
-                    "The registered Antlane service points to a standard-user-writable or untrusted directory, so it was not started with LocalSystem privileges. Please install Antlane into a protected directory such as C:\\Program Files\\Antlane and reinstall the service.".to_string()
-                }
-            },
-        ));
+    if let Some(mapped) = map_elevated_exit_code(exit_code, locale) {
+        return Err(mapped);
     }
     if exit_code != 0 {
         return Err((
@@ -601,24 +622,37 @@ fn query_registered_service_exe() -> Option<PathBuf> {
 }
 
 /// Extracts the executable path from an SCM `ImagePath` value such as
-/// `"C:\Program Files\Antlane\antlane-service.exe" service`.
+/// `"C:\Program Files\Antlane\antlane-service.exe" service`, rejecting
+/// ambiguous unquoted paths with spaces or malformed quoting.
 fn parse_service_image_path(command_line: &str) -> Option<PathBuf> {
-    let trimmed = command_line.trim();
-    if trimmed.is_empty() {
+    let trimmed_end = command_line.trim_end();
+    if trimmed_end.is_empty() || trimmed_end.starts_with(char::is_whitespace) {
         return None;
     }
-    if let Some(rest) = trimmed.strip_prefix('"') {
-        return rest.find('"').map(|end| PathBuf::from(&rest[..end]));
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    if let Some(idx) = lower.find(".exe") {
-        let end = idx + 4;
-        let tail = &trimmed[end..];
-        if tail.is_empty() || tail.starts_with(char::is_whitespace) {
-            return Some(PathBuf::from(&trimmed[..end]));
+    if let Some(rest) = trimmed_end.strip_prefix('"') {
+        let end_quote = rest.find('"')?;
+        let exe_str = &rest[..end_quote];
+        if exe_str.trim().is_empty()
+            || exe_str.ends_with('\\')
+            || !exe_str.to_ascii_lowercase().ends_with(".exe")
+        {
+            return None;
         }
+        let tail = &rest[end_quote + 1..];
+        if !tail.is_empty() && !tail.starts_with(char::is_whitespace) {
+            return None;
+        }
+        return Some(PathBuf::from(exe_str));
     }
-    trimmed.split_whitespace().next().map(PathBuf::from)
+
+    let first_token = match trimmed_end.find(char::is_whitespace) {
+        Some(idx) => &trimmed_end[..idx],
+        None => trimmed_end,
+    };
+    if first_token.contains('"') || !first_token.to_ascii_lowercase().ends_with(".exe") {
+        return None;
+    }
+    Some(PathBuf::from(first_token))
 }
 
 fn normalize_windows_path_key(path: &Path) -> String {
@@ -656,10 +690,33 @@ fn expected_service_server_paths() -> Vec<PathBuf> {
     paths
 }
 
-unsafe fn token_user_is_local_system(token: HANDLE) -> bool {
+fn group_attributes_enable_sid(attrs: u32) -> bool {
+    (attrs & SE_GROUP_ENABLED) != 0 && (attrs & SE_GROUP_USE_FOR_DENY_ONLY) == 0
+}
+
+fn restricted_sid_attributes_allow(attrs: u32) -> bool {
+    (attrs & SE_GROUP_USE_FOR_DENY_ONLY) == 0
+}
+
+unsafe fn create_well_known_sid_bytes(sid_type: i32) -> Option<[u8; 68]> {
+    let mut sid_buf = [0u8; 68];
+    let mut sid_len = sid_buf.len() as u32;
+    if CreateWellKnownSid(
+        sid_type,
+        std::ptr::null_mut(),
+        sid_buf.as_mut_ptr() as *mut c_void,
+        &mut sid_len,
+    ) == 0
+    {
+        return None;
+    }
+    Some(sid_buf)
+}
+
+unsafe fn token_user_matches_sid(token: HANDLE, target_sid: *mut c_void) -> bool {
     let mut needed: u32 = 0;
     GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
-    if needed == 0 || needed > 4096 {
+    if needed < std::mem::size_of::<TOKEN_USER>() as u32 || needed > 4096 {
         return false;
     }
     let words = (needed as usize).div_ceil(std::mem::size_of::<u64>());
@@ -671,28 +728,90 @@ unsafe fn token_user_is_local_system(token: HANDLE) -> bool {
         (words * std::mem::size_of::<u64>()) as u32,
         &mut needed,
     ) == 0
+        || needed < std::mem::size_of::<TOKEN_USER>() as u32
     {
         return false;
     }
     let user = &*(buf.as_ptr() as *const TOKEN_USER);
-    if user.User.Sid.is_null() {
+    !user.User.Sid.is_null()
+        && (user.User.Attributes & SE_GROUP_USE_FOR_DENY_ONLY) == 0
+        && EqualSid(user.User.Sid, target_sid) != 0
+}
+
+unsafe fn token_group_list_matches_sid(
+    token: HANDLE,
+    info_class: TOKEN_INFORMATION_CLASS,
+    target_sid: *mut c_void,
+    require_enabled_flag: bool,
+) -> bool {
+    let mut needed: u32 = 0;
+    GetTokenInformation(token, info_class, std::ptr::null_mut(), 0, &mut needed);
+    const MAX_TOKEN_GROUPS_BYTES: u32 = 256 * 1024;
+    if needed < std::mem::size_of::<u32>() as u32 || needed > MAX_TOKEN_GROUPS_BYTES {
         return false;
     }
-    let mut system_sid = [0u8; 68];
-    let mut system_sid_len = system_sid.len() as u32;
-    if CreateWellKnownSid(
-        WinLocalSystemSid,
-        std::ptr::null_mut(),
-        system_sid.as_mut_ptr() as *mut c_void,
-        &mut system_sid_len,
+    let words = (needed as usize).div_ceil(std::mem::size_of::<u64>());
+    let mut buf = vec![0u64; words];
+    if GetTokenInformation(
+        token,
+        info_class,
+        buf.as_mut_ptr() as *mut c_void,
+        (words * std::mem::size_of::<u64>()) as u32,
+        &mut needed,
     ) == 0
+        || needed < std::mem::size_of::<u32>() as u32
     {
         return false;
     }
-    EqualSid(user.User.Sid, system_sid.as_mut_ptr() as *mut c_void) != 0
+    let groups = &*(buf.as_ptr() as *const TOKEN_GROUPS);
+    let count = groups.GroupCount as usize;
+    if count == 0 {
+        return false;
+    }
+    let header_offset =
+        std::ptr::addr_of!(groups.Groups) as usize - (groups as *const TOKEN_GROUPS as usize);
+    let Some(required_bytes) = count
+        .checked_mul(std::mem::size_of::<SID_AND_ATTRIBUTES>())
+        .and_then(|n| n.checked_add(header_offset))
+    else {
+        return false;
+    };
+    if required_bytes > needed as usize {
+        return false;
+    }
+    let entries = std::slice::from_raw_parts(groups.Groups.as_ptr(), count);
+    entries.iter().any(|entry| {
+        if entry.Sid.is_null() {
+            return false;
+        }
+        let attrs_ok = if require_enabled_flag {
+            group_attributes_enable_sid(entry.Attributes)
+        } else {
+            restricted_sid_attributes_allow(entry.Attributes)
+        };
+        attrs_ok && EqualSid(entry.Sid, target_sid) != 0
+    })
 }
 
-unsafe fn process_token_is_system_or_elevated(process: HANDLE) -> bool {
+unsafe fn token_has_enabled_well_known_sid(token: HANDLE, sid_type: i32) -> bool {
+    let Some(mut target_sid) = create_well_known_sid_bytes(sid_type) else {
+        return false;
+    };
+    let target_ptr = target_sid.as_mut_ptr() as *mut c_void;
+    let in_token = token_user_matches_sid(token, target_ptr)
+        || token_group_list_matches_sid(token, TokenGroups, target_ptr, true);
+    if !in_token {
+        return false;
+    }
+    if IsTokenRestricted(token) != 0
+        && !token_group_list_matches_sid(token, TokenRestrictedSids, target_ptr, false)
+    {
+        return false;
+    }
+    true
+}
+
+unsafe fn process_token_is_system_or_elevated_admin(process: HANDLE) -> bool {
     let mut token: HANDLE = std::ptr::null_mut();
     if OpenProcessToken(process, TOKEN_QUERY, &mut token) == 0
         || token.is_null()
@@ -700,7 +819,8 @@ unsafe fn process_token_is_system_or_elevated(process: HANDLE) -> bool {
     {
         return false;
     }
-    let is_system = token_user_is_local_system(token);
+    let is_system = token_has_enabled_well_known_sid(token, WinLocalSystemSid);
+    let is_admin = token_has_enabled_well_known_sid(token, WinBuiltinAdministratorsSid);
     let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
     let mut ret_len: u32 = 0;
     let ok_elev = GetTokenInformation(
@@ -711,7 +831,7 @@ unsafe fn process_token_is_system_or_elevated(process: HANDLE) -> bool {
         &mut ret_len,
     );
     CloseHandle(token);
-    is_system || (ok_elev != 0 && elevation.TokenIsElevated != 0)
+    is_system || (is_admin && ok_elev != 0 && elevation.TokenIsElevated != 0)
 }
 
 /// Verifies that the process serving the control pipe is an elevated Antlane service binary.
@@ -732,7 +852,7 @@ pub(crate) fn verify_service_server_process(server_pid: u32) -> Result<PathBuf, 
         let mut image_len = image_buf.len() as u32;
         let image_ok =
             QueryFullProcessImageNameW(process, 0, image_buf.as_mut_ptr(), &mut image_len);
-        let token_trusted = process_token_is_system_or_elevated(process);
+        let token_trusted = process_token_is_system_or_elevated_admin(process);
         CloseHandle(process);
 
         if image_ok == 0 || image_len == 0 {
@@ -939,6 +1059,7 @@ pub async fn ensure_service_running(app: AppHandle) -> Result<(), String> {
         if matches!(
             err_code,
             "unsafe_service_start"
+                | "unsafe_service_start_disable_failed"
                 | "unsafe_install_dir"
                 | "unsafe_dir_disable_failed"
                 | "uac_cancelled"
@@ -1590,6 +1711,10 @@ mod tests {
             Some(PathBuf::from(r"C:\Program Files\Antlane\antlane-service.exe"))
         );
         assert_eq!(
+            parse_service_image_path(r#""C:\Program Files\Antlane\antlane-service.exe""#),
+            Some(PathBuf::from(r"C:\Program Files\Antlane\antlane-service.exe"))
+        );
+        assert_eq!(
             parse_service_image_path(r"C:\Antlane\antlane-service.exe service"),
             Some(PathBuf::from(r"C:\Antlane\antlane-service.exe"))
         );
@@ -1597,7 +1722,81 @@ mod tests {
             parse_service_image_path(r"C:\Antlane\antlane-service.exe"),
             Some(PathBuf::from(r"C:\Antlane\antlane-service.exe"))
         );
-        assert_eq!(parse_service_image_path("   "), None);
+
+        for invalid in [
+            "   ",
+            r"C:\Program Files\Antlane\antlane-service.exe service",
+            r"C:\Program Files\Antlane\antlane-service.exe",
+            r#""C:\Program Files\Antlane\antlane-service.exe service"#,
+            r#""C:\Program Files\Antlane\antlane-service.exe"service"#,
+            r#" "C:\Program Files\Antlane\antlane-service.exe" service"#,
+            r#""" service"#,
+            r"C:\Antlane\antlane-service service",
+            r#"C:\Antlane\"antlane-service.exe""#,
+        ] {
+            assert_eq!(
+                parse_service_image_path(invalid),
+                None,
+                "expected None for ambiguous/invalid ImagePath '{invalid}'"
+            );
+        }
+    }
+
+    #[test]
+    fn group_attributes_enable_sid_requires_enabled_and_not_deny_only() {
+        assert!(group_attributes_enable_sid(SE_GROUP_ENABLED));
+        assert!(!group_attributes_enable_sid(0));
+        assert!(!group_attributes_enable_sid(SE_GROUP_USE_FOR_DENY_ONLY));
+        assert!(!group_attributes_enable_sid(
+            SE_GROUP_ENABLED | SE_GROUP_USE_FOR_DENY_ONLY
+        ));
+    }
+
+    #[test]
+    fn process_token_admin_and_elevation_check_matches_current_process_effective_token() {
+        unsafe {
+            let mut token: HANDLE = std::ptr::null_mut();
+            let ok = OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token);
+            assert_ne!(ok, 0);
+            for sid in [
+                WinBuiltinAdministratorsSid,
+                WinLocalSystemSid,
+                windows_sys::Win32::Security::WinWorldSid,
+            ] {
+                assert_eq!(
+                    token_has_enabled_well_known_sid(token, sid),
+                    check_well_known_sid_membership(std::ptr::null_mut(), sid),
+                    "SID membership mismatch for well-known SID {sid}"
+                );
+            }
+            CloseHandle(token);
+
+            assert_eq!(
+                process_token_is_system_or_elevated_admin(GetCurrentProcess()),
+                is_current_process_elevated()
+            );
+        }
+    }
+
+    #[test]
+    fn map_elevated_exit_code_covers_unsafe_start_and_disable_failure() {
+        assert_eq!(
+            map_elevated_exit_code(20, AppLocale::En).map(|(c, _)| c),
+            Some("unsafe_install_dir")
+        );
+        assert_eq!(
+            map_elevated_exit_code(21, AppLocale::En).map(|(c, _)| c),
+            Some("unsafe_dir_disable_failed")
+        );
+        assert_eq!(
+            map_elevated_exit_code(22, AppLocale::En).map(|(c, _)| c),
+            Some("unsafe_service_start")
+        );
+        assert_eq!(
+            map_elevated_exit_code(23, AppLocale::En).map(|(c, _)| c),
+            Some("unsafe_service_start_disable_failed")
+        );
+        assert!(map_elevated_exit_code(1, AppLocale::En).is_none());
     }
 
     #[test]

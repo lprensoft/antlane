@@ -13,8 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### 安全
 
-- **启动已注册服务前的路径复核**：桌面端请求启动已安装的 `AntlaneService` 时，服务端会在调用 Windows 服务启动接口前重新读取 SCM 注册的可执行路径并执行固定磁盘、重解析点、所有者与写权限校验；校验失败时拒绝以 `LocalSystem` 权限启动，并提示将 Antlane 重新安装到受管理员保护的目录，避免旧版服务指向普通用户可写目录时被替换程序劫持提权。
-- **管理控制管道对端身份校验**：桌面端在向 `AntlaneControl` 管理管道写入请求前，校验管道服务端必须以 `SYSTEM` 或管理员权限运行，且其映像路径为已安装的 `antlane-service.exe`（或应用同目录的服务程序）；同时以 `SECURITY_IDENTIFICATION` 模拟级别打开管道，防止服务端反向冒充客户端。无法验证对端身份时立即断开并报错，避免本地伪造服务读取代理密码与订阅令牌。
+- **启动、更新重启与开机自启阶段的严格服务路径防护**：在启动已安装的 `AntlaneService` 及应用内更新重启服务前，严格校验 SCM 注册的命令行格式与可执行路径（拒绝含空格未加引号或格式异常的歧义 `ImagePath`，并在重装/迁移时重写规范引号路径）；若发现旧服务指向不安全或存在歧义的路径，除阻止以 `LocalSystem` 权限启动外还会自动禁用其开机自启（并在禁用失败时明确提示手动清理步骤），同时在更新器读取或改写服务配置失败、或重读配置未确认指向已校验文件时中止启动，防止旧版注册在更新后或开机时继续运行。
+- **管理控制管道对端身份校验**：桌面端在向 `AntlaneControl` 管理管道写入请求前，校验管道服务端必须具备 `SYSTEM` 身份或已启用的本地 `Administrators` 组提权管理员令牌（与服务端授权条件保持一致），且其映像路径为已安装的 `antlane-service.exe`（或应用同目录的服务程序）；同时以 `SECURITY_IDENTIFICATION` 模拟级别打开管道，防止服务端反向冒充客户端。无法验证对端身份时立即断开并报错，避免本地伪造服务读取代理密码与订阅令牌。
 
 ---
 
@@ -22,8 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### Security
 
-- **Registered Service Path Re-Validation Before Start**: Before asking Windows to start an installed `AntlaneService`, the service now re-reads the SCM-registered executable path and repeats the fixed-drive, reparse-point, owner, and write-permission checks; on failure it refuses to start the service with `LocalSystem` privileges and prompts the user to reinstall Antlane into an administrator-protected directory, preventing privilege escalation through a replaced binary in a legacy standard-user-writable location.
-- **Control Pipe Server Identity Verification**: Before writing requests to the `AntlaneControl` management pipe, the desktop verifies that the pipe server runs as `SYSTEM` or an elevated administrator and that its image is the installed `antlane-service.exe` (or the service binary shipped next to the app); the pipe is also opened with `SECURITY_IDENTIFICATION` impersonation level so the server cannot impersonate the client. Unverifiable peers are disconnected with an error, preventing a local impersonating process from reading proxy passwords and subscription tokens.
+- **Strict Service Path Enforcement Across Startup, Update Restarts, and Auto-Start**: Before starting an installed `AntlaneService` or restarting it after an in-app update, strictly validates the SCM-registered command line and executable path (rejecting ambiguous unquoted paths containing spaces or malformed quoting, and rewriting properly quoted paths on reinstall/migration); when an unsafe or ambiguous legacy registration is detected, refuses `LocalSystem` startup and automatically disables auto-start (explicitly reporting manual cleanup guidance if disabling fails), while propagating updater SCM read/write failures and re-verifying the persisted SCM `ImagePath` before restart so an un-migrated registration cannot launch after updates or on Windows reboot.
+- **Control Pipe Server Identity Verification**: Before writing requests to the `AntlaneControl` management pipe, the desktop verifies that the pipe server holds a `SYSTEM` token or an elevated token with enabled local `Administrators` group membership (matching server-side authorization) and that its image is the installed `antlane-service.exe` (or the service binary shipped next to the app); the pipe is also opened with `SECURITY_IDENTIFICATION` impersonation level so the server cannot impersonate the client. Unverifiable peers are disconnected with an error, preventing a local impersonating process from reading proxy passwords and subscription tokens.
 
 ## [0.6.0] - 2026-12-06
 
