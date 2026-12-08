@@ -10,20 +10,22 @@ use crate::mihomo_profiles::{
 use crate::mihomo_templates::{
     builtin_templates, delete_template_yaml_by_id, extract_and_validate_routing_template_yaml,
     find_builtin_template, is_builtin_template_id, load_template_registry,
-    merge_profile_with_routing_template, read_template_yaml_by_id, sanitize_template_description,
+    merge_profile_with_routing_template, read_template_yaml_by_id,
+    redact_routing_template_yaml_for_standard_user, sanitize_template_description,
     sanitize_template_name, save_template_registry, template_file_path, template_registry_path,
-    write_template_yaml, RoutingTemplateRegistry, MAX_ROUTING_TEMPLATES,
+    write_template_yaml, yaml_contains_sensitive_rule_providers, yaml_defines_proxy_group_ci,
+    RoutingTemplateRegistry, MAX_ROUTING_TEMPLATES,
 };
 use antlane_common::{
     custom_proxy_mihomo_name, default_dns_default_nameservers, default_dns_fake_ip_filter,
-    default_dns_fallback, default_dns_nameservers, DirectBlockReason, DnsEnhancedMode,
-    DnsProxyScope, GeoAssetInfo, MihomoConfig, MihomoDnsConfig, MihomoLogLevel, MihomoMode,
-    MihomoProfile, MihomoProxiesSnapshot, MihomoProxyGroup, MihomoProxyNode, MihomoRuleItem,
-    MihomoStatus, MihomoTelemetry, ProfileSourceType, ProxyHealthStatus, ProxyProtocol,
-    ProxyServerConfig, RoutingTemplate, RoutingTemplateDetail, RoutingTemplateKind,
-    RuleDirectBlockInfo, SystemUpdaterProxyConfig, UserMihomoConfigPatch, BUILTIN_MIHOMO_PROXY_ID,
-    CUSTOM_PROXY_MIHOMO_PREFIX, KS_AUTO_GROUP_PREFIX, KS_RULES_LISTENER_NAME, KS_SUBRULE_NAME,
-    KS_SUBRULE_PREFIX, SYSTEM_UPDATER_LISTENER_NAME,
+    default_dns_fallback, default_dns_nameservers, parse_custom_proxy_mihomo_name,
+    DirectBlockReason, DnsEnhancedMode, DnsProxyScope, GeoAssetInfo, MihomoConfig, MihomoDnsConfig,
+    MihomoLogLevel, MihomoMode, MihomoProfile, MihomoProxiesSnapshot, MihomoProxyGroup,
+    MihomoProxyNode, MihomoRuleItem, MihomoStatus, MihomoTelemetry, ProfileSourceType,
+    ProxyHealthStatus, ProxyProtocol, ProxyServerConfig, RoutingTemplate, RoutingTemplateDetail,
+    RoutingTemplateKind, RuleDirectBlockInfo, SystemUpdaterProxyConfig, UserMihomoConfigPatch,
+    BUILTIN_MIHOMO_PROXY_ID, CUSTOM_PROXY_MIHOMO_PREFIX, KS_AUTO_GROUP_PREFIX,
+    KS_RULES_LISTENER_NAME, KS_SUBRULE_NAME, KS_SUBRULE_PREFIX, SYSTEM_UPDATER_LISTENER_NAME,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use serde_yaml::{Mapping, Value};
@@ -11980,6 +11982,110 @@ impl MihomoManager {
         .await
     }
 
+    fn current_effective_yaml_for_active_template(
+        &self,
+        raw_profile: Option<&str>,
+    ) -> Result<Option<String>> {
+        let active_tpl = self.read_active_routing_template_yaml()?;
+        match active_tpl {
+            Some((_, tpl_yaml)) => Ok(Some(merge_profile_with_routing_template(
+                raw_profile,
+                &tpl_yaml,
+            )?)),
+            None => Ok(raw_profile.map(str::to_string)),
+        }
+    }
+
+    fn ensure_template_change_allowed_for_system_updater(
+        &self,
+        caller_elevated: bool,
+        raw_profile: Option<&str>,
+        candidate_effective_yaml: Option<&str>,
+    ) -> Result<()> {
+        if caller_elevated {
+            return Ok(());
+        }
+        let sys_upd = self.system_updater.read().unwrap().clone();
+        if !sys_upd.enabled {
+            return Ok(());
+        }
+        let Some(target) = sys_upd
+            .target_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            if raw_profile.is_none() {
+                return Ok(());
+            }
+            bail!(
+                "管理员已启用「系统更新组件代理（按订阅分流规则）」，为防止影响系统更新出站路由，普通用户无法切换或修改生效中的分流规则模板，请以管理员身份操作"
+            );
+        };
+
+        let current_effective_yaml = self.current_effective_yaml_for_active_template(raw_profile)?;
+        let shadowed_by_current = current_effective_yaml
+            .as_deref()
+            .is_some_and(|yaml| yaml_defines_proxy_group_ci(yaml, target));
+        let shadowed_by_candidate = candidate_effective_yaml
+            .is_some_and(|yaml| yaml_defines_proxy_group_ci(yaml, target));
+        if shadowed_by_current || shadowed_by_candidate {
+            bail!(
+                "管理员已将「系统更新组件代理」绑定到 \"{target}\"，当前或目标规则模板包含同名策略组，普通用户无法切换或修改，请以管理员身份操作"
+            );
+        }
+
+        if target.eq_ignore_ascii_case("DIRECT") || parse_custom_proxy_mihomo_name(target).is_some() {
+            return Ok(());
+        }
+
+        let raw_is_static_node = raw_profile.is_some_and(|raw| {
+            let Ok(mut val) = serde_yaml::from_str::<Value>(raw) else {
+                return false;
+            };
+            if val.apply_merge().is_err() {
+                return false;
+            }
+            val.as_mapping()
+                .is_some_and(|root| is_named_static_proxy(root, target))
+        });
+        if raw_is_static_node {
+            return Ok(());
+        }
+
+        bail!(
+            "管理员已将「系统更新组件代理」绑定到分流策略组或非固定节点 ({target})，为防止影响系统更新出站路由，普通用户无法切换或修改生效中的分流规则模板，请以管理员身份操作"
+        )
+    }
+
+    fn rollback_template_mutation_state(
+        &self,
+        target_yaml: Option<(Uuid, Option<String>)>,
+        prev_tpl_reg: &RoutingTemplateRegistry,
+        prev_tpl_err: Option<String>,
+        prev_cfg: &MihomoConfig,
+        prev_consecutive_failures: u32,
+        prev_next_restart_at: Option<Instant>,
+    ) {
+        if let Some((tid, old_yaml)) = target_yaml {
+            match old_yaml {
+                Some(yaml) => {
+                    let _ = write_template_yaml(&self.home_dir, tid, &yaml);
+                }
+                None => {
+                    delete_template_yaml_by_id(&self.home_dir, tid);
+                }
+            }
+        }
+        *self.routing_templates.write().unwrap() = prev_tpl_reg.clone();
+        let _ = save_template_registry(&self.home_dir, prev_tpl_reg);
+        *self.template_registry_error.write().unwrap() = prev_tpl_err;
+        *self.config.write().unwrap() = prev_cfg.clone();
+        let _ = save_mihomo_config_file(&self.config_file_path, prev_cfg);
+        *self.consecutive_failures.lock().unwrap() = prev_consecutive_failures;
+        *self.next_restart_at.lock().unwrap() = prev_next_restart_at;
+    }
+
     pub fn list_routing_templates(&self) -> (Vec<RoutingTemplate>, Option<Uuid>) {
         let reg = self.routing_templates.read().unwrap();
         let mut items: Vec<RoutingTemplate> = builtin_templates()
@@ -11991,12 +12097,25 @@ impl MihomoManager {
     }
 
     pub fn get_routing_template(&self, id: Option<Uuid>) -> Result<RoutingTemplateDetail> {
+        self.get_routing_template_for_caller(id, true)
+    }
+
+    pub fn get_routing_template_for_caller(
+        &self,
+        id: Option<Uuid>,
+        caller_elevated: bool,
+    ) -> Result<RoutingTemplateDetail> {
         match id {
             None => {
                 let raw_yaml = self
                     .read_profile_yaml()?
                     .ok_or_else(|| anyhow!("当前没有已激活的订阅配置，无法查看订阅自带规则"))?;
                 let extracted = extract_and_validate_routing_template_yaml(&raw_yaml)?;
+                let (yaml_content, redacted) = if caller_elevated {
+                    (extracted.yaml_content, false)
+                } else {
+                    redact_routing_template_yaml_for_standard_user(&extracted.yaml_content)?
+                };
                 let sub_name = self
                     .config
                     .read()
@@ -12017,7 +12136,8 @@ impl MihomoManager {
                 };
                 Ok(RoutingTemplateDetail {
                     template: tpl,
-                    yaml_content: extracted.yaml_content,
+                    yaml_content,
+                    redacted,
                 })
             }
             Some(tid) => {
@@ -12025,6 +12145,7 @@ impl MihomoManager {
                     return Ok(RoutingTemplateDetail {
                         template: tpl,
                         yaml_content: yaml.to_string(),
+                        redacted: false,
                     });
                 }
                 let reg = self.routing_templates.read().unwrap();
@@ -12035,11 +12156,17 @@ impl MihomoManager {
                     .cloned()
                     .ok_or_else(|| anyhow!("找不到指定的规则模板"))?;
                 drop(reg);
-                let yaml_content = read_template_yaml_by_id(&self.home_dir, tid)
+                let raw_yaml = read_template_yaml_by_id(&self.home_dir, tid)
                     .ok_or_else(|| anyhow!("找不到该规则模板对应的 YAML 文件"))?;
+                let (yaml_content, redacted) = if caller_elevated {
+                    (raw_yaml, false)
+                } else {
+                    redact_routing_template_yaml_for_standard_user(&raw_yaml)?
+                };
                 Ok(RoutingTemplateDetail {
                     template: tpl,
                     yaml_content,
+                    redacted,
                 })
             }
         }
@@ -12062,6 +12189,7 @@ impl MihomoManager {
         yaml_content: String,
         apply: bool,
         block_ipv6_on_proxy: bool,
+        caller_elevated: bool,
     ) -> Result<(RoutingTemplate, Vec<String>, bool)> {
         if let Some(tid) = id {
             if is_builtin_template_id(tid) {
@@ -12070,6 +12198,14 @@ impl MihomoManager {
             let reg = self.routing_templates.read().unwrap();
             if !reg.templates.iter().any(|t| t.id == tid) {
                 bail!("找不到指定的规则模板");
+            }
+            drop(reg);
+            if !caller_elevated {
+                if let Some(existing_yaml) = read_template_yaml_by_id(&self.home_dir, tid) {
+                    if yaml_contains_sensitive_rule_providers(&existing_yaml).unwrap_or(true) {
+                        bail!("该规则模板包含自定义规则源链接或认证请求头，普通用户无权覆盖修改，请以管理员身份编辑");
+                    }
+                }
             }
         } else {
             let reg = self.routing_templates.read().unwrap();
@@ -12082,9 +12218,12 @@ impl MihomoManager {
         let clean_desc = sanitize_template_description(&description)?;
         let extracted = extract_and_validate_routing_template_yaml(&yaml_content)?;
 
-        let cfg = self.config.read().unwrap().clone();
-        let cur_active_id = self.routing_templates.read().unwrap().active_template_id;
-        let will_be_active = apply || (id.is_some() && id == cur_active_id);
+        let prev_cfg = self.config.read().unwrap().clone();
+        let prev_tpl_reg = self.routing_templates.read().unwrap().clone();
+        let prev_tpl_err = self.template_registry_error.read().unwrap().clone();
+        let prev_consecutive_failures = *self.consecutive_failures.lock().unwrap();
+        let prev_next_restart_at = *self.next_restart_at.lock().unwrap();
+        let will_be_active = apply || (id.is_some() && id == prev_tpl_reg.active_template_id);
 
         let raw_profile_opt = match self.read_profile_yaml() {
             Ok(p) => Some(p),
@@ -12096,8 +12235,16 @@ impl MihomoManager {
         let candidate_merged =
             merge_profile_with_routing_template(raw_slice, &extracted.yaml_content)?;
 
+        if will_be_active {
+            self.ensure_template_change_allowed_for_system_updater(
+                caller_elevated,
+                raw_slice,
+                Some(&candidate_merged),
+            )?;
+        }
+
         let target_id = id.unwrap_or_else(Uuid::new_v4);
-        let mut candidate_cfg = cfg.clone();
+        let mut candidate_cfg = prev_cfg.clone();
         if will_be_active {
             candidate_cfg.active_routing_template_id = Some(target_id);
             candidate_cfg.active_routing_template_name = Some(clean_name.clone());
@@ -12110,6 +12257,7 @@ impl MihomoManager {
         )
         .await?;
 
+        let prev_target_yaml = id.and_then(|tid| read_template_yaml_by_id(&self.home_dir, tid));
         self.prepare_home_dir_and_geoip();
         write_template_yaml(&self.home_dir, target_id, &extracted.yaml_content)?;
 
@@ -12125,31 +12273,61 @@ impl MihomoManager {
             has_sniffer: extracted.stats.has_sniffer,
         };
 
-        {
-            let mut reg = self.routing_templates.write().unwrap();
-            if let Some(existing) = reg.templates.iter_mut().find(|t| t.id == target_id) {
-                *existing = saved_tpl.clone();
-            } else {
-                reg.templates.push(saved_tpl.clone());
-            }
-            if apply {
-                reg.active_template_id = Some(target_id);
-            }
-            save_template_registry(&self.home_dir, &reg)?;
+        let mut next_tpl_reg = prev_tpl_reg.clone();
+        if let Some(existing) = next_tpl_reg.templates.iter_mut().find(|t| t.id == target_id) {
+            *existing = saved_tpl.clone();
+        } else {
+            next_tpl_reg.templates.push(saved_tpl.clone());
         }
+        if apply {
+            next_tpl_reg.active_template_id = Some(target_id);
+        }
+
+        if let Err(e) = save_template_registry(&self.home_dir, &next_tpl_reg) {
+            self.rollback_template_mutation_state(
+                Some((target_id, prev_target_yaml)),
+                &prev_tpl_reg,
+                prev_tpl_err,
+                &prev_cfg,
+                prev_consecutive_failures,
+                prev_next_restart_at,
+            );
+            return Err(e);
+        }
+        *self.routing_templates.write().unwrap() = next_tpl_reg;
         *self.template_registry_error.write().unwrap() = None;
 
         if will_be_active {
-            {
-                let mut guard = self.config.write().unwrap();
-                guard.active_routing_template_id = Some(target_id);
-                guard.active_routing_template_name = Some(clean_name);
-                save_mihomo_config_file(&self.config_file_path, &guard)?;
+            let mut next_cfg = prev_cfg.clone();
+            next_cfg.active_routing_template_id = Some(target_id);
+            next_cfg.active_routing_template_name = Some(clean_name);
+            if let Err(e) = save_mihomo_config_file(&self.config_file_path, &next_cfg) {
+                self.rollback_template_mutation_state(
+                    Some((target_id, prev_target_yaml)),
+                    &prev_tpl_reg,
+                    prev_tpl_err,
+                    &prev_cfg,
+                    prev_consecutive_failures,
+                    prev_next_restart_at,
+                );
+                return Err(e);
             }
+            *self.config.write().unwrap() = next_cfg;
             *self.consecutive_failures.lock().unwrap() = 0;
             *self.next_restart_at.lock().unwrap() = None;
-            if cfg.enabled {
-                self.reload_locked(block_ipv6_on_proxy).await?;
+            if prev_cfg.enabled {
+                if let Err(e) = self.reload_locked(block_ipv6_on_proxy).await {
+                    self.rollback_template_mutation_state(
+                        Some((target_id, prev_target_yaml)),
+                        &prev_tpl_reg,
+                        prev_tpl_err,
+                        &prev_cfg,
+                        prev_consecutive_failures,
+                        prev_next_restart_at,
+                    );
+                    let _ = self.reload_locked(block_ipv6_on_proxy).await;
+                    return Err(e);
+                }
             } else {
                 *self.last_error.write().unwrap() = None;
             }
@@ -12167,6 +12345,29 @@ impl MihomoManager {
         apply: bool,
         block_ipv6_on_proxy: bool,
     ) -> Result<(RoutingTemplate, Vec<String>, bool)> {
+        self.save_routing_template_for_caller(
+            id,
+            name,
+            description,
+            yaml_content,
+            apply,
+            block_ipv6_on_proxy,
+            true,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn save_routing_template_for_caller(
+        &self,
+        id: Option<Uuid>,
+        name: String,
+        description: String,
+        yaml_content: String,
+        apply: bool,
+        block_ipv6_on_proxy: bool,
+        caller_elevated: bool,
+    ) -> Result<(RoutingTemplate, Vec<String>, bool)> {
         let _life = self.lifecycle_lock.lock().await;
         self.save_routing_template_locked(
             id,
@@ -12175,6 +12376,7 @@ impl MihomoManager {
             yaml_content,
             apply,
             block_ipv6_on_proxy,
+            caller_elevated,
         )
         .await
     }
@@ -12185,8 +12387,19 @@ impl MihomoManager {
         name: Option<String>,
         block_ipv6_on_proxy: bool,
     ) -> Result<(RoutingTemplate, Vec<String>)> {
+        self.duplicate_routing_template_for_caller(source_id, name, block_ipv6_on_proxy, true)
+            .await
+    }
+
+    pub async fn duplicate_routing_template_for_caller(
+        &self,
+        source_id: Option<Uuid>,
+        name: Option<String>,
+        block_ipv6_on_proxy: bool,
+        caller_elevated: bool,
+    ) -> Result<(RoutingTemplate, Vec<String>)> {
         let _life = self.lifecycle_lock.lock().await;
-        let (default_name, description, raw_yaml) = match source_id {
+        let (default_name, description, raw_yaml, is_builtin_source) = match source_id {
             None => {
                 let raw_profile = self
                     .read_profile_yaml()?
@@ -12202,6 +12415,7 @@ impl MihomoManager {
                     format!("{sub_name} - 规则副本"),
                     format!("由订阅「{sub_name}」提取的自定义分流规则模板"),
                     raw_profile,
+                    false,
                 )
             }
             Some(sid) => {
@@ -12210,6 +12424,7 @@ impl MihomoManager {
                         format!("{} (副本)", tpl.name),
                         tpl.description,
                         yaml.to_string(),
+                        true,
                     )
                 } else {
                     let src = self
@@ -12223,10 +12438,18 @@ impl MihomoManager {
                         .ok_or_else(|| anyhow!("找不到要复制的规则模板"))?;
                     let yaml = read_template_yaml_by_id(&self.home_dir, sid)
                         .ok_or_else(|| anyhow!("找不到源模板对应的 YAML 文件"))?;
-                    (format!("{} (副本)", src.name), src.description, yaml)
+                    (format!("{} (副本)", src.name), src.description, yaml, false)
                 }
             }
         };
+
+        if !caller_elevated && !is_builtin_source {
+            let extracted_check = extract_and_validate_routing_template_yaml(&raw_yaml)?;
+            if yaml_contains_sensitive_rule_providers(&extracted_check.yaml_content)? {
+                bail!("源配置包含自定义规则源链接或认证请求头，为防止凭据泄漏，普通用户无法直接复制，请以管理员身份复制或基于内置默认模板新建");
+            }
+        }
+
         let final_name = name
             .as_deref()
             .map(str::trim)
@@ -12242,6 +12465,7 @@ impl MihomoManager {
                 raw_yaml,
                 false,
                 block_ipv6_on_proxy,
+                caller_elevated,
             )
             .await?;
         Ok((tpl, stripped))
@@ -12251,6 +12475,16 @@ impl MihomoManager {
         &self,
         id: Option<Uuid>,
         block_ipv6_on_proxy: bool,
+    ) -> Result<bool> {
+        self.apply_routing_template_for_caller(id, block_ipv6_on_proxy, true)
+            .await
+    }
+
+    pub async fn apply_routing_template_for_caller(
+        &self,
+        id: Option<Uuid>,
+        block_ipv6_on_proxy: bool,
+        caller_elevated: bool,
     ) -> Result<bool> {
         let _life = self.lifecycle_lock.lock().await;
         let (next_id, next_name, tpl_yaml_opt) = match id {
@@ -12274,7 +12508,12 @@ impl MihomoManager {
             }
         };
 
-        let cfg = self.config.read().unwrap().clone();
+        let prev_cfg = self.config.read().unwrap().clone();
+        let prev_tpl_reg = self.routing_templates.read().unwrap().clone();
+        let prev_tpl_err = self.template_registry_error.read().unwrap().clone();
+        let prev_consecutive_failures = *self.consecutive_failures.lock().unwrap();
+        let prev_next_restart_at = *self.next_restart_at.lock().unwrap();
+
         let raw_profile = self.read_profile_yaml()?;
         let has_profile = raw_profile.is_some();
         let effective_yaml = match tpl_yaml_opt {
@@ -12282,10 +12521,16 @@ impl MihomoManager {
                 raw_profile.as_deref(),
                 tpl_yaml,
             )?),
-            None => raw_profile,
+            None => raw_profile.clone(),
         };
 
-        let mut candidate_cfg = cfg.clone();
+        self.ensure_template_change_allowed_for_system_updater(
+            caller_elevated,
+            raw_profile.as_deref(),
+            effective_yaml.as_deref(),
+        )?;
+
+        let mut candidate_cfg = prev_cfg.clone();
         candidate_cfg.active_routing_template_id = next_id;
         candidate_cfg.active_routing_template_name = next_name.clone();
         self.validate_candidate_runtime_yaml_opt_with_flag(
@@ -12296,26 +12541,44 @@ impl MihomoManager {
         )
         .await?;
 
-        let prev_active = {
-            let mut reg = self.routing_templates.write().unwrap();
-            let prev = reg.active_template_id;
-            reg.active_template_id = next_id;
-            save_template_registry(&self.home_dir, &reg)?;
-            prev
-        };
+        let prev_active = prev_tpl_reg.active_template_id;
+        let mut next_tpl_reg = prev_tpl_reg.clone();
+        next_tpl_reg.active_template_id = next_id;
+        save_template_registry(&self.home_dir, &next_tpl_reg)?;
+        *self.routing_templates.write().unwrap() = next_tpl_reg;
         *self.template_registry_error.write().unwrap() = None;
 
-        {
-            let mut guard = self.config.write().unwrap();
-            guard.active_routing_template_id = next_id;
-            guard.active_routing_template_name = next_name;
-            save_mihomo_config_file(&self.config_file_path, &guard)?;
+        let mut next_cfg = prev_cfg.clone();
+        next_cfg.active_routing_template_id = next_id;
+        next_cfg.active_routing_template_name = next_name;
+        if let Err(e) = save_mihomo_config_file(&self.config_file_path, &next_cfg) {
+            self.rollback_template_mutation_state(
+                None,
+                &prev_tpl_reg,
+                prev_tpl_err,
+                &prev_cfg,
+                prev_consecutive_failures,
+                prev_next_restart_at,
+            );
+            return Err(e);
         }
+        *self.config.write().unwrap() = next_cfg;
         *self.consecutive_failures.lock().unwrap() = 0;
         *self.next_restart_at.lock().unwrap() = None;
 
-        if cfg.enabled {
-            self.reload_locked(block_ipv6_on_proxy).await?;
+        if prev_cfg.enabled {
+            if let Err(e) = self.reload_locked(block_ipv6_on_proxy).await {
+                self.rollback_template_mutation_state(
+                    None,
+                    &prev_tpl_reg,
+                    prev_tpl_err,
+                    &prev_cfg,
+                    prev_consecutive_failures,
+                    prev_next_restart_at,
+                );
+                let _ = self.reload_locked(block_ipv6_on_proxy).await;
+                return Err(e);
+            }
         } else {
             *self.last_error.write().unwrap() = None;
         }
@@ -12327,40 +12590,105 @@ impl MihomoManager {
         id: Uuid,
         block_ipv6_on_proxy: bool,
     ) -> Result<bool> {
+        self.delete_routing_template_for_caller(id, block_ipv6_on_proxy, true)
+            .await
+    }
+
+    pub async fn delete_routing_template_for_caller(
+        &self,
+        id: Uuid,
+        block_ipv6_on_proxy: bool,
+        caller_elevated: bool,
+    ) -> Result<bool> {
         let _life = self.lifecycle_lock.lock().await;
         if is_builtin_template_id(id) {
             bail!("内置默认模板不支持删除");
         }
-        let was_active = {
-            let mut reg = self.routing_templates.write().unwrap();
-            let prev_len = reg.templates.len();
-            reg.templates.retain(|t| t.id != id);
-            if reg.templates.len() == prev_len {
-                bail!("找不到指定的规则模板");
-            }
-            let was_active = reg.active_template_id == Some(id);
-            if was_active {
-                reg.active_template_id = None;
-            }
-            save_template_registry(&self.home_dir, &reg)?;
-            was_active
-        };
+        let prev_cfg = self.config.read().unwrap().clone();
+        let prev_tpl_reg = self.routing_templates.read().unwrap().clone();
+        let prev_tpl_err = self.template_registry_error.read().unwrap().clone();
+        let prev_consecutive_failures = *self.consecutive_failures.lock().unwrap();
+        let prev_next_restart_at = *self.next_restart_at.lock().unwrap();
 
-        delete_template_yaml_by_id(&self.home_dir, id);
+        if !prev_tpl_reg.templates.iter().any(|t| t.id == id) {
+            bail!("找不到指定的规则模板");
+        }
+        if !caller_elevated {
+            if let Some(existing_yaml) = read_template_yaml_by_id(&self.home_dir, id) {
+                if yaml_contains_sensitive_rule_providers(&existing_yaml).unwrap_or(true) {
+                    bail!("该规则模板包含自定义规则源链接或认证请求头，普通用户无权删除，请以管理员身份操作");
+                }
+            }
+        }
+
+        let was_active = prev_tpl_reg.active_template_id == Some(id);
+        if was_active {
+            let raw_profile = self.read_profile_yaml()?;
+            let has_profile = raw_profile.is_some();
+            self.ensure_template_change_allowed_for_system_updater(
+                caller_elevated,
+                raw_profile.as_deref(),
+                raw_profile.as_deref(),
+            )?;
+
+            let mut candidate_cfg = prev_cfg.clone();
+            candidate_cfg.active_routing_template_id = None;
+            candidate_cfg.active_routing_template_name = None;
+            self.validate_candidate_runtime_yaml_opt_with_flag(
+                &candidate_cfg,
+                raw_profile.as_deref(),
+                has_profile,
+                block_ipv6_on_proxy,
+            )
+            .await?;
+        }
+
+        let mut next_tpl_reg = prev_tpl_reg.clone();
+        next_tpl_reg.templates.retain(|t| t.id != id);
+        if was_active {
+            next_tpl_reg.active_template_id = None;
+        }
+        save_template_registry(&self.home_dir, &next_tpl_reg)?;
+        *self.routing_templates.write().unwrap() = next_tpl_reg;
 
         if was_active {
             *self.template_registry_error.write().unwrap() = None;
-            let cfg_enabled = {
-                let mut guard = self.config.write().unwrap();
-                guard.active_routing_template_id = None;
-                guard.active_routing_template_name = None;
-                save_mihomo_config_file(&self.config_file_path, &guard)?;
-                guard.enabled
-            };
-            if cfg_enabled {
-                self.reload_locked(block_ipv6_on_proxy).await?;
+            let mut next_cfg = prev_cfg.clone();
+            next_cfg.active_routing_template_id = None;
+            next_cfg.active_routing_template_name = None;
+            if let Err(e) = save_mihomo_config_file(&self.config_file_path, &next_cfg) {
+                self.rollback_template_mutation_state(
+                    None,
+                    &prev_tpl_reg,
+                    prev_tpl_err,
+                    &prev_cfg,
+                    prev_consecutive_failures,
+                    prev_next_restart_at,
+                );
+                return Err(e);
+            }
+            *self.config.write().unwrap() = next_cfg;
+            *self.consecutive_failures.lock().unwrap() = 0;
+            *self.next_restart_at.lock().unwrap() = None;
+            if prev_cfg.enabled {
+                if let Err(e) = self.reload_locked(block_ipv6_on_proxy).await {
+                    self.rollback_template_mutation_state(
+                        None,
+                        &prev_tpl_reg,
+                        prev_tpl_err,
+                        &prev_cfg,
+                        prev_consecutive_failures,
+                        prev_next_restart_at,
+                    );
+                    let _ = self.reload_locked(block_ipv6_on_proxy).await;
+                    return Err(e);
+                }
+            } else {
+                *self.last_error.write().unwrap() = None;
             }
         }
+
+        delete_template_yaml_by_id(&self.home_dir, id);
         Ok(was_active)
     }
 }
@@ -29537,6 +29865,439 @@ rules:
                 }
             }
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn standard_user_cannot_alter_active_template_when_system_updater_uses_profile_rules_or_group() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-tpl-sys-updater-guard-{}",
+            Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+
+        let sub_yaml = r#"
+proxies:
+  - name: "US-01"
+    type: ss
+    server: 198.51.100.1
+    port: 8388
+proxy-groups:
+  - name: "PROXY"
+    type: select
+    proxies: ["US-01", "DIRECT"]
+rules:
+  - MATCH,PROXY
+"#;
+        mgr.import_local_yaml("sub".into(), sub_yaml.into(), true)
+            .await
+            .unwrap();
+
+        let custom_proxy_id = Uuid::new_v4();
+        let custom_proxy_name = custom_proxy_mihomo_name(custom_proxy_id);
+
+        // Save one inactive custom public template before enabling system updater
+        let (safe_tpl, _, _) = mgr
+            .save_routing_template_for_caller(
+                None,
+                "Safe Public".into(),
+                String::new(),
+                "proxy-groups:\n  - name: \"Alt\"\n    type: select\n    include-all: true\nrules:\n  - MATCH,Alt\n".into(),
+                false,
+                true,
+                false,
+            )
+            .await
+            .unwrap();
+
+        // 1. system_updater disabled -> standard user CAN apply / save active / revert to subscription
+        assert!(mgr
+            .apply_routing_template_for_caller(
+                Some(antlane_common::BUILTIN_TEMPLATE_CLASH_MINIMAL_ID),
+                true,
+                false,
+            )
+            .await
+            .is_ok());
+
+        // 2. system_updater enabled, target_override = None (ProfileRules), even under Direct mode -> BLOCKED
+        mgr.save_user_config_patch(
+            UserMihomoConfigPatch {
+                mode: Some(MihomoMode::Direct),
+                ..Default::default()
+            },
+            true,
+            None,
+        )
+        .await
+        .unwrap();
+        mgr.set_initial_system_updater(
+            SystemUpdaterProxyConfig {
+                enabled: true,
+                target_override: None,
+                fallback_proxy_id: None,
+                bypass_microsoft_update: true,
+            },
+            None,
+        );
+
+        assert!(mgr
+            .apply_routing_template_for_caller(Some(safe_tpl.id), true, false)
+            .await
+            .is_err());
+        assert!(mgr
+            .save_routing_template_for_caller(
+                None,
+                "Override".into(),
+                String::new(),
+                "proxy-groups:\n  - name: \"X\"\n    type: select\n    proxies: [DIRECT]\nrules:\n  - MATCH,X\n".into(),
+                true,
+                true,
+                false,
+            )
+            .await
+            .is_err());
+        // Inactive template edit still allowed
+        assert!(mgr
+            .save_routing_template_for_caller(
+                Some(safe_tpl.id),
+                "Safe Public v2".into(),
+                String::new(),
+                "proxy-groups:\n  - name: \"Alt\"\n    type: select\n    include-all: true\nrules:\n  - MATCH,Alt\n".into(),
+                false,
+                true,
+                false,
+            )
+            .await
+            .is_ok());
+        // Admin CAN switch/apply
+        assert!(mgr
+            .apply_routing_template_for_caller(Some(safe_tpl.id), true, true)
+            .await
+            .is_ok());
+        // Standard user CANNOT delete currently active template while updater uses ProfileRules
+        assert!(mgr
+            .delete_routing_template_for_caller(safe_tpl.id, true, false)
+            .await
+            .is_err());
+
+        // Restore mode to Rule and test target_override cases
+        mgr.save_user_config_patch(
+            UserMihomoConfigPatch {
+                mode: Some(MihomoMode::Rule),
+                ..Default::default()
+            },
+            true,
+            None,
+        )
+        .await
+        .unwrap();
+
+        // 3a. target_override = strategy group ("Alt") -> BLOCKED for standard user
+        mgr.set_initial_system_updater(
+            SystemUpdaterProxyConfig {
+                enabled: true,
+                target_override: Some("Alt".into()),
+                fallback_proxy_id: None,
+                bypass_microsoft_update: true,
+            },
+            None,
+        );
+        assert!(mgr
+            .apply_routing_template_for_caller(None, true, false)
+            .await
+            .is_err());
+
+        // 3b. target_override = missing/stale group ("MissingGroup") -> BLOCKED for standard user
+        mgr.set_initial_system_updater(
+            SystemUpdaterProxyConfig {
+                enabled: true,
+                target_override: Some("MissingGroup".into()),
+                fallback_proxy_id: None,
+                bypass_microsoft_update: true,
+            },
+            None,
+        );
+        assert!(mgr
+            .apply_routing_template_for_caller(None, true, false)
+            .await
+            .is_err());
+
+        // 3c. target_override = static raw node ("US-01"): allowed when not shadowed, BLOCKED if template defines group "US-01"
+        mgr.set_initial_system_updater(
+            SystemUpdaterProxyConfig {
+                enabled: true,
+                target_override: Some("US-01".into()),
+                fallback_proxy_id: None,
+                bypass_microsoft_update: true,
+            },
+            None,
+        );
+        assert!(mgr
+            .apply_routing_template_for_caller(
+                Some(antlane_common::BUILTIN_TEMPLATE_CLASH_MINIMAL_ID),
+                true,
+                false,
+            )
+            .await
+            .is_ok());
+        assert!(mgr
+            .save_routing_template_for_caller(
+                None,
+                "Shadow".into(),
+                String::new(),
+                "proxy-groups:\n  - name: \"US-01\"\n    type: select\n    proxies: [DIRECT]\nrules:\n  - MATCH,US-01\n".into(),
+                true,
+                true,
+                false,
+            )
+            .await
+            .is_err());
+
+        // 3d. target_override = "DIRECT" and "antlane-custom-<uuid>" -> ALLOWED for standard user
+        for safe_target in ["DIRECT".to_string(), custom_proxy_name] {
+            mgr.set_initial_system_updater(
+                SystemUpdaterProxyConfig {
+                    enabled: true,
+                    target_override: Some(safe_target),
+                    fallback_proxy_id: None,
+                    bypass_microsoft_update: true,
+                },
+                None,
+            );
+            assert!(mgr
+                .apply_routing_template_for_caller(None, true, false)
+                .await
+                .is_ok());
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn standard_user_get_and_duplicate_redact_or_block_sensitive_rule_providers() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-tpl-provider-redact-{}",
+            Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+
+        let sensitive_sub = r#"
+proxies:
+  - name: "NodeA"
+    type: ss
+    server: 198.51.100.2
+    port: 8388
+proxy-groups:
+  - name: "SubSelect"
+    type: select
+    proxies: ["NodeA", "DIRECT"]
+rule-providers:
+  SecretFeed:
+    type: http
+    behavior: domain
+    url: "https://private.example.org/rules.yaml?token=sub-secret-999"
+    header:
+      Authorization:
+        - "Bearer sub-jwt-abc"
+rules:
+  - RULE-SET,SecretFeed,SubSelect
+  - MATCH,SubSelect
+"#;
+        mgr.import_local_yaml("sub".into(), sensitive_sub.into(), true)
+            .await
+            .unwrap();
+
+        // Active subscription (`id: None`): redacted for standard user, full for admin
+        let std_sub = mgr.get_routing_template_for_caller(None, false).unwrap();
+        assert!(std_sub.redacted);
+        assert!(!std_sub.yaml_content.contains("sub-secret-999"));
+        assert!(!std_sub.yaml_content.contains("sub-jwt-abc"));
+        assert!(std_sub
+            .yaml_content
+            .contains("https://private.example.org/********"));
+
+        let adm_sub = mgr.get_routing_template_for_caller(None, true).unwrap();
+        assert!(!adm_sub.redacted);
+        assert!(adm_sub.yaml_content.contains("sub-secret-999"));
+        assert!(adm_sub.yaml_content.contains("sub-jwt-abc"));
+
+        // Duplicating sensitive active subscription is blocked for standard user, allowed for admin
+        assert!(mgr
+            .duplicate_routing_template_for_caller(None, Some("Steal".into()), true, false)
+            .await
+            .is_err());
+        let (dup_sub, _) = mgr
+            .duplicate_routing_template_for_caller(None, Some("Admin Copy".into()), true, true)
+            .await
+            .unwrap();
+
+        // Standard user gets redacted custom template; cannot duplicate, overwrite, or delete it
+        let std_custom = mgr
+            .get_routing_template_for_caller(Some(dup_sub.id), false)
+            .unwrap();
+        assert!(std_custom.redacted);
+        assert!(!std_custom.yaml_content.contains("sub-secret-999"));
+        assert!(!std_custom.yaml_content.contains("sub-jwt-abc"));
+
+        assert!(mgr
+            .duplicate_routing_template_for_caller(
+                Some(dup_sub.id),
+                Some("Steal2".into()),
+                true,
+                false,
+            )
+            .await
+            .is_err());
+        assert!(mgr
+            .save_routing_template_for_caller(
+                Some(dup_sub.id),
+                "Overwrite".into(),
+                String::new(),
+                "proxy-groups:\n  - name: \"X\"\n    type: select\n    proxies: [DIRECT]\nrules:\n  - MATCH,X\n".into(),
+                false,
+                true,
+                false,
+            )
+            .await
+            .is_err());
+        assert!(mgr
+            .delete_routing_template_for_caller(dup_sub.id, true, false)
+            .await
+            .is_err());
+
+        // Built-in templates remain visible and duplicable by standard user
+        let builtin_view = mgr
+            .get_routing_template_for_caller(
+                Some(antlane_common::BUILTIN_TEMPLATE_CLASH_MINIMAL_ID),
+                false,
+            )
+            .unwrap();
+        assert!(!builtin_view.redacted);
+        assert!(mgr
+            .duplicate_routing_template_for_caller(
+                Some(antlane_common::BUILTIN_TEMPLATE_CLASH_MINIMAL_ID),
+                Some("Std Builtin Copy".into()),
+                true,
+                false,
+            )
+            .await
+            .is_ok());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn template_save_apply_delete_roll_back_cleanly_when_reload_fails() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-tpl-rollback-{}",
+            Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+        let home_dir = mihomo_home_dir(&cfg_path);
+
+        let initial_yaml = "proxy-groups:\n  - name: \"InitialG\"\n    type: select\n    proxies: [DIRECT]\nrules:\n  - MATCH,InitialG\n";
+        let (initial_tpl, _, _) = mgr
+            .save_routing_template(
+                None,
+                "Initial Active".into(),
+                String::new(),
+                initial_yaml.into(),
+                true,
+                true,
+            )
+            .await
+            .unwrap();
+
+        let alt_yaml = "proxy-groups:\n  - name: \"AltG\"\n    type: select\n    proxies: [DIRECT]\nrules:\n  - MATCH,AltG\n";
+        let (alt_tpl, _, _) = mgr
+            .save_routing_template(
+                None,
+                "Alt Inactive".into(),
+                String::new(),
+                alt_yaml.into(),
+                false,
+                true,
+            )
+            .await
+            .unwrap();
+
+        // Point `cfg` to enabled=true with a non-existent custom_binary_path so candidate YAML
+        // structural checks pass while `reload_locked` deterministically fails at `resolve_binary_path`.
+        let missing_bin = dir.join("missing-mihomo.exe").display().to_string();
+        {
+            let mut cfg = mgr.config.write().unwrap();
+            cfg.enabled = true;
+            cfg.custom_binary_path = Some(missing_bin.clone());
+            save_mihomo_config_file(&mgr.config_file_path, &cfg).unwrap();
+        }
+
+        // 1. Apply fails at reload -> routing_templates.json & mihomo.json stay pinned to `initial_tpl`
+        assert!(mgr.apply_routing_template(Some(alt_tpl.id), true).await.is_err());
+        assert_eq!(mgr.config().active_routing_template_id, Some(initial_tpl.id));
+        assert_eq!(
+            load_template_registry(&home_dir).unwrap().active_template_id,
+            Some(initial_tpl.id)
+        );
+        assert_eq!(
+            load_mihomo_config(&mgr.config_file_path).active_routing_template_id,
+            Some(initial_tpl.id)
+        );
+
+        // 2. Save new with apply=true fails at reload -> rolled back, no orphan YAML or registry entry left
+        assert!(mgr
+            .save_routing_template(
+                None,
+                "Failing Create".into(),
+                String::new(),
+                alt_yaml.into(),
+                true,
+                true,
+            )
+            .await
+            .is_err());
+        let reg_after_create = load_template_registry(&home_dir).unwrap();
+        assert_eq!(reg_after_create.templates.len(), 2);
+        assert_eq!(reg_after_create.active_template_id, Some(initial_tpl.id));
+        assert_eq!(mgr.routing_templates.read().unwrap().templates.len(), 2);
+
+        // 3. Edit active template fails at reload -> old YAML content and name restored on disk & memory
+        assert!(mgr
+            .save_routing_template(
+                Some(initial_tpl.id),
+                "Failing Rename".into(),
+                "changed".into(),
+                alt_yaml.into(),
+                true,
+                true,
+            )
+            .await
+            .is_err());
+        let disk_yaml = read_template_yaml_by_id(&home_dir, initial_tpl.id).unwrap();
+        assert!(disk_yaml.contains("InitialG"));
+        assert!(!disk_yaml.contains("AltG"));
+        assert_eq!(
+            mgr.config().active_routing_template_name.as_deref(),
+            Some("Initial Active")
+        );
+
+        // 4. Delete active template fails at reload -> template file, registry, and mihomo.json remain intact
+        assert!(mgr.delete_routing_template(initial_tpl.id, true).await.is_err());
+        let reg_after_del = load_template_registry(&home_dir).unwrap();
+        assert_eq!(reg_after_del.active_template_id, Some(initial_tpl.id));
+        assert!(reg_after_del.templates.iter().any(|t| t.id == initial_tpl.id));
+        assert!(template_file_path(&home_dir, initial_tpl.id).is_file());
+        assert_eq!(
+            load_mihomo_config(&mgr.config_file_path).active_routing_template_id,
+            Some(initial_tpl.id)
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -255,6 +255,8 @@ pub struct RoutingTemplate {
 pub struct RoutingTemplateDetail {
     pub template: RoutingTemplate,
     pub yaml_content: String,
+    #[serde(default)]
+    pub redacted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

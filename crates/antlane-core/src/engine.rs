@@ -2372,7 +2372,16 @@ impl AntlaneEngine {
     }
 
     pub fn get_routing_template(&self, id: Option<Uuid>) -> Result<RoutingTemplateDetail> {
-        self.mihomo.get_routing_template(id)
+        self.get_routing_template_for_caller(id, true)
+    }
+
+    pub fn get_routing_template_for_caller(
+        &self,
+        id: Option<Uuid>,
+        caller_elevated: bool,
+    ) -> Result<RoutingTemplateDetail> {
+        self.mihomo
+            .get_routing_template_for_caller(id, caller_elevated)
     }
 
     pub fn preview_extract_routing_template(
@@ -2401,10 +2410,32 @@ impl AntlaneEngine {
         yaml_content: String,
         apply: bool,
     ) -> Result<(RoutingTemplate, Vec<String>)> {
+        self.save_routing_template_for_caller(id, name, description, yaml_content, apply, true)
+            .await
+    }
+
+    pub async fn save_routing_template_for_caller(
+        &self,
+        id: Option<Uuid>,
+        name: String,
+        description: String,
+        yaml_content: String,
+        apply: bool,
+        caller_elevated: bool,
+    ) -> Result<(RoutingTemplate, Vec<String>)> {
+        let _rule_guard = self.rule_mutation_lock.lock().await;
         let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
         let (tpl, stripped, reloaded) = self
             .mihomo
-            .save_routing_template(id, name, description, yaml_content, apply, block_ipv6)
+            .save_routing_template_for_caller(
+                id,
+                name,
+                description,
+                yaml_content,
+                apply,
+                block_ipv6,
+                caller_elevated,
+            )
             .await?;
         if reloaded {
             self.finalize_routing_template_reload().await;
@@ -2417,15 +2448,38 @@ impl AntlaneEngine {
         source_id: Option<Uuid>,
         name: Option<String>,
     ) -> Result<(RoutingTemplate, Vec<String>)> {
+        self.duplicate_routing_template_for_caller(source_id, name, true)
+            .await
+    }
+
+    pub async fn duplicate_routing_template_for_caller(
+        &self,
+        source_id: Option<Uuid>,
+        name: Option<String>,
+        caller_elevated: bool,
+    ) -> Result<(RoutingTemplate, Vec<String>)> {
+        let _rule_guard = self.rule_mutation_lock.lock().await;
         let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
         self.mihomo
-            .duplicate_routing_template(source_id, name, block_ipv6)
+            .duplicate_routing_template_for_caller(source_id, name, block_ipv6, caller_elevated)
             .await
     }
 
     pub async fn apply_routing_template(&self, id: Option<Uuid>) -> Result<()> {
+        self.apply_routing_template_for_caller(id, true).await
+    }
+
+    pub async fn apply_routing_template_for_caller(
+        &self,
+        id: Option<Uuid>,
+        caller_elevated: bool,
+    ) -> Result<()> {
+        let _rule_guard = self.rule_mutation_lock.lock().await;
         let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
-        let res = self.mihomo.apply_routing_template(id, block_ipv6).await;
+        let res = self
+            .mihomo
+            .apply_routing_template_for_caller(id, block_ipv6, caller_elevated)
+            .await;
         if res.is_ok() {
             self.finalize_routing_template_reload().await;
         }
@@ -2433,8 +2487,20 @@ impl AntlaneEngine {
     }
 
     pub async fn delete_routing_template(&self, id: Uuid) -> Result<()> {
+        self.delete_routing_template_for_caller(id, true).await
+    }
+
+    pub async fn delete_routing_template_for_caller(
+        &self,
+        id: Uuid,
+        caller_elevated: bool,
+    ) -> Result<()> {
+        let _rule_guard = self.rule_mutation_lock.lock().await;
         let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
-        let res = self.mihomo.delete_routing_template(id, block_ipv6).await;
+        let res = self
+            .mihomo
+            .delete_routing_template_for_caller(id, block_ipv6, caller_elevated)
+            .await;
         if matches!(res, Ok(true)) {
             self.finalize_routing_template_reload().await;
         }
@@ -6303,5 +6369,135 @@ mod tests {
         diff_user.username = Some("mallory".into());
         diff_user.password = Some(PASSWORD_MASK.into());
         assert!(resolve_masked_credentials(&mut diff_user, &existing).is_err());
+    }
+
+    #[tokio::test]
+    async fn engine_template_caller_guards_serialize_with_rule_mutation_lock() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_engine_tpl_guard_{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let events = Arc::new(RingEventSink::new(64));
+        let cfg = AppConfig {
+            system_updater: SystemUpdaterProxyConfig {
+                enabled: true,
+                target_override: None,
+                fallback_proxy_id: None,
+                bypass_microsoft_update: true,
+            },
+            ..AppConfig::default()
+        };
+        let (policy_tx, _) = tokio::sync::watch::channel(0u64);
+        let mihomo_pid = Arc::new(AtomicU32::new(0));
+        let mihomo = MihomoManager::new(&cfg_path, Arc::clone(&mihomo_pid));
+        mihomo.set_initial_system_updater(cfg.system_updater.clone(), None);
+        let sensitive_sub = r#"
+proxies:
+  - name: "US-01"
+    type: ss
+    server: 198.51.100.3
+    port: 8388
+proxy-groups:
+  - name: "SubGroup"
+    type: select
+    proxies: ["US-01", "DIRECT"]
+rule-providers:
+  SubPrivate:
+    type: http
+    behavior: domain
+    url: "https://sub.example.com/private.yaml?token=enginetoken"
+    header:
+      Authorization:
+        - "Bearer enginejwt"
+rules:
+  - RULE-SET,SubPrivate,SubGroup
+  - MATCH,SubGroup
+"#;
+        mihomo
+            .import_local_yaml("sub".into(), sensitive_sub.into(), true)
+            .await
+            .unwrap();
+
+        let state = Arc::new(SharedInterceptorState {
+            config: RwLock::new(cfg),
+            health: RwLock::new(HashMap::new()),
+            process_tree: Arc::new(ProcessTreeTracker::new()),
+            service_resolver: Arc::new(ServicePidResolver::new()),
+            nat_table: Arc::new(NatTable::new()),
+            socket_pids: dashmap::DashMap::new(),
+            tcp_bypass: dashmap::DashMap::new(),
+            udp_policies: dashmap::DashMap::new(),
+            udp_relays: dashmap::DashMap::new(),
+            policy_tx,
+            counters: InterceptorCounters::default(),
+            event_sink: events.clone(),
+            next_event_id: AtomicU64::new(0),
+            next_flow_id: AtomicU64::new(0),
+            self_pid: std::process::id(),
+            mihomo_pid,
+            mihomo_proxy: RwLock::new(None),
+            mihomo_target_ports: RwLock::new(HashMap::new()),
+            mihomo_ks_rules_port: RwLock::new(None),
+            mihomo_ks_target_ports: RwLock::new(HashMap::new()),
+            mihomo_direct_blocked_rules: RwLock::new(HashMap::new()),
+            mihomo_ks_strict_epoch: AtomicU64::new(0),
+            mihomo_system_updater_port: RwLock::new(None),
+            mihomo_system_updater_route: RwLock::new(None),
+            ipv6_log_last: dashmap::DashMap::new(),
+            dns_state: RwLock::new(RuntimeDnsState::default()),
+            dns_inflight: dashmap::DashMap::new(),
+            next_dns_tx_id: AtomicU16::new(1),
+            dns_log_last: dashmap::DashMap::new(),
+            dns_forward_tx: RwLock::new(None),
+            traffic_stats: TrafficStatsCollector::new_in_memory(),
+        });
+        let engine = AntlaneEngine {
+            config_path: cfg_path,
+            traffic_stats: Arc::clone(&state.traffic_stats),
+            state,
+            mihomo,
+            events,
+            windivert_loaded: AtomicBool::new(false),
+            windivert_error: RwLock::new(None),
+            config_error: RwLock::new(None),
+            interceptor: AsyncMutex::new(None),
+            wfp: AsyncMutex::new(None),
+            wfp_active: Arc::new(AtomicBool::new(false)),
+            persistent_rules: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            wfp_error: RwLock::new(None),
+            wfp_filters: RwLock::new(Vec::new()),
+            github_bridges: AsyncMutex::new(HashMap::new()),
+            rule_mutation_lock: AsyncMutex::new(()),
+            started_at_ms: 0,
+            bg_tasks: Mutex::new(Vec::new()),
+        };
+
+        let std_view = engine.get_routing_template_for_caller(None, false).unwrap();
+        assert!(std_view.redacted);
+        assert!(!std_view.yaml_content.contains("enginetoken"));
+        assert!(!std_view.yaml_content.contains("enginejwt"));
+
+        assert!(engine
+            .duplicate_routing_template_for_caller(None, Some("Steal".into()), false)
+            .await
+            .is_err());
+        assert!(engine
+            .apply_routing_template_for_caller(
+                Some(antlane_common::BUILTIN_TEMPLATE_CLASH_MINIMAL_ID),
+                false,
+            )
+            .await
+            .is_err());
+        assert!(engine
+            .apply_routing_template_for_caller(
+                Some(antlane_common::BUILTIN_TEMPLATE_CLASH_MINIMAL_ID),
+                true,
+            )
+            .await
+            .is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

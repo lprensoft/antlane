@@ -28,6 +28,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### 安全
 
+- **分流规则模板权限边界防护、规则源凭据脱敏与事务回滚**：当管理员启用系统更新组件代理且出站依赖订阅分流规则或策略组时，普通用户无法通过应用、编辑或删除生效中的分流规则模板篡改系统更新出站路由（并禁止模板策略组使用内置保留目标名）；在普通用户查看或复制订阅及自定义模板时，自动脱敏隐藏非内置 `rule-providers` 规则源链接及 HTTP 认证请求头并拒绝保存含脱敏占位符或越权复制/覆盖含敏感规则源的模板，同时在规则模板保存、应用或删除的重载阶段失败时自动完整回滚内存与磁盘状态。
+
 - **普通用户操作管道隔离与对端身份校验**：新增 `AntlaneUser` 命名管道，沿用不含创建服务端实例权限及拒绝网络/远端连接的受限非管理员 DACL，继续拦截受控进程及其子进程访问；并在服务端强制校验普通用户请求白名单，提供仅暴露日常代理/订阅摘要的最小状态响应 `GetUserStatus`（省略应用规则、代理用户名与密码、WFP 过滤器及整机统计指标）、在 `lifecycle_lock` 内原子合并的 `SaveUserMihomoConfig` 局部补丁（防止并发保存覆盖管理员 DNS/内核设置），以及覆盖显式与自动回退路由（含 `fallback_proxy_id`、`default_proxy_id` 与首项节点回退）的独立代理防修改与防删除守卫；同时桌面端在普通用户身份发送订阅链接或代理凭据前，通过内核管道对象所有者 SID（`SYSTEM` 或管理员组）与 SCM 服务进程 PID 双重校验对端服务身份。
 
 - **启动、更新重启与开机自启阶段的严格服务路径防护**：在启动已安装的 `AntlaneService` 及应用内更新（包括更新前服务处于停止状态的场景）完成提交前，严格校验 SCM 注册的命令行格式与可执行路径（拒绝含空格未加引号或格式异常的歧义 `ImagePath`，并在重装、服务重启或受保护目录更新迁移时重写规范引号路径）；若发现旧服务指向不安全或存在歧义的路径，除阻止以 `LocalSystem` 权限启动外还会自动禁用其开机自启（禁用失败时由服务端、桌面端与安装程序一致提示管理员手动清理步骤），同时在更新器读取或改写服务配置失败、未确认禁用结果或重读配置未确认指向已校验文件时中止启动与更新提交，防止旧版注册在更新后或开机时继续运行。
@@ -53,6 +55,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Fixed Transient Driver Unload Races & Stale Disabled Driver Cleanup**: Added short startup backoff retries in `WinDivertInterceptor` strictly for transient driver-unload/sharing races (`32`, `1058`, `1072`) while deliberately skipping automatic retries on policy/antivirus blocks such as `1450`, and cleaned up stale stopped+disabled `WinDivert` driver registrations during service install/migration.
 
 #### Security
+
+- **Routing Template Updater Guard, Provider Credential Redaction & Transactional Rollback**: Prevents non-elevated users from altering Administrator-configured `system_updater` outbound routing via active routing templates (when routed by subscription rules or strategy groups) and forbids templates from shadowing reserved built-in targets; automatically redacts non-builtin `rule-providers` URLs and HTTP authentication headers when viewed by standard users (blocking non-elevated duplication/overwrite/deletion of credential-bearing templates and rejecting masked placeholders on save); and guarantees full in-memory and on-disk state rollback if template save, apply, or active delete reload fails.
 
 - **Restricted Standard-User Operation Pipe & Non-Elevated Peer Verification**: Added the `AntlaneUser` named pipe with a non-admin DACL that omits pipe-instance creation rights and blocks network/remote pipe clients, continues blocking controlled processes and their child trees, and enforces server-side command allowlists alongside a scoped `GetUserStatus` snapshot (omitting App Rules, proxy usernames/passwords, WFP filter records, and machine diagnostics), an atomic `SaveUserMihomoConfig` patch merged inside `lifecycle_lock` so standard-user edits cannot overwrite concurrent Administrator DNS or core settings, and save/delete protection covering all explicit and implicit system-updater fallback proxies (`fallback_proxy_id`, `default_proxy_id`, and list-first fallback); non-elevated desktop clients also verify the pipe server kernel owner (`SYSTEM` or `Administrators`) plus SCM service PID / binary identity before transmitting subscription tokens or proxy credentials.
 

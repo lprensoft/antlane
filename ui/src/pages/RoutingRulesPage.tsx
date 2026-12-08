@@ -250,6 +250,7 @@ export function RoutingRulesPage({
   const [tplYamlInput, setTplYamlInput] = useState(BLANK_TEMPLATE_STARTER_YAML);
   const [tplApplyAfterSave, setTplApplyAfterSave] = useState(true);
   const [tplModalStripped, setTplModalStripped] = useState<string[]>([]);
+  const [tplModalRedacted, setTplModalRedacted] = useState(false);
   const [tplModalError, setTplModalError] = useState<string | null>(null);
   const [tplSaving, setTplSaving] = useState(false);
   const [tplCopiedYaml, setTplCopiedYaml] = useState(false);
@@ -680,6 +681,7 @@ export function RoutingRulesPage({
     setTplYamlInput(prefill?.yamlContent ?? BLANK_TEMPLATE_STARTER_YAML);
     setTplApplyAfterSave(true);
     setTplModalStripped(prefill?.strippedKeys ?? []);
+    setTplModalRedacted(false);
     setTplModalError(null);
     setTplCopiedYaml(false);
     setTplModalOpen(true);
@@ -699,6 +701,7 @@ export function RoutingRulesPage({
           setTplNameInput(baseName);
         }
         setTplModalStripped(extracted.stripped_keys);
+        setTplModalRedacted(false);
       } else {
         openCreateTemplateModal({
           name: baseName,
@@ -727,6 +730,7 @@ export function RoutingRulesPage({
       const extracted = await api.previewExtractRoutingTemplate(tplYamlInput);
       setTplYamlInput(extracted.yaml_content);
       setTplModalStripped(extracted.stripped_keys);
+      setTplModalRedacted(false);
     } catch (err) {
       setTplModalError(String(err));
     }
@@ -751,6 +755,7 @@ export function RoutingRulesPage({
       setTplDescInput(id === null ? tpl.description : resolveTemplateDescription(tpl));
       setTplYamlInput(detail.yaml_content);
       setTplModalStripped([]);
+      setTplModalRedacted(Boolean(detail.redacted));
       setTplModalError(null);
       setTplCopiedYaml(false);
       setTplModalOpen(true);
@@ -1663,6 +1668,16 @@ export function RoutingRulesPage({
       >
         <form className="modal-form" onSubmit={(ev) => void handleSubmitTemplateModal(ev)}>
           <div className="modal-body routing-template-modal-body">
+            {tplModalRedacted && (
+              <div className="span-2">
+                <Banner
+                  compact
+                  tone="warn"
+                  icon={<InfoIcon width={14} height={14} />}
+                  description={t("routing.tplRedactedNotice")}
+                />
+              </div>
+            )}
             {tplModalStripped.length > 0 && (
               <div className="span-2">
                 <Banner
@@ -1715,6 +1730,7 @@ export function RoutingRulesPage({
                       onClick={() => {
                         setTplYamlInput(BLANK_TEMPLATE_STARTER_YAML);
                         setTplModalStripped([]);
+                        setTplModalRedacted(false);
                         setTplModalError(null);
                       }}
                     >

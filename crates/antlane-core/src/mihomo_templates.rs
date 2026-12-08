@@ -3,10 +3,12 @@ use crate::mihomo::{
     is_safe_relative_provider_path, is_valid_rule_target_input, mapping_find_key_ci,
     mapping_get_ci,
 };
+use crate::mihomo_profiles::redact_url_for_display;
 use antlane_common::{
     RoutingTemplate, RoutingTemplateKind, BUILTIN_TEMPLATE_CLASH_FILTER_ID,
     BUILTIN_TEMPLATE_CLASH_MINIMAL_ID, CUSTOM_PROXY_MIHOMO_PREFIX, KS_AUTO_GROUP_PREFIX,
-    KS_SUBRULE_NAME, KS_SUBRULE_PREFIX,
+    KS_SUBRULE_NAME, KS_SUBRULE_PREFIX, MIXED_PORT_LISTENER_NAME, PASSWORD_MASK,
+    SYSTEM_UPDATER_LISTENER_NAME,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -14,6 +16,7 @@ use serde_yaml::{Mapping, Value};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use uuid::Uuid;
 
 pub const MAX_ROUTING_TEMPLATES: usize = 64;
@@ -291,6 +294,18 @@ fn validate_template_rule_line(raw_line: &str) -> Result<()> {
     Ok(())
 }
 
+fn is_reserved_builtin_proxy_group_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "direct" | "reject" | "reject-drop" | "global" | "pass" | "compatible" | "antlane-internal-socks"
+    ) || lower == SYSTEM_UPDATER_LISTENER_NAME
+        || lower == MIXED_PORT_LISTENER_NAME
+        || lower.starts_with(KS_AUTO_GROUP_PREFIX)
+        || lower.starts_with(CUSTOM_PROXY_MIHOMO_PREFIX)
+        || lower.starts_with("antlane-r-")
+}
+
 fn validate_template_proxy_groups(val: &Value) -> Result<Value> {
     let seq = val
         .as_sequence()
@@ -306,12 +321,211 @@ fn validate_template_proxy_groups(val: &Value) -> Result<Value> {
         if !is_valid_rule_target_input(name) {
             bail!("策略组名称 \"{name}\" 包含非法字符（如逗号或控制字符）");
         }
-        let lower = name.to_ascii_lowercase();
-        if lower.starts_with(KS_AUTO_GROUP_PREFIX) || lower.starts_with(CUSTOM_PROXY_MIHOMO_PREFIX) {
-            bail!("策略组名称 \"{name}\" 使用了 Antlane 系统保留前缀");
+        if is_reserved_builtin_proxy_group_name(name) {
+            bail!("策略组名称 \"{name}\" 使用了内置或 Antlane 系统保留名称");
         }
     }
     Ok(val.clone())
+}
+
+fn yaml_value_contains_mask(val: &Value) -> bool {
+    match val {
+        Value::String(s) => s.contains(PASSWORD_MASK),
+        Value::Sequence(seq) => seq.iter().any(yaml_value_contains_mask),
+        Value::Mapping(map) => map.values().any(yaml_value_contains_mask),
+        _ => false,
+    }
+}
+
+fn is_rule_provider_header_key(key: &str) -> bool {
+    matches!(key.trim().to_ascii_lowercase().as_str(), "header" | "headers")
+}
+
+fn is_rule_provider_credential_key(key: &str) -> bool {
+    matches!(
+        key.trim().to_ascii_lowercase().as_str(),
+        "authorization" | "token" | "secret" | "password" | "username" | "cookie"
+    )
+}
+
+fn is_empty_yaml_collection(val: &Value) -> bool {
+    match val {
+        Value::Null => true,
+        Value::String(s) => s.trim().is_empty(),
+        Value::Sequence(seq) => seq.is_empty(),
+        Value::Mapping(map) => map.is_empty(),
+        _ => false,
+    }
+}
+
+fn redact_yaml_value_with_mask(val: &mut Value) {
+    match val {
+        Value::Null => {}
+        Value::Sequence(seq) => {
+            for item in seq {
+                redact_yaml_value_with_mask(item);
+            }
+        }
+        Value::Mapping(map) => {
+            for (_, v) in map.iter_mut() {
+                redact_yaml_value_with_mask(v);
+            }
+        }
+        _ => {
+            *val = Value::String(PASSWORD_MASK.to_string());
+        }
+    }
+}
+
+fn builtin_public_rule_provider_urls() -> &'static HashSet<String> {
+    static URLS: OnceLock<HashSet<String>> = OnceLock::new();
+    URLS.get_or_init(|| {
+        let mut set = HashSet::new();
+        for raw in [BUILTIN_CLASH_FILTER_YAML, BUILTIN_CLASH_MINIMAL_YAML] {
+            if let Ok(mut parsed) = serde_yaml::from_str::<Value>(raw) {
+                let _ = parsed.apply_merge();
+                if let Some(root) = parsed.as_mapping() {
+                    if let Some(Value::Mapping(rp)) = mapping_get_ci(root, "rule-providers") {
+                        for (_, v) in rp {
+                            if let Some(m) = v.as_mapping() {
+                                if let Some(u) = mapping_get_ci(m, "url").and_then(Value::as_str) {
+                                    let trimmed = u.trim();
+                                    if !trimmed.is_empty() {
+                                        set.insert(trimmed.to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        set
+    })
+}
+
+/// Returns `true` if `url` matches one of the hardcoded public URLs in Antlane's built-in templates.
+pub fn is_builtin_public_rule_provider_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    !trimmed.is_empty() && builtin_public_rule_provider_urls().contains(trimmed)
+}
+
+/// Returns `true` if the YAML's `rule-providers` contains custom (non-builtin) provider URLs
+/// or any HTTP authentication headers / credential keys that must not be leaked or echoed.
+pub fn yaml_contains_sensitive_rule_providers(yaml_content: &str) -> Result<bool> {
+    let mut parsed: Value =
+        serde_yaml::from_str(yaml_content).map_err(|e| anyhow!("YAML 解析失败: {e}"))?;
+    parsed
+        .apply_merge()
+        .map_err(|e| anyhow!("YAML 锚点合并失败: {e}"))?;
+    let Some(root) = parsed.as_mapping() else {
+        return Ok(false);
+    };
+    let Some(Value::Mapping(rp)) = mapping_get_ci(root, "rule-providers") else {
+        return Ok(false);
+    };
+    for (_, entry_val) in rp {
+        let Some(entry_map) = entry_val.as_mapping() else {
+            continue;
+        };
+        if let Some(raw_url) = mapping_get_ci(entry_map, "url").and_then(Value::as_str) {
+            if !is_builtin_public_rule_provider_url(raw_url) {
+                return Ok(true);
+            }
+        }
+        for (ek, ev) in entry_map {
+            let Some(ks) = ek.as_str() else {
+                continue;
+            };
+            if (is_rule_provider_header_key(ks) || is_rule_provider_credential_key(ks))
+                && !is_empty_yaml_collection(ev)
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Redacts custom `rule-providers` URLs (keeping only scheme/host/port + `/********`) and all HTTP
+/// `header` / credential values when returning template YAML to a non-elevated caller.
+pub fn redact_routing_template_yaml_for_standard_user(yaml_content: &str) -> Result<(String, bool)> {
+    let mut parsed: Value =
+        serde_yaml::from_str(yaml_content).map_err(|e| anyhow!("YAML 解析失败: {e}"))?;
+    parsed
+        .apply_merge()
+        .map_err(|e| anyhow!("YAML 锚点合并失败: {e}"))?;
+    let Some(root) = parsed.as_mapping_mut() else {
+        return Ok((yaml_content.to_string(), false));
+    };
+    let Some(rp_key) = mapping_find_key_ci(root, "rule-providers") else {
+        return Ok((yaml_content.to_string(), false));
+    };
+    let Some(rp_map) = root.get_mut(&rp_key).and_then(Value::as_mapping_mut) else {
+        return Ok((yaml_content.to_string(), false));
+    };
+
+    let mut redacted = false;
+    for (_, entry_val) in rp_map.iter_mut() {
+        let Some(entry_map) = entry_val.as_mapping_mut() else {
+            continue;
+        };
+        if let Some(url_key) = mapping_find_key_ci(entry_map, "url") {
+            if let Some(raw_url) = entry_map.get(&url_key).and_then(Value::as_str) {
+                if !is_builtin_public_rule_provider_url(raw_url) {
+                    let masked = redact_url_for_display(raw_url);
+                    *entry_map.get_mut(&url_key).unwrap() = Value::String(masked);
+                    redacted = true;
+                }
+            }
+        }
+        for (ek, ev) in entry_map.iter_mut() {
+            let Some(ks) = ek.as_str() else {
+                continue;
+            };
+            if (is_rule_provider_header_key(ks) || is_rule_provider_credential_key(ks))
+                && !is_empty_yaml_collection(ev)
+            {
+                redact_yaml_value_with_mask(ev);
+                redacted = true;
+            }
+        }
+    }
+
+    if !redacted {
+        return Ok((yaml_content.to_string(), false));
+    }
+
+    let serialized =
+        serde_yaml::to_string(&parsed).map_err(|e| anyhow!("序列化脱敏规则模板失败: {e}"))?;
+    Ok((serialized, true))
+}
+
+/// Returns `true` if `yaml_content` defines a `proxy-groups` entry whose name matches `group_name`
+/// (ASCII case-insensitive).
+pub fn yaml_defines_proxy_group_ci(yaml_content: &str, group_name: &str) -> bool {
+    let target = group_name.trim();
+    if target.is_empty() {
+        return false;
+    }
+    let Ok(mut parsed) = serde_yaml::from_str::<Value>(yaml_content) else {
+        return false;
+    };
+    if parsed.apply_merge().is_err() {
+        return false;
+    }
+    let Some(root) = parsed.as_mapping() else {
+        return false;
+    };
+    let Some(Value::Sequence(groups)) = mapping_get_ci(root, "proxy-groups") else {
+        return false;
+    };
+    groups.iter().any(|item| {
+        item.as_mapping()
+            .and_then(|m| mapping_get_ci(m, "name"))
+            .and_then(Value::as_str)
+            .is_some_and(|n| n.trim().eq_ignore_ascii_case(target))
+    })
 }
 
 fn validate_and_filter_rule_providers(
@@ -340,6 +554,29 @@ fn validate_and_filter_rule_providers(
             .as_mapping()
             .ok_or_else(|| anyhow!("rule-providers.{entry_name} 必须是 YAML Mapping 对象"))?
             .clone();
+
+        if let Some(raw_url) = mapping_get_ci(&entry_map, "url").and_then(|x| x.as_str()) {
+            if raw_url.contains(PASSWORD_MASK) {
+                bail!(
+                    "rule-providers.{entry_name} 包含脱敏占位符 URL，请填写完整的真实规则源链接"
+                );
+            }
+        }
+        for (ek, ev) in &entry_map {
+            let Some(ks) = ek.as_str() else {
+                continue;
+            };
+            if is_rule_provider_header_key(ks) && yaml_value_contains_mask(ev) {
+                bail!(
+                    "rule-providers.{entry_name} 的请求头包含脱敏占位符，请填写完整值"
+                );
+            }
+            if is_rule_provider_credential_key(ks) && yaml_value_contains_mask(ev) {
+                bail!(
+                    "rule-providers.{entry_name}.{ks} 包含脱敏占位符，请填写完整值"
+                );
+            }
+        }
 
         let ptype = mapping_get_ci(&entry_map, "type")
             .and_then(|x| x.as_str())
@@ -852,5 +1089,113 @@ rules:
         );
         let rules = mapping_get_ci(root, "rules").unwrap().as_sequence().unwrap();
         assert_eq!(rules.len(), 9);
+    }
+
+    #[test]
+    fn builtin_public_urls_are_not_sensitive_and_never_redacted() {
+        for raw in [BUILTIN_CLASH_FILTER_YAML, BUILTIN_CLASH_MINIMAL_YAML] {
+            assert!(!yaml_contains_sensitive_rule_providers(raw).unwrap());
+            let (out, was_redacted) = redact_routing_template_yaml_for_standard_user(raw).unwrap();
+            assert!(!was_redacted);
+            assert_eq!(out, raw);
+        }
+    }
+
+    #[test]
+    fn sensitive_rule_providers_url_and_headers_are_detected_and_redacted() {
+        let yaml = r#"
+proxy-groups:
+  - name: "Default"
+    type: select
+    include-all: true
+rule-providers:
+  PublicBuiltin:
+    type: http
+    behavior: domain
+    format: mrs
+    url: "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/cn.mrs"
+  PrivateFeed:
+    type: http
+    behavior: classical
+    url: "https://rules.example.com/private/list.yaml?token=secret-token-123"
+    header:
+      Authorization:
+        - "Bearer top-secret-jwt"
+      Cookie:
+        - "sid=xyz"
+    token: "inline-secret"
+rules:
+  - RULE-SET,PrivateFeed,Default
+  - MATCH,Default
+"#;
+        assert!(yaml_contains_sensitive_rule_providers(yaml).unwrap());
+        let (redacted, changed) = redact_routing_template_yaml_for_standard_user(yaml).unwrap();
+        assert!(changed);
+        assert!(!redacted.contains("secret-token-123"));
+        assert!(!redacted.contains("top-secret-jwt"));
+        assert!(!redacted.contains("sid=xyz"));
+        assert!(!redacted.contains("inline-secret"));
+        assert!(redacted.contains("https://rules.example.com/********"));
+        assert!(redacted.contains("https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/cn.mrs"));
+    }
+
+    #[test]
+    fn validation_rejects_masked_rule_provider_urls_and_headers() {
+        let masked_url = r#"
+proxy-groups:
+  - name: "Default"
+    type: select
+    include-all: true
+rule-providers:
+  PrivateFeed:
+    type: http
+    behavior: classical
+    url: "https://rules.example.com/********"
+rules:
+  - MATCH,Default
+"#;
+        assert!(extract_and_validate_routing_template_yaml(masked_url).is_err());
+
+        let masked_header = r#"
+proxy-groups:
+  - name: "Default"
+    type: select
+    include-all: true
+rule-providers:
+  PrivateFeed:
+    type: http
+    behavior: classical
+    url: "https://rules.example.com/list.yaml"
+    header:
+      Authorization:
+        - "********"
+rules:
+  - MATCH,Default
+"#;
+        assert!(extract_and_validate_routing_template_yaml(masked_header).is_err());
+    }
+
+    #[test]
+    fn validation_rejects_reserved_builtin_proxy_group_names() {
+        for reserved in [
+            "DIRECT",
+            "reject",
+            "GLOBAL",
+            "COMPATIBLE",
+            "antlane-sys-updater",
+            "antlane-mixed",
+            "antlane-internal-socks",
+            "antlane-r-abc",
+        ] {
+            let yaml = format!(
+                "proxy-groups:\n  - name: \"{reserved}\"\n    type: select\n    proxies: [DIRECT]\nrules:\n  - MATCH,DIRECT\n"
+            );
+            assert!(
+                extract_and_validate_routing_template_yaml(&yaml).is_err(),
+                "expected reserved proxy-group name '{reserved}' to be rejected"
+            );
+        }
+        assert!(yaml_defines_proxy_group_ci(BUILTIN_CLASH_MINIMAL_YAML, "🟣 default"));
+        assert!(!yaml_defines_proxy_group_ci(BUILTIN_CLASH_MINIMAL_YAML, "NonExistentGroup"));
     }
 }

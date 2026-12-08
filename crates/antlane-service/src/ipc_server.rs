@@ -471,14 +471,16 @@ impl RequestHandler for AntlaneEngine {
                         active_template_id,
                     }
                 }
-                IpcRequest::GetRoutingTemplate { id } => match self.get_routing_template(id) {
-                    Ok(detail) => IpcResponse::RoutingTemplateDetail {
-                        detail: Box::new(detail),
-                    },
-                    Err(e) => IpcResponse::Error {
-                        message: e.to_string(),
-                    },
-                },
+                IpcRequest::GetRoutingTemplate { id } => {
+                    match self.get_routing_template_for_caller(id, client_elevated) {
+                        Ok(detail) => IpcResponse::RoutingTemplateDetail {
+                            detail: Box::new(detail),
+                        },
+                        Err(e) => IpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
                 IpcRequest::PreviewExtractRoutingTemplate { yaml_content } => {
                     match self.preview_extract_routing_template(&yaml_content) {
                         Ok((yaml_content, stripped_keys)) => IpcResponse::ExtractedRoutingTemplate {
@@ -498,7 +500,14 @@ impl RequestHandler for AntlaneEngine {
                     apply,
                 } => {
                     match self
-                        .save_routing_template(id, name, description, yaml_content, apply)
+                        .save_routing_template_for_caller(
+                            id,
+                            name,
+                            description,
+                            yaml_content,
+                            apply,
+                            client_elevated,
+                        )
                         .await
                     {
                         Ok((template, stripped_keys)) => IpcResponse::RoutingTemplateSaved {
@@ -511,7 +520,10 @@ impl RequestHandler for AntlaneEngine {
                     }
                 }
                 IpcRequest::DuplicateRoutingTemplate { source_id, name } => {
-                    match self.duplicate_routing_template(source_id, name).await {
+                    match self
+                        .duplicate_routing_template_for_caller(source_id, name, client_elevated)
+                        .await
+                    {
                         Ok((template, stripped_keys)) => IpcResponse::RoutingTemplateSaved {
                             template: Box::new(template),
                             stripped_keys,
@@ -522,7 +534,10 @@ impl RequestHandler for AntlaneEngine {
                     }
                 }
                 IpcRequest::ApplyRoutingTemplate { id } => {
-                    match self.apply_routing_template(id).await {
+                    match self
+                        .apply_routing_template_for_caller(id, client_elevated)
+                        .await
+                    {
                         Ok(()) => IpcResponse::Ok,
                         Err(e) => IpcResponse::Error {
                             message: e.to_string(),
@@ -530,7 +545,10 @@ impl RequestHandler for AntlaneEngine {
                     }
                 }
                 IpcRequest::DeleteRoutingTemplate { id } => {
-                    match self.delete_routing_template(id).await {
+                    match self
+                        .delete_routing_template_for_caller(id, client_elevated)
+                        .await
+                    {
                         Ok(()) => IpcResponse::Ok,
                         Err(e) => IpcResponse::Error {
                             message: e.to_string(),

@@ -71,6 +71,7 @@ export interface RoutingTemplate {
 export interface RoutingTemplateDetail {
   template: RoutingTemplate;
   yaml_content: string;
+  redacted?: boolean;
 }
 
 export interface RoutingTemplatesResult {
