@@ -126,6 +126,7 @@ export default function App() {
   const updateRunningRef = useRef(false);
   const pendingRuleIdsRef = useRef<Set<string>>(new Set());
   const lastEventIdRef = useRef(0);
+  const lastServiceStartedAtRef = useRef<number | null>(null);
   const initialProfileErrorsCapturedRef = useRef(false);
   const ignoredInitialProfileErrorsRef = useRef<Map<string, string>>(new Map());
   const pendingClearedProfileErrorIdsRef = useRef<Set<string>>(new Set());
@@ -137,8 +138,6 @@ export default function App() {
   const [relaunchingStandard, setRelaunchingStandard] = useState(false);
   const [backupRestoreSeq, setBackupRestoreSeq] = useState(0);
   const [serviceOffline, setServiceOffline] = useState(false);
-  const adminUnavailable = serviceOffline || isElevated !== true;
-  const userUnavailable = serviceOffline || !status;
   const [startupState, setStartupState] = useState<BackendStartupStatus | null>(null);
   const [events, setEvents] = useState<ConnectionEvent[]>([]);
   const [recordingLogs, setRecordingLogs] = useState(true);
@@ -213,6 +212,9 @@ export default function App() {
   const [updateProgress, setUpdateProgress] = useState<UpdateProgressEvent | null>(null);
   const [updateRunning, setUpdateRunning] = useState(false);
   const [updateInstallError, setUpdateInstallError] = useState<string | null>(null);
+
+  const adminUnavailable = serviceOffline || isElevated !== true;
+  const userUnavailable = serviceOffline || !status;
 
   const scrollWorkspaceTop = () => {
     workspaceRef.current?.scrollTo({ top: 0, behavior: "smooth" });
@@ -380,7 +382,15 @@ export default function App() {
           ? (s.mihomo.telemetry?.down_bytes_per_sec ?? 0)
           : 0;
         setTrafficHistory((prev) => [...prev.slice(-29), { up: nextUp, down: nextDown }]);
-        if (wasOfflineRef.current) {
+        const nextStartedAt = s.started_at_ms ?? null;
+        const serviceRestarted =
+          nextStartedAt !== null &&
+          lastServiceStartedAtRef.current !== null &&
+          nextStartedAt !== lastServiceStartedAtRef.current;
+        if (nextStartedAt !== null) {
+          lastServiceStartedAtRef.current = nextStartedAt;
+        }
+        if (wasOfflineRef.current || serviceRestarted) {
           wasOfflineRef.current = false;
           setErrorMsg(null);
           lastEventIdRef.current = 0;
@@ -761,7 +771,7 @@ export default function App() {
       active = false;
       clearInterval(tmr);
     };
-  }, [userUnavailable, isElevated, recordingLogs]);
+  }, [userUnavailable, isElevated, recordingLogs, status?.started_at_ms]);
 
   const runUpdateCheck = async (includePre: boolean, silent: boolean) => {
     if (startupUpdateTimerRef.current !== null) {

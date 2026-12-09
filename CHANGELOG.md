@@ -13,8 +13,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### 修复
 
-- **修复启动时「连接日志」初始显示为空的问题**：补充主界面连接日志轮询副作用对用户态服务就绪状态的依赖监听，避免状态就绪后未自动启动轮询而必须手动开关「记录中」才显示记录。
-- **修复重叠应用规则与 TLS SNI / 双栈套接字边界问题**：当同一进程关联多个嵌套作业对象规则时按规则配置顺序稳定优先匹配；增强 TLS `ClientHello` 首包小于 5 字节分片、多记录拆分及最高 16 KB 缓冲区的域名嗅探重组；并完善双栈 `AF_INET6` 套接字发起 IPv4 连接时的进程 PID 回退识别与关闭清理。
+- **修复启动时与服务重启后「连接日志」显示异常**：补充主界面连接日志轮询副作用对用户态服务就绪状态与服务启动时间戳的依赖监听，避免状态就绪后未自动启动轮询或服务快速重启后因游标未重置导致日志继续留空。
+
+#### 安全
+
+- **加固重叠规则优先级、双栈 IPv4 PID 识别及 TLS SNI / Host 校验**：
+  - 修复进程已处于低优先级规则嵌套作业对象时绕过高优先级直接规则（如独占 `Block` 或更高优先级 `Proxy`）的优先级反转问题，并清理按 `DashMap` 无序兜底的残留分支。
+  - 将双栈套接字 IPv4 回退严格限定为显式 `::ffff:v4` 映射套接字或无多进程歧义的未绑地址通配 UDP 套接字（且在严格 DNS Fail-Closed 拦截路径禁用通配回退，按 PID 精确清理关闭事件），防止纯 IPv6 或跨进程同端口连接误归属导致规则与 DNS Kill Switch 绕过。
+  - 在 TLS `ClientHello` 与 HTTP `Host` 域名嗅探中拒绝 IP 字面量、`localhost` / `*.localhost`、首尾空白及非法 DNS 标签（防止通过伪造 SNI / `Host` 触发本机回环 SSRF 探测），并强制校验证书记录长度上限（`16384`）、TLS 次版本号及多记录分段数量上限。
 
 ---
 
@@ -22,8 +28,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### Fixed
 
-- **Fixed Empty Initial Connection Logs View on Startup**: Added the missing readiness dependency to the main UI event-polling effect so connection logs load automatically once status is ready instead of requiring a manual toggle of Recording.
-- **Hardened Overlapping App-Rule Job Matching, TLS SNI Sniffing, and Dual-Stack PID Fallback**: Ordered nested Job Object checks strictly by configured rule precedence when multiple rules overlap, supported TLS `ClientHello` SNI sniffing across sub-5-byte initial fragments, multi-record handshakes, and up to 16 KB buffers, and added dual-stack `AF_INET6` socket PID fallback and cleanup for IPv4 traffic.
+- **Fixed Empty Connection Logs on Startup and Fast Service Restart**: Added readiness and service startup-timestamp tracking to the main UI event-polling effect so connection logs start loading automatically on startup and reset `since_id` when the background service restarts cleanly between status polls.
+
+#### Security
+
+- **Hardened App-Rule Precedence, Dual-Stack IPv4 PID Attribution, and TLS SNI / HTTP Host Validation**:
+  - Eliminated a priority inversion where a process held by a lower-priority inherited nested Job Object bypassed higher-priority direct `Block` or `Proxy` rules, and removed unordered fallback scans from Job lookup.
+  - Scoped dual-stack `AF_INET6` IPv4 PID fallback strictly to verified `::ffff:v4` mapped sockets or unambiguous wildcard `[::]` UDP bindings (disabling wildcard fallback on strict fail-closed DNS/DoQ paths and guarding socket close cleanup by PID) to prevent cross-process misattribution and Kill Switch bypasses.
+  - Rejected IP literals, `localhost` / `*.localhost`, leading/trailing whitespace, and malformed DNS labels in sniffed TLS SNI and HTTP `Host` headers to prevent localhost SSRF coercion, and enforced RFC 8446 record length bounds (`16384`), TLS minor-version checks, and a per-handshake record split limit (`16`).
 
 ## [0.7.1] - 2026-12-10
 

@@ -1,8 +1,14 @@
-pub const MAX_TLS_CLIENT_HELLO_SNIFF_LEN: usize = 5 + 16384;
+const MAX_TLS_RECORD_PAYLOAD_LEN: usize = 16384;
+const MAX_TLS_HANDSHAKE_RECORDS: usize = 16;
+pub const MAX_TLS_CLIENT_HELLO_SNIFF_LEN: usize = 5 + MAX_TLS_RECORD_PAYLOAD_LEN;
 
 /// Zero-MITM first-packet sniffer for TLS ClientHello SNI and HTTP Host header.
 pub fn sniff_domain(buf: &[u8]) -> Option<String> {
     extract_tls_sni(buf).or_else(|| extract_http_host(buf))
+}
+
+fn is_valid_tls_record_minor_version(minor: u8) -> bool {
+    minor <= 0x04
 }
 
 pub fn tls_client_hello_expected_len(buf: &[u8]) -> Option<usize> {
@@ -12,11 +18,14 @@ pub fn tls_client_hello_expected_len(buf: &[u8]) -> Option<usize> {
     if buf.len() >= 2 && buf[1] != 0x03 {
         return None;
     }
+    if buf.len() >= 3 && !is_valid_tls_record_minor_version(buf[2]) {
+        return None;
+    }
     if buf.len() < 5 {
         return Some(5);
     }
     let first_record_len = u16::from_be_bytes([buf[3], buf[4]]) as usize;
-    if first_record_len == 0 {
+    if first_record_len == 0 || first_record_len > MAX_TLS_RECORD_PAYLOAD_LEN {
         return None;
     }
     if buf.len() >= 6 && buf[5] != 0x01 {
@@ -40,24 +49,33 @@ pub fn tls_client_hello_expected_len(buf: &[u8]) -> Option<usize> {
     let mut hs_hdr = [0u8; 4];
     let mut hs_hdr_len = 0usize;
     let mut needed_hs: Option<usize> = None;
+    let mut records_seen = 0usize;
 
     while offset < MAX_TLS_CLIENT_HELLO_SNIFF_LEN {
+        if records_seen >= MAX_TLS_HANDSHAKE_RECORDS {
+            return None;
+        }
         if offset >= buf.len() {
             return Some((offset + 5).min(MAX_TLS_CLIENT_HELLO_SNIFF_LEN));
         }
         if buf[offset] != 0x16 {
             return None;
         }
-        if buf.len() - offset < 5 {
+        let rem = buf.len() - offset;
+        if rem >= 2 && buf[offset + 1] != 0x03 {
+            return None;
+        }
+        if rem >= 3 && !is_valid_tls_record_minor_version(buf[offset + 2]) {
+            return None;
+        }
+        if rem < 5 {
             return Some((offset + 5).min(MAX_TLS_CLIENT_HELLO_SNIFF_LEN));
         }
-        if buf[offset + 1] != 0x03 {
-            return None;
-        }
         let rec_len = u16::from_be_bytes([buf[offset + 3], buf[offset + 4]]) as usize;
-        if rec_len == 0 {
+        if rec_len == 0 || rec_len > MAX_TLS_RECORD_PAYLOAD_LEN {
             return None;
         }
+        records_seen += 1;
         let payload_start = offset + 5;
         let payload_end = payload_start.saturating_add(rec_len);
         if hs_hdr_len < 4 && buf.len() > payload_start {
@@ -91,12 +109,12 @@ pub fn tls_client_hello_expected_len(buf: &[u8]) -> Option<usize> {
 }
 
 pub fn extract_tls_sni(buf: &[u8]) -> Option<String> {
-    // TLS record header: ContentType (1B = 0x16 Handshake), Version (2B = 0x03 0x0X), Length (2B)
-    if buf.len() < 5 || buf[0] != 0x16 || buf[1] != 0x03 {
+    // TLS record header: ContentType (1B = 0x16 Handshake), Version (2B = 0x03 0x00..0x04), Length (2B)
+    if buf.len() < 5 || buf[0] != 0x16 || buf[1] != 0x03 || !is_valid_tls_record_minor_version(buf[2]) {
         return None;
     }
     let first_record_len = u16::from_be_bytes([buf[3], buf[4]]) as usize;
-    if first_record_len == 0 {
+    if first_record_len == 0 || first_record_len > MAX_TLS_RECORD_PAYLOAD_LEN {
         return None;
     }
     let limit = buf.len().min(MAX_TLS_CLIENT_HELLO_SNIFF_LEN);
@@ -118,14 +136,22 @@ pub fn extract_tls_sni(buf: &[u8]) -> Option<String> {
     let mut reassembled = Vec::with_capacity(first_record_len.min(limit));
     let mut offset = 0usize;
     let mut needed_hs: Option<usize> = None;
+    let mut records_seen = 0usize;
     while offset + 5 <= limit {
-        if buf[offset] != 0x16 || buf[offset + 1] != 0x03 {
-            break;
-        }
-        let rec_len = u16::from_be_bytes([buf[offset + 3], buf[offset + 4]]) as usize;
-        if rec_len == 0 {
+        if records_seen >= MAX_TLS_HANDSHAKE_RECORDS {
             return None;
         }
+        if buf[offset] != 0x16
+            || buf[offset + 1] != 0x03
+            || !is_valid_tls_record_minor_version(buf[offset + 2])
+        {
+            return None;
+        }
+        let rec_len = u16::from_be_bytes([buf[offset + 3], buf[offset + 4]]) as usize;
+        if rec_len == 0 || rec_len > MAX_TLS_RECORD_PAYLOAD_LEN {
+            return None;
+        }
+        records_seen += 1;
         let payload_start = offset + 5;
         let payload_end = payload_start.saturating_add(rec_len).min(limit);
         reassembled.extend_from_slice(&buf[payload_start..payload_end]);
@@ -222,9 +248,8 @@ fn extract_sni_from_client_hello_handshake(hs: &[u8]) -> Option<String> {
                 }
                 if name_type == 0x00 && name_len > 0 {
                     if let Ok(s) = std::str::from_utf8(&hs[sni_pos..sni_pos + name_len]) {
-                        let trimmed = s.trim();
-                        if is_valid_hostname(trimmed) {
-                            return Some(trimmed.to_ascii_lowercase());
+                        if let Some(host) = normalize_and_validate_domain(s, false) {
+                            return Some(host);
                         }
                     }
                 }
@@ -271,23 +296,51 @@ fn parse_host_authority(host_raw: &str) -> Option<String> {
     if host_raw.starts_with('[') {
         return None;
     }
-    let host = if let Some((h, _port)) = host_raw.split_once(':') {
-        h.trim()
+    let host = if let Some((h, port)) = host_raw.split_once(':') {
+        let port = port.trim();
+        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        h
     } else {
-        host_raw.trim()
+        host_raw
     };
-    if is_valid_hostname(host) && host.parse::<std::net::IpAddr>().is_err() {
-        Some(host.to_ascii_lowercase())
-    } else {
-        None
-    }
+    normalize_and_validate_domain(host, true)
 }
 
-fn is_valid_hostname(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 253
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_')
+fn normalize_and_validate_domain(raw: &str, allow_trim: bool) -> Option<String> {
+    let s = if allow_trim {
+        raw.trim()
+    } else {
+        if raw.trim() != raw {
+            return None;
+        }
+        raw
+    };
+    let no_root = s.strip_suffix('.').unwrap_or(s);
+    if no_root.is_empty() || no_root.len() > 253 {
+        return None;
+    }
+    let lower = no_root.to_ascii_lowercase();
+    if lower.parse::<std::net::IpAddr>().is_ok()
+        || lower == "localhost"
+        || lower.ends_with(".localhost")
+    {
+        return None;
+    }
+    for label in lower.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return None;
+        }
+    }
+    Some(lower)
 }
 
 #[cfg(test)]
@@ -402,5 +455,65 @@ mod tests {
         let truncated = &build_tls_client_hello("cursor.sh")[..42];
         assert_eq!(sniff_domain(truncated), None);
         assert_eq!(sniff_domain(&[0xFF, 0x00, 0x12, 0x34]), None);
+    }
+
+    #[test]
+    fn rejects_ip_literals_localhost_and_malformed_tls_records_to_prevent_ssrf_and_dos() {
+        // RFC 6066 / SSRF guard: never coerce IP literals or localhost names from SNI or HTTP Host
+        for forbidden in ["127.0.0.1", "localhost", "api.localhost", " example.com ", "-bad.example.com", "a..b.com"] {
+            let pkt = build_tls_client_hello_with_padding(forbidden, 0);
+            assert_eq!(sniff_domain(&pkt), None, "expected TLS SNI '{forbidden}' to be rejected");
+        }
+        assert_eq!(
+            sniff_domain(&build_tls_client_hello_with_padding("gemini.google.com.", 0)),
+            Some("gemini.google.com".to_string())
+        );
+
+        for host_hdr in [
+            b"GET / HTTP/1.1\r\nHost: 127.0.0.1:59553\r\n\r\n".as_slice(),
+            b"GET / HTTP/1.1\r\nHost: localhost:59553\r\n\r\n".as_slice(),
+            b"GET / HTTP/1.1\r\nHost: sub.localhost.\r\n\r\n".as_slice(),
+            b"GET / HTTP/1.1\r\nHost: [::1]:8080\r\n\r\n".as_slice(),
+        ] {
+            assert_eq!(sniff_domain(host_hdr), None);
+        }
+
+        // RFC 8446 record length (>16384), invalid minor version, non-0x16 continuation, and excessive record split
+        let mut oversized_hdr = build_tls_client_hello("gemini.google.com");
+        oversized_hdr[3..5].copy_from_slice(&16385u16.to_be_bytes());
+        assert_eq!(tls_client_hello_expected_len(&oversized_hdr), None);
+        assert_eq!(sniff_domain(&oversized_hdr), None);
+
+        let bad_minor = [0x16, 0x03, 0x09, 0x00, 0x20];
+        assert_eq!(tls_client_hello_expected_len(&bad_minor), None);
+        assert_eq!(sniff_domain(&bad_minor), None);
+
+        let pkt = build_tls_client_hello("gemini.google.com");
+        let hs = &pkt[5..];
+        let mut mixed_content = Vec::new();
+        mixed_content.push(0x16);
+        mixed_content.extend_from_slice(&[0x03, 0x01]);
+        mixed_content.extend_from_slice(&100u16.to_be_bytes());
+        mixed_content.extend_from_slice(&hs[..100]);
+        mixed_content.push(0x17); // ApplicationData instead of Handshake continuation
+        mixed_content.extend_from_slice(&[0x03, 0x01]);
+        mixed_content.extend_from_slice(&((hs.len() - 100) as u16).to_be_bytes());
+        mixed_content.extend_from_slice(&hs[100..]);
+        assert_eq!(tls_client_hello_expected_len(&mixed_content), None);
+        assert_eq!(sniff_domain(&mixed_content), None);
+
+        // > MAX_TLS_HANDSHAKE_RECORDS (16) tiny records must fail closed without O(N^2) drip-feeding
+        let mut drip = Vec::new();
+        let mut off = 0usize;
+        for i in 0..17 {
+            let chunk_len = if i == 16 { hs.len() - off } else { 40 };
+            drip.push(0x16);
+            drip.extend_from_slice(&[0x03, 0x01]);
+            drip.extend_from_slice(&(chunk_len as u16).to_be_bytes());
+            drip.extend_from_slice(&hs[off..off + chunk_len]);
+            off += chunk_len;
+        }
+        assert_eq!(tls_client_hello_expected_len(&drip), None);
+        assert_eq!(sniff_domain(&drip), None);
     }
 }
