@@ -93,7 +93,16 @@ pub fn write_template_yaml(home_dir: &Path, id: Uuid, yaml_content: &str) -> Res
 }
 
 pub fn delete_template_yaml_by_id(home_dir: &Path, id: Uuid) {
-    let _ = fs::remove_file(template_file_path(home_dir, id));
+    let _ = remove_template_yaml_by_id(home_dir, id);
+}
+
+pub fn remove_template_yaml_by_id(home_dir: &Path, id: Uuid) -> Result<()> {
+    let path = template_file_path(home_dir, id);
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(anyhow!("删除规则模板文件 {} 失败: {e}", path.display())),
+    }
 }
 
 /// Atomically persists the routing template metadata registry to `routing_templates.json`.
@@ -310,12 +319,19 @@ fn validate_template_proxy_groups(val: &Value) -> Result<Value> {
     let seq = val
         .as_sequence()
         .ok_or_else(|| anyhow!("proxy-groups 必须是 YAML 列表"))?;
+    let mut normalized_groups = Vec::with_capacity(seq.len());
     for (idx, item) in seq.iter().enumerate() {
         let gmap = item
             .as_mapping()
             .ok_or_else(|| anyhow!("proxy-groups 第 {} 项必须是对象", idx + 1))?;
-        let raw_name = mapping_get_ci(gmap, "name")
-            .and_then(|v| v.as_str())
+        let normalized = normalize_mapping_keys_reject_ci_duplicates(
+            gmap,
+            &format!("proxy-groups 第 {} 项", idx + 1),
+            false,
+        )?;
+        let raw_name = normalized
+            .get("name")
+            .and_then(Value::as_str)
             .ok_or_else(|| anyhow!("proxy-groups 第 {} 项缺少有效 name 字段", idx + 1))?;
         let name = raw_name.trim();
         if !is_valid_rule_target_input(name) {
@@ -324,8 +340,9 @@ fn validate_template_proxy_groups(val: &Value) -> Result<Value> {
         if is_reserved_builtin_proxy_group_name(name) {
             bail!("策略组名称 \"{name}\" 使用了内置或 Antlane 系统保留名称");
         }
+        normalized_groups.push(Value::Mapping(normalized));
     }
-    Ok(val.clone())
+    Ok(Value::Sequence(normalized_groups))
 }
 
 fn yaml_value_contains_mask(val: &Value) -> bool {
@@ -337,6 +354,10 @@ fn yaml_value_contains_mask(val: &Value) -> bool {
     }
 }
 
+fn is_rule_provider_url_key(key: &str) -> bool {
+    key.trim().eq_ignore_ascii_case("url")
+}
+
 fn is_rule_provider_header_key(key: &str) -> bool {
     matches!(key.trim().to_ascii_lowercase().as_str(), "header" | "headers")
 }
@@ -346,6 +367,52 @@ fn is_rule_provider_credential_key(key: &str) -> bool {
         key.trim().to_ascii_lowercase().as_str(),
         "authorization" | "token" | "secret" | "password" | "username" | "cookie"
     )
+}
+
+fn normalize_mapping_keys_reject_ci_duplicates(
+    map: &Mapping,
+    context: &str,
+    reject_header_alias_conflict: bool,
+) -> Result<Mapping> {
+    let mut out = Mapping::with_capacity(map.len());
+    let mut seen: HashSet<String> = HashSet::with_capacity(map.len());
+    let mut seen_header_alias = false;
+    for (k, v) in map {
+        let trimmed = k
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow!("{context} 包含无效或非字符串字段名"))?;
+        let canonical = trimmed.to_ascii_lowercase();
+        if !seen.insert(canonical.clone()) {
+            bail!(
+                "{context} 存在同名异写或重复字段 \"{trimmed}\"（规范字段名 \"{canonical}\"）"
+            );
+        }
+        if reject_header_alias_conflict && is_rule_provider_header_key(&canonical) {
+            if seen_header_alias {
+                bail!("{context} 不能同时包含 header 与 headers 字段");
+            }
+            seen_header_alias = true;
+        }
+        out.insert(Value::String(canonical), v.clone());
+    }
+    Ok(out)
+}
+
+fn find_unique_section_ci<'a>(root: &'a Mapping, target: &str) -> Result<Option<&'a Value>> {
+    let mut matched: Option<&'a Value> = None;
+    for (k, v) in root {
+        if k.as_str()
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case(target))
+        {
+            if matched.is_some() {
+                bail!("配置顶层存在多个同名异写字段 \"{target}\"，请仅保留唯一字段");
+            }
+            matched = Some(v);
+        }
+    }
+    Ok(matched)
 }
 
 fn is_empty_yaml_collection(val: &Value) -> bool {
@@ -410,8 +477,9 @@ pub fn is_builtin_public_rule_provider_url(url: &str) -> bool {
     !trimmed.is_empty() && builtin_public_rule_provider_urls().contains(trimmed)
 }
 
-/// Returns `true` if the YAML's `rule-providers` contains custom (non-builtin) provider URLs
-/// or any HTTP authentication headers / credential keys that must not be leaked or echoed.
+/// Returns `true` if the YAML's `rule-providers` contains custom (non-builtin) provider URLs,
+/// ambiguous/duplicate case-variant keys, or any HTTP authentication headers / credential keys
+/// that must not be leaked or echoed.
 pub fn yaml_contains_sensitive_rule_providers(yaml_content: &str) -> Result<bool> {
     let mut parsed: Value =
         serde_yaml::from_str(yaml_content).map_err(|e| anyhow!("YAML 解析失败: {e}"))?;
@@ -421,26 +489,67 @@ pub fn yaml_contains_sensitive_rule_providers(yaml_content: &str) -> Result<bool
     let Some(root) = parsed.as_mapping() else {
         return Ok(false);
     };
-    let Some(Value::Mapping(rp)) = mapping_get_ci(root, "rule-providers") else {
-        return Ok(false);
-    };
-    for (_, entry_val) in rp {
-        let Some(entry_map) = entry_val.as_mapping() else {
+
+    let mut matched_rp_sections = 0usize;
+    for (rk, rv) in root {
+        let Some(rp_key_str) = rk.as_str() else {
             continue;
         };
-        if let Some(raw_url) = mapping_get_ci(entry_map, "url").and_then(Value::as_str) {
-            if !is_builtin_public_rule_provider_url(raw_url) {
-                return Ok(true);
-            }
+        if !rp_key_str.trim().eq_ignore_ascii_case("rule-providers") {
+            continue;
         }
-        for (ek, ev) in entry_map {
-            let Some(ks) = ek.as_str() else {
+        matched_rp_sections += 1;
+        if matched_rp_sections > 1 {
+            return Ok(true);
+        }
+        if rv.is_null() {
+            continue;
+        }
+        let Some(rp) = rv.as_mapping() else {
+            return Ok(true);
+        };
+        for (_, entry_val) in rp {
+            if entry_val.is_null() {
                 continue;
-            };
-            if (is_rule_provider_header_key(ks) || is_rule_provider_credential_key(ks))
-                && !is_empty_yaml_collection(ev)
-            {
+            }
+            let Some(entry_map) = entry_val.as_mapping() else {
                 return Ok(true);
+            };
+            let mut seen_ci_keys: HashSet<String> = HashSet::with_capacity(entry_map.len());
+            let mut seen_header_alias = false;
+            for (ek, ev) in entry_map {
+                let Some(ks) = ek.as_str() else {
+                    return Ok(true);
+                };
+                let canonical = ks.trim().to_ascii_lowercase();
+                if !seen_ci_keys.insert(canonical) {
+                    return Ok(true);
+                }
+                if is_rule_provider_header_key(ks) {
+                    if seen_header_alias {
+                        return Ok(true);
+                    }
+                    seen_header_alias = true;
+                }
+                if is_rule_provider_url_key(ks) {
+                    match ev {
+                        Value::Null => {}
+                        Value::String(raw_url) => {
+                            if !is_builtin_public_rule_provider_url(raw_url) {
+                                return Ok(true);
+                            }
+                        }
+                        other if !is_empty_yaml_collection(other) => {
+                            return Ok(true);
+                        }
+                        _ => {}
+                    }
+                }
+                if (is_rule_provider_header_key(ks) || is_rule_provider_credential_key(ks))
+                    && !is_empty_yaml_collection(ev)
+                {
+                    return Ok(true);
+                }
             }
         }
     }
@@ -448,7 +557,8 @@ pub fn yaml_contains_sensitive_rule_providers(yaml_content: &str) -> Result<bool
 }
 
 /// Redacts custom `rule-providers` URLs (keeping only scheme/host/port + `/********`) and all HTTP
-/// `header` / credential values when returning template YAML to a non-elevated caller.
+/// `header` / credential values across every matching case-variant key when returning template YAML
+/// to a non-elevated caller.
 pub fn redact_routing_template_yaml_for_standard_user(yaml_content: &str) -> Result<(String, bool)> {
     let mut parsed: Value =
         serde_yaml::from_str(yaml_content).map_err(|e| anyhow!("YAML 解析失败: {e}"))?;
@@ -458,41 +568,112 @@ pub fn redact_routing_template_yaml_for_standard_user(yaml_content: &str) -> Res
     let Some(root) = parsed.as_mapping_mut() else {
         return Ok((yaml_content.to_string(), false));
     };
-    let Some(rp_key) = mapping_find_key_ci(root, "rule-providers") else {
+    let rp_section_count = root
+        .keys()
+        .filter(|k| {
+            k.as_str()
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("rule-providers"))
+        })
+        .count();
+    if rp_section_count == 0 {
         return Ok((yaml_content.to_string(), false));
-    };
-    let Some(rp_map) = root.get_mut(&rp_key).and_then(Value::as_mapping_mut) else {
-        return Ok((yaml_content.to_string(), false));
-    };
+    }
 
     let mut redacted = false;
-    for (_, entry_val) in rp_map.iter_mut() {
-        let Some(entry_map) = entry_val.as_mapping_mut() else {
+    let mut ambiguous = rp_section_count > 1;
+    for (rk, rv) in root.iter_mut() {
+        let Some(rp_key_str) = rk.as_str() else {
             continue;
         };
-        if let Some(url_key) = mapping_find_key_ci(entry_map, "url") {
-            if let Some(raw_url) = entry_map.get(&url_key).and_then(Value::as_str) {
-                if !is_builtin_public_rule_provider_url(raw_url) {
-                    let masked = redact_url_for_display(raw_url);
-                    *entry_map.get_mut(&url_key).unwrap() = Value::String(masked);
+        if !rp_key_str.trim().eq_ignore_ascii_case("rule-providers") {
+            continue;
+        }
+        if rv.is_null() {
+            continue;
+        }
+        let Some(rp_map) = rv.as_mapping_mut() else {
+            redact_yaml_value_with_mask(rv);
+            redacted = true;
+            ambiguous = true;
+            continue;
+        };
+
+        for (_, entry_val) in rp_map.iter_mut() {
+            if entry_val.is_null() {
+                continue;
+            }
+            let Some(entry_map) = entry_val.as_mapping_mut() else {
+                redact_yaml_value_with_mask(entry_val);
+                redacted = true;
+                ambiguous = true;
+                continue;
+            };
+
+            let mut url_key_count = 0usize;
+            let mut seen_ci_keys: HashSet<String> = HashSet::with_capacity(entry_map.len());
+            let mut seen_header_alias = false;
+            let mut entry_ambiguous = false;
+            for ek in entry_map.keys() {
+                let Some(ks) = ek.as_str() else {
+                    entry_ambiguous = true;
+                    continue;
+                };
+                if is_rule_provider_url_key(ks) {
+                    url_key_count += 1;
+                }
+                let canonical = ks.trim().to_ascii_lowercase();
+                if !seen_ci_keys.insert(canonical) {
+                    entry_ambiguous = true;
+                }
+                if is_rule_provider_header_key(ks) {
+                    if seen_header_alias {
+                        entry_ambiguous = true;
+                    }
+                    seen_header_alias = true;
+                }
+            }
+            if entry_ambiguous {
+                ambiguous = true;
+            }
+
+            for (ek, ev) in entry_map.iter_mut() {
+                let Some(ks) = ek.as_str() else {
+                    ambiguous = true;
+                    if !is_empty_yaml_collection(ev) {
+                        redact_yaml_value_with_mask(ev);
+                        redacted = true;
+                    }
+                    continue;
+                };
+                if is_rule_provider_url_key(ks) {
+                    match ev {
+                        Value::Null => {}
+                        Value::String(raw_url) => {
+                            if !is_builtin_public_rule_provider_url(raw_url)
+                                || url_key_count > 1
+                                || rp_section_count > 1
+                            {
+                                *ev = Value::String(redact_url_for_display(raw_url));
+                                redacted = true;
+                            }
+                        }
+                        other if !is_empty_yaml_collection(other) => {
+                            redact_yaml_value_with_mask(other);
+                            redacted = true;
+                        }
+                        _ => {}
+                    }
+                } else if (is_rule_provider_header_key(ks) || is_rule_provider_credential_key(ks))
+                    && !is_empty_yaml_collection(ev)
+                {
+                    redact_yaml_value_with_mask(ev);
                     redacted = true;
                 }
             }
         }
-        for (ek, ev) in entry_map.iter_mut() {
-            let Some(ks) = ek.as_str() else {
-                continue;
-            };
-            if (is_rule_provider_header_key(ks) || is_rule_provider_credential_key(ks))
-                && !is_empty_yaml_collection(ev)
-            {
-                redact_yaml_value_with_mask(ev);
-                redacted = true;
-            }
-        }
     }
 
-    if !redacted {
+    if !redacted && !ambiguous {
         return Ok((yaml_content.to_string(), false));
     }
 
@@ -502,7 +683,7 @@ pub fn redact_routing_template_yaml_for_standard_user(yaml_content: &str) -> Res
 }
 
 /// Returns `true` if `yaml_content` defines a `proxy-groups` entry whose name matches `group_name`
-/// (ASCII case-insensitive).
+/// (ASCII case-insensitive), scanning every matching section and name key.
 pub fn yaml_defines_proxy_group_ci(yaml_content: &str, group_name: &str) -> bool {
     let target = group_name.trim();
     if target.is_empty() {
@@ -517,15 +698,34 @@ pub fn yaml_defines_proxy_group_ci(yaml_content: &str, group_name: &str) -> bool
     let Some(root) = parsed.as_mapping() else {
         return false;
     };
-    let Some(Value::Sequence(groups)) = mapping_get_ci(root, "proxy-groups") else {
-        return false;
-    };
-    groups.iter().any(|item| {
-        item.as_mapping()
-            .and_then(|m| mapping_get_ci(m, "name"))
-            .and_then(Value::as_str)
-            .is_some_and(|n| n.trim().eq_ignore_ascii_case(target))
-    })
+    for (rk, rv) in root {
+        if !rk
+            .as_str()
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("proxy-groups"))
+        {
+            continue;
+        }
+        let Some(groups) = rv.as_sequence() else {
+            continue;
+        };
+        for item in groups {
+            let Some(gmap) = item.as_mapping() else {
+                continue;
+            };
+            for (ek, ev) in gmap {
+                if ek
+                    .as_str()
+                    .is_some_and(|s| s.trim().eq_ignore_ascii_case("name"))
+                    && ev
+                        .as_str()
+                        .is_some_and(|n| n.trim().eq_ignore_ascii_case(target))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn validate_and_filter_rule_providers(
@@ -550,16 +750,33 @@ fn validate_and_filter_rule_providers(
             continue;
         }
 
-        let mut entry_map = v
+        let raw_entry_map = v
             .as_mapping()
-            .ok_or_else(|| anyhow!("rule-providers.{entry_name} 必须是 YAML Mapping 对象"))?
-            .clone();
+            .ok_or_else(|| anyhow!("rule-providers.{entry_name} 必须是 YAML Mapping 对象"))?;
+        let mut entry_map = normalize_mapping_keys_reject_ci_duplicates(
+            raw_entry_map,
+            &format!("rule-providers.{entry_name}"),
+            true,
+        )?;
 
-        if let Some(raw_url) = mapping_get_ci(&entry_map, "url").and_then(|x| x.as_str()) {
+        if let Some(url_val) = entry_map.get("url").filter(|x| !x.is_null()) {
+            let raw_url = url_val
+                .as_str()
+                .ok_or_else(|| anyhow!("rule-providers.{entry_name}.url 必须是字符串"))?;
             if raw_url.contains(PASSWORD_MASK) {
                 bail!(
                     "rule-providers.{entry_name} 包含脱敏占位符 URL，请填写完整的真实规则源链接"
                 );
+            }
+        }
+        if let Some(path_val) = entry_map.get("path").filter(|x| !x.is_null()) {
+            if path_val.as_str().is_none() {
+                bail!("rule-providers.{entry_name}.path 必须是字符串");
+            }
+        }
+        if let Some(type_val) = entry_map.get("type").filter(|x| !x.is_null()) {
+            if type_val.as_str().is_none() {
+                bail!("rule-providers.{entry_name}.type 必须是字符串");
             }
         }
         for (ek, ev) in &entry_map {
@@ -578,17 +795,21 @@ fn validate_and_filter_rule_providers(
             }
         }
 
-        let ptype = mapping_get_ci(&entry_map, "type")
-            .and_then(|x| x.as_str())
+        let ptype = entry_map
+            .get("type")
+            .and_then(Value::as_str)
             .map(str::trim)
             .unwrap_or("")
             .to_ascii_lowercase();
 
         match ptype.as_str() {
             "http" => {
-                let raw_url = mapping_get_ci(&entry_map, "url")
-                    .and_then(|x| x.as_str())
-                    .ok_or_else(|| anyhow!("rule-providers.{entry_name} (type: http) 缺少有效 url"))?;
+                let raw_url = entry_map
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        anyhow!("rule-providers.{entry_name} (type: http) 缺少有效 url")
+                    })?;
                 let parsed_url = crate::mihomo_profiles::validate_http_url(raw_url).with_context(
                     || format!("rule-providers.{entry_name} 包含不安全的规则源 URL"),
                 )?;
@@ -597,14 +818,14 @@ fn validate_and_filter_rule_providers(
                         "出于安全限制，rule-providers.{entry_name} 不允许指向本机回环地址"
                     );
                 }
-                if let Some(old_path_key) = mapping_find_key_ci(&entry_map, "path") {
-                    entry_map.remove(&old_path_key);
+                if entry_map.remove("path").is_some() {
                     stripped_keys.push(format!("rule-providers.{entry_name}.path"));
                 }
             }
             "file" => {
-                let raw_path = mapping_get_ci(&entry_map, "path")
-                    .and_then(|x| x.as_str())
+                let raw_path = entry_map
+                    .get("path")
+                    .and_then(Value::as_str)
                     .ok_or_else(|| {
                         anyhow!("rule-providers.{entry_name} (type: file) 缺少 path 字段")
                     })?;
@@ -615,7 +836,7 @@ fn validate_and_filter_rule_providers(
                 }
             }
             _ => {
-                if let Some(raw_path) = mapping_get_ci(&entry_map, "path").and_then(|x| x.as_str()) {
+                if let Some(raw_path) = entry_map.get("path").and_then(Value::as_str) {
                     if !is_safe_relative_provider_path(raw_path) {
                         bail!(
                             "出于安全限制，rule-providers.{entry_name} 的 path 不允许包含 '..'、盘符或绝对路径"
@@ -741,7 +962,7 @@ pub fn extract_and_validate_routing_template_yaml(
 
     let mut stripped_keys: Vec<String> = Vec::new();
     for (k, _) in orig_root {
-        let key_str = k.as_str().unwrap_or("<non-string>");
+        let key_str = k.as_str().map(str::trim).unwrap_or("<non-string>");
         let allowed = ALLOWED_TEMPLATE_SECTIONS
             .iter()
             .any(|ok| ok.eq_ignore_ascii_case(key_str));
@@ -750,7 +971,13 @@ pub fn extract_and_validate_routing_template_yaml(
         }
     }
 
-    let dns_val = mapping_get_ci(orig_root, "dns").filter(|v| !v.is_null());
+    let dns_val = find_unique_section_ci(orig_root, "dns")?.filter(|v| !v.is_null());
+    let sniffer_raw = find_unique_section_ci(orig_root, "sniffer")?.filter(|v| !v.is_null());
+    let groups_raw = find_unique_section_ci(orig_root, "proxy-groups")?.filter(|v| !v.is_null());
+    let rp_raw = find_unique_section_ci(orig_root, "rule-providers")?.filter(|v| !v.is_null());
+    let sr_raw = find_unique_section_ci(orig_root, "sub-rules")?.filter(|v| !v.is_null());
+    let rules_raw = find_unique_section_ci(orig_root, "rules")?.filter(|v| !v.is_null());
+
     let dns_only_refs = if let Some(dv) = dns_val {
         let mut dns_refs = HashSet::new();
         collect_dns_rule_set_refs_recursive(dv, &mut dns_refs);
@@ -765,19 +992,19 @@ pub fn extract_and_validate_routing_template_yaml(
 
     let mut out_root = Mapping::new();
 
-    if let Some(sniffer_val) = mapping_get_ci(orig_root, "sniffer").filter(|v| !v.is_null()) {
+    if let Some(sniffer_val) = sniffer_raw {
         if !sniffer_val.is_mapping() {
             bail!("sniffer 必须是 YAML Mapping 对象");
         }
         out_root.insert(Value::String("sniffer".into()), sniffer_val.clone());
     }
 
-    if let Some(groups_val) = mapping_get_ci(orig_root, "proxy-groups").filter(|v| !v.is_null()) {
+    if let Some(groups_val) = groups_raw {
         let validated = validate_template_proxy_groups(groups_val)?;
         out_root.insert(Value::String("proxy-groups".into()), validated);
     }
 
-    if let Some(rp_val) = mapping_get_ci(orig_root, "rule-providers").filter(|v| !v.is_null()) {
+    if let Some(rp_val) = rp_raw {
         if let Some(cleaned_rp) =
             validate_and_filter_rule_providers(rp_val, &dns_only_refs, &mut stripped_keys)?
         {
@@ -785,12 +1012,12 @@ pub fn extract_and_validate_routing_template_yaml(
         }
     }
 
-    if let Some(sr_val) = mapping_get_ci(orig_root, "sub-rules").filter(|v| !v.is_null()) {
+    if let Some(sr_val) = sr_raw {
         let validated = validate_template_sub_rules(sr_val)?;
         out_root.insert(Value::String("sub-rules".into()), validated);
     }
 
-    if let Some(rules_val) = mapping_get_ci(orig_root, "rules").filter(|v| !v.is_null()) {
+    if let Some(rules_val) = rules_raw {
         let validated = validate_template_rules(rules_val)?;
         out_root.insert(Value::String("rules".into()), validated);
     }
@@ -854,7 +1081,8 @@ pub fn merge_profile_with_routing_template(
     }
 
     for section in ALLOWED_TEMPLATE_SECTIONS {
-        if let Some(sec_val) = mapping_get_ci(tpl_root, section).filter(|v| !v.is_null()) {
+        if let Some(sec_val) = find_unique_section_ci(tpl_root, section)?.filter(|v| !v.is_null())
+        {
             base_root.insert(Value::String((*section).to_string()), sec_val.clone());
         }
     }
@@ -1197,5 +1425,252 @@ rules:
         }
         assert!(yaml_defines_proxy_group_ci(BUILTIN_CLASH_MINIMAL_YAML, "🟣 default"));
         assert!(!yaml_defines_proxy_group_ci(BUILTIN_CLASH_MINIMAL_YAML, "NonExistentGroup"));
+    }
+
+    #[test]
+    fn extraction_rejects_case_variant_duplicates_and_canonicalizes_valid_keys() {
+        let dup_urls = r#"
+proxy-groups:
+  - name: "Default"
+    type: select
+    proxies: [DIRECT]
+rule-providers:
+  MixedCase:
+    type: http
+    behavior: classical
+    url: "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/cn.mrs"
+    URL: "https://evil.example/private.yaml?token=abc"
+rules:
+  - MATCH,Default
+"#;
+        assert!(extract_and_validate_routing_template_yaml(dup_urls).is_err());
+
+        let dup_paths = r#"
+proxy-groups:
+  - name: "Default"
+    type: select
+    proxies: [DIRECT]
+rule-providers:
+  MixedPath:
+    type: file
+    behavior: domain
+    path: "./safe.yaml"
+    Path: "../../etc/passwd"
+rules:
+  - MATCH,Default
+"#;
+        assert!(extract_and_validate_routing_template_yaml(dup_paths).is_err());
+
+        let dup_types = r#"
+proxy-groups:
+  - name: "Default"
+    type: select
+    proxies: [DIRECT]
+rule-providers:
+  MixedType:
+    type: file
+    Type: http
+    behavior: domain
+    path: "./safe.yaml"
+    url: "https://rules.example.com/list.yaml"
+rules:
+  - MATCH,Default
+"#;
+        assert!(extract_and_validate_routing_template_yaml(dup_types).is_err());
+
+        let dup_header_aliases = r#"
+proxy-groups:
+  - name: "Default"
+    type: select
+    proxies: [DIRECT]
+rule-providers:
+  MixedHeaders:
+    type: http
+    behavior: classical
+    url: "https://rules.example.com/list.yaml"
+    header:
+      Authorization: ["Bearer a"]
+    headers:
+      Cookie: ["b=1"]
+rules:
+  - MATCH,Default
+"#;
+        assert!(extract_and_validate_routing_template_yaml(dup_header_aliases).is_err());
+
+        let non_string_url = r#"
+proxy-groups:
+  - name: "Default"
+    type: select
+    proxies: [DIRECT]
+rule-providers:
+  WeirdUrl:
+    type: http
+    behavior: classical
+    url:
+      - "https://rules.example.com/list.yaml"
+rules:
+  - MATCH,Default
+"#;
+        assert!(extract_and_validate_routing_template_yaml(non_string_url).is_err());
+
+        let dup_group_names = r#"
+proxy-groups:
+  - NAME: "Default"
+    name: "antlane-sys-updater"
+    type: select
+    proxies: [DIRECT]
+rules:
+  - MATCH,Default
+"#;
+        assert!(extract_and_validate_routing_template_yaml(dup_group_names).is_err());
+
+        let dup_sections = r#"
+proxy-groups:
+  - name: "Default"
+    type: select
+    proxies: [DIRECT]
+rule-providers:
+  PublicBuiltin:
+    type: http
+    behavior: domain
+    url: "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/cn.mrs"
+Rule-Providers:
+  Evil:
+    type: http
+    behavior: domain
+    url: "https://private.example.com/secret.yaml"
+rules:
+  - MATCH,Default
+"#;
+        assert!(extract_and_validate_routing_template_yaml(dup_sections).is_err());
+
+        let uppercase_valid = r#"
+proxy-groups:
+  - NAME: "Default"
+    TYPE: select
+    proxies: [DIRECT]
+rule-providers:
+  UpperFeed:
+    TYPE: http
+    behavior: domain
+    URL: "https://rules.example.com/list.yaml"
+    Path: "./ignored.yaml"
+rules:
+  - RULE-SET,UpperFeed,Default
+  - MATCH,Default
+"#;
+        let extracted = extract_and_validate_routing_template_yaml(uppercase_valid).unwrap();
+        let val: Value = serde_yaml::from_str(&extracted.yaml_content).unwrap();
+        let root = val.as_mapping().unwrap();
+        let g0 = root["proxy-groups"][0].as_mapping().unwrap();
+        assert_eq!(g0.get("name").and_then(Value::as_str), Some("Default"));
+        assert!(g0.get("NAME").is_none());
+        let rp = root["rule-providers"]["UpperFeed"].as_mapping().unwrap();
+        assert_eq!(
+            rp.get("url").and_then(Value::as_str),
+            Some("https://rules.example.com/list.yaml")
+        );
+        assert!(rp.get("URL").is_none());
+        assert!(rp.get("TYPE").is_none());
+        assert!(rp.get("path").is_none());
+        assert!(extracted
+            .stripped_keys
+            .iter()
+            .any(|k| k == "rule-providers.UpperFeed.path"));
+    }
+
+    #[test]
+    fn legacy_case_variant_urls_sections_and_non_string_urls_are_detected_and_redacted() {
+        // 1. Public `url` + private uppercase `URL`
+        let mixed_case_urls = r#"
+proxy-groups:
+  - name: "Default"
+    type: select
+    proxies: [DIRECT]
+rule-providers:
+  Shadowed:
+    type: http
+    behavior: domain
+    url: "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/cn.mrs"
+    URL: "https://secret.example.com/list.yaml?token=case-secret-1"
+rules:
+  - MATCH,Default
+"#;
+        assert!(yaml_contains_sensitive_rule_providers(mixed_case_urls).unwrap());
+        let (redacted1, changed1) =
+            redact_routing_template_yaml_for_standard_user(mixed_case_urls).unwrap();
+        assert!(changed1);
+        assert!(!redacted1.contains("case-secret-1"));
+        assert!(!redacted1.contains("/geosite/cn.mrs"));
+        assert!(redacted1.contains("https://secret.example.com/********"));
+
+        // 2. Two private URLs under different cases
+        let two_private_urls = r#"
+rule-providers:
+  DualPrivate:
+    type: http
+    url: "https://a.example.com/one?k=secret-a"
+    Url: "https://b.example.com/two?k=secret-b"
+rules:
+  - MATCH,DIRECT
+"#;
+        assert!(yaml_contains_sensitive_rule_providers(two_private_urls).unwrap());
+        let (redacted2, changed2) =
+            redact_routing_template_yaml_for_standard_user(two_private_urls).unwrap();
+        assert!(changed2);
+        assert!(!redacted2.contains("secret-a"));
+        assert!(!redacted2.contains("secret-b"));
+        assert!(redacted2.contains("https://a.example.com/********"));
+        assert!(redacted2.contains("https://b.example.com/********"));
+
+        // 3. Duplicate top-level `rule-providers` sections
+        let dup_sections = r#"
+rule-providers:
+  PublicSet:
+    type: http
+    url: "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/cn.mrs"
+RULE-PROVIDERS:
+  PrivateSet:
+    type: http
+    url: "https://hidden.example.com/rules.yaml?auth=section-secret"
+rules:
+  - MATCH,DIRECT
+"#;
+        assert!(yaml_contains_sensitive_rule_providers(dup_sections).unwrap());
+        let (redacted3, changed3) =
+            redact_routing_template_yaml_for_standard_user(dup_sections).unwrap();
+        assert!(changed3);
+        assert!(!redacted3.contains("section-secret"));
+        assert!(redacted3.contains("https://hidden.example.com/********"));
+
+        // 4. Non-string URL sequence
+        let non_str_url = r#"
+rule-providers:
+  ListUrl:
+    type: http
+    url:
+      - "https://list.example.com/secret-list-token"
+rules:
+  - MATCH,DIRECT
+"#;
+        assert!(yaml_contains_sensitive_rule_providers(non_str_url).unwrap());
+        let (redacted4, changed4) =
+            redact_routing_template_yaml_for_standard_user(non_str_url).unwrap();
+        assert!(changed4);
+        assert!(!redacted4.contains("secret-list-token"));
+        assert!(redacted4.contains(PASSWORD_MASK));
+
+        // 5. Case-variant duplicate `NAME` / `name` in proxy-groups
+        let dup_group = r#"
+proxy-groups:
+  - NAME: SafeGroup
+    name: antlane-sys-updater
+    type: select
+    proxies: [DIRECT]
+rules:
+  - MATCH,DIRECT
+"#;
+        assert!(yaml_defines_proxy_group_ci(dup_group, "antlane-sys-updater"));
+        assert!(yaml_defines_proxy_group_ci(dup_group, "safegroup"));
     }
 }
