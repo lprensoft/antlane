@@ -4,14 +4,17 @@ mod service_security;
 mod single_instance;
 mod updater;
 
-use antlane_common::{BackupUiPrefs, IpcRequest, IpcResponse, CONTROL_PIPE_NAME, STATUS_PIPE_NAME};
+use antlane_common::{
+    BackupUiPrefs, IpcRequest, IpcResponse, CONTROL_PIPE_NAME, STATUS_PIPE_NAME, USER_PIPE_NAME,
+};
 use antlane_core::wfp::WfpManager;
 use antlane_core::AntlaneEngine;
 use anyhow::{anyhow, bail, Result};
 use ipc_server::{
-    create_pipe_server, create_status_pipe_server, read_bounded_line, send_single_ipc_request,
-    serve_ipc_server, serve_status_ipc_server, ServiceIpcHandler, ServiceStatusIpcHandler,
-    CONTROL_PIPE_SDDL, STATUS_PIPE_SDDL,
+    create_pipe_server, create_status_pipe_server, create_user_pipe_server, read_bounded_line,
+    send_single_ipc_request, serve_ipc_server, serve_status_ipc_server, serve_user_ipc_server,
+    ServiceIpcHandler, ServiceStatusIpcHandler, ServiceUserIpcHandler, CONTROL_PIPE_SDDL,
+    STATUS_PIPE_SDDL, USER_PIPE_SDDL,
 };
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
@@ -69,7 +72,7 @@ fn main() -> Result<()> {
             init_logging();
             let target_exe = parse_install_service_target_exe(&args[2..])?;
             if let Err(e) = install_windows_service_for_path(target_exe.as_deref()) {
-                exit_if_unsafe_service_path_error(e)?;
+                exit_if_unsafe_service_path_error(e).or_else(exit_if_unsafe_service_start_error)?;
             }
         }
         "verify-install-dir" => {
@@ -83,7 +86,9 @@ fn main() -> Result<()> {
         }
         "start-service" => {
             init_logging();
-            start_windows_service_or_daemon_if_disabled()?;
+            if let Err(e) = start_windows_service_or_daemon_if_disabled() {
+                exit_if_unsafe_service_start_error(e)?;
+            }
         }
         "disable-unsafe-service" => {
             if !args[2..].is_empty() {
@@ -324,6 +329,8 @@ fn run_daemon_blocking() -> Result<()> {
         let first_pipe = create_pipe_server(CONTROL_PIPE_NAME, Some(CONTROL_PIPE_SDDL), true)?;
         let first_status_pipe =
             create_status_pipe_server(STATUS_PIPE_NAME, Some(STATUS_PIPE_SDDL), true)?;
+        let first_user_pipe =
+            create_user_pipe_server(USER_PIPE_NAME, Some(USER_PIPE_SDDL), true)?;
         let engine = AntlaneEngine::start(None).await?;
         let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
 
@@ -333,6 +340,9 @@ fn run_daemon_blocking() -> Result<()> {
             require_elevation: true,
         });
         let status_handler = std::sync::Arc::new(ServiceStatusIpcHandler {
+            engine: engine.clone(),
+        });
+        let user_handler = std::sync::Arc::new(ServiceUserIpcHandler {
             engine: engine.clone(),
         });
         let ipc_shutdown = shutdown_rx.clone();
@@ -367,6 +377,22 @@ fn run_daemon_blocking() -> Result<()> {
                 let _ = status_err_tx.send(true);
             }
         });
+        let user_shutdown = shutdown_rx.clone();
+        let user_err_tx = shutdown_tx.clone();
+        let user_ipc_task = tokio::spawn(async move {
+            if let Err(e) = serve_user_ipc_server(
+                user_handler,
+                first_user_pipe,
+                USER_PIPE_NAME.to_string(),
+                Some(USER_PIPE_SDDL),
+                user_shutdown,
+            )
+            .await
+            {
+                error!("Standard-user IPC server error: {}", e);
+                let _ = user_err_tx.send(true);
+            }
+        });
 
         info!("Antlane daemon running. Press Ctrl+C to stop (persistent Kill Switch stays armed).");
         tokio::select! {
@@ -378,6 +404,7 @@ fn run_daemon_blocking() -> Result<()> {
         engine.shutdown().await;
         ipc_task.abort();
         status_ipc_task.abort();
+        user_ipc_task.abort();
         Ok::<(), anyhow::Error>(())
     })
 }
@@ -438,6 +465,8 @@ fn run_windows_service() -> Result<()> {
         let first_pipe = create_pipe_server(CONTROL_PIPE_NAME, Some(CONTROL_PIPE_SDDL), true)?;
         let first_status_pipe =
             create_status_pipe_server(STATUS_PIPE_NAME, Some(STATUS_PIPE_SDDL), true)?;
+        let first_user_pipe =
+            create_user_pipe_server(USER_PIPE_NAME, Some(USER_PIPE_SDDL), true)?;
         let engine = AntlaneEngine::start(None).await?;
         let handler = std::sync::Arc::new(ServiceIpcHandler {
             engine: engine.clone(),
@@ -445,6 +474,9 @@ fn run_windows_service() -> Result<()> {
             require_elevation: true,
         });
         let status_handler = std::sync::Arc::new(ServiceStatusIpcHandler {
+            engine: engine.clone(),
+        });
+        let user_handler = std::sync::Arc::new(ServiceUserIpcHandler {
             engine: engine.clone(),
         });
         let ipc_shutdown = shutdown_rx.clone();
@@ -464,7 +496,7 @@ fn run_windows_service() -> Result<()> {
             }
         });
         let status_shutdown = shutdown_rx.clone();
-        let status_err_tx = ipc_shutdown_tx;
+        let status_err_tx = ipc_shutdown_tx.clone();
         let status_ipc_task = tokio::spawn(async move {
             if let Err(e) = serve_status_ipc_server(
                 status_handler,
@@ -477,6 +509,22 @@ fn run_windows_service() -> Result<()> {
             {
                 error!("Service Status IPC server error: {}", e);
                 let _ = status_err_tx.send(true);
+            }
+        });
+        let user_shutdown = shutdown_rx.clone();
+        let user_err_tx = ipc_shutdown_tx;
+        let user_ipc_task = tokio::spawn(async move {
+            if let Err(e) = serve_user_ipc_server(
+                user_handler,
+                first_user_pipe,
+                USER_PIPE_NAME.to_string(),
+                Some(USER_PIPE_SDDL),
+                user_shutdown,
+            )
+            .await
+            {
+                error!("Service Standard-user IPC server error: {}", e);
+                let _ = user_err_tx.send(true);
             }
         });
 
@@ -512,6 +560,7 @@ fn run_windows_service() -> Result<()> {
         engine.shutdown().await;
         ipc_task.abort();
         status_ipc_task.abort();
+        user_ipc_task.abort();
         Ok::<(), anyhow::Error>(())
     });
 
@@ -607,6 +656,14 @@ fn windivert_driver_path_differs(configured: &Path, expected_sys: &Path) -> bool
         != updater::normalize_path_key(&updater::strip_verbatim_prefix(expected_sys))
 }
 
+fn should_reset_windivert_driver_service(
+    path_differs: bool,
+    state: ServiceState,
+    start_type: ServiceStartType,
+) -> bool {
+    path_differs || (state == ServiceState::Stopped && start_type == ServiceStartType::Disabled)
+}
+
 fn reset_foreign_windivert_driver_service_best_effort(expected_exe_path: &Path) {
     let Some(expected_sys) = updater::strip_verbatim_prefix(expected_exe_path)
         .parent()
@@ -630,16 +687,26 @@ fn reset_foreign_windivert_driver_service_best_effort(expected_exe_path: &Path) 
     let Ok(cfg) = driver.query_config() else {
         return;
     };
-    if !windivert_driver_path_differs(&cfg.executable_path, &expected_sys) {
+    let path_differs = windivert_driver_path_differs(&cfg.executable_path, &expected_sys);
+    let status = driver.query_status().ok();
+    let should_reset = match status.as_ref() {
+        Some(st) => {
+            should_reset_windivert_driver_service(path_differs, st.current_state, cfg.start_type)
+        }
+        None => path_differs,
+    };
+    if !should_reset {
         return;
     }
 
     info!(
-        "Resetting stale WinDivert driver service (configured={}, expected={})",
+        "Resetting stale WinDivert driver service (configured={}, expected={}, path_differs={}, start_type={:?})",
         cfg.executable_path.display(),
-        expected_sys.display()
+        expected_sys.display(),
+        path_differs,
+        cfg.start_type
     );
-    if let Ok(st) = driver.query_status() {
+    if let Some(st) = status {
         if matches!(
             st.current_state,
             ServiceState::Running | ServiceState::StartPending | ServiceState::StopPending
@@ -804,6 +871,26 @@ fn exit_if_unsafe_service_path_error(err: anyhow::Error) -> Result<()> {
     Err(err)
 }
 
+fn exit_if_unsafe_service_start_error(err: anyhow::Error) -> Result<()> {
+    if err
+        .downcast_ref::<service_security::UnsafeServiceStartDisableFailedError>()
+        .is_some()
+    {
+        error!("{err}");
+        eprintln!("{err}");
+        std::process::exit(service_security::EXIT_CODE_UNSAFE_SERVICE_START_DISABLE_FAILED);
+    }
+    if err
+        .downcast_ref::<service_security::UnsafeServiceStartError>()
+        .is_some()
+    {
+        error!("{err}");
+        eprintln!("{err}");
+        std::process::exit(service_security::EXIT_CODE_UNSAFE_SERVICE_START);
+    }
+    Err(err)
+}
+
 fn disable_service_start_type_only(service_name: &str) -> Result<()> {
     unsafe {
         let scm = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
@@ -852,7 +939,7 @@ fn disable_service_start_type_only(service_name: &str) -> Result<()> {
     }
 }
 
-fn disable_existing_service_if_unsafe() -> Result<()> {
+pub(crate) fn disable_existing_service_if_unsafe() -> Result<()> {
     let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
     let service = match manager.open_service(
         SERVICE_NAME,
@@ -864,15 +951,20 @@ fn disable_existing_service_if_unsafe() -> Result<()> {
     };
 
     let cfg = service.query_config()?;
-    let configured_exe = updater::parse_service_binary_exe(&cfg.executable_path);
-    if service_security::validate_service_binary_security(&configured_exe).is_ok() {
+    let is_safe = match updater::parse_service_binary_exe_strict(&cfg.executable_path) {
+        Ok(configured_exe) => {
+            service_security::validate_service_binary_security(&configured_exe).is_ok()
+        }
+        Err(_) => false,
+    };
+    if is_safe {
         return Ok(());
     }
 
     warn!(
-        "Existing service '{}' points to unsafe path '{}'; disabling auto-start to prevent LocalSystem privilege escalation",
+        "Existing service '{}' has unsafe or ambiguous ImagePath '{}'; disabling auto-start to prevent LocalSystem privilege escalation",
         SERVICE_NAME,
-        configured_exe.display()
+        cfg.executable_path.display()
     );
 
     let mut still_running = false;
@@ -934,6 +1026,62 @@ fn handle_unsafe_service_path_error(err: anyhow::Error) -> anyhow::Error {
     err
 }
 
+fn handle_unsafe_service_start_error_with<F>(
+    err: anyhow::Error,
+    disable_fn: F,
+) -> anyhow::Error
+where
+    F: FnOnce() -> Result<()>,
+{
+    if let Err(disable_err) = disable_fn() {
+        warn!(
+            "Failed disabling unsafe existing service '{}' during start refusal: {disable_err}",
+            SERVICE_NAME
+        );
+        return service_security::UnsafeServiceStartDisableFailedError(format!(
+            "{err}；此外，自动禁用不安全旧版系统服务 '{}' 的开机自启失败：{disable_err}",
+            SERVICE_NAME
+        ))
+        .into();
+    }
+    err
+}
+
+fn handle_unsafe_service_start_error(err: anyhow::Error) -> anyhow::Error {
+    handle_unsafe_service_start_error_with(err, disable_existing_service_if_unsafe)
+}
+
+fn registered_service_path_needs_migration(
+    raw_image_path: &Path,
+    clean_exe_path: &Path,
+) -> bool {
+    match updater::parse_service_binary_exe_strict(raw_image_path) {
+        Ok(configured_exe) => {
+            updater::normalize_path_key(&configured_exe)
+                != updater::normalize_path_key(clean_exe_path)
+        }
+        Err(_) => true,
+    }
+}
+
+fn disarm_unsafe_service_after_migration_failure(migration_err: anyhow::Error) -> anyhow::Error {
+    if let Err(disable_err) = disable_existing_service_if_unsafe() {
+        warn!(
+            "Failed disabling unsafe existing service '{}' after migration failure: {disable_err}",
+            SERVICE_NAME
+        );
+        return service_security::UnsafeServicePathDisableFailedError(format!(
+            "迁移不安全旧版系统服务 '{}' 失败（{migration_err}），且自动禁用其开机自启也失败：{disable_err}",
+            SERVICE_NAME
+        ))
+        .into();
+    }
+    anyhow!(
+        "迁移不安全旧版系统服务 '{}' 失败（{migration_err}），已自动禁用旧服务的开机自启。",
+        SERVICE_NAME
+    )
+}
+
 fn install_windows_service_for_path(target_exe: Option<&Path>) -> Result<()> {
     let exe_path = match target_exe {
         Some(p) => p.to_path_buf(),
@@ -958,9 +1106,12 @@ fn install_windows_service_for_path(target_exe: Option<&Path>) -> Result<()> {
     ) {
         Ok(service) => {
             let cfg = service.query_config()?;
-            let configured_exe = updater::parse_service_binary_exe(&cfg.executable_path);
-            let path_differs = updater::normalize_path_key(&configured_exe)
-                != updater::normalize_path_key(&clean_exe_path);
+            let existing_is_safe = updater::parse_service_binary_exe_strict(&cfg.executable_path)
+                .ok()
+                .as_deref()
+                .is_some_and(|exe| service_security::validate_service_binary_security(exe).is_ok());
+            let path_differs =
+                registered_service_path_needs_migration(&cfg.executable_path, &clean_exe_path);
             let start_differs = cfg.start_type != ServiceStartType::AutoStart;
             let deps_differ = !service_dependencies_match(&cfg.dependencies);
             if path_differs || start_differs || deps_differ {
@@ -1001,14 +1152,22 @@ fn install_windows_service_for_path(target_exe: Option<&Path>) -> Result<()> {
                     }
                     let final_status = service.query_status()?;
                     if final_status.current_state != ServiceState::Stopped {
-                        return Err(anyhow!(
+                        let migration_err = anyhow!(
                             "Existing AntlaneService did not reach Stopped state before path migration (state={:?})",
                             final_status.current_state
-                        ));
+                        );
+                        if !existing_is_safe {
+                            drop(service);
+                            drop(manager);
+                            return Err(disarm_unsafe_service_after_migration_failure(
+                                migration_err,
+                            ));
+                        }
+                        return Err(migration_err);
                     }
                     info!(
                         "Migrating AntlaneService binary path from {} to {}",
-                        configured_exe.display(),
+                        cfg.executable_path.display(),
                         clean_exe_path.display()
                     );
                 } else {
@@ -1026,7 +1185,17 @@ fn install_windows_service_for_path(target_exe: Option<&Path>) -> Result<()> {
                     account_name: None,
                     account_password: None,
                 };
-                service.change_config(&updated)?;
+                if let Err(e) = service.change_config(&updated) {
+                    let migration_err: anyhow::Error = e.into();
+                    if !existing_is_safe {
+                        drop(service);
+                        drop(manager);
+                        return Err(disarm_unsafe_service_after_migration_failure(
+                            migration_err,
+                        ));
+                    }
+                    return Err(migration_err);
+                }
                 configure_service_failure_recovery();
             }
             let status = service.query_status()?;
@@ -1157,8 +1326,16 @@ fn start_windows_service() -> Result<()> {
     let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
     let service = manager.open_service(
         SERVICE_NAME,
-        ServiceAccess::START | ServiceAccess::QUERY_STATUS,
+        ServiceAccess::START | ServiceAccess::QUERY_STATUS | ServiceAccess::QUERY_CONFIG,
     )?;
+
+    let cfg = service.query_config()?;
+    if let Err(err) = service_security::validate_registered_service_image_path(&cfg.executable_path)
+    {
+        drop(service);
+        drop(manager);
+        return Err(handle_unsafe_service_start_error(err));
+    }
 
     let mut status = service.query_status()?;
     match status.current_state {
@@ -1604,5 +1781,74 @@ mod tests {
             cmd.get_current_dir(),
             Some(Path::new(r"C:\Program Files\Antlane"))
         );
+    }
+
+    #[test]
+    fn handle_unsafe_service_start_error_preserves_or_escalates_disable_failure() {
+        let orig: anyhow::Error =
+            service_security::UnsafeServiceStartError("unsafe start".into()).into();
+        let preserved = handle_unsafe_service_start_error_with(orig, || Ok(()));
+        assert!(preserved
+            .downcast_ref::<service_security::UnsafeServiceStartError>()
+            .is_some());
+
+        let orig2: anyhow::Error =
+            service_security::UnsafeServiceStartError("unsafe start".into()).into();
+        let escalated = handle_unsafe_service_start_error_with(orig2, || {
+            Err(anyhow!("access denied modifying SCM"))
+        });
+        assert!(escalated
+            .downcast_ref::<service_security::UnsafeServiceStartDisableFailedError>()
+            .is_some());
+        assert!(escalated
+            .to_string()
+            .contains("access denied modifying SCM"));
+    }
+
+    #[test]
+    fn registered_service_path_needs_migration_flags_ambiguous_and_mismatched_paths() {
+        let target_spaced = Path::new(r"C:\Program Files\Antlane\antlane-service.exe");
+        assert!(registered_service_path_needs_migration(
+            Path::new(r"C:\Program Files\Antlane\antlane-service.exe service"),
+            target_spaced,
+        ));
+        assert!(!registered_service_path_needs_migration(
+            Path::new(r#""C:\Program Files\Antlane\antlane-service.exe" service"#),
+            target_spaced,
+        ));
+        assert!(registered_service_path_needs_migration(
+            Path::new(r#""C:\Old\Antlane\antlane-service.exe" service"#),
+            target_spaced,
+        ));
+
+        let target_nospace = Path::new(r"C:\Antlane\antlane-service.exe");
+        assert!(!registered_service_path_needs_migration(
+            Path::new(r"C:\Antlane\antlane-service.exe service"),
+            target_nospace,
+        ));
+    }
+
+    #[test]
+    fn should_reset_windivert_driver_service_checks_path_and_disabled_stopped_state() {
+        assert!(should_reset_windivert_driver_service(
+            true,
+            ServiceState::Running,
+            ServiceStartType::OnDemand,
+        ));
+        assert!(should_reset_windivert_driver_service(
+            false,
+            ServiceState::Stopped,
+            ServiceStartType::Disabled,
+        ));
+        assert!(!should_reset_windivert_driver_service(
+            false,
+            ServiceState::Running,
+            ServiceStartType::Disabled,
+        ));
+        assert!(!should_reset_windivert_driver_service(
+            false,
+            ServiceState::Stopped,
+            ServiceStartType::OnDemand,
+        ));
     }
 }

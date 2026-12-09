@@ -3,8 +3,9 @@ use crate::tray::AppLocale;
 use antlane_common::BackupUiPrefs;
 use serde::{Deserialize, Serialize};
 use std::ffi::c_void;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawHandle, RawHandle};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -13,14 +14,19 @@ use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::windows::named_pipe::NamedPipeServer;
 use uuid::Uuid;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, LocalFree, ERROR_CANCELLED, HANDLE, INVALID_HANDLE_VALUE,
-    WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, GetLastError, LocalFree, ERROR_CANCELLED, ERROR_SUCCESS, HANDLE,
+    INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
-use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
+use windows_sys::Win32::Security::Authorization::{
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SE_KERNEL_OBJECT,
+};
 use windows_sys::Win32::Security::{
-    CheckTokenMembership, CreateWellKnownSid, GetTokenInformation, TokenElevation,
-    WinBuiltinAdministratorsSid, WinLocalSystemSid, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
-    TOKEN_ELEVATION, TOKEN_QUERY,
+    CheckTokenMembership, CreateWellKnownSid, DuplicateTokenEx, EqualSid, GetTokenInformation,
+    IsTokenRestricted, SecurityImpersonation, TokenElevation, TokenGroups, TokenPrimary,
+    TokenRestrictedSids, TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+    OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
+    SID_AND_ATTRIBUTES, TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_GROUPS, TOKEN_INFORMATION_CLASS,
+    TOKEN_QUERY, TOKEN_USER,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
@@ -28,26 +34,35 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
+use windows_sys::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
 use windows_sys::Win32::System::Pipes::{
     CreateNamedPipeW, GetNamedPipeClientProcessId, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_WAIT,
 };
 use windows_sys::Win32::System::Services::{
     CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceConfigW, QueryServiceStatus,
-    QUERY_SERVICE_CONFIGW, SC_HANDLE, SC_MANAGER_CONNECT, SERVICE_DISABLED, SERVICE_QUERY_CONFIG,
-    SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STOPPED,
-    SERVICE_STOP_PENDING,
+    QueryServiceStatusEx, QUERY_SERVICE_CONFIGW, SC_HANDLE, SC_MANAGER_CONNECT,
+    SC_STATUS_PROCESS_INFO, SERVICE_DISABLED, SERVICE_QUERY_CONFIG, SERVICE_QUERY_STATUS,
+    SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_PROCESS,
+    SERVICE_STOPPED, SERVICE_STOP_PENDING,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetExitCodeProcess, GetProcessId, OpenProcessToken, WaitForSingleObject,
+    CreateProcessWithTokenW, GetCurrentProcess, GetExitCodeProcess, GetProcessId, OpenProcess,
+    OpenProcessToken, QueryFullProcessImageNameW, WaitForSingleObject, CREATE_UNICODE_ENVIRONMENT,
+    PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, STARTUPINFOW,
 };
 use windows_sys::Win32::UI::Shell::{
     ShellExecuteExW, ShellExecuteW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNORMAL};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetShellWindow, GetWindowThreadProcessId, SW_HIDE, SW_SHOWNORMAL,
+};
 
 const SERVICE_NAME: &str = "AntlaneService";
 const SERVICE_EXE_NAME: &str = "antlane-service.exe";
 const SE_ERR_ACCESSDENIED: isize = 5;
+const SE_GROUP_ENABLED: u32 = 0x0000_0004;
+const SE_GROUP_USE_FOR_DENY_ONLY: u32 = 0x0000_0010;
+const TOKEN_MAXIMUM_ALLOWED: u32 = 0x0200_0000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ElevatedServiceAction {
@@ -211,13 +226,12 @@ fn localized_uac_failed_msg(locale: AppLocale, code: isize) -> String {
     }
 }
 
-pub(crate) fn find_service_exe(locale: AppLocale) -> Result<PathBuf, String> {
-    let current = std::env::current_exe().map_err(|e| e.to_string())?;
-    if let Some(dir) = current.parent() {
-        let sibling = dir.join(SERVICE_EXE_NAME);
-        if sibling.is_file() {
-            return Ok(sibling);
-        }
+fn service_exe_candidate() -> Option<PathBuf> {
+    let current = std::env::current_exe().ok()?;
+    let dir = current.parent()?;
+    let sibling = dir.join(SERVICE_EXE_NAME);
+    if sibling.is_file() {
+        return Some(sibling);
     }
 
     #[cfg(debug_assertions)]
@@ -228,11 +242,15 @@ pub(crate) fn find_service_exe(locale: AppLocale) -> Result<PathBuf, String> {
             .join(profile)
             .join(SERVICE_EXE_NAME);
         if fallback.is_file() {
-            return Ok(fallback);
+            return Some(fallback);
         }
     }
 
-    Err(localized_missing_exe_msg(locale))
+    None
+}
+
+pub(crate) fn find_service_exe(locale: AppLocale) -> Result<PathBuf, String> {
+    service_exe_candidate().ok_or_else(|| localized_missing_exe_msg(locale))
 }
 
 fn run_elevated_service_action(
@@ -301,8 +319,92 @@ pub(crate) fn run_elevated_service_args_and_wait(
     locale: AppLocale,
     timeout: Duration,
 ) -> Result<(), String> {
+    run_elevated_service_args_and_wait_coded(args, locale, timeout).map_err(|(_, msg)| msg)
+}
+
+/// Starts the installed service and waits for the elevated helper, preserving a failure code so
+/// the caller can distinguish a refused unsafe service path from a generic launch failure.
+pub(crate) fn run_elevated_service_start_and_wait(
+    locale: AppLocale,
+) -> Result<(), (&'static str, String)> {
+    run_elevated_service_args_and_wait_coded(
+        ElevatedServiceAction::StartService.as_arg(),
+        locale,
+        Duration::from_secs(30),
+    )
+}
+
+fn map_elevated_exit_code(exit_code: u32, locale: AppLocale) -> Option<(&'static str, String)> {
+    match exit_code {
+        20 => Some((
+            "unsafe_install_dir",
+            match locale {
+                AppLocale::ZhCn => {
+                    "拒绝注册系统服务：当前所在目录或其上级目录允许普通用户写入，存在本地提权风险。请使用安装包将 Antlane 安装到 C:\\Program Files\\Antlane 等受保护目录后再启用系统服务；当前目录仅支持以临时后台模式运行。".to_string()
+                }
+                AppLocale::ZhTw => {
+                    "拒絕註冊系統服務：目前所在資料夾或其上層目錄允許一般使用者寫入，存在本機提權風險。請使用安裝程式將 Antlane 安裝至 C:\\Program Files\\Antlane 等受保護目錄後再啟用系統服務；目前資料夾僅支援以暫時背景模式執行。".to_string()
+                }
+                AppLocale::En => {
+                    "Refused registering Windows Service: the current directory or one of its parent directories is writable by standard users (LocalSystem privilege-escalation risk). Please install Antlane into a protected directory such as C:\\Program Files\\Antlane, or run in temporary daemon mode.".to_string()
+                }
+            },
+        )),
+        21 => Some((
+            "unsafe_dir_disable_failed",
+            match locale {
+                AppLocale::ZhCn => {
+                    "拒绝注册系统服务（所在目录存在本地提权风险），且自动禁用指向不安全目录的旧版 AntlaneService 失败。请立即以管理员身份运行命令行执行 'sc stop AntlaneService' 与 'sc delete AntlaneService' 清理旧服务。".to_string()
+                }
+                AppLocale::ZhTw => {
+                    "拒絕註冊系統服務（所在資料夾存在本機提權風險），且自動停用指向不安全目錄的舊版 AntlaneService 失敗。請立即以系統管理員身分執行 'sc stop AntlaneService' 與 'sc delete AntlaneService' 清理舊服務。".to_string()
+                }
+                AppLocale::En => {
+                    "Refused registering Windows Service (unsafe directory permissions) AND disabling the existing unsafe AntlaneService failed. Please run 'sc stop AntlaneService' and 'sc delete AntlaneService' as Administrator.".to_string()
+                }
+            },
+        )),
+        // Mirrors service_security::EXIT_CODE_UNSAFE_SERVICE_START in the antlane-service crate.
+        22 => Some((
+            "unsafe_service_start",
+            match locale {
+                AppLocale::ZhCn => {
+                    "已注册的 Antlane 服务指向普通用户可写、不可信或路径存在歧义的目录，已阻止以 LocalSystem 权限启动并自动禁用其开机自启。请使用安装包将 Antlane 安装到受管理员保护的目录（如 C:\\Program Files\\Antlane）后重新安装服务。".to_string()
+                }
+                AppLocale::ZhTw => {
+                    "已註冊的 Antlane 服務指向一般使用者可寫入、不受信任或路徑存在歧義的資料夾，已阻止以 LocalSystem 權限啟動並自動停用其開機自啟。請使用安裝程式將 Antlane 安裝至受系統管理員保護的資料夾（例如 C:\\Program Files\\Antlane）後重新安裝服務。".to_string()
+                }
+                AppLocale::En => {
+                    "The registered Antlane service points to a standard-user-writable, untrusted, or ambiguous path, so starting it with LocalSystem privileges was blocked and its auto-start has been disabled. Please install Antlane into a protected directory such as C:\\Program Files\\Antlane and reinstall the service.".to_string()
+                }
+            },
+        )),
+        // Mirrors service_security::EXIT_CODE_UNSAFE_SERVICE_START_DISABLE_FAILED in the antlane-service crate.
+        23 => Some((
+            "unsafe_service_start_disable_failed",
+            match locale {
+                AppLocale::ZhCn => {
+                    "已阻止启动指向不安全或存在歧义路径的 Antlane 服务，且自动禁用其开机自启失败。请立即以管理员身份运行命令行执行 'sc stop AntlaneService' 与 'sc delete AntlaneService' 清理旧服务，并使用安装包将 Antlane 安装到受管理员保护的目录（如 C:\\Program Files\\Antlane）后重新安装服务。".to_string()
+                }
+                AppLocale::ZhTw => {
+                    "已阻止啟動指向不安全或存在歧義路徑的 Antlane 服務，且自動停用其開機自啟失敗。請立即以系統管理員身分執行 'sc stop AntlaneService' 與 'sc delete AntlaneService' 清理舊服務，並使用安裝程式將 Antlane 安裝至受系統管理員保護的資料夾（例如 C:\\Program Files\\Antlane）後重新安裝服務。".to_string()
+                }
+                AppLocale::En => {
+                    "Blocked starting an Antlane service with an unsafe or ambiguous path, AND disabling its auto-start failed. Please run 'sc stop AntlaneService' and 'sc delete AntlaneService' as Administrator immediately, then install Antlane into a protected directory such as C:\\Program Files\\Antlane and reinstall the service.".to_string()
+                }
+            },
+        )),
+        _ => None,
+    }
+}
+
+fn run_elevated_service_args_and_wait_coded(
+    args: &str,
+    locale: AppLocale,
+    timeout: Duration,
+) -> Result<(), (&'static str, String)> {
     crate::app_log::info(&format!("Running elevated service command: {args}"));
-    let exe = find_service_exe(locale)?;
+    let exe = find_service_exe(locale).map_err(|msg| ("service_exe_missing", msg))?;
     let dir = exe
         .parent()
         .map(|p| p.to_path_buf())
@@ -339,17 +441,22 @@ pub(crate) fn run_elevated_service_args_and_wait(
     if ok == 0 {
         let err = unsafe { GetLastError() };
         if err == ERROR_CANCELLED {
-            return Err(localized_uac_cancelled_msg(locale, err as isize));
+            return Err(("uac_cancelled", localized_uac_cancelled_msg(locale, err as isize)));
         }
-        return Err(localized_uac_failed_msg(locale, err as isize));
+        return Err(("uac_failed", localized_uac_failed_msg(locale, err as isize)));
     }
 
     if sei.hProcess.is_null() {
-        return Err(match locale {
-            AppLocale::ZhCn => "无法获取提权进程句柄以确认执行结果".to_string(),
-            AppLocale::ZhTw => "無法取得權限提升程序控制代碼以確認執行結果".to_string(),
-            AppLocale::En => "Unable to obtain elevated process handle to verify completion.".to_string(),
-        });
+        return Err((
+            "uac_failed",
+            match locale {
+                AppLocale::ZhCn => "无法获取提权进程句柄以确认执行结果".to_string(),
+                AppLocale::ZhTw => "無法取得權限提升程序控制代碼以確認執行結果".to_string(),
+                AppLocale::En => {
+                    "Unable to obtain elevated process handle to verify completion.".to_string()
+                }
+            },
+        ));
     }
 
     let wait_ms = timeout.as_millis().min(u32::MAX as u128) as u32;
@@ -359,63 +466,52 @@ pub(crate) fn run_elevated_service_args_and_wait(
     unsafe { CloseHandle(sei.hProcess) };
 
     if wait_res == WAIT_TIMEOUT {
-        return Err(match locale {
-            AppLocale::ZhCn => "提权操作超时，请检查或手动运行管理员命令".to_string(),
-            AppLocale::ZhTw => "權限提升操作逾時，請檢查或手動執行系統管理員命令".to_string(),
-            AppLocale::En => "Elevated operation timed out.".to_string(),
-        });
+        return Err((
+            "elevated_timeout",
+            match locale {
+                AppLocale::ZhCn => "提权操作超时，请检查或手动运行管理员命令".to_string(),
+                AppLocale::ZhTw => "權限提升操作逾時，請檢查或手動執行系統管理員命令".to_string(),
+                AppLocale::En => "Elevated operation timed out.".to_string(),
+            },
+        ));
     }
     if wait_res != WAIT_OBJECT_0 {
-        return Err(format!(
-            "Failed waiting for elevated process (wait_res=0x{:08x})",
-            wait_res
+        return Err((
+            "elevated_failed",
+            format!(
+                "Failed waiting for elevated process (wait_res=0x{:08x})",
+                wait_res
+            ),
         ));
     }
     if got_code == 0 {
-        return Err(match locale {
-            AppLocale::ZhCn => "无法读取提权命令的退出状态码".to_string(),
-            AppLocale::ZhTw => "無法讀取權限提升命令的結束狀態碼".to_string(),
-            AppLocale::En => "Failed reading elevated process exit code.".to_string(),
-        });
+        return Err((
+            "elevated_failed",
+            match locale {
+                AppLocale::ZhCn => "无法读取提权命令的退出状态码".to_string(),
+                AppLocale::ZhTw => "無法讀取權限提升命令的結束狀態碼".to_string(),
+                AppLocale::En => "Failed reading elevated process exit code.".to_string(),
+            },
+        ));
     }
-    if exit_code == 20 {
-        return Err(match locale {
-            AppLocale::ZhCn => {
-                "拒绝注册系统服务：当前所在目录或其上级目录允许普通用户写入，存在本地提权风险。请使用安装包将 Antlane 安装到 C:\\Program Files\\Antlane 等受保护目录后再启用系统服务；当前目录仅支持以临时后台模式运行。".to_string()
-            }
-            AppLocale::ZhTw => {
-                "拒絕註冊系統服務：目前所在資料夾或其上層目錄允許一般使用者寫入，存在本機提權風險。請使用安裝程式將 Antlane 安裝至 C:\\Program Files\\Antlane 等受保護目錄後再啟用系統服務；目前資料夾僅支援以暫時背景模式執行。".to_string()
-            }
-            AppLocale::En => {
-                "Refused registering Windows Service: the current directory or one of its parent directories is writable by standard users (LocalSystem privilege-escalation risk). Please install Antlane into a protected directory such as C:\\Program Files\\Antlane, or run in temporary daemon mode.".to_string()
-            }
-        });
-    }
-    if exit_code == 21 {
-        return Err(match locale {
-            AppLocale::ZhCn => {
-                "拒绝注册系统服务（所在目录存在本地提权风险），且自动禁用指向不安全目录的旧版 AntlaneService 失败。请立即以管理员身份运行命令行执行 'sc stop AntlaneService' 与 'sc delete AntlaneService' 清理旧服务。".to_string()
-            }
-            AppLocale::ZhTw => {
-                "拒絕註冊系統服務（所在資料夾存在本機提權風險），且自動停用指向不安全目錄的舊版 AntlaneService 失敗。請立即以系統管理員身分執行 'sc stop AntlaneService' 與 'sc delete AntlaneService' 清理舊服務。".to_string()
-            }
-            AppLocale::En => {
-                "Refused registering Windows Service (unsafe directory permissions) AND disabling the existing unsafe AntlaneService failed. Please run 'sc stop AntlaneService' and 'sc delete AntlaneService' as Administrator.".to_string()
-            }
-        });
+    if let Some(mapped) = map_elevated_exit_code(exit_code, locale) {
+        return Err(mapped);
     }
     if exit_code != 0 {
-        return Err(match locale {
-            AppLocale::ZhCn => {
-                format!("提权命令执行失败 (exit_code={exit_code})，请查看服务日志或以管理员身份运行命令行排查")
-            }
-            AppLocale::ZhTw => {
-                format!("權限提升命令執行失敗 (exit_code={exit_code})，請檢視服務紀錄檔或以系統管理員身分排查")
-            }
-            AppLocale::En => {
-                format!("Elevated command failed with exit code {exit_code}.")
-            }
-        });
+        return Err((
+            "elevated_failed",
+            match locale {
+                AppLocale::ZhCn => {
+                    format!("提权命令执行失败 (exit_code={exit_code})，请查看服务日志或以管理员身份运行命令行排查")
+                }
+                AppLocale::ZhTw => {
+                    format!("權限提升命令執行失敗 (exit_code={exit_code})，請檢視服務紀錄檔或以系統管理員身分排查")
+                }
+                AppLocale::En => {
+                    format!("Elevated command failed with exit code {exit_code}.")
+                }
+            },
+        ));
     }
 
     Ok(())
@@ -487,6 +583,508 @@ pub(crate) fn query_windows_service_state() -> WindowsServiceState {
             SERVICE_STOPPED => WindowsServiceState::Stopped,
             _ => WindowsServiceState::Other,
         }
+    }
+}
+
+fn query_registered_service_exe() -> Option<PathBuf> {
+    unsafe {
+        let scm = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
+        if scm.is_null() {
+            return None;
+        }
+        let service_name_w: Vec<u16> = SERVICE_NAME
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let svc = OpenServiceW(scm, service_name_w.as_ptr(), SERVICE_QUERY_CONFIG);
+        let mut result = None;
+        if !svc.is_null() {
+            let mut bytes_needed: u32 = 0;
+            QueryServiceConfigW(svc, std::ptr::null_mut(), 0, &mut bytes_needed);
+            if bytes_needed > 0 && bytes_needed <= 64 * 1024 {
+                let words = (bytes_needed as usize).div_ceil(std::mem::size_of::<u64>());
+                let mut aligned_buf = vec![0u64; words];
+                if QueryServiceConfigW(
+                    svc,
+                    aligned_buf.as_mut_ptr() as *mut QUERY_SERVICE_CONFIGW,
+                    (words * std::mem::size_of::<u64>()) as u32,
+                    &mut bytes_needed,
+                ) != 0
+                {
+                    let cfg = &*(aligned_buf.as_ptr() as *const QUERY_SERVICE_CONFIGW);
+                    if !cfg.lpBinaryPathName.is_null() {
+                        let mut len = 0usize;
+                        while *cfg.lpBinaryPathName.add(len) != 0 {
+                            len += 1;
+                        }
+                        let command_line = std::ffi::OsString::from_wide(
+                            std::slice::from_raw_parts(cfg.lpBinaryPathName, len),
+                        );
+                        result = parse_service_image_path(&command_line.to_string_lossy());
+                    }
+                }
+            }
+            CloseServiceHandle(svc);
+        }
+        CloseServiceHandle(scm);
+        result
+    }
+}
+
+/// Extracts the executable path from an SCM `ImagePath` value such as
+/// `"C:\Program Files\Antlane\antlane-service.exe" service`, rejecting
+/// ambiguous unquoted paths with spaces or malformed quoting.
+fn parse_service_image_path(command_line: &str) -> Option<PathBuf> {
+    let trimmed_end = command_line.trim_end();
+    if trimmed_end.is_empty() || trimmed_end.starts_with(char::is_whitespace) {
+        return None;
+    }
+    if let Some(rest) = trimmed_end.strip_prefix('"') {
+        let end_quote = rest.find('"')?;
+        let exe_str = &rest[..end_quote];
+        if exe_str.trim().is_empty()
+            || exe_str.ends_with('\\')
+            || !exe_str.to_ascii_lowercase().ends_with(".exe")
+        {
+            return None;
+        }
+        let tail = &rest[end_quote + 1..];
+        if !tail.is_empty() && !tail.starts_with(char::is_whitespace) {
+            return None;
+        }
+        return Some(PathBuf::from(exe_str));
+    }
+
+    let first_token = match trimmed_end.find(char::is_whitespace) {
+        Some(idx) => &trimmed_end[..idx],
+        None => trimmed_end,
+    };
+    if first_token.contains('"') || !first_token.to_ascii_lowercase().ends_with(".exe") {
+        return None;
+    }
+    Some(PathBuf::from(first_token))
+}
+
+fn normalize_windows_path_key(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('/', "\\");
+    let stripped = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw.clone()
+    };
+    stripped.trim_end_matches('\\').to_ascii_lowercase()
+}
+
+fn same_windows_path(a: &Path, b: &Path) -> bool {
+    normalize_windows_path_key(a) == normalize_windows_path_key(b)
+}
+
+/// Returns the executable paths a legitimate control-pipe server can run from: the service binary
+/// shipped next to the UI (temporary elevated daemon) and the path registered in the SCM (installed
+/// service). The registered path can only be changed by an administrator.
+fn expected_service_server_paths() -> Vec<PathBuf> {
+    let mut paths = Vec::with_capacity(2);
+    if let Some(exe) = service_exe_candidate() {
+        paths.push(exe);
+    }
+    if let Some(registered) = query_registered_service_exe() {
+        if !paths
+            .iter()
+            .any(|existing| same_windows_path(existing, &registered))
+        {
+            paths.push(registered);
+        }
+    }
+    paths
+}
+
+fn group_attributes_enable_sid(attrs: u32) -> bool {
+    (attrs & SE_GROUP_ENABLED) != 0 && (attrs & SE_GROUP_USE_FOR_DENY_ONLY) == 0
+}
+
+fn restricted_sid_attributes_allow(attrs: u32) -> bool {
+    (attrs & SE_GROUP_USE_FOR_DENY_ONLY) == 0
+}
+
+unsafe fn create_well_known_sid_bytes(sid_type: i32) -> Option<[u8; 68]> {
+    let mut sid_buf = [0u8; 68];
+    let mut sid_len = sid_buf.len() as u32;
+    if CreateWellKnownSid(
+        sid_type,
+        std::ptr::null_mut(),
+        sid_buf.as_mut_ptr() as *mut c_void,
+        &mut sid_len,
+    ) == 0
+    {
+        return None;
+    }
+    Some(sid_buf)
+}
+
+unsafe fn token_user_matches_sid(token: HANDLE, target_sid: *mut c_void) -> bool {
+    let mut needed: u32 = 0;
+    GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
+    if needed < std::mem::size_of::<TOKEN_USER>() as u32 || needed > 4096 {
+        return false;
+    }
+    let words = (needed as usize).div_ceil(std::mem::size_of::<u64>());
+    let mut buf = vec![0u64; words];
+    if GetTokenInformation(
+        token,
+        TokenUser,
+        buf.as_mut_ptr() as *mut c_void,
+        (words * std::mem::size_of::<u64>()) as u32,
+        &mut needed,
+    ) == 0
+        || needed < std::mem::size_of::<TOKEN_USER>() as u32
+    {
+        return false;
+    }
+    let user = &*(buf.as_ptr() as *const TOKEN_USER);
+    !user.User.Sid.is_null()
+        && (user.User.Attributes & SE_GROUP_USE_FOR_DENY_ONLY) == 0
+        && EqualSid(user.User.Sid, target_sid) != 0
+}
+
+/// Safely parses the variable-length `SID_AND_ATTRIBUTES` array from a raw `TOKEN_GROUPS`
+/// buffer returned by `GetTokenInformation`, without constructing an `&TOKEN_GROUPS`
+/// reference before verifying the buffer covers the header and all entries.
+unsafe fn parse_token_groups_entries<'a>(
+    buf: &'a [u64],
+    valid_bytes: usize,
+) -> Option<&'a [SID_AND_ATTRIBUTES]> {
+    let buf_bytes = buf.len().checked_mul(std::mem::size_of::<u64>())?;
+    if valid_bytes > buf_bytes || valid_bytes < std::mem::size_of::<u32>() {
+        return None;
+    }
+    let base_ptr = buf.as_ptr() as *const u8;
+    let count = *(base_ptr as *const u32) as usize;
+    if count == 0 {
+        return Some(&[]);
+    }
+    let groups_offset = std::mem::offset_of!(TOKEN_GROUPS, Groups);
+    let required_bytes = count
+        .checked_mul(std::mem::size_of::<SID_AND_ATTRIBUTES>())
+        .and_then(|n| n.checked_add(groups_offset))?;
+    if required_bytes > valid_bytes {
+        return None;
+    }
+    let entries_ptr = base_ptr.add(groups_offset) as *const SID_AND_ATTRIBUTES;
+    if (entries_ptr as usize) % std::mem::align_of::<SID_AND_ATTRIBUTES>() != 0 {
+        return None;
+    }
+    Some(std::slice::from_raw_parts(entries_ptr, count))
+}
+
+unsafe fn token_group_list_matches_sid(
+    token: HANDLE,
+    info_class: TOKEN_INFORMATION_CLASS,
+    target_sid: *mut c_void,
+    require_enabled_flag: bool,
+) -> bool {
+    let mut needed: u32 = 0;
+    GetTokenInformation(token, info_class, std::ptr::null_mut(), 0, &mut needed);
+    const MAX_TOKEN_GROUPS_BYTES: u32 = 256 * 1024;
+    if needed < std::mem::size_of::<u32>() as u32 || needed > MAX_TOKEN_GROUPS_BYTES {
+        return false;
+    }
+    let words = (needed as usize).div_ceil(std::mem::size_of::<u64>());
+    let mut buf = vec![0u64; words];
+    if GetTokenInformation(
+        token,
+        info_class,
+        buf.as_mut_ptr() as *mut c_void,
+        (words * std::mem::size_of::<u64>()) as u32,
+        &mut needed,
+    ) == 0
+    {
+        return false;
+    }
+    let Some(entries) = parse_token_groups_entries(&buf, needed as usize) else {
+        return false;
+    };
+    entries.iter().any(|entry| {
+        if entry.Sid.is_null() {
+            return false;
+        }
+        let attrs_ok = if require_enabled_flag {
+            group_attributes_enable_sid(entry.Attributes)
+        } else {
+            restricted_sid_attributes_allow(entry.Attributes)
+        };
+        attrs_ok && EqualSid(entry.Sid, target_sid) != 0
+    })
+}
+
+unsafe fn token_has_enabled_well_known_sid(token: HANDLE, sid_type: i32) -> bool {
+    let Some(mut target_sid) = create_well_known_sid_bytes(sid_type) else {
+        return false;
+    };
+    let target_ptr = target_sid.as_mut_ptr() as *mut c_void;
+    let in_token = token_user_matches_sid(token, target_ptr)
+        || token_group_list_matches_sid(token, TokenGroups, target_ptr, true);
+    if !in_token {
+        return false;
+    }
+    if IsTokenRestricted(token) != 0
+        && !token_group_list_matches_sid(token, TokenRestrictedSids, target_ptr, false)
+    {
+        return false;
+    }
+    true
+}
+
+unsafe fn process_token_is_system_or_elevated_admin(process: HANDLE) -> bool {
+    let mut token: HANDLE = std::ptr::null_mut();
+    if OpenProcessToken(process, TOKEN_QUERY, &mut token) == 0
+        || token.is_null()
+        || token == INVALID_HANDLE_VALUE
+    {
+        return false;
+    }
+    let is_system = token_has_enabled_well_known_sid(token, WinLocalSystemSid);
+    let is_admin = token_has_enabled_well_known_sid(token, WinBuiltinAdministratorsSid);
+    let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+    let mut ret_len: u32 = 0;
+    let ok_elev = GetTokenInformation(
+        token,
+        TokenElevation,
+        &mut elevation as *mut _ as *mut c_void,
+        std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+        &mut ret_len,
+    );
+    CloseHandle(token);
+    is_system || (is_admin && ok_elev != 0 && elevation.TokenIsElevated != 0)
+}
+
+/// Verifies that the process serving the control pipe is an elevated Antlane service binary.
+/// A local process that pre-creates the pipe could otherwise impersonate the service and receive
+/// the credentials (proxy passwords, subscription tokens) that the UI writes to it.
+pub(crate) fn verify_service_server_process(server_pid: u32) -> Result<PathBuf, String> {
+    if server_pid == 0 {
+        return Err("无法确认控制通道服务端进程身份".to_string());
+    }
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, server_pid);
+        if process.is_null() {
+            return Err(format!(
+                "无法打开控制通道服务端进程 (PID {server_pid}) 以校验其身份"
+            ));
+        }
+        let mut image_buf = vec![0u16; 32768];
+        let mut image_len = image_buf.len() as u32;
+        let image_ok =
+            QueryFullProcessImageNameW(process, 0, image_buf.as_mut_ptr(), &mut image_len);
+        let token_trusted = process_token_is_system_or_elevated_admin(process);
+        CloseHandle(process);
+
+        if image_ok == 0 || image_len == 0 {
+            return Err(format!(
+                "无法读取控制通道服务端进程 (PID {server_pid}) 的映像路径"
+            ));
+        }
+        let image_path =
+            PathBuf::from(String::from_utf16_lossy(&image_buf[..image_len as usize]));
+        if !token_trusted {
+            return Err(format!(
+                "控制通道对端进程 '{}' 未以 SYSTEM 或管理员权限运行，可能为伪造服务",
+                image_path.display()
+            ));
+        }
+        if !expected_service_server_paths()
+            .iter()
+            .any(|expected| same_windows_path(expected, &image_path))
+        {
+            return Err(format!(
+                "控制通道对端进程 '{}' 不是已安装的 Antlane 服务程序",
+                image_path.display()
+            ));
+        }
+        Ok(image_path)
+    }
+}
+
+struct SecurityDescriptorGuard(PSECURITY_DESCRIPTOR);
+
+impl Drop for SecurityDescriptorGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                LocalFree(self.0 as *mut c_void);
+            }
+        }
+    }
+}
+
+fn query_windows_service_running_pid() -> Option<u32> {
+    unsafe {
+        let scm = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
+        if scm.is_null() {
+            return None;
+        }
+        let service_name_w: Vec<u16> = SERVICE_NAME
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let svc = OpenServiceW(scm, service_name_w.as_ptr(), SERVICE_QUERY_STATUS);
+        let mut pid = None;
+        if !svc.is_null() {
+            let mut ssp: SERVICE_STATUS_PROCESS = std::mem::zeroed();
+            let mut bytes_needed: u32 = 0;
+            if QueryServiceStatusEx(
+                svc,
+                SC_STATUS_PROCESS_INFO,
+                &mut ssp as *mut _ as *mut u8,
+                std::mem::size_of::<SERVICE_STATUS_PROCESS>() as u32,
+                &mut bytes_needed,
+            ) != 0
+                && ssp.dwProcessId != 0
+                && matches!(
+                    ssp.dwCurrentState,
+                    SERVICE_RUNNING | SERVICE_START_PENDING
+                )
+            {
+                pid = Some(ssp.dwProcessId);
+            }
+            CloseServiceHandle(svc);
+        }
+        CloseServiceHandle(scm);
+        pid
+    }
+}
+
+fn is_pid_service_exe_via_toolhelp(target_pid: u32) -> bool {
+    if target_pid == 0 {
+        return false;
+    }
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+            return false;
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut found = false;
+        if Process32FirstW(snap, &mut entry) != 0 {
+            loop {
+                if entry.th32ProcessID == target_pid {
+                    let len = entry
+                        .szExeFile
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(entry.szExeFile.len());
+                    let exe_name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+                    found = exe_name.eq_ignore_ascii_case(SERVICE_EXE_NAME);
+                    break;
+                }
+                if Process32NextW(snap, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snap);
+        found
+    }
+}
+
+fn query_process_image_path(pid: u32) -> Option<PathBuf> {
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() || process == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let mut image_buf = vec![0u16; 32768];
+        let mut image_len = image_buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(process, 0, image_buf.as_mut_ptr(), &mut image_len);
+        CloseHandle(process);
+        if ok == 0 || image_len == 0 {
+            return None;
+        }
+        Some(PathBuf::from(String::from_utf16_lossy(
+            &image_buf[..image_len as usize],
+        )))
+    }
+}
+
+/// Verifies the IPC pipe server for both elevated and non-elevated callers.
+/// For elevated callers, performs strict process token & image path verification.
+/// For non-elevated callers connecting to `LocalSystem` or elevated `AntlaneService`
+/// (where `OpenProcessToken` fails with `ACCESS_DENIED`), verifies kernel pipe owner
+/// (`SYSTEM` or `Administrators`) plus SCM service PID / image identity.
+pub(crate) fn verify_pipe_handle_server_for_current_privilege(
+    pipe_handle: HANDLE,
+    server_pid: u32,
+) -> Result<(), String> {
+    if pipe_handle.is_null() || pipe_handle == INVALID_HANDLE_VALUE || server_pid == 0 {
+        return Err("无法确认服务通道对端句柄或服务端进程 PID".to_string());
+    }
+    if verify_service_server_process(server_pid).is_ok() {
+        return Ok(());
+    }
+    if is_current_process_elevated() {
+        return verify_service_server_process(server_pid).map(|_| ());
+    }
+
+    unsafe {
+        let mut owner_sid: PSID = std::ptr::null_mut();
+        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        let rc = GetSecurityInfo(
+            pipe_handle,
+            SE_KERNEL_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner_sid,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut sd,
+        );
+        let _sd_guard = SecurityDescriptorGuard(sd);
+        if rc != ERROR_SUCCESS || sd.is_null() || owner_sid.is_null() {
+            return Err(format!(
+                "无法读取服务通道所有权安全信息 (win32={rc})，已拒绝发送请求以防止凭据泄露"
+            ));
+        }
+
+        let owner_is_system = create_well_known_sid_bytes(WinLocalSystemSid)
+            .is_some_and(|mut sid| EqualSid(owner_sid, sid.as_mut_ptr() as *mut c_void) != 0);
+        let owner_is_admin = create_well_known_sid_bytes(WinBuiltinAdministratorsSid)
+            .is_some_and(|mut sid| EqualSid(owner_sid, sid.as_mut_ptr() as *mut c_void) != 0);
+
+        if !owner_is_system && !owner_is_admin {
+            return Err(
+                "服务通道服务端所有者既非 SYSTEM 亦非管理员，可能存在本地伪造监听进程，已拒绝通信"
+                    .to_string(),
+            );
+        }
+
+        if let Some(image_path) = query_process_image_path(server_pid) {
+            if !expected_service_server_paths()
+                .iter()
+                .any(|expected| same_windows_path(expected, &image_path))
+            {
+                return Err(format!(
+                    "服务通道对端进程 '{}' 不是已安装的 Antlane 服务程序",
+                    image_path.display()
+                ));
+            }
+            return Ok(());
+        }
+
+        if owner_is_system && query_windows_service_running_pid() == Some(server_pid) {
+            return Ok(());
+        }
+        if owner_is_admin && is_pid_service_exe_via_toolhelp(server_pid) {
+            return Ok(());
+        }
+
+        Err(format!(
+            "无法验证服务通道对端进程 (PID {server_pid}) 为受信任的 Antlane 服务实例，已拒绝发送请求"
+        ))
     }
 }
 
@@ -647,8 +1245,9 @@ pub async fn ensure_service_running(app: AppHandle) -> Result<(), String> {
         Some(prompt_msg.into()),
     );
 
-    let launch_res = match tokio::task::spawn_blocking(move || {
-        run_elevated_service_action(action, locale)
+    let launch_res = match tokio::task::spawn_blocking(move || match action {
+        ElevatedServiceAction::StartService => run_elevated_service_start_and_wait(locale),
+        _ => run_elevated_service_action(action, locale),
     })
     .await
     {
@@ -660,14 +1259,29 @@ pub async fn ensure_service_running(app: AppHandle) -> Result<(), String> {
         }
     };
 
+    let mut deferred_launch_error: Option<(&'static str, String)> = None;
     if let Err((err_code, err_msg)) = launch_res {
-        state.update_and_emit(
-            &app,
-            BackendStartupPhase::Failed,
-            Some(err_code),
-            Some(err_msg.clone()),
-        );
-        return Err(err_msg);
+        // A refusal or a UAC failure is final. Other failures can mean the elevated helper gave up
+        // while the service was still starting, so keep polling IPC before reporting them.
+        if matches!(
+            err_code,
+            "unsafe_service_start"
+                | "unsafe_service_start_disable_failed"
+                | "unsafe_install_dir"
+                | "unsafe_dir_disable_failed"
+                | "uac_cancelled"
+                | "uac_failed"
+                | "service_exe_missing"
+        ) {
+            state.update_and_emit(
+                &app,
+                BackendStartupPhase::Failed,
+                Some(err_code),
+                Some(err_msg.clone()),
+            );
+            return Err(err_msg);
+        }
+        deferred_launch_error = Some((err_code, err_msg));
     }
 
     // 4. Poll IPC until service finishes initializing
@@ -676,12 +1290,14 @@ pub async fn ensure_service_running(app: AppHandle) -> Result<(), String> {
         AppLocale::ZhTw => "背景服務已啟動，正在等待連線...",
         AppLocale::En => "Background service started, waiting for IPC connection...",
     };
-    state.update_and_emit(
-        &app,
-        BackendStartupPhase::Starting,
-        None,
-        Some(connect_msg.into()),
-    );
+    if deferred_launch_error.is_none() {
+        state.update_and_emit(
+            &app,
+            BackendStartupPhase::Starting,
+            None,
+            Some(connect_msg.into()),
+        );
+    }
 
     for _ in 0..26 {
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -689,6 +1305,16 @@ pub async fn ensure_service_running(app: AppHandle) -> Result<(), String> {
             state.update_and_emit(&app, BackendStartupPhase::Running, None, None);
             return Ok(());
         }
+    }
+
+    if let Some((err_code, err_msg)) = deferred_launch_error {
+        state.update_and_emit(
+            &app,
+            BackendStartupPhase::Failed,
+            Some(err_code),
+            Some(err_msg.clone()),
+        );
+        return Err(err_msg);
     }
 
     let timeout_msg = match locale {
@@ -919,6 +1545,251 @@ pub(crate) fn relaunch_gui_as_admin(app: &AppHandle, locale: AppLocale) -> Resul
     }
 
     crate::app_log::info("Elevated Antlane GUI launched; handing over single-instance lock and exiting");
+    crate::tray::capture_and_persist_main_window_bounds(app);
+    app.state::<crate::tray::AppLifecycleState>().mark_quitting();
+    if let Some(guard) = app.try_state::<crate::single_instance::SingleInstanceGuard>() {
+        guard.signal_shutdown();
+        guard.release();
+    }
+    app.exit(0);
+    Ok(())
+}
+
+fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        if rest.get(..4).is_some_and(|p| p.eq_ignore_ascii_case(r"unc\")) {
+            return PathBuf::from(format!(r"\\{}", &rest[4..]));
+        }
+        return PathBuf::from(rest);
+    }
+    path.to_path_buf()
+}
+
+fn format_takeover_command_line(exe_path: &Path) -> String {
+    let clean = strip_verbatim_prefix(exe_path);
+    format!(r#""{}" --takeover-instance"#, clean.to_string_lossy())
+}
+
+fn to_wide_null(os: &std::ffi::OsStr) -> Vec<u16> {
+    os.encode_wide().chain(std::iter::once(0)).collect()
+}
+
+pub(crate) fn relaunch_gui_as_standard_user(
+    app: &AppHandle,
+    locale: AppLocale,
+) -> Result<(), String> {
+    if !is_current_process_elevated() {
+        return Ok(());
+    }
+    if RELAUNCH_IN_PROGRESS
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Ok(());
+    }
+
+    let current_exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => {
+            RELAUNCH_IN_PROGRESS.store(false, Ordering::SeqCst);
+            return Err(format!("Failed resolving current executable path: {e}"));
+        }
+    };
+    let clean_exe = strip_verbatim_prefix(&current_exe);
+    let workdir = clean_exe
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    let spawn_res: Result<(), String> = unsafe {
+        let shell_hwnd = GetShellWindow();
+        if shell_hwnd.is_null() {
+            Err(match locale {
+                AppLocale::ZhCn => "无法定位桌面 Explorer 窗口，无法切换为普通用户模式".to_string(),
+                AppLocale::ZhTw => "無法定位桌面 Explorer 視窗，無法切換為一般使用者模式".to_string(),
+                AppLocale::En => {
+                    "Could not locate the desktop Explorer shell window to switch to standard user mode."
+                        .to_string()
+                }
+            })
+        } else {
+            let mut shell_pid: u32 = 0;
+            GetWindowThreadProcessId(shell_hwnd, &mut shell_pid);
+            if shell_pid == 0 {
+                Err(match locale {
+                    AppLocale::ZhCn => "无法解析桌面 Explorer 进程 PID".to_string(),
+                    AppLocale::ZhTw => "無法解析桌面 Explorer 程序 PID".to_string(),
+                    AppLocale::En => "Failed resolving desktop Explorer shell PID.".to_string(),
+                })
+            } else {
+                let proc_handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, shell_pid);
+                if proc_handle.is_null() || proc_handle == INVALID_HANDLE_VALUE {
+                    let err = GetLastError();
+                    Err(match locale {
+                        AppLocale::ZhCn => {
+                            format!("无法打开桌面 Explorer 进程以获取普通用户令牌 (win32={err})")
+                        }
+                        AppLocale::ZhTw => {
+                            format!("無法開啟桌面 Explorer 程序以取得一般使用者權杖 (win32={err})")
+                        }
+                        AppLocale::En => {
+                            format!("Failed opening desktop Explorer process (win32={err}).")
+                        }
+                    })
+                } else {
+                    let mut shell_token: HANDLE = std::ptr::null_mut();
+                    let ok_tok = OpenProcessToken(
+                        proc_handle,
+                        TOKEN_DUPLICATE | TOKEN_QUERY,
+                        &mut shell_token,
+                    );
+                    let tok_err = if ok_tok == 0 { GetLastError() } else { 0 };
+                    CloseHandle(proc_handle);
+
+                    if ok_tok == 0 || shell_token.is_null() {
+                        Err(match locale {
+                            AppLocale::ZhCn => {
+                                format!("读取桌面 Explorer 令牌失败 (win32={tok_err})")
+                            }
+                            AppLocale::ZhTw => {
+                                format!("讀取桌面 Explorer 權杖失敗 (win32={tok_err})")
+                            }
+                            AppLocale::En => {
+                                format!("OpenProcessToken(shell) failed (win32={tok_err}).")
+                            }
+                        })
+                    } else {
+                        let mut shell_elev = TOKEN_ELEVATION { TokenIsElevated: 0 };
+                        let mut ret_len: u32 = 0;
+                        let ok_elev = GetTokenInformation(
+                            shell_token,
+                            TokenElevation,
+                            &mut shell_elev as *mut _ as *mut c_void,
+                            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                            &mut ret_len,
+                        );
+                        if ok_elev != 0 && shell_elev.TokenIsElevated != 0 {
+                            CloseHandle(shell_token);
+                            Err(match locale {
+                                AppLocale::ZhCn => {
+                                    "当前桌面会话（Explorer）本身已处于提权状态，无法降权返回普通用户模式"
+                                        .to_string()
+                                }
+                                AppLocale::ZhTw => {
+                                    "目前桌面工作階段（Explorer）本身已處於提權狀態，無法降權返回一般使用者模式"
+                                        .to_string()
+                                }
+                                AppLocale::En => {
+                                    "The active desktop shell (Explorer) is itself elevated, so Antlane cannot de-elevate to a standard user session."
+                                        .to_string()
+                                }
+                            })
+                        } else {
+                            let mut primary_token: HANDLE = std::ptr::null_mut();
+                            let ok_dup = DuplicateTokenEx(
+                                shell_token,
+                                TOKEN_MAXIMUM_ALLOWED,
+                                std::ptr::null(),
+                                SecurityImpersonation,
+                                TokenPrimary,
+                                &mut primary_token,
+                            );
+                            let dup_err = if ok_dup == 0 { GetLastError() } else { 0 };
+                            CloseHandle(shell_token);
+
+                            if ok_dup == 0 || primary_token.is_null() {
+                                Err(match locale {
+                                    AppLocale::ZhCn => {
+                                        format!("复制桌面普通用户令牌失败 (win32={dup_err})")
+                                    }
+                                    AppLocale::ZhTw => {
+                                        format!("複製桌面一般使用者權杖失敗 (win32={dup_err})")
+                                    }
+                                    AppLocale::En => {
+                                        format!("DuplicateTokenEx failed (win32={dup_err}).")
+                                    }
+                                })
+                            } else {
+                                let mut env_block: *mut c_void = std::ptr::null_mut();
+                                let ok_env = CreateEnvironmentBlock(&mut env_block, primary_token, 0);
+                                if ok_env == 0 || env_block.is_null() {
+                                    let err = GetLastError();
+                                    CloseHandle(primary_token);
+                                    Err(match locale {
+                                        AppLocale::ZhCn => {
+                                            format!("创建普通用户环境块失败 (win32={err})")
+                                        }
+                                        AppLocale::ZhTw => {
+                                            format!("建立一般使用者環境區塊失敗 (win32={err})")
+                                        }
+                                        AppLocale::En => {
+                                            format!("CreateEnvironmentBlock failed (win32={err}).")
+                                        }
+                                    })
+                                } else {
+                                    let exe_w = to_wide_null(clean_exe.as_os_str());
+                                    let cmd_str = format_takeover_command_line(&clean_exe);
+                                    let mut cmd_w: Vec<u16> =
+                                        cmd_str.encode_utf16().chain(std::iter::once(0)).collect();
+                                    let dir_w = to_wide_null(workdir.as_os_str());
+
+                                    let mut si: STARTUPINFOW = std::mem::zeroed();
+                                    si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+                                    let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
+
+                                    let ok_proc = CreateProcessWithTokenW(
+                                        primary_token,
+                                        0,
+                                        exe_w.as_ptr(),
+                                        cmd_w.as_mut_ptr(),
+                                        CREATE_UNICODE_ENVIRONMENT,
+                                        env_block,
+                                        dir_w.as_ptr(),
+                                        &si,
+                                        &mut pi,
+                                    );
+                                    let proc_err = if ok_proc == 0 { GetLastError() } else { 0 };
+
+                                    DestroyEnvironmentBlock(env_block);
+                                    CloseHandle(primary_token);
+
+                                    if ok_proc == 0 {
+                                        Err(match locale {
+                                            AppLocale::ZhCn => {
+                                                format!("以普通用户身份重启界面失败 (win32={proc_err})")
+                                            }
+                                            AppLocale::ZhTw => {
+                                                format!("以一般使用者身分重新啟動介面失敗 (win32={proc_err})")
+                                            }
+                                            AppLocale::En => {
+                                                format!(
+                                                    "CreateProcessWithTokenW failed (win32={proc_err})."
+                                                )
+                                            }
+                                        })
+                                    } else {
+                                        CloseHandle(pi.hThread);
+                                        CloseHandle(pi.hProcess);
+                                        Ok(())
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    if let Err(err) = spawn_res {
+        RELAUNCH_IN_PROGRESS.store(false, Ordering::SeqCst);
+        return Err(err);
+    }
+
+    crate::app_log::info(
+        "Standard-user Antlane GUI launched; handing over single-instance lock and exiting",
+    );
     crate::tray::capture_and_persist_main_window_bounds(app);
     app.state::<crate::tray::AppLifecycleState>().mark_quitting();
     if let Some(guard) = app.try_state::<crate::single_instance::SingleInstanceGuard>() {
@@ -1286,6 +2157,139 @@ mod tests {
     }
 
     #[test]
+    fn parse_service_image_path_handles_quoted_and_argument_forms() {
+        assert_eq!(
+            parse_service_image_path(r#""C:\Program Files\Antlane\antlane-service.exe" service"#),
+            Some(PathBuf::from(r"C:\Program Files\Antlane\antlane-service.exe"))
+        );
+        assert_eq!(
+            parse_service_image_path(r#""C:\Program Files\Antlane\antlane-service.exe""#),
+            Some(PathBuf::from(r"C:\Program Files\Antlane\antlane-service.exe"))
+        );
+        assert_eq!(
+            parse_service_image_path(r"C:\Antlane\antlane-service.exe service"),
+            Some(PathBuf::from(r"C:\Antlane\antlane-service.exe"))
+        );
+        assert_eq!(
+            parse_service_image_path(r"C:\Antlane\antlane-service.exe"),
+            Some(PathBuf::from(r"C:\Antlane\antlane-service.exe"))
+        );
+
+        for invalid in [
+            "   ",
+            r"C:\Program Files\Antlane\antlane-service.exe service",
+            r"C:\Program Files\Antlane\antlane-service.exe",
+            r#""C:\Program Files\Antlane\antlane-service.exe service"#,
+            r#""C:\Program Files\Antlane\antlane-service.exe"service"#,
+            r#" "C:\Program Files\Antlane\antlane-service.exe" service"#,
+            r#""" service"#,
+            r"C:\Antlane\antlane-service service",
+            r#"C:\Antlane\"antlane-service.exe""#,
+        ] {
+            assert_eq!(
+                parse_service_image_path(invalid),
+                None,
+                "expected None for ambiguous/invalid ImagePath '{invalid}'"
+            );
+        }
+    }
+
+    #[test]
+    fn group_attributes_enable_sid_requires_enabled_and_not_deny_only() {
+        assert!(group_attributes_enable_sid(SE_GROUP_ENABLED));
+        assert!(!group_attributes_enable_sid(0));
+        assert!(!group_attributes_enable_sid(SE_GROUP_USE_FOR_DENY_ONLY));
+        assert!(!group_attributes_enable_sid(
+            SE_GROUP_ENABLED | SE_GROUP_USE_FOR_DENY_ONLY
+        ));
+    }
+
+    #[test]
+    fn process_token_admin_and_elevation_check_matches_current_process_effective_token() {
+        unsafe {
+            let mut token: HANDLE = std::ptr::null_mut();
+            let ok = OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token);
+            assert_ne!(ok, 0);
+            for sid in [
+                WinBuiltinAdministratorsSid,
+                WinLocalSystemSid,
+                windows_sys::Win32::Security::WinWorldSid,
+            ] {
+                assert_eq!(
+                    token_has_enabled_well_known_sid(token, sid),
+                    check_well_known_sid_membership(std::ptr::null_mut(), sid),
+                    "SID membership mismatch for well-known SID {sid}"
+                );
+            }
+            CloseHandle(token);
+
+            assert_eq!(
+                process_token_is_system_or_elevated_admin(GetCurrentProcess()),
+                is_current_process_elevated()
+            );
+        }
+    }
+
+    #[test]
+    fn map_elevated_exit_code_covers_unsafe_start_and_disable_failure() {
+        assert_eq!(
+            map_elevated_exit_code(20, AppLocale::En).map(|(c, _)| c),
+            Some("unsafe_install_dir")
+        );
+        assert_eq!(
+            map_elevated_exit_code(21, AppLocale::En).map(|(c, _)| c),
+            Some("unsafe_dir_disable_failed")
+        );
+        assert_eq!(
+            map_elevated_exit_code(22, AppLocale::En).map(|(c, _)| c),
+            Some("unsafe_service_start")
+        );
+        assert_eq!(
+            map_elevated_exit_code(23, AppLocale::En).map(|(c, _)| c),
+            Some("unsafe_service_start_disable_failed")
+        );
+        assert!(map_elevated_exit_code(1, AppLocale::En).is_none());
+    }
+
+    #[test]
+    fn windows_path_keys_compare_case_insensitively() {
+        assert!(same_windows_path(
+            Path::new(r"C:\Program Files\Antlane\antlane-service.exe"),
+            Path::new(r"c:/program files/ANTLANE/ANTLANE-SERVICE.EXE")
+        ));
+        assert!(!same_windows_path(
+            Path::new(r"C:\Program Files\Antlane\antlane-service.exe"),
+            Path::new(r"C:\Temp\antlane-service.exe")
+        ));
+    }
+
+    #[test]
+    fn service_server_identity_check_fails_closed_for_invalid_pids() {
+        assert!(verify_service_server_process(0).is_err());
+        assert!(verify_service_server_process(u32::MAX).is_err());
+        assert!(verify_pipe_handle_server_for_current_privilege(std::ptr::null_mut(), 0).is_err());
+        assert!(
+            verify_pipe_handle_server_for_current_privilege(INVALID_HANDLE_VALUE, 1234).is_err()
+        );
+    }
+
+    #[test]
+    fn takeover_command_line_strips_verbatim_prefix_and_quotes_spaces() {
+        assert_eq!(
+            format_takeover_command_line(Path::new(r"\\?\C:\Program Files\Antlane\antlane.exe")),
+            r#""C:\Program Files\Antlane\antlane.exe" --takeover-instance"#
+        );
+        assert_eq!(
+            format_takeover_command_line(Path::new(r"C:\Antlane\antlane.exe")),
+            r#""C:\Antlane\antlane.exe" --takeover-instance"#
+        );
+        assert_eq!(
+            format_takeover_command_line(Path::new(r"\\?\UNC\server\share\antlane.exe")),
+            r#""\\server\share\antlane.exe" --takeover-instance"#
+        );
+    }
+
+    #[test]
     fn check_token_membership_uses_null_for_current_process_effective_token() {
         use windows_sys::Win32::Security::WinWorldSid;
 
@@ -1306,6 +2310,58 @@ mod tests {
                 Err(ERROR_NO_IMPERSONATION_TOKEN)
             );
             CloseHandle(primary_token);
+        }
+    }
+
+    #[test]
+    fn parse_token_groups_entries_validates_bounds_and_handles_short_empty_and_multi_entry_buffers() {
+        unsafe {
+            // Short empty buffer (8 bytes < size_of::<TOKEN_GROUPS>()) must succeed with 0 entries
+            // without constructing an out-of-bounds &TOKEN_GROUPS reference.
+            let empty_buf = [0u64; 1];
+            assert!(parse_token_groups_entries(&empty_buf, 0).is_none());
+            assert!(parse_token_groups_entries(&empty_buf, 2).is_none());
+            assert!(parse_token_groups_entries(&empty_buf, 9).is_none());
+            assert_eq!(
+                parse_token_groups_entries(&empty_buf, 4).map(|s| s.len()),
+                Some(0)
+            );
+            assert_eq!(
+                parse_token_groups_entries(&empty_buf, 8).map(|s| s.len()),
+                Some(0)
+            );
+
+            // Overflowing GroupCount must fail safely.
+            let mut overflow_buf = [0u64; 4];
+            *(overflow_buf.as_mut_ptr() as *mut u32) = u32::MAX;
+            assert!(parse_token_groups_entries(&overflow_buf, 32).is_none());
+
+            // Truncated multi-entry buffer must be rejected.
+            let groups_offset = std::mem::offset_of!(TOKEN_GROUPS, Groups);
+            let entry_size = std::mem::size_of::<SID_AND_ATTRIBUTES>();
+            let two_entry_bytes = groups_offset + 2 * entry_size;
+            let mut raw = vec![0u64; two_entry_bytes.div_ceil(std::mem::size_of::<u64>())];
+            let base = raw.as_mut_ptr() as *mut u8;
+            *(base as *mut u32) = 2;
+            let entries_ptr = base.add(groups_offset) as *mut SID_AND_ATTRIBUTES;
+            let mut dummy_sid1: u32 = 1;
+            let mut dummy_sid2: u32 = 2;
+            *entries_ptr.add(0) = SID_AND_ATTRIBUTES {
+                Sid: (&mut dummy_sid1 as *mut u32).cast(),
+                Attributes: SE_GROUP_ENABLED,
+            };
+            *entries_ptr.add(1) = SID_AND_ATTRIBUTES {
+                Sid: (&mut dummy_sid2 as *mut u32).cast(),
+                Attributes: SE_GROUP_USE_FOR_DENY_ONLY,
+            };
+
+            assert!(parse_token_groups_entries(&raw, groups_offset + entry_size).is_none());
+            let parsed = parse_token_groups_entries(&raw, two_entry_bytes).unwrap();
+            assert_eq!(parsed.len(), 2);
+            assert_eq!(parsed[0].Sid, (&mut dummy_sid1 as *mut u32).cast());
+            assert_eq!(parsed[0].Attributes, SE_GROUP_ENABLED);
+            assert_eq!(parsed[1].Sid, (&mut dummy_sid2 as *mut u32).cast());
+            assert_eq!(parsed[1].Attributes, SE_GROUP_USE_FOR_DENY_ONLY);
         }
     }
 }

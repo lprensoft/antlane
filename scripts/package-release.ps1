@@ -7,6 +7,172 @@ param(
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
 
+function Invoke-ScCommand {
+    param([Parameter(Mandatory = $true)][string[]]$Arguments)
+
+    $prevPref = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $out = & sc.exe @Arguments 2>&1
+        $code = $LASTEXITCODE
+        return [pscustomobject]@{
+            ExitCode = $code
+            Output   = (($out | Out-String).Trim())
+        }
+    } finally {
+        $ErrorActionPreference = $prevPref
+    }
+}
+
+function Normalize-WindowsPath {
+    param([string]$RawPath)
+
+    if ([string]::IsNullOrWhiteSpace($RawPath)) {
+        return ""
+    }
+    $p = $RawPath.Trim().Trim('"')
+    if ($p.StartsWith("\??\", [System.StringComparison]::OrdinalIgnoreCase) -or
+        $p.StartsWith("\\?\", [System.StringComparison]::OrdinalIgnoreCase)) {
+        $p = $p.Substring(4)
+        if ($p.StartsWith("UNC\", [System.StringComparison]::OrdinalIgnoreCase)) {
+            $p = "\\" + $p.Substring(4)
+        }
+    }
+    $p = $p.Replace('/', '\').TrimEnd('\')
+    try {
+        return [System.IO.Path]::GetFullPath($p).TrimEnd('\')
+    } catch {
+        return $p
+    }
+}
+
+function Test-PathUnderDirectory {
+    param(
+        [string]$CandidatePath,
+        [string]$DirectoryPath
+    )
+
+    $cand = Normalize-WindowsPath $CandidatePath
+    $dir = Normalize-WindowsPath $DirectoryPath
+    if ([string]::IsNullOrWhiteSpace($cand) -or [string]::IsNullOrWhiteSpace($dir)) {
+        return $false
+    }
+    if ($cand.Equals($dir, [System.StringComparison]::OrdinalIgnoreCase)) {
+        return $true
+    }
+    return $cand.StartsWith("$dir\", [System.StringComparison]::OrdinalIgnoreCase)
+}
+
+function Get-WinDivertDriverLockInfo {
+    param([Parameter(Mandatory = $true)][string]$DistDir)
+
+    $query = Invoke-ScCommand @("query", "WinDivert")
+    if ($query.ExitCode -ne 0) {
+        return $null
+    }
+
+    $stateCode = $null
+    if ($query.Output -match 'STATE\s*:\s*(\d+)') {
+        $stateCode = [int]$Matches[1]
+    }
+    $isActive = if ($null -ne $stateCode) {
+        $stateCode -in @(2, 3, 4)
+    } else {
+        $query.Output -match '\b(RUNNING|START_PENDING|STOP_PENDING)\b'
+    }
+
+    $rawImage = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\WinDivert' -ErrorAction SilentlyContinue).ImagePath
+    if ([string]::IsNullOrWhiteSpace($rawImage)) {
+        $qc = Invoke-ScCommand @("qc", "WinDivert")
+        if ($qc.ExitCode -eq 0 -and $qc.Output -match '(?m)^\s*BINARY_PATH_NAME\s*:\s*(.+)$') {
+            $rawImage = $Matches[1].Trim()
+        }
+    }
+
+    $normalizedImage = Normalize-WindowsPath $rawImage
+    $pointsIntoDist = Test-PathUnderDirectory -CandidatePath $normalizedImage -DirectoryPath $DistDir
+
+    return [pscustomobject]@{
+        IsActive       = [bool]$isActive
+        StateCode      = $stateCode
+        ImagePath      = $normalizedImage
+        PointsIntoDist = [bool]$pointsIntoDist
+    }
+}
+
+function Clear-DistDirectory {
+    param([Parameter(Mandatory = $true)][string]$DistDir)
+
+    if (-not (Test-Path -LiteralPath $DistDir)) {
+        return
+    }
+
+    $runningInDist = @()
+    foreach ($proc in (Get-Process -Name "antlane", "antlane-service", "mihomo" -ErrorAction SilentlyContinue)) {
+        $procPath = $null
+        try {
+            $procPath = $proc.Path
+        } catch {
+            $procPath = $null
+        }
+        if ($procPath -and (Test-PathUnderDirectory -CandidatePath $procPath -DirectoryPath $DistDir)) {
+            $runningInDist += "$($proc.ProcessName) (PID $($proc.Id)): $procPath"
+        }
+    }
+    if ($runningInDist.Count -gt 0) {
+        $procList = $runningInDist -join [Environment]::NewLine
+        throw "Cannot clean '$DistDir' because processes running from this directory are still active:`n$procList`nClose Antlane or stop those processes, then re-run scripts\package-release.ps1."
+    }
+
+    $wd = Get-WinDivertDriverLockInfo -DistDir $DistDir
+    if ($wd -and $wd.IsActive -and $wd.PointsIntoDist) {
+        $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
+            [Security.Principal.WindowsBuiltInRole]::Administrator
+        )
+        if ($isAdmin) {
+            Write-Host "WinDivert kernel driver is currently loaded from '$($wd.ImagePath)'; stopping driver service before cleaning $DistDir..."
+            $null = Invoke-ScCommand @("stop", "WinDivert")
+            $stopped = $false
+            for ($i = 0; $i -lt 20; $i++) {
+                $cur = Invoke-ScCommand @("query", "WinDivert")
+                if ($cur.ExitCode -ne 0) {
+                    $stopped = $true
+                    break
+                }
+                if ($cur.Output -match 'STATE\s*:\s*(\d+)' -and [int]$Matches[1] -eq 1) {
+                    $stopped = $true
+                    break
+                }
+                Start-Sleep -Milliseconds 250
+            }
+            if (-not $stopped) {
+                throw "Failed stopping WinDivert kernel driver locking '$($wd.ImagePath)' within timeout. Ensure Antlane / AntlaneService is stopped (or reboot Windows), then re-run scripts\package-release.ps1."
+            }
+            $null = Invoke-ScCommand @("delete", "WinDivert")
+        } else {
+            throw @"
+Cannot clean '$DistDir': the WinDivert kernel driver service is currently RUNNING and locks '$($wd.ImagePath)'.
+Close Antlane, then run the following commands in an Administrator PowerShell before re-running scripts\package-release.ps1:
+  sc.exe stop WinDivert
+  sc.exe delete WinDivert
+"@
+        }
+    }
+
+    try {
+        Remove-Item -LiteralPath $DistDir -Recurse -Force
+    } catch {
+        $errMsg = $_.Exception.Message
+        throw @"
+Failed cleaning '$DistDir': $errMsg
+Make sure no Antlane process, terminal, or Explorer window is using files in '$DistDir'.
+If WinDivert64.sys is locked by the kernel driver, run these commands in an Administrator PowerShell first:
+  sc.exe stop WinDivert
+  sc.exe delete WinDivert
+"@
+    }
+}
+
 $RootDir = Split-Path -Parent $PSScriptRoot
 Push-Location $RootDir
 try {
@@ -39,9 +205,7 @@ try {
     $setupPath = Join-Path $distDir "$bundleName-setup.exe"
     $sumsPath = Join-Path $distDir "SHA256SUMS.txt"
 
-    if (Test-Path $distDir) {
-        Remove-Item -Recurse -Force $distDir
-    }
+    Clear-DistDirectory -DistDir $distDir
     New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
 
     $stageSources = @(

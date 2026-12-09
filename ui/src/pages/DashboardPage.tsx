@@ -49,6 +49,7 @@ export interface TrafficPoint {
 interface DashboardPageProps {
   status: EngineStatus | null;
   serviceOffline: boolean;
+  adminUnavailable: boolean;
   isStartingService: boolean;
   profiles: MihomoProfile[];
   proxiesSnapshot: MihomoProxiesSnapshot | null;
@@ -332,6 +333,7 @@ function readStoredMaskExitIp(): boolean {
 export function DashboardPage({
   status,
   serviceOffline,
+  adminUnavailable,
   isStartingService,
   profiles,
   proxiesSnapshot,
@@ -390,7 +392,14 @@ export function DashboardPage({
       : activeProfileName
     : undefined;
 
-  const rulesCount = status?.config.rules.length ?? 0;
+  const rulesCount = status?.rules_count ?? status?.config.rules.length ?? 0;
+  const enabledRulesCount =
+    status?.enabled_rules_count ??
+    (status?.config.rules.length
+      ? status.config.rules.filter((r) => r.enabled).length
+      : rulesCount);
+  const totalProxiedCount =
+    status?.diagnostics?.total_proxied ?? status?.total_proxied ?? null;
   const externalProxyCount = status?.config.proxies.length ?? 0;
   const hasDefaultCustomProxy = Boolean(
     !mihomoCfg?.enabled &&
@@ -423,7 +432,14 @@ export function DashboardPage({
   const totalProxiesMetric =
     mihomoNodeCount > 0 ? mihomoNodeCount : externalProxyCount;
 
-  const heroTone = serviceOffline ? "err" : engineEnabled ? "ok" : "warn";
+  const driverDegraded = Boolean(
+    !serviceOffline && engineEnabled && status && !status.windivert_loaded,
+  );
+  const heroTone = serviceOffline
+    ? "err"
+    : !engineEnabled || driverDegraded
+      ? "warn"
+      : "ok";
   const mixedSuffix =
     !serviceOffline && mihomo?.running && mixedEnabled
       ? t("dash.heroMixedSuffix", { port: mihomo.mixed_port ?? mixedPort })
@@ -436,15 +452,19 @@ export function DashboardPage({
 
   const heroTitle = serviceOffline
     ? t("dash.heroOfflineTitle")
-    : engineEnabled
-      ? t("dash.heroActiveTitle")
-      : t("dash.heroPausedTitle");
+    : driverDegraded
+      ? t("dash.heroDriverDegradedTitle")
+      : engineEnabled
+        ? t("dash.heroActiveTitle")
+        : t("dash.heroPausedTitle");
 
   const heroDesc = serviceOffline
     ? t("dash.heroOfflineDesc")
-    : engineEnabled
-      ? t("dash.heroActiveDesc", { rules: rulesCount, mixed: mixedSuffix })
-      : t("dash.heroPausedDesc");
+    : driverDegraded
+      ? t("dash.heroDriverDegradedDesc", { mixed: mixedSuffix })
+      : engineEnabled
+        ? t("dash.heroActiveDesc", { rules: enabledRulesCount, mixed: mixedSuffix })
+        : t("dash.heroPausedDesc");
 
   const uptimeText = serviceOffline
     ? t("dash.uptimeOffline")
@@ -500,7 +520,7 @@ export function DashboardPage({
           <div className={`dash-hero-icon is-${heroTone}`}>
             {serviceOffline ? (
               <PowerIcon width={22} height={22} />
-            ) : engineEnabled ? (
+            ) : engineEnabled && !driverDegraded ? (
               <CheckCircleIcon width={22} height={22} />
             ) : (
               <AlertCircleIcon width={22} height={22} />
@@ -523,6 +543,8 @@ export function DashboardPage({
           ) : (
             <Button
               variant={engineEnabled ? "warn" : "primary"}
+              disabled={adminUnavailable}
+              title={adminUnavailable ? t("dash.engineToggleAdminTip") : undefined}
               onClick={onToggleEngine}
             >
               {engineEnabled ? <StopIcon /> : <PlayIcon />}
@@ -737,7 +759,9 @@ export function DashboardPage({
                   dnsCfg.enhanced_mode === "fake_ip"
                     ? t("dash.dnsFakeIp")
                     : t("dash.dnsRedirHost");
-                const dnsPortReady = Boolean(mihomo?.internal_dns_port);
+                const dnsPortReady = Boolean(
+                  mihomo?.internal_dns_ready ?? mihomo?.internal_dns_port,
+                );
                 const dnsIntercepting = Boolean(
                   !serviceOffline &&
                     engineEnabled &&
@@ -818,13 +842,15 @@ export function DashboardPage({
             <div className="dash-live-subtile">
               <div className="dash-live-sublabel">{t("dash.liveConnections")}</div>
               <div className="dash-live-num is-blue mono">
-                {status?.diagnostics?.total_proxied ?? 0}
+                {totalProxiedCount !== null ? totalProxiedCount : "-"}
               </div>
             </div>
             <div className="dash-live-subtile">
               <div className="dash-live-sublabel">{t("dash.liveApps")}</div>
               <div className="dash-live-num is-purple mono">
-                {status?.active_tracked_pids ?? 0}
+                {!serviceOffline && status && (status.diagnostics || status.user_scoped)
+                  ? status.active_tracked_pids
+                  : "-"}
               </div>
             </div>
           </div>
@@ -1152,7 +1178,7 @@ export function DashboardPage({
                 aria-label={t("rules.newRule")}
                 onClick={(e) => {
                   e.stopPropagation();
-                  onNavigate("rules", { openNewRule: true });
+                  onNavigate("rules", adminUnavailable ? undefined : { openNewRule: true });
                 }}
               >
                 <PlusIcon width={14} height={14} />

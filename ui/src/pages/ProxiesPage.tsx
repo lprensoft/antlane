@@ -1,8 +1,10 @@
-import { useState, type FormEvent } from "react";
+import { useMemo, useState, type FormEvent } from "react";
 import { api } from "../api";
 import type { TranslationKey } from "../i18n";
 import {
+  BUILTIN_MIHOMO_PROXY_ID,
   customProxyMihomoName,
+  parseCustomProxyMihomoName,
   type EngineStatus,
   type MihomoConfig,
   type MihomoMode,
@@ -47,6 +49,7 @@ function isLoopbackHost(host: string): boolean {
 interface ProxiesPageProps {
   status: EngineStatus | null;
   serviceOffline: boolean;
+  adminUnavailable: boolean;
   proxySubTab: ProxySubTab;
   onSubTabChange: (tab: ProxySubTab) => void;
   mihomoProxiesSnap: MihomoProxiesSnapshot | null;
@@ -65,6 +68,7 @@ interface ProxiesPageProps {
 export function ProxiesPage({
   status,
   serviceOffline,
+  adminUnavailable,
   proxySubTab,
   onSubTabChange,
   mihomoProxiesSnap,
@@ -101,6 +105,64 @@ export function ProxiesPage({
   const proxies = status?.config.proxies ?? [];
   const proxyEditorOpen = showProxyForm || editingProxy;
   const mihomoRunning = Boolean(!serviceOffline && status?.mihomo?.running);
+  const privilegedBoundProxyIds = useMemo(() => {
+    const bound = new Set<string>();
+    for (const id of status?.privileged_proxy_ids ?? []) {
+      bound.add(id.toLowerCase());
+    }
+    for (const rule of status?.config.rules ?? []) {
+      if (
+        rule.action.type === "proxy" &&
+        rule.action.proxy_id !== BUILTIN_MIHOMO_PROXY_ID
+      ) {
+        bound.add(rule.action.proxy_id.toLowerCase());
+      }
+      const mihomoCustomId = parseCustomProxyMihomoName(rule.mihomo_target);
+      if (mihomoCustomId) {
+        bound.add(mihomoCustomId.toLowerCase());
+      }
+    }
+    const upd = status?.config.system_updater;
+    if (upd?.fallback_proxy_id) {
+      bound.add(upd.fallback_proxy_id.toLowerCase());
+    }
+    if (upd?.target_override) {
+      const updTargetId = parseCustomProxyMihomoName(upd.target_override);
+      if (updTargetId) {
+        bound.add(updTargetId.toLowerCase());
+      }
+    }
+    if (upd?.enabled) {
+      if (status?.config.default_proxy_id) {
+        const hasDefault = proxies.some(
+          (p) => p.id === status.config.default_proxy_id,
+        );
+        if (hasDefault) {
+          bound.add(status.config.default_proxy_id.toLowerCase());
+        }
+      }
+      if (!upd.target_override?.trim()) {
+        const activeFallback =
+          (upd.fallback_proxy_id
+            ? proxies.find((p) => p.id === upd.fallback_proxy_id)
+            : undefined) ??
+          (status?.config.default_proxy_id
+            ? proxies.find((p) => p.id === status.config.default_proxy_id)
+            : undefined) ??
+          proxies[0];
+        if (activeFallback) {
+          bound.add(activeFallback.id.toLowerCase());
+        }
+      }
+    }
+    return bound;
+  }, [
+    status?.privileged_proxy_ids,
+    status?.config.rules,
+    status?.config.system_updater,
+    status?.config.default_proxy_id,
+    proxies,
+  ]);
 
   const resetProxyForm = () => {
     setProxyId(crypto.randomUUID());
@@ -119,6 +181,15 @@ export function ProxiesPage({
   };
 
   const clearMaskedPasswordOnIdentityChange = () => {
+    if (editingProxy && proxyPass === "********") {
+      setProxyPass("");
+    }
+  };
+
+  const clearMaskedCredentialsOnIdentityChange = () => {
+    if (editingProxy && proxyUser === "********") {
+      setProxyUser("");
+    }
     if (editingProxy && proxyPass === "********") {
       setProxyPass("");
     }
@@ -259,6 +330,7 @@ export function ProxiesPage({
           proxySubTab === "external" ? (
             <Button
               variant="primary"
+              disabled={serviceOffline}
               onClick={() => {
                 if (proxyEditorOpen && !editingProxy) {
                   setShowProxyForm(false);
@@ -299,6 +371,7 @@ export function ProxiesPage({
           customProxies={proxies}
           loading={mihomoProxiesLoading}
           serviceOffline={serviceOffline}
+          adminUnavailable={adminUnavailable}
           t={t}
           onRefreshSnapshot={() => onRefreshMihomoProxies(false)}
           onRefreshStatus={onRefreshStatus}
@@ -324,6 +397,8 @@ export function ProxiesPage({
                   <Button
                     variant="primary"
                     size="sm"
+                    disabled={adminUnavailable}
+                    title={adminUnavailable ? t("mihomoProxies.enableCoreAdminTip") : undefined}
                     onClick={() => void onSaveMihomoPatch({ enabled: true })}
                   >
                     {t("mihomoProxies.enableCoreBtn")}
@@ -369,7 +444,7 @@ export function ProxiesPage({
                     fullWidth
                     value={proxyProto}
                     onChange={(next) => {
-                      clearMaskedPasswordOnIdentityChange();
+                      clearMaskedCredentialsOnIdentityChange();
                       setProxyProto(next);
                     }}
                     options={[
@@ -387,7 +462,7 @@ export function ProxiesPage({
                     placeholder="1.2.3.4 / proxy.example.com"
                     value={proxyHost}
                     onChange={(e) => {
-                      clearMaskedPasswordOnIdentityChange();
+                      clearMaskedCredentialsOnIdentityChange();
                       setProxyHost(e.target.value);
                     }}
                   />
@@ -402,7 +477,7 @@ export function ProxiesPage({
                     max={65535}
                     value={proxyPort}
                     onChange={(e) => {
-                      clearMaskedPasswordOnIdentityChange();
+                      clearMaskedCredentialsOnIdentityChange();
                       setProxyPort(e.target.value);
                     }}
                   />
@@ -442,7 +517,7 @@ export function ProxiesPage({
                     <ToggleSwitch
                       checked={proxyTls}
                       onChange={(next) => {
-                        clearMaskedPasswordOnIdentityChange();
+                        clearMaskedCredentialsOnIdentityChange();
                         setProxyTls(next);
                       }}
                       ariaLabel={t("proxies.tlsAria")}
@@ -475,7 +550,7 @@ export function ProxiesPage({
                     placeholder={proxyHost.trim() || "proxy.example.com"}
                     value={proxyTlsSni}
                     onChange={(e) => {
-                      clearMaskedPasswordOnIdentityChange();
+                      clearMaskedCredentialsOnIdentityChange();
                       setProxyTlsSni(e.target.value);
                     }}
                   />
@@ -576,6 +651,12 @@ export function ProxiesPage({
                       : null;
                 const hasTestError = Boolean(rowTest?.error);
                 const isTestingRow = Boolean(testingRowIds[p.id]);
+                const isRuleBound = privilegedBoundProxyIds.has(p.id.toLowerCase());
+                const mutateLocked = serviceOffline || (adminUnavailable && isRuleBound);
+                const mutateLockTip =
+                  adminUnavailable && isRuleBound
+                    ? t("proxies.boundToRuleAdminTip")
+                    : undefined;
                 const iconTone = hasTestError
                   ? "danger"
                   : effectiveLatency != null || mihomoRunning
@@ -596,6 +677,9 @@ export function ProxiesPage({
                             {p.udp_enabled ? t("proxies.udpOn") : t("proxies.tcpOnly")}
                           </Badge>
                         )}
+                        {isRuleBound && (
+                          <Badge tone="warn">{t("proxies.boundToRuleBadge")}</Badge>
+                        )}
                       </>
                     }
                     description={
@@ -604,7 +688,11 @@ export function ProxiesPage({
                         {p.protocol === "http" && p.tls && p.tls_server_name
                           ? ` · SNI: ${p.tls_server_name}`
                           : ""}
-                        {p.username ? ` · user: ${p.username}` : ""}
+                        {p.username
+                          ? p.username === "********"
+                            ? ` · ${t("proxies.authConfigured")}`
+                            : ` · user: ${p.username}`
+                          : ""}
                       </span>
                     }
                     control={
@@ -636,7 +724,8 @@ export function ProxiesPage({
                         <Button
                           size="sm"
                           iconOnly
-                          title={t("proxies.editTitle")}
+                          disabled={mutateLocked}
+                          title={mutateLockTip ?? t("proxies.editTitle")}
                           onClick={() => handleEditProxy(p)}
                         >
                           <EditIcon />
@@ -645,7 +734,8 @@ export function ProxiesPage({
                           variant="danger"
                           size="sm"
                           iconOnly
-                          title={t("proxies.deleteTitle")}
+                          disabled={mutateLocked}
+                          title={mutateLockTip ?? t("proxies.deleteTitle")}
                           onClick={async () => {
                             onError(null);
                             try {

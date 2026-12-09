@@ -2,6 +2,7 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react"
 import { api } from "../api";
 import type { TranslationKey } from "../i18n";
 import {
+  TRAFFIC_APP_RULES_SUMMARY_KEY,
   TRAFFIC_MIXED_PORT_KEY,
   TRAFFIC_SYSTEM_UPDATER_KEY,
   type EngineStatus,
@@ -21,10 +22,12 @@ import {
   GlobeIcon,
   LayersIcon,
   ServerIcon,
+  ShieldIcon,
   TrashIcon,
 } from "../components/Icons";
 import { CompactProcessIcon } from "../components/RuleAppIcon";
 import {
+  Banner,
   Button,
   CustomSelect,
   EmptyState,
@@ -48,6 +51,10 @@ interface BucketSpec extends TrafficBucketWindow {
 interface TrafficStatsPageProps {
   status: EngineStatus | null;
   serviceOffline: boolean;
+  serviceActuallyOffline: boolean;
+  isElevated: boolean | null;
+  relaunchingAdmin: boolean;
+  onRelaunchAsAdmin: () => void;
   locale: Locale;
   t: (key: TranslationKey, params?: Record<string, string | number>) => string;
   onError: (msg: string | null) => void;
@@ -243,6 +250,10 @@ function compareMetrics(
 export function TrafficStatsPage({
   status,
   serviceOffline,
+  serviceActuallyOffline,
+  isElevated,
+  relaunchingAdmin,
+  onRelaunchAsAdmin,
   locale,
   t,
   onError,
@@ -290,6 +301,12 @@ export function TrafficStatsPage({
     observer.observe(el);
     return () => observer.disconnect();
   }, []);
+
+  useEffect(() => {
+    if (isElevated === false && activeTab === "apps") {
+      setActiveTab("rules");
+    }
+  }, [activeTab, isElevated]);
 
   useEffect(() => {
     const id = window.setInterval(() => {
@@ -411,6 +428,9 @@ export function TrafficStatsPage({
       }
       if (rule.rule_key === TRAFFIC_SYSTEM_UPDATER_KEY) {
         return t("traffic.systemUpdaterLabel");
+      }
+      if (rule.rule_key === TRAFFIC_APP_RULES_SUMMARY_KEY) {
+        return t("traffic.appRulesSummaryLabel");
       }
       return rule.rule_name;
     },
@@ -595,6 +615,28 @@ export function TrafficStatsPage({
     <>
       <PageHeader title={t("traffic.title")} />
 
+      {!serviceActuallyOffline && isElevated === false && (
+        <Banner
+          tone="info"
+          compact
+          icon={<ShieldIcon />}
+          title={t("traffic.userScopedTitle")}
+          description={t("traffic.userScopedDesc")}
+          actions={
+            <Button
+              variant="primary"
+              size="sm"
+              disabled={relaunchingAdmin}
+              onClick={onRelaunchAsAdmin}
+            >
+              {relaunchingAdmin
+                ? t("banner.relaunchingAdminBtn")
+                : t("banner.relaunchAdminBtn")}
+            </Button>
+          }
+        />
+      )}
+
       {/* Top Toolbar */}
       <div className="traffic-toolbar">
         <div className="traffic-toolbar-left">
@@ -616,7 +658,7 @@ export function TrafficStatsPage({
           <Button
             size="sm"
             iconOnly
-            disabled={serviceOffline}
+            disabled={serviceOffline || isElevated !== true}
             title={t("traffic.clearBtnTitle")}
             aria-label={t("traffic.clearBtnTitle")}
             onClick={() => setShowClearModal(true)}
@@ -879,11 +921,18 @@ export function TrafficStatsPage({
               value={activeTab}
               onChange={setActiveTab}
               ariaLabel={t("traffic.tabsAria")}
-              options={[
-                { value: "rules", label: t("traffic.tabRules") },
-                { value: "proxies", label: t("traffic.tabProxies") },
-                { value: "apps", label: t("traffic.tabApps") },
-              ]}
+              options={
+                isElevated === false
+                  ? [
+                      { value: "rules", label: t("traffic.tabRules") },
+                      { value: "proxies", label: t("traffic.tabProxies") },
+                    ]
+                  : [
+                      { value: "rules", label: t("traffic.tabRules") },
+                      { value: "proxies", label: t("traffic.tabProxies") },
+                      { value: "apps", label: t("traffic.tabApps") },
+                    ]
+              }
             />
           </div>
 
@@ -963,6 +1012,8 @@ export function TrafficStatsPage({
                   meta?.exePath ?? rule.apps[0]?.exe_path ?? undefined;
                 const isMixed = rule.rule_key === TRAFFIC_MIXED_PORT_KEY;
                 const isUpdater = rule.rule_key === TRAFFIC_SYSTEM_UPDATER_KEY;
+                const isAppRulesSummary =
+                  rule.rule_key === TRAFFIC_APP_RULES_SUMMARY_KEY;
 
                 return (
                   <div key={rule.rule_key} className="traffic-rule-group">
@@ -996,6 +1047,10 @@ export function TrafficStatsPage({
                         ) : isUpdater ? (
                           <span className="conn-app-icon is-fallback">
                             <LayersIcon width={12} height={12} />
+                          </span>
+                        ) : isAppRulesSummary ? (
+                          <span className="conn-app-icon is-fallback">
+                            <ShieldIcon width={12} height={12} />
                           </span>
                         ) : (
                           <CompactProcessIcon

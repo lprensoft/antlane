@@ -261,6 +261,14 @@ impl WfpManager {
         self.install_self_exemptions()
     }
 
+    pub fn set_relay_port(&mut self, relay_port: u16) -> Result<()> {
+        if self.relay_port == relay_port {
+            return Ok(());
+        }
+        self.relay_port = relay_port;
+        self.install_self_exemptions()
+    }
+
     pub fn persistent_rule_count(&self) -> usize {
         self.persistent_count
     }

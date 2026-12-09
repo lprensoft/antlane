@@ -1,11 +1,17 @@
 import { useMemo, useState } from "react";
 import { api } from "../api";
 import type { TranslationKey } from "../i18n";
-import type { ConnectionEvent, EngineStatus, Locale } from "../types";
-import { InfoIcon, TrashIcon } from "../components/Icons";
+import {
+  TRAFFIC_MIXED_PORT_KEY,
+  type ConnectionEvent,
+  type EngineStatus,
+  type Locale,
+} from "../types";
+import { GlobeIcon, InfoIcon, ShieldIcon, TrashIcon } from "../components/Icons";
 import { CompactProcessIcon, RuleAppIcon } from "../components/RuleAppIcon";
 import {
   Badge,
+  Banner,
   Button,
   CustomSelect,
   EmptyState,
@@ -225,6 +231,10 @@ interface ConnectionsPageProps {
   status: EngineStatus | null;
   events: ConnectionEvent[];
   recordingLogs: boolean;
+  serviceOffline: boolean;
+  isElevated: boolean | null;
+  relaunchingAdmin: boolean;
+  onRelaunchAsAdmin: () => void;
   locale: Locale;
   t: (key: TranslationKey, params?: Record<string, string | number>) => string;
   onToggleRecordingLogs: (next: boolean) => void;
@@ -236,6 +246,10 @@ export function ConnectionsPage({
   status,
   events,
   recordingLogs,
+  serviceOffline,
+  isElevated,
+  relaunchingAdmin,
+  onRelaunchAsAdmin,
   locale,
   t,
   onToggleRecordingLogs,
@@ -291,15 +305,21 @@ export function ConnectionsPage({
       const noteMatch = rawNote
         ? rawNote.toLowerCase().includes(q) || localizedNote.toLowerCase().includes(q)
         : false;
+      const localizedAppLabel =
+        ev.process_name === TRAFFIC_MIXED_PORT_KEY
+          ? t("conn.mixedPortLabel").toLowerCase()
+          : ev.process_name.toLowerCase();
+      const targetEndpoint = ev.dst_ip ? `${ev.dst_ip}:${ev.dst_port}` : "";
       const matched =
+        localizedAppLabel.includes(q) ||
         ev.process_name.toLowerCase().includes(q) ||
         ev.process_path.toLowerCase().includes(q) ||
-        String(ev.pid).includes(q) ||
+        (ev.pid > 0 && String(ev.pid).includes(q)) ||
         (ev.root_process_name?.toLowerCase().includes(q) ?? false) ||
         (ev.domain_sni
           ? `${ev.domain_sni}:${ev.dst_port}`.toLowerCase().includes(q)
           : false) ||
-        `${ev.dst_ip}:${ev.dst_port}`.toLowerCase().includes(q) ||
+        targetEndpoint.toLowerCase().includes(q) ||
         ev.protocol.toLowerCase().includes(q) ||
         (ev.rule_name?.toLowerCase().includes(q) ?? false) ||
         dec.includes(q) ||
@@ -354,6 +374,7 @@ export function ConnectionsPage({
         subtitle={t("conn.subtitle")}
         actions={
           <Button
+            disabled={serviceOffline || isElevated !== true}
             onClick={async () => {
               onError(null);
               try {
@@ -371,7 +392,29 @@ export function ConnectionsPage({
         }
       />
 
-      {status?.diagnostics && (
+      {!serviceOffline && isElevated === false && (
+        <Banner
+          tone="info"
+          compact
+          icon={<ShieldIcon />}
+          title={t("conn.userScopedTitle")}
+          description={t("conn.userScopedDesc")}
+          actions={
+            <Button
+              variant="primary"
+              size="sm"
+              disabled={relaunchingAdmin}
+              onClick={onRelaunchAsAdmin}
+            >
+              {relaunchingAdmin
+                ? t("banner.relaunchingAdminBtn")
+                : t("banner.relaunchAdminBtn")}
+            </Button>
+          }
+        />
+      )}
+
+      {status?.diagnostics ? (
         <div className="diag-strip">
           <Badge tone="neutral" mono>
             Relay :{status.diagnostics.relay_port}
@@ -389,6 +432,21 @@ export function ConnectionsPage({
             Blocked={status.diagnostics.total_blocked}
           </Badge>
         </div>
+      ) : (
+        status?.user_scoped &&
+        status.total_connections != null && (
+          <div className="diag-strip">
+            <Badge tone="neutral" mono>
+              {t("conn.summaryTotalBadge", { count: status.total_connections })}
+            </Badge>
+            <Badge tone="info" mono>
+              {t("conn.summaryProxiedBadge", { count: status.total_proxied ?? 0 })}
+            </Badge>
+            <Badge tone="danger" mono>
+              {t("conn.summaryBlockedBadge", { count: status.total_blocked ?? 0 })}
+            </Badge>
+          </div>
+        )
       )}
 
       <div className="toolbar">
@@ -435,6 +493,7 @@ export function ConnectionsPage({
             <ToggleSwitch
               size="sm"
               checked={recordingLogs}
+              disabled={serviceOffline}
               onChange={onToggleRecordingLogs}
               ariaLabel={t("conn.recordingAria")}
             />
@@ -444,11 +503,18 @@ export function ConnectionsPage({
 
       <div className="conn-log-card">
         {compactEvents.length === 0 ? (
-          <EmptyState description={t("conn.emptyText")} />
+          <EmptyState
+            description={
+              !serviceOffline && isElevated === false
+                ? t("conn.userScopedEmptyText")
+                : t("conn.emptyText")
+            }
+          />
         ) : (
           <div className="conn-log-list" role="list">
             {compactEvents.map((row) => {
               const ev = row.event;
+              const isMixedEvent = ev.process_name === TRAFFIC_MIXED_PORT_KEY;
               const decision = resolveDecisionDisplay(ev.decision, t);
               const rawError = ev.error?.trim() ?? "";
               const note = rawError ? formatEventNote(rawError, t) : null;
@@ -460,21 +526,25 @@ export function ConnectionsPage({
                     ? "is-udp"
                     : "is-other";
               const hasDistinctRoot = Boolean(
-                ev.root_process_name &&
+                !isMixedEvent &&
+                  ev.root_process_name &&
                   ev.root_process_name.toLowerCase() !==
                     ev.process_name.toLowerCase(),
               );
-              const ruleIcon = ev.rule_name
-                ? (ruleIconByName.get(ev.rule_name) ?? undefined)
-                : undefined;
+              const ruleIcon =
+                !isMixedEvent && ev.rule_name
+                  ? (ruleIconByName.get(ev.rule_name) ?? undefined)
+                  : undefined;
               const iconExePath =
                 (hasDistinctRoot ? ruleIcon?.exePath : undefined) ??
                 ev.process_path;
               const iconPackageFamily = ruleIcon?.packageFamily;
               const isDnsProxy = ev.decision.trim().toLowerCase() === "dns_proxy";
+              const portLabel = ev.dst_port > 0 ? `:${ev.dst_port}` : "";
+              const ipLabel = ev.dst_ip ? `${ev.dst_ip}${portLabel}` : "-";
               const targetDisplay = ev.domain_sni
-                ? `${ev.domain_sni}:${ev.dst_port}`
-                : `${ev.dst_ip}:${ev.dst_port}`;
+                ? `${ev.domain_sni}${portLabel}`
+                : ipLabel;
               const targetTitle = isDnsProxy
                 ? ev.domain_sni
                   ? t("conn.dnsProxyTargetTip", {
@@ -486,12 +556,14 @@ export function ConnectionsPage({
                       origIp: ev.dst_ip,
                       port: ev.dst_port,
                     })
-                : ev.domain_sni
-                  ? `${ev.domain_sni}:${ev.dst_port} (${ev.dst_ip})`
-                  : `${ev.dst_ip}:${ev.dst_port}`;
-              const processTitle = hasDistinctRoot
-                ? `${ev.root_process_name} · ${ev.process_name} (PID ${ev.pid})\n${ev.process_path}`
-                : `${ev.process_name} (PID ${ev.pid})\n${ev.process_path}`;
+                : ev.domain_sni && ev.dst_ip
+                  ? `${ev.domain_sni}${portLabel} (${ev.dst_ip})`
+                  : targetDisplay;
+              const processTitle = isMixedEvent
+                ? t("conn.mixedPortLabel")
+                : hasDistinctRoot
+                  ? `${ev.root_process_name} · ${ev.process_name} (PID ${ev.pid})\n${ev.process_path}`
+                  : `${ev.process_name} (PID ${ev.pid})\n${ev.process_path}`;
 
               return (
                 <div
@@ -517,20 +589,33 @@ export function ConnectionsPage({
                     {protoUpper}
                   </span>
                   <span className="conn-log-app" title={processTitle}>
-                    <CompactProcessIcon
-                      exePath={iconExePath}
-                      packageFamily={iconPackageFamily}
-                    />
-                    {hasDistinctRoot ? (
+                    {isMixedEvent ? (
                       <>
-                        <span className="conn-app-primary">
-                          {ev.root_process_name}
+                        <span className="conn-app-icon is-fallback">
+                          <GlobeIcon width={12} height={12} />
                         </span>
-                        <span className="conn-app-sep">·</span>
-                        <span className="conn-app-child">{ev.process_name}</span>
+                        <span className="conn-app-primary">
+                          {t("conn.mixedPortLabel")}
+                        </span>
                       </>
                     ) : (
-                      <span className="conn-app-primary">{ev.process_name}</span>
+                      <>
+                        <CompactProcessIcon
+                          exePath={iconExePath}
+                          packageFamily={iconPackageFamily}
+                        />
+                        {hasDistinctRoot ? (
+                          <>
+                            <span className="conn-app-primary">
+                              {ev.root_process_name}
+                            </span>
+                            <span className="conn-app-sep">·</span>
+                            <span className="conn-app-child">{ev.process_name}</span>
+                          </>
+                        ) : (
+                          <span className="conn-app-primary">{ev.process_name}</span>
+                        )}
+                      </>
                     )}
                   </span>
                   <span className="conn-log-arrow" aria-hidden="true">
@@ -592,25 +677,35 @@ export function ConnectionsPage({
         ariaLabel={t("conn.detailTitle")}
         headerLead={
           detail ? (
-            <RuleAppIcon
-              matchMode="executable_path"
-              pattern={detail.ev.process_path}
-              iconTone="info"
-              fallbackPackageFamily={
-                detail.ev.rule_name
-                  ? (ruleIconByName.get(detail.ev.rule_name)?.packageFamily ??
-                    undefined)
-                  : undefined
-              }
-            />
+            detail.ev.process_name === TRAFFIC_MIXED_PORT_KEY ? (
+              <span className="conn-app-icon is-fallback">
+                <GlobeIcon width={16} height={16} />
+              </span>
+            ) : (
+              <RuleAppIcon
+                matchMode="executable_path"
+                pattern={detail.ev.process_path}
+                iconTone="info"
+                fallbackPackageFamily={
+                  detail.ev.rule_name
+                    ? (ruleIconByName.get(detail.ev.rule_name)?.packageFamily ??
+                      undefined)
+                    : undefined
+                }
+              />
+            )
           ) : undefined
         }
         title={t("conn.detailTitle")}
         subtitle={
           detail ? (
-            <span className="mono">
-              {detail.ev.process_name} (PID {detail.ev.pid})
-            </span>
+            detail.ev.process_name === TRAFFIC_MIXED_PORT_KEY ? (
+              <span className="mono">{t("conn.mixedPortLabel")}</span>
+            ) : (
+              <span className="mono">
+                {detail.ev.process_name} (PID {detail.ev.pid})
+              </span>
+            )
           ) : undefined
         }
         headerActions={
@@ -639,7 +734,9 @@ export function ConnectionsPage({
             <div className="conn-detail-row">
               <span className="conn-detail-label">{t("conn.detailProcess")}</span>
               <span className="conn-detail-value mono">
-                {detail.ev.process_name} (PID {detail.ev.pid})
+                {detail.ev.process_name === TRAFFIC_MIXED_PORT_KEY
+                  ? t("conn.mixedPortLabel")
+                  : `${detail.ev.process_name} (PID ${detail.ev.pid})`}
               </span>
             </div>
             {detail.ev.root_process_name && (
@@ -650,16 +747,20 @@ export function ConnectionsPage({
                 </span>
               </div>
             )}
-            <div className="conn-detail-row">
-              <span className="conn-detail-label">{t("conn.detailPath")}</span>
-              <span className="conn-detail-value mono">{detail.ev.process_path}</span>
-            </div>
+            {detail.ev.process_path && (
+              <div className="conn-detail-row">
+                <span className="conn-detail-label">{t("conn.detailPath")}</span>
+                <span className="conn-detail-value mono">{detail.ev.process_path}</span>
+              </div>
+            )}
             <div className="conn-detail-row">
               <span className="conn-detail-label">{t("conn.detailTarget")}</span>
               <span className="conn-detail-value mono">
                 {detail.ev.domain_sni
-                  ? `${detail.ev.domain_sni}:${detail.ev.dst_port}`
-                  : `${detail.ev.dst_ip}:${detail.ev.dst_port}`}
+                  ? `${detail.ev.domain_sni}${detail.ev.dst_port > 0 ? `:${detail.ev.dst_port}` : ""}`
+                  : detail.ev.dst_ip
+                    ? `${detail.ev.dst_ip}${detail.ev.dst_port > 0 ? `:${detail.ev.dst_port}` : ""}`
+                    : "-"}
               </span>
             </div>
             <div className="conn-detail-row">
@@ -668,7 +769,9 @@ export function ConnectionsPage({
               </span>
               <div className="conn-detail-value">
                 <span className="mono">
-                  {detail.ev.dst_ip}:{detail.ev.dst_port}
+                  {detail.ev.dst_ip
+                    ? `${detail.ev.dst_ip}${detail.ev.dst_port > 0 ? `:${detail.ev.dst_port}` : ""}`
+                    : "-"}
                 </span>
                 {detail.isDnsProxy && (
                   <div className="muted" style={{ fontSize: 11.5, marginTop: 3 }}>

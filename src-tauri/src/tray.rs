@@ -81,17 +81,25 @@ impl AppLocale {
 
     fn relaunch_admin_label(self) -> &'static str {
         match self {
-            Self::ZhCn => "以管理员身份重启以管理",
-            Self::ZhTw => "以系統管理員身分重新啟動以管理",
+            Self::ZhCn => "以管理员身份重启以修改规则",
+            Self::ZhTw => "以系統管理員身分重新啟動以修改規則",
             Self::En => "Restart as Administrator",
         }
     }
 
-    fn readonly_tooltip_suffix(self) -> &'static str {
+    fn relaunch_standard_label(self) -> &'static str {
         match self {
-            Self::ZhCn => "只读",
-            Self::ZhTw => "唯讀",
-            Self::En => "Read-Only",
+            Self::ZhCn => "返回普通用户模式",
+            Self::ZhTw => "返回一般使用者模式",
+            Self::En => "Return to Standard User",
+        }
+    }
+
+    fn standard_mode_tooltip_suffix(self) -> &'static str {
+        match self {
+            Self::ZhCn => "普通用户",
+            Self::ZhTw => "一般使用者",
+            Self::En => "Standard",
         }
     }
 
@@ -804,74 +812,11 @@ fn build_tray_menu(
     )?;
     let quit_item = MenuItem::with_id(app, "quit", locale.quit_label(), true, None::<&str>)?;
 
-    if !state.service_online {
-        let start_item = MenuItem::with_id(
-            app,
-            "start_service",
-            locale.start_service_label(),
-            true,
-            None::<&str>,
-        )?;
-        return Menu::with_items(
-            app,
-            &[
-                &show_item,
-                &sep1,
-                &start_item,
-                &sep2,
-                &open_proxies_item,
-                &open_connections_item,
-                &sep3,
-                &quit_item,
-            ],
-        );
-    }
-
     let port = if state.mixed_port > 0 {
         state.mixed_port
     } else {
         7897
     };
-
-    if !state.is_elevated {
-        let relaunch_item = MenuItem::with_id(
-            app,
-            "relaunch_admin",
-            locale.relaunch_admin_label(),
-            true,
-            None::<&str>,
-        )?;
-        if state.mihomo_enabled && state.mixed_port_enabled {
-            let copy_mixed_item = MenuItem::with_id(
-                app,
-                "copy_mixed",
-                locale.copy_mixed_label(port),
-                true,
-                None::<&str>,
-            )?;
-            return Menu::with_items(
-                app,
-                &[
-                    &show_item,
-                    &sep1,
-                    &relaunch_item,
-                    &copy_mixed_item,
-                    &sep2,
-                    &quit_item,
-                ],
-            );
-        }
-        return Menu::with_items(app, &[&show_item, &sep1, &relaunch_item, &sep2, &quit_item]);
-    }
-
-    let engine_item = CheckMenuItem::with_id(
-        app,
-        "toggle_engine",
-        locale.toggle_engine_label(),
-        true,
-        state.engine_enabled,
-        None::<&str>,
-    )?;
 
     let mode_rule = CheckMenuItem::with_id(
         app,
@@ -921,6 +866,98 @@ fn build_tray_menu(
         None::<&str>,
     )?;
 
+    if !state.service_online {
+        let start_item = MenuItem::with_id(
+            app,
+            "start_service",
+            locale.start_service_label(),
+            true,
+            None::<&str>,
+        )?;
+        if state.is_elevated {
+            let relaunch_standard_item = MenuItem::with_id(
+                app,
+                "relaunch_standard",
+                locale.relaunch_standard_label(),
+                true,
+                None::<&str>,
+            )?;
+            let sep4 = PredefinedMenuItem::separator(app)?;
+            return Menu::with_items(
+                app,
+                &[
+                    &show_item,
+                    &sep1,
+                    &start_item,
+                    &sep2,
+                    &open_proxies_item,
+                    &open_connections_item,
+                    &sep3,
+                    &relaunch_standard_item,
+                    &sep4,
+                    &quit_item,
+                ],
+            );
+        }
+        return Menu::with_items(
+            app,
+            &[
+                &show_item,
+                &sep1,
+                &start_item,
+                &sep2,
+                &open_proxies_item,
+                &open_connections_item,
+                &sep3,
+                &quit_item,
+            ],
+        );
+    }
+
+    if !state.is_elevated {
+        let relaunch_item = MenuItem::with_id(
+            app,
+            "relaunch_admin",
+            locale.relaunch_admin_label(),
+            true,
+            None::<&str>,
+        )?;
+        let sep4 = PredefinedMenuItem::separator(app)?;
+        return Menu::with_items(
+            app,
+            &[
+                &show_item,
+                &sep1,
+                &mode_submenu,
+                &toggle_mixed_item,
+                &copy_mixed_item,
+                &sep2,
+                &open_proxies_item,
+                &sep3,
+                &relaunch_item,
+                &sep4,
+                &quit_item,
+            ],
+        );
+    }
+
+    let engine_item = CheckMenuItem::with_id(
+        app,
+        "toggle_engine",
+        locale.toggle_engine_label(),
+        true,
+        state.engine_enabled,
+        None::<&str>,
+    )?;
+    let relaunch_standard_item = MenuItem::with_id(
+        app,
+        "relaunch_standard",
+        locale.relaunch_standard_label(),
+        true,
+        None::<&str>,
+    )?;
+    let sep4 = PredefinedMenuItem::separator(app)?;
+
     Menu::with_items(
         app,
         &[
@@ -934,6 +971,8 @@ fn build_tray_menu(
             &open_proxies_item,
             &open_connections_item,
             &sep3,
+            &relaunch_standard_item,
+            &sep4,
             &quit_item,
         ],
     )
@@ -992,7 +1031,7 @@ fn format_tray_tooltip(
 
     let mut parts = vec![engine_text.to_string()];
     if !state.is_elevated {
-        parts.push(locale.readonly_tooltip_suffix().to_string());
+        parts.push(locale.standard_mode_tooltip_suffix().to_string());
     }
     if state.mihomo_enabled {
         parts.push(locale.mode_tooltip_label(state.mihomo_mode).to_string());
@@ -1055,7 +1094,7 @@ pub fn sync_from_engine_status(app: &AppHandle, status: &EngineStatus) {
             state.active_node_name = None;
         }
 
-        state.is_elevated = true;
+        state.is_elevated = service_bootstrap::is_current_process_elevated();
         state.service_online = true;
         state.engine_enabled = status.engine_enabled;
         state.mihomo_enabled = status.mihomo.config.enabled;
@@ -1137,27 +1176,26 @@ pub fn mark_service_offline(app: &AppHandle) {
 }
 
 pub async fn refresh_from_ipc(app: AppHandle) {
-    if service_bootstrap::is_current_process_elevated() {
-        match ipc_client::request(IpcRequest::GetStatus).await {
-            Ok(IpcResponse::Status { data }) => {
-                sync_from_engine_status(&app, &data);
-                if data.mihomo.running {
-                    if let Ok(IpcResponse::MihomoProxies { data: snap }) =
-                        ipc_client::request(IpcRequest::GetMihomoProxies).await
-                    {
-                        sync_from_proxies_snapshot(&app, &snap);
-                    }
+    match ipc_client::get_status_for_current_privilege().await {
+        Ok(data) => {
+            sync_from_engine_status(&app, &data);
+            if data.mihomo.running {
+                if let Ok(IpcResponse::MihomoProxies { data: snap }) =
+                    ipc_client::request(IpcRequest::GetMihomoProxies).await
+                {
+                    sync_from_proxies_snapshot(&app, &snap);
                 }
             }
-            Err(_) => {
+        }
+        Err(_) => {
+            if !service_bootstrap::is_current_process_elevated() {
+                match ipc_client::get_minimal_status().await {
+                    Ok(minimal) => sync_from_minimal_status(&app, &minimal),
+                    Err(_) => mark_service_offline(&app),
+                }
+            } else {
                 mark_service_offline(&app);
             }
-            _ => {}
-        }
-    } else {
-        match ipc_client::get_minimal_status().await {
-            Ok(minimal) => sync_from_minimal_status(&app, &minimal),
-            Err(_) => mark_service_offline(&app),
         }
     }
 }
@@ -1332,6 +1370,17 @@ pub fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                     }
                 });
             }
+            "relaunch_standard" => {
+                let handle = app.clone();
+                let locale = app.state::<AppLifecycleState>().locale();
+                std::thread::spawn(move || {
+                    if let Err(err) =
+                        service_bootstrap::relaunch_gui_as_standard_user(&handle, locale)
+                    {
+                        app_log::warn(&format!("Tray return to standard user failed: {err}"));
+                    }
+                });
+            }
             "toggle_engine" => {
                 spawn_guarded_tray_action(app, "toggle_engine", |_handle| async {
                     let status = match ipc_client::request(IpcRequest::GetStatus).await {
@@ -1375,21 +1424,19 @@ pub fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
             }
             "toggle_mixed" => {
                 spawn_guarded_tray_action(app, "toggle_mixed", |_handle| async {
-                    let status = match ipc_client::request(IpcRequest::GetStatus).await {
-                        Ok(IpcResponse::Status { data }) => data,
-                        Ok(IpcResponse::Error { message }) => return Err(message),
-                        Ok(_) => return Err("Unexpected IPC response".into()),
-                        Err(e) => return Err(e.to_string()),
-                    };
-                    let mut cfg = status.mihomo.config;
-                    cfg.mixed_port_enabled = !cfg.mixed_port_enabled;
-                    match ipc_client::request(IpcRequest::SaveMihomoConfig { config: cfg.clone() })
+                    let status = ipc_client::get_status_for_current_privilege()
                         .await
-                    {
+                        .map_err(|e| e.to_string())?;
+                    let next_enabled = !status.mihomo.config.mixed_port_enabled;
+                    let patch = antlane_common::UserMihomoConfigPatch {
+                        mixed_port_enabled: Some(next_enabled),
+                        ..Default::default()
+                    };
+                    match ipc_client::request(IpcRequest::SaveUserMihomoConfig { patch }).await {
                         Ok(IpcResponse::Ok) => {
                             app_log::info(&format!(
                                 "Mixed port {} from tray menu",
-                                if cfg.mixed_port_enabled {
+                                if next_enabled {
                                     "enabled"
                                 } else {
                                     "disabled"
@@ -1788,7 +1835,7 @@ mod tests {
         };
         assert_eq!(
             format_tray_tooltip(AppLocale::ZhCn, None, &ro_state),
-            "Antlane — 运行中 · 只读 · 规则模式 · Mixed :7897"
+            "Antlane — 运行中 · 普通用户 · 规则模式 · Mixed :7897"
         );
         assert_eq!(
             AppLocale::ZhCn.current_route_label(

@@ -4,6 +4,7 @@ pub mod firewall;
 pub mod interceptor;
 pub mod mihomo;
 pub mod mihomo_profiles;
+pub mod mihomo_templates;
 pub mod mihomo_uri;
 pub mod nat_table;
 pub mod process_tree;

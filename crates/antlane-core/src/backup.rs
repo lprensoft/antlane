@@ -824,6 +824,8 @@ fn scan_unknown_fields(payload: &Value) -> Vec<String> {
                 "mixed_default_policy",
                 "active_profile_id",
                 "active_profile_name",
+                "active_routing_template_id",
+                "active_routing_template_name",
                 "delay_test_url",
                 "delay_test_timeout_ms",
                 "unified_delay",

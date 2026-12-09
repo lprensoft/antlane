@@ -1,4 +1,6 @@
 export const BUILTIN_MIHOMO_PROXY_ID = "00000000-0000-4000-8000-6d69686f6d6f";
+export const BUILTIN_TEMPLATE_CLASH_FILTER_ID = "00000000-0000-4000-8000-74706c66696c";
+export const BUILTIN_TEMPLATE_CLASH_MINIMAL_ID = "00000000-0000-4000-8000-74706c6d696e";
 
 export const CUSTOM_PROXY_MIHOMO_PREFIX = "antlane-custom-";
 
@@ -50,6 +52,46 @@ export interface MihomoProfile {
 export interface MihomoProfilesResult {
   items: MihomoProfile[];
   active_profile_id?: string | null;
+}
+
+export type RoutingTemplateKind = "builtin" | "custom";
+
+export interface RoutingTemplate {
+  id: string;
+  name: string;
+  description: string;
+  kind: RoutingTemplateKind;
+  updated_at_ms: number;
+  group_count: number;
+  rule_provider_count: number;
+  rule_count: number;
+  has_sniffer: boolean;
+}
+
+export interface RoutingTemplateDetail {
+  template: RoutingTemplate;
+  yaml_content: string;
+  redacted?: boolean;
+}
+
+export interface RoutingTemplatesResult {
+  items: RoutingTemplate[];
+  active_template_id?: string | null;
+}
+
+export interface ExtractedRoutingTemplateResult {
+  yaml_content: string;
+  stripped_keys: string[];
+}
+
+export interface SavedRoutingTemplateResult {
+  template: RoutingTemplate;
+  stripped_keys: string[];
+}
+
+export interface PickedYamlFile {
+  file_name: string;
+  content: string;
 }
 
 export interface MihomoProxyNode {
@@ -107,10 +149,23 @@ export interface MihomoConfig {
   mixed_default_policy: MixedDefaultPolicy;
   active_profile_id?: string | null;
   active_profile_name?: string | null;
+  active_routing_template_id?: string | null;
+  active_routing_template_name?: string | null;
   delay_test_url: string;
   delay_test_timeout_ms: number;
   unified_delay?: boolean;
   dns?: MihomoDnsConfig;
+  custom_rules?: string[];
+}
+
+export interface UserMihomoConfigPatch {
+  mode?: MihomoMode;
+  mixed_port_enabled?: boolean;
+  mixed_port?: number;
+  mixed_default_policy?: MixedDefaultPolicy;
+  delay_test_url?: string;
+  delay_test_timeout_ms?: number;
+  unified_delay?: boolean;
   custom_rules?: string[];
 }
 
@@ -158,16 +213,20 @@ export interface MihomoStatus {
   has_profile: boolean;
   active_profile_id?: string | null;
   active_profile_name?: string | null;
+  active_routing_template_id?: string | null;
+  active_routing_template_name?: string | null;
   runtime_config_generation?: number;
   profiles_count: number;
   internal_socks_port?: number | null;
   internal_dns_port?: number | null;
+  internal_dns_ready?: boolean;
   controller_port?: number | null;
   mixed_port?: number | null;
   last_error?: string | null;
   stale_rule_bindings?: string[];
   direct_blocked_rules?: RuleDirectBlockInfo[];
   system_updater_target_stale?: boolean;
+  has_custom_binary?: boolean;
   telemetry?: MihomoTelemetry;
   config: MihomoConfig;
 }
@@ -195,6 +254,7 @@ export type MatchMode =
 export interface SystemUpdaterProxyConfig {
   enabled: boolean;
   target_override?: string | null;
+  fallback_proxy_id?: string | null;
   bypass_microsoft_update: boolean;
 }
 
@@ -294,6 +354,14 @@ export interface EngineStatus {
   wfp_filters?: WfpFilterRecord[];
   upstream_health: Record<string, ProxyHealthStatus>;
   active_tracked_pids: number;
+  rules_count?: number | null;
+  enabled_rules_count?: number | null;
+  kill_switch_rules_count?: number | null;
+  total_connections?: number | null;
+  total_proxied?: number | null;
+  total_blocked?: number | null;
+  privileged_proxy_ids?: string[];
+  user_scoped?: boolean;
   config: AppConfig;
   diagnostics?: DiagnosticsSnapshot | null;
   started_at_ms?: number;
@@ -450,6 +518,7 @@ export interface BackupImportResult {
 
 export const TRAFFIC_MIXED_PORT_KEY = "__mixed_port__";
 export const TRAFFIC_SYSTEM_UPDATER_KEY = "__system_updater__";
+export const TRAFFIC_APP_RULES_SUMMARY_KEY = "__app_rules_summary__";
 
 export type TrafficRange =
   | "today"

@@ -1,6 +1,8 @@
 use crate::config::{
-    AppConfig, AppRule, DnsProxyScope, MihomoConfig, MihomoLogLevel, MihomoMode, MihomoProfile,
-    ProxyServerConfig, SystemUpdaterProxyConfig,
+    AppConfig, AppRule, DnsEnhancedMode, DnsProxyScope, MihomoConfig, MihomoDnsConfig,
+    MihomoLogLevel, MihomoMode, MihomoProfile, MixedDefaultPolicy, ProxyProtocol,
+    ProxyServerConfig, RoutingTemplate, RoutingTemplateDetail, SystemUpdaterProxyConfig,
+    PASSWORD_MASK,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -8,6 +10,7 @@ use uuid::Uuid;
 
 pub const CONTROL_PIPE_NAME: &str = r"\\.\pipe\AntlaneControl";
 pub const STATUS_PIPE_NAME: &str = r"\\.\pipe\AntlaneStatus";
+pub const USER_PIPE_NAME: &str = r"\\.\pipe\AntlaneUser";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProxyHealthStatus {
@@ -204,12 +207,18 @@ pub struct MihomoStatus {
     pub active_profile_id: Option<Uuid>,
     pub active_profile_name: Option<String>,
     #[serde(default)]
+    pub active_routing_template_id: Option<Uuid>,
+    #[serde(default)]
+    pub active_routing_template_name: Option<String>,
+    #[serde(default)]
     pub runtime_config_generation: u64,
     #[serde(default)]
     pub profiles_count: usize,
     pub internal_socks_port: Option<u16>,
     #[serde(default)]
     pub internal_dns_port: Option<u16>,
+    #[serde(default)]
+    pub internal_dns_ready: bool,
     pub controller_port: Option<u16>,
     pub mixed_port: Option<u16>,
     pub last_error: Option<String>,
@@ -219,6 +228,8 @@ pub struct MihomoStatus {
     pub direct_blocked_rules: Vec<RuleDirectBlockInfo>,
     #[serde(default)]
     pub system_updater_target_stale: bool,
+    #[serde(default)]
+    pub has_custom_binary: bool,
     #[serde(default)]
     pub telemetry: MihomoTelemetry,
     pub config: MihomoConfig,
@@ -241,6 +252,22 @@ pub struct EngineStatus {
     pub wfp_filters: Vec<WfpFilterRecord>,
     pub upstream_health: HashMap<Uuid, ProxyHealthStatus>,
     pub active_tracked_pids: usize,
+    #[serde(default)]
+    pub rules_count: Option<usize>,
+    #[serde(default)]
+    pub enabled_rules_count: Option<usize>,
+    #[serde(default)]
+    pub kill_switch_rules_count: Option<usize>,
+    #[serde(default)]
+    pub total_connections: Option<u64>,
+    #[serde(default)]
+    pub total_proxied: Option<u64>,
+    #[serde(default)]
+    pub total_blocked: Option<u64>,
+    #[serde(default)]
+    pub privileged_proxy_ids: Vec<Uuid>,
+    #[serde(default)]
+    pub user_scoped: bool,
     pub config: AppConfig,
     #[serde(default)]
     pub diagnostics: Option<DiagnosticsSnapshot>,
@@ -248,6 +275,272 @@ pub struct EngineStatus {
     pub started_at_ms: u64,
     #[serde(default)]
     pub mihomo: MihomoStatus,
+}
+
+/// Standard-user partial patch for built-in Mihomo runtime preferences.
+/// Admin-protected fields (`enabled`, `custom_binary_path`, `dns`, `log_level`) are omitted by construction.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct UserMihomoConfigPatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<MihomoMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mixed_port_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mixed_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mixed_default_policy: Option<MixedDefaultPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delay_test_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delay_test_timeout_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unified_delay: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_rules: Option<Vec<String>>,
+}
+
+/// Scoped custom proxy descriptor exposed to standard-user sessions without credentials.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserProxyInfo {
+    pub id: Uuid,
+    pub name: String,
+    pub protocol: ProxyProtocol,
+    pub host: String,
+    pub port: u16,
+    #[serde(default)]
+    pub has_username: bool,
+    #[serde(default)]
+    pub has_password: bool,
+    #[serde(default)]
+    pub udp_enabled: bool,
+    #[serde(default)]
+    pub probe_target: Option<String>,
+    #[serde(default)]
+    pub tls: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_server_name: Option<String>,
+    #[serde(default)]
+    pub privileged_bound: bool,
+}
+
+/// Scoped built-in core status exposed to standard-user sessions.
+/// Omits process PID, filesystem paths, internal listener ports, stale rule IDs,
+/// and custom DNS upstream / filter lists.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct UserMihomoStatus {
+    pub enabled: bool,
+    pub running: bool,
+    pub version: Option<String>,
+    pub binary_exists: bool,
+    pub has_profile: bool,
+    #[serde(default)]
+    pub active_profile_id: Option<Uuid>,
+    pub active_profile_name: Option<String>,
+    #[serde(default)]
+    pub active_routing_template_id: Option<Uuid>,
+    #[serde(default)]
+    pub active_routing_template_name: Option<String>,
+    #[serde(default)]
+    pub runtime_config_generation: u64,
+    #[serde(default)]
+    pub profiles_count: usize,
+    pub mixed_port: Option<u16>,
+    #[serde(default)]
+    pub internal_dns_ready: bool,
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub telemetry: MihomoTelemetry,
+    pub mode: MihomoMode,
+    pub mixed_port_enabled: bool,
+    pub configured_mixed_port: u16,
+    pub mixed_default_policy: MixedDefaultPolicy,
+    pub delay_test_url: String,
+    pub delay_test_timeout_ms: u32,
+    pub unified_delay: bool,
+    #[serde(default)]
+    pub custom_rules: Vec<String>,
+    pub dns_scope: DnsProxyScope,
+    pub dns_enhanced_mode: DnsEnhancedMode,
+    pub dns_block_dot_853: bool,
+    pub dns_fail_closed: bool,
+    pub has_custom_binary: bool,
+    pub log_level: MihomoLogLevel,
+}
+
+/// Least-privilege status snapshot returned on `GetUserStatus` over `AntlaneUser`.
+/// Omits all `AppRule` entries/paths, proxy usernames/passwords, `WfpFilterRecord`s,
+/// and raw `DiagnosticsSnapshot` internals (`relay_port`, `nat_entries`, `udp_flows`, `active_jobs`),
+/// while exposing non-sensitive aggregate counts for dashboard/overview counters.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct UserEngineStatus {
+    pub service_running: bool,
+    pub engine_enabled: bool,
+    pub windivert_loaded: bool,
+    #[serde(default)]
+    pub windivert_error: Option<String>,
+    #[serde(default)]
+    pub config_error: Option<String>,
+    pub wfp_active: bool,
+    pub persistent_kill_switch_rules: usize,
+    #[serde(default)]
+    pub has_wfp_error: bool,
+    pub block_ipv6_on_proxy: bool,
+    pub system_updater_enabled: bool,
+    pub rules_count: usize,
+    #[serde(default)]
+    pub enabled_rules_count: usize,
+    #[serde(default)]
+    pub kill_switch_rules_count: usize,
+    #[serde(default)]
+    pub active_tracked_pids: usize,
+    #[serde(default)]
+    pub total_connections: u64,
+    #[serde(default)]
+    pub total_proxied: u64,
+    #[serde(default)]
+    pub total_blocked: u64,
+    #[serde(default)]
+    pub default_proxy_id: Option<Uuid>,
+    #[serde(default)]
+    pub proxies: Vec<UserProxyInfo>,
+    #[serde(default)]
+    pub upstream_health: HashMap<Uuid, ProxyHealthStatus>,
+    #[serde(default)]
+    pub started_at_ms: u64,
+    #[serde(default)]
+    pub mihomo: UserMihomoStatus,
+}
+
+impl EngineStatus {
+    pub fn from_user_status(u: UserEngineStatus) -> Self {
+        let mut privileged_proxy_ids = Vec::new();
+        let proxies = u
+            .proxies
+            .into_iter()
+            .map(|p| {
+                if p.privileged_bound {
+                    privileged_proxy_ids.push(p.id);
+                }
+                ProxyServerConfig {
+                    id: p.id,
+                    name: p.name,
+                    protocol: p.protocol,
+                    host: p.host,
+                    port: p.port,
+                    username: if p.has_username {
+                        Some(PASSWORD_MASK.to_string())
+                    } else {
+                        None
+                    },
+                    password: if p.has_password {
+                        Some(PASSWORD_MASK.to_string())
+                    } else {
+                        None
+                    },
+                    udp_enabled: p.udp_enabled,
+                    probe_target: p.probe_target,
+                    tls: p.tls,
+                    tls_server_name: p.tls_server_name,
+                }
+            })
+            .collect();
+
+        let mihomo = u.mihomo;
+        Self {
+            service_running: u.service_running,
+            engine_enabled: u.engine_enabled,
+            windivert_loaded: u.windivert_loaded,
+            windivert_error: u.windivert_error,
+            config_error: u.config_error,
+            wfp_active: u.wfp_active,
+            persistent_kill_switch_rules: u.persistent_kill_switch_rules,
+            wfp_error: if u.has_wfp_error {
+                Some("WFP 内核网络锁同步失败，请以管理员身份查看详情并重试".to_string())
+            } else {
+                None
+            },
+            wfp_filters: Vec::new(),
+            upstream_health: u.upstream_health,
+            active_tracked_pids: u.active_tracked_pids,
+            rules_count: Some(u.rules_count),
+            enabled_rules_count: Some(u.enabled_rules_count),
+            kill_switch_rules_count: Some(u.kill_switch_rules_count),
+            total_connections: Some(u.total_connections),
+            total_proxied: Some(u.total_proxied),
+            total_blocked: Some(u.total_blocked),
+            privileged_proxy_ids,
+            user_scoped: true,
+            config: AppConfig {
+                engine_enabled: u.engine_enabled,
+                default_proxy_id: u.default_proxy_id,
+                proxies,
+                rules: Vec::new(),
+                block_ipv6_on_proxy: u.block_ipv6_on_proxy,
+                scan_app_dir_for_kill_switch: true,
+                system_updater: SystemUpdaterProxyConfig {
+                    enabled: u.system_updater_enabled,
+                    target_override: None,
+                    fallback_proxy_id: None,
+                    bypass_microsoft_update: true,
+                },
+            },
+            diagnostics: None,
+            started_at_ms: u.started_at_ms,
+            mihomo: MihomoStatus {
+                enabled: mihomo.enabled,
+                running: mihomo.running,
+                pid: None,
+                version: mihomo.version,
+                binary_path: None,
+                binary_exists: mihomo.binary_exists,
+                has_profile: mihomo.has_profile,
+                active_profile_id: mihomo.active_profile_id,
+                active_profile_name: mihomo.active_profile_name.clone(),
+                active_routing_template_id: mihomo.active_routing_template_id,
+                active_routing_template_name: mihomo.active_routing_template_name.clone(),
+                runtime_config_generation: mihomo.runtime_config_generation,
+                profiles_count: mihomo.profiles_count,
+                internal_socks_port: None,
+                internal_dns_port: None,
+                internal_dns_ready: mihomo.internal_dns_ready,
+                controller_port: None,
+                mixed_port: mihomo.mixed_port,
+                last_error: mihomo.last_error,
+                stale_rule_bindings: Vec::new(),
+                direct_blocked_rules: Vec::new(),
+                system_updater_target_stale: false,
+                has_custom_binary: mihomo.has_custom_binary,
+                telemetry: mihomo.telemetry,
+                config: MihomoConfig {
+                    enabled: mihomo.enabled,
+                    custom_binary_path: None,
+                    mode: mihomo.mode,
+                    log_level: mihomo.log_level,
+                    mixed_port_enabled: mihomo.mixed_port_enabled,
+                    mixed_port: mihomo.configured_mixed_port,
+                    mixed_default_policy: mihomo.mixed_default_policy,
+                    active_profile_id: mihomo.active_profile_id,
+                    active_profile_name: mihomo.active_profile_name,
+                    active_routing_template_id: mihomo.active_routing_template_id,
+                    active_routing_template_name: mihomo.active_routing_template_name,
+                    delay_test_url: mihomo.delay_test_url,
+                    delay_test_timeout_ms: mihomo.delay_test_timeout_ms,
+                    unified_delay: mihomo.unified_delay,
+                    dns: MihomoDnsConfig {
+                        scope: mihomo.dns_scope,
+                        enhanced_mode: mihomo.dns_enhanced_mode,
+                        block_dot_853: mihomo.dns_block_dot_853,
+                        fail_closed: mihomo.dns_fail_closed,
+                        default_nameservers: Vec::new(),
+                        nameservers: Vec::new(),
+                        fallback: Vec::new(),
+                        fake_ip_filter: Vec::new(),
+                    },
+                    custom_rules: mihomo.custom_rules,
+                },
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -403,6 +696,7 @@ pub struct TrafficStatsSnapshot {
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum IpcRequest {
     GetStatus,
+    GetUserStatus,
     GetRecentEvents { since_id: u64, limit: usize },
     ClearEvents,
     SetEngineEnabled { enabled: bool },
@@ -416,9 +710,11 @@ pub enum IpcRequest {
     SaveSystemUpdaterConfig { config: SystemUpdaterProxyConfig },
     EmergencyUnlock,
     SyncWfp,
+    ReloadWinDivert,
     ListRunningProcesses,
     OpenGitHubProxyBridge { proxy_id: Uuid },
     SaveMihomoConfig { config: MihomoConfig },
+    SaveUserMihomoConfig { patch: UserMihomoConfigPatch },
     ImportMihomoLocalYaml { name: String, yaml_content: String },
     ReloadMihomo,
     GetMihomoLogs { limit: usize },
@@ -446,6 +742,30 @@ pub enum IpcRequest {
     RefreshMihomoProfile { id: Uuid },
     ActivateMihomoProfile { id: Uuid },
     DeleteMihomoProfile { id: Uuid },
+    ListRoutingTemplates,
+    GetRoutingTemplate {
+        id: Option<Uuid>,
+    },
+    PreviewExtractRoutingTemplate {
+        yaml_content: String,
+    },
+    SaveRoutingTemplate {
+        id: Option<Uuid>,
+        name: String,
+        description: String,
+        yaml_content: String,
+        apply: bool,
+    },
+    DuplicateRoutingTemplate {
+        source_id: Option<Uuid>,
+        name: Option<String>,
+    },
+    ApplyRoutingTemplate {
+        id: Option<Uuid>,
+    },
+    DeleteRoutingTemplate {
+        id: Uuid,
+    },
     SetMihomoMode { mode: MihomoMode },
     GetMihomoProxies,
     SelectMihomoProxy { group: String, proxy: String },
@@ -497,12 +817,92 @@ pub enum IpcRequest {
     Ping,
 }
 
+impl IpcRequest {
+    /// Returns whether this request may be invoked by a standard (non-elevated) user over the
+    /// restricted user pipe (`USER_PIPE_NAME`). Security-, privacy-, rule-, and system-critical
+    /// operations return `false` and remain strictly restricted to `CONTROL_PIPE_NAME`.
+    pub fn is_standard_user_allowed(&self) -> bool {
+        match self {
+            // Operational status (scoped summary omitting rules, credentials & machine internals)
+            Self::Ping
+            | Self::GetUserStatus
+            // Subscriptions & Profiles
+            | Self::ListMihomoProfiles
+            | Self::AddRemoteMihomoProfile { .. }
+            | Self::UpdateMihomoProfileMeta { .. }
+            | Self::RefreshMihomoProfile { .. }
+            | Self::ActivateMihomoProfile { .. }
+            | Self::DeleteMihomoProfile { .. }
+            | Self::ImportMihomoLocalYaml { .. }
+            | Self::ImportMihomoShareLinks { .. }
+            // Routing Templates
+            | Self::ListRoutingTemplates
+            | Self::GetRoutingTemplate { .. }
+            | Self::PreviewExtractRoutingTemplate { .. }
+            | Self::SaveRoutingTemplate { .. }
+            | Self::DuplicateRoutingTemplate { .. }
+            | Self::ApplyRoutingTemplate { .. }
+            | Self::DeleteRoutingTemplate { .. }
+            // Proxy nodes, mode switching, routing & health/IP checks
+            | Self::GetMihomoProxies
+            | Self::SelectMihomoProxy { .. }
+            | Self::SetMihomoMode { .. }
+            | Self::TestMihomoProxyDelay { .. }
+            | Self::TestMihomoGroupDelay { .. }
+            | Self::CheckExitIp
+            | Self::ReloadMihomo
+            | Self::GetMihomoRules
+            | Self::ListGeoAssets
+            | Self::UpdateGeoAsset { .. }
+            | Self::FlushDnsCache
+            // Custom standalone proxies (engine additionally guards rule-bound updates/deletes)
+            | Self::SaveProxy { .. }
+            | Self::SaveProxyV2 { .. }
+            | Self::DeleteProxy { .. }
+            | Self::TestProxy { .. }
+            | Self::TestProxyV2 { .. }
+            // Non-privileged mihomo settings patch (atomically merged inside lifecycle_lock)
+            | Self::SaveUserMihomoConfig { .. }
+            // Scoped read-only telemetry (engine restricts events to Mixed Port and redacts AppRule details in traffic stats)
+            | Self::GetRecentEvents { .. }
+            | Self::GetTrafficStats { .. } => true,
+
+            // Admin-only: Full Machine Status, App Rules, WFP/Kill Switch, Engine/Core Control, Privacy/Logs/Backups
+            Self::GetStatus
+            | Self::SaveMihomoConfig { .. }
+            | Self::SaveRule { .. }
+            | Self::DeleteRule { .. }
+            | Self::SetEngineEnabled { .. }
+            | Self::Shutdown
+            | Self::EmergencyUnlock
+            | Self::SyncWfp
+            | Self::ReloadWinDivert
+            | Self::SetBlockIpv6OnProxy { .. }
+            | Self::SaveSystemUpdaterConfig { .. }
+            | Self::SetMihomoLogLevel { .. }
+            | Self::ClearEvents
+            | Self::ClearTrafficStats
+            | Self::GetServiceLogs { .. }
+            | Self::ClearServiceLogs
+            | Self::GetMihomoLogs { .. }
+            | Self::ClearMihomoLogs
+            | Self::ListRunningProcesses
+            | Self::ExportBackup { .. }
+            | Self::InspectBackup { .. }
+            | Self::PreviewBackup { .. }
+            | Self::ImportBackup { .. }
+            | Self::OpenGitHubProxyBridge { .. } => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum IpcResponse {
     Ok,
     Pong,
     Status { data: Box<EngineStatus> },
+    UserStatus { data: Box<UserEngineStatus> },
     Events { items: Vec<ConnectionEvent> },
     ProxyTested { result: ProxyHealthStatus },
     RunningProcesses { items: Vec<RunningProcessInfo> },
@@ -514,6 +914,21 @@ pub enum IpcResponse {
         active_profile_id: Option<Uuid>,
     },
     MihomoProfileSaved { profile: Box<MihomoProfile> },
+    RoutingTemplates {
+        items: Vec<RoutingTemplate>,
+        active_template_id: Option<Uuid>,
+    },
+    RoutingTemplateDetail {
+        detail: Box<RoutingTemplateDetail>,
+    },
+    ExtractedRoutingTemplate {
+        yaml_content: String,
+        stripped_keys: Vec<String>,
+    },
+    RoutingTemplateSaved {
+        template: Box<RoutingTemplate>,
+        stripped_keys: Vec<String>,
+    },
     MihomoProxies { data: Box<MihomoProxiesSnapshot> },
     MihomoRules { rules: Vec<MihomoRuleItem> },
     GeoAssets { assets: Vec<GeoAssetInfo> },
@@ -560,4 +975,198 @@ pub enum StatusIpcResponse {
     Pong,
     MinimalStatus { data: MinimalEngineStatus },
     Error { message: String },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{AppRule, MatchMode, ProxyProtocol, RuleAction};
+
+    #[test]
+    fn user_pipe_name_matches_expected_windows_pipe() {
+        assert_eq!(USER_PIPE_NAME, r"\\.\pipe\AntlaneUser");
+    }
+
+    #[test]
+    fn standard_user_allowlist_classifies_all_variants() {
+        let dummy_id = Uuid::nil();
+        let dummy_proxy = ProxyServerConfig {
+            id: dummy_id,
+            name: "p".to_string(),
+            protocol: ProxyProtocol::Socks5,
+            host: "127.0.0.1".to_string(),
+            port: 1080,
+            username: None,
+            password: None,
+            udp_enabled: true,
+            probe_target: None,
+            tls: false,
+            tls_server_name: None,
+        };
+        let dummy_rule = AppRule {
+            id: dummy_id,
+            name: "r".to_string(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "app.exe".to_string(),
+            include_children: false,
+            kill_switch: true,
+            action: RuleAction::Block,
+            mihomo_target: None,
+        };
+
+        let allowed = [
+            IpcRequest::Ping,
+            IpcRequest::GetUserStatus,
+            IpcRequest::ListMihomoProfiles,
+            IpcRequest::AddRemoteMihomoProfile {
+                name: None,
+                url: "https://example.com/sub".to_string(),
+                user_agent: None,
+                update_interval_minutes: 60,
+                use_proxy_for_update: false,
+                activate: true,
+            },
+            IpcRequest::UpdateMihomoProfileMeta {
+                id: dummy_id,
+                name: "sub".to_string(),
+                url: None,
+                user_agent: None,
+                update_interval_minutes: 60,
+                use_proxy_for_update: false,
+            },
+            IpcRequest::RefreshMihomoProfile { id: dummy_id },
+            IpcRequest::ActivateMihomoProfile { id: dummy_id },
+            IpcRequest::DeleteMihomoProfile { id: dummy_id },
+            IpcRequest::ImportMihomoLocalYaml {
+                name: "a.yaml".to_string(),
+                yaml_content: "proxies: []".to_string(),
+            },
+            IpcRequest::ImportMihomoShareLinks {
+                name: "links".to_string(),
+                links_text: String::new(),
+                activate: true,
+            },
+            IpcRequest::ListRoutingTemplates,
+            IpcRequest::GetRoutingTemplate { id: None },
+            IpcRequest::PreviewExtractRoutingTemplate {
+                yaml_content: "rules:\n  - MATCH,DIRECT".to_string(),
+            },
+            IpcRequest::SaveRoutingTemplate {
+                id: None,
+                name: "tpl".to_string(),
+                description: String::new(),
+                yaml_content: "rules:\n  - MATCH,DIRECT".to_string(),
+                apply: false,
+            },
+            IpcRequest::DuplicateRoutingTemplate {
+                source_id: None,
+                name: None,
+            },
+            IpcRequest::ApplyRoutingTemplate { id: Some(dummy_id) },
+            IpcRequest::DeleteRoutingTemplate { id: dummy_id },
+            IpcRequest::GetMihomoProxies,
+            IpcRequest::SelectMihomoProxy {
+                group: "Proxy".to_string(),
+                proxy: "Node1".to_string(),
+            },
+            IpcRequest::SetMihomoMode {
+                mode: MihomoMode::Rule,
+            },
+            IpcRequest::TestMihomoProxyDelay {
+                proxy: "Node1".to_string(),
+                url: None,
+                timeout_ms: None,
+            },
+            IpcRequest::TestMihomoGroupDelay {
+                group: "Proxy".to_string(),
+                url: None,
+                timeout_ms: None,
+            },
+            IpcRequest::CheckExitIp,
+            IpcRequest::ReloadMihomo,
+            IpcRequest::GetMihomoRules,
+            IpcRequest::ListGeoAssets,
+            IpcRequest::UpdateGeoAsset {
+                name: "geoip.dat".to_string(),
+                use_proxy: false,
+            },
+            IpcRequest::FlushDnsCache,
+            IpcRequest::SaveProxy {
+                proxy: dummy_proxy.clone(),
+            },
+            IpcRequest::SaveProxyV2 {
+                proxy: dummy_proxy.clone(),
+            },
+            IpcRequest::DeleteProxy { proxy_id: dummy_id },
+            IpcRequest::TestProxy {
+                proxy: dummy_proxy.clone(),
+            },
+            IpcRequest::TestProxyV2 { proxy: dummy_proxy },
+            IpcRequest::SaveUserMihomoConfig {
+                patch: UserMihomoConfigPatch::default(),
+            },
+            IpcRequest::GetRecentEvents {
+                since_id: 0,
+                limit: 10,
+            },
+            IpcRequest::GetTrafficStats { buckets: vec![] },
+        ];
+
+        for req in &allowed {
+            assert!(req.is_standard_user_allowed(), "expected allowed: {req:?}");
+        }
+
+        let admin_only = [
+            IpcRequest::GetStatus,
+            IpcRequest::SaveMihomoConfig {
+                config: MihomoConfig::default(),
+            },
+            IpcRequest::SaveRule { rule: dummy_rule },
+            IpcRequest::DeleteRule { rule_id: dummy_id },
+            IpcRequest::SetEngineEnabled { enabled: true },
+            IpcRequest::Shutdown,
+            IpcRequest::EmergencyUnlock,
+            IpcRequest::SyncWfp,
+            IpcRequest::ReloadWinDivert,
+            IpcRequest::SetBlockIpv6OnProxy { enabled: true },
+            IpcRequest::SaveSystemUpdaterConfig {
+                config: SystemUpdaterProxyConfig::default(),
+            },
+            IpcRequest::SetMihomoLogLevel {
+                log_level: MihomoLogLevel::Info,
+            },
+            IpcRequest::ClearEvents,
+            IpcRequest::ClearTrafficStats,
+            IpcRequest::GetServiceLogs { limit: 50 },
+            IpcRequest::ClearServiceLogs,
+            IpcRequest::GetMihomoLogs { limit: 50 },
+            IpcRequest::ClearMihomoLogs,
+            IpcRequest::ListRunningProcesses,
+            IpcRequest::ExportBackup {
+                encrypted: false,
+                passphrase: None,
+                ui_prefs: None,
+            },
+            IpcRequest::InspectBackup {
+                json_content: "{}".to_string(),
+            },
+            IpcRequest::PreviewBackup {
+                json_content: "{}".to_string(),
+                passphrase: None,
+            },
+            IpcRequest::ImportBackup {
+                json_content: "{}".to_string(),
+                passphrase: None,
+            },
+            IpcRequest::OpenGitHubProxyBridge { proxy_id: dummy_id },
+        ];
+
+        for req in &admin_only {
+            assert!(
+                !req.is_standard_user_allowed(),
+                "expected admin-only: {req:?}"
+            );
+        }
+    }
 }

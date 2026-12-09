@@ -1,20 +1,31 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { api } from "../api";
 import type { TranslationKey } from "../i18n";
 import {
+  BUILTIN_TEMPLATE_CLASH_FILTER_ID,
+  BUILTIN_TEMPLATE_CLASH_MINIMAL_ID,
   customProxyMihomoName,
   parseCustomProxyMihomoName,
   type EngineStatus,
+  type Locale,
   type MihomoConfig,
   type MihomoProxiesSnapshot,
   type MihomoRuleItem,
+  type RoutingTemplate,
 } from "../types";
 import {
   ArrowDownIcon,
   ArrowUpIcon,
   CheckCircleIcon,
   CheckIcon,
+  ClockIcon,
   CopyIcon,
+  EditIcon,
+  EyeIcon,
+  FileIcon,
+  FolderIcon,
   InfoIcon,
+  LinkIcon,
   PlusIcon,
   RefreshIcon,
   RouteIcon,
@@ -27,6 +38,7 @@ import {
   CustomSelect,
   EmptyState,
   HelpTooltip,
+  Modal,
   PageHeader,
   SearchInput,
   SettingGroup,
@@ -35,20 +47,25 @@ import {
   type SelectOption,
 } from "../components/ui";
 
-export type RoutingSubTab = "active" | "custom";
+export type RoutingSubTab = "active" | "templates" | "custom";
 
 interface RoutingRulesPageProps {
   activeSubTab: RoutingSubTab;
   onSubTabChange: (tab: RoutingSubTab) => void;
   status: EngineStatus | null;
   serviceOffline: boolean;
+  adminUnavailable: boolean;
   mihomoProxiesSnap: MihomoProxiesSnapshot | null;
   mihomoPending: boolean;
   activeRules: MihomoRuleItem[];
   activeRulesLoading: boolean;
+  routingTemplates: RoutingTemplate[];
+  activeRoutingTemplateId: string | null;
+  locale: Locale;
   t: (key: TranslationKey, params?: Record<string, string | number>) => string;
   onRefreshActiveRules: (silent?: boolean) => Promise<void>;
   onSaveMihomoPatch: (patch: Partial<MihomoConfig>) => Promise<boolean>;
+  onTemplatesChanged: () => Promise<void>;
   onGoProfiles: () => void;
   onError: (msg: string | null) => void;
 }
@@ -64,6 +81,30 @@ const ROW_HEIGHT = 36;
 const OVERSCAN = 12;
 const MANUAL_TARGET_VALUE = "__custom__";
 const MAX_BACKEND_RULES_LIMIT = 100_000;
+
+const BLANK_TEMPLATE_STARTER_YAML = `proxy-groups:
+  - name: "🟣 Default"
+    type: select
+    include-all: true
+
+rules:
+  - MATCH,🟣 Default
+`;
+
+function stripYamlExt(fileName: string): string {
+  return fileName.replace(/\.(yaml|yml)$/i, "").trim();
+}
+
+function formatTemplateTime(tsMs: number, locale: Locale): string {
+  if (!tsMs) return "-";
+  return new Date(tsMs).toLocaleString(locale, {
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  });
+}
 
 const CUSTOM_RULE_TYPES = [
   "DOMAIN-SUFFIX",
@@ -170,13 +211,18 @@ export function RoutingRulesPage({
   onSubTabChange,
   status,
   serviceOffline,
+  adminUnavailable,
   mihomoProxiesSnap,
   mihomoPending,
   activeRules,
   activeRulesLoading,
+  routingTemplates,
+  activeRoutingTemplateId,
+  locale,
   t,
   onRefreshActiveRules,
   onSaveMihomoPatch,
+  onTemplatesChanged,
   onGoProfiles,
   onError,
 }: RoutingRulesPageProps) {
@@ -192,6 +238,24 @@ export function RoutingRulesPage({
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportHeight, setViewportHeight] = useState(420);
 
+  // Routing templates state
+  const [tplBusy, setTplBusy] = useState(false);
+  const [tplNotice, setTplNotice] = useState<string | null>(null);
+  const [tplStrippedNotice, setTplStrippedNotice] = useState<string | null>(null);
+  const [tplModalOpen, setTplModalOpen] = useState(false);
+  const [tplModalMode, setTplModalMode] = useState<"create" | "edit" | "view">("create");
+  const [tplEditingId, setTplEditingId] = useState<string | null>(null);
+  const [tplNameInput, setTplNameInput] = useState("");
+  const [tplDescInput, setTplDescInput] = useState("");
+  const [tplYamlInput, setTplYamlInput] = useState(BLANK_TEMPLATE_STARTER_YAML);
+  const [tplApplyAfterSave, setTplApplyAfterSave] = useState(true);
+  const [tplModalStripped, setTplModalStripped] = useState<string[]>([]);
+  const [tplModalRedacted, setTplModalRedacted] = useState(false);
+  const [tplModalError, setTplModalError] = useState<string | null>(null);
+  const [tplSaving, setTplSaving] = useState(false);
+  const [tplCopiedYaml, setTplCopiedYaml] = useState(false);
+  const [pendingDeleteTpl, setPendingDeleteTpl] = useState<RoutingTemplate | null>(null);
+
   // Custom prepend rules state
   const [customRulesDraft, setCustomRulesDraft] = useState<string[]>([]);
   const [customRulesDirty, setCustomRulesDirty] = useState(false);
@@ -203,6 +267,51 @@ export function RoutingRulesPage({
   const [noResolveChecked, setNoResolveChecked] = useState(false);
 
   const mihomoRunning = Boolean(!serviceOffline && status?.mihomo?.running);
+  const hasActiveProfile = Boolean(status?.mihomo?.has_profile);
+  const activeProfileName = status?.mihomo?.active_profile_name ?? null;
+
+  const resolveTemplateTitle = useCallback(
+    (tpl: RoutingTemplate): string => {
+      if (tpl.id === BUILTIN_TEMPLATE_CLASH_FILTER_ID) {
+        return t("routing.builtinFilterName");
+      }
+      if (tpl.id === BUILTIN_TEMPLATE_CLASH_MINIMAL_ID) {
+        return t("routing.builtinMinimalName");
+      }
+      return tpl.name;
+    },
+    [t],
+  );
+
+  const resolveTemplateDescription = useCallback(
+    (tpl: RoutingTemplate): string => {
+      if (tpl.id === BUILTIN_TEMPLATE_CLASH_FILTER_ID) {
+        return t("routing.builtinFilterDesc");
+      }
+      if (tpl.id === BUILTIN_TEMPLATE_CLASH_MINIMAL_ID) {
+        return t("routing.builtinMinimalDesc");
+      }
+      return tpl.description;
+    },
+    [t],
+  );
+
+  const activeTemplateDisplayName = useMemo(() => {
+    if (!activeRoutingTemplateId) {
+      return t("routing.subDefaultName");
+    }
+    const found = routingTemplates.find((tpl) => tpl.id === activeRoutingTemplateId);
+    if (found) {
+      return resolveTemplateTitle(found);
+    }
+    return status?.mihomo?.active_routing_template_name ?? t("routing.subDefaultName");
+  }, [
+    activeRoutingTemplateId,
+    routingTemplates,
+    resolveTemplateTitle,
+    status?.mihomo?.active_routing_template_name,
+    t,
+  ]);
   const rawSavedCustomRules = status?.mihomo?.config.custom_rules;
   const customRulesKey = rawSavedCustomRules ? rawSavedCustomRules.join("\n") : "";
   const savedCustomRules = useMemo(
@@ -556,6 +665,219 @@ export function RoutingRulesPage({
     }
   };
 
+  // Routing template handlers
+  const openCreateTemplateModal = (
+    prefill?: {
+      name: string;
+      description: string;
+      yamlContent: string;
+      strippedKeys?: string[];
+    },
+  ) => {
+    setTplModalMode("create");
+    setTplEditingId(null);
+    setTplNameInput(prefill?.name ?? "");
+    setTplDescInput(prefill?.description ?? "");
+    setTplYamlInput(prefill?.yamlContent ?? BLANK_TEMPLATE_STARTER_YAML);
+    setTplApplyAfterSave(true);
+    setTplModalStripped(prefill?.strippedKeys ?? []);
+    setTplModalRedacted(false);
+    setTplModalError(null);
+    setTplCopiedYaml(false);
+    setTplModalOpen(true);
+  };
+
+  const handleImportYamlToModalOrNew = async (forModal: boolean) => {
+    onError(null);
+    setTplModalError(null);
+    try {
+      const picked = await api.pickRoutingTemplateYamlFile();
+      if (!picked) return;
+      const extracted = await api.previewExtractRoutingTemplate(picked.content);
+      const baseName = stripYamlExt(picked.file_name);
+      if (forModal) {
+        setTplYamlInput(extracted.yaml_content);
+        if (!tplNameInput.trim() && baseName) {
+          setTplNameInput(baseName);
+        }
+        setTplModalStripped(extracted.stripped_keys);
+        setTplModalRedacted(false);
+      } else {
+        openCreateTemplateModal({
+          name: baseName,
+          description: "",
+          yamlContent: extracted.yaml_content,
+          strippedKeys: extracted.stripped_keys,
+        });
+      }
+    } catch (err) {
+      const msg = String(err);
+      if (forModal) {
+        setTplModalError(msg);
+      } else {
+        onError(msg);
+      }
+    }
+  };
+
+  const handleCleanCurrentYamlInModal = async () => {
+    setTplModalError(null);
+    if (!tplYamlInput.trim()) {
+      setTplModalError(t("routing.tplErrYamlRequired"));
+      return;
+    }
+    try {
+      const extracted = await api.previewExtractRoutingTemplate(tplYamlInput);
+      setTplYamlInput(extracted.yaml_content);
+      setTplModalStripped(extracted.stripped_keys);
+      setTplModalRedacted(false);
+    } catch (err) {
+      setTplModalError(String(err));
+    }
+  };
+
+  const handleOpenTemplateDetail = async (
+    id: string | null,
+    mode: "view" | "edit",
+    fallbackTitle?: string,
+  ) => {
+    if (tplBusy || serviceOffline) return;
+    onError(null);
+    setTplNotice(null);
+    setTplStrippedNotice(null);
+    setTplBusy(true);
+    try {
+      const detail = await api.getRoutingTemplate(id);
+      const tpl = detail.template;
+      setTplModalMode(mode);
+      setTplEditingId(id);
+      setTplNameInput(id === null ? (fallbackTitle ?? tpl.name) : resolveTemplateTitle(tpl));
+      setTplDescInput(id === null ? tpl.description : resolveTemplateDescription(tpl));
+      setTplYamlInput(detail.yaml_content);
+      setTplModalStripped([]);
+      setTplModalRedacted(Boolean(detail.redacted));
+      setTplModalError(null);
+      setTplCopiedYaml(false);
+      setTplModalOpen(true);
+    } catch (err) {
+      onError(String(err));
+    } finally {
+      setTplBusy(false);
+    }
+  };
+
+  const handleApplyTemplate = async (id: string | null, displayName: string) => {
+    if (tplBusy || serviceOffline) return;
+    onError(null);
+    setTplNotice(null);
+    setTplStrippedNotice(null);
+    setTplBusy(true);
+    try {
+      await api.applyRoutingTemplate(id);
+      await onTemplatesChanged();
+      setTplNotice(t("routing.tplAppliedNotice", { name: displayName }));
+    } catch (err) {
+      onError(String(err));
+    } finally {
+      setTplBusy(false);
+    }
+  };
+
+  const handleDuplicateTemplate = async (
+    sourceId: string | null,
+    displayName: string,
+  ) => {
+    if (tplBusy || serviceOffline) return;
+    onError(null);
+    setTplNotice(null);
+    setTplStrippedNotice(null);
+    setTplBusy(true);
+    try {
+      const saved = await api.duplicateRoutingTemplate({
+        sourceId,
+        name: `${displayName} (${t("routing.tplDuplicateBtn")})`,
+      });
+      await onTemplatesChanged();
+      setTplNotice(t("routing.tplDuplicatedNotice", { name: saved.template.name }));
+      if (saved.stripped_keys.length > 0) {
+        setTplStrippedNotice(
+          t("routing.tplStrippedNotice", { keys: saved.stripped_keys.join(", ") }),
+        );
+      }
+    } catch (err) {
+      onError(String(err));
+    } finally {
+      setTplBusy(false);
+    }
+  };
+
+  const handleSubmitTemplateModal = async (ev: FormEvent) => {
+    ev.preventDefault();
+    if (tplModalMode === "view" || tplSaving) return;
+    setTplModalError(null);
+    const name = tplNameInput.trim();
+    if (!name) {
+      setTplModalError(t("routing.tplErrNameRequired"));
+      return;
+    }
+    if (!tplYamlInput.trim()) {
+      setTplModalError(t("routing.tplErrYamlRequired"));
+      return;
+    }
+    setTplSaving(true);
+    onError(null);
+    try {
+      const isCreate = tplModalMode === "create";
+      const res = await api.saveRoutingTemplate({
+        id: isCreate ? null : tplEditingId,
+        name,
+        description: tplDescInput.trim(),
+        yamlContent: tplYamlInput,
+        apply: isCreate ? tplApplyAfterSave : tplEditingId === activeRoutingTemplateId,
+      });
+      setTplModalOpen(false);
+      await onTemplatesChanged();
+      setTplNotice(t("routing.tplSavedNotice", { name: res.template.name }));
+      setTplStrippedNotice(
+        res.stripped_keys.length > 0
+          ? t("routing.tplStrippedNotice", { keys: res.stripped_keys.join(", ") })
+          : null,
+      );
+    } catch (err) {
+      setTplModalError(String(err));
+    } finally {
+      setTplSaving(false);
+    }
+  };
+
+  const handleConfirmDeleteTemplate = async () => {
+    if (!pendingDeleteTpl || tplBusy) return;
+    const target = pendingDeleteTpl;
+    setPendingDeleteTpl(null);
+    onError(null);
+    setTplNotice(null);
+    setTplStrippedNotice(null);
+    setTplBusy(true);
+    try {
+      await api.deleteRoutingTemplate(target.id);
+      await onTemplatesChanged();
+      setTplNotice(t("routing.tplDeletedNotice", { name: target.name }));
+    } catch (err) {
+      onError(String(err));
+    } finally {
+      setTplBusy(false);
+    }
+  };
+
+  const handleCopyModalYaml = () => {
+    void copyText(tplYamlInput)
+      .then(() => {
+        setTplCopiedYaml(true);
+        window.setTimeout(() => setTplCopiedYaml(false), 1500);
+      })
+      .catch(() => {});
+  };
+
   // Virtual window computation
   const totalHeight = filteredRows.length * ROW_HEIGHT;
   const visibleCount = Math.max(1, Math.ceil(viewportHeight / ROW_HEIGHT));
@@ -580,6 +902,24 @@ export function RoutingRulesPage({
               <RefreshIcon className={activeRulesLoading ? "spin" : ""} />
               <span>{t("routing.refreshBtn")}</span>
             </Button>
+          ) : activeSubTab === "templates" ? (
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <Button
+                disabled={serviceOffline || tplBusy}
+                onClick={() => void handleImportYamlToModalOrNew(false)}
+              >
+                <FolderIcon />
+                <span>{t("routing.importYamlBtn")}</span>
+              </Button>
+              <Button
+                variant="primary"
+                disabled={serviceOffline || tplBusy}
+                onClick={() => openCreateTemplateModal()}
+              >
+                <PlusIcon />
+                <span>{t("routing.newTemplateBtn")}</span>
+              </Button>
+            </div>
           ) : (
             <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
               {customRulesDirty && (
@@ -616,6 +956,12 @@ export function RoutingRulesPage({
               : t("routing.tabActiveEmpty"),
           },
           {
+            value: "templates",
+            label: t("routing.tabTemplates", {
+              count: 1 + routingTemplates.length,
+            }),
+          },
+          {
             value: "custom",
             label: t("routing.tabCustom", { count: customRulesDraft.length }),
           },
@@ -634,7 +980,10 @@ export function RoutingRulesPage({
                   <>
                     <Button
                       variant="primary"
-                      disabled={mihomoPending}
+                      disabled={adminUnavailable || mihomoPending}
+                      title={
+                        adminUnavailable ? t("mihomoProxies.enableCoreAdminTip") : undefined
+                      }
                       onClick={() => void onSaveMihomoPatch({ enabled: true })}
                     >
                       {t("routing.enableCoreBtn")}
@@ -697,15 +1046,26 @@ export function RoutingRulesPage({
               </div>
 
               <div className="routing-stats-bar">
-                <span>
-                  {t("routing.statsShowing", {
-                    shown: filteredRows.length,
-                    total: activeRules.length,
-                  })}
-                  {activeRules.length >= MAX_BACKEND_RULES_LIMIT
-                    ? ` · ${t("routing.statsCappedHint", { max: MAX_BACKEND_RULES_LIMIT })}`
-                    : ""}
-                </span>
+                <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                  <span>
+                    {t("routing.statsShowing", {
+                      shown: filteredRows.length,
+                      total: activeRules.length,
+                    })}
+                    {activeRules.length >= MAX_BACKEND_RULES_LIMIT
+                      ? ` · ${t("routing.statsCappedHint", { max: MAX_BACKEND_RULES_LIMIT })}`
+                      : ""}
+                  </span>
+                  <button
+                    type="button"
+                    className="routing-active-template-pill"
+                    onClick={() => onSubTabChange("templates")}
+                  >
+                    {t("routing.activeTemplatePill", {
+                      name: activeTemplateDisplayName,
+                    })}
+                  </button>
+                </div>
                 {hasActiveFilters && (
                   <button
                     type="button"
@@ -827,6 +1187,259 @@ export function RoutingRulesPage({
               </div>
             </>
           )}
+        </>
+      )}
+
+      {activeSubTab === "templates" && (
+        <>
+          {tplNotice && (
+            <Banner
+              compact
+              tone="accent"
+              icon={<CheckCircleIcon width={14} height={14} />}
+              description={tplNotice}
+            />
+          )}
+          {tplStrippedNotice && (
+            <Banner
+              compact
+              tone="warn"
+              icon={<InfoIcon width={14} height={14} />}
+              description={tplStrippedNotice}
+            />
+          )}
+
+          <div className="routing-precedence-hint">
+            <InfoIcon width={14} height={14} />
+            <span>{t("routing.templatesHint")}</span>
+          </div>
+
+          <div className="routing-templates-grid">
+            {/* Subscription built-in template card */}
+            <div
+              className={`routing-template-card ${
+                activeRoutingTemplateId === null ? "is-active" : ""
+              }`}
+            >
+              <div className="profile-card-head">
+                <div className="profile-card-title-group">
+                  <span className="profile-type-icon is-remote">
+                    <LinkIcon width={15} height={15} />
+                  </span>
+                  <div className="profile-card-titles">
+                    <div className="profile-card-name" title={t("routing.subDefaultName")}>
+                      {t("routing.subDefaultName")}
+                    </div>
+                    <div className="profile-card-badges">
+                      <Badge tone="neutral">{t("routing.badgeSubscription")}</Badge>
+                      {activeRoutingTemplateId === null && (
+                        <Badge tone="accent">
+                          <CheckCircleIcon width={12} height={12} />
+                          <span>{t("routing.badgeActive")}</span>
+                        </Badge>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                {activeRoutingTemplateId !== null && (
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    disabled={serviceOffline || tplBusy}
+                    onClick={() =>
+                      void handleApplyTemplate(null, t("routing.subDefaultName"))
+                    }
+                  >
+                    {t("routing.tplApplyBtn")}
+                  </Button>
+                )}
+              </div>
+
+              <p className="routing-template-desc">
+                {hasActiveProfile && activeProfileName
+                  ? t("routing.subDefaultDesc", { name: activeProfileName })
+                  : t("routing.subDefaultDescNoProfile")}
+              </p>
+
+              <div className="routing-template-meta">
+                <span className="routing-template-stat">
+                  {hasActiveProfile && activeProfileName
+                    ? t("routing.subDefaultActiveProfile", { name: activeProfileName })
+                    : t("routing.subDefaultNoProfile")}
+                </span>
+              </div>
+
+              <div className="profile-card-actions">
+                <Button
+                  size="sm"
+                  disabled={serviceOffline || tplBusy || !hasActiveProfile}
+                  onClick={() =>
+                    void handleOpenTemplateDetail(
+                      null,
+                      "view",
+                      activeProfileName ?? t("routing.subDefaultName"),
+                    )
+                  }
+                >
+                  <EyeIcon width={13} height={13} />
+                  <span>{t("routing.tplViewBtn")}</span>
+                </Button>
+                <Button
+                  size="sm"
+                  disabled={serviceOffline || tplBusy || !hasActiveProfile}
+                  onClick={() =>
+                    void handleDuplicateTemplate(
+                      null,
+                      activeProfileName ?? t("routing.subDefaultName"),
+                    )
+                  }
+                >
+                  <CopyIcon width={13} height={13} />
+                  <span>{t("routing.tplDuplicateBtn")}</span>
+                </Button>
+                {!hasActiveProfile && (
+                  <Button size="sm" variant="ghost" onClick={onGoProfiles}>
+                    {t("routing.goProfilesBtn")}
+                  </Button>
+                )}
+              </div>
+            </div>
+
+            {/* Built-in default presets and user custom templates */}
+            {routingTemplates.map((tpl) => {
+              const isActive = tpl.id === activeRoutingTemplateId;
+              const isBuiltin = tpl.kind === "builtin";
+              const title = resolveTemplateTitle(tpl);
+              const desc = resolveTemplateDescription(tpl);
+
+              return (
+                <div
+                  key={tpl.id}
+                  className={`routing-template-card ${isActive ? "is-active" : ""}`}
+                >
+                  <div className="profile-card-head">
+                    <div className="profile-card-title-group">
+                      <span
+                        className={`profile-type-icon ${
+                          isBuiltin ? "is-local" : "is-remote"
+                        }`}
+                      >
+                        {isBuiltin ? (
+                          <RouteIcon width={15} height={15} />
+                        ) : (
+                          <FileIcon width={15} height={15} />
+                        )}
+                      </span>
+                      <div className="profile-card-titles">
+                        <div className="profile-card-name" title={title}>
+                          {title}
+                        </div>
+                        <div className="profile-card-badges">
+                          <Badge tone={isBuiltin ? "info" : "neutral"}>
+                            {isBuiltin
+                              ? t("routing.badgeBuiltin")
+                              : t("routing.badgeCustom")}
+                          </Badge>
+                          {isActive && (
+                            <Badge tone="accent">
+                              <CheckCircleIcon width={12} height={12} />
+                              <span>{t("routing.badgeActive")}</span>
+                            </Badge>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+
+                    {!isActive && (
+                      <Button
+                        variant="primary"
+                        size="sm"
+                        disabled={serviceOffline || tplBusy}
+                        onClick={() => void handleApplyTemplate(tpl.id, title)}
+                      >
+                        {t("routing.tplApplyBtn")}
+                      </Button>
+                    )}
+                  </div>
+
+                  {desc && <p className="routing-template-desc">{desc}</p>}
+
+                  <div className="routing-template-meta">
+                    <span className="routing-template-stat">
+                      {t("routing.tplStatGroups", { count: tpl.group_count })}
+                    </span>
+                    <span className="routing-template-stat">
+                      {t("routing.tplStatProviders", {
+                        count: tpl.rule_provider_count,
+                      })}
+                    </span>
+                    <span className="routing-template-stat">
+                      {t("routing.tplStatRules", { count: tpl.rule_count })}
+                    </span>
+                    {tpl.has_sniffer && (
+                      <span className="routing-template-stat">
+                        {t("routing.tplStatSniffer")}
+                      </span>
+                    )}
+                  </div>
+
+                  {!isBuiltin && tpl.updated_at_ms > 0 && (
+                    <div className="profile-meta-row">
+                      <span className="profile-meta-item">
+                        <ClockIcon width={12} height={12} />
+                        {t("routing.tplUpdatedAt", {
+                          time: formatTemplateTime(tpl.updated_at_ms, locale),
+                        })}
+                      </span>
+                    </div>
+                  )}
+
+                  <div className="profile-card-actions">
+                    {isBuiltin ? (
+                      <Button
+                        size="sm"
+                        disabled={serviceOffline || tplBusy}
+                        onClick={() => void handleOpenTemplateDetail(tpl.id, "view")}
+                      >
+                        <EyeIcon width={13} height={13} />
+                        <span>{t("routing.tplViewBtn")}</span>
+                      </Button>
+                    ) : (
+                      <Button
+                        size="sm"
+                        disabled={serviceOffline || tplBusy}
+                        onClick={() => void handleOpenTemplateDetail(tpl.id, "edit")}
+                      >
+                        <EditIcon width={13} height={13} />
+                        <span>{t("routing.tplEditBtn")}</span>
+                      </Button>
+                    )}
+                    <Button
+                      size="sm"
+                      disabled={serviceOffline || tplBusy}
+                      onClick={() => void handleDuplicateTemplate(tpl.id, title)}
+                    >
+                      <CopyIcon width={13} height={13} />
+                      <span>{t("routing.tplDuplicateBtn")}</span>
+                    </Button>
+                    {!isBuiltin && (
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        iconOnly
+                        disabled={serviceOffline || tplBusy}
+                        title={t("routing.tplDeleteBtn")}
+                        onClick={() => setPendingDeleteTpl(tpl)}
+                      >
+                        <TrashIcon width={13} height={13} />
+                      </Button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
         </>
       )}
 
@@ -1028,6 +1641,234 @@ export function RoutingRulesPage({
           </SettingGroup>
         </>
       )}
+
+      {/* Create / Edit / View Routing Template Modal */}
+      <Modal
+        open={tplModalOpen}
+        onClose={() => setTplModalOpen(false)}
+        preventClose={tplSaving}
+        size="lg"
+        title={
+          tplModalMode === "view"
+            ? t("routing.tplModalViewTitle")
+            : tplModalMode === "edit"
+              ? t("routing.tplModalEditTitle")
+              : t("routing.tplModalCreateTitle")
+        }
+        headerActions={
+          <Button
+            variant="ghost"
+            size="sm"
+            disabled={tplSaving}
+            onClick={() => setTplModalOpen(false)}
+          >
+            ✕
+          </Button>
+        }
+      >
+        <form className="modal-form" onSubmit={(ev) => void handleSubmitTemplateModal(ev)}>
+          <div className="modal-body routing-template-modal-body">
+            {tplModalRedacted && (
+              <div className="span-2">
+                <Banner
+                  compact
+                  tone="warn"
+                  icon={<InfoIcon width={14} height={14} />}
+                  description={t("routing.tplRedactedNotice")}
+                />
+              </div>
+            )}
+            {tplModalStripped.length > 0 && (
+              <div className="span-2">
+                <Banner
+                  compact
+                  tone="warn"
+                  icon={<InfoIcon width={14} height={14} />}
+                  description={t("routing.tplStrippedNotice", {
+                    keys: tplModalStripped.join(", "),
+                  })}
+                />
+              </div>
+            )}
+
+            <div className="field span-2">
+              <label className="field-label">{t("routing.tplNameLabel")}</label>
+              <input
+                className="input"
+                type="text"
+                readOnly={tplModalMode === "view"}
+                value={tplNameInput}
+                onChange={(e) => setTplNameInput(e.target.value)}
+                placeholder={t("routing.tplNamePlaceholder")}
+              />
+            </div>
+
+            <div className="field span-2">
+              <label className="field-label">{t("routing.tplDescLabel")}</label>
+              <input
+                className="input"
+                type="text"
+                readOnly={tplModalMode === "view"}
+                value={tplDescInput}
+                onChange={(e) => setTplDescInput(e.target.value)}
+                placeholder={t("routing.tplDescPlaceholder")}
+              />
+            </div>
+
+            <div className="field span-2">
+              <div className="routing-template-editor-bar">
+                <label className="field-label" style={{ marginBottom: 0 }}>
+                  {t("routing.tplYamlLabel")}
+                </label>
+                <div className="routing-template-editor-tools">
+                  {tplModalMode === "create" && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      disabled={tplSaving}
+                      onClick={() => {
+                        setTplYamlInput(BLANK_TEMPLATE_STARTER_YAML);
+                        setTplModalStripped([]);
+                        setTplModalRedacted(false);
+                        setTplModalError(null);
+                      }}
+                    >
+                      {t("routing.tplPresetBlank")}
+                    </Button>
+                  )}
+                  {tplModalMode !== "view" && (
+                    <>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        disabled={tplSaving}
+                        onClick={() => void handleImportYamlToModalOrNew(true)}
+                      >
+                        <FolderIcon width={13} height={13} />
+                        <span>{t("routing.importYamlBtn")}</span>
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        disabled={tplSaving}
+                        onClick={() => void handleCleanCurrentYamlInModal()}
+                      >
+                        <span>{t("routing.tplExtractBtn")}</span>
+                      </Button>
+                    </>
+                  )}
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    onClick={handleCopyModalYaml}
+                  >
+                    {tplCopiedYaml ? (
+                      <CheckIcon width={13} height={13} />
+                    ) : (
+                      <CopyIcon width={13} height={13} />
+                    )}
+                    <span>
+                      {tplCopiedYaml
+                        ? t("routing.copiedRuleTitle")
+                        : t("routing.copyRuleTitle")}
+                    </span>
+                  </Button>
+                </div>
+              </div>
+              <textarea
+                className="input mono routing-template-editor"
+                readOnly={tplModalMode === "view"}
+                value={tplYamlInput}
+                onChange={(e) => setTplYamlInput(e.target.value)}
+                spellCheck={false}
+              />
+            </div>
+
+            {tplModalMode === "create" && (
+              <div className="span-2 switch-row">
+                <div>
+                  <div className="switch-title">{t("routing.tplApplyNowTitle")}</div>
+                  <div className="switch-desc">{t("routing.tplApplyNowDesc")}</div>
+                </div>
+                <ToggleSwitch
+                  checked={tplApplyAfterSave}
+                  onChange={setTplApplyAfterSave}
+                  ariaLabel={t("routing.tplApplyNowTitle")}
+                />
+              </div>
+            )}
+          </div>
+
+          <div className="modal-footer">
+            {tplModalError && (
+              <div
+                className="inline-hint warn selectable"
+                style={{ flex: "1 0 100%", marginTop: 0 }}
+              >
+                {tplModalError}
+              </div>
+            )}
+            <Button disabled={tplSaving} onClick={() => setTplModalOpen(false)}>
+              {tplModalMode === "view" ? t("common.close") : t("common.cancel")}
+            </Button>
+            {tplModalMode === "view" ? (
+              <Button
+                type="button"
+                variant="primary"
+                onClick={() =>
+                  openCreateTemplateModal({
+                    name: `${tplNameInput.trim() || "Template"} (${t("routing.tplDuplicateBtn")})`,
+                    description: tplDescInput.trim(),
+                    yamlContent: tplYamlInput,
+                  })
+                }
+              >
+                <CopyIcon width={13} height={13} />
+                <span>{t("routing.tplCopyEditBtn")}</span>
+              </Button>
+            ) : (
+              <Button
+                type="submit"
+                variant="primary"
+                disabled={tplSaving || serviceOffline}
+              >
+                {t("profiles.saveBtn")}
+              </Button>
+            )}
+          </div>
+        </form>
+      </Modal>
+
+      {/* Delete Routing Template Confirmation Modal */}
+      <Modal
+        open={Boolean(pendingDeleteTpl)}
+        onClose={() => setPendingDeleteTpl(null)}
+        preventClose={tplBusy}
+        cardClassName="is-compact"
+        title={t("routing.tplConfirmDeleteTitle")}
+        bodyClassName="modal-body-pad"
+        footer={
+          <>
+            <Button disabled={tplBusy} onClick={() => setPendingDeleteTpl(null)}>
+              {t("common.cancel")}
+            </Button>
+            <Button
+              variant="danger"
+              disabled={tplBusy}
+              onClick={() => void handleConfirmDeleteTemplate()}
+            >
+              {t("routing.tplDeleteBtn")}
+            </Button>
+          </>
+        }
+      >
+        {pendingDeleteTpl &&
+          t("routing.tplConfirmDelete", { name: pendingDeleteTpl.name })}
+      </Modal>
     </>
   );
 }

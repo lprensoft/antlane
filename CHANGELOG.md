@@ -7,6 +7,64 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 > **Format Convention / 格式约定**：严格遵循 Keep a Changelog 1.1.0 规范与项目约定（见 `AGENTS.md`）。每个版本章节（`## [version] - YYYY-MM-DD`）均采用「中文在上（`### 中文说明`）、英文在下（`### English`）」的独立分栏排版，避免行内中英混编；版本内仅按顺序使用标准分类 `新增 / 变更 / 弃用 / 移除 / 修复 / 安全`（对应 `Added / Changed / Deprecated / Removed / Fixed / Security`），且禁止使用 `## [` 级标题，以便 GitHub Release 工作流自动提取完整双语发布说明。
 
+## [0.7.0] - 2026-12-09
+
+### 中文说明
+
+#### 新增
+
+- **分流规则模板选择、管理与内置默认模板**：在「分流规则」新增「规则模板」页签（默认即提供「订阅自带分流」与基于 `clash-filter` 精细分流、`clash` 精简分流的两套开箱即用默认模板），支持一键切换应用、查看完整规则内容，以及新建、导入本地 YAML、自动提取与剔除不适用配置项（如 `external-ui`、`tun`、`dns` 等）、编辑、复制与删除自定义模板，自动与当前激活订阅的代理节点合并生成运行时配置。
+- **从管理员一键返回普通用户模式**：在侧边栏底部权限栏、「设置」页与系统托盘菜单新增「返回普通用户」入口；以管理员身份运行界面时，可直接复用当前桌面 Explorer 普通用户令牌与环境重启并通过单实例接管切换回普通用户会话（若桌面外壳本身处于提权状态则明确提示并拒绝）。
+- **WinDivert 驱动运行时热重载与错误码诊断提示**：为 WinDivert 加载告警横幅与「设置」页驱动诊断行新增面向常见 Win32 错误码（包括杀毒拦截/资源不足 `1450`、文件缺失 `2`、权限拒绝 `5`、签名/内存完整性拦截 `577`/`1275`、驱动服务占用或禁用 `1058`/`1072` 及 `BFE` 未就绪 `1753`）的可操作中文排查指引，并提供管理员「重新加载驱动」按钮，支持在不重启服务的情况下完成驱动重载并自动同步新的本地中继端口与 WFP 自放行规则。
+
+#### 变更
+
+- **普通用户开放脱敏监控与总览视图**：普通用户会话现可浏览仪表盘聚合计数（已代理连接数与追踪进程数）与精确启用规则数、「应用规则」页只读概况（规则总数、已启用数、网络锁规则数、追踪进程数与系统更新通道开关状态）、「流量统计」的总体趋势与代理节点排行（并将所有应用规则流量合并为单行「应用规则（汇总）」，隐藏程序路径与分应用明细），以及「连接日志」的总体计数与 Mixed 端口实时连接记录；应用规则控制的连接明细、单条规则内容、清空统计/日志及服务/内核日志仍严格限定为管理员权限。
+- **分层权限模型（仅应用规则与高危安全功能需管理员权限）**：普通用户模式不再锁定为全只读视图，现可完整管理订阅配置、切换代理节点与延迟测速、调整流量模式与 Mixed 端口、编辑自定义分流规则、管理未绑定应用规则的独立代理、探测出口 IP 与更新 Geo 数据库及刷新 DNS 缓存；应用规则与 WFP 网络锁、引擎总开关、内置内核启停与自定义内核路径、IPv6 防泄漏、DNS 透明劫持策略、应用规则连接明细、清除历史统计与日志、服务/内核日志及配置还原与明文导出仍严格要求管理员权限。
+
+#### 修复
+
+- **修复 WinDivert 驱动加载失败时仪表盘仍误报「代理已启用」的问题**：当引擎已开启但 WinDivert 驱动未能成功加载时，仪表盘顶部状态横幅现诚实展示琥珀色「透明代理驱动未就绪」告警而非绿色正常状态；并在重新启用代理引擎时自动尝试一次驱动恢复。
+- **修复安装残留禁用驱动状态与驱动卸载瞬态竞争导致的 WinDivert 启动失败**：对 `WinDivertOpen` 仅因卸载/共享竞争导致的瞬态错误（`32` / `1058` / `1072`）增加短时退避重试，同时确保不自动重试 `1450` 等策略拦截以免反复触发安全软件弹窗；服务安装与迁移前若检测到处于已停止且被禁用状态的 `WinDivert` 驱动服务注册，也会自动清理重建。
+
+#### 安全
+
+- **分流规则模板权限边界防护、规则源凭据脱敏与事务回滚**：当管理员启用系统更新组件代理且出站依赖订阅分流规则或策略组时，普通用户无法通过应用、编辑或删除生效中的分流规则模板篡改系统更新出站路由（并禁止模板策略组使用内置保留目标名）；在导入模板及加载运行时配置时拒绝同名异写或重复关键字段并统一规范化键名，在普通用户查看或复制订阅及旧版自定义模板时遍历扫描全部大小写变体以脱敏非内置规则源链接与认证请求头（同时拒绝越权复制、覆盖或含脱敏占位符的保存请求）；并在规则模板保存、应用或删除的重载阶段失败时自动完整回滚内存与磁盘状态，若回滚写入或旧配置二次重载仍失败则显式上报异常恢复状态。
+
+- **普通用户操作管道隔离与对端身份校验**：新增 `AntlaneUser` 命名管道，沿用不含创建服务端实例权限及拒绝网络/远端连接的受限非管理员 DACL，继续拦截受控进程及其子进程访问；并在服务端强制校验普通用户请求白名单，提供仅暴露日常代理/订阅摘要的最小状态响应 `GetUserStatus`（省略应用规则、代理用户名与密码、WFP 过滤器及整机统计指标）、在 `lifecycle_lock` 内原子合并的 `SaveUserMihomoConfig` 局部补丁（防止并发保存覆盖管理员 DNS/内核设置），以及覆盖显式与自动回退路由（含 `fallback_proxy_id`、`default_proxy_id` 与首项节点回退）的独立代理防修改与防删除守卫；同时桌面端在普通用户身份发送订阅链接或代理凭据前，通过内核管道对象所有者 SID（`SYSTEM` 或管理员组）与 SCM 服务进程 PID 双重校验对端服务身份。
+
+- **启动、更新重启与开机自启阶段的严格服务路径防护**：在启动已安装的 `AntlaneService` 及应用内更新（包括更新前服务处于停止状态的场景）完成提交前，严格校验 SCM 注册的命令行格式与可执行路径（拒绝含空格未加引号或格式异常的歧义 `ImagePath`，并在重装、服务重启或受保护目录更新迁移时重写规范引号路径）；若发现旧服务指向不安全或存在歧义的路径，除阻止以 `LocalSystem` 权限启动外还会自动禁用其开机自启（禁用失败时由服务端、桌面端与安装程序一致提示管理员手动清理步骤），同时在更新器读取或改写服务配置失败、未确认禁用结果或重读配置未确认指向已校验文件时中止启动与更新提交，防止旧版注册在更新后或开机时继续运行。
+- **管理控制管道对端身份校验**：桌面端在向 `AntlaneControl` 管理管道写入请求前，校验管道服务端必须具备 `SYSTEM` 身份或已启用的本地 `Administrators` 组提权管理员令牌（与服务端授权条件保持一致），且其映像路径为已安装的 `antlane-service.exe`（或应用同目录的服务程序）；同时以 `SECURITY_IDENTIFICATION` 模拟级别打开管道，防止服务端反向冒充客户端。无法验证对端身份时立即断开并报错，避免本地伪造服务读取代理密码与订阅令牌。
+
+---
+
+### English
+
+#### Added
+
+- **Routing Rule Templates Management & Built-in Presets**: Added a **Templates** tab under **Routing Rules** shipping with **Subscription Built-in** alongside two curated default presets (**Detailed Routing (`clash-filter`)** and **Minimal Routing (`clash`)**); supports one-click apply, YAML inspection, create/edit/duplicate/delete for custom templates, local YAML import, and automatic extraction/cleaning of unsuitable top-level keys (such as `external-ui`, `tun`, and `dns`) before merging template routing with active subscription nodes.
+- **One-Click Return to Standard User Mode**: Added a **Return to Standard User** action across the sidebar privilege footer, **Settings**, and the system tray menu so an elevated Administrator UI session can de-elevate back to a non-elevated desktop session using the active Explorer user token and single-instance takeover (failing cleanly if the desktop shell itself is elevated).
+- **Runtime WinDivert Driver Reload & Win32 Error Diagnostics**: Added localized troubleshooting hints across the top WinDivert warning banner and **Settings** diagnostics row for common Win32 failure codes (`1450`, `2`, `5`, `577`/`1275`, `1058`/`1072`, and `1753`), plus a one-click Administrator **Reload Driver** action that reloads WinDivert without restarting the service and resynchronizes the active relay port with WFP self-exemptions.
+
+#### Changed
+
+- **Scoped Read-Only Monitoring & Aggregate Overview for Standard Users**: Standard-user sessions can now view Dashboard aggregate counters (proxied connections and tracked process count) and accurate enabled rule counts, an App Rules read-only summary card (total, enabled, Kill Switch, tracked processes, and system updater toggle), Traffic Stats trends and per-proxy breakdowns (combining all App Rule traffic into a single non-expandable **App Rules (Summary)** row without per-app names or paths), and Connection Logs aggregate counters alongside live Mixed Port connections; individual App Rule details and paths, WinDivert App Rule connection events, clearing stats or logs, and service/core logs remain strictly Administrator-only.
+- **Two-Tier Privilege Model (Admin Required Only for App Rules & Security Controls)**: Standard-user desktop sessions are no longer locked into a full read-only summary view and can now manage subscriptions/profiles, select proxy nodes and run latency tests, switch proxy modes and toggle Mixed port, edit custom routing rules, manage standalone custom proxies not referenced by privileged policies, probe public exit IP, update Geo databases, and flush DNS cache; App Rules and WFP Kill Switch locks, master engine toggle, built-in core start/stop and custom kernel paths, IPv6 leak guard, DNS hijack policy, App Rule connection details, clearing telemetry, service/core logs, and backup import/plaintext export remain strictly Administrator-only.
+
+#### Fixed
+
+- **Fixed Misleading Active Status on Dashboard When WinDivert Fails to Load**: When the engine is enabled while WinDivert failed to load, the Dashboard hero card now displays an amber **Transparent Driver Unavailable** warning instead of a green active card, and enabling the engine triggers a one-shot driver recovery attempt when a prior startup error is present.
+- **Fixed Transient Driver Unload Races & Stale Disabled Driver Cleanup**: Added short startup backoff retries in `WinDivertInterceptor` strictly for transient driver-unload/sharing races (`32`, `1058`, `1072`) while deliberately skipping automatic retries on policy/antivirus blocks such as `1450`, and cleaned up stale stopped+disabled `WinDivert` driver registrations during service install/migration.
+
+#### Security
+
+- **Routing Template Updater Guard, Provider Credential Redaction & Transactional Rollback**: Prevents non-elevated users from altering Administrator-configured `system_updater` outbound routing via active routing templates (when routed by subscription rules or strategy groups) and forbids templates from shadowing reserved built-in targets; rejects case-variant duplicate fields and canonicalizes keys during template extraction and runtime sanitization, scans every matching case variant in legacy templates to redact non-builtin `rule-providers` URLs and HTTP authentication headers for standard users (blocking non-elevated duplication/overwrite/deletion of credential-bearing templates and rejecting masked placeholders on save); and rolls back in-memory and on-disk state if template save, apply, or active delete reload fails while explicitly reporting disk write or secondary reload failures during rollback.
+
+- **Restricted Standard-User Operation Pipe & Non-Elevated Peer Verification**: Added the `AntlaneUser` named pipe with a non-admin DACL that omits pipe-instance creation rights and blocks network/remote pipe clients, continues blocking controlled processes and their child trees, and enforces server-side command allowlists alongside a scoped `GetUserStatus` snapshot (omitting App Rules, proxy usernames/passwords, WFP filter records, and machine diagnostics), an atomic `SaveUserMihomoConfig` patch merged inside `lifecycle_lock` so standard-user edits cannot overwrite concurrent Administrator DNS or core settings, and save/delete protection covering all explicit and implicit system-updater fallback proxies (`fallback_proxy_id`, `default_proxy_id`, and list-first fallback); non-elevated desktop clients also verify the pipe server kernel owner (`SYSTEM` or `Administrators`) plus SCM service PID / binary identity before transmitting subscription tokens or proxy credentials.
+
+- **Strict Service Path Enforcement Across Startup, In-App Updates, and Auto-Start**: Before starting an installed `AntlaneService` or committing an in-app update (including when an existing auto-start service was stopped prior to the update), strictly validates the SCM-registered command line and executable path (rejecting ambiguous unquoted paths containing spaces or malformed quoting, and rewriting properly quoted paths on reinstall, service restart, or protected-directory update migration); when an unsafe or ambiguous legacy registration is detected, refuses `LocalSystem` startup and automatically disables auto-start (with manual cleanup guidance surfaced consistently across the service, desktop UI, and installer if disabling fails), while propagating updater SCM read/write failures, verifying disable persistence, and re-verifying the persisted SCM `ImagePath` so an un-migrated registration cannot launch after updates or on Windows reboot.
+- **Control Pipe Server Identity Verification**: Before writing requests to the `AntlaneControl` management pipe, the desktop verifies that the pipe server holds a `SYSTEM` token or an elevated token with enabled local `Administrators` group membership (matching server-side authorization) and that its image is the installed `antlane-service.exe` (or the service binary shipped next to the app); the pipe is also opened with `SECURITY_IDENTIFICATION` impersonation level so the server cannot impersonate the client. Unverifiable peers are disconnected with an error, preventing a local impersonating process from reading proxy passwords and subscription tokens.
+
 ## [0.6.0] - 2026-12-06
 
 ### 中文说明

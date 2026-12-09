@@ -76,6 +76,10 @@ function extractPackageFamilyFromPath(rawPath: string): string | null {
 interface RulesPageProps {
   status: EngineStatus | null;
   serviceOffline: boolean;
+  adminUnavailable: boolean;
+  isElevated: boolean | null;
+  relaunchingAdmin: boolean;
+  onRelaunchAsAdmin: () => void;
   mihomoProxiesSnap: MihomoProxiesSnapshot | null;
   openNewRuleSignal: number;
   onConsumeOpenNewRule: () => void;
@@ -90,6 +94,10 @@ interface RulesPageProps {
 export function RulesPage({
   status,
   serviceOffline,
+  adminUnavailable,
+  isElevated,
+  relaunchingAdmin,
+  onRelaunchAsAdmin,
   mihomoProxiesSnap,
   openNewRuleSignal,
   onConsumeOpenNewRule,
@@ -165,14 +173,23 @@ export function RulesPage({
   };
 
   useEffect(() => {
+    if (adminUnavailable) {
+      setShowRuleForm(false);
+      setEditingRule(false);
+    }
+  }, [adminUnavailable]);
+
+  useEffect(() => {
     if (openNewRuleSignal > 0) {
-      resetRuleForm();
-      setShowRuleForm(true);
-      onScrollTop();
+      if (!adminUnavailable) {
+        resetRuleForm();
+        setShowRuleForm(true);
+        onScrollTop();
+      }
       onConsumeOpenNewRule();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [openNewRuleSignal]);
+  }, [openNewRuleSignal, adminUnavailable]);
 
   const proxiesMap = useMemo(() => {
     const map = new Map<string, ProxyServerConfig>();
@@ -272,7 +289,7 @@ export function RulesPage({
   };
 
   const handleEnableSystemUpdaterQuick = async () => {
-    if (sysUpdaterQuickPending) return;
+    if (adminUnavailable || sysUpdaterQuickPending) return;
     onError(null);
     setSysUpdaterQuickPending(true);
     try {
@@ -293,6 +310,7 @@ export function RulesPage({
 
   const handleSaveRule = async (e: FormEvent) => {
     e.preventDefault();
+    if (adminUnavailable) return;
     onError(null);
     if (!pattern.trim()) {
       onError(t("rules.errMissingTarget"));
@@ -346,6 +364,7 @@ export function RulesPage({
   };
 
   const handleEditRule = (rule: AppRule) => {
+    if (adminUnavailable) return;
     setRuleId(rule.id);
     setEditingRule(true);
     setShowRuleForm(true);
@@ -370,7 +389,7 @@ export function RulesPage({
   };
 
   const updateRuleRealtime = async (rule: AppRule, patch: Partial<AppRule>) => {
-    if (pendingRuleIdsRef.current.has(rule.id)) return;
+    if (adminUnavailable || pendingRuleIdsRef.current.has(rule.id)) return;
     pendingRuleIdsRef.current.add(rule.id);
     onRuleOpPendingChange(rule.id, true);
     onError(null);
@@ -412,6 +431,7 @@ export function RulesPage({
   };
 
   const handleDeleteRule = async (id: string) => {
+    if (adminUnavailable) return;
     onError(null);
     try {
       await api.deleteRule(id);
@@ -434,6 +454,7 @@ export function RulesPage({
         actions={
           <Button
             variant="primary"
+            disabled={adminUnavailable}
             onClick={() => {
               if (ruleEditorOpen && !editingRule) {
                 setShowRuleForm(false);
@@ -454,6 +475,28 @@ export function RulesPage({
         }
       />
 
+      {!serviceOffline && isElevated === false && (
+        <Banner
+          tone="info"
+          compact
+          icon={<ShieldIcon />}
+          title={t("banner.adminRulesTitle")}
+          description={t("banner.adminRulesDesc")}
+          actions={
+            <Button
+              variant="primary"
+              size="sm"
+              disabled={relaunchingAdmin}
+              onClick={onRelaunchAsAdmin}
+            >
+              {relaunchingAdmin
+                ? t("banner.relaunchingAdminBtn")
+                : t("banner.relaunchAdminBtn")}
+            </Button>
+          }
+        />
+      )}
+
       {hasMsixRule &&
         status &&
         Boolean(status.mihomo?.config.enabled) &&
@@ -468,7 +511,7 @@ export function RulesPage({
             <Button
               size="sm"
               variant="primary"
-              disabled={serviceOffline || sysUpdaterQuickPending}
+              disabled={adminUnavailable || sysUpdaterQuickPending}
               onClick={() => void handleEnableSystemUpdaterQuick()}
             >
               <span>{t("rules.msixUpdaterBannerBtn")}</span>
@@ -759,9 +802,11 @@ export function RulesPage({
       )}
 
       <SettingGroup
-        title={t("rules.listTitle", { count: rules.length })}
+        title={t("rules.listTitle", {
+          count: status?.rules_count ?? rules.length,
+        })}
         action={
-          status ? (
+          status && (status.diagnostics || status.user_scoped) ? (
             <Badge tone="neutral">
               {t("rules.trackedPids", { count: status.active_tracked_pids })}
             </Badge>
@@ -769,25 +814,97 @@ export function RulesPage({
         }
       >
         {rules.length === 0 ? (
-          <EmptyState
-            description={t("rules.emptyText")}
-            actions={
-              !ruleEditorOpen ? (
-                <Button
-                  variant="primary"
-                  size="sm"
-                  onClick={() => {
-                    resetRuleForm();
-                    setShowRuleForm(true);
-                    onScrollTop();
-                  }}
-                >
-                  <PlusIcon />
-                  <span>{t("rules.createFirst")}</span>
-                </Button>
-              ) : undefined
-            }
-          />
+          !serviceOffline && isElevated === false ? (
+            <>
+              <div className="rules-summary-grid">
+                <div className="rules-summary-tile">
+                  <span className="rules-summary-label">
+                    {t("rules.summaryTotalLabel")}
+                  </span>
+                  <span className="rules-summary-val mono">
+                    {status?.rules_count ?? 0}
+                  </span>
+                </div>
+                <div className="rules-summary-tile">
+                  <span className="rules-summary-label">
+                    {t("rules.summaryEnabledLabel")}
+                  </span>
+                  <span className="rules-summary-val is-accent mono">
+                    {status?.enabled_rules_count ?? 0}
+                  </span>
+                </div>
+                <div className="rules-summary-tile">
+                  <span className="rules-summary-label">
+                    {t("rules.summaryKillSwitchLabel")}
+                  </span>
+                  <span className="rules-summary-val mono">
+                    {status?.kill_switch_rules_count ?? 0}
+                  </span>
+                </div>
+                <div className="rules-summary-tile">
+                  <span className="rules-summary-label">
+                    {t("rules.summaryTrackedLabel")}
+                  </span>
+                  <span className="rules-summary-val mono">
+                    {status?.active_tracked_pids ?? 0}
+                  </span>
+                </div>
+                <div className="rules-summary-tile">
+                  <span className="rules-summary-label">
+                    {t("rules.summaryUpdaterLabel")}
+                  </span>
+                  <span className="rules-summary-val is-state">
+                    {status?.config.system_updater?.enabled
+                      ? t("rules.summaryStateEnabled")
+                      : t("rules.summaryStateDisabled")}
+                  </span>
+                </div>
+              </div>
+              <EmptyState
+                icon={<ShieldIcon width={24} height={24} />}
+                description={
+                  (status?.rules_count ?? 0) > 0
+                    ? t("rules.adminOnlyEmpty", {
+                        count: status?.rules_count ?? 0,
+                      })
+                    : t("rules.adminOnlyEmptyZero")
+                }
+                actions={
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    disabled={relaunchingAdmin}
+                    onClick={onRelaunchAsAdmin}
+                  >
+                    {relaunchingAdmin
+                      ? t("banner.relaunchingAdminBtn")
+                      : t("banner.relaunchAdminBtn")}
+                  </Button>
+                }
+              />
+            </>
+          ) : (
+            <EmptyState
+              description={t("rules.emptyText")}
+              actions={
+                !ruleEditorOpen ? (
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    disabled={adminUnavailable}
+                    onClick={() => {
+                      resetRuleForm();
+                      setShowRuleForm(true);
+                      onScrollTop();
+                    }}
+                  >
+                    <PlusIcon />
+                    <span>{t("rules.createFirst")}</span>
+                  </Button>
+                ) : undefined
+              }
+            />
+          )
         ) : (
           <div className="rules-table-wrap">
             <table className="rules-table">
@@ -840,7 +957,7 @@ export function RulesPage({
                         ? false
                         : r.kill_switch;
                   const killSwitchDisabled =
-                    serviceOffline ||
+                    adminUnavailable ||
                     isPending ||
                     r.action.type !== "proxy";
                   const killSwitchTitle =
@@ -868,7 +985,7 @@ export function RulesPage({
                           <ToggleSwitch
                             size="sm"
                             checked={r.enabled}
-                            disabled={serviceOffline || isPending}
+                            disabled={adminUnavailable || isPending}
                             onChange={() => handleToggleRule(r)}
                             ariaLabel={t("rules.enableAria", { name: r.name })}
                           />
@@ -998,6 +1115,7 @@ export function RulesPage({
                           <button
                             type="button"
                             className="rule-icon-btn"
+                            disabled={adminUnavailable}
                             title={t("rules.editTitle")}
                             aria-label={t("rules.editTitle")}
                             onClick={() => handleEditRule(r)}
@@ -1007,6 +1125,7 @@ export function RulesPage({
                           <button
                             type="button"
                             className="rule-icon-btn is-danger"
+                            disabled={adminUnavailable || isPending}
                             title={t("rules.deleteTitle")}
                             aria-label={t("rules.deleteTitle")}
                             onClick={() => void handleDeleteRule(r.id)}
