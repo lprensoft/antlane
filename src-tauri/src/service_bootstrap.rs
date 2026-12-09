@@ -1669,7 +1669,21 @@ pub(crate) fn relaunch_gui_as_standard_user(
                             std::mem::size_of::<TOKEN_ELEVATION>() as u32,
                             &mut ret_len,
                         );
-                        if ok_elev != 0 && shell_elev.TokenIsElevated != 0 {
+                        if ok_elev == 0 {
+                            let elev_err = GetLastError();
+                            CloseHandle(shell_token);
+                            Err(match locale {
+                                AppLocale::ZhCn => {
+                                    format!("查询桌面 Explorer 提权状态失败，无法确认降权安全性 (win32={elev_err})")
+                                }
+                                AppLocale::ZhTw => {
+                                    format!("查詢桌面 Explorer 提權狀態失敗，無法確認降權安全性 (win32={elev_err})")
+                                }
+                                AppLocale::En => {
+                                    format!("Failed querying desktop Explorer elevation status (win32={elev_err}).")
+                                }
+                            })
+                        } else if shell_elev.TokenIsElevated != 0 {
                             CloseHandle(shell_token);
                             Err(match locale {
                                 AppLocale::ZhCn => {

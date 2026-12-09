@@ -90,8 +90,9 @@ LangString STR_FINISH_LAUNCH ${LANG_ENGLISH} "Launch Antlane now"
 LangString STR_ERR_X64_ONLY ${LANG_ENGLISH} "Antlane requires a native 64-bit x64 (AMD64) version of Windows. 32-bit and ARM64 Windows are not supported."
 LangString STR_INSTALL_SERVICE_WARN ${LANG_ENGLISH} "Antlane files were installed, but registering or starting AntlaneService failed (it may have been blocked by security software).$\r$\n$\r$\nYou can open Antlane and retry installing the Windows Service from Settings."
 LangString STR_INSTALL_SERVICE_UNSAFE_DIR ${LANG_ENGLISH} "Antlane files were installed, but AntlaneService (LocalSystem) was NOT registered because the installation folder or its parent directory is writable by standard users.$\r$\n$\r$\nTo enable the Windows Service safely, reinstall Antlane into a protected directory such as C:\Program Files\Antlane."
+LangString STR_INSTALL_SERVICE_UNSAFE_START ${LANG_ENGLISH} "Antlane files were installed, but starting AntlaneService was refused because the registered service startup path is unsafe or ambiguous (auto-start has been disabled).$\r$\n$\r$\nPlease inspect and remove the existing service registration ('sc.exe stop AntlaneService' and 'sc.exe delete AntlaneService') in an Administrator terminal, then retry installation."
 LangString STR_INSTALL_ABORT_UNSAFE_DIR ${LANG_ENGLISH} "Installation was aborted BEFORE writing files because the selected folder or a parent directory is writable by standard users, contains a symlink/junction, or could not be secured.$\r$\n$\r$\nPlease choose a protected directory such as C:\Program Files\Antlane."
-LangString STR_INSTALL_SERVICE_DISABLE_FAILED ${LANG_ENGLISH} "The selected folder or an existing AntlaneService directory is unsafe, AND disabling the existing AntlaneService (LocalSystem) failed.$\r$\n$\r$\nPlease run 'sc stop AntlaneService' and 'sc delete AntlaneService' in an Administrator terminal, then reinstall Antlane into C:\Program Files\Antlane."
+LangString STR_INSTALL_SERVICE_DISABLE_FAILED ${LANG_ENGLISH} "The selected folder or an existing AntlaneService directory is unsafe, AND disabling the existing AntlaneService (LocalSystem) failed.$\r$\n$\r$\nPlease run 'sc.exe stop AntlaneService' and 'sc.exe delete AntlaneService' in an Administrator terminal, then reinstall Antlane into C:\Program Files\Antlane."
 LangString STR_ERR_DRIVE_ROOT_INSTDIR ${LANG_ENGLISH} "Installing Antlane directly into a drive root (such as C:\ or D:\) is not supported. Please choose a dedicated folder such as C:\Program Files\Antlane."
 LangString STR_ERR_REPARSE_INSTDIR ${LANG_ENGLISH} "The selected installation folder is a symbolic link or junction point, which is not allowed for security reasons. Please choose a real local directory."
 LangString STR_INSTALL_FILES_FAILED ${LANG_ENGLISH} "Failed to write one or more Antlane files to the installation folder (a file may be locked by a running process or security software).$\r$\n$\r$\nInstallation was aborted. Please close any running Antlane processes and retry."
@@ -123,8 +124,9 @@ LangString STR_FINISH_LAUNCH ${LANG_SIMPCHINESE} "立即启动 Antlane"
 LangString STR_ERR_X64_ONLY ${LANG_SIMPCHINESE} "Antlane 仅支持原生 64 位 x64（AMD64）Windows 系统，不支持 32 位或 ARM64 系统。"
 LangString STR_INSTALL_SERVICE_WARN ${LANG_SIMPCHINESE} "Antlane 文件已安装完成，但注册或启动 AntlaneService 系统服务失败（可能被安全软件拦截）。$\r$\n$\r$\n您可以启动 Antlane 后，在「设置」中重试安装系统服务。"
 LangString STR_INSTALL_SERVICE_UNSAFE_DIR ${LANG_SIMPCHINESE} "Antlane 文件已安装完成，但未注册 AntlaneService（LocalSystem）系统服务：所选安装目录或其上级目录允许普通用户写入，存在本地提权风险。$\r$\n$\r$\n如需注册系统服务，请重新安装到受管理员保护的目录（推荐 C:\Program Files\Antlane）。"
+LangString STR_INSTALL_SERVICE_UNSAFE_START ${LANG_SIMPCHINESE} "Antlane 文件已安装完成，但启动 AntlaneService 被拒绝：已注册的既有服务启动路径不安全或存在歧义（已自动禁用其开机自启）。$\r$\n$\r$\n请以管理员身份运行命令行检查并清理旧服务注册（执行 'sc.exe stop AntlaneService' 与 'sc.exe delete AntlaneService'），然后重新安装。"
 LangString STR_INSTALL_ABORT_UNSAFE_DIR ${LANG_SIMPCHINESE} "已在写入安装文件前中止安装：所选目标目录或其上级目录允许普通用户写入、包含符号链接/联接点，或无法完成权限加固（以管理员写入不安全目录存在本地提权或文件覆盖风险）。$\r$\n$\r$\n请选择受管理员保护的目录（推荐 C:\Program Files\Antlane）。"
-LangString STR_INSTALL_SERVICE_DISABLE_FAILED ${LANG_SIMPCHINESE} "目标目录或既有服务路径不安全，且自动禁用旧版 AntlaneService（LocalSystem）服务失败！旧服务仍可能存在安全风险。$\r$\n$\r$\n请立即以管理员身份运行命令行执行 'sc stop AntlaneService' 与 'sc delete AntlaneService' 清除旧服务，然后重新安装到 C:\Program Files\Antlane。"
+LangString STR_INSTALL_SERVICE_DISABLE_FAILED ${LANG_SIMPCHINESE} "目标目录或既有服务路径不安全，且自动禁用旧版 AntlaneService（LocalSystem）服务失败！旧服务仍可能存在安全风险。$\r$\n$\r$\n请立即以管理员身份运行命令行执行 'sc.exe stop AntlaneService' 与 'sc.exe delete AntlaneService' 清除旧服务，然后重新安装到 C:\Program Files\Antlane。"
 LangString STR_ERR_DRIVE_ROOT_INSTDIR ${LANG_SIMPCHINESE} "不支持将 Antlane 直接安装到磁盘根目录（如 C:\ 或 D:\）。请选择专用安装目录（推荐 C:\Program Files\Antlane）。"
 LangString STR_ERR_REPARSE_INSTDIR ${LANG_SIMPCHINESE} "所选安装目录是符号链接或目录联接点（Reparse Point），出于安全原因已禁止安装。请选择真实的本地目录。"
 LangString STR_INSTALL_FILES_FAILED ${LANG_SIMPCHINESE} "写入一个或多个 Antlane 文件到安装目录失败（文件可能被运行中的进程或安全软件占用）。$\r$\n$\r$\n已中止安装，请关闭正在运行的 Antlane 进程后重试。"
@@ -156,8 +158,9 @@ LangString STR_FINISH_LAUNCH ${LANG_TRADCHINESE} "立即啟動 Antlane"
 LangString STR_ERR_X64_ONLY ${LANG_TRADCHINESE} "Antlane 僅支援原生 64 位元 x64（AMD64）Windows 系統，不支援 32 位元或 ARM64 系統。"
 LangString STR_INSTALL_SERVICE_WARN ${LANG_TRADCHINESE} "Antlane 檔案已安裝完成，但註冊或啟動 AntlaneService 系統服務失敗（可能遭安全軟體攔截）。$\r$\n$\r$\n您可開啟 Antlane 後於「設定」中重試安裝系統服務。"
 LangString STR_INSTALL_SERVICE_UNSAFE_DIR ${LANG_TRADCHINESE} "Antlane 檔案已安裝完成，但未註冊 AntlaneService（LocalSystem）系統服務：所選安裝資料夾或其上層目錄允許一般使用者寫入，存在本機提權風險。$\r$\n$\r$\n如需註冊系統服務，請重新安裝至受系統管理員保護的目錄（建議 C:\Program Files\Antlane）。"
+LangString STR_INSTALL_SERVICE_UNSAFE_START ${LANG_TRADCHINESE} "Antlane 檔案已安裝完成，但啟動 AntlaneService 遭拒絕：已註冊的既有服務啟動路徑不安全或存在歧義（已自動停用其開機自啟）。$\r$\n$\r$\n請以系統管理員身分執行命令提示字元，檢查並清理舊服務註冊（執行 'sc.exe stop AntlaneService' 與 'sc.exe delete AntlaneService'），然後重新安裝。"
 LangString STR_INSTALL_ABORT_UNSAFE_DIR ${LANG_TRADCHINESE} "已在寫入安裝檔案前中止安裝：所選目標資料夾或其上層目錄允許一般使用者寫入、包含符號連結/目錄連接點，或無法完成權限防護。$\r$\n$\r$\n請選擇受系統管理員保護的目錄（建議 C:\Program Files\Antlane）。"
-LangString STR_INSTALL_SERVICE_DISABLE_FAILED ${LANG_TRADCHINESE} "目標目錄或既有服務路徑不安全，且自動停用舊版 AntlaneService（LocalSystem）服務失敗！舊服務仍可能存在安全風險。$\r$\n$\r$\n請立即以系統管理員身分執行命令提示字元，執行 'sc stop AntlaneService' 與 'sc delete AntlaneService' 清除舊服務後，再重新安裝至 C:\Program Files\Antlane。"
+LangString STR_INSTALL_SERVICE_DISABLE_FAILED ${LANG_TRADCHINESE} "目標目錄或既有服務路徑不安全，且自動停用舊版 AntlaneService（LocalSystem）服務失敗！舊服務仍可能存在安全風險。$\r$\n$\r$\n請立即以系統管理員身分執行命令提示字元，執行 'sc.exe stop AntlaneService' 與 'sc.exe delete AntlaneService' 清除舊服務後，再重新安裝至 C:\Program Files\Antlane。"
 LangString STR_ERR_DRIVE_ROOT_INSTDIR ${LANG_TRADCHINESE} "不支援將 Antlane 直接安裝至磁碟機根目錄（例如 C:\ 或 D:\）。請選擇專用安裝資料夾（建議 C:\Program Files\Antlane）。"
 LangString STR_ERR_REPARSE_INSTDIR ${LANG_TRADCHINESE} "所選安裝資料夾為符號連結或目錄連接點（Reparse Point），基於安全原因已禁止安裝。請選擇真實的本機資料夾。"
 LangString STR_INSTALL_FILES_FAILED ${LANG_TRADCHINESE} "寫入一個或多個 Antlane 檔案至安裝資料夾失敗（檔案可能正被執行中的程序或安全軟體鎖定）。$\r$\n$\r$\n已中止安裝，請關閉正在執行的 Antlane 程序後重試。"
@@ -747,11 +750,16 @@ Section "$(STR_SEC_CORE_NAME)" SecCore
       MessageBox MB_OK|MB_ICONSTOP "$(STR_INSTALL_SERVICE_DISABLE_FAILED)"
     ${EndIf}
   ${ElseIf} $0 == 20
-  ${OrIf} $0 == 22
-    DetailPrint "Warning: antlane-service.exe refused service registration or startup due to unsafe or ambiguous path (exit=$0)."
+    DetailPrint "Warning: antlane-service.exe refused service registration due to unsafe installation path (exit=$0)."
     SetErrorLevel 1
     ${IfNot} ${Silent}
       MessageBox MB_OK|MB_ICONEXCLAMATION "$(STR_INSTALL_SERVICE_UNSAFE_DIR)"
+    ${EndIf}
+  ${ElseIf} $0 == 22
+    DetailPrint "Warning: antlane-service.exe refused service startup due to unsafe or ambiguous registered path (exit=$0)."
+    SetErrorLevel 1
+    ${IfNot} ${Silent}
+      MessageBox MB_OK|MB_ICONEXCLAMATION "$(STR_INSTALL_SERVICE_UNSAFE_START)"
     ${EndIf}
   ${ElseIf} $0 != 0
     DetailPrint "Error: antlane-service.exe install-service exited with code $0"

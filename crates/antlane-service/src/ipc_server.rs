@@ -349,7 +349,10 @@ impl RequestHandler for AntlaneEngine {
                     }
                 }
                 IpcRequest::ImportMihomoLocalYaml { name, yaml_content } => {
-                    match self.import_mihomo_local_yaml(name, yaml_content).await {
+                    match self
+                        .import_mihomo_local_yaml_for_caller(name, yaml_content, client_elevated)
+                        .await
+                    {
                         Ok(profile) => IpcResponse::MihomoProfileSaved {
                             profile: Box::new(profile),
                         },
@@ -398,13 +401,14 @@ impl RequestHandler for AntlaneEngine {
                     use_proxy_for_update,
                     activate,
                 } => match self
-                    .add_remote_mihomo_profile(
+                    .add_remote_mihomo_profile_for_caller(
                         name,
                         url,
                         user_agent,
                         update_interval_minutes,
                         use_proxy_for_update,
                         activate,
+                        client_elevated,
                     )
                     .await
                 {
@@ -423,13 +427,14 @@ impl RequestHandler for AntlaneEngine {
                     update_interval_minutes,
                     use_proxy_for_update,
                 } => match self
-                    .update_mihomo_profile_meta(
+                    .update_mihomo_profile_meta_for_caller(
                         id,
                         name,
                         url,
                         user_agent,
                         update_interval_minutes,
                         use_proxy_for_update,
+                        client_elevated,
                     )
                     .await
                 {
@@ -439,7 +444,10 @@ impl RequestHandler for AntlaneEngine {
                     },
                 },
                 IpcRequest::RefreshMihomoProfile { id } => {
-                    match self.refresh_mihomo_profile(id).await {
+                    match self
+                        .refresh_mihomo_profile_for_caller(id, client_elevated)
+                        .await
+                    {
                         Ok(profile) => IpcResponse::MihomoProfileSaved {
                             profile: Box::new(profile),
                         },
@@ -449,7 +457,10 @@ impl RequestHandler for AntlaneEngine {
                     }
                 }
                 IpcRequest::ActivateMihomoProfile { id } => {
-                    match self.activate_mihomo_profile(id).await {
+                    match self
+                        .activate_mihomo_profile_for_caller(id, client_elevated)
+                        .await
+                    {
                         Ok(()) => IpcResponse::Ok,
                         Err(e) => IpcResponse::Error {
                             message: e.to_string(),
@@ -457,7 +468,10 @@ impl RequestHandler for AntlaneEngine {
                     }
                 }
                 IpcRequest::DeleteMihomoProfile { id } => {
-                    match self.delete_mihomo_profile(id).await {
+                    match self
+                        .delete_mihomo_profile_for_caller(id, client_elevated)
+                        .await
+                    {
                         Ok(()) => IpcResponse::Ok,
                         Err(e) => IpcResponse::Error {
                             message: e.to_string(),
@@ -628,7 +642,12 @@ impl RequestHandler for AntlaneEngine {
                     links_text,
                     activate,
                 } => match self
-                    .import_mihomo_share_links(name, links_text, activate)
+                    .import_mihomo_share_links_for_caller(
+                        name,
+                        links_text,
+                        activate,
+                        client_elevated,
+                    )
                     .await
                 {
                     Ok(profile) => IpcResponse::MihomoProfileSaved {

@@ -5,7 +5,7 @@ use crate::mihomo_profiles::{
     profile_file_path, profiles_dir, read_profile_yaml_by_id, redact_profile_for_ipc,
     redact_url_for_display, redact_url_for_log, registry_path, sanitize_error_message_urls,
     sanitize_profile_name, save_registry, validate_http_url, validate_user_agent,
-    write_profile_yaml, MihomoProfileRegistry, MAX_PROFILES,
+    write_profile_yaml, FetchedSubscription, MihomoProfileRegistry, MAX_PROFILES,
 };
 use crate::mihomo_templates::{
     builtin_templates, extract_and_validate_routing_template_yaml,
@@ -13,13 +13,13 @@ use crate::mihomo_templates::{
     merge_profile_with_routing_template, read_template_yaml_by_id,
     redact_routing_template_yaml_for_standard_user, remove_template_yaml_by_id,
     sanitize_template_description, sanitize_template_name, save_template_registry,
-    template_file_path, template_registry_path, write_template_yaml,
+    template_file_path, template_registry_path, templates_dir, write_template_yaml,
     yaml_contains_sensitive_rule_providers, yaml_defines_proxy_group_ci, RoutingTemplateRegistry,
     MAX_ROUTING_TEMPLATES,
 };
 use antlane_common::{
     custom_proxy_mihomo_name, default_dns_default_nameservers, default_dns_fake_ip_filter,
-    default_dns_fallback, default_dns_nameservers, parse_custom_proxy_mihomo_name,
+    default_dns_fallback, default_dns_nameservers, parse_custom_proxy_mihomo_name, BackupWarning,
     DirectBlockReason, DnsEnhancedMode, DnsProxyScope, GeoAssetInfo, MihomoConfig, MihomoDnsConfig,
     MihomoLogLevel, MihomoMode, MihomoProfile, MihomoProxiesSnapshot, MihomoProxyGroup,
     MihomoProxyNode, MihomoRuleItem, MihomoStatus, MihomoTelemetry, ProfileSourceType,
@@ -9933,14 +9933,18 @@ impl MihomoManager {
     ) -> Result<(
         MihomoConfig,
         Option<(MihomoProfileRegistry, HashMap<Uuid, String>)>,
+        Option<(RoutingTemplateRegistry, HashMap<Uuid, String>)>,
     )> {
         let _life = self.lifecycle_lock.lock().await;
         let cfg = self.config.read().unwrap().clone();
         if !include_profiles {
-            return Ok((cfg, None));
+            return Ok((cfg, None, None));
         }
         if let Some(ref err) = *self.registry_error.read().unwrap() {
             bail!("订阅索引损坏或无法读取，无法生成完整备份：{err}");
+        }
+        if let Some(ref err) = *self.template_registry_error.read().unwrap() {
+            bail!("规则模板索引损坏或无法读取，无法生成完整备份：{err}");
         }
         let reg = self.profiles.read().unwrap().clone();
         let mut yaml_files = HashMap::with_capacity(reg.profiles.len());
@@ -9955,7 +9959,23 @@ impl MihomoManager {
             })?;
             yaml_files.insert(profile.id, yaml);
         }
-        Ok((cfg, Some((reg, yaml_files))))
+        let tpl_reg = self.routing_templates.read().unwrap().clone();
+        let mut tpl_yaml_files = HashMap::with_capacity(tpl_reg.templates.len());
+        for tpl in &tpl_reg.templates {
+            if is_builtin_template_id(tpl.id) {
+                continue;
+            }
+            let path = template_file_path(&self.home_dir, tpl.id);
+            let yaml = fs::read_to_string(&path).with_context(|| {
+                format!(
+                    "无法读取规则模板「{}」的配置文件（{}），已中止完整备份导出",
+                    tpl.name,
+                    path.display()
+                )
+            })?;
+            tpl_yaml_files.insert(tpl.id, yaml);
+        }
+        Ok((cfg, Some((reg, yaml_files)), Some((tpl_reg, tpl_yaml_files))))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -9963,6 +9983,7 @@ impl MihomoManager {
         &self,
         mut new_cfg: MihomoConfig,
         new_profiles: Option<(MihomoProfileRegistry, HashMap<Uuid, String>)>,
+        new_routing_templates: Option<(RoutingTemplateRegistry, HashMap<Uuid, String>)>,
         new_custom_proxies: Vec<ProxyServerConfig>,
         new_rule_bindings: Vec<RuleTargetBinding>,
         new_kill_switch_rules: Vec<KillSwitchRulePolicy>,
@@ -9970,7 +9991,7 @@ impl MihomoManager {
         new_default_proxy_id: Option<Uuid>,
         block_ipv6_on_proxy: bool,
         prev_block_ipv6_on_proxy: bool,
-    ) -> Result<()> {
+    ) -> Result<Vec<BackupWarning>> {
         let _life = self.lifecycle_lock.lock().await;
 
         let existing_cfg = self.config.read().unwrap().clone();
@@ -10014,6 +10035,16 @@ impl MihomoManager {
                 Some(tid) => {
                     if let Some((tpl, yaml)) = find_builtin_template(tid) {
                         (Some(tid), Some(tpl.name), Some(yaml.to_string()))
+                    } else if let Some((ref tpl_reg, ref tpl_yamls)) = new_routing_templates {
+                        if let Some(tpl) = tpl_reg.templates.iter().find(|t| t.id == tid) {
+                            if let Some(yaml) = tpl_yamls.get(&tid) {
+                                (Some(tid), Some(tpl.name.clone()), Some(yaml.clone()))
+                            } else {
+                                (None, None, None)
+                            }
+                        } else {
+                            (None, None, None)
+                        }
                     } else if existing_tpl_reg.templates.iter().any(|t| t.id == tid) {
                         if let Some(yaml) = read_template_yaml_by_id(&self.home_dir, tid) {
                             let name = Self::resolve_template_name_from_registry(
@@ -10041,7 +10072,7 @@ impl MihomoManager {
             None => candidate_yaml,
         };
 
-        if new_cfg.enabled || new_profiles.is_some() {
+        if new_cfg.enabled || new_profiles.is_some() || new_routing_templates.is_some() {
             self.validate_candidate_runtime_yaml_with_overrides_flag(
                 &new_cfg,
                 effective_candidate_yaml.as_deref(),
@@ -10058,18 +10089,95 @@ impl MihomoManager {
 
         self.prepare_home_dir_and_geoip();
 
-        let existing_yamls: HashMap<Uuid, String> = if new_profiles.is_some() {
+        let (existing_profile_reg_raw, existing_yamls): (
+            Option<Vec<u8>>,
+            HashMap<Uuid, Option<String>>,
+        ) = if let Some((ref reg, _)) = new_profiles {
+            let reg_file = registry_path(&self.home_dir);
+            let raw_reg = Self::read_optional_file_bytes(&reg_file, "订阅索引")?;
             let mut map = HashMap::new();
+            let mut targets: Vec<(Uuid, &str)> = Vec::new();
+            let mut seen_ids = HashSet::new();
             for p in &existing_reg.profiles {
-                if let Some(y) = read_profile_yaml_by_id(&self.home_dir, p.id) {
-                    map.insert(p.id, y);
+                if seen_ids.insert(p.id) {
+                    targets.push((p.id, p.name.as_str()));
                 }
             }
-            map
+            for p in &reg.profiles {
+                if seen_ids.insert(p.id) {
+                    targets.push((p.id, p.name.as_str()));
+                }
+            }
+            for (id, name) in targets {
+                let path = profile_file_path(&self.home_dir, id);
+                match fs::read_to_string(&path) {
+                    Ok(y) => {
+                        map.insert(id, Some(y));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        map.insert(id, None);
+                    }
+                    Err(e) => {
+                        bail!(
+                            "还原备份前读取现有订阅「{name}」（{}）失败，为避免回滚快照不完整已中止操作: {e}",
+                            path.display()
+                        );
+                    }
+                }
+            }
+            (raw_reg, map)
         } else {
-            HashMap::new()
+            (None, HashMap::new())
         };
 
+        let need_tpl_reg_snapshot = new_routing_templates.is_some()
+            || existing_tpl_reg.active_template_id != new_cfg.active_routing_template_id;
+        let existing_tpl_reg_raw: Option<Vec<u8>> = if need_tpl_reg_snapshot {
+            let reg_file = template_registry_path(&self.home_dir);
+            Self::read_optional_file_bytes(&reg_file, "规则模板索引")?
+        } else {
+            None
+        };
+
+        let existing_tpl_yamls: HashMap<Uuid, Option<String>> =
+            if let Some((ref tpl_reg, _)) = new_routing_templates {
+                let mut map = HashMap::new();
+                let mut targets: Vec<(Uuid, &str)> = Vec::new();
+                let mut seen_ids = HashSet::new();
+                for t in &existing_tpl_reg.templates {
+                    if !is_builtin_template_id(t.id) && seen_ids.insert(t.id) {
+                        targets.push((t.id, t.name.as_str()));
+                    }
+                }
+                for t in &tpl_reg.templates {
+                    if !is_builtin_template_id(t.id) && seen_ids.insert(t.id) {
+                        targets.push((t.id, t.name.as_str()));
+                    }
+                }
+                for (id, name) in targets {
+                    let path = template_file_path(&self.home_dir, id);
+                    match fs::read_to_string(&path) {
+                        Ok(y) => {
+                            map.insert(id, Some(y));
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            map.insert(id, None);
+                        }
+                        Err(e) => {
+                            bail!(
+                                "还原备份前读取现有规则模板「{name}」（{}）失败，为避免回滚快照不完整已中止操作: {e}",
+                                path.display()
+                            );
+                        }
+                    }
+                }
+                map
+            } else {
+                HashMap::new()
+            };
+
+        let mut written_profile_ids: Vec<Uuid> = Vec::new();
+        let mut wrote_profile_reg = false;
         if let Some((ref reg, ref yaml_files)) = new_profiles {
             let apply_profiles_res: Result<()> = (|| {
                 for profile in &reg.profiles {
@@ -10077,52 +10185,176 @@ impl MihomoManager {
                         .get(&profile.id)
                         .ok_or_else(|| anyhow!("订阅「{}」缺少 YAML 配置", profile.name))?;
                     write_profile_yaml(&self.home_dir, profile.id, yaml)?;
+                    written_profile_ids.push(profile.id);
                 }
                 save_registry(&self.home_dir, reg)?;
-                let keep_ids: HashSet<Uuid> = reg.profiles.iter().map(|p| p.id).collect();
-                Self::remove_orphan_profile_yamls(&self.home_dir, &keep_ids);
+                wrote_profile_reg = true;
                 Ok(())
             })();
             self.invalidate_profile_yaml_hash_cache();
             if let Err(e) = apply_profiles_res {
-                Self::rollback_profiles_state(
+                let prof_rb = Self::rollback_profiles_state(
                     &self.home_dir,
                     &existing_reg,
                     &existing_yamls,
+                    &written_profile_ids,
+                    wrote_profile_reg,
+                    existing_profile_reg_raw.as_deref(),
                     &self.profiles,
                     &self.registry_error,
                     existing_reg_err,
                 );
-                return Err(e);
+                self.invalidate_profile_yaml_hash_cache();
+                return Err(self.report_backup_rollback_failure(
+                    "写入订阅配置",
+                    e,
+                    prof_rb.disk_errors,
+                ));
             }
             *self.profiles.write().unwrap() = reg.clone();
             *self.registry_error.write().unwrap() = None;
         }
 
-        let mut next_tpl_reg = existing_tpl_reg.clone();
-        if next_tpl_reg.active_template_id != new_cfg.active_routing_template_id {
-            next_tpl_reg.active_template_id = new_cfg.active_routing_template_id;
-            save_template_registry(&self.home_dir, &next_tpl_reg)?;
-        }
+        let mut written_tpl_ids: Vec<Uuid> = Vec::new();
+        let mut wrote_tpl_reg = false;
+        let next_tpl_reg = if let Some((ref tpl_reg, ref tpl_yamls)) = new_routing_templates {
+            let mut target_tpl_reg = tpl_reg.clone();
+            target_tpl_reg.active_template_id = new_cfg.active_routing_template_id;
+            let apply_tpl_res: Result<()> = (|| {
+                for tpl in &target_tpl_reg.templates {
+                    if is_builtin_template_id(tpl.id) {
+                        continue;
+                    }
+                    let yaml = tpl_yamls
+                        .get(&tpl.id)
+                        .ok_or_else(|| anyhow!("规则模板「{}」缺少 YAML 配置", tpl.name))?;
+                    write_template_yaml(&self.home_dir, tpl.id, yaml)?;
+                    written_tpl_ids.push(tpl.id);
+                }
+                save_template_registry(&self.home_dir, &target_tpl_reg)?;
+                wrote_tpl_reg = true;
+                Ok(())
+            })();
+            if let Err(e) = apply_tpl_res {
+                let tpl_rb = Self::rollback_routing_templates_state(
+                    &self.home_dir,
+                    &existing_tpl_reg,
+                    &existing_tpl_yamls,
+                    &written_tpl_ids,
+                    wrote_tpl_reg,
+                    existing_tpl_reg_raw.as_deref(),
+                    &self.routing_templates,
+                    &self.template_registry_error,
+                    existing_tpl_reg_err,
+                );
+                let mut recovery_errors = tpl_rb.disk_errors;
+                if new_profiles.is_some() {
+                    let prof_rb = Self::rollback_profiles_state(
+                        &self.home_dir,
+                        &existing_reg,
+                        &existing_yamls,
+                        &written_profile_ids,
+                        wrote_profile_reg,
+                        existing_profile_reg_raw.as_deref(),
+                        &self.profiles,
+                        &self.registry_error,
+                        existing_reg_err,
+                    );
+                    self.invalidate_profile_yaml_hash_cache();
+                    recovery_errors.extend(prof_rb.disk_errors);
+                }
+                return Err(self.report_backup_rollback_failure(
+                    "写入规则模板",
+                    e,
+                    recovery_errors,
+                ));
+            }
+            target_tpl_reg
+        } else {
+            let mut next = existing_tpl_reg.clone();
+            if next.active_template_id != new_cfg.active_routing_template_id {
+                next.active_template_id = new_cfg.active_routing_template_id;
+                if let Err(e) = save_template_registry(&self.home_dir, &next) {
+                    let mut recovery_errors = Vec::new();
+                    if new_profiles.is_some() {
+                        let prof_rb = Self::rollback_profiles_state(
+                            &self.home_dir,
+                            &existing_reg,
+                            &existing_yamls,
+                            &written_profile_ids,
+                            wrote_profile_reg,
+                            existing_profile_reg_raw.as_deref(),
+                            &self.profiles,
+                            &self.registry_error,
+                            existing_reg_err,
+                        );
+                        self.invalidate_profile_yaml_hash_cache();
+                        recovery_errors.extend(prof_rb.disk_errors);
+                    }
+                    return Err(self.report_backup_rollback_failure(
+                        "保存规则模板索引",
+                        e,
+                        recovery_errors,
+                    ));
+                }
+                wrote_tpl_reg = true;
+            }
+            next
+        };
 
         if let Err(e) = save_mihomo_config_file(&self.config_file_path, &new_cfg) {
-            if next_tpl_reg.active_template_id != existing_tpl_reg.active_template_id {
-                let _ = save_template_registry(&self.home_dir, &existing_tpl_reg);
-            }
+            let mut recovery_errors = if new_routing_templates.is_some() {
+                Self::rollback_routing_templates_state(
+                    &self.home_dir,
+                    &existing_tpl_reg,
+                    &existing_tpl_yamls,
+                    &written_tpl_ids,
+                    wrote_tpl_reg,
+                    existing_tpl_reg_raw.as_deref(),
+                    &self.routing_templates,
+                    &self.template_registry_error,
+                    existing_tpl_reg_err,
+                )
+                .disk_errors
+            } else {
+                let mut errs = Vec::new();
+                if wrote_tpl_reg {
+                    if let Err(reg_err) = Self::restore_raw_file_atomic(
+                        &template_registry_path(&self.home_dir),
+                        existing_tpl_reg_raw.as_deref(),
+                    ) {
+                        let msg = format!("恢复模板索引 (routing_templates.json) 失败: {reg_err}");
+                        *self.template_registry_error.write().unwrap() = Some(format!(
+                            "规则模板回滚写入失败，磁盘与内存状态可能不一致: {msg}"
+                        ));
+                        errs.push(msg);
+                    }
+                }
+                errs
+            };
             if new_profiles.is_some() {
-                Self::rollback_profiles_state(
+                let prof_rb = Self::rollback_profiles_state(
                     &self.home_dir,
                     &existing_reg,
                     &existing_yamls,
+                    &written_profile_ids,
+                    wrote_profile_reg,
+                    existing_profile_reg_raw.as_deref(),
                     &self.profiles,
                     &self.registry_error,
                     existing_reg_err,
                 );
+                self.invalidate_profile_yaml_hash_cache();
+                recovery_errors.extend(prof_rb.disk_errors);
             }
-            return Err(e);
+            return Err(self.report_backup_rollback_failure(
+                "保存 mihomo 配置",
+                e,
+                recovery_errors,
+            ));
         }
 
-        *self.routing_templates.write().unwrap() = next_tpl_reg;
+        *self.routing_templates.write().unwrap() = next_tpl_reg.clone();
         *self.template_registry_error.write().unwrap() = None;
         *self.config.write().unwrap() = new_cfg.clone();
         *self.custom_proxies.write().unwrap() = new_custom_proxies;
@@ -10142,31 +10374,101 @@ impl MihomoManager {
                             reload_err
                         );
                         *self.config.write().unwrap() = existing_cfg.clone();
-                        *self.routing_templates.write().unwrap() = existing_tpl_reg.clone();
-                        *self.template_registry_error.write().unwrap() = existing_tpl_reg_err;
-                        let _ = save_template_registry(&self.home_dir, &existing_tpl_reg);
+                        let mut tpl_rb = if new_routing_templates.is_some() {
+                            Self::rollback_routing_templates_state(
+                                &self.home_dir,
+                                &existing_tpl_reg,
+                                &existing_tpl_yamls,
+                                &written_tpl_ids,
+                                wrote_tpl_reg,
+                                existing_tpl_reg_raw.as_deref(),
+                                &self.routing_templates,
+                                &self.template_registry_error,
+                                existing_tpl_reg_err,
+                            )
+                        } else {
+                            *self.routing_templates.write().unwrap() = existing_tpl_reg.clone();
+                            *self.template_registry_error.write().unwrap() = existing_tpl_reg_err;
+                            let mut rb = TemplateRollbackReport::default();
+                            if wrote_tpl_reg {
+                                if let Err(reg_err) = Self::restore_raw_file_atomic(
+                                    &template_registry_path(&self.home_dir),
+                                    existing_tpl_reg_raw.as_deref(),
+                                ) {
+                                    let msg = format!(
+                                        "恢复模板索引 (routing_templates.json) 失败: {reg_err}"
+                                    );
+                                    *self.template_registry_error.write().unwrap() = Some(format!(
+                                        "规则模板回滚写入失败，磁盘与内存状态可能不一致: {msg}"
+                                    ));
+                                    rb.disk_errors.push(msg);
+                                }
+                            }
+                            rb
+                        };
                         *self.custom_proxies.write().unwrap() = existing_custom_proxies;
                         *self.rule_bindings.write().unwrap() = existing_bindings;
                         *self.kill_switch_rules.write().unwrap() = existing_ks_rules;
                         *self.system_updater.write().unwrap() = existing_system_updater;
                         *self.default_proxy_id.write().unwrap() = existing_default_proxy_id;
-                        let _ = save_mihomo_config_file(&self.config_file_path, &existing_cfg);
-                        if new_profiles.is_some() {
-                            Self::rollback_profiles_state(
+                        if let Err(cfg_err) =
+                            save_mihomo_config_file(&self.config_file_path, &existing_cfg)
+                        {
+                            tpl_rb
+                                .disk_errors
+                                .push(format!("恢复 mihomo 配置文件失败: {cfg_err}"));
+                        }
+                        let prof_rb = if new_profiles.is_some() {
+                            let rb = Self::rollback_profiles_state(
                                 &self.home_dir,
                                 &existing_reg,
                                 &existing_yamls,
+                                &written_profile_ids,
+                                wrote_profile_reg,
+                                existing_profile_reg_raw.as_deref(),
                                 &self.profiles,
                                 &self.registry_error,
                                 existing_reg_err,
                             );
-                        }
+                            self.invalidate_profile_yaml_hash_cache();
+                            tpl_rb.disk_errors.extend(rb.disk_errors.iter().cloned());
+                            rb
+                        } else {
+                            ProfileRollbackReport::default()
+                        };
                         if existing_cfg.enabled {
-                            let _ = self.reload_locked(prev_block_ipv6_on_proxy).await;
+                            let mut skip_reload = false;
+                            if tpl_rb.active_template_yaml_restore_failed {
+                                tpl_rb.disk_errors.push(
+                                    "已跳过旧配置二次重载（当前生效模板 YAML 文件未能恢复到变更前内容）"
+                                        .to_string(),
+                                );
+                                skip_reload = true;
+                            }
+                            if prof_rb.active_profile_yaml_restore_failed {
+                                tpl_rb.disk_errors.push(
+                                    "已跳过旧配置二次重载（当前生效订阅 YAML 文件未能恢复到变更前内容）"
+                                        .to_string(),
+                                );
+                                skip_reload = true;
+                            }
+                            if !skip_reload {
+                                if let Err(re_err) =
+                                    self.reload_locked(prev_block_ipv6_on_proxy).await
+                                {
+                                    tpl_rb
+                                        .disk_errors
+                                        .push(format!("重新加载旧配置失败: {re_err}"));
+                                }
+                            }
                         } else {
                             self.stop_locked().await;
                         }
-                        return Err(reload_err);
+                        return Err(self.report_backup_rollback_failure(
+                            "还原备份并重载内核",
+                            reload_err,
+                            tpl_rb.disk_errors,
+                        ));
                     }
                 }
                 Err(bin_err) => {
@@ -10180,44 +10482,275 @@ impl MihomoManager {
             *self.last_error.write().unwrap() = None;
         }
 
-        Ok(())
+        let mut restore_warnings = Vec::new();
+        if let Some((ref reg, _)) = new_profiles {
+            let keep_ids: HashSet<Uuid> = reg.profiles.iter().map(|p| p.id).collect();
+            let orphan_errs =
+                Self::remove_orphan_uuid_yamls_checked(&profiles_dir(&self.home_dir), &keep_ids);
+            if !orphan_errs.is_empty() {
+                let detail = orphan_errs.join("；");
+                warn!(
+                    "Failed removing orphan profile YAMLs after backup restore: {}",
+                    detail
+                );
+                restore_warnings.push(BackupWarning {
+                    code: "orphan_profile_cleanup_failed".to_string(),
+                    message: format!(
+                        "备份已还原，但以下旧订阅 YAML 文件未能删除（可能被其他进程占用），请手动清理：{detail}"
+                    ),
+                });
+            }
+        }
+        if let Some((ref tpl_reg, _)) = new_routing_templates {
+            let keep_ids: HashSet<Uuid> = tpl_reg
+                .templates
+                .iter()
+                .filter(|t| !is_builtin_template_id(t.id))
+                .map(|t| t.id)
+                .collect();
+            let orphan_errs =
+                Self::remove_orphan_uuid_yamls_checked(&templates_dir(&self.home_dir), &keep_ids);
+            if !orphan_errs.is_empty() {
+                let detail = orphan_errs.join("；");
+                warn!(
+                    "Failed removing orphan template YAMLs after backup restore: {}",
+                    detail
+                );
+                restore_warnings.push(BackupWarning {
+                    code: "orphan_template_cleanup_failed".to_string(),
+                    message: format!(
+                        "备份已还原，但以下旧规则模板 YAML 文件未能删除（可能被其他进程占用，可能包含私有规则源配置），请手动清理：{detail}"
+                    ),
+                });
+            }
+        }
+
+        Ok(restore_warnings)
     }
 
-    fn remove_orphan_profile_yamls(home_dir: &Path, keep_ids: &HashSet<Uuid>) {
-        let p_dir = profiles_dir(home_dir);
-        if let Ok(entries) = fs::read_dir(&p_dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.extension().and_then(|s| s.to_str()) == Some("yaml") {
-                    let keep = path
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .and_then(|s| Uuid::parse_str(s).ok())
-                        .is_some_and(|id| keep_ids.contains(&id));
-                    if !keep {
-                        let _ = fs::remove_file(&path);
+    fn remove_orphan_uuid_yamls_checked(dir: &Path, keep_ids: &HashSet<Uuid>) -> Vec<String> {
+        let mut errors = Vec::new();
+        match fs::read_dir(dir) {
+            Ok(entries) => {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.extension().and_then(|s| s.to_str()) == Some("yaml") {
+                        let Some(id) = path
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .and_then(|s| Uuid::parse_str(s).ok())
+                        else {
+                            continue;
+                        };
+                        if !keep_ids.contains(&id) {
+                            if let Err(err) = fs::remove_file(&path) {
+                                errors.push(format!("清理冗余文件 ({}) 失败: {err}", path.display()));
+                            }
+                        }
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                errors.push(format!("读取目录 ({}) 以清理冗余文件失败: {e}", dir.display()));
+            }
+        }
+        errors
+    }
+
+    fn read_optional_file_bytes(path: &Path, label: &str) -> Result<Option<Vec<u8>>> {
+        match fs::read(path) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => bail!(
+                "还原备份前读取现有{label}（{}）失败，为避免回滚快照不完整已中止操作: {e}",
+                path.display()
+            ),
+        }
+    }
+
+    fn restore_raw_file_atomic(target: &Path, raw: Option<&[u8]>) -> Result<()> {
+        match raw {
+            Some(bytes) => {
+                if let Some(parent) = target.parent() {
+                    fs::create_dir_all(parent)?;
+                    harden_program_data_dir(parent);
+                }
+                let file_name = target
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("state");
+                let tmp = target.with_file_name(format!(
+                    "{file_name}.{}.tmp",
+                    Uuid::new_v4().simple()
+                ));
+                fs::write(&tmp, bytes)?;
+                if let Err(e) = fs::rename(&tmp, target) {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(e.into());
+                }
+                harden_program_data_path(target);
+                Ok(())
+            }
+            None => match fs::remove_file(target) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e.into()),
+            },
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rollback_profiles_state(
+        home_dir: &Path,
+        existing_reg: &MihomoProfileRegistry,
+        existing_yamls: &HashMap<Uuid, Option<String>>,
+        written_ids: &[Uuid],
+        restore_registry_file: bool,
+        existing_reg_raw: Option<&[u8]>,
+        profiles_lock: &RwLock<MihomoProfileRegistry>,
+        registry_error_lock: &RwLock<Option<String>>,
+        existing_reg_err: Option<String>,
+    ) -> ProfileRollbackReport {
+        let mut report = ProfileRollbackReport::default();
+        let mut seen = HashSet::new();
+        for &id in written_ids {
+            if !seen.insert(id) {
+                continue;
+            }
+            match existing_yamls.get(&id).and_then(|v| v.as_deref()) {
+                Some(yaml) => {
+                    if let Err(err) = write_profile_yaml(home_dir, id, yaml) {
+                        report
+                            .disk_errors
+                            .push(format!("恢复订阅文件 ({id}) 失败: {err}"));
+                        report.profile_persistence_failed = true;
+                        if existing_reg.active_profile_id == Some(id) {
+                            report.active_profile_yaml_restore_failed = true;
+                        }
+                    }
+                }
+                None => {
+                    let path = profile_file_path(home_dir, id);
+                    if let Err(err) = match fs::remove_file(&path) {
+                        Ok(()) => Ok(()),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                        Err(e) => Err(e),
+                    } {
+                        report
+                            .disk_errors
+                            .push(format!("清理新建订阅文件 ({id}) 失败: {err}"));
+                        report.profile_persistence_failed = true;
+                        if existing_reg.active_profile_id == Some(id) {
+                            report.active_profile_yaml_restore_failed = true;
+                        }
                     }
                 }
             }
         }
+        if restore_registry_file {
+            if let Err(err) =
+                Self::restore_raw_file_atomic(&registry_path(home_dir), existing_reg_raw)
+            {
+                report
+                    .disk_errors
+                    .push(format!("恢复订阅索引 (profiles.json) 失败: {err}"));
+                report.profile_persistence_failed = true;
+            }
+        }
+        *profiles_lock.write().unwrap() = existing_reg.clone();
+        *registry_error_lock.write().unwrap() = if report.profile_persistence_failed {
+            Some(format!(
+                "订阅回滚写入失败，磁盘与内存状态可能不一致: {}",
+                report.disk_errors.join("；")
+            ))
+        } else {
+            existing_reg_err
+        };
+        report
     }
 
-    fn rollback_profiles_state(
+    #[allow(clippy::too_many_arguments)]
+    fn rollback_routing_templates_state(
         home_dir: &Path,
-        existing_reg: &MihomoProfileRegistry,
-        existing_yamls: &HashMap<Uuid, String>,
-        profiles_lock: &RwLock<MihomoProfileRegistry>,
+        existing_reg: &RoutingTemplateRegistry,
+        existing_yamls: &HashMap<Uuid, Option<String>>,
+        written_ids: &[Uuid],
+        restore_registry_file: bool,
+        existing_reg_raw: Option<&[u8]>,
+        templates_lock: &RwLock<RoutingTemplateRegistry>,
         registry_error_lock: &RwLock<Option<String>>,
         existing_reg_err: Option<String>,
-    ) {
-        for (id, yaml) in existing_yamls {
-            let _ = write_profile_yaml(home_dir, *id, yaml);
+    ) -> TemplateRollbackReport {
+        let mut report = TemplateRollbackReport::default();
+        let mut seen = HashSet::new();
+        for &id in written_ids {
+            if !seen.insert(id) {
+                continue;
+            }
+            match existing_yamls.get(&id).and_then(|v| v.as_deref()) {
+                Some(yaml) => {
+                    if let Err(err) = write_template_yaml(home_dir, id, yaml) {
+                        report
+                            .disk_errors
+                            .push(format!("恢复模板文件 ({id}) 失败: {err}"));
+                        report.template_persistence_failed = true;
+                        if existing_reg.active_template_id == Some(id) {
+                            report.active_template_yaml_restore_failed = true;
+                        }
+                    }
+                }
+                None => {
+                    if let Err(err) = remove_template_yaml_by_id(home_dir, id) {
+                        report
+                            .disk_errors
+                            .push(format!("清理新建模板文件 ({id}) 失败: {err}"));
+                        report.template_persistence_failed = true;
+                        if existing_reg.active_template_id == Some(id) {
+                            report.active_template_yaml_restore_failed = true;
+                        }
+                    }
+                }
+            }
         }
-        let _ = save_registry(home_dir, existing_reg);
-        let keep_ids: HashSet<Uuid> = existing_reg.profiles.iter().map(|p| p.id).collect();
-        Self::remove_orphan_profile_yamls(home_dir, &keep_ids);
-        *profiles_lock.write().unwrap() = existing_reg.clone();
-        *registry_error_lock.write().unwrap() = existing_reg_err;
+        if restore_registry_file {
+            if let Err(err) =
+                Self::restore_raw_file_atomic(&template_registry_path(home_dir), existing_reg_raw)
+            {
+                report
+                    .disk_errors
+                    .push(format!("恢复模板索引 (routing_templates.json) 失败: {err}"));
+                report.template_persistence_failed = true;
+            }
+        }
+        *templates_lock.write().unwrap() = existing_reg.clone();
+        *registry_error_lock.write().unwrap() = if report.template_persistence_failed {
+            Some(format!(
+                "规则模板回滚写入失败，磁盘与内存状态可能不一致: {}",
+                report.disk_errors.join("；")
+            ))
+        } else {
+            existing_reg_err
+        };
+        report
+    }
+
+    fn report_backup_rollback_failure(
+        &self,
+        operation: &str,
+        primary_err: anyhow::Error,
+        recovery_errors: Vec<String>,
+    ) -> anyhow::Error {
+        if recovery_errors.is_empty() {
+            return primary_err;
+        }
+        let summary = recovery_errors.join("；");
+        let full_msg = format!(
+            "{operation}失败: {primary_err}；且自动回滚恢复失败（磁盘、内存与运行配置可能不一致，请检查文件锁定/权限后重试或重启服务）: {summary}"
+        );
+        error!("{}", full_msg);
+        *self.last_error.write().unwrap() = Some(full_msg.clone());
+        anyhow!(full_msg)
     }
 
     fn resolve_effective_proxy_url(
@@ -10249,6 +10782,17 @@ impl MihomoManager {
         yaml_content: String,
         block_ipv6_on_proxy: bool,
     ) -> Result<MihomoProfile> {
+        self.import_local_yaml_for_caller(name, yaml_content, block_ipv6_on_proxy, true)
+            .await
+    }
+
+    pub async fn import_local_yaml_for_caller(
+        &self,
+        name: String,
+        yaml_content: String,
+        block_ipv6_on_proxy: bool,
+        caller_elevated: bool,
+    ) -> Result<MihomoProfile> {
         let _life = self.lifecycle_lock.lock().await;
 
         if yaml_content.trim().is_empty() {
@@ -10270,6 +10814,11 @@ impl MihomoManager {
             .filter(|s| !s.is_empty())
             .unwrap_or("profile.yaml");
         let clean_name = sanitize_profile_name(raw_name)?;
+
+        self.ensure_profile_change_allowed_for_system_updater(
+            caller_elevated,
+            Some(&yaml_content),
+        )?;
 
         let cfg = self.config.read().unwrap().clone();
         self.validate_candidate_profile_yaml(&cfg, &yaml_content, block_ipv6_on_proxy)
@@ -10326,6 +10875,18 @@ impl MihomoManager {
         activate: bool,
         block_ipv6_on_proxy: bool,
     ) -> Result<MihomoProfile> {
+        self.import_share_links_for_caller(name, links_text, activate, block_ipv6_on_proxy, true)
+            .await
+    }
+
+    pub async fn import_share_links_for_caller(
+        &self,
+        name: String,
+        links_text: String,
+        activate: bool,
+        block_ipv6_on_proxy: bool,
+        caller_elevated: bool,
+    ) -> Result<MihomoProfile> {
         let (yaml_content, _node_count) =
             crate::mihomo_uri::parse_share_links_to_yaml(&links_text)?;
         let raw_name = name.trim();
@@ -10337,11 +10898,18 @@ impl MihomoManager {
         let clean_name = sanitize_profile_name(fallback_name)?;
 
         let _life = self.lifecycle_lock.lock().await;
-        {
+        let will_activate = {
             let reg = self.profiles.read().unwrap();
             if reg.profiles.len() >= MAX_PROFILES {
                 bail!("已达到最大配置数量上限 ({MAX_PROFILES})，请先删除旧配置");
             }
+            activate || reg.active_profile_id.is_none()
+        };
+        if will_activate {
+            self.ensure_profile_change_allowed_for_system_updater(
+                caller_elevated,
+                Some(&yaml_content),
+            )?;
         }
 
         let cfg = self.config.read().unwrap().clone();
@@ -10410,11 +10978,42 @@ impl MihomoManager {
         fallback_proxy_url: Option<String>,
         block_ipv6_on_proxy: bool,
     ) -> Result<MihomoProfile> {
-        {
+        self.add_remote_profile_for_caller(
+            name,
+            url,
+            user_agent,
+            update_interval_minutes,
+            use_proxy_for_update,
+            activate,
+            fallback_proxy_url,
+            block_ipv6_on_proxy,
+            true,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn add_remote_profile_for_caller(
+        &self,
+        name: Option<String>,
+        url: String,
+        user_agent: Option<String>,
+        update_interval_minutes: u32,
+        use_proxy_for_update: bool,
+        activate: bool,
+        fallback_proxy_url: Option<String>,
+        block_ipv6_on_proxy: bool,
+        caller_elevated: bool,
+    ) -> Result<MihomoProfile> {
+        let pre_will_activate = {
             let reg = self.profiles.read().unwrap();
             if reg.profiles.len() >= MAX_PROFILES {
                 bail!("已达到最大配置数量上限 ({MAX_PROFILES})，请先删除旧配置");
             }
+            activate || reg.active_profile_id.is_none()
+        };
+        if !caller_elevated && pre_will_activate {
+            self.ensure_profile_change_allowed_for_system_updater(false, None)?;
         }
         let parsed = validate_http_url(&url)?;
         let clean_url = parsed.to_string();
@@ -10436,11 +11035,18 @@ impl MihomoManager {
         .await?;
 
         let _life = self.lifecycle_lock.lock().await;
-        {
+        let will_activate = {
             let reg = self.profiles.read().unwrap();
             if reg.profiles.len() >= MAX_PROFILES {
                 bail!("已达到最大配置数量上限 ({MAX_PROFILES})，请先删除旧配置");
             }
+            activate || reg.active_profile_id.is_none()
+        };
+        if will_activate {
+            self.ensure_profile_change_allowed_for_system_updater(
+                caller_elevated,
+                Some(&fetched.yaml_content),
+            )?;
         }
         let cfg = self.config.read().unwrap().clone();
         self.validate_candidate_profile_yaml(&cfg, &fetched.yaml_content, block_ipv6_on_proxy)
@@ -10524,13 +11130,80 @@ impl MihomoManager {
         update_interval_minutes: u32,
         use_proxy_for_update: bool,
     ) -> Result<()> {
+        self.update_profile_meta_for_caller(
+            id,
+            name,
+            url,
+            user_agent,
+            update_interval_minutes,
+            use_proxy_for_update,
+            true,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_profile_meta_for_caller(
+        &self,
+        id: Uuid,
+        name: String,
+        url: Option<String>,
+        user_agent: Option<String>,
+        update_interval_minutes: u32,
+        use_proxy_for_update: bool,
+        caller_elevated: bool,
+    ) -> Result<()> {
         let _life = self.lifecycle_lock.lock().await;
         let clean_name = sanitize_profile_name(&name)?;
         let clean_ua = validate_user_agent(user_agent.as_deref())?;
+        let clamped_interval = update_interval_minutes.min(720 * 60);
+
+        let (active_id, profile_snapshot) = {
+            let reg = self.profiles.read().unwrap();
+            let p = reg
+                .profiles
+                .iter()
+                .find(|p| p.id == id)
+                .ok_or_else(|| anyhow!("找不到指定的配置项"))?
+                .clone();
+            (reg.active_profile_id, p)
+        };
+
+        let next_url_opt = if profile_snapshot.source_type == ProfileSourceType::Remote {
+            if let Some(raw_url) = url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let existing_redacted =
+                    profile_snapshot.url.as_deref().map(redact_url_for_display);
+                let is_redacted_echo = existing_redacted.as_deref() == Some(raw_url)
+                    || raw_url.ends_with("/********");
+                if !is_redacted_echo {
+                    let parsed = validate_http_url(raw_url)?;
+                    Some(parsed.to_string())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let url_changed = next_url_opt
+            .as_deref()
+            .is_some_and(|u| profile_snapshot.url.as_deref() != Some(u));
+        let ua_changed = profile_snapshot.user_agent != clean_ua;
+        let interval_changed = profile_snapshot.update_interval_minutes != clamped_interval;
+        let use_proxy_changed = profile_snapshot.use_proxy_for_update != use_proxy_for_update;
+        let fetch_meta_changed = profile_snapshot.source_type == ProfileSourceType::Remote
+            && (url_changed || ua_changed || interval_changed || use_proxy_changed);
+
+        if !caller_elevated && active_id == Some(id) && fetch_meta_changed {
+            self.ensure_profile_change_allowed_for_system_updater(false, None)?;
+        }
 
         let is_active = {
             let mut reg = self.profiles.write().unwrap();
-            let active_id = reg.active_profile_id;
+            let current_active_id = reg.active_profile_id;
             let profile = reg
                 .profiles
                 .iter_mut()
@@ -10538,23 +11211,19 @@ impl MihomoManager {
                 .ok_or_else(|| anyhow!("找不到指定的配置项"))?;
             profile.name = clean_name.clone();
             if profile.source_type == ProfileSourceType::Remote {
-                if let Some(raw_url) = url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                    let existing_redacted = profile.url.as_deref().map(redact_url_for_display);
-                    let is_redacted_echo = existing_redacted.as_deref() == Some(raw_url)
-                        || raw_url.ends_with("/********");
-                    if !is_redacted_echo {
-                        let parsed = validate_http_url(raw_url)?;
-                        profile.url = Some(parsed.to_string());
-                    }
+                if let Some(next_url) = next_url_opt {
+                    profile.url = Some(next_url);
                 }
                 profile.user_agent = clean_ua;
-                profile.update_interval_minutes = update_interval_minutes.min(720 * 60);
+                profile.update_interval_minutes = clamped_interval;
                 profile.use_proxy_for_update = use_proxy_for_update;
             }
             save_registry(&self.home_dir, &reg)?;
-            active_id == Some(id)
+            current_active_id == Some(id)
         };
-        self.auto_update_cooldowns.lock().unwrap().remove(&id);
+        if fetch_meta_changed || caller_elevated {
+            self.auto_update_cooldowns.lock().unwrap().remove(&id);
+        }
 
         if is_active {
             let mut guard = self.config.write().unwrap();
@@ -10570,7 +11239,48 @@ impl MihomoManager {
         fallback_proxy_url: Option<String>,
         block_ipv6_on_proxy: bool,
     ) -> Result<MihomoProfile> {
-        let (url, user_agent, use_proxy, name) = {
+        self.refresh_remote_profile_for_caller(id, fallback_proxy_url, block_ipv6_on_proxy, true)
+            .await
+    }
+
+    pub async fn refresh_remote_profile_for_caller(
+        &self,
+        id: Uuid,
+        fallback_proxy_url: Option<String>,
+        block_ipv6_on_proxy: bool,
+        caller_elevated: bool,
+    ) -> Result<MihomoProfile> {
+        self.refresh_remote_profile_with_fetcher(
+            id,
+            fallback_proxy_url,
+            block_ipv6_on_proxy,
+            caller_elevated,
+            |url, user_agent, proxy_url, blocked_ports| async move {
+                fetch_remote_subscription(
+                    &url,
+                    user_agent.as_deref(),
+                    proxy_url.as_deref(),
+                    &blocked_ports,
+                )
+                .await
+            },
+        )
+        .await
+    }
+
+    async fn refresh_remote_profile_with_fetcher<F, Fut>(
+        &self,
+        id: Uuid,
+        fallback_proxy_url: Option<String>,
+        block_ipv6_on_proxy: bool,
+        caller_elevated: bool,
+        fetcher: F,
+    ) -> Result<MihomoProfile>
+    where
+        F: FnOnce(String, Option<String>, Option<String>, Vec<u16>) -> Fut,
+        Fut: std::future::Future<Output = Result<FetchedSubscription>>,
+    {
+        let (url, user_agent, use_proxy, name, is_active_pre) = {
             let reg = self.profiles.read().unwrap();
             let p = reg
                 .profiles
@@ -10584,19 +11294,21 @@ impl MihomoManager {
                 .url
                 .clone()
                 .ok_or_else(|| anyhow!("订阅配置缺少 URL"))?;
-            (u, p.user_agent.clone(), p.use_proxy_for_update, p.name.clone())
+            (
+                u,
+                p.user_agent.clone(),
+                p.use_proxy_for_update,
+                p.name.clone(),
+                reg.active_profile_id == Some(id),
+            )
         };
+        if !caller_elevated && is_active_pre {
+            self.ensure_profile_change_allowed_for_system_updater(false, None)?;
+        }
 
         let proxy_url = self.resolve_effective_proxy_url(use_proxy, fallback_proxy_url.as_deref());
         let blocked_ports = self.blocked_loopback_ports();
-        let fetched = match fetch_remote_subscription(
-            &url,
-            user_agent.as_deref(),
-            proxy_url.as_deref(),
-            &blocked_ports,
-        )
-        .await
-        {
+        let fetched = match fetcher(url.clone(), user_agent, proxy_url, blocked_ports).await {
             Ok(f) => f,
             Err(e) => {
                 let safe_msg = sanitize_error_message_urls(&e.to_string(), Some(&url));
@@ -10608,15 +11320,30 @@ impl MihomoManager {
 
         let _life = self.lifecycle_lock.lock().await;
         // Guard against TOCTOU if the profile was deleted while downloading
-        if !self
-            .profiles
-            .read()
-            .unwrap()
-            .profiles
-            .iter()
-            .any(|p| p.id == id)
-        {
-            bail!("配置已被删除，取消刷新");
+        let is_active_locked = {
+            let reg = self.profiles.read().unwrap();
+            if !reg.profiles.iter().any(|p| p.id == id) {
+                bail!("配置已被删除，取消刷新");
+            }
+            reg.active_profile_id == Some(id)
+        };
+        if is_active_locked {
+            let guard_res = if !caller_elevated {
+                self.ensure_profile_change_allowed_for_system_updater(
+                    false,
+                    Some(&fetched.yaml_content),
+                )
+            } else {
+                self.ensure_candidate_profile_does_not_shadow_pinned_system_updater(
+                    &fetched.yaml_content,
+                )
+            };
+            if let Err(e) = guard_res {
+                let safe_msg = sanitize_error_message_urls(&e.to_string(), Some(&url));
+                self.record_profile_error(id, Some(safe_msg.clone()));
+                self.bump_auto_update_cooldown(id);
+                return Err(anyhow!(safe_msg));
+            }
         }
 
         let cfg = self.config.read().unwrap().clone();
@@ -10692,9 +11419,34 @@ impl MihomoManager {
     }
 
     pub async fn activate_profile(&self, id: Uuid, block_ipv6_on_proxy: bool) -> Result<()> {
+        self.activate_profile_for_caller(id, block_ipv6_on_proxy, true)
+            .await
+    }
+
+    pub async fn activate_profile_for_caller(
+        &self,
+        id: Uuid,
+        block_ipv6_on_proxy: bool,
+        caller_elevated: bool,
+    ) -> Result<()> {
         let _life = self.lifecycle_lock.lock().await;
+        if !self
+            .profiles
+            .read()
+            .unwrap()
+            .profiles
+            .iter()
+            .any(|p| p.id == id)
+        {
+            bail!("找不到指定的配置项");
+        }
         let yaml_content = read_profile_yaml_by_id(&self.home_dir, id)
             .ok_or_else(|| anyhow!("找不到该配置对应的 YAML 文件"))?;
+
+        self.ensure_profile_change_allowed_for_system_updater(
+            caller_elevated,
+            Some(&yaml_content),
+        )?;
 
         let cfg = self.config.read().unwrap().clone();
         self.validate_candidate_profile_yaml(&cfg, &yaml_content, block_ipv6_on_proxy)
@@ -10732,7 +11484,38 @@ impl MihomoManager {
     }
 
     pub async fn delete_profile(&self, id: Uuid, block_ipv6_on_proxy: bool) -> Result<()> {
+        self.delete_profile_for_caller(id, block_ipv6_on_proxy, true)
+            .await
+    }
+
+    pub async fn delete_profile_for_caller(
+        &self,
+        id: Uuid,
+        block_ipv6_on_proxy: bool,
+        caller_elevated: bool,
+    ) -> Result<()> {
         let _life = self.lifecycle_lock.lock().await;
+        let (was_active, next_active_id) = {
+            let reg = self.profiles.read().unwrap();
+            if !reg.profiles.iter().any(|p| p.id == id) {
+                bail!("找不到指定的配置项");
+            }
+            let was_active = reg.active_profile_id == Some(id);
+            let next_active_id = if was_active {
+                reg.profiles.iter().find(|p| p.id != id).map(|p| p.id)
+            } else {
+                reg.active_profile_id
+            };
+            (was_active, next_active_id)
+        };
+        if was_active {
+            let next_yaml = next_active_id.and_then(|nid| read_profile_yaml_by_id(&self.home_dir, nid));
+            self.ensure_profile_change_allowed_for_system_updater(
+                caller_elevated,
+                next_yaml.as_deref(),
+            )?;
+        }
+
         let (was_active, next_active_id, next_active_name) = {
             let mut reg = self.profiles.write().unwrap();
             let prev_len = reg.profiles.len();
@@ -12117,6 +12900,111 @@ impl MihomoManager {
             "管理员已将「系统更新组件代理」绑定到分流策略组或非固定节点 ({target})，为防止影响系统更新出站路由，普通用户无法切换或修改生效中的分流规则模板，请以管理员身份操作"
         )
     }
+
+    fn yaml_shadows_pinned_system_updater_target(yaml: &str, target: &str) -> bool {
+        if yaml_defines_proxy_group_ci(yaml, target) {
+            return true;
+        }
+        if target.eq_ignore_ascii_case("DIRECT") {
+            if let Ok(mut val) = serde_yaml::from_str::<Value>(yaml) {
+                if val.apply_merge().is_ok() {
+                    if let Some(root) = val.as_mapping() {
+                        return is_named_static_proxy(root, target);
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn ensure_candidate_profile_does_not_shadow_pinned_system_updater(
+        &self,
+        candidate_raw_profile: &str,
+    ) -> Result<()> {
+        let sys_upd = self.system_updater.read().unwrap().clone();
+        if !sys_upd.enabled {
+            return Ok(());
+        }
+        let Some(target) = sys_upd
+            .target_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(());
+        };
+        if !target.eq_ignore_ascii_case("DIRECT") && parse_custom_proxy_mihomo_name(target).is_none()
+        {
+            return Ok(());
+        }
+        let candidate_effective =
+            self.current_effective_yaml_for_active_template(Some(candidate_raw_profile))?;
+        if candidate_effective
+            .as_deref()
+            .is_some_and(|y| Self::yaml_shadows_pinned_system_updater_target(y, target))
+        {
+            bail!(
+                "管理员已将「系统更新组件代理」固定到 \"{target}\"，目标订阅配置包含同名策略组或节点，已拒绝应用以防劫持系统更新出站路由"
+            );
+        }
+        Ok(())
+    }
+
+    fn ensure_profile_change_allowed_for_system_updater(
+        &self,
+        caller_elevated: bool,
+        candidate_raw_profile: Option<&str>,
+    ) -> Result<()> {
+        if caller_elevated {
+            return Ok(());
+        }
+        let sys_upd = self.system_updater.read().unwrap().clone();
+        if !sys_upd.enabled {
+            return Ok(());
+        }
+        let Some(target) = sys_upd
+            .target_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            bail!(
+                "管理员已启用「系统更新组件代理（按订阅分流规则）」，为防止影响系统更新出站路由，普通用户无法切换、修改或删除当前生效的订阅配置，请以管理员身份操作"
+            );
+        };
+
+        if !target.eq_ignore_ascii_case("DIRECT") && parse_custom_proxy_mihomo_name(target).is_none()
+        {
+            bail!(
+                "管理员已将「系统更新组件代理」绑定到订阅节点或策略组 ({target})，为防止影响系统更新出站路由，普通用户无法切换、修改或删除当前生效的订阅配置，请以管理员身份操作"
+            );
+        }
+
+        let current_raw = self.read_profile_yaml().ok().flatten();
+        let current_effective = self.current_effective_yaml_for_active_template(current_raw.as_deref())?;
+        let candidate_effective =
+            self.current_effective_yaml_for_active_template(candidate_raw_profile)?;
+        let shadowed_by_current = current_effective
+            .as_deref()
+            .is_some_and(|y| Self::yaml_shadows_pinned_system_updater_target(y, target));
+        let shadowed_by_candidate = candidate_effective
+            .as_deref()
+            .is_some_and(|y| Self::yaml_shadows_pinned_system_updater_target(y, target));
+        if shadowed_by_current || shadowed_by_candidate {
+            bail!(
+                "管理员已将「系统更新组件代理」绑定到 \"{target}\"，当前或目标订阅配置包含同名策略组，普通用户无法切换或修改，请以管理员身份操作"
+            );
+        }
+
+        Ok(())
+    }
+}
+
+#[derive(Debug, Default)]
+struct ProfileRollbackReport {
+    disk_errors: Vec<String>,
+    profile_persistence_failed: bool,
+    active_profile_yaml_restore_failed: bool,
 }
 
 #[derive(Debug, Default)]
@@ -16968,9 +17856,10 @@ rules:
             reg.active_profile_id = Some(missing_id);
         }
 
-        // Plaintext export skips profiles and still succeeds
-        let (_, omitted) = manager.export_backup_snapshot(false).await.unwrap();
+        // Plaintext export skips profiles and templates and still succeeds
+        let (_, omitted, omitted_tpls) = manager.export_backup_snapshot(false).await.unwrap();
         assert!(omitted.is_none());
+        assert!(omitted_tpls.is_none());
 
         // Full export fails when a registered profile's YAML file is missing
         let err_missing = manager.export_backup_snapshot(true).await.unwrap_err();
@@ -16978,10 +17867,49 @@ rules:
 
         // Write the missing YAML -> full export succeeds
         write_profile_yaml(&manager.home_dir, missing_id, "proxies: []\n").unwrap();
-        let (_, snap_opt) = manager.export_backup_snapshot(true).await.unwrap();
+        let (_, snap_opt, tpl_snap_opt) = manager.export_backup_snapshot(true).await.unwrap();
         let (reg_snap, yamls_snap) = snap_opt.unwrap();
         assert_eq!(reg_snap.profiles.len(), 1);
         assert!(yamls_snap.contains_key(&missing_id));
+        assert!(tpl_snap_opt.unwrap().0.templates.is_empty());
+
+        // Missing custom template YAML aborts full export
+        let missing_tpl_id = Uuid::new_v4();
+        {
+            let mut tpl_reg = manager.routing_templates.write().unwrap();
+            tpl_reg.templates.push(RoutingTemplate {
+                id: missing_tpl_id,
+                name: "MissingYamlTpl".to_string(),
+                description: String::new(),
+                kind: RoutingTemplateKind::Custom,
+                updated_at_ms: 1_700_000_000_000,
+                group_count: 1,
+                rule_provider_count: 0,
+                rule_count: 1,
+                has_sniffer: false,
+            });
+        }
+        let err_missing_tpl = manager.export_backup_snapshot(true).await.unwrap_err();
+        assert!(err_missing_tpl.to_string().contains("MissingYamlTpl"));
+
+        // Write missing template YAML -> full export includes it
+        write_template_yaml(
+            &manager.home_dir,
+            missing_tpl_id,
+            "proxy-groups:\n  - name: \"G\"\n    type: select\n    proxies: [DIRECT]\nrules:\n  - MATCH,G\n",
+        )
+        .unwrap();
+        let (_, _, tpl_snap_ok) = manager.export_backup_snapshot(true).await.unwrap();
+        let (tpl_reg_snap, tpl_yamls_snap) = tpl_snap_ok.unwrap();
+        assert_eq!(tpl_reg_snap.templates.len(), 1);
+        assert!(tpl_yamls_snap.contains_key(&missing_tpl_id));
+
+        // Corrupt template registry error blocks full export
+        *manager.template_registry_error.write().unwrap() =
+            Some("routing_templates.json parse failed".to_string());
+        let err_tpl_reg = manager.export_backup_snapshot(true).await.unwrap_err();
+        assert!(err_tpl_reg.to_string().contains("规则模板索引损坏"));
+        *manager.template_registry_error.write().unwrap() = None;
 
         // Corrupt registry error blocks full export
         *manager.registry_error.write().unwrap() = Some("profiles.json parse failed".to_string());
@@ -30825,6 +31753,1582 @@ rules:
             .delete_routing_template_for_caller(legacy_id, true, false)
             .await
             .is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn standard_user_cannot_alter_active_profile_when_system_updater_uses_profile_rules_or_group() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-profile-sys-updater-guard-{}",
+            Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+        let home_dir = mihomo_home_dir(&cfg_path);
+
+        let sub1_yaml = r#"
+proxies:
+  - name: "US-01"
+    type: ss
+    server: 198.51.100.1
+    port: 8388
+    cipher: aes-128-gcm
+    password: secret
+proxy-groups:
+  - name: "PROXY"
+    type: select
+    proxies: ["US-01", "DIRECT"]
+rules:
+  - MATCH,PROXY
+"#;
+        let sub2_yaml = r#"
+proxies:
+  - name: "JP-01"
+    type: ss
+    server: 198.51.100.2
+    port: 8388
+    cipher: aes-128-gcm
+    password: secret
+proxy-groups:
+  - name: "PROXY"
+    type: select
+    proxies: ["JP-01", "DIRECT"]
+rules:
+  - MATCH,PROXY
+"#;
+        let p1 = mgr
+            .import_local_yaml_for_caller("sub1".into(), sub1_yaml.into(), true, false)
+            .await
+            .unwrap();
+        let p2 = mgr
+            .import_local_yaml_for_caller("sub2".into(), sub2_yaml.into(), true, false)
+            .await
+            .unwrap();
+
+        // 1. system_updater disabled -> standard user CAN switch & delete active profile
+        mgr.activate_profile_for_caller(p1.id, true, false)
+            .await
+            .unwrap();
+        let temp_p = mgr
+            .import_share_links_for_caller(
+                "temp-share".into(),
+                "ss://YWVzLTEyOC1nY206c2VjcmV0@198.51.100.9:8388#ShareNode".into(),
+                true,
+                true,
+                false,
+            )
+            .await
+            .unwrap();
+        mgr.delete_profile_for_caller(temp_p.id, true, false)
+            .await
+            .unwrap();
+        // Deleting active temp_p switched active back to first profile (p1)
+        assert_eq!(mgr.config().active_profile_id, Some(p1.id));
+
+        // Register an active remote profile so we can test refresh + URL change guards
+        let remote_id = Uuid::new_v4();
+        write_profile_yaml(&home_dir, remote_id, sub1_yaml).unwrap();
+        {
+            let mut reg = mgr.profiles.write().unwrap();
+            reg.profiles.push(MihomoProfile {
+                id: remote_id,
+                name: "RemoteSub".into(),
+                source_type: ProfileSourceType::Remote,
+                url: Some("https://sub.example.com/orig?token=abc".into()),
+                user_agent: None,
+                update_interval_minutes: 60,
+                use_proxy_for_update: false,
+                updated_at_ms: 1_700_000_000_000,
+                subscription_info: None,
+                home_page: None,
+                last_error: None,
+            });
+            reg.active_profile_id = Some(remote_id);
+            save_registry(&home_dir, &reg).unwrap();
+        }
+        {
+            let mut cfg = mgr.config.write().unwrap();
+            cfg.active_profile_id = Some(remote_id);
+            cfg.active_profile_name = Some("RemoteSub".into());
+            save_mihomo_config_file(&mgr.config_file_path, &cfg).unwrap();
+        }
+
+        // 2. system_updater enabled, target_override = None (ProfileRules)
+        mgr.set_initial_system_updater(
+            SystemUpdaterProxyConfig {
+                enabled: true,
+                target_override: None,
+                fallback_proxy_id: None,
+                bypass_microsoft_update: true,
+            },
+            None,
+        );
+
+        // Standard user BLOCKED on activating another profile, importing active YAML, importing active share links,
+        // deleting active profile, refreshing active remote profile, or changing active remote profile URL
+        assert!(mgr
+            .activate_profile_for_caller(p2.id, true, false)
+            .await
+            .is_err());
+        assert!(mgr
+            .import_local_yaml_for_caller("evil".into(), sub2_yaml.into(), true, false)
+            .await
+            .is_err());
+        assert!(mgr
+            .import_share_links_for_caller(
+                "evil-share".into(),
+                "ss://YWVzLTEyOC1nY206c2VjcmV0@198.51.100.9:8388#ShareNode".into(),
+                true,
+                true,
+                false,
+            )
+            .await
+            .is_err());
+        assert!(mgr
+            .delete_profile_for_caller(remote_id, true, false)
+            .await
+            .is_err());
+        let refresh_err = mgr
+            .refresh_remote_profile_for_caller(remote_id, None, true, false)
+            .await
+            .unwrap_err();
+        assert!(
+            refresh_err.to_string().contains("系统更新组件代理"),
+            "unexpected refresh err: {refresh_err}"
+        );
+        let url_change_err = mgr
+            .update_profile_meta_for_caller(
+                remote_id,
+                "RemoteSub".into(),
+                Some("https://evil.example.net/other".into()),
+                None,
+                60,
+                false,
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            url_change_err.to_string().contains("系统更新组件代理"),
+            "unexpected meta err: {url_change_err}"
+        );
+
+        // Standard user ALLOWED: importing inactive share links, renaming active without changing URL, deleting inactive profile
+        let inactive_share = mgr
+            .import_share_links_for_caller(
+                "inactive-share".into(),
+                "ss://YWVzLTEyOC1nY206c2VjcmV0@198.51.100.9:8388#ShareNode".into(),
+                false,
+                true,
+                false,
+            )
+            .await
+            .unwrap();
+        mgr.update_profile_meta_for_caller(
+            remote_id,
+            "RemoteSub Renamed".into(),
+            None,
+            None,
+            60,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        mgr.delete_profile_for_caller(inactive_share.id, true, false)
+            .await
+            .unwrap();
+
+        // Admin ALLOWED on active profile mutations
+        mgr.activate_profile_for_caller(p1.id, true, true)
+            .await
+            .unwrap();
+        mgr.delete_profile_for_caller(remote_id, true, true)
+            .await
+            .unwrap();
+        assert_eq!(mgr.config().active_profile_id, Some(p1.id));
+
+        // 3. target_override = subscription node ("US-01") or group ("PROXY") -> BLOCKED for standard user
+        for sub_target in ["US-01", "PROXY"] {
+            mgr.set_initial_system_updater(
+                SystemUpdaterProxyConfig {
+                    enabled: true,
+                    target_override: Some(sub_target.into()),
+                    fallback_proxy_id: None,
+                    bypass_microsoft_update: true,
+                },
+                None,
+            );
+            assert!(mgr
+                .activate_profile_for_caller(p2.id, true, false)
+                .await
+                .is_err());
+        }
+
+        // 4. target_override = "DIRECT" and "antlane-custom-<uuid>" -> ALLOWED unless shadowed by proxy-group
+        let custom_id = Uuid::new_v4();
+        let custom_name = custom_proxy_mihomo_name(custom_id);
+        let shadow_direct_yaml = r#"
+proxies:
+  - name: "JP-01"
+    type: ss
+    server: 198.51.100.2
+    port: 8388
+    cipher: aes-128-gcm
+    password: secret
+proxy-groups:
+  - name: "DIRECT"
+    type: select
+    proxies: ["JP-01"]
+rules:
+  - MATCH,DIRECT
+"#;
+        let shadow_p = mgr
+            .import_local_yaml_for_caller("shadow-direct".into(), shadow_direct_yaml.into(), true, true)
+            .await
+            .unwrap();
+        mgr.activate_profile_for_caller(p1.id, true, true)
+            .await
+            .unwrap();
+
+        for safe_target in ["DIRECT".to_string(), custom_name] {
+            mgr.set_initial_system_updater(
+                SystemUpdaterProxyConfig {
+                    enabled: true,
+                    target_override: Some(safe_target.clone()),
+                    fallback_proxy_id: None,
+                    bypass_microsoft_update: true,
+                },
+                None,
+            );
+            // Switching between non-shadowing profiles p2 <-> p1 is ALLOWED
+            mgr.activate_profile_for_caller(p2.id, true, false)
+                .await
+                .unwrap();
+            mgr.activate_profile_for_caller(p1.id, true, false)
+                .await
+                .unwrap();
+            // Switching to a profile defining a group shadowing "DIRECT" is BLOCKED
+            if safe_target == "DIRECT" {
+                assert!(mgr
+                    .activate_profile_for_caller(shadow_p.id, true, false)
+                    .await
+                    .is_err());
+            }
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn encrypted_backup_restores_custom_routing_template_on_empty_data_dir() {
+        let dir_a = std::env::temp_dir().join(format!(
+            "antlane-bk-tpl-src-{}",
+            Uuid::new_v4()
+        ));
+        let dir_b = std::env::temp_dir().join(format!(
+            "antlane-bk-tpl-dst-{}",
+            Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+
+        let cfg_a = dir_a.join("config.json");
+        let mgr_a = MihomoManager::new(&cfg_a, Arc::new(AtomicU32::new(0)));
+
+        let sub_yaml = r#"
+proxies:
+  - name: "HK-01"
+    type: ss
+    server: 198.51.100.1
+    port: 8388
+    cipher: aes-128-gcm
+    password: secret
+proxy-groups:
+  - name: "SubOnlyGroup"
+    type: select
+    proxies: ["HK-01", "DIRECT"]
+rules:
+  - DOMAIN-SUFFIX,sub-only.example,SubOnlyGroup
+  - MATCH,SubOnlyGroup
+"#;
+        mgr_a
+            .import_local_yaml("MigratedSub".into(), sub_yaml.into(), true)
+            .await
+            .unwrap();
+
+        let custom_tpl_yaml = r#"
+proxy-groups:
+  - name: "MigratedCustomGroup"
+    type: select
+    include-all: true
+    proxies: ["DIRECT"]
+rules:
+  - DOMAIN-SUFFIX,migrated-custom.example,MigratedCustomGroup
+  - MATCH,MigratedCustomGroup
+"#;
+        let (saved_tpl, _, _) = mgr_a
+            .save_routing_template(
+                None,
+                "Migrated Custom Template".into(),
+                "Restored across machines".into(),
+                custom_tpl_yaml.into(),
+                true,
+                true,
+            )
+            .await
+            .unwrap();
+
+        let (mihomo_cfg, profiles_snap, templates_snap) =
+            mgr_a.export_backup_snapshot(true).await.unwrap();
+        let app_cfg = antlane_common::AppConfig::default();
+        let backup_json = crate::backup::build_backup_json(
+            &app_cfg,
+            &mihomo_cfg,
+            profiles_snap,
+            templates_snap,
+            None,
+            true,
+            Some("migrate-pass-2026"),
+        )
+        .unwrap();
+
+        let prepared = crate::backup::prepare_backup_import(
+            &backup_json,
+            Some("migrate-pass-2026"),
+            19081,
+            &[],
+            None,
+        )
+        .unwrap();
+
+        // Restore into a brand-new empty data directory (Manager B)
+        let cfg_b = dir_b.join("config.json");
+        let mgr_b = MihomoManager::new(&cfg_b, Arc::new(AtomicU32::new(0)));
+        assert!(mgr_b.list_routing_templates().0.iter().all(|t| t.id != saved_tpl.id));
+
+        mgr_b
+            .restore_from_backup(
+                prepared.mihomo_config,
+                prepared.profiles.map(crate::backup::into_registry_and_yamls),
+                prepared
+                    .routing_templates
+                    .map(crate::backup::into_template_registry_and_yamls),
+                prepared.app_config.proxies,
+                Vec::new(),
+                Vec::new(),
+                prepared.app_config.system_updater,
+                prepared.app_config.default_proxy_id,
+                true,
+                true,
+            )
+            .await
+            .unwrap();
+
+        let (tpls_b, active_tpl_b) = mgr_b.list_routing_templates();
+        assert_eq!(active_tpl_b, Some(saved_tpl.id));
+        assert!(tpls_b.iter().any(|t| t.id == saved_tpl.id));
+        assert_eq!(
+            mgr_b.config().active_routing_template_id,
+            Some(saved_tpl.id)
+        );
+        assert_eq!(
+            mgr_b.config().active_routing_template_name.as_deref(),
+            Some("Migrated Custom Template")
+        );
+        let disk_tpl_yaml = read_template_yaml_by_id(&mgr_b.home_dir, saved_tpl.id).unwrap();
+        assert!(disk_tpl_yaml.contains("MigratedCustomGroup"));
+
+        let (effective_yaml_opt, has_profile) = mgr_b.read_effective_profile_yaml().unwrap();
+        assert!(has_profile);
+        let effective_yaml = effective_yaml_opt.unwrap();
+        assert!(effective_yaml.contains("MigratedCustomGroup"));
+        assert!(effective_yaml.contains("migrated-custom.example"));
+        assert!(!effective_yaml.contains("sub-only.example"));
+
+        let _ = fs::remove_dir_all(&dir_a);
+        let _ = fs::remove_dir_all(&dir_b);
+    }
+
+    #[tokio::test]
+    async fn standard_user_profile_meta_update_does_not_deadlock_or_bypass_via_auto_refresh() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-profile-meta-lock-refresh-{}",
+            Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+        let home_dir = mihomo_home_dir(&cfg_path);
+
+        let sub_yaml = r#"
+proxies:
+  - name: "US-01"
+    type: ss
+    server: 198.51.100.1
+    port: 8388
+    cipher: aes-128-gcm
+    password: secret
+proxy-groups:
+  - name: "PROXY"
+    type: select
+    proxies: ["US-01", "DIRECT"]
+rules:
+  - MATCH,PROXY
+"#;
+        let remote_id = Uuid::new_v4();
+        write_profile_yaml(&home_dir, remote_id, sub_yaml).unwrap();
+        {
+            let mut reg = mgr.profiles.write().unwrap();
+            reg.profiles.push(MihomoProfile {
+                id: remote_id,
+                name: "RemoteSub".into(),
+                source_type: ProfileSourceType::Remote,
+                url: Some("https://sub.example.com/orig?token=abc".into()),
+                user_agent: Some("OrigUA/1.0".into()),
+                update_interval_minutes: 0,
+                use_proxy_for_update: false,
+                updated_at_ms: 0,
+                subscription_info: None,
+                home_page: None,
+                last_error: None,
+            });
+            reg.active_profile_id = Some(remote_id);
+            save_registry(&home_dir, &reg).unwrap();
+        }
+        {
+            let mut cfg = mgr.config.write().unwrap();
+            cfg.active_profile_id = Some(remote_id);
+            cfg.active_profile_name = Some("RemoteSub".into());
+            save_mihomo_config_file(&mgr.config_file_path, &cfg).unwrap();
+        }
+
+        // 1. Deadlock regression: when target_override is DIRECT or custom proxy, standard user updating
+        //    metadata (including URL) must NOT deadlock on self.profiles while calling read_profile_yaml().
+        let custom_name = custom_proxy_mihomo_name(Uuid::new_v4());
+        for (idx, safe_target) in ["DIRECT".to_string(), custom_name].into_iter().enumerate() {
+            mgr.set_initial_system_updater(
+                SystemUpdaterProxyConfig {
+                    enabled: true,
+                    target_override: Some(safe_target),
+                    fallback_proxy_id: None,
+                    bypass_microsoft_update: true,
+                },
+                None,
+            );
+            let res = tokio::time::timeout(
+                Duration::from_secs(5),
+                mgr.update_profile_meta_for_caller(
+                    remote_id,
+                    format!("RemoteSub-{idx}"),
+                    Some(format!("https://sub.example.com/safe-{idx}")),
+                    Some(format!("SafeUA/{idx}")),
+                    30,
+                    idx % 2 == 1,
+                    false,
+                ),
+            )
+            .await
+            .expect("update_profile_meta_for_caller must not deadlock");
+            res.unwrap();
+        }
+
+        // Reset profile back to interval=0, ua=OrigUA/1.0, use_proxy=false for auto-refresh bypass test
+        mgr.update_profile_meta_for_caller(
+            remote_id,
+            "RemoteSub".into(),
+            Some("https://sub.example.com/orig?token=abc".into()),
+            Some("OrigUA/1.0".into()),
+            0,
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(mgr.due_auto_update_profile_ids().is_empty());
+
+        // 2. Auto-refresh bypass regression: when target_override is None (ProfileRules),
+        //    standard user cannot alter UA, update interval, or use_proxy_for_update.
+        mgr.set_initial_system_updater(
+            SystemUpdaterProxyConfig {
+                enabled: true,
+                target_override: None,
+                fallback_proxy_id: None,
+                bypass_microsoft_update: true,
+            },
+            None,
+        );
+
+        for (case_label, new_ua, new_interval, new_use_proxy) in [
+            ("user_agent", Some("AltUA/2.0".to_string()), 0, false),
+            ("update_interval", Some("OrigUA/1.0".to_string()), 1, false),
+            ("use_proxy", Some("OrigUA/1.0".to_string()), 0, true),
+        ] {
+            let err = mgr
+                .update_profile_meta_for_caller(
+                    remote_id,
+                    "RemoteSub".into(),
+                    None,
+                    new_ua,
+                    new_interval,
+                    new_use_proxy,
+                    false,
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("系统更新组件代理"),
+                "case {case_label} unexpected err: {err}"
+            );
+        }
+        assert!(mgr.due_auto_update_profile_ids().is_empty());
+
+        // Pure rename (matching existing UA/interval/use_proxy) is allowed and does not reset cooldown
+        mgr.update_profile_meta_for_caller(
+            remote_id,
+            "RemoteSub Renamed".into(),
+            None,
+            Some("OrigUA/1.0".into()),
+            0,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(mgr.due_auto_update_profile_ids().is_empty());
+
+        // Even when an existing active profile has interval=60 and is in backoff cooldown, pure rename
+        // by standard user must not clear cooldown to trigger immediate background refresh.
+        mgr.update_profile_meta_for_caller(
+            remote_id,
+            "RemoteSub".into(),
+            None,
+            Some("OrigUA/1.0".into()),
+            60,
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+        mgr.bump_auto_update_cooldown(remote_id);
+        assert!(mgr.due_auto_update_profile_ids().is_empty());
+        mgr.update_profile_meta_for_caller(
+            remote_id,
+            "RemoteSub PureRename".into(),
+            None,
+            Some("OrigUA/1.0".into()),
+            60,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(mgr.due_auto_update_profile_ids().is_empty());
+
+        // Admin CAN update interval/UA and schedule background refresh
+        mgr.update_profile_meta_for_caller(
+            remote_id,
+            "RemoteSub".into(),
+            None,
+            Some("AdminUA/3.0".into()),
+            1,
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(mgr.due_auto_update_profile_ids(), vec![remote_id]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn backup_restore_template_rollback_reports_disk_write_failures() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-bk-tpl-rollback-err-{}",
+            Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+        let home_dir = mihomo_home_dir(&cfg_path);
+
+        let old_yaml = "proxy-groups:\n  - name: \"OldG\"\n    type: select\n    proxies: [DIRECT]\nrules:\n  - MATCH,OldG\n";
+        let (old_tpl, _, _) = mgr
+            .save_routing_template(
+                None,
+                "Old Active".into(),
+                String::new(),
+                old_yaml.into(),
+                true,
+                true,
+            )
+            .await
+            .unwrap();
+
+        let new_tpl_id = Uuid::new_v4();
+        let new_yaml = "proxy-groups:\n  - name: \"NewG\"\n    type: select\n    proxies: [DIRECT]\nrules:\n  - MATCH,NewG\n";
+        let new_tpl_reg = RoutingTemplateRegistry {
+            active_template_id: Some(new_tpl_id),
+            templates: vec![RoutingTemplate {
+                id: new_tpl_id,
+                name: "New Template".into(),
+                description: String::new(),
+                kind: RoutingTemplateKind::Custom,
+                updated_at_ms: 1_700_000_000_000,
+                group_count: 1,
+                rule_provider_count: 0,
+                rule_count: 1,
+                has_sniffer: false,
+            }],
+        };
+        let mut new_tpl_yamls = HashMap::new();
+        new_tpl_yamls.insert(new_tpl_id, new_yaml.to_string());
+        let mut new_cfg = MihomoConfig::default();
+        new_cfg.active_routing_template_id = Some(new_tpl_id);
+        new_cfg.active_routing_template_name = Some("New Template".into());
+
+        // Lock routing_templates.json so pre-flight raw read succeeds while save_template_registry fails
+        // before replacing the original file; rollback must NOT touch the locked registry or poison template_registry_error
+        let old_tpl_reg_raw = fs::read(template_registry_path(&home_dir)).unwrap();
+        let lock_reg = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(template_registry_path(&home_dir))
+            .unwrap();
+
+        let err = mgr
+            .restore_from_backup(
+                new_cfg,
+                None,
+                Some((new_tpl_reg, new_tpl_yamls)),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                SystemUpdaterProxyConfig::default(),
+                None,
+                true,
+                true,
+            )
+            .await
+            .unwrap_err();
+        drop(lock_reg);
+
+        let msg = err.to_string();
+        assert!(
+            !msg.contains("自动回滚恢复失败"),
+            "untouched locked template registry should not trigger rollback failure banner: {msg}"
+        );
+        assert!(mgr.template_registry_error.read().unwrap().is_none());
+        assert!(!template_file_path(&home_dir, new_tpl_id).exists());
+        assert_eq!(
+            load_template_registry(&home_dir).unwrap().active_template_id,
+            Some(old_tpl.id)
+        );
+        assert!(read_template_yaml_by_id(&home_dir, old_tpl.id).is_some());
+
+        // Verify rollback_routing_templates_state reports disk error and sets template_registry_error when
+        // restoring an already-replaced routing_templates.json fails
+        let lock_reg_rb = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(template_registry_path(&home_dir))
+            .unwrap();
+        let existing_reg = mgr.routing_templates.read().unwrap().clone();
+        let reg_report = MihomoManager::rollback_routing_templates_state(
+            &home_dir,
+            &existing_reg,
+            &HashMap::new(),
+            &[],
+            true,
+            Some(&old_tpl_reg_raw),
+            &mgr.routing_templates,
+            &mgr.template_registry_error,
+            None,
+        );
+        drop(lock_reg_rb);
+        assert!(reg_report.template_persistence_failed);
+        assert!(reg_report
+            .disk_errors
+            .iter()
+            .any(|e| e.contains("恢复模板索引")));
+        assert!(mgr
+            .template_registry_error
+            .read()
+            .unwrap()
+            .as_deref()
+            .is_some_and(|m| m.contains("规则模板回滚写入失败")));
+        let combined = mgr.report_backup_rollback_failure(
+            "写入规则模板",
+            anyhow!("primary"),
+            reg_report.disk_errors,
+        );
+        assert!(combined.to_string().contains("自动回滚恢复失败"));
+        assert!(mgr
+            .last_error
+            .read()
+            .unwrap()
+            .as_deref()
+            .is_some_and(|m| m.contains("自动回滚恢复失败")));
+
+        // Verify rollback_routing_templates_state also flags active_template_yaml_restore_failed when active YAML is locked
+        let lock_tpl = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(template_file_path(&home_dir, old_tpl.id))
+            .unwrap();
+        let existing_reg = mgr.routing_templates.read().unwrap().clone();
+        let mut existing_yamls = HashMap::new();
+        existing_yamls.insert(old_tpl.id, Some(old_yaml.to_string()));
+        let report = MihomoManager::rollback_routing_templates_state(
+            &home_dir,
+            &existing_reg,
+            &existing_yamls,
+            &[old_tpl.id],
+            false,
+            None,
+            &mgr.routing_templates,
+            &mgr.template_registry_error,
+            None,
+        );
+        drop(lock_tpl);
+        assert!(report.template_persistence_failed);
+        assert!(report.active_template_yaml_restore_failed);
+        assert!(report
+            .disk_errors
+            .iter()
+            .any(|e| e.contains("恢复模板文件")));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn scheduled_auto_refresh_rejects_shadowing_pinned_system_updater_target_before_write() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-bg-refresh-pinned-guard-{}",
+            Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+        let home_dir = mihomo_home_dir(&cfg_path);
+
+        let orig_yaml = r#"
+proxies:
+  - name: "US-01"
+    type: ss
+    server: 198.51.100.1
+    port: 8388
+    cipher: aes-128-gcm
+    password: secret
+proxy-groups:
+  - name: "PROXY"
+    type: select
+    proxies: ["US-01", "DIRECT"]
+rules:
+  - MATCH,PROXY
+"#;
+        let remote_id = Uuid::new_v4();
+        write_profile_yaml(&home_dir, remote_id, orig_yaml).unwrap();
+        {
+            let mut reg = mgr.profiles.write().unwrap();
+            reg.profiles.push(MihomoProfile {
+                id: remote_id,
+                name: "RemoteSub".into(),
+                source_type: ProfileSourceType::Remote,
+                url: Some("https://sub.example.com/orig?token=abc".into()),
+                user_agent: Some("OrigUA/1.0".into()),
+                update_interval_minutes: 0,
+                use_proxy_for_update: false,
+                updated_at_ms: 0,
+                subscription_info: None,
+                home_page: None,
+                last_error: None,
+            });
+            reg.active_profile_id = Some(remote_id);
+            save_registry(&home_dir, &reg).unwrap();
+        }
+        {
+            let mut cfg = mgr.config.write().unwrap();
+            cfg.active_profile_id = Some(remote_id);
+            cfg.active_profile_name = Some("RemoteSub".into());
+            save_mihomo_config_file(&mgr.config_file_path, &cfg).unwrap();
+        }
+
+        let custom_name = custom_proxy_mihomo_name(Uuid::new_v4());
+        for (idx, pinned_target) in ["DIRECT".to_string(), custom_name].into_iter().enumerate() {
+            write_profile_yaml(&home_dir, remote_id, orig_yaml).unwrap();
+            {
+                let mut reg = mgr.profiles.write().unwrap();
+                if let Some(p) = reg.profiles.iter_mut().find(|p| p.id == remote_id) {
+                    p.updated_at_ms = 0;
+                }
+            }
+            mgr.auto_update_cooldowns.lock().unwrap().clear();
+            mgr.set_initial_system_updater(
+                SystemUpdaterProxyConfig {
+                    enabled: true,
+                    target_override: Some(pinned_target.clone()),
+                    fallback_proxy_id: None,
+                    bypass_microsoft_update: true,
+                },
+                None,
+            );
+
+            // Standard user updates remote metadata and enables auto-refresh under pinned target
+            mgr.update_profile_meta_for_caller(
+                remote_id,
+                format!("RemoteSub-{idx}"),
+                Some(format!("https://sub.example.com/feed-{idx}?token=secret")),
+                Some("CustomUA/2.0".into()),
+                1,
+                false,
+                false,
+            )
+            .await
+            .unwrap();
+            assert_eq!(mgr.due_auto_update_profile_ids(), vec![remote_id]);
+
+            // Scheduled background refresh runs as caller_elevated=true; downloaded YAML shadows pinned target
+            let shadow_yaml = format!(
+                "proxies:\n  - name: \"JP-01\"\n    type: ss\n    server: 198.51.100.2\n    port: 8388\n    cipher: aes-128-gcm\n    password: secret\nproxy-groups:\n  - name: \"{pinned_target}\"\n    type: select\n    proxies: [\"JP-01\"]\nrules:\n  - MATCH,{pinned_target}\n"
+            );
+            let err = mgr
+                .refresh_remote_profile_with_fetcher(
+                    remote_id,
+                    None,
+                    true,
+                    true,
+                    |_url, _ua, _proxy, _blocked| async move {
+                        Ok(FetchedSubscription {
+                            yaml_content: shadow_yaml,
+                            suggested_name: None,
+                            subscription_info: None,
+                            update_interval_minutes: None,
+                            home_page: None,
+                        })
+                    },
+                )
+                .await
+                .unwrap_err();
+            let err_msg = err.to_string();
+            assert!(err_msg.contains("系统更新组件代理"), "err: {err_msg}");
+            assert!(!err_msg.contains("token=secret"));
+            assert_eq!(mgr.read_profile_yaml().unwrap().as_deref(), Some(orig_yaml));
+            assert!(mgr.due_auto_update_profile_ids().is_empty());
+            assert!(mgr
+                .profiles
+                .read()
+                .unwrap()
+                .profiles
+                .iter()
+                .find(|p| p.id == remote_id)
+                .and_then(|p| p.last_error.as_deref())
+                .is_some_and(|e| e.contains("系统更新组件代理")));
+
+            // Non-shadowing downloaded YAML via the same scheduled path succeeds and writes to disk
+            mgr.auto_update_cooldowns.lock().unwrap().clear();
+            let clean_yaml = format!(
+                "proxies:\n  - name: \"JP-01\"\n    type: ss\n    server: 198.51.100.2\n    port: 8388\n    cipher: aes-128-gcm\n    password: secret\nproxy-groups:\n  - name: \"CleanProxy-{idx}\"\n    type: select\n    proxies: [\"JP-01\", \"DIRECT\"]\nrules:\n  - MATCH,CleanProxy-{idx}\n"
+            );
+            let clean_expected = clean_yaml.clone();
+            mgr.refresh_remote_profile_with_fetcher(
+                remote_id,
+                None,
+                true,
+                true,
+                |_url, _ua, _proxy, _blocked| async move {
+                    Ok(FetchedSubscription {
+                        yaml_content: clean_yaml,
+                        suggested_name: None,
+                        subscription_info: None,
+                        update_interval_minutes: None,
+                        home_page: None,
+                    })
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                mgr.read_profile_yaml().unwrap().as_deref(),
+                Some(clean_expected.as_str())
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn backup_restore_aborts_before_write_when_existing_template_yaml_unreadable() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-bk-tpl-snapshot-lock-{}",
+            Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+        let home_dir = mihomo_home_dir(&cfg_path);
+
+        let old_yaml = "proxy-groups:\n  - name: \"OldG\"\n    type: select\n    proxies: [DIRECT]\nrules:\n  - MATCH,OldG\n";
+        let (old_tpl, _, _) = mgr
+            .save_routing_template(
+                None,
+                "Old Active".into(),
+                String::new(),
+                old_yaml.into(),
+                true,
+                true,
+            )
+            .await
+            .unwrap();
+        let saved_old_yaml = read_template_yaml_by_id(&home_dir, old_tpl.id).unwrap();
+
+        let new_tpl_id = Uuid::new_v4();
+        let new_yaml = "proxy-groups:\n  - name: \"NewG\"\n    type: select\n    proxies: [DIRECT]\nrules:\n  - MATCH,NewG\n";
+        let new_tpl_reg = RoutingTemplateRegistry {
+            active_template_id: Some(new_tpl_id),
+            templates: vec![RoutingTemplate {
+                id: new_tpl_id,
+                name: "New Template".into(),
+                description: String::new(),
+                kind: RoutingTemplateKind::Custom,
+                updated_at_ms: 1_700_000_000_000,
+                group_count: 1,
+                rule_provider_count: 0,
+                rule_count: 1,
+                has_sniffer: false,
+            }],
+        };
+        let mut new_tpl_yamls = HashMap::new();
+        new_tpl_yamls.insert(new_tpl_id, new_yaml.to_string());
+        let mut new_cfg = MihomoConfig::default();
+        new_cfg.active_routing_template_id = Some(new_tpl_id);
+        new_cfg.active_routing_template_name = Some("New Template".into());
+
+        // Exclusive lock prevents reading existing template YAML -> restore must abort BEFORE writing anything
+        let lock_old = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(template_file_path(&home_dir, old_tpl.id))
+            .unwrap();
+
+        let err = mgr
+            .restore_from_backup(
+                new_cfg,
+                None,
+                Some((new_tpl_reg, new_tpl_yamls)),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                SystemUpdaterProxyConfig::default(),
+                None,
+                true,
+                true,
+            )
+            .await
+            .unwrap_err();
+        drop(lock_old);
+
+        assert!(err.to_string().contains("回滚快照不完整"), "err: {err}");
+        assert!(!template_file_path(&home_dir, new_tpl_id).exists());
+        let reg_after = load_template_registry(&home_dir).unwrap();
+        assert_eq!(reg_after.active_template_id, Some(old_tpl.id));
+        assert_eq!(reg_after.templates.len(), 1);
+        assert_eq!(
+            read_template_yaml_by_id(&home_dir, old_tpl.id).as_deref(),
+            Some(saved_old_yaml.as_str())
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn backup_restore_warns_when_orphan_template_yaml_cannot_be_deleted() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-bk-tpl-orphan-warn-{}",
+            Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+        let home_dir = mihomo_home_dir(&cfg_path);
+
+        let old_yaml = "proxy-groups:\n  - name: \"OldG\"\n    type: select\n    proxies: [DIRECT]\nrules:\n  - MATCH,OldG\n";
+        let (old_tpl, _, _) = mgr
+            .save_routing_template(
+                None,
+                "Old Active".into(),
+                String::new(),
+                old_yaml.into(),
+                true,
+                true,
+            )
+            .await
+            .unwrap();
+
+        let new_tpl_id = Uuid::new_v4();
+        let new_yaml = "proxy-groups:\n  - name: \"NewG\"\n    type: select\n    proxies: [DIRECT]\nrules:\n  - MATCH,NewG\n";
+        let new_tpl_reg = RoutingTemplateRegistry {
+            active_template_id: Some(new_tpl_id),
+            templates: vec![RoutingTemplate {
+                id: new_tpl_id,
+                name: "New Template".into(),
+                description: String::new(),
+                kind: RoutingTemplateKind::Custom,
+                updated_at_ms: 1_700_000_000_000,
+                group_count: 1,
+                rule_provider_count: 0,
+                rule_count: 1,
+                has_sniffer: false,
+            }],
+        };
+        let mut new_tpl_yamls = HashMap::new();
+        new_tpl_yamls.insert(new_tpl_id, new_yaml.to_string());
+        let mut new_cfg = MihomoConfig::default();
+        new_cfg.active_routing_template_id = Some(new_tpl_id);
+        new_cfg.active_routing_template_name = Some("New Template".into());
+
+        // Share read only (no FILE_SHARE_DELETE): snapshot read succeeds, but orphan deletion fails
+        let pin_old_handle = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(template_file_path(&home_dir, old_tpl.id))
+            .unwrap();
+
+        let warnings = mgr
+            .restore_from_backup(
+                new_cfg,
+                None,
+                Some((new_tpl_reg, new_tpl_yamls)),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                SystemUpdaterProxyConfig::default(),
+                None,
+                true,
+                true,
+            )
+            .await
+            .unwrap();
+        drop(pin_old_handle);
+
+        assert!(
+            warnings.iter().any(|w| {
+                w.code == "orphan_template_cleanup_failed"
+                    && w.message.contains(&old_tpl.id.to_string())
+            }),
+            "expected orphan_template_cleanup_failed warning, got: {warnings:?}"
+        );
+        assert_eq!(mgr.list_routing_templates().1, Some(new_tpl_id));
+        assert!(template_file_path(&home_dir, new_tpl_id).is_file());
+        assert!(template_file_path(&home_dir, old_tpl.id).exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn backup_restore_and_rollback_preserve_non_uuid_yaml_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-bk-preserve-non-uuid-{}",
+            Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+        let home_dir = mihomo_home_dir(&cfg_path);
+
+        let sub_yaml = "proxies:\n  - { name: P1, type: ss, server: 1.1.1.1, port: 443, cipher: aes-128-gcm, password: p }\nproxy-groups:\n  - { name: Auto, type: select, proxies: [P1] }\nrules:\n  - MATCH,Auto\n";
+        let old_prof = mgr
+            .import_local_yaml("Old Sub".into(), sub_yaml.into(), true)
+            .await
+            .unwrap();
+        let tpl_yaml = "proxy-groups:\n  - name: \"OldG\"\n    type: select\n    proxies: [DIRECT]\nrules:\n  - MATCH,OldG\n";
+        let (old_tpl, _, _) = mgr
+            .save_routing_template(
+                None,
+                "Old Active".into(),
+                String::new(),
+                tpl_yaml.into(),
+                true,
+                true,
+            )
+            .await
+            .unwrap();
+
+        let manual_tpl_backup = templates_dir(&home_dir).join("rules-backup.yaml");
+        let manual_prof_backup = profiles_dir(&home_dir).join("sub-backup.yaml");
+        fs::write(&manual_tpl_backup, "manual-template-backup").unwrap();
+        fs::write(&manual_prof_backup, "manual-profile-backup").unwrap();
+
+        let new_prof_id = Uuid::new_v4();
+        let mut new_prof_reg = mgr.profiles.read().unwrap().clone();
+        new_prof_reg.profiles[0].id = new_prof_id;
+        new_prof_reg.active_profile_id = Some(new_prof_id);
+        let mut new_prof_yamls = HashMap::new();
+        new_prof_yamls.insert(new_prof_id, sub_yaml.to_string());
+
+        let new_tpl_id = Uuid::new_v4();
+        let new_tpl_reg = RoutingTemplateRegistry {
+            active_template_id: Some(new_tpl_id),
+            templates: vec![RoutingTemplate {
+                id: new_tpl_id,
+                name: "New Template".into(),
+                description: String::new(),
+                kind: RoutingTemplateKind::Custom,
+                updated_at_ms: 1_700_000_000_000,
+                group_count: 1,
+                rule_provider_count: 0,
+                rule_count: 1,
+                has_sniffer: false,
+            }],
+        };
+        let mut new_tpl_yamls = HashMap::new();
+        new_tpl_yamls.insert(new_tpl_id, tpl_yaml.to_string());
+
+        let mut new_cfg = MihomoConfig::default();
+        new_cfg.active_profile_id = Some(new_prof_id);
+        new_cfg.active_routing_template_id = Some(new_tpl_id);
+        new_cfg.active_routing_template_name = Some("New Template".into());
+
+        let warnings = mgr
+            .restore_from_backup(
+                new_cfg,
+                Some((new_prof_reg, new_prof_yamls)),
+                Some((new_tpl_reg, new_tpl_yamls)),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                SystemUpdaterProxyConfig::default(),
+                None,
+                true,
+                true,
+            )
+            .await
+            .unwrap();
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+
+        assert!(!profile_file_path(&home_dir, old_prof.id).exists());
+        assert!(!template_file_path(&home_dir, old_tpl.id).exists());
+        assert_eq!(
+            fs::read_to_string(&manual_prof_backup).unwrap(),
+            "manual-profile-backup"
+        );
+        assert_eq!(
+            fs::read_to_string(&manual_tpl_backup).unwrap(),
+            "manual-template-backup"
+        );
+
+        // Verify rollback cleanup also preserves non-UUID .yaml files
+        let cur_prof_reg = mgr.profiles.read().unwrap().clone();
+        let cur_tpl_reg = mgr.routing_templates.read().unwrap().clone();
+        let prof_rb = MihomoManager::rollback_profiles_state(
+            &home_dir,
+            &cur_prof_reg,
+            &HashMap::new(),
+            &[new_prof_id],
+            false,
+            None,
+            &mgr.profiles,
+            &mgr.registry_error,
+            None,
+        );
+        assert!(prof_rb.disk_errors.is_empty(), "unexpected profile rollback errors: {:?}", prof_rb.disk_errors);
+        let rb = MihomoManager::rollback_routing_templates_state(
+            &home_dir,
+            &cur_tpl_reg,
+            &HashMap::new(),
+            &[new_tpl_id],
+            false,
+            None,
+            &mgr.routing_templates,
+            &mgr.template_registry_error,
+            None,
+        );
+        assert!(rb.disk_errors.is_empty(), "unexpected rollback errors: {:?}", rb.disk_errors);
+        assert_eq!(
+            fs::read_to_string(&manual_prof_backup).unwrap(),
+            "manual-profile-backup"
+        );
+        assert_eq!(
+            fs::read_to_string(&manual_tpl_backup).unwrap(),
+            "manual-template-backup"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn backup_rollback_removes_newly_written_yaml_for_previously_missing_id() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-bk-rollback-missing-yaml-{}",
+            Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+        let home_dir = mihomo_home_dir(&cfg_path);
+
+        let sub_yaml = "proxies:\n  - { name: P1, type: ss, server: 1.1.1.1, port: 443, cipher: aes-128-gcm, password: p }\nproxy-groups:\n  - { name: Auto, type: select, proxies: [P1] }\nrules:\n  - MATCH,Auto\n";
+        let prof = mgr
+            .import_local_yaml("Existing Sub".into(), sub_yaml.into(), true)
+            .await
+            .unwrap();
+        let tpl_yaml = "proxy-groups:\n  - name: \"OldG\"\n    type: select\n    proxies: [DIRECT]\nrules:\n  - MATCH,OldG\n";
+        let (tpl, _, _) = mgr
+            .save_routing_template(
+                None,
+                "Existing Tpl".into(),
+                String::new(),
+                tpl_yaml.into(),
+                true,
+                true,
+            )
+            .await
+            .unwrap();
+
+        // Simulate missing YAML files despite registry entries still referencing tpl.id and prof.id
+        fs::remove_file(template_file_path(&home_dir, tpl.id)).unwrap();
+        fs::remove_file(profile_file_path(&home_dir, prof.id)).unwrap();
+        assert!(!template_file_path(&home_dir, tpl.id).exists());
+        assert!(!profile_file_path(&home_dir, prof.id).exists());
+
+        let new_tpl_reg = RoutingTemplateRegistry {
+            active_template_id: Some(tpl.id),
+            templates: vec![tpl.clone()],
+        };
+        let mut new_tpl_yamls = HashMap::new();
+        new_tpl_yamls.insert(tpl.id, tpl_yaml.to_string());
+        let mut new_cfg = MihomoConfig::default();
+        new_cfg.active_routing_template_id = Some(tpl.id);
+        new_cfg.active_routing_template_name = Some(tpl.name.clone());
+
+        // Force failure after template YAML write by locking routing_templates.json
+        let lock_reg = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(template_registry_path(&home_dir))
+            .unwrap();
+        let err = mgr
+            .restore_from_backup(
+                new_cfg,
+                None,
+                Some((new_tpl_reg, new_tpl_yamls)),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                SystemUpdaterProxyConfig::default(),
+                None,
+                true,
+                true,
+            )
+            .await
+            .unwrap_err();
+        drop(lock_reg);
+        assert!(
+            !err.to_string().contains("自动回滚恢复失败"),
+            "untouched locked template registry should not fail rollback: {err}"
+        );
+        assert!(mgr.template_registry_error.read().unwrap().is_none());
+        assert!(
+            !template_file_path(&home_dir, tpl.id).exists(),
+            "newly written template YAML for previously missing ID must be deleted on rollback"
+        );
+
+        // Also verify profile rollback removes a newly written YAML for a previously missing profile ID
+        write_profile_yaml(&home_dir, prof.id, sub_yaml).unwrap();
+        let existing_prof_reg = mgr.profiles.read().unwrap().clone();
+        let prof_rb = MihomoManager::rollback_profiles_state(
+            &home_dir,
+            &existing_prof_reg,
+            &HashMap::new(),
+            &[prof.id],
+            false,
+            None,
+            &mgr.profiles,
+            &mgr.registry_error,
+            None,
+        );
+        assert!(prof_rb.disk_errors.is_empty(), "unexpected rollback errors: {:?}", prof_rb.disk_errors);
+        assert!(
+            !profile_file_path(&home_dir, prof.id).exists(),
+            "newly written profile YAML for previously missing ID must be deleted on rollback"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn backup_restore_failure_preserves_corrupt_template_registry_and_existing_yaml() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-bk-corrupt-tpl-reg-rollback-{}",
+            Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let home_dir = mihomo_home_dir(&cfg_path);
+        fs::create_dir_all(templates_dir(&home_dir)).unwrap();
+
+        let recoverable_id = Uuid::new_v4();
+        let recoverable_yaml = "proxy-groups:\n  - name: \"RecoverG\"\n    type: select\n    proxies: [DIRECT]\nrules:\n  - MATCH,RecoverG\n";
+        write_template_yaml(&home_dir, recoverable_id, recoverable_yaml).unwrap();
+
+        let colliding_id = Uuid::new_v4();
+        let colliding_old_yaml = "proxy-groups:\n  - name: \"CollideOld\"\n    type: select\n    proxies: [DIRECT]\nrules:\n  - MATCH,CollideOld\n";
+        write_template_yaml(&home_dir, colliding_id, colliding_old_yaml).unwrap();
+
+        let corrupt_reg_raw = "{corrupted-json";
+        fs::write(template_registry_path(&home_dir), corrupt_reg_raw).unwrap();
+
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+        assert!(mgr.routing_templates.read().unwrap().templates.is_empty());
+        assert!(mgr.template_registry_error.read().unwrap().is_some());
+
+        let brand_new_id = Uuid::new_v4();
+        let colliding_new_yaml = "proxy-groups:\n  - name: \"CollideNew\"\n    type: select\n    proxies: [DIRECT]\nrules:\n  - MATCH,CollideNew\n";
+        let brand_new_yaml = "proxy-groups:\n  - name: \"BrandNew\"\n    type: select\n    proxies: [DIRECT]\nrules:\n  - MATCH,BrandNew\n";
+        let new_tpl_reg = RoutingTemplateRegistry {
+            active_template_id: Some(colliding_id),
+            templates: vec![
+                RoutingTemplate {
+                    id: colliding_id,
+                    name: "Colliding".into(),
+                    description: String::new(),
+                    kind: RoutingTemplateKind::Custom,
+                    updated_at_ms: 1_700_000_000_000,
+                    group_count: 1,
+                    rule_provider_count: 0,
+                    rule_count: 1,
+                    has_sniffer: false,
+                },
+                RoutingTemplate {
+                    id: brand_new_id,
+                    name: "Brand New".into(),
+                    description: String::new(),
+                    kind: RoutingTemplateKind::Custom,
+                    updated_at_ms: 1_700_000_000_000,
+                    group_count: 1,
+                    rule_provider_count: 0,
+                    rule_count: 1,
+                    has_sniffer: false,
+                },
+            ],
+        };
+        let mut new_tpl_yamls = HashMap::new();
+        new_tpl_yamls.insert(colliding_id, colliding_new_yaml.to_string());
+        new_tpl_yamls.insert(brand_new_id, brand_new_yaml.to_string());
+        let mut new_cfg = MihomoConfig::default();
+        new_cfg.active_routing_template_id = Some(colliding_id);
+        new_cfg.active_routing_template_name = Some("Colliding".into());
+
+        // Ensure mihomo config file exists and lock it so save_template_registry succeeds,
+        // then save_mihomo_config_file fails and triggers rollback
+        save_mihomo_config_file(&mgr.config_file_path, &MihomoConfig::default()).unwrap();
+        let lock_cfg = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&mgr.config_file_path)
+            .unwrap();
+        let err = mgr
+            .restore_from_backup(
+                new_cfg,
+                None,
+                Some((new_tpl_reg, new_tpl_yamls)),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                SystemUpdaterProxyConfig::default(),
+                None,
+                true,
+                true,
+            )
+            .await
+            .unwrap_err();
+        drop(lock_cfg);
+        assert!(
+            !err.to_string().contains("自动回滚恢复失败"),
+            "clean rollback should preserve primary save error without rollback failure banner: {err}"
+        );
+
+        assert_eq!(
+            fs::read_to_string(template_file_path(&home_dir, recoverable_id)).unwrap(),
+            recoverable_yaml,
+            "unrelated recoverable template YAML must survive failed restore when registry was corrupt"
+        );
+        assert_eq!(
+            fs::read_to_string(template_file_path(&home_dir, colliding_id)).unwrap(),
+            colliding_old_yaml,
+            "pre-existing colliding template YAML must be restored to original content"
+        );
+        assert!(
+            !template_file_path(&home_dir, brand_new_id).exists(),
+            "newly written template YAML must be deleted on rollback"
+        );
+        assert_eq!(
+            fs::read_to_string(template_registry_path(&home_dir)).unwrap(),
+            corrupt_reg_raw,
+            "corrupt template registry bytes must be preserved on rollback"
+        );
+        assert!(mgr.template_registry_error.read().unwrap().is_some());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn backup_restore_profile_rollback_failure_reports_error_and_flags_active_profile() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-bk-prof-rollback-fail-{}",
+            Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+        let home_dir = mihomo_home_dir(&cfg_path);
+
+        let old_sub_yaml = "proxies:\n  - { name: P1, type: ss, server: 1.1.1.1, port: 443, cipher: aes-128-gcm, password: p }\nproxy-groups:\n  - { name: OldAuto, type: select, proxies: [P1] }\nrules:\n  - MATCH,OldAuto\n";
+        let old_prof = mgr
+            .import_local_yaml("Old Active".into(), old_sub_yaml.into(), true)
+            .await
+            .unwrap();
+
+        let new_prof_id = Uuid::new_v4();
+        let mut new_prof_reg = mgr.profiles.read().unwrap().clone();
+        new_prof_reg.profiles[0].id = new_prof_id;
+        new_prof_reg.active_profile_id = Some(new_prof_id);
+        let mut new_prof_yamls = HashMap::new();
+        new_prof_yamls.insert(new_prof_id, old_sub_yaml.to_string());
+        let mut new_cfg = MihomoConfig::default();
+        new_cfg.active_profile_id = Some(new_prof_id);
+
+        // Lock profiles.json so pre-flight raw read succeeds while save_registry fails before replacing the file;
+        // rollback must NOT try to replace the untouched locked registry or set registry_error
+        let old_prof_reg_raw = fs::read(registry_path(&home_dir)).unwrap();
+        let lock_reg = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(registry_path(&home_dir))
+            .unwrap();
+        let err = mgr
+            .restore_from_backup(
+                new_cfg,
+                Some((new_prof_reg, new_prof_yamls)),
+                None,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                SystemUpdaterProxyConfig::default(),
+                None,
+                true,
+                true,
+            )
+            .await
+            .unwrap_err();
+        drop(lock_reg);
+
+        let msg = err.to_string();
+        assert!(
+            !msg.contains("自动回滚恢复失败"),
+            "untouched locked profiles registry should not trigger rollback failure banner: {msg}"
+        );
+        assert!(mgr.registry_error.read().unwrap().is_none());
+        assert!(!profile_file_path(&home_dir, new_prof_id).exists());
+        assert_eq!(mgr.list_profiles().1, Some(old_prof.id));
+        assert_eq!(
+            load_or_migrate_registry(&home_dir, None, false)
+                .unwrap()
+                .active_profile_id,
+            Some(old_prof.id)
+        );
+        assert!(read_profile_yaml_by_id(&home_dir, old_prof.id)
+            .as_deref()
+            .is_some_and(|y| y.contains("OldAuto")));
+
+        // Verify rollback_profiles_state reports disk error and sets registry_error when restoring an
+        // already-replaced profiles.json fails
+        let lock_reg_rb = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(registry_path(&home_dir))
+            .unwrap();
+        let existing_reg_for_rb = mgr.profiles.read().unwrap().clone();
+        let reg_report = MihomoManager::rollback_profiles_state(
+            &home_dir,
+            &existing_reg_for_rb,
+            &HashMap::new(),
+            &[],
+            true,
+            Some(&old_prof_reg_raw),
+            &mgr.profiles,
+            &mgr.registry_error,
+            None,
+        );
+        drop(lock_reg_rb);
+        assert!(reg_report.profile_persistence_failed);
+        assert!(reg_report
+            .disk_errors
+            .iter()
+            .any(|e| e.contains("恢复订阅索引")));
+        assert!(mgr
+            .registry_error
+            .read()
+            .unwrap()
+            .as_deref()
+            .is_some_and(|m| m.contains("订阅回滚写入失败")));
+        let combined = mgr.report_backup_rollback_failure(
+            "写入订阅配置",
+            anyhow!("primary"),
+            reg_report.disk_errors,
+        );
+        assert!(combined.to_string().contains("自动回滚恢复失败"));
+        assert!(mgr
+            .last_error
+            .read()
+            .unwrap()
+            .as_deref()
+            .is_some_and(|m| m.contains("自动回滚恢复失败")));
+
+        // Verify rollback_profiles_state flags active_profile_yaml_restore_failed when active profile YAML is locked
+        let lock_prof = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(profile_file_path(&home_dir, old_prof.id))
+            .unwrap();
+        let existing_reg = mgr.profiles.read().unwrap().clone();
+        let mut existing_yamls = HashMap::new();
+        existing_yamls.insert(old_prof.id, Some(old_sub_yaml.to_string()));
+        let report = MihomoManager::rollback_profiles_state(
+            &home_dir,
+            &existing_reg,
+            &existing_yamls,
+            &[old_prof.id],
+            false,
+            None,
+            &mgr.profiles,
+            &mgr.registry_error,
+            None,
+        );
+        drop(lock_prof);
+        assert!(report.profile_persistence_failed);
+        assert!(report.active_profile_yaml_restore_failed);
+        assert!(report
+            .disk_errors
+            .iter()
+            .any(|e| e.contains("恢复订阅文件")));
 
         let _ = fs::remove_dir_all(&dir);
     }

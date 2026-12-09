@@ -1848,6 +1848,12 @@ impl AntlaneEngine {
             block_ipv6,
         ) = {
             let cfg = self.state.config.read().unwrap();
+            if !caller_elevated {
+                if let Some(reason) = proxy_referenced_by_privileged_policy(&cfg, proxy_id, "删除")
+                {
+                    return Err(anyhow!(reason));
+                }
+            }
             if let Some(rule) = cfg.rules.iter().find(|r| {
                 r.mihomo_target.as_deref() == Some(target_name.as_str())
                     || matches!(r.action, RuleAction::Proxy { proxy_id: pid } if pid == proxy_id)
@@ -1877,12 +1883,6 @@ impl AntlaneEngine {
                 return Err(anyhow!(
                     "无法删除该代理：「系统应用更新通道」正在引用它，请先在「设置」中更改出站目标"
                 ));
-            }
-            if !caller_elevated {
-                if let Some(reason) = proxy_referenced_by_privileged_policy(&cfg, proxy_id, "删除")
-                {
-                    return Err(anyhow!(reason));
-                }
             }
             let prev = cfg.proxies.clone();
             let mut next = prev.clone();
@@ -2413,10 +2413,21 @@ impl AntlaneEngine {
         name: String,
         yaml_content: String,
     ) -> Result<MihomoProfile> {
+        self.import_mihomo_local_yaml_for_caller(name, yaml_content, true)
+            .await
+    }
+
+    pub async fn import_mihomo_local_yaml_for_caller(
+        &self,
+        name: String,
+        yaml_content: String,
+        caller_elevated: bool,
+    ) -> Result<MihomoProfile> {
+        let _rule_guard = self.rule_mutation_lock.lock().await;
         let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
         let res = self
             .mihomo
-            .import_local_yaml(name, yaml_content, block_ipv6)
+            .import_local_yaml_for_caller(name, yaml_content, block_ipv6, caller_elevated)
             .await;
         self.sync_mihomo_runtime_to_state().await;
         res
@@ -2486,6 +2497,29 @@ impl AntlaneEngine {
         use_proxy_for_update: bool,
         activate: bool,
     ) -> Result<MihomoProfile> {
+        self.add_remote_mihomo_profile_for_caller(
+            name,
+            url,
+            user_agent,
+            update_interval_minutes,
+            use_proxy_for_update,
+            activate,
+            true,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn add_remote_mihomo_profile_for_caller(
+        &self,
+        name: Option<String>,
+        url: String,
+        user_agent: Option<String>,
+        update_interval_minutes: u32,
+        use_proxy_for_update: bool,
+        activate: bool,
+        caller_elevated: bool,
+    ) -> Result<MihomoProfile> {
         let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
         let fallback_proxy = if use_proxy_for_update {
             self.resolve_subscription_proxy_url()
@@ -2494,7 +2528,7 @@ impl AntlaneEngine {
         };
         let res = self
             .mihomo
-            .add_remote_profile(
+            .add_remote_profile_for_caller(
                 name,
                 url,
                 user_agent,
@@ -2503,6 +2537,7 @@ impl AntlaneEngine {
                 activate,
                 fallback_proxy,
                 block_ipv6,
+                caller_elevated,
             )
             .await;
         self.sync_mihomo_runtime_to_state().await;
@@ -2518,39 +2553,96 @@ impl AntlaneEngine {
         update_interval_minutes: u32,
         use_proxy_for_update: bool,
     ) -> Result<()> {
+        self.update_mihomo_profile_meta_for_caller(
+            id,
+            name,
+            url,
+            user_agent,
+            update_interval_minutes,
+            use_proxy_for_update,
+            true,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_mihomo_profile_meta_for_caller(
+        &self,
+        id: Uuid,
+        name: String,
+        url: Option<String>,
+        user_agent: Option<String>,
+        update_interval_minutes: u32,
+        use_proxy_for_update: bool,
+        caller_elevated: bool,
+    ) -> Result<()> {
+        let _rule_guard = self.rule_mutation_lock.lock().await;
         self.mihomo
-            .update_profile_meta(
+            .update_profile_meta_for_caller(
                 id,
                 name,
                 url,
                 user_agent,
                 update_interval_minutes,
                 use_proxy_for_update,
+                caller_elevated,
             )
             .await
     }
 
     pub async fn refresh_mihomo_profile(&self, id: Uuid) -> Result<MihomoProfile> {
+        self.refresh_mihomo_profile_for_caller(id, true).await
+    }
+
+    pub async fn refresh_mihomo_profile_for_caller(
+        &self,
+        id: Uuid,
+        caller_elevated: bool,
+    ) -> Result<MihomoProfile> {
         let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
         let fallback_proxy = self.resolve_subscription_proxy_url();
         let res = self
             .mihomo
-            .refresh_remote_profile(id, fallback_proxy, block_ipv6)
+            .refresh_remote_profile_for_caller(id, fallback_proxy, block_ipv6, caller_elevated)
             .await;
         self.sync_mihomo_runtime_to_state().await;
         res
     }
 
     pub async fn activate_mihomo_profile(&self, id: Uuid) -> Result<()> {
+        self.activate_mihomo_profile_for_caller(id, true).await
+    }
+
+    pub async fn activate_mihomo_profile_for_caller(
+        &self,
+        id: Uuid,
+        caller_elevated: bool,
+    ) -> Result<()> {
+        let _rule_guard = self.rule_mutation_lock.lock().await;
         let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
-        let res = self.mihomo.activate_profile(id, block_ipv6).await;
+        let res = self
+            .mihomo
+            .activate_profile_for_caller(id, block_ipv6, caller_elevated)
+            .await;
         self.sync_mihomo_runtime_to_state().await;
         res
     }
 
     pub async fn delete_mihomo_profile(&self, id: Uuid) -> Result<()> {
+        self.delete_mihomo_profile_for_caller(id, true).await
+    }
+
+    pub async fn delete_mihomo_profile_for_caller(
+        &self,
+        id: Uuid,
+        caller_elevated: bool,
+    ) -> Result<()> {
+        let _rule_guard = self.rule_mutation_lock.lock().await;
         let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
-        let res = self.mihomo.delete_profile(id, block_ipv6).await;
+        let res = self
+            .mihomo
+            .delete_profile_for_caller(id, block_ipv6, caller_elevated)
+            .await;
         self.sync_mihomo_runtime_to_state().await;
         res
     }
@@ -2803,10 +2895,28 @@ impl AntlaneEngine {
         links_text: String,
         activate: bool,
     ) -> Result<MihomoProfile> {
+        self.import_mihomo_share_links_for_caller(name, links_text, activate, true)
+            .await
+    }
+
+    pub async fn import_mihomo_share_links_for_caller(
+        &self,
+        name: String,
+        links_text: String,
+        activate: bool,
+        caller_elevated: bool,
+    ) -> Result<MihomoProfile> {
+        let _rule_guard = self.rule_mutation_lock.lock().await;
         let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
         let res = self
             .mihomo
-            .import_share_links(name, links_text, activate, block_ipv6)
+            .import_share_links_for_caller(
+                name,
+                links_text,
+                activate,
+                block_ipv6,
+                caller_elevated,
+            )
             .await;
         self.sync_mihomo_runtime_to_state().await;
         res
@@ -2844,13 +2954,14 @@ impl AntlaneEngine {
     ) -> Result<String> {
         ensure_backup_export_authorized(encrypted, caller_elevated)?;
         let app_config = self.state.config.read().unwrap().clone();
-        let (mihomo_cfg, profiles_snapshot) =
+        let (mihomo_cfg, profiles_snapshot, templates_snapshot) =
             self.mihomo.export_backup_snapshot(encrypted).await?;
         tokio::task::spawn_blocking(move || {
             crate::backup::build_backup_json(
                 &app_config,
                 &mihomo_cfg,
                 profiles_snapshot,
+                templates_snapshot,
                 ui_prefs,
                 encrypted,
                 passphrase.as_deref(),
@@ -3000,12 +3111,16 @@ impl AntlaneEngine {
         let profiles_arg = prepared
             .profiles
             .map(crate::backup::into_registry_and_yamls);
+        let templates_arg = prepared
+            .routing_templates
+            .map(crate::backup::into_template_registry_and_yamls);
 
-        if let Err(e) = self
+        let mihomo_restore_warnings = match self
             .mihomo
             .restore_from_backup(
                 prepared.mihomo_config,
                 profiles_arg,
+                templates_arg,
                 prepared.app_config.proxies.clone(),
                 new_bindings,
                 new_ks_rules,
@@ -3016,24 +3131,27 @@ impl AntlaneEngine {
             )
             .await
         {
-            if had_config_error {
-                if let Some(raw) = prev_config_raw {
-                    let tmp = self
-                        .config_path
-                        .with_extension(format!("rollback.{}.tmp", std::process::id()));
-                    if std::fs::write(&tmp, &raw).is_ok() {
-                        if std::fs::rename(&tmp, &self.config_path).is_err() {
-                            let _ = std::fs::remove_file(&tmp);
-                        } else {
-                            harden_program_data_path(&self.config_path);
+            Ok(w) => w,
+            Err(e) => {
+                if had_config_error {
+                    if let Some(raw) = prev_config_raw {
+                        let tmp = self
+                            .config_path
+                            .with_extension(format!("rollback.{}.tmp", std::process::id()));
+                        if std::fs::write(&tmp, &raw).is_ok() {
+                            if std::fs::rename(&tmp, &self.config_path).is_err() {
+                                let _ = std::fs::remove_file(&tmp);
+                            } else {
+                                harden_program_data_path(&self.config_path);
+                            }
                         }
                     }
+                } else {
+                    let _ = save_config(&self.config_path, &prev_app_config);
                 }
-            } else {
-                let _ = save_config(&self.config_path, &prev_app_config);
+                return Err(e);
             }
-            return Err(e);
-        }
+        };
 
         // Publish restored mihomo runtime snapshot (including strict direct-block status) BEFORE WFP sync
         apply_mihomo_runtime_snapshot_to_state(
@@ -3052,6 +3170,7 @@ impl AntlaneEngine {
         let custom_proxies_imported = prepared.app_config.proxies.len();
         let custom_rules_imported = prepared.preview.custom_rules_count;
         let mut warnings = prepared.preview.warnings;
+        warnings.extend(mihomo_restore_warnings);
 
         let wfp_warnings = apply_backup_app_config_in_wfp_critical_section(
             &self.wfp,
@@ -3253,9 +3372,13 @@ fn proxy_referenced_by_privileged_policy(
                 .is_some_and(|t| t.eq_ignore_ascii_case(&target_name))
             || matches!(r.action, RuleAction::Proxy { proxy_id: pid } if pid == proxy_id)
     }) {
+        warn!(
+            "Standard user attempted to {} proxy {} referenced by admin app rule '{}' (rule_id={})",
+            action_verb, proxy_id, rule.name, rule.id
+        );
         return Some(format!(
-            "该独立代理正被应用规则「{}」引用，非管理员模式禁止{}，请以管理员身份重启 Antlane 后{}",
-            rule.name, action_verb, action_verb
+            "该独立代理正被管理员应用规则引用，非管理员模式禁止{}，请以管理员身份重启 Antlane 后{}",
+            action_verb, action_verb
         ));
     }
     if collect_privileged_proxy_ids(cfg).contains(&proxy_id) {
@@ -6922,6 +7045,145 @@ rules:
         assert_eq!(user_status.total_connections, 3);
         assert_eq!(user_status.total_proxied, 2);
         assert_eq!(user_status.total_blocked, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn standard_user_proxy_rejection_does_not_leak_app_rule_name() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-proxy-rule-redaction-{}",
+            Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+
+        let proxy_id = Uuid::new_v4();
+        let proxy = ProxyServerConfig {
+            id: proxy_id,
+            name: "Bound Proxy".into(),
+            protocol: ProxyProtocol::Socks5,
+            host: "198.51.100.30".into(),
+            port: 1080,
+            username: None,
+            password: None,
+            udp_enabled: true,
+            probe_target: None,
+            tls: false,
+            tls_server_name: None,
+        };
+        let mut cfg = AppConfig::default();
+        cfg.proxies.push(proxy.clone());
+        cfg.rules.push(AppRule {
+            id: Uuid::new_v4(),
+            name: "SecretCorpAppRule".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "secret-corp.exe".into(),
+            include_children: true,
+            kill_switch: false,
+            action: RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+            mihomo_target: Some(custom_proxy_mihomo_name(proxy_id)),
+        });
+        save_config(&cfg_path, &cfg).unwrap();
+
+        let process_tree = Arc::new(ProcessTreeTracker::new());
+        let events = Arc::new(RingEventSink::new(10));
+        let mihomo_pid = Arc::new(AtomicU32::new(0));
+        let mihomo = MihomoManager::new(&cfg_path, Arc::clone(&mihomo_pid));
+        let (policy_tx, _) = tokio::sync::watch::channel(0u64);
+        let state = Arc::new(SharedInterceptorState {
+            config: RwLock::new(cfg),
+            health: RwLock::new(HashMap::new()),
+            process_tree,
+            service_resolver: Arc::new(ServicePidResolver::new()),
+            nat_table: Arc::new(NatTable::new()),
+            socket_pids: dashmap::DashMap::new(),
+            tcp_bypass: dashmap::DashMap::new(),
+            udp_policies: dashmap::DashMap::new(),
+            udp_relays: dashmap::DashMap::new(),
+            policy_tx,
+            counters: InterceptorCounters::default(),
+            event_sink: events.clone(),
+            next_event_id: AtomicU64::new(0),
+            next_flow_id: AtomicU64::new(0),
+            self_pid: std::process::id(),
+            mihomo_pid,
+            mihomo_proxy: RwLock::new(None),
+            mihomo_target_ports: RwLock::new(HashMap::new()),
+            mihomo_ks_rules_port: RwLock::new(None),
+            mihomo_ks_target_ports: RwLock::new(HashMap::new()),
+            mihomo_direct_blocked_rules: RwLock::new(HashMap::new()),
+            mihomo_ks_strict_epoch: AtomicU64::new(0),
+            mihomo_system_updater_port: RwLock::new(None),
+            mihomo_system_updater_route: RwLock::new(None),
+            ipv6_log_last: dashmap::DashMap::new(),
+            dns_state: RwLock::new(RuntimeDnsState::default()),
+            dns_inflight: dashmap::DashMap::new(),
+            next_dns_tx_id: AtomicU16::new(1),
+            dns_log_last: dashmap::DashMap::new(),
+            dns_forward_tx: RwLock::new(None),
+            traffic_stats: TrafficStatsCollector::new_in_memory(),
+        });
+        let engine = AntlaneEngine {
+            config_path: cfg_path,
+            traffic_stats: Arc::clone(&state.traffic_stats),
+            state,
+            mihomo,
+            events,
+            windivert_loaded: AtomicBool::new(false),
+            windivert_error: RwLock::new(None),
+            config_error: RwLock::new(None),
+            interceptor: AsyncMutex::new(None),
+            wfp: AsyncMutex::new(None),
+            wfp_active: Arc::new(AtomicBool::new(false)),
+            persistent_rules: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            wfp_error: RwLock::new(None),
+            wfp_filters: RwLock::new(Vec::new()),
+            github_bridges: AsyncMutex::new(HashMap::new()),
+            mixed_events: Arc::new(RingEventSink::new(1000)),
+            next_mixed_event_id: AtomicU64::new(0),
+            seen_mixed_event_ids: Mutex::new(HashSet::new()),
+            rule_mutation_lock: AsyncMutex::new(()),
+            started_at_ms: 0,
+            bg_tasks: Mutex::new(Vec::new()),
+        };
+
+        let mut modified_proxy = proxy.clone();
+        modified_proxy.port = 2080;
+        let save_err = engine
+            .save_proxy_with_tls_policy_for_caller(modified_proxy, true, false)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !save_err.contains("SecretCorpAppRule"),
+            "save rejection leaked rule name: {save_err}"
+        );
+        assert!(save_err.contains("管理员应用规则"));
+
+        let del_user_err = engine
+            .delete_proxy_for_caller(proxy_id, false)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !del_user_err.contains("SecretCorpAppRule"),
+            "delete rejection leaked rule name: {del_user_err}"
+        );
+        assert!(del_user_err.contains("管理员应用规则"));
+
+        let del_admin_err = engine
+            .delete_proxy_for_caller(proxy_id, true)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            del_admin_err.contains("SecretCorpAppRule"),
+            "admin delete rejection should retain rule name: {del_admin_err}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

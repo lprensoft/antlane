@@ -631,8 +631,15 @@ export function SettingsPage({
       );
       mihomoPortDirtyRef.current = false;
       const uiPrefWarn = await onBackupRestored(result);
-      const wfpAlert = result.warnings.find((w) => w.code === "wfp_sync_failed");
-      const restoreAlerts = [wfpAlert?.message, uiPrefWarn].filter(
+      const postRestoreAlertCodes = new Set([
+        "wfp_sync_failed",
+        "orphan_profile_cleanup_failed",
+        "orphan_template_cleanup_failed",
+      ]);
+      const postRestoreAlerts = result.warnings
+        .filter((w) => postRestoreAlertCodes.has(w.code))
+        .map((w) => w.message);
+      const restoreAlerts = [...postRestoreAlerts, uiPrefWarn].filter(
         (msg): msg is string => Boolean(msg),
       );
       if (restoreAlerts.length > 0) {

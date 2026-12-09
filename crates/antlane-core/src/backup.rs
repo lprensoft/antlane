@@ -6,16 +6,22 @@ use crate::mihomo::{
     extract_custom_rule_target, is_loopback_host_str, is_valid_rule_target_input,
     validate_custom_rules, validate_dns_config,
 };
+use crate::mihomo_profiles::{
+    now_unix_ms, sanitize_home_page_url, sanitize_profile_name, validate_http_url,
+    validate_user_agent, MihomoProfileRegistry, MAX_PROFILES, MAX_SUBSCRIPTION_YAML_BYTES,
+};
+use crate::mihomo_templates::{
+    extract_and_validate_routing_template_yaml, find_builtin_template, is_builtin_template_id,
+    sanitize_template_description, sanitize_template_name, RoutingTemplateRegistry,
+    MAX_ROUTING_TEMPLATES,
+};
 use antlane_common::{
     custom_proxy_mihomo_name, parse_custom_proxy_mihomo_name, AppConfig, AppRule,
     BackupEnvelopeInfo, BackupPreview, BackupUiPrefs, BackupWarning, DnsEnhancedMode,
     DnsProxyScope, MihomoConfig, MihomoLogLevel, MihomoMode, MihomoProfile, MixedDefaultPolicy,
-    ProfileSourceType, ProxyServerConfig, RuleAction, SystemUpdaterProxyConfig,
-    BUILTIN_MIHOMO_PROXY_ID, CUSTOM_PROXY_MIHOMO_PREFIX, SYSTEM_UPDATER_LISTENER_NAME,
-};
-use crate::mihomo_profiles::{
-    now_unix_ms, sanitize_home_page_url, sanitize_profile_name, validate_http_url,
-    validate_user_agent, MihomoProfileRegistry, MAX_PROFILES, MAX_SUBSCRIPTION_YAML_BYTES,
+    ProfileSourceType, ProxyServerConfig, RoutingTemplate, RoutingTemplateKind, RuleAction,
+    SystemUpdaterProxyConfig, BUILTIN_MIHOMO_PROXY_ID, CUSTOM_PROXY_MIHOMO_PREFIX,
+    SYSTEM_UPDATER_LISTENER_NAME,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
@@ -101,12 +107,24 @@ pub struct BackupProfilesPayload {
     pub yaml_files: HashMap<Uuid, String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct BackupRoutingTemplatesPayload {
+    #[serde(default)]
+    pub active_template_id: Option<Uuid>,
+    #[serde(default)]
+    pub items: Vec<RoutingTemplate>,
+    #[serde(default)]
+    pub yaml_files: HashMap<Uuid, String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct BackupPayload {
     app_config: AppConfig,
     mihomo_config: MihomoConfig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     profiles: Option<BackupProfilesPayload>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    routing_templates: Option<BackupRoutingTemplatesPayload>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ui_prefs: Option<BackupUiPrefs>,
 }
@@ -117,6 +135,7 @@ pub struct PreparedBackupImport {
     pub app_config: AppConfig,
     pub mihomo_config: MihomoConfig,
     pub profiles: Option<BackupProfilesPayload>,
+    pub routing_templates: Option<BackupRoutingTemplatesPayload>,
     pub ui_prefs: Option<BackupUiPrefs>,
 }
 
@@ -418,6 +437,7 @@ pub fn build_backup_json(
     app_config: &AppConfig,
     mihomo_config: &MihomoConfig,
     profiles_snapshot: Option<(MihomoProfileRegistry, HashMap<Uuid, String>)>,
+    routing_templates_snapshot: Option<(RoutingTemplateRegistry, HashMap<Uuid, String>)>,
     ui_prefs: Option<BackupUiPrefs>,
     encrypted: bool,
     passphrase: Option<&str>,
@@ -463,6 +483,47 @@ pub fn build_backup_json(
         None
     };
 
+    let clean_routing_templates = if encrypted {
+        match routing_templates_snapshot {
+            Some((tpl_reg, mut yaml_files)) => {
+                let mut items = Vec::with_capacity(tpl_reg.templates.len());
+                for mut tpl in tpl_reg.templates {
+                    if is_builtin_template_id(tpl.id) {
+                        continue;
+                    }
+                    if !yaml_files.contains_key(&tpl.id) {
+                        bail!(
+                            "规则模板「{}」（{}）缺少对应的 YAML 文件，已中止完整备份导出以防数据丢失",
+                            tpl.name,
+                            tpl.id
+                        );
+                    }
+                    tpl.kind = RoutingTemplateKind::Custom;
+                    items.push(tpl);
+                }
+                let valid_ids: HashSet<Uuid> = items.iter().map(|t| t.id).collect();
+                yaml_files.retain(|id, _| valid_ids.contains(id));
+                let active_template_id = tpl_reg
+                    .active_template_id
+                    .filter(|id| is_builtin_template_id(*id) || valid_ids.contains(id));
+                clean_mihomo.active_routing_template_id = active_template_id;
+                clean_mihomo.active_routing_template_name = active_template_id.and_then(|tid| {
+                    find_builtin_template(tid)
+                        .map(|(t, _)| t.name)
+                        .or_else(|| items.iter().find(|t| t.id == tid).map(|t| t.name.clone()))
+                });
+                Some(BackupRoutingTemplatesPayload {
+                    active_template_id,
+                    items,
+                    yaml_files,
+                })
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
+
     // Strip any accidental DPAPI prefix or UI mask from exported payload.
     for proxy in &mut clean_app.proxies {
         if let Some(p) = proxy.password.as_deref() {
@@ -476,6 +537,7 @@ pub fn build_backup_json(
         app_config: clean_app,
         mihomo_config: clean_mihomo,
         profiles: clean_profiles,
+        routing_templates: clean_routing_templates,
         ui_prefs,
     };
 
@@ -734,7 +796,13 @@ fn scan_unknown_fields(payload: &Value) -> Vec<String> {
     collect_unknown_object_keys(
         payload,
         "",
-        &["app_config", "mihomo_config", "profiles", "ui_prefs"],
+        &[
+            "app_config",
+            "mihomo_config",
+            "profiles",
+            "routing_templates",
+            "ui_prefs",
+        ],
         &mut out,
     );
 
@@ -886,6 +954,37 @@ fn scan_unknown_fields(payload: &Value) -> Vec<String> {
         }
     }
 
+    if let Some(tpls) = payload.get("routing_templates") {
+        if !tpls.is_null() {
+            collect_unknown_object_keys(
+                tpls,
+                "routing_templates",
+                &["active_template_id", "items", "yaml_files"],
+                &mut out,
+            );
+            if let Some(items) = tpls.get("items").and_then(Value::as_array) {
+                for (idx, item) in items.iter().enumerate() {
+                    collect_unknown_object_keys(
+                        item,
+                        &format!("routing_templates.items[{idx}]"),
+                        &[
+                            "id",
+                            "name",
+                            "description",
+                            "kind",
+                            "updated_at_ms",
+                            "group_count",
+                            "rule_provider_count",
+                            "rule_count",
+                            "has_sniffer",
+                        ],
+                        &mut out,
+                    );
+                }
+            }
+        }
+    }
+
     if let Some(ui_prefs) = payload.get("ui_prefs") {
         if !ui_prefs.is_null() {
             collect_unknown_object_keys(
@@ -928,6 +1027,16 @@ struct TolerantAppConfigShell {
 struct TolerantProfilesShell {
     #[serde(default)]
     active_profile_id: Option<Uuid>,
+    #[serde(default)]
+    items: Vec<Value>,
+    #[serde(default)]
+    yaml_files: HashMap<String, String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TolerantRoutingTemplatesShell {
+    #[serde(default)]
+    active_template_id: Option<Uuid>,
     #[serde(default)]
     items: Vec<Value>,
     #[serde(default)]
@@ -1047,6 +1156,43 @@ fn parse_tolerant_profiles(
     }
     Ok(BackupProfilesPayload {
         active_profile_id: shell.active_profile_id,
+        items,
+        yaml_files,
+    })
+}
+
+fn parse_tolerant_routing_templates(
+    raw: Value,
+    skipped_items: &mut Vec<String>,
+) -> Result<BackupRoutingTemplatesPayload> {
+    let shell: TolerantRoutingTemplatesShell =
+        serde_json::from_value(raw).context("解析 routing_templates 数据失败")?;
+    if shell.items.len() > MAX_ROUTING_TEMPLATES {
+        bail!("自定义规则模板数量超过上限（{}）", MAX_ROUTING_TEMPLATES);
+    }
+    let mut items = Vec::with_capacity(shell.items.len());
+    for (idx, item) in shell.items.into_iter().enumerate() {
+        let label = item_label(&item, &format!("template#{idx}"));
+        match serde_json::from_value::<RoutingTemplate>(item) {
+            Ok(t) => items.push(t),
+            Err(e) => {
+                skipped_items.push(format!("规则模板「{label}」({e})"));
+            }
+        }
+    }
+    let mut yaml_files = HashMap::with_capacity(shell.yaml_files.len());
+    for (raw_key, yaml_val) in shell.yaml_files {
+        match Uuid::parse_str(raw_key.trim()) {
+            Ok(id) => {
+                yaml_files.insert(id, yaml_val);
+            }
+            Err(_) => {
+                skipped_items.push(format!("规则模板 YAML 键值「{raw_key}」(非有效 UUID)"));
+            }
+        }
+    }
+    Ok(BackupRoutingTemplatesPayload {
+        active_template_id: shell.active_template_id,
         items,
         yaml_files,
     })
@@ -1206,6 +1352,9 @@ pub fn prepare_backup_import(
         .remove("mihomo_config")
         .ok_or_else(|| anyhow!("备份缺少 mihomo_config"))?;
     let profiles_raw = payload_obj.remove("profiles").filter(|v| !v.is_null());
+    let routing_templates_raw = payload_obj
+        .remove("routing_templates")
+        .filter(|v| !v.is_null());
     let ui_prefs_raw = payload_obj.remove("ui_prefs");
 
     let custom_binary_present = mihomo_raw
@@ -1227,6 +1376,10 @@ pub fn prepare_backup_import(
 
     let mut profiles = match profiles_raw {
         Some(raw) => Some(parse_tolerant_profiles(raw, &mut skipped_items)?),
+        None => None,
+    };
+    let mut routing_templates = match routing_templates_raw {
+        Some(raw) => Some(parse_tolerant_routing_templates(raw, &mut skipped_items)?),
         None => None,
     };
     let ui_prefs = parse_tolerant_ui_prefs(ui_prefs_raw, &mut warnings);
@@ -1544,6 +1697,63 @@ pub fn prepare_backup_import(
         0
     };
 
+    // 6. Validate imported custom routing templates + YAML payloads (if included).
+    if let Some(ref mut tpl_payload) = routing_templates {
+        let mut seen_tpl_ids = HashSet::new();
+        for tpl in &mut tpl_payload.items {
+            if is_builtin_template_id(tpl.id) {
+                bail!("备份中自定义规则模板使用了系统内置模板 ID：{}", tpl.id);
+            }
+            if !seen_tpl_ids.insert(tpl.id) {
+                bail!("备份包含重复的规则模板 ID：{}", tpl.id);
+            }
+            tpl.name = sanitize_template_name(&tpl.name)?;
+            tpl.description = sanitize_template_description(&tpl.description)?;
+            tpl.kind = RoutingTemplateKind::Custom;
+        }
+
+        tpl_payload
+            .yaml_files
+            .retain(|id, _| seen_tpl_ids.contains(id));
+
+        for tpl in &mut tpl_payload.items {
+            let Some(raw_yaml) = tpl_payload.yaml_files.get(&tpl.id) else {
+                bail!("规则模板「{}」缺少对应的 YAML 配置内容", tpl.name);
+            };
+            let extracted = extract_and_validate_routing_template_yaml(raw_yaml)
+                .with_context(|| format!("规则模板「{}」YAML 校验失败", tpl.name))?;
+            tpl.group_count = extracted.stats.group_count;
+            tpl.rule_provider_count = extracted.stats.rule_provider_count;
+            tpl.rule_count = extracted.stats.rule_count;
+            tpl.has_sniffer = extracted.stats.has_sniffer;
+            tpl_payload.yaml_files.insert(tpl.id, extracted.yaml_content);
+        }
+
+        let requested_active = tpl_payload
+            .active_template_id
+            .or(mihomo_config.active_routing_template_id);
+        let (reconciled_id, reconciled_name) = match requested_active {
+            Some(tid) => {
+                if let Some((builtin, _)) = find_builtin_template(tid) {
+                    (Some(tid), Some(builtin.name))
+                } else if let Some(custom) = tpl_payload.items.iter().find(|t| t.id == tid) {
+                    (Some(tid), Some(custom.name.clone()))
+                } else {
+                    warnings.push(BackupWarning {
+                        code: "active_routing_template_cleared".to_string(),
+                        message: "原激活规则模板不在可导入列表中，已重置为使用订阅自带分流规则。"
+                            .to_string(),
+                    });
+                    (None, None)
+                }
+            }
+            None => (None, None),
+        };
+        tpl_payload.active_template_id = reconciled_id;
+        mihomo_config.active_routing_template_id = reconciled_id;
+        mihomo_config.active_routing_template_name = reconciled_name;
+    }
+
     if !unknown_fields.is_empty() {
         warnings.push(BackupWarning {
             code: "unknown_fields".to_string(),
@@ -1604,6 +1814,7 @@ pub fn prepare_backup_import(
         app_config,
         mihomo_config,
         profiles,
+        routing_templates,
         ui_prefs,
     })
 }
@@ -1622,7 +1833,7 @@ pub fn write_pre_import_rollback_snapshot(
     fs::create_dir_all(&backups_dir)?;
     harden_program_data_dir(&backups_dir);
 
-    let json = build_backup_json(app_config, mihomo_config, None, None, false, None)?;
+    let json = build_backup_json(app_config, mihomo_config, None, None, None, false, None)?;
     let ts = now_unix_ms();
     let mut target = backups_dir.join(format!("pre-import-{ts}.json"));
     if target.exists() {
@@ -1682,6 +1893,19 @@ pub fn into_registry_and_yamls(
         MihomoProfileRegistry {
             active_profile_id: payload.active_profile_id,
             profiles: payload.items,
+        },
+        payload.yaml_files,
+    )
+}
+
+/// Converts a `BackupRoutingTemplatesPayload` back into core registry + yaml map for `MihomoManager`.
+pub fn into_template_registry_and_yamls(
+    payload: BackupRoutingTemplatesPayload,
+) -> (RoutingTemplateRegistry, HashMap<Uuid, String>) {
+    (
+        RoutingTemplateRegistry {
+            active_template_id: payload.active_template_id,
+            templates: payload.items,
         },
         payload.yaml_files,
     )
@@ -1777,6 +2001,7 @@ mod tests {
             &app,
             &mihomo,
             Some(snap),
+            None,
             Some(prefs.clone()),
             true,
             Some("correct-horse-battery"),
@@ -1818,9 +2043,16 @@ mod tests {
     #[test]
     fn encrypted_backup_wrong_passphrase_fails() {
         let (app, mihomo, snap, prefs) = sample_configs();
-        let json =
-            build_backup_json(&app, &mihomo, Some(snap), Some(prefs), true, Some("right-pass-123"))
-                .unwrap();
+        let json = build_backup_json(
+            &app,
+            &mihomo,
+            Some(snap),
+            None,
+            Some(prefs),
+            true,
+            Some("right-pass-123"),
+        )
+        .unwrap();
 
         let err =
             prepare_backup_import(&json, Some("wrong-pass-123"), 19081, &[], None).unwrap_err();
@@ -1830,9 +2062,16 @@ mod tests {
     #[test]
     fn encrypted_backup_tampered_aad_or_ciphertext_fails() {
         let (app, mihomo, snap, prefs) = sample_configs();
-        let json =
-            build_backup_json(&app, &mihomo, Some(snap), Some(prefs), true, Some("strong-pass-123"))
-                .unwrap();
+        let json = build_backup_json(
+            &app,
+            &mihomo,
+            Some(snap),
+            None,
+            Some(prefs),
+            true,
+            Some("strong-pass-123"),
+        )
+        .unwrap();
 
         let mut env: Value = serde_json::from_str(&json).unwrap();
         // Tamper metadata bound into AAD.
@@ -1867,7 +2106,8 @@ mod tests {
     #[test]
     fn sanitized_backup_strips_passwords_and_omits_profiles() {
         let (app, mihomo, snap, prefs) = sample_configs();
-        let json = build_backup_json(&app, &mihomo, Some(snap), Some(prefs), false, None).unwrap();
+        let json =
+            build_backup_json(&app, &mihomo, Some(snap), None, Some(prefs), false, None).unwrap();
 
         assert!(!json.contains("s3cr3t-pass!"));
         assert!(!json.contains("topsecret"));
@@ -1894,7 +2134,7 @@ mod tests {
     #[test]
     fn high_version_min_reader_schema_is_rejected() {
         let (app, mihomo, _, _) = sample_configs();
-        let json = build_backup_json(&app, &mihomo, None, None, false, None).unwrap();
+        let json = build_backup_json(&app, &mihomo, None, None, None, false, None).unwrap();
         let mut env: Value = serde_json::from_str(&json).unwrap();
         env["schema_version"] = Value::Number(99u64.into());
         env["min_reader_schema"] = Value::Number(99u64.into());
@@ -2129,6 +2369,7 @@ mod tests {
             &app,
             &mihomo,
             Some((reg, yamls)),
+            None,
             Some(prefs),
             true,
             Some("pass-with-orphan"),
@@ -2172,6 +2413,7 @@ mod tests {
             &app,
             &mihomo,
             Some((reg, yamls)),
+            None,
             Some(prefs.clone()),
             true,
             Some("strong-pass-123"),
@@ -2206,6 +2448,7 @@ mod tests {
             &app,
             &mihomo,
             Some((ok_reg, ok_yamls)),
+            None,
             Some(prefs),
             true,
             Some("strong-pass-123"),
@@ -2449,7 +2692,7 @@ mod tests {
         });
 
         let exported =
-            build_backup_json(&app, &mihomo, Some(profiles), Some(ui), false, None).unwrap();
+            build_backup_json(&app, &mihomo, Some(profiles), None, Some(ui), false, None).unwrap();
         let prepared = prepare_backup_import(&exported, None, 19081, &[], None).unwrap();
         assert!(prepared.app_config.system_updater.enabled);
         assert_eq!(
@@ -2472,7 +2715,7 @@ mod tests {
     fn tolerant_backup_import_skips_malformed_system_updater_without_failing() {
         let (app, mihomo, profiles, ui) = sample_configs();
         let exported =
-            build_backup_json(&app, &mihomo, Some(profiles), Some(ui), false, None).unwrap();
+            build_backup_json(&app, &mihomo, Some(profiles), None, Some(ui), false, None).unwrap();
         let mut raw: Value = serde_json::from_str(&exported).unwrap();
         raw["payload"]["app_config"]["system_updater"] = serde_json::json!({
             "enabled": "invalid_bool",
@@ -2502,9 +2745,16 @@ mod tests {
             action: RuleAction::Direct,
             mihomo_target: None,
         });
-        let exported =
-            build_backup_json(&app, &mihomo, Some(profiles.clone()), Some(ui.clone()), false, None)
-                .unwrap();
+        let exported = build_backup_json(
+            &app,
+            &mihomo,
+            Some(profiles.clone()),
+            None,
+            Some(ui.clone()),
+            false,
+            None,
+        )
+        .unwrap();
         let err = prepare_backup_import(&exported, None, 19081, &[], None).unwrap_err();
         assert!(err.to_string().contains("系统保留的应用规则 ID"));
 
@@ -2532,6 +2782,7 @@ mod tests {
             &app2,
             &mihomo2,
             Some(profiles2.clone()),
+            None,
             Some(ui2.clone()),
             false,
             None,
@@ -2550,7 +2801,8 @@ mod tests {
         app2.system_updater.target_override = Some("TemporaryGroup".into());
         app2.system_updater.fallback_proxy_id = Some(second_proxy.id);
         let exported3 =
-            build_backup_json(&app2, &mihomo2, Some(profiles2), Some(ui2), false, None).unwrap();
+            build_backup_json(&app2, &mihomo2, Some(profiles2), None, Some(ui2), false, None)
+                .unwrap();
         let prepared3 = prepare_backup_import(&exported3, None, 19081, &[], None).unwrap();
         assert_eq!(
             prepared3.app_config.system_updater.target_override.as_deref(),
@@ -2584,7 +2836,7 @@ mod tests {
         });
 
         let exported =
-            build_backup_json(&app, &mihomo, Some(profiles), Some(ui), false, None).unwrap();
+            build_backup_json(&app, &mihomo, Some(profiles), None, Some(ui), false, None).unwrap();
         let prepared = prepare_backup_import(&exported, None, 19081, &[], None).unwrap();
         assert!(prepared.preview.unknown_fields.is_empty());
         assert!(prepared.app_config.proxies[0].tls);
@@ -2599,9 +2851,16 @@ mod tests {
     #[test]
     fn tls_proxy_backup_raises_min_reader_schema_and_binds_aad_against_downgrade() {
         let (plain_app, mihomo, profiles, ui) = sample_configs();
-        let non_tls_json =
-            build_backup_json(&plain_app, &mihomo, Some(profiles.clone()), Some(ui.clone()), false, None)
-                .unwrap();
+        let non_tls_json = build_backup_json(
+            &plain_app,
+            &mihomo,
+            Some(profiles.clone()),
+            None,
+            Some(ui.clone()),
+            false,
+            None,
+        )
+        .unwrap();
         let non_tls_info = inspect_backup_json(&non_tls_json).unwrap();
         assert_eq!(non_tls_info.schema_version, CURRENT_BACKUP_SCHEMA_VERSION);
         assert_eq!(non_tls_info.min_reader_schema, MIN_READER_SCHEMA_VERSION);
@@ -2617,6 +2876,7 @@ mod tests {
             &tls_app,
             &mihomo,
             Some(profiles),
+            None,
             Some(ui),
             true,
             Some("strong-backup-pass"),
@@ -2649,5 +2909,84 @@ mod tests {
             prepared.app_config.proxies[0].password.as_deref(),
             Some("s3cr3t-pass!")
         );
+    }
+
+    #[test]
+    fn encrypted_backup_roundtrips_custom_routing_templates_and_plaintext_omits_them() {
+        let (app, mut mihomo, snap, prefs) = sample_configs();
+        let tpl_id = Uuid::new_v4();
+        let tpl_yaml = "proxy-groups:\n  - name: \"CustomTplGroup\"\n    type: select\n    proxies: [DIRECT]\nrule-providers:\n  PrivateRules:\n    type: http\n    behavior: domain\n    url: \"https://private.example.com/rules.yaml?token=tpl-secret-123\"\n    header:\n      Authorization:\n        - \"Bearer tpl-jwt-xyz\"\nrules:\n  - RULE-SET,PrivateRules,CustomTplGroup\n  - MATCH,CustomTplGroup\n";
+        let tpl_reg = RoutingTemplateRegistry {
+            active_template_id: Some(tpl_id),
+            templates: vec![RoutingTemplate {
+                id: tpl_id,
+                name: "My Custom Template".to_string(),
+                description: "Custom rules".to_string(),
+                kind: RoutingTemplateKind::Custom,
+                updated_at_ms: 1_700_000_000_123,
+                group_count: 1,
+                rule_provider_count: 1,
+                rule_count: 2,
+                has_sniffer: false,
+            }],
+        };
+        let mut tpl_yamls = HashMap::new();
+        tpl_yamls.insert(tpl_id, tpl_yaml.to_string());
+        mihomo.active_routing_template_id = Some(tpl_id);
+        mihomo.active_routing_template_name = Some("My Custom Template".to_string());
+
+        // Encrypted export includes custom routing templates with zero unknown_fields
+        let enc_json = build_backup_json(
+            &app,
+            &mihomo,
+            Some(snap.clone()),
+            Some((tpl_reg.clone(), tpl_yamls.clone())),
+            Some(prefs.clone()),
+            true,
+            Some("strong-tpl-pass"),
+        )
+        .unwrap();
+        assert!(!enc_json.contains("tpl-secret-123"));
+        assert!(!enc_json.contains("tpl-jwt-xyz"));
+
+        let prepared_enc =
+            prepare_backup_import(&enc_json, Some("strong-tpl-pass"), 19081, &[], None).unwrap();
+        assert!(prepared_enc.preview.unknown_fields.is_empty());
+        assert_eq!(
+            prepared_enc.mihomo_config.active_routing_template_id,
+            Some(tpl_id)
+        );
+        assert_eq!(
+            prepared_enc
+                .mihomo_config
+                .active_routing_template_name
+                .as_deref(),
+            Some("My Custom Template")
+        );
+        let imported_tpls = prepared_enc.routing_templates.unwrap();
+        assert_eq!(imported_tpls.active_template_id, Some(tpl_id));
+        assert_eq!(imported_tpls.items.len(), 1);
+        assert_eq!(imported_tpls.items[0].id, tpl_id);
+        assert!(imported_tpls
+            .yaml_files
+            .get(&tpl_id)
+            .unwrap()
+            .contains("CustomTplGroup"));
+
+        // Plaintext export omits custom routing templates (secrets inside rule-providers stay private)
+        let plain_json = build_backup_json(
+            &app,
+            &mihomo,
+            Some(snap),
+            Some((tpl_reg, tpl_yamls)),
+            Some(prefs),
+            false,
+            None,
+        )
+        .unwrap();
+        assert!(!plain_json.contains("tpl-secret-123"));
+        assert!(!plain_json.contains("CustomTplGroup"));
+        let prepared_plain = prepare_backup_import(&plain_json, None, 19081, &[], None).unwrap();
+        assert!(prepared_plain.routing_templates.is_none());
     }
 }
