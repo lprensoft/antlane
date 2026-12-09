@@ -11635,17 +11635,26 @@ impl MihomoManager {
         cfg: &MihomoConfig,
         bundled_fallback: Option<&Path>,
     ) -> Result<Option<PathBuf>> {
-        let primary = self.resolve_binary_path_for_config(cfg)?;
-        let alias_name = if cfg
+        if let Some(custom) = cfg
             .custom_binary_path
             .as_deref()
             .map(str::trim)
-            .is_none_or(|s| s.is_empty())
+            .filter(|s| !s.is_empty())
         {
-            normalize_bundled_binary_name(cfg.bundled_binary_name.as_deref())?
-        } else {
-            None
-        };
+            return match validate_custom_binary_path(custom) {
+                Ok(path) => Ok(Some(path)),
+                Err(e)
+                    if e.downcast_ref::<std::io::Error>()
+                        .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
+                {
+                    validate_path_no_reparse_ancestors(Path::new(custom))?;
+                    Ok(None)
+                }
+                Err(e) => Err(e),
+            };
+        }
+        let primary = self.resolve_binary_path_for_config(cfg)?;
+        let alias_name = normalize_bundled_binary_name(cfg.bundled_binary_name.as_deref())?;
         match fs::symlink_metadata(&primary) {
             Ok(_) => {
                 ensure_regular_non_reparse_file(&primary)?;
@@ -35487,6 +35496,33 @@ rules:
             );
             let _ = fs::remove_dir(&bin_dir);
         }
+
+        // 5. Missing valid custom_binary_path skips binary validation (`Ok(None)`),
+        // while invalid syntax or directory custom paths still propagate `Err`.
+        let missing_custom = dir.join("missing-custom-mihomo.exe");
+        let mut custom_missing_cfg = MihomoConfig::default();
+        custom_missing_cfg.custom_binary_path = Some(missing_custom.to_string_lossy().into_owned());
+        assert_eq!(
+            mgr.resolve_validation_binary_path_with_source(&custom_missing_cfg, Some(&fallback_ok))
+                .unwrap(),
+            None
+        );
+
+        let mut custom_traversal_cfg = MihomoConfig::default();
+        custom_traversal_cfg.custom_binary_path = Some(format!(r"{}\..\evil.exe", dir.display()));
+        assert!(
+            mgr.resolve_validation_binary_path_with_source(&custom_traversal_cfg, Some(&fallback_ok))
+                .is_err()
+        );
+
+        let custom_dir = dir.join("custom_dir.exe");
+        fs::create_dir_all(&custom_dir).unwrap();
+        let mut custom_dir_cfg = MihomoConfig::default();
+        custom_dir_cfg.custom_binary_path = Some(custom_dir.to_string_lossy().into_owned());
+        assert!(
+            mgr.resolve_validation_binary_path_with_source(&custom_dir_cfg, Some(&fallback_ok))
+                .is_err()
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
