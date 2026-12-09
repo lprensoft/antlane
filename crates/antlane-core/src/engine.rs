@@ -5,7 +5,8 @@ use crate::interceptor::{
 use crate::mihomo::{
     fetch_controller_connections, is_direct_like_outbound, is_loopback_host_str,
     is_valid_rule_target_input, resolve_system_updater_fallback_proxy_id, KillSwitchRulePolicy,
-    MihomoManager, RuleTargetBinding, SelectProxyOutcome, SystemUpdaterRuntimeRoute,
+    MihomoConnectionsSnapshot, MihomoManager, RuleTargetBinding, SelectProxyOutcome,
+    SystemUpdaterRuntimeRoute,
 };
 pub use crate::mihomo::validate_standard_user_mihomo_config_change;
 use crate::mihomo_profiles::now_unix_ms;
@@ -13,7 +14,9 @@ use crate::nat_table::NatTable;
 use crate::process_tree::ProcessTreeTracker;
 use crate::proxy_client::{lookup_exit_ip_via_proxy, probe_proxy};
 use crate::service_resolver::ServicePidResolver;
-use crate::traffic_stats::{traffic_stats_path, TrafficStatsCollector};
+use crate::traffic_stats::{
+    classify_mihomo_chains, traffic_stats_path, TrafficStatsCollector,
+};
 use crate::wfp::{write_wfp_audit_manifest, WfpManager};
 use crate::windivert_ffi::WinDivertApi;
 use antlane_common::{
@@ -25,7 +28,8 @@ use antlane_common::{
     ProxyServerConfig, RoutingTemplate, RoutingTemplateDetail, RuleAction, RuleDirectBlockInfo,
     RunningProcessInfo, SystemUpdaterProxyConfig, TrafficBucketWindow, TrafficStatsSnapshot,
     UserEngineStatus, UserMihomoConfigPatch, UserMihomoStatus, UserProxyInfo, WfpFilterRecord,
-    BUILTIN_MIHOMO_PROXY_ID, CUSTOM_PROXY_MIHOMO_PREFIX, SYSTEM_UPDATER_RULE_ID,
+    BUILTIN_MIHOMO_PROXY_ID, CUSTOM_PROXY_MIHOMO_PREFIX, MIXED_PORT_LISTENER_NAME,
+    SYSTEM_UPDATER_RULE_ID, TRAFFIC_MIXED_PORT_KEY,
 };
 use anyhow::{anyhow, Result};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -190,6 +194,9 @@ pub struct AntlaneEngine {
     mihomo: Arc<MihomoManager>,
     traffic_stats: Arc<TrafficStatsCollector>,
     events: Arc<RingEventSink>,
+    mixed_events: Arc<RingEventSink>,
+    next_mixed_event_id: AtomicU64,
+    seen_mixed_event_ids: Mutex<HashSet<String>>,
     windivert_loaded: AtomicBool,
     windivert_error: RwLock<Option<String>>,
     config_error: RwLock<Option<String>>,
@@ -479,6 +486,9 @@ impl AntlaneEngine {
             wfp_error: RwLock::new(initial_wfp_error),
             wfp_filters: RwLock::new(initial_wfp_filters),
             github_bridges: AsyncMutex::new(HashMap::new()),
+            mixed_events: Arc::new(RingEventSink::new(1000)),
+            next_mixed_event_id: AtomicU64::new(0),
+            seen_mixed_event_ids: Mutex::new(HashSet::new()),
             rule_mutation_lock: AsyncMutex::new(()),
             started_at_ms: now_unix_ms(),
             bg_tasks: Mutex::new(Vec::new()),
@@ -673,6 +683,7 @@ impl AntlaneEngine {
                 }
 
                 let cached_proxies_snap = eng5.mihomo.cached_proxies_snapshot();
+                let cached_proxies_snap_for_events = cached_proxies_snap.clone();
                 eng5.traffic_stats.update_routing_context(
                     mihomo_mode,
                     cached_proxies_snap,
@@ -689,6 +700,11 @@ impl AntlaneEngine {
                                 last_conn_err_log_tick = None;
                                 eng5.traffic_stats
                                     .reconcile_mihomo_connections(&snap, &cached_custom_proxies);
+                                eng5.ingest_mixed_port_connections(
+                                    &snap,
+                                    cached_proxies_snap_for_events.as_deref(),
+                                    &cached_custom_proxies,
+                                );
                             }
                             Err(e) => {
                                 let should_log = last_conn_err_log_tick
@@ -1064,6 +1080,18 @@ impl AntlaneEngine {
 
         let mihomo = self.mihomo.status().await;
         let rules_count = Some(redacted_cfg.rules.len());
+        let enabled_rules_count = Some(redacted_cfg.rules.iter().filter(|r| r.enabled).count());
+        let kill_switch_rules_count = Some(
+            redacted_cfg
+                .rules
+                .iter()
+                .filter(|r| r.enabled && r.kill_switch)
+                .count(),
+        );
+        let total_connections = self.state.counters.total_connections.load(Ordering::Relaxed);
+        let total_proxied = self.state.counters.total_proxied.load(Ordering::Relaxed);
+        let total_blocked = self.state.counters.total_blocked.load(Ordering::Relaxed);
+        let active_tracked_pids = self.state.process_tree.tracked_count();
         let privileged_proxy_ids = collect_privileged_proxy_ids(&redacted_cfg)
             .into_iter()
             .collect();
@@ -1079,8 +1107,13 @@ impl AntlaneEngine {
             wfp_error,
             wfp_filters,
             upstream_health: health,
-            active_tracked_pids: self.state.process_tree.tracked_count(),
+            active_tracked_pids,
             rules_count,
+            enabled_rules_count,
+            kill_switch_rules_count,
+            total_connections: Some(total_connections),
+            total_proxied: Some(total_proxied),
+            total_blocked: Some(total_blocked),
             privileged_proxy_ids,
             user_scoped: false,
             config: redacted_cfg,
@@ -1088,11 +1121,11 @@ impl AntlaneEngine {
                 relay_port,
                 nat_entries: self.state.nat_table.len(),
                 udp_flows: self.state.udp_policies.len(),
-                cached_processes: self.state.process_tree.tracked_count(),
+                cached_processes: active_tracked_pids,
                 active_jobs: self.state.process_tree.active_job_count(),
-                total_connections: self.state.counters.total_connections.load(Ordering::Relaxed),
-                total_blocked: self.state.counters.total_blocked.load(Ordering::Relaxed),
-                total_proxied: self.state.counters.total_proxied.load(Ordering::Relaxed),
+                total_connections,
+                total_blocked,
+                total_proxied,
             }),
             started_at_ms: self.started_at_ms,
             mihomo,
@@ -1105,17 +1138,27 @@ impl AntlaneEngine {
             block_ipv6_on_proxy,
             system_updater_enabled,
             rules_count,
+            enabled_rules_count,
+            kill_switch_rules_count,
             default_proxy_id,
             privileged_ids,
             raw_proxies,
         ) = {
             let cfg = self.state.config.read().unwrap();
             let priv_ids = collect_privileged_proxy_ids(&cfg);
+            let enabled_cnt = cfg.rules.iter().filter(|r| r.enabled).count();
+            let ks_cnt = cfg
+                .rules
+                .iter()
+                .filter(|r| r.enabled && r.kill_switch)
+                .count();
             (
                 cfg.engine_enabled,
                 cfg.block_ipv6_on_proxy,
                 cfg.system_updater.enabled,
                 cfg.rules.len(),
+                enabled_cnt,
+                ks_cnt,
                 cfg.default_proxy_id,
                 priv_ids,
                 cfg.proxies.clone(),
@@ -1180,6 +1223,12 @@ impl AntlaneEngine {
             block_ipv6_on_proxy,
             system_updater_enabled,
             rules_count,
+            enabled_rules_count,
+            kill_switch_rules_count,
+            active_tracked_pids: self.state.process_tree.tracked_count(),
+            total_connections: self.state.counters.total_connections.load(Ordering::Relaxed),
+            total_proxied: self.state.counters.total_proxied.load(Ordering::Relaxed),
+            total_blocked: self.state.counters.total_blocked.load(Ordering::Relaxed),
             default_proxy_id,
             proxies,
             upstream_health,
@@ -1237,20 +1286,159 @@ impl AntlaneEngine {
         }
     }
 
+    fn ingest_mixed_port_connections(
+        &self,
+        snapshot: &MihomoConnectionsSnapshot,
+        proxies_snap: Option<&MihomoProxiesSnapshot>,
+        custom_proxies: &[ProxyServerConfig],
+    ) {
+        let now_ms = now_unix_ms();
+        let mut current_mixed_ids = HashSet::new();
+        let mut pending_mixed: Vec<&crate::mihomo::MihomoConnectionItem> = Vec::new();
+
+        for conn in &snapshot.connections {
+            if conn.metadata.inbound_name == MIXED_PORT_LISTENER_NAME {
+                current_mixed_ids.insert(conn.id.clone());
+                pending_mixed.push(conn);
+            }
+        }
+
+        let new_conns: Vec<&crate::mihomo::MihomoConnectionItem> = {
+            let mut seen = self.seen_mixed_event_ids.lock().unwrap();
+            seen.retain(|id| current_mixed_ids.contains(id));
+            pending_mixed
+                .into_iter()
+                .filter(|conn| seen.insert(conn.id.clone()))
+                .collect()
+        };
+
+        for conn in new_conns {
+            let reject_hop = conn.chains.iter().find_map(|hop| {
+                let t = hop.trim();
+                if t.eq_ignore_ascii_case("REJECT") || t.eq_ignore_ascii_case("REJECT-DROP") {
+                    return Some(t.to_ascii_uppercase());
+                }
+                if let Some(node) = proxies_snap.and_then(|snap| snap.nodes.get(t)) {
+                    let pt = node.proxy_type.trim();
+                    if pt.eq_ignore_ascii_case("reject") || pt.eq_ignore_ascii_case("rejectdrop") {
+                        return Some(t.to_string());
+                    }
+                }
+                None
+            });
+            let (decision, rule_name) = if let Some(rej) = reject_hop {
+                ("block", Some(rej))
+            } else if let Some(proxy_name) =
+                classify_mihomo_chains(&conn.chains, proxies_snap, custom_proxies)
+            {
+                ("proxy", Some(proxy_name))
+            } else {
+                ("direct", Some("DIRECT".to_string()))
+            };
+
+            self.state
+                .counters
+                .total_connections
+                .fetch_add(1, Ordering::Relaxed);
+            match decision {
+                "proxy" => {
+                    self.state
+                        .counters
+                        .total_proxied
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                "block" => {
+                    self.state
+                        .counters
+                        .total_blocked
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                _ => {}
+            }
+
+            let proto = if conn.metadata.network.is_empty() {
+                "TCP".to_string()
+            } else {
+                conn.metadata.network.to_ascii_uppercase()
+            };
+            let domain_sni = (!conn.metadata.host.is_empty()).then(|| conn.metadata.host.clone());
+            let dst_ip = conn.metadata.destination_ip.clone();
+            let dst_port = conn.metadata.destination_port.unwrap_or(0);
+
+            let admin_id = self.state.next_event_id.fetch_add(1, Ordering::Relaxed) + 1;
+            self.events.emit(ConnectionEvent {
+                id: admin_id,
+                timestamp_ms: now_ms,
+                pid: 0,
+                process_name: TRAFFIC_MIXED_PORT_KEY.to_string(),
+                process_path: String::new(),
+                root_process_name: None,
+                protocol: proto.clone(),
+                dst_ip: dst_ip.clone(),
+                dst_port,
+                domain_sni: domain_sni.clone(),
+                decision: decision.to_string(),
+                rule_name: rule_name.clone(),
+                error: None,
+            });
+
+            let mixed_id = self.next_mixed_event_id.fetch_add(1, Ordering::Relaxed) + 1;
+            self.mixed_events.emit(ConnectionEvent {
+                id: mixed_id,
+                timestamp_ms: now_ms,
+                pid: 0,
+                process_name: TRAFFIC_MIXED_PORT_KEY.to_string(),
+                process_path: String::new(),
+                root_process_name: None,
+                protocol: proto,
+                dst_ip,
+                dst_port,
+                domain_sni,
+                decision: decision.to_string(),
+                rule_name,
+                error: None,
+            });
+        }
+    }
+
     pub fn get_recent_events(&self, since_id: u64, limit: usize) -> Vec<ConnectionEvent> {
-        self.events.recent(since_id, limit)
+        self.get_recent_events_for_caller(since_id, limit, true)
+    }
+
+    pub fn get_recent_events_for_caller(
+        &self,
+        since_id: u64,
+        limit: usize,
+        caller_elevated: bool,
+    ) -> Vec<ConnectionEvent> {
+        let capped = limit.min(1000);
+        if caller_elevated {
+            self.events.recent(since_id, capped)
+        } else {
+            self.mixed_events.recent(since_id, capped)
+        }
     }
 
     pub fn clear_events(&self) {
         self.events.clear();
+        self.mixed_events.clear();
     }
 
     pub fn get_traffic_stats(
         &self,
         buckets: Vec<TrafficBucketWindow>,
     ) -> Result<TrafficStatsSnapshot> {
+        self.get_traffic_stats_for_caller(buckets, true)
+    }
+
+    pub fn get_traffic_stats_for_caller(
+        &self,
+        buckets: Vec<TrafficBucketWindow>,
+        caller_elevated: bool,
+    ) -> Result<TrafficStatsSnapshot> {
         let cfg = self.state.config.read().unwrap().clone();
-        self.traffic_stats.query(&buckets, &cfg)
+        self.traffic_stats
+            .query_for_caller(&buckets, &cfg, caller_elevated)
     }
 
     pub fn clear_traffic_stats(&self) -> Result<()> {
@@ -4134,6 +4322,9 @@ mod tests {
             wfp_error: RwLock::new(None),
             wfp_filters: RwLock::new(Vec::new()),
             github_bridges: AsyncMutex::new(HashMap::new()),
+            mixed_events: Arc::new(RingEventSink::new(1000)),
+            next_mixed_event_id: AtomicU64::new(0),
+            seen_mixed_event_ids: Mutex::new(HashSet::new()),
             rule_mutation_lock: AsyncMutex::new(()),
             started_at_ms: 0,
             bg_tasks: Mutex::new(Vec::new()),
@@ -5455,6 +5646,9 @@ mod tests {
             wfp_error: RwLock::new(None),
             wfp_filters: RwLock::new(Vec::new()),
             github_bridges: AsyncMutex::new(HashMap::new()),
+            mixed_events: Arc::new(RingEventSink::new(1000)),
+            next_mixed_event_id: AtomicU64::new(0),
+            seen_mixed_event_ids: Mutex::new(HashSet::new()),
             rule_mutation_lock: AsyncMutex::new(()),
             started_at_ms: 0,
             bg_tasks: Mutex::new(Vec::new()),
@@ -5603,6 +5797,9 @@ mod tests {
             wfp_error: RwLock::new(None),
             wfp_filters: RwLock::new(Vec::new()),
             github_bridges: AsyncMutex::new(HashMap::new()),
+            mixed_events: Arc::new(RingEventSink::new(1000)),
+            next_mixed_event_id: AtomicU64::new(0),
+            seen_mixed_event_ids: Mutex::new(HashSet::new()),
             rule_mutation_lock: AsyncMutex::new(()),
             started_at_ms: 0,
             bg_tasks: Mutex::new(Vec::new()),
@@ -5818,6 +6015,9 @@ mod tests {
             wfp_error: RwLock::new(None),
             wfp_filters: RwLock::new(Vec::new()),
             github_bridges: AsyncMutex::new(HashMap::new()),
+            mixed_events: Arc::new(RingEventSink::new(1000)),
+            next_mixed_event_id: AtomicU64::new(0),
+            seen_mixed_event_ids: Mutex::new(HashSet::new()),
             rule_mutation_lock: AsyncMutex::new(()),
             started_at_ms: 0,
             bg_tasks: Mutex::new(Vec::new()),
@@ -5924,6 +6124,9 @@ mod tests {
             wfp_error: RwLock::new(None),
             wfp_filters: RwLock::new(Vec::new()),
             github_bridges: AsyncMutex::new(HashMap::new()),
+            mixed_events: Arc::new(RingEventSink::new(1000)),
+            next_mixed_event_id: AtomicU64::new(0),
+            seen_mixed_event_ids: Mutex::new(HashSet::new()),
             rule_mutation_lock: AsyncMutex::new(()),
             started_at_ms: 42,
             bg_tasks: Mutex::new(Vec::new()),
@@ -6049,6 +6252,9 @@ mod tests {
             wfp_error: RwLock::new(None),
             wfp_filters: RwLock::new(Vec::new()),
             github_bridges: AsyncMutex::new(HashMap::new()),
+            mixed_events: Arc::new(RingEventSink::new(1000)),
+            next_mixed_event_id: AtomicU64::new(0),
+            seen_mixed_event_ids: Mutex::new(HashSet::new()),
             rule_mutation_lock: AsyncMutex::new(()),
             started_at_ms: 0,
             bg_tasks: Mutex::new(Vec::new()),
@@ -6267,6 +6473,9 @@ mod tests {
                 legacy: false,
             }]),
             github_bridges: AsyncMutex::new(HashMap::new()),
+            mixed_events: Arc::new(RingEventSink::new(1000)),
+            next_mixed_event_id: AtomicU64::new(0),
+            seen_mixed_event_ids: Mutex::new(HashSet::new()),
             rule_mutation_lock: AsyncMutex::new(()),
             started_at_ms: 999,
             bg_tasks: Mutex::new(Vec::new()),
@@ -6285,7 +6494,10 @@ mod tests {
             "192.0.2.53",
             "internal.corp.secret",
             "relay_port",
-            "active_tracked_pids",
+            "nat_entries",
+            "udp_flows",
+            "active_jobs",
+            "wfp_filters",
         ] {
             assert!(
                 !json.contains(forbidden),
@@ -6293,6 +6505,15 @@ mod tests {
             );
         }
         assert_eq!(user_status.rules_count, 1);
+        assert_eq!(user_status.enabled_rules_count, 1);
+        assert_eq!(user_status.kill_switch_rules_count, 1);
+        assert_eq!(
+            user_status.active_tracked_pids,
+            engine.state.process_tree.tracked_count()
+        );
+        assert_eq!(user_status.total_connections, 0);
+        assert_eq!(user_status.total_proxied, 0);
+        assert_eq!(user_status.total_blocked, 0);
         assert!(user_status.has_wfp_error);
         assert!(user_status.mihomo.has_custom_binary);
         assert_eq!(user_status.proxies.len(), 2);
@@ -6302,10 +6523,15 @@ mod tests {
         assert!(!user_status.proxies[1].has_username);
         assert!(!user_status.proxies[1].privileged_bound);
 
-        // Mapping into EngineStatus preserves safe masked placeholders & privileged bounds
+        // Mapping into EngineStatus preserves safe masked placeholders, aggregate counters & privileged bounds
         let mapped = EngineStatus::from_user_status(user_status);
         assert!(mapped.user_scoped);
         assert_eq!(mapped.rules_count, Some(1));
+        assert_eq!(mapped.enabled_rules_count, Some(1));
+        assert_eq!(mapped.kill_switch_rules_count, Some(1));
+        assert_eq!(mapped.total_connections, Some(0));
+        assert_eq!(mapped.total_proxied, Some(0));
+        assert_eq!(mapped.total_blocked, Some(0));
         assert!(mapped.config.rules.is_empty());
         assert!(mapped.wfp_filters.is_empty());
         assert!(mapped.diagnostics.is_none());
@@ -6469,6 +6695,9 @@ rules:
             wfp_error: RwLock::new(None),
             wfp_filters: RwLock::new(Vec::new()),
             github_bridges: AsyncMutex::new(HashMap::new()),
+            mixed_events: Arc::new(RingEventSink::new(1000)),
+            next_mixed_event_id: AtomicU64::new(0),
+            seen_mixed_event_ids: Mutex::new(HashSet::new()),
             rule_mutation_lock: AsyncMutex::new(()),
             started_at_ms: 0,
             bg_tasks: Mutex::new(Vec::new()),
@@ -6497,6 +6726,202 @@ rules:
             )
             .await
             .is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn standard_user_events_only_expose_mixed_port_with_isolated_ids_and_scoped_traffic_stats() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_std_user_monitor_{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let events = Arc::new(RingEventSink::new(64));
+        let mut cfg = AppConfig::default();
+        let secret_rule_id = Uuid::new_v4();
+        cfg.rules.push(AppRule {
+            id: secret_rule_id,
+            name: "HiddenRuleApp".into(),
+            enabled: true,
+            match_mode: MatchMode::ExecutablePath,
+            pattern: r"C:\Users\bob\hidden-app.exe".into(),
+            include_children: false,
+            kill_switch: true,
+            action: RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+            mihomo_target: Some("HK-01".into()),
+        });
+        let (policy_tx, _) = tokio::sync::watch::channel(0u64);
+        let mihomo_pid = Arc::new(AtomicU32::new(0));
+        let mihomo = MihomoManager::new(&cfg_path, Arc::clone(&mihomo_pid));
+        let state = Arc::new(SharedInterceptorState {
+            config: RwLock::new(cfg),
+            health: RwLock::new(HashMap::new()),
+            process_tree: Arc::new(ProcessTreeTracker::new()),
+            service_resolver: Arc::new(ServicePidResolver::new()),
+            nat_table: Arc::new(NatTable::new()),
+            socket_pids: dashmap::DashMap::new(),
+            tcp_bypass: dashmap::DashMap::new(),
+            udp_policies: dashmap::DashMap::new(),
+            udp_relays: dashmap::DashMap::new(),
+            policy_tx,
+            counters: InterceptorCounters::default(),
+            event_sink: events.clone(),
+            next_event_id: AtomicU64::new(0),
+            next_flow_id: AtomicU64::new(0),
+            self_pid: std::process::id(),
+            mihomo_pid,
+            mihomo_proxy: RwLock::new(None),
+            mihomo_target_ports: RwLock::new(HashMap::new()),
+            mihomo_ks_rules_port: RwLock::new(None),
+            mihomo_ks_target_ports: RwLock::new(HashMap::new()),
+            mihomo_direct_blocked_rules: RwLock::new(HashMap::new()),
+            mihomo_ks_strict_epoch: AtomicU64::new(0),
+            mihomo_system_updater_port: RwLock::new(None),
+            mihomo_system_updater_route: RwLock::new(None),
+            ipv6_log_last: dashmap::DashMap::new(),
+            dns_state: RwLock::new(RuntimeDnsState::default()),
+            dns_inflight: dashmap::DashMap::new(),
+            next_dns_tx_id: AtomicU16::new(1),
+            dns_log_last: dashmap::DashMap::new(),
+            dns_forward_tx: RwLock::new(None),
+            traffic_stats: TrafficStatsCollector::new_in_memory(),
+        });
+        let engine = AntlaneEngine {
+            config_path: cfg_path,
+            traffic_stats: Arc::clone(&state.traffic_stats),
+            state,
+            mihomo,
+            events,
+            mixed_events: Arc::new(RingEventSink::new(64)),
+            next_mixed_event_id: AtomicU64::new(0),
+            seen_mixed_event_ids: Mutex::new(HashSet::new()),
+            windivert_loaded: AtomicBool::new(true),
+            windivert_error: RwLock::new(None),
+            config_error: RwLock::new(None),
+            interceptor: AsyncMutex::new(None),
+            wfp: AsyncMutex::new(None),
+            wfp_active: Arc::new(AtomicBool::new(false)),
+            persistent_rules: Arc::new(std::sync::atomic::AtomicUsize::new(1)),
+            wfp_error: RwLock::new(None),
+            wfp_filters: RwLock::new(Vec::new()),
+            github_bridges: AsyncMutex::new(HashMap::new()),
+            rule_mutation_lock: AsyncMutex::new(()),
+            started_at_ms: 0,
+            bg_tasks: Mutex::new(Vec::new()),
+        };
+
+        // Simulate 2 secret WinDivert AppRule events
+        let secret_id_1 = engine.state.next_event_id.fetch_add(1, Ordering::Relaxed) + 1;
+        engine.events.emit(ConnectionEvent {
+            id: secret_id_1,
+            timestamp_ms: 1000,
+            pid: 4321,
+            process_name: "hidden-app.exe".into(),
+            process_path: r"C:\Users\bob\hidden-app.exe".into(),
+            root_process_name: None,
+            protocol: "TCP".into(),
+            dst_ip: "93.184.216.34".into(),
+            dst_port: 443,
+            domain_sni: Some("secret-app-domain.example".into()),
+            decision: "proxy".into(),
+            rule_name: Some("HiddenRuleApp".into()),
+            error: None,
+        });
+        engine
+            .state
+            .counters
+            .total_connections
+            .fetch_add(1, Ordering::Relaxed);
+        engine
+            .state
+            .counters
+            .total_proxied
+            .fetch_add(1, Ordering::Relaxed);
+
+        // Ingest Mixed Port + internal WinDivert/updater Mihomo connections
+        let snap = MihomoConnectionsSnapshot {
+            connections: vec![
+                crate::mihomo::MihomoConnectionItem {
+                    id: "mix-proxy".into(),
+                    upload: 120,
+                    download: 600,
+                    chains: vec!["HK-01".into(), "Proxy".into()],
+                    metadata: crate::mihomo::MihomoConnectionMetadata {
+                        network: "tcp".into(),
+                        inbound_name: MIXED_PORT_LISTENER_NAME.into(),
+                        host: "mixed.example.com".into(),
+                        destination_ip: "198.51.100.5".into(),
+                        destination_port: Some(443),
+                        ..Default::default()
+                    },
+                },
+                crate::mihomo::MihomoConnectionItem {
+                    id: "internal-ks".into(),
+                    upload: 50,
+                    download: 90,
+                    chains: vec!["HK-01".into()],
+                    metadata: crate::mihomo::MihomoConnectionMetadata {
+                        network: "tcp".into(),
+                        inbound_name: "antlane-ks-rules".into(),
+                        host: "secret-internal.example".into(),
+                        destination_ip: "198.51.100.6".into(),
+                        destination_port: Some(443),
+                        ..Default::default()
+                    },
+                },
+                crate::mihomo::MihomoConnectionItem {
+                    id: "mix-reject".into(),
+                    upload: 0,
+                    download: 0,
+                    chains: vec!["REJECT".into()],
+                    metadata: crate::mihomo::MihomoConnectionMetadata {
+                        network: "udp".into(),
+                        inbound_name: MIXED_PORT_LISTENER_NAME.into(),
+                        host: "ads.example.net".into(),
+                        destination_ip: "203.0.113.10".into(),
+                        destination_port: Some(443),
+                        ..Default::default()
+                    },
+                },
+            ],
+        };
+        engine.ingest_mixed_port_connections(&snap, None, &[]);
+        // Duplicate poll of same active IDs must not double-emit
+        engine.ingest_mixed_port_connections(&snap, None, &[]);
+
+        // Admin sees WinDivert event + both Mixed Port events
+        let admin_events = engine.get_recent_events_for_caller(0, 100, true);
+        assert_eq!(admin_events.len(), 3);
+        assert!(admin_events.iter().any(|e| e.process_name == "hidden-app.exe"));
+
+        // Standard user sees ONLY the 2 Mixed Port events with contiguous IDs 1, 2
+        let user_events = engine.get_recent_events_for_caller(0, 100, false);
+        assert_eq!(user_events.len(), 2);
+        assert_eq!(user_events[0].id, 1);
+        assert_eq!(user_events[1].id, 2);
+        assert_eq!(user_events[0].process_name, TRAFFIC_MIXED_PORT_KEY);
+        assert_eq!(user_events[0].domain_sni.as_deref(), Some("mixed.example.com"));
+        assert_eq!(user_events[0].decision, "proxy");
+        assert_eq!(user_events[0].rule_name.as_deref(), Some("HK-01"));
+        assert_eq!(user_events[1].decision, "block");
+        assert_eq!(user_events[1].rule_name.as_deref(), Some("REJECT"));
+        let events_json = serde_json::to_string(&user_events).unwrap();
+        for forbidden in ["hidden-app.exe", "HiddenRuleApp", "secret-app-domain", "secret-internal"] {
+            assert!(!events_json.contains(forbidden), "leaked '{forbidden}': {events_json}");
+        }
+
+        // Aggregate counters include both WinDivert + Mixed Port connections
+        let user_status = engine.get_user_status().await;
+        assert_eq!(user_status.rules_count, 1);
+        assert_eq!(user_status.enabled_rules_count, 1);
+        assert_eq!(user_status.kill_switch_rules_count, 1);
+        assert_eq!(user_status.total_connections, 3);
+        assert_eq!(user_status.total_proxied, 2);
+        assert_eq!(user_status.total_blocked, 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

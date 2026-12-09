@@ -4584,6 +4584,9 @@ pub struct MihomoConnectionMetadata {
     pub source_port: Option<u16>,
     pub inbound_name: String,
     pub inbound_port: Option<u16>,
+    pub host: String,
+    pub destination_ip: String,
+    pub destination_port: Option<u16>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -4682,6 +4685,17 @@ struct RawConnectionMetadata {
     inbound_name: String,
     #[serde(default, deserialize_with = "deserialize_opt_port")]
     inbound_port: Option<u16>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    host: String,
+    #[serde(
+        default,
+        rename = "destinationIP",
+        alias = "destinationIp",
+        deserialize_with = "deserialize_null_default"
+    )]
+    destination_ip: String,
+    #[serde(default, deserialize_with = "deserialize_opt_port")]
+    destination_port: Option<u16>,
 }
 
 pub async fn fetch_controller_connections(
@@ -4733,6 +4747,9 @@ fn parse_connections_response(status: u16, body: &[u8]) -> Result<MihomoConnecti
                 source_port: item.metadata.source_port,
                 inbound_name: item.metadata.inbound_name.trim().to_string(),
                 inbound_port: item.metadata.inbound_port,
+                host: item.metadata.host.trim().to_string(),
+                destination_ip: item.metadata.destination_ip.trim().to_string(),
+                destination_port: item.metadata.destination_port,
             },
         });
     }
@@ -29112,7 +29129,10 @@ rules:
                         "network": "TCP",
                         "sourcePort": "54321",
                         "inboundName": "antlane-t-1",
-                        "inboundPort": "20001"
+                        "inboundPort": "20001",
+                        "host": "api.example.com",
+                        "destinationIP": "93.184.216.34",
+                        "destinationPort": "443"
                     }
                 },
                 {
@@ -29124,7 +29144,10 @@ rules:
                         "network": "udp",
                         "sourcePort": 60002,
                         "inboundName": "antlane-mixed",
-                        "inboundPort": 7897
+                        "inboundPort": 7897,
+                        "host": "",
+                        "destinationIP": "1.1.1.1",
+                        "destinationPort": 53
                     }
                 }
             ]
@@ -29139,11 +29162,17 @@ rules:
         assert_eq!(parsed.connections[0].metadata.source_port, Some(54321));
         assert_eq!(parsed.connections[0].metadata.inbound_name, "antlane-t-1");
         assert_eq!(parsed.connections[0].metadata.inbound_port, Some(20001));
+        assert_eq!(parsed.connections[0].metadata.host, "api.example.com");
+        assert_eq!(parsed.connections[0].metadata.destination_ip, "93.184.216.34");
+        assert_eq!(parsed.connections[0].metadata.destination_port, Some(443));
 
         assert_eq!(parsed.connections[1].metadata.network, "udp");
         assert_eq!(parsed.connections[1].metadata.source_port, Some(60002));
         assert_eq!(parsed.connections[1].metadata.inbound_name, "antlane-mixed");
         assert_eq!(parsed.connections[1].metadata.inbound_port, Some(7897));
+        assert_eq!(parsed.connections[1].metadata.host, "");
+        assert_eq!(parsed.connections[1].metadata.destination_ip, "1.1.1.1");
+        assert_eq!(parsed.connections[1].metadata.destination_port, Some(53));
 
         let null_payload = br#"{"connections": null}"#;
         let empty = parse_connections_response(200, null_payload).unwrap();

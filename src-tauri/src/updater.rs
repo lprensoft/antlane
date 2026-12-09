@@ -1978,6 +1978,11 @@ mod tests {
             upstream_health: HashMap::new(),
             active_tracked_pids: 0,
             rules_count: None,
+            enabled_rules_count: None,
+            kill_switch_rules_count: None,
+            total_connections: None,
+            total_proxied: None,
+            total_blocked: None,
             privileged_proxy_ids: vec![],
             user_scoped: false,
             config: antlane_common::AppConfig {

@@ -4,7 +4,8 @@ use antlane_common::{
     parse_custom_proxy_mihomo_name, AppConfig, MihomoMode, MihomoProxiesSnapshot,
     ProxyServerConfig, TrafficAppStat, TrafficBucketPoint, TrafficBucketWindow, TrafficProxyStat,
     TrafficRuleStat, TrafficStatsSnapshot, KS_AUTO_GROUP_PREFIX, MIXED_PORT_LISTENER_NAME,
-    SYSTEM_UPDATER_LISTENER_NAME, TRAFFIC_MIXED_PORT_KEY, TRAFFIC_SYSTEM_UPDATER_KEY,
+    SYSTEM_UPDATER_LISTENER_NAME, TRAFFIC_APP_RULES_SUMMARY_KEY, TRAFFIC_MIXED_PORT_KEY,
+    TRAFFIC_SYSTEM_UPDATER_KEY,
 };
 use anyhow::{bail, Result};
 use dashmap::DashMap;
@@ -999,12 +1000,7 @@ impl TrafficStatsCollector {
                 }
             })
             .collect();
-        rules.sort_by(|a, b| {
-            b.download_bytes
-                .cmp(&a.download_bytes)
-                .then_with(|| b.upload_bytes.cmp(&a.upload_bytes))
-                .then_with(|| a.rule_name.cmp(&b.rule_name))
-        });
+        sort_rules(&mut rules);
 
         let mut proxies: Vec<TrafficProxyStat> = proxies_map
             .into_iter()
@@ -1047,6 +1043,87 @@ impl TrafficStatsCollector {
             apps,
         })
     }
+
+    /// Queries traffic stats with caller privilege enforcement:
+    /// standard (non-elevated) callers receive full totals, time-series buckets, proxy breakdown,
+    /// Mixed Port and non-expandable system updater totals, plus all `AppRule` entries merged into a
+    /// single anonymous `TRAFFIC_APP_RULES_SUMMARY_KEY` row without rule names or process paths.
+    pub fn query_for_caller(
+        &self,
+        windows: &[TrafficBucketWindow],
+        cfg: &AppConfig,
+        caller_elevated: bool,
+    ) -> Result<TrafficStatsSnapshot> {
+        let full = self.query(windows, cfg)?;
+        if caller_elevated {
+            return Ok(full);
+        }
+
+        let mut scoped_rules: Vec<TrafficRuleStat> = Vec::new();
+        let mut app_rules_up = 0u64;
+        let mut app_rules_down = 0u64;
+        let mut app_rules_conns = 0u64;
+
+        for rule in full.rules {
+            if rule.rule_key == TRAFFIC_MIXED_PORT_KEY
+                || rule.rule_key == TRAFFIC_SYSTEM_UPDATER_KEY
+            {
+                scoped_rules.push(TrafficRuleStat {
+                    rule_key: rule.rule_key,
+                    rule_name: rule.rule_name,
+                    upload_bytes: rule.upload_bytes,
+                    download_bytes: rule.download_bytes,
+                    connections: rule.connections,
+                    apps: Vec::new(),
+                });
+            } else {
+                app_rules_up = app_rules_up.saturating_add(rule.upload_bytes);
+                app_rules_down = app_rules_down.saturating_add(rule.download_bytes);
+                app_rules_conns = app_rules_conns.saturating_add(rule.connections);
+            }
+        }
+
+        if app_rules_up > 0 || app_rules_down > 0 {
+            scoped_rules.push(TrafficRuleStat {
+                rule_key: TRAFFIC_APP_RULES_SUMMARY_KEY.to_string(),
+                rule_name: TRAFFIC_APP_RULES_SUMMARY_KEY.to_string(),
+                upload_bytes: app_rules_up,
+                download_bytes: app_rules_down,
+                connections: app_rules_conns,
+                apps: Vec::new(),
+            });
+        }
+        sort_rules(&mut scoped_rules);
+
+        let scoped_apps: Vec<TrafficAppStat> = full
+            .apps
+            .into_iter()
+            .filter(|a| a.app_key == TRAFFIC_MIXED_PORT_KEY)
+            .map(|mut a| {
+                a.exe_path.clear();
+                a
+            })
+            .collect();
+
+        Ok(TrafficStatsSnapshot {
+            total_upload_bytes: full.total_upload_bytes,
+            total_download_bytes: full.total_download_bytes,
+            total_connections: full.total_connections,
+            buckets: full.buckets,
+            rules: scoped_rules,
+            proxies: full.proxies,
+            apps: scoped_apps,
+        })
+    }
+}
+
+fn sort_rules(rules: &mut [TrafficRuleStat]) {
+    rules.sort_by(|a, b| {
+        b.download_bytes
+            .cmp(&a.download_bytes)
+            .then_with(|| b.upload_bytes.cmp(&a.upload_bytes))
+            .then_with(|| a.rule_name.cmp(&b.rule_name))
+    });
 }
 
 fn sort_apps(apps: &mut [TrafficAppStat]) {
@@ -1421,6 +1498,7 @@ mod tests {
                 source_port: Some(source_port),
                 inbound_name: inbound_name.to_string(),
                 inbound_port: None,
+                ..Default::default()
             },
         }
     }
@@ -2258,5 +2336,139 @@ mod tests {
         assert_eq!(snapshot.proxies[0].proxy_name, "JP-01");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn query_for_standard_user_aggregates_app_rules_and_strips_all_controlled_process_details() {
+        let collector = TrafficStatsCollector::new_in_memory();
+        let h = current_utc_hour_epoch();
+        let rule_id_a = Uuid::new_v4().to_string();
+        let rule_id_b = Uuid::new_v4().to_string();
+
+        let mut cfg = AppConfig::default();
+        cfg.rules.push(antlane_common::AppRule {
+            id: Uuid::parse_str(&rule_id_a).unwrap(),
+            name: "SecretBrowser".into(),
+            enabled: true,
+            match_mode: antlane_common::MatchMode::ExecutablePath,
+            pattern: r"C:\Users\alice\SecretBrowser.exe".into(),
+            include_children: true,
+            kill_switch: true,
+            action: antlane_common::RuleAction::Proxy {
+                proxy_id: Uuid::new_v4(),
+            },
+            mihomo_target: None,
+        });
+
+        {
+            let mut buckets = collector.buckets.lock().unwrap();
+            record_delta_locked(
+                &mut buckets,
+                h,
+                TRAFFIC_MIXED_PORT_KEY,
+                TRAFFIC_MIXED_PORT_KEY,
+                TRAFFIC_MIXED_PORT_KEY,
+                TRAFFIC_MIXED_PORT_KEY,
+                "",
+                "US-01",
+                100,
+                500,
+                2,
+            );
+            record_delta_locked(
+                &mut buckets,
+                h,
+                TRAFFIC_SYSTEM_UPDATER_KEY,
+                TRAFFIC_SYSTEM_UPDATER_KEY,
+                "svchost.exe",
+                "svchost.exe",
+                r"C:\Windows\System32\svchost.exe",
+                "US-01",
+                50,
+                250,
+                1,
+            );
+            record_delta_locked(
+                &mut buckets,
+                h,
+                &rule_id_a,
+                "SecretBrowser",
+                r"c:\users\alice\secretbrowser.exe",
+                "SecretBrowser.exe",
+                r"C:\Users\alice\SecretBrowser.exe",
+                "US-01",
+                300,
+                1200,
+                4,
+            );
+            record_delta_locked(
+                &mut buckets,
+                h,
+                &rule_id_b,
+                "HistoricalSecretApp",
+                r"c:\users\alice\vault.exe",
+                "vault.exe",
+                r"C:\Users\alice\vault.exe",
+                "JP-02",
+                70,
+                330,
+                3,
+            );
+        }
+
+        let windows = vec![TrafficBucketWindow {
+            start_hour_epoch: h,
+            end_hour_epoch: h + 1,
+        }];
+
+        let admin = collector.query_for_caller(&windows, &cfg, true).unwrap();
+        assert_eq!(admin.rules.len(), 4);
+        assert_eq!(admin.apps.len(), 4);
+
+        let std_snap = collector.query_for_caller(&windows, &cfg, false).unwrap();
+        assert_eq!(std_snap.total_upload_bytes, admin.total_upload_bytes);
+        assert_eq!(std_snap.total_download_bytes, admin.total_download_bytes);
+        assert_eq!(std_snap.total_connections, admin.total_connections);
+        assert_eq!(std_snap.buckets, admin.buckets);
+        assert_eq!(std_snap.proxies, admin.proxies);
+
+        // Rules: Mixed port, System updater (no apps), and one merged App Rules Summary row
+        assert_eq!(std_snap.rules.len(), 3);
+        for rule in &std_snap.rules {
+            assert!(
+                rule.apps.is_empty(),
+                "standard user must never see per-rule child apps: {:?}",
+                rule
+            );
+        }
+        let summary_row = std_snap
+            .rules
+            .iter()
+            .find(|r| r.rule_key == TRAFFIC_APP_RULES_SUMMARY_KEY)
+            .expect("missing merged app rules summary row");
+        assert_eq!(summary_row.upload_bytes, 370);
+        assert_eq!(summary_row.download_bytes, 1530);
+        assert_eq!(summary_row.connections, 7);
+
+        // Apps: only Mixed Port entry retained, without exe_path
+        assert_eq!(std_snap.apps.len(), 1);
+        assert_eq!(std_snap.apps[0].app_key, TRAFFIC_MIXED_PORT_KEY);
+        assert!(std_snap.apps[0].exe_path.is_empty());
+
+        let json = serde_json::to_string(&std_snap).unwrap();
+        for forbidden in [
+            &rule_id_a,
+            &rule_id_b,
+            "SecretBrowser",
+            "HistoricalSecretApp",
+            "vault.exe",
+            "svchost.exe",
+            "alice",
+        ] {
+            assert!(
+                !json.contains(forbidden),
+                "sensitive token '{forbidden}' leaked into standard-user traffic stats: {json}"
+            );
+        }
     }
 }

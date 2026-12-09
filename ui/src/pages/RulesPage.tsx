@@ -806,7 +806,7 @@ export function RulesPage({
           count: status?.rules_count ?? rules.length,
         })}
         action={
-          status && status.diagnostics ? (
+          status && (status.diagnostics || status.user_scoped) ? (
             <Badge tone="neutral">
               {t("rules.trackedPids", { count: status.active_tracked_pids })}
             </Badge>
@@ -815,28 +815,74 @@ export function RulesPage({
       >
         {rules.length === 0 ? (
           !serviceOffline && isElevated === false ? (
-            <EmptyState
-              icon={<ShieldIcon width={24} height={24} />}
-              description={
-                (status?.rules_count ?? 0) > 0
-                  ? t("rules.adminOnlyEmpty", {
-                      count: status?.rules_count ?? 0,
-                    })
-                  : t("rules.adminOnlyEmptyZero")
-              }
-              actions={
-                <Button
-                  variant="primary"
-                  size="sm"
-                  disabled={relaunchingAdmin}
-                  onClick={onRelaunchAsAdmin}
-                >
-                  {relaunchingAdmin
-                    ? t("banner.relaunchingAdminBtn")
-                    : t("banner.relaunchAdminBtn")}
-                </Button>
-              }
-            />
+            <>
+              <div className="rules-summary-grid">
+                <div className="rules-summary-tile">
+                  <span className="rules-summary-label">
+                    {t("rules.summaryTotalLabel")}
+                  </span>
+                  <span className="rules-summary-val mono">
+                    {status?.rules_count ?? 0}
+                  </span>
+                </div>
+                <div className="rules-summary-tile">
+                  <span className="rules-summary-label">
+                    {t("rules.summaryEnabledLabel")}
+                  </span>
+                  <span className="rules-summary-val is-accent mono">
+                    {status?.enabled_rules_count ?? 0}
+                  </span>
+                </div>
+                <div className="rules-summary-tile">
+                  <span className="rules-summary-label">
+                    {t("rules.summaryKillSwitchLabel")}
+                  </span>
+                  <span className="rules-summary-val mono">
+                    {status?.kill_switch_rules_count ?? 0}
+                  </span>
+                </div>
+                <div className="rules-summary-tile">
+                  <span className="rules-summary-label">
+                    {t("rules.summaryTrackedLabel")}
+                  </span>
+                  <span className="rules-summary-val mono">
+                    {status?.active_tracked_pids ?? 0}
+                  </span>
+                </div>
+                <div className="rules-summary-tile">
+                  <span className="rules-summary-label">
+                    {t("rules.summaryUpdaterLabel")}
+                  </span>
+                  <span className="rules-summary-val is-state">
+                    {status?.config.system_updater?.enabled
+                      ? t("rules.summaryStateEnabled")
+                      : t("rules.summaryStateDisabled")}
+                  </span>
+                </div>
+              </div>
+              <EmptyState
+                icon={<ShieldIcon width={24} height={24} />}
+                description={
+                  (status?.rules_count ?? 0) > 0
+                    ? t("rules.adminOnlyEmpty", {
+                        count: status?.rules_count ?? 0,
+                      })
+                    : t("rules.adminOnlyEmptyZero")
+                }
+                actions={
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    disabled={relaunchingAdmin}
+                    onClick={onRelaunchAsAdmin}
+                  >
+                    {relaunchingAdmin
+                      ? t("banner.relaunchingAdminBtn")
+                      : t("banner.relaunchAdminBtn")}
+                  </Button>
+                }
+              />
+            </>
           ) : (
             <EmptyState
               description={t("rules.emptyText")}

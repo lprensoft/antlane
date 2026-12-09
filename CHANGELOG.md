@@ -19,7 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### 变更
 
-- **分层权限模型（仅应用规则与高危安全功能需管理员权限）**：普通用户模式不再锁定为全只读视图，现可完整管理订阅配置、切换代理节点与延迟测速、调整流量模式与 Mixed 端口、编辑自定义分流规则、管理未绑定应用规则的独立代理、探测出口 IP 与更新 Geo 数据库及刷新 DNS 缓存；应用规则与 WFP 网络锁、引擎总开关、内置内核启停与自定义内核路径、IPv6 防泄漏、DNS 透明劫持策略、连接历史、流量统计、服务/内核日志及配置还原与明文导出仍严格要求管理员权限。
+- **普通用户开放脱敏监控与总览视图**：普通用户会话现可浏览仪表盘聚合计数（已代理连接数与追踪进程数）与精确启用规则数、「应用规则」页只读概况（规则总数、已启用数、网络锁规则数、追踪进程数与系统更新通道开关状态）、「流量统计」的总体趋势与代理节点排行（并将所有应用规则流量合并为单行「应用规则（汇总）」，隐藏程序路径与分应用明细），以及「连接日志」的总体计数与 Mixed 端口实时连接记录；应用规则控制的连接明细、单条规则内容、清空统计/日志及服务/内核日志仍严格限定为管理员权限。
+- **分层权限模型（仅应用规则与高危安全功能需管理员权限）**：普通用户模式不再锁定为全只读视图，现可完整管理订阅配置、切换代理节点与延迟测速、调整流量模式与 Mixed 端口、编辑自定义分流规则、管理未绑定应用规则的独立代理、探测出口 IP 与更新 Geo 数据库及刷新 DNS 缓存；应用规则与 WFP 网络锁、引擎总开关、内置内核启停与自定义内核路径、IPv6 防泄漏、DNS 透明劫持策略、应用规则连接明细、清除历史统计与日志、服务/内核日志及配置还原与明文导出仍严格要求管理员权限。
 
 #### 修复
 
@@ -47,7 +48,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### Changed
 
-- **Two-Tier Privilege Model (Admin Required Only for App Rules & Security Controls)**: Standard-user desktop sessions are no longer locked into a full read-only summary view and can now manage subscriptions/profiles, select proxy nodes and run latency tests, switch proxy modes and toggle Mixed port, edit custom routing rules, manage standalone custom proxies not referenced by privileged policies, probe public exit IP, update Geo databases, and flush DNS cache; App Rules and WFP Kill Switch locks, master engine toggle, built-in core start/stop and custom kernel paths, IPv6 leak guard, DNS hijack policy, connection/traffic telemetry, service/core logs, and backup import/plaintext export remain strictly Administrator-only.
+- **Scoped Read-Only Monitoring & Aggregate Overview for Standard Users**: Standard-user sessions can now view Dashboard aggregate counters (proxied connections and tracked process count) and accurate enabled rule counts, an App Rules read-only summary card (total, enabled, Kill Switch, tracked processes, and system updater toggle), Traffic Stats trends and per-proxy breakdowns (combining all App Rule traffic into a single non-expandable **App Rules (Summary)** row without per-app names or paths), and Connection Logs aggregate counters alongside live Mixed Port connections; individual App Rule details and paths, WinDivert App Rule connection events, clearing stats or logs, and service/core logs remain strictly Administrator-only.
+- **Two-Tier Privilege Model (Admin Required Only for App Rules & Security Controls)**: Standard-user desktop sessions are no longer locked into a full read-only summary view and can now manage subscriptions/profiles, select proxy nodes and run latency tests, switch proxy modes and toggle Mixed port, edit custom routing rules, manage standalone custom proxies not referenced by privileged policies, probe public exit IP, update Geo databases, and flush DNS cache; App Rules and WFP Kill Switch locks, master engine toggle, built-in core start/stop and custom kernel paths, IPv6 leak guard, DNS hijack policy, App Rule connection details, clearing telemetry, service/core logs, and backup import/plaintext export remain strictly Administrator-only.
 
 #### Fixed
 

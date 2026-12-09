@@ -223,7 +223,7 @@ impl RequestHandler for AntlaneEngine {
                     data: Box::new(self.get_user_status().await),
                 },
                 IpcRequest::GetRecentEvents { since_id, limit } => IpcResponse::Events {
-                    items: self.get_recent_events(since_id, limit),
+                    items: self.get_recent_events_for_caller(since_id, limit, client_elevated),
                 },
                 IpcRequest::ClearEvents => {
                     self.clear_events();
@@ -698,14 +698,16 @@ impl RequestHandler for AntlaneEngine {
                         message: e.to_string(),
                     },
                 },
-                IpcRequest::GetTrafficStats { buckets } => match self.get_traffic_stats(buckets) {
-                    Ok(data) => IpcResponse::TrafficStats {
-                        data: Box::new(data),
-                    },
-                    Err(e) => IpcResponse::Error {
-                        message: e.to_string(),
-                    },
-                },
+                IpcRequest::GetTrafficStats { buckets } => {
+                    match self.get_traffic_stats_for_caller(buckets, client_elevated) {
+                        Ok(data) => IpcResponse::TrafficStats {
+                            data: Box::new(data),
+                        },
+                        Err(e) => IpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
                 IpcRequest::ClearTrafficStats => match self.clear_traffic_stats() {
                     Ok(()) => IpcResponse::Ok,
                     Err(e) => IpcResponse::Error {
@@ -1839,6 +1841,12 @@ mod tests {
                             block_ipv6_on_proxy: true,
                             system_updater_enabled: false,
                             rules_count: 2,
+                            enabled_rules_count: 1,
+                            kill_switch_rules_count: 1,
+                            active_tracked_pids: 3,
+                            total_connections: 10,
+                            total_proxied: 8,
+                            total_blocked: 2,
                             default_proxy_id: None,
                             proxies: vec![],
                             upstream_health: std::collections::HashMap::new(),
@@ -1853,6 +1861,10 @@ mod tests {
                     IpcRequest::ListRoutingTemplates => IpcResponse::RoutingTemplates {
                         items: vec![],
                         active_template_id: None,
+                    },
+                    IpcRequest::GetRecentEvents { .. } => IpcResponse::Events { items: vec![] },
+                    IpcRequest::GetTrafficStats { .. } => IpcResponse::TrafficStats {
+                        data: Box::default(),
                     },
                     _ => IpcResponse::Ok,
                 }
@@ -1934,6 +1946,24 @@ mod tests {
             .unwrap(),
             IpcResponse::Ok
         ));
+        assert!(matches!(
+            send_single_ipc_request(
+                &pipe,
+                &IpcRequest::GetRecentEvents {
+                    since_id: 0,
+                    limit: 10,
+                }
+            )
+            .await
+            .unwrap(),
+            IpcResponse::Events { .. }
+        ));
+        assert!(matches!(
+            send_single_ipc_request(&pipe, &IpcRequest::GetTrafficStats { buckets: vec![] })
+                .await
+                .unwrap(),
+            IpcResponse::TrafficStats { .. }
+        ));
 
         for admin_req in [
             IpcRequest::GetStatus,
@@ -1961,10 +1991,8 @@ mod tests {
             IpcRequest::EmergencyUnlock,
             IpcRequest::SyncWfp,
             IpcRequest::ReloadWinDivert,
-            IpcRequest::GetRecentEvents {
-                since_id: 0,
-                limit: 10,
-            },
+            IpcRequest::ClearEvents,
+            IpcRequest::ClearTrafficStats,
             IpcRequest::GetServiceLogs { limit: 10 },
             IpcRequest::ImportBackup {
                 json_content: "{}".into(),

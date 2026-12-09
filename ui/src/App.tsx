@@ -721,7 +721,7 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (isElevated !== true || serviceOffline || !recordingLogs) return;
+    if (userUnavailable || !recordingLogs) return;
     let active = true;
     let inFlight = false;
     const poll = async () => {
@@ -1844,7 +1844,7 @@ export default function App() {
               status={status}
               events={events}
               recordingLogs={recordingLogs}
-              serviceOffline={serviceOffline}
+              serviceOffline={userUnavailable}
               isElevated={isElevated}
               relaunchingAdmin={relaunchingAdmin}
               onRelaunchAsAdmin={() => void handleRelaunchAsAdmin()}
@@ -1859,7 +1859,7 @@ export default function App() {
           {page === "traffic" && (
             <TrafficStatsPage
               status={status}
-              serviceOffline={adminUnavailable}
+              serviceOffline={userUnavailable}
               serviceActuallyOffline={serviceOffline}
               isElevated={isElevated}
               relaunchingAdmin={relaunchingAdmin}

@@ -355,6 +355,11 @@ export interface EngineStatus {
   upstream_health: Record<string, ProxyHealthStatus>;
   active_tracked_pids: number;
   rules_count?: number | null;
+  enabled_rules_count?: number | null;
+  kill_switch_rules_count?: number | null;
+  total_connections?: number | null;
+  total_proxied?: number | null;
+  total_blocked?: number | null;
   privileged_proxy_ids?: string[];
   user_scoped?: boolean;
   config: AppConfig;
@@ -513,6 +518,7 @@ export interface BackupImportResult {
 
 export const TRAFFIC_MIXED_PORT_KEY = "__mixed_port__";
 export const TRAFFIC_SYSTEM_UPDATER_KEY = "__system_updater__";
+export const TRAFFIC_APP_RULES_SUMMARY_KEY = "__app_rules_summary__";
 
 export type TrafficRange =
   | "today"

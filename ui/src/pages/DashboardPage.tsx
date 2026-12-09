@@ -393,6 +393,13 @@ export function DashboardPage({
     : undefined;
 
   const rulesCount = status?.rules_count ?? status?.config.rules.length ?? 0;
+  const enabledRulesCount =
+    status?.enabled_rules_count ??
+    (status?.config.rules.length
+      ? status.config.rules.filter((r) => r.enabled).length
+      : rulesCount);
+  const totalProxiedCount =
+    status?.diagnostics?.total_proxied ?? status?.total_proxied ?? null;
   const externalProxyCount = status?.config.proxies.length ?? 0;
   const hasDefaultCustomProxy = Boolean(
     !mihomoCfg?.enabled &&
@@ -456,7 +463,7 @@ export function DashboardPage({
     : driverDegraded
       ? t("dash.heroDriverDegradedDesc", { mixed: mixedSuffix })
       : engineEnabled
-        ? t("dash.heroActiveDesc", { rules: rulesCount, mixed: mixedSuffix })
+        ? t("dash.heroActiveDesc", { rules: enabledRulesCount, mixed: mixedSuffix })
         : t("dash.heroPausedDesc");
 
   const uptimeText = serviceOffline
@@ -835,13 +842,15 @@ export function DashboardPage({
             <div className="dash-live-subtile">
               <div className="dash-live-sublabel">{t("dash.liveConnections")}</div>
               <div className="dash-live-num is-blue mono">
-                {status?.diagnostics ? status.diagnostics.total_proxied : "-"}
+                {totalProxiedCount !== null ? totalProxiedCount : "-"}
               </div>
             </div>
             <div className="dash-live-subtile">
               <div className="dash-live-sublabel">{t("dash.liveApps")}</div>
               <div className="dash-live-num is-purple mono">
-                {status?.diagnostics ? status.active_tracked_pids : "-"}
+                {!serviceOffline && status && (status.diagnostics || status.user_scoped)
+                  ? status.active_tracked_pids
+                  : "-"}
               </div>
             </div>
           </div>

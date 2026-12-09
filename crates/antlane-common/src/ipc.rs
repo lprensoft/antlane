@@ -255,6 +255,16 @@ pub struct EngineStatus {
     #[serde(default)]
     pub rules_count: Option<usize>,
     #[serde(default)]
+    pub enabled_rules_count: Option<usize>,
+    #[serde(default)]
+    pub kill_switch_rules_count: Option<usize>,
+    #[serde(default)]
+    pub total_connections: Option<u64>,
+    #[serde(default)]
+    pub total_proxied: Option<u64>,
+    #[serde(default)]
+    pub total_blocked: Option<u64>,
+    #[serde(default)]
     pub privileged_proxy_ids: Vec<Uuid>,
     #[serde(default)]
     pub user_scoped: bool,
@@ -359,8 +369,9 @@ pub struct UserMihomoStatus {
 
 /// Least-privilege status snapshot returned on `GetUserStatus` over `AntlaneUser`.
 /// Omits all `AppRule` entries/paths, proxy usernames/passwords, `WfpFilterRecord`s,
-/// raw `DiagnosticsSnapshot` counters/ports, and `active_tracked_pids`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// and raw `DiagnosticsSnapshot` internals (`relay_port`, `nat_entries`, `udp_flows`, `active_jobs`),
+/// while exposing non-sensitive aggregate counts for dashboard/overview counters.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct UserEngineStatus {
     pub service_running: bool,
     pub engine_enabled: bool,
@@ -376,6 +387,18 @@ pub struct UserEngineStatus {
     pub block_ipv6_on_proxy: bool,
     pub system_updater_enabled: bool,
     pub rules_count: usize,
+    #[serde(default)]
+    pub enabled_rules_count: usize,
+    #[serde(default)]
+    pub kill_switch_rules_count: usize,
+    #[serde(default)]
+    pub active_tracked_pids: usize,
+    #[serde(default)]
+    pub total_connections: u64,
+    #[serde(default)]
+    pub total_proxied: u64,
+    #[serde(default)]
+    pub total_blocked: u64,
     #[serde(default)]
     pub default_proxy_id: Option<Uuid>,
     #[serde(default)]
@@ -438,8 +461,13 @@ impl EngineStatus {
             },
             wfp_filters: Vec::new(),
             upstream_health: u.upstream_health,
-            active_tracked_pids: 0,
+            active_tracked_pids: u.active_tracked_pids,
             rules_count: Some(u.rules_count),
+            enabled_rules_count: Some(u.enabled_rules_count),
+            kill_switch_rules_count: Some(u.kill_switch_rules_count),
+            total_connections: Some(u.total_connections),
+            total_proxied: Some(u.total_proxied),
+            total_blocked: Some(u.total_blocked),
             privileged_proxy_ids,
             user_scoped: true,
             config: AppConfig {
@@ -834,7 +862,10 @@ impl IpcRequest {
             | Self::TestProxy { .. }
             | Self::TestProxyV2 { .. }
             // Non-privileged mihomo settings patch (atomically merged inside lifecycle_lock)
-            | Self::SaveUserMihomoConfig { .. } => true,
+            | Self::SaveUserMihomoConfig { .. }
+            // Scoped read-only telemetry (engine restricts events to Mixed Port and redacts AppRule details in traffic stats)
+            | Self::GetRecentEvents { .. }
+            | Self::GetTrafficStats { .. } => true,
 
             // Admin-only: Full Machine Status, App Rules, WFP/Kill Switch, Engine/Core Control, Privacy/Logs/Backups
             Self::GetStatus
@@ -849,9 +880,7 @@ impl IpcRequest {
             | Self::SetBlockIpv6OnProxy { .. }
             | Self::SaveSystemUpdaterConfig { .. }
             | Self::SetMihomoLogLevel { .. }
-            | Self::GetRecentEvents { .. }
             | Self::ClearEvents
-            | Self::GetTrafficStats { .. }
             | Self::ClearTrafficStats
             | Self::GetServiceLogs { .. }
             | Self::ClearServiceLogs
@@ -1077,6 +1106,11 @@ mod tests {
             IpcRequest::SaveUserMihomoConfig {
                 patch: UserMihomoConfigPatch::default(),
             },
+            IpcRequest::GetRecentEvents {
+                since_id: 0,
+                limit: 10,
+            },
+            IpcRequest::GetTrafficStats { buckets: vec![] },
         ];
 
         for req in &allowed {
@@ -1102,12 +1136,7 @@ mod tests {
             IpcRequest::SetMihomoLogLevel {
                 log_level: MihomoLogLevel::Info,
             },
-            IpcRequest::GetRecentEvents {
-                since_id: 0,
-                limit: 10,
-            },
             IpcRequest::ClearEvents,
-            IpcRequest::GetTrafficStats { buckets: vec![] },
             IpcRequest::ClearTrafficStats,
             IpcRequest::GetServiceLogs { limit: 50 },
             IpcRequest::ClearServiceLogs,
