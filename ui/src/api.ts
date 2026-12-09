@@ -69,8 +69,8 @@ export const api = {
   reloadWinDivert: () => invoke<void>("reload_windivert"),
   pickExecutable: () => invoke<string | null>("pick_executable"),
   pickDirectory: () => invoke<string | null>("pick_directory"),
-  saveMihomoConfig: (config: MihomoConfig) =>
-    invoke<void>("save_mihomo_config", { config }),
+  saveMihomoConfig: (config: MihomoConfig, applyBundledBinaryName = false) =>
+    invoke<void>("save_mihomo_config", { config, applyBundledBinaryName }),
   saveUserMihomoConfig: (patch: UserMihomoConfigPatch) =>
     invoke<void>("save_user_mihomo_config", { patch }),
   pickAndImportMihomoYaml: () =>
@@ -82,6 +82,8 @@ export const api = {
   clearMihomoLogs: () => invoke<void>("clear_mihomo_logs"),
   setMihomoLogLevel: (logLevel: MihomoLogLevel) =>
     invoke<void>("set_mihomo_log_level", { logLevel }),
+  setMihomoBundledBinaryName: (bundledBinaryName: string | null) =>
+    invoke<void>("set_mihomo_bundled_binary_name", { bundledBinaryName }),
   getServiceLogs: (limit = 1000) => invoke<string[]>("get_service_logs", { limit }),
   clearServiceLogs: () => invoke<void>("clear_service_logs"),
   getAppLogs: (limit = 500) => invoke<string[]>("get_app_logs", { limit }),

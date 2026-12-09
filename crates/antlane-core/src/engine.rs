@@ -256,7 +256,18 @@ impl AntlaneEngine {
             }
         }
 
-        let mihomo_exe = mihomo.active_binary_path().filter(|p| p.is_file());
+        let startup_alias_ok = match mihomo.sync_bundled_alias_on_startup().await {
+            Ok(_) => true,
+            Err(e) => {
+                warn!("Failed syncing renamed built-in mihomo binary on startup: {}", e);
+                false
+            }
+        };
+        let mihomo_exe = if startup_alias_ok {
+            mihomo.verified_wfp_exempt_binary_path()
+        } else {
+            None
+        };
 
         let process_tree = Arc::new(ProcessTreeTracker::new());
         process_tree.update_rules(&config.rules);
@@ -563,8 +574,7 @@ impl AntlaneEngine {
                     let cur_pkg_exes = if pkg_rules.is_empty() {
                         Vec::new()
                     } else {
-                        let extra_protected_exe =
-                            eng2.mihomo.active_binary_path().filter(|p| p.is_file());
+                        let extra_protected_exe = eng2.mihomo.verified_wfp_exempt_binary_path();
                         match tokio::task::spawn_blocking(move || {
                             resolve_protected_package_family_exes(pkg_rules, extra_protected_exe)
                         })
@@ -785,7 +795,7 @@ impl AntlaneEngine {
         );
         self.sync_dns_state();
 
-        let mihomo_exe = self.mihomo.active_binary_path().filter(|p| p.is_file());
+        let mihomo_exe = self.mihomo.verified_wfp_exempt_binary_path();
         {
             let mut wfp_guard = self.wfp.lock().await;
             if let Some(wfp) = wfp_guard.as_mut() {
@@ -962,7 +972,7 @@ impl AntlaneEngine {
 
         let cfg = self.state.config.read().unwrap().clone();
         let health = self.state.health.read().unwrap().clone();
-        let mihomo_exe = self.mihomo.active_binary_path().filter(|p| p.is_file());
+        let mihomo_exe = self.mihomo.verified_wfp_exempt_binary_path();
         let needs_wfp = config_needs_wfp(&cfg, mihomo_exe.as_deref());
         if !needs_wfp {
             *wfp_guard = None;
@@ -998,7 +1008,7 @@ impl AntlaneEngine {
         }
 
         if wfp_guard.is_none() {
-            let mihomo_exe = self.mihomo.active_binary_path().filter(|p| p.is_file());
+            let mihomo_exe = self.mihomo.verified_wfp_exempt_binary_path();
             match WfpManager::initialize(relay_port, mihomo_exe) {
                 Ok(mgr) => {
                     *wfp_guard = Some(mgr);
@@ -1238,6 +1248,7 @@ impl AntlaneEngine {
                 running: mihomo.running,
                 version: mihomo.version,
                 binary_exists: mihomo.binary_exists,
+                bundled_binary_exists: mihomo.bundled_binary_exists,
                 has_profile: mihomo.has_profile,
                 active_profile_id: mihomo.active_profile_id,
                 active_profile_name: mihomo.active_profile_name,
@@ -1262,6 +1273,7 @@ impl AntlaneEngine {
                 dns_block_dot_853: mihomo.config.dns.block_dot_853,
                 dns_fail_closed: mihomo.config.dns.fail_closed,
                 has_custom_binary: mihomo.has_custom_binary,
+                bundled_binary_name: mihomo.config.bundled_binary_name,
                 log_level: mihomo.config.log_level,
             },
         }
@@ -2334,10 +2346,58 @@ impl AntlaneEngine {
         let path = config_path.unwrap_or_else(Self::default_config_path);
         write_wfp_audit_manifest(&path, &[], &[])
     }
+}
+
+enum MihomoConfigMutation {
+    Full {
+        config: MihomoConfig,
+        apply_bundled_binary_name: bool,
+    },
+    BundledBinaryName(Option<String>),
+}
+
+impl AntlaneEngine {
 
     pub async fn save_mihomo_config(
         &self,
         config: MihomoConfig,
+        caller_elevated: bool,
+    ) -> Result<()> {
+        self.save_mihomo_config_with_options(config, caller_elevated, true)
+            .await
+    }
+
+    pub async fn save_mihomo_config_with_options(
+        &self,
+        config: MihomoConfig,
+        caller_elevated: bool,
+        apply_bundled_binary_name: bool,
+    ) -> Result<()> {
+        self.mutate_mihomo_config(
+            MihomoConfigMutation::Full {
+                config,
+                apply_bundled_binary_name,
+            },
+            caller_elevated,
+        )
+        .await
+    }
+
+    pub async fn set_mihomo_bundled_binary_name(
+        &self,
+        bundled_binary_name: Option<String>,
+        caller_elevated: bool,
+    ) -> Result<()> {
+        self.mutate_mihomo_config(
+            MihomoConfigMutation::BundledBinaryName(bundled_binary_name),
+            caller_elevated,
+        )
+        .await
+    }
+
+    async fn mutate_mihomo_config(
+        &self,
+        mutation: MihomoConfigMutation,
         caller_elevated: bool,
     ) -> Result<()> {
         let relay_port = self
@@ -2350,17 +2410,56 @@ impl AntlaneEngine {
         let prev_dns_port = self.mihomo.runtime_dns_port();
         let prev_applied_dns = self.mihomo.applied_dns_state();
         let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
-        if config.custom_binary_path.is_some() && caller_elevated {
-            let staged = self.mihomo.staged_custom_binary_path();
-            let mut wfp_guard = self.wfp.lock().await;
-            if let Some(wfp) = wfp_guard.as_mut() {
-                let _ = wfp.set_extra_exempt_executable(Some(staged));
+        let pre_start_hook: Option<crate::mihomo::PreStartBinaryHook<'_>> = if caller_elevated {
+            let wfp_lock = &self.wfp;
+            Some(Box::new(move |exe| {
+                Box::pin(async move {
+                    let mut wfp_guard = wfp_lock.lock().await;
+                    if let Some(wfp) = wfp_guard.as_mut() {
+                        wfp.set_extra_exempt_executable(exe)
+                            .map_err(|e| anyhow!("更新 WFP 内核出站豁免失败: {e}"))?;
+                    }
+                    Ok(())
+                })
+            }))
+        } else {
+            None
+        };
+        let save_res = match mutation {
+            MihomoConfigMutation::Full {
+                config,
+                apply_bundled_binary_name,
+            } => {
+                self.mihomo
+                    .save_config_for_engine_with_options(
+                        config,
+                        block_ipv6,
+                        caller_elevated,
+                        Some(relay_port),
+                        pre_start_hook,
+                        !apply_bundled_binary_name,
+                    )
+                    .await
             }
-        }
-        let (prev_cfg, next_cfg) = self
-            .mihomo
-            .save_config_for_engine(config, block_ipv6, caller_elevated, Some(relay_port))
-            .await?;
+            MihomoConfigMutation::BundledBinaryName(bundled_binary_name) => {
+                self.mihomo
+                    .set_bundled_binary_name_with_pre_start_hook(
+                        bundled_binary_name,
+                        block_ipv6,
+                        caller_elevated,
+                        Some(relay_port),
+                        pre_start_hook,
+                    )
+                    .await
+            }
+        };
+        let (prev_cfg, next_cfg) = match save_res {
+            Ok(cfgs) => cfgs,
+            Err(e) => {
+                self.sync_mihomo_runtime_to_state().await;
+                return Err(e);
+            }
+        };
         self.sync_mihomo_runtime_to_state().await;
         let next_dns_port = self.mihomo.runtime_dns_port();
         let next_applied_dns = self.mihomo.applied_dns_state();
@@ -6529,6 +6628,7 @@ mod tests {
         let mihomo_pid = Arc::new(AtomicU32::new(0));
         let mut mihomo_cfg = MihomoConfig::default();
         mihomo_cfg.custom_binary_path = Some(r"C:\ProgramData\Antlane\custom-secret-core.exe".into());
+        mihomo_cfg.bundled_binary_name = Some("abc.exe".into());
         mihomo_cfg.dns.scope = DnsProxyScope::SystemTransparent;
         mihomo_cfg.dns.default_nameservers = vec!["192.0.2.53".into()];
         mihomo_cfg.dns.fake_ip_filter = vec!["internal.corp.secret".into()];
@@ -6639,6 +6739,10 @@ mod tests {
         assert_eq!(user_status.total_blocked, 0);
         assert!(user_status.has_wfp_error);
         assert!(user_status.mihomo.has_custom_binary);
+        assert_eq!(
+            user_status.mihomo.bundled_binary_name.as_deref(),
+            Some("abc.exe")
+        );
         assert_eq!(user_status.proxies.len(), 2);
         assert!(user_status.proxies[0].has_username);
         assert!(user_status.proxies[0].has_password);
@@ -6658,6 +6762,12 @@ mod tests {
         assert!(mapped.config.rules.is_empty());
         assert!(mapped.wfp_filters.is_empty());
         assert!(mapped.diagnostics.is_none());
+        assert_eq!(
+            mapped.mihomo.config.bundled_binary_name.as_deref(),
+            Some("abc.exe")
+        );
+        assert_eq!(mapped.mihomo.binary_path, None);
+        assert_eq!(mapped.mihomo.config.custom_binary_path, None);
         assert_eq!(mapped.privileged_proxy_ids, vec![bound_proxy_id]);
         assert_eq!(
             mapped.config.proxies[0].username.as_deref(),

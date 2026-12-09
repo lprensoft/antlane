@@ -444,8 +444,9 @@ pub fn build_backup_json(
 ) -> Result<String> {
     let mut clean_app = app_config.clone();
     let mut clean_mihomo = mihomo_config.clone();
-    // Never export machine-local custom binary paths.
+    // Never export machine-local custom binary paths or local binary aliases.
     clean_mihomo.custom_binary_path = None;
+    clean_mihomo.bundled_binary_name = None;
 
     let clean_profiles = if encrypted {
         match profiles_snapshot {
@@ -885,6 +886,7 @@ fn scan_unknown_fields(payload: &Value) -> Vec<String> {
             &[
                 "enabled",
                 "custom_binary_path",
+                "bundled_binary_name",
                 "mode",
                 "log_level",
                 "mixed_port_enabled",
@@ -1362,15 +1364,27 @@ pub fn prepare_backup_import(
         .and_then(Value::as_str)
         .map(|s| !s.trim().is_empty())
         .unwrap_or(false);
+    let bundled_alias_present = mihomo_raw
+        .get("bundled_binary_name")
+        .and_then(Value::as_str)
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
 
     let (mut app_config, skipped_proxy_ids) =
         parse_tolerant_app_config(app_raw, &mut skipped_items)?;
     let mut mihomo_config = parse_tolerant_mihomo_config(mihomo_raw, &mut warnings)?;
     mihomo_config.custom_binary_path = None;
+    mihomo_config.bundled_binary_name = None;
     if custom_binary_present {
         warnings.push(BackupWarning {
             code: "custom_binary_ignored".to_string(),
             message: "出于安全原因，备份中的自定义内核路径已忽略，将保留当前机器内核设置。".to_string(),
+        });
+    }
+    if bundled_alias_present {
+        warnings.push(BackupWarning {
+            code: "bundled_binary_name_ignored".to_string(),
+            message: "出于安全原因，备份中的内置内核自定义文件名已忽略，将保留当前机器内核设置。".to_string(),
         });
     }
 
@@ -2988,5 +3002,33 @@ mod tests {
         assert!(!plain_json.contains("CustomTplGroup"));
         let prepared_plain = prepare_backup_import(&plain_json, None, 19081, &[], None).unwrap();
         assert!(prepared_plain.routing_templates.is_none());
+    }
+
+    #[test]
+    fn backup_strips_and_ignores_bundled_binary_name() {
+        let (app, mut mihomo, snap, prefs) = sample_configs();
+        mihomo.bundled_binary_name = Some("abc.exe".to_string());
+
+        let exported =
+            build_backup_json(&app, &mihomo, Some(snap), None, Some(prefs), false, None).unwrap();
+        assert!(!exported.contains("abc.exe"));
+
+        let prepared = prepare_backup_import(&exported, None, 19081, &[], None).unwrap();
+        assert!(prepared.preview.unknown_fields.is_empty());
+        assert_eq!(prepared.mihomo_config.bundled_binary_name, None);
+
+        // Simulate hand-crafted backup payload containing bundled_binary_name
+        let mut raw_doc: serde_json::Value = serde_json::from_str(&exported).unwrap();
+        raw_doc["payload"]["mihomo_config"]["bundled_binary_name"] =
+            serde_json::Value::String("hijack.exe".to_string());
+        let crafted = serde_json::to_string(&raw_doc).unwrap();
+        let prepared_crafted = prepare_backup_import(&crafted, None, 19081, &[], None).unwrap();
+        assert!(prepared_crafted.preview.unknown_fields.is_empty());
+        assert_eq!(prepared_crafted.mihomo_config.bundled_binary_name, None);
+        assert!(prepared_crafted
+            .preview
+            .warnings
+            .iter()
+            .any(|w| w.code == "bundled_binary_name_ignored"));
     }
 }

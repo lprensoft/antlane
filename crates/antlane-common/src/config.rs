@@ -266,6 +266,8 @@ pub struct MihomoConfig {
     pub enabled: bool,
     #[serde(default)]
     pub custom_binary_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundled_binary_name: Option<String>,
     #[serde(default)]
     pub mode: MihomoMode,
     #[serde(default)]
@@ -301,6 +303,7 @@ impl Default for MihomoConfig {
         Self {
             enabled: false,
             custom_binary_path: None,
+            bundled_binary_name: None,
             mode: MihomoMode::Rule,
             log_level: MihomoLogLevel::Info,
             mixed_port_enabled: false,
@@ -550,6 +553,7 @@ mod tests {
     fn mihomo_config_defaults_legacy_log_level_to_info_and_round_trips() {
         let legacy: MihomoConfig = serde_json::from_str("{}").unwrap();
         assert_eq!(legacy.log_level, MihomoLogLevel::Info);
+        assert_eq!(legacy.bundled_binary_name, None);
 
         for (level, expected_str) in [
             (MihomoLogLevel::Silent, "silent"),
@@ -565,6 +569,15 @@ mod tests {
             let parsed: MihomoConfig = serde_json::from_str(&json).unwrap();
             assert_eq!(parsed.log_level, level);
         }
+
+        let mut renamed = MihomoConfig::default();
+        assert!(!serde_json::to_string(&renamed)
+            .unwrap()
+            .contains("bundled_binary_name"));
+        renamed.bundled_binary_name = Some("abc.exe".to_string());
+        let encoded = serde_json::to_string(&renamed).unwrap();
+        let decoded: MihomoConfig = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.bundled_binary_name.as_deref(), Some("abc.exe"));
     }
 
     #[test]

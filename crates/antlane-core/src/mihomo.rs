@@ -46,7 +46,9 @@ use tokio::sync::Mutex as AsyncMutex;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE};
-use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+use windows_sys::Win32::Storage::FileSystem::{
+    MoveFileExW, FILE_ATTRIBUTE_REPARSE_POINT, MOVEFILE_REPLACE_EXISTING,
+};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
     SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
@@ -98,6 +100,18 @@ const SYSTEM_FORBIDDEN_EXES: &[&str] = &[
     "smss.exe",
     "winlogon.exe",
     "system",
+];
+
+const BUNDLED_ALIAS_FORBIDDEN_EXES: &[&str] = &[
+    "uninstall.exe",
+    "custom-mihomo.exe",
+    "windivert.exe",
+    "windivert64.exe",
+];
+
+const WINDOWS_RESERVED_DEVICE_NAMES: &[&str] = &[
+    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
+    "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
 ];
 
 const CONFLICTING_YAML_KEYS: &[&str] = &[
@@ -214,17 +228,40 @@ pub fn default_bundled_geoip_path() -> Option<PathBuf> {
         .map(|dir| dir.join("geoip.metadb"))
 }
 
-pub fn load_mihomo_config(path: &Path) -> MihomoConfig {
-    if path.exists() {
-        match fs::read_to_string(path) {
-            Ok(text) => match serde_json::from_str::<MihomoConfig>(&text) {
-                Ok(cfg) => return cfg,
-                Err(e) => warn!("Failed parsing mihomo config {}: {}", path.display(), e),
-            },
-            Err(e) => warn!("Failed reading mihomo config {}: {}", path.display(), e),
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MihomoConfigLoadState {
+    Loaded,
+    Missing,
+    Failed,
+}
+
+fn load_mihomo_config_with_status(path: &Path) -> (MihomoConfig, MihomoConfigLoadState) {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            (MihomoConfig::default(), MihomoConfigLoadState::Missing)
         }
+        Err(e) => {
+            warn!("Failed checking mihomo config {}: {}", path.display(), e);
+            (MihomoConfig::default(), MihomoConfigLoadState::Failed)
+        }
+        Ok(_) => match fs::read_to_string(path) {
+            Ok(text) => match serde_json::from_str::<MihomoConfig>(&text) {
+                Ok(cfg) => (cfg, MihomoConfigLoadState::Loaded),
+                Err(e) => {
+                    warn!("Failed parsing mihomo config {}: {}", path.display(), e);
+                    (MihomoConfig::default(), MihomoConfigLoadState::Failed)
+                }
+            },
+            Err(e) => {
+                warn!("Failed reading mihomo config {}: {}", path.display(), e);
+                (MihomoConfig::default(), MihomoConfigLoadState::Failed)
+            }
+        },
     }
-    MihomoConfig::default()
+}
+
+pub fn load_mihomo_config(path: &Path) -> MihomoConfig {
+    load_mihomo_config_with_status(path).0
 }
 
 pub fn save_mihomo_config_file(path: &Path, cfg: &MihomoConfig) -> Result<()> {
@@ -305,16 +342,583 @@ pub fn validate_custom_binary_path(raw: &str) -> Result<PathBuf> {
     Ok(PathBuf::from(trimmed))
 }
 
+/// Normalizes and validates an optional custom filename for the bundled built-in `mihomo.exe` copy.
+/// Returns `Ok(None)` when unset, empty, or equal to `mihomo.exe` (default bundled core).
+pub fn normalize_bundled_binary_name(raw: Option<&str>) -> Result<Option<String>> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if trimmed.contains("..")
+        || trimmed.chars().any(|c| {
+            c.is_whitespace()
+                || c.is_control()
+                || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+        })
+    {
+        bail!("内核文件名只能包含字母、数字、'-'、'_' 和 '.'，且不能包含路径或空白字符");
+    }
+
+    let bytes = trimmed.as_bytes();
+    let stem = if bytes.len() >= 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".exe") {
+        &trimmed[..trimmed.len() - 4]
+    } else {
+        trimmed
+    };
+    if stem.is_empty()
+        || stem.starts_with('.')
+        || stem.ends_with('.')
+        || stem.contains("..")
+        || !stem
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        bail!("内核文件名只能包含字母、数字、'-'、'_' 和 '.'，且不能以 '.' 开头或结尾");
+    }
+
+    let normalized = format!("{stem}.exe");
+    if normalized.len() > 64 {
+        bail!("内核文件名长度不能超过 64 个字符");
+    }
+
+    let base_stem = stem.split('.').next().unwrap_or("");
+    if WINDOWS_RESERVED_DEVICE_NAMES
+        .iter()
+        .any(|reserved| base_stem.eq_ignore_ascii_case(reserved))
+    {
+        bail!("内核文件名不能使用 Windows 保留设备名 '{base_stem}'");
+    }
+
+    let lower = normalized.to_ascii_lowercase();
+    if lower == "mihomo.exe" {
+        return Ok(None);
+    }
+    if SYSTEM_FORBIDDEN_EXES.contains(&lower.as_str())
+        || BUNDLED_ALIAS_FORBIDDEN_EXES.contains(&lower.as_str())
+    {
+        bail!("禁止将系统或 Antlane 保留进程名 '{normalized}' 用作内核文件名");
+    }
+
+    Ok(Some(normalized))
+}
+
+fn normalized_optional_bundled_name_key(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw.map(str::trim).filter(|s| !s.is_empty())?;
+    let bytes = trimmed.as_bytes();
+    let stem = if bytes.len() >= 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".exe") {
+        &trimmed[..trimmed.len() - 4]
+    } else {
+        trimmed
+    };
+    let lower = format!("{stem}.exe").to_ascii_lowercase();
+    if lower == "mihomo.exe" {
+        None
+    } else {
+        Some(lower)
+    }
+}
+
+pub fn resolve_binary_path_with_home(cfg: &MihomoConfig, home_dir: &Path) -> Result<PathBuf> {
+    if let Some(custom) = cfg.custom_binary_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return validate_custom_binary_path(custom);
+    }
+    if let Some(alias) = normalize_bundled_binary_name(cfg.bundled_binary_name.as_deref())? {
+        let alias_path = home_dir.join("bin").join(alias);
+        validate_path_no_reparse_ancestors(&alias_path)?;
+        if fs::symlink_metadata(&alias_path).is_ok() {
+            ensure_regular_non_reparse_file(&alias_path)?;
+        }
+        return Ok(alias_path);
+    }
+    let bundled =
+        default_bundled_mihomo_path().ok_or_else(|| anyhow!("无法定位内置 mihomo.exe 路径"))?;
+    validate_path_no_reparse_ancestors(&bundled)?;
+    if fs::symlink_metadata(&bundled).is_ok() {
+        ensure_regular_non_reparse_file(&bundled)?;
+    }
+    Ok(bundled)
+}
+
 pub fn resolve_binary_path(cfg: &MihomoConfig) -> Result<PathBuf> {
     if let Some(custom) = cfg.custom_binary_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         return validate_custom_binary_path(custom);
     }
     let bundled =
         default_bundled_mihomo_path().ok_or_else(|| anyhow!("无法定位内置 mihomo.exe 路径"))?;
-    if bundled.exists() {
-        validate_path_no_reparse_ancestors(&bundled)?;
+    validate_path_no_reparse_ancestors(&bundled)?;
+    if fs::symlink_metadata(&bundled).is_ok() {
+        ensure_regular_non_reparse_file(&bundled)?;
     }
     Ok(bundled)
+}
+
+fn sha256_file_bytes(path: &Path) -> Result<[u8; 32]> {
+    use std::io::Read;
+    let mut file =
+        fs::File::open(path).with_context(|| format!("无法打开内核文件 {}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .with_context(|| format!("读取内核文件失败 {}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize().into())
+}
+
+fn to_extended_win_wide(path: &Path) -> std::io::Result<Vec<u16>> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    let abs = std::path::absolute(path)?;
+    let mut wide: Vec<u16> = OsStr::new(abs.as_os_str())
+        .encode_wide()
+        .map(|u| if u == b'/' as u16 { b'\\' as u16 } else { u })
+        .collect();
+    let starts_with = |prefix: &[u8]| -> bool {
+        wide.len() >= prefix.len()
+            && wide
+                .iter()
+                .zip(prefix.iter())
+                .all(|(&w, &p)| w == p as u16)
+    };
+    let mut extended = if starts_with(br"\\?\") || starts_with(br"\\.\") {
+        wide
+    } else if starts_with(br"\\") {
+        let mut buf: Vec<u16> = br"\\?\UNC\".iter().map(|&b| b as u16).collect();
+        buf.extend_from_slice(&wide[2..]);
+        buf
+    } else {
+        let mut buf: Vec<u16> = br"\\?\".iter().map(|&b| b as u16).collect();
+        buf.append(&mut wide);
+        buf
+    };
+    extended.push(0);
+    Ok(extended)
+}
+
+fn replace_file_atomic_win(src: &Path, dest: &Path) -> std::io::Result<()> {
+    let src_w = to_extended_win_wide(src)?;
+    let dest_w = to_extended_win_wide(dest)?;
+    let ok = unsafe { MoveFileExW(src_w.as_ptr(), dest_w.as_ptr(), MOVEFILE_REPLACE_EXISTING) };
+    if ok == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+fn ensure_regular_non_reparse_file(path: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(path)
+        .with_context(|| format!("找不到内核文件: {}", path.display()))?;
+    if meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    {
+        bail!("出于安全限制，不允许使用符号链接或重解析点: {}", path.display());
+    }
+    if !meta.is_file() {
+        bail!("指定路径不是普通可执行文件: {}", path.display());
+    }
+    Ok(())
+}
+
+const MANAGED_BUNDLED_ALIASES_FILE: &str = "bundled-aliases.json";
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+struct ManagedBundledAliasManifest {
+    #[serde(default)]
+    managed_files: Vec<String>,
+}
+
+fn is_service_bundled_alias_tmp(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let Some(mid) = lower
+        .strip_prefix("bundled-alias.")
+        .and_then(|s| s.strip_suffix(".exe.tmp"))
+    else {
+        return false;
+    };
+    mid.len() == 32 && mid.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn managed_bundled_aliases_manifest_path(home_dir: &Path) -> PathBuf {
+    home_dir.join(MANAGED_BUNDLED_ALIASES_FILE)
+}
+
+fn normalize_manifest_alias_entry(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains("..") {
+        return None;
+    }
+    normalize_bundled_binary_name(Some(trimmed)).ok().flatten()
+}
+
+fn load_managed_bundled_aliases_strict(home_dir: &Path) -> Result<Vec<String>> {
+    let manifest_path = managed_bundled_aliases_manifest_path(home_dir);
+    validate_path_no_reparse_ancestors(&manifest_path)?;
+    match fs::symlink_metadata(&manifest_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(anyhow!(
+                "检查托管内核清单 {} 失败: {e}",
+                manifest_path.display()
+            ));
+        }
+        Ok(_) => {
+            ensure_regular_non_reparse_file(&manifest_path)?;
+        }
+    }
+    let text = fs::read_to_string(&manifest_path)
+        .with_context(|| format!("读取托管内核清单 {} 失败", manifest_path.display()))?;
+    let manifest = serde_json::from_str::<ManagedBundledAliasManifest>(&text)
+        .with_context(|| format!("解析托管内核清单 {} 失败", manifest_path.display()))?;
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for entry in manifest.managed_files {
+        if let Some(norm) = normalize_manifest_alias_entry(&entry) {
+            if seen.insert(norm.to_ascii_lowercase()) {
+                out.push(norm);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn has_existing_managed_alias_state(home_dir: &Path) -> bool {
+    let manifest_path = managed_bundled_aliases_manifest_path(home_dir);
+    if fs::symlink_metadata(&manifest_path).is_ok() {
+        return true;
+    }
+    !matches!(load_managed_bundled_aliases_strict(home_dir), Ok(list) if list.is_empty())
+}
+
+fn save_managed_bundled_aliases(home_dir: &Path, names: &[String]) -> Result<()> {
+    let manifest_path = managed_bundled_aliases_manifest_path(home_dir);
+    validate_path_no_reparse_ancestors(&manifest_path)?;
+    if fs::symlink_metadata(&manifest_path).is_ok() {
+        ensure_regular_non_reparse_file(&manifest_path)?;
+    }
+    let mut seen = HashSet::new();
+    let mut deduped = Vec::new();
+    for name in names {
+        if let Some(norm) = normalize_manifest_alias_entry(name) {
+            if seen.insert(norm.to_ascii_lowercase()) {
+                deduped.push(norm);
+            }
+        }
+    }
+    if deduped.is_empty() {
+        match fs::remove_file(&manifest_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(anyhow!(
+                    "删除空托管内核清单 {} 失败: {e}",
+                    manifest_path.display()
+                ));
+            }
+        }
+        return Ok(());
+    }
+    let payload = ManagedBundledAliasManifest {
+        managed_files: deduped,
+    };
+    let json = serde_json::to_string_pretty(&payload)
+        .with_context(|| "序列化托管内核清单失败".to_string())?;
+    let tmp_path = home_dir.join(format!("bundled-aliases.{}.json.tmp", Uuid::new_v4().simple()));
+    fs::write(&tmp_path, json).with_context(|| {
+        format!("写入托管内核清单临时文件 {} 失败", tmp_path.display())
+    })?;
+    harden_program_data_path(&tmp_path);
+    if let Err(e) = replace_file_atomic_win(&tmp_path, &manifest_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(anyhow!(
+            "原子替换托管内核清单 {} 失败: {e}",
+            manifest_path.display()
+        ));
+    }
+    harden_program_data_path(&manifest_path);
+    Ok(())
+}
+
+fn record_managed_bundled_alias(home_dir: &Path, alias_name: &str) -> Result<()> {
+    let Some(norm) = normalize_manifest_alias_entry(alias_name) else {
+        return Ok(());
+    };
+    let mut names = load_managed_bundled_aliases_strict(home_dir)?;
+    if !names.iter().any(|n| n.eq_ignore_ascii_case(&norm)) {
+        names.push(norm);
+        save_managed_bundled_aliases(home_dir, &names)?;
+    }
+    Ok(())
+}
+
+fn forget_managed_bundled_alias(home_dir: &Path, alias_name: &str) -> Result<()> {
+    let Some(norm) = normalize_manifest_alias_entry(alias_name) else {
+        return Ok(());
+    };
+    let mut names = load_managed_bundled_aliases_strict(home_dir)?;
+    let before = names.len();
+    names.retain(|n| !n.eq_ignore_ascii_case(&norm));
+    if names.len() != before {
+        save_managed_bundled_aliases(home_dir, &names)?;
+    }
+    Ok(())
+}
+
+fn is_managed_bundled_alias_strict(home_dir: &Path, alias_name: &str) -> Result<bool> {
+    let Some(norm) = normalize_manifest_alias_entry(alias_name) else {
+        return Ok(false);
+    };
+    let managed = load_managed_bundled_aliases_strict(home_dir)?;
+    Ok(managed.iter().any(|n| n.eq_ignore_ascii_case(&norm)))
+}
+
+fn is_managed_bundled_alias(home_dir: &Path, alias_name: &str) -> bool {
+    is_managed_bundled_alias_strict(home_dir, alias_name).unwrap_or(false)
+}
+
+fn reconcile_managed_manifest_after_cleanup<F>(
+    existing_managed: &[String],
+    confirmed_removed_lower: &HashSet<String>,
+    seen_entries_lower: &HashSet<String>,
+    enumeration_incomplete: bool,
+    mut is_confirmed_absent: F,
+) -> Vec<String>
+where
+    F: FnMut(&str) -> bool,
+{
+    existing_managed
+        .iter()
+        .filter(|name| {
+            let lower = name.to_ascii_lowercase();
+            if confirmed_removed_lower.contains(&lower) {
+                return false;
+            }
+            if !enumeration_incomplete
+                && !seen_entries_lower.contains(&lower)
+                && is_confirmed_absent(name)
+            {
+                return false;
+            }
+            true
+        })
+        .cloned()
+        .collect()
+}
+
+fn alias_name_to_preserve_for_config(cfg: &MihomoConfig) -> Option<String> {
+    normalize_bundled_binary_name(cfg.bundled_binary_name.as_deref())
+        .ok()
+        .flatten()
+}
+
+fn ensure_default_bundled_binary_ready_for_reset(
+    bundled_source: Option<&Path>,
+) -> Result<PathBuf> {
+    let Some(bundled) = bundled_source else {
+        bail!(
+            "安装目录中的默认内置内核 mihomo.exe 缺失，为避免代理中断已保留当前改名副本，请先修复或重新安装内核后再恢复默认"
+        );
+    };
+    match fs::symlink_metadata(bundled) {
+        Ok(_) => {
+            ensure_regular_non_reparse_file(bundled)?;
+            validate_path_no_reparse_ancestors(bundled)?;
+            Ok(bundled.to_path_buf())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            bail!(
+                "安装目录中的默认内置内核 mihomo.exe 缺失，为避免代理中断已保留当前改名副本，请先修复或重新安装内核后再恢复默认"
+            );
+        }
+        Err(e) => {
+            bail!("无法检查默认内置内核文件 {}: {e}", bundled.display());
+        }
+    }
+}
+
+fn cleanup_stale_bundled_alias_files(
+    home_dir: &Path,
+    bin_dir: &Path,
+    keep_name: Option<&str>,
+) {
+    let Ok(bin_meta) = fs::symlink_metadata(bin_dir) else {
+        return;
+    };
+    if bin_meta.file_type().is_symlink()
+        || (bin_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        || !bin_meta.is_dir()
+    {
+        warn!(
+            "Skipping bundled alias cleanup because bin dir is not a regular directory: {}",
+            bin_dir.display()
+        );
+        return;
+    }
+    if let Err(e) = validate_path_no_reparse_ancestors(bin_dir) {
+        warn!(
+            "Skipping bundled alias cleanup due to unsafe bin dir {}: {}",
+            bin_dir.display(),
+            e
+        );
+        return;
+    }
+
+    let keep_norm = keep_name.and_then(normalize_manifest_alias_entry);
+    let existing_managed = match load_managed_bundled_aliases_strict(home_dir) {
+        Ok(list) => list,
+        Err(e) => {
+            warn!(
+                "Skipping bundled alias cleanup because manifest in {} could not be read: {}",
+                home_dir.display(),
+                e
+            );
+            return;
+        }
+    };
+    let existing_managed_lower: HashSet<String> = existing_managed
+        .iter()
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+
+    let Ok(entries) = fs::read_dir(bin_dir) else {
+        return;
+    };
+    let mut enumeration_incomplete = false;
+    let mut seen_entries_lower = HashSet::new();
+    let mut stale_tmp_paths: Vec<PathBuf> = Vec::new();
+    let mut stale_managed_files: Vec<(String, PathBuf)> = Vec::new();
+    for entry_res in entries {
+        let entry = match entry_res {
+            Ok(e) => e,
+            Err(e) => {
+                enumeration_incomplete = true;
+                warn!(
+                    "Incomplete enumeration of bundled alias dir {}: {}",
+                    bin_dir.display(),
+                    e
+                );
+                continue;
+            }
+        };
+        let path = entry.path();
+        let name_opt = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(str::to_string);
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                if let Some(ref name) = name_opt {
+                    seen_entries_lower.insert(name.to_ascii_lowercase());
+                }
+                warn!(
+                    "Failed reading metadata for {} during bundled alias cleanup: {}",
+                    path.display(),
+                    e
+                );
+                continue;
+            }
+        };
+        if let Some(ref name) = name_opt {
+            seen_entries_lower.insert(name.to_ascii_lowercase());
+        }
+        if meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            || !meta.is_file()
+        {
+            continue;
+        }
+        let Some(name) = name_opt.as_deref() else {
+            continue;
+        };
+        if is_service_bundled_alias_tmp(name) {
+            stale_tmp_paths.push(path);
+            continue;
+        }
+        let lower = name.to_ascii_lowercase();
+        if !existing_managed_lower.contains(&lower) {
+            continue;
+        }
+        if keep_norm
+            .as_deref()
+            .is_some_and(|k| name.eq_ignore_ascii_case(k))
+        {
+            continue;
+        }
+        stale_managed_files.push((lower, path));
+    }
+
+    // Complete directory enumeration before any deletes or renames so newly staged
+    // temp filenames can never be re-enumerated and deleted in the same pass.
+    for tmp_path in stale_tmp_paths {
+        let _ = fs::remove_file(&tmp_path);
+    }
+
+    let mut confirmed_removed_lower = HashSet::new();
+    let mut staged_removals: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for (lower, path) in stale_managed_files {
+        let staged_tmp = bin_dir.join(format!("bundled-alias.{}.exe.tmp", Uuid::new_v4().simple()));
+        match fs::rename(&path, &staged_tmp) {
+            Ok(()) => {
+                confirmed_removed_lower.insert(lower);
+                staged_removals.push((path, staged_tmp));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                confirmed_removed_lower.insert(lower);
+            }
+            Err(e) => {
+                warn!(
+                    "Failed staging stale bundled alias {} for removal; keeping manifest entry: {}",
+                    path.display(),
+                    e
+                );
+            }
+        }
+    }
+
+    let remaining_manifest = reconcile_managed_manifest_after_cleanup(
+        &existing_managed,
+        &confirmed_removed_lower,
+        &seen_entries_lower,
+        enumeration_incomplete,
+        |name| {
+            matches!(
+                fs::symlink_metadata(bin_dir.join(name)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            )
+        },
+    );
+    if remaining_manifest.len() != existing_managed.len() {
+        match save_managed_bundled_aliases(home_dir, &remaining_manifest) {
+            Ok(()) => {
+                for (_, staged_tmp) in staged_removals {
+                    let _ = fs::remove_file(&staged_tmp);
+                }
+            }
+            Err(e) => {
+                warn!(
+                    "Failed updating managed bundled alias manifest in {} during cleanup ({}); restoring staged files",
+                    home_dir.display(),
+                    e
+                );
+                for (orig_path, staged_tmp) in staged_removals {
+                    if fs::symlink_metadata(&orig_path).is_err() {
+                        let _ = fs::rename(&staged_tmp, &orig_path);
+                    }
+                }
+            }
+        }
+    } else if !staged_removals.is_empty() {
+        for (orig_path, staged_tmp) in staged_removals {
+            if fs::symlink_metadata(&orig_path).is_err() {
+                let _ = fs::rename(&staged_tmp, &orig_path);
+            }
+        }
+    }
 }
 
 /// Verifies that `binary_path` is an authentic mihomo executable by running `<bin> -v`
@@ -2373,8 +2977,8 @@ fn normalized_optional_win_path(raw: Option<&str>) -> Option<String> {
 
 /// Validates that a standard-user (`!caller_elevated`) full-config `SaveMihomoConfig` call only
 /// modifies non-privileged runtime options (`mode`, `mixed_port*`, `delay_test_*`, `unified_delay`,
-/// `custom_rules`) and leaves admin-protected fields (`enabled`, `custom_binary_path`, `dns`,
-/// `log_level`) untouched.
+/// `custom_rules`) and leaves admin-protected fields (`enabled`, `custom_binary_path`,
+/// `bundled_binary_name`, `dns`, `log_level`) untouched.
 pub fn validate_standard_user_mihomo_config_change(
     existing: &MihomoConfig,
     next: &MihomoConfig,
@@ -2390,6 +2994,11 @@ pub fn validate_standard_user_mihomo_config_change(
         return Err(anyhow!(
             "修改或重置自定义 mihomo 内核路径需要管理员权限"
         ));
+    }
+    if normalized_optional_bundled_name_key(existing.bundled_binary_name.as_deref())
+        != normalized_optional_bundled_name_key(next.bundled_binary_name.as_deref())
+    {
+        return Err(anyhow!("修改或重置内置内核文件名需要管理员权限"));
     }
     if next.dns != existing.dns {
         return Err(anyhow!(
@@ -4257,6 +4866,8 @@ async fn validate_yaml_with_binary(
     candidate_path: &Path,
     yaml_text: &str,
 ) -> Result<()> {
+    ensure_regular_non_reparse_file(binary_path)?;
+    validate_path_no_reparse_ancestors(binary_path)?;
     fs::create_dir_all(home_dir)?;
     harden_program_data_dir(home_dir);
     fs::write(candidate_path, yaml_text)?;
@@ -7073,10 +7684,35 @@ struct CachedProfileYamlHash {
     yaml_sha256: [u8; 32],
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BundledAliasSyncCache {
+    source_path: PathBuf,
+    source_len: u64,
+    source_modified: Option<std::time::SystemTime>,
+    target_path: PathBuf,
+    target_len: u64,
+    target_modified: Option<std::time::SystemTime>,
+    sha256: [u8; 32],
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BundledAliasSyncOptions {
+    allow_stop_running: bool,
+    cleanup_stale: bool,
+    force_full_verify: bool,
+}
+
+pub type PreStartBinaryHook<'a> = Box<
+    dyn FnMut(Option<PathBuf>) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>>
+        + Send
+        + 'a,
+>;
+
 pub struct MihomoManager {
     config_file_path: PathBuf,
     home_dir: PathBuf,
     config: RwLock<MihomoConfig>,
+    config_load_failed: AtomicBool,
     profiles: RwLock<MihomoProfileRegistry>,
     registry_error: RwLock<Option<String>>,
     routing_templates: RwLock<RoutingTemplateRegistry>,
@@ -7085,6 +7721,7 @@ pub struct MihomoManager {
     lifecycle_lock: AsyncMutex<()>,
     runtime: AsyncMutex<Option<MihomoRuntime>>,
     published_pid: Arc<AtomicU32>,
+    published_binary_path: RwLock<Option<PathBuf>>,
     published_proxy: RwLock<Option<ProxyServerConfig>>,
     published_dns_port: RwLock<Option<u16>>,
     published_target_ports: RwLock<HashMap<String, u16>>,
@@ -7121,6 +7758,9 @@ pub struct MihomoManager {
     cached_profile_yaml_hash: RwLock<Option<CachedProfileYamlHash>>,
     #[cfg(test)]
     profile_yaml_hash_recompute_count: AtomicU64,
+    bundled_alias_sync_cache: Mutex<Option<BundledAliasSyncCache>>,
+    #[cfg(test)]
+    bundled_alias_hash_recompute_count: AtomicU64,
     applied_dns_config: RwLock<Option<(MihomoDnsConfig, bool)>>,
     dns_alignment_pending: AtomicBool,
     prefer_per_group_dns_query: AtomicBool,
@@ -7255,7 +7895,12 @@ impl MihomoManager {
     pub fn new(config_path: &Path, published_pid: Arc<AtomicU32>) -> Arc<Self> {
         let cfg_file = mihomo_config_path(config_path);
         let home_dir = mihomo_home_dir(config_path);
-        let mut cfg = load_mihomo_config(&cfg_file);
+        let (mut cfg, cfg_load_state) = load_mihomo_config_with_status(&cfg_file);
+        let cfg_load_failed = match cfg_load_state {
+            MihomoConfigLoadState::Loaded => false,
+            MihomoConfigLoadState::Failed => true,
+            MihomoConfigLoadState::Missing => has_existing_managed_alias_state(&home_dir),
+        };
         let allow_legacy_migration = cfg.active_profile_id.is_none();
         let (reg, registry_error) = match load_or_migrate_registry(
             &home_dir,
@@ -7319,6 +7964,7 @@ impl MihomoManager {
             config_file_path: cfg_file,
             home_dir,
             config: RwLock::new(cfg),
+            config_load_failed: AtomicBool::new(cfg_load_failed),
             profiles: RwLock::new(reg),
             registry_error: RwLock::new(registry_error),
             routing_templates: RwLock::new(tpl_reg),
@@ -7327,6 +7973,7 @@ impl MihomoManager {
             lifecycle_lock: AsyncMutex::new(()),
             runtime: AsyncMutex::new(None),
             published_pid,
+            published_binary_path: RwLock::new(None),
             published_proxy: RwLock::new(None),
             published_dns_port: RwLock::new(None),
             published_target_ports: RwLock::new(HashMap::new()),
@@ -7363,6 +8010,9 @@ impl MihomoManager {
             cached_profile_yaml_hash: RwLock::new(None),
             #[cfg(test)]
             profile_yaml_hash_recompute_count: AtomicU64::new(0),
+            bundled_alias_sync_cache: Mutex::new(None),
+            #[cfg(test)]
+            bundled_alias_hash_recompute_count: AtomicU64::new(0),
             applied_dns_config: RwLock::new(None),
             dns_alignment_pending: AtomicBool::new(false),
             prefer_per_group_dns_query: AtomicBool::new(false),
@@ -7379,6 +8029,25 @@ impl MihomoManager {
 
     fn invalidate_profile_yaml_hash_cache(&self) {
         *self.cached_profile_yaml_hash.write().unwrap() = None;
+    }
+
+    fn invalidate_bundled_alias_sync_cache(&self) {
+        *self.bundled_alias_sync_cache.lock().unwrap() = None;
+    }
+
+    fn hash_bundled_alias_file(&self, path: &Path) -> Result<[u8; 32]> {
+        #[cfg(test)]
+        {
+            self.bundled_alias_hash_recompute_count
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        sha256_file_bytes(path)
+    }
+
+    fn file_len_and_mtime(path: &Path) -> Result<(u64, Option<std::time::SystemTime>)> {
+        let meta = fs::symlink_metadata(path)
+            .with_context(|| format!("读取内核文件元数据失败 {}", path.display()))?;
+        Ok((meta.len(), meta.modified().ok()))
     }
 
     fn current_profile_fingerprint(&self, cfg: &MihomoConfig) -> Option<[u8; 32]> {
@@ -7471,6 +8140,18 @@ impl MihomoManager {
         self.home_dir.join("custom-mihomo.exe")
     }
 
+    pub fn bundled_alias_dir(&self) -> PathBuf {
+        self.home_dir.join("bin")
+    }
+
+    pub fn bundled_alias_binary_path(&self, alias_name: &str) -> PathBuf {
+        self.bundled_alias_dir().join(alias_name)
+    }
+
+    pub fn resolve_binary_path_for_config(&self, cfg: &MihomoConfig) -> Result<PathBuf> {
+        resolve_binary_path_with_home(cfg, &self.home_dir)
+    }
+
     pub fn home_dir(&self) -> &Path {
         &self.home_dir
     }
@@ -7489,7 +8170,81 @@ impl MihomoManager {
 
     pub fn active_binary_path(&self) -> Option<PathBuf> {
         let cfg = self.config.read().unwrap().clone();
-        resolve_binary_path(&cfg).ok()
+        if cfg
+            .custom_binary_path
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(|s| s.is_empty())
+        {
+            if let Ok(Some(alias_name)) =
+                normalize_bundled_binary_name(cfg.bundled_binary_name.as_deref())
+            {
+                if !is_managed_bundled_alias(&self.home_dir, &alias_name) {
+                    return None;
+                }
+            }
+        }
+        self.resolve_binary_path_for_config(&cfg).ok()
+    }
+
+    pub fn verified_binary_path_for_config(&self, cfg: &MihomoConfig) -> Result<PathBuf> {
+        let path = self.resolve_binary_path_for_config(cfg)?;
+        if cfg
+            .custom_binary_path
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(|s| s.is_empty())
+        {
+            if let Some(alias_name) =
+                normalize_bundled_binary_name(cfg.bundled_binary_name.as_deref())?
+            {
+                if !is_managed_bundled_alias_strict(&self.home_dir, &alias_name)? {
+                    bail!(
+                        "内核副本 '{}' 未登记在托管清单中，已拒绝使用",
+                        path.display()
+                    );
+                }
+            }
+        }
+        ensure_regular_non_reparse_file(&path)?;
+        validate_path_no_reparse_ancestors(&path)?;
+        Ok(path)
+    }
+
+    fn verify_managed_binary_path(&self, path: &Path) -> Result<PathBuf> {
+        ensure_regular_non_reparse_file(path)?;
+        validate_path_no_reparse_ancestors(path)?;
+        let bin_dir_norm = crate::wfp::normalize_win_path(&self.bundled_alias_dir());
+        let path_norm = crate::wfp::normalize_win_path(path);
+        if path_norm.starts_with(&format!("{bin_dir_norm}\\")) {
+            let file_name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .ok_or_else(|| anyhow!("无效的内核副本文件名: {}", path.display()))?;
+            if !is_managed_bundled_alias_strict(&self.home_dir, file_name)? {
+                bail!(
+                    "内核副本 '{}' 未登记在托管清单中，已拒绝使用",
+                    path.display()
+                );
+            }
+        }
+        Ok(path.to_path_buf())
+    }
+
+    pub fn verified_wfp_exempt_binary_path(&self) -> Option<PathBuf> {
+        if self.published_pid.load(Ordering::Relaxed) != 0 {
+            if let Some(running_path) = self.published_binary_path.read().unwrap().clone() {
+                if let Ok(verified) = self.verify_managed_binary_path(&running_path) {
+                    return Some(verified);
+                }
+            }
+        }
+        let cfg = self.config.read().unwrap().clone();
+        self.verified_wfp_exempt_binary_path_for_config(&cfg)
+    }
+
+    pub fn verified_wfp_exempt_binary_path_for_config(&self, cfg: &MihomoConfig) -> Option<PathBuf> {
+        self.verified_binary_path_for_config(cfg).ok()
     }
 
     pub fn runtime_pid(&self) -> u32 {
@@ -7669,6 +8424,421 @@ impl MihomoManager {
         }
     }
 
+    pub async fn sync_bundled_alias_on_startup(&self) -> Result<bool> {
+        let _life = self.lifecycle_lock.lock().await;
+        if self.config_load_failed.load(Ordering::Acquire) {
+            warn!(
+                "Skipping bundled alias startup sync/cleanup because {} failed to load or is missing while managed alias records exist; preserving existing managed copies",
+                self.config_file_path.display()
+            );
+            return Ok(false);
+        }
+        let cfg = self.config.read().unwrap().clone();
+        if cfg
+            .custom_binary_path
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+        {
+            return Ok(false);
+        }
+        self.sync_bundled_alias_with_source(
+            &cfg,
+            None,
+            default_bundled_mihomo_path().as_deref(),
+            BundledAliasSyncOptions {
+                allow_stop_running: false,
+                cleanup_stale: true,
+                force_full_verify: true,
+            },
+        )
+        .await
+    }
+
+    async fn sync_bundled_alias_with_source(
+        &self,
+        cfg: &MihomoConfig,
+        prev_alias_name: Option<&str>,
+        bundled_source: Option<&Path>,
+        opts: BundledAliasSyncOptions,
+    ) -> Result<bool> {
+        if cfg
+            .custom_binary_path
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+        {
+            return Ok(false);
+        }
+
+        let prev_norm = normalize_bundled_binary_name(prev_alias_name)?;
+        let bin_dir = self.bundled_alias_dir();
+        let Some(alias_name) = normalize_bundled_binary_name(cfg.bundled_binary_name.as_deref())?
+        else {
+            self.invalidate_bundled_alias_sync_cache();
+            if opts.allow_stop_running {
+                let bin_dir_norm = crate::wfp::normalize_win_path(&bin_dir);
+                let holding_alias = {
+                    let rt_guard = self.runtime.lock().await;
+                    rt_guard
+                        .as_ref()
+                        .map(|rt| {
+                            crate::wfp::normalize_win_path(&rt.binary_path)
+                                .starts_with(&format!("{bin_dir_norm}\\"))
+                        })
+                        .unwrap_or(false)
+                };
+                if holding_alias {
+                    self.stop_locked().await;
+                }
+            }
+            if opts.cleanup_stale {
+                cleanup_stale_bundled_alias_files(&self.home_dir, &bin_dir, None);
+            }
+            return Ok(false);
+        };
+
+        validate_path_no_reparse_ancestors(&self.home_dir)?;
+        validate_path_no_reparse_ancestors(&bin_dir)?;
+        fs::create_dir_all(&self.home_dir)
+            .with_context(|| format!("创建 mihomo 数据目录失败: {}", self.home_dir.display()))?;
+        validate_path_no_reparse_ancestors(&self.home_dir)?;
+        harden_program_data_dir(&self.home_dir);
+        fs::create_dir_all(&bin_dir)
+            .with_context(|| format!("创建 mihomo 内核副本目录失败: {}", bin_dir.display()))?;
+        validate_path_no_reparse_ancestors(&bin_dir)?;
+        harden_program_data_dir(&bin_dir);
+
+        let target_path = bin_dir.join(&alias_name);
+        let target_existed_before = fs::symlink_metadata(&target_path).is_ok();
+        if target_existed_before {
+            ensure_regular_non_reparse_file(&target_path)?;
+            if !is_managed_bundled_alias_strict(&self.home_dir, &alias_name)? {
+                bail!(
+                    "内核副本目录中已存在同名非托管文件 '{}'，为防止覆盖或运行外部程序已拒绝该名称，请更换文件名或手动移除后重试",
+                    target_path.display()
+                );
+            }
+        }
+
+        if let Some(bundled_src) = bundled_source.filter(|p| p.is_file()) {
+            ensure_regular_non_reparse_file(bundled_src)?;
+            validate_path_no_reparse_ancestors(bundled_src)?;
+            let (src_len, src_mtime) = Self::file_len_and_mtime(bundled_src)?;
+
+            if target_path.is_file() {
+                let (dst_len, dst_mtime) = Self::file_len_and_mtime(&target_path)?;
+                if !opts.force_full_verify && src_mtime.is_some() && dst_mtime.is_some() {
+                    let cache_hit = {
+                        let guard = self.bundled_alias_sync_cache.lock().unwrap();
+                        guard.as_ref().is_some_and(|cached| {
+                            cached.source_path == bundled_src
+                                && cached.source_len == src_len
+                                && cached.source_modified == src_mtime
+                                && cached.target_path == target_path
+                                && cached.target_len == dst_len
+                                && cached.target_modified == dst_mtime
+                        })
+                    };
+                    if cache_hit {
+                        if opts.cleanup_stale {
+                            cleanup_stale_bundled_alias_files(
+                                &self.home_dir,
+                                &bin_dir,
+                                Some(&alias_name),
+                            );
+                        }
+                        return Ok(false);
+                    }
+                }
+
+                let src_hash = self.hash_bundled_alias_file(bundled_src)?;
+                if dst_len == src_len
+                    && self.hash_bundled_alias_file(&target_path).ok() == Some(src_hash)
+                {
+                    harden_program_data_path(&target_path);
+                    *self.bundled_alias_sync_cache.lock().unwrap() = Some(BundledAliasSyncCache {
+                        source_path: bundled_src.to_path_buf(),
+                        source_len: src_len,
+                        source_modified: src_mtime,
+                        target_path: target_path.clone(),
+                        target_len: dst_len,
+                        target_modified: dst_mtime,
+                        sha256: src_hash,
+                    });
+                    if opts.cleanup_stale {
+                        cleanup_stale_bundled_alias_files(
+                            &self.home_dir,
+                            &bin_dir,
+                            Some(&alias_name),
+                        );
+                    }
+                    return Ok(false);
+                }
+
+                let tmp_path =
+                    bin_dir.join(format!("bundled-alias.{}.exe.tmp", Uuid::new_v4().simple()));
+                fs::copy(bundled_src, &tmp_path).with_context(|| {
+                    format!(
+                        "复制内置内核副本失败 ({} -> {})",
+                        bundled_src.display(),
+                        tmp_path.display()
+                    )
+                })?;
+                harden_program_data_path(&tmp_path);
+
+                let copied_hash = match self.hash_bundled_alias_file(&tmp_path) {
+                    Ok(h) => h,
+                    Err(e) => {
+                        let _ = fs::remove_file(&tmp_path);
+                        return Err(e);
+                    }
+                };
+                if copied_hash != src_hash {
+                    let _ = fs::remove_file(&tmp_path);
+                    bail!("复制内置内核副本后 SHA-256 校验不一致");
+                }
+
+                if opts.allow_stop_running {
+                    let target_norm = crate::wfp::normalize_win_path(&target_path);
+                    let holding_target = {
+                        let rt_guard = self.runtime.lock().await;
+                        rt_guard
+                            .as_ref()
+                            .map(|rt| crate::wfp::normalize_win_path(&rt.binary_path) == target_norm)
+                            .unwrap_or(false)
+                    };
+                    if holding_target {
+                        self.stop_locked().await;
+                    }
+                }
+
+                if let Err(e) = replace_file_atomic_win(&tmp_path, &target_path) {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(anyhow!(
+                        "替换内置内核副本 {} 失败: {e}",
+                        target_path.display()
+                    ));
+                }
+                harden_program_data_path(&target_path);
+                if let Err(e) = record_managed_bundled_alias(&self.home_dir, &alias_name) {
+                    if !target_existed_before {
+                        let _ = fs::remove_file(&target_path);
+                    }
+                    self.invalidate_bundled_alias_sync_cache();
+                    return Err(e);
+                }
+                if let Ok((new_dst_len, new_dst_mtime)) = Self::file_len_and_mtime(&target_path) {
+                    *self.bundled_alias_sync_cache.lock().unwrap() = Some(BundledAliasSyncCache {
+                        source_path: bundled_src.to_path_buf(),
+                        source_len: src_len,
+                        source_modified: src_mtime,
+                        target_path: target_path.clone(),
+                        target_len: new_dst_len,
+                        target_modified: new_dst_mtime,
+                        sha256: src_hash,
+                    });
+                } else {
+                    self.invalidate_bundled_alias_sync_cache();
+                }
+                if opts.cleanup_stale {
+                    cleanup_stale_bundled_alias_files(
+                        &self.home_dir,
+                        &bin_dir,
+                        Some(&alias_name),
+                    );
+                }
+                info!(
+                    "Synced renamed built-in mihomo binary to {}",
+                    target_path.display()
+                );
+                return Ok(true);
+            }
+
+            let src_hash = self.hash_bundled_alias_file(bundled_src)?;
+            let tmp_path = bin_dir.join(format!("bundled-alias.{}.exe.tmp", Uuid::new_v4().simple()));
+            fs::copy(bundled_src, &tmp_path).with_context(|| {
+                format!(
+                    "复制内置内核副本失败 ({} -> {})",
+                    bundled_src.display(),
+                    tmp_path.display()
+                )
+            })?;
+            harden_program_data_path(&tmp_path);
+
+            let copied_hash = match self.hash_bundled_alias_file(&tmp_path) {
+                Ok(h) => h,
+                Err(e) => {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(e);
+                }
+            };
+            if copied_hash != src_hash {
+                let _ = fs::remove_file(&tmp_path);
+                bail!("复制内置内核副本后 SHA-256 校验不一致");
+            }
+
+            if opts.allow_stop_running {
+                let target_norm = crate::wfp::normalize_win_path(&target_path);
+                let holding_target = {
+                    let rt_guard = self.runtime.lock().await;
+                    rt_guard
+                        .as_ref()
+                        .map(|rt| crate::wfp::normalize_win_path(&rt.binary_path) == target_norm)
+                        .unwrap_or(false)
+                };
+                if holding_target {
+                    self.stop_locked().await;
+                }
+            }
+
+            if let Err(e) = replace_file_atomic_win(&tmp_path, &target_path) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(anyhow!(
+                    "替换内置内核副本 {} 失败: {e}",
+                    target_path.display()
+                ));
+            }
+            harden_program_data_path(&target_path);
+            if let Err(e) = record_managed_bundled_alias(&self.home_dir, &alias_name) {
+                if !target_existed_before {
+                    let _ = fs::remove_file(&target_path);
+                }
+                self.invalidate_bundled_alias_sync_cache();
+                return Err(e);
+            }
+            if let Ok((new_dst_len, new_dst_mtime)) = Self::file_len_and_mtime(&target_path) {
+                *self.bundled_alias_sync_cache.lock().unwrap() = Some(BundledAliasSyncCache {
+                    source_path: bundled_src.to_path_buf(),
+                    source_len: src_len,
+                    source_modified: src_mtime,
+                    target_path: target_path.clone(),
+                    target_len: new_dst_len,
+                    target_modified: new_dst_mtime,
+                    sha256: src_hash,
+                });
+            } else {
+                self.invalidate_bundled_alias_sync_cache();
+            }
+            if opts.cleanup_stale {
+                cleanup_stale_bundled_alias_files(
+                    &self.home_dir,
+                    &bin_dir,
+                    Some(&alias_name),
+                );
+            }
+            info!(
+                "Synced renamed built-in mihomo binary to {}",
+                target_path.display()
+            );
+            return Ok(true);
+        }
+
+        self.invalidate_bundled_alias_sync_cache();
+
+        if target_path.is_file() {
+            warn!(
+                "Bundled mihomo.exe is missing; reusing existing managed renamed binary {}",
+                target_path.display()
+            );
+            harden_program_data_path(&target_path);
+            if opts.cleanup_stale {
+                cleanup_stale_bundled_alias_files(
+                    &self.home_dir,
+                    &bin_dir,
+                    Some(&alias_name),
+                );
+            }
+            return Ok(false);
+        }
+
+        if let Some(ref prev_name) = prev_norm {
+            if !prev_name.eq_ignore_ascii_case(&alias_name) {
+                let prev_path = bin_dir.join(prev_name);
+                if prev_path.is_file() {
+                    ensure_regular_non_reparse_file(&prev_path)?;
+                    validate_path_no_reparse_ancestors(&prev_path)?;
+                    if !is_managed_bundled_alias_strict(&self.home_dir, prev_name)? {
+                        bail!(
+                            "内核副本目录中的 '{}' 不是服务托管的副本，拒绝作为改名来源",
+                            prev_path.display()
+                        );
+                    }
+                    let prev_hash = self.hash_bundled_alias_file(&prev_path)?;
+                    let tmp_path =
+                        bin_dir.join(format!("bundled-alias.{}.exe.tmp", Uuid::new_v4().simple()));
+                    fs::copy(&prev_path, &tmp_path).with_context(|| {
+                        format!(
+                            "复制托管内置内核副本失败 ({} -> {})",
+                            prev_path.display(),
+                            tmp_path.display()
+                        )
+                    })?;
+                    harden_program_data_path(&tmp_path);
+
+                    let copied_hash = match self.hash_bundled_alias_file(&tmp_path) {
+                        Ok(h) => h,
+                        Err(e) => {
+                            let _ = fs::remove_file(&tmp_path);
+                            return Err(e);
+                        }
+                    };
+                    if copied_hash != prev_hash {
+                        let _ = fs::remove_file(&tmp_path);
+                        bail!("复制托管内置内核副本后 SHA-256 校验不一致");
+                    }
+
+                    if opts.allow_stop_running {
+                        let target_norm = crate::wfp::normalize_win_path(&target_path);
+                        let holding_target = {
+                            let rt_guard = self.runtime.lock().await;
+                            rt_guard
+                                .as_ref()
+                                .map(|rt| {
+                                    crate::wfp::normalize_win_path(&rt.binary_path) == target_norm
+                                })
+                                .unwrap_or(false)
+                        };
+                        if holding_target {
+                            self.stop_locked().await;
+                        }
+                    }
+
+                    if let Err(e) = replace_file_atomic_win(&tmp_path, &target_path) {
+                        let _ = fs::remove_file(&tmp_path);
+                        return Err(anyhow!(
+                            "重命名托管内置内核副本失败 ({} -> {}): {e}",
+                            prev_path.display(),
+                            target_path.display()
+                        ));
+                    }
+                    harden_program_data_path(&target_path);
+                    if let Err(e) = record_managed_bundled_alias(&self.home_dir, &alias_name) {
+                        if !target_existed_before {
+                            let _ = fs::remove_file(&target_path);
+                        }
+                        self.invalidate_bundled_alias_sync_cache();
+                        return Err(e);
+                    }
+                    if opts.cleanup_stale {
+                        cleanup_stale_bundled_alias_files(
+                            &self.home_dir,
+                            &bin_dir,
+                            Some(&alias_name),
+                        );
+                    }
+                    info!(
+                        "Staged renamed managed built-in mihomo binary to {}",
+                        target_path.display()
+                    );
+                    return Ok(true);
+                }
+            }
+        }
+
+        bail!("未找到内置 mihomo 内核文件，无法创建改名副本，请先下载并补全内置内核")
+    }
+
     fn spawn_telemetry_streams(&self, port: u16, secret: &str) {
         self.abort_telemetry_streams();
         let mut tasks = self.telemetry_tasks.lock().unwrap();
@@ -7725,6 +8895,7 @@ impl MihomoManager {
     fn clear_published_state(&self) {
         self.abort_telemetry_streams();
         self.published_pid.store(0, Ordering::SeqCst);
+        *self.published_binary_path.write().unwrap() = None;
         *self.published_proxy.write().unwrap() = None;
         *self.published_dns_port.write().unwrap() = None;
         self.published_target_ports.write().unwrap().clear();
@@ -8383,7 +9554,11 @@ impl MihomoManager {
             }
             return Ok(true);
         }
-        if system_updater.enabled && resolve_binary_path(&cfg).is_ok_and(|p| p.is_file()) {
+        if system_updater.enabled
+            && self
+                .resolve_binary_path_for_config(&cfg)
+                .is_ok_and(|p| p.is_file())
+        {
             let (active_profile, has_profile) = match self.read_effective_profile_yaml() {
                 Ok(p) => p,
                 Err(e) => {
@@ -8498,7 +9673,11 @@ impl MihomoManager {
             }
             return Ok(true);
         }
-        if !is_empty && resolve_binary_path(&cfg).is_ok_and(|p| p.is_file()) {
+        if !is_empty
+            && self
+                .resolve_binary_path_for_config(&cfg)
+                .is_ok_and(|p| p.is_file())
+        {
             let (active_profile, has_profile) = match self.read_effective_profile_yaml() {
                 Ok(p) => p,
                 Err(e) => {
@@ -8933,7 +10112,31 @@ impl MihomoManager {
 
         self.prepare_home_dir_and_geoip();
         let cfg = self.config.read().unwrap().clone();
-        let binary_path = match resolve_binary_path(&cfg) {
+        if cfg
+            .custom_binary_path
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(|s| s.is_empty())
+            && cfg.bundled_binary_name.is_some()
+        {
+            if let Err(e) = self
+                .sync_bundled_alias_with_source(
+                    &cfg,
+                    None,
+                    default_bundled_mihomo_path().as_deref(),
+                    BundledAliasSyncOptions {
+                        allow_stop_running: false,
+                        cleanup_stale: false,
+                        force_full_verify: false,
+                    },
+                )
+                .await
+            {
+                *self.last_error.write().unwrap() = Some(e.to_string());
+                return Err(e);
+            }
+        }
+        let binary_path = match self.resolve_binary_path_for_config(&cfg) {
             Ok(p) => p,
             Err(e) => {
                 *self.last_error.write().unwrap() = Some(e.to_string());
@@ -9155,6 +10358,7 @@ impl MihomoManager {
             controller_port
         );
 
+        *self.published_binary_path.write().unwrap() = Some(binary_path.clone());
         *rt_guard = Some(MihomoRuntime {
             child,
             _job: job,
@@ -9194,6 +10398,15 @@ impl MihomoManager {
                     Duration::from_secs(2),
                 )
                 .await;
+        }
+
+        if !self.config_load_failed.load(Ordering::Acquire) {
+            let keep_alias = alias_name_to_preserve_for_config(&cfg);
+            cleanup_stale_bundled_alias_files(
+                &self.home_dir,
+                &self.bundled_alias_dir(),
+                keep_alias.as_deref(),
+            );
         }
 
         Ok(())
@@ -9259,28 +10472,59 @@ impl MihomoManager {
             return Ok(false);
         }
 
-        let target_bin = resolve_binary_path(&cfg)?;
-        let need_restart = {
-            let mut rt_guard = self.runtime.lock().await;
-            match rt_guard.as_mut() {
-                None => true,
-                Some(rt) => {
-                    if !matches!(rt.child.try_wait(), Ok(None)) {
-                        *rt_guard = None;
-                        self.clear_published_state();
-                        true
-                    } else {
-                        rt.binary_path != target_bin
+        let alias_updated = if cfg
+            .custom_binary_path
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(|s| s.is_empty())
+            && cfg.bundled_binary_name.is_some()
+        {
+            self.sync_bundled_alias_with_source(
+                &cfg,
+                None,
+                default_bundled_mihomo_path().as_deref(),
+                BundledAliasSyncOptions {
+                    allow_stop_running: true,
+                    cleanup_stale: false,
+                    force_full_verify: false,
+                },
+            )
+            .await?
+        } else {
+            false
+        };
+
+        let target_bin = self.resolve_binary_path_for_config(&cfg)?;
+        let need_restart = alias_updated
+            || {
+                let mut rt_guard = self.runtime.lock().await;
+                match rt_guard.as_mut() {
+                    None => true,
+                    Some(rt) => {
+                        if !matches!(rt.child.try_wait(), Ok(None)) {
+                            *rt_guard = None;
+                            self.clear_published_state();
+                            true
+                        } else {
+                            rt.binary_path != target_bin
+                        }
                     }
                 }
-            }
-        };
+            };
 
         if need_restart {
             let restart_profile_changed = self.applied_profile_drifted(&cfg);
             self.stop_locked().await;
             self.start_locked_internal(block_ipv6_on_proxy, defer_post_reload_align)
                 .await?;
+            if !self.config_load_failed.load(Ordering::Acquire) {
+                let keep_alias = alias_name_to_preserve_for_config(&cfg);
+                cleanup_stale_bundled_alias_files(
+                    &self.home_dir,
+                    &self.bundled_alias_dir(),
+                    keep_alias.as_deref(),
+                );
+            }
             return Ok(restart_profile_changed);
         }
 
@@ -9478,6 +10722,7 @@ impl MihomoManager {
             caller_elevated,
             false,
             None,
+            None,
         )
         .await?;
         Ok(())
@@ -9490,8 +10735,164 @@ impl MihomoManager {
         caller_elevated: bool,
         relay_port: Option<u16>,
     ) -> Result<(MihomoConfig, MihomoConfig)> {
+        self.save_config_for_engine_with_pre_start_hook(
+            incoming,
+            block_ipv6_on_proxy,
+            caller_elevated,
+            relay_port,
+            None,
+        )
+        .await
+    }
+
+    pub async fn save_config_for_engine_with_pre_start_hook(
+        &self,
+        incoming: MihomoConfig,
+        block_ipv6_on_proxy: bool,
+        caller_elevated: bool,
+        relay_port: Option<u16>,
+        pre_start_hook: Option<PreStartBinaryHook<'_>>,
+    ) -> Result<(MihomoConfig, MihomoConfig)> {
+        self.save_config_for_engine_with_options(
+            incoming,
+            block_ipv6_on_proxy,
+            caller_elevated,
+            relay_port,
+            pre_start_hook,
+            false,
+        )
+        .await
+    }
+
+    pub async fn set_bundled_binary_name_with_pre_start_hook(
+        &self,
+        bundled_binary_name: Option<String>,
+        block_ipv6_on_proxy: bool,
+        caller_elevated: bool,
+        relay_port: Option<u16>,
+        pre_start_hook: Option<PreStartBinaryHook<'_>>,
+    ) -> Result<(MihomoConfig, MihomoConfig)> {
+        let bundled = default_bundled_mihomo_path();
+        self.set_bundled_binary_name_with_bundled_source(
+            bundled_binary_name,
+            block_ipv6_on_proxy,
+            caller_elevated,
+            relay_port,
+            bundled.as_deref(),
+            pre_start_hook,
+        )
+        .await
+    }
+
+    async fn set_bundled_binary_name_with_bundled_source(
+        &self,
+        bundled_binary_name: Option<String>,
+        block_ipv6_on_proxy: bool,
+        caller_elevated: bool,
+        relay_port: Option<u16>,
+        bundled_source: Option<&Path>,
+        pre_start_hook: Option<PreStartBinaryHook<'_>>,
+    ) -> Result<(MihomoConfig, MihomoConfig)> {
         let _life = self.lifecycle_lock.lock().await;
         let existing_cfg = self.config.read().unwrap().clone();
+        if existing_cfg
+            .custom_binary_path
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+        {
+            bail!(
+                "当前正在使用自定义内核，无法修改或重置内置内核文件名；请先切换回内置内核后再重试"
+            );
+        }
+        let mut target_cfg = existing_cfg.clone();
+        target_cfg.bundled_binary_name = bundled_binary_name;
+        self.save_config_locked_inner_with_bundled_source(
+            target_cfg,
+            existing_cfg,
+            block_ipv6_on_proxy,
+            caller_elevated,
+            false,
+            relay_port,
+            bundled_source,
+            pre_start_hook,
+        )
+        .await
+    }
+
+    fn rollback_staged_bundled_alias(&self, staged_alias_path: &Path, staged_alias_name: &str) {
+        let bin_dir = self.bundled_alias_dir();
+        let staged_tmp =
+            bin_dir.join(format!("bundled-alias.{}.exe.tmp", Uuid::new_v4().simple()));
+        let moved_aside = match fs::rename(staged_alias_path, &staged_tmp) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => {
+                warn!(
+                    "Failed staging rolled-back bundled alias {} for removal; keeping manifest entry so retries remain managed: {}",
+                    staged_alias_path.display(),
+                    e
+                );
+                return;
+            }
+        };
+
+        match forget_managed_bundled_alias(&self.home_dir, staged_alias_name) {
+            Ok(()) => {
+                if moved_aside {
+                    let _ = fs::remove_file(&staged_tmp);
+                }
+            }
+            Err(e) => {
+                warn!(
+                    "Failed removing rolled-back alias '{}' from manifest ({}); restoring staged copy",
+                    staged_alias_name, e
+                );
+                if moved_aside && fs::symlink_metadata(staged_alias_path).is_err() {
+                    let _ = fs::rename(&staged_tmp, staged_alias_path);
+                }
+            }
+        }
+    }
+
+    pub async fn save_config_for_engine_with_options(
+        &self,
+        incoming: MihomoConfig,
+        block_ipv6_on_proxy: bool,
+        caller_elevated: bool,
+        relay_port: Option<u16>,
+        pre_start_hook: Option<PreStartBinaryHook<'_>>,
+        preserve_existing_bundled_binary_name: bool,
+    ) -> Result<(MihomoConfig, MihomoConfig)> {
+        let bundled = default_bundled_mihomo_path();
+        self.save_config_for_engine_with_bundled_source_and_options(
+            incoming,
+            block_ipv6_on_proxy,
+            caller_elevated,
+            relay_port,
+            bundled.as_deref(),
+            pre_start_hook,
+            preserve_existing_bundled_binary_name,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn save_config_for_engine_with_bundled_source_and_options(
+        &self,
+        mut incoming: MihomoConfig,
+        block_ipv6_on_proxy: bool,
+        caller_elevated: bool,
+        relay_port: Option<u16>,
+        bundled_source: Option<&Path>,
+        pre_start_hook: Option<PreStartBinaryHook<'_>>,
+        preserve_existing_bundled_binary_name: bool,
+    ) -> Result<(MihomoConfig, MihomoConfig)> {
+        let _life = self.lifecycle_lock.lock().await;
+        let existing_cfg = self.config.read().unwrap().clone();
+        if preserve_existing_bundled_binary_name {
+            incoming.bundled_binary_name = existing_cfg.bundled_binary_name.clone();
+        }
         let (target_cfg, skip_binary_management) = if caller_elevated {
             (incoming, false)
         } else {
@@ -9508,13 +10909,15 @@ impl MihomoManager {
             };
             (apply_user_mihomo_patch(&existing_cfg, &patch), true)
         };
-        self.save_config_locked_inner(
+        self.save_config_locked_inner_with_bundled_source(
             target_cfg,
             existing_cfg,
             block_ipv6_on_proxy,
             caller_elevated,
             skip_binary_management,
             relay_port,
+            bundled_source,
+            pre_start_hook,
         )
         .await
     }
@@ -9535,11 +10938,37 @@ impl MihomoManager {
             false,
             true,
             relay_port,
+            None,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn save_config_locked_inner(
+        &self,
+        new_cfg: MihomoConfig,
+        existing_cfg: MihomoConfig,
+        block_ipv6_on_proxy: bool,
+        caller_elevated: bool,
+        skip_binary_management: bool,
+        relay_port: Option<u16>,
+        pre_start_hook: Option<PreStartBinaryHook<'_>>,
+    ) -> Result<(MihomoConfig, MihomoConfig)> {
+        self.save_config_locked_inner_with_bundled_source(
+            new_cfg,
+            existing_cfg,
+            block_ipv6_on_proxy,
+            caller_elevated,
+            skip_binary_management,
+            relay_port,
+            default_bundled_mihomo_path().as_deref(),
+            pre_start_hook,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn save_config_locked_inner_with_bundled_source(
         &self,
         mut new_cfg: MihomoConfig,
         existing_cfg: MihomoConfig,
@@ -9547,6 +10976,8 @@ impl MihomoManager {
         caller_elevated: bool,
         skip_binary_management: bool,
         relay_port: Option<u16>,
+        bundled_source: Option<&Path>,
+        mut pre_start_hook: Option<PreStartBinaryHook<'_>>,
     ) -> Result<(MihomoConfig, MihomoConfig)> {
         if new_cfg.mixed_port_enabled && new_cfg.mixed_port == 0 {
             bail!("Mixed 端口必须在 1..=65535 之间");
@@ -9625,9 +11056,15 @@ impl MihomoManager {
 
         let staged_path = self.staged_custom_binary_path();
         let mut remove_staged_after_stop = false;
+        let mut cleanup_bundled_alias_after_stop = false;
+        let mut validated_runtime_yaml = false;
+        let mut binary_switched = false;
+        let mut rollback_staged_alias: Option<(PathBuf, String)> = None;
+        let mut pre_commit_alias_validation_target: Option<PathBuf> = None;
 
         if skip_binary_management {
             new_cfg.custom_binary_path = existing_cfg.custom_binary_path.clone();
+            new_cfg.bundled_binary_name = existing_cfg.bundled_binary_name.clone();
         } else {
             let incoming_custom = new_cfg
                 .custom_binary_path
@@ -9635,6 +11072,22 @@ impl MihomoManager {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
+
+            new_cfg.bundled_binary_name =
+                normalize_bundled_binary_name(new_cfg.bundled_binary_name.as_deref())?;
+            let alias_changed =
+                normalized_optional_bundled_name_key(existing_cfg.bundled_binary_name.as_deref())
+                    != normalized_optional_bundled_name_key(
+                        new_cfg.bundled_binary_name.as_deref(),
+                    );
+            if alias_changed && !caller_elevated {
+                bail!("修改或重置内置内核文件名需要管理员权限");
+            }
+            if alias_changed && incoming_custom.is_some() {
+                bail!(
+                    "当前正在使用自定义内核，无法修改或重置内置内核文件名；请先切换回内置内核后再重试"
+                );
+            }
 
             let staged_norm = crate::wfp::normalize_win_path(&staged_path);
             let existing_norm = existing_cfg
@@ -9705,69 +11158,263 @@ impl MihomoManager {
                     }
                 }
             }
+
+            binary_switched = alias_changed
+                || remove_staged_after_stop
+                || new_cfg.custom_binary_path != existing_cfg.custom_binary_path;
+            if new_cfg.custom_binary_path.is_none() {
+                if let Some(ref alias_name) = new_cfg.bundled_binary_name {
+                    let target_path = self.bundled_alias_binary_path(alias_name);
+                    let target_existed_before = target_path.exists();
+                    let needs_pre_sync = alias_changed
+                        || existing_cfg.custom_binary_path.is_some()
+                        || !target_path.is_file();
+                    if needs_pre_sync {
+                        self.sync_bundled_alias_with_source(
+                            &new_cfg,
+                            existing_cfg.bundled_binary_name.as_deref(),
+                            bundled_source,
+                            BundledAliasSyncOptions {
+                                allow_stop_running: false,
+                                cleanup_stale: false,
+                                force_full_verify: alias_changed,
+                            },
+                        )
+                        .await?;
+                        if alias_changed && !target_existed_before {
+                            rollback_staged_alias = Some((target_path.clone(), alias_name.clone()));
+                        }
+                    }
+                    if alias_changed && (new_cfg.enabled || existing_cfg.enabled) {
+                        pre_commit_alias_validation_target = Some(target_path);
+                    }
+                } else if existing_cfg.bundled_binary_name.is_some() {
+                    let bundled_path = ensure_default_bundled_binary_ready_for_reset(bundled_source)?;
+                    verify_mihomo_binary_version(&bundled_path).await.map_err(|e| {
+                        anyhow!(
+                            "安装目录中的默认内置内核 mihomo.exe 损坏或无法运行，为避免代理中断已保留当前改名副本，请先修复内置内核: {e}"
+                        )
+                    })?;
+                    let (active_profile, has_profile) = self.read_effective_profile_yaml().map_err(|e| {
+                        anyhow!(
+                            "读取当前订阅或规则模板失败，为避免代理中断已保留当前改名副本: {e}"
+                        )
+                    })?;
+                    self.validate_candidate_runtime_yaml_opt_with_explicit_binary(
+                        &new_cfg,
+                        active_profile.as_deref(),
+                        has_profile,
+                        block_ipv6_on_proxy,
+                        Some(&bundled_path),
+                    )
+                    .await
+                    .map_err(|e| {
+                        anyhow!(
+                            "默认内置内核未能通过当前运行配置校验，为避免代理中断已保留当前改名副本: {e}"
+                        )
+                    })?;
+                    validated_runtime_yaml = true;
+                    cleanup_bundled_alias_after_stop = true;
+                }
+            }
         }
 
-        if (dns_affects_runtime_yaml(&new_cfg.dns, &existing_cfg.dns)
-            && new_cfg.dns.scope != DnsProxyScope::Off)
-            || (new_cfg.custom_rules != existing_cfg.custom_rules && !new_cfg.custom_rules.is_empty())
-        {
-            let (active_profile, has_profile) = self
-                .read_effective_profile_yaml()
-                .ok()
-                .unwrap_or((None, false));
-            self.validate_candidate_runtime_yaml_opt_with_flag(
-                &new_cfg,
-                active_profile.as_deref(),
-                has_profile,
-                block_ipv6_on_proxy,
-            )
-            .await?;
-        }
+        let commit_res: Result<()> = async {
+            if let Some(ref alias_bin) = pre_commit_alias_validation_target {
+                let (active_profile, has_profile) = self.read_effective_profile_yaml().map_err(|e| {
+                    anyhow!(
+                        "读取当前订阅或规则模板失败，为避免代理中断已保留当前内核运行状态: {e}"
+                    )
+                })?;
+                self.validate_candidate_runtime_yaml_opt_with_explicit_binary(
+                    &new_cfg,
+                    active_profile.as_deref(),
+                    has_profile,
+                    block_ipv6_on_proxy,
+                    Some(alias_bin),
+                )
+                .await
+                .map_err(|e| {
+                    anyhow!(
+                        "新改名内核未能通过当前运行配置校验，为避免代理中断已保留当前内核运行状态: {e}"
+                    )
+                })?;
+                validated_runtime_yaml = true;
+            }
+            if !validated_runtime_yaml
+                && ((dns_affects_runtime_yaml(&new_cfg.dns, &existing_cfg.dns)
+                    && new_cfg.dns.scope != DnsProxyScope::Off)
+                    || (new_cfg.custom_rules != existing_cfg.custom_rules
+                        && !new_cfg.custom_rules.is_empty()))
+            {
+                let (active_profile, has_profile) = self
+                    .read_effective_profile_yaml()
+                    .ok()
+                    .unwrap_or((None, false));
+                self.validate_candidate_runtime_yaml_opt_with_flag(
+                    &new_cfg,
+                    active_profile.as_deref(),
+                    has_profile,
+                    block_ipv6_on_proxy,
+                )
+                .await?;
+            }
 
-        {
-            let mut guard = self.config.write().unwrap();
-            save_mihomo_config_file(&self.config_file_path, &new_cfg)?;
-            *guard = new_cfg.clone();
+            {
+                let mut guard = self.config.write().unwrap();
+                save_mihomo_config_file(&self.config_file_path, &new_cfg)?;
+                *guard = new_cfg.clone();
+                self.config_load_failed.store(false, Ordering::Release);
+            }
+            Ok(())
+        }
+        .await;
+
+        if let Err(e) = commit_res {
+            if let Some((staged_alias_path, staged_alias_name)) = rollback_staged_alias {
+                self.rollback_staged_bundled_alias(&staged_alias_path, &staged_alias_name);
+                self.invalidate_bundled_alias_sync_cache();
+            }
+            return Err(e);
+        }
+        if cleanup_bundled_alias_after_stop {
+            self.invalidate_bundled_alias_sync_cache();
         }
         *self.consecutive_failures.lock().unwrap() = 0;
         *self.next_restart_at.lock().unwrap() = None;
 
         let only_unified_delay_changed = config_changes_only_unified_delay(&existing_cfg, &new_cfg);
-        if remove_staged_after_stop {
-            self.stop_locked().await;
-            let _ = fs::remove_file(&staged_path);
-        } else if config_changes_only_interceptor_dns_flags(&existing_cfg, &new_cfg) {
-            let interceptor_flags_changed = new_cfg != existing_cfg;
-            let dns_port_mismatch = new_cfg.enabled
-                && ((new_cfg.dns.scope != DnsProxyScope::Off)
-                    != self.published_dns_port.read().unwrap().is_some());
-            let dns_config_drifted = new_cfg.enabled
-                && self.dns_config_drifted_from_applied(&new_cfg.dns, block_ipv6_on_proxy);
-            let unified_delay_drifted = new_cfg.enabled
-                && self.unified_delay_drifted_from_applied(new_cfg.unified_delay);
-            if interceptor_flags_changed
-                || (!self.dns_alignment_pending.load(Ordering::Acquire)
-                    && !dns_port_mismatch
-                    && !dns_config_drifted
-                    && !unified_delay_drifted)
+        if !(remove_staged_after_stop || cleanup_bundled_alias_after_stop) {
+            if config_changes_only_interceptor_dns_flags(&existing_cfg, &new_cfg) {
+                let interceptor_flags_changed = new_cfg != existing_cfg;
+                let dns_port_mismatch = new_cfg.enabled
+                    && ((new_cfg.dns.scope != DnsProxyScope::Off)
+                        != self.published_dns_port.read().unwrap().is_some());
+                let dns_config_drifted = new_cfg.enabled
+                    && self.dns_config_drifted_from_applied(&new_cfg.dns, block_ipv6_on_proxy);
+                let unified_delay_drifted = new_cfg.enabled
+                    && self.unified_delay_drifted_from_applied(new_cfg.unified_delay);
+                if interceptor_flags_changed
+                    || (!self.dns_alignment_pending.load(Ordering::Acquire)
+                        && !dns_port_mismatch
+                        && !dns_config_drifted
+                        && !unified_delay_drifted)
+                {
+                    return Ok((existing_cfg, new_cfg));
+                }
+            } else if only_unified_delay_changed
+                && new_cfg.enabled
+                && self.published_controller.read().unwrap().is_none()
             {
+                // Core is enabled in config but currently has no active running instance;
+                // unified-delay will be applied on the next start/reload without triggering a cold start now.
                 return Ok((existing_cfg, new_cfg));
             }
-        } else if only_unified_delay_changed
-            && new_cfg.enabled
-            && self.published_controller.read().unwrap().is_none()
-        {
-            // Core is enabled in config but currently has no active running instance;
-            // unified-delay will be applied on the next start/reload without triggering a cold start now.
-            return Ok((existing_cfg, new_cfg));
         }
 
         if new_cfg.enabled {
-            self.reload_locked(block_ipv6_on_proxy).await?;
+            if let Some(hook) = pre_start_hook.as_mut() {
+                let next_exe = self.verified_wfp_exempt_binary_path_for_config(&new_cfg);
+                if let Err(hook_err) = hook(next_exe).await {
+                    let rollback_write_res = {
+                        let mut guard = self.config.write().unwrap();
+                        match save_mihomo_config_file(&self.config_file_path, &existing_cfg) {
+                            Ok(()) => {
+                                *guard = existing_cfg.clone();
+                                Ok(())
+                            }
+                            Err(e) => Err(e),
+                        }
+                    };
+                    self.invalidate_bundled_alias_sync_cache();
+                    if let Err(rollback_err) = rollback_write_res {
+                        error!(
+                            "Failed rolling back mihomo.json after pre-start WFP hook error ({}): {}",
+                            hook_err, rollback_err
+                        );
+                        return Err(anyhow!(
+                            "{hook_err}（同时回滚写回旧配置失败：{rollback_err}，为避免磁盘配置失效已保留新内核副本）"
+                        ));
+                    }
+                    if let Some((staged_alias_path, staged_alias_name)) = rollback_staged_alias.take()
+                    {
+                        self.rollback_staged_bundled_alias(&staged_alias_path, &staged_alias_name);
+                    }
+                    return Err(hook_err);
+                }
+            }
+            if remove_staged_after_stop || cleanup_bundled_alias_after_stop {
+                self.stop_locked().await;
+            }
+            if let Err(reload_err) = self.reload_locked(block_ipv6_on_proxy).await {
+                if binary_switched {
+                    warn!(
+                        "Failed starting mihomo after binary switch ({}); rolling back to previous config",
+                        reload_err
+                    );
+                    let rollback_write_res = {
+                        let mut guard = self.config.write().unwrap();
+                        match save_mihomo_config_file(&self.config_file_path, &existing_cfg) {
+                            Ok(()) => {
+                                *guard = existing_cfg.clone();
+                                Ok(())
+                            }
+                            Err(e) => Err(e),
+                        }
+                    };
+                    self.invalidate_bundled_alias_sync_cache();
+                    if let Err(rollback_err) = rollback_write_res {
+                        error!(
+                            "Failed rolling back mihomo.json after mihomo start failure ({}): {}",
+                            reload_err, rollback_err
+                        );
+                        return Err(anyhow!(
+                            "{reload_err}（同时回滚写回旧配置失败：{rollback_err}，为避免磁盘配置失效已保留新内核副本）"
+                        ));
+                    }
+                    if let Some((staged_alias_path, staged_alias_name)) = rollback_staged_alias.take()
+                    {
+                        self.rollback_staged_bundled_alias(&staged_alias_path, &staged_alias_name);
+                    }
+                    if let Some(hook) = pre_start_hook.as_mut() {
+                        let prev_exe = self.verified_wfp_exempt_binary_path_for_config(&existing_cfg);
+                        if let Err(restore_hook_err) = hook(prev_exe).await {
+                            warn!(
+                                "Failed restoring WFP exemption during rollback: {}",
+                                restore_hook_err
+                            );
+                        }
+                    }
+                    if existing_cfg.enabled {
+                        if let Err(restore_err) = self.reload_locked(block_ipv6_on_proxy).await {
+                            warn!(
+                                "Failed restarting previous mihomo binary during rollback: {}",
+                                restore_err
+                            );
+                        }
+                    }
+                }
+                return Err(reload_err);
+            }
         } else {
             self.stop_locked().await;
             self.stale_rule_bindings.write().unwrap().clear();
             *self.last_error.write().unwrap() = None;
+        }
+        if remove_staged_after_stop {
+            let _ = fs::remove_file(&staged_path);
+        }
+        if !skip_binary_management && new_cfg.custom_binary_path.is_none() {
+            let keep_alias = if cleanup_bundled_alias_after_stop {
+                None
+            } else {
+                new_cfg.bundled_binary_name.as_deref()
+            };
+            cleanup_stale_bundled_alias_files(
+                &self.home_dir,
+                &self.bundled_alias_dir(),
+                keep_alias,
+            );
         }
         Ok((existing_cfg, new_cfg))
     }
@@ -9811,12 +11458,30 @@ impl MihomoManager {
         has_profile: bool,
         block_ipv6_on_proxy: bool,
     ) -> Result<()> {
+        self.validate_candidate_runtime_yaml_opt_with_explicit_binary(
+            cfg,
+            profile_yaml,
+            has_profile,
+            block_ipv6_on_proxy,
+            None,
+        )
+        .await
+    }
+
+    async fn validate_candidate_runtime_yaml_opt_with_explicit_binary(
+        &self,
+        cfg: &MihomoConfig,
+        profile_yaml: Option<&str>,
+        has_profile: bool,
+        block_ipv6_on_proxy: bool,
+        explicit_binary: Option<&Path>,
+    ) -> Result<()> {
         let bindings = self.rule_bindings.read().unwrap().clone();
         let ks_rules = self.kill_switch_rules.read().unwrap().clone();
         let custom_proxies = self.custom_proxies.read().unwrap().clone();
         let system_updater = self.system_updater.read().unwrap().clone();
         let default_proxy_id = *self.default_proxy_id.read().unwrap();
-        self.validate_candidate_runtime_yaml_with_overrides_flag(
+        self.validate_candidate_runtime_yaml_with_overrides_and_binary(
             cfg,
             profile_yaml,
             has_profile,
@@ -9826,6 +11491,7 @@ impl MihomoManager {
             &system_updater,
             default_proxy_id,
             block_ipv6_on_proxy,
+            explicit_binary,
         )
         .await
     }
@@ -9842,6 +11508,35 @@ impl MihomoManager {
         system_updater: &SystemUpdaterProxyConfig,
         default_proxy_id: Option<Uuid>,
         block_ipv6_on_proxy: bool,
+    ) -> Result<()> {
+        self.validate_candidate_runtime_yaml_with_overrides_and_binary(
+            cfg,
+            profile_yaml,
+            has_profile,
+            bindings,
+            ks_rules,
+            custom_proxies,
+            system_updater,
+            default_proxy_id,
+            block_ipv6_on_proxy,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn validate_candidate_runtime_yaml_with_overrides_and_binary(
+        &self,
+        cfg: &MihomoConfig,
+        profile_yaml: Option<&str>,
+        has_profile: bool,
+        bindings: &[RuleTargetBinding],
+        ks_rules: &[KillSwitchRulePolicy],
+        custom_proxies: &[ProxyServerConfig],
+        system_updater: &SystemUpdaterProxyConfig,
+        default_proxy_id: Option<Uuid>,
+        block_ipv6_on_proxy: bool,
+        explicit_binary: Option<&Path>,
     ) -> Result<()> {
         self.prepare_home_dir_and_geoip();
         let test_ctrl = allocate_loopback_port().unwrap_or(19092);
@@ -9908,23 +11603,87 @@ impl MihomoManager {
         )?
         .yaml;
 
-        if let Ok(bin) = resolve_binary_path(cfg) {
-            if bin.is_file() {
-                let candidate_path = self
-                    .home_dir
-                    .join(format!("import.candidate.{}.yaml", Uuid::new_v4().simple()));
-                let res = validate_yaml_with_binary(
-                    &bin,
-                    &self.home_dir,
-                    &candidate_path,
-                    &candidate_yaml,
-                )
-                .await;
-                let _ = fs::remove_file(&candidate_path);
-                res?;
-            }
+        let validation_bin = if let Some(bin) = explicit_binary {
+            ensure_regular_non_reparse_file(bin)?;
+            validate_path_no_reparse_ancestors(bin)?;
+            Some(bin.to_path_buf())
+        } else {
+            self.resolve_validation_binary_path_with_source(
+                cfg,
+                default_bundled_mihomo_path().as_deref(),
+            )?
+        };
+        if let Some(bin) = validation_bin {
+            let candidate_path = self
+                .home_dir
+                .join(format!("import.candidate.{}.yaml", Uuid::new_v4().simple()));
+            let res = validate_yaml_with_binary(
+                &bin,
+                &self.home_dir,
+                &candidate_path,
+                &candidate_yaml,
+            )
+            .await;
+            let _ = fs::remove_file(&candidate_path);
+            res?;
         }
         Ok(())
+    }
+
+    fn resolve_validation_binary_path_with_source(
+        &self,
+        cfg: &MihomoConfig,
+        bundled_fallback: Option<&Path>,
+    ) -> Result<Option<PathBuf>> {
+        let primary = self.resolve_binary_path_for_config(cfg)?;
+        let alias_name = if cfg
+            .custom_binary_path
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(|s| s.is_empty())
+        {
+            normalize_bundled_binary_name(cfg.bundled_binary_name.as_deref())?
+        } else {
+            None
+        };
+        match fs::symlink_metadata(&primary) {
+            Ok(_) => {
+                ensure_regular_non_reparse_file(&primary)?;
+                validate_path_no_reparse_ancestors(&primary)?;
+                if let Some(ref alias) = alias_name {
+                    if !is_managed_bundled_alias_strict(&self.home_dir, alias)? {
+                        bail!(
+                            "内核副本目录中存在未托管的同名文件 '{}'，已拒绝使用其校验配置",
+                            primary.display()
+                        );
+                    }
+                }
+                Ok(Some(primary))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if alias_name.is_some() {
+                    if let Some(fallback) = bundled_fallback {
+                        match fs::symlink_metadata(fallback) {
+                            Ok(_) => {
+                                ensure_regular_non_reparse_file(fallback)?;
+                                validate_path_no_reparse_ancestors(fallback)?;
+                                return Ok(Some(fallback.to_path_buf()));
+                            }
+                            Err(fe) if fe.kind() == std::io::ErrorKind::NotFound => {
+                                return Ok(None);
+                            }
+                            Err(fe) => {
+                                bail!("无法检查后备内置内核文件 {}: {fe}", fallback.display());
+                            }
+                        }
+                    }
+                }
+                Ok(None)
+            }
+            Err(e) => {
+                bail!("无法检查内核文件 {}: {e}", primary.display());
+            }
+        }
     }
 
     pub async fn export_backup_snapshot(
@@ -10005,8 +11764,9 @@ impl MihomoManager {
         let existing_system_updater = self.system_updater.read().unwrap().clone();
         let existing_default_proxy_id = *self.default_proxy_id.read().unwrap();
 
-        // Always keep target machine's local custom binary path; never restore paths from backups.
+        // Always keep target machine's local binary paths/aliases; never restore them from backups.
         new_cfg.custom_binary_path = existing_cfg.custom_binary_path.clone();
+        new_cfg.bundled_binary_name = existing_cfg.bundled_binary_name.clone();
 
         if new_profiles.is_none() {
             if existing_reg_err.is_some() {
@@ -10357,6 +12117,7 @@ impl MihomoManager {
         *self.routing_templates.write().unwrap() = next_tpl_reg.clone();
         *self.template_registry_error.write().unwrap() = None;
         *self.config.write().unwrap() = new_cfg.clone();
+        self.config_load_failed.store(false, Ordering::Release);
         *self.custom_proxies.write().unwrap() = new_custom_proxies;
         *self.rule_bindings.write().unwrap() = new_rule_bindings;
         *self.kill_switch_rules.write().unwrap() = new_kill_switch_rules;
@@ -10366,7 +12127,7 @@ impl MihomoManager {
         *self.next_restart_at.lock().unwrap() = None;
 
         if new_cfg.enabled {
-            match resolve_binary_path(&new_cfg) {
+            match self.resolve_binary_path_for_config(&new_cfg) {
                 Ok(_) => {
                     if let Err(reload_err) = self.reload_locked(block_ipv6_on_proxy).await {
                         warn!(
@@ -12728,8 +14489,26 @@ impl MihomoManager {
 
     pub async fn status(&self) -> MihomoStatus {
         let cfg = self.config.read().unwrap().clone();
-        let resolved_bin = resolve_binary_path(&cfg).ok();
-        let binary_exists = resolved_bin.as_ref().map(|p| p.is_file()).unwrap_or(false);
+        let resolved_bin = self.resolve_binary_path_for_config(&cfg).ok();
+        let has_custom_binary = cfg
+            .custom_binary_path
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        let bundled_binary_exists = default_bundled_mihomo_path().is_some_and(|p| p.is_file());
+        let binary_exists = if has_custom_binary {
+            resolved_bin.as_ref().is_some_and(|p| p.is_file())
+        } else if let Some(alias_name) =
+            normalize_bundled_binary_name(cfg.bundled_binary_name.as_deref())
+                .ok()
+                .flatten()
+        {
+            (resolved_bin.as_ref().is_some_and(|p| p.is_file())
+                && is_managed_bundled_alias(&self.home_dir, &alias_name))
+                || bundled_binary_exists
+        } else {
+            resolved_bin.as_ref().is_some_and(|p| p.is_file())
+        };
         let pid_val = self.published_pid.load(Ordering::Relaxed);
         let running = pid_val != 0;
         let (internal_socks_port, controller_port, mixed_port) =
@@ -12763,11 +14542,6 @@ impl MihomoManager {
         let system_updater_target_stale =
             self.system_updater_target_stale.load(Ordering::Acquire);
         let internal_dns_port = *self.published_dns_port.read().unwrap();
-        let has_custom_binary = cfg
-            .custom_binary_path
-            .as_deref()
-            .map(str::trim)
-            .is_some_and(|s| !s.is_empty());
 
         MihomoStatus {
             enabled: cfg.enabled,
@@ -12776,6 +14550,7 @@ impl MihomoManager {
             version,
             binary_path: resolved_bin.map(|p| p.to_string_lossy().into_owned()),
             binary_exists,
+            bundled_binary_exists: Some(bundled_binary_exists),
             has_profile,
             active_profile_id,
             active_profile_name,
@@ -33330,6 +35105,2737 @@ rules:
             .iter()
             .any(|e| e.contains("恢复订阅文件")));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalize_bundled_binary_name_validates_and_normalizes_all_cases() {
+        assert_eq!(normalize_bundled_binary_name(None).unwrap(), None);
+        assert_eq!(normalize_bundled_binary_name(Some("")).unwrap(), None);
+        assert_eq!(normalize_bundled_binary_name(Some("   ")).unwrap(), None);
+        assert_eq!(
+            normalize_bundled_binary_name(Some("mihomo")).unwrap(),
+            None
+        );
+        assert_eq!(
+            normalize_bundled_binary_name(Some("MIHOMO.EXE")).unwrap(),
+            None
+        );
+
+        assert_eq!(
+            normalize_bundled_binary_name(Some("abc")).unwrap().as_deref(),
+            Some("abc.exe")
+        );
+        assert_eq!(
+            normalize_bundled_binary_name(Some("  my-core_1.2.EXE  "))
+                .unwrap()
+                .as_deref(),
+            Some("my-core_1.2.exe")
+        );
+
+        for invalid in [
+            "a/b",
+            r"a\b",
+            "../abc",
+            "abc..def",
+            ".abc",
+            "abc.",
+            "my core",
+            "core:1",
+            "con",
+            "NUL.exe",
+            "com1",
+            "LPT9.exe",
+            "antlane",
+            "antlane.exe",
+            "antlane-service.exe",
+            "svchost.exe",
+            "uninstall.exe",
+            "custom-mihomo.exe",
+            "WinDivert.exe",
+            "测试",
+            "a测试",
+            "测试.exe",
+            "a".repeat(61).as_str(),
+        ] {
+            assert!(
+                normalize_bundled_binary_name(Some(invalid)).is_err(),
+                "expected rejection for {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn standard_user_validation_rejects_bundled_binary_name_change() {
+        let existing = MihomoConfig::default();
+        let mut changed = MihomoConfig::default();
+        changed.bundled_binary_name = Some("abc.exe".into());
+        assert!(validate_standard_user_mihomo_config_change(&existing, &changed).is_err());
+
+        let mut prev_renamed = MihomoConfig::default();
+        prev_renamed.bundled_binary_name = Some("abc.exe".into());
+        let cleared = MihomoConfig::default();
+        assert!(validate_standard_user_mihomo_config_change(&prev_renamed, &cleared).is_err());
+
+        let mut same_ci = MihomoConfig::default();
+        same_ci.bundled_binary_name = Some("ABC.EXE".into());
+        assert!(validate_standard_user_mihomo_config_change(&prev_renamed, &same_ci).is_ok());
+    }
+
+    #[tokio::test]
+    async fn sync_bundled_alias_lifecycle_handles_updates_fallbacks_and_resets() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_bundled_alias_sync_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+
+        let bundled_src = dir.join("bundled-mihomo.exe");
+        fs::write(&bundled_src, b"MIHOMO_V1_BINARY").unwrap();
+
+        let sync_opts = BundledAliasSyncOptions {
+            allow_stop_running: false,
+            cleanup_stale: true,
+            force_full_verify: false,
+        };
+
+        let mut cfg = MihomoConfig::default();
+        cfg.bundled_binary_name = Some("abc.exe".into());
+
+        // 1. Initial sync copies bundled_src -> bin/abc.exe
+        assert!(mgr
+            .sync_bundled_alias_with_source(&cfg, None, Some(&bundled_src), sync_opts)
+            .await
+            .unwrap());
+        let abc_path = mgr.bundled_alias_binary_path("abc.exe");
+        assert_eq!(fs::read(&abc_path).unwrap(), b"MIHOMO_V1_BINARY");
+        assert_eq!(
+            mgr.resolve_binary_path_for_config(&cfg).unwrap(),
+            abc_path
+        );
+
+        // 2. Repeating sync with identical SHA-256 / metadata is a no-op
+        assert!(!mgr
+            .sync_bundled_alias_with_source(&cfg, None, Some(&bundled_src), sync_opts)
+            .await
+            .unwrap());
+
+        // 3. Simulated update changes bundled_src -> sync replaces bin/abc.exe
+        fs::write(&bundled_src, b"MIHOMO_V2_UPDATED_BINARY").unwrap();
+        assert!(mgr
+            .sync_bundled_alias_with_source(&cfg, None, Some(&bundled_src), sync_opts)
+            .await
+            .unwrap());
+        assert_eq!(fs::read(&abc_path).unwrap(), b"MIHOMO_V2_UPDATED_BINARY");
+
+        // 4. Bundled source deleted -> existing bin/abc.exe is reused without error
+        fs::remove_file(&bundled_src).unwrap();
+        assert!(!mgr
+            .sync_bundled_alias_with_source(&cfg, None, Some(&bundled_src), sync_opts)
+            .await
+            .unwrap());
+        assert_eq!(fs::read(&abc_path).unwrap(), b"MIHOMO_V2_UPDATED_BINARY");
+
+        // 5a. Pre-stage rename abc.exe -> def.exe with cleanup_stale = false keeps abc.exe intact
+        cfg.bundled_binary_name = Some("def.exe".into());
+        assert!(mgr
+            .sync_bundled_alias_with_source(
+                &cfg,
+                Some("abc.exe"),
+                Some(&bundled_src),
+                BundledAliasSyncOptions {
+                    allow_stop_running: false,
+                    cleanup_stale: false,
+                    force_full_verify: true,
+                },
+            )
+            .await
+            .unwrap());
+        let def_path = mgr.bundled_alias_binary_path("def.exe");
+        assert!(abc_path.exists());
+        assert_eq!(fs::read(&def_path).unwrap(), b"MIHOMO_V2_UPDATED_BINARY");
+
+        // 5b. Post-commit cleanup removes stale abc.exe while keeping def.exe
+        cleanup_stale_bundled_alias_files(
+            &mgr.home_dir,
+            &mgr.bundled_alias_dir(),
+            Some("def.exe"),
+        );
+        assert!(!abc_path.exists());
+
+        // 6. When both bundled source and target alias are missing (fresh alias), return error
+        cfg.bundled_binary_name = Some("ghi.exe".into());
+        assert!(mgr
+            .sync_bundled_alias_with_source(&cfg, None, Some(&bundled_src), sync_opts)
+            .await
+            .is_err());
+
+        // 7. Resetting to default (None) cleans up stale managed files in bin/
+        cfg.bundled_binary_name = None;
+        assert!(!mgr
+            .sync_bundled_alias_with_source(&cfg, Some("def.exe"), Some(&bundled_src), sync_opts)
+            .await
+            .unwrap());
+        assert!(!def_path.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn create_ntfs_junction_checked(link: &Path, target: &Path) -> std::result::Result<(), String> {
+        let output = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &link.to_string_lossy(),
+                &target.to_string_lossy(),
+            ])
+            .output()
+            .map_err(|e| format!("failed spawning cmd mklink: {e}"))?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(format!(
+                "status={:?}, stdout={}, stderr={}",
+                output.status.code(),
+                String::from_utf8_lossy(&output.stdout).trim(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            ))
+        }
+    }
+
+    fn try_create_ntfs_junction(link: &Path, target: &Path) -> bool {
+        create_ntfs_junction_checked(link, target).is_ok()
+    }
+
+    #[test]
+    fn bundled_alias_cleanup_only_deletes_managed_copies_and_service_temps_and_rejects_junction() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_bundled_cleanup_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let home_dir = dir.join("home");
+        let bin_dir = home_dir.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+
+        let old_alias = bin_dir.join("old.exe");
+        let keep_alias = bin_dir.join("keep.exe");
+        let svc_tmp = bin_dir.join("bundled-alias.0123456789abcdef0123456789abcdef.exe.tmp");
+        let backup_tmp = bin_dir.join("bundled-alias.backup.exe.tmp");
+        let short_hex_tmp = bin_dir.join("bundled-alias.deadbeef.exe.tmp");
+        let long_hex_tmp = bin_dir.join("bundled-alias.0123456789abcdef0123456789abcdef0.exe.tmp");
+        let unrelated_exe = bin_dir.join("custom-tool.exe");
+        let unrelated_tmp = bin_dir.join("other.tmp");
+
+        fs::write(&old_alias, b"old").unwrap();
+        fs::write(&keep_alias, b"keep").unwrap();
+        fs::write(&svc_tmp, b"tmp").unwrap();
+        fs::write(&backup_tmp, b"backup-tmp").unwrap();
+        fs::write(&short_hex_tmp, b"short-tmp").unwrap();
+        fs::write(&long_hex_tmp, b"long-tmp").unwrap();
+        fs::write(&unrelated_exe, b"user-exe").unwrap();
+        fs::write(&unrelated_tmp, b"user-tmp").unwrap();
+
+        record_managed_bundled_alias(&home_dir, "old.exe").unwrap();
+        record_managed_bundled_alias(&home_dir, "keep.exe").unwrap();
+
+        cleanup_stale_bundled_alias_files(&home_dir, &bin_dir, Some("keep.exe"));
+
+        assert!(!old_alias.exists(), "managed stale alias must be removed");
+        assert!(
+            !svc_tmp.exists(),
+            "service-created 32-hex UUID temp file must be removed"
+        );
+        assert!(
+            backup_tmp.is_file(),
+            "non-UUID backup file bundled-alias.backup.exe.tmp must NOT be deleted"
+        );
+        assert!(
+            short_hex_tmp.is_file(),
+            "non-32-char hex temp file must NOT be deleted"
+        );
+        assert!(
+            long_hex_tmp.is_file(),
+            "33-char hex temp file must NOT be deleted"
+        );
+        assert!(keep_alias.exists(), "active alias must be kept");
+        assert!(
+            unrelated_exe.exists(),
+            "unmanaged .exe must NOT be deleted"
+        );
+        assert!(
+            unrelated_tmp.exists(),
+            "unmanaged .tmp must NOT be deleted"
+        );
+
+        // Non-directory bin path must be ignored safely without error or removal
+        let file_as_bin = dir.join("not_a_dir");
+        fs::write(&file_as_bin, b"keep-file").unwrap();
+        cleanup_stale_bundled_alias_files(&home_dir, &file_as_bin, None);
+        assert!(file_as_bin.is_file());
+
+        // Verify cleanup refuses to enumerate or delete through a junction bin_dir (when mklink /J is permitted)
+        let junction_home = dir.join("jhome");
+        fs::create_dir_all(&junction_home).unwrap();
+        let outside_target = dir.join("outside_target");
+        fs::create_dir_all(&outside_target).unwrap();
+        let target_old = outside_target.join("old.exe");
+        let target_tmp = outside_target.join("bundled-alias.fedcba9876543210fedcba9876543210.exe.tmp");
+        fs::write(&target_old, b"target-old").unwrap();
+        fs::write(&target_tmp, b"target-tmp").unwrap();
+        record_managed_bundled_alias(&junction_home, "old.exe").unwrap();
+
+        let junction_bin = junction_home.join("bin");
+        if try_create_ntfs_junction(&junction_bin, &outside_target) {
+            cleanup_stale_bundled_alias_files(&junction_home, &junction_bin, None);
+            assert!(
+                target_old.exists() && target_tmp.exists(),
+                "files inside junction target must remain untouched"
+            );
+            let _ = fs::remove_dir(&junction_bin);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bundled_alias_validation_preserves_reparse_error_and_validates_fallback() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_bundled_val_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+
+        let fallback_ok = dir.join("bundled-mihomo.exe");
+        fs::write(&fallback_ok, b"FALLBACK_OK").unwrap();
+
+        let mut cfg = MihomoConfig::default();
+        cfg.bundled_binary_name = Some("abc.exe".into());
+
+        // 1. Genuinely missing alias file -> falls back to valid regular bundled binary
+        assert_eq!(
+            mgr.resolve_validation_binary_path_with_source(&cfg, Some(&fallback_ok))
+                .unwrap(),
+            Some(fallback_ok.clone())
+        );
+
+        // 2a. Missing alias file + non-file fallback (directory) -> must return Err
+        let dir_fallback = dir.join("dir_as_fallback.exe");
+        fs::create_dir_all(&dir_fallback).unwrap();
+        assert!(
+            mgr.resolve_validation_binary_path_with_source(&cfg, Some(&dir_fallback))
+                .is_err(),
+            "directory fallback binary must be rejected with Err"
+        );
+
+        // 2b. Invalid alias binary name -> must propagate Err instead of falling back
+        let mut invalid_cfg = MihomoConfig::default();
+        invalid_cfg.bundled_binary_name = Some("../evil.exe".into());
+        assert!(
+            mgr.resolve_validation_binary_path_with_source(&invalid_cfg, Some(&fallback_ok))
+                .is_err(),
+            "invalid alias name error must not be swallowed into bundled fallback"
+        );
+
+        // 2c. Alias path exists as directory (invalid regular file) -> must propagate Err instead of falling back
+        let alias_path = mgr.bundled_alias_binary_path("abc.exe");
+        fs::create_dir_all(&alias_path).unwrap();
+        assert!(
+            mgr.resolve_validation_binary_path_with_source(&cfg, Some(&fallback_ok))
+                .is_err(),
+            "non-regular alias path error must not be swallowed into bundled fallback"
+        );
+        let _ = fs::remove_dir(&alias_path);
+
+        // 3. Missing alias file + fallback inside NTFS junction -> must propagate Err (when mklink /J is permitted)
+        let junction_real = dir.join("real_bundled_dir");
+        fs::create_dir_all(&junction_real).unwrap();
+        let real_bin = junction_real.join("mihomo.exe");
+        fs::write(&real_bin, b"REAL").unwrap();
+        let junction_dir = dir.join("jbundled");
+        if try_create_ntfs_junction(&junction_dir, &junction_real) {
+            let fallback_via_junction = junction_dir.join("mihomo.exe");
+            assert!(
+                mgr.resolve_validation_binary_path_with_source(&cfg, Some(&fallback_via_junction))
+                    .is_err(),
+                "junction fallback binary must be rejected with Err"
+            );
+            let _ = fs::remove_dir(&junction_dir);
+        }
+
+        // 4. Alias bin/ dir is an NTFS junction -> must return Err instead of falling back (when mklink /J is permitted)
+        let alias_real = dir.join("alias_real_dir");
+        fs::create_dir_all(&alias_real).unwrap();
+        fs::write(alias_real.join("abc.exe"), b"ALIAS").unwrap();
+        let bin_dir = mgr.bundled_alias_dir();
+        let _ = fs::remove_dir_all(&bin_dir);
+        if try_create_ntfs_junction(&bin_dir, &alias_real) {
+            assert!(
+                mgr.resolve_validation_binary_path_with_source(&cfg, Some(&fallback_ok))
+                    .is_err(),
+                "reparse error on alias path must not be swallowed into bundled fallback"
+            );
+            let _ = fs::remove_dir(&bin_dir);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn repo_bundled_mihomo_path() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("runtime")
+            .join("mihomo")
+            .join("x64")
+            .join("mihomo.exe")
+    }
+
+    #[tokio::test]
+    async fn bundled_alias_refuses_unmanaged_file_collision_with_and_without_source() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_bundled_unmanaged_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+
+        let bin_dir = mgr.bundled_alias_dir();
+        fs::create_dir_all(&bin_dir).unwrap();
+        let unmanaged_tool = bin_dir.join("tool.exe");
+        fs::write(&unmanaged_tool, b"UNMANAGED_TOOL").unwrap();
+
+        let bundled_src = dir.join("bundled-mihomo.exe");
+        fs::write(&bundled_src, b"MIHOMO_SOURCE").unwrap();
+
+        let mut cfg = MihomoConfig::default();
+        cfg.bundled_binary_name = Some("tool.exe".into());
+
+        let opts = BundledAliasSyncOptions {
+            allow_stop_running: false,
+            cleanup_stale: false,
+            force_full_verify: true,
+        };
+
+        // 1. With bundled source present: must refuse to overwrite unmanaged bin/tool.exe
+        assert!(
+            mgr.sync_bundled_alias_with_source(&cfg, None, Some(&bundled_src), opts)
+                .await
+                .is_err(),
+            "must refuse overwriting unmanaged file with same name"
+        );
+        assert_eq!(
+            fs::read(&unmanaged_tool).unwrap(),
+            b"UNMANAGED_TOOL",
+            "unmanaged file contents must remain untouched"
+        );
+        assert!(!is_managed_bundled_alias(&mgr.home_dir, "tool.exe"));
+
+        // 2. With bundled source missing: must refuse adopting or validating unmanaged bin/tool.exe
+        fs::remove_file(&bundled_src).unwrap();
+        assert!(
+            mgr.sync_bundled_alias_with_source(&cfg, None, Some(&bundled_src), opts)
+                .await
+                .is_err(),
+            "must refuse adopting unmanaged file when bundled source is missing"
+        );
+        assert!(!is_managed_bundled_alias(&mgr.home_dir, "tool.exe"));
+        assert!(
+            mgr.resolve_validation_binary_path_with_source(&cfg, Some(&bundled_src))
+                .is_err(),
+            "YAML validation must refuse unmanaged file instead of running or falling back"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn bundled_alias_restore_default_requires_available_bundled_binary() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_bundled_restore_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+
+        let bundled_src = dir.join("bundled-mihomo.exe");
+        fs::write(&bundled_src, b"MIHOMO_BUNDLED").unwrap();
+
+        let mut renamed_cfg = MihomoConfig::default();
+        renamed_cfg.enabled = false;
+        renamed_cfg.bundled_binary_name = Some("abc.exe".into());
+        let existing_default = mgr.config.read().unwrap().clone();
+        mgr.save_config_locked_inner_with_bundled_source(
+            renamed_cfg.clone(),
+            existing_default,
+            false,
+            true,
+            false,
+            None,
+            Some(&bundled_src),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let abc_path = mgr.bundled_alias_binary_path("abc.exe");
+        assert!(abc_path.is_file());
+
+        // 1. Delete bundled mihomo.exe and attempt restore default -> must fail and preserve abc.exe + config
+        fs::remove_file(&bundled_src).unwrap();
+        let mut restore_cfg = renamed_cfg.clone();
+        restore_cfg.bundled_binary_name = None;
+        let res = mgr
+            .save_config_locked_inner_with_bundled_source(
+                restore_cfg.clone(),
+                renamed_cfg.clone(),
+                false,
+                true,
+                false,
+                None,
+                Some(&bundled_src),
+                None,
+            )
+            .await;
+        assert!(
+            res.is_err(),
+            "restoring default with missing bundled binary must fail"
+        );
+        assert!(
+            abc_path.is_file(),
+            "existing working alias binary must not be deleted when restore fails"
+        );
+        assert_eq!(
+            mgr.config.read().unwrap().bundled_binary_name.as_deref(),
+            Some("abc.exe")
+        );
+        assert_eq!(
+            load_mihomo_config(&mgr.config_file_path)
+                .bundled_binary_name
+                .as_deref(),
+            Some("abc.exe")
+        );
+
+        // 2. Corrupted/truncated bundled binary -> fails pre-check and preserves abc.exe + config
+        fs::write(&bundled_src, b"TRUNCATED_CORRUPT_EXE").unwrap();
+        let corrupt_res = mgr
+            .save_config_locked_inner_with_bundled_source(
+                restore_cfg.clone(),
+                renamed_cfg.clone(),
+                false,
+                true,
+                false,
+                None,
+                Some(&bundled_src),
+                None,
+            )
+            .await;
+        assert!(
+            corrupt_res.is_err(),
+            "restoring default with corrupt bundled binary must fail pre-check"
+        );
+        assert!(abc_path.is_file());
+        assert_eq!(
+            mgr.config.read().unwrap().bundled_binary_name.as_deref(),
+            Some("abc.exe")
+        );
+
+        // 3. Valid authentic bundled binary -> pre-check passes, reset succeeds and cleans up abc.exe
+        let real_bundled = repo_bundled_mihomo_path();
+        if real_bundled.is_file() {
+            mgr.save_config_locked_inner_with_bundled_source(
+                restore_cfg,
+                renamed_cfg,
+                false,
+                true,
+                false,
+                None,
+                Some(&real_bundled),
+                None,
+            )
+            .await
+            .unwrap();
+            assert!(!abc_path.exists());
+            assert_eq!(mgr.config.read().unwrap().bundled_binary_name, None);
+            assert_eq!(
+                load_mihomo_config(&mgr.config_file_path).bundled_binary_name,
+                None
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn bundled_alias_restore_default_rolls_back_running_alias_and_wfp_hook_on_start_failure() {
+        let real_bundled = repo_bundled_mihomo_path();
+        assert!(
+            real_bundled.is_file(),
+            "expected bundled runtime/mihomo/x64/mihomo.exe at {}",
+            real_bundled.display()
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_bundled_live_rollback_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+
+        // Stage bin/abc.exe with enabled = false first so sandbox setup does not require TCP loopback.
+        let mut renamed_cfg = MihomoConfig::default();
+        renamed_cfg.enabled = false;
+        renamed_cfg.bundled_binary_name = Some("abc.exe".into());
+
+        let hook_calls: Arc<Mutex<Vec<Option<PathBuf>>>> = Arc::new(Mutex::new(Vec::new()));
+        let make_hook = |calls: Arc<Mutex<Vec<Option<PathBuf>>>>| -> PreStartBinaryHook<'static> {
+            Box::new(move |exe| {
+                let calls = Arc::clone(&calls);
+                Box::pin(async move {
+                    calls.lock().unwrap().push(exe);
+                    Ok(())
+                })
+            })
+        };
+
+        let existing_default = mgr.config.read().unwrap().clone();
+        mgr.save_config_locked_inner_with_bundled_source(
+            renamed_cfg.clone(),
+            existing_default,
+            false,
+            true,
+            false,
+            None,
+            Some(&real_bundled),
+            Some(make_hook(Arc::clone(&hook_calls))),
+        )
+        .await
+        .unwrap();
+
+        let abc_path = mgr.bundled_alias_binary_path("abc.exe");
+        assert!(abc_path.is_file());
+
+        // A. Attempt restore default with corrupt binary -> pre-check fails without touching WFP hook or config
+        hook_calls.lock().unwrap().clear();
+        let corrupt_bundled = dir.join("corrupt-mihomo.exe");
+        fs::write(&corrupt_bundled, b"CORRUPT").unwrap();
+        let mut restore_cfg = renamed_cfg.clone();
+        restore_cfg.enabled = true;
+        restore_cfg.bundled_binary_name = None;
+
+        let corrupt_res = mgr
+            .save_config_locked_inner_with_bundled_source(
+                restore_cfg.clone(),
+                renamed_cfg.clone(),
+                false,
+                true,
+                false,
+                None,
+                Some(&corrupt_bundled),
+                Some(make_hook(Arc::clone(&hook_calls))),
+            )
+            .await;
+        assert!(corrupt_res.is_err());
+        assert!(
+            hook_calls.lock().unwrap().is_empty(),
+            "WFP hook must not run when pre-check fails"
+        );
+        assert_eq!(
+            mgr.config.read().unwrap().bundled_binary_name.as_deref(),
+            Some("abc.exe")
+        );
+
+        // B. Simulate enabled=true with existing abc.exe, then attempt restore default using real_bundled
+        // (passes -v and -t pre-checks, then reload_locked fails to start absent default install mihomo.exe) ->
+        // must roll back config, restore WFP hook to abc.exe, keep bin/abc.exe and manifest entry intact!
+        renamed_cfg.enabled = true;
+        {
+            let mut guard = mgr.config.write().unwrap();
+            save_mihomo_config_file(&mgr.config_file_path, &renamed_cfg).unwrap();
+            *guard = renamed_cfg.clone();
+        }
+        hook_calls.lock().unwrap().clear();
+        let start_fail_res = mgr
+            .save_config_locked_inner_with_bundled_source(
+                restore_cfg,
+                renamed_cfg,
+                false,
+                true,
+                false,
+                None,
+                Some(&real_bundled),
+                Some(make_hook(Arc::clone(&hook_calls))),
+            )
+            .await;
+        assert!(
+            start_fail_res.is_err(),
+            "missing executable at default install path must fail reload_locked"
+        );
+
+        assert!(abc_path.is_file(), "abc.exe must remain intact after rollback");
+        assert!(is_managed_bundled_alias(&mgr.home_dir, "abc.exe"));
+        assert_eq!(
+            mgr.config.read().unwrap().bundled_binary_name.as_deref(),
+            Some("abc.exe")
+        );
+        assert_eq!(
+            load_mihomo_config(&mgr.config_file_path)
+                .bundled_binary_name
+                .as_deref(),
+            Some("abc.exe")
+        );
+        assert_eq!(
+            hook_calls.lock().unwrap().as_slice(),
+            &[None, Some(abc_path)],
+            "WFP hook must restore exemption back to abc.exe on rollback"
+        );
+
+        mgr.stop().await;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn bundled_alias_preserved_when_switching_to_custom_binary_and_status_exposes_bundled_exists()
+    {
+        let real_bundled = repo_bundled_mihomo_path();
+        assert!(
+            real_bundled.is_file(),
+            "expected bundled runtime/mihomo/x64/mihomo.exe at {}",
+            real_bundled.display()
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_bundled_custom_preserve_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+
+        let mut alias_cfg = MihomoConfig::default();
+        alias_cfg.enabled = false;
+        alias_cfg.bundled_binary_name = Some("abc.exe".into());
+        let existing = mgr.config.read().unwrap().clone();
+        mgr.save_config_locked_inner_with_bundled_source(
+            alias_cfg.clone(),
+            existing,
+            false,
+            true,
+            false,
+            None,
+            Some(&real_bundled),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let abc_path = mgr.bundled_alias_binary_path("abc.exe");
+        assert!(abc_path.is_file());
+
+        // When default install mihomo.exe is absent in test runner, status exposes binary_exists=true
+        // (working renamed copy) while bundled_binary_exists=false (repair entry still needed).
+        let snap = mgr.status().await;
+        assert!(snap.binary_exists);
+        assert_eq!(snap.bundled_binary_exists, Some(false));
+
+        // Temporarily switch to a custom binary -> must preserve bin/abc.exe across save and reload cleanup
+        let custom_src = dir.join("my-custom-mihomo.exe");
+        fs::copy(&real_bundled, &custom_src).unwrap();
+        let mut custom_cfg = alias_cfg.clone();
+        custom_cfg.custom_binary_path = Some(custom_src.to_string_lossy().into_owned());
+
+        mgr.save_config_locked_inner_with_bundled_source(
+            custom_cfg.clone(),
+            alias_cfg,
+            false,
+            true,
+            false,
+            None,
+            Some(&real_bundled),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let keep_alias = alias_name_to_preserve_for_config(&custom_cfg);
+        assert_eq!(keep_alias.as_deref(), Some("abc.exe"));
+        cleanup_stale_bundled_alias_files(
+            &mgr.home_dir,
+            &mgr.bundled_alias_dir(),
+            keep_alias.as_deref(),
+        );
+
+        assert!(
+            abc_path.is_file(),
+            "configured bundled alias copy must be preserved while temporarily using custom binary"
+        );
+        assert!(is_managed_bundled_alias(&mgr.home_dir, "abc.exe"));
+
+        mgr.stop().await;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn bundled_alias_rename_start_failure_without_source_preserves_old_alias() {
+        let real_bundled = repo_bundled_mihomo_path();
+        assert!(
+            real_bundled.is_file(),
+            "expected bundled runtime/mihomo/x64/mihomo.exe at {}",
+            real_bundled.display()
+        );
+        let expected_len = fs::metadata(&real_bundled).unwrap().len();
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_bundled_rename_start_fail_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+
+        let mut cfg_a = MihomoConfig::default();
+        cfg_a.enabled = false;
+        cfg_a.bundled_binary_name = Some("a.exe".into());
+        let initial_existing = mgr.config.read().unwrap().clone();
+        mgr.save_config_locked_inner_with_bundled_source(
+            cfg_a.clone(),
+            initial_existing,
+            false,
+            true,
+            false,
+            None,
+            Some(&real_bundled),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let a_path = mgr.bundled_alias_binary_path("a.exe");
+        let b_path = mgr.bundled_alias_binary_path("b.exe");
+        assert!(a_path.is_file());
+
+        // Missing bundled source + enabled = true on a.exe, then rename a.exe -> b.exe.
+        // Pre-check passes on b.exe, then a deterministic post-precheck corruption of b.exe
+        // forces spawn failure in reload_locked identically on both sandbox and normal Windows CI.
+        let missing_src = dir.join("missing-bundled-mihomo.exe");
+        cfg_a.enabled = true;
+        {
+            let mut guard = mgr.config.write().unwrap();
+            save_mihomo_config_file(&mgr.config_file_path, &cfg_a).unwrap();
+            *guard = cfg_a.clone();
+        }
+        let a_started_before = mgr.start(false).await.is_ok();
+
+        let hook_calls: Arc<Mutex<Vec<Option<PathBuf>>>> = Arc::new(Mutex::new(Vec::new()));
+        let corrupted_once = Arc::new(AtomicBool::new(false));
+        let b_path_for_hook = b_path.clone();
+        let calls_for_hook = Arc::clone(&hook_calls);
+        let corrupted_flag = Arc::clone(&corrupted_once);
+        let hook: PreStartBinaryHook<'static> = Box::new(move |exe| {
+            let calls = Arc::clone(&calls_for_hook);
+            let flag = Arc::clone(&corrupted_flag);
+            let b_target = b_path_for_hook.clone();
+            Box::pin(async move {
+                calls.lock().unwrap().push(exe.clone());
+                if exe.as_deref() == Some(b_target.as_path())
+                    && !flag.swap(true, Ordering::SeqCst)
+                {
+                    fs::write(&b_target, b"CORRUPTED_AFTER_PRECHECK").unwrap();
+                }
+                Ok(())
+            })
+        });
+
+        let mut cfg_b = cfg_a.clone();
+        cfg_b.bundled_binary_name = Some("b.exe".into());
+        let res = mgr
+            .save_config_locked_inner_with_bundled_source(
+                cfg_b,
+                cfg_a,
+                false,
+                true,
+                false,
+                None,
+                Some(&missing_src),
+                Some(hook),
+            )
+            .await;
+        assert!(
+            res.is_err(),
+            "corrupted b.exe must deterministically fail to spawn after pre-check"
+        );
+        assert!(
+            corrupted_once.load(Ordering::SeqCst),
+            "pre-start hook must have injected deterministic failure for b.exe"
+        );
+        assert_eq!(
+            *hook_calls.lock().unwrap(),
+            vec![Some(b_path.clone()), Some(a_path.clone())],
+            "WFP hook must switch to b.exe before start and roll back to a.exe on start failure"
+        );
+
+        assert!(
+            a_path.is_file(),
+            "old alias a.exe must remain intact after b.exe fails to start"
+        );
+        assert_eq!(fs::metadata(&a_path).unwrap().len(), expected_len);
+        assert!(is_managed_bundled_alias(&mgr.home_dir, "a.exe"));
+        assert!(!b_path.exists(), "failed new alias b.exe must be removed");
+        assert!(!is_managed_bundled_alias(&mgr.home_dir, "b.exe"));
+        assert_eq!(
+            mgr.config.read().unwrap().bundled_binary_name.as_deref(),
+            Some("a.exe")
+        );
+        assert_eq!(
+            load_mihomo_config(&mgr.config_file_path)
+                .bundled_binary_name
+                .as_deref(),
+            Some("a.exe")
+        );
+        assert_eq!(
+            mgr.verified_wfp_exempt_binary_path(),
+            Some(a_path.clone()),
+            "WFP exemption path must be restored to a.exe"
+        );
+        if a_started_before {
+            assert!(
+                mgr.status().await.running,
+                "old alias a.exe must be running again after rollback on Windows"
+            );
+            assert_eq!(mgr.active_binary_path(), Some(a_path.clone()));
+        }
+
+        mgr.stop().await;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bundled_alias_cleanup_never_registers_or_deletes_unmanaged_files_from_config_names() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_bundled_strict_cleanup_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let home_dir = dir.join("home");
+        let bin_dir = home_dir.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+
+        let unmanaged = bin_dir.join("tool.exe");
+        fs::write(&unmanaged, b"EXTERNAL_TOOL").unwrap();
+
+        cleanup_stale_bundled_alias_files(&home_dir, &bin_dir, Some("tool.exe"));
+        assert!(unmanaged.is_file());
+        assert!(
+            !is_managed_bundled_alias(&home_dir, "tool.exe"),
+            "keep_name must never register an unmanaged file in the manifest"
+        );
+
+        cleanup_stale_bundled_alias_files(&home_dir, &bin_dir, None);
+        assert!(
+            unmanaged.is_file(),
+            "unmanaged file must not be deleted by stale cleanup even without keep_name"
+        );
+        assert!(!is_managed_bundled_alias(&home_dir, "tool.exe"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn bundled_alias_wfp_path_rejects_unmanaged_file_and_pre_start_hook_error_aborts_switch() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_bundled_wfp_abort_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+
+        // 1. Unmanaged file in bin/ -> WFP exempt helpers and active_binary_path must reject it
+        let bin_dir = mgr.bundled_alias_dir();
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::write(bin_dir.join("tool.exe"), b"UNMANAGED").unwrap();
+        {
+            let mut guard = mgr.config.write().unwrap();
+            guard.bundled_binary_name = Some("tool.exe".into());
+        }
+        assert_eq!(mgr.verified_wfp_exempt_binary_path(), None);
+        assert_eq!(mgr.active_binary_path(), None);
+
+        // 2. Failing pre-start WFP hook aborts binary switch and rolls back config & staged alias
+        let real_bundled = repo_bundled_mihomo_path();
+        assert!(
+            real_bundled.is_file(),
+            "expected bundled runtime/mihomo/x64/mihomo.exe at {}",
+            real_bundled.display()
+        );
+        {
+            let mut guard = mgr.config.write().unwrap();
+            *guard = MihomoConfig::default();
+        }
+        let mut cfg_a = MihomoConfig::default();
+        cfg_a.enabled = false;
+        cfg_a.bundled_binary_name = Some("a.exe".into());
+        let existing_default = mgr.config.read().unwrap().clone();
+        mgr.save_config_locked_inner_with_bundled_source(
+            cfg_a.clone(),
+            existing_default,
+            false,
+            true,
+            false,
+            None,
+            Some(&real_bundled),
+            None,
+        )
+        .await
+        .unwrap();
+
+        cfg_a.enabled = true;
+        {
+            let mut guard = mgr.config.write().unwrap();
+            save_mihomo_config_file(&mgr.config_file_path, &cfg_a).unwrap();
+            *guard = cfg_a.clone();
+        }
+
+        let failing_hook: PreStartBinaryHook<'static> = Box::new(|_exe| {
+            Box::pin(async { Err(anyhow!("simulated WFP exemption installation failure")) })
+        });
+        let mut cfg_b = cfg_a.clone();
+        cfg_b.bundled_binary_name = Some("b.exe".into());
+        let res = mgr
+            .save_config_locked_inner_with_bundled_source(
+                cfg_b,
+                cfg_a,
+                false,
+                true,
+                false,
+                None,
+                Some(&real_bundled),
+                Some(failing_hook),
+            )
+            .await;
+        assert!(res.is_err());
+
+        assert!(mgr.bundled_alias_binary_path("a.exe").is_file());
+        assert!(!mgr.bundled_alias_binary_path("b.exe").exists());
+        assert!(!is_managed_bundled_alias(&mgr.home_dir, "b.exe"));
+        assert_eq!(
+            mgr.config.read().unwrap().bundled_binary_name.as_deref(),
+            Some("a.exe")
+        );
+        assert_eq!(
+            load_mihomo_config(&mgr.config_file_path)
+                .bundled_binary_name
+                .as_deref(),
+            Some("a.exe")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn bundled_alias_manifest_write_failure_rolls_back_created_copy() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_bundled_manifest_fail_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+
+        // Block manifest replacement by placing a directory at bundled-aliases.json
+        let manifest_blocker = managed_bundled_aliases_manifest_path(&mgr.home_dir);
+        fs::create_dir_all(&manifest_blocker).unwrap();
+
+        let bundled_src = dir.join("bundled-mihomo.exe");
+        fs::write(&bundled_src, b"MIHOMO_SRC").unwrap();
+
+        let mut cfg = MihomoConfig::default();
+        cfg.bundled_binary_name = Some("abc.exe".into());
+
+        let res = mgr
+            .sync_bundled_alias_with_source(
+                &cfg,
+                None,
+                Some(&bundled_src),
+                BundledAliasSyncOptions {
+                    allow_stop_running: false,
+                    cleanup_stale: false,
+                    force_full_verify: true,
+                },
+            )
+            .await;
+        assert!(
+            res.is_err(),
+            "manifest persistence failure must propagate error"
+        );
+        assert!(
+            !mgr.bundled_alias_binary_path("abc.exe").exists(),
+            "newly copied alias must be rolled back when manifest write fails"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn bundled_alias_rename_failure_preserves_old_copy_and_rolls_back_new_copy() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_bundled_rollback_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+
+        let bundled_src = dir.join("bundled-mihomo.exe");
+        fs::write(&bundled_src, b"NOT_A_VALID_PE_BINARY").unwrap();
+
+        let mut initial_cfg = MihomoConfig::default();
+        initial_cfg.enabled = false;
+        initial_cfg.bundled_binary_name = Some("abc.exe".into());
+        let existing = mgr.config.read().unwrap().clone();
+        mgr.save_config_locked_inner_with_bundled_source(
+            initial_cfg.clone(),
+            existing,
+            false,
+            true,
+            false,
+            None,
+            Some(&bundled_src),
+            None,
+        )
+        .await
+        .unwrap();
+
+        // Remove bundled source so rename relies on existing abc.exe, then trigger YAML binary check failure
+        fs::remove_file(&bundled_src).unwrap();
+        let abc_path = mgr.bundled_alias_binary_path("abc.exe");
+        let def_path = mgr.bundled_alias_binary_path("def.exe");
+
+        let mut failing_rename = initial_cfg.clone();
+        failing_rename.bundled_binary_name = Some("def.exe".into());
+        failing_rename.custom_rules = vec!["DOMAIN-SUFFIX,example.com,DIRECT".into()];
+
+        let res = mgr
+            .save_config_locked_inner_with_bundled_source(
+                failing_rename,
+                initial_cfg,
+                false,
+                true,
+                false,
+                None,
+                Some(&bundled_src),
+                None,
+            )
+            .await;
+        assert!(res.is_err(), "YAML validation failure must abort save");
+        assert!(
+            abc_path.is_file(),
+            "old alias binary must remain intact when rename commit fails"
+        );
+        assert_eq!(fs::read(&abc_path).unwrap(), b"NOT_A_VALID_PE_BINARY");
+        assert!(
+            !def_path.exists(),
+            "newly staged alias binary must be rolled back on failure"
+        );
+        assert_eq!(
+            mgr.config.read().unwrap().bundled_binary_name.as_deref(),
+            Some("abc.exe")
+        );
+        assert_eq!(
+            load_mihomo_config(&mgr.config_file_path)
+                .bundled_binary_name
+                .as_deref(),
+            Some("abc.exe")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn bundled_alias_sync_cache_avoids_redundant_hashing_and_detects_updates() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_bundled_cache_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+
+        let bundled_src = dir.join("bundled-mihomo.exe");
+        fs::write(&bundled_src, b"MIHOMO_V1_BINARY").unwrap();
+
+        let mut cfg = MihomoConfig::default();
+        cfg.bundled_binary_name = Some("abc.exe".into());
+
+        // Initial copy hashes source + copied temp file
+        assert!(mgr
+            .sync_bundled_alias_with_source(
+                &cfg,
+                None,
+                Some(&bundled_src),
+                BundledAliasSyncOptions {
+                    allow_stop_running: false,
+                    cleanup_stale: false,
+                    force_full_verify: true,
+                },
+            )
+            .await
+            .unwrap());
+        let hashes_after_initial = mgr
+            .bundled_alias_hash_recompute_count
+            .load(Ordering::Relaxed);
+        assert!(hashes_after_initial >= 2);
+
+        // Subsequent unchanged syncs with force_full_verify = false must hit metadata cache (0 hashes)
+        for _ in 0..2 {
+            assert!(!mgr
+                .sync_bundled_alias_with_source(
+                    &cfg,
+                    None,
+                    Some(&bundled_src),
+                    BundledAliasSyncOptions {
+                        allow_stop_running: true,
+                        cleanup_stale: true,
+                        force_full_verify: false,
+                    },
+                )
+                .await
+                .unwrap());
+            assert_eq!(
+                mgr.bundled_alias_hash_recompute_count
+                    .load(Ordering::Relaxed),
+                hashes_after_initial,
+                "repeated unchanged reload must not re-hash binary files"
+            );
+        }
+
+        // Updating bundled source changes size/mtime -> detected and synced even with force_full_verify = false
+        fs::write(&bundled_src, b"MIHOMO_V2_UPDATED_BINARY").unwrap();
+        assert!(mgr
+            .sync_bundled_alias_with_source(
+                &cfg,
+                None,
+                Some(&bundled_src),
+                BundledAliasSyncOptions {
+                    allow_stop_running: true,
+                    cleanup_stale: false,
+                    force_full_verify: false,
+                },
+            )
+            .await
+            .unwrap());
+        assert_eq!(
+            fs::read(mgr.bundled_alias_binary_path("abc.exe")).unwrap(),
+            b"MIHOMO_V2_UPDATED_BINARY"
+        );
+        assert!(
+            mgr.bundled_alias_hash_recompute_count
+                .load(Ordering::Relaxed)
+                > hashes_after_initial
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn bundled_alias_restore_default_aborts_when_effective_profile_read_fails() {
+        let real_bundled = repo_bundled_mihomo_path();
+        assert!(
+            real_bundled.is_file(),
+            "expected bundled runtime/mihomo/x64/mihomo.exe at {}",
+            real_bundled.display()
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_bundled_profile_err_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+
+        let mut renamed_cfg = MihomoConfig::default();
+        renamed_cfg.enabled = false;
+        renamed_cfg.bundled_binary_name = Some("abc.exe".into());
+        let existing_default = mgr.config.read().unwrap().clone();
+        mgr.save_config_locked_inner_with_bundled_source(
+            renamed_cfg.clone(),
+            existing_default,
+            false,
+            true,
+            false,
+            None,
+            Some(&real_bundled),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let abc_path = mgr.bundled_alias_binary_path("abc.exe");
+        assert!(abc_path.is_file());
+
+        // Simulate missing active profile YAML on disk while registry still points to it ->
+        // read_effective_profile_yaml() returns Err, so restore default must abort before stopping or deleting abc.exe.
+        let missing_profile_id = Uuid::new_v4();
+        {
+            let mut reg = mgr.profiles.write().unwrap();
+            reg.active_profile_id = Some(missing_profile_id);
+        }
+        renamed_cfg.active_profile_id = Some(missing_profile_id);
+        renamed_cfg.active_profile_name = Some("MissingProfile".into());
+        {
+            let mut guard = mgr.config.write().unwrap();
+            save_mihomo_config_file(&mgr.config_file_path, &renamed_cfg).unwrap();
+            *guard = renamed_cfg.clone();
+        }
+        assert!(mgr.read_effective_profile_yaml().is_err());
+
+        let mut restore_cfg = renamed_cfg.clone();
+        restore_cfg.bundled_binary_name = None;
+        let res = mgr
+            .save_config_locked_inner_with_bundled_source(
+                restore_cfg,
+                renamed_cfg,
+                false,
+                true,
+                false,
+                None,
+                Some(&real_bundled),
+                None,
+            )
+            .await;
+        assert!(
+            res.is_err(),
+            "restore default must abort when read_effective_profile_yaml fails"
+        );
+        assert!(abc_path.is_file());
+        assert_eq!(
+            mgr.config.read().unwrap().bundled_binary_name.as_deref(),
+            Some("abc.exe")
+        );
+        assert_eq!(
+            load_mihomo_config(&mgr.config_file_path)
+                .bundled_binary_name
+                .as_deref(),
+            Some("abc.exe")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bundled_alias_atomic_replace_supports_long_windows_paths() {
+        let root = std::env::temp_dir().join(format!(
+            "antlane_long_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let ext_path = |p: &Path| -> PathBuf {
+            let wide = to_extended_win_wide(p).unwrap();
+            let trimmed_len = wide.len().saturating_sub(1);
+            PathBuf::from(String::from_utf16_lossy(&wide[..trimmed_len]))
+        };
+        let _ = fs::remove_dir_all(ext_path(&root));
+
+        let mut deep_dir = root.clone();
+        while deep_dir.as_os_str().len() < 245 {
+            deep_dir.push("nested_long_dir_segment");
+        }
+        fs::create_dir_all(ext_path(&deep_dir)).unwrap();
+
+        let src = deep_dir.join(format!("bundled-alias.{}.exe.tmp", Uuid::new_v4().simple()));
+        let dest = deep_dir.join("renamed-core-long.exe");
+        assert!(
+            src.to_string_lossy().len() > 260 && dest.to_string_lossy().len() > 260,
+            "test paths must exceed Windows MAX_PATH (260)"
+        );
+
+        // Initial atomic move into non-existent destination > 260 chars
+        fs::write(ext_path(&src), b"LONG_PATH_V1").unwrap();
+        replace_file_atomic_win(&src, &dest).expect("replace_file_atomic_win must handle >260 char paths");
+        assert!(!ext_path(&src).exists());
+        assert_eq!(fs::read(ext_path(&dest)).unwrap(), b"LONG_PATH_V1");
+
+        // Second atomic replacement overwriting existing destination > 260 chars
+        fs::write(ext_path(&src), b"LONG_PATH_V2").unwrap();
+        replace_file_atomic_win(&src, &dest).expect("replace_file_atomic_win must replace >260 char target");
+        assert!(!ext_path(&src).exists());
+        assert_eq!(fs::read(ext_path(&dest)).unwrap(), b"LONG_PATH_V2");
+
+        let _ = fs::remove_dir_all(ext_path(&root));
+    }
+
+    #[tokio::test]
+    async fn bundled_alias_rollback_write_failure_preserves_staged_copy_matching_disk_config() {
+        let real_bundled = repo_bundled_mihomo_path();
+        assert!(
+            real_bundled.is_file(),
+            "expected bundled runtime/mihomo/x64/mihomo.exe at {}",
+            real_bundled.display()
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_bundled_rollback_write_fail_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+
+        let mut cfg_a = MihomoConfig::default();
+        cfg_a.enabled = false;
+        cfg_a.bundled_binary_name = Some("a.exe".into());
+        let initial_default = mgr.config.read().unwrap().clone();
+        mgr.save_config_locked_inner_with_bundled_source(
+            cfg_a.clone(),
+            initial_default,
+            false,
+            true,
+            false,
+            None,
+            Some(&real_bundled),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let a_path = mgr.bundled_alias_binary_path("a.exe");
+        cfg_a.enabled = true;
+        {
+            let mut guard = mgr.config.write().unwrap();
+            save_mihomo_config_file(&mgr.config_file_path, &cfg_a).unwrap();
+            *guard = cfg_a.clone();
+        }
+        // Simulate still-running old sidecar a.exe while attempting to switch to b.exe
+        mgr.published_pid.store(4242, Ordering::SeqCst);
+        *mgr.published_binary_path.write().unwrap() = Some(a_path.clone());
+
+        // Inside pre_start_hook (after new cfg_b pointing to b.exe has been persisted to disk),
+        // block save_mihomo_config_file's temp file with a directory and return Err so rollback write fails.
+        let cfg_tmp_blocker = mgr
+            .config_file_path
+            .with_extension(format!("{}.json.tmp", std::process::id()));
+        let blocker_for_hook = cfg_tmp_blocker.clone();
+        let hook: PreStartBinaryHook<'static> = Box::new(move |_exe| {
+            let blocker = blocker_for_hook.clone();
+            Box::pin(async move {
+                fs::create_dir_all(&blocker).unwrap();
+                Err(anyhow!("simulated WFP failure before switch"))
+            })
+        });
+
+        let mut cfg_b = cfg_a.clone();
+        cfg_b.bundled_binary_name = Some("b.exe".into());
+        let res = mgr
+            .save_config_locked_inner_with_bundled_source(
+                cfg_b,
+                cfg_a,
+                false,
+                true,
+                false,
+                None,
+                Some(&real_bundled),
+                Some(hook),
+            )
+            .await;
+
+        let err_msg = res.unwrap_err().to_string();
+        assert!(
+            err_msg.contains("回滚写回旧配置失败"),
+            "error must report rollback config write failure, got: {err_msg}"
+        );
+        // Disk config still points to b.exe -> staged b.exe and manifest entry MUST remain intact!
+        assert_eq!(
+            load_mihomo_config(&mgr.config_file_path)
+                .bundled_binary_name
+                .as_deref(),
+            Some("b.exe")
+        );
+        assert_eq!(
+            mgr.config.read().unwrap().bundled_binary_name.as_deref(),
+            Some("b.exe")
+        );
+        assert!(
+            mgr.bundled_alias_binary_path("b.exe").is_file(),
+            "new alias copy referenced by on-disk config must be kept when rollback write fails"
+        );
+        assert!(is_managed_bundled_alias(&mgr.home_dir, "b.exe"));
+        // Meanwhile WFP exemption path MUST stay aligned with still-running a.exe!
+        assert_eq!(
+            mgr.verified_wfp_exempt_binary_path(),
+            Some(a_path),
+            "WFP exemption must follow still-running process a.exe rather than switching to unstarted b.exe"
+        );
+
+        let _ = fs::remove_dir(&cfg_tmp_blocker);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn bundled_alias_startup_preserves_managed_copies_when_config_load_fails() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_bundled_cfg_load_fail_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let bundled_src = dir.join("bundled-mihomo.exe");
+        fs::write(&bundled_src, b"MIHOMO_V1").unwrap();
+
+        {
+            let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+            assert!(
+                !mgr.config_load_failed.load(Ordering::Acquire),
+                "fresh install without mihomo.json or managed manifest should not block startup sync"
+            );
+            let mut cfg = MihomoConfig::default();
+            cfg.enabled = false;
+            cfg.bundled_binary_name = Some("abc.exe".into());
+            let existing = mgr.config.read().unwrap().clone();
+            mgr.save_config_locked_inner_with_bundled_source(
+                cfg,
+                existing,
+                false,
+                true,
+                false,
+                None,
+                Some(&bundled_src),
+                None,
+            )
+            .await
+            .unwrap();
+            assert!(mgr.bundled_alias_binary_path("abc.exe").is_file());
+        }
+
+        // 1. Corrupt mihomo.json so load_mihomo_config falls back to default -> must preserve abc.exe
+        let mihomo_json = mihomo_config_path(&cfg_path);
+        fs::write(&mihomo_json, "{ invalid json").unwrap();
+        {
+            let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+            assert!(mgr.config_load_failed.load(Ordering::Acquire));
+            mgr.sync_bundled_alias_on_startup().await.unwrap();
+            assert!(
+                mgr.bundled_alias_binary_path("abc.exe").is_file(),
+                "managed copy must be preserved when mihomo.json failed to parse"
+            );
+            assert!(is_managed_bundled_alias(&mgr.home_dir, "abc.exe"));
+        }
+
+        // 2. Delete mihomo.json (NotFound) while managed manifest & abc.exe still exist -> must preserve abc.exe
+        fs::remove_file(&mihomo_json).unwrap();
+        {
+            let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+            assert!(
+                mgr.config_load_failed.load(Ordering::Acquire),
+                "missing mihomo.json with existing managed manifest must block stale cleanup"
+            );
+            mgr.sync_bundled_alias_on_startup().await.unwrap();
+            assert!(
+                mgr.bundled_alias_binary_path("abc.exe").is_file(),
+                "managed copy must be preserved when mihomo.json is temporarily missing"
+            );
+            assert!(is_managed_bundled_alias(&mgr.home_dir, "abc.exe"));
+        }
+
+        // 3. Replace with valid default config (bundled_binary_name = None) -> startup sync cleans up stale copy
+        save_mihomo_config_file(&mihomo_json, &MihomoConfig::default()).unwrap();
+        {
+            let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+            assert!(!mgr.config_load_failed.load(Ordering::Acquire));
+            mgr.sync_bundled_alias_on_startup().await.unwrap();
+            assert!(
+                !mgr.bundled_alias_binary_path("abc.exe").exists(),
+                "managed copy must be cleaned up when valid config defaults to mihomo.exe"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn bundled_alias_switch_aborts_before_stop_when_effective_profile_read_fails() {
+        let real_bundled = repo_bundled_mihomo_path();
+        assert!(
+            real_bundled.is_file(),
+            "expected bundled runtime/mihomo/x64/mihomo.exe at {}",
+            real_bundled.display()
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_bundled_switch_profile_err_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+
+        let mut cfg_a = MihomoConfig::default();
+        cfg_a.enabled = false;
+        cfg_a.bundled_binary_name = Some("a.exe".into());
+        let existing_default = mgr.config.read().unwrap().clone();
+        mgr.save_config_locked_inner_with_bundled_source(
+            cfg_a.clone(),
+            existing_default,
+            false,
+            true,
+            false,
+            None,
+            Some(&real_bundled),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let a_path = mgr.bundled_alias_binary_path("a.exe");
+        let b_path = mgr.bundled_alias_binary_path("b.exe");
+        assert!(a_path.is_file());
+
+        // Break effective profile read on disk while keeping a.exe configured & enabled
+        let missing_profile_id = Uuid::new_v4();
+        {
+            let mut reg = mgr.profiles.write().unwrap();
+            reg.active_profile_id = Some(missing_profile_id);
+        }
+        cfg_a.enabled = true;
+        cfg_a.active_profile_id = Some(missing_profile_id);
+        cfg_a.active_profile_name = Some("MissingProfile".into());
+        {
+            let mut guard = mgr.config.write().unwrap();
+            save_mihomo_config_file(&mgr.config_file_path, &cfg_a).unwrap();
+            *guard = cfg_a.clone();
+        }
+        assert!(mgr.read_effective_profile_yaml().is_err());
+
+        let hook_called = Arc::new(AtomicBool::new(false));
+        let hook_flag = Arc::clone(&hook_called);
+        let hook: PreStartBinaryHook<'static> = Box::new(move |_exe| {
+            let flag = Arc::clone(&hook_flag);
+            Box::pin(async move {
+                flag.store(true, Ordering::SeqCst);
+                Ok(())
+            })
+        });
+
+        let mut cfg_b = cfg_a.clone();
+        cfg_b.bundled_binary_name = Some("b.exe".into());
+        let res = mgr
+            .save_config_locked_inner_with_bundled_source(
+                cfg_b,
+                cfg_a,
+                false,
+                true,
+                false,
+                None,
+                Some(&real_bundled),
+                Some(hook),
+            )
+            .await;
+
+        assert!(
+            res.is_err(),
+            "alias-to-alias switch must abort when effective profile cannot be read"
+        );
+        assert!(
+            !hook_called.load(Ordering::SeqCst),
+            "pre-start WFP hook / stop must not run when pre-check fails"
+        );
+        assert!(a_path.is_file());
+        assert!(!b_path.exists());
+        assert!(!is_managed_bundled_alias(&mgr.home_dir, "b.exe"));
+        assert_eq!(
+            mgr.config.read().unwrap().bundled_binary_name.as_deref(),
+            Some("a.exe")
+        );
+        assert_eq!(
+            load_mihomo_config(&mgr.config_file_path)
+                .bundled_binary_name
+                .as_deref(),
+            Some("a.exe")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn bundled_alias_sync_validates_home_ancestors_before_creating_bin_dir() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_bundled_precreate_ancestor_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let outside_target = dir.join("outside_target");
+        fs::create_dir_all(&outside_target).unwrap();
+        let cfg_path = dir.join("config.json");
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+
+        // MihomoManager::new creates mgr.home_dir; remove it first so mklink /J can replace home_dir
+        if fs::symlink_metadata(&mgr.home_dir).is_ok() {
+            fs::remove_dir_all(&mgr.home_dir).unwrap();
+        }
+        create_ntfs_junction_checked(&mgr.home_dir, &outside_target)
+            .expect("mklink /J must succeed after removing home_dir so junction assertions actually run");
+
+        let bundled_src = dir.join("bundled-mihomo.exe");
+        fs::write(&bundled_src, b"MIHOMO_BIN").unwrap();
+        let mut cfg = MihomoConfig::default();
+        cfg.bundled_binary_name = Some("abc.exe".into());
+
+        let res = mgr
+            .sync_bundled_alias_with_source(
+                &cfg,
+                None,
+                Some(&bundled_src),
+                BundledAliasSyncOptions {
+                    allow_stop_running: false,
+                    cleanup_stale: false,
+                    force_full_verify: true,
+                },
+            )
+            .await;
+        assert!(
+            res.is_err(),
+            "sync must reject reparse point home_dir before creating bin/"
+        );
+        assert!(
+            !outside_target.join("bin").exists(),
+            "sync must NOT create bin/ inside junction target before ancestor check"
+        );
+
+        let _ = fs::remove_dir(&mgr.home_dir);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bundled_alias_cleanup_preserves_manifest_entries_on_incomplete_enumeration_or_stat_error() {
+        let existing = vec![
+            "active.exe".to_string(),
+            "removed.exe".to_string(),
+            "stat_err.exe".to_string(),
+            "gone.exe".to_string(),
+        ];
+        let mut removed = HashSet::new();
+        removed.insert("removed.exe".to_string());
+        let mut seen = HashSet::new();
+        seen.insert("active.exe".to_string());
+        seen.insert("stat_err.exe".to_string());
+
+        // 1. When directory enumeration is incomplete, only confirmed-removed entries are dropped;
+        // unseen entries (e.g. skipped because read_dir returned an error) remain in the manifest.
+        let incomplete_kept = reconcile_managed_manifest_after_cleanup(
+            &existing,
+            &removed,
+            &seen,
+            true,
+            |_| true,
+        );
+        assert_eq!(
+            incomplete_kept,
+            vec!["active.exe", "stat_err.exe", "gone.exe"]
+        );
+
+        // 2. When enumeration is complete:
+        // - `seen` entries whose stat failed or removal failed stay in manifest
+        // - unseen entries stay if direct stat is non-NotFound
+        // - unseen entries confirmed NotFound are pruned
+        let unseen_non_not_found_kept = reconcile_managed_manifest_after_cleanup(
+            &existing,
+            &removed,
+            &seen,
+            false,
+            |name| !name.eq_ignore_ascii_case("gone.exe"),
+        );
+        assert_eq!(
+            unseen_non_not_found_kept,
+            vec!["active.exe", "stat_err.exe", "gone.exe"]
+        );
+
+        let absent_pruned = reconcile_managed_manifest_after_cleanup(
+            &existing,
+            &removed,
+            &seen,
+            false,
+            |name| name.eq_ignore_ascii_case("gone.exe"),
+        );
+        assert_eq!(absent_pruned, vec!["active.exe", "stat_err.exe"]);
+
+        // 3. Real directory cleanup prunes a confirmed-absent entry while preserving kept entry
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_bundled_reconcile_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let home_dir = dir.join("home");
+        let bin_dir = home_dir.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::write(bin_dir.join("keep.exe"), b"keep").unwrap();
+        record_managed_bundled_alias(&home_dir, "keep.exe").unwrap();
+        record_managed_bundled_alias(&home_dir, "ghost.exe").unwrap();
+
+        cleanup_stale_bundled_alias_files(&home_dir, &bin_dir, Some("keep.exe"));
+        assert!(is_managed_bundled_alias(&home_dir, "keep.exe"));
+        assert!(!is_managed_bundled_alias(&home_dir, "ghost.exe"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn bundled_alias_manifest_read_failure_aborts_registration_without_clobbering_entries() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_bundled_manifest_read_fail_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+
+        let bundled_src = dir.join("bundled-mihomo.exe");
+        fs::write(&bundled_src, b"MIHOMO_BIN").unwrap();
+
+        let mut cfg_a = MihomoConfig::default();
+        cfg_a.bundled_binary_name = Some("a.exe".into());
+        mgr.sync_bundled_alias_with_source(
+            &cfg_a,
+            None,
+            Some(&bundled_src),
+            BundledAliasSyncOptions {
+                allow_stop_running: false,
+                cleanup_stale: true,
+                force_full_verify: true,
+            },
+        )
+        .await
+        .unwrap();
+        let a_path = mgr.bundled_alias_binary_path("a.exe");
+        let manifest_path = managed_bundled_aliases_manifest_path(&mgr.home_dir);
+        assert!(a_path.is_file());
+        assert!(is_managed_bundled_alias(&mgr.home_dir, "a.exe"));
+
+        // Corrupt bundled-aliases.json to simulate transient read/parse failure during rename
+        let corrupt_payload = "{ corrupted manifest json";
+        fs::write(&manifest_path, corrupt_payload).unwrap();
+
+        assert!(
+            record_managed_bundled_alias(&mgr.home_dir, "b.exe").is_err(),
+            "record_managed_bundled_alias must fail when existing manifest cannot be read/parsed"
+        );
+        assert_eq!(
+            fs::read_to_string(&manifest_path).unwrap(),
+            corrupt_payload,
+            "failed registration must not clobber existing manifest contents"
+        );
+
+        let mut cfg_b = MihomoConfig::default();
+        cfg_b.bundled_binary_name = Some("b.exe".into());
+        let sync_res = mgr
+            .sync_bundled_alias_with_source(
+                &cfg_b,
+                Some("a.exe"),
+                Some(&bundled_src),
+                BundledAliasSyncOptions {
+                    allow_stop_running: false,
+                    cleanup_stale: true,
+                    force_full_verify: true,
+                },
+            )
+            .await;
+        assert!(
+            sync_res.is_err(),
+            "sync must fail and roll back when manifest registration cannot read existing entries"
+        );
+        assert!(
+            !mgr.bundled_alias_binary_path("b.exe").exists(),
+            "newly copied b.exe must be rolled back on manifest registration error"
+        );
+        assert!(a_path.is_file(), "old alias a.exe must still exist");
+        assert_eq!(
+            fs::read_to_string(&manifest_path).unwrap(),
+            corrupt_payload,
+            "manifest must remain un-clobbered after sync failure"
+        );
+
+        // Stale cleanup must also skip rather than acting on an empty fallback list
+        cleanup_stale_bundled_alias_files(&mgr.home_dir, &mgr.bundled_alias_dir(), None);
+        assert!(
+            a_path.is_file(),
+            "cleanup must preserve existing copies when manifest cannot be read"
+        );
+        assert_eq!(
+            fs::read_to_string(&manifest_path).unwrap(),
+            corrupt_payload
+        );
+
+        // Ownership checks against an existing copy (with or without bundled source),
+        // validation resolution, and verified binary path must propagate manifest read/parse
+        // errors instead of misleadingly telling the user to remove an "unmanaged file".
+        for src_opt in [Some(bundled_src.as_path()), None] {
+            let err = mgr
+                .sync_bundled_alias_with_source(
+                    &cfg_a,
+                    None,
+                    src_opt,
+                    BundledAliasSyncOptions {
+                        allow_stop_running: false,
+                        cleanup_stale: false,
+                        force_full_verify: true,
+                    },
+                )
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("托管内核清单"),
+                "expected manifest error when syncing existing a.exe, got: {err}"
+            );
+            assert!(
+                !err.contains("非托管") && !err.contains("手动移除"),
+                "must NOT misreport existing copy as unmanaged file to delete: {err}"
+            );
+        }
+        let val_err = mgr
+            .resolve_validation_binary_path_with_source(&cfg_a, None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            val_err.contains("托管内核清单") && !val_err.contains("未托管"),
+            "expected manifest error from validation resolver, got: {val_err}"
+        );
+        let verified_err = mgr
+            .verified_binary_path_for_config(&cfg_a)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            verified_err.contains("托管内核清单") && !verified_err.contains("未登记"),
+            "expected manifest error from verified_binary_path_for_config, got: {verified_err}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn bundled_alias_legacy_save_omitting_field_preserves_alias_even_when_bundled_source_missing() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_bundled_legacy_save_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+
+        let bundled_src = dir.join("bundled-mihomo.exe");
+        fs::write(&bundled_src, b"MIHOMO_BUNDLED").unwrap();
+
+        let mut initial_cfg = MihomoConfig::default();
+        initial_cfg.enabled = false;
+        initial_cfg.log_level = MihomoLogLevel::Info;
+        initial_cfg.bundled_binary_name = Some("abc.exe".into());
+        mgr.save_config_for_engine_with_bundled_source_and_options(
+            initial_cfg,
+            false,
+            true,
+            None,
+            Some(&bundled_src),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+
+        let abc_path = mgr.bundled_alias_binary_path("abc.exe");
+        assert!(abc_path.is_file());
+
+        // Simulate legacy admin client saving log_level=debug without bundled_binary_name
+        let legacy_json = r#"{
+            "cmd": "save_mihomo_config",
+            "config": {
+                "enabled": false,
+                "log_level": "debug"
+            }
+        }"#;
+        let req: antlane_common::IpcRequest = serde_json::from_str(legacy_json).unwrap();
+        let (legacy_cfg, apply_flag) = match req {
+            antlane_common::IpcRequest::SaveMihomoConfig {
+                config,
+                apply_bundled_binary_name,
+            } => (config, apply_bundled_binary_name),
+            other => panic!("unexpected IPC request: {other:?}"),
+        };
+        assert!(!apply_flag);
+        assert_eq!(legacy_cfg.bundled_binary_name, None);
+
+        // 1. With available bundled source: legacy save must update log_level while preserving abc.exe
+        mgr.save_config_for_engine_with_bundled_source_and_options(
+            legacy_cfg.clone(),
+            false,
+            true,
+            None,
+            Some(&bundled_src),
+            None,
+            !apply_flag,
+        )
+        .await
+        .unwrap();
+        assert_eq!(mgr.config.read().unwrap().log_level, MihomoLogLevel::Debug);
+        assert_eq!(
+            mgr.config.read().unwrap().bundled_binary_name.as_deref(),
+            Some("abc.exe")
+        );
+        assert!(abc_path.is_file());
+
+        // 2. With missing bundled source: legacy save of unrelated field must STILL succeed and keep abc.exe
+        fs::remove_file(&bundled_src).unwrap();
+        let mut legacy_warn = legacy_cfg;
+        legacy_warn.log_level = MihomoLogLevel::Warning;
+        mgr.save_config_for_engine_with_bundled_source_and_options(
+            legacy_warn,
+            false,
+            true,
+            None,
+            Some(&bundled_src),
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(mgr.config.read().unwrap().log_level, MihomoLogLevel::Warning);
+        assert_eq!(
+            mgr.config.read().unwrap().bundled_binary_name.as_deref(),
+            Some("abc.exe")
+        );
+        assert!(abc_path.is_file());
+
+        // 2b. Stale-snapshot non-rename save (apply_bundled_binary_name = false -> preserve = true)
+        // carrying a stale non-empty alias (or stale None) must still preserve current server alias abc.exe
+        let mut stale_snapshot = mgr.config.read().unwrap().clone();
+        stale_snapshot.log_level = MihomoLogLevel::Error;
+        stale_snapshot.bundled_binary_name = Some("stale.exe".into());
+        mgr.save_config_for_engine_with_bundled_source_and_options(
+            stale_snapshot,
+            false,
+            true,
+            None,
+            Some(&bundled_src),
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(mgr.config.read().unwrap().log_level, MihomoLogLevel::Error);
+        assert_eq!(
+            mgr.config.read().unwrap().bundled_binary_name.as_deref(),
+            Some("abc.exe")
+        );
+        assert!(abc_path.is_file());
+        assert!(!mgr.bundled_alias_binary_path("stale.exe").exists());
+
+        // 3. Explicit new-client reset (apply_bundled_binary_name = true -> preserve = false)
+        // still checks bundled source and cleans up once bundled source is valid
+        let explicit_reset_missing = mgr
+            .save_config_for_engine_with_bundled_source_and_options(
+                MihomoConfig::default(),
+                false,
+                true,
+                None,
+                Some(&bundled_src),
+                None,
+                false,
+            )
+            .await;
+        assert!(
+            explicit_reset_missing.is_err(),
+            "explicit reset must still require available bundled mihomo.exe"
+        );
+        assert!(abc_path.is_file());
+
+        let real_bundled = repo_bundled_mihomo_path();
+        if real_bundled.is_file() {
+            mgr.save_config_for_engine_with_bundled_source_and_options(
+                MihomoConfig::default(),
+                false,
+                true,
+                None,
+                Some(&real_bundled),
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+            assert_eq!(mgr.config.read().unwrap().bundled_binary_name, None);
+            assert!(!abc_path.exists());
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bundled_alias_cleanup_rolls_back_removed_file_when_manifest_update_fails() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ_ONLY: u32 = 1;
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_bundled_cleanup_rollback_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let home_dir = dir.join("home");
+        let bin_dir = home_dir.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+
+        // Case A: Non-empty remaining manifest (`keep.exe` + `old.exe`), manifest is readable
+        // (`FILE_SHARE_READ`) but cannot be replaced (no `FILE_SHARE_WRITE` / `FILE_SHARE_DELETE`).
+        let keep_path = bin_dir.join("keep.exe");
+        let old_path = bin_dir.join("old.exe");
+        fs::write(&keep_path, b"keep-bin").unwrap();
+        fs::write(&old_path, b"old-bin").unwrap();
+        record_managed_bundled_alias(&home_dir, "keep.exe").unwrap();
+        record_managed_bundled_alias(&home_dir, "old.exe").unwrap();
+
+        let manifest_path = managed_bundled_aliases_manifest_path(&home_dir);
+        let lock_guard = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ_ONLY)
+            .open(&manifest_path)
+            .unwrap();
+
+        cleanup_stale_bundled_alias_files(&home_dir, &bin_dir, Some("keep.exe"));
+        assert!(
+            old_path.is_file(),
+            "old.exe must be restored when manifest replacement fails"
+        );
+        assert_eq!(fs::read(&old_path).unwrap(), b"old-bin");
+        assert!(is_managed_bundled_alias(&home_dir, "old.exe"));
+        assert!(
+            fs::read_dir(&bin_dir)
+                .unwrap()
+                .flatten()
+                .all(|e| !e.file_name().to_string_lossy().ends_with(".exe.tmp")),
+            "no orphan staged temp files should remain after rollback"
+        );
+
+        drop(lock_guard);
+        cleanup_stale_bundled_alias_files(&home_dir, &bin_dir, Some("keep.exe"));
+        assert!(!old_path.exists());
+        assert!(!is_managed_bundled_alias(&home_dir, "old.exe"));
+        assert!(keep_path.is_file());
+
+        // Case B: Empty remaining manifest (`only.exe`), manifest is readable but cannot be deleted
+        let only_path = bin_dir.join("only.exe");
+        fs::write(&only_path, b"only-bin").unwrap();
+        record_managed_bundled_alias(&home_dir, "only.exe").unwrap();
+        let _ = fs::remove_file(&keep_path);
+
+        let lock_guard_b = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ_ONLY)
+            .open(&manifest_path)
+            .unwrap();
+
+        cleanup_stale_bundled_alias_files(&home_dir, &bin_dir, None);
+        assert!(
+            only_path.is_file(),
+            "only.exe must be restored when empty manifest deletion fails"
+        );
+        assert_eq!(fs::read(&only_path).unwrap(), b"only-bin");
+        assert!(is_managed_bundled_alias(&home_dir, "only.exe"));
+
+        drop(lock_guard_b);
+        cleanup_stale_bundled_alias_files(&home_dir, &bin_dir, None);
+        assert!(!only_path.exists());
+        assert!(!manifest_path.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bundled_alias_cleanup_rolls_back_in_large_directory_when_manifest_locked() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ_ONLY: u32 = 1;
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_bundled_cleanup_large_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let home_dir = dir.join("home");
+        let bin_dir = home_dir.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+
+        // Populate bin_dir with 1,600 `b0_*` filler files and target `a.exe` so Windows
+        // ReadDirectoryW spans multiple batches and would re-enumerate a same-pass temp rename of `a.exe`
+        for idx in 0..1600 {
+            fs::write(bin_dir.join(format!("b0_{idx:04}.dat")), b"").unwrap();
+        }
+        let orphan_tmp = bin_dir.join("bundled-alias.0123456789abcdef0123456789abcdef.exe.tmp");
+        let keep_path = bin_dir.join("keep.exe");
+        let stale_path = bin_dir.join("a.exe");
+        fs::write(&orphan_tmp, b"orphan-tmp").unwrap();
+        fs::write(&keep_path, b"keep-bin").unwrap();
+        fs::write(&stale_path, b"a-bin").unwrap();
+        record_managed_bundled_alias(&home_dir, "keep.exe").unwrap();
+        record_managed_bundled_alias(&home_dir, "a.exe").unwrap();
+
+        let manifest_path = managed_bundled_aliases_manifest_path(&home_dir);
+        let lock_guard = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ_ONLY)
+            .open(&manifest_path)
+            .unwrap();
+
+        cleanup_stale_bundled_alias_files(&home_dir, &bin_dir, Some("keep.exe"));
+
+        assert!(
+            !orphan_tmp.exists(),
+            "pre-existing orphan service temp must be cleaned up"
+        );
+        assert!(
+            stale_path.is_file(),
+            "staged a.exe must be restored intact even across batched enumeration"
+        );
+        assert_eq!(fs::read(&stale_path).unwrap(), b"a-bin");
+        assert!(is_managed_bundled_alias(&home_dir, "a.exe"));
+        assert!(
+            fs::read_dir(&bin_dir)
+                .unwrap()
+                .flatten()
+                .all(|e| !e.file_name().to_string_lossy().ends_with(".exe.tmp")),
+            "no newly staged temp files may remain after rollback"
+        );
+        assert!(bin_dir.join("b0_0000.dat").is_file());
+        assert!(bin_dir.join("b0_1599.dat").is_file());
+
+        drop(lock_guard);
+        cleanup_stale_bundled_alias_files(&home_dir, &bin_dir, Some("keep.exe"));
+        assert!(!stale_path.exists());
+        assert!(!is_managed_bundled_alias(&home_dir, "a.exe"));
+        assert!(keep_path.is_file());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn bundled_alias_set_name_merges_only_alias_into_current_config_under_lock() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_bundled_set_name_only_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+
+        let bundled_src = dir.join("bundled-mihomo.exe");
+        fs::write(&bundled_src, b"MIHOMO_BUNDLED").unwrap();
+
+        let mut server_cfg = MihomoConfig::default();
+        server_cfg.enabled = false;
+        server_cfg.log_level = MihomoLogLevel::Warning;
+        server_cfg.dns.scope = DnsProxyScope::SystemTransparent;
+        mgr.save_config_for_engine_with_bundled_source_and_options(
+            server_cfg,
+            false,
+            true,
+            None,
+            Some(&bundled_src),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+
+        // Standard-user callers cannot rename bundled binary alias
+        let unprivileged_res = mgr
+            .set_bundled_binary_name_with_bundled_source(
+                Some("abc.exe".into()),
+                false,
+                false,
+                None,
+                Some(&bundled_src),
+                None,
+            )
+            .await;
+        assert!(unprivileged_res.is_err());
+
+        // Rename merges only bundled_binary_name and keeps current DNS / log_level / enabled
+        mgr.set_bundled_binary_name_with_bundled_source(
+            Some("abc.exe".into()),
+            false,
+            true,
+            None,
+            Some(&bundled_src),
+            None,
+        )
+        .await
+        .unwrap();
+        let after_rename = mgr.config.read().unwrap().clone();
+        assert_eq!(after_rename.bundled_binary_name.as_deref(), Some("abc.exe"));
+        assert_eq!(after_rename.log_level, MihomoLogLevel::Warning);
+        assert_eq!(after_rename.dns.scope, DnsProxyScope::SystemTransparent);
+        assert!(!after_rename.enabled);
+        let abc_path = mgr.bundled_alias_binary_path("abc.exe");
+        assert!(abc_path.is_file());
+
+        // Simulate concurrent update by another client modifying log_level & dns before this client resets alias
+        let mut updated_by_other = after_rename.clone();
+        updated_by_other.log_level = MihomoLogLevel::Error;
+        updated_by_other.dns.scope = DnsProxyScope::Off;
+        mgr.save_config_for_engine_with_bundled_source_and_options(
+            updated_by_other,
+            false,
+            true,
+            None,
+            Some(&bundled_src),
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+
+        let real_bundled = repo_bundled_mihomo_path();
+        if real_bundled.is_file() {
+            mgr.set_bundled_binary_name_with_bundled_source(
+                None,
+                false,
+                true,
+                None,
+                Some(&real_bundled),
+                None,
+            )
+            .await
+            .unwrap();
+            let after_reset = mgr.config.read().unwrap().clone();
+            assert_eq!(after_reset.bundled_binary_name, None);
+            assert_eq!(after_reset.log_level, MihomoLogLevel::Error);
+            assert_eq!(after_reset.dns.scope, DnsProxyScope::Off);
+            assert!(!after_reset.enabled);
+            assert!(!abc_path.exists());
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn bundled_alias_set_name_rejects_when_custom_binary_active() {
+        let real_bundled = repo_bundled_mihomo_path();
+        assert!(
+            real_bundled.is_file(),
+            "expected bundled runtime/mihomo/x64/mihomo.exe at {}",
+            real_bundled.display()
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_bundled_reject_custom_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+
+        let bundled_src = dir.join("bundled-mihomo.exe");
+        let custom_src = dir.join("custom-mihomo.exe");
+        fs::copy(&real_bundled, &bundled_src).unwrap();
+        fs::copy(&real_bundled, &custom_src).unwrap();
+
+        let mut renamed_cfg = MihomoConfig::default();
+        renamed_cfg.enabled = false;
+        renamed_cfg.bundled_binary_name = Some("abc.exe".into());
+        mgr.save_config_for_engine_with_bundled_source_and_options(
+            renamed_cfg.clone(),
+            false,
+            true,
+            None,
+            Some(&bundled_src),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+
+        let abc_path = mgr.bundled_alias_binary_path("abc.exe");
+        assert!(abc_path.is_file());
+
+        // Concurrent switch to custom binary keeps bundled_binary_name = Some("abc.exe") & bin/abc.exe
+        let mut custom_cfg = renamed_cfg;
+        custom_cfg.custom_binary_path = Some(custom_src.to_string_lossy().into_owned());
+        mgr.save_config_for_engine_with_bundled_source_and_options(
+            custom_cfg,
+            false,
+            true,
+            None,
+            Some(&bundled_src),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+
+        fs::remove_file(&bundled_src).unwrap();
+
+        // Both rename and reset must reject cleanly while custom binary is active
+        let rename_err = mgr
+            .set_bundled_binary_name_with_bundled_source(
+                Some("new.exe".into()),
+                false,
+                true,
+                None,
+                Some(&bundled_src),
+                None,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(rename_err.contains("自定义内核"), "got: {rename_err}");
+        assert_eq!(
+            mgr.config.read().unwrap().bundled_binary_name.as_deref(),
+            Some("abc.exe")
+        );
+        assert!(abc_path.is_file());
+        assert!(!mgr.bundled_alias_binary_path("new.exe").exists());
+
+        let reset_err = mgr
+            .set_bundled_binary_name_with_bundled_source(
+                None,
+                false,
+                true,
+                None,
+                Some(&bundled_src),
+                None,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(reset_err.contains("自定义内核"), "got: {reset_err}");
+        assert_eq!(
+            mgr.config.read().unwrap().bundled_binary_name.as_deref(),
+            Some("abc.exe")
+        );
+        assert!(abc_path.is_file());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn bundled_alias_rollback_preserves_manifest_entry_when_file_locked_and_allows_retry() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ_ONLY: u32 = 1;
+
+        let real_bundled = repo_bundled_mihomo_path();
+        assert!(
+            real_bundled.is_file(),
+            "expected bundled runtime/mihomo/x64/mihomo.exe at {}",
+            real_bundled.display()
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_bundled_rollback_lock_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+
+        let mut cfg_a = MihomoConfig::default();
+        cfg_a.enabled = false;
+        cfg_a.bundled_binary_name = Some("a.exe".into());
+        mgr.save_config_for_engine_with_bundled_source_and_options(
+            cfg_a.clone(),
+            false,
+            true,
+            None,
+            Some(&real_bundled),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+
+        let b_path = mgr.bundled_alias_binary_path("b.exe");
+        cfg_a.enabled = true;
+        {
+            let mut guard = mgr.config.write().unwrap();
+            save_mihomo_config_file(&mgr.config_file_path, &cfg_a).unwrap();
+            *guard = cfg_a.clone();
+        }
+
+        // Hold b.exe without FILE_SHARE_DELETE during WFP hook failure so rollback cannot delete/rename b.exe
+        let locked_file: Arc<Mutex<Option<fs::File>>> = Arc::new(Mutex::new(None));
+        let lock_holder = Arc::clone(&locked_file);
+        let b_path_for_hook = b_path.clone();
+        let hook: PreStartBinaryHook<'static> = Box::new(move |_exe| {
+            let holder = Arc::clone(&lock_holder);
+            let target = b_path_for_hook.clone();
+            Box::pin(async move {
+                let f = fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(FILE_SHARE_READ_ONLY)
+                    .open(&target)
+                    .unwrap();
+                *holder.lock().unwrap() = Some(f);
+                Err(anyhow!("simulated WFP hook failure"))
+            })
+        });
+
+        let mut cfg_b = cfg_a.clone();
+        cfg_b.bundled_binary_name = Some("b.exe".into());
+        let res = mgr
+            .save_config_locked_inner_with_bundled_source(
+                cfg_b.clone(),
+                cfg_a.clone(),
+                false,
+                true,
+                false,
+                None,
+                Some(&real_bundled),
+                Some(hook),
+            )
+            .await;
+        assert!(res.is_err());
+        assert_eq!(
+            mgr.config.read().unwrap().bundled_binary_name.as_deref(),
+            Some("a.exe")
+        );
+        assert!(
+            b_path.is_file(),
+            "locked b.exe remains on disk when OS refuses rename/delete"
+        );
+        assert!(
+            is_managed_bundled_alias(&mgr.home_dir, "b.exe"),
+            "manifest must retain b.exe while file could not be removed"
+        );
+
+        // Once lock is released, retrying the same alias name b.exe must succeed (not fail as unmanaged collision)
+        drop(locked_file.lock().unwrap().take());
+        let mut retry_cfg_b = cfg_b;
+        retry_cfg_b.enabled = false;
+        mgr.save_config_locked_inner_with_bundled_source(
+            retry_cfg_b,
+            cfg_a,
+            false,
+            true,
+            false,
+            None,
+            Some(&real_bundled),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            mgr.config.read().unwrap().bundled_binary_name.as_deref(),
+            Some("b.exe")
+        );
+        assert!(b_path.is_file());
+        assert!(is_managed_bundled_alias(&mgr.home_dir, "b.exe"));
+
+        // Direct check of two-phase manifest lock recovery in rollback_staged_bundled_alias:
+        // when bundled-aliases.json cannot be updated, staged b.exe is restored back to its path
+        let manifest_path = managed_bundled_aliases_manifest_path(&mgr.home_dir);
+        let manifest_lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ_ONLY)
+            .open(&manifest_path)
+            .unwrap();
+        mgr.rollback_staged_bundled_alias(&b_path, "b.exe");
+        assert!(b_path.is_file());
+        assert!(is_managed_bundled_alias(&mgr.home_dir, "b.exe"));
+        assert!(
+            fs::read_dir(&mgr.bundled_alias_dir())
+                .unwrap()
+                .flatten()
+                .all(|e| !e.file_name().to_string_lossy().ends_with(".exe.tmp")),
+            "no orphan staged temp files should remain"
+        );
+
+        drop(manifest_lock);
+        mgr.rollback_staged_bundled_alias(&b_path, "b.exe");
+        assert!(!b_path.exists());
+        assert!(!is_managed_bundled_alias(&mgr.home_dir, "b.exe"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn bundled_alias_rejects_simultaneous_custom_binary_and_alias_change_before_stop() {
+        let real_bundled = repo_bundled_mihomo_path();
+        assert!(
+            real_bundled.is_file(),
+            "expected bundled runtime/mihomo/x64/mihomo.exe at {}",
+            real_bundled.display()
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_bundled_simultaneous_custom_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+
+        let staged_path = mgr.staged_custom_binary_path();
+        fs::create_dir_all(staged_path.parent().unwrap()).unwrap();
+        fs::write(&staged_path, b"STAGED_V1_ORIGINAL").unwrap();
+
+        let mut base_cfg = MihomoConfig::default();
+        base_cfg.enabled = false;
+        base_cfg.custom_binary_path = Some(staged_path.to_string_lossy().into_owned());
+        base_cfg.bundled_binary_name = Some("abc.exe".into());
+        {
+            let mut guard = mgr.config.write().unwrap();
+            save_mihomo_config_file(&mgr.config_file_path, &base_cfg).unwrap();
+            *guard = base_cfg.clone();
+        }
+
+        let custom_v2 = dir.join("custom-v2.exe");
+        fs::copy(&real_bundled, &custom_v2).unwrap();
+
+        // A. Simultaneous new custom binary + alias change must fail BEFORE overwriting staged_path
+        let mut combined_rename = base_cfg.clone();
+        combined_rename.custom_binary_path = Some(custom_v2.to_string_lossy().into_owned());
+        combined_rename.bundled_binary_name = Some("new.exe".into());
+        let err_rename = mgr
+            .save_config_for_engine_with_bundled_source_and_options(
+                combined_rename.clone(),
+                false,
+                true,
+                None,
+                Some(&real_bundled),
+                None,
+                false,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err_rename.contains("自定义内核"), "got: {err_rename}");
+        assert_eq!(
+            fs::read(&staged_path).unwrap(),
+            b"STAGED_V1_ORIGINAL",
+            "rejected request must not replace existing staged custom binary on disk"
+        );
+        assert_eq!(
+            mgr.config.read().unwrap().bundled_binary_name.as_deref(),
+            Some("abc.exe")
+        );
+
+        // B. When custom binary is running, simultaneous custom binary + alias change/reset must not stop it
+        fs::copy(&real_bundled, &staged_path).unwrap();
+        base_cfg.enabled = true;
+        {
+            let mut guard = mgr.config.write().unwrap();
+            save_mihomo_config_file(&mgr.config_file_path, &base_cfg).unwrap();
+            *guard = base_cfg.clone();
+        }
+        mgr.start(false)
+            .await
+            .expect("custom mihomo binary must start before testing live rejection");
+        let pid_before = mgr.runtime_pid();
+        assert_ne!(
+            pid_before, 0,
+            "started custom mihomo process must have a non-zero PID"
+        );
+
+        let mut live_combined_rename = combined_rename;
+        live_combined_rename.enabled = true;
+        let live_err_rename = mgr
+            .save_config_for_engine_with_bundled_source_and_options(
+                live_combined_rename.clone(),
+                false,
+                true,
+                None,
+                Some(&real_bundled),
+                None,
+                false,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(live_err_rename.contains("自定义内核"), "got: {live_err_rename}");
+        assert!(
+            mgr.status().await.running,
+            "running custom process must remain alive after rejected simultaneous rename"
+        );
+        assert_eq!(mgr.runtime_pid(), pid_before);
+
+        let mut live_combined_reset = live_combined_rename;
+        live_combined_reset.bundled_binary_name = None;
+        let live_err_reset = mgr
+            .save_config_for_engine_with_bundled_source_and_options(
+                live_combined_reset,
+                false,
+                true,
+                None,
+                Some(&real_bundled),
+                None,
+                false,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(live_err_reset.contains("自定义内核"), "got: {live_err_reset}");
+        assert_eq!(
+            mgr.config.read().unwrap().bundled_binary_name.as_deref(),
+            Some("abc.exe")
+        );
+        assert!(
+            mgr.status().await.running,
+            "running custom process must remain alive after rejected simultaneous reset"
+        );
+        assert_eq!(mgr.runtime_pid(), pid_before);
+
+        mgr.stop().await;
         let _ = fs::remove_dir_all(&dir);
     }
 }

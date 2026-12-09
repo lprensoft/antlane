@@ -487,8 +487,14 @@ fn pick_directory() -> Option<String> {
 }
 
 #[tauri::command]
-async fn save_mihomo_config(config: MihomoConfig) -> Result<(), String> {
-    match ipc_client::request(IpcRequest::SaveMihomoConfig { config })
+async fn save_mihomo_config(
+    config: MihomoConfig,
+    apply_bundled_binary_name: Option<bool>,
+) -> Result<(), String> {
+    match ipc_client::request(IpcRequest::SaveMihomoConfig {
+        config,
+        apply_bundled_binary_name: apply_bundled_binary_name.unwrap_or(false),
+    })
         .await
         .map_err(map_err)?
     {
@@ -1193,6 +1199,28 @@ async fn set_mihomo_log_level(log_level: MihomoLogLevel) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn set_mihomo_bundled_binary_name(
+    bundled_binary_name: Option<String>,
+) -> Result<(), String> {
+    match ipc_client::request(IpcRequest::SetMihomoBundledBinaryName {
+        bundled_binary_name: bundled_binary_name.clone(),
+    })
+    .await
+    .map_err(map_err)?
+    {
+        IpcResponse::Ok => {
+            app_log::info(&format!(
+                "Mihomo bundled binary alias set to '{}'",
+                bundled_binary_name.as_deref().unwrap_or("mihomo.exe")
+            ));
+            Ok(())
+        }
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected IPC response".into()),
+    }
+}
+
+#[tauri::command]
 async fn get_service_logs(limit: usize) -> Result<Vec<String>, String> {
     match ipc_client::request(IpcRequest::GetServiceLogs { limit })
         .await
@@ -1843,6 +1871,7 @@ pub fn run() {
             get_mihomo_logs,
             clear_mihomo_logs,
             set_mihomo_log_level,
+            set_mihomo_bundled_binary_name,
             get_service_logs,
             clear_service_logs,
             get_app_logs,

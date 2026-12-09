@@ -332,8 +332,18 @@ impl RequestHandler for AntlaneEngine {
                         },
                     }
                 }
-                IpcRequest::SaveMihomoConfig { config } => {
-                    match self.save_mihomo_config(config, client_elevated).await {
+                IpcRequest::SaveMihomoConfig {
+                    config,
+                    apply_bundled_binary_name,
+                } => {
+                    match self
+                        .save_mihomo_config_with_options(
+                            config,
+                            client_elevated,
+                            apply_bundled_binary_name,
+                        )
+                        .await
+                    {
                         Ok(()) => IpcResponse::Ok,
                         Err(e) => IpcResponse::Error {
                             message: e.to_string(),
@@ -376,6 +386,19 @@ impl RequestHandler for AntlaneEngine {
                 }
                 IpcRequest::SetMihomoLogLevel { log_level } => {
                     match self.set_mihomo_log_level(log_level).await {
+                        Ok(()) => IpcResponse::Ok,
+                        Err(e) => IpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
+                IpcRequest::SetMihomoBundledBinaryName {
+                    bundled_binary_name,
+                } => {
+                    match self
+                        .set_mihomo_bundled_binary_name(bundled_binary_name, client_elevated)
+                        .await
+                    {
                         Ok(()) => IpcResponse::Ok,
                         Err(e) => IpcResponse::Error {
                             message: e.to_string(),
@@ -1988,6 +2011,10 @@ mod tests {
             IpcRequest::GetStatus,
             IpcRequest::SaveMihomoConfig {
                 config: antlane_common::MihomoConfig::default(),
+                apply_bundled_binary_name: false,
+            },
+            IpcRequest::SetMihomoBundledBinaryName {
+                bundled_binary_name: Some("abc.exe".into()),
             },
             IpcRequest::SaveRule {
                 rule: antlane_common::AppRule {

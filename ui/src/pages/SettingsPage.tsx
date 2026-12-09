@@ -94,6 +94,122 @@ const DEFAULT_MIHOMO_DNS_CONFIG: MihomoDnsConfig = {
   ],
 };
 
+const BUNDLED_RENAME_FORBIDDEN_EXES = new Set([
+  "antlane.exe",
+  "antlane-service.exe",
+  "agentwall.exe",
+  "agentwall-service.exe",
+  "svchost.exe",
+  "lsass.exe",
+  "services.exe",
+  "csrss.exe",
+  "wininit.exe",
+  "smss.exe",
+  "winlogon.exe",
+  "system",
+  "uninstall.exe",
+  "custom-mihomo.exe",
+  "windivert.exe",
+  "windivert64.exe",
+]);
+
+const WINDOWS_RESERVED_DEVICE_NAMES = new Set([
+  "con",
+  "prn",
+  "aux",
+  "nul",
+  "com1",
+  "com2",
+  "com3",
+  "com4",
+  "com5",
+  "com6",
+  "com7",
+  "com8",
+  "com9",
+  "lpt1",
+  "lpt2",
+  "lpt3",
+  "lpt4",
+  "lpt5",
+  "lpt6",
+  "lpt7",
+  "lpt8",
+  "lpt9",
+]);
+
+type BundledRenameParseResult =
+  | {
+      ok: true;
+      normalized: string | null;
+      preview: string;
+      isDefault: boolean;
+    }
+  | {
+      ok: false;
+      error: string;
+    };
+
+function normalizeAndValidateBundledBinaryName(
+  raw: string,
+  t: (key: TranslationKey, params?: Record<string, string | number>) => string,
+): BundledRenameParseResult {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: false, error: t("settings.mihomoRenameErrEmpty") };
+  }
+  if (
+    trimmed.includes("..") ||
+    /[\s\u0000-\u001f\u007f/\\:*?"<>|]/.test(trimmed)
+  ) {
+    return { ok: false, error: t("settings.mihomoRenameErrInvalidChars") };
+  }
+  const stem = trimmed.toLowerCase().endsWith(".exe")
+    ? trimmed.slice(0, -4)
+    : trimmed;
+  if (
+    !stem ||
+    stem.startsWith(".") ||
+    stem.endsWith(".") ||
+    stem.includes("..") ||
+    !/^[A-Za-z0-9._-]+$/.test(stem)
+  ) {
+    return { ok: false, error: t("settings.mihomoRenameErrInvalidChars") };
+  }
+  const normalized = `${stem}.exe`;
+  if (normalized.length > 64) {
+    return { ok: false, error: t("settings.mihomoRenameErrTooLong") };
+  }
+  const baseStem = stem.split(".")[0]?.toLowerCase() ?? "";
+  if (WINDOWS_RESERVED_DEVICE_NAMES.has(baseStem)) {
+    return {
+      ok: false,
+      error: t("settings.mihomoRenameErrReserved", { name: baseStem }),
+    };
+  }
+  const lower = normalized.toLowerCase();
+  if (lower === "mihomo.exe") {
+    return {
+      ok: true,
+      normalized: null,
+      preview: "mihomo.exe",
+      isDefault: true,
+    };
+  }
+  if (BUNDLED_RENAME_FORBIDDEN_EXES.has(lower)) {
+    return {
+      ok: false,
+      error: t("settings.mihomoRenameErrReserved", { name: normalized }),
+    };
+  }
+  return {
+    ok: true,
+    normalized,
+    preview: normalized,
+    isDefault: false,
+  };
+}
+
 export type SettingsFocusTarget =
   | "block-ipv6"
   | "dns-scope"
@@ -267,6 +383,11 @@ export function SettingsPage({
   const [importPending, setImportPending] = useState(false);
   const [importModalError, setImportModalError] = useState<string | null>(null);
 
+  const [showRenameModal, setShowRenameModal] = useState(false);
+  const [renameInput, setRenameInput] = useState("");
+  const [renamePending, setRenamePending] = useState(false);
+  const [renameModalError, setRenameModalError] = useState<string | null>(null);
+
   const isWindowsServiceInstalled =
     windowsServiceState !== null && windowsServiceState !== "not_installed";
   const isWindowsServiceDisabled = windowsServiceState === "disabled";
@@ -389,6 +510,80 @@ export function SettingsPage({
       await api.repairBundledMihomo();
     } catch (e) {
       onError(String(e));
+      setMihomoPending(false);
+    }
+  };
+
+  const isUsingCustomBinary = Boolean(
+    status?.mihomo?.config.custom_binary_path || status?.mihomo?.has_custom_binary,
+  );
+  const renamedBundledName = !isUsingCustomBinary
+    ? (status?.mihomo?.config.bundled_binary_name?.trim() || null)
+    : null;
+  const bundledCoreMissing =
+    Boolean(status?.mihomo) &&
+    !isUsingCustomBinary &&
+    (!status?.mihomo?.binary_exists ||
+      status?.mihomo?.bundled_binary_exists === false);
+  const renamedCopyWorkingWithoutSource =
+    Boolean(status?.mihomo?.binary_exists) &&
+    status?.mihomo?.bundled_binary_exists === false &&
+    Boolean(renamedBundledName);
+  const supportsBundledRename =
+    typeof status?.mihomo?.bundled_binary_exists === "boolean" ||
+    Boolean(renamedBundledName);
+  const renameValidation = normalizeAndValidateBundledBinaryName(renameInput, t);
+
+  const handleOpenRenameModal = () => {
+    if (
+      controlUnavailable ||
+      !status?.mihomo ||
+      !supportsBundledRename ||
+      mihomoPending
+    ) {
+      return;
+    }
+    const current = status.mihomo.config.bundled_binary_name?.trim() || "";
+    const stem = current.toLowerCase().endsWith(".exe")
+      ? current.slice(0, -4)
+      : current;
+    setRenameInput(stem);
+    setRenameModalError(null);
+    setShowRenameModal(true);
+  };
+
+  const closeRenameModal = () => {
+    if (renamePending) return;
+    setShowRenameModal(false);
+    setRenameModalError(null);
+  };
+
+  const handleSubmitBundledRename = async (overrideTarget?: string | null) => {
+    if (renamePending || controlUnavailable || !status?.mihomo) return;
+    let targetName: string | null;
+    if (overrideTarget !== undefined) {
+      targetName = overrideTarget;
+    } else {
+      const parsed = normalizeAndValidateBundledBinaryName(renameInput, t);
+      if (!parsed.ok) {
+        setRenameModalError(parsed.error);
+        return;
+      }
+      targetName = parsed.normalized;
+    }
+
+    onError(null);
+    setRenameModalError(null);
+    setRenamePending(true);
+    setMihomoPending(true);
+    try {
+      await api.setMihomoBundledBinaryName(targetName);
+      await onRefreshStatus(true);
+      setShowRenameModal(false);
+    } catch (e) {
+      setRenameModalError(String(e));
+    } finally {
+      setRenamePending(false);
       setMihomoPending(false);
     }
   };
@@ -1299,8 +1494,17 @@ export function SettingsPage({
         />
         <SettingRow
           icon={<CpuIcon />}
-          iconTone={status?.mihomo?.binary_exists ? "info" : "warn"}
-          title={t("settings.mihomoBinaryTitle")}
+          iconTone={bundledCoreMissing ? "warn" : "info"}
+          title={
+            <>
+              <span>{t("settings.mihomoBinaryTitle")}</span>
+              {renamedBundledName && (
+                <Badge tone="accent" mono>
+                  {renamedBundledName}
+                </Badge>
+              )}
+            </>
+          }
           description={
             <>
               <span className="mono selectable">
@@ -1308,41 +1512,53 @@ export function SettingsPage({
                 (isElevated === false && !status?.mihomo?.binary_path)
                   ? status?.mihomo?.has_custom_binary
                     ? t("settings.mihomoBinaryCustomMasked")
-                    : t("settings.mihomoBinaryBundledMasked")
+                    : renamedBundledName
+                      ? t("settings.mihomoBinaryRenamedMasked")
+                      : t("settings.mihomoBinaryBundledMasked")
                   : status?.mihomo?.config.custom_binary_path
                     ? t("settings.mihomoBinaryCustom", {
                         path: status.mihomo.config.custom_binary_path,
                       })
-                    : t("settings.mihomoBinaryBundled", {
-                        path: status?.mihomo?.binary_path ?? "-",
-                      })}
+                    : renamedBundledName
+                      ? t("settings.mihomoBinaryRenamed", {
+                          path: status?.mihomo?.binary_path ?? "-",
+                        })
+                      : t("settings.mihomoBinaryBundled", {
+                          path: status?.mihomo?.binary_path ?? "-",
+                        })}
               </span>
-              {status?.mihomo &&
-                !status.mihomo.binary_exists &&
-                !status.mihomo.config.custom_binary_path &&
-                !status.mihomo.has_custom_binary && (
-                  <div className="setting-hint-warn">
-                    {t("settings.mihomoMissingUpgradeHint")}
-                  </div>
-                )}
+              {bundledCoreMissing && (
+                <div className="setting-hint-warn">
+                  {renamedCopyWorkingWithoutSource
+                    ? t("settings.mihomoBundledSourceMissingHint")
+                    : t("settings.mihomoMissingUpgradeHint")}
+                </div>
+              )}
             </>
           }
           control={
             <>
-              {status?.mihomo &&
-                !status.mihomo.binary_exists &&
-                !status.mihomo.config.custom_binary_path &&
-                !status.mihomo.has_custom_binary && (
-                  <Button
-                    variant="primary"
-                    size="sm"
-                    disabled={controlUnavailable || mihomoPending || updateRunning}
-                    onClick={() => void handleRepairBundledMihomo()}
-                  >
-                    <DownloadIcon />
-                    <span>{t("settings.mihomoRepairBtn")}</span>
-                  </Button>
-                )}
+              {bundledCoreMissing && (
+                <Button
+                  variant="primary"
+                  size="sm"
+                  disabled={controlUnavailable || mihomoPending || updateRunning}
+                  onClick={() => void handleRepairBundledMihomo()}
+                >
+                  <DownloadIcon />
+                  <span>{t("settings.mihomoRepairBtn")}</span>
+                </Button>
+              )}
+              {!isUsingCustomBinary && supportsBundledRename && (
+                <Button
+                  size="sm"
+                  disabled={controlUnavailable || !status || mihomoPending}
+                  onClick={handleOpenRenameModal}
+                >
+                  <EditIcon />
+                  <span>{t("settings.mihomoRenameBtn")}</span>
+                </Button>
+              )}
               {status?.mihomo?.config.custom_binary_path && (
                 <Button
                   size="sm"
@@ -2476,6 +2692,108 @@ export function SettingsPage({
             )}
           </>
         )}
+      </Modal>
+
+      <Modal
+        open={showRenameModal}
+        onClose={closeRenameModal}
+        preventClose={renamePending}
+        size="sm"
+        ariaLabel={t("settings.mihomoRenameModalTitle")}
+        headerLead={
+          <div className="row-icon tone-accent">
+            <EditIcon />
+          </div>
+        }
+        title={t("settings.mihomoRenameModalTitle")}
+        bodyClassName="modal-body"
+        footer={
+          renamedBundledName ? (
+            <div className="modal-footer-split">
+              <Button
+                disabled={renamePending}
+                onClick={() => void handleSubmitBundledRename(null)}
+              >
+                {t("settings.mihomoRenameResetBtn")}
+              </Button>
+              <div className="modal-footer-actions">
+                <Button disabled={renamePending} onClick={closeRenameModal}>
+                  {t("common.cancel")}
+                </Button>
+                <Button
+                  variant="primary"
+                  disabled={renamePending || !renameValidation.ok}
+                  onClick={() => void handleSubmitBundledRename()}
+                >
+                  {renamePending
+                    ? t("settings.mihomoRenameSavingBtn")
+                    : t("settings.mihomoRenameSaveBtn")}
+                </Button>
+              </div>
+            </div>
+          ) : (
+            <>
+              <Button disabled={renamePending} onClick={closeRenameModal}>
+                {t("common.cancel")}
+              </Button>
+              <Button
+                variant="primary"
+                disabled={renamePending || !renameValidation.ok}
+                onClick={() => void handleSubmitBundledRename()}
+              >
+                {renamePending
+                  ? t("settings.mihomoRenameSavingBtn")
+                  : t("settings.mihomoRenameSaveBtn")}
+              </Button>
+            </>
+          )
+        }
+      >
+        <div className="field">
+          <label htmlFor="mihomo-bundled-rename-input">
+            {t("settings.mihomoRenameInputLabel")}
+          </label>
+          <div className="input-suffix-group">
+            <input
+              id="mihomo-bundled-rename-input"
+              className="input mono"
+              autoFocus
+              type="text"
+              maxLength={64}
+              value={renameInput}
+              disabled={renamePending}
+              placeholder={t("settings.mihomoRenameInputPlaceholder")}
+              onChange={(e) => {
+                setRenameInput(e.target.value);
+                setRenameModalError(null);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  void handleSubmitBundledRename();
+                }
+              }}
+            />
+            <span className="input-suffix-addon mono">.exe</span>
+          </div>
+          {renameModalError ? (
+            <div className="inline-hint danger selectable">{renameModalError}</div>
+          ) : renameInput.trim() && !renameValidation.ok ? (
+            <div className="inline-hint danger">{renameValidation.error}</div>
+          ) : renameValidation.ok ? (
+            <div className="setting-hint-muted mono">
+              {renameValidation.isDefault
+                ? t("settings.mihomoRenamePreviewDefault")
+                : t("settings.mihomoRenamePreview", {
+                    name: renameValidation.preview,
+                  })}
+            </div>
+          ) : null}
+        </div>
+
+        <div className="backup-callout">
+          {t("settings.mihomoRenameCallout")}
+        </div>
       </Modal>
     </>
   );

@@ -257,16 +257,19 @@ impl WfpManager {
         if self.extra_exempt_exe == exe {
             return Ok(());
         }
+        self.install_self_exemptions_with(self.relay_port, exe.as_deref())?;
         self.extra_exempt_exe = exe;
-        self.install_self_exemptions()
+        Ok(())
     }
 
     pub fn set_relay_port(&mut self, relay_port: u16) -> Result<()> {
         if self.relay_port == relay_port {
             return Ok(());
         }
+        let extra = self.extra_exempt_exe.clone();
+        self.install_self_exemptions_with(relay_port, extra.as_deref())?;
         self.relay_port = relay_port;
-        self.install_self_exemptions()
+        Ok(())
     }
 
     pub fn persistent_rule_count(&self) -> usize {
@@ -323,11 +326,33 @@ impl WfpManager {
     }
 
     fn install_self_exemptions(&mut self) -> Result<()> {
-        let Ok(self_exe) = std::env::current_exe() else {
-            return Ok(());
-        };
-        let Ok(blob) = get_app_id_blob(&self_exe) else {
-            return Ok(());
+        let extra = self.extra_exempt_exe.clone();
+        self.install_self_exemptions_with(self.relay_port, extra.as_deref())
+    }
+
+    fn install_self_exemptions_with(
+        &mut self,
+        relay_port: u16,
+        extra_exempt_exe: Option<&Path>,
+    ) -> Result<()> {
+        let self_exe = std::env::current_exe()
+            .map_err(|e| anyhow!("无法定位 Antlane 服务可执行文件路径: {e}"))?;
+        let blob = get_app_id_blob(&self_exe).map_err(|e| {
+            anyhow!(
+                "无法解析 Antlane 服务 WFP App ID ({}): {e}",
+                self_exe.display()
+            )
+        })?;
+        let extra_blob = if let Some(extra_path) = extra_exempt_exe {
+            if !extra_path.is_file() {
+                return Err(anyhow!(
+                    "WFP 出站豁免目标内核文件不存在: {}",
+                    extra_path.display()
+                ));
+            }
+            Some(get_app_id_blob(extra_path)?)
+        } else {
+            None
         };
 
         let tx_res = unsafe { FwpmTransactionBegin0(self.dynamic_engine.0, 0) };
@@ -347,7 +372,7 @@ impl WfpManager {
                 }
             }
 
-            let mut new_ids = Vec::with_capacity(3);
+            let mut new_ids = Vec::with_capacity(if extra_blob.is_some() { 5 } else { 3 });
             // Allow Antlane service itself to connect outbound (v4 & v6) to upstream proxies
             for layer in [FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6] {
                 let id = add_app_filter(
@@ -374,28 +399,24 @@ impl WfpManager {
                 WEIGHT_SELF_EXEMPTION,
                 blob.0,
                 false,
-                Some(self.relay_port),
+                Some(relay_port),
             )?;
             new_ids.push(id);
 
-            if let Some(extra_path) = self.extra_exempt_exe.as_deref() {
-                if extra_path.is_file() {
-                    if let Ok(extra_blob) = get_app_id_blob(extra_path) {
-                        for layer in [FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6] {
-                            let id = add_app_filter(
-                                self.dynamic_engine.0,
-                                &layer,
-                                "Antlane Mihomo Outbound",
-                                FWP_ACTION_PERMIT,
-                                0,
-                                WEIGHT_SELF_EXEMPTION,
-                                extra_blob.0,
-                                false,
-                                None,
-                            )?;
-                            new_ids.push(id);
-                        }
-                    }
+            if let Some(ref extra_blob) = extra_blob {
+                for layer in [FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6] {
+                    let id = add_app_filter(
+                        self.dynamic_engine.0,
+                        &layer,
+                        "Antlane Mihomo Outbound",
+                        FWP_ACTION_PERMIT,
+                        0,
+                        WEIGHT_SELF_EXEMPTION,
+                        extra_blob.0,
+                        false,
+                        None,
+                    )?;
+                    new_ids.push(id);
                 }
             }
             Ok(new_ids)

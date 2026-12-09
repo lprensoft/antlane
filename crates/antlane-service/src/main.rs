@@ -264,7 +264,10 @@ fn run_set_mihomo_binary(args: &[String]) -> Result<()> {
             cfg.custom_binary_path = next_opt;
             return match send_single_ipc_request(
                 CONTROL_PIPE_NAME,
-                &IpcRequest::SaveMihomoConfig { config: cfg },
+                &IpcRequest::SaveMihomoConfig {
+                    config: cfg,
+                    apply_bundled_binary_name: false,
+                },
             )
             .await?
             {

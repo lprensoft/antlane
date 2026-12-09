@@ -142,6 +142,7 @@ export interface MihomoDnsConfig {
 export interface MihomoConfig {
   enabled: boolean;
   custom_binary_path?: string | null;
+  bundled_binary_name?: string | null;
   mode: MihomoMode;
   log_level?: MihomoLogLevel;
   mixed_port_enabled: boolean;
@@ -210,6 +211,7 @@ export interface MihomoStatus {
   version?: string | null;
   binary_path?: string | null;
   binary_exists: boolean;
+  bundled_binary_exists?: boolean | null;
   has_profile: boolean;
   active_profile_id?: string | null;
   active_profile_name?: string | null;

@@ -1058,6 +1058,7 @@ export default function App() {
     status?.mihomo?.config ?? {
       enabled: false,
       custom_binary_path: null,
+      bundled_binary_name: null,
       mode: "rule",
       log_level: "info",
       mixed_port_enabled: false,
@@ -1080,13 +1081,18 @@ export default function App() {
       const touchesAdminField =
         "enabled" in patch ||
         "custom_binary_path" in patch ||
+        "bundled_binary_name" in patch ||
         "dns" in patch ||
         "log_level" in patch;
       if (touchesAdminField) {
-        await api.saveMihomoConfig({
-          ...currentMihomoConfig(),
-          ...patch,
-        });
+        const touchesBundledAlias = "bundled_binary_name" in patch;
+        await api.saveMihomoConfig(
+          {
+            ...currentMihomoConfig(),
+            ...patch,
+          },
+          touchesBundledAlias,
+        );
       } else {
         const userPatch: UserMihomoConfigPatch = {
           ...(patch.mode !== undefined ? { mode: patch.mode } : {}),

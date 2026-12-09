@@ -202,6 +202,8 @@ pub struct MihomoStatus {
     pub version: Option<String>,
     pub binary_path: Option<String>,
     pub binary_exists: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundled_binary_exists: Option<bool>,
     pub has_profile: bool,
     #[serde(default)]
     pub active_profile_id: Option<Uuid>,
@@ -332,6 +334,8 @@ pub struct UserMihomoStatus {
     pub running: bool,
     pub version: Option<String>,
     pub binary_exists: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundled_binary_exists: Option<bool>,
     pub has_profile: bool,
     #[serde(default)]
     pub active_profile_id: Option<Uuid>,
@@ -364,6 +368,8 @@ pub struct UserMihomoStatus {
     pub dns_block_dot_853: bool,
     pub dns_fail_closed: bool,
     pub has_custom_binary: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundled_binary_name: Option<String>,
     pub log_level: MihomoLogLevel,
 }
 
@@ -493,6 +499,7 @@ impl EngineStatus {
                 version: mihomo.version,
                 binary_path: None,
                 binary_exists: mihomo.binary_exists,
+                bundled_binary_exists: mihomo.bundled_binary_exists,
                 has_profile: mihomo.has_profile,
                 active_profile_id: mihomo.active_profile_id,
                 active_profile_name: mihomo.active_profile_name.clone(),
@@ -514,6 +521,7 @@ impl EngineStatus {
                 config: MihomoConfig {
                     enabled: mihomo.enabled,
                     custom_binary_path: None,
+                    bundled_binary_name: mihomo.bundled_binary_name,
                     mode: mihomo.mode,
                     log_level: mihomo.log_level,
                     mixed_port_enabled: mihomo.mixed_port_enabled,
@@ -713,13 +721,20 @@ pub enum IpcRequest {
     ReloadWinDivert,
     ListRunningProcesses,
     OpenGitHubProxyBridge { proxy_id: Uuid },
-    SaveMihomoConfig { config: MihomoConfig },
+    SaveMihomoConfig {
+        config: MihomoConfig,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        apply_bundled_binary_name: bool,
+    },
     SaveUserMihomoConfig { patch: UserMihomoConfigPatch },
     ImportMihomoLocalYaml { name: String, yaml_content: String },
     ReloadMihomo,
     GetMihomoLogs { limit: usize },
     ClearMihomoLogs,
     SetMihomoLogLevel { log_level: MihomoLogLevel },
+    SetMihomoBundledBinaryName {
+        bundled_binary_name: Option<String>,
+    },
     GetServiceLogs { limit: usize },
     ClearServiceLogs,
     ListMihomoProfiles,
@@ -880,6 +895,7 @@ impl IpcRequest {
             | Self::SetBlockIpv6OnProxy { .. }
             | Self::SaveSystemUpdaterConfig { .. }
             | Self::SetMihomoLogLevel { .. }
+            | Self::SetMihomoBundledBinaryName { .. }
             | Self::ClearEvents
             | Self::ClearTrafficStats
             | Self::GetServiceLogs { .. }
@@ -1121,6 +1137,7 @@ mod tests {
             IpcRequest::GetStatus,
             IpcRequest::SaveMihomoConfig {
                 config: MihomoConfig::default(),
+                apply_bundled_binary_name: false,
             },
             IpcRequest::SaveRule { rule: dummy_rule },
             IpcRequest::DeleteRule { rule_id: dummy_id },
@@ -1135,6 +1152,9 @@ mod tests {
             },
             IpcRequest::SetMihomoLogLevel {
                 log_level: MihomoLogLevel::Info,
+            },
+            IpcRequest::SetMihomoBundledBinaryName {
+                bundled_binary_name: Some("abc.exe".into()),
             },
             IpcRequest::ClearEvents,
             IpcRequest::ClearTrafficStats,
@@ -1168,5 +1188,116 @@ mod tests {
                 "expected admin-only: {req:?}"
             );
         }
+    }
+
+    #[test]
+    fn legacy_mihomo_status_without_bundled_binary_exists_deserializes_as_none() {
+        let legacy_user_json = r#"{
+            "enabled": true,
+            "running": true,
+            "version": "1.19.0",
+            "binary_exists": true,
+            "has_profile": false,
+            "active_profile_id": null,
+            "active_profile_name": null,
+            "mixed_port": null,
+            "last_error": null,
+            "mode": "rule",
+            "mixed_port_enabled": false,
+            "configured_mixed_port": 7890,
+            "mixed_default_policy": "direct",
+            "delay_test_url": "https://www.gstatic.com/generate_204",
+            "delay_test_timeout_ms": 5000,
+            "unified_delay": true,
+            "dns_scope": "off",
+            "dns_enhanced_mode": "fake_ip",
+            "dns_block_dot_853": true,
+            "dns_fail_closed": true,
+            "has_custom_binary": false,
+            "log_level": "info"
+        }"#;
+        let parsed_user: UserMihomoStatus = serde_json::from_str(legacy_user_json).unwrap();
+        assert_eq!(parsed_user.bundled_binary_exists, None);
+
+        let full_status = EngineStatus::from_user_status(UserEngineStatus {
+            mihomo: parsed_user,
+            ..Default::default()
+        });
+        assert!(full_status.mihomo.binary_exists);
+        assert_eq!(full_status.mihomo.bundled_binary_exists, None);
+
+        for expected in [Some(true), Some(false)] {
+            let mapped = EngineStatus::from_user_status(UserEngineStatus {
+                mihomo: UserMihomoStatus {
+                    binary_exists: true,
+                    bundled_binary_exists: expected,
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            assert_eq!(mapped.mihomo.bundled_binary_exists, expected);
+        }
+
+        let legacy_admin_json = r#"{
+            "enabled": true,
+            "running": false,
+            "pid": null,
+            "version": null,
+            "binary_path": null,
+            "binary_exists": true,
+            "has_profile": false,
+            "active_profile_id": null,
+            "active_profile_name": null,
+            "internal_socks_port": null,
+            "controller_port": null,
+            "mixed_port": null,
+            "last_error": null,
+            "telemetry": { "up_bytes_per_sec": 0, "down_bytes_per_sec": 0, "memory_bytes": 0 },
+            "config": {}
+        }"#;
+        let parsed_admin: MihomoStatus = serde_json::from_str(legacy_admin_json).unwrap();
+        assert!(parsed_admin.binary_exists);
+        assert_eq!(parsed_admin.bundled_binary_exists, None);
+    }
+
+    #[test]
+    fn legacy_save_mihomo_config_without_bundled_binary_name_defaults_to_preserve_and_explicit_reset_sets_flag() {
+        let legacy_json = r#"{
+            "cmd": "save_mihomo_config",
+            "config": {
+                "enabled": true,
+                "log_level": "debug"
+            }
+        }"#;
+        let parsed: IpcRequest = serde_json::from_str(legacy_json).unwrap();
+        match parsed {
+            IpcRequest::SaveMihomoConfig {
+                config,
+                apply_bundled_binary_name,
+            } => {
+                assert!(config.enabled);
+                assert_eq!(config.log_level, MihomoLogLevel::Debug);
+                assert_eq!(config.bundled_binary_name, None);
+                assert!(
+                    !apply_bundled_binary_name,
+                    "legacy SaveMihomoConfig without apply_bundled_binary_name must preserve server alias"
+                );
+            }
+            other => panic!("unexpected parsed request: {other:?}"),
+        }
+
+        let explicit_reset = IpcRequest::SaveMihomoConfig {
+            config: MihomoConfig::default(),
+            apply_bundled_binary_name: true,
+        };
+        let encoded = serde_json::to_string(&explicit_reset).unwrap();
+        let decoded: IpcRequest = serde_json::from_str(&encoded).unwrap();
+        assert!(matches!(
+            decoded,
+            IpcRequest::SaveMihomoConfig {
+                config,
+                apply_bundled_binary_name: true,
+            } if config.bundled_binary_name.is_none()
+        ));
     }
 }
