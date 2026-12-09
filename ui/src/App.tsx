@@ -137,6 +137,8 @@ export default function App() {
   const [relaunchingStandard, setRelaunchingStandard] = useState(false);
   const [backupRestoreSeq, setBackupRestoreSeq] = useState(0);
   const [serviceOffline, setServiceOffline] = useState(false);
+  const adminUnavailable = serviceOffline || isElevated !== true;
+  const userUnavailable = serviceOffline || !status;
   const [startupState, setStartupState] = useState<BackendStartupStatus | null>(null);
   const [events, setEvents] = useState<ConnectionEvent[]>([]);
   const [recordingLogs, setRecordingLogs] = useState(true);
@@ -759,7 +761,7 @@ export default function App() {
       active = false;
       clearInterval(tmr);
     };
-  }, [isElevated, serviceOffline, recordingLogs]);
+  }, [userUnavailable, isElevated, recordingLogs]);
 
   const runUpdateCheck = async (includePre: boolean, silent: boolean) => {
     if (startupUpdateTimerRef.current !== null) {
@@ -1339,8 +1341,6 @@ export default function App() {
     startupState?.phase === "checking" || startupState?.phase === "starting";
   const isWindowsServiceInstalled =
     windowsServiceState !== null && windowsServiceState !== "not_installed";
-  const adminUnavailable = serviceOffline || isElevated !== true;
-  const userUnavailable = serviceOffline || !status;
 
   const rules = status?.config.rules ?? [];
   const proxies = status?.config.proxies ?? [];

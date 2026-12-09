@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 > **Format Convention / 格式约定**：严格遵循 Keep a Changelog 1.1.0 规范与项目约定（见 `AGENTS.md`）。每个版本章节（`## [version] - YYYY-MM-DD`）均采用「中文在上（`### 中文说明`）、英文在下（`### English`）」的独立分栏排版，避免行内中英混编；版本内仅按顺序使用标准分类 `新增 / 变更 / 弃用 / 移除 / 修复 / 安全`（对应 `Added / Changed / Deprecated / Removed / Fixed / Security`），且禁止使用 `## [` 级标题，以便 GitHub Release 工作流自动提取完整双语发布说明。
 
+## [Unreleased]
+
+### 中文说明
+
+#### 修复
+
+- **修复启动时「连接日志」初始显示为空的问题**：补充主界面连接日志轮询副作用对用户态服务就绪状态的依赖监听，避免状态就绪后未自动启动轮询而必须手动开关「记录中」才显示记录。
+- **修复重叠应用规则与 TLS SNI / 双栈套接字边界问题**：当同一进程关联多个嵌套作业对象规则时按规则配置顺序稳定优先匹配；增强 TLS `ClientHello` 首包小于 5 字节分片、多记录拆分及最高 16 KB 缓冲区的域名嗅探重组；并完善双栈 `AF_INET6` 套接字发起 IPv4 连接时的进程 PID 回退识别与关闭清理。
+
+---
+
+### English
+
+#### Fixed
+
+- **Fixed Empty Initial Connection Logs View on Startup**: Added the missing readiness dependency to the main UI event-polling effect so connection logs load automatically once status is ready instead of requiring a manual toggle of Recording.
+- **Hardened Overlapping App-Rule Job Matching, TLS SNI Sniffing, and Dual-Stack PID Fallback**: Ordered nested Job Object checks strictly by configured rule precedence when multiple rules overlap, supported TLS `ClientHello` SNI sniffing across sub-5-byte initial fragments, multi-record handshakes, and up to 16 KB buffers, and added dual-stack `AF_INET6` socket PID fallback and cleanup for IPv4 traffic.
+
 ## [0.7.1] - 2026-12-10
 
 ### 中文说明

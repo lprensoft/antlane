@@ -877,6 +877,7 @@ impl ProcessTreeTracker {
             .cloned()
             .map(|entry| (entry.rule.id, entry))
             .collect();
+        let ordered_rule_ids: Vec<Uuid> = rules.iter().map(|entry| entry.rule.id).collect();
         let creation_time = live.creation_time;
 
         // 1. Fast cache check ensuring no PID reuse mismatch
@@ -902,8 +903,8 @@ impl ProcessTreeTracker {
             }
         }
 
-        // 2. Kernel Job Object check (~1us)
-        if let Some(rule_id) = self.find_job_for_pid(pid) {
+        // 2. Kernel Job Object check (~1us, honoring configured rule priority order)
+        if let Some(rule_id) = self.find_job_for_pid_in_order(pid, &ordered_rule_ids, false) {
             if let Some(entry) = rule_map.get(&rule_id) {
                 let root_name = self
                     .find_root_name_for_pid(&live)
@@ -973,7 +974,13 @@ impl ProcessTreeTracker {
                 .filter(|_| parent_rec.evaluated_epoch == epoch)
                 .or_else(|| {
                     (!parent_rec.exited)
-                        .then(|| self.find_job_for_pid(parent_rec.pid))
+                        .then(|| {
+                            self.find_job_for_pid_in_order(
+                                parent_rec.pid,
+                                &ordered_rule_ids,
+                                false,
+                            )
+                        })
                         .flatten()
                 })
             {
@@ -1418,6 +1425,19 @@ impl ProcessTreeTracker {
     }
 
     pub fn find_job_for_pid(&self, pid: u32) -> Option<Uuid> {
+        let ordered_rule_ids: Vec<Uuid> = {
+            let guard = self.rules.lock().unwrap();
+            guard.entries.iter().map(|entry| entry.rule.id).collect()
+        };
+        self.find_job_for_pid_in_order(pid, &ordered_rule_ids, true)
+    }
+
+    fn find_job_for_pid_in_order(
+        &self,
+        pid: u32,
+        ordered_rule_ids: &[Uuid],
+        fallback_unordered: bool,
+    ) -> Option<Uuid> {
         if self.jobs.is_empty() {
             return None;
         }
@@ -1427,12 +1447,28 @@ impl ProcessTreeTracker {
                 return None;
             }
             let mut matched = None;
-            'outer: for entry in self.jobs.iter() {
-                for job in entry.value().jobs.iter() {
-                    let mut in_job: i32 = 0;
-                    if IsProcessInJob(proc_handle, job.0, &mut in_job) != 0 && in_job != 0 {
-                        matched = Some(*entry.key());
-                        break 'outer;
+            'outer: for rule_id in ordered_rule_ids {
+                if let Some(entry) = self.jobs.get(rule_id) {
+                    for job in entry.value().jobs.iter() {
+                        let mut in_job: i32 = 0;
+                        if IsProcessInJob(proc_handle, job.0, &mut in_job) != 0 && in_job != 0 {
+                            matched = Some(*rule_id);
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+            if matched.is_none() && fallback_unordered {
+                'fallback: for entry in self.jobs.iter() {
+                    if ordered_rule_ids.contains(entry.key()) {
+                        continue;
+                    }
+                    for job in entry.value().jobs.iter() {
+                        let mut in_job: i32 = 0;
+                        if IsProcessInJob(proc_handle, job.0, &mut in_job) != 0 && in_job != 0 {
+                            matched = Some(*entry.key());
+                            break 'fallback;
+                        }
                     }
                 }
             }
@@ -3068,5 +3104,69 @@ mod tests {
         tracker.refresh_snapshot();
         tracker.attach_matching_running_roots();
         assert_eq!(tracker.find_job_for_pid(reused_pid), None);
+    }
+
+    #[test]
+    fn overlapping_rule_jobs_prefer_highest_priority_rule_order() {
+        let child = test_support::IsolatedTestExe::spawn("overlap_job_order", 3000);
+        let pid = child.pid();
+        let exe_path = child.normalized_path();
+        let dir_prefix = Path::new(&exe_path)
+            .parent()
+            .expect("parent dir")
+            .to_string_lossy()
+            .into_owned();
+
+        let rule_exe = AppRule {
+            id: Uuid::new_v4(),
+            name: "ExeSpecific".into(),
+            enabled: true,
+            match_mode: MatchMode::ExecutablePath,
+            pattern: exe_path,
+            include_children: true,
+            kill_switch: false,
+            mihomo_target: Some("TargetA".into()),
+            action: RuleAction::Proxy {
+                proxy_id: Uuid::new_v4(),
+            },
+        };
+        let rule_dir = AppRule {
+            id: Uuid::new_v4(),
+            name: "DirPrefix".into(),
+            enabled: true,
+            match_mode: MatchMode::DirectoryPrefix,
+            pattern: dir_prefix,
+            include_children: true,
+            kill_switch: false,
+            mihomo_target: Some("TargetB".into()),
+            action: RuleAction::Proxy {
+                proxy_id: Uuid::new_v4(),
+            },
+        };
+
+        let tracker = ProcessTreeTracker::new();
+        // Assign the process to BOTH rules' nested JobObjects.
+        tracker.update_rules(&[rule_exe.clone(), rule_dir.clone()]);
+        assert!(tracker.assign_pid_to_rule_job(pid, rule_exe.id));
+        assert!(tracker.assign_pid_to_rule_job(pid, rule_dir.id));
+
+        for _ in 0..8 {
+            assert_eq!(tracker.find_job_for_pid(pid), Some(rule_exe.id));
+            let resolved = tracker.resolve_pid(pid).expect("resolve overlapping pid");
+            assert_eq!(resolved.rule.id, rule_exe.id);
+        }
+
+        // Flip rule precedence so DirPrefix comes first while both jobs still hold the PID.
+        tracker.update_rules(&[rule_dir.clone(), rule_exe.clone()]);
+        assert!(tracker.assign_pid_to_rule_job(pid, rule_exe.id));
+        assert!(tracker.assign_pid_to_rule_job(pid, rule_dir.id));
+
+        for _ in 0..8 {
+            assert_eq!(tracker.find_job_for_pid(pid), Some(rule_dir.id));
+            let resolved = tracker
+                .resolve_pid(pid)
+                .expect("resolve reordered overlapping pid");
+            assert_eq!(resolved.rule.id, rule_dir.id);
+        }
     }
 }
