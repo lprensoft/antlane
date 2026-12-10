@@ -172,10 +172,12 @@ pub struct UdpPolicyKey {
 pub struct UdpSessionKey {
     pub client_ip: Ipv4Addr,
     pub client_port: u16,
+    pub pid: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct UdpRelayRouteKey {
+    pid: u32,
     is_fake_ip: bool,
     rule_id: Uuid,
     roots_epoch: u64,
@@ -702,6 +704,65 @@ pub(crate) enum UdpPidResolution {
     NotFound,
 }
 
+#[derive(Debug, Default)]
+struct UdpCandidateSet {
+    v4_pid: Option<u32>,
+    v4_ambiguous: bool,
+    wildcard_v6_pid: Option<u32>,
+    wildcard_v6_ambiguous: bool,
+}
+
+impl UdpCandidateSet {
+    fn record_v4_pid(&mut self, pid: u32) {
+        if pid == 0 {
+            return;
+        }
+        match self.v4_pid {
+            None => self.v4_pid = Some(pid),
+            Some(prev) if prev != pid => self.v4_ambiguous = true,
+            Some(_) => {}
+        }
+    }
+
+    fn record_wildcard_v6_pid(&mut self, pid: u32) {
+        if pid == 0 {
+            return;
+        }
+        match self.wildcard_v6_pid {
+            None => self.wildcard_v6_pid = Some(pid),
+            Some(prev) if prev != pid => self.wildcard_v6_ambiguous = true,
+            Some(_) => {}
+        }
+    }
+
+    fn finalize(self) -> UdpPidResolution {
+        if self.v4_ambiguous {
+            return UdpPidResolution::Ambiguous;
+        }
+        match self.v4_pid {
+            Some(pid) => {
+                // If a different PID holds `[::]:src_port` on the same port, Windows UDP tables
+                // cannot prove whether that socket has IPV6_V6ONLY=0 (dual-stack) vs 1, so we must
+                // treat cross-family multi-PID bindings as Ambiguous until 5-tuple FLOW resolves it.
+                if self.wildcard_v6_ambiguous
+                    || self.wildcard_v6_pid.is_some_and(|v6_pid| v6_pid != pid)
+                {
+                    UdpPidResolution::Ambiguous
+                } else {
+                    UdpPidResolution::Resolved(pid)
+                }
+            }
+            None => {
+                if self.wildcard_v6_ambiguous || self.wildcard_v6_pid.is_some() {
+                    UdpPidResolution::UnverifiedWildcardV6
+                } else {
+                    UdpPidResolution::NotFound
+                }
+            }
+        }
+    }
+}
+
 impl SharedInterceptorState {
     pub(crate) fn record_socket_pid(
         &self,
@@ -785,7 +846,11 @@ impl SharedInterceptorState {
             }
         }
         if let Some(pid) = exact_pid {
-            CachedSocketMatch::Exact(pid)
+            if wildcard_ambiguous || wildcard_pid.is_some_and(|w| w != pid) {
+                CachedSocketMatch::Ambiguous
+            } else {
+                CachedSocketMatch::Exact(pid)
+            }
         } else if wildcard_ambiguous {
             CachedSocketMatch::Ambiguous
         } else if let Some(pid) = wildcard_pid {
@@ -982,6 +1047,11 @@ impl SharedInterceptorState {
                 && p.pid == pid
                 && local_v4_filter.map_or(true, |ip| k.local_ip == ip))
         });
+        self.udp_relays.retain(|k, _| {
+            !(k.client_port == local_port
+                && k.pid == pid
+                && local_v4_filter.map_or(true, |ip| k.client_ip == ip))
+        });
     }
 
     pub fn prune_idle_udp_flows(&self, max_idle: Duration) {
@@ -1029,112 +1099,65 @@ impl SharedInterceptorState {
         })
     }
 
+    fn lookup_cached_ipv4_udp_socket_pid(
+        &self,
+        src_ip: Ipv4Addr,
+        src_port: u16,
+        dst_ip: Ipv4Addr,
+        dst_port: u16,
+    ) -> UdpPidResolution {
+        let mut candidates = UdpCandidateSet::default();
+        if let Some(entries) = self.socket_pids.get(&(false, 17, src_port)) {
+            for entry in entries.iter() {
+                if entry.matches_ipv4_udp(src_ip, dst_ip, dst_port) {
+                    candidates.record_v4_pid(entry.pid);
+                }
+            }
+        }
+        if let Some(entries) = self.socket_pids.get(&(true, 17, src_port)) {
+            for entry in entries.iter() {
+                match entry.v4_eligibility {
+                    DualStackV4Eligibility::PureV6Only { local_ip, .. } => {
+                        if local_ip.is_unspecified() {
+                            candidates.record_wildcard_v6_pid(entry.pid);
+                        }
+                    }
+                    DualStackV4Eligibility::MappedV4 { .. }
+                    | DualStackV4Eligibility::NativeV4 { .. } => {
+                        if entry.matches_ipv4_udp(src_ip, dst_ip, dst_port) {
+                            candidates.record_v4_pid(entry.pid);
+                        }
+                    }
+                }
+            }
+        }
+        candidates.finalize()
+    }
+
     pub(crate) fn resolve_ipv4_udp_pid(
         &self,
         src_ip: Ipv4Addr,
         src_port: u16,
         dst_ip: Ipv4Addr,
         dst_port: u16,
-        prefer_kernel_table: bool,
     ) -> UdpPidResolution {
-        // 1. Exact 5-tuple FLOW evidence always wins over 2-tuple port caches/tables and
+        // 1. Exact 5-tuple FLOW evidence always wins over 2-tuple socket caches/tables and
         //    automatically refreshes activity timestamp so long-lived UDP streams remain attributed.
         if let Some(pid) = self.lookup_ipv4_udp_flow_pid(src_ip, src_port, dst_ip, dst_port) {
             return UdpPidResolution::Resolved(pid);
         }
 
-        // 2. Native AF_INET UDP socket attribution (local-IP verified and ambiguity-checked).
-        if prefer_kernel_table {
-            match lookup_udp_pid_v4(src_ip, src_port) {
-                UdpTableLookup::Found(pid) => return UdpPidResolution::Resolved(pid),
-                UdpTableLookup::Ambiguous => return UdpPidResolution::Ambiguous,
-                UdpTableLookup::NotFound => {
-                    match self.lookup_cached_native_v4_socket_pid(
-                        17, src_ip, src_port, dst_ip, dst_port,
-                    ) {
-                        CachedSocketMatch::Exact(pid) | CachedSocketMatch::Wildcard(pid) => {
-                            return UdpPidResolution::Resolved(pid);
-                        }
-                        CachedSocketMatch::Ambiguous => return UdpPidResolution::Ambiguous,
-                        CachedSocketMatch::NotFound => {}
-                    }
-                }
-            }
-        } else {
-            match self.lookup_cached_native_v4_socket_pid(
-                17, src_ip, src_port, dst_ip, dst_port,
-            ) {
-                CachedSocketMatch::Exact(pid) => return UdpPidResolution::Resolved(pid),
-                CachedSocketMatch::Ambiguous => return UdpPidResolution::Ambiguous,
-                CachedSocketMatch::Wildcard(cached_pid) => {
-                    match lookup_udp_pid_v4(src_ip, src_port) {
-                        UdpTableLookup::Found(pid) => return UdpPidResolution::Resolved(pid),
-                        UdpTableLookup::Ambiguous => return UdpPidResolution::Ambiguous,
-                        UdpTableLookup::NotFound => return UdpPidResolution::Resolved(cached_pid),
-                    }
-                }
-                CachedSocketMatch::NotFound => match lookup_udp_pid_v4(src_ip, src_port) {
-                    UdpTableLookup::Found(pid) => return UdpPidResolution::Resolved(pid),
-                    UdpTableLookup::Ambiguous => return UdpPidResolution::Ambiguous,
-                    UdpTableLookup::NotFound => {}
-                },
-            }
+        // 2. Unified cross-family live kernel UDP table attribution (AF_INET + AF_INET6 together).
+        //    Checking both tables on FLOW-miss catches stale SOCKET cache entries, exact-vs-wildcard
+        //    SO_REUSEADDR conflicts, and cross-family `0.0.0.0:P` vs `[::]:P` / `::ffff:v4:P` ambiguity.
+        let kernel_res = lookup_kernel_ipv4_udp_pid(src_ip, src_port);
+        if kernel_res != UdpPidResolution::NotFound {
+            return kernel_res;
         }
 
-        // 3. Explicit IPv4-mapped (`::ffff:v4` / `::ffff:0.0.0.0`) AF_INET6 fallback only;
-        //    plain `[::]` wildcard bindings are NEVER trusted as PID evidence.
-        let mut saw_wildcard_v6 = false;
-        match lookup_dual_stack_udp_pid_for_v4(src_ip, src_port) {
-            DualStackUdpLookup::Found(pid) => return UdpPidResolution::Resolved(pid),
-            DualStackUdpLookup::Ambiguous => return UdpPidResolution::Ambiguous,
-            DualStackUdpLookup::UnverifiedWildcardV6 => saw_wildcard_v6 = true,
-            DualStackUdpLookup::NotFound => {}
-        }
-
-        if let Some(entries) = self.socket_pids.get(&(true, 17, src_port)) {
-            let mut exact_pid: Option<u32> = None;
-            let mut wildcard_mapped_pid: Option<u32> = None;
-            let mut wildcard_mapped_ambiguous = false;
-            for entry in entries.iter() {
-                if let DualStackV4Eligibility::PureV6Only { local_ip, .. } = entry.v4_eligibility {
-                    if local_ip.is_unspecified() {
-                        saw_wildcard_v6 = true;
-                    }
-                    continue;
-                }
-                if !entry.matches_ipv4_udp(src_ip, dst_ip, dst_port) {
-                    continue;
-                }
-                if entry.is_exact_local_v4(src_ip) {
-                    match exact_pid {
-                        None => exact_pid = Some(entry.pid),
-                        Some(prev) if prev != entry.pid => return UdpPidResolution::Ambiguous,
-                        Some(_) => {}
-                    }
-                } else {
-                    match wildcard_mapped_pid {
-                        None => wildcard_mapped_pid = Some(entry.pid),
-                        Some(prev) if prev != entry.pid => wildcard_mapped_ambiguous = true,
-                        Some(_) => {}
-                    }
-                }
-            }
-            if let Some(pid) = exact_pid {
-                return UdpPidResolution::Resolved(pid);
-            }
-            if wildcard_mapped_ambiguous {
-                return UdpPidResolution::Ambiguous;
-            }
-            if let Some(pid) = wildcard_mapped_pid {
-                return UdpPidResolution::Resolved(pid);
-            }
-        }
-
-        if saw_wildcard_v6 {
-            UdpPidResolution::UnverifiedWildcardV6
-        } else {
-            UdpPidResolution::NotFound
-        }
+        // 3. Fallback to cross-family SOCKET cache only when kernel UDP tables have no matching
+        //    live socket (e.g., short-lived socket closed right after send, or unit tests).
+        self.lookup_cached_ipv4_udp_socket_pid(src_ip, src_port, dst_ip, dst_port)
     }
 
     pub fn is_ignored_pid(&self, pid: u32) -> bool {
@@ -1498,6 +1521,7 @@ impl SharedInterceptorState {
         self.socket_pids.clear();
         self.udp_flow_pids.clear();
         self.udp_policies.clear();
+        self.udp_relays.clear();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3133,6 +3157,7 @@ fn handle_outbound_ipv6_packet(
         .and_then(|entries| {
             let mut exact: Option<u32> = None;
             let mut wildcard: Option<u32> = None;
+            let mut wildcard_ambiguous = false;
             for entry in entries.iter() {
                 if !entry.matches_ipv6_packet(src_ip) {
                     continue;
@@ -3147,13 +3172,23 @@ fn handle_outbound_ipv6_packet(
                     } else {
                         match wildcard {
                             None => wildcard = Some(entry.pid),
-                            Some(prev) if prev != entry.pid => wildcard = None,
+                            Some(prev) if prev != entry.pid => wildcard_ambiguous = true,
                             Some(_) => {}
                         }
                     }
                 }
             }
-            exact.or(wildcard)
+            match exact {
+                Some(pid) => {
+                    if wildcard_ambiguous || wildcard.is_some_and(|w| w != pid) {
+                        None
+                    } else {
+                        Some(pid)
+                    }
+                }
+                None if wildcard_ambiguous => None,
+                None => wildcard,
+            }
         })
         .or_else(|| {
             if next_hdr == 6 {
@@ -3615,7 +3650,7 @@ fn handle_outbound_ipv4_udp(
         remote_ip: dst_ip,
         remote_port: dst_port,
     };
-    let resolution = state.resolve_ipv4_udp_pid(src_ip, src_port, dst_ip, dst_port, false);
+    let resolution = state.resolve_ipv4_udp_pid(src_ip, src_port, dst_ip, dst_port);
     let pid = match resolution {
         UdpPidResolution::Resolved(pid) => pid,
         other => {
@@ -3743,6 +3778,7 @@ fn handle_outbound_ipv4_udp(
     let relay_key = UdpSessionKey {
         client_ip: src_ip,
         client_port: src_port,
+        pid: policy.pid,
     };
 
     match &policy.action {
@@ -3962,6 +3998,7 @@ fn handle_outbound_ipv4_udp(
 
             let payload = packet[ihl + 8..].to_vec();
             let expected_route = UdpRelayRouteKey {
+                pid: policy.pid,
                 is_fake_ip: is_fake_ip_relay,
                 rule_id: policy.rule_id,
                 roots_epoch: policy.roots_epoch,
@@ -4145,7 +4182,7 @@ fn try_handle_ipv4_udp_dns(
         return None;
     }
 
-    let resolution = state.resolve_ipv4_udp_pid(src_ip, src_port, dst_ip, dst_port, true);
+    let resolution = state.resolve_ipv4_udp_pid(src_ip, src_port, dst_ip, dst_port);
     let UdpPidResolution::Resolved(pid) = resolution else {
         if should_drop_unknown_pid_dns(dns_state, IpAddr::V4(dst_ip), dst_port)
             || should_drop_unknown_pid_ipv4_udp(
@@ -4379,7 +4416,7 @@ fn try_handle_ipv4_udp_doq_block(
     cfg: &AppConfig,
     state: &Arc<SharedInterceptorState>,
 ) -> Option<bool> {
-    let resolution = state.resolve_ipv4_udp_pid(src_ip, src_port, dst_ip, dst_port, true);
+    let resolution = state.resolve_ipv4_udp_pid(src_ip, src_port, dst_ip, dst_port);
     let UdpPidResolution::Resolved(pid) = resolution else {
         if should_drop_unknown_pid_dns(dns_state, IpAddr::V4(dst_ip), dst_port)
             || should_drop_unknown_pid_ipv4_udp(
@@ -4572,14 +4609,11 @@ fn lookup_tcp_pid_v6(src_port: u16, dst_port: u16) -> Option<u32> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum UdpTableLookup {
-    Found(u32),
-    Ambiguous,
-    NotFound,
-}
-
-fn lookup_udp_pid_v4(src_ip: Ipv4Addr, src_port: u16) -> UdpTableLookup {
+fn collect_kernel_v4_udp_candidates(
+    src_ip: Ipv4Addr,
+    src_port: u16,
+    candidates: &mut UdpCandidateSet,
+) {
     let mut size: u32 = 0;
     unsafe {
         let res = GetExtendedUdpTable(
@@ -4591,7 +4625,7 @@ fn lookup_udp_pid_v4(src_ip: Ipv4Addr, src_port: u16) -> UdpTableLookup {
             0,
         );
         if res != ERROR_INSUFFICIENT_BUFFER || size == 0 {
-            return UdpTableLookup::NotFound;
+            return;
         }
         let mut buf = vec![0u8; size as usize + 1024];
         let mut buf_size = buf.len() as u32;
@@ -4604,10 +4638,10 @@ fn lookup_udp_pid_v4(src_ip: Ipv4Addr, src_port: u16) -> UdpTableLookup {
             0,
         ) != NO_ERROR
         {
-            return UdpTableLookup::NotFound;
+            return;
         }
         if buf.len() < std::mem::size_of::<MIB_UDPTABLE_OWNER_PID>() {
-            return UdpTableLookup::NotFound;
+            return;
         }
         let table = &*(buf.as_ptr() as *const MIB_UDPTABLE_OWNER_PID);
         let count = table.dwNumEntries as usize;
@@ -4615,39 +4649,24 @@ fn lookup_udp_pid_v4(src_ip: Ipv4Addr, src_port: u16) -> UdpTableLookup {
             / std::mem::size_of::<MIB_UDPROW_OWNER_PID>();
         let rows = std::slice::from_raw_parts(table.table.as_ptr(), count.min(max_rows));
 
-        let mut exact_pid: Option<u32> = None;
-        let mut wildcard_pid: Option<u32> = None;
-        let mut wildcard_ambiguous = false;
         for row in rows {
             let l_port = u16::from_be(row.dwLocalPort as u16);
             if l_port != src_port {
                 continue;
             }
             let l_ip = Ipv4Addr::from(row.dwLocalAddr.to_ne_bytes());
-            if l_ip == src_ip {
-                match exact_pid {
-                    None => exact_pid = Some(row.dwOwningPid),
-                    Some(prev) if prev != row.dwOwningPid => return UdpTableLookup::Ambiguous,
-                    Some(_) => {}
-                }
-            } else if l_ip.is_unspecified() {
-                match wildcard_pid {
-                    None => wildcard_pid = Some(row.dwOwningPid),
-                    Some(prev) if prev != row.dwOwningPid => wildcard_ambiguous = true,
-                    Some(_) => {}
-                }
+            if l_ip == src_ip || l_ip.is_unspecified() {
+                candidates.record_v4_pid(row.dwOwningPid);
             }
         }
-        if let Some(pid) = exact_pid {
-            UdpTableLookup::Found(pid)
-        } else if wildcard_ambiguous {
-            UdpTableLookup::Ambiguous
-        } else if let Some(pid) = wildcard_pid {
-            UdpTableLookup::Found(pid)
-        } else {
-            UdpTableLookup::NotFound
-        }
     }
+}
+
+fn lookup_kernel_ipv4_udp_pid(src_ip: Ipv4Addr, src_port: u16) -> UdpPidResolution {
+    let mut candidates = UdpCandidateSet::default();
+    collect_kernel_v4_udp_candidates(src_ip, src_port, &mut candidates);
+    collect_kernel_v6_udp_candidates_for_v4(src_ip, src_port, &mut candidates);
+    candidates.finalize()
 }
 
 fn lookup_udp_pid_v6(src_port: u16) -> Option<u32> {
@@ -4759,6 +4778,7 @@ fn lookup_dual_stack_tcp_pid_for_v4(
     }
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DualStackUdpLookup {
     Found(u32),
@@ -4767,7 +4787,11 @@ enum DualStackUdpLookup {
     NotFound,
 }
 
-fn lookup_dual_stack_udp_pid_for_v4(src_ip: Ipv4Addr, src_port: u16) -> DualStackUdpLookup {
+fn collect_kernel_v6_udp_candidates_for_v4(
+    src_ip: Ipv4Addr,
+    src_port: u16,
+    candidates: &mut UdpCandidateSet,
+) {
     let mut size: u32 = 0;
     unsafe {
         let res = GetExtendedUdpTable(
@@ -4779,7 +4803,7 @@ fn lookup_dual_stack_udp_pid_for_v4(src_ip: Ipv4Addr, src_port: u16) -> DualStac
             0,
         );
         if res != ERROR_INSUFFICIENT_BUFFER || size == 0 {
-            return DualStackUdpLookup::NotFound;
+            return;
         }
         let mut buf = vec![0u8; size as usize + 1024];
         let mut buf_size = buf.len() as u32;
@@ -4792,10 +4816,10 @@ fn lookup_dual_stack_udp_pid_for_v4(src_ip: Ipv4Addr, src_port: u16) -> DualStac
             0,
         ) != NO_ERROR
         {
-            return DualStackUdpLookup::NotFound;
+            return;
         }
         if buf.len() < std::mem::size_of::<MIB_UDP6TABLE_OWNER_PID>() {
-            return DualStackUdpLookup::NotFound;
+            return;
         }
         let table = &*(buf.as_ptr() as *const MIB_UDP6TABLE_OWNER_PID);
         let count = table.dwNumEntries as usize;
@@ -4803,10 +4827,6 @@ fn lookup_dual_stack_udp_pid_for_v4(src_ip: Ipv4Addr, src_port: u16) -> DualStac
             / std::mem::size_of::<MIB_UDP6ROW_OWNER_PID>();
         let rows = std::slice::from_raw_parts(table.table.as_ptr(), count.min(max_rows));
 
-        let mut exact_pid: Option<u32> = None;
-        let mut mapped_wildcard_pid: Option<u32> = None;
-        let mut mapped_wildcard_ambiguous = false;
-        let mut saw_plain_wildcard_v6 = false;
         for row in rows {
             let l_port = u16::from_be(row.dwLocalPort as u16);
             if l_port != src_port {
@@ -4814,44 +4834,30 @@ fn lookup_dual_stack_udp_pid_for_v4(src_ip: Ipv4Addr, src_port: u16) -> DualStac
             }
             let l_ip6 = Ipv6Addr::from(row.ucLocalAddr);
             if l_ip6.is_unspecified() {
-                saw_plain_wildcard_v6 = true;
+                candidates.record_wildcard_v6_pid(row.dwOwningPid);
                 continue;
             }
             // Only accept explicit IPv4-mapped addresses (`::ffff:v4` or `::ffff:0.0.0.0`).
-            // Plain `[::]` (`Ipv6Addr::UNSPECIFIED`) defaults to `IPV6_V6ONLY=1` on Windows and
-            // cannot prove IPv4 support from the UDP table alone.
+            // Specific pure-IPv6 addresses (`::1`, `fe80::...`, etc.) cannot emit IPv4 packets.
             let Some(mapped_v4) = l_ip6.to_ipv4_mapped() else {
                 continue;
             };
-            if mapped_v4 == src_ip {
-                match exact_pid {
-                    None => exact_pid = Some(row.dwOwningPid),
-                    Some(prev) if prev != row.dwOwningPid => {
-                        return DualStackUdpLookup::Ambiguous;
-                    }
-                    Some(_) => {}
-                }
-            } else if mapped_v4.is_unspecified() {
-                match mapped_wildcard_pid {
-                    None => mapped_wildcard_pid = Some(row.dwOwningPid),
-                    Some(prev) if prev != row.dwOwningPid => {
-                        mapped_wildcard_ambiguous = true;
-                    }
-                    Some(_) => {}
-                }
+            if mapped_v4 == src_ip || mapped_v4.is_unspecified() {
+                candidates.record_v4_pid(row.dwOwningPid);
             }
         }
-        if let Some(pid) = exact_pid {
-            DualStackUdpLookup::Found(pid)
-        } else if mapped_wildcard_ambiguous {
-            DualStackUdpLookup::Ambiguous
-        } else if let Some(pid) = mapped_wildcard_pid {
-            DualStackUdpLookup::Found(pid)
-        } else if saw_plain_wildcard_v6 {
-            DualStackUdpLookup::UnverifiedWildcardV6
-        } else {
-            DualStackUdpLookup::NotFound
-        }
+    }
+}
+
+#[cfg(test)]
+fn lookup_dual_stack_udp_pid_for_v4(src_ip: Ipv4Addr, src_port: u16) -> DualStackUdpLookup {
+    let mut candidates = UdpCandidateSet::default();
+    collect_kernel_v6_udp_candidates_for_v4(src_ip, src_port, &mut candidates);
+    match candidates.finalize() {
+        UdpPidResolution::Resolved(pid) => DualStackUdpLookup::Found(pid),
+        UdpPidResolution::Ambiguous => DualStackUdpLookup::Ambiguous,
+        UdpPidResolution::UnverifiedWildcardV6 => DualStackUdpLookup::UnverifiedWildcardV6,
+        UdpPidResolution::NotFound => DualStackUdpLookup::NotFound,
     }
 }
 
@@ -6780,8 +6786,10 @@ mod tests {
         let key = UdpSessionKey {
             client_ip: Ipv4Addr::new(192, 168, 1, 10),
             client_port: 55555,
+            pid: 4242,
         };
         let route_a = UdpRelayRouteKey {
+            pid: 4242,
             is_fake_ip: false,
             rule_id: Uuid::new_v4(),
             roots_epoch: 1,
@@ -6899,9 +6907,11 @@ mod tests {
         let key = UdpSessionKey {
             client_ip: Ipv4Addr::new(192, 168, 1, 10),
             client_port: 55666,
+            pid: 4343,
         };
         let direct_rule_id = Uuid::new_v4();
         let fake_ip_route = UdpRelayRouteKey {
+            pid: 4343,
             is_fake_ip: true,
             rule_id: direct_rule_id,
             roots_epoch: 5,
@@ -7433,11 +7443,7 @@ mod tests {
             },
         );
         assert_eq!(
-            state.resolve_ipv4_udp_pid(loop_ip, 61002, probe_dst, 443, true),
-            UdpPidResolution::UnverifiedWildcardV6
-        );
-        assert_eq!(
-            state.resolve_ipv4_udp_pid(loop_ip, 61002, probe_dst, 443, false),
+            state.resolve_ipv4_udp_pid(loop_ip, 61002, probe_dst, 443),
             UdpPidResolution::UnverifiedWildcardV6
         );
 
@@ -7449,14 +7455,33 @@ mod tests {
             DualStackUdpLookup::UnverifiedWildcardV6
         );
         assert_eq!(
-            state.resolve_ipv4_udp_pid(loop_ip, live_v6_port, probe_dst, 443, true),
-            UdpPidResolution::UnverifiedWildcardV6
-        );
-        assert_eq!(
-            state.resolve_ipv4_udp_pid(loop_ip, live_v6_port, probe_dst, 443, false),
+            state.resolve_ipv4_udp_pid(loop_ip, live_v6_port, probe_dst, 443),
             UdpPidResolution::UnverifiedWildcardV6
         );
         drop(pure_v6_udp);
+
+        // Live kernel AF_INET UDP socket beats stale Exact entry in SOCKET cache on FLOW miss
+        let live_v4_udp = std::net::UdpSocket::bind((loop_ip, 0)).unwrap();
+        let live_v4_port = live_v4_udp.local_addr().unwrap().port();
+        state.record_socket_pid(
+            false,
+            17,
+            live_v4_port,
+            SocketPidEntry {
+                pid: 99991,
+                v4_eligibility: DualStackV4Eligibility::NativeV4 {
+                    local_ip: loop_ip,
+                    remote_ip: None,
+                    remote_port: 0,
+                },
+            },
+        );
+        assert_eq!(
+            state.resolve_ipv4_udp_pid(loop_ip, live_v4_port, probe_dst, 443),
+            UdpPidResolution::Resolved(std::process::id()),
+            "live kernel UDP table must override stale SOCKET cache on FLOW miss"
+        );
+        drop(live_v4_udp);
 
         // Connected MappedV4 UDP (local_v4 = None, remote_v4 = Some(dst)) matches ONLY exact dst/port
         state.remove_socket_pid(true, 17, 61002, IpAddr::V6(Ipv6Addr::UNSPECIFIED), 5151);
@@ -7474,15 +7499,15 @@ mod tests {
             },
         );
         assert_eq!(
-            state.resolve_ipv4_udp_pid(loop_ip, 61002, probe_dst, 443, true),
+            state.resolve_ipv4_udp_pid(loop_ip, 61002, probe_dst, 443),
             UdpPidResolution::Resolved(5153)
         );
         assert_eq!(
-            state.resolve_ipv4_udp_pid(loop_ip, 61002, wrong_dst, 443, true),
+            state.resolve_ipv4_udp_pid(loop_ip, 61002, wrong_dst, 443),
             UdpPidResolution::NotFound
         );
         assert_eq!(
-            state.resolve_ipv4_udp_pid(loop_ip, 61002, probe_dst, 8443, true),
+            state.resolve_ipv4_udp_pid(loop_ip, 61002, probe_dst, 8443),
             UdpPidResolution::NotFound
         );
 
@@ -7514,16 +7539,111 @@ mod tests {
             },
         );
         assert_eq!(
-            state.resolve_ipv4_udp_pid(loop_ip, 61004, probe_dst, 443, false),
+            state.resolve_ipv4_udp_pid(loop_ip, 61004, probe_dst, 443),
             UdpPidResolution::Resolved(7001)
         );
         assert_eq!(
-            state.resolve_ipv4_udp_pid(other_ip, 61004, probe_dst, 443, false),
+            state.resolve_ipv4_udp_pid(other_ip, 61004, probe_dst, 443),
             UdpPidResolution::Resolved(7002)
         );
         assert_eq!(
-            state.resolve_ipv4_udp_pid(Ipv4Addr::new(10, 0, 0, 9), 61004, probe_dst, 443, false),
+            state.resolve_ipv4_udp_pid(Ipv4Addr::new(10, 0, 0, 9), 61004, probe_dst, 443),
             UdpPidResolution::NotFound
+        );
+
+        // Exact local IPv4 (PID 7001) + wildcard 0.0.0.0 (different PID 7003) on same port is Ambiguous
+        // because 0.0.0.0 can also emit outbound packets from loop_ip; 5-tuple FLOW resolves cleanly.
+        state.record_socket_pid(
+            false,
+            17,
+            61004,
+            SocketPidEntry {
+                pid: 7003,
+                v4_eligibility: DualStackV4Eligibility::NativeV4 {
+                    local_ip: Ipv4Addr::UNSPECIFIED,
+                    remote_ip: None,
+                    remote_port: 0,
+                },
+            },
+        );
+        assert_eq!(
+            state.resolve_ipv4_udp_pid(loop_ip, 61004, probe_dst, 443),
+            UdpPidResolution::Ambiguous
+        );
+        state.record_ipv4_udp_flow(loop_ip, 61004, probe_dst, 443, 7003);
+        assert_eq!(
+            state.resolve_ipv4_udp_pid(loop_ip, 61004, probe_dst, 443),
+            UdpPidResolution::Resolved(7003)
+        );
+
+        // Cross-family conflict: AF_INET 0.0.0.0 (PID 8001) + AF_INET6 [::] (different PID 8003) -> Ambiguous;
+        // same PID on both families -> Resolved; specific pure-IPv6 [::1] (different PID) does NOT conflict.
+        state.record_socket_pid(
+            false,
+            17,
+            61007,
+            SocketPidEntry {
+                pid: 8001,
+                v4_eligibility: DualStackV4Eligibility::NativeV4 {
+                    local_ip: Ipv4Addr::UNSPECIFIED,
+                    remote_ip: None,
+                    remote_port: 0,
+                },
+            },
+        );
+        state.record_socket_pid(
+            true,
+            17,
+            61007,
+            SocketPidEntry {
+                pid: 8001,
+                v4_eligibility: DualStackV4Eligibility::PureV6Only {
+                    local_ip: Ipv6Addr::UNSPECIFIED,
+                    remote_ip: None,
+                    remote_port: 0,
+                },
+            },
+        );
+        state.record_socket_pid(
+            true,
+            17,
+            61007,
+            SocketPidEntry {
+                pid: 8099,
+                v4_eligibility: DualStackV4Eligibility::PureV6Only {
+                    local_ip: Ipv6Addr::LOCALHOST,
+                    remote_ip: None,
+                    remote_port: 0,
+                },
+            },
+        );
+        assert_eq!(
+            state.resolve_ipv4_udp_pid(loop_ip, 61007, probe_dst, 443),
+            UdpPidResolution::Resolved(8001),
+            "same-PID dual-socket and unrelated specific pure-IPv6 socket must not cause ambiguity"
+        );
+        state.record_socket_pid(
+            true,
+            17,
+            61007,
+            SocketPidEntry {
+                pid: 8003,
+                v4_eligibility: DualStackV4Eligibility::PureV6Only {
+                    local_ip: Ipv6Addr::UNSPECIFIED,
+                    remote_ip: None,
+                    remote_port: 0,
+                },
+            },
+        );
+        assert_eq!(
+            state.resolve_ipv4_udp_pid(loop_ip, 61007, probe_dst, 443),
+            UdpPidResolution::Ambiguous,
+            "AF_INET 0.0.0.0 and different-PID AF_INET6 [::] on same port must be Ambiguous until FLOW arrives"
+        );
+        state.record_ipv4_udp_flow(loop_ip, 61007, probe_dst, 443, 8003);
+        assert_eq!(
+            state.resolve_ipv4_udp_pid(loop_ip, 61007, probe_dst, 443),
+            UdpPidResolution::Resolved(8003)
         );
 
         // 5-tuple FLOW evidence ALWAYS takes precedence over 2-tuple SOCKET cache (even native wildcard)
@@ -7542,16 +7662,12 @@ mod tests {
         );
         state.record_ipv4_udp_flow(loop_ip, 61005, probe_dst, 443, 8002);
         assert_eq!(
-            state.resolve_ipv4_udp_pid(loop_ip, 61005, probe_dst, 443, false),
-            UdpPidResolution::Resolved(8002)
-        );
-        assert_eq!(
-            state.resolve_ipv4_udp_pid(loop_ip, 61005, probe_dst, 443, true),
+            state.resolve_ipv4_udp_pid(loop_ip, 61005, probe_dst, 443),
             UdpPidResolution::Resolved(8002)
         );
         // Unmatched destination still falls back safely to wildcard native IPv4 socket
         assert_eq!(
-            state.resolve_ipv4_udp_pid(loop_ip, 61005, wrong_dst, 443, false),
+            state.resolve_ipv4_udp_pid(loop_ip, 61005, wrong_dst, 443),
             UdpPidResolution::Resolved(8001)
         );
 
@@ -7591,7 +7707,7 @@ mod tests {
             bootstrap_ips: vec![IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5))],
             ..RuntimeDnsState::default()
         };
-        let pre_flow_res = state.resolve_ipv4_udp_pid(loop_ip, 61003, probe_dst, 443, false);
+        let pre_flow_res = state.resolve_ipv4_udp_pid(loop_ip, 61003, probe_dst, 443);
         assert_eq!(pre_flow_res, UdpPidResolution::UnverifiedWildcardV6);
         assert!(should_drop_unknown_pid_ipv4_udp(
             &protected_cfg,
@@ -7603,7 +7719,7 @@ mod tests {
         ));
         // Once FLOW_ESTABLISHED arrives, exact 5-tuple resolves cleanly to PID 6161
         state.record_ipv4_udp_flow(loop_ip, 61003, probe_dst, 443, 6161);
-        let post_flow_res = state.resolve_ipv4_udp_pid(loop_ip, 61003, probe_dst, 443, false);
+        let post_flow_res = state.resolve_ipv4_udp_pid(loop_ip, 61003, probe_dst, 443);
         assert_eq!(post_flow_res, UdpPidResolution::Resolved(6161));
         assert!(!should_drop_unknown_pid_ipv4_udp(
             &protected_cfg,
@@ -7632,15 +7748,62 @@ mod tests {
             UdpPidResolution::NotFound,
         ));
 
-        // Close cleanup only removes matching PID + local IP
+        // Close cleanup only removes matching PID + local IP (including PID-scoped udp_relays)
+        let (tx_6161, _rx_6161) = mpsc::channel(4);
+        let (tx_9999, _rx_9999) = mpsc::channel(4);
+        let key_6161 = UdpSessionKey {
+            client_ip: loop_ip,
+            client_port: 61003,
+            pid: 6161,
+        };
+        let key_9999 = UdpSessionKey {
+            client_ip: loop_ip,
+            client_port: 61003,
+            pid: 9999,
+        };
+        let dummy_route = |pid: u32| UdpRelayRouteKey {
+            pid,
+            is_fake_ip: false,
+            rule_id: Uuid::new_v4(),
+            roots_epoch: 0,
+            ks_strict_epoch: 0,
+            proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            proxy_host: "127.0.0.1".into(),
+            proxy_port: 19080,
+            proxy_username: None,
+            proxy_password: None,
+        };
+        state.udp_relays.insert(
+            key_6161,
+            UdpRelayChannel {
+                relay_id: 1,
+                route: dummy_route(6161),
+                tx: tx_6161,
+                last_active: Instant::now(),
+            },
+        );
+        state.udp_relays.insert(
+            key_9999,
+            UdpRelayChannel {
+                relay_id: 2,
+                route: dummy_route(9999),
+                tx: tx_9999,
+                last_active: Instant::now(),
+            },
+        );
         state.remove_udp_flows_for_socket(61003, IpAddr::V4(loop_ip), 9999);
         assert_eq!(
             state.lookup_ipv4_udp_flow_pid(loop_ip, 61003, probe_dst, 443),
             Some(6161)
         );
+        assert!(state.udp_relays.get(&key_9999).is_none());
+        assert!(
+            state.udp_relays.get(&key_6161).is_some(),
+            "closing PID 9999 socket must not evict PID 6161 relay on same local port"
+        );
         state.remove_ipv4_udp_flow(loop_ip, 61003, probe_dst, 443, 6161);
         assert_eq!(
-            state.resolve_ipv4_udp_pid(loop_ip, 61003, probe_dst, 443, false),
+            state.resolve_ipv4_udp_pid(loop_ip, 61003, probe_dst, 443),
             UdpPidResolution::UnverifiedWildcardV6
         );
 
@@ -7665,6 +7828,7 @@ mod tests {
         assert!(state.socket_pids.is_empty());
         assert!(state.udp_flow_pids.is_empty());
         assert!(state.udp_policies.is_empty());
+        assert!(state.udp_relays.is_empty());
     }
 
     #[test]

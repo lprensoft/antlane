@@ -3,10 +3,11 @@ use crate::interceptor::{
     SharedInterceptorState, WinDivertInterceptor, DEFAULT_RELAY_PORT,
 };
 use crate::mihomo::{
-    fetch_controller_connections, is_direct_like_outbound, is_loopback_host_str,
-    is_valid_rule_target_input, resolve_system_updater_fallback_proxy_id, KillSwitchRulePolicy,
-    MihomoConnectionsSnapshot, MihomoManager, RuleTargetBinding, SelectProxyOutcome,
-    SystemUpdaterRuntimeRoute,
+    capture_mihomo_pre_import_disk_snapshot, fetch_controller_connections, is_direct_like_outbound,
+    is_loopback_host_str, is_valid_rule_target_input, resolve_system_updater_fallback_proxy_id,
+    restore_mihomo_pre_import_disk_snapshot, KillSwitchRulePolicy, MihomoBackupRestoreError,
+    MihomoConnectionsSnapshot, MihomoManager, MihomoPreImportDiskSnapshot, RuleTargetBinding,
+    SelectProxyOutcome, SystemUpdaterRuntimeRoute,
 };
 pub use crate::mihomo::validate_standard_user_mihomo_config_change;
 use crate::mihomo_profiles::now_unix_ms;
@@ -447,7 +448,11 @@ impl AntlaneEngine {
             has_non_ks_allow_quic_auto_rules(&config.rules),
         );
         mihomo.set_initial_system_updater(config.system_updater.clone(), config.default_proxy_id);
-        if mihomo.config().enabled {
+        if config_load_failed {
+            if mihomo.config().enabled {
+                warn!("Config load failed; skipping built-in mihomo auto-start until configuration is recovered.");
+            }
+        } else if mihomo.config().enabled {
             if let Err(e) = mihomo.start(config.block_ipv6_on_proxy).await {
                 warn!("Failed starting built-in mihomo sidecar: {}", e);
             }
@@ -465,7 +470,7 @@ impl AntlaneEngine {
                 mihomo.runtime_system_updater_route(),
             );
         }
-        if mihomo.config().enabled || config_references_builtin_mihomo(&config) {
+        if !config_load_failed && (mihomo.config().enabled || config_references_builtin_mihomo(&config)) {
             let mihomo_health = mihomo.probe_health().await;
             state
                 .health
@@ -782,6 +787,9 @@ impl AntlaneEngine {
             let mut last_pid = eng3.mihomo.runtime_pid();
             loop {
                 ticker.tick().await;
+                if eng3.config_error.read().unwrap().is_some() {
+                    continue;
+                }
                 let block_ipv6 = eng3.state.config.read().unwrap().block_ipv6_on_proxy;
                 let changed = eng3.mihomo.reconcile_watchdog(block_ipv6).await;
                 let cur_pid = eng3.mihomo.runtime_pid();
@@ -810,6 +818,9 @@ impl AntlaneEngine {
             ticker.tick().await;
             loop {
                 ticker.tick().await;
+                if eng4.config_error.read().unwrap().is_some() {
+                    continue;
+                }
                 let due_ids = eng4.mihomo.due_auto_update_profile_ids();
                 for id in due_ids {
                     if let Err(e) = eng4.refresh_mihomo_profile(id).await {
@@ -2639,6 +2650,7 @@ impl AntlaneEngine {
         mutation: MihomoConfigMutation,
         caller_elevated: bool,
     ) -> Result<()> {
+        self.ensure_config_writable()?;
         let relay_port = self
             .interceptor
             .lock()
@@ -2722,6 +2734,7 @@ impl AntlaneEngine {
     }
 
     pub async fn save_user_mihomo_config(&self, patch: UserMihomoConfigPatch) -> Result<()> {
+        self.ensure_config_writable()?;
         let relay_port = self
             .interceptor
             .lock()
@@ -2761,6 +2774,7 @@ impl AntlaneEngine {
         yaml_content: String,
         caller_elevated: bool,
     ) -> Result<MihomoProfile> {
+        self.ensure_config_writable()?;
         let _rule_guard = self.rule_mutation_lock.lock().await;
         let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
         let res = self
@@ -2772,6 +2786,7 @@ impl AntlaneEngine {
     }
 
     pub async fn reload_mihomo(&self) -> Result<()> {
+        self.ensure_config_writable()?;
         let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
         let prev_dns_port = self.mihomo.runtime_dns_port();
         let prev_applied_dns = self.mihomo.applied_dns_state();
@@ -2807,6 +2822,7 @@ impl AntlaneEngine {
         &self,
         log_level: antlane_common::MihomoLogLevel,
     ) -> Result<()> {
+        self.ensure_config_writable()?;
         let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
         let res = self.mihomo.set_log_level(log_level, block_ipv6).await;
         self.sync_mihomo_runtime_to_state().await;
@@ -2858,6 +2874,7 @@ impl AntlaneEngine {
         activate: bool,
         caller_elevated: bool,
     ) -> Result<MihomoProfile> {
+        self.ensure_config_writable()?;
         let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
         let fallback_proxy = if use_proxy_for_update {
             self.resolve_subscription_proxy_url()
@@ -2914,6 +2931,7 @@ impl AntlaneEngine {
         use_proxy_for_update: bool,
         caller_elevated: bool,
     ) -> Result<()> {
+        self.ensure_config_writable()?;
         let _rule_guard = self.rule_mutation_lock.lock().await;
         self.mihomo
             .update_profile_meta_for_caller(
@@ -2937,6 +2955,7 @@ impl AntlaneEngine {
         id: Uuid,
         caller_elevated: bool,
     ) -> Result<MihomoProfile> {
+        self.ensure_config_writable()?;
         let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
         let fallback_proxy = self.resolve_subscription_proxy_url();
         let res = self
@@ -2956,6 +2975,7 @@ impl AntlaneEngine {
         id: Uuid,
         caller_elevated: bool,
     ) -> Result<()> {
+        self.ensure_config_writable()?;
         let _rule_guard = self.rule_mutation_lock.lock().await;
         let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
         let res = self
@@ -2975,6 +2995,7 @@ impl AntlaneEngine {
         id: Uuid,
         caller_elevated: bool,
     ) -> Result<()> {
+        self.ensure_config_writable()?;
         let _rule_guard = self.rule_mutation_lock.lock().await;
         let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
         let res = self
@@ -3041,6 +3062,7 @@ impl AntlaneEngine {
         apply: bool,
         caller_elevated: bool,
     ) -> Result<(RoutingTemplate, Vec<String>)> {
+        self.ensure_config_writable()?;
         let _rule_guard = self.rule_mutation_lock.lock().await;
         let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
         let (tpl, stripped, reloaded) = self
@@ -3076,6 +3098,7 @@ impl AntlaneEngine {
         name: Option<String>,
         caller_elevated: bool,
     ) -> Result<(RoutingTemplate, Vec<String>)> {
+        self.ensure_config_writable()?;
         let _rule_guard = self.rule_mutation_lock.lock().await;
         let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
         self.mihomo
@@ -3092,6 +3115,7 @@ impl AntlaneEngine {
         id: Option<Uuid>,
         caller_elevated: bool,
     ) -> Result<()> {
+        self.ensure_config_writable()?;
         let _rule_guard = self.rule_mutation_lock.lock().await;
         let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
         let res = self
@@ -3113,6 +3137,7 @@ impl AntlaneEngine {
         id: Uuid,
         caller_elevated: bool,
     ) -> Result<()> {
+        self.ensure_config_writable()?;
         let _rule_guard = self.rule_mutation_lock.lock().await;
         let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
         let res = self
@@ -3155,6 +3180,7 @@ impl AntlaneEngine {
         mode: MihomoMode,
         caller_elevated: bool,
     ) -> Result<()> {
+        self.ensure_config_writable()?;
         self.mihomo
             .check_mode_change_allowed_for_caller(mode, caller_elevated)?;
         let prev_cfg = self.mihomo.config();
@@ -3196,6 +3222,7 @@ impl AntlaneEngine {
         proxy: &str,
         caller_elevated: bool,
     ) -> Result<()> {
+        self.ensure_config_writable()?;
         self.mihomo
             .check_select_proxy_allowed_for_caller(group, caller_elevated)?;
         let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
@@ -3271,6 +3298,7 @@ impl AntlaneEngine {
         activate: bool,
         caller_elevated: bool,
     ) -> Result<MihomoProfile> {
+        self.ensure_config_writable()?;
         let _rule_guard = self.rule_mutation_lock.lock().await;
         let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
         let res = self
@@ -3296,6 +3324,7 @@ impl AntlaneEngine {
     }
 
     pub async fn update_geo_asset(&self, name: &str, use_proxy: bool) -> Result<Vec<GeoAssetInfo>> {
+        self.ensure_config_writable()?;
         let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
         let proxy_url = if use_proxy {
             self.resolve_subscription_proxy_url()
@@ -3437,6 +3466,7 @@ impl AntlaneEngine {
         let prev_mihomo_cfg = self.mihomo.config();
         let had_config_error = self.config_error.read().unwrap().is_some();
         let journal_path = pending_backup_import_journal_path(&self.config_path);
+        let mihomo_snapshot_path = pending_backup_import_mihomo_snapshot_path(&self.config_path);
         let existing_journal = match read_pending_backup_import_journal(&journal_path) {
             Ok(j) => j,
             Err(journal_err) => {
@@ -3450,7 +3480,12 @@ impl AntlaneEngine {
             }
         };
 
-        let (baseline_raw, mut active_journal, created_new_journal) = match existing_journal {
+        let reusable_journal = match existing_journal {
+            Some(prev) if prev.stage == BackupImportJournalStage::CommittedPendingCleanup => None,
+            other => other,
+        };
+
+        let (baseline_raw, mut active_journal, created_new_journal) = match reusable_journal {
             Some(prev_journal) => {
                 let decoded_raw = match decode_journal_prev_config_raw(&prev_journal, &journal_path)
                 {
@@ -3462,6 +3497,20 @@ impl AntlaneEngine {
                         return Err(decode_err);
                     }
                 };
+                if let Some(ref expected_sha) = prev_journal.mihomo_snapshot_sha256 {
+                    if let Err(snap_err) = read_and_verify_pending_mihomo_snapshot(
+                        &mihomo_snapshot_path,
+                        expected_sha,
+                    ) {
+                        let detail = format!(
+                            "检测到未完成备份导入的 Mihomo 恢复快照 ({}) 缺失或校验失败；为防覆盖导入前基线已中止操作，请核查后重试: {snap_err}",
+                            mihomo_snapshot_path.display()
+                        );
+                        error!("{}", detail);
+                        *self.config_error.write().unwrap() = Some(detail.clone());
+                        return Err(anyhow!(detail));
+                    }
+                }
                 (decoded_raw, prev_journal, false)
             }
             None => {
@@ -3474,6 +3523,20 @@ impl AntlaneEngine {
                         return Err(read_err);
                     }
                 };
+                let mihomo_snapshot = capture_mihomo_pre_import_disk_snapshot(
+                    &self.config_path,
+                    prepared.profiles.is_some(),
+                    true,
+                    prepared.routing_templates.is_some(),
+                )?;
+                let mihomo_snapshot_sha256 =
+                    write_pending_mihomo_snapshot(&mihomo_snapshot_path, &mihomo_snapshot)
+                        .map_err(|e| {
+                            anyhow!(
+                                "还原备份前持久化 Mihomo 导入前快照 ({}) 失败，为避免中断后主配置与内核版本分裂已中止操作: {e}",
+                                mihomo_snapshot_path.display()
+                            )
+                        })?;
                 let (prev_config_present, prev_config_raw_b64) = match disk_raw.as_deref() {
                     Some(bytes) => (true, Some(base64_encode(bytes))),
                     None => (false, None),
@@ -3481,17 +3544,20 @@ impl AntlaneEngine {
                 let journal = PendingBackupImportJournal {
                     schema_version: 1,
                     created_at_ms: now_unix_ms(),
+                    stage: BackupImportJournalStage::StagingMainConfig,
                     prev_config_present,
                     prev_config_raw_b64,
+                    mihomo_snapshot_sha256: Some(mihomo_snapshot_sha256),
                     mihomo_rollback_incomplete: false,
                     detail: None,
                 };
-                write_pending_backup_import_journal(&journal_path, &journal).map_err(|e| {
-                    anyhow!(
+                if let Err(e) = write_pending_backup_import_journal(&journal_path, &journal) {
+                    let _ = remove_pending_mihomo_snapshot(&mihomo_snapshot_path);
+                    return Err(anyhow!(
                         "还原备份前持久化恢复日志 ({}) 失败，为避免中断后状态不可恢复已中止操作: {e}",
                         journal_path.display()
-                    )
-                })?;
+                    ));
+                }
                 (disk_raw, journal, true)
             }
         };
@@ -3519,9 +3585,47 @@ impl AntlaneEngine {
         }
         if let Err(save_err) = save_config(&self.config_path, &staged_app_config) {
             if created_new_journal && std::fs::read(&self.config_path).ok() == baseline_raw {
-                let _ = remove_pending_backup_import_journal(&journal_path);
+                if remove_pending_backup_import_journal(&journal_path).is_ok() {
+                    let _ = remove_pending_mihomo_snapshot(&mihomo_snapshot_path);
+                }
             }
             return Err(save_err);
+        }
+
+        // Transition journal to MutatingMihomo BEFORE touching any Mihomo files so an abrupt
+        // crash or kill mid-restore always knows both config.json and Mihomo require recovery.
+        active_journal.stage = BackupImportJournalStage::MutatingMihomo;
+        if let Err(stage_err) = write_pending_backup_import_journal(&journal_path, &active_journal) {
+            let prefer_raw_restore =
+                had_config_error || !created_new_journal || baseline_raw.is_none();
+            let (mut rollback_err, main_rollback_ok) =
+                rollback_main_config_after_backup_failure_with_status(
+                    &self.config_error,
+                    had_config_error,
+                    prefer_raw_restore,
+                    &prev_app_config,
+                    baseline_raw.as_deref(),
+                    anyhow!(
+                        "进入 Mihomo 还原阶段前更新恢复日志 ({}) 失败，已中止并回滚主配置: {stage_err}",
+                        journal_path.display()
+                    ),
+                    |cfg| save_config(&self.config_path, cfg),
+                    |raw| restore_raw_config_file_atomic(&self.config_path, raw),
+                );
+            if main_rollback_ok && !active_journal.mihomo_rollback_incomplete {
+                if let Err(rm_err) = remove_pending_backup_import_journal(&journal_path) {
+                    let rm_msg = format!(
+                        "主配置已回滚，但清理恢复日志 ({}) 失败；已暂停后续写入以防重启误触发恢复: {rm_err}",
+                        journal_path.display()
+                    );
+                    error!("{}", rm_msg);
+                    *self.config_error.write().unwrap() = Some(rm_msg.clone());
+                    rollback_err = anyhow!("{rollback_err}；{rm_msg}");
+                } else {
+                    let _ = remove_pending_mihomo_snapshot(&mihomo_snapshot_path);
+                }
+            }
+            return Err(rollback_err);
         }
 
         let new_bindings = extract_mihomo_rule_bindings(&prepared.app_config.rules);
@@ -3561,9 +3665,9 @@ impl AntlaneEngine {
             Ok(w) => w,
             Err(e) => {
                 self.sync_mihomo_runtime_to_state().await;
-                let mihomo_rollback_incomplete =
-                    active_journal.mihomo_rollback_incomplete
-                        || e.to_string().contains("自动回滚恢复失败");
+                let mihomo_rollback_incomplete = active_journal.mihomo_rollback_incomplete
+                    || e.downcast_ref::<MihomoBackupRestoreError>()
+                        .is_some_and(|m| m.rollback_incomplete);
                 let prefer_raw_restore =
                     had_config_error || !created_new_journal || baseline_raw.is_none();
                 let (mut rollback_err, main_rollback_ok) =
@@ -3586,6 +3690,8 @@ impl AntlaneEngine {
                         error!("{}", rm_msg);
                         *self.config_error.write().unwrap() = Some(rm_msg.clone());
                         rollback_err = anyhow!("{rollback_err}；{rm_msg}");
+                    } else {
+                        let _ = remove_pending_mihomo_snapshot(&mihomo_snapshot_path);
                     }
                 } else {
                     active_journal.mihomo_rollback_incomplete = mihomo_rollback_incomplete;
@@ -3659,6 +3765,21 @@ impl AntlaneEngine {
         let _ = self.flush_dns_cache();
 
         if let Err(rm_err) = remove_pending_backup_import_journal(&journal_path) {
+            // Both config.json and Mihomo are already committed; mark journal CommittedPendingCleanup
+            // so a restart will clean it up instead of rolling back only config.json.
+            let committed_marker = PendingBackupImportJournal {
+                schema_version: 1,
+                created_at_ms: now_unix_ms(),
+                stage: BackupImportJournalStage::CommittedPendingCleanup,
+                prev_config_present: false,
+                prev_config_raw_b64: None,
+                mihomo_snapshot_sha256: None,
+                mihomo_rollback_incomplete: false,
+                detail: Some(format!("清理恢复日志失败: {rm_err}")),
+            };
+            if write_pending_backup_import_journal(&journal_path, &committed_marker).is_ok() {
+                let _ = remove_pending_mihomo_snapshot(&mihomo_snapshot_path);
+            }
             let msg = format!(
                 "配置已导入并应用，但清理备份导入恢复日志 ({}) 失败；已暂停后续配置写入，请检查文件锁定/权限后重新导入或确认处理恢复日志再继续: {rm_err}",
                 journal_path.display()
@@ -3669,6 +3790,8 @@ impl AntlaneEngine {
                 code: "recovery_journal_cleanup_failed".to_string(),
                 message: msg,
             });
+        } else {
+            let _ = remove_pending_mihomo_snapshot(&mihomo_snapshot_path);
         }
 
         info!(
@@ -4300,14 +4423,28 @@ pub(crate) fn validate_rule_target(
 }
 
 const PENDING_BACKUP_IMPORT_JOURNAL_NAME: &str = "pending-backup-import.json";
+const PENDING_BACKUP_IMPORT_MIHOMO_SNAPSHOT_NAME: &str = "pending-backup-import-mihomo.json";
+
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+enum BackupImportJournalStage {
+    #[default]
+    StagingMainConfig,
+    MutatingMihomo,
+    CommittedPendingCleanup,
+}
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 struct PendingBackupImportJournal {
     schema_version: u32,
     created_at_ms: u64,
+    #[serde(default)]
+    stage: BackupImportJournalStage,
     prev_config_present: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     prev_config_raw_b64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mihomo_snapshot_sha256: Option<String>,
     #[serde(default)]
     mihomo_rollback_incomplete: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4316,6 +4453,75 @@ struct PendingBackupImportJournal {
 
 fn pending_backup_import_journal_path(config_path: &Path) -> PathBuf {
     config_path.with_file_name(PENDING_BACKUP_IMPORT_JOURNAL_NAME)
+}
+
+fn pending_backup_import_mihomo_snapshot_path(config_path: &Path) -> PathBuf {
+    config_path.with_file_name(PENDING_BACKUP_IMPORT_MIHOMO_SNAPSHOT_NAME)
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+fn write_pending_mihomo_snapshot(
+    path: &Path,
+    snapshot: &MihomoPreImportDiskSnapshot,
+) -> Result<String> {
+    let json = serde_json::to_vec(snapshot)?;
+    let hash = sha256_hex(&json);
+    restore_raw_config_file_atomic(path, Some(&json))?;
+    Ok(hash)
+}
+
+fn read_and_verify_pending_mihomo_snapshot(
+    path: &Path,
+    expected_sha256: &str,
+) -> Result<MihomoPreImportDiskSnapshot> {
+    let bytes = std::fs::read(path).map_err(|e| {
+        anyhow!(
+            "读取 Mihomo 导入前恢复快照 ({}) 失败: {e}",
+            path.display()
+        )
+    })?;
+    let actual_sha = sha256_hex(&bytes);
+    if !actual_sha.eq_ignore_ascii_case(expected_sha256.trim()) {
+        return Err(anyhow!(
+            "Mihomo 导入前恢复快照 ({}) 完整性校验失败（SHA-256 不匹配）",
+            path.display()
+        ));
+    }
+    let snapshot: MihomoPreImportDiskSnapshot = serde_json::from_slice(&bytes).map_err(|e| {
+        anyhow!(
+            "解析 Mihomo 导入前恢复快照 ({}) 失败: {e}",
+            path.display()
+        )
+    })?;
+    if snapshot.schema_version != 1 {
+        return Err(anyhow!(
+            "Mihomo 导入前恢复快照 ({}) 版本不受支持: schema_version={}",
+            path.display(),
+            snapshot.schema_version
+        ));
+    }
+    Ok(snapshot)
+}
+
+fn remove_pending_mihomo_snapshot(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(anyhow!(
+            "清理 Mihomo 导入前恢复快照 ({}) 失败: {e}",
+            path.display()
+        )),
+    }
 }
 
 fn write_pending_backup_import_journal(
@@ -4347,7 +4553,10 @@ fn read_pending_backup_import_journal(path: &Path) -> Result<Option<PendingBacku
             journal.schema_version
         ));
     }
-    if journal.prev_config_present && journal.prev_config_raw_b64.is_none() {
+    if journal.stage != BackupImportJournalStage::CommittedPendingCleanup
+        && journal.prev_config_present
+        && journal.prev_config_raw_b64.is_none()
+    {
         return Err(anyhow!(
             "备份导入恢复日志 ({}) 缺少备份前主配置原始内容",
             path.display()
@@ -4391,9 +4600,13 @@ fn remove_pending_backup_import_journal(path: &Path) -> Result<()> {
 
 fn load_config_state_with_recovery(path: &Path) -> ConfigLoadState {
     let journal_path = pending_backup_import_journal_path(path);
+    let snapshot_path = pending_backup_import_mihomo_snapshot_path(path);
     let journal = match read_pending_backup_import_journal(&journal_path) {
         Ok(Some(j)) => j,
-        Ok(None) => return load_config_state(path),
+        Ok(None) => {
+            let _ = remove_pending_mihomo_snapshot(&snapshot_path);
+            return load_config_state(path);
+        }
         Err(err) => {
             return ConfigLoadState::Failed(format!(
                 "检测到未完成或回滚失败的备份导入恢复日志 ({}) 但读取/校验失败，已拒绝加载可能未提交的 {} 并暂停后续写入；请检查文件锁定/权限后重新导入有效备份: {}",
@@ -4403,6 +4616,18 @@ fn load_config_state_with_recovery(path: &Path) -> ConfigLoadState {
             ));
         }
     };
+
+    if journal.stage == BackupImportJournalStage::CommittedPendingCleanup {
+        if let Err(rm_err) = remove_pending_backup_import_journal(&journal_path) {
+            return ConfigLoadState::Failed(format!(
+                "上次备份导入已提交，但启动时清理恢复日志 ({}) 仍失败；已暂停后续配置写入，请检查文件锁定/权限后处理恢复日志: {}",
+                journal_path.display(),
+                rm_err
+            ));
+        }
+        let _ = remove_pending_mihomo_snapshot(&snapshot_path);
+        return load_config_state(path);
+    }
 
     let prev_raw = match decode_journal_prev_config_raw(&journal, &journal_path) {
         Ok(raw) => raw,
@@ -4417,23 +4642,82 @@ fn load_config_state_with_recovery(path: &Path) -> ConfigLoadState {
     };
 
     let restore_res = restore_raw_config_file_atomic(path, prev_raw.as_deref());
-    if journal.mihomo_rollback_incomplete {
+    let needs_mihomo_recovery = journal.mihomo_rollback_incomplete
+        || journal.stage == BackupImportJournalStage::MutatingMihomo;
+
+    if needs_mihomo_recovery {
+        let mihomo_restore_res = match journal.mihomo_snapshot_sha256.as_deref() {
+            Some(expected_sha) => {
+                read_and_verify_pending_mihomo_snapshot(&snapshot_path, expected_sha)
+                    .and_then(|snap| restore_mihomo_pre_import_disk_snapshot(path, &snap))
+            }
+            None => Err(anyhow!(
+                "恢复日志 ({}) 未包含导入前 Mihomo 磁盘快照，无法自动核验并恢复同版本内核配置",
+                journal_path.display()
+            )),
+        };
+
         let detail_suffix = journal
             .detail
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .map(|s| format!("（原失败详情: {s}）"))
             .unwrap_or_default();
-        return match restore_res {
-            Ok(()) => ConfigLoadState::Failed(format!(
-                "检测到上次备份导入在回滚内置 Mihomo 内核配置时未完成，磁盘与内核运行状态可能不一致；已恢复主配置 ({}) 至导入前基线，但仍暂停后续配置写入，请检查文件锁定/权限后重新导入有效备份{detail_suffix}",
+
+        if journal.mihomo_rollback_incomplete {
+            return match (&restore_res, &mihomo_restore_res) {
+                (Ok(()), Ok(())) => ConfigLoadState::Failed(format!(
+                    "检测到上次备份导入在回滚内置 Mihomo 内核配置时未完成；启动时已将主配置 ({}) 与 Mihomo 快照优先恢复至导入前同一版本，但仍保持恢复写暂停限制，请确认配置状态无误后重新导入有效备份{detail_suffix}",
+                    path.display()
+                )),
+                (Ok(()), Err(m_err)) => ConfigLoadState::Failed(format!(
+                    "检测到上次备份导入在回滚内置 Mihomo 内核配置时未完成，磁盘与内核运行状态可能不一致；已恢复主配置 ({}) 至导入前基线，但自动恢复 Mihomo 快照失败（仍暂停后续配置写入，请检查文件锁定/权限后重新导入有效备份）: {m_err}{detail_suffix}",
+                    path.display()
+                )),
+                (Err(restore_err), Ok(())) => ConfigLoadState::Failed(format!(
+                    "检测到上次备份导入回滚失败且内置 Mihomo 回滚未完成；启动自动恢复 Mihomo 快照成功，但恢复主配置 ({}) 失败（已拒绝加载未提交配置并暂停后续写入，请检查文件锁定/权限后重新导入有效备份）: {restore_err}{detail_suffix}",
+                    path.display()
+                )),
+                (Err(restore_err), Err(m_err)) => ConfigLoadState::Failed(format!(
+                    "检测到上次备份导入回滚失败且内置 Mihomo 回滚未完成；启动自动恢复主配置 ({}) 与 Mihomo 快照均失败（已拒绝加载未提交配置并暂停后续写入，请检查文件锁定/权限后重新导入有效备份）: 主配置={restore_err}；Mihomo={m_err}{detail_suffix}",
+                    path.display()
+                )),
+            };
+        }
+
+        if let Err(restore_err) = restore_res {
+            let m_suffix = match mihomo_restore_res {
+                Ok(()) => "（Mihomo 快照已恢复至导入前基线）".to_string(),
+                Err(m_err) => format!("；且恢复 Mihomo 快照失败: {m_err}"),
+            };
+            return ConfigLoadState::Failed(format!(
+                "检测到导入中途中断的备份恢复日志，启动自动恢复主配置 ({}) 失败（已拒绝加载未提交配置并暂停后续写入，请检查文件锁定/权限后重新导入有效备份）: {restore_err}{m_suffix}",
                 path.display()
-            )),
-            Err(restore_err) => ConfigLoadState::Failed(format!(
-                "检测到上次备份导入回滚失败且内置 Mihomo 回滚未完成；启动自动恢复主配置 ({}) 也失败（已拒绝加载未提交配置并暂停后续写入，请检查文件锁定/权限后重新导入有效备份）: {restore_err}{detail_suffix}",
+            ));
+        }
+
+        if let Err(m_err) = mihomo_restore_res {
+            return ConfigLoadState::Failed(format!(
+                "检测到导入中途中断的备份恢复日志，已恢复主配置 ({}) 至导入前基线，但恢复同版本 Mihomo 快照失败（已拒绝解除写暂停限制，请检查文件锁定/权限后重新导入有效备份）: {m_err}",
                 path.display()
-            )),
-        };
+            ));
+        }
+
+        if let Err(rm_err) = remove_pending_backup_import_journal(&journal_path) {
+            return ConfigLoadState::Failed(format!(
+                "已从恢复日志与快照将主配置 ({}) 及 Mihomo 恢复至导入前同一版本，但清理恢复日志 ({}) 失败；为防重启再次误触发回滚已暂停后续写入，请检查文件锁定/权限: {}",
+                path.display(),
+                journal_path.display(),
+                rm_err
+            ));
+        }
+        let _ = remove_pending_mihomo_snapshot(&snapshot_path);
+        warn!(
+            "Recovered same-version pre-import config ({}) and Mihomo snapshot from interrupted backup import journal ({})",
+            path.display(),
+            journal_path.display()
+        );
+        return load_config_state(path);
     }
 
     if let Err(restore_err) = restore_res {
@@ -4452,6 +4736,7 @@ fn load_config_state_with_recovery(path: &Path) -> ConfigLoadState {
             rm_err
         ));
     }
+    let _ = remove_pending_mihomo_snapshot(&snapshot_path);
 
     warn!(
         "Recovered pre-import config ({}) from pending backup import journal ({})",
@@ -8298,8 +8583,10 @@ rules:
         let journal = PendingBackupImportJournal {
             schema_version: 1,
             created_at_ms: 123,
+            stage: BackupImportJournalStage::StagingMainConfig,
             prev_config_present: true,
             prev_config_raw_b64: Some(base64_encode(&old_bytes)),
+            mihomo_snapshot_sha256: None,
             mihomo_rollback_incomplete: false,
             detail: Some("rollback denied".to_string()),
         };
@@ -8327,8 +8614,10 @@ rules:
         let mihomo_journal = PendingBackupImportJournal {
             schema_version: 1,
             created_at_ms: 456,
+            stage: BackupImportJournalStage::MutatingMihomo,
             prev_config_present: true,
             prev_config_raw_b64: Some(base64_encode(&old_bytes)),
+            mihomo_snapshot_sha256: None,
             mihomo_rollback_incomplete: true,
             detail: Some("自动回滚恢复失败: mihomo locked".to_string()),
         };
@@ -8348,6 +8637,39 @@ rules:
             "journal must stay until manually reconciled or fresh import completes"
         );
         assert_eq!(std::fs::read(&mihomo_cfg_path).unwrap(), old_bytes);
+
+        // Write pause (config_error) MUST also block Mihomo mutations (mode, user config, local yaml, etc.)
+        assert!(
+            restarted_mihomo
+                .set_mihomo_mode_for_caller(MihomoMode::Direct, false)
+                .await
+                .is_err(),
+            "write pause must block standard-user Mihomo mode switch"
+        );
+        assert!(
+            restarted_mihomo
+                .save_user_mihomo_config(UserMihomoConfigPatch {
+                    mode: Some(MihomoMode::Direct),
+                    ..UserMihomoConfigPatch::default()
+                })
+                .await
+                .is_err(),
+            "write pause must block SaveUserMihomoConfig"
+        );
+        assert!(
+            restarted_mihomo
+                .select_mihomo_proxy_for_caller("Proxy", "Node1", false)
+                .await
+                .is_err(),
+            "write pause must block SelectMihomoProxy"
+        );
+        assert!(
+            restarted_mihomo
+                .import_mihomo_local_yaml_for_caller("x".into(), "proxies: []\n".into(), false)
+                .await
+                .is_err(),
+            "write pause must block ImportMihomoLocalYaml"
+        );
 
         // (1c) Valid journal + parseable uncommitted new config.json, overwrite blocked (readonly target) ->
         // MUST refuse loading uncommitted new config.json, keep config_error, keep journal!
@@ -8388,8 +8710,10 @@ rules:
         let clean_journal = PendingBackupImportJournal {
             schema_version: 1,
             created_at_ms: 789,
+            stage: BackupImportJournalStage::StagingMainConfig,
             prev_config_present: true,
             prev_config_raw_b64: Some(base64_encode(&old_bytes)),
+            mihomo_snapshot_sha256: None,
             mihomo_rollback_incomplete: false,
             detail: None,
         };
@@ -8407,6 +8731,155 @@ rules:
         );
         assert!(!clean_journal_path.exists(), "clean recovery removes journal");
 
+        // (2b) Crash mid-MutatingMihomo with valid SHA-256 Mihomo snapshot -> restores BOTH config.json AND
+        //      Mihomo (mihomo.json, profiles.json, baseline profile YAML) to the exact same pre-import version
+        //      and deletes newly added orphan profile YAMLs!
+        let crash_dir = dir.join("crash-mutating-mihomo");
+        std::fs::create_dir_all(&crash_dir).unwrap();
+        let crash_cfg_path = crash_dir.join("config.json");
+        let crash_home = crate::mihomo::mihomo_home_dir(&crash_cfg_path);
+        let crash_mihomo_cfg_path = crate::mihomo::mihomo_config_path(&crash_cfg_path);
+        let old_prof_id = Uuid::new_v4();
+        let orphan_prof_id = Uuid::new_v4();
+        save_config(&crash_cfg_path, &old_cfg).unwrap();
+        let mut old_mcfg = MihomoConfig::default();
+        old_mcfg.mode = MihomoMode::Rule;
+        old_mcfg.active_profile_id = Some(old_prof_id);
+        std::fs::write(
+            &crash_mihomo_cfg_path,
+            serde_json::to_vec_pretty(&old_mcfg).unwrap(),
+        )
+        .unwrap();
+        let old_prof_dir = crate::mihomo_profiles::profiles_dir(&crash_home);
+        std::fs::create_dir_all(&old_prof_dir).unwrap();
+        let old_prof_yaml = "proxies: []\nproxy-groups: []\nrules:\n  - MATCH,DIRECT\n";
+        std::fs::write(
+            crate::mihomo_profiles::profile_file_path(&crash_home, old_prof_id),
+            old_prof_yaml,
+        )
+        .unwrap();
+        let mut old_reg = crate::mihomo_profiles::MihomoProfileRegistry::default();
+        old_reg.active_profile_id = Some(old_prof_id);
+        crate::mihomo_profiles::save_registry(&crash_home, &old_reg).unwrap();
+
+        let snap = capture_mihomo_pre_import_disk_snapshot(&crash_cfg_path, true, true, true).unwrap();
+        let crash_snap_path = pending_backup_import_mihomo_snapshot_path(&crash_cfg_path);
+        let snap_sha = write_pending_mihomo_snapshot(&crash_snap_path, &snap).unwrap();
+        let crash_journal_path = pending_backup_import_journal_path(&crash_cfg_path);
+        let crash_journal = PendingBackupImportJournal {
+            schema_version: 1,
+            created_at_ms: 888,
+            stage: BackupImportJournalStage::MutatingMihomo,
+            prev_config_present: true,
+            prev_config_raw_b64: Some(base64_encode(&old_bytes)),
+            mihomo_snapshot_sha256: Some(snap_sha.clone()),
+            mihomo_rollback_incomplete: false,
+            detail: None,
+        };
+        write_pending_backup_import_journal(&crash_journal_path, &crash_journal).unwrap();
+
+        // Simulate abrupt crash AFTER both config.json and Mihomo were overwritten with new/partial data!
+        save_config(&crash_cfg_path, &new_staged_cfg).unwrap();
+        let mut new_mcfg = MihomoConfig::default();
+        new_mcfg.mode = MihomoMode::Direct;
+        new_mcfg.active_profile_id = Some(orphan_prof_id);
+        std::fs::write(
+            &crash_mihomo_cfg_path,
+            serde_json::to_vec_pretty(&new_mcfg).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            crate::mihomo_profiles::profile_file_path(&crash_home, orphan_prof_id),
+            "proxies: []\nrules:\n  - MATCH,REJECT\n",
+        )
+        .unwrap();
+        std::fs::remove_file(crate::mihomo_profiles::profile_file_path(&crash_home, old_prof_id))
+            .unwrap();
+
+        let restarted_crash = AntlaneEngine::new_offline_for_test(crash_cfg_path.clone());
+        assert_eq!(
+            restarted_crash.state.config.read().unwrap().default_proxy_id,
+            Some(old_proxy_id),
+            "crash mid-MutatingMihomo must restore pre-import config.json"
+        );
+        assert_eq!(
+            restarted_crash.mihomo.config().mode,
+            MihomoMode::Rule,
+            "crash mid-MutatingMihomo must restore pre-import mihomo.json to same version"
+        );
+        assert_eq!(
+            restarted_crash.mihomo.config().active_profile_id,
+            Some(old_prof_id)
+        );
+        assert_eq!(
+            std::fs::read_to_string(crate::mihomo_profiles::profile_file_path(
+                &crash_home,
+                old_prof_id
+            ))
+            .unwrap(),
+            old_prof_yaml
+        );
+        assert!(
+            !crate::mihomo_profiles::profile_file_path(&crash_home, orphan_prof_id).exists(),
+            "orphan profile YAML added during interrupted import must be removed on recovery"
+        );
+        assert!(restarted_crash.config_error.read().unwrap().is_none());
+        assert!(!crash_journal_path.exists());
+        assert!(!crash_snap_path.exists());
+
+        // (2c) Crash mid-MutatingMihomo with tampered/missing Mihomo snapshot MUST NOT silently boot
+        //      mismatched old config.json + new Mihomo; it must stay in write-pause recovery lock!
+        let tamper_dir = dir.join("crash-tampered-snap");
+        std::fs::create_dir_all(&tamper_dir).unwrap();
+        let tamper_cfg_path = tamper_dir.join("config.json");
+        let tamper_journal_path = pending_backup_import_journal_path(&tamper_cfg_path);
+        let tamper_snap_path = pending_backup_import_mihomo_snapshot_path(&tamper_cfg_path);
+        save_config(&tamper_cfg_path, &new_staged_cfg).unwrap();
+        std::fs::write(&tamper_snap_path, b"{\"tampered\":true}").unwrap();
+        write_pending_backup_import_journal(&tamper_journal_path, &crash_journal).unwrap();
+        let restarted_tamper = AntlaneEngine::new_offline_for_test(tamper_cfg_path.clone());
+        assert!(
+            restarted_tamper.config_error.read().unwrap().is_some(),
+            "tampered Mihomo snapshot must keep write pause active instead of booting split-brain state"
+        );
+        assert!(tamper_journal_path.exists());
+        assert_ne!(
+            restarted_tamper.state.config.read().unwrap().default_proxy_id,
+            Some(new_proxy_id)
+        );
+
+        // (2d) CommittedPendingCleanup journal after a completed import MUST NOT roll back new config.json
+        //      back to old version on restart; it cleans up the marker and loads the committed new config!
+        let committed_dir = dir.join("committed-cleanup");
+        std::fs::create_dir_all(&committed_dir).unwrap();
+        let committed_cfg_path = committed_dir.join("config.json");
+        let committed_journal_path = pending_backup_import_journal_path(&committed_cfg_path);
+        save_config(&committed_cfg_path, &new_staged_cfg).unwrap();
+        let committed_journal = PendingBackupImportJournal {
+            schema_version: 1,
+            created_at_ms: 901,
+            stage: BackupImportJournalStage::CommittedPendingCleanup,
+            prev_config_present: false,
+            prev_config_raw_b64: None,
+            mihomo_snapshot_sha256: None,
+            mihomo_rollback_incomplete: false,
+            detail: Some("transient lock".into()),
+        };
+        write_pending_backup_import_journal(&committed_journal_path, &committed_journal).unwrap();
+        let restarted_committed = AntlaneEngine::new_offline_for_test(committed_cfg_path.clone());
+        assert_eq!(
+            restarted_committed
+                .state
+                .config
+                .read()
+                .unwrap()
+                .default_proxy_id,
+            Some(new_proxy_id),
+            "CommittedPendingCleanup must preserve committed new config.json instead of rolling back"
+        );
+        assert!(restarted_committed.config_error.read().unwrap().is_none());
+        assert!(!committed_journal_path.exists());
+
         // 3. Recovery when pre-import config.json did not exist -> removes uncommitted staged config.json and clears journal
         let absent_dir = dir.join("absent-before");
         std::fs::create_dir_all(&absent_dir).unwrap();
@@ -8416,8 +8889,10 @@ rules:
         let absent_journal = PendingBackupImportJournal {
             schema_version: 1,
             created_at_ms: 999,
+            stage: BackupImportJournalStage::StagingMainConfig,
             prev_config_present: false,
             prev_config_raw_b64: None,
+            mihomo_snapshot_sha256: None,
             mihomo_rollback_incomplete: false,
             detail: None,
         };

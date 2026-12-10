@@ -218,6 +218,250 @@ pub fn mihomo_home_dir(config_path: &Path) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("mihomo"))
 }
 
+#[derive(Debug)]
+pub(crate) struct MihomoBackupRestoreError {
+    pub message: String,
+    pub rollback_incomplete: bool,
+}
+
+impl std::fmt::Display for MihomoBackupRestoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for MihomoBackupRestoreError {}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub(crate) struct MihomoPreImportDiskSnapshot {
+    pub schema_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_json_b64: Option<String>,
+    #[serde(default)]
+    pub profiles_captured: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profiles_registry_b64: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub profile_yamls_b64: Vec<(String, String)>,
+    #[serde(default)]
+    pub templates_registry_captured: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub templates_registry_b64: Option<String>,
+    #[serde(default)]
+    pub templates_yamls_captured: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub template_yamls_b64: Vec<(String, String)>,
+}
+
+fn capture_uuid_yamls_b64(dir: &Path, label: &str) -> Result<Vec<(String, String)>> {
+    let mut items = Vec::new();
+    match fs::read_dir(dir) {
+        Ok(entries) => {
+            for entry_res in entries {
+                let entry = entry_res.map_err(|e| {
+                    anyhow!("还原备份前遍历{label}目录（{}）失败: {e}", dir.display())
+                })?;
+                let path = entry.path();
+                if path.extension().and_then(|s| s.to_str()) != Some("yaml") {
+                    continue;
+                }
+                let Some(id) = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .and_then(|s| Uuid::parse_str(s).ok())
+                else {
+                    continue;
+                };
+                let bytes = fs::read(&path).map_err(|e| {
+                    anyhow!(
+                        "还原备份前读取现有{label}（{}）失败，为避免回滚快照不完整已中止操作: {e}",
+                        path.display()
+                    )
+                })?;
+                items.push((id.to_string(), BASE64_STD.encode(bytes)));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            bail!(
+                "还原备份前读取{label}目录（{}）失败，为避免回滚快照不完整已中止操作: {e}",
+                dir.display()
+            );
+        }
+    }
+    items.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(items)
+}
+
+pub(crate) fn capture_mihomo_pre_import_disk_snapshot(
+    config_path: &Path,
+    capture_profiles: bool,
+    capture_templates_registry: bool,
+    capture_template_yamls: bool,
+) -> Result<MihomoPreImportDiskSnapshot> {
+    let home_dir = mihomo_home_dir(config_path);
+    let mihomo_cfg_file = mihomo_config_path(config_path);
+    let config_json_b64 =
+        MihomoManager::read_optional_file_bytes(&mihomo_cfg_file, "mihomo 配置文件")?
+            .map(|b| BASE64_STD.encode(b));
+    let (profiles_registry_b64, profile_yamls_b64) = if capture_profiles {
+        let reg = MihomoManager::read_optional_file_bytes(&registry_path(&home_dir), "订阅索引")?
+            .map(|b| BASE64_STD.encode(b));
+        let yamls = capture_uuid_yamls_b64(&profiles_dir(&home_dir), "订阅 YAML")?;
+        (reg, yamls)
+    } else {
+        (None, Vec::new())
+    };
+    let templates_registry_b64 = if capture_templates_registry || capture_template_yamls {
+        MihomoManager::read_optional_file_bytes(
+            &template_registry_path(&home_dir),
+            "规则模板索引",
+        )?
+        .map(|b| BASE64_STD.encode(b))
+    } else {
+        None
+    };
+    let template_yamls_b64 = if capture_template_yamls {
+        capture_uuid_yamls_b64(&templates_dir(&home_dir), "规则模板 YAML")?
+    } else {
+        Vec::new()
+    };
+    Ok(MihomoPreImportDiskSnapshot {
+        schema_version: 1,
+        config_json_b64,
+        profiles_captured: capture_profiles,
+        profiles_registry_b64,
+        profile_yamls_b64,
+        templates_registry_captured: capture_templates_registry || capture_template_yamls,
+        templates_registry_b64,
+        templates_yamls_captured: capture_template_yamls,
+        template_yamls_b64,
+    })
+}
+
+pub(crate) fn restore_mihomo_pre_import_disk_snapshot(
+    config_path: &Path,
+    snapshot: &MihomoPreImportDiskSnapshot,
+) -> Result<()> {
+    if snapshot.schema_version != 1 {
+        bail!(
+            "Mihomo 恢复快照版本不受支持: schema_version={}",
+            snapshot.schema_version
+        );
+    }
+    let decode_opt = |opt: Option<&str>, label: &str| -> Result<Option<Vec<u8>>> {
+        match opt {
+            Some(b64) => BASE64_STD
+                .decode(b64.as_bytes())
+                .map(Some)
+                .map_err(|e| anyhow!("Mihomo 恢复快照中的{label}解码失败: {e}")),
+            None => Ok(None),
+        }
+    };
+    let decode_uuid_yamls = |items: &[(String, String)], label: &str| -> Result<Vec<(Uuid, Vec<u8>)>> {
+        let mut decoded = Vec::with_capacity(items.len());
+        for (id_str, b64) in items {
+            let id = Uuid::parse_str(id_str)
+                .map_err(|e| anyhow!("Mihomo 恢复快照包含非法 {label} UUID ({id_str}): {e}"))?;
+            let bytes = BASE64_STD
+                .decode(b64.as_bytes())
+                .map_err(|e| anyhow!("Mihomo 恢复快照中的{label} ({id}) 解码失败: {e}"))?;
+            decoded.push((id, bytes));
+        }
+        Ok(decoded)
+    };
+
+    // Decode & validate the entire snapshot in memory BEFORE writing anything to disk.
+    let cfg_raw = decode_opt(snapshot.config_json_b64.as_deref(), "mihomo.json")?;
+    let profiles_reg_raw = if snapshot.profiles_captured {
+        decode_opt(snapshot.profiles_registry_b64.as_deref(), "profiles.json")?
+    } else {
+        None
+    };
+    let profile_yamls = if snapshot.profiles_captured {
+        decode_uuid_yamls(&snapshot.profile_yamls_b64, "订阅 YAML")?
+    } else {
+        Vec::new()
+    };
+    let templates_reg_raw = if snapshot.templates_registry_captured {
+        decode_opt(
+            snapshot.templates_registry_b64.as_deref(),
+            "routing_templates.json",
+        )?
+    } else {
+        None
+    };
+    let template_yamls = if snapshot.templates_yamls_captured {
+        decode_uuid_yamls(&snapshot.template_yamls_b64, "规则模板 YAML")?
+    } else {
+        Vec::new()
+    };
+
+    let home_dir = mihomo_home_dir(config_path);
+    let mihomo_cfg_file = mihomo_config_path(config_path);
+    let mut errors = Vec::new();
+
+    if let Err(e) = MihomoManager::restore_raw_file_atomic(&mihomo_cfg_file, cfg_raw.as_deref()) {
+        errors.push(format!(
+            "恢复 mihomo 配置 ({}) 失败: {e}",
+            mihomo_cfg_file.display()
+        ));
+    }
+
+    if snapshot.profiles_captured {
+        let mut keep_ids = HashSet::with_capacity(profile_yamls.len());
+        for (id, bytes) in &profile_yamls {
+            keep_ids.insert(*id);
+            let path = profile_file_path(&home_dir, *id);
+            if let Err(e) = MihomoManager::restore_raw_file_atomic(&path, Some(bytes)) {
+                errors.push(format!("恢复订阅 YAML ({id}) 失败: {e}"));
+            }
+        }
+        let reg_path = registry_path(&home_dir);
+        if let Err(e) =
+            MihomoManager::restore_raw_file_atomic(&reg_path, profiles_reg_raw.as_deref())
+        {
+            errors.push(format!("恢复订阅索引 ({}) 失败: {e}", reg_path.display()));
+        }
+        errors.extend(MihomoManager::remove_orphan_uuid_yamls_checked(
+            &profiles_dir(&home_dir),
+            &keep_ids,
+        ));
+    }
+
+    if snapshot.templates_yamls_captured {
+        let mut keep_ids = HashSet::with_capacity(template_yamls.len());
+        for (id, bytes) in &template_yamls {
+            keep_ids.insert(*id);
+            let path = template_file_path(&home_dir, *id);
+            if let Err(e) = MihomoManager::restore_raw_file_atomic(&path, Some(bytes)) {
+                errors.push(format!("恢复规则模板 YAML ({id}) 失败: {e}"));
+            }
+        }
+        errors.extend(MihomoManager::remove_orphan_uuid_yamls_checked(
+            &templates_dir(&home_dir),
+            &keep_ids,
+        ));
+    }
+
+    if snapshot.templates_registry_captured {
+        let reg_path = template_registry_path(&home_dir);
+        if let Err(e) =
+            MihomoManager::restore_raw_file_atomic(&reg_path, templates_reg_raw.as_deref())
+        {
+            errors.push(format!(
+                "恢复规则模板索引 ({}) 失败: {e}",
+                reg_path.display()
+            ));
+        }
+    }
+
+    if !errors.is_empty() {
+        bail!("{}", errors.join("；"));
+    }
+    Ok(())
+}
+
 pub fn default_bundled_mihomo_path() -> Option<PathBuf> {
     std::env::current_exe()
         .ok()?
@@ -3763,6 +4007,15 @@ fn collect_rule_targets_from_sequence(
     }
 }
 
+fn mapping_get_entry_ci<'a>(map: &'a Mapping, target: &str) -> Option<(String, &'a Value)> {
+    map.iter().find_map(|(k, v)| {
+        let name = yaml_mihomo_string(k)?;
+        name.trim()
+            .eq_ignore_ascii_case(target)
+            .then_some((name, v))
+    })
+}
+
 fn parse_provider_yaml_dialer_proxies(
     content: &str,
     top_dialer: Option<&str>,
@@ -3781,19 +4034,15 @@ fn parse_provider_yaml_dialer_proxies(
             .and_then(Value::as_sequence)
             .ok_or_else(|| anyhow!("provider YAML 缺少 proxies 列表"))?;
         let mut out = Vec::new();
+        if let Some(td) = top_dialer.map(str::trim).filter(|s| !s.is_empty()) {
+            out.push(td.to_string());
+        }
         for item in seq {
             let node_map = item
                 .as_mapping()
                 .ok_or_else(|| anyhow!("provider proxies 条目不是映射对象"))?;
-            if let Some(dp) =
-                static_proxy_dialer_proxy(node_map).or_else(|| top_dialer.map(str::to_string))
-            {
+            if let Some(dp) = static_proxy_dialer_proxy(node_map) {
                 out.push(dp);
-            }
-        }
-        if seq.is_empty() {
-            if let Some(td) = top_dialer {
-                out.push(td.to_string());
             }
         }
         Ok(out)
@@ -3822,6 +4071,7 @@ fn inspect_provider_dialer_dependencies(
     provider_name: &str,
     pmap: &Mapping,
     allow_http_cache: bool,
+    live_providers: Option<&HashMap<String, Vec<String>>>,
 ) -> (Vec<String>, bool) {
     let mut targets = Vec::new();
     let ptype = mapping_get_ci(pmap, "type")
@@ -3839,42 +4089,48 @@ fn inspect_provider_dialer_dependencies(
         }
     }
 
+    let live_unverified = if let Some(live_map) = live_providers {
+        match live_map.get(&provider_name.trim().to_ascii_lowercase()) {
+            Some(live_dialers) => {
+                targets.extend(live_dialers.iter().cloned());
+                false
+            }
+            None => true,
+        }
+    } else {
+        false
+    };
+
     let override_dialer = mapping_get_ci(pmap, "override")
         .and_then(Value::as_mapping)
         .and_then(static_proxy_dialer_proxy);
     if let Some(dp) = override_dialer {
         targets.push(dp);
-        return (targets, false);
+        return (targets, live_unverified);
     }
 
+    // In Mihomo v1.19.34, provider top-level `dialer-proxy` overrides node-level `dialer-proxy`
+    // across inline/file/http providers; always collect it unconditionally and also collect node
+    // dialers as defense-in-depth for custom Mihomo builds.
     let top_dialer = static_proxy_dialer_proxy(pmap);
-    match ptype.as_str() {
+    if let Some(ref td) = top_dialer {
+        targets.push(td.clone());
+    }
+
+    let static_unverified = match ptype.as_str() {
         "inline" => {
             let Some(seq) = mapping_get_ci(pmap, "payload").and_then(Value::as_sequence) else {
-                if let Some(td) = top_dialer {
-                    targets.push(td);
-                }
                 return (targets, true);
             };
-            if seq.is_empty() {
-                if let Some(td) = top_dialer {
-                    targets.push(td);
-                }
-                return (targets, false);
-            }
             for item in seq {
                 let Some(node_map) = item.as_mapping() else {
-                    if let Some(td) = top_dialer {
-                        targets.push(td);
-                    }
                     return (targets, true);
                 };
-                if let Some(dp) = static_proxy_dialer_proxy(node_map).or_else(|| top_dialer.clone())
-                {
+                if let Some(dp) = static_proxy_dialer_proxy(node_map) {
                     targets.push(dp);
                 }
             }
-            (targets, false)
+            false
         }
         "file" => {
             let Some(raw_path) = mapping_get_ci(pmap, "path")
@@ -3882,50 +4138,30 @@ fn inspect_provider_dialer_dependencies(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             else {
-                if let Some(td) = top_dialer {
-                    targets.push(td);
-                }
                 return (targets, true);
             };
             if !is_safe_relative_provider_path(raw_path) {
-                if let Some(td) = top_dialer {
-                    targets.push(td);
-                }
                 return (targets, true);
             }
             let full_path = home_dir.join(raw_path);
             let Ok(content) = fs::read_to_string(&full_path) else {
-                if let Some(td) = top_dialer {
-                    targets.push(td);
-                }
                 return (targets, true);
             };
-            match parse_provider_yaml_dialer_proxies(&content, top_dialer.as_deref()) {
+            match parse_provider_yaml_dialer_proxies(&content, None) {
                 Ok(parsed) => {
                     targets.extend(parsed);
-                    (targets, false)
+                    false
                 }
-                Err(_) => {
-                    if let Some(td) = top_dialer {
-                        targets.push(td);
-                    }
-                    (targets, true)
-                }
+                Err(_) => true,
             }
         }
         "http" => {
             if !allow_http_cache {
-                if let Some(td) = top_dialer {
-                    targets.push(td);
-                }
                 return (targets, true);
             }
             let raw_url = mapping_get_ci(pmap, "url").and_then(Value::as_str);
             let pformat = mapping_get_ci(pmap, "format").and_then(Value::as_str);
             let Some(url_str) = raw_url.map(str::trim).filter(|s| !s.is_empty()) else {
-                if let Some(td) = top_dialer {
-                    targets.push(td);
-                }
                 return (targets, true);
             };
             let rel_path = safe_http_provider_cache_path(
@@ -3935,31 +4171,20 @@ fn inspect_provider_dialer_dependencies(
                 pformat,
             );
             let Ok(content) = fs::read_to_string(home_dir.join(rel_path)) else {
-                if let Some(td) = top_dialer {
-                    targets.push(td);
-                }
                 return (targets, true);
             };
-            match parse_provider_yaml_dialer_proxies(&content, top_dialer.as_deref()) {
+            match parse_provider_yaml_dialer_proxies(&content, None) {
                 Ok(parsed) => {
                     targets.extend(parsed);
-                    (targets, false)
+                    false
                 }
-                Err(_) => {
-                    if let Some(td) = top_dialer {
-                        targets.push(td);
-                    }
-                    (targets, true)
-                }
+                Err(_) => true,
             }
         }
-        _ => {
-            if let Some(td) = top_dialer {
-                targets.push(td);
-            }
-            (targets, true)
-        }
-    }
+        _ => true,
+    };
+
+    (targets, static_unverified || live_unverified)
 }
 
 fn collect_reachable_proxy_groups_ci(
@@ -3967,8 +4192,10 @@ fn collect_reachable_proxy_groups_ci(
     seeds: &[String],
     home_dir: &Path,
     allow_http_cache: bool,
-) -> (bool, HashSet<String>) {
+    live_providers: Option<&HashMap<String, Vec<String>>>,
+) -> (bool, HashSet<String>, bool) {
     let mut all_groups_protected = false;
+    let mut touched_providers = false;
     let mut protected = HashSet::new();
     let mut visited = HashSet::new();
     let mut queue: Vec<String> = Vec::new();
@@ -4030,18 +4257,20 @@ fn collect_reachable_proxy_groups_ci(
             let providers_map =
                 mapping_get_ci(root, "proxy-providers").and_then(Value::as_mapping);
             for provider_name in group_provider_names(root, group_map) {
-                let Some(pmap) = providers_map
-                    .and_then(|providers| mapping_get_ci(providers, &provider_name))
-                    .and_then(Value::as_mapping)
+                touched_providers = true;
+                let Some((canonical_name, pmap)) = providers_map
+                    .and_then(|providers| mapping_get_entry_ci(providers, &provider_name))
+                    .and_then(|(k, v)| Some((k, v.as_mapping()?)))
                 else {
                     all_groups_protected = true;
                     continue;
                 };
                 let (deps, unverified) = inspect_provider_dialer_dependencies(
                     home_dir,
-                    &provider_name,
+                    &canonical_name,
                     pmap,
                     allow_http_cache,
+                    live_providers,
                 );
                 queue.extend(deps);
                 if unverified {
@@ -4063,6 +4292,9 @@ fn collect_reachable_proxy_groups_ci(
             if let Some(providers_map) =
                 mapping_get_ci(root, "proxy-providers").and_then(Value::as_mapping)
             {
+                if !providers_map.is_empty() {
+                    touched_providers = true;
+                }
                 for (pk, pv) in providers_map {
                     let Some(pname) = yaml_mihomo_string(pk) else {
                         all_groups_protected = true;
@@ -4077,6 +4309,7 @@ fn collect_reachable_proxy_groups_ci(
                         &pname,
                         pmap,
                         allow_http_cache,
+                        live_providers,
                     );
                     queue.extend(deps);
                     if unverified {
@@ -4087,7 +4320,7 @@ fn collect_reachable_proxy_groups_ci(
         }
     }
 
-    (all_groups_protected, protected)
+    (all_groups_protected, protected, touched_providers)
 }
 
 fn group_has_dynamic_sources(root: &Mapping, group_map: &Mapping) -> (bool, bool, bool) {
@@ -7056,6 +7289,69 @@ async fn fetch_controller_provider_proxy_type(
     );
     let (status, body) = controller_http_request(port, secret, "GET", &path, None).await?;
     parse_provider_proxy_type_response(status, &body)
+}
+
+fn parse_controller_providers_dialer_proxies(
+    status: u16,
+    body: &[u8],
+) -> Result<HashMap<String, Vec<String>>> {
+    if !(200..300).contains(&status) {
+        bail!(
+            "读取 mihomo 运行时 provider 列表失败 (HTTP {}): {}",
+            status,
+            String::from_utf8_lossy(body).trim()
+        );
+    }
+    let root: serde_json::Value =
+        serde_json::from_slice(body).context("解析 mihomo /providers/proxies JSON 失败")?;
+    let providers_obj = root
+        .as_object()
+        .and_then(|o| o.get("providers"))
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| anyhow!("mihomo /providers/proxies 响应缺少 providers 对象"))?;
+    let mut out: HashMap<String, Vec<String>> = HashMap::with_capacity(providers_obj.len());
+    for (prov_name, prov_val) in providers_obj {
+        let Some(prov_obj) = prov_val.as_object() else {
+            bail!("mihomo 运行时 provider「{prov_name}」条目不是 JSON 对象");
+        };
+        let Some(proxies_arr) = prov_obj.get("proxies").and_then(|v| v.as_array()) else {
+            bail!("mihomo 运行时 provider「{prov_name}」缺少 proxies 列表");
+        };
+        let mut dialers = Vec::new();
+        for node in proxies_arr {
+            let Some(node_obj) = node.as_object() else {
+                bail!("mihomo 运行时 provider「{prov_name}」节点条目不是 JSON 对象");
+            };
+            if let Some(dp) = node_obj
+                .get("dialer-proxy")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                dialers.push(dp.to_string());
+            }
+        }
+        out.insert(prov_name.trim().to_ascii_lowercase(), dialers);
+    }
+    Ok(out)
+}
+
+async fn fetch_controller_providers_dialer_proxies(
+    port: u16,
+    secret: &str,
+) -> Result<HashMap<String, Vec<String>>> {
+    const MAX_PROVIDERS_RESP_BYTES: usize = 16 * 1024 * 1024;
+    let (status, body) = controller_http_request_with_limits(
+        port,
+        secret,
+        "GET",
+        "/providers/proxies",
+        None,
+        Duration::from_secs(2),
+        MAX_PROVIDERS_RESP_BYTES,
+    )
+    .await?;
+    parse_controller_providers_dialer_proxies(status, &body)
 }
 
 const PROVIDER_QUERY_CONCURRENCY: usize = 8;
@@ -13032,6 +13328,9 @@ impl MihomoManager {
         let _life = self.lifecycle_lock.lock().await;
 
         let existing_cfg = self.config.read().unwrap().clone();
+        let existing_config_load_failed = self.config_load_failed.load(Ordering::Acquire);
+        let existing_cfg_raw =
+            Self::read_optional_file_bytes(&self.config_file_path, "mihomo 配置文件")?;
         let existing_reg = self.profiles.read().unwrap().clone();
         let existing_reg_err = self.registry_error.read().unwrap().clone();
         let existing_tpl_reg = self.routing_templates.read().unwrap().clone();
@@ -13455,9 +13754,17 @@ impl MihomoManager {
                             existing_non_ks_allow_quic_auto;
                         *self.system_updater.write().unwrap() = existing_system_updater;
                         *self.default_proxy_id.write().unwrap() = existing_default_proxy_id;
-                        if let Err(cfg_err) =
+                        self.config_load_failed
+                            .store(existing_config_load_failed, Ordering::Release);
+                        let cfg_restore_res = if existing_config_load_failed {
+                            Self::restore_raw_file_atomic(
+                                &self.config_file_path,
+                                existing_cfg_raw.as_deref(),
+                            )
+                        } else {
                             save_mihomo_config_file(&self.config_file_path, &existing_cfg)
-                        {
+                        };
+                        if let Err(cfg_err) = cfg_restore_res {
                             tpl_rb
                                 .disk_errors
                                 .push(format!("恢复 mihomo 配置文件失败: {cfg_err}"));
@@ -13794,7 +14101,10 @@ impl MihomoManager {
         );
         error!("{}", full_msg);
         *self.last_error.write().unwrap() = Some(full_msg.clone());
-        anyhow!(full_msg)
+        anyhow::Error::new(MihomoBackupRestoreError {
+            message: full_msg,
+            rollback_incomplete: true,
+        })
     }
 
     fn resolve_effective_proxy_url(
@@ -14829,6 +15139,13 @@ impl MihomoManager {
             let refreshed = self.active_controller()?;
             port = refreshed.0;
             secret = refreshed.1;
+            self.ensure_select_proxy_allowed_for_system_updater_live(
+                caller_elevated,
+                group,
+                port,
+                &secret,
+            )
+            .await?;
             if let Err(e) = select_controller_proxy(port, &secret, group, proxy).await {
                 if dns_active || has_ks_rules {
                     self.dns_alignment_pending.store(true, Ordering::Release);
@@ -14845,6 +15162,13 @@ impl MihomoManager {
                 true,
             )
         } else {
+            self.ensure_select_proxy_allowed_for_system_updater_live(
+                caller_elevated,
+                group,
+                port,
+                &secret,
+            )
+            .await?;
             let mut prev_live = self.group_selections.read().unwrap().clone();
             let prev_selected = match prev_live.selected.get(group).cloned() {
                 Some(sel) => Some(sel),
@@ -16027,7 +16351,7 @@ impl MihomoManager {
             if let Ok(mut val) = serde_yaml::from_str::<Value>(yaml) {
                 if val.apply_merge().is_ok() {
                     if let Some(root) = val.as_mapping() {
-                        return is_named_static_proxy(root, target);
+                        return find_static_proxy_mapping_ci(root, target).is_some();
                     }
                 }
             }
@@ -16182,12 +16506,52 @@ impl MihomoManager {
         caller_elevated: bool,
         group: &str,
     ) -> Result<()> {
-        if caller_elevated {
+        self.ensure_select_proxy_allowed_for_system_updater_with_live(caller_elevated, group, None)?;
+        Ok(())
+    }
+
+    async fn ensure_select_proxy_allowed_for_system_updater_live(
+        &self,
+        caller_elevated: bool,
+        group: &str,
+        port: u16,
+        secret: &str,
+    ) -> Result<()> {
+        let touched_providers = self.ensure_select_proxy_allowed_for_system_updater_with_live(
+            caller_elevated,
+            group,
+            None,
+        )?;
+        if !touched_providers || caller_elevated {
             return Ok(());
+        }
+        let live_providers = fetch_controller_providers_dialer_proxies(port, secret)
+            .await
+            .map_err(|e| {
+                anyhow!(
+                    "管理员已启用「系统更新组件代理」，且关联策略组依赖 proxy-providers，但实时校验运行中 provider 节点依赖失败，为防止影响系统更新出站路由已拒绝普通用户切换策略组（请以管理员身份操作）: {e}"
+                )
+            })?;
+        self.ensure_select_proxy_allowed_for_system_updater_with_live(
+            caller_elevated,
+            group,
+            Some(&live_providers),
+        )?;
+        Ok(())
+    }
+
+    fn ensure_select_proxy_allowed_for_system_updater_with_live(
+        &self,
+        caller_elevated: bool,
+        group: &str,
+        live_providers: Option<&HashMap<String, Vec<String>>>,
+    ) -> Result<bool> {
+        if caller_elevated {
+            return Ok(false);
         }
         let sys_upd = self.system_updater.read().unwrap().clone();
         if !sys_upd.enabled {
-            return Ok(());
+            return Ok(false);
         }
         if let Some(err) = self.registry_error.read().unwrap().as_ref() {
             bail!(
@@ -16225,12 +16589,14 @@ impl MihomoManager {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            let (all_protected, mut protected) = collect_reachable_proxy_groups_ci(
-                root,
-                &[target.to_string()],
-                &self.home_dir,
-                allow_http_cache,
-            );
+            let (all_protected, mut protected, touched_providers) =
+                collect_reachable_proxy_groups_ci(
+                    root,
+                    &[target.to_string()],
+                    &self.home_dir,
+                    allow_http_cache,
+                    live_providers,
+                );
             if !target.eq_ignore_ascii_case("DIRECT")
                 && parse_custom_proxy_mihomo_name(target).is_none()
                 && find_static_proxy_mapping_ci(root, target).is_none()
@@ -16242,7 +16608,7 @@ impl MihomoManager {
                     "管理员已将「系统更新组件代理」绑定到 \"{target}\"，切换策略组「{group_trimmed}」会影响系统更新出站路由，普通用户无法修改，请以管理员身份操作"
                 );
             }
-            return Ok(());
+            return Ok(touched_providers);
         }
 
         if has_profile {
@@ -16268,38 +16634,42 @@ impl MihomoManager {
             if cfg.mode == MihomoMode::Global {
                 seeds.push("GLOBAL".to_string());
             }
-            let (all_protected, mut protected) = collect_reachable_proxy_groups_ci(
-                root,
-                &seeds,
-                &self.home_dir,
-                allow_http_cache,
-            );
+            let (all_protected, mut protected, touched_providers) =
+                collect_reachable_proxy_groups_ci(
+                    root,
+                    &seeds,
+                    &self.home_dir,
+                    allow_http_cache,
+                    live_providers,
+                );
             protected.insert("global".to_string());
             if all_protected || protected.contains(&group_lower) {
                 bail!(
                     "管理员已启用「系统更新组件代理（按订阅分流规则）」，切换策略组「{group_trimmed}」会影响系统更新出站路由，普通用户无法修改，请以管理员身份操作"
                 );
             }
-            return Ok(());
+            return Ok(touched_providers);
         }
 
         if let Some(fb_id) =
             resolve_system_updater_fallback_proxy_id(&sys_upd, default_proxy_id, &custom_proxies)
         {
             let fb_name = custom_proxy_mihomo_name(fb_id);
-            let (all_protected, protected) = collect_reachable_proxy_groups_ci(
+            let (all_protected, protected, touched_providers) = collect_reachable_proxy_groups_ci(
                 root,
                 std::slice::from_ref(&fb_name),
                 &self.home_dir,
                 allow_http_cache,
+                live_providers,
             );
             if all_protected || protected.contains(&group_lower) {
                 bail!(
                     "管理员已启用「系统更新组件代理」，切换策略组「{group_trimmed}」会影响系统更新出站路由，普通用户无法修改，请以管理员身份操作"
                 );
             }
+            return Ok(touched_providers);
         }
-        Ok(())
+        Ok(false)
     }
 }
 
@@ -40030,6 +40400,325 @@ rules:
         write_profile_yaml(&home_dir, p_file.id, &sub_http_v2).unwrap();
         assert!(mgr.check_select_proxy_allowed_for_caller("DailyGroup", false).is_err());
 
+        // 4. Regression: provider top-level `dialer-proxy` MUST still be protected even when EVERY node
+        //    in `inline` or `file` provider defines its own node-level `dialer-proxy` (Mihomo v1.19.34
+        //    gives provider top-level `dialer-proxy` precedence over node-level `dialer-proxy`!).
+        let rel_all_nodes = "./providers/all_nodes_own_dialer.yaml";
+        fs::write(
+            home_dir.join(rel_all_nodes),
+            "proxies:\n  - { name: F1, type: ss, server: 198.51.100.8, port: 8388, cipher: aes-128-gcm, password: secret, dialer-proxy: NodeRelay }\n",
+        )
+        .unwrap();
+        let sub_top_precedence = format!(
+            r#"
+proxies:
+  - name: "StaticBase"
+    type: ss
+    server: 198.51.100.1
+    port: 8388
+    cipher: aes-128-gcm
+    password: secret
+proxy-providers:
+  InlineAllOwn:
+    type: inline
+    dialer-proxy: "TopWinner"
+    payload:
+      - name: "OnlyOwnNode"
+        type: ss
+        server: 198.51.100.7
+        port: 8388
+        cipher: aes-128-gcm
+        password: secret
+        dialer-proxy: "NodeRelay"
+  FileAllOwn:
+    type: file
+    path: "{rel_all_nodes}"
+    dialer-proxy: "TopWinner"
+  MixedCaseHttp:
+    type: http
+    url: "https://example.com/mixed-case.yaml"
+proxy-groups:
+  - name: "InlineUpdater"
+    type: select
+    use: ["InlineAllOwn"]
+  - name: "FileTopUpdater"
+    type: select
+    use: ["FileAllOwn"]
+  - name: "CaseHttpUpdater"
+    type: select
+    use: ["mixedcasehttp"]
+  - name: "TopWinner"
+    type: select
+    proxies: ["StaticBase"]
+  - name: "NodeRelay"
+    type: select
+    proxies: ["StaticBase"]
+  - name: "DailyGroup"
+    type: select
+    proxies: ["StaticBase"]
+rules:
+  - MATCH,InlineUpdater
+"#
+        );
+        let p_top = mgr
+            .import_local_yaml_for_caller("top-precedence".into(), sub_top_precedence, true, true)
+            .await
+            .unwrap();
+        mgr.activate_profile_for_caller(p_top.id, true, true)
+            .await
+            .unwrap();
+        for target_group in ["InlineUpdater", "FileTopUpdater"] {
+            mgr.set_initial_system_updater(
+                SystemUpdaterProxyConfig {
+                    enabled: true,
+                    target_override: Some(target_group.into()),
+                    fallback_proxy_id: None,
+                    bypass_microsoft_update: true,
+                },
+                None,
+            );
+            assert!(
+                mgr.check_select_proxy_allowed_for_caller("TopWinner", false)
+                    .is_err(),
+                "{target_group}: top-level dialer-proxy must be protected even when every node defines its own dialer-proxy"
+            );
+            assert!(
+                mgr.check_select_proxy_allowed_for_caller("DailyGroup", false)
+                    .is_ok(),
+                "{target_group}: unrelated DailyGroup must remain selectable"
+            );
+        }
+
+        // Case-insensitive `use: ["mixedcasehttp"]` must hash canonical provider key `MixedCaseHttp`
+        let mixed_cache = safe_http_provider_cache_path(
+            "proxy-providers",
+            "MixedCaseHttp",
+            Some("https://example.com/mixed-case.yaml"),
+            None,
+        );
+        let mixed_cache_full = home_dir.join(&mixed_cache);
+        fs::create_dir_all(mixed_cache_full.parent().unwrap()).unwrap();
+        fs::write(
+            &mixed_cache_full,
+            "proxies:\n  - { name: M1, type: ss, server: 198.51.100.9, port: 8388, cipher: aes-128-gcm, password: secret, dialer-proxy: NodeRelay }\n",
+        )
+        .unwrap();
+        mgr.mark_current_profile_applied_for_test();
+        mgr.set_initial_system_updater(
+            SystemUpdaterProxyConfig {
+                enabled: true,
+                target_override: Some("CaseHttpUpdater".into()),
+                fallback_proxy_id: None,
+                bypass_microsoft_update: true,
+            },
+            None,
+        );
+        assert!(mgr.check_select_proxy_allowed_for_caller("NodeRelay", false).is_err());
+        assert!(mgr.check_select_proxy_allowed_for_caller("DailyGroup", false).is_ok());
+
+        // 5. Live runtime /providers/proxies verification catches disk-vs-memory drift where
+        //    file/http on disk no longer mentions `DailyGroup`, but running Mihomo memory still dials via `DailyGroup`,
+        //    and fails closed when live /providers/proxies omits the provider or errors!
+        let mut live_drifted: HashMap<String, Vec<String>> = HashMap::new();
+        live_drifted.insert("mixedcasehttp".into(), vec!["DailyGroup".into()]);
+        assert!(
+            mgr.ensure_select_proxy_allowed_for_system_updater_with_live(
+                false,
+                "DailyGroup",
+                Some(&live_drifted),
+            )
+            .is_err(),
+            "live Mihomo provider dialer-proxy must protect DailyGroup even if disk cache no longer lists it"
+        );
+        let empty_live: HashMap<String, Vec<String>> = HashMap::new();
+        assert!(
+            mgr.ensure_select_proxy_allowed_for_system_updater_with_live(
+                false,
+                "DailyGroup",
+                Some(&empty_live),
+            )
+            .is_err(),
+            "missing provider in live /providers/proxies must fail closed"
+        );
+        let mut live_clean: HashMap<String, Vec<String>> = HashMap::new();
+        live_clean.insert("mixedcasehttp".into(), vec!["NodeRelay".into()]);
+        assert!(
+            mgr.ensure_select_proxy_allowed_for_system_updater_with_live(
+                false,
+                "DailyGroup",
+                Some(&live_clean),
+            )
+            .is_ok(),
+            "verified clean live provider should keep unrelated DailyGroup selectable"
+        );
+
+        // Also test live HTTP controller `/providers/proxies` endpoint parser & fail-closed behavior
+        let parsed_live = parse_controller_providers_dialer_proxies(
+            200,
+            br#"{"providers":{"MixedCaseHttp":{"proxies":[{"name":"M1","dialer-proxy":"DailyGroup"},{"name":"M2","dialer-proxy":""}]}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            parsed_live.get("mixedcasehttp").map(Vec::as_slice),
+            Some(&["DailyGroup".to_string()][..])
+        );
+        assert!(parse_controller_providers_dialer_proxies(500, b"boom").is_err());
+
+        // Case-insensitive DIRECT shadowing check
+        assert!(MihomoManager::yaml_shadows_pinned_system_updater_target(
+            "proxies:\n  - { name: direct, type: ss, server: 1.2.3.4, port: 443 }\n",
+            "DIRECT"
+        ));
+
+        mgr.stop().await;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn select_proxy_for_caller_verifies_live_controller_provider_dialer_dependencies() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-mihomo-live-provider-guard-{}",
+            Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+        let home_dir = mgr.home_dir().to_path_buf();
+        fs::create_dir_all(home_dir.join("providers")).unwrap();
+
+        let rel_file = "./providers/live_nodes.yaml";
+        fs::write(
+            home_dir.join(rel_file),
+            "proxies:\n  - { name: F1, type: ss, server: 198.51.100.5, port: 8388, cipher: aes-128-gcm, password: secret, dialer-proxy: RelayA }\n",
+        )
+        .unwrap();
+        let sub_yaml = format!(
+            r#"
+proxies:
+  - name: "StaticBase"
+    type: ss
+    server: 198.51.100.1
+    port: 8388
+    cipher: aes-128-gcm
+    password: secret
+proxy-providers:
+  LiveFileProv:
+    type: file
+    path: "{rel_file}"
+proxy-groups:
+  - name: "UpdaterGroup"
+    type: select
+    use: ["LiveFileProv"]
+  - name: "RelayA"
+    type: select
+    proxies: ["StaticBase"]
+  - name: "DailyGroup"
+    type: select
+    proxies: ["StaticBase"]
+rules:
+  - MATCH,UpdaterGroup
+"#
+        );
+        let prof = mgr
+            .import_local_yaml_for_caller("live-prov".into(), sub_yaml, true, true)
+            .await
+            .unwrap();
+        mgr.activate_profile_for_caller(prof.id, true, true)
+            .await
+            .unwrap();
+        mgr.mark_current_profile_applied_for_test();
+        mgr.set_initial_system_updater(
+            SystemUpdaterProxyConfig {
+                enabled: true,
+                target_override: Some("UpdaterGroup".into()),
+                fallback_proxy_id: None,
+                bypass_microsoft_update: true,
+            },
+            None,
+        );
+
+        let mode = Arc::new(AtomicU32::new(0)); // 0=drifted DailyGroup, 1=500 error, 2=clean RelayA
+        let put_count = Arc::new(AtomicU32::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mode_srv = Arc::clone(&mode);
+        let put_srv = Arc::clone(&put_count);
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let m = Arc::clone(&mode_srv);
+                let p = Arc::clone(&put_srv);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let mut parts = first.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("");
+                    let resp = if method == "GET" && path == "/providers/proxies" {
+                        match m.load(Ordering::SeqCst) {
+                            0 => {
+                                let body = r#"{"providers":{"LiveFileProv":{"proxies":[{"name":"F1","dialer-proxy":"DailyGroup"}]}}}"#;
+                                format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body)
+                            }
+                            1 => "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfail".to_string(),
+                            _ => {
+                                let body = r#"{"providers":{"LiveFileProv":{"proxies":[{"name":"F1","dialer-proxy":"RelayA"}]}}}"#;
+                                format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body)
+                            }
+                        }
+                    } else if method == "PUT" && path == "/proxies/DailyGroup" {
+                        p.fetch_add(1, Ordering::SeqCst);
+                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                    } else {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        {
+            let mut cfg = mgr.config.write().unwrap();
+            cfg.enabled = true;
+            cfg.dns.scope = DnsProxyScope::Off;
+        }
+        *mgr.published_controller.write().unwrap() = Some((port, "secret".to_string()));
+
+        // Case 1: Disk file only lists RelayA, but live Mihomo still dials via DailyGroup -> REJECTED!
+        mode.store(0, Ordering::SeqCst);
+        let err1 = mgr
+            .select_proxy_for_caller("DailyGroup", "StaticBase", true, false)
+            .await
+            .expect_err("select_proxy_for_caller must block DailyGroup when live /providers/proxies depends on it")
+            .to_string();
+        assert!(err1.contains("DailyGroup"), "unexpected err1: {err1}");
+        assert_eq!(put_count.load(Ordering::SeqCst), 0);
+
+        // Case 2: Live /providers/proxies fails -> fail-closed REJECTED!
+        mode.store(1, Ordering::SeqCst);
+        let err2 = mgr
+            .select_proxy_for_caller("DailyGroup", "StaticBase", true, false)
+            .await
+            .expect_err("select_proxy_for_caller must fail closed when live /providers/proxies fails")
+            .to_string();
+        assert!(err2.contains("实时校验"), "unexpected err2: {err2}");
+        assert_eq!(put_count.load(Ordering::SeqCst), 0);
+
+        // Case 3: Live /providers/proxies confirms only RelayA -> DailyGroup ALLOWED!
+        mode.store(2, Ordering::SeqCst);
+        mgr.select_proxy_for_caller("DailyGroup", "StaticBase", true, false)
+            .await
+            .expect("unrelated DailyGroup must succeed once live /providers/proxies verifies clean");
+        assert_eq!(put_count.load(Ordering::SeqCst), 1);
+
+        srv.abort();
         mgr.stop().await;
         let _ = fs::remove_dir_all(&dir);
     }
