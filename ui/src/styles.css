@@ -1135,6 +1135,7 @@ textarea,
 }
 
 .badge.direct,
+.badge.direct_bypass,
 .badge.ok,
 .badge.accent {
   background: var(--accent-soft);
@@ -2201,6 +2202,10 @@ select option {
   color: var(--warn);
 }
 
+.conn-info-btn.has-accent {
+  color: var(--accent);
+}
+
 .conn-info-btn.has-note {
   color: var(--danger);
 }
@@ -2327,7 +2332,7 @@ tbody tr:hover td {
 
 .rules-table th.col-proxy,
 .rules-table td.col-proxy {
-  width: 140px;
+  width: 156px;
   text-align: center;
 }
 
@@ -2503,12 +2508,14 @@ tbody tr:hover td {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 4px;
+  flex-wrap: wrap;
+  gap: 3px 4px;
   max-width: 100%;
   min-width: 0;
 }
 
 .rule-proxy-sub {
+  max-width: 100%;
   min-width: 0;
   font-size: 10.5px;
   line-height: 1.3;
@@ -2516,6 +2523,15 @@ tbody tr:hover td {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.rule-feature-badge {
+  flex-shrink: 0;
+  padding: 0 5px;
+  border-radius: 4px;
+  font-size: 10px;
+  line-height: 16px;
+  font-weight: 600;
 }
 
 .rule-stale-badge {
@@ -5273,4 +5289,144 @@ tbody tr:hover td {
 .rules-summary-val.is-state {
   font-size: 13.5px;
   line-height: 22px;
+}
+
+/* Direct Bypass Policy & Rule Inline Hints */
+.direct-bypass-inline-hint {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--text);
+}
+
+.direct-bypass-anchor {
+  scroll-margin-top: 16px;
+}
+
+.direct-bypass-chevron {
+  transition: transform 0.16s ease;
+}
+
+.direct-bypass-chevron.is-open {
+  transform: rotate(180deg);
+}
+
+.direct-bypass-panel {
+  border-top: 1px solid var(--divider);
+  padding: 16px 18px;
+  background: var(--pane-bg);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.direct-bypass-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.direct-bypass-field-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.direct-bypass-field-label {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.direct-bypass-textarea {
+  min-height: 98px;
+  resize: vertical;
+  line-height: 1.5;
+  padding: 8px 10px;
+}
+
+.direct-bypass-field-hint {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+.direct-bypass-toggles {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  overflow: hidden;
+  background: var(--card-bg);
+}
+
+.direct-bypass-toggles .setting-row {
+  padding: 13px 15px;
+}
+
+.direct-bypass-gw-list {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.direct-bypass-gw-label {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.direct-bypass-note {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 8px 11px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--card-bg);
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+.direct-bypass-note svg {
+  flex-shrink: 0;
+  color: var(--info);
+}
+
+.direct-bypass-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.direct-bypass-status {
+  display: flex;
+  align-items: center;
+  min-height: 24px;
+  font-size: 12px;
+}
+
+.direct-bypass-saved {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--accent);
+  font-weight: 500;
+}
+
+.direct-bypass-unsaved {
+  color: var(--warn);
+  font-size: 11.5px;
+}
+
+.direct-bypass-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }

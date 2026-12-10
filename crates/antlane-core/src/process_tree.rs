@@ -1927,6 +1927,9 @@ mod tests {
                 proxy_id: Uuid::new_v4(),
             },
             mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
         };
 
         let tracker = ProcessTreeTracker::new();
@@ -1973,6 +1976,9 @@ mod tests {
                 proxy_id: fake_proxy,
             },
             mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
         };
         tracker.update_rules(&[rule]);
 
@@ -2044,6 +2050,9 @@ mod tests {
             kill_switch: false,
             action: RuleAction::Direct,
             mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
         };
         tracker.update_rules(std::slice::from_ref(&initial_rule));
 
@@ -2081,6 +2090,9 @@ mod tests {
             kill_switch: true,
             action: RuleAction::Block,
             mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
         };
         tracker.update_rules(&[initial_rule, curl_rule]);
 
@@ -2121,6 +2133,9 @@ mod tests {
             include_children: true,
             kill_switch: false,
             mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
             action: RuleAction::Proxy { proxy_id },
         };
 
@@ -2167,6 +2182,9 @@ mod tests {
                 proxy_id: Uuid::new_v4(),
             },
             mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
         };
         tracker.update_rules(&[rule]);
 
@@ -2284,6 +2302,9 @@ mod tests {
                 proxy_id: Uuid::new_v4(),
             },
             mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
         };
         tracker.update_rules(&[rule]);
 
@@ -2435,6 +2456,9 @@ mod tests {
                 proxy_id: Uuid::new_v4(),
             },
             mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
         };
 
         let tracker = ProcessTreeTracker::new();
@@ -2479,6 +2503,9 @@ mod tests {
                 proxy_id: Uuid::new_v4(),
             },
             mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
         };
 
         let mut tracker = ProcessTreeTracker::new();
@@ -2525,6 +2552,9 @@ mod tests {
             kill_switch: false,
             action: RuleAction::Direct,
             mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
         };
         tracker.update_rules(&[rule.clone(), unrelated_rule.clone()]);
         assert!(
@@ -2612,6 +2642,9 @@ mod tests {
                 proxy_id: Uuid::new_v4(),
             },
             mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
         };
 
         let reset_job_so_pid_is_unassigned = |tracker: &ProcessTreeTracker| {
@@ -2669,6 +2702,9 @@ mod tests {
                 proxy_id: Uuid::new_v4(),
             },
             mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
         };
 
         let mut tracker = ProcessTreeTracker::new();
@@ -2717,6 +2753,9 @@ mod tests {
                 proxy_id: Uuid::new_v4(),
             },
             mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
         };
         tracker.update_rules(std::slice::from_ref(&initial_rule));
         let gen1 = tracker.jobs.get(&rule_id).expect("initial job group").generation;
@@ -2764,6 +2803,9 @@ mod tests {
                 proxy_id: Uuid::new_v4(),
             },
             mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
         };
 
         let tracker = ProcessTreeTracker::new();
@@ -2815,6 +2857,9 @@ mod tests {
                 proxy_id: Uuid::new_v4(),
             },
             mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
         };
 
         let mut tracker = ProcessTreeTracker::new();
@@ -2857,6 +2902,9 @@ mod tests {
                 proxy_id: Uuid::new_v4(),
             },
             mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
         };
         tracker.update_rules(&[rule]);
         let current_epoch = tracker.rules.lock().unwrap().epoch;
@@ -2972,6 +3020,9 @@ mod tests {
                 proxy_id: Uuid::new_v4(),
             },
             mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
         };
 
         let tracker = ProcessTreeTracker::new();
@@ -3053,6 +3104,9 @@ mod tests {
                 proxy_id: Uuid::new_v4(),
             },
             mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
         };
 
         let tracker = ProcessTreeTracker::new();
@@ -3141,6 +3195,9 @@ mod tests {
             include_children: true,
             kill_switch: false,
             mihomo_target: Some("TargetA".into()),
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
             action: RuleAction::Proxy {
                 proxy_id: Uuid::new_v4(),
             },
@@ -3154,6 +3211,9 @@ mod tests {
             include_children: true,
             kill_switch: false,
             mihomo_target: Some("TargetB".into()),
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
             action: RuleAction::Proxy {
                 proxy_id: Uuid::new_v4(),
             },
@@ -3205,6 +3265,9 @@ mod tests {
             include_children: false,
             kill_switch: false,
             mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
             action: RuleAction::Block,
         };
         let direct_dir_rule = AppRule {
@@ -3216,6 +3279,9 @@ mod tests {
             include_children: true,
             kill_switch: false,
             mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
             action: RuleAction::Direct,
         };
 
@@ -3250,6 +3316,9 @@ mod tests {
             include_children: true,
             kill_switch: true,
             mihomo_target: Some("StrictTarget".into()),
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
             action: RuleAction::Proxy {
                 proxy_id: Uuid::new_v4(),
             },
@@ -3263,6 +3332,9 @@ mod tests {
             include_children: true,
             kill_switch: false,
             mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
             action: RuleAction::Direct,
         };
 
@@ -3293,6 +3365,9 @@ mod tests {
             include_children: true,
             kill_switch: true,
             mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
             action: RuleAction::Proxy {
                 proxy_id: Uuid::new_v4(),
             },
@@ -3306,6 +3381,9 @@ mod tests {
             include_children: false,
             kill_switch: false,
             mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
             action: RuleAction::Direct,
         };
 

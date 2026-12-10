@@ -1637,6 +1637,9 @@ mod tests {
                     proxy_id: BUILTIN_MIHOMO_PROXY_ID,
                 },
                 mihomo_target: Some("Proxy".to_string()),
+                allow_quic: false,
+                bypass_tailscale: false,
+                bypass_lan_direct: false,
             }],
             ..Default::default()
         };
@@ -2358,6 +2361,9 @@ mod tests {
                 proxy_id: Uuid::new_v4(),
             },
             mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
         });
 
         {

@@ -7,7 +7,9 @@ use crate::mihomo_profiles::redact_url_for_display;
 use antlane_common::{
     RoutingTemplate, RoutingTemplateKind, BUILTIN_TEMPLATE_CLASH_FILTER_ID,
     BUILTIN_TEMPLATE_CLASH_MINIMAL_ID, CUSTOM_PROXY_MIHOMO_PREFIX, KS_AUTO_GROUP_PREFIX,
-    KS_SUBRULE_NAME, KS_SUBRULE_PREFIX, MIXED_PORT_LISTENER_NAME, PASSWORD_MASK,
+    KS_QUIC_RULES_LISTENER_NAME, KS_QUIC_SUBRULE_NAME, KS_QUIC_SUBRULE_PREFIX,
+    KS_RULES_LISTENER_NAME, KS_SUBRULE_NAME, KS_SUBRULE_PREFIX, MIXED_PORT_LISTENER_NAME,
+    PASSWORD_MASK, QUIC_RULES_LISTENER_NAME, QUIC_SUBRULE_NAME, QUIC_SUBRULE_PREFIX,
     SYSTEM_UPDATER_LISTENER_NAME,
 };
 use anyhow::{anyhow, bail, Context, Result};
@@ -296,6 +298,7 @@ fn validate_template_rule_line(raw_line: &str) -> Result<()> {
         .to_ascii_lowercase();
     if compact_lower.contains("in-name,antlane-")
         || compact_lower.contains(",antlane-ks-")
+        || compact_lower.contains(",antlane-quic-")
         || compact_lower.contains(",antlane-custom-")
     {
         bail!("规则条目不允许引用 Antlane 保留前缀 ({trimmed})");
@@ -310,7 +313,16 @@ fn is_reserved_builtin_proxy_group_name(name: &str) -> bool {
         "direct" | "reject" | "reject-drop" | "global" | "pass" | "compatible" | "antlane-internal-socks"
     ) || lower == SYSTEM_UPDATER_LISTENER_NAME
         || lower == MIXED_PORT_LISTENER_NAME
+        || lower == KS_RULES_LISTENER_NAME
+        || lower == KS_SUBRULE_NAME
+        || lower == QUIC_RULES_LISTENER_NAME
+        || lower == QUIC_SUBRULE_NAME
+        || lower == KS_QUIC_RULES_LISTENER_NAME
+        || lower == KS_QUIC_SUBRULE_NAME
         || lower.starts_with(KS_AUTO_GROUP_PREFIX)
+        || lower.starts_with(KS_SUBRULE_PREFIX)
+        || lower.starts_with(QUIC_SUBRULE_PREFIX)
+        || lower.starts_with(KS_QUIC_SUBRULE_PREFIX)
         || lower.starts_with(CUSTOM_PROXY_MIHOMO_PREFIX)
         || lower.starts_with("antlane-r-")
 }
@@ -867,7 +879,16 @@ fn validate_template_sub_rules(val: &Value) -> Result<Value> {
             .filter(|s| !s.is_empty() && !s.chars().any(|c| c.is_control()))
             .ok_or_else(|| anyhow!("sub-rules 存在无效子规则名称"))?;
         let lower = name.to_ascii_lowercase();
-        if lower == KS_SUBRULE_NAME || lower.starts_with(KS_SUBRULE_PREFIX) {
+        if lower == KS_SUBRULE_NAME
+            || lower.starts_with(KS_SUBRULE_PREFIX)
+            || lower == QUIC_SUBRULE_NAME
+            || lower.starts_with(QUIC_SUBRULE_PREFIX)
+            || lower == KS_QUIC_SUBRULE_NAME
+            || lower.starts_with(KS_QUIC_SUBRULE_PREFIX)
+            || lower == KS_RULES_LISTENER_NAME
+            || lower == QUIC_RULES_LISTENER_NAME
+            || lower == KS_QUIC_RULES_LISTENER_NAME
+        {
             bail!("sub-rules 名称 \"{name}\" 使用了 Antlane 系统保留前缀");
         }
         let seq = v
@@ -1672,5 +1693,68 @@ rules:
 "#;
         assert!(yaml_defines_proxy_group_ci(dup_group, "antlane-sys-updater"));
         assert!(yaml_defines_proxy_group_ci(dup_group, "safegroup"));
+    }
+
+    #[test]
+    fn validation_rejects_reserved_quic_and_ks_quic_names() {
+        for reserved_group in [
+            QUIC_RULES_LISTENER_NAME,
+            QUIC_SUBRULE_NAME,
+            "antlane-quic-sub-deadbeef",
+            KS_QUIC_RULES_LISTENER_NAME,
+            KS_QUIC_SUBRULE_NAME,
+            "antlane-ks-quic-sub-deadbeef",
+            KS_RULES_LISTENER_NAME,
+            KS_SUBRULE_NAME,
+            "antlane-ks-sub-deadbeef",
+            "ANTLANE-QUIC-RULES",
+            "ANTLANE-KS-QUIC-SUBRULES",
+        ] {
+            let yaml = format!(
+                "proxy-groups:\n  - name: \"{reserved_group}\"\n    type: select\n    proxies: [DIRECT]\nrules:\n  - MATCH,DIRECT\n"
+            );
+            assert!(
+                extract_and_validate_routing_template_yaml(&yaml).is_err(),
+                "expected reserved proxy-group name '{reserved_group}' to be rejected"
+            );
+        }
+
+        for reserved_subrule in [
+            QUIC_SUBRULE_NAME,
+            "antlane-quic-sub-12345678",
+            KS_QUIC_SUBRULE_NAME,
+            "antlane-ks-quic-sub-12345678",
+            QUIC_RULES_LISTENER_NAME,
+            KS_QUIC_RULES_LISTENER_NAME,
+            KS_SUBRULE_NAME,
+            "antlane-ks-sub-12345678",
+            "ANTLANE-QUIC-SUB-ABCDEF01",
+            "ANTLANE-KS-QUIC-SUBRULES",
+        ] {
+            let yaml = format!(
+                "proxy-groups:\n  - name: \"Default\"\n    type: select\n    proxies: [DIRECT]\nsub-rules:\n  \"{reserved_subrule}\":\n    - MATCH,DIRECT\nrules:\n  - MATCH,Default\n"
+            );
+            assert!(
+                extract_and_validate_routing_template_yaml(&yaml).is_err(),
+                "expected reserved sub-rules name '{reserved_subrule}' to be rejected"
+            );
+        }
+
+        for reserved_rule in [
+            "SUB-RULE,(DOMAIN-SUFFIX,example.com),antlane-quic-subrules",
+            "SUB-RULE,(DOMAIN-SUFFIX,example.com),antlane-quic-sub-1234",
+            "SUB-RULE,(DOMAIN-SUFFIX,example.com),antlane-ks-quic-subrules",
+            "SUB-RULE,(DOMAIN-SUFFIX,example.com),antlane-ks-quic-sub-1234",
+            "IN-NAME,antlane-quic-rules,DIRECT",
+            "IN-NAME,antlane-ks-quic-rules,DIRECT",
+        ] {
+            let yaml = format!(
+                "proxy-groups:\n  - name: \"Default\"\n    type: select\n    proxies: [DIRECT]\nrules:\n  - {reserved_rule}\n  - MATCH,Default\n"
+            );
+            assert!(
+                extract_and_validate_routing_template_yaml(&yaml).is_err(),
+                "expected reserved rule '{reserved_rule}' to be rejected"
+            );
+        }
     }
 }

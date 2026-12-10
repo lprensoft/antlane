@@ -16,12 +16,12 @@ use crate::mihomo_templates::{
     MAX_ROUTING_TEMPLATES,
 };
 use antlane_common::{
-    custom_proxy_mihomo_name, parse_custom_proxy_mihomo_name, AppConfig, AppRule,
-    BackupEnvelopeInfo, BackupPreview, BackupUiPrefs, BackupWarning, DnsEnhancedMode,
-    DnsProxyScope, MihomoConfig, MihomoLogLevel, MihomoMode, MihomoProfile, MixedDefaultPolicy,
-    ProfileSourceType, ProxyServerConfig, RoutingTemplate, RoutingTemplateKind, RuleAction,
-    SystemUpdaterProxyConfig, BUILTIN_MIHOMO_PROXY_ID, CUSTOM_PROXY_MIHOMO_PREFIX,
-    SYSTEM_UPDATER_LISTENER_NAME,
+    custom_proxy_mihomo_name, normalize_and_validate_direct_bypass_config,
+    parse_custom_proxy_mihomo_name, AppConfig, AppRule, BackupEnvelopeInfo, BackupPreview,
+    BackupUiPrefs, BackupWarning, DirectBypassConfig, DnsEnhancedMode, DnsProxyScope, MihomoConfig,
+    MihomoLogLevel, MihomoMode, MihomoProfile, MixedDefaultPolicy, ProfileSourceType,
+    ProxyServerConfig, RoutingTemplate, RoutingTemplateKind, RuleAction, SystemUpdaterProxyConfig,
+    BUILTIN_MIHOMO_PROXY_ID, CUSTOM_PROXY_MIHOMO_PREFIX, SYSTEM_UPDATER_LISTENER_NAME,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
@@ -819,6 +819,7 @@ fn scan_unknown_fields(payload: &Value) -> Vec<String> {
                 "block_ipv6_on_proxy",
                 "scan_app_dir_for_kill_switch",
                 "system_updater",
+                "direct_bypass",
             ],
             &mut out,
         );
@@ -834,6 +835,20 @@ fn scan_unknown_fields(payload: &Value) -> Vec<String> {
                 ],
                 &mut out,
             );
+        }
+        if let Some(direct_bypass) = app_cfg.get("direct_bypass") {
+            if !direct_bypass.is_null() {
+                collect_unknown_object_keys(
+                    direct_bypass,
+                    "app_config.direct_bypass",
+                    &[
+                        "lan_targets",
+                        "exclude_default_gateway",
+                        "allow_during_kill_switch",
+                    ],
+                    &mut out,
+                );
+            }
         }
         if let Some(proxies) = app_cfg.get("proxies").and_then(Value::as_array) {
             for (idx, item) in proxies.iter().enumerate() {
@@ -872,6 +887,9 @@ fn scan_unknown_fields(payload: &Value) -> Vec<String> {
                         "kill_switch",
                         "action",
                         "mihomo_target",
+                        "allow_quic",
+                        "bypass_tailscale",
+                        "bypass_lan_direct",
                     ],
                     &mut out,
                 );
@@ -1023,6 +1041,8 @@ struct TolerantAppConfigShell {
     scan_app_dir_for_kill_switch: bool,
     #[serde(default)]
     system_updater: Option<Value>,
+    #[serde(default)]
+    direct_bypass: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1112,6 +1132,12 @@ fn parse_tolerant_app_config(
         },
     };
 
+    let direct_bypass = match shell.direct_bypass {
+        None | Some(Value::Null) => DirectBypassConfig::default(),
+        Some(val) => serde_json::from_value::<DirectBypassConfig>(val)
+            .context("解析 app_config.direct_bypass 配置失败")?,
+    };
+
     Ok((
         AppConfig {
             engine_enabled: shell.engine_enabled,
@@ -1121,6 +1147,7 @@ fn parse_tolerant_app_config(
             block_ipv6_on_proxy: shell.block_ipv6_on_proxy,
             scan_app_dir_for_kill_switch: shell.scan_app_dir_for_kill_switch,
             system_updater,
+            direct_bypass,
         },
         skipped_proxy_ids,
     ))
@@ -1549,6 +1576,9 @@ pub fn prepare_backup_import(
             }
             RuleAction::Direct | RuleAction::Block => {
                 rule.mihomo_target = None;
+                rule.allow_quic = false;
+                rule.bypass_tailscale = false;
+                rule.bypass_lan_direct = false;
             }
         }
 
@@ -1563,6 +1593,11 @@ pub fn prepare_backup_import(
         validated_rules.push(rule);
     }
     app_config.rules = validated_rules;
+
+    let (normalized_direct_bypass, _) =
+        normalize_and_validate_direct_bypass_config(&app_config.direct_bypass)
+            .map_err(|e| anyhow!("备份中的直连旁路策略无效：{e}"))?;
+    app_config.direct_bypass = normalized_direct_bypass;
 
     app_config.system_updater.target_override = app_config
         .system_updater
@@ -1961,10 +1996,14 @@ mod tests {
                     proxy_id: BUILTIN_MIHOMO_PROXY_ID,
                 },
                 mihomo_target: Some(custom_proxy_mihomo_name(proxy_id)),
+                allow_quic: false,
+                bypass_tailscale: false,
+                bypass_lan_direct: false,
             }],
             block_ipv6_on_proxy: true,
             scan_app_dir_for_kill_switch: true,
             system_updater: SystemUpdaterProxyConfig::default(),
+            direct_bypass: DirectBypassConfig::default(),
         };
 
         let mut mihomo = MihomoConfig::default();
@@ -2703,6 +2742,9 @@ mod tests {
                 proxy_id: BUILTIN_MIHOMO_PROXY_ID,
             },
             mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
         });
 
         let exported =
@@ -2758,6 +2800,9 @@ mod tests {
             kill_switch: false,
             action: RuleAction::Direct,
             mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
         });
         let exported = build_backup_json(
             &app,
@@ -3030,5 +3075,60 @@ mod tests {
             .warnings
             .iter()
             .any(|w| w.code == "bundled_binary_name_ignored"));
+    }
+
+    #[test]
+    fn backup_validates_direct_bypass_and_normalizes_direct_block_rule_flags() {
+        let (mut app, mihomo, snap, prefs) = sample_configs();
+        app.direct_bypass = DirectBypassConfig {
+            lan_targets: vec![
+                "192.168.8.100/32".to_string(),
+                "192.168.8.100".to_string(),
+                "192.168.8.0/24:445".to_string(),
+            ],
+            exclude_default_gateway: true,
+            allow_during_kill_switch: true,
+        };
+        app.rules[0].allow_quic = true;
+        app.rules[0].bypass_tailscale = true;
+        app.rules[0].bypass_lan_direct = true;
+        app.rules.push(AppRule {
+            id: Uuid::new_v4(),
+            name: "direct-app".to_string(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "notepad.exe".to_string(),
+            include_children: false,
+            kill_switch: false,
+            action: RuleAction::Direct,
+            mihomo_target: None,
+            allow_quic: true,
+            bypass_tailscale: true,
+            bypass_lan_direct: true,
+        });
+
+        let exported =
+            build_backup_json(&app, &mihomo, Some(snap), None, Some(prefs), false, None).unwrap();
+        let prepared = prepare_backup_import(&exported, None, 19081, &[], None).unwrap();
+        assert!(prepared.preview.unknown_fields.is_empty());
+        assert_eq!(
+            prepared.app_config.direct_bypass.lan_targets,
+            vec!["192.168.8.100", "192.168.8.0/24:445"]
+        );
+        assert!(prepared.app_config.direct_bypass.exclude_default_gateway);
+        assert!(prepared.app_config.direct_bypass.allow_during_kill_switch);
+        assert!(prepared.app_config.rules[0].allow_quic);
+        assert!(prepared.app_config.rules[0].bypass_tailscale);
+        assert!(prepared.app_config.rules[0].bypass_lan_direct);
+        assert!(!prepared.app_config.rules[1].allow_quic);
+        assert!(!prepared.app_config.rules[1].bypass_tailscale);
+        assert!(!prepared.app_config.rules[1].bypass_lan_direct);
+
+        // Tampered backup injecting a public IP/CIDR into direct_bypass must be rejected
+        let mut tampered: serde_json::Value = serde_json::from_str(&exported).unwrap();
+        tampered["payload"]["app_config"]["direct_bypass"]["lan_targets"] =
+            serde_json::json!(["0.0.0.0/0"]);
+        let tampered_json = serde_json::to_string(&tampered).unwrap();
+        assert!(prepare_backup_import(&tampered_json, None, 19081, &[], None).is_err());
     }
 }

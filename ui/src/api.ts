@@ -6,6 +6,7 @@ import type {
   BackupPreview,
   BackupUiPrefs,
   ConnectionEvent,
+  DirectBypassConfig,
   EngineStatus,
   ExitIpInfo,
   ExtractedRoutingTemplateResult,
@@ -58,6 +59,8 @@ export const api = {
     invoke<void>("set_block_ipv6_on_proxy", { enabled }),
   saveSystemUpdaterConfig: (config: SystemUpdaterProxyConfig) =>
     invoke<void>("save_system_updater_config", { config }),
+  saveDirectBypassConfig: (config: DirectBypassConfig) =>
+    invoke<void>("save_direct_bypass_config", { config }),
   saveProxy: (proxy: ProxyServerConfig) => invoke<void>("save_proxy", { proxy }),
   deleteProxy: (proxyId: string) => invoke<void>("delete_proxy", { proxyId }),
   testProxy: (proxy: ProxyServerConfig) =>

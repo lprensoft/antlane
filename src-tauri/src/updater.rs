@@ -1985,6 +1985,7 @@ mod tests {
             total_blocked: None,
             privileged_proxy_ids: vec![],
             user_scoped: false,
+            detected_default_gateways: vec![],
             config: antlane_common::AppConfig {
                 proxies: vec![custom.clone()],
                 ..Default::default()

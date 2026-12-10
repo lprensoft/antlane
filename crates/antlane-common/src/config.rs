@@ -18,6 +18,14 @@ pub const KS_SUBRULE_NAME: &str = "antlane-ks-subrules";
 pub const KS_AUTO_GROUP_PREFIX: &str = "antlane-ks-g-";
 pub const KS_SUBRULE_PREFIX: &str = "antlane-ks-sub-";
 
+pub const QUIC_RULES_LISTENER_NAME: &str = "antlane-quic-rules";
+pub const QUIC_SUBRULE_NAME: &str = "antlane-quic-subrules";
+pub const QUIC_SUBRULE_PREFIX: &str = "antlane-quic-sub-";
+pub const KS_QUIC_RULES_LISTENER_NAME: &str = "antlane-ks-quic-rules";
+pub const KS_QUIC_SUBRULE_NAME: &str = "antlane-ks-quic-subrules";
+pub const KS_QUIC_SUBRULE_PREFIX: &str = "antlane-ks-quic-sub-";
+pub const MAX_LAN_DIRECT_TARGETS: usize = 32;
+
 pub const CUSTOM_PROXY_MIHOMO_PREFIX: &str = "antlane-custom-";
 pub const PASSWORD_MASK: &str = "********";
 
@@ -403,6 +411,26 @@ pub enum RuleAction {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectBypassConfig {
+    #[serde(default)]
+    pub lan_targets: Vec<String>,
+    #[serde(default = "default_true")]
+    pub exclude_default_gateway: bool,
+    #[serde(default)]
+    pub allow_during_kill_switch: bool,
+}
+
+impl Default for DirectBypassConfig {
+    fn default() -> Self {
+        Self {
+            lan_targets: Vec::new(),
+            exclude_default_gateway: true,
+            allow_during_kill_switch: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppRule {
     pub id: Uuid,
     pub name: String,
@@ -417,6 +445,12 @@ pub struct AppRule {
     pub action: RuleAction,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mihomo_target: Option<String>,
+    #[serde(default)]
+    pub allow_quic: bool,
+    #[serde(default)]
+    pub bypass_tailscale: bool,
+    #[serde(default)]
+    pub bypass_lan_direct: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -435,6 +469,8 @@ pub struct AppConfig {
     pub scan_app_dir_for_kill_switch: bool,
     #[serde(default)]
     pub system_updater: SystemUpdaterProxyConfig,
+    #[serde(default)]
+    pub direct_bypass: DirectBypassConfig,
 }
 
 impl Default for AppConfig {
@@ -447,6 +483,7 @@ impl Default for AppConfig {
             block_ipv6_on_proxy: true,
             scan_app_dir_for_kill_switch: true,
             system_updater: SystemUpdaterProxyConfig::default(),
+            direct_bypass: DirectBypassConfig::default(),
         }
     }
 }
@@ -697,5 +734,50 @@ mod tests {
         let encoded = serde_json::to_string(&tls_proxy).unwrap();
         let roundtrip: ProxyServerConfig = serde_json::from_str(&encoded).unwrap();
         assert_eq!(roundtrip, tls_proxy);
+    }
+
+    #[test]
+    fn legacy_app_rule_and_app_config_default_direct_bypass_and_quic_fields() {
+        let rule_id = Uuid::new_v4();
+        let legacy_rule_json = format!(
+            r#"{{
+                "id": "{rule_id}",
+                "name": "chrome.exe",
+                "match_mode": "process_name",
+                "pattern": "chrome.exe",
+                "action": {{ "type": "proxy", "proxy_id": "{BUILTIN_MIHOMO_PROXY_ID}" }}
+            }}"#
+        );
+        let parsed_rule: AppRule = serde_json::from_str(&legacy_rule_json).unwrap();
+        assert!(!parsed_rule.allow_quic);
+        assert!(!parsed_rule.bypass_tailscale);
+        assert!(!parsed_rule.bypass_lan_direct);
+
+        let mut updated_rule = parsed_rule;
+        updated_rule.allow_quic = true;
+        updated_rule.bypass_tailscale = true;
+        updated_rule.bypass_lan_direct = true;
+        let encoded_rule = serde_json::to_string(&updated_rule).unwrap();
+        let roundtrip_rule: AppRule = serde_json::from_str(&encoded_rule).unwrap();
+        assert_eq!(roundtrip_rule, updated_rule);
+
+        let legacy_cfg: AppConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy_cfg.direct_bypass, DirectBypassConfig::default());
+        assert!(legacy_cfg.direct_bypass.lan_targets.is_empty());
+        assert!(legacy_cfg.direct_bypass.exclude_default_gateway);
+        assert!(!legacy_cfg.direct_bypass.allow_during_kill_switch);
+
+        let legacy_db: DirectBypassConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy_db, DirectBypassConfig::default());
+
+        let mut custom_cfg = AppConfig::default();
+        custom_cfg.direct_bypass = DirectBypassConfig {
+            lan_targets: vec!["192.168.8.100:445".to_string(), "10.0.0.0/24".to_string()],
+            exclude_default_gateway: false,
+            allow_during_kill_switch: true,
+        };
+        let encoded_cfg = serde_json::to_string(&custom_cfg).unwrap();
+        let roundtrip_cfg: AppConfig = serde_json::from_str(&encoded_cfg).unwrap();
+        assert_eq!(roundtrip_cfg, custom_cfg);
     }
 }

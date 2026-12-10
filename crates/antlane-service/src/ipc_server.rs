@@ -303,6 +303,24 @@ impl RequestHandler for AntlaneEngine {
                         },
                     }
                 }
+                IpcRequest::SaveDirectBypassConfig { config } => {
+                    if !client_elevated {
+                        warn!(
+                            "Blocked non-elevated SaveDirectBypassConfig IPC request from PID {}",
+                            client_pid
+                        );
+                        return IpcResponse::Error {
+                            message: "拒绝访问：修改局域网直连白名单及 Kill Switch 直连策略需要管理员权限，请以管理员身份重启 Antlane"
+                                .into(),
+                        };
+                    }
+                    match self.save_direct_bypass_config(config).await {
+                        Ok(()) => IpcResponse::Ok,
+                        Err(e) => IpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
                 IpcRequest::EmergencyUnlock => match self.emergency_unlock().await {
                     Ok(()) => IpcResponse::Ok,
                     Err(e) => IpcResponse::Error {
@@ -1605,6 +1623,9 @@ mod tests {
             IpcRequest::DeleteRule {
                 rule_id: uuid::Uuid::new_v4(),
             },
+            IpcRequest::SaveDirectBypassConfig {
+                config: antlane_common::DirectBypassConfig::default(),
+            },
         ] {
             let resp = send_single_ipc_request(&pipe, &req).await.unwrap();
             match resp {
@@ -2032,10 +2053,16 @@ mod tests {
                     kill_switch: true,
                     action: antlane_common::RuleAction::Block,
                     mihomo_target: None,
+                    allow_quic: false,
+                    bypass_tailscale: false,
+                    bypass_lan_direct: false,
                 },
             },
             IpcRequest::DeleteRule {
                 rule_id: uuid::Uuid::new_v4(),
+            },
+            IpcRequest::SaveDirectBypassConfig {
+                config: antlane_common::DirectBypassConfig::default(),
             },
             IpcRequest::SetEngineEnabled { enabled: false },
             IpcRequest::Shutdown,
@@ -2286,6 +2313,91 @@ rules:
             }
             other => panic!("expected custom_rules error, got {other:?}"),
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn save_direct_bypass_config_ipc_enforces_admin_only_on_user_and_engine_handlers() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-ipc-direct-bypass-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let engine = AntlaneEngine::new_offline_for_test(cfg_path.clone());
+
+        let (shutdown_tx, _) = tokio::sync::watch::channel(false);
+        let user_handler = ServiceUserIpcHandler {
+            engine: Arc::clone(&engine),
+        };
+        let admin_handler = ServiceIpcHandler {
+            engine: Arc::clone(&engine),
+            shutdown_tx,
+            require_elevation: true,
+        };
+        let pid = std::process::id();
+        let cfg = antlane_common::DirectBypassConfig {
+            lan_targets: vec!["192.168.10.20:5000".into()],
+            exclude_default_gateway: true,
+            allow_during_kill_switch: true,
+        };
+
+        // 1. Standard-user pipe rejects SaveDirectBypassConfig even if claimed elevated.
+        match user_handler
+            .handle(
+                IpcRequest::SaveDirectBypassConfig {
+                    config: cfg.clone(),
+                },
+                pid,
+                true,
+            )
+            .await
+        {
+            IpcResponse::Error { message } => {
+                assert!(message.contains("管理员权限"), "got: {message}");
+            }
+            other => panic!("expected admin rejection on user handler, got {other:?}"),
+        }
+
+        // 2. Direct AntlaneEngine::handle also enforces client_elevated == true.
+        match engine
+            .handle(
+                IpcRequest::SaveDirectBypassConfig {
+                    config: cfg.clone(),
+                },
+                pid,
+                false,
+            )
+            .await
+        {
+            IpcResponse::Error { message } => {
+                assert!(message.contains("管理员权限"), "got: {message}");
+            }
+            other => panic!("expected admin rejection on engine handler, got {other:?}"),
+        }
+
+        // 3. Elevated admin handler accepts valid config (tolerating un-elevated test WFP error).
+        match admin_handler
+            .handle(
+                IpcRequest::SaveDirectBypassConfig { config: cfg },
+                pid,
+                true,
+            )
+            .await
+        {
+            IpcResponse::Ok => {}
+            IpcResponse::Error { message } => {
+                assert!(message.contains("WFP"), "unexpected error: {message}");
+            }
+            other => panic!("unexpected response from admin handler: {other:?}"),
+        }
+        let status = engine.get_status().await;
+        assert_eq!(
+            status.config.direct_bypass.lan_targets,
+            vec!["192.168.10.20:5000"]
+        );
+        assert!(status.config.direct_bypass.allow_during_kill_switch);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

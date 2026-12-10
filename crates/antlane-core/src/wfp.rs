@@ -1,8 +1,12 @@
-use antlane_common::{AppConfig, AppRule, MatchMode, ProxyHealthStatus, RuleAction, WfpFilterRecord};
+use antlane_common::{
+    compile_valid_lan_targets, AppConfig, AppRule, LanPortSpec, MatchMode, ProxyHealthStatus,
+    RuleAction, WfpFilterRecord,
+};
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::{debug, info, warn};
@@ -15,15 +19,17 @@ use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::{
     FwpmGetAppIdFromFileName0, FwpmProviderAdd0, FwpmProviderDeleteByKey0, FwpmProviderGetByKey0,
     FwpmSubLayerAdd0, FwpmSubLayerDeleteByKey0, FwpmSubLayerGetByKey0, FwpmTransactionAbort0,
     FwpmTransactionBegin0, FwpmTransactionCommit0, FWPM_CONDITION_ALE_APP_ID,
-    FWPM_CONDITION_FLAGS, FWPM_CONDITION_IP_LOCAL_PORT, FWPM_DISPLAY_DATA0, FWPM_FILTER0,
-    FWPM_FILTER_CONDITION0, FWPM_FILTER_ENUM_TEMPLATE0, FWPM_FILTER_FLAG_BOOTTIME,
-    FWPM_FILTER_FLAG_PERSISTENT, FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+    FWPM_CONDITION_FLAGS, FWPM_CONDITION_IP_LOCAL_PORT, FWPM_CONDITION_IP_REMOTE_ADDRESS,
+    FWPM_CONDITION_IP_REMOTE_PORT, FWPM_DISPLAY_DATA0, FWPM_FILTER0, FWPM_FILTER_CONDITION0,
+    FWPM_FILTER_ENUM_TEMPLATE0, FWPM_FILTER_FLAG_BOOTTIME, FWPM_FILTER_FLAG_PERSISTENT,
+    FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6,
     FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, FWPM_PROVIDER0, FWPM_PROVIDER_FLAG_PERSISTENT,
     FWPM_SESSION0, FWPM_SESSION_FLAG_DYNAMIC, FWPM_SUBLAYER0, FWPM_SUBLAYER_FLAG_PERSISTENT,
     FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_BYTE_BLOB, FWP_BYTE_BLOB_TYPE,
     FWP_CONDITION_FLAG_IS_LOOPBACK, FWP_FILTER_ENUM_FLAG_INCLUDE_BOOTTIME,
     FWP_FILTER_ENUM_FLAG_INCLUDE_DISABLED, FWP_FILTER_ENUM_OVERLAPPING, FWP_MATCH_EQUAL,
-    FWP_MATCH_FLAGS_NONE_SET, FWP_UINT16, FWP_UINT32, FWP_UINT8,
+    FWP_MATCH_FLAGS_NONE_SET, FWP_MATCH_RANGE, FWP_RANGE0, FWP_RANGE_TYPE, FWP_UINT16, FWP_UINT32,
+    FWP_UINT8, FWP_V4_ADDR_AND_MASK, FWP_V4_ADDR_MASK, FWP_V6_ADDR_AND_MASK, FWP_V6_ADDR_MASK,
 };
 use windows_sys::Win32::System::Rpc::RPC_C_AUTHN_WINNT;
 
@@ -35,8 +41,22 @@ const FWP_E_IN_USE: u32 = 0x8032000A;
 const FWP_E_WRONG_SESSION: u32 = 0x8032000C;
 
 const WEIGHT_PERSISTENT_KILL_SWITCH: u8 = 1;
+const WEIGHT_PERSISTENT_DIRECT_CIDR_PERMIT: u8 = 5;
+const WEIGHT_PERSISTENT_GATEWAY_GUARD_BLOCK: u8 = 6;
+const WEIGHT_PERSISTENT_DIRECT_HOST_PERMIT: u8 = 7;
+const WEIGHT_PERSISTENT_DNS_GUARD_BLOCK: u8 = 8;
 const WEIGHT_DYNAMIC_PROXY_PERMIT: u8 = 10;
 const WEIGHT_SELF_EXEMPTION: u8 = 15;
+
+// Tailscale CGNAT IPv4 (100.64.0.0/10, host byte order) and ULA IPv6 (fd7a:115c:a1e0::/48)
+const TAILSCALE_V4_ADDR: u32 = 0x6440_0000;
+const TAILSCALE_V4_MASK: u32 = 0xFFC0_0000;
+const TAILSCALE_V6_ADDR: [u8; 16] = [
+    0xFD, 0x7A, 0x11, 0x5C, 0xA1, 0xE0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+const TAILSCALE_V6_PREFIX_LEN: u8 = 48;
+const DNS_GUARD_PORT_STD: u16 = 53;
+const DNS_GUARD_PORT_DOT: u16 = 853;
 
 // Deterministic GUIDs for Antlane WFP provider & sublayer
 const ANTLANE_WFP_PROVIDER_GUID: GUID = GUID {
@@ -219,11 +239,15 @@ fn layer_name(layer: &GUID) -> String {
     }
 }
 
-/// Manages Windows Filtering Platform (WFP) Kill Switch rules:
-/// 1. Persistent `BLOCK` base rules (`Weight = 1`, `FWPM_FILTER_FLAG_PERSISTENT`) stored in BFE,
-///    surviving service exit, crash, `taskkill /F`, and system reboot.
-/// 2. Dynamic session (`FWPM_SESSION_FLAG_DYNAMIC`) `PERMIT` overrides (`Weight = 10`),
-///    automatically purged by the Windows kernel the instant our service process terminates.
+/// Manages Windows Filtering Platform (WFP) Kill Switch rules using a 6-level weight ladder
+/// inside `ANTLANE_WFP_SUBLAYER_GUID`:
+/// - `Weight = 1`  (persistent `BLOCK`): base Kill Switch / Block deny-all (non-loopback)
+/// - `Weight = 5`  (persistent `PERMIT`, Scheme A only): Tailscale & wide LAN CIDR direct bypass
+/// - `Weight = 6`  (persistent `BLOCK`, Scheme A only): IPv4 default gateway `/32` guard
+/// - `Weight = 7`  (persistent `PERMIT`, Scheme A only): explicit single-host `/32` or `/128` LAN target
+/// - `Weight = 8`  (persistent `BLOCK`, Scheme A only): DNS port `53` / `853` leak guard
+/// - `Weight = 10` (dynamic session `PERMIT`): runtime proxy permit purged instantly on service exit
+/// - `Weight = 15` (dynamic session `PERMIT`): Antlane service & Mihomo self-exemption
 pub struct WfpManager {
     persistent_engine: WfpEngineHandle,
     dynamic_engine: WfpEngineHandle,
@@ -282,6 +306,7 @@ impl WfpManager {
         windivert_active: bool,
         health: &HashMap<Uuid, ProxyHealthStatus>,
         direct_blocked_rule_ids: &HashSet<Uuid>,
+        default_gateways: &[Ipv4Addr],
     ) -> Result<WfpSyncReport> {
         let collection = collect_wfp_sync_targets_with_extra(
             config,
@@ -290,6 +315,7 @@ impl WfpManager {
             self.extra_exempt_exe.as_deref(),
             &mut read_dir_entries_std,
         );
+        let direct_plan = build_persistent_direct_plan(config, &collection, default_gateways);
         let inaccessible = collection.inaccessible_descriptions();
         run_wfp_sync_plan(
             self,
@@ -297,7 +323,10 @@ impl WfpManager {
             windivert_active,
             &inaccessible,
             |mgr| mgr.revoke_dynamic_permits(),
-            |mgr| mgr.sync_persistent_blocks(&collection.executables).map(|_| ()),
+            |mgr| {
+                mgr.sync_persistent_blocks(&collection.executables, &direct_plan)
+                    .map(|_| ())
+            },
             |mgr| {
                 mgr.sync_dynamic_permits_for_targets(
                     &collection.healthy_permit_executables,
@@ -440,8 +469,16 @@ impl WfpManager {
         }
     }
 
-    fn sync_persistent_blocks(&mut self, targets: &[PathBuf]) -> Result<usize> {
+    fn sync_persistent_blocks(
+        &mut self,
+        targets: &[PathBuf],
+        direct_plan: &WfpPersistentDirectPlan,
+    ) -> Result<usize> {
         let target_blobs = resolve_target_app_ids(targets, get_app_id_blob)?;
+        let blob_by_key: HashMap<String, *mut FWP_BYTE_BLOB> = target_blobs
+            .iter()
+            .map(|(path, blob)| (normalize_win_path(path), blob.0))
+            .collect();
         ensure_provider_and_sublayer(self.persistent_engine.0)?;
         let tx = unsafe { FwpmTransactionBegin0(self.persistent_engine.0, 0) };
         if tx != ERROR_SUCCESS {
@@ -501,6 +538,23 @@ impl WfpManager {
                 }
                 debug!("Added persistent WFP Kill Switch filters for {}", path.display());
             }
+
+            for spec in &direct_plan.filters {
+                let &app_blob = blob_by_key.get(&spec.exe_key).ok_or_else(|| {
+                    anyhow!(
+                        "Missing resolved WFP App ID for direct-bypass filter '{}' ({})",
+                        spec.name,
+                        spec.exe_path.display()
+                    )
+                })?;
+                add_persistent_direct_filter(self.persistent_engine.0, spec, app_blob)?;
+            }
+            if !direct_plan.filters.is_empty() {
+                debug!(
+                    "Added {} persistent Scheme A direct-bypass WFP filters",
+                    direct_plan.filters.len()
+                );
+            }
             Ok(())
         })();
 
@@ -522,7 +576,12 @@ impl WfpManager {
         let after = enumerate_managed_filters(self.persistent_engine.0, true)?;
         let count = after.iter().filter(|f| f.persistent || f.boottime).count();
         self.persistent_count = count;
-        info!("Synced {} persistent WFP Kill Switch filters", count);
+        info!(
+            "Synced {} persistent WFP filters ({} kill-switch targets, {} direct-bypass filters)",
+            count,
+            target_blobs.len(),
+            direct_plan.filters.len()
+        );
         Ok(count)
     }
 
@@ -988,6 +1047,143 @@ fn add_app_filter(
     Ok(filter_id)
 }
 
+fn add_persistent_direct_filter(
+    engine: *mut c_void,
+    spec: &WfpPersistentDirectFilterSpec,
+    app_blob: *mut FWP_BYTE_BLOB,
+) -> Result<u64> {
+    let mut name_w = wide_literal(&spec.name);
+    // Stack-allocated auxiliary condition payloads live in this outer frame so all raw
+    // pointers stored inside `conds` strictly outlive the `FwpmFilterAdd0` FFI call.
+    let mut v4_addr_mask: Option<FWP_V4_ADDR_AND_MASK> = None;
+    let mut v6_addr_mask: Option<FWP_V6_ADDR_AND_MASK> = None;
+    let mut port_range: Option<FWP_RANGE0> = None;
+
+    let extra_port_conds = match &spec.remote_port {
+        WfpRemotePortCondition::Any => 0,
+        WfpRemotePortCondition::Single(_) | WfpRemotePortCondition::Range { .. } => 1,
+        WfpRemotePortCondition::AnyOf(ports) => ports.len(),
+    };
+    let mut conds: Vec<FWPM_FILTER_CONDITION0> = Vec::with_capacity(3 + extra_port_conds);
+
+    // Condition 1: ALE_APP_ID == app_blob
+    let mut c_app: FWPM_FILTER_CONDITION0 = unsafe { std::mem::zeroed() };
+    c_app.fieldKey = FWPM_CONDITION_ALE_APP_ID;
+    c_app.matchType = FWP_MATCH_EQUAL;
+    c_app.conditionValue.r#type = FWP_BYTE_BLOB_TYPE;
+    c_app.conditionValue.Anonymous.byteBlob = app_blob;
+    conds.push(c_app);
+
+    // Condition 2: Exclude loopback consistently with Weight 1 Kill Switch and Weight 10 Dynamic Permit
+    let mut c_loop: FWPM_FILTER_CONDITION0 = unsafe { std::mem::zeroed() };
+    c_loop.fieldKey = FWPM_CONDITION_FLAGS;
+    c_loop.matchType = FWP_MATCH_FLAGS_NONE_SET;
+    c_loop.conditionValue.r#type = FWP_UINT32;
+    c_loop.conditionValue.Anonymous.uint32 = FWP_CONDITION_FLAG_IS_LOOPBACK;
+    conds.push(c_loop);
+
+    // Condition 3: Optional remote IPv4/IPv6 address & mask/prefix
+    match spec.remote_addr {
+        WfpRemoteAddrCondition::Any => {}
+        WfpRemoteAddrCondition::V4Mask { addr, mask } => {
+            let payload = v4_addr_mask.insert(FWP_V4_ADDR_AND_MASK { addr, mask });
+            let mut c_addr: FWPM_FILTER_CONDITION0 = unsafe { std::mem::zeroed() };
+            c_addr.fieldKey = FWPM_CONDITION_IP_REMOTE_ADDRESS;
+            c_addr.matchType = FWP_MATCH_EQUAL;
+            c_addr.conditionValue.r#type = FWP_V4_ADDR_MASK;
+            c_addr.conditionValue.Anonymous.v4AddrMask = payload as *mut FWP_V4_ADDR_AND_MASK;
+            conds.push(c_addr);
+        }
+        WfpRemoteAddrCondition::V6Prefix { addr, prefix_len } => {
+            let payload = v6_addr_mask.insert(FWP_V6_ADDR_AND_MASK {
+                addr,
+                prefixLength: prefix_len,
+            });
+            let mut c_addr: FWPM_FILTER_CONDITION0 = unsafe { std::mem::zeroed() };
+            c_addr.fieldKey = FWPM_CONDITION_IP_REMOTE_ADDRESS;
+            c_addr.matchType = FWP_MATCH_EQUAL;
+            c_addr.conditionValue.r#type = FWP_V6_ADDR_MASK;
+            c_addr.conditionValue.Anonymous.v6AddrMask = payload as *mut FWP_V6_ADDR_AND_MASK;
+            conds.push(c_addr);
+        }
+    }
+
+    // Condition 4: Optional remote port / range / multi-port OR
+    match &spec.remote_port {
+        WfpRemotePortCondition::Any => {}
+        WfpRemotePortCondition::Single(port) => {
+            let mut c_port: FWPM_FILTER_CONDITION0 = unsafe { std::mem::zeroed() };
+            c_port.fieldKey = FWPM_CONDITION_IP_REMOTE_PORT;
+            c_port.matchType = FWP_MATCH_EQUAL;
+            c_port.conditionValue.r#type = FWP_UINT16;
+            c_port.conditionValue.Anonymous.uint16 = *port;
+            conds.push(c_port);
+        }
+        WfpRemotePortCondition::Range { low, high } => {
+            let (lo, hi) = if low <= high {
+                (*low, *high)
+            } else {
+                (*high, *low)
+            };
+            let mut range: FWP_RANGE0 = unsafe { std::mem::zeroed() };
+            range.valueLow.r#type = FWP_UINT16;
+            range.valueLow.Anonymous.uint16 = lo;
+            range.valueHigh.r#type = FWP_UINT16;
+            range.valueHigh.Anonymous.uint16 = hi;
+            let payload = port_range.insert(range);
+            let mut c_port: FWPM_FILTER_CONDITION0 = unsafe { std::mem::zeroed() };
+            c_port.fieldKey = FWPM_CONDITION_IP_REMOTE_PORT;
+            c_port.matchType = FWP_MATCH_RANGE;
+            c_port.conditionValue.r#type = FWP_RANGE_TYPE;
+            c_port.conditionValue.Anonymous.rangeValue = payload as *mut FWP_RANGE0;
+            conds.push(c_port);
+        }
+        WfpRemotePortCondition::AnyOf(ports) => {
+            // Multiple WFP conditions with the same fieldKey are evaluated as logical OR.
+            for &port in ports {
+                let mut c_port: FWPM_FILTER_CONDITION0 = unsafe { std::mem::zeroed() };
+                c_port.fieldKey = FWPM_CONDITION_IP_REMOTE_PORT;
+                c_port.matchType = FWP_MATCH_EQUAL;
+                c_port.conditionValue.r#type = FWP_UINT16;
+                c_port.conditionValue.Anonymous.uint16 = port;
+                conds.push(c_port);
+            }
+        }
+    }
+
+    let layer_key = match spec.layer {
+        WfpFilterLayer::ConnectV4 => &FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+        WfpFilterLayer::ConnectV6 => &FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+    };
+    let action_type = match spec.action {
+        WfpFilterAction::Permit => FWP_ACTION_PERMIT,
+        WfpFilterAction::Block => FWP_ACTION_BLOCK,
+    };
+
+    let mut filter: FWPM_FILTER0 = unsafe { std::mem::zeroed() };
+    filter.displayData.name = name_w.as_mut_ptr();
+    filter.flags = FWPM_FILTER_FLAG_PERSISTENT;
+    filter.providerKey = &ANTLANE_WFP_PROVIDER_GUID as *const GUID as *mut GUID;
+    filter.layerKey = *layer_key;
+    filter.subLayerKey = ANTLANE_WFP_SUBLAYER_GUID;
+    filter.weight.r#type = FWP_UINT8;
+    filter.weight.Anonymous.uint8 = spec.weight;
+    filter.numFilterConditions = conds.len() as u32;
+    filter.filterCondition = conds.as_mut_ptr();
+    filter.action.r#type = action_type;
+
+    let mut filter_id: u64 = 0;
+    let status = unsafe { FwpmFilterAdd0(engine, &filter, std::ptr::null_mut(), &mut filter_id) };
+    if status != ERROR_SUCCESS {
+        return Err(anyhow!(
+            "FwpmFilterAdd0 ('{}') failed: 0x{:08x}",
+            spec.name,
+            status
+        ));
+    }
+    Ok(filter_id)
+}
+
 fn guid_eq(a: &GUID, b: &GUID) -> bool {
     a.data1 == b.data1 && a.data2 == b.data2 && a.data3 == b.data3 && a.data4 == b.data4
 }
@@ -1258,10 +1454,270 @@ where
     Ok(resolved)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WfpExeDirectBypass {
+    pub allow_tailscale: bool,
+    pub allow_lan: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WfpFilterLayer {
+    ConnectV4,
+    ConnectV6,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WfpFilterAction {
+    Permit,
+    Block,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WfpRemoteAddrCondition {
+    Any,
+    V4Mask { addr: u32, mask: u32 },
+    V6Prefix { addr: [u8; 16], prefix_len: u8 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WfpRemotePortCondition {
+    Any,
+    Single(u16),
+    Range { low: u16, high: u16 },
+    /// Multiple `FWP_MATCH_EQUAL` conditions on `FWPM_CONDITION_IP_REMOTE_PORT` (logical OR).
+    AnyOf(Vec<u16>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WfpPersistentDirectFilterSpec {
+    pub exe_path: PathBuf,
+    pub exe_key: String,
+    pub layer: WfpFilterLayer,
+    pub action: WfpFilterAction,
+    pub weight: u8,
+    pub name: String,
+    pub remote_addr: WfpRemoteAddrCondition,
+    pub remote_port: WfpRemotePortCondition,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct WfpPersistentDirectPlan {
+    pub filters: Vec<WfpPersistentDirectFilterSpec>,
+}
+
+impl WfpPersistentDirectPlan {
+    pub fn is_empty(&self) -> bool {
+        self.filters.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.filters.len()
+    }
+}
+
+fn lan_port_spec_to_wfp(port: LanPortSpec) -> WfpRemotePortCondition {
+    match port {
+        LanPortSpec::Any => WfpRemotePortCondition::Any,
+        LanPortSpec::Single(p) => WfpRemotePortCondition::Single(p),
+        LanPortSpec::Range(low, high) => WfpRemotePortCondition::Range { low, high },
+    }
+}
+
+/// Builds the pure, deterministic plan of persistent Scheme A direct-bypass WFP filters
+/// (Weights 5, 6, 7, 8). Under Scheme B (`allow_during_kill_switch == false`, default),
+/// returns an empty plan so Kill Switch locks down all traffic when offline/unhealthy.
+pub fn build_persistent_direct_plan(
+    config: &AppConfig,
+    collection: &WfpTargetsCollection,
+    default_gateways: &[Ipv4Addr],
+) -> WfpPersistentDirectPlan {
+    if !config.direct_bypass.allow_during_kill_switch {
+        return WfpPersistentDirectPlan::default();
+    }
+
+    let compiled_targets = compile_valid_lan_targets(&config.direct_bypass.lan_targets);
+    let mut unique_gateways: Vec<Ipv4Addr> = Vec::new();
+    for &gw in default_gateways {
+        if !gw.is_unspecified() && !gw.is_loopback() && !unique_gateways.contains(&gw) {
+            unique_gateways.push(gw);
+        }
+    }
+
+    let mut filters = Vec::new();
+
+    for exe_path in &collection.executables {
+        let exe_key = normalize_win_path(exe_path);
+        let Some(&bypass) = collection.exe_direct_bypass.get(&exe_key) else {
+            continue;
+        };
+        if !bypass.allow_tailscale && !bypass.allow_lan {
+            continue;
+        }
+
+        // IPv4 (ALE_AUTH_CONNECT_V4)
+        let mut added_v4_permit = false;
+        if bypass.allow_tailscale {
+            filters.push(WfpPersistentDirectFilterSpec {
+                exe_path: exe_path.clone(),
+                exe_key: exe_key.clone(),
+                layer: WfpFilterLayer::ConnectV4,
+                action: WfpFilterAction::Permit,
+                weight: WEIGHT_PERSISTENT_DIRECT_CIDR_PERMIT,
+                name: format!("Antlane DirectBypass Tailscale V4 ({})", exe_path.display()),
+                remote_addr: WfpRemoteAddrCondition::V4Mask {
+                    addr: TAILSCALE_V4_ADDR,
+                    mask: TAILSCALE_V4_MASK,
+                },
+                remote_port: WfpRemotePortCondition::Any,
+            });
+            added_v4_permit = true;
+        }
+
+        if bypass.allow_lan {
+            for target in &compiled_targets {
+                let Some((addr, mask)) = target.v4_addr_and_mask() else {
+                    continue;
+                };
+                let weight = if target.is_explicit_host {
+                    WEIGHT_PERSISTENT_DIRECT_HOST_PERMIT
+                } else {
+                    WEIGHT_PERSISTENT_DIRECT_CIDR_PERMIT
+                };
+                filters.push(WfpPersistentDirectFilterSpec {
+                    exe_path: exe_path.clone(),
+                    exe_key: exe_key.clone(),
+                    layer: WfpFilterLayer::ConnectV4,
+                    action: WfpFilterAction::Permit,
+                    weight,
+                    name: format!(
+                        "Antlane DirectBypass LAN {} ({})",
+                        target.canonical,
+                        exe_path.display()
+                    ),
+                    remote_addr: WfpRemoteAddrCondition::V4Mask { addr, mask },
+                    remote_port: lan_port_spec_to_wfp(target.port),
+                });
+                added_v4_permit = true;
+            }
+
+            if config.direct_bypass.exclude_default_gateway {
+                for &gw in &unique_gateways {
+                    let covered_by_wide_cidr = compiled_targets
+                        .iter()
+                        .any(|t| !t.is_explicit_host && t.contains_v4_ip(gw));
+                    if covered_by_wide_cidr {
+                        filters.push(WfpPersistentDirectFilterSpec {
+                            exe_path: exe_path.clone(),
+                            exe_key: exe_key.clone(),
+                            layer: WfpFilterLayer::ConnectV4,
+                            action: WfpFilterAction::Block,
+                            weight: WEIGHT_PERSISTENT_GATEWAY_GUARD_BLOCK,
+                            name: format!(
+                                "Antlane DirectBypass GatewayGuard {} ({})",
+                                gw,
+                                exe_path.display()
+                            ),
+                            remote_addr: WfpRemoteAddrCondition::V4Mask {
+                                addr: u32::from(gw),
+                                mask: u32::MAX,
+                            },
+                            remote_port: WfpRemotePortCondition::Any,
+                        });
+                    }
+                }
+            }
+        }
+
+        if added_v4_permit {
+            filters.push(WfpPersistentDirectFilterSpec {
+                exe_path: exe_path.clone(),
+                exe_key: exe_key.clone(),
+                layer: WfpFilterLayer::ConnectV4,
+                action: WfpFilterAction::Block,
+                weight: WEIGHT_PERSISTENT_DNS_GUARD_BLOCK,
+                name: format!("Antlane DirectBypass DnsGuard V4 ({})", exe_path.display()),
+                remote_addr: WfpRemoteAddrCondition::Any,
+                remote_port: WfpRemotePortCondition::AnyOf(vec![
+                    DNS_GUARD_PORT_STD,
+                    DNS_GUARD_PORT_DOT,
+                ]),
+            });
+        }
+
+        // IPv6 (ALE_AUTH_CONNECT_V6): strictly zero filters when block_ipv6_on_proxy == true.
+        if !config.block_ipv6_on_proxy {
+            let mut added_v6_permit = false;
+            if bypass.allow_tailscale {
+                filters.push(WfpPersistentDirectFilterSpec {
+                    exe_path: exe_path.clone(),
+                    exe_key: exe_key.clone(),
+                    layer: WfpFilterLayer::ConnectV6,
+                    action: WfpFilterAction::Permit,
+                    weight: WEIGHT_PERSISTENT_DIRECT_CIDR_PERMIT,
+                    name: format!("Antlane DirectBypass Tailscale V6 ({})", exe_path.display()),
+                    remote_addr: WfpRemoteAddrCondition::V6Prefix {
+                        addr: TAILSCALE_V6_ADDR,
+                        prefix_len: TAILSCALE_V6_PREFIX_LEN,
+                    },
+                    remote_port: WfpRemotePortCondition::Any,
+                });
+                added_v6_permit = true;
+            }
+
+            if bypass.allow_lan {
+                for target in &compiled_targets {
+                    let Some((addr, prefix_len)) = target.v6_addr_and_prefix() else {
+                        continue;
+                    };
+                    let weight = if target.is_explicit_host {
+                        WEIGHT_PERSISTENT_DIRECT_HOST_PERMIT
+                    } else {
+                        WEIGHT_PERSISTENT_DIRECT_CIDR_PERMIT
+                    };
+                    filters.push(WfpPersistentDirectFilterSpec {
+                        exe_path: exe_path.clone(),
+                        exe_key: exe_key.clone(),
+                        layer: WfpFilterLayer::ConnectV6,
+                        action: WfpFilterAction::Permit,
+                        weight,
+                        name: format!(
+                            "Antlane DirectBypass LAN {} ({})",
+                            target.canonical,
+                            exe_path.display()
+                        ),
+                        remote_addr: WfpRemoteAddrCondition::V6Prefix { addr, prefix_len },
+                        remote_port: lan_port_spec_to_wfp(target.port),
+                    });
+                    added_v6_permit = true;
+                }
+            }
+
+            if added_v6_permit {
+                filters.push(WfpPersistentDirectFilterSpec {
+                    exe_path: exe_path.clone(),
+                    exe_key: exe_key.clone(),
+                    layer: WfpFilterLayer::ConnectV6,
+                    action: WfpFilterAction::Block,
+                    weight: WEIGHT_PERSISTENT_DNS_GUARD_BLOCK,
+                    name: format!("Antlane DirectBypass DnsGuard V6 ({})", exe_path.display()),
+                    remote_addr: WfpRemoteAddrCondition::Any,
+                    remote_port: WfpRemotePortCondition::AnyOf(vec![
+                        DNS_GUARD_PORT_STD,
+                        DNS_GUARD_PORT_DOT,
+                    ]),
+                });
+            }
+        }
+    }
+
+    WfpPersistentDirectPlan { filters }
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct WfpTargetsCollection {
     pub executables: Vec<PathBuf>,
     pub healthy_permit_executables: Vec<PathBuf>,
+    pub exe_direct_bypass: HashMap<String, WfpExeDirectBypass>,
     pub missing_targets: Vec<PathBuf>,
     pub unreadable_dirs: Vec<(PathBuf, String)>,
 }
@@ -1386,6 +1842,8 @@ where
     let mut seen = HashSet::new();
     let mut healthy_permit_executables = Vec::new();
     let mut seen_permits = HashSet::new();
+    let mut blocked_exe_keys = HashSet::new();
+    let mut exe_direct_bypass: HashMap<String, WfpExeDirectBypass> = HashMap::new();
     let mut missing_targets = Vec::new();
     let mut seen_missing = HashSet::new();
     let mut unreadable_dirs = Vec::new();
@@ -1414,6 +1872,7 @@ where
             read_dir_fn,
         );
 
+        let is_ks_proxy = rule.kill_switch && matches!(rule.action, RuleAction::Proxy { .. });
         let rule_direct_blocked =
             direct_blocked_rule_ids.is_some_and(|ids| ids.contains(&rule.id));
         let permit_healthy_proxy = rule.kill_switch
@@ -1428,15 +1887,41 @@ where
             );
 
         for exe in rule_exes {
+            let exe_key = normalize_win_path(&exe);
+            if is_block {
+                blocked_exe_keys.insert(exe_key.clone());
+            } else if is_ks_proxy {
+                let rule_bypass = WfpExeDirectBypass {
+                    allow_tailscale: rule.bypass_tailscale,
+                    allow_lan: rule.bypass_lan_direct,
+                };
+                exe_direct_bypass
+                    .entry(exe_key.clone())
+                    .and_modify(|existing| {
+                        existing.allow_tailscale &= rule_bypass.allow_tailscale;
+                        existing.allow_lan &= rule_bypass.allow_lan;
+                    })
+                    .or_insert(rule_bypass);
+            }
             if permit_healthy_proxy {
                 push_unique_exe(exe.clone(), &mut healthy_permit_executables, &mut seen_permits);
             }
             push_unique_exe(exe, &mut executables, &mut seen);
         }
     }
+
+    if !blocked_exe_keys.is_empty() {
+        healthy_permit_executables.retain(|p| !blocked_exe_keys.contains(&normalize_win_path(p)));
+        for key in &blocked_exe_keys {
+            exe_direct_bypass.remove(key);
+        }
+    }
+    exe_direct_bypass.retain(|_, bypass| bypass.allow_tailscale || bypass.allow_lan);
+
     WfpTargetsCollection {
         executables,
         healthy_permit_executables,
+        exe_direct_bypass,
         missing_targets,
         unreadable_dirs,
     }
@@ -2365,6 +2850,9 @@ mod tests {
             include_children: false,
             kill_switch: true,
             mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
             action: RuleAction::Proxy { proxy_id },
         });
         cfg.rules.push(AppRule {
@@ -2376,6 +2864,9 @@ mod tests {
             include_children: false,
             kill_switch: true,
             mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
             action: RuleAction::Proxy { proxy_id },
         });
         cfg.rules.push(AppRule {
@@ -2387,6 +2878,9 @@ mod tests {
             include_children: true,
             kill_switch: false,
             mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
             action: RuleAction::Block,
         });
 
@@ -2506,6 +3000,9 @@ mod tests {
             include_children: true,
             kill_switch: true,
             mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
             action: RuleAction::Proxy { proxy_id },
         });
 
@@ -2623,6 +3120,9 @@ mod tests {
             include_children: true,
             kill_switch: true,
             mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
             action: RuleAction::Proxy {
                 proxy_id: healthy_proxy_id,
             },
@@ -2636,6 +3136,9 @@ mod tests {
             include_children: true,
             kill_switch: true,
             mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
             action: RuleAction::Block,
         });
 
@@ -2803,6 +3306,9 @@ mod tests {
             include_children: true,
             kill_switch: true,
             mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
             action: RuleAction::Proxy {
                 proxy_id: BUILTIN_MIHOMO_PROXY_ID,
             },
@@ -2816,6 +3322,9 @@ mod tests {
             include_children: true,
             kill_switch: true,
             mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
             action: RuleAction::Proxy {
                 proxy_id: BUILTIN_MIHOMO_PROXY_ID,
             },
@@ -2841,6 +3350,503 @@ mod tests {
             .healthy_permit_executables
             .iter()
             .any(|p| normalize_win_path(p) == norm_allowed));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn make_test_ks_proxy_rule(
+        name: &str,
+        exe: &Path,
+        proxy_id: Uuid,
+        bypass_tailscale: bool,
+        bypass_lan_direct: bool,
+    ) -> AppRule {
+        AppRule {
+            id: Uuid::new_v4(),
+            name: name.to_string(),
+            enabled: true,
+            match_mode: MatchMode::ExecutablePath,
+            pattern: exe.to_string_lossy().into_owned(),
+            include_children: false,
+            kill_switch: true,
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale,
+            bypass_lan_direct,
+            action: RuleAction::Proxy { proxy_id },
+        }
+    }
+
+    #[test]
+    fn scheme_b_default_emits_zero_persistent_direct_bypass_filters() {
+        let dir = std::env::temp_dir().join(format!("antlane-wfp-scheme-b-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let app_exe = dir.join("agent.exe");
+        std::fs::write(&app_exe, b"MZ").unwrap();
+
+        let proxy_id = Uuid::new_v4();
+        let mut cfg = AppConfig::default();
+        cfg.scan_app_dir_for_kill_switch = false;
+        cfg.block_ipv6_on_proxy = false;
+        cfg.direct_bypass.allow_during_kill_switch = false; // Scheme B (default)
+        cfg.direct_bypass.exclude_default_gateway = true;
+        cfg.direct_bypass.lan_targets = vec![
+            "192.168.8.0/24".into(),
+            "192.168.8.100:445".into(),
+            "fd00::/64".into(),
+        ];
+        cfg.rules
+            .push(make_test_ks_proxy_rule("Agent", &app_exe, proxy_id, true, true));
+
+        let collected = collect_kill_switch_targets(&cfg);
+        assert_eq!(collected.executables.len(), 1);
+        assert_eq!(
+            collected.exe_direct_bypass.get(&normalize_win_path(&app_exe)),
+            Some(&WfpExeDirectBypass {
+                allow_tailscale: true,
+                allow_lan: true,
+            })
+        );
+
+        let plan = build_persistent_direct_plan(&cfg, &collected, &[Ipv4Addr::new(192, 168, 8, 1)]);
+        assert!(plan.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scheme_a_emits_six_level_ipv4_ladder_with_gateway_host_port_range_and_dns_guard() {
+        let dir = std::env::temp_dir().join(format!("antlane-wfp-scheme-a-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let app_exe = dir.join("agent.exe");
+        std::fs::write(&app_exe, b"MZ").unwrap();
+
+        let proxy_id = Uuid::new_v4();
+        let mut cfg = AppConfig::default();
+        cfg.scan_app_dir_for_kill_switch = false;
+        cfg.block_ipv6_on_proxy = true;
+        cfg.direct_bypass.allow_during_kill_switch = true; // Scheme A
+        cfg.direct_bypass.exclude_default_gateway = true;
+        cfg.direct_bypass.lan_targets = vec![
+            "192.168.8.0/24".into(),
+            "192.168.8.100:445".into(),
+            "192.168.8.101:5000-5001".into(),
+            "8.8.8.8".into(), // Invalid public IP ignored defensively
+        ];
+        cfg.rules
+            .push(make_test_ks_proxy_rule("Agent", &app_exe, proxy_id, true, true));
+
+        let gateways = [
+            Ipv4Addr::new(192, 168, 8, 1), // Covered by 192.168.8.0/24 -> Weight 6 block
+            Ipv4Addr::new(192, 168, 8, 1), // Duplicate gateway -> deduplicated
+            Ipv4Addr::new(10, 0, 0, 1),    // Not covered by any wide LAN CIDR -> no Weight 6 block
+        ];
+        let collected = collect_kill_switch_targets(&cfg);
+        let plan = build_persistent_direct_plan(&cfg, &collected, &gateways);
+
+        // Expect: Tailscale V4 (W5), 192.168.8.0/24 (W5), 192.168.8.100:445 (W7),
+        // 192.168.8.101:5000-5001 (W7), GatewayGuard 192.168.8.1 (W6), DnsGuard V4 (W8)
+        assert_eq!(plan.len(), 6);
+        assert!(plan.filters.iter().all(|f| f.layer == WfpFilterLayer::ConnectV4));
+
+        // Tailscale 100.64.0.0/10 at Weight 5
+        assert!(plan.filters.iter().any(|f| {
+            f.action == WfpFilterAction::Permit
+                && f.weight == WEIGHT_PERSISTENT_DIRECT_CIDR_PERMIT
+                && f.remote_addr
+                    == WfpRemoteAddrCondition::V4Mask {
+                        addr: 0x6440_0000,
+                        mask: 0xFFC0_0000,
+                    }
+                && f.remote_port == WfpRemotePortCondition::Any
+        }));
+
+        // Wide LAN CIDR 192.168.8.0/24 at Weight 5
+        assert!(plan.filters.iter().any(|f| {
+            f.action == WfpFilterAction::Permit
+                && f.weight == WEIGHT_PERSISTENT_DIRECT_CIDR_PERMIT
+                && f.remote_addr
+                    == WfpRemoteAddrCondition::V4Mask {
+                        addr: 0xC0A8_0800,
+                        mask: 0xFFFF_FF00,
+                    }
+                && f.remote_port == WfpRemotePortCondition::Any
+        }));
+
+        // Gateway Guard 192.168.8.1/32 at Weight 6
+        let gw_blocks: Vec<&WfpPersistentDirectFilterSpec> = plan
+            .filters
+            .iter()
+            .filter(|f| f.weight == WEIGHT_PERSISTENT_GATEWAY_GUARD_BLOCK)
+            .collect();
+        assert_eq!(gw_blocks.len(), 1);
+        assert_eq!(gw_blocks[0].action, WfpFilterAction::Block);
+        assert_eq!(
+            gw_blocks[0].remote_addr,
+            WfpRemoteAddrCondition::V4Mask {
+                addr: u32::from(Ipv4Addr::new(192, 168, 8, 1)),
+                mask: u32::MAX,
+            }
+        );
+        assert_eq!(gw_blocks[0].remote_port, WfpRemotePortCondition::Any);
+
+        // Explicit /32 host + Single port at Weight 7
+        assert!(plan.filters.iter().any(|f| {
+            f.action == WfpFilterAction::Permit
+                && f.weight == WEIGHT_PERSISTENT_DIRECT_HOST_PERMIT
+                && f.remote_addr
+                    == WfpRemoteAddrCondition::V4Mask {
+                        addr: u32::from(Ipv4Addr::new(192, 168, 8, 100)),
+                        mask: u32::MAX,
+                    }
+                && f.remote_port == WfpRemotePortCondition::Single(445)
+        }));
+
+        // Explicit /32 host + Range port at Weight 7
+        assert!(plan.filters.iter().any(|f| {
+            f.action == WfpFilterAction::Permit
+                && f.weight == WEIGHT_PERSISTENT_DIRECT_HOST_PERMIT
+                && f.remote_addr
+                    == WfpRemoteAddrCondition::V4Mask {
+                        addr: u32::from(Ipv4Addr::new(192, 168, 8, 101)),
+                        mask: u32::MAX,
+                    }
+                && f.remote_port == WfpRemotePortCondition::Range { low: 5000, high: 5001 }
+        }));
+
+        // Single DNS Guard filter at Weight 8 blocking port 53 OR 853
+        let dns_blocks: Vec<&WfpPersistentDirectFilterSpec> = plan
+            .filters
+            .iter()
+            .filter(|f| f.weight == WEIGHT_PERSISTENT_DNS_GUARD_BLOCK)
+            .collect();
+        assert_eq!(dns_blocks.len(), 1);
+        assert_eq!(dns_blocks[0].action, WfpFilterAction::Block);
+        assert_eq!(dns_blocks[0].remote_addr, WfpRemoteAddrCondition::Any);
+        assert_eq!(
+            dns_blocks[0].remote_port,
+            WfpRemotePortCondition::AnyOf(vec![53, 853])
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scheme_a_omits_gateway_guard_when_exclude_default_gateway_is_false_or_only_explicit_host() {
+        let dir = std::env::temp_dir().join(format!("antlane-wfp-gw-opt-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let app_exe = dir.join("agent.exe");
+        std::fs::write(&app_exe, b"MZ").unwrap();
+
+        let proxy_id = Uuid::new_v4();
+        let mut cfg = AppConfig::default();
+        cfg.scan_app_dir_for_kill_switch = false;
+        cfg.block_ipv6_on_proxy = true;
+        cfg.direct_bypass.allow_during_kill_switch = true;
+        cfg.direct_bypass.exclude_default_gateway = false;
+        cfg.direct_bypass.lan_targets = vec!["192.168.8.0/24".into()];
+        cfg.rules
+            .push(make_test_ks_proxy_rule("Agent", &app_exe, proxy_id, false, true));
+
+        let collected = collect_kill_switch_targets(&cfg);
+        let plan_disabled =
+            build_persistent_direct_plan(&cfg, &collected, &[Ipv4Addr::new(192, 168, 8, 1)]);
+        assert!(plan_disabled
+            .filters
+            .iter()
+            .all(|f| f.weight != WEIGHT_PERSISTENT_GATEWAY_GUARD_BLOCK));
+        assert_eq!(plan_disabled.len(), 2); // 192.168.8.0/24 (W5) + DnsGuard V4 (W8)
+
+        // When exclude_default_gateway = true but ONLY explicit /32 host is configured (no wide CIDR),
+        // no Weight 6 gateway guard is needed because Weight 1 blocks everything else.
+        cfg.direct_bypass.exclude_default_gateway = true;
+        cfg.direct_bypass.lan_targets = vec!["192.168.8.1:80".into()];
+        let plan_explicit_only =
+            build_persistent_direct_plan(&cfg, &collected, &[Ipv4Addr::new(192, 168, 8, 1)]);
+        assert!(plan_explicit_only
+            .filters
+            .iter()
+            .all(|f| f.weight != WEIGHT_PERSISTENT_GATEWAY_GUARD_BLOCK));
+        assert_eq!(plan_explicit_only.len(), 2); // 192.168.8.1:80 (W7) + DnsGuard V4 (W8)
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn block_rule_always_overrides_overlapping_proxy_rule_for_permits_and_direct_bypass() {
+        let dir = std::env::temp_dir().join(format!("antlane-wfp-block-win-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let overlap_exe = dir.join("overlap.exe");
+        let clean_exe = dir.join("clean.exe");
+        std::fs::write(&overlap_exe, b"MZ").unwrap();
+        std::fs::write(&clean_exe, b"MZ").unwrap();
+
+        let proxy_id = Uuid::new_v4();
+        let mut health = HashMap::new();
+        health.insert(
+            proxy_id,
+            ProxyHealthStatus {
+                proxy_id,
+                healthy: true,
+                latency_ms: Some(10),
+                last_checked_ms: 1,
+                last_error: None,
+            },
+        );
+
+        let block_rule = AppRule {
+            id: Uuid::new_v4(),
+            name: "BlockOverlap".into(),
+            enabled: true,
+            match_mode: MatchMode::ExecutablePath,
+            pattern: overlap_exe.to_string_lossy().into_owned(),
+            include_children: false,
+            kill_switch: false,
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            action: RuleAction::Block,
+        };
+        let proxy_overlap = make_test_ks_proxy_rule("ProxyOverlap", &overlap_exe, proxy_id, true, true);
+        let proxy_clean = make_test_ks_proxy_rule("ProxyClean", &clean_exe, proxy_id, true, true);
+
+        let overlap_key = normalize_win_path(&overlap_exe);
+        let clean_key = normalize_win_path(&clean_exe);
+
+        // Verify both rule orders: [Proxy, Block] and [Block, Proxy]
+        for rules in [
+            vec![proxy_overlap.clone(), block_rule.clone(), proxy_clean.clone()],
+            vec![block_rule, proxy_overlap, proxy_clean],
+        ] {
+            let mut cfg = AppConfig::default();
+            cfg.scan_app_dir_for_kill_switch = false;
+            cfg.direct_bypass.allow_during_kill_switch = true;
+            cfg.direct_bypass.lan_targets = vec!["192.168.8.100:445".into()];
+            cfg.rules = rules;
+
+            let collected = collect_wfp_sync_targets(&cfg, &health);
+            // overlap.exe MUST keep Weight 1 persistent block target, but ZERO dynamic permits & ZERO direct bypass!
+            assert!(collected
+                .executables
+                .iter()
+                .any(|p| normalize_win_path(p) == overlap_key));
+            assert!(!collected
+                .healthy_permit_executables
+                .iter()
+                .any(|p| normalize_win_path(p) == overlap_key));
+            assert!(!collected.exe_direct_bypass.contains_key(&overlap_key));
+
+            // clean.exe retains both dynamic permit and direct bypass
+            assert!(collected
+                .healthy_permit_executables
+                .iter()
+                .any(|p| normalize_win_path(p) == clean_key));
+            assert_eq!(
+                collected.exe_direct_bypass.get(&clean_key),
+                Some(&WfpExeDirectBypass {
+                    allow_tailscale: true,
+                    allow_lan: true,
+                })
+            );
+
+            let plan = build_persistent_direct_plan(&cfg, &collected, &[]);
+            assert!(plan.filters.iter().all(|f| f.exe_key != overlap_key));
+            assert!(plan.filters.iter().any(|f| f.exe_key == clean_key));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn overlapping_kill_switch_proxy_rules_intersect_direct_bypass_fail_closed() {
+        let dir = std::env::temp_dir().join(format!("antlane-wfp-intersect-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe_partial = dir.join("partial.exe");
+        let exe_disjoint = dir.join("disjoint.exe");
+        let exe_false_first = dir.join("false_first.exe");
+        std::fs::write(&exe_partial, b"MZ").unwrap();
+        std::fs::write(&exe_disjoint, b"MZ").unwrap();
+        std::fs::write(&exe_false_first, b"MZ").unwrap();
+
+        let proxy_id = Uuid::new_v4();
+        let mut cfg = AppConfig::default();
+        cfg.scan_app_dir_for_kill_switch = false;
+        cfg.block_ipv6_on_proxy = true;
+        cfg.direct_bypass.allow_during_kill_switch = true;
+        cfg.direct_bypass.lan_targets = vec!["192.168.8.0/24".into()];
+
+        // partial.exe: (ts=true, lan=true) & (ts=true, lan=false) => (ts=true, lan=false)
+        cfg.rules.push(make_test_ks_proxy_rule("P1", &exe_partial, proxy_id, true, true));
+        cfg.rules.push(make_test_ks_proxy_rule("P2", &exe_partial, proxy_id, true, false));
+
+        // disjoint.exe: (ts=false, lan=true) & (ts=true, lan=false) => (false, false)
+        cfg.rules.push(make_test_ks_proxy_rule("D1", &exe_disjoint, proxy_id, false, true));
+        cfg.rules.push(make_test_ks_proxy_rule("D2", &exe_disjoint, proxy_id, true, false));
+
+        // false_first.exe: (false, false) first, then (true, true) => MUST stay (false, false)!
+        cfg.rules
+            .push(make_test_ks_proxy_rule("F1", &exe_false_first, proxy_id, false, false));
+        cfg.rules
+            .push(make_test_ks_proxy_rule("F2", &exe_false_first, proxy_id, true, true));
+
+        let collected = collect_kill_switch_targets(&cfg);
+        let partial_key = normalize_win_path(&exe_partial);
+        let disjoint_key = normalize_win_path(&exe_disjoint);
+        let false_first_key = normalize_win_path(&exe_false_first);
+
+        assert_eq!(
+            collected.exe_direct_bypass.get(&partial_key),
+            Some(&WfpExeDirectBypass {
+                allow_tailscale: true,
+                allow_lan: false,
+            })
+        );
+        assert!(!collected.exe_direct_bypass.contains_key(&disjoint_key));
+        assert!(!collected.exe_direct_bypass.contains_key(&false_first_key));
+
+        let plan = build_persistent_direct_plan(&cfg, &collected, &[Ipv4Addr::new(192, 168, 8, 1)]);
+        // Only partial.exe should appear: Tailscale V4 (W5) + DnsGuard V4 (W8); NO LAN or GatewayGuard!
+        assert_eq!(plan.len(), 2);
+        assert!(plan.filters.iter().all(|f| f.exe_key == partial_key));
+        assert!(plan.filters.iter().any(|f| {
+            f.weight == WEIGHT_PERSISTENT_DIRECT_CIDR_PERMIT
+                && f.remote_addr
+                    == WfpRemoteAddrCondition::V4Mask {
+                        addr: TAILSCALE_V4_ADDR,
+                        mask: TAILSCALE_V4_MASK,
+                    }
+        }));
+        assert!(plan
+            .filters
+            .iter()
+            .any(|f| f.weight == WEIGHT_PERSISTENT_DNS_GUARD_BLOCK));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn block_ipv6_on_proxy_controls_v6_persistent_direct_bypass_filters() {
+        let dir = std::env::temp_dir().join(format!("antlane-wfp-v6-guard-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let app_exe = dir.join("agent.exe");
+        std::fs::write(&app_exe, b"MZ").unwrap();
+
+        let proxy_id = Uuid::new_v4();
+        let mut cfg = AppConfig::default();
+        cfg.scan_app_dir_for_kill_switch = false;
+        cfg.direct_bypass.allow_during_kill_switch = true;
+        cfg.direct_bypass.lan_targets = vec![
+            "fd00::/64".into(),
+            "[fd00::10]:445".into(),
+            "[fe80::1]:5000-5001".into(),
+        ];
+        cfg.rules
+            .push(make_test_ks_proxy_rule("Agent", &app_exe, proxy_id, true, true));
+
+        let collected = collect_kill_switch_targets(&cfg);
+
+        // Case 1: block_ipv6_on_proxy = true -> ZERO ConnectV6 direct-bypass filters!
+        cfg.block_ipv6_on_proxy = true;
+        let plan_v6_blocked = build_persistent_direct_plan(&cfg, &collected, &[]);
+        assert!(plan_v6_blocked
+            .filters
+            .iter()
+            .all(|f| f.layer == WfpFilterLayer::ConnectV4));
+        // Still has Tailscale V4 (W5) + DnsGuard V4 (W8)
+        assert_eq!(plan_v6_blocked.len(), 2);
+
+        // Case 2: block_ipv6_on_proxy = false -> emits V6 Tailscale (W5), V6 CIDR (W5),
+        // V6 explicit hosts (W7 with Single & Range ports), and ONE V6 DnsGuard (W8).
+        cfg.block_ipv6_on_proxy = false;
+        let plan_v6_allowed = build_persistent_direct_plan(&cfg, &collected, &[]);
+        let v6_filters: Vec<&WfpPersistentDirectFilterSpec> = plan_v6_allowed
+            .filters
+            .iter()
+            .filter(|f| f.layer == WfpFilterLayer::ConnectV6)
+            .collect();
+        assert_eq!(v6_filters.len(), 5);
+
+        // Tailscale V6 fd7a:115c:a1e0::/48 at Weight 5
+        assert!(v6_filters.iter().any(|f| {
+            f.action == WfpFilterAction::Permit
+                && f.weight == WEIGHT_PERSISTENT_DIRECT_CIDR_PERMIT
+                && f.remote_addr
+                    == WfpRemoteAddrCondition::V6Prefix {
+                        addr: TAILSCALE_V6_ADDR,
+                        prefix_len: 48,
+                    }
+                && f.remote_port == WfpRemotePortCondition::Any
+        }));
+
+        // V6 CIDR fd00::/64 at Weight 5
+        let fd00_net: std::net::Ipv6Addr = "fd00::".parse().unwrap();
+        assert!(v6_filters.iter().any(|f| {
+            f.action == WfpFilterAction::Permit
+                && f.weight == WEIGHT_PERSISTENT_DIRECT_CIDR_PERMIT
+                && f.remote_addr
+                    == WfpRemoteAddrCondition::V6Prefix {
+                        addr: fd00_net.octets(),
+                        prefix_len: 64,
+                    }
+                && f.remote_port == WfpRemotePortCondition::Any
+        }));
+
+        // V6 explicit /128 host + Single port 445 at Weight 7
+        let fd00_host: std::net::Ipv6Addr = "fd00::10".parse().unwrap();
+        assert!(v6_filters.iter().any(|f| {
+            f.action == WfpFilterAction::Permit
+                && f.weight == WEIGHT_PERSISTENT_DIRECT_HOST_PERMIT
+                && f.remote_addr
+                    == WfpRemoteAddrCondition::V6Prefix {
+                        addr: fd00_host.octets(),
+                        prefix_len: 128,
+                    }
+                && f.remote_port == WfpRemotePortCondition::Single(445)
+        }));
+
+        // V6 explicit /128 host + Range port 5000-5001 at Weight 7
+        let fe80_host: std::net::Ipv6Addr = "fe80::1".parse().unwrap();
+        assert!(v6_filters.iter().any(|f| {
+            f.action == WfpFilterAction::Permit
+                && f.weight == WEIGHT_PERSISTENT_DIRECT_HOST_PERMIT
+                && f.remote_addr
+                    == WfpRemoteAddrCondition::V6Prefix {
+                        addr: fe80_host.octets(),
+                        prefix_len: 128,
+                    }
+                && f.remote_port == WfpRemotePortCondition::Range { low: 5000, high: 5001 }
+        }));
+
+        // Single V6 DNS Guard at Weight 8 blocking 53 OR 853
+        let v6_dns: Vec<&&WfpPersistentDirectFilterSpec> = v6_filters
+            .iter()
+            .filter(|f| f.weight == WEIGHT_PERSISTENT_DNS_GUARD_BLOCK)
+            .collect();
+        assert_eq!(v6_dns.len(), 1);
+        assert_eq!(v6_dns[0].action, WfpFilterAction::Block);
+        assert_eq!(v6_dns[0].remote_addr, WfpRemoteAddrCondition::Any);
+        assert_eq!(
+            v6_dns[0].remote_port,
+            WfpRemotePortCondition::AnyOf(vec![53, 853])
+        );
+
+        // Case 3: block_ipv6_on_proxy = false, allow_tailscale = false, only V4 LAN targets -> zero V6 filters
+        cfg.direct_bypass.lan_targets = vec!["192.168.8.100:445".into()];
+        cfg.rules = vec![make_test_ks_proxy_rule(
+            "AgentV4Only",
+            &app_exe,
+            proxy_id,
+            false,
+            true,
+        )];
+        let collected_v4_only = collect_kill_switch_targets(&cfg);
+        let plan_v4_only = build_persistent_direct_plan(&cfg, &collected_v4_only, &[]);
+        assert!(plan_v4_only
+            .filters
+            .iter()
+            .all(|f| f.layer == WfpFilterLayer::ConnectV4));
+        assert_eq!(plan_v4_only.len(), 2); // 192.168.8.100:445 (W7) + DnsGuard V4 (W8)
 
         let _ = std::fs::remove_dir_all(&dir);
     }

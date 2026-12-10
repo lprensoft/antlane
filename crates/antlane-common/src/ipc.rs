@@ -1,6 +1,6 @@
 use crate::config::{
-    AppConfig, AppRule, DnsEnhancedMode, DnsProxyScope, MihomoConfig, MihomoDnsConfig,
-    MihomoLogLevel, MihomoMode, MihomoProfile, MixedDefaultPolicy, ProxyProtocol,
+    AppConfig, AppRule, DirectBypassConfig, DnsEnhancedMode, DnsProxyScope, MihomoConfig,
+    MihomoDnsConfig, MihomoLogLevel, MihomoMode, MihomoProfile, MixedDefaultPolicy, ProxyProtocol,
     ProxyServerConfig, RoutingTemplate, RoutingTemplateDetail, SystemUpdaterProxyConfig,
     PASSWORD_MASK,
 };
@@ -270,6 +270,8 @@ pub struct EngineStatus {
     pub privileged_proxy_ids: Vec<Uuid>,
     #[serde(default)]
     pub user_scoped: bool,
+    #[serde(default)]
+    pub detected_default_gateways: Vec<String>,
     pub config: AppConfig,
     #[serde(default)]
     pub diagnostics: Option<DiagnosticsSnapshot>,
@@ -476,6 +478,7 @@ impl EngineStatus {
             total_blocked: Some(u.total_blocked),
             privileged_proxy_ids,
             user_scoped: true,
+            detected_default_gateways: Vec::new(),
             config: AppConfig {
                 engine_enabled: u.engine_enabled,
                 default_proxy_id: u.default_proxy_id,
@@ -489,6 +492,7 @@ impl EngineStatus {
                     fallback_proxy_id: None,
                     bypass_microsoft_update: true,
                 },
+                direct_bypass: DirectBypassConfig::default(),
             },
             diagnostics: None,
             started_at_ms: u.started_at_ms,
@@ -716,6 +720,7 @@ pub enum IpcRequest {
     SaveRule { rule: AppRule },
     DeleteRule { rule_id: Uuid },
     SaveSystemUpdaterConfig { config: SystemUpdaterProxyConfig },
+    SaveDirectBypassConfig { config: DirectBypassConfig },
     EmergencyUnlock,
     SyncWfp,
     ReloadWinDivert,
@@ -894,6 +899,7 @@ impl IpcRequest {
             | Self::ReloadWinDivert
             | Self::SetBlockIpv6OnProxy { .. }
             | Self::SaveSystemUpdaterConfig { .. }
+            | Self::SaveDirectBypassConfig { .. }
             | Self::SetMihomoLogLevel { .. }
             | Self::SetMihomoBundledBinaryName { .. }
             | Self::ClearEvents
@@ -1029,6 +1035,9 @@ mod tests {
             kill_switch: true,
             action: RuleAction::Block,
             mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
         };
 
         let allowed = [
@@ -1149,6 +1158,9 @@ mod tests {
             IpcRequest::SetBlockIpv6OnProxy { enabled: true },
             IpcRequest::SaveSystemUpdaterConfig {
                 config: SystemUpdaterProxyConfig::default(),
+            },
+            IpcRequest::SaveDirectBypassConfig {
+                config: DirectBypassConfig::default(),
             },
             IpcRequest::SetMihomoLogLevel {
                 log_level: MihomoLogLevel::Info,
@@ -1299,5 +1311,34 @@ mod tests {
                 apply_bundled_binary_name: true,
             } if config.bundled_binary_name.is_none()
         ));
+    }
+
+    #[test]
+    fn save_direct_bypass_config_is_admin_only_and_user_status_hides_lan_topology() {
+        let req = IpcRequest::SaveDirectBypassConfig {
+            config: DirectBypassConfig {
+                lan_targets: vec!["192.168.8.100:445".to_string()],
+                exclude_default_gateway: true,
+                allow_during_kill_switch: true,
+            },
+        };
+        assert!(!req.is_standard_user_allowed());
+        let encoded = serde_json::to_string(&req).unwrap();
+        assert!(encoded.contains("\"cmd\":\"save_direct_bypass_config\""));
+        let decoded: IpcRequest = serde_json::from_str(&encoded).unwrap();
+        assert!(!decoded.is_standard_user_allowed());
+        match decoded {
+            IpcRequest::SaveDirectBypassConfig { config } => {
+                assert_eq!(config.lan_targets, vec!["192.168.8.100:445"]);
+                assert!(config.exclude_default_gateway);
+                assert!(config.allow_during_kill_switch);
+            }
+            other => panic!("unexpected decoded request: {other:?}"),
+        }
+
+        let mapped = EngineStatus::from_user_status(UserEngineStatus::default());
+        assert!(mapped.user_scoped);
+        assert!(mapped.detected_default_gateways.is_empty());
+        assert_eq!(mapped.config.direct_bypass, DirectBypassConfig::default());
     }
 }

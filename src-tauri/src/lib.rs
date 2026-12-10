@@ -11,8 +11,8 @@ mod updater;
 
 use antlane_common::{
     AppRule, BackupEnvelopeInfo, BackupImportResult, BackupPreview, BackupUiPrefs,
-    ConnectionEvent, EngineStatus, ExitIpInfo, GeoAssetInfo, IpcRequest, IpcResponse,
-    MihomoConfig, MihomoLogLevel, MihomoMode, MihomoProfile, MihomoProxiesSnapshot,
+    ConnectionEvent, DirectBypassConfig, EngineStatus, ExitIpInfo, GeoAssetInfo, IpcRequest,
+    IpcResponse, MihomoConfig, MihomoLogLevel, MihomoMode, MihomoProfile, MihomoProxiesSnapshot,
     MihomoRuleItem, MinimalEngineStatus, ProxyHealthStatus, ProxyServerConfig, RoutingTemplate,
     RoutingTemplateDetail, RunningProcessInfo, SystemUpdaterProxyConfig, TrafficBucketWindow,
     TrafficStatsSnapshot, UserMihomoConfigPatch,
@@ -277,6 +277,18 @@ async fn set_block_ipv6_on_proxy(enabled: bool) -> Result<(), String> {
 #[tauri::command]
 async fn save_system_updater_config(config: SystemUpdaterProxyConfig) -> Result<(), String> {
     match ipc_client::request(IpcRequest::SaveSystemUpdaterConfig { config })
+        .await
+        .map_err(map_err)?
+    {
+        IpcResponse::Ok => Ok(()),
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected IPC response".into()),
+    }
+}
+
+#[tauri::command]
+async fn save_direct_bypass_config(config: DirectBypassConfig) -> Result<(), String> {
+    match ipc_client::request(IpcRequest::SaveDirectBypassConfig { config })
         .await
         .map_err(map_err)?
     {
@@ -1852,6 +1864,7 @@ pub fn run() {
             set_engine_enabled,
             set_block_ipv6_on_proxy,
             save_system_updater_config,
+            save_direct_bypass_config,
             flush_dns_cache,
             save_proxy,
             delete_proxy,

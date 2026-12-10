@@ -11,6 +11,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### 中文说明
 
+#### 新增
+
+- **应用规则「允许 QUIC 走代理」开关与内置分流 QUIC 自动适配**：为每条代理规则新增按规则控制的「允许 QUIC 走代理」选项（仅对支持 UDP 转发的代理生效）；在规则模式下对启用该选项的自动分流规则自动分配独立监听端口与子规则，自动剔除模板或订阅中拦截 `UDP/443` 的通用 QUIC `REJECT` 规则（保留特定域名拦截规则与防泄露模式下的全部 `DIRECT` 转 `REJECT` 净化），并在缺失配置时自动补充安全 QUIC 协议嗅探（同时尊重用户显式关闭嗅探器的配置）。
+- **应用规则 Tailscale 内网直连放行**：为每条代理规则新增「放行 Tailscale IP 直连」开关，开启后受控应用访问 Tailscale `100.64.0.0/10` 网段（以及在关闭 IPv6 防泄漏时的 `fd7a:115c:a1e0::/48`）将绕过代理直接连通，无需手动维护节点地址。
+- **内网与 NAS 直连白名单及防泄露离线直连开关**：在「应用规则」页新增全局共享的「内网 / NAS 直连白名单」管理员配置面板，支持填写私有内网 IPv4/IPv6 单主机、CIDR 网段及可选端口或端口范围（上限 32 条，支持配置备份与还原），内置自动识别本机默认网关并默认排除宽网段命中默认网关的开关、配合单条代理规则的「放行内网白名单直连」开关按需生效，并在「连接日志」中新增直连绕过与 QUIC 回退拦截记录；同步提供「防泄露离线时继续放行直连」开关（默认关闭以保持离线严格全阻断，开启后自动下发 WFP 持久化分层放行规则）。
+
+#### 变更
+
+- **代理规则默认阻止 UDP/443 QUIC 以自动回退 TCP**：为避免内置分流模板拦截或弱网环境下 QUIC 丢包导致网页与桌面应用卡顿，代理规则现默认关闭「允许 QUIC 走代理」并在透明拦截层直接丢弃 `UDP/443` 流量，使客户端稳定回退至经代理转发的 TCP（HTTP/2）连接；需要 HTTP/3 或 QUIC 传输的应用可按规则单独开启放行。
+
 #### 修复
 
 - **修复启动时与服务重启后「连接日志」显示异常**：补充主界面连接日志轮询副作用对用户态服务就绪状态与服务启动时间戳的依赖监听，避免状态就绪后未自动启动轮询或服务快速重启后因游标未重置导致日志继续留空。
@@ -23,10 +33,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - 彻底移除双栈 IPv4 UDP 对纯 IPv6 通配绑定（`[::]`）的回退归属，改为优先匹配 WinDivert `FLOW` 五元组流表并按本地 IP 与远端端点校验及多 PID 消歧隔离 `SOCKET` / 策略缓存、按最近活跃时间续期 UDP 流表以防活跃长连接 5 分钟误淘汰，在存在保护性应用规则或全局代理时对无法唯一归因、疑似 `[::]` 首发竞态或 `FLOW` 不可用的出站 IPv4 UDP 流量执行 Fail-Closed 拦截丢弃（仅保留引导 DNS/53 例外）。
   - 在 TLS `ClientHello` 与 HTTP `Host` 域名嗅探中拒绝 IP 字面量、`localhost` / `*.localhost`、首尾空白及非法 DNS 标签（防止通过伪造 SNI / `Host` 触发本机回环 SSRF 探测），并强制校验证书记录长度上限（`16384`）、TLS 次版本号及多记录分段数量上限。
 - **收紧普通用户对「系统更新组件代理」出站路径的策略修改权限**：在服务端的内置内核生命周期锁内校验调用者权限，当管理员启用系统更新代理通道时，禁止普通用户切换绑定策略组及其可达子组、`dialer-proxy` 链与规则引用组、切换内核代理模式，以及在按订阅规则路由模式下修改自定义分流规则；完整追踪订阅配置内 `proxy-providers` 的顶层/节点/`override` `dialer-proxy`、`inline` `payload` 与 `http` `proxy` 拉取依赖，对 HTTP Provider 缓存按 `name + url` 哈希隔离并在配置漂移、解析失败或存在未知外部节点时 Fail-Closed 禁止普通用户放行。
+- **直连绕过 DNS 防泄漏红线、WFP 六级权重防护与权限隔离**：无论是否启用 Tailscale 或内网白名单直连，目标端口 `53`（明文 DNS）与 `853`（DoT）在在线透明拦截与离线 WFP 持久规则中均始终禁止直连绕过，杜绝经由路由器或 Tailscale MagicDNS（`100.100.100.100:53`）泄漏 DNS；宽网段白名单默认自动排除探测到的本机 IPv4 默认网关（仅允许通过显式单主机条目覆盖，并在网关变更时自动重同步 WFP）；当「阻止代理应用 IPv6 流量」开启时，IPv6 阻断优先级高于一切直连绕过且不下发任何 IPv6 直连 WFP 规则；离线直连放行采用原子提交的 WFP 六级权重分层，重叠防泄露代理规则间按安全收紧原则取交集且阻止规则始终优先覆盖；配置保存与备份导入均严格拒绝公网地址、跨网段 CIDR、含非零主机位的 CIDR、本机回环、Fake-IP、内网白名单中的 Tailscale 网段及显式 `53`/`853` 端口；直连白名单配置修改限定为管理员权限，普通用户状态接口不暴露内网白名单与探测到的本机网关信息。
 
 ---
 
 ### English
+
+#### Added
+
+- **Per-Rule Allow QUIC via Proxy with Automatic Core Routing Adaptation**: Added a per-rule **Allow QUIC via Proxy** toggle on proxy App Rules (available when the selected upstream supports UDP relay); for auto-routing rules in `Rule` mode, automatically provisions dedicated listeners and sub-rules that strip generic `UDP/443` QUIC `REJECT` rules from templates and subscriptions (preserving targeted domain/ad-block rules and full `DIRECT`-to-`REJECT` sanitization under Kill Switch), and auto-injects safe QUIC protocol sniffing when omitted while respecting an explicit `sniffer.enable: false`.
+- **Per-Rule Tailscale Direct Bypass**: Added a per-rule **Bypass Tailscale IPs** toggle so controlled apps can connect directly to Tailscale `100.64.0.0/10` addresses (and `fd7a:115c:a1e0::/48` when IPv6 proxy blocking is disabled) without traversing the proxy.
+- **Shared Private LAN / NAS Direct Allowlist & Kill Switch Offline Direct Toggle**: Added an Administrator **LAN / NAS Direct Allowlist** panel on the **App Rules** page supporting private IPv4/IPv6 hosts, CIDRs, and optional single ports or port ranges (up to 32 entries, preserved in configuration backups), with automatic local default-gateway detection and default exclusion for wide CIDRs, a per-rule **Bypass LAN Allowlist** toggle, dedicated direct-bypass and QUIC-fallback entries in **Connection Logs**, and an opt-in **Allow Direct Bypass During Kill Switch** toggle (disabled by default to preserve strict offline blocking; when enabled, installs persistent tiered WFP direct-bypass filters).
+
+#### Changed
+
+- **Block UDP/443 QUIC by Default on Proxy Rules for Clean TCP Fallback**: Proxy App Rules now keep **Allow QUIC via Proxy** disabled by default and drop outbound `UDP/443` packets at the transparent interceptor so browsers and desktop apps fall back smoothly to proxied TCP (HTTP/2) connections; apps requiring HTTP/3 or QUIC can opt in per rule.
 
 #### Fixed
 
@@ -40,6 +61,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Removed `[::]` wildcard IPv6 fallback from IPv4 UDP PID resolution, prioritized WinDivert `FLOW` 5-tuple lookups before local-IP- and ambiguity-checked 2-tuple `SOCKET` caches, switched UDP flow expiry from establishment time to last activity so active long-lived streams are not dropped after 5 minutes, and enforced fail-closed dropping (excluding bootstrap/DNS port 53) for unattributable, `[::]`-contested, or `FLOW`-unavailable IPv4 UDP packets when protective rules apply.
   - Rejected IP literals, `localhost` / `*.localhost`, leading/trailing whitespace, and malformed DNS labels in sniffed TLS SNI and HTTP `Host` headers to prevent localhost SSRF coercion, and enforced RFC 8446 record length bounds (`16384`), TLS minor-version checks, and a per-handshake record split limit (`16`).
 - **Protected System Updater Outbound Routing Against Unprivileged Mutations**: Enforced caller-elevation checks under the core lifecycle lock when `system_updater` is enabled, blocking standard users from switching bound/rule-reachable proxy groups (including nested sub-groups, complete `proxy-providers` `dialer-proxy` / `override.dialer-proxy` / `inline` `payload` / `http` `proxy` fetch dependencies, and fail-closed handling when provider dependencies are unreadable, drifted, or unknown), changing the core routing mode, editing custom rules in `ProfileRules` mode, or modifying templates under `dialer-proxy`-chained static nodes, while isolating HTTP provider cache filenames by `name + url` hash.
+- **Direct-Bypass DNS Leak Redline, Six-Level WFP Weight Ladder & Privilege Isolation**: Outbound ports `53` (DNS) and `853` (DoT) can never bypass via Tailscale (including MagicDNS `100.100.100.100:53`) or the LAN allowlist—neither online in WinDivert nor offline under persistent WFP rules; wide LAN CIDRs automatically exclude detected IPv4 default gateways unless overridden by an explicit single-host entry (with automatic WFP resynchronization when gateways change); **Block IPv6 on Proxied Apps** strictly takes precedence over all IPv6 direct bypass both online and in WFP; offline Kill Switch direct bypass uses an atomic six-level WFP weight ladder with fail-closed intersection across overlapping Kill Switch proxy rules and unconditional `Block` precedence; both live saves and backup imports strictly reject public IPs, spanning CIDRs, non-zero CIDR host bits, loopback, Fake-IP, Tailscale ranges in the LAN allowlist, and explicit ports `53`/`853`; and saving direct-bypass configuration is strictly Administrator-only while `UserEngineStatus` omits both `direct_bypass` settings and detected default gateways.
 
 ## [0.7.1] - 2026-12-10
 
