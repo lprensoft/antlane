@@ -287,6 +287,7 @@ impl AntlaneEngine {
             service_resolver,
             nat_table: Arc::new(NatTable::new()),
             socket_pids: dashmap::DashMap::new(),
+            udp_flow_pids: dashmap::DashMap::new(),
             tcp_bypass: dashmap::DashMap::new(),
             udp_policies: dashmap::DashMap::new(),
             udp_relays: dashmap::DashMap::new(),
@@ -510,6 +511,86 @@ impl AntlaneEngine {
         Ok(engine)
     }
 
+    #[doc(hidden)]
+    pub fn new_offline_for_test(config_path: PathBuf) -> Arc<Self> {
+        let config = match load_config_state(&config_path) {
+            ConfigLoadState::Loaded(cfg) => cfg,
+            ConfigLoadState::NotFound | ConfigLoadState::Failed(_) => AppConfig::default(),
+        };
+        let mihomo_pid = Arc::new(AtomicU32::new(0));
+        let mihomo = MihomoManager::new(&config_path, Arc::clone(&mihomo_pid));
+        mihomo.set_initial_custom_proxies(config.proxies.clone());
+        mihomo.set_initial_rule_policies(
+            extract_mihomo_rule_bindings(&config.rules),
+            extract_mihomo_kill_switch_rules(&config.rules),
+        );
+        mihomo.set_initial_system_updater(config.system_updater.clone(), config.default_proxy_id);
+
+        let process_tree = Arc::new(ProcessTreeTracker::new());
+        process_tree.update_rules(&config.rules);
+        let events = Arc::new(RingEventSink::new(100));
+        let event_sink: Arc<dyn EventSink> = events.clone();
+        let (policy_tx, _) = tokio::sync::watch::channel(0u64);
+        let state = Arc::new(SharedInterceptorState {
+            config: RwLock::new(config),
+            health: RwLock::new(HashMap::new()),
+            process_tree,
+            service_resolver: Arc::new(ServicePidResolver::new()),
+            nat_table: Arc::new(NatTable::new()),
+            socket_pids: dashmap::DashMap::new(),
+            udp_flow_pids: dashmap::DashMap::new(),
+            tcp_bypass: dashmap::DashMap::new(),
+            udp_policies: dashmap::DashMap::new(),
+            udp_relays: dashmap::DashMap::new(),
+            policy_tx,
+            counters: InterceptorCounters::default(),
+            event_sink,
+            next_event_id: AtomicU64::new(0),
+            next_flow_id: AtomicU64::new(0),
+            self_pid: std::process::id(),
+            mihomo_pid,
+            mihomo_proxy: RwLock::new(None),
+            mihomo_target_ports: RwLock::new(HashMap::new()),
+            mihomo_ks_rules_port: RwLock::new(None),
+            mihomo_ks_target_ports: RwLock::new(HashMap::new()),
+            mihomo_direct_blocked_rules: RwLock::new(HashMap::new()),
+            mihomo_ks_strict_epoch: AtomicU64::new(0),
+            mihomo_system_updater_port: RwLock::new(None),
+            mihomo_system_updater_route: RwLock::new(None),
+            ipv6_log_last: dashmap::DashMap::new(),
+            dns_state: RwLock::new(RuntimeDnsState::default()),
+            dns_inflight: dashmap::DashMap::new(),
+            next_dns_tx_id: AtomicU16::new(1),
+            dns_log_last: dashmap::DashMap::new(),
+            dns_forward_tx: RwLock::new(None),
+            traffic_stats: TrafficStatsCollector::new_in_memory(),
+        });
+
+        Arc::new(Self {
+            config_path,
+            state,
+            mihomo,
+            traffic_stats: TrafficStatsCollector::new_in_memory(),
+            events,
+            windivert_loaded: AtomicBool::new(false),
+            windivert_error: RwLock::new(None),
+            config_error: RwLock::new(None),
+            interceptor: AsyncMutex::new(None),
+            wfp: AsyncMutex::new(None),
+            wfp_active: Arc::new(AtomicBool::new(false)),
+            persistent_rules: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            wfp_error: RwLock::new(None),
+            wfp_filters: RwLock::new(Vec::new()),
+            github_bridges: AsyncMutex::new(HashMap::new()),
+            mixed_events: Arc::new(RingEventSink::new(100)),
+            next_mixed_event_id: AtomicU64::new(0),
+            seen_mixed_event_ids: Mutex::new(HashSet::new()),
+            rule_mutation_lock: AsyncMutex::new(()),
+            started_at_ms: 0,
+            bg_tasks: Mutex::new(Vec::new()),
+        })
+    }
+
     fn spawn_background_workers(self: &Arc<Self>) {
         let mut tasks = self.bg_tasks.lock().unwrap();
 
@@ -535,6 +616,10 @@ impl AntlaneEngine {
                 eng1.state
                     .tcp_bypass
                     .retain(|_, ts| now.duration_since(*ts) < Duration::from_secs(300));
+                eng1.state.udp_flow_pids.retain(|_, entries| {
+                    entries.retain(|e| now.duration_since(e.established_at) < Duration::from_secs(300));
+                    !entries.is_empty()
+                });
                 eng1.state
                     .udp_relays
                     .retain(|_, ch| ch.is_recent(now, Duration::from_secs(65)));
@@ -2908,6 +2993,16 @@ impl AntlaneEngine {
     }
 
     pub async fn set_mihomo_mode(&self, mode: MihomoMode) -> Result<()> {
+        self.set_mihomo_mode_for_caller(mode, true).await
+    }
+
+    pub async fn set_mihomo_mode_for_caller(
+        &self,
+        mode: MihomoMode,
+        caller_elevated: bool,
+    ) -> Result<()> {
+        self.mihomo
+            .check_mode_change_allowed_for_caller(mode, caller_elevated)?;
         let prev_cfg = self.mihomo.config();
         let dns_active = prev_cfg.enabled && prev_cfg.dns.scope != DnsProxyScope::Off;
         let system_updater_active = self.state.config.read().unwrap().system_updater.enabled;
@@ -2917,7 +3012,10 @@ impl AntlaneEngine {
             self.state.clear_caches();
             let _ = self.sync_wfp_state().await;
         }
-        let res = self.mihomo.set_mode(mode, block_ipv6).await;
+        let res = self
+            .mihomo
+            .set_mode_for_caller(mode, block_ipv6, caller_elevated)
+            .await;
         self.sync_mihomo_runtime_to_state().await;
         if res.is_ok() && prev_cfg.mode != mode && (dns_active || system_updater_active) {
             self.state.clear_caches();
@@ -2935,6 +3033,17 @@ impl AntlaneEngine {
     }
 
     pub async fn select_mihomo_proxy(&self, group: &str, proxy: &str) -> Result<()> {
+        self.select_mihomo_proxy_for_caller(group, proxy, true).await
+    }
+
+    pub async fn select_mihomo_proxy_for_caller(
+        &self,
+        group: &str,
+        proxy: &str,
+        caller_elevated: bool,
+    ) -> Result<()> {
+        self.mihomo
+            .check_select_proxy_allowed_for_caller(group, caller_elevated)?;
         let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
         let preview = self.mihomo.preview_direct_blocks_for_selection(group, proxy);
         let pre_blocked = self.apply_direct_block_preview(&preview);
@@ -2942,14 +3051,17 @@ impl AntlaneEngine {
             self.state.clear_caches();
             let _ = self.sync_wfp_state().await;
         }
-        let outcome: SelectProxyOutcome =
-            match self.mihomo.select_proxy(group, proxy, block_ipv6).await {
-                Ok(outcome) => outcome,
-                Err(e) => {
-                    self.sync_mihomo_runtime_to_state().await;
-                    return Err(e);
-                }
-            };
+        let outcome: SelectProxyOutcome = match self
+            .mihomo
+            .select_proxy_for_caller(group, proxy, block_ipv6, caller_elevated)
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                self.sync_mihomo_runtime_to_state().await;
+                return Err(e);
+            }
+        };
         if outcome.reloaded_yaml
             || outcome.dns_changed
             || outcome.direct_blocks_changed
@@ -3171,7 +3283,15 @@ impl AntlaneEngine {
         let prev_mihomo_cfg = self.mihomo.config();
         let had_config_error = self.config_error.read().unwrap().is_some();
         let prev_config_raw = if had_config_error {
-            std::fs::read(&self.config_path).ok()
+            match read_pre_import_config_bytes(&self.config_path) {
+                Ok(raw) => raw,
+                Err(read_err) => {
+                    let detail = read_err.to_string();
+                    error!("{}", detail);
+                    *self.config_error.write().unwrap() = Some(detail);
+                    return Err(read_err);
+                }
+            }
         } else {
             None
         };
@@ -3232,23 +3352,16 @@ impl AntlaneEngine {
         {
             Ok(w) => w,
             Err(e) => {
-                if had_config_error {
-                    if let Some(raw) = prev_config_raw {
-                        let tmp = self
-                            .config_path
-                            .with_extension(format!("rollback.{}.tmp", std::process::id()));
-                        if std::fs::write(&tmp, &raw).is_ok() {
-                            if std::fs::rename(&tmp, &self.config_path).is_err() {
-                                let _ = std::fs::remove_file(&tmp);
-                            } else {
-                                harden_program_data_path(&self.config_path);
-                            }
-                        }
-                    }
-                } else {
-                    let _ = save_config(&self.config_path, &prev_app_config);
-                }
-                return Err(e);
+                self.sync_mihomo_runtime_to_state().await;
+                return Err(rollback_main_config_after_backup_failure(
+                    &self.config_error,
+                    had_config_error,
+                    &prev_app_config,
+                    prev_config_raw.as_deref(),
+                    e,
+                    |cfg| save_config(&self.config_path, cfg),
+                    |raw| restore_raw_config_file_atomic(&self.config_path, raw),
+                ));
             }
         };
 
@@ -3496,6 +3609,91 @@ fn ensure_backup_export_authorized(encrypted: bool, caller_elevated: bool) -> Re
         ));
     }
     Ok(())
+}
+
+fn read_pre_import_config_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(anyhow!(
+            "还原备份前读取现有主配置文件（{}）失败，为避免回滚快照不完整已中止操作: {e}",
+            path.display()
+        )),
+    }
+}
+
+fn restore_raw_config_file_atomic(target: &Path, raw: Option<&[u8]>) -> Result<()> {
+    match raw {
+        Some(bytes) => {
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)?;
+                harden_program_data_dir(parent);
+            }
+            let file_name = target
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("config.json");
+            let tmp = target.with_file_name(format!(
+                "{file_name}.rollback.{}.tmp",
+                Uuid::new_v4().simple()
+            ));
+            if let Err(e) = std::fs::write(&tmp, bytes) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e.into());
+            }
+            if let Err(e) = std::fs::rename(&tmp, target) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e.into());
+            }
+            harden_program_data_path(target);
+            Ok(())
+        }
+        None => match std::fs::remove_file(target) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.into()),
+        },
+    }
+}
+
+fn rollback_main_config_after_backup_failure<FSave, FRestoreRaw>(
+    config_error: &RwLock<Option<String>>,
+    had_config_error: bool,
+    prev_app_config: &AppConfig,
+    prev_config_raw: Option<&[u8]>,
+    primary_err: anyhow::Error,
+    save_prev_cfg: FSave,
+    restore_raw_cfg: FRestoreRaw,
+) -> anyhow::Error
+where
+    FSave: FnOnce(&AppConfig) -> Result<()>,
+    FRestoreRaw: FnOnce(Option<&[u8]>) -> Result<()>,
+{
+    let rb_res = if had_config_error {
+        restore_raw_cfg(prev_config_raw)
+    } else {
+        save_prev_cfg(prev_app_config)
+    };
+    match rb_res {
+        Ok(()) => primary_err,
+        Err(rb_err) => {
+            let full_msg = format!(
+                "还原备份失败: {primary_err}；且自动回滚主配置 (config.json) 失败（磁盘与内存规则可能不一致，已暂停后续配置写入，请检查文件锁定/权限后重新导入或重启服务）: {rb_err}"
+            );
+            error!("{}", full_msg);
+            let prev_err = config_error.read().unwrap().clone();
+            let err_state = match prev_err {
+                Some(old) if had_config_error => format!(
+                    "备份导入失败后主配置回滚写入失败，磁盘与内存状态可能不一致: {rb_err}（原加载错误: {old}）"
+                ),
+                _ => format!(
+                    "备份导入失败后主配置回滚写入失败，磁盘与内存状态可能不一致: {rb_err}"
+                ),
+            };
+            *config_error.write().unwrap() = Some(err_state);
+            anyhow!(full_msg)
+        }
+    }
 }
 
 fn commit_restored_app_state(
@@ -4502,6 +4700,7 @@ mod tests {
             service_resolver: Arc::new(ServicePidResolver::new()),
             nat_table: Arc::new(NatTable::new()),
             socket_pids: dashmap::DashMap::new(),
+            udp_flow_pids: dashmap::DashMap::new(),
             tcp_bypass: dashmap::DashMap::new(),
             udp_policies: dashmap::DashMap::new(),
             udp_relays: dashmap::DashMap::new(),
@@ -5305,6 +5504,7 @@ mod tests {
             service_resolver: Arc::new(ServicePidResolver::new()),
             nat_table: Arc::new(NatTable::new()),
             socket_pids: dashmap::DashMap::new(),
+            udp_flow_pids: dashmap::DashMap::new(),
             tcp_bypass: dashmap::DashMap::new(),
             udp_policies: dashmap::DashMap::new(),
             udp_relays: dashmap::DashMap::new(),
@@ -5826,6 +6026,7 @@ mod tests {
             service_resolver: Arc::new(ServicePidResolver::new()),
             nat_table: Arc::new(NatTable::new()),
             socket_pids: dashmap::DashMap::new(),
+            udp_flow_pids: dashmap::DashMap::new(),
             tcp_bypass: dashmap::DashMap::new(),
             udp_policies: dashmap::DashMap::new(),
             udp_relays: dashmap::DashMap::new(),
@@ -5977,6 +6178,7 @@ mod tests {
             service_resolver: Arc::new(ServicePidResolver::new()),
             nat_table: Arc::new(NatTable::new()),
             socket_pids: dashmap::DashMap::new(),
+            udp_flow_pids: dashmap::DashMap::new(),
             tcp_bypass: dashmap::DashMap::new(),
             udp_policies: dashmap::DashMap::new(),
             udp_relays: dashmap::DashMap::new(),
@@ -6195,6 +6397,7 @@ mod tests {
             service_resolver: Arc::new(ServicePidResolver::new()),
             nat_table: Arc::new(NatTable::new()),
             socket_pids: dashmap::DashMap::new(),
+            udp_flow_pids: dashmap::DashMap::new(),
             tcp_bypass: dashmap::DashMap::new(),
             udp_policies: dashmap::DashMap::new(),
             udp_relays: dashmap::DashMap::new(),
@@ -6302,6 +6505,7 @@ mod tests {
             service_resolver: Arc::new(ServicePidResolver::new()),
             nat_table: Arc::new(NatTable::new()),
             socket_pids: dashmap::DashMap::new(),
+            udp_flow_pids: dashmap::DashMap::new(),
             tcp_bypass: dashmap::DashMap::new(),
             udp_policies: dashmap::DashMap::new(),
             udp_relays: dashmap::DashMap::new(),
@@ -6432,6 +6636,7 @@ mod tests {
             service_resolver: Arc::new(ServicePidResolver::new()),
             nat_table: Arc::new(NatTable::new()),
             socket_pids: dashmap::DashMap::new(),
+            udp_flow_pids: dashmap::DashMap::new(),
             tcp_bypass: dashmap::DashMap::new(),
             udp_policies: dashmap::DashMap::new(),
             udp_relays: dashmap::DashMap::new(),
@@ -6644,6 +6849,7 @@ mod tests {
             service_resolver: Arc::new(ServicePidResolver::new()),
             nat_table: Arc::new(NatTable::new()),
             socket_pids: dashmap::DashMap::new(),
+            udp_flow_pids: dashmap::DashMap::new(),
             tcp_bypass: dashmap::DashMap::new(),
             udp_policies: dashmap::DashMap::new(),
             udp_relays: dashmap::DashMap::new(),
@@ -6886,6 +7092,7 @@ rules:
             service_resolver: Arc::new(ServicePidResolver::new()),
             nat_table: Arc::new(NatTable::new()),
             socket_pids: dashmap::DashMap::new(),
+            udp_flow_pids: dashmap::DashMap::new(),
             tcp_bypass: dashmap::DashMap::new(),
             udp_policies: dashmap::DashMap::new(),
             udp_relays: dashmap::DashMap::new(),
@@ -6997,6 +7204,7 @@ rules:
             service_resolver: Arc::new(ServicePidResolver::new()),
             nat_table: Arc::new(NatTable::new()),
             socket_pids: dashmap::DashMap::new(),
+            udp_flow_pids: dashmap::DashMap::new(),
             tcp_bypass: dashmap::DashMap::new(),
             udp_policies: dashmap::DashMap::new(),
             udp_relays: dashmap::DashMap::new(),
@@ -7211,6 +7419,7 @@ rules:
             service_resolver: Arc::new(ServicePidResolver::new()),
             nat_table: Arc::new(NatTable::new()),
             socket_pids: dashmap::DashMap::new(),
+            udp_flow_pids: dashmap::DashMap::new(),
             tcp_bypass: dashmap::DashMap::new(),
             udp_policies: dashmap::DashMap::new(),
             udp_relays: dashmap::DashMap::new(),
@@ -7294,6 +7503,101 @@ rules:
             del_admin_err.contains("SecretCorpAppRule"),
             "admin delete rejection should retain rule name: {del_admin_err}"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backup_main_config_rollback_reports_write_and_read_failures_and_marks_config_error() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-backup-main-rollback-{}",
+            Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let prev_cfg = AppConfig::default();
+
+        // 1. Normal config where write-back succeeds -> preserves original error and keeps config_error = None
+        let err_slot_ok = RwLock::new(None);
+        let returned_ok = rollback_main_config_after_backup_failure(
+            &err_slot_ok,
+            false,
+            &prev_cfg,
+            None,
+            anyhow!("mihomo restore failed"),
+            |_| Ok(()),
+            |_| unreachable!("corrupted path should not run"),
+        );
+        assert_eq!(returned_ok.to_string(), "mihomo restore failed");
+        assert!(err_slot_ok.read().unwrap().is_none());
+
+        // 2. Normal config where write-back FAILS -> merges primary + rollback errors & marks config_error
+        let err_slot_write_fail = RwLock::new(None);
+        let returned_write_fail = rollback_main_config_after_backup_failure(
+            &err_slot_write_fail,
+            false,
+            &prev_cfg,
+            None,
+            anyhow!("mihomo restore failed"),
+            |_| Err(anyhow!("disk write denied")),
+            |_| unreachable!(),
+        );
+        let msg_write_fail = returned_write_fail.to_string();
+        assert!(msg_write_fail.contains("mihomo restore failed"), "got: {msg_write_fail}");
+        assert!(msg_write_fail.contains("自动回滚主配置 (config.json) 失败"), "got: {msg_write_fail}");
+        assert!(msg_write_fail.contains("disk write denied"), "got: {msg_write_fail}");
+        let recorded_err = err_slot_write_fail.read().unwrap().clone().unwrap();
+        assert!(recorded_err.contains("disk write denied"), "got: {recorded_err}");
+
+        // 3. Corrupted config where real filesystem raw restore fails (target replaced with non-empty dir)
+        let blocked_cfg_path = dir.join("blocked-config.json");
+        std::fs::create_dir_all(blocked_cfg_path.join("lock-entry")).unwrap();
+        let err_slot_corrupt = RwLock::new(Some("parse syntax error".into()));
+        let returned_corrupt = rollback_main_config_after_backup_failure(
+            &err_slot_corrupt,
+            true,
+            &prev_cfg,
+            Some(br#"{broken json"#),
+            anyhow!("mihomo restore failed"),
+            |_| unreachable!(),
+            |raw| restore_raw_config_file_atomic(&blocked_cfg_path, raw),
+        );
+        let msg_corrupt = returned_corrupt.to_string();
+        assert!(msg_corrupt.contains("mihomo restore failed"), "got: {msg_corrupt}");
+        assert!(msg_corrupt.contains("自动回滚主配置 (config.json) 失败"), "got: {msg_corrupt}");
+        let corrupt_state = err_slot_corrupt.read().unwrap().clone().unwrap();
+        assert!(corrupt_state.contains("回滚写入失败"), "got: {corrupt_state}");
+        assert!(corrupt_state.contains("parse syntax error"), "got: {corrupt_state}");
+
+        // 4. Corrupted config where pre-import config.json did not exist -> removes staged file;
+        //    and fails cleanly if removal is blocked (non-empty dir at target path)
+        let staged_path = dir.join("missing-before.json");
+        std::fs::write(&staged_path, b"staged").unwrap();
+        assert!(staged_path.exists());
+        let err_slot_missing = RwLock::new(Some("missing".into()));
+        let returned_missing_ok = rollback_main_config_after_backup_failure(
+            &err_slot_missing,
+            true,
+            &prev_cfg,
+            None,
+            anyhow!("mihomo restore failed"),
+            |_| unreachable!(),
+            |raw| restore_raw_config_file_atomic(&staged_path, raw),
+        );
+        assert_eq!(returned_missing_ok.to_string(), "mihomo restore failed");
+        assert!(!staged_path.exists(), "staged config.json must be removed on rollback");
+
+        // 5. Unreadable pre-import file (directory instead of file) fails fast before overwrite
+        let unreadable_err = read_pre_import_config_bytes(&blocked_cfg_path)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            unreadable_err.contains("读取现有主配置文件"),
+            "got: {unreadable_err}"
+        );
+
+        let absent_path = dir.join("absent-config.json");
+        assert_eq!(read_pre_import_config_bytes(&absent_path).unwrap(), None);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

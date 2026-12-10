@@ -7,9 +7,10 @@ use crate::sniffer::{sniff_domain, tls_client_hello_expected_len, MAX_TLS_CLIENT
 use crate::traffic_stats::{FlowByteCounters, FlowProto, TrafficStatsCollector};
 use crate::windivert_ffi::{
     host_u32x4_to_ip, recalc_ipv4_checksums_in_place, recalc_ipv6_tcp_checksum_in_place,
-    WinDivertAddress, WinDivertApi, WinDivertHandle, WINDIVERT_EVENT_SOCKET_BIND,
-    WINDIVERT_EVENT_SOCKET_CLOSE, WINDIVERT_EVENT_SOCKET_CONNECT, WINDIVERT_FLAG_RECV_ONLY,
-    WINDIVERT_FLAG_SNIFF, WINDIVERT_LAYER_NETWORK, WINDIVERT_LAYER_SOCKET, WINDIVERT_MTU_MAX,
+    WinDivertAddress, WinDivertApi, WinDivertHandle, WINDIVERT_EVENT_FLOW_DELETED,
+    WINDIVERT_EVENT_FLOW_ESTABLISHED, WINDIVERT_EVENT_SOCKET_BIND, WINDIVERT_EVENT_SOCKET_CLOSE,
+    WINDIVERT_EVENT_SOCKET_CONNECT, WINDIVERT_FLAG_RECV_ONLY, WINDIVERT_FLAG_SNIFF,
+    WINDIVERT_LAYER_FLOW, WINDIVERT_LAYER_NETWORK, WINDIVERT_LAYER_SOCKET, WINDIVERT_MTU_MAX,
     WINDIVERT_PARAM_QUEUE_LENGTH, WINDIVERT_PARAM_QUEUE_SIZE, WINDIVERT_PARAM_QUEUE_TIME,
 };
 use antlane_common::{
@@ -42,6 +43,7 @@ use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 
 pub const DEFAULT_RELAY_PORT: u16 = 19081;
 pub const SOCKET_LAYER_FILTER: &str = "!loopback and (tcp or udp)";
+pub const FLOW_LAYER_FILTER: &str = "outbound and !loopback and udp";
 pub const NETWORK_LAYER_FILTER: &str =
     "!loopback and ((ip and (tcp or udp)) or (ipv6 and outbound and (tcp or udp)))";
 
@@ -329,7 +331,6 @@ pub struct PendingDnsUdpQuery {
 pub enum DualStackV4Eligibility {
     NativeV4,
     PureV6Only,
-    WildcardUdpV6,
     MappedV4 {
         local_v4: Option<Ipv4Addr>,
         remote_v4: Option<Ipv4Addr>,
@@ -341,6 +342,15 @@ pub enum DualStackV4Eligibility {
 pub struct SocketPidEntry {
     pub pid: u32,
     pub v4_eligibility: DualStackV4Eligibility,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UdpFlowPidEntry {
+    pub local_ip: Ipv4Addr,
+    pub remote_ip: Ipv4Addr,
+    pub remote_port: u16,
+    pub pid: u32,
+    pub established_at: Instant,
 }
 
 impl SocketPidEntry {
@@ -356,17 +366,24 @@ impl SocketPidEntry {
                     && remote_v4 == Some(dst_ip)
                     && (remote_port == 0 || remote_port == dst_port)
             }
-            DualStackV4Eligibility::PureV6Only | DualStackV4Eligibility::WildcardUdpV6 => false,
+            DualStackV4Eligibility::PureV6Only => false,
         }
     }
 
-    fn matches_ipv4_udp(&self, src_ip: Ipv4Addr, allow_wildcard_v6: bool) -> bool {
+    fn matches_ipv4_udp(&self, src_ip: Ipv4Addr, dst_ip: Ipv4Addr, dst_port: u16) -> bool {
         match self.v4_eligibility {
             DualStackV4Eligibility::NativeV4 => true,
-            DualStackV4Eligibility::MappedV4 { local_v4, .. } => {
-                local_v4.map_or(true, |l| l == src_ip || l.is_unspecified())
+            DualStackV4Eligibility::MappedV4 {
+                local_v4,
+                remote_v4,
+                remote_port,
+            } => {
+                (local_v4.is_some() || remote_v4.is_some())
+                    && local_v4.map_or(true, |l| l == src_ip || l.is_unspecified())
+                    && remote_v4.map_or(true, |r| {
+                        r == dst_ip && (remote_port == 0 || remote_port == dst_port)
+                    })
             }
-            DualStackV4Eligibility::WildcardUdpV6 => allow_wildcard_v6,
             DualStackV4Eligibility::PureV6Only => false,
         }
     }
@@ -374,8 +391,8 @@ impl SocketPidEntry {
 
 pub(crate) fn classify_socket_v4_eligibility(
     is_ipv6: bool,
-    protocol: u8,
-    event: u8,
+    _protocol: u8,
+    _event: u8,
     local_ip: IpAddr,
     remote_ip: IpAddr,
     remote_port: u16,
@@ -398,12 +415,8 @@ pub(crate) fn classify_socket_v4_eligibility(
             remote_port,
         };
     }
-    if protocol == 17
-        && event == WINDIVERT_EVENT_SOCKET_BIND
-        && local_ip == IpAddr::V6(Ipv6Addr::UNSPECIFIED)
-    {
-        return DualStackV4Eligibility::WildcardUdpV6;
-    }
+    // Windows defaults AF_INET6 sockets to IPV6_V6ONLY = 1; an unbound `[::]:port` socket cannot
+    // prove dual-stack IPv4 capability and must wait for explicit `::ffff:v4` or FLOW attribution.
     DualStackV4Eligibility::PureV6Only
 }
 
@@ -414,6 +427,7 @@ pub struct SharedInterceptorState {
     pub service_resolver: Arc<ServicePidResolver>,
     pub nat_table: Arc<NatTable>,
     pub socket_pids: DashMap<(bool, u8, u16), SocketPidEntry>,
+    pub udp_flow_pids: DashMap<u16, Vec<UdpFlowPidEntry>>,
     pub tcp_bypass: DashMap<(u16, IpAddr, u16), Instant>,
     pub udp_policies: DashMap<u16, UdpBindPolicy>,
     pub udp_relays: DashMap<UdpSessionKey, UdpRelayChannel>,
@@ -502,23 +516,132 @@ impl SharedInterceptorState {
             .or_else(|| lookup_dual_stack_tcp_pid_for_v4(src_ip, src_port, dst_ip, dst_port))
     }
 
+    pub(crate) fn record_ipv4_udp_flow(
+        &self,
+        local_ip: Ipv4Addr,
+        local_port: u16,
+        remote_ip: Ipv4Addr,
+        remote_port: u16,
+        pid: u32,
+    ) {
+        const MAX_PORT_BUCKETS: usize = 8192;
+        const MAX_FLOWS_PER_PORT: usize = 128;
+        const STALE_FLOW_TTL: Duration = Duration::from_secs(300);
+
+        if pid == 0
+            || local_port == 0
+            || remote_port == 0
+            || local_ip.is_unspecified()
+            || remote_ip.is_unspecified()
+        {
+            return;
+        }
+        let now = Instant::now();
+        if !self.udp_flow_pids.contains_key(&local_port)
+            && self.udp_flow_pids.len() >= MAX_PORT_BUCKETS
+        {
+            self.udp_flow_pids.retain(|_, entries| {
+                entries.retain(|e| now.saturating_duration_since(e.established_at) < STALE_FLOW_TTL);
+                !entries.is_empty()
+            });
+            if self.udp_flow_pids.len() >= MAX_PORT_BUCKETS {
+                return;
+            }
+        }
+        let mut entries = self.udp_flow_pids.entry(local_port).or_default();
+        if let Some(existing) = entries.iter_mut().find(|e| {
+            e.local_ip == local_ip && e.remote_ip == remote_ip && e.remote_port == remote_port
+        }) {
+            existing.pid = pid;
+            existing.established_at = now;
+            return;
+        }
+        entries.retain(|e| now.saturating_duration_since(e.established_at) < STALE_FLOW_TTL);
+        if entries.len() >= MAX_FLOWS_PER_PORT {
+            entries.remove(0);
+        }
+        entries.push(UdpFlowPidEntry {
+            local_ip,
+            remote_ip,
+            remote_port,
+            pid,
+            established_at: now,
+        });
+    }
+
+    pub(crate) fn remove_ipv4_udp_flow(
+        &self,
+        local_ip: Ipv4Addr,
+        local_port: u16,
+        remote_ip: Ipv4Addr,
+        remote_port: u16,
+        pid: u32,
+    ) {
+        if let Some(mut entries) = self.udp_flow_pids.get_mut(&local_port) {
+            entries.retain(|e| {
+                !(e.local_ip == local_ip
+                    && e.remote_ip == remote_ip
+                    && e.remote_port == remote_port
+                    && e.pid == pid)
+            });
+            let empty = entries.is_empty();
+            drop(entries);
+            if empty {
+                self.udp_flow_pids
+                    .remove_if(&local_port, |_, entries| entries.is_empty());
+            }
+        }
+    }
+
+    pub(crate) fn remove_udp_flows_for_socket(&self, local_port: u16, pid: u32) {
+        if let Some(mut entries) = self.udp_flow_pids.get_mut(&local_port) {
+            entries.retain(|e| e.pid != pid);
+            let empty = entries.is_empty();
+            drop(entries);
+            if empty {
+                self.udp_flow_pids
+                    .remove_if(&local_port, |_, entries| entries.is_empty());
+            }
+        }
+    }
+
+    pub(crate) fn lookup_ipv4_udp_flow_pid(
+        &self,
+        src_ip: Ipv4Addr,
+        src_port: u16,
+        dst_ip: Ipv4Addr,
+        dst_port: u16,
+    ) -> Option<u32> {
+        self.udp_flow_pids.get(&src_port).and_then(|entries| {
+            entries
+                .iter()
+                .rev()
+                .find(|e| e.local_ip == src_ip && e.remote_ip == dst_ip && e.remote_port == dst_port)
+                .map(|e| e.pid)
+        })
+    }
+
     pub(crate) fn resolve_ipv4_udp_pid_prefer_table(
         &self,
         src_ip: Ipv4Addr,
         src_port: u16,
+        dst_ip: Ipv4Addr,
+        dst_port: u16,
         live_v4_pid: Option<u32>,
-        allow_wildcard_v6: bool,
     ) -> Option<u32> {
         if let Some(pid) = lookup_udp_pid_v4(src_ip, src_port).or(live_v4_pid) {
             return Some(pid);
         }
-        match lookup_dual_stack_udp_pid_for_v4(src_ip, src_port, allow_wildcard_v6) {
+        if let Some(pid) = self.lookup_ipv4_udp_flow_pid(src_ip, src_port, dst_ip, dst_port) {
+            return Some(pid);
+        }
+        match lookup_dual_stack_udp_pid_for_v4(src_ip, src_port) {
             DualStackUdpLookup::Found(pid) => Some(pid),
             DualStackUdpLookup::Ambiguous => None,
             DualStackUdpLookup::NotFound => self
                 .socket_pids
                 .get(&(true, 17, src_port))
-                .filter(|entry| entry.matches_ipv4_udp(src_ip, allow_wildcard_v6))
+                .filter(|entry| entry.matches_ipv4_udp(src_ip, dst_ip, dst_port))
                 .map(|entry| entry.pid),
         }
     }
@@ -527,29 +650,29 @@ impl SharedInterceptorState {
         &self,
         src_ip: Ipv4Addr,
         src_port: u16,
+        dst_ip: Ipv4Addr,
+        dst_port: u16,
         live_v4_pid: Option<u32>,
     ) -> Option<u32> {
         if let Some(pid) = live_v4_pid.or_else(|| lookup_udp_pid_v4(src_ip, src_port)) {
             return Some(pid);
         }
-        // Check explicit MappedV4 cache first, then kernel AF_INET6 table (which also detects
-        // multi-PID `[::]:port` ambiguity), and only fall back to cached WildcardUdpV6 on NotFound.
+        if let Some(pid) = self.lookup_ipv4_udp_flow_pid(src_ip, src_port, dst_ip, dst_port) {
+            return Some(pid);
+        }
+        // Check explicit MappedV4 cache first, then kernel AF_INET6 table for explicit `::ffff:v4`
+        // (and explicit `::ffff:0.0.0.0`) rows; never trust plain `[::]` wildcard IPv6 bindings.
         if let Some(pid) = self
             .socket_pids
             .get(&(true, 17, src_port))
-            .filter(|entry| entry.matches_ipv4_udp(src_ip, false))
+            .filter(|entry| entry.matches_ipv4_udp(src_ip, dst_ip, dst_port))
             .map(|entry| entry.pid)
         {
             return Some(pid);
         }
-        match lookup_dual_stack_udp_pid_for_v4(src_ip, src_port, true) {
+        match lookup_dual_stack_udp_pid_for_v4(src_ip, src_port) {
             DualStackUdpLookup::Found(pid) => Some(pid),
-            DualStackUdpLookup::Ambiguous => None,
-            DualStackUdpLookup::NotFound => self
-                .socket_pids
-                .get(&(true, 17, src_port))
-                .filter(|entry| entry.matches_ipv4_udp(src_ip, true))
-                .map(|entry| entry.pid),
+            DualStackUdpLookup::Ambiguous | DualStackUdpLookup::NotFound => None,
         }
     }
 
@@ -917,8 +1040,10 @@ pub struct WinDivertInterceptor {
     relay_port: u16,
     running: Arc<AtomicBool>,
     socket_handle: Arc<WinDivertHandle>,
+    flow_handle: Option<Arc<WinDivertHandle>>,
     network_handle: Arc<WinDivertHandle>,
     socket_thread: Option<JoinHandle<()>>,
+    flow_thread: Option<JoinHandle<()>>,
     network_thread: Option<JoinHandle<()>>,
     relay_task: Option<tokio::task::JoinHandle<()>>,
     dns_task: Option<tokio::task::JoinHandle<()>>,
@@ -997,6 +1122,41 @@ impl WinDivertInterceptor {
         let _ = socket_handle.set_param(WINDIVERT_PARAM_QUEUE_LENGTH, 8192);
         let _ = socket_handle.set_param(WINDIVERT_PARAM_QUEUE_TIME, 2000);
 
+        // WINDIVERT_LAYER_FLOW provides exact kernel 5-tuple attribution (including dual-stack
+        // IPv4-mapped UDP flows from `[::]:port` sockets) without touching packet forwarding.
+        let flow_handle = {
+            let mut retry_idx = 0usize;
+            loop {
+                match api.open_with_win32_error(
+                    FLOW_LAYER_FILTER,
+                    WINDIVERT_LAYER_FLOW,
+                    95,
+                    WINDIVERT_FLAG_SNIFF | WINDIVERT_FLAG_RECV_ONLY,
+                ) {
+                    Ok(handle) => {
+                        let _ = handle.set_param(WINDIVERT_PARAM_QUEUE_LENGTH, 8192);
+                        let _ = handle.set_param(WINDIVERT_PARAM_QUEUE_TIME, 2000);
+                        break Some(Arc::new(handle));
+                    }
+                    Err((win32_err, err)) => {
+                        if crate::windivert_ffi::is_transient_windivert_open_error(win32_err)
+                            && retry_idx < TRANSIENT_RETRY_DELAYS_MS.len()
+                        {
+                            let delay_ms = TRANSIENT_RETRY_DELAYS_MS[retry_idx];
+                            retry_idx += 1;
+                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                            continue;
+                        }
+                        warn!(
+                            "WinDivert FLOW layer failed to open (continuing with SOCKET/IPHelper attribution): {}",
+                            err
+                        );
+                        break None;
+                    }
+                }
+            }
+        };
+
         let network_handle = Arc::new(api.open(
             NETWORK_LAYER_FILTER,
             WINDIVERT_LAYER_NETWORK,
@@ -1035,6 +1195,21 @@ impl WinDivertInterceptor {
                 run_socket_loop(s_handle, s_state, s_running);
             })?;
 
+        let flow_thread = if let Some(ref f_handle) = flow_handle {
+            let fh = Arc::clone(f_handle);
+            let f_state = Arc::clone(&state);
+            let f_running = Arc::clone(&running);
+            Some(
+                std::thread::Builder::new()
+                    .name("antlane-wd-flow".into())
+                    .spawn(move || {
+                        run_flow_loop(fh, f_state, f_running);
+                    })?,
+            )
+        } else {
+            None
+        };
+
         let n_api = Arc::clone(&api);
         let n_handle = Arc::clone(&network_handle);
         let n_state = Arc::clone(&state);
@@ -1054,15 +1229,17 @@ impl WinDivertInterceptor {
             })?;
 
         info!(
-            "WinDivert dual-layer interceptor started (TCP relay port {})",
+            "WinDivert multi-layer interceptor started (TCP relay port {})",
             relay_port
         );
         Ok(Self {
             relay_port,
             running,
             socket_handle,
+            flow_handle,
             network_handle,
             socket_thread: Some(socket_thread),
+            flow_thread,
             network_thread: Some(network_thread),
             relay_task: Some(relay_task),
             dns_task: Some(dns_task),
@@ -1079,6 +1256,9 @@ impl WinDivertInterceptor {
         *self.state.dns_forward_tx.write().unwrap() = None;
         self.state.dns_inflight.clear();
         self.socket_handle.shutdown_both();
+        if let Some(ref flow_handle) = self.flow_handle {
+            flow_handle.shutdown_both();
+        }
         self.network_handle.shutdown_both();
         if let Some(task) = self.relay_task.take() {
             task.abort();
@@ -1087,6 +1267,9 @@ impl WinDivertInterceptor {
             task.abort();
         }
         if let Some(t) = self.socket_thread.take() {
+            let _ = t.join();
+        }
+        if let Some(t) = self.flow_thread.take() {
             let _ = t.join();
         }
         if let Some(t) = self.network_thread.take() {
@@ -1225,10 +1408,64 @@ fn run_socket_loop(
                     e.pid == pid
                 });
             if sock.protocol == 17 {
+                state.remove_udp_flows_for_socket(sock.local_port, pid);
                 state
                     .udp_policies
                     .remove_if(&sock.local_port, |_, policy| policy.pid == pid);
             }
+        }
+    }
+}
+
+fn run_flow_loop(
+    handle: Arc<WinDivertHandle>,
+    state: Arc<SharedInterceptorState>,
+    running: Arc<AtomicBool>,
+) {
+    let mut addr = WinDivertAddress::default();
+    while running.load(Ordering::Relaxed) {
+        match handle.recv(&mut [], &mut addr) {
+            Ok(_) => {}
+            Err(e) => {
+                if running.load(Ordering::Relaxed) {
+                    warn!("WinDivert FLOW recv exited: {}", e);
+                }
+                break;
+            }
+        }
+
+        let flow = addr.flow();
+        if flow.protocol != 17
+            || flow.process_id == 0
+            || flow.local_port == 0
+            || flow.remote_port == 0
+        {
+            continue;
+        }
+        let is_ipv6 = addr.ipv6();
+        let (IpAddr::V4(local_ip), IpAddr::V4(remote_ip)) = (
+            host_u32x4_to_ip(flow.local_addr, is_ipv6),
+            host_u32x4_to_ip(flow.remote_addr, is_ipv6),
+        ) else {
+            continue;
+        };
+        let event = addr.event();
+        if event == WINDIVERT_EVENT_FLOW_ESTABLISHED {
+            state.record_ipv4_udp_flow(
+                local_ip,
+                flow.local_port,
+                remote_ip,
+                flow.remote_port,
+                flow.process_id,
+            );
+        } else if event == WINDIVERT_EVENT_FLOW_DELETED {
+            state.remove_ipv4_udp_flow(
+                local_ip,
+                flow.local_port,
+                remote_ip,
+                flow.remote_port,
+                flow.process_id,
+            );
         }
     }
 }
@@ -2590,15 +2827,18 @@ fn handle_outbound_ipv4_udp(
     }
 
     let roots_epoch = crate::process_tree::registered_windowsapps_roots_epoch();
-    // Only pass unambiguous native IPv4 or explicit ::ffff:v4 dual-stack PID to cache check
-    // so an unrelated IPv6 or wildcard [::] socket cannot thrash an active IPv4 socket's policy.
-    let unambiguous_live_udp_pid = live_udp_pid.or_else(|| {
-        state
-            .socket_pids
-            .get(&(true, 17, src_port))
-            .filter(|entry| entry.matches_ipv4_udp(src_ip, false))
-            .map(|entry| entry.pid)
-    });
+    // Only pass unambiguous native IPv4, exact 5-tuple FLOW attribution, or explicit ::ffff:v4
+    // dual-stack PID to cache check so an unrelated IPv6 or wildcard [::] socket cannot hijack
+    // an active IPv4 socket's policy.
+    let unambiguous_live_udp_pid = live_udp_pid
+        .or_else(|| state.lookup_ipv4_udp_flow_pid(src_ip, src_port, dst_ip, dst_port))
+        .or_else(|| {
+            state
+                .socket_pids
+                .get(&(true, 17, src_port))
+                .filter(|entry| entry.matches_ipv4_udp(src_ip, dst_ip, dst_port))
+                .map(|entry| entry.pid)
+        });
     let cached_valid =
         lookup_cached_udp_policy(state, src_port, unambiguous_live_udp_pid, roots_epoch);
 
@@ -2610,7 +2850,9 @@ fn handle_outbound_ipv4_udp(
     let mut policy = if let Some(existing) = cached_valid {
         existing
     } else {
-        let Some(pid) = state.resolve_ipv4_udp_pid_prefer_cache(src_ip, src_port, live_udp_pid) else {
+        let Some(pid) =
+            state.resolve_ipv4_udp_pid_prefer_cache(src_ip, src_port, dst_ip, dst_port, live_udp_pid)
+        else {
             return false;
         };
         if state.is_ignored_pid(pid) {
@@ -3020,12 +3262,12 @@ fn try_handle_ipv4_udp_dns(
         return None;
     }
 
-    let allow_wildcard_v6 = !should_drop_unknown_pid_dns(dns_state, IpAddr::V4(dst_ip), dst_port);
     let Some(pid) = state.resolve_ipv4_udp_pid_prefer_table(
         src_ip,
         src_port,
+        dst_ip,
+        dst_port,
         live_udp_pid,
-        allow_wildcard_v6,
     ) else {
         if should_drop_unknown_pid_dns(dns_state, IpAddr::V4(dst_ip), dst_port) {
             state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
@@ -3251,12 +3493,12 @@ fn try_handle_ipv4_udp_doq_block(
     cfg: &AppConfig,
     state: &Arc<SharedInterceptorState>,
 ) -> Option<bool> {
-    let allow_wildcard_v6 = !should_drop_unknown_pid_dns(dns_state, IpAddr::V4(dst_ip), dst_port);
     let Some(pid) = state.resolve_ipv4_udp_pid_prefer_table(
         src_ip,
         src_port,
+        dst_ip,
+        dst_port,
         live_udp_pid,
-        allow_wildcard_v6,
     ) else {
         if should_drop_unknown_pid_dns(dns_state, IpAddr::V4(dst_ip), dst_port) {
             state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
@@ -3610,11 +3852,7 @@ enum DualStackUdpLookup {
     NotFound,
 }
 
-fn lookup_dual_stack_udp_pid_for_v4(
-    src_ip: Ipv4Addr,
-    src_port: u16,
-    allow_wildcard_v6: bool,
-) -> DualStackUdpLookup {
+fn lookup_dual_stack_udp_pid_for_v4(src_ip: Ipv4Addr, src_port: u16) -> DualStackUdpLookup {
     let mut size: u32 = 0;
     unsafe {
         let res = GetExtendedUdpTable(
@@ -3650,29 +3888,47 @@ fn lookup_dual_stack_udp_pid_for_v4(
             / std::mem::size_of::<MIB_UDP6ROW_OWNER_PID>();
         let rows = std::slice::from_raw_parts(table.table.as_ptr(), count.min(max_rows));
 
-        let mut wildcard_pid: Option<u32> = None;
+        let mut exact_pid: Option<u32> = None;
+        let mut mapped_wildcard_pid: Option<u32> = None;
+        let mut mapped_wildcard_ambiguous = false;
         for row in rows {
             let l_port = u16::from_be(row.dwLocalPort as u16);
             if l_port != src_port {
                 continue;
             }
             let l_ip6 = Ipv6Addr::from(row.ucLocalAddr);
-            if l_ip6.to_ipv4_mapped() == Some(src_ip) {
-                return DualStackUdpLookup::Found(row.dwOwningPid);
-            }
-            if allow_wildcard_v6 && l_ip6.is_unspecified() {
-                match wildcard_pid {
-                    None => wildcard_pid = Some(row.dwOwningPid),
+            // Only accept explicit IPv4-mapped addresses (`::ffff:v4` or `::ffff:0.0.0.0`).
+            // Plain `[::]` (`Ipv6Addr::UNSPECIFIED`) defaults to `IPV6_V6ONLY=1` on Windows and
+            // cannot prove IPv4 support from the UDP table alone.
+            let Some(mapped_v4) = l_ip6.to_ipv4_mapped() else {
+                continue;
+            };
+            if mapped_v4 == src_ip {
+                match exact_pid {
+                    None => exact_pid = Some(row.dwOwningPid),
                     Some(prev) if prev != row.dwOwningPid => {
                         return DualStackUdpLookup::Ambiguous;
                     }
                     Some(_) => {}
                 }
+            } else if mapped_v4.is_unspecified() {
+                match mapped_wildcard_pid {
+                    None => mapped_wildcard_pid = Some(row.dwOwningPid),
+                    Some(prev) if prev != row.dwOwningPid => {
+                        mapped_wildcard_ambiguous = true;
+                    }
+                    Some(_) => {}
+                }
             }
         }
-        match wildcard_pid {
-            Some(pid) => DualStackUdpLookup::Found(pid),
-            None => DualStackUdpLookup::NotFound,
+        if let Some(pid) = exact_pid {
+            DualStackUdpLookup::Found(pid)
+        } else if mapped_wildcard_ambiguous {
+            DualStackUdpLookup::Ambiguous
+        } else if let Some(pid) = mapped_wildcard_pid {
+            DualStackUdpLookup::Found(pid)
+        } else {
+            DualStackUdpLookup::NotFound
         }
     }
 }
@@ -4293,6 +4549,8 @@ mod tests {
         };
         api.compile_filter(SOCKET_LAYER_FILTER, WINDIVERT_LAYER_SOCKET)
             .expect("SOCKET_LAYER_FILTER must compile cleanly");
+        api.compile_filter(FLOW_LAYER_FILTER, WINDIVERT_LAYER_FLOW)
+            .expect("FLOW_LAYER_FILTER must compile cleanly");
         api.compile_filter(NETWORK_LAYER_FILTER, WINDIVERT_LAYER_NETWORK)
             .expect("NETWORK_LAYER_FILTER must compile cleanly");
     }
@@ -4704,6 +4962,7 @@ mod tests {
             service_resolver: Arc::new(ServicePidResolver::new()),
             nat_table: Arc::new(NatTable::new()),
             socket_pids: DashMap::new(),
+            udp_flow_pids: DashMap::new(),
             tcp_bypass: DashMap::new(),
             udp_policies: DashMap::new(),
             udp_relays: DashMap::new(),
@@ -4837,6 +5096,7 @@ mod tests {
             service_resolver: Arc::new(ServicePidResolver::new()),
             nat_table: Arc::new(NatTable::new()),
             socket_pids: DashMap::new(),
+            udp_flow_pids: DashMap::new(),
             tcp_bypass: DashMap::new(),
             udp_policies: DashMap::new(),
             udp_relays: DashMap::new(),
@@ -4990,6 +5250,7 @@ mod tests {
             service_resolver: Arc::new(ServicePidResolver::new()),
             nat_table: Arc::new(NatTable::new()),
             socket_pids: DashMap::new(),
+            udp_flow_pids: DashMap::new(),
             tcp_bypass: DashMap::new(),
             udp_policies: DashMap::new(),
             udp_relays: DashMap::new(),
@@ -5146,6 +5407,7 @@ mod tests {
             service_resolver: Arc::new(ServicePidResolver::new()),
             nat_table: Arc::new(NatTable::new()),
             socket_pids: DashMap::new(),
+            udp_flow_pids: DashMap::new(),
             tcp_bypass: DashMap::new(),
             udp_policies: DashMap::new(),
             udp_relays: DashMap::new(),
@@ -5387,6 +5649,7 @@ mod tests {
             service_resolver: Arc::new(ServicePidResolver::new()),
             nat_table: Arc::new(NatTable::new()),
             socket_pids: DashMap::new(),
+            udp_flow_pids: DashMap::new(),
             tcp_bypass: DashMap::new(),
             udp_policies: DashMap::new(),
             udp_relays: DashMap::new(),
@@ -5456,6 +5719,7 @@ mod tests {
             service_resolver: Arc::new(ServicePidResolver::new()),
             nat_table: Arc::new(NatTable::new()),
             socket_pids: DashMap::new(),
+            udp_flow_pids: DashMap::new(),
             tcp_bypass: DashMap::new(),
             udp_policies: DashMap::new(),
             udp_relays: DashMap::new(),
@@ -5568,6 +5832,7 @@ mod tests {
             service_resolver: Arc::new(ServicePidResolver::new()),
             nat_table: Arc::new(NatTable::new()),
             socket_pids: DashMap::new(),
+            udp_flow_pids: DashMap::new(),
             tcp_bypass: DashMap::new(),
             udp_policies: DashMap::new(),
             udp_relays: DashMap::new(),
@@ -5678,6 +5943,7 @@ mod tests {
             service_resolver: Arc::new(ServicePidResolver::new()),
             nat_table: Arc::new(NatTable::new()),
             socket_pids: DashMap::new(),
+            udp_flow_pids: DashMap::new(),
             tcp_bypass: DashMap::new(),
             udp_policies: DashMap::new(),
             udp_relays: DashMap::new(),
@@ -5838,6 +6104,7 @@ mod tests {
             service_resolver: Arc::new(ServicePidResolver::new()),
             nat_table: Arc::new(NatTable::new()),
             socket_pids: DashMap::new(),
+            udp_flow_pids: DashMap::new(),
             tcp_bypass: DashMap::new(),
             udp_policies: DashMap::new(),
             udp_relays: DashMap::new(),
@@ -5919,6 +6186,7 @@ mod tests {
             service_resolver: Arc::new(ServicePidResolver::new()),
             nat_table: Arc::new(NatTable::new()),
             socket_pids: DashMap::new(),
+            udp_flow_pids: DashMap::new(),
             tcp_bypass: DashMap::new(),
             udp_policies: DashMap::new(),
             udp_relays: DashMap::new(),
@@ -5983,7 +6251,7 @@ mod tests {
                 IpAddr::V6(Ipv6Addr::UNSPECIFIED),
                 0,
             ),
-            DualStackV4Eligibility::WildcardUdpV6
+            DualStackV4Eligibility::PureV6Only
         );
         assert_eq!(
             classify_socket_v4_eligibility(
@@ -6052,7 +6320,7 @@ mod tests {
             Some(1337)
         );
 
-        // Pure IPv6 UDP never matches IPv4 UDP
+        // Pure IPv6 / wildcard `[::]:port` UDP socket NEVER matches IPv4 UDP in either path
         state.socket_pids.insert(
             (true, 17, 61002),
             SocketPidEntry {
@@ -6061,36 +6329,95 @@ mod tests {
             },
         );
         assert_eq!(
-            state.resolve_ipv4_udp_pid_prefer_table(loop_ip, 61002, None, true),
+            state.resolve_ipv4_udp_pid_prefer_table(loop_ip, 61002, probe_dst, 443, None),
             None
         );
         assert_eq!(
-            state.resolve_ipv4_udp_pid_prefer_cache(loop_ip, 61002, None),
+            state.resolve_ipv4_udp_pid_prefer_cache(loop_ip, 61002, probe_dst, 443, None),
             None
         );
 
-        // Wildcard [::] UDP works when allowed (normal UDP), but is rejected when strict DNS Kill Switch forbids ambiguity
+        // Real Windows AF_INET6 `[::]:port` socket (default IPV6_V6ONLY = 1) must NOT hijack
+        // IPv4 UDP attribution in GetExtendedUdpTable or either resolver path.
+        let pure_v6_udp = std::net::UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)).unwrap();
+        let live_v6_port = pure_v6_udp.local_addr().unwrap().port();
+        assert_eq!(
+            lookup_dual_stack_udp_pid_for_v4(loop_ip, live_v6_port),
+            DualStackUdpLookup::NotFound
+        );
+        assert_eq!(
+            state.resolve_ipv4_udp_pid_prefer_table(loop_ip, live_v6_port, probe_dst, 443, None),
+            None
+        );
+        assert_eq!(
+            state.resolve_ipv4_udp_pid_prefer_cache(loop_ip, live_v6_port, probe_dst, 443, None),
+            None
+        );
+        drop(pure_v6_udp);
+
+        // Connected MappedV4 UDP (local_v4 = None, remote_v4 = Some(dst)) matches ONLY exact dst/port
         state.socket_pids.insert(
             (true, 17, 61002),
             SocketPidEntry {
-                pid: 5151,
-                v4_eligibility: DualStackV4Eligibility::WildcardUdpV6,
+                pid: 5153,
+                v4_eligibility: DualStackV4Eligibility::MappedV4 {
+                    local_v4: None,
+                    remote_v4: Some(probe_dst),
+                    remote_port: 443,
+                },
             },
         );
         assert_eq!(
-            state.resolve_ipv4_udp_pid_prefer_table(loop_ip, 61002, None, true),
-            Some(5151)
+            state.resolve_ipv4_udp_pid_prefer_table(loop_ip, 61002, probe_dst, 443, None),
+            Some(5153)
         );
         assert_eq!(
-            state.resolve_ipv4_udp_pid_prefer_table(loop_ip, 61002, None, false),
+            state.resolve_ipv4_udp_pid_prefer_table(loop_ip, 61002, wrong_dst, 443, None),
             None
         );
         assert_eq!(
-            state.resolve_ipv4_udp_pid_prefer_cache(loop_ip, 61002, None),
-            Some(5151)
+            state.resolve_ipv4_udp_pid_prefer_table(loop_ip, 61002, probe_dst, 8443, None),
+            None
         );
 
-        // Explicit MappedV4 UDP is allowed even under strict fail-closed DNS, scoped to matching local IP
+        // Exact 5-tuple FLOW-layer UDP attribution resolves dual-stack IPv4-mapped UDP flows even
+        // when socket_pids only holds PureV6Only (`bind([::]:port)`), and never bleeds across tuples.
+        state.socket_pids.insert(
+            (true, 17, 61003),
+            SocketPidEntry {
+                pid: 9999,
+                v4_eligibility: DualStackV4Eligibility::PureV6Only,
+            },
+        );
+        state.record_ipv4_udp_flow(loop_ip, 61003, probe_dst, 443, 6161);
+        assert_eq!(
+            state.resolve_ipv4_udp_pid_prefer_table(loop_ip, 61003, probe_dst, 443, None),
+            Some(6161)
+        );
+        assert_eq!(
+            state.resolve_ipv4_udp_pid_prefer_cache(loop_ip, 61003, probe_dst, 443, None),
+            Some(6161)
+        );
+        assert_eq!(
+            state.resolve_ipv4_udp_pid_prefer_cache(loop_ip, 61003, wrong_dst, 443, None),
+            None
+        );
+        assert_eq!(
+            state.resolve_ipv4_udp_pid_prefer_cache(other_ip, 61003, probe_dst, 443, None),
+            None
+        );
+        state.remove_udp_flows_for_socket(61003, 9999);
+        assert_eq!(
+            state.lookup_ipv4_udp_flow_pid(loop_ip, 61003, probe_dst, 443),
+            Some(6161)
+        );
+        state.remove_ipv4_udp_flow(loop_ip, 61003, probe_dst, 443, 6161);
+        assert_eq!(
+            state.resolve_ipv4_udp_pid_prefer_cache(loop_ip, 61003, probe_dst, 443, None),
+            None
+        );
+
+        // Explicit MappedV4 UDP (local_v4) matches only matching local IP
         state.socket_pids.insert(
             (true, 17, 61002),
             SocketPidEntry {
@@ -6103,11 +6430,11 @@ mod tests {
             },
         );
         assert_eq!(
-            state.resolve_ipv4_udp_pid_prefer_table(loop_ip, 61002, None, false),
+            state.resolve_ipv4_udp_pid_prefer_table(loop_ip, 61002, probe_dst, 443, None),
             Some(5152)
         );
         assert_eq!(
-            state.resolve_ipv4_udp_pid_prefer_table(other_ip, 61002, None, false),
+            state.resolve_ipv4_udp_pid_prefer_table(other_ip, 61002, probe_dst, 443, None),
             None
         );
 
@@ -6120,11 +6447,11 @@ mod tests {
         );
         let live_v4 = state.socket_pids.get(&(false, 17, 61002)).map(|v| v.pid);
         assert_eq!(
-            state.resolve_ipv4_udp_pid_prefer_table(loop_ip, 61002, live_v4, false),
+            state.resolve_ipv4_udp_pid_prefer_table(loop_ip, 61002, probe_dst, 443, live_v4),
             Some(2020)
         );
         assert_eq!(
-            state.resolve_ipv4_udp_pid_prefer_cache(loop_ip, 61002, live_v4),
+            state.resolve_ipv4_udp_pid_prefer_cache(loop_ip, 61002, probe_dst, 443, live_v4),
             Some(2020)
         );
     }

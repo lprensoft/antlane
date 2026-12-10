@@ -2382,6 +2382,24 @@ fn find_static_proxy_mapping<'a>(root: &'a Mapping, name: &str) -> Option<&'a Ma
     })
 }
 
+fn find_static_proxy_mapping_ci<'a>(root: &'a Mapping, name: &str) -> Option<&'a Mapping> {
+    let Some(Value::Sequence(proxies)) = mapping_get_ci(root, "proxies") else {
+        return None;
+    };
+    proxies.iter().find_map(|item| {
+        let map = item.as_mapping()?;
+        let item_name = mapping_get_ci(map, "name").and_then(yaml_mihomo_string)?;
+        item_name.eq_ignore_ascii_case(name).then_some(map)
+    })
+}
+
+fn static_proxy_dialer_proxy(map: &Mapping) -> Option<String> {
+    mapping_get_ci(map, "dialer-proxy")
+        .and_then(yaml_mihomo_string)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 fn is_named_static_proxy(root: &Mapping, name: &str) -> bool {
     find_static_proxy_mapping(root, name).is_some()
 }
@@ -3181,6 +3199,169 @@ fn find_group_mapping<'a>(root: &'a Mapping, name: &str) -> Option<&'a Mapping> 
                 (gname == name).then_some(m)
             })
         })
+}
+
+fn find_group_mapping_ci<'a>(root: &'a Mapping, name: &str) -> Option<&'a Mapping> {
+    mapping_get_ci(root, "proxy-groups")
+        .and_then(|v| v.as_sequence())
+        .and_then(|groups| {
+            groups.iter().find_map(|item| {
+                let m = item.as_mapping()?;
+                let gname = mapping_get_ci(m, "name").and_then(yaml_mihomo_string)?;
+                gname.eq_ignore_ascii_case(name).then_some(m)
+            })
+        })
+}
+
+fn collect_rule_targets_from_sequence(
+    root: &Mapping,
+    lines: &[String],
+    out_targets: &mut Vec<String>,
+    visited_subrules: &mut HashSet<String>,
+) {
+    for raw in lines {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let parts = split_rule_top_level_commas(trimmed);
+        if parts.len() < 2 {
+            continue;
+        }
+        if is_inbound_rule_type(parts[0]) || contains_forbidden_inbound_rule(trimmed) {
+            continue;
+        }
+        if parts[0].eq_ignore_ascii_case("MATCH") {
+            let target = parts[1].trim();
+            if !target.is_empty() {
+                out_targets.push(target.to_string());
+            }
+            break;
+        }
+        if parts[0].eq_ignore_ascii_case("SUB-RULE") && parts.len() >= 3 {
+            if let Some(sub_name) = parts.last().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                let key = sub_name.to_ascii_lowercase();
+                if visited_subrules.insert(key) {
+                    if let Some(sub_seq) = mapping_get_ci(root, "sub-rules")
+                        .and_then(Value::as_mapping)
+                        .and_then(|sr| mapping_get_ci(sr, sub_name))
+                        .and_then(Value::as_sequence)
+                    {
+                        let sub_lines: Vec<String> = sub_seq
+                            .iter()
+                            .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                            .map(str::to_string)
+                            .collect();
+                        collect_rule_targets_from_sequence(
+                            root,
+                            &sub_lines,
+                            out_targets,
+                            visited_subrules,
+                        );
+                    }
+                }
+            }
+            continue;
+        }
+        let mut end = parts.len();
+        while end >= 4
+            && (parts[end - 1].eq_ignore_ascii_case("no-resolve")
+                || parts[end - 1].eq_ignore_ascii_case("src"))
+        {
+            end -= 1;
+        }
+        let target = parts[end - 1].trim();
+        if !target.is_empty() {
+            out_targets.push(target.to_string());
+        }
+    }
+}
+
+fn collect_reachable_proxy_groups_ci(
+    root: &Mapping,
+    seeds: &[String],
+) -> (bool, HashSet<String>) {
+    let mut all_groups_protected = false;
+    let mut protected = HashSet::new();
+    let mut visited = HashSet::new();
+    let mut queue: Vec<String> = Vec::new();
+    for seed in seeds {
+        let trimmed = seed.trim();
+        if !trimmed.is_empty() {
+            queue.push(trimmed.to_string());
+        }
+    }
+
+    while let Some(cur) = queue.pop() {
+        let lower = cur.to_ascii_lowercase();
+        if !visited.insert(lower.clone()) {
+            continue;
+        }
+        if cur.eq_ignore_ascii_case("GLOBAL") {
+            all_groups_protected = true;
+            protected.insert("global".to_string());
+            if let Some(groups) = mapping_get_ci(root, "proxy-groups").and_then(Value::as_sequence)
+            {
+                for item in groups {
+                    if let Some(name) = item
+                        .as_mapping()
+                        .and_then(|m| mapping_get_ci(m, "name"))
+                        .and_then(yaml_mihomo_string)
+                    {
+                        protected.insert(name.to_ascii_lowercase());
+                    }
+                }
+            }
+            continue;
+        }
+        if let Some(group_map) = find_group_mapping_ci(root, &cur) {
+            protected.insert(lower);
+            if let Some(members) = mapping_get_ci(group_map, "proxies").and_then(Value::as_sequence)
+            {
+                for member in members {
+                    if let Some(name) = yaml_mihomo_string(member)
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                    {
+                        queue.push(name);
+                    }
+                }
+            }
+            if let Some(dp) = static_proxy_dialer_proxy(group_map) {
+                queue.push(dp);
+            }
+            let (include_all_proxies, _, _) = group_has_dynamic_sources(root, group_map);
+            if include_all_proxies {
+                if let Some(proxies) = mapping_get_ci(root, "proxies").and_then(Value::as_sequence) {
+                    for item in proxies {
+                        if let Some(dp) = item.as_mapping().and_then(static_proxy_dialer_proxy) {
+                            queue.push(dp);
+                        }
+                    }
+                }
+            }
+            for provider_name in group_provider_names(root, group_map) {
+                if let Some(dp) = mapping_get_ci(root, "proxy-providers")
+                    .and_then(Value::as_mapping)
+                    .and_then(|providers| mapping_get_ci(providers, &provider_name))
+                    .and_then(Value::as_mapping)
+                    .and_then(|pmap| mapping_get_ci(pmap, "override"))
+                    .and_then(Value::as_mapping)
+                    .and_then(static_proxy_dialer_proxy)
+                {
+                    queue.push(dp);
+                }
+            }
+            continue;
+        }
+        if let Some(proxy_map) = find_static_proxy_mapping_ci(root, &cur) {
+            if let Some(dp) = static_proxy_dialer_proxy(proxy_map) {
+                queue.push(dp);
+            }
+        }
+    }
+
+    (all_groups_protected, protected)
 }
 
 fn group_has_dynamic_sources(root: &Mapping, group_map: &Mapping) -> (bool, bool, bool) {
@@ -11008,6 +11189,16 @@ impl MihomoManager {
         new_cfg.delay_test_timeout_ms = new_cfg.delay_test_timeout_ms.clamp(500, 15000);
         validate_dns_config(&mut new_cfg.dns)?;
         validate_custom_rules(&mut new_cfg.custom_rules)?;
+        self.ensure_mode_change_allowed_for_system_updater(
+            caller_elevated,
+            existing_cfg.mode,
+            new_cfg.mode,
+        )?;
+        self.ensure_custom_rules_change_allowed_for_system_updater(
+            caller_elevated,
+            &existing_cfg.custom_rules,
+            &new_cfg.custom_rules,
+        )?;
         {
             let valid_custom_names: HashSet<String> = self
                 .custom_proxies
@@ -13378,8 +13569,45 @@ impl MihomoManager {
             .ok_or_else(|| anyhow!("内置 mihomo 控制接口尚未就绪"))
     }
 
+    pub fn check_mode_change_allowed_for_caller(
+        &self,
+        next_mode: MihomoMode,
+        caller_elevated: bool,
+    ) -> Result<()> {
+        let existing_mode = self.config.read().unwrap().mode;
+        self.ensure_mode_change_allowed_for_system_updater(
+            caller_elevated,
+            existing_mode,
+            next_mode,
+        )
+    }
+
+    pub fn check_select_proxy_allowed_for_caller(
+        &self,
+        group: &str,
+        caller_elevated: bool,
+    ) -> Result<()> {
+        self.ensure_select_proxy_allowed_for_system_updater(caller_elevated, group)
+    }
+
     pub async fn set_mode(&self, mode: MihomoMode, block_ipv6_on_proxy: bool) -> Result<()> {
+        self.set_mode_for_caller(mode, block_ipv6_on_proxy, true)
+            .await
+    }
+
+    pub async fn set_mode_for_caller(
+        &self,
+        mode: MihomoMode,
+        block_ipv6_on_proxy: bool,
+        caller_elevated: bool,
+    ) -> Result<()> {
         let _life = self.lifecycle_lock.lock().await;
+        let current_mode = self.config.read().unwrap().mode;
+        self.ensure_mode_change_allowed_for_system_updater(
+            caller_elevated,
+            current_mode,
+            mode,
+        )?;
         let system_updater_active = self.system_updater.read().unwrap().enabled;
         let has_ks_rules = !self.kill_switch_rules.read().unwrap().is_empty();
         let last_applied_mode = *self.last_applied_mode.read().unwrap();
@@ -13469,9 +13697,21 @@ impl MihomoManager {
         proxy: &str,
         block_ipv6_on_proxy: bool,
     ) -> Result<SelectProxyOutcome> {
+        self.select_proxy_for_caller(group, proxy, block_ipv6_on_proxy, true)
+            .await
+    }
+
+    pub async fn select_proxy_for_caller(
+        &self,
+        group: &str,
+        proxy: &str,
+        block_ipv6_on_proxy: bool,
+        caller_elevated: bool,
+    ) -> Result<SelectProxyOutcome> {
         let _life = self.lifecycle_lock.lock().await;
         Self::validate_controller_selector_input("策略组名称", group)?;
         Self::validate_controller_selector_input("节点名称", proxy)?;
+        self.ensure_select_proxy_allowed_for_system_updater(caller_elevated, group)?;
         let (mut port, mut secret) = self.active_controller()?;
         let cfg = self.config.read().unwrap().clone();
         let ks_rules = self.kill_switch_rules.read().unwrap().clone();
@@ -14673,8 +14913,10 @@ impl MihomoManager {
             if val.apply_merge().is_err() {
                 return false;
             }
-            val.as_mapping()
-                .is_some_and(|root| is_named_static_proxy(root, target))
+            val.as_mapping().is_some_and(|root| {
+                find_static_proxy_mapping(root, target)
+                    .is_some_and(|m| static_proxy_dialer_proxy(m).is_none())
+            })
         });
         if raw_is_static_node {
             return Ok(());
@@ -14780,6 +15022,177 @@ impl MihomoManager {
             );
         }
 
+        Ok(())
+    }
+
+    fn ensure_mode_change_allowed_for_system_updater(
+        &self,
+        caller_elevated: bool,
+        existing_mode: MihomoMode,
+        next_mode: MihomoMode,
+    ) -> Result<()> {
+        if caller_elevated || existing_mode == next_mode {
+            return Ok(());
+        }
+        if self.system_updater.read().unwrap().enabled {
+            bail!(
+                "管理员已启用「系统更新组件代理」，切换内核代理模式会影响系统更新出站路由，普通用户无法修改，请以管理员身份操作"
+            );
+        }
+        Ok(())
+    }
+
+    fn ensure_custom_rules_change_allowed_for_system_updater(
+        &self,
+        caller_elevated: bool,
+        existing_rules: &[String],
+        next_rules: &[String],
+    ) -> Result<()> {
+        if caller_elevated {
+            return Ok(());
+        }
+        let norm = |rules: &[String]| -> Vec<String> {
+            rules
+                .iter()
+                .map(|r| r.trim())
+                .filter(|r| !r.is_empty())
+                .map(str::to_string)
+                .collect()
+        };
+        if norm(existing_rules) == norm(next_rules) {
+            return Ok(());
+        }
+        let sys_upd = self.system_updater.read().unwrap().clone();
+        if !sys_upd.enabled {
+            return Ok(());
+        }
+        let has_explicit_target = sys_upd
+            .target_override
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        if has_explicit_target {
+            return Ok(());
+        }
+        let has_profile = self.registry_error.read().unwrap().is_some()
+            || self.profiles.read().unwrap().active_profile_id.is_some()
+            || self.config.read().unwrap().active_profile_id.is_some();
+        if has_profile {
+            bail!(
+                "管理员已启用「系统更新组件代理（按订阅分流规则）」，修改自定义分流规则会影响系统更新出站路由，普通用户无法修改，请以管理员身份操作"
+            );
+        }
+        Ok(())
+    }
+
+    fn ensure_select_proxy_allowed_for_system_updater(
+        &self,
+        caller_elevated: bool,
+        group: &str,
+    ) -> Result<()> {
+        if caller_elevated {
+            return Ok(());
+        }
+        let sys_upd = self.system_updater.read().unwrap().clone();
+        if !sys_upd.enabled {
+            return Ok(());
+        }
+        if let Some(err) = self.registry_error.read().unwrap().as_ref() {
+            bail!(
+                "管理员已启用「系统更新组件代理」，且订阅索引存在异常 ({err})，为防止影响系统更新出站路由已拒绝普通用户切换策略组"
+            );
+        }
+        if let Some(err) = self.template_registry_error.read().unwrap().as_ref() {
+            bail!(
+                "管理员已启用「系统更新组件代理」，且规则模板索引存在异常 ({err})，为防止影响系统更新出站路由已拒绝普通用户切换策略组"
+            );
+        }
+
+        let cfg = self.config.read().unwrap().clone();
+        let default_proxy_id = *self.default_proxy_id.read().unwrap();
+        let custom_proxies = self.custom_proxies.read().unwrap().clone();
+        let (effective_yaml, has_profile) = self.read_effective_profile_yaml()?;
+        let source = effective_yaml
+            .as_deref()
+            .unwrap_or(minimal_skeleton_yaml());
+        let mut val: Value =
+            serde_yaml::from_str(source).context("解析生效中的 Mihomo 配置 YAML 失败")?;
+        val.apply_merge()
+            .map_err(|e| anyhow!("展开生效中的 Mihomo YAML anchor 失败: {e}"))?;
+        let Some(root) = val.as_mapping() else {
+            bail!("生效中的 Mihomo YAML 根节点不是映射对象");
+        };
+
+        let group_trimmed = group.trim();
+        let group_lower = group_trimmed.to_ascii_lowercase();
+
+        if let Some(target) = sys_upd
+            .target_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let (all_protected, mut protected) =
+                collect_reachable_proxy_groups_ci(root, &[target.to_string()]);
+            if !target.eq_ignore_ascii_case("DIRECT")
+                && parse_custom_proxy_mihomo_name(target).is_none()
+                && find_static_proxy_mapping_ci(root, target).is_none()
+            {
+                protected.insert(target.to_ascii_lowercase());
+            }
+            if all_protected || protected.contains(&group_lower) {
+                bail!(
+                    "管理员已将「系统更新组件代理」绑定到 \"{target}\"，切换策略组「{group_trimmed}」会影响系统更新出站路由，普通用户无法修改，请以管理员身份操作"
+                );
+            }
+            return Ok(());
+        }
+
+        if has_profile {
+            let mut seeds = Vec::new();
+            let mut visited_subrules = HashSet::new();
+            if !cfg.custom_rules.is_empty() {
+                collect_rule_targets_from_sequence(
+                    root,
+                    &cfg.custom_rules,
+                    &mut seeds,
+                    &mut visited_subrules,
+                );
+            }
+            if let Some(profile_rules) = mapping_get_ci(root, "rules").and_then(Value::as_sequence)
+            {
+                let lines: Vec<String> = profile_rules
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                    .map(str::to_string)
+                    .collect();
+                collect_rule_targets_from_sequence(root, &lines, &mut seeds, &mut visited_subrules);
+            }
+            if cfg.mode == MihomoMode::Global {
+                seeds.push("GLOBAL".to_string());
+            }
+            let (all_protected, mut protected) = collect_reachable_proxy_groups_ci(root, &seeds);
+            protected.insert("global".to_string());
+            if all_protected || protected.contains(&group_lower) {
+                bail!(
+                    "管理员已启用「系统更新组件代理（按订阅分流规则）」，切换策略组「{group_trimmed}」会影响系统更新出站路由，普通用户无法修改，请以管理员身份操作"
+                );
+            }
+            return Ok(());
+        }
+
+        if let Some(fb_id) =
+            resolve_system_updater_fallback_proxy_id(&sys_upd, default_proxy_id, &custom_proxies)
+        {
+            let fb_name = custom_proxy_mihomo_name(fb_id);
+            let (all_protected, protected) =
+                collect_reachable_proxy_groups_ci(root, std::slice::from_ref(&fb_name));
+            if all_protected || protected.contains(&group_lower) {
+                bail!(
+                    "管理员已启用「系统更新组件代理」，切换策略组「{group_trimmed}」会影响系统更新出站路由，普通用户无法修改，请以管理员身份操作"
+                );
+            }
+        }
         Ok(())
     }
 }
@@ -32915,16 +33328,7 @@ rules:
             .is_err());
 
         // Restore mode to Rule and test target_override cases
-        mgr.save_user_config_patch(
-            UserMihomoConfigPatch {
-                mode: Some(MihomoMode::Rule),
-                ..Default::default()
-            },
-            true,
-            None,
-        )
-        .await
-        .unwrap();
+        mgr.set_mode(MihomoMode::Rule, true).await.unwrap();
 
         // 3a. target_override = strategy group ("Alt") -> BLOCKED for standard user
         mgr.set_initial_system_updater(
@@ -37870,6 +38274,274 @@ rules:
             "running custom process must remain alive after rejected simultaneous reset"
         );
         assert_eq!(mgr.runtime_pid(), pid_before);
+
+        mgr.stop().await;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn standard_user_cannot_mutate_system_updater_outbound_via_group_mode_or_custom_rules() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-updater-select-mode-guard-{}",
+            Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+
+        let yaml = r#"
+proxies:
+  - name: "US-01"
+    type: ss
+    server: 198.51.100.1
+    port: 8388
+    cipher: aes-128-gcm
+    password: secret
+  - name: "Daily-01"
+    type: ss
+    server: 198.51.100.2
+    port: 8388
+    cipher: aes-128-gcm
+    password: secret
+  - name: "ChainNode"
+    type: ss
+    server: 198.51.100.3
+    port: 8388
+    cipher: aes-128-gcm
+    password: secret
+    dialer-proxy: "ChainGroup"
+proxy-groups:
+  - name: "ParentGroup"
+    type: select
+    proxies: ["SubGroup", "DIRECT"]
+  - name: "SubGroup"
+    type: select
+    proxies: ["US-01", "DIRECT"]
+  - name: "DailyGroup"
+    type: select
+    proxies: ["Daily-01", "DIRECT"]
+  - name: "ChainGroup"
+    type: select
+    proxies: ["US-01", "DIRECT"]
+  - name: "SubRuleTarget"
+    type: select
+    proxies: ["US-01"]
+  - name: "UnusedGroup"
+    type: select
+    proxies: ["Daily-01"]
+sub-rules:
+  ExtraSub:
+    - DOMAIN-SUFFIX,update.example,SubRuleTarget
+rules:
+  - SUB-RULE,(DOMAIN-SUFFIX,example.net),ExtraSub
+  - MATCH,ParentGroup
+"#;
+
+        let p = mgr
+            .import_local_yaml_for_caller("guard-sub".into(), yaml.into(), true, false)
+            .await
+            .unwrap();
+        mgr.activate_profile_for_caller(p.id, true, false)
+            .await
+            .unwrap();
+
+        // 0. Disabled system_updater: standard user allowed to mutate mode, custom_rules, and groups
+        mgr.set_mode_for_caller(MihomoMode::Global, false, false)
+            .await
+            .unwrap();
+        mgr.save_user_config_patch(
+            UserMihomoConfigPatch {
+                mode: Some(MihomoMode::Rule),
+                custom_rules: Some(vec!["DOMAIN-SUFFIX,daily.example,DailyGroup".into()]),
+                ..Default::default()
+            },
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(mgr.check_select_proxy_allowed_for_caller("ParentGroup", false).is_ok());
+
+        // 1. Pinned to ParentGroup: ParentGroup + nested SubGroup blocked (even case-insensitively),
+        // unrelated DailyGroup/UnusedGroup allowed, mode switch blocked, custom_rules still allowed.
+        mgr.set_initial_system_updater(
+            SystemUpdaterProxyConfig {
+                enabled: true,
+                target_override: Some("ParentGroup".into()),
+                fallback_proxy_id: None,
+                bypass_microsoft_update: true,
+            },
+            None,
+        );
+
+        let err_parent = mgr
+            .select_proxy_for_caller("ParentGroup", "SubGroup", false, false)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err_parent.contains("系统更新组件代理"), "got: {err_parent}");
+
+        let err_sub = mgr
+            .select_proxy_for_caller("subgroup", "DIRECT", false, false)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err_sub.contains("系统更新组件代理"), "got: {err_sub}");
+
+        // ParentGroup does not route through GLOBAL, so GLOBAL passes the updater guard here;
+        // whereas pinning target_override directly to GLOBAL protects both GLOBAL and DailyGroup.
+        assert!(mgr.check_select_proxy_allowed_for_caller("GLOBAL", false).is_ok());
+        mgr.set_initial_system_updater(
+            SystemUpdaterProxyConfig {
+                enabled: true,
+                target_override: Some("GLOBAL".into()),
+                fallback_proxy_id: None,
+                bypass_microsoft_update: true,
+            },
+            None,
+        );
+        assert!(mgr.check_select_proxy_allowed_for_caller("GLOBAL", false).is_err());
+        assert!(mgr.check_select_proxy_allowed_for_caller("DailyGroup", false).is_err());
+        mgr.set_initial_system_updater(
+            SystemUpdaterProxyConfig {
+                enabled: true,
+                target_override: Some("ParentGroup".into()),
+                fallback_proxy_id: None,
+                bypass_microsoft_update: true,
+            },
+            None,
+        );
+
+        // Unrelated DailyGroup passes authorization guard (only hits runtime controller not running)
+        let daily_res = mgr
+            .select_proxy_for_caller("DailyGroup", "Daily-01", false, false)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            daily_res.contains("未启用") || daily_res.contains("控制接口"),
+            "unrelated DailyGroup should bypass updater guard, got: {daily_res}"
+        );
+
+        // Mode changes blocked for standard user via both set_mode_for_caller & save_user_config_patch
+        for target_mode in [MihomoMode::Direct, MihomoMode::Global] {
+            let err_mode = mgr
+                .set_mode_for_caller(target_mode, false, false)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err_mode.contains("内核代理模式"), "got: {err_mode}");
+
+            let err_patch_mode = mgr
+                .save_user_config_patch(
+                    UserMihomoConfigPatch {
+                        mode: Some(target_mode),
+                        ..Default::default()
+                    },
+                    false,
+                    None,
+                )
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err_patch_mode.contains("内核代理模式"), "got: {err_patch_mode}");
+        }
+
+        // Unchanged mode + custom_rules update IS allowed when system_updater has PinnedTarget
+        mgr.save_user_config_patch(
+            UserMihomoConfigPatch {
+                mode: Some(MihomoMode::Rule),
+                mixed_port: Some(17891),
+                custom_rules: Some(vec!["DOMAIN-SUFFIX,pinned-ok.example,DailyGroup".into()]),
+                ..Default::default()
+            },
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(mgr.config().mixed_port, 17891);
+
+        // Admin CAN switch mode
+        mgr.set_mode_for_caller(MihomoMode::Global, false, true)
+            .await
+            .unwrap();
+        assert_eq!(mgr.config().mode, MihomoMode::Global);
+        mgr.set_mode_for_caller(MihomoMode::Rule, false, true)
+            .await
+            .unwrap();
+
+        // 2. Pinned to static node with dialer-proxy -> ChainGroup blocked, template change blocked
+        mgr.set_initial_system_updater(
+            SystemUpdaterProxyConfig {
+                enabled: true,
+                target_override: Some("ChainNode".into()),
+                fallback_proxy_id: None,
+                bypass_microsoft_update: true,
+            },
+            None,
+        );
+        let err_chain = mgr
+            .select_proxy_for_caller("ChainGroup", "DIRECT", false, false)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err_chain.contains("系统更新组件代理"), "got: {err_chain}");
+        assert!(mgr.check_select_proxy_allowed_for_caller("DailyGroup", false).is_ok());
+        assert!(mgr
+            .ensure_template_change_allowed_for_system_updater(false, Some(yaml), None)
+            .is_err());
+
+        // 3. ProfileRules (target_override = None): rules & sub-rules targets blocked, UnusedGroup allowed,
+        // and custom_rules changes blocked while unrelated mixed_port update still allowed.
+        mgr.set_initial_system_updater(
+            SystemUpdaterProxyConfig {
+                enabled: true,
+                target_override: None,
+                fallback_proxy_id: None,
+                bypass_microsoft_update: true,
+            },
+            None,
+        );
+        assert!(mgr.check_select_proxy_allowed_for_caller("ParentGroup", false).is_err());
+        assert!(mgr.check_select_proxy_allowed_for_caller("SubGroup", false).is_err());
+        assert!(mgr.check_select_proxy_allowed_for_caller("SubRuleTarget", false).is_err());
+        assert!(mgr.check_select_proxy_allowed_for_caller("GLOBAL", false).is_err());
+        assert!(mgr.check_select_proxy_allowed_for_caller("UnusedGroup", false).is_ok());
+
+        // Switching admin mode to Global protects GLOBAL and all groups (including UnusedGroup)
+        mgr.set_mode(MihomoMode::Global, false).await.unwrap();
+        assert!(mgr.check_select_proxy_allowed_for_caller("GLOBAL", false).is_err());
+        assert!(mgr.check_select_proxy_allowed_for_caller("UnusedGroup", false).is_err());
+        mgr.set_mode(MihomoMode::Rule, false).await.unwrap();
+
+        let err_custom_rules = mgr
+            .save_user_config_patch(
+                UserMihomoConfigPatch {
+                    custom_rules: Some(vec!["DOMAIN-SUFFIX,hijack.example,REJECT".into()]),
+                    ..Default::default()
+                },
+                false,
+                None,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err_custom_rules.contains("自定义分流规则"), "got: {err_custom_rules}");
+
+        // Saving unrelated non-privileged fields while preserving existing custom_rules succeeds
+        mgr.save_user_config_patch(
+            UserMihomoConfigPatch {
+                mixed_port: Some(17892),
+                custom_rules: Some(vec!["  DOMAIN-SUFFIX,pinned-ok.example,DailyGroup  ".into()]),
+                ..Default::default()
+            },
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(mgr.config().mixed_port, 17892);
 
         mgr.stop().await;
         let _ = fs::remove_dir_all(&dir);

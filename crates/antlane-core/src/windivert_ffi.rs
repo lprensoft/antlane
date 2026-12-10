@@ -57,6 +57,19 @@ pub struct WinDivertDataNetwork {
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default)]
+pub struct WinDivertDataFlow {
+    pub endpoint_id: u64,
+    pub parent_endpoint_id: u64,
+    pub process_id: u32,
+    pub local_addr: [u32; 4],
+    pub remote_addr: [u32; 4],
+    pub local_port: u16,
+    pub remote_port: u16,
+    pub protocol: u8,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default)]
 pub struct WinDivertDataSocket {
     pub endpoint_id: u64,
     pub parent_endpoint_id: u64,
@@ -72,6 +85,7 @@ pub struct WinDivertDataSocket {
 #[derive(Copy, Clone)]
 pub union WinDivertAddressData {
     pub network: WinDivertDataNetwork,
+    pub flow: WinDivertDataFlow,
     pub socket: WinDivertDataSocket,
     pub reserved3: [u8; 64],
 }
@@ -103,6 +117,7 @@ impl Default for WinDivertAddress {
 }
 
 const _: () = {
+    assert!(std::mem::size_of::<WinDivertDataFlow>() == 64);
     assert!(std::mem::size_of::<WinDivertDataSocket>() == 64);
     assert!(std::mem::size_of::<WinDivertAddress>() == 80);
     assert!(std::mem::align_of::<WinDivertAddress>() == 8);
@@ -187,6 +202,11 @@ impl WinDivertAddress {
         } else {
             self.bitfield &= !(1 << 23);
         }
+    }
+
+    #[inline]
+    pub fn flow(&self) -> &WinDivertDataFlow {
+        unsafe { &self.data.flow }
     }
 
     #[inline]
