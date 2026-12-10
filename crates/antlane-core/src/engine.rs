@@ -1177,7 +1177,7 @@ impl AntlaneEngine {
         let wfp_gw_out_of_sync = needs_wfp_gw_policy
             && *self.wfp_applied_default_gateways.read().unwrap()
                 != WfpAppliedGatewayState::Applied(current_gws);
-        if wfp_gw_out_of_sync {
+        if wfp_gw_out_of_sync && self.config_error.read().unwrap().is_none() {
             info!("Detected IPv4 default gateway change or pending WFP gateway sync; resyncing WFP rules");
             if let Err(e) = sync_wfp().await {
                 warn!(
@@ -1360,7 +1360,8 @@ impl AntlaneEngine {
         let total_proxied = self.state.counters.total_proxied.load(Ordering::Relaxed);
         let total_blocked = self.state.counters.total_blocked.load(Ordering::Relaxed);
         let active_tracked_pids = self.state.process_tree.tracked_count();
-        let privileged_proxy_ids = collect_privileged_proxy_ids(&redacted_cfg)
+        let privileged_proxy_ids = self
+            .collect_effective_privileged_proxy_ids(&redacted_cfg)
             .into_iter()
             .collect();
         let detected_default_gateways =
@@ -1416,7 +1417,7 @@ impl AntlaneEngine {
             raw_proxies,
         ) = {
             let cfg = self.state.config.read().unwrap();
-            let priv_ids = collect_privileged_proxy_ids(&cfg);
+            let priv_ids = self.collect_effective_privileged_proxy_ids(&cfg);
             let enabled_cnt = cfg.rules.iter().filter(|r| r.enabled).count();
             let ks_cnt = cfg
                 .rules
@@ -2078,13 +2079,26 @@ impl AntlaneEngine {
             let cfg = self.state.config.read().unwrap();
             let existing_match = cfg.proxies.iter().any(|p| p.id == proxy.id);
             if !caller_elevated {
+                let (all_updater_custom_protected, updater_reachable_ids) = self
+                    .mihomo
+                    .collect_system_updater_reachable_custom_proxy_ids(&cfg.system_updater);
                 if existing_match {
                     if let Some(reason) =
                         proxy_referenced_by_privileged_policy(&cfg, proxy.id, "修改")
                     {
                         return Err(anyhow!(reason));
                     }
+                    if all_updater_custom_protected || updater_reachable_ids.contains(&proxy.id) {
+                        return Err(anyhow!(
+                            "该独立代理正被「系统应用更新通道」经由订阅策略组或拨号链间接引用，非管理员模式禁止修改，请以管理员身份重启 Antlane 后修改"
+                        ));
+                    }
                 } else {
+                    if all_updater_custom_protected {
+                        return Err(anyhow!(
+                            "当前「系统应用更新通道」关联策略组包含动态节点源或全量代理收集（include-all-proxies / GLOBAL），新增独立代理可能被系统更新出站选中，请以管理员身份操作"
+                        ));
+                    }
                     let no_explicit_target_override = cfg
                         .system_updater
                         .target_override
@@ -2184,6 +2198,14 @@ impl AntlaneEngine {
                 if let Some(reason) = proxy_referenced_by_privileged_policy(&cfg, proxy_id, "删除")
                 {
                     return Err(anyhow!(reason));
+                }
+                let (all_updater_custom_protected, updater_reachable_ids) = self
+                    .mihomo
+                    .collect_system_updater_reachable_custom_proxy_ids(&cfg.system_updater);
+                if all_updater_custom_protected || updater_reachable_ids.contains(&proxy_id) {
+                    return Err(anyhow!(
+                        "该独立代理正被「系统应用更新通道」经由订阅策略组或拨号链间接引用，非管理员模式禁止删除，请以管理员身份重启 Antlane 后删除"
+                    ));
                 }
             }
             if let Some(rule) = cfg.rules.iter().find(|r| {
@@ -3834,6 +3856,19 @@ impl AntlaneEngine {
             rollback_backup_path,
             warnings,
         })
+    }
+
+    fn collect_effective_privileged_proxy_ids(&self, cfg: &AppConfig) -> HashSet<Uuid> {
+        let mut ids = collect_privileged_proxy_ids(cfg);
+        let (all_updater_custom_protected, updater_reachable_ids) = self
+            .mihomo
+            .collect_system_updater_reachable_custom_proxy_ids(&cfg.system_updater);
+        if all_updater_custom_protected {
+            ids.extend(cfg.proxies.iter().map(|p| p.id));
+        } else {
+            ids.extend(updater_reachable_ids);
+        }
+        ids
     }
 
     pub async fn shutdown(&self) {
@@ -9828,6 +9863,192 @@ rules:
             *engine.wfp_applied_default_gateways.read().unwrap(),
             WfpAppliedGatewayState::Applied(Some(Vec::new()))
         );
+
+        // 7. While config_error write-pause is active, gateway poll skips WFP sync (avoiding log spam)
+        //    and immediately converges once config_error clears.
+        *engine.config_error.write().unwrap() = Some("recovery paused".into());
+        let sc = Arc::clone(&sync_calls);
+        let attempted = engine
+            .apply_default_gateway_poll_result(Ok(vec![gw1]), || async move {
+                sc.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+            .await;
+        assert!(!attempted);
+        assert_eq!(sync_calls.load(Ordering::SeqCst), 4);
+        assert_eq!(engine.state.current_default_gateways_opt(), Some(vec![gw1]));
+
+        *engine.config_error.write().unwrap() = None;
+        let eng_ref = Arc::clone(&engine);
+        let sc = Arc::clone(&sync_calls);
+        let attempted = engine
+            .apply_default_gateway_poll_result(Ok(vec![gw1]), move || async move {
+                sc.fetch_add(1, Ordering::SeqCst);
+                let cur = eng_ref.state.current_default_gateways_opt();
+                *eng_ref.wfp_applied_default_gateways.write().unwrap() =
+                    WfpAppliedGatewayState::Applied(cur);
+                Ok(())
+            })
+            .await;
+        assert!(attempted);
+        assert_eq!(sync_calls.load(Ordering::SeqCst), 5);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn standard_user_cannot_mutate_custom_proxy_indirectly_referenced_by_system_updater_profile() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-indirect-custom-proxy-guard-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+
+        let chained_id = Uuid::new_v4();
+        let free_id = Uuid::new_v4();
+        let make_proxy = |id: Uuid, name: &str, port: u16| ProxyServerConfig {
+            id,
+            name: name.into(),
+            protocol: ProxyProtocol::Socks5,
+            host: "198.51.100.10".into(),
+            port,
+            username: None,
+            password: None,
+            udp_enabled: false,
+            probe_target: None,
+            tls: false,
+            tls_server_name: None,
+        };
+
+        let mut cfg = AppConfig::default();
+        cfg.proxies = vec![
+            make_proxy(chained_id, "Chained Custom", 1081),
+            make_proxy(free_id, "Free Custom", 1082),
+        ];
+        cfg.system_updater = SystemUpdaterProxyConfig {
+            enabled: true,
+            target_override: Some("UpdaterGroup".into()),
+            fallback_proxy_id: None,
+            bypass_microsoft_update: true,
+        };
+        save_config(&cfg_path, &cfg).unwrap();
+
+        let engine = AntlaneEngine::new_offline_for_test(cfg_path);
+        let chained_mihomo_name = custom_proxy_mihomo_name(chained_id);
+        let yaml = format!(
+            r#"
+proxies:
+  - name: "ExitNode"
+    type: ss
+    server: 198.51.100.20
+    port: 8388
+    cipher: aes-128-gcm
+    password: secret
+    dialer-proxy: "{chained_mihomo_name}"
+  - name: "PlainNode"
+    type: ss
+    server: 198.51.100.21
+    port: 8388
+    cipher: aes-128-gcm
+    password: secret
+proxy-groups:
+  - name: "UpdaterGroup"
+    type: select
+    proxies: ["ExitNode"]
+  - name: "AllProxiesUpdater"
+    type: url-test
+    url: "http://www.gstatic.com/generate_204"
+    interval: 300
+    include-all-proxies: true
+rules:
+  - MATCH,UpdaterGroup
+"#
+        );
+        let prof = engine
+            .mihomo
+            .import_local_yaml_for_caller("indirect-custom".into(), yaml, true, true)
+            .await
+            .unwrap();
+        engine
+            .mihomo
+            .activate_profile_for_caller(prof.id, true, true)
+            .await
+            .unwrap();
+
+        // 1. Custom proxy reachable via UpdaterGroup -> ExitNode -> dialer-proxy MUST be protected
+        //    from standard-user edit/delete AND flagged in user_status privileged_bound!
+        let user_status = engine.get_user_status().await;
+        assert!(
+            user_status
+                .proxies
+                .iter()
+                .find(|p| p.id == chained_id)
+                .unwrap()
+                .privileged_bound
+        );
+        assert!(
+            !user_status
+                .proxies
+                .iter()
+                .find(|p| p.id == free_id)
+                .unwrap()
+                .privileged_bound
+        );
+        assert!(engine
+            .save_proxy_with_tls_policy_for_caller(
+                make_proxy(chained_id, "Hijack Chained", 9999),
+                true,
+                false,
+            )
+            .await
+            .is_err());
+        assert!(engine
+            .delete_proxy_for_caller(chained_id, false)
+            .await
+            .is_err());
+
+        // 2. Unrelated free custom proxy stays editable & deletable by standard user
+        engine
+            .save_proxy_with_tls_policy_for_caller(
+                make_proxy(free_id, "Free Custom Edited", 1099),
+                true,
+                false,
+            )
+            .await
+            .expect("standard user should edit unrelated custom proxy");
+
+        // 3. When SystemUpdater targets an `include-all-proxies: true` group, standard user MUST NOT
+        //    mutate free proxies OR insert a brand-new custom proxy that would enter that group!
+        {
+            let mut w = engine.state.config.write().unwrap();
+            w.system_updater.target_override = Some("AllProxiesUpdater".into());
+        }
+        assert!(engine
+            .save_proxy_with_tls_policy_for_caller(
+                make_proxy(free_id, "Hijack AllProxies", 8888),
+                true,
+                false,
+            )
+            .await
+            .is_err());
+        assert!(engine
+            .save_proxy_with_tls_policy_for_caller(
+                make_proxy(Uuid::new_v4(), "Inject Into AllProxies", 7777),
+                true,
+                false,
+            )
+            .await
+            .is_err());
+        assert!(engine
+            .delete_proxy_for_caller(free_id, false)
+            .await
+            .is_err());
+        // Admin still succeeds
+        engine
+            .delete_proxy_for_caller(free_id, true)
+            .await
+            .expect("admin should still delete custom proxy");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

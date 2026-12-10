@@ -2741,13 +2741,6 @@ fn find_static_proxy_mapping_ci<'a>(root: &'a Mapping, name: &str) -> Option<&'a
     })
 }
 
-fn static_proxy_dialer_proxy(map: &Mapping) -> Option<String> {
-    mapping_get_ci(map, "dialer-proxy")
-        .and_then(yaml_mihomo_string)
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-}
-
 fn is_named_static_proxy(root: &Mapping, name: &str) -> bool {
     find_static_proxy_mapping(root, name).is_some()
 }
@@ -4197,7 +4190,9 @@ fn inspect_provider_dialer_dependencies(
 struct ReachableProxyGroupsReport {
     all_protected: bool,
     dynamic_provider_blocked: bool,
+    all_custom_proxies_protected: bool,
     protected: HashSet<String>,
+    protected_custom_proxy_ids: HashSet<Uuid>,
     touched_providers: bool,
 }
 
@@ -4209,8 +4204,10 @@ fn collect_reachable_proxy_groups_ci(
 ) -> ReachableProxyGroupsReport {
     let mut all_groups_protected = false;
     let mut dynamic_provider_blocked = false;
+    let mut all_custom_proxies_protected = false;
     let mut touched_providers = false;
     let mut protected = HashSet::new();
+    let mut protected_custom_proxy_ids = HashSet::new();
     let mut visited = HashSet::new();
     let mut queue: Vec<String> = Vec::new();
     for seed in seeds {
@@ -4225,8 +4222,13 @@ fn collect_reachable_proxy_groups_ci(
         if !visited.insert(lower.clone()) {
             continue;
         }
+        if let Some(cid) = parse_custom_proxy_mihomo_name(&cur) {
+            protected_custom_proxy_ids.insert(cid);
+            continue;
+        }
         if cur.eq_ignore_ascii_case("GLOBAL") {
             all_groups_protected = true;
+            all_custom_proxies_protected = true;
             protected.insert("global".to_string());
             if let Some(groups) = mapping_get_ci(root, "proxy-groups").and_then(Value::as_sequence)
             {
@@ -4262,6 +4264,7 @@ fn collect_reachable_proxy_groups_ci(
             }
             let (include_all_proxies, _, _) = group_has_dynamic_sources(root, group_map);
             if include_all_proxies {
+                all_custom_proxies_protected = true;
                 if let Some(proxies) = mapping_get_ci(root, "proxies").and_then(Value::as_sequence) {
                     for item in proxies {
                         if let Some(m) = item.as_mapping() {
@@ -4309,10 +4312,7 @@ fn collect_reachable_proxy_groups_ci(
             }
             continue;
         }
-        if !is_direct_like_outbound(&cur)
-            && !is_reject_outbound(&cur)
-            && parse_custom_proxy_mihomo_name(&cur).is_none()
-        {
+        if !is_direct_like_outbound(&cur) && !is_reject_outbound(&cur) {
             if let Some(providers_map) =
                 mapping_get_ci(root, "proxy-providers").and_then(Value::as_mapping)
             {
@@ -4349,7 +4349,9 @@ fn collect_reachable_proxy_groups_ci(
     ReachableProxyGroupsReport {
         all_protected: all_groups_protected,
         dynamic_provider_blocked,
+        all_custom_proxies_protected: all_custom_proxies_protected || all_groups_protected,
         protected,
+        protected_custom_proxy_ids,
         touched_providers,
     }
 }
@@ -16391,7 +16393,7 @@ impl MihomoManager {
             }
             val.as_mapping().is_some_and(|root| {
                 find_static_proxy_mapping(root, target)
-                    .is_some_and(|m| static_proxy_dialer_proxy(m).is_none())
+                    .is_some_and(|m| matches!(checked_yaml_dialer_proxy(m), Ok(None)))
             })
         });
         if raw_is_static_node {
@@ -16744,6 +16746,87 @@ impl MihomoManager {
             return Ok(report.touched_providers);
         }
         Ok(false)
+    }
+
+    /// Computes which custom proxy IDs (`antlane-custom-<uuid>`) are indirectly reachable from the
+    /// active `system_updater` outbound through the effective Mihomo profile (groups, `dialer-proxy`
+    /// chains, `include-all`/`include-all-proxies`, `ProfileRules`, `inline` providers, or dynamic
+    /// providers). Returns `(all_custom_proxies_protected, specific_protected_ids)`.
+    pub(crate) fn collect_system_updater_reachable_custom_proxy_ids(
+        &self,
+        sys_upd: &SystemUpdaterProxyConfig,
+    ) -> (bool, HashSet<Uuid>) {
+        if !sys_upd.enabled {
+            return (false, HashSet::new());
+        }
+        if self.registry_error.read().unwrap().is_some()
+            || self.template_registry_error.read().unwrap().is_some()
+        {
+            return (true, HashSet::new());
+        }
+        let cfg = self.config.read().unwrap().clone();
+        let Ok((effective_yaml, has_profile)) = self.read_effective_profile_yaml() else {
+            return (true, HashSet::new());
+        };
+        if !has_profile {
+            return (false, HashSet::new());
+        }
+        let source = effective_yaml
+            .as_deref()
+            .unwrap_or(minimal_skeleton_yaml());
+        let Ok(mut val) = serde_yaml::from_str::<Value>(source) else {
+            return (true, HashSet::new());
+        };
+        if val.apply_merge().is_err() {
+            return (true, HashSet::new());
+        }
+        let Some(root) = val.as_mapping() else {
+            return (true, HashSet::new());
+        };
+        let using_custom_binary = cfg
+            .custom_binary_path
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+
+        let seeds: Vec<String> = if let Some(target) = sys_upd
+            .target_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            vec![target.to_string()]
+        } else {
+            let mut seeds = Vec::new();
+            let mut visited_subrules = HashSet::new();
+            if !cfg.custom_rules.is_empty() {
+                collect_rule_targets_from_sequence(
+                    root,
+                    &cfg.custom_rules,
+                    &mut seeds,
+                    &mut visited_subrules,
+                );
+            }
+            if let Some(profile_rules) = mapping_get_ci(root, "rules").and_then(Value::as_sequence)
+            {
+                let lines: Vec<String> = profile_rules
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                    .map(str::to_string)
+                    .collect();
+                collect_rule_targets_from_sequence(root, &lines, &mut seeds, &mut visited_subrules);
+            }
+            if cfg.mode == MihomoMode::Global {
+                seeds.push("GLOBAL".to_string());
+            }
+            seeds
+        };
+
+        let report = collect_reachable_proxy_groups_ci(root, &seeds, using_custom_binary, None);
+        (
+            report.all_custom_proxies_protected,
+            report.protected_custom_proxy_ids,
+        )
     }
 }
 
@@ -40185,6 +40268,26 @@ rules:
         assert!(mgr
             .ensure_template_change_allowed_for_system_updater(false, Some(yaml), None)
             .is_err());
+        // Malformed non-string dialer-proxy on pinned static node must also fail closed for template changes
+        let malformed_node_yaml = r#"
+proxies:
+  - name: "ChainNode"
+    type: ss
+    server: 198.51.100.1
+    port: 8388
+    cipher: aes-128-gcm
+    password: secret
+    dialer-proxy: ["ChainGroup"]
+"#;
+        assert!(
+            mgr.ensure_template_change_allowed_for_system_updater(
+                false,
+                Some(malformed_node_yaml),
+                None
+            )
+            .is_err(),
+            "malformed dialer-proxy on pinned static node must reject standard-user template changes"
+        );
 
         // 3. ProfileRules (target_override = None): rules & sub-rules targets blocked, UnusedGroup allowed,
         // and custom_rules changes blocked while unrelated mixed_port update still allowed.
