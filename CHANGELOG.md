@@ -14,15 +14,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 #### 修复
 
 - **修复启动时与服务重启后「连接日志」显示异常**：补充主界面连接日志轮询副作用对用户态服务就绪状态与服务启动时间戳的依赖监听，避免状态就绪后未自动启动轮询或服务快速重启后因游标未重置导致日志继续留空。
-- **修复备份导入失败时主配置回滚错误被静默吞掉的问题**：在备份还原失败回滚主配置（含异常损坏配置的原始字节或首次缺失文件的清理）时统一校验读写错误，当恢复失败时合并原始错误与回滚错误上报并标记配置异常状态以暂停后续覆盖写入。
+- **修复备份导入失败时主配置回滚错误被静默吞掉的问题并持久化恢复日志**：在备份还原失败回滚主配置（含异常损坏配置的原始字节或首次缺失文件的清理）时统一校验读写错误；导入前额外写入持久化恢复日志，避免回滚失败后重启服务误加载未提交的新配置并解除写入暂停，同时将提示调整为先排查权限锁定后重新导入并核实恢复状态。
 
 #### 安全
 
 - **加固重叠规则优先级、双栈 IPv4 PID 识别及 TLS SNI / Host 校验**：
   - 修复进程已处于低优先级规则嵌套作业对象时绕过高优先级直接规则（如独占 `Block` 或更高优先级 `Proxy`）的优先级反转问题，并清理按 `DashMap` 无序兜底的残留分支。
-  - 彻底移除双栈 IPv4 UDP 对纯 IPv6 通配绑定（`[::]`）的回退归属并校验已连接双栈条目的远端端点，同时新增 WinDivert 内核流表（`FLOW` 层）按完整五元组精确识别双栈 IPv4-mapped UDP 流，防止纯 IPv6 套接字或跨端点/跨进程同端口流量误归属导致规则与 DNS Kill Switch 绕过。
+  - 彻底移除双栈 IPv4 UDP 对纯 IPv6 通配绑定（`[::]`）的回退归属，改为优先匹配 WinDivert `FLOW` 五元组流表并按本地 IP 与远端端点校验及多 PID 消歧隔离 `SOCKET` / 策略缓存、按最近活跃时间续期 UDP 流表以防活跃长连接 5 分钟误淘汰，在存在保护性应用规则或全局代理时对无法唯一归因、疑似 `[::]` 首发竞态或 `FLOW` 不可用的出站 IPv4 UDP 流量执行 Fail-Closed 拦截丢弃（仅保留引导 DNS/53 例外）。
   - 在 TLS `ClientHello` 与 HTTP `Host` 域名嗅探中拒绝 IP 字面量、`localhost` / `*.localhost`、首尾空白及非法 DNS 标签（防止通过伪造 SNI / `Host` 触发本机回环 SSRF 探测），并强制校验证书记录长度上限（`16384`）、TLS 次版本号及多记录分段数量上限。
-- **收紧普通用户对「系统更新组件代理」出站路径的策略修改权限**：在服务端的内置内核生命周期锁内校验调用者权限，当管理员启用系统更新代理通道时，禁止普通用户切换绑定策略组及其可达子组、`dialer-proxy` 链与规则引用组、切换内核代理模式，以及在按订阅规则路由模式下修改自定义分流规则，并在前置模板校验中排除包含 `dialer-proxy` 的静态节点。
+- **收紧普通用户对「系统更新组件代理」出站路径的策略修改权限**：在服务端的内置内核生命周期锁内校验调用者权限，当管理员启用系统更新代理通道时，禁止普通用户切换绑定策略组及其可达子组、`dialer-proxy` 链与规则引用组、切换内核代理模式，以及在按订阅规则路由模式下修改自定义分流规则；完整追踪订阅配置内 `proxy-providers` 的顶层/节点/`override` `dialer-proxy`、`inline` `payload` 与 `http` `proxy` 拉取依赖，对 HTTP Provider 缓存按 `name + url` 哈希隔离并在配置漂移、解析失败或存在未知外部节点时 Fail-Closed 禁止普通用户放行。
 
 ---
 
@@ -31,15 +31,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 #### Fixed
 
 - **Fixed Empty Connection Logs on Startup and Fast Service Restart**: Added readiness and service startup-timestamp tracking to the main UI event-polling effect so connection logs start loading automatically on startup and reset `since_id` when the background service restarts cleanly between status polls.
-- **Surfaced Main Configuration Rollback Failures on Backup Import Error**: Unified error propagation when restoring `config.json` (including raw/absent pre-import files) after a failed backup import, combining primary and rollback errors and marking `config_error` to halt conflicting writes.
+- **Surfaced Main Configuration Rollback Failures and Added Persistent Recovery Journal on Backup Import**: Unified error propagation when restoring `config.json` (including raw/absent pre-import files) after a failed backup import, persisted a pre-import recovery journal before overwriting `config.json` so restarts roll back or fail closed instead of loading uncommitted rules and lifting write protection, and replaced misleading direct-restart hints with recovery verification guidance.
 
 #### Security
 
 - **Hardened App-Rule Precedence, Dual-Stack IPv4 PID Attribution, and TLS SNI / HTTP Host Validation**:
   - Eliminated a priority inversion where a process held by a lower-priority inherited nested Job Object bypassed higher-priority direct `Block` or `Proxy` rules, and removed unordered fallback scans from Job lookup.
-  - Removed `[::]` wildcard IPv6 fallback from IPv4 UDP PID resolution, enforced remote endpoint checks on connected `MappedV4` entries, and added passive WinDivert `FLOW`-layer 5-tuple attribution so pure IPv6 sockets and cross-endpoint/cross-process bindings cannot hijack IPv4 UDP rules or DNS Kill Switch enforcement.
+  - Removed `[::]` wildcard IPv6 fallback from IPv4 UDP PID resolution, prioritized WinDivert `FLOW` 5-tuple lookups before local-IP- and ambiguity-checked 2-tuple `SOCKET` caches, switched UDP flow expiry from establishment time to last activity so active long-lived streams are not dropped after 5 minutes, and enforced fail-closed dropping (excluding bootstrap/DNS port 53) for unattributable, `[::]`-contested, or `FLOW`-unavailable IPv4 UDP packets when protective rules apply.
   - Rejected IP literals, `localhost` / `*.localhost`, leading/trailing whitespace, and malformed DNS labels in sniffed TLS SNI and HTTP `Host` headers to prevent localhost SSRF coercion, and enforced RFC 8446 record length bounds (`16384`), TLS minor-version checks, and a per-handshake record split limit (`16`).
-- **Protected System Updater Outbound Routing Against Unprivileged Mutations**: Enforced caller-elevation checks under the core lifecycle lock when `system_updater` is enabled, blocking standard users from switching bound/rule-reachable proxy groups (including nested sub-groups and `dialer-proxy` chains), changing the core routing mode, editing custom rules in `ProfileRules` mode, or modifying templates under `dialer-proxy`-chained static nodes.
+- **Protected System Updater Outbound Routing Against Unprivileged Mutations**: Enforced caller-elevation checks under the core lifecycle lock when `system_updater` is enabled, blocking standard users from switching bound/rule-reachable proxy groups (including nested sub-groups, complete `proxy-providers` `dialer-proxy` / `override.dialer-proxy` / `inline` `payload` / `http` `proxy` fetch dependencies, and fail-closed handling when provider dependencies are unreadable, drifted, or unknown), changing the core routing mode, editing custom rules in `ProfileRules` mode, or modifying templates under `dialer-proxy`-chained static nodes, while isolating HTTP provider cache filenames by `name + url` hash.
 
 ## [0.7.1] - 2026-12-10
 
