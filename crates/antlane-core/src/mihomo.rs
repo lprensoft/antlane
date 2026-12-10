@@ -253,6 +253,19 @@ pub(crate) struct MihomoPreImportDiskSnapshot {
     pub template_yamls_b64: Vec<(String, String)>,
 }
 
+impl MihomoPreImportDiskSnapshot {
+    pub(crate) fn covers_import_scope(
+        &self,
+        needs_profiles: bool,
+        needs_templates_registry: bool,
+        needs_template_yamls: bool,
+    ) -> bool {
+        (!needs_profiles || self.profiles_captured)
+            && (!needs_templates_registry || self.templates_registry_captured)
+            && (!needs_template_yamls || self.templates_yamls_captured)
+    }
+}
+
 fn capture_uuid_yamls_b64(dir: &Path, label: &str) -> Result<Vec<(String, String)>> {
     let mut items = Vec::new();
     match fs::read_dir(dir) {
@@ -4016,64 +4029,57 @@ fn mapping_get_entry_ci<'a>(map: &'a Mapping, target: &str) -> Option<(String, &
     })
 }
 
-fn parse_provider_yaml_dialer_proxies(
-    content: &str,
-    top_dialer: Option<&str>,
-) -> Result<Vec<String>> {
-    const MAX_PROVIDER_INSPECT_BYTES: usize = 16 * 1024 * 1024;
-    if content.len() > MAX_PROVIDER_INSPECT_BYTES {
-        bail!("provider 文件大小超出安全校验上限");
-    }
-    let parse_yaml_proxies = |yaml_text: &str| -> Result<Vec<String>> {
-        let mut val: Value = serde_yaml::from_str(yaml_text)?;
-        val.apply_merge()?;
-        let root = val
-            .as_mapping()
-            .ok_or_else(|| anyhow!("provider YAML 根节点不是映射对象"))?;
-        let seq = mapping_get_ci(root, "proxies")
-            .and_then(Value::as_sequence)
-            .ok_or_else(|| anyhow!("provider YAML 缺少 proxies 列表"))?;
-        let mut out = Vec::new();
-        if let Some(td) = top_dialer.map(str::trim).filter(|s| !s.is_empty()) {
-            out.push(td.to_string());
+fn checked_yaml_dialer_proxy(map: &Mapping) -> Result<Option<String>> {
+    let mut found: Option<String> = None;
+    let mut saw_key = false;
+    for (k, v) in map {
+        let Some(ks) = k.as_str() else {
+            continue;
+        };
+        if !ks.trim().eq_ignore_ascii_case("dialer-proxy") {
+            continue;
         }
-        for item in seq {
-            let node_map = item
-                .as_mapping()
-                .ok_or_else(|| anyhow!("provider proxies 条目不是映射对象"))?;
-            if let Some(dp) = static_proxy_dialer_proxy(node_map) {
-                out.push(dp);
-            }
+        if saw_key {
+            bail!("存在重复或同名异写的 dialer-proxy 字段");
         }
-        Ok(out)
-    };
-
-    if let Ok(targets) = parse_yaml_proxies(content) {
-        return Ok(targets);
-    }
-
-    let compact: String = content.chars().filter(|c| !c.is_whitespace()).collect();
-    if let Ok(decoded_bytes) = BASE64_STD.decode(compact.as_bytes()) {
-        if decoded_bytes.len() <= MAX_PROVIDER_INSPECT_BYTES {
-            if let Ok(decoded_str) = String::from_utf8(decoded_bytes) {
-                if let Ok(targets) = parse_yaml_proxies(&decoded_str) {
-                    return Ok(targets);
-                }
-            }
+        saw_key = true;
+        if v.is_null() {
+            continue;
+        }
+        let Some(s) = yaml_mihomo_string(v) else {
+            bail!("dialer-proxy 字段类型异常");
+        };
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            found = Some(trimmed.to_string());
         }
     }
+    Ok(found)
+}
 
-    bail!("无法静态解析 provider 节点列表格式")
+fn has_non_canonical_dialer_proxy_key(map: &Mapping) -> bool {
+    map.keys().any(|k| {
+        k.as_str().is_some_and(|ks| {
+            let trimmed = ks.trim();
+            trimmed.eq_ignore_ascii_case("dialer-proxy") && trimmed != "dialer-proxy"
+        })
+    })
+}
+
+struct ProviderDialerInspection {
+    targets: Vec<String>,
+    unverified: bool,
+    auto_mutable: bool,
 }
 
 fn inspect_provider_dialer_dependencies(
-    home_dir: &Path,
     provider_name: &str,
     pmap: &Mapping,
-    allow_http_cache: bool,
+    using_custom_binary: bool,
     live_providers: Option<&HashMap<String, Vec<String>>>,
-) -> (Vec<String>, bool) {
+) -> ProviderDialerInspection {
     let mut targets = Vec::new();
+    let mut unverified = false;
     let ptype = mapping_get_ci(pmap, "type")
         .and_then(Value::as_str)
         .map(|s| s.trim().to_ascii_lowercase())
@@ -4089,112 +4095,120 @@ fn inspect_provider_dialer_dependencies(
         }
     }
 
-    let live_unverified = if let Some(live_map) = live_providers {
+    if let Some(live_map) = live_providers {
         match live_map.get(&provider_name.trim().to_ascii_lowercase()) {
             Some(live_dialers) => {
                 targets.extend(live_dialers.iter().cloned());
-                false
             }
-            None => true,
+            None => {
+                unverified = true;
+            }
         }
-    } else {
-        false
+    }
+
+    let override_dialer = match mapping_get_ci(pmap, "override") {
+        None | Some(Value::Null) => None,
+        Some(Value::Mapping(om)) => match checked_yaml_dialer_proxy(om) {
+            Ok(dp) => dp,
+            Err(_) => {
+                unverified = true;
+                None
+            }
+        },
+        Some(_) => {
+            unverified = true;
+            None
+        }
+    };
+    if let Some(ref dp) = override_dialer {
+        targets.push(dp.clone());
+    }
+
+    let top_dialer = match checked_yaml_dialer_proxy(pmap) {
+        Ok(dp) => dp,
+        Err(_) => {
+            unverified = true;
+            None
+        }
     };
 
-    let override_dialer = mapping_get_ci(pmap, "override")
-        .and_then(Value::as_mapping)
-        .and_then(static_proxy_dialer_proxy);
-    if let Some(dp) = override_dialer {
-        targets.push(dp);
-        return (targets, live_unverified);
-    }
-
-    // In Mihomo v1.19.34, provider top-level `dialer-proxy` overrides node-level `dialer-proxy`
-    // across inline/file/http providers; always collect it unconditionally and also collect node
-    // dialers as defense-in-depth for custom Mihomo builds.
-    let top_dialer = static_proxy_dialer_proxy(pmap);
-    if let Some(ref td) = top_dialer {
-        targets.push(td.clone());
-    }
-
-    let static_unverified = match ptype.as_str() {
+    match ptype.as_str() {
         "inline" => {
             let Some(seq) = mapping_get_ci(pmap, "payload").and_then(Value::as_sequence) else {
-                return (targets, true);
+                return ProviderDialerInspection {
+                    targets,
+                    unverified: true,
+                    auto_mutable: false,
+                };
             };
+            if override_dialer.is_none() || using_custom_binary {
+                if let Some(ref td) = top_dialer {
+                    targets.push(td.clone());
+                }
+            }
             for item in seq {
                 let Some(node_map) = item.as_mapping() else {
-                    return (targets, true);
+                    return ProviderDialerInspection {
+                        targets,
+                        unverified: true,
+                        auto_mutable: false,
+                    };
                 };
-                if let Some(dp) = static_proxy_dialer_proxy(node_map) {
-                    targets.push(dp);
+                match checked_yaml_dialer_proxy(node_map) {
+                    Ok(Some(dp)) => {
+                        if override_dialer.is_none()
+                            || using_custom_binary
+                            || has_non_canonical_dialer_proxy_key(node_map)
+                        {
+                            targets.push(dp);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(_) => {
+                        unverified = true;
+                    }
                 }
             }
-            false
-        }
-        "file" => {
-            let Some(raw_path) = mapping_get_ci(pmap, "path")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                return (targets, true);
-            };
-            if !is_safe_relative_provider_path(raw_path) {
-                return (targets, true);
-            }
-            let full_path = home_dir.join(raw_path);
-            let Ok(content) = fs::read_to_string(&full_path) else {
-                return (targets, true);
-            };
-            match parse_provider_yaml_dialer_proxies(&content, None) {
-                Ok(parsed) => {
-                    targets.extend(parsed);
-                    false
-                }
-                Err(_) => true,
+            ProviderDialerInspection {
+                targets,
+                unverified,
+                auto_mutable: false,
             }
         }
-        "http" => {
-            if !allow_http_cache {
-                return (targets, true);
+        // `http`, `file`, and any unknown provider types can refresh/replace nodes inside Mihomo
+        // (via HTTP interval polling, fsnotify file watching, or out-of-band refresh) after a
+        // standard user's group selection was authorized and persisted (`store-selected: true`).
+        // Because future refreshes can introduce dialer-proxy dependencies on previously allowed
+        // groups (and even `override.dialer-proxy` is vulnerable to Go case-variant key collisions
+        // or custom binary differences), non-inline providers cannot prove isolation for other groups.
+        _ => {
+            if let Some(td) = top_dialer {
+                targets.push(td);
             }
-            let raw_url = mapping_get_ci(pmap, "url").and_then(Value::as_str);
-            let pformat = mapping_get_ci(pmap, "format").and_then(Value::as_str);
-            let Some(url_str) = raw_url.map(str::trim).filter(|s| !s.is_empty()) else {
-                return (targets, true);
-            };
-            let rel_path = safe_http_provider_cache_path(
-                "proxy-providers",
-                provider_name,
-                Some(url_str),
-                pformat,
-            );
-            let Ok(content) = fs::read_to_string(home_dir.join(rel_path)) else {
-                return (targets, true);
-            };
-            match parse_provider_yaml_dialer_proxies(&content, None) {
-                Ok(parsed) => {
-                    targets.extend(parsed);
-                    false
-                }
-                Err(_) => true,
+            ProviderDialerInspection {
+                targets,
+                unverified: true,
+                auto_mutable: true,
             }
         }
-        _ => true,
-    };
+    }
+}
 
-    (targets, static_unverified || live_unverified)
+struct ReachableProxyGroupsReport {
+    all_protected: bool,
+    dynamic_provider_blocked: bool,
+    protected: HashSet<String>,
+    touched_providers: bool,
 }
 
 fn collect_reachable_proxy_groups_ci(
     root: &Mapping,
     seeds: &[String],
-    home_dir: &Path,
-    allow_http_cache: bool,
+    using_custom_binary: bool,
     live_providers: Option<&HashMap<String, Vec<String>>>,
-) -> (bool, HashSet<String>, bool) {
+) -> ReachableProxyGroupsReport {
     let mut all_groups_protected = false;
+    let mut dynamic_provider_blocked = false;
     let mut touched_providers = false;
     let mut protected = HashSet::new();
     let mut visited = HashSet::new();
@@ -4241,15 +4255,21 @@ fn collect_reachable_proxy_groups_ci(
                     }
                 }
             }
-            if let Some(dp) = static_proxy_dialer_proxy(group_map) {
-                queue.push(dp);
+            match checked_yaml_dialer_proxy(group_map) {
+                Ok(Some(dp)) => queue.push(dp),
+                Ok(None) => {}
+                Err(_) => all_groups_protected = true,
             }
             let (include_all_proxies, _, _) = group_has_dynamic_sources(root, group_map);
             if include_all_proxies {
                 if let Some(proxies) = mapping_get_ci(root, "proxies").and_then(Value::as_sequence) {
                     for item in proxies {
-                        if let Some(dp) = item.as_mapping().and_then(static_proxy_dialer_proxy) {
-                            queue.push(dp);
+                        if let Some(m) = item.as_mapping() {
+                            match checked_yaml_dialer_proxy(m) {
+                                Ok(Some(dp)) => queue.push(dp),
+                                Ok(None) => {}
+                                Err(_) => all_groups_protected = true,
+                            }
                         }
                     }
                 }
@@ -4265,23 +4285,27 @@ fn collect_reachable_proxy_groups_ci(
                     all_groups_protected = true;
                     continue;
                 };
-                let (deps, unverified) = inspect_provider_dialer_dependencies(
-                    home_dir,
+                let inspected = inspect_provider_dialer_dependencies(
                     &canonical_name,
                     pmap,
-                    allow_http_cache,
+                    using_custom_binary,
                     live_providers,
                 );
-                queue.extend(deps);
-                if unverified {
+                queue.extend(inspected.targets);
+                if inspected.auto_mutable {
+                    dynamic_provider_blocked = true;
+                }
+                if inspected.unverified {
                     all_groups_protected = true;
                 }
             }
             continue;
         }
         if let Some(proxy_map) = find_static_proxy_mapping_ci(root, &cur) {
-            if let Some(dp) = static_proxy_dialer_proxy(proxy_map) {
-                queue.push(dp);
+            match checked_yaml_dialer_proxy(proxy_map) {
+                Ok(Some(dp)) => queue.push(dp),
+                Ok(None) => {}
+                Err(_) => all_groups_protected = true,
             }
             continue;
         }
@@ -4304,15 +4328,17 @@ fn collect_reachable_proxy_groups_ci(
                         all_groups_protected = true;
                         continue;
                     };
-                    let (deps, unverified) = inspect_provider_dialer_dependencies(
-                        home_dir,
+                    let inspected = inspect_provider_dialer_dependencies(
                         &pname,
                         pmap,
-                        allow_http_cache,
+                        using_custom_binary,
                         live_providers,
                     );
-                    queue.extend(deps);
-                    if unverified {
+                    queue.extend(inspected.targets);
+                    if inspected.auto_mutable {
+                        dynamic_provider_blocked = true;
+                    }
+                    if inspected.unverified {
                         all_groups_protected = true;
                     }
                 }
@@ -4320,7 +4346,12 @@ fn collect_reachable_proxy_groups_ci(
         }
     }
 
-    (all_groups_protected, protected, touched_providers)
+    ReachableProxyGroupsReport {
+        all_protected: all_groups_protected,
+        dynamic_provider_blocked,
+        protected,
+        touched_providers,
+    }
 }
 
 fn group_has_dynamic_sources(root: &Mapping, group_map: &Mapping) -> (bool, bool, bool) {
@@ -7322,13 +7353,19 @@ fn parse_controller_providers_dialer_proxies(
             let Some(node_obj) = node.as_object() else {
                 bail!("mihomo 运行时 provider「{prov_name}」节点条目不是 JSON 对象");
             };
-            if let Some(dp) = node_obj
-                .get("dialer-proxy")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                dialers.push(dp.to_string());
+            let Some(dp_val) = node_obj.get("dialer-proxy") else {
+                bail!(
+                    "mihomo 运行时 provider「{prov_name}」节点缺少 dialer-proxy 字段，无法校验拨号链依赖"
+                );
+            };
+            let Some(dp_str) = dp_val.as_str() else {
+                bail!(
+                    "mihomo 运行时 provider「{prov_name}」节点的 dialer-proxy 字段不是字符串，无法校验拨号链依赖"
+                );
+            };
+            let trimmed = dp_str.trim();
+            if !trimmed.is_empty() {
+                dialers.push(trimmed.to_string());
             }
         }
         out.insert(prov_name.trim().to_ascii_lowercase(), dialers);
@@ -13883,7 +13920,14 @@ impl MihomoManager {
         let mut errors = Vec::new();
         match fs::read_dir(dir) {
             Ok(entries) => {
-                for entry in entries.flatten() {
+                for entry_res in entries {
+                    let entry = match entry_res {
+                        Ok(entry) => entry,
+                        Err(err) => {
+                            errors.push(format!("遍历目录 ({}) 条目失败: {err}", dir.display()));
+                            continue;
+                        }
+                    };
                     let path = entry.path();
                     if path.extension().and_then(|s| s.to_str()) == Some("yaml") {
                         let Some(id) = path
@@ -15296,6 +15340,22 @@ impl MihomoManager {
                 secret = refreshed.1;
                 let controller_restarted = port != prev_port || secret != prev_secret;
                 state_invalidated = reload_profile_changed || controller_restarted;
+                if state_invalidated {
+                    if let Err(auth_err) = self
+                        .ensure_select_proxy_allowed_for_system_updater_live(
+                            caller_elevated,
+                            group,
+                            port,
+                            &secret,
+                        )
+                        .await
+                    {
+                        if dns_active || has_ks_rules {
+                            self.dns_alignment_pending.store(true, Ordering::Release);
+                        }
+                        return Err(auth_err);
+                    }
+                }
                 if let Err(e) = select_controller_proxy(port, &secret, group, proxy).await {
                     let confirmed_unchanged = if state_invalidated {
                         false
@@ -16581,7 +16641,11 @@ impl MihomoManager {
 
         let group_trimmed = group.trim();
         let group_lower = group_trimmed.to_ascii_lowercase();
-        let allow_http_cache = !self.applied_profile_drifted(&cfg);
+        let using_custom_binary = cfg
+            .custom_binary_path
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
 
         if let Some(target) = sys_upd
             .target_override
@@ -16589,26 +16653,29 @@ impl MihomoManager {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            let (all_protected, mut protected, touched_providers) =
-                collect_reachable_proxy_groups_ci(
-                    root,
-                    &[target.to_string()],
-                    &self.home_dir,
-                    allow_http_cache,
-                    live_providers,
-                );
+            let mut report = collect_reachable_proxy_groups_ci(
+                root,
+                &[target.to_string()],
+                using_custom_binary,
+                live_providers,
+            );
             if !target.eq_ignore_ascii_case("DIRECT")
                 && parse_custom_proxy_mihomo_name(target).is_none()
                 && find_static_proxy_mapping_ci(root, target).is_none()
             {
-                protected.insert(target.to_ascii_lowercase());
+                report.protected.insert(target.to_ascii_lowercase());
             }
-            if all_protected || protected.contains(&group_lower) {
+            if report.dynamic_provider_blocked {
+                bail!(
+                    "管理员已将「系统更新组件代理」绑定到 \"{target}\"，其关联出站依赖可动态刷新的 proxy-provider（http/file），无法保证策略组「{group_trimmed}」在 provider 刷新后保持隔离，普通用户无法修改，请以管理员身份操作"
+                );
+            }
+            if report.all_protected || report.protected.contains(&group_lower) {
                 bail!(
                     "管理员已将「系统更新组件代理」绑定到 \"{target}\"，切换策略组「{group_trimmed}」会影响系统更新出站路由，普通用户无法修改，请以管理员身份操作"
                 );
             }
-            return Ok(touched_providers);
+            return Ok(report.touched_providers);
         }
 
         if has_profile {
@@ -16634,40 +16701,47 @@ impl MihomoManager {
             if cfg.mode == MihomoMode::Global {
                 seeds.push("GLOBAL".to_string());
             }
-            let (all_protected, mut protected, touched_providers) =
-                collect_reachable_proxy_groups_ci(
-                    root,
-                    &seeds,
-                    &self.home_dir,
-                    allow_http_cache,
-                    live_providers,
+            let mut report = collect_reachable_proxy_groups_ci(
+                root,
+                &seeds,
+                using_custom_binary,
+                live_providers,
+            );
+            report.protected.insert("global".to_string());
+            if report.dynamic_provider_blocked {
+                bail!(
+                    "管理员已启用「系统更新组件代理（按订阅分流规则）」，其关联出站依赖可动态刷新的 proxy-provider（http/file），无法保证策略组「{group_trimmed}」在 provider 刷新后保持隔离，普通用户无法修改，请以管理员身份操作"
                 );
-            protected.insert("global".to_string());
-            if all_protected || protected.contains(&group_lower) {
+            }
+            if report.all_protected || report.protected.contains(&group_lower) {
                 bail!(
                     "管理员已启用「系统更新组件代理（按订阅分流规则）」，切换策略组「{group_trimmed}」会影响系统更新出站路由，普通用户无法修改，请以管理员身份操作"
                 );
             }
-            return Ok(touched_providers);
+            return Ok(report.touched_providers);
         }
 
         if let Some(fb_id) =
             resolve_system_updater_fallback_proxy_id(&sys_upd, default_proxy_id, &custom_proxies)
         {
             let fb_name = custom_proxy_mihomo_name(fb_id);
-            let (all_protected, protected, touched_providers) = collect_reachable_proxy_groups_ci(
+            let report = collect_reachable_proxy_groups_ci(
                 root,
                 std::slice::from_ref(&fb_name),
-                &self.home_dir,
-                allow_http_cache,
+                using_custom_binary,
                 live_providers,
             );
-            if all_protected || protected.contains(&group_lower) {
+            if report.dynamic_provider_blocked {
+                bail!(
+                    "管理员已启用「系统更新组件代理」，其关联出站依赖可动态刷新的 proxy-provider（http/file），无法保证策略组「{group_trimmed}」在 provider 刷新后保持隔离，普通用户无法修改，请以管理员身份操作"
+                );
+            }
+            if report.all_protected || report.protected.contains(&group_lower) {
                 bail!(
                     "管理员已启用「系统更新组件代理」，切换策略组「{group_trimmed}」会影响系统更新出站路由，普通用户无法修改，请以管理员身份操作"
                 );
             }
-            return Ok(touched_providers);
+            return Ok(report.touched_providers);
         }
         Ok(false)
     }
@@ -40291,7 +40365,10 @@ rules:
         assert!(mgr.check_select_proxy_allowed_for_caller("OverriddenNodeRelay", false).is_ok());
         assert!(mgr.check_select_proxy_allowed_for_caller("DailyGroup", false).is_ok());
 
-        // 2. file provider refresh & missing/invalid file fail-closed behavior
+        // 2. Auto-mutable `file` / `http` providers reachable from SystemUpdater MUST fail closed
+        //    for standard users (even when currently clean on disk or declaring override.dialer-proxy),
+        //    while admin succeeds and profiles whose SystemUpdater does NOT reach those dynamic
+        //    providers still keep provably isolated groups selectable!
         let rel_file = "./providers/local_nodes.yaml";
         let full_file = home_dir.join(rel_file);
         fs::write(
@@ -40313,13 +40390,25 @@ proxy-providers:
   FileProv:
     type: file
     path: "{rel_file}"
+  FileOverrideProv:
+    type: file
+    path: "{rel_file}"
+    override:
+      dialer-proxy: "RelayA"
   HttpProv:
     type: http
     url: "https://example.com/sub-v1.yaml"
+    interval: 3600
 proxy-groups:
+  - name: "StaticUpdater"
+    type: select
+    proxies: ["StaticBase"]
   - name: "FileUpdater"
     type: select
     use: ["FileProv"]
+  - name: "FileOverrideUpdater"
+    type: select
+    use: ["FileOverrideProv"]
   - name: "HttpUpdater"
     type: select
     use: ["HttpProv"]
@@ -40340,77 +40429,52 @@ rules:
         mgr.activate_profile_for_caller(p_file.id, true, true)
             .await
             .unwrap();
-        mgr.set_initial_system_updater(
-            SystemUpdaterProxyConfig {
-                enabled: true,
-                target_override: Some("FileUpdater".into()),
-                fallback_proxy_id: None,
-                bypass_microsoft_update: true,
-            },
-            None,
-        );
-        assert!(mgr.check_select_proxy_allowed_for_caller("RelayA", false).is_err());
-        assert!(mgr.check_select_proxy_allowed_for_caller("DailyGroup", false).is_ok());
-
-        // Simulate provider refresh adding dialer-proxy: DailyGroup on disk
-        fs::write(
-            &full_file,
-            "proxies:\n  - { name: P1, type: ss, server: 198.51.100.5, port: 8388, cipher: aes-128-gcm, password: secret, dialer-proxy: DailyGroup }\n",
-        )
-        .unwrap();
-        assert!(mgr.check_select_proxy_allowed_for_caller("DailyGroup", false).is_err());
-
-        // Missing or unparseable provider file fails closed for standard users, while admin succeeds
-        fs::remove_file(&full_file).unwrap();
-        assert!(mgr.check_select_proxy_allowed_for_caller("DailyGroup", false).is_err());
-        assert!(mgr.check_select_proxy_allowed_for_caller("DailyGroup", true).is_ok());
-
-        // 3. HTTP provider: unapplied/missing cache fails closed; applied matching cache verifies accurately;
-        //    changing URL without reload (config drift) fails closed again instead of reading old URL cache!
-        mgr.set_initial_system_updater(
-            SystemUpdaterProxyConfig {
-                enabled: true,
-                target_override: Some("HttpUpdater".into()),
-                fallback_proxy_id: None,
-                bypass_microsoft_update: true,
-            },
-            None,
-        );
-        assert!(mgr.check_select_proxy_allowed_for_caller("DailyGroup", false).is_err());
-
-        let http_cache_v1 = safe_http_provider_cache_path(
-            "proxy-providers",
-            "HttpProv",
-            Some("https://example.com/sub-v1.yaml"),
-            None,
-        );
-        let http_cache_v1_full = home_dir.join(&http_cache_v1);
-        fs::create_dir_all(http_cache_v1_full.parent().unwrap()).unwrap();
-        fs::write(
-            &http_cache_v1_full,
-            "proxies:\n  - { name: H1, type: ss, server: 198.51.100.6, port: 8388, cipher: aes-128-gcm, password: secret, dialer-proxy: RelayA }\n",
-        )
-        .unwrap();
         mgr.mark_current_profile_applied_for_test();
-        assert!(mgr.check_select_proxy_allowed_for_caller("RelayA", false).is_err());
+
+        // SystemUpdater pinned to StaticUpdater does NOT reach FileProv/HttpProv -> DailyGroup stays selectable!
+        mgr.set_initial_system_updater(
+            SystemUpdaterProxyConfig {
+                enabled: true,
+                target_override: Some("StaticUpdater".into()),
+                fallback_proxy_id: None,
+                bypass_microsoft_update: true,
+            },
+            None,
+        );
+        assert!(mgr.check_select_proxy_allowed_for_caller("StaticUpdater", false).is_err());
         assert!(mgr.check_select_proxy_allowed_for_caller("DailyGroup", false).is_ok());
 
-        // Mutate profile URL on disk so applied_profile_drifted becomes true -> fails closed!
-        let sub_http_v2 = sub_file.replace("https://example.com/sub-v1.yaml", "https://example.com/sub-v2.yaml");
-        write_profile_yaml(&home_dir, p_file.id, &sub_http_v2).unwrap();
-        assert!(mgr.check_select_proxy_allowed_for_caller("DailyGroup", false).is_err());
+        // SystemUpdater reaching FileProv / FileOverrideProv / HttpProv -> ALL standard-user group
+        // selections require admin (consistent both before and after dynamic refresh), while admin succeeds!
+        for dynamic_target in ["FileUpdater", "FileOverrideUpdater", "HttpUpdater"] {
+            mgr.set_initial_system_updater(
+                SystemUpdaterProxyConfig {
+                    enabled: true,
+                    target_override: Some(dynamic_target.into()),
+                    fallback_proxy_id: None,
+                    bypass_microsoft_update: true,
+                },
+                None,
+            );
+            let err = mgr
+                .check_select_proxy_allowed_for_caller("DailyGroup", false)
+                .expect_err("reachable auto-mutable provider must require admin for DailyGroup")
+                .to_string();
+            assert!(
+                err.contains("可动态刷新"),
+                "{dynamic_target}: expected dynamic provider denial message, got: {err}"
+            );
+            assert!(
+                mgr.check_select_proxy_allowed_for_caller("DailyGroup", true)
+                    .is_ok(),
+                "{dynamic_target}: admin must still be allowed"
+            );
+        }
 
-        // 4. Regression: provider top-level `dialer-proxy` MUST still be protected even when EVERY node
-        //    in `inline` or `file` provider defines its own node-level `dialer-proxy` (Mihomo v1.19.34
-        //    gives provider top-level `dialer-proxy` precedence over node-level `dialer-proxy`!).
-        let rel_all_nodes = "./providers/all_nodes_own_dialer.yaml";
-        fs::write(
-            home_dir.join(rel_all_nodes),
-            "proxies:\n  - { name: F1, type: ss, server: 198.51.100.8, port: 8388, cipher: aes-128-gcm, password: secret, dialer-proxy: NodeRelay }\n",
-        )
-        .unwrap();
-        let sub_top_precedence = format!(
-            r#"
+        // 3. Regression: static `inline` provider top-level `dialer-proxy` MUST still be protected even
+        //    when EVERY node defines its own node-level `dialer-proxy`, while unrelated DailyGroup stays
+        //    selectable, and malformed YAML dialer-proxy fails closed!
+        let sub_top_precedence = r#"
 proxies:
   - name: "StaticBase"
     type: ss
@@ -40430,23 +40494,23 @@ proxy-providers:
         cipher: aes-128-gcm
         password: secret
         dialer-proxy: "NodeRelay"
-  FileAllOwn:
-    type: file
-    path: "{rel_all_nodes}"
-    dialer-proxy: "TopWinner"
-  MixedCaseHttp:
-    type: http
-    url: "https://example.com/mixed-case.yaml"
+  InlineMalformedDialer:
+    type: inline
+    payload:
+      - name: "BadDialerNode"
+        type: ss
+        server: 198.51.100.8
+        port: 8388
+        cipher: aes-128-gcm
+        password: secret
+        dialer-proxy: ["NotAString"]
 proxy-groups:
   - name: "InlineUpdater"
     type: select
     use: ["InlineAllOwn"]
-  - name: "FileTopUpdater"
+  - name: "MalformedUpdater"
     type: select
-    use: ["FileAllOwn"]
-  - name: "CaseHttpUpdater"
-    type: select
-    use: ["mixedcasehttp"]
+    use: ["InlineMalformedDialer"]
   - name: "TopWinner"
     type: select
     proxies: ["StaticBase"]
@@ -40458,69 +40522,42 @@ proxy-groups:
     proxies: ["StaticBase"]
 rules:
   - MATCH,InlineUpdater
-"#
-        );
+"#;
         let p_top = mgr
-            .import_local_yaml_for_caller("top-precedence".into(), sub_top_precedence, true, true)
+            .import_local_yaml_for_caller("top-precedence".into(), sub_top_precedence.into(), true, true)
             .await
             .unwrap();
         mgr.activate_profile_for_caller(p_top.id, true, true)
             .await
             .unwrap();
-        for target_group in ["InlineUpdater", "FileTopUpdater"] {
-            mgr.set_initial_system_updater(
-                SystemUpdaterProxyConfig {
-                    enabled: true,
-                    target_override: Some(target_group.into()),
-                    fallback_proxy_id: None,
-                    bypass_microsoft_update: true,
-                },
-                None,
-            );
-            assert!(
-                mgr.check_select_proxy_allowed_for_caller("TopWinner", false)
-                    .is_err(),
-                "{target_group}: top-level dialer-proxy must be protected even when every node defines its own dialer-proxy"
-            );
-            assert!(
-                mgr.check_select_proxy_allowed_for_caller("DailyGroup", false)
-                    .is_ok(),
-                "{target_group}: unrelated DailyGroup must remain selectable"
-            );
-        }
-
-        // Case-insensitive `use: ["mixedcasehttp"]` must hash canonical provider key `MixedCaseHttp`
-        let mixed_cache = safe_http_provider_cache_path(
-            "proxy-providers",
-            "MixedCaseHttp",
-            Some("https://example.com/mixed-case.yaml"),
-            None,
-        );
-        let mixed_cache_full = home_dir.join(&mixed_cache);
-        fs::create_dir_all(mixed_cache_full.parent().unwrap()).unwrap();
-        fs::write(
-            &mixed_cache_full,
-            "proxies:\n  - { name: M1, type: ss, server: 198.51.100.9, port: 8388, cipher: aes-128-gcm, password: secret, dialer-proxy: NodeRelay }\n",
-        )
-        .unwrap();
-        mgr.mark_current_profile_applied_for_test();
         mgr.set_initial_system_updater(
             SystemUpdaterProxyConfig {
                 enabled: true,
-                target_override: Some("CaseHttpUpdater".into()),
+                target_override: Some("InlineUpdater".into()),
                 fallback_proxy_id: None,
                 bypass_microsoft_update: true,
             },
             None,
         );
-        assert!(mgr.check_select_proxy_allowed_for_caller("NodeRelay", false).is_err());
-        assert!(mgr.check_select_proxy_allowed_for_caller("DailyGroup", false).is_ok());
+        assert!(
+            mgr.check_select_proxy_allowed_for_caller("TopWinner", false)
+                .is_err(),
+            "InlineUpdater: top-level dialer-proxy must be protected even when every node defines its own dialer-proxy"
+        );
+        assert!(
+            mgr.check_select_proxy_allowed_for_caller("NodeRelay", false)
+                .is_err(),
+            "InlineUpdater: node-level dialer-proxy must remain protected"
+        );
+        assert!(
+            mgr.check_select_proxy_allowed_for_caller("DailyGroup", false)
+                .is_ok(),
+            "InlineUpdater: unrelated DailyGroup must remain selectable"
+        );
 
-        // 5. Live runtime /providers/proxies verification catches disk-vs-memory drift where
-        //    file/http on disk no longer mentions `DailyGroup`, but running Mihomo memory still dials via `DailyGroup`,
-        //    and fails closed when live /providers/proxies omits the provider or errors!
+        // Live runtime /providers/proxies defense-in-depth verification on static inline provider:
         let mut live_drifted: HashMap<String, Vec<String>> = HashMap::new();
-        live_drifted.insert("mixedcasehttp".into(), vec!["DailyGroup".into()]);
+        live_drifted.insert("inlineallown".into(), vec!["DailyGroup".into()]);
         assert!(
             mgr.ensure_select_proxy_allowed_for_system_updater_with_live(
                 false,
@@ -40528,7 +40565,7 @@ rules:
                 Some(&live_drifted),
             )
             .is_err(),
-            "live Mihomo provider dialer-proxy must protect DailyGroup even if disk cache no longer lists it"
+            "live Mihomo provider dialer-proxy must protect DailyGroup"
         );
         let empty_live: HashMap<String, Vec<String>> = HashMap::new();
         assert!(
@@ -40541,7 +40578,7 @@ rules:
             "missing provider in live /providers/proxies must fail closed"
         );
         let mut live_clean: HashMap<String, Vec<String>> = HashMap::new();
-        live_clean.insert("mixedcasehttp".into(), vec!["NodeRelay".into()]);
+        live_clean.insert("inlineallown".into(), vec!["TopWinner".into()]);
         assert!(
             mgr.ensure_select_proxy_allowed_for_system_updater_with_live(
                 false,
@@ -40549,20 +40586,56 @@ rules:
                 Some(&live_clean),
             )
             .is_ok(),
-            "verified clean live provider should keep unrelated DailyGroup selectable"
+            "verified clean live inline provider should keep unrelated DailyGroup selectable"
         );
 
-        // Also test live HTTP controller `/providers/proxies` endpoint parser & fail-closed behavior
+        // Malformed YAML dialer-proxy fails closed for standard users
+        mgr.set_initial_system_updater(
+            SystemUpdaterProxyConfig {
+                enabled: true,
+                target_override: Some("MalformedUpdater".into()),
+                fallback_proxy_id: None,
+                bypass_microsoft_update: true,
+            },
+            None,
+        );
+        assert!(mgr.check_select_proxy_allowed_for_caller("DailyGroup", false).is_err());
+        assert!(mgr.check_select_proxy_allowed_for_caller("DailyGroup", true).is_ok());
+
+        // 4. Live HTTP controller `/providers/proxies` endpoint parser strictly distinguishes
+        //    empty string ("") from missing field or non-string type (fail-closed!)
         let parsed_live = parse_controller_providers_dialer_proxies(
             200,
-            br#"{"providers":{"MixedCaseHttp":{"proxies":[{"name":"M1","dialer-proxy":"DailyGroup"},{"name":"M2","dialer-proxy":""}]}}}"#,
+            br#"{"providers":{"InlineAllOwn":{"proxies":[{"name":"M1","dialer-proxy":"DailyGroup"},{"name":"M2","dialer-proxy":""}]}}}"#,
         )
         .unwrap();
         assert_eq!(
-            parsed_live.get("mixedcasehttp").map(Vec::as_slice),
+            parsed_live.get("inlineallown").map(Vec::as_slice),
             Some(&["DailyGroup".to_string()][..])
         );
         assert!(parse_controller_providers_dialer_proxies(500, b"boom").is_err());
+        // Missing `dialer-proxy` field MUST fail closed (e.g. older/custom Mihomo build)
+        assert!(
+            parse_controller_providers_dialer_proxies(
+                200,
+                br#"{"providers":{"InlineAllOwn":{"proxies":[{"name":"M1"}]}}}"#,
+            )
+            .is_err(),
+            "missing dialer-proxy field must fail closed"
+        );
+        // Non-string `dialer-proxy` types MUST fail closed
+        for bad_body in [
+            br#"{"providers":{"InlineAllOwn":{"proxies":[{"name":"M1","dialer-proxy":null}]}}}"#.as_slice(),
+            br#"{"providers":{"InlineAllOwn":{"proxies":[{"name":"M1","dialer-proxy":123}]}}}"#.as_slice(),
+            br#"{"providers":{"InlineAllOwn":{"proxies":[{"name":"M1","dialer-proxy":false}]}}}"#.as_slice(),
+            br#"{"providers":{"InlineAllOwn":{"proxies":[{"name":"M1","dialer-proxy":["DailyGroup"]}]}}}"#.as_slice(),
+        ] {
+            assert!(
+                parse_controller_providers_dialer_proxies(200, bad_body).is_err(),
+                "non-string dialer-proxy must fail closed: {}",
+                String::from_utf8_lossy(bad_body)
+            );
+        }
 
         // Case-insensitive DIRECT shadowing check
         assert!(MihomoManager::yaml_shadows_pinned_system_updater_target(
@@ -40604,13 +40677,26 @@ proxies:
     cipher: aes-128-gcm
     password: secret
 proxy-providers:
-  LiveFileProv:
+  InlineProv:
+    type: inline
+    payload:
+      - name: "I1"
+        type: ss
+        server: 198.51.100.5
+        port: 8388
+        cipher: aes-128-gcm
+        password: secret
+        dialer-proxy: "RelayA"
+  DynamicFileProv:
     type: file
     path: "{rel_file}"
 proxy-groups:
-  - name: "UpdaterGroup"
+  - name: "InlineUpdater"
     type: select
-    use: ["LiveFileProv"]
+    use: ["InlineProv"]
+  - name: "DynamicUpdater"
+    type: select
+    use: ["DynamicFileProv"]
   - name: "RelayA"
     type: select
     proxies: ["StaticBase"]
@@ -40618,7 +40704,7 @@ proxy-groups:
     type: select
     proxies: ["StaticBase"]
 rules:
-  - MATCH,UpdaterGroup
+  - MATCH,InlineUpdater
 "#
         );
         let prof = mgr
@@ -40632,14 +40718,15 @@ rules:
         mgr.set_initial_system_updater(
             SystemUpdaterProxyConfig {
                 enabled: true,
-                target_override: Some("UpdaterGroup".into()),
+                target_override: Some("InlineUpdater".into()),
                 fallback_proxy_id: None,
                 bypass_microsoft_update: true,
             },
             None,
         );
 
-        let mode = Arc::new(AtomicU32::new(0)); // 0=drifted DailyGroup, 1=500 error, 2=clean RelayA
+        // 0=drifted DailyGroup, 1=500 error, 2=missing dialer-proxy field, 3=non-string dialer-proxy, 4=clean RelayA+empty
+        let mode = Arc::new(AtomicU32::new(0));
         let put_count = Arc::new(AtomicU32::new(0));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -40663,12 +40750,20 @@ rules:
                     let resp = if method == "GET" && path == "/providers/proxies" {
                         match m.load(Ordering::SeqCst) {
                             0 => {
-                                let body = r#"{"providers":{"LiveFileProv":{"proxies":[{"name":"F1","dialer-proxy":"DailyGroup"}]}}}"#;
+                                let body = r#"{"providers":{"InlineProv":{"proxies":[{"name":"I1","dialer-proxy":"DailyGroup"}]}}}"#;
                                 format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body)
                             }
                             1 => "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfail".to_string(),
+                            2 => {
+                                let body = r#"{"providers":{"InlineProv":{"proxies":[{"name":"I1"}]}}}"#;
+                                format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body)
+                            }
+                            3 => {
+                                let body = r#"{"providers":{"InlineProv":{"proxies":[{"name":"I1","dialer-proxy":null}]}}}"#;
+                                format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body)
+                            }
                             _ => {
-                                let body = r#"{"providers":{"LiveFileProv":{"proxies":[{"name":"F1","dialer-proxy":"RelayA"}]}}}"#;
+                                let body = r#"{"providers":{"InlineProv":{"proxies":[{"name":"I1","dialer-proxy":"RelayA"},{"name":"I2","dialer-proxy":""}]},"DynamicFileProv":{"proxies":[{"name":"F1","dialer-proxy":"RelayA"}]}}}"#;
                                 format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body)
                             }
                         }
@@ -40691,7 +40786,7 @@ rules:
         }
         *mgr.published_controller.write().unwrap() = Some((port, "secret".to_string()));
 
-        // Case 1: Disk file only lists RelayA, but live Mihomo still dials via DailyGroup -> REJECTED!
+        // Case 1: Live Mihomo dials via DailyGroup -> REJECTED!
         mode.store(0, Ordering::SeqCst);
         let err1 = mgr
             .select_proxy_for_caller("DailyGroup", "StaticBase", true, false)
@@ -40701,7 +40796,7 @@ rules:
         assert!(err1.contains("DailyGroup"), "unexpected err1: {err1}");
         assert_eq!(put_count.load(Ordering::SeqCst), 0);
 
-        // Case 2: Live /providers/proxies fails -> fail-closed REJECTED!
+        // Case 2: Live /providers/proxies HTTP 500 -> fail-closed REJECTED!
         mode.store(1, Ordering::SeqCst);
         let err2 = mgr
             .select_proxy_for_caller("DailyGroup", "StaticBase", true, false)
@@ -40711,12 +40806,55 @@ rules:
         assert!(err2.contains("实时校验"), "unexpected err2: {err2}");
         assert_eq!(put_count.load(Ordering::SeqCst), 0);
 
-        // Case 3: Live /providers/proxies confirms only RelayA -> DailyGroup ALLOWED!
+        // Case 3: Missing `dialer-proxy` field in controller response (custom kernel) -> fail-closed REJECTED!
         mode.store(2, Ordering::SeqCst);
+        let err3 = mgr
+            .select_proxy_for_caller("DailyGroup", "StaticBase", true, false)
+            .await
+            .expect_err("missing dialer-proxy field in live /providers/proxies must fail closed")
+            .to_string();
+        assert!(err3.contains("dialer-proxy"), "unexpected err3: {err3}");
+        assert_eq!(put_count.load(Ordering::SeqCst), 0);
+
+        // Case 4: Non-string `dialer-proxy` in controller response -> fail-closed REJECTED!
+        mode.store(3, Ordering::SeqCst);
+        let err4 = mgr
+            .select_proxy_for_caller("DailyGroup", "StaticBase", true, false)
+            .await
+            .expect_err("non-string dialer-proxy in live /providers/proxies must fail closed")
+            .to_string();
+        assert!(err4.contains("dialer-proxy"), "unexpected err4: {err4}");
+        assert_eq!(put_count.load(Ordering::SeqCst), 0);
+
+        // Case 5: Live /providers/proxies confirms clean inline provider (RelayA + "") -> DailyGroup ALLOWED!
+        mode.store(4, Ordering::SeqCst);
         mgr.select_proxy_for_caller("DailyGroup", "StaticBase", true, false)
             .await
-            .expect("unrelated DailyGroup must succeed once live /providers/proxies verifies clean");
+            .expect("unrelated DailyGroup must succeed once live /providers/proxies verifies clean inline provider");
         assert_eq!(put_count.load(Ordering::SeqCst), 1);
+
+        // Case 6: Dynamic file provider reachable from SystemUpdater -> REJECTED for standard user
+        //         even when live /providers/proxies is clean, ALLOWED for admin!
+        mgr.set_initial_system_updater(
+            SystemUpdaterProxyConfig {
+                enabled: true,
+                target_override: Some("DynamicUpdater".into()),
+                fallback_proxy_id: None,
+                bypass_microsoft_update: true,
+            },
+            None,
+        );
+        let err6 = mgr
+            .select_proxy_for_caller("DailyGroup", "StaticBase", true, false)
+            .await
+            .expect_err("dynamic file provider reachable from SystemUpdater must reject standard-user DailyGroup switch")
+            .to_string();
+        assert!(err6.contains("可动态刷新"), "unexpected err6: {err6}");
+        assert_eq!(put_count.load(Ordering::SeqCst), 1);
+        mgr.select_proxy_for_caller("DailyGroup", "StaticBase", true, true)
+            .await
+            .expect("admin caller must still be allowed to switch DailyGroup");
+        assert_eq!(put_count.load(Ordering::SeqCst), 2);
 
         srv.abort();
         mgr.stop().await;

@@ -209,6 +209,12 @@ pub fn has_non_ks_allow_quic_auto_rules(rules: &[AppRule]) -> bool {
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WfpAppliedGatewayState {
+    Unsynced,
+    Applied(Option<Vec<std::net::Ipv4Addr>>),
+}
+
 pub struct AntlaneEngine {
     config_path: PathBuf,
     state: Arc<SharedInterceptorState>,
@@ -227,6 +233,7 @@ pub struct AntlaneEngine {
     persistent_rules: Arc<std::sync::atomic::AtomicUsize>,
     wfp_error: RwLock<Option<String>>,
     wfp_filters: RwLock<Vec<WfpFilterRecord>>,
+    wfp_applied_default_gateways: RwLock<WfpAppliedGatewayState>,
     github_bridges: AsyncMutex<HashMap<Uuid, CachedGitHubBridge>>,
     rule_mutation_lock: AsyncMutex<()>,
     started_at_ms: u64,
@@ -301,9 +308,25 @@ impl AntlaneEngine {
         let initial_health = HashMap::new();
         let (policy_tx, _) = tokio::sync::watch::channel(0u64);
         let initial_default_gateways =
-            tokio::task::spawn_blocking(crate::gateway::detect_default_ipv4_gateways)
+            match tokio::task::spawn_blocking(crate::gateway::try_detect_default_ipv4_gateways)
                 .await
-                .unwrap_or_default();
+            {
+                Ok(Ok(gws)) => Some(gws),
+                Ok(Err(code)) => {
+                    warn!(
+                        "Initial IPv4 default gateway detection failed (Win32 error {}); deferring wide-CIDR LAN bypass while exclude_default_gateway is enabled",
+                        code
+                    );
+                    None
+                }
+                Err(e) => {
+                    warn!(
+                        "Initial IPv4 default gateway detection task failed: {}; deferring wide-CIDR LAN bypass while exclude_default_gateway is enabled",
+                        e
+                    );
+                    None
+                }
+            };
         let initial_compiled_lan_targets =
             compile_valid_lan_targets(&config.direct_bypass.lan_targets);
 
@@ -479,6 +502,7 @@ impl AntlaneEngine {
                 .insert(BUILTIN_MIHOMO_PROXY_ID, mihomo_health);
         }
 
+        let mut initial_wfp_applied_gateways = WfpAppliedGatewayState::Unsynced;
         if let Some(wfp_mgr) = wfp_opt.as_mut() {
             let health_snapshot = state.health.read().unwrap().clone();
             let direct_blocked_ids: HashSet<Uuid> = state
@@ -488,18 +512,20 @@ impl AntlaneEngine {
                 .keys()
                 .copied()
                 .collect();
-            let default_gateways = state.current_default_gateways();
+            let default_gateways = state.current_default_gateways_opt();
             match wfp_mgr.sync_rules(
                 &config,
                 windivert_loaded,
                 &health_snapshot,
                 &direct_blocked_ids,
-                &default_gateways,
+                default_gateways.as_deref(),
             ) {
                 Ok(report) => {
                     persistent_count = report.persistent_count;
                     initial_wfp_filters = report.filters;
                     target_executables = report.target_executables;
+                    initial_wfp_applied_gateways =
+                        WfpAppliedGatewayState::Applied(default_gateways);
                 }
                 Err(e) => {
                     let err_msg = e.to_string();
@@ -539,6 +565,7 @@ impl AntlaneEngine {
             persistent_rules: Arc::new(std::sync::atomic::AtomicUsize::new(persistent_count)),
             wfp_error: RwLock::new(initial_wfp_error),
             wfp_filters: RwLock::new(initial_wfp_filters),
+            wfp_applied_default_gateways: RwLock::new(initial_wfp_applied_gateways),
             github_bridges: AsyncMutex::new(HashMap::new()),
             mixed_events: Arc::new(RingEventSink::new(1000)),
             next_mixed_event_id: AtomicU64::new(0),
@@ -606,7 +633,7 @@ impl AntlaneEngine {
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
             mihomo_system_updater_route: RwLock::new(None),
-            default_gateways: RwLock::new(Vec::new()),
+            default_gateways: RwLock::new(Some(Vec::new())),
             compiled_lan_targets: RwLock::new(initial_compiled_lan_targets),
             direct_bypass_log_last: dashmap::DashMap::new(),
             ipv6_log_last: dashmap::DashMap::new(),
@@ -633,6 +660,7 @@ impl AntlaneEngine {
             persistent_rules: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wfp_error: RwLock::new(None),
             wfp_filters: RwLock::new(Vec::new()),
+            wfp_applied_default_gateways: RwLock::new(WfpAppliedGatewayState::Unsynced),
             github_bridges: AsyncMutex::new(HashMap::new()),
             mixed_events: Arc::new(RingEventSink::new(100)),
             next_mixed_event_id: AtomicU64::new(0),
@@ -702,40 +730,17 @@ impl AntlaneEngine {
             loop {
                 ticker.tick().await;
                 eng2.check_all_proxies_and_sync_wfp().await;
-                if let Ok(gws) =
-                    tokio::task::spawn_blocking(crate::gateway::detect_default_ipv4_gateways).await
+                let poll_res = match tokio::task::spawn_blocking(
+                    crate::gateway::try_detect_default_ipv4_gateways,
+                )
+                .await
                 {
-                    if eng2.state.update_default_gateways(gws) {
-                        let (should_clear_caches, needs_wfp_gw_resync) = {
-                            let cfg = eng2.state.config.read().unwrap();
-                            let has_lan_bypass = cfg.rules.iter().any(|r| {
-                                r.enabled
-                                    && r.bypass_lan_direct
-                                    && matches!(r.action, RuleAction::Proxy { .. })
-                            });
-                            let needs_wfp = cfg.direct_bypass.allow_during_kill_switch
-                                && cfg.rules.iter().any(|r| {
-                                    r.enabled
-                                        && r.kill_switch
-                                        && r.bypass_lan_direct
-                                        && matches!(r.action, RuleAction::Proxy { .. })
-                                });
-                            (
-                                has_lan_bypass && cfg.direct_bypass.exclude_default_gateway,
-                                needs_wfp,
-                            )
-                        };
-                        if should_clear_caches {
-                            eng2.state.clear_caches();
-                        }
-                        if needs_wfp_gw_resync {
-                            info!("Detected IPv4 default gateway change with active Kill Switch LAN direct bypass; resyncing WFP rules");
-                            if let Err(e) = eng2.sync_wfp_state().await {
-                                warn!("Failed resyncing WFP after IPv4 default gateway change: {}", e);
-                            }
-                        }
-                    }
-                }
+                    Ok(Ok(gws)) => Ok(gws),
+                    Ok(Err(code)) => Err(format!("Win32 error {code}")),
+                    Err(e) => Err(e.to_string()),
+                };
+                eng2.apply_default_gateway_poll_result(poll_res, || eng2.sync_wfp_state())
+                    .await;
                 pkg_check_ticks = pkg_check_ticks.wrapping_add(1);
                 if pkg_check_ticks % 6 == 0 {
                     let pkg_rules = collect_protected_package_family_rules(
@@ -1126,6 +1131,65 @@ impl AntlaneEngine {
         Ok(())
     }
 
+    async fn apply_default_gateway_poll_result<F, Fut>(
+        &self,
+        poll_result: std::result::Result<Vec<std::net::Ipv4Addr>, String>,
+        sync_wfp: F,
+    ) -> bool
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<()>>,
+    {
+        let gw_changed = match poll_result {
+            Ok(gws) => self.state.update_default_gateways(gws),
+            Err(err) => {
+                warn!(
+                    "Periodic IPv4 default gateway detection failed ({}); retaining last valid gateway state",
+                    err
+                );
+                false
+            }
+        };
+        let (should_clear_caches, needs_wfp_gw_policy) = {
+            let cfg = self.state.config.read().unwrap();
+            let has_lan_bypass = cfg.rules.iter().any(|r| {
+                r.enabled
+                    && r.bypass_lan_direct
+                    && matches!(r.action, RuleAction::Proxy { .. })
+            });
+            let needs_wfp = cfg.direct_bypass.allow_during_kill_switch
+                && cfg.direct_bypass.exclude_default_gateway
+                && cfg.rules.iter().any(|r| {
+                    r.enabled
+                        && r.kill_switch
+                        && r.bypass_lan_direct
+                        && matches!(r.action, RuleAction::Proxy { .. })
+                });
+            (
+                gw_changed && has_lan_bypass && cfg.direct_bypass.exclude_default_gateway,
+                needs_wfp,
+            )
+        };
+        if should_clear_caches {
+            self.state.clear_caches();
+        }
+        let current_gws = self.state.current_default_gateways_opt();
+        let wfp_gw_out_of_sync = needs_wfp_gw_policy
+            && *self.wfp_applied_default_gateways.read().unwrap()
+                != WfpAppliedGatewayState::Applied(current_gws);
+        if wfp_gw_out_of_sync {
+            info!("Detected IPv4 default gateway change or pending WFP gateway sync; resyncing WFP rules");
+            if let Err(e) = sync_wfp().await {
+                warn!(
+                    "Failed resyncing WFP for IPv4 default gateway state (will retry): {}",
+                    e
+                );
+            }
+            return true;
+        }
+        false
+    }
+
     pub async fn sync_wfp_state(&self) -> Result<()> {
         if self.config_error.read().unwrap().is_some() {
             return Err(anyhow!("配置文件加载失败，已跳过 WFP 同步以保留现有内核规则"));
@@ -1162,6 +1226,8 @@ impl AntlaneEngine {
                         self.wfp_active.store(false, Ordering::Relaxed);
                         self.wfp_filters.write().unwrap().clear();
                         *self.wfp_error.write().unwrap() = None;
+                        *self.wfp_applied_default_gateways.write().unwrap() =
+                            WfpAppliedGatewayState::Unsynced;
                         if let Err(e) = write_wfp_audit_manifest(&self.config_path, &[], &[]) {
                             warn!("Failed writing WFP audit manifest: {}", e);
                         }
@@ -1171,6 +1237,8 @@ impl AntlaneEngine {
                         let msg = e.to_string();
                         warn!("WFP cleanup during sync failed: {}", msg);
                         *self.wfp_error.write().unwrap() = Some(msg);
+                        *self.wfp_applied_default_gateways.write().unwrap() =
+                            WfpAppliedGatewayState::Unsynced;
                         self.refresh_wfp_state_from_bfe(&[]);
                         return Err(e);
                     }
@@ -1180,6 +1248,8 @@ impl AntlaneEngine {
                 self.wfp_active.store(false, Ordering::Relaxed);
                 self.wfp_filters.write().unwrap().clear();
                 *self.wfp_error.write().unwrap() = None;
+                *self.wfp_applied_default_gateways.write().unwrap() =
+                    WfpAppliedGatewayState::Unsynced;
                 let _ = write_wfp_audit_manifest(&self.config_path, &[], &[]);
                 return Ok(());
             }
@@ -1196,6 +1266,8 @@ impl AntlaneEngine {
                     let msg = e.to_string();
                     warn!("Failed re-initializing WFP Kill Switch: {}", msg);
                     *self.wfp_error.write().unwrap() = Some(msg);
+                    *self.wfp_applied_default_gateways.write().unwrap() =
+                        WfpAppliedGatewayState::Unsynced;
                     self.refresh_wfp_state_from_bfe(&[]);
                     return Err(e);
                 }
@@ -1206,6 +1278,8 @@ impl AntlaneEngine {
                 let msg = e.to_string();
                 warn!("WFP relay port exemption update failed: {}", msg);
                 *self.wfp_error.write().unwrap() = Some(msg);
+                *self.wfp_applied_default_gateways.write().unwrap() =
+                    WfpAppliedGatewayState::Unsynced;
                 self.refresh_wfp_state_from_bfe(&[]);
                 return Err(e);
             }
@@ -1217,13 +1291,13 @@ impl AntlaneEngine {
                 .keys()
                 .copied()
                 .collect();
-            let default_gateways = self.state.current_default_gateways();
+            let default_gateways = self.state.current_default_gateways_opt();
             match wfp.sync_rules(
                 &cfg,
                 self.is_windivert_loaded(),
                 &health,
                 &direct_blocked_ids,
-                &default_gateways,
+                default_gateways.as_deref(),
             ) {
                 Ok(report) => {
                     self.persistent_rules
@@ -1231,6 +1305,8 @@ impl AntlaneEngine {
                     self.wfp_active.store(true, Ordering::Relaxed);
                     *self.wfp_filters.write().unwrap() = report.filters.clone();
                     *self.wfp_error.write().unwrap() = None;
+                    *self.wfp_applied_default_gateways.write().unwrap() =
+                        WfpAppliedGatewayState::Applied(default_gateways);
                     if let Err(e) = write_wfp_audit_manifest(
                         &self.config_path,
                         &report.target_executables,
@@ -1244,6 +1320,8 @@ impl AntlaneEngine {
                     let msg = e.to_string();
                     warn!("WFP sync_rules failed: {}", msg);
                     *self.wfp_error.write().unwrap() = Some(msg);
+                    *self.wfp_applied_default_gateways.write().unwrap() =
+                        WfpAppliedGatewayState::Unsynced;
                     self.refresh_wfp_state_from_bfe(&[]);
                     return Err(e);
                 }
@@ -1919,11 +1997,28 @@ impl AntlaneEngine {
             }
         }
 
-        let gateways = tokio::task::spawn_blocking(crate::gateway::detect_default_ipv4_gateways)
-            .await
-            .unwrap_or_else(|_| self.state.current_default_gateways());
+        let refreshed_gateways =
+            match tokio::task::spawn_blocking(crate::gateway::try_detect_default_ipv4_gateways)
+                .await
+            {
+                Ok(Ok(gws)) => Some(gws),
+                Ok(Err(code)) => {
+                    warn!(
+                        "IPv4 default gateway detection failed (Win32 error {}) while saving direct-bypass config; retaining previous gateway state",
+                        code
+                    );
+                    None
+                }
+                Err(e) => {
+                    warn!(
+                        "IPv4 default gateway detection task failed while saving direct-bypass config: {}; retaining previous gateway state",
+                        e
+                    );
+                    None
+                }
+            };
         self.state
-            .update_direct_bypass_runtime(compiled_targets, gateways);
+            .update_direct_bypass_runtime_opt(compiled_targets, refreshed_gateways);
         self.state.clear_caches();
         self.sync_wfp_state()
             .await
@@ -3467,100 +3562,22 @@ impl AntlaneEngine {
         let had_config_error = self.config_error.read().unwrap().is_some();
         let journal_path = pending_backup_import_journal_path(&self.config_path);
         let mihomo_snapshot_path = pending_backup_import_mihomo_snapshot_path(&self.config_path);
-        let existing_journal = match read_pending_backup_import_journal(&journal_path) {
-            Ok(j) => j,
-            Err(journal_err) => {
-                let detail = format!(
-                    "检测到未完成备份导入恢复日志 ({})，但读取或校验失败；为防覆盖导入前基线配置已中止操作，请检查文件权限/完整性后重新导入（若确认旧配置已无需恢复，可先手工核查并清理该日志后再重试）: {journal_err}",
-                    journal_path.display()
-                );
-                error!("{}", detail);
-                *self.config_error.write().unwrap() = Some(detail.clone());
-                return Err(anyhow!(detail));
-            }
-        };
-
-        let reusable_journal = match existing_journal {
-            Some(prev) if prev.stage == BackupImportJournalStage::CommittedPendingCleanup => None,
-            other => other,
-        };
-
-        let (baseline_raw, mut active_journal, created_new_journal) = match reusable_journal {
-            Some(prev_journal) => {
-                let decoded_raw = match decode_journal_prev_config_raw(&prev_journal, &journal_path)
-                {
-                    Ok(raw) => raw,
-                    Err(decode_err) => {
-                        let detail = decode_err.to_string();
-                        error!("{}", detail);
-                        *self.config_error.write().unwrap() = Some(detail.clone());
-                        return Err(decode_err);
-                    }
-                };
-                if let Some(ref expected_sha) = prev_journal.mihomo_snapshot_sha256 {
-                    if let Err(snap_err) = read_and_verify_pending_mihomo_snapshot(
-                        &mihomo_snapshot_path,
-                        expected_sha,
-                    ) {
-                        let detail = format!(
-                            "检测到未完成备份导入的 Mihomo 恢复快照 ({}) 缺失或校验失败；为防覆盖导入前基线已中止操作，请核查后重试: {snap_err}",
-                            mihomo_snapshot_path.display()
-                        );
-                        error!("{}", detail);
-                        *self.config_error.write().unwrap() = Some(detail.clone());
-                        return Err(anyhow!(detail));
-                    }
+        let (baseline_raw, mut active_journal, created_new_journal, prefer_raw_from_prior_journal) =
+            match prepare_backup_import_journal_and_snapshot(
+                &self.config_path,
+                &journal_path,
+                &mihomo_snapshot_path,
+                prepared.profiles.is_some(),
+                prepared.routing_templates.is_some(),
+            ) {
+                Ok(prepared_journal) => prepared_journal,
+                Err(prep_err) => {
+                    let detail = prep_err.to_string();
+                    error!("{}", detail);
+                    *self.config_error.write().unwrap() = Some(detail);
+                    return Err(prep_err);
                 }
-                (decoded_raw, prev_journal, false)
-            }
-            None => {
-                let disk_raw = match read_pre_import_config_bytes(&self.config_path) {
-                    Ok(raw) => raw,
-                    Err(read_err) => {
-                        let detail = read_err.to_string();
-                        error!("{}", detail);
-                        *self.config_error.write().unwrap() = Some(detail);
-                        return Err(read_err);
-                    }
-                };
-                let mihomo_snapshot = capture_mihomo_pre_import_disk_snapshot(
-                    &self.config_path,
-                    prepared.profiles.is_some(),
-                    true,
-                    prepared.routing_templates.is_some(),
-                )?;
-                let mihomo_snapshot_sha256 =
-                    write_pending_mihomo_snapshot(&mihomo_snapshot_path, &mihomo_snapshot)
-                        .map_err(|e| {
-                            anyhow!(
-                                "还原备份前持久化 Mihomo 导入前快照 ({}) 失败，为避免中断后主配置与内核版本分裂已中止操作: {e}",
-                                mihomo_snapshot_path.display()
-                            )
-                        })?;
-                let (prev_config_present, prev_config_raw_b64) = match disk_raw.as_deref() {
-                    Some(bytes) => (true, Some(base64_encode(bytes))),
-                    None => (false, None),
-                };
-                let journal = PendingBackupImportJournal {
-                    schema_version: 1,
-                    created_at_ms: now_unix_ms(),
-                    stage: BackupImportJournalStage::StagingMainConfig,
-                    prev_config_present,
-                    prev_config_raw_b64,
-                    mihomo_snapshot_sha256: Some(mihomo_snapshot_sha256),
-                    mihomo_rollback_incomplete: false,
-                    detail: None,
-                };
-                if let Err(e) = write_pending_backup_import_journal(&journal_path, &journal) {
-                    let _ = remove_pending_mihomo_snapshot(&mihomo_snapshot_path);
-                    return Err(anyhow!(
-                        "还原备份前持久化恢复日志 ({}) 失败，为避免中断后状态不可恢复已中止操作: {e}",
-                        journal_path.display()
-                    ));
-                }
-                (disk_raw, journal, true)
-            }
-        };
+            };
 
         let rollback_backup_path = if had_config_error {
             None
@@ -3596,8 +3613,10 @@ impl AntlaneEngine {
         // crash or kill mid-restore always knows both config.json and Mihomo require recovery.
         active_journal.stage = BackupImportJournalStage::MutatingMihomo;
         if let Err(stage_err) = write_pending_backup_import_journal(&journal_path, &active_journal) {
-            let prefer_raw_restore =
-                had_config_error || !created_new_journal || baseline_raw.is_none();
+            let prefer_raw_restore = had_config_error
+                || !created_new_journal
+                || prefer_raw_from_prior_journal
+                || baseline_raw.is_none();
             let (mut rollback_err, main_rollback_ok) =
                 rollback_main_config_after_backup_failure_with_status(
                     &self.config_error,
@@ -3668,8 +3687,10 @@ impl AntlaneEngine {
                 let mihomo_rollback_incomplete = active_journal.mihomo_rollback_incomplete
                     || e.downcast_ref::<MihomoBackupRestoreError>()
                         .is_some_and(|m| m.rollback_incomplete);
-                let prefer_raw_restore =
-                    had_config_error || !created_new_journal || baseline_raw.is_none();
+                let prefer_raw_restore = had_config_error
+                    || !created_new_journal
+                    || prefer_raw_from_prior_journal
+                    || baseline_raw.is_none();
                 let (mut rollback_err, main_rollback_ok) =
                     rollback_main_config_after_backup_failure_with_status(
                         &self.config_error,
@@ -4117,10 +4138,9 @@ fn commit_restored_app_state(
     let rules_snapshot = app_config.rules.clone();
     let compiled_lan_targets =
         compile_valid_lan_targets(&app_config.direct_bypass.lan_targets);
-    let gateways = state.current_default_gateways();
     *state.config.write().unwrap() = app_config;
     *config_error.write().unwrap() = None;
-    state.update_direct_bypass_runtime(compiled_lan_targets, gateways);
+    state.update_compiled_lan_targets(compiled_lan_targets);
     state.process_tree.update_rules(&rules_snapshot);
     state.clear_caches();
 }
@@ -4596,6 +4616,166 @@ fn remove_pending_backup_import_journal(path: &Path) -> Result<()> {
             path.display()
         )),
     }
+}
+
+/// Prepares (reuses, safely recovers+widens, or creates) the crash-recovery journal and full
+/// Mihomo pre-import disk snapshot before writing any backup files.
+///
+/// Returns `(baseline_raw, active_journal, created_new_journal, prefer_raw_from_prior_journal)`.
+fn prepare_backup_import_journal_and_snapshot(
+    config_path: &Path,
+    journal_path: &Path,
+    mihomo_snapshot_path: &Path,
+    needs_profiles: bool,
+    needs_template_yamls: bool,
+) -> Result<(Option<Vec<u8>>, PendingBackupImportJournal, bool, bool)> {
+    let existing_journal = read_pending_backup_import_journal(journal_path).map_err(|journal_err| {
+        anyhow!(
+            "检测到未完成备份导入恢复日志 ({})，但读取或校验失败；为防覆盖导入前基线配置已中止操作，请检查文件权限/完整性后重新导入（若确认旧配置已无需恢复，可先手工核查并清理该日志后再重试）: {journal_err}",
+            journal_path.display()
+        )
+    })?;
+
+    let reusable_journal = match existing_journal {
+        Some(prev) if prev.stage == BackupImportJournalStage::CommittedPendingCleanup => None,
+        other => other,
+    };
+
+    if let Some(prev_journal) = reusable_journal {
+        let decoded_raw = decode_journal_prev_config_raw(&prev_journal, journal_path)?;
+        match prev_journal.mihomo_snapshot_sha256.as_deref() {
+            Some(expected_sha) => {
+                let prev_snapshot = read_and_verify_pending_mihomo_snapshot(
+                    mihomo_snapshot_path,
+                    expected_sha,
+                )
+                .map_err(|snap_err| {
+                    anyhow!(
+                        "检测到未完成备份导入的 Mihomo 恢复快照 ({}) 缺失或校验失败；为防覆盖导入前基线已中止操作，请核查后重试: {snap_err}",
+                        mihomo_snapshot_path.display()
+                    )
+                })?;
+
+                if prev_snapshot.covers_import_scope(needs_profiles, true, needs_template_yamls) {
+                    return Ok((decoded_raw, prev_journal, false, true));
+                }
+
+                // Existing snapshot was captured for a narrower import scope than this retry.
+                // First recover and verify the old narrow transaction completely back to baseline
+                // on disk BEFORE removing the old journal and creating a full-baseline snapshot.
+                restore_raw_config_file_atomic(config_path, decoded_raw.as_deref()).map_err(
+                    |e| {
+                        anyhow!(
+                            "检测到旧恢复日志快照范围小于本次备份导入，尝试先恢复旧主配置基线 ({}) 失败，已中止操作以保留原恢复快照: {e}",
+                            config_path.display()
+                        )
+                    },
+                )?;
+                restore_mihomo_pre_import_disk_snapshot(config_path, &prev_snapshot).map_err(
+                    |e| {
+                        anyhow!(
+                            "检测到旧恢复日志快照范围小于本次备份导入，尝试先恢复旧 Mihomo 基线快照失败，已中止操作以保留原恢复快照: {e}"
+                        )
+                    },
+                )?;
+
+                // Disk is now verified at pre-import baseline; capture full baseline in memory
+                // before retiring the narrow journal so we never overwrite mihomo_snapshot_path
+                // while the old journal still references its previous SHA-256.
+                let full_snapshot =
+                    capture_mihomo_pre_import_disk_snapshot(config_path, true, true, true)?;
+                remove_pending_backup_import_journal(journal_path).map_err(|e| {
+                    anyhow!(
+                        "旧窄范围恢复事务已回滚至基线，但清理旧恢复日志 ({}) 失败，无法安全扩展快照范围: {e}",
+                        journal_path.display()
+                    )
+                })?;
+                let full_snapshot_sha256 =
+                    write_pending_mihomo_snapshot(mihomo_snapshot_path, &full_snapshot).map_err(
+                        |e| {
+                            anyhow!(
+                                "旧窄范围恢复事务已回滚至基线，但写入全量 Mihomo 导入前快照 ({}) 失败，已中止本次导入: {e}",
+                                mihomo_snapshot_path.display()
+                            )
+                        },
+                    )?;
+                let (prev_config_present, prev_config_raw_b64) = match decoded_raw.as_deref() {
+                    Some(bytes) => (true, Some(base64_encode(bytes))),
+                    None => (false, None),
+                };
+                let widened_journal = PendingBackupImportJournal {
+                    schema_version: 1,
+                    created_at_ms: now_unix_ms(),
+                    stage: BackupImportJournalStage::StagingMainConfig,
+                    prev_config_present,
+                    prev_config_raw_b64,
+                    mihomo_snapshot_sha256: Some(full_snapshot_sha256),
+                    mihomo_rollback_incomplete: prev_journal.mihomo_rollback_incomplete,
+                    detail: prev_journal.detail,
+                };
+                if let Err(e) = write_pending_backup_import_journal(journal_path, &widened_journal)
+                {
+                    let _ = remove_pending_mihomo_snapshot(mihomo_snapshot_path);
+                    return Err(anyhow!(
+                        "写入扩展后的恢复日志 ({}) 失败，为避免中断后状态不可恢复已中止操作: {e}",
+                        journal_path.display()
+                    ));
+                }
+                let created_new_journal = !widened_journal.mihomo_rollback_incomplete;
+                return Ok((decoded_raw, widened_journal, created_new_journal, true));
+            }
+            None => {
+                if prev_journal.mihomo_rollback_incomplete
+                    || prev_journal.stage == BackupImportJournalStage::MutatingMihomo
+                {
+                    return Err(anyhow!(
+                        "检测到未完成备份导入恢复日志 ({}) 缺少 Mihomo 基线快照校验信息，无法确认同版本基线范围，已中止操作以防状态分裂",
+                        journal_path.display()
+                    ));
+                }
+                // StagingMainConfig without Mihomo snapshot: Mihomo was not mutated yet.
+                // Recover config.json to baseline and retire the old journal before creating
+                // a fresh full-baseline snapshot.
+                restore_raw_config_file_atomic(config_path, decoded_raw.as_deref())?;
+                remove_pending_backup_import_journal(journal_path)?;
+                let _ = remove_pending_mihomo_snapshot(mihomo_snapshot_path);
+            }
+        }
+    }
+
+    let disk_raw = read_pre_import_config_bytes(config_path)?;
+    // Always capture the full Mihomo baseline (mihomo.json + profiles + routing templates) on
+    // initial import so any future retry with a wider backup is already covered without widening.
+    let mihomo_snapshot = capture_mihomo_pre_import_disk_snapshot(config_path, true, true, true)?;
+    let mihomo_snapshot_sha256 =
+        write_pending_mihomo_snapshot(mihomo_snapshot_path, &mihomo_snapshot).map_err(|e| {
+            anyhow!(
+                "还原备份前持久化 Mihomo 导入前快照 ({}) 失败，为避免中断后主配置与内核版本分裂已中止操作: {e}",
+                mihomo_snapshot_path.display()
+            )
+        })?;
+    let (prev_config_present, prev_config_raw_b64) = match disk_raw.as_deref() {
+        Some(bytes) => (true, Some(base64_encode(bytes))),
+        None => (false, None),
+    };
+    let journal = PendingBackupImportJournal {
+        schema_version: 1,
+        created_at_ms: now_unix_ms(),
+        stage: BackupImportJournalStage::StagingMainConfig,
+        prev_config_present,
+        prev_config_raw_b64,
+        mihomo_snapshot_sha256: Some(mihomo_snapshot_sha256),
+        mihomo_rollback_incomplete: false,
+        detail: None,
+    };
+    if let Err(e) = write_pending_backup_import_journal(journal_path, &journal) {
+        let _ = remove_pending_mihomo_snapshot(mihomo_snapshot_path);
+        return Err(anyhow!(
+            "还原备份前持久化恢复日志 ({}) 失败，为避免中断后状态不可恢复已中止操作: {e}",
+            journal_path.display()
+        ));
+    }
+    Ok((disk_raw, journal, true, false))
 }
 
 fn load_config_state_with_recovery(path: &Path) -> ConfigLoadState {
@@ -5480,7 +5660,7 @@ mod tests {
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
             mihomo_system_updater_route: RwLock::new(None),
-            default_gateways: RwLock::new(Vec::new()),
+            default_gateways: RwLock::new(Some(Vec::new())),
             compiled_lan_targets: RwLock::new(Vec::new()),
             direct_bypass_log_last: dashmap::DashMap::new(),
             ipv6_log_last: dashmap::DashMap::new(),
@@ -5506,6 +5686,7 @@ mod tests {
             persistent_rules: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wfp_error: RwLock::new(None),
             wfp_filters: RwLock::new(Vec::new()),
+            wfp_applied_default_gateways: RwLock::new(WfpAppliedGatewayState::Unsynced),
             github_bridges: AsyncMutex::new(HashMap::new()),
             mixed_events: Arc::new(RingEventSink::new(1000)),
             next_mixed_event_id: AtomicU64::new(0),
@@ -6331,7 +6512,7 @@ mod tests {
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
             mihomo_system_updater_route: RwLock::new(None),
-            default_gateways: RwLock::new(Vec::new()),
+            default_gateways: RwLock::new(Some(Vec::new())),
             compiled_lan_targets: RwLock::new(compiled_lan_targets),
             direct_bypass_log_last: dashmap::DashMap::new(),
             ipv6_log_last: dashmap::DashMap::new(),
@@ -6915,7 +7096,7 @@ mod tests {
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
             mihomo_system_updater_route: RwLock::new(None),
-            default_gateways: RwLock::new(Vec::new()),
+            default_gateways: RwLock::new(Some(Vec::new())),
             compiled_lan_targets: RwLock::new(Vec::new()),
             direct_bypass_log_last: dashmap::DashMap::new(),
             ipv6_log_last: dashmap::DashMap::new(),
@@ -6941,6 +7122,7 @@ mod tests {
             persistent_rules: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wfp_error: RwLock::new(None),
             wfp_filters: RwLock::new(Vec::new()),
+            wfp_applied_default_gateways: RwLock::new(WfpAppliedGatewayState::Unsynced),
             github_bridges: AsyncMutex::new(HashMap::new()),
             mixed_events: Arc::new(RingEventSink::new(1000)),
             next_mixed_event_id: AtomicU64::new(0),
@@ -7079,7 +7261,7 @@ mod tests {
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
             mihomo_system_updater_route: RwLock::new(None),
-            default_gateways: RwLock::new(Vec::new()),
+            default_gateways: RwLock::new(Some(Vec::new())),
             compiled_lan_targets: RwLock::new(Vec::new()),
             direct_bypass_log_last: dashmap::DashMap::new(),
             ipv6_log_last: dashmap::DashMap::new(),
@@ -7105,6 +7287,7 @@ mod tests {
             persistent_rules: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wfp_error: RwLock::new(None),
             wfp_filters: RwLock::new(Vec::new()),
+            wfp_applied_default_gateways: RwLock::new(WfpAppliedGatewayState::Unsynced),
             github_bridges: AsyncMutex::new(HashMap::new()),
             mixed_events: Arc::new(RingEventSink::new(1000)),
             next_mixed_event_id: AtomicU64::new(0),
@@ -7307,7 +7490,7 @@ mod tests {
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
             mihomo_system_updater_route: RwLock::new(None),
-            default_gateways: RwLock::new(Vec::new()),
+            default_gateways: RwLock::new(Some(Vec::new())),
             compiled_lan_targets: RwLock::new(Vec::new()),
             direct_bypass_log_last: dashmap::DashMap::new(),
             ipv6_log_last: dashmap::DashMap::new(),
@@ -7333,6 +7516,7 @@ mod tests {
             persistent_rules: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wfp_error: RwLock::new(None),
             wfp_filters: RwLock::new(Vec::new()),
+            wfp_applied_default_gateways: RwLock::new(WfpAppliedGatewayState::Unsynced),
             github_bridges: AsyncMutex::new(HashMap::new()),
             mixed_events: Arc::new(RingEventSink::new(1000)),
             next_mixed_event_id: AtomicU64::new(0),
@@ -7421,7 +7605,7 @@ mod tests {
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
             mihomo_system_updater_route: RwLock::new(None),
-            default_gateways: RwLock::new(Vec::new()),
+            default_gateways: RwLock::new(Some(Vec::new())),
             compiled_lan_targets: RwLock::new(Vec::new()),
             direct_bypass_log_last: dashmap::DashMap::new(),
             ipv6_log_last: dashmap::DashMap::new(),
@@ -7449,6 +7633,7 @@ mod tests {
             persistent_rules: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wfp_error: RwLock::new(None),
             wfp_filters: RwLock::new(Vec::new()),
+            wfp_applied_default_gateways: RwLock::new(WfpAppliedGatewayState::Unsynced),
             github_bridges: AsyncMutex::new(HashMap::new()),
             mixed_events: Arc::new(RingEventSink::new(1000)),
             next_mixed_event_id: AtomicU64::new(0),
@@ -7558,7 +7743,7 @@ mod tests {
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
             mihomo_system_updater_route: RwLock::new(None),
-            default_gateways: RwLock::new(Vec::new()),
+            default_gateways: RwLock::new(Some(Vec::new())),
             compiled_lan_targets: RwLock::new(Vec::new()),
             direct_bypass_log_last: dashmap::DashMap::new(),
             ipv6_log_last: dashmap::DashMap::new(),
@@ -7584,6 +7769,7 @@ mod tests {
             persistent_rules: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wfp_error: RwLock::new(None),
             wfp_filters: RwLock::new(Vec::new()),
+            wfp_applied_default_gateways: RwLock::new(WfpAppliedGatewayState::Unsynced),
             github_bridges: AsyncMutex::new(HashMap::new()),
             mixed_events: Arc::new(RingEventSink::new(1000)),
             next_mixed_event_id: AtomicU64::new(0),
@@ -7780,7 +7966,7 @@ mod tests {
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
             mihomo_system_updater_route: RwLock::new(None),
-            default_gateways: RwLock::new(Vec::new()),
+            default_gateways: RwLock::new(Some(Vec::new())),
             compiled_lan_targets: RwLock::new(Vec::new()),
             direct_bypass_log_last: dashmap::DashMap::new(),
             ipv6_log_last: dashmap::DashMap::new(),
@@ -7816,6 +8002,7 @@ mod tests {
                 weight: Some(1),
                 legacy: false,
             }]),
+            wfp_applied_default_gateways: RwLock::new(WfpAppliedGatewayState::Unsynced),
             github_bridges: AsyncMutex::new(HashMap::new()),
             mixed_events: Arc::new(RingEventSink::new(1000)),
             next_mixed_event_id: AtomicU64::new(0),
@@ -8029,7 +8216,7 @@ rules:
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
             mihomo_system_updater_route: RwLock::new(None),
-            default_gateways: RwLock::new(Vec::new()),
+            default_gateways: RwLock::new(Some(Vec::new())),
             compiled_lan_targets: RwLock::new(Vec::new()),
             direct_bypass_log_last: dashmap::DashMap::new(),
             ipv6_log_last: dashmap::DashMap::new(),
@@ -8055,6 +8242,7 @@ rules:
             persistent_rules: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wfp_error: RwLock::new(None),
             wfp_filters: RwLock::new(Vec::new()),
+            wfp_applied_default_gateways: RwLock::new(WfpAppliedGatewayState::Unsynced),
             github_bridges: AsyncMutex::new(HashMap::new()),
             mixed_events: Arc::new(RingEventSink::new(1000)),
             next_mixed_event_id: AtomicU64::new(0),
@@ -8150,7 +8338,7 @@ rules:
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
             mihomo_system_updater_route: RwLock::new(None),
-            default_gateways: RwLock::new(Vec::new()),
+            default_gateways: RwLock::new(Some(Vec::new())),
             compiled_lan_targets: RwLock::new(Vec::new()),
             direct_bypass_log_last: dashmap::DashMap::new(),
             ipv6_log_last: dashmap::DashMap::new(),
@@ -8179,6 +8367,7 @@ rules:
             persistent_rules: Arc::new(std::sync::atomic::AtomicUsize::new(1)),
             wfp_error: RwLock::new(None),
             wfp_filters: RwLock::new(Vec::new()),
+            wfp_applied_default_gateways: RwLock::new(WfpAppliedGatewayState::Unsynced),
             github_bridges: AsyncMutex::new(HashMap::new()),
             rule_mutation_lock: AsyncMutex::new(()),
             started_at_ms: 0,
@@ -8374,7 +8563,7 @@ rules:
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
             mihomo_system_updater_route: RwLock::new(None),
-            default_gateways: RwLock::new(Vec::new()),
+            default_gateways: RwLock::new(Some(Vec::new())),
             compiled_lan_targets: RwLock::new(Vec::new()),
             direct_bypass_log_last: dashmap::DashMap::new(),
             ipv6_log_last: dashmap::DashMap::new(),
@@ -8400,6 +8589,7 @@ rules:
             persistent_rules: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wfp_error: RwLock::new(None),
             wfp_filters: RwLock::new(Vec::new()),
+            wfp_applied_default_gateways: RwLock::new(WfpAppliedGatewayState::Unsynced),
             github_bridges: AsyncMutex::new(HashMap::new()),
             mixed_events: Arc::new(RingEventSink::new(1000)),
             next_mixed_event_id: AtomicU64::new(0),
@@ -9294,6 +9484,350 @@ rules:
         let compiled = engine.state.compiled_lan_targets.read().unwrap().clone();
         assert_eq!(compiled.len(), 1);
         assert!(compiled[0].matches_v4(std::net::Ipv4Addr::new(172, 16, 10, 20), 8443));
+
+        // commit_restored_app_state also preserves startup-unknown None gateway state instead of coercing to Some([])
+        *engine.state.default_gateways.write().unwrap() = None;
+        commit_restored_app_state(&engine.state, &engine.config_error, AppConfig::default());
+        assert_eq!(engine.state.current_default_gateways_opt(), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backup_retry_widens_narrow_snapshot_after_recovering_prior_transaction_and_fresh_import_captures_full() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-backup-widen-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let journal_path = pending_backup_import_journal_path(&cfg_path);
+        let snap_path = pending_backup_import_mihomo_snapshot_path(&cfg_path);
+        let home_dir = crate::mihomo::mihomo_home_dir(&cfg_path);
+        let mihomo_cfg_path = crate::mihomo::mihomo_config_path(&cfg_path);
+
+        // Baseline V0 on disk: config.json + mihomo.json + profile V0 + routing template V0
+        let v0_proxy_id = Uuid::new_v4();
+        let v0_prof_id = Uuid::new_v4();
+        let v0_tpl_id = Uuid::new_v4();
+        let mut v0_cfg = AppConfig::default();
+        v0_cfg.default_proxy_id = Some(v0_proxy_id);
+        save_config(&cfg_path, &v0_cfg).unwrap();
+        let v0_cfg_bytes = std::fs::read(&cfg_path).unwrap();
+
+        let mut v0_mcfg = MihomoConfig::default();
+        v0_mcfg.mode = MihomoMode::Rule;
+        v0_mcfg.active_profile_id = Some(v0_prof_id);
+        v0_mcfg.active_routing_template_id = Some(v0_tpl_id);
+        std::fs::create_dir_all(mihomo_cfg_path.parent().unwrap()).unwrap();
+        std::fs::write(&mihomo_cfg_path, serde_json::to_vec_pretty(&v0_mcfg).unwrap()).unwrap();
+
+        let v0_prof_yaml = "proxies: []\nproxy-groups: []\nrules:\n  - MATCH,DIRECT\n";
+        let prof_dir = crate::mihomo_profiles::profiles_dir(&home_dir);
+        std::fs::create_dir_all(&prof_dir).unwrap();
+        std::fs::write(
+            crate::mihomo_profiles::profile_file_path(&home_dir, v0_prof_id),
+            v0_prof_yaml,
+        )
+        .unwrap();
+        let mut v0_prof_reg = crate::mihomo_profiles::MihomoProfileRegistry::default();
+        v0_prof_reg.active_profile_id = Some(v0_prof_id);
+        crate::mihomo_profiles::save_registry(&home_dir, &v0_prof_reg).unwrap();
+        let v0_prof_reg_bytes =
+            std::fs::read(crate::mihomo_profiles::registry_path(&home_dir)).unwrap();
+
+        let v0_tpl_yaml = "rules:\n  - DOMAIN,v0.example,DIRECT\n";
+        let tpl_dir = crate::mihomo_templates::templates_dir(&home_dir);
+        std::fs::create_dir_all(&tpl_dir).unwrap();
+        std::fs::write(
+            crate::mihomo_templates::template_file_path(&home_dir, v0_tpl_id),
+            v0_tpl_yaml,
+        )
+        .unwrap();
+        let mut v0_tpl_reg = crate::mihomo_templates::RoutingTemplateRegistry::default();
+        v0_tpl_reg.active_template_id = Some(v0_tpl_id);
+        crate::mihomo_templates::save_template_registry(&home_dir, &v0_tpl_reg).unwrap();
+        let v0_tpl_reg_bytes =
+            std::fs::read(crate::mihomo_templates::template_registry_path(&home_dir)).unwrap();
+
+        // Simulate Attempt 1 (narrow import: profiles=false, templates_yamls=false) leaving a
+        // narrow pending journal on disk with mutated config.json & mihomo.json (V1).
+        let narrow_snap =
+            capture_mihomo_pre_import_disk_snapshot(&cfg_path, false, true, false).unwrap();
+        assert!(!narrow_snap.profiles_captured);
+        assert!(narrow_snap.templates_registry_captured);
+        assert!(!narrow_snap.templates_yamls_captured);
+        assert!(!narrow_snap.covers_import_scope(true, true, false));
+        assert!(!narrow_snap.covers_import_scope(false, true, true));
+        assert!(narrow_snap.covers_import_scope(false, true, false));
+
+        let narrow_sha = write_pending_mihomo_snapshot(&snap_path, &narrow_snap).unwrap();
+        let narrow_journal = PendingBackupImportJournal {
+            schema_version: 1,
+            created_at_ms: 1000,
+            stage: BackupImportJournalStage::MutatingMihomo,
+            prev_config_present: true,
+            prev_config_raw_b64: Some(base64_encode(&v0_cfg_bytes)),
+            mihomo_snapshot_sha256: Some(narrow_sha),
+            mihomo_rollback_incomplete: false,
+            detail: None,
+        };
+        write_pending_backup_import_journal(&journal_path, &narrow_journal).unwrap();
+
+        // Attempt 1 overwrote config.json & mihomo.json to V1 before failing/interrupting
+        let mut v1_cfg = AppConfig::default();
+        v1_cfg.default_proxy_id = Some(Uuid::new_v4());
+        save_config(&cfg_path, &v1_cfg).unwrap();
+        let mut v1_mcfg = MihomoConfig::default();
+        v1_mcfg.mode = MihomoMode::Direct;
+        std::fs::write(&mihomo_cfg_path, serde_json::to_vec_pretty(&v1_mcfg).unwrap()).unwrap();
+
+        // Attempt 2 retries with a WIDER backup (profiles=true, routing_templates=true)!
+        // prepare_backup_import_journal_and_snapshot must FIRST recover V1 -> V0, then persist a
+        // FULL baseline snapshot covering profiles + templates!
+        let (baseline_raw, mut widened_journal, _, prefer_raw) =
+            prepare_backup_import_journal_and_snapshot(&cfg_path, &journal_path, &snap_path, true, true)
+                .expect("widening narrow pending journal must succeed");
+        assert!(prefer_raw);
+        assert_eq!(baseline_raw.as_deref(), Some(v0_cfg_bytes.as_slice()));
+        let widened_sha = widened_journal
+            .mihomo_snapshot_sha256
+            .clone()
+            .expect("widened journal must have full Mihomo snapshot hash");
+        let widened_snap =
+            read_and_verify_pending_mihomo_snapshot(&snap_path, &widened_sha).unwrap();
+        assert!(widened_snap.covers_import_scope(true, true, true));
+
+        // Transition Attempt 2 to MutatingMihomo and simulate Attempt 2 overwriting config, mihomo,
+        // profiles, and routing templates to V2, then abruptly crashing before commit!
+        widened_journal.stage = BackupImportJournalStage::MutatingMihomo;
+        write_pending_backup_import_journal(&journal_path, &widened_journal).unwrap();
+
+        let v2_proxy_id = Uuid::new_v4();
+        let v2_prof_id = Uuid::new_v4();
+        let v2_tpl_id = Uuid::new_v4();
+        let mut v2_cfg = AppConfig::default();
+        v2_cfg.default_proxy_id = Some(v2_proxy_id);
+        save_config(&cfg_path, &v2_cfg).unwrap();
+        let mut v2_mcfg = MihomoConfig::default();
+        v2_mcfg.mode = MihomoMode::Global;
+        v2_mcfg.active_profile_id = Some(v2_prof_id);
+        v2_mcfg.active_routing_template_id = Some(v2_tpl_id);
+        std::fs::write(&mihomo_cfg_path, serde_json::to_vec_pretty(&v2_mcfg).unwrap()).unwrap();
+
+        std::fs::remove_file(crate::mihomo_profiles::profile_file_path(&home_dir, v0_prof_id))
+            .unwrap();
+        std::fs::write(
+            crate::mihomo_profiles::profile_file_path(&home_dir, v2_prof_id),
+            "proxies: []\nrules:\n  - MATCH,REJECT\n",
+        )
+        .unwrap();
+        let mut v2_prof_reg = crate::mihomo_profiles::MihomoProfileRegistry::default();
+        v2_prof_reg.active_profile_id = Some(v2_prof_id);
+        crate::mihomo_profiles::save_registry(&home_dir, &v2_prof_reg).unwrap();
+
+        std::fs::remove_file(crate::mihomo_templates::template_file_path(&home_dir, v0_tpl_id))
+            .unwrap();
+        std::fs::write(
+            crate::mihomo_templates::template_file_path(&home_dir, v2_tpl_id),
+            "rules:\n  - DOMAIN,v2.example,REJECT\n",
+        )
+        .unwrap();
+        let mut v2_tpl_reg = crate::mihomo_templates::RoutingTemplateRegistry::default();
+        v2_tpl_reg.active_template_id = Some(v2_tpl_id);
+        crate::mihomo_templates::save_template_registry(&home_dir, &v2_tpl_reg).unwrap();
+
+        // Restart recovery MUST restore EVERY artifact (config.json, mihomo.json, profiles.json,
+        // profile YAML, routing_templates.json, template YAML) back to exact V0 and delete V2 orphans!
+        let restarted = AntlaneEngine::new_offline_for_test(cfg_path.clone());
+        assert!(restarted.config_error.read().unwrap().is_none());
+        assert_eq!(
+            restarted.state.config.read().unwrap().default_proxy_id,
+            Some(v0_proxy_id)
+        );
+        assert_eq!(restarted.mihomo.config().mode, MihomoMode::Rule);
+        assert_eq!(restarted.mihomo.config().active_profile_id, Some(v0_prof_id));
+        assert_eq!(
+            restarted.mihomo.config().active_routing_template_id,
+            Some(v0_tpl_id)
+        );
+        assert_eq!(
+            std::fs::read(crate::mihomo_profiles::registry_path(&home_dir)).unwrap(),
+            v0_prof_reg_bytes
+        );
+        assert_eq!(
+            std::fs::read_to_string(crate::mihomo_profiles::profile_file_path(
+                &home_dir, v0_prof_id
+            ))
+            .unwrap(),
+            v0_prof_yaml
+        );
+        assert!(!crate::mihomo_profiles::profile_file_path(&home_dir, v2_prof_id).exists());
+        assert_eq!(
+            std::fs::read(crate::mihomo_templates::template_registry_path(&home_dir)).unwrap(),
+            v0_tpl_reg_bytes
+        );
+        assert_eq!(
+            std::fs::read_to_string(crate::mihomo_templates::template_file_path(
+                &home_dir, v0_tpl_id
+            ))
+            .unwrap(),
+            v0_tpl_yaml
+        );
+        assert!(!crate::mihomo_templates::template_file_path(&home_dir, v2_tpl_id).exists());
+        assert!(!journal_path.exists());
+        assert!(!snap_path.exists());
+
+        // Fresh narrow import (no prior journal) now ALWAYS captures the full baseline upfront!
+        let (_, fresh_journal, fresh_created, _) = prepare_backup_import_journal_and_snapshot(
+            &cfg_path,
+            &journal_path,
+            &snap_path,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(fresh_created);
+        let fresh_snap = read_and_verify_pending_mihomo_snapshot(
+            &snap_path,
+            fresh_journal.mihomo_snapshot_sha256.as_deref().unwrap(),
+        )
+        .unwrap();
+        assert!(fresh_snap.covers_import_scope(true, true, true));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn gateway_poll_preserves_last_valid_on_failure_and_retries_wfp_until_converged() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-gw-convergence-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let mut cfg = AppConfig::default();
+        cfg.direct_bypass = DirectBypassConfig {
+            lan_targets: vec!["192.168.8.0/24".into()],
+            exclude_default_gateway: true,
+            allow_during_kill_switch: true,
+        };
+        cfg.rules.push(AppRule {
+            id: Uuid::new_v4(),
+            name: "KsLanApp".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "app.exe".into(),
+            include_children: false,
+            action: RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+            kill_switch: true,
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: true,
+        });
+        save_config(&cfg_path, &cfg).unwrap();
+
+        let engine = AntlaneEngine::new_offline_for_test(cfg_path);
+        // Simulate startup route-table failure (unknown gateways = None)
+        *engine.state.default_gateways.write().unwrap() = None;
+        *engine.wfp_applied_default_gateways.write().unwrap() = WfpAppliedGatewayState::Unsynced;
+
+        // 1. Poll fails at startup -> stays None, wide-CIDR LAN bypass remains deferred
+        let sync_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sc = Arc::clone(&sync_calls);
+        let attempted = engine
+            .apply_default_gateway_poll_result(Err("Win32 error 122".into()), || async move {
+                sc.fetch_add(1, Ordering::SeqCst);
+                Err(anyhow!("WFP unavailable"))
+            })
+            .await;
+        assert!(attempted);
+        assert_eq!(sync_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(engine.state.current_default_gateways_opt(), None);
+
+        // 2. Poll detects gateway 192.168.8.1, but WFP sync fails -> state records gateway,
+        //    wfp_applied_default_gateways stays Unsynced!
+        let gw1 = std::net::Ipv4Addr::new(192, 168, 8, 1);
+        let sc = Arc::clone(&sync_calls);
+        let attempted = engine
+            .apply_default_gateway_poll_result(Ok(vec![gw1]), || async move {
+                sc.fetch_add(1, Ordering::SeqCst);
+                Err(anyhow!("transient BFE failure"))
+            })
+            .await;
+        assert!(attempted);
+        assert_eq!(sync_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(engine.state.current_default_gateways_opt(), Some(vec![gw1]));
+        assert_eq!(
+            *engine.wfp_applied_default_gateways.read().unwrap(),
+            WfpAppliedGatewayState::Unsynced
+        );
+
+        // 3. Next poll returns the SAME gateway [192.168.8.1] -> MUST STILL retry WFP sync
+        //    and converge once WFP succeeds!
+        let eng_ref = Arc::clone(&engine);
+        let sc = Arc::clone(&sync_calls);
+        let attempted = engine
+            .apply_default_gateway_poll_result(Ok(vec![gw1]), move || async move {
+                sc.fetch_add(1, Ordering::SeqCst);
+                let cur = eng_ref.state.current_default_gateways_opt();
+                *eng_ref.wfp_applied_default_gateways.write().unwrap() =
+                    WfpAppliedGatewayState::Applied(cur);
+                Ok(())
+            })
+            .await;
+        assert!(attempted);
+        assert_eq!(sync_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            *engine.wfp_applied_default_gateways.read().unwrap(),
+            WfpAppliedGatewayState::Applied(Some(vec![gw1]))
+        );
+
+        // 4. Subsequent poll returns same gateway [192.168.8.1] -> already converged, NO redundant sync!
+        let sc = Arc::clone(&sync_calls);
+        let attempted = engine
+            .apply_default_gateway_poll_result(Ok(vec![gw1]), || async move {
+                sc.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+            .await;
+        assert!(!attempted);
+        assert_eq!(sync_calls.load(Ordering::SeqCst), 3);
+
+        // 5. Transient route-table failure -> MUST retain [192.168.8.1], NEVER revoke to []!
+        let sc = Arc::clone(&sync_calls);
+        let attempted = engine
+            .apply_default_gateway_poll_result(Err("Win32 error 122".into()), || async move {
+                sc.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+            .await;
+        assert!(!attempted);
+        assert_eq!(sync_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(engine.state.current_default_gateways_opt(), Some(vec![gw1]));
+
+        // 6. Confirmed empty route table Ok([]) -> clears gateway exclusion and resyncs WFP to Some([])!
+        let eng_ref = Arc::clone(&engine);
+        let sc = Arc::clone(&sync_calls);
+        let attempted = engine
+            .apply_default_gateway_poll_result(Ok(Vec::new()), move || async move {
+                sc.fetch_add(1, Ordering::SeqCst);
+                let cur = eng_ref.state.current_default_gateways_opt();
+                *eng_ref.wfp_applied_default_gateways.write().unwrap() =
+                    WfpAppliedGatewayState::Applied(cur);
+                Ok(())
+            })
+            .await;
+        assert!(attempted);
+        assert_eq!(sync_calls.load(Ordering::SeqCst), 4);
+        assert_eq!(engine.state.current_default_gateways_opt(), Some(Vec::new()));
+        assert_eq!(
+            *engine.wfp_applied_default_gateways.read().unwrap(),
+            WfpAppliedGatewayState::Applied(Some(Vec::new()))
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

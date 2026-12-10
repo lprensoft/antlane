@@ -34,7 +34,9 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
-use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
+use windows_sys::Win32::Foundation::{
+    ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_DATA, ERROR_NOT_ENOUGH_MEMORY, ERROR_NO_DATA, NO_ERROR,
+};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID,
     MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID, MIB_UDP6ROW_OWNER_PID, MIB_UDP6TABLE_OWNER_PID,
@@ -77,7 +79,7 @@ pub(crate) fn evaluate_direct_bypass(
     dst_ip: IpAddr,
     dst_port: u16,
     compiled_targets: &[ParsedLanTarget],
-    default_gateways: &[Ipv4Addr],
+    default_gateways: Option<&[Ipv4Addr]>,
 ) -> Option<DirectBypassMatch> {
     // DNS anti-leak redline: ports 53 and 853 are NEVER direct-bypassed.
     if matches!(dst_port, 53 | 853) {
@@ -117,8 +119,10 @@ pub(crate) fn evaluate_direct_bypass(
         {
             if cfg.direct_bypass.exclude_default_gateway {
                 if let IpAddr::V4(v4) = dst_ip {
-                    if default_gateways.contains(&v4) {
-                        return None;
+                    match default_gateways {
+                        None => return None,
+                        Some(gateways) if gateways.contains(&v4) => return None,
+                        Some(_) => {}
                     }
                 }
             }
@@ -636,7 +640,7 @@ pub struct SharedInterceptorState {
     pub mihomo_ks_strict_epoch: AtomicU64,
     pub mihomo_system_updater_port: RwLock<Option<u16>>,
     pub mihomo_system_updater_route: RwLock<Option<SystemUpdaterRuntimeRoute>>,
-    pub default_gateways: RwLock<Vec<Ipv4Addr>>,
+    pub default_gateways: RwLock<Option<Vec<Ipv4Addr>>>,
     pub compiled_lan_targets: RwLock<Vec<ParsedLanTarget>>,
     pub direct_bypass_log_last: DashMap<(u32, String), Instant>,
     pub ipv6_log_last: DashMap<u32, Instant>,
@@ -701,10 +705,11 @@ pub(crate) enum UdpPidResolution {
     Resolved(u32),
     Ambiguous,
     UnverifiedWildcardV6,
+    TableQueryFailed,
     NotFound,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct UdpCandidateSet {
     v4_pid: Option<u32>,
     v4_ambiguous: bool,
@@ -732,6 +737,21 @@ impl UdpCandidateSet {
             None => self.wildcard_v6_pid = Some(pid),
             Some(prev) if prev != pid => self.wildcard_v6_ambiguous = true,
             Some(_) => {}
+        }
+    }
+
+    fn merge(&mut self, other: Self) {
+        if other.v4_ambiguous {
+            self.v4_ambiguous = true;
+        }
+        if let Some(pid) = other.v4_pid {
+            self.record_v4_pid(pid);
+        }
+        if other.wildcard_v6_ambiguous {
+            self.wildcard_v6_ambiguous = true;
+        }
+        if let Some(pid) = other.wildcard_v6_pid {
+            self.record_wildcard_v6_pid(pid);
         }
     }
 
@@ -1141,6 +1161,26 @@ impl SharedInterceptorState {
         dst_ip: Ipv4Addr,
         dst_port: u16,
     ) -> UdpPidResolution {
+        self.resolve_ipv4_udp_pid_with_kernel(
+            src_ip,
+            src_port,
+            dst_ip,
+            dst_port,
+            lookup_kernel_ipv4_udp_pid,
+        )
+    }
+
+    fn resolve_ipv4_udp_pid_with_kernel<F>(
+        &self,
+        src_ip: Ipv4Addr,
+        src_port: u16,
+        dst_ip: Ipv4Addr,
+        dst_port: u16,
+        kernel_lookup: F,
+    ) -> UdpPidResolution
+    where
+        F: FnOnce(Ipv4Addr, u16) -> UdpPidResolution,
+    {
         // 1. Exact 5-tuple FLOW evidence always wins over 2-tuple socket caches/tables and
         //    automatically refreshes activity timestamp so long-lived UDP streams remain attributed.
         if let Some(pid) = self.lookup_ipv4_udp_flow_pid(src_ip, src_port, dst_ip, dst_port) {
@@ -1148,15 +1188,14 @@ impl SharedInterceptorState {
         }
 
         // 2. Unified cross-family live kernel UDP table attribution (AF_INET + AF_INET6 together).
-        //    Checking both tables on FLOW-miss catches stale SOCKET cache entries, exact-vs-wildcard
-        //    SO_REUSEADDR conflicts, and cross-family `0.0.0.0:P` vs `[::]:P` / `::ffff:v4:P` ambiguity.
-        let kernel_res = lookup_kernel_ipv4_udp_pid(src_ip, src_port);
+        //    Both tables must succeed before accepting a single candidate or falling back to cache.
+        let kernel_res = kernel_lookup(src_ip, src_port);
         if kernel_res != UdpPidResolution::NotFound {
             return kernel_res;
         }
 
-        // 3. Fallback to cross-family SOCKET cache only when kernel UDP tables have no matching
-        //    live socket (e.g., short-lived socket closed right after send, or unit tests).
+        // 3. Fallback to cross-family SOCKET cache ONLY when BOTH kernel UDP tables succeeded and
+        //    confirmed no matching live socket (e.g., short-lived socket closed right after send).
         self.lookup_cached_ipv4_udp_socket_pid(src_ip, src_port, dst_ip, dst_port)
     }
 
@@ -1186,26 +1225,49 @@ impl SharedInterceptorState {
     pub fn update_direct_bypass_runtime(
         &self,
         targets: Vec<ParsedLanTarget>,
-        mut gateways: Vec<Ipv4Addr>,
+        gateways: Vec<Ipv4Addr>,
     ) {
-        gateways.sort_unstable();
-        gateways.dedup();
+        self.update_direct_bypass_runtime_opt(targets, Some(gateways));
+    }
+
+    pub fn update_direct_bypass_runtime_opt(
+        &self,
+        targets: Vec<ParsedLanTarget>,
+        gateways: Option<Vec<Ipv4Addr>>,
+    ) {
         *self.compiled_lan_targets.write().unwrap() = targets;
-        *self.default_gateways.write().unwrap() = gateways;
+        if let Some(mut gws) = gateways {
+            gws.sort_unstable();
+            gws.dedup();
+            *self.default_gateways.write().unwrap() = Some(gws);
+        }
+    }
+
+    pub fn update_compiled_lan_targets(&self, targets: Vec<ParsedLanTarget>) {
+        *self.compiled_lan_targets.write().unwrap() = targets;
     }
 
     pub fn update_default_gateways(&self, mut gateways: Vec<Ipv4Addr>) -> bool {
         gateways.sort_unstable();
         gateways.dedup();
+        let next = Some(gateways);
         let mut guard = self.default_gateways.write().unwrap();
-        if *guard == gateways {
+        if *guard == next {
             return false;
         }
-        *guard = gateways;
+        *guard = next;
         true
     }
 
     pub fn current_default_gateways(&self) -> Vec<Ipv4Addr> {
+        self.default_gateways
+            .read()
+            .unwrap()
+            .clone()
+            .unwrap_or_default()
+    }
+
+    pub fn current_default_gateways_opt(&self) -> Option<Vec<Ipv4Addr>> {
         self.default_gateways.read().unwrap().clone()
     }
 
@@ -1255,7 +1317,7 @@ impl SharedInterceptorState {
             dst_ip,
             dst_port,
             &targets,
-            &gateways,
+            gateways.as_deref(),
         )
     }
 
@@ -3502,7 +3564,9 @@ fn should_drop_unknown_pid_ipv4_udp(
     }
     match resolution {
         UdpPidResolution::Resolved(_) => false,
-        UdpPidResolution::Ambiguous | UdpPidResolution::UnverifiedWildcardV6 => true,
+        UdpPidResolution::Ambiguous
+        | UdpPidResolution::UnverifiedWildcardV6
+        | UdpPidResolution::TableQueryFailed => true,
         UdpPidResolution::NotFound => has_strict_rules || !flow_layer_active,
     }
 }
@@ -3671,6 +3735,9 @@ fn handle_outbound_ipv4_udp(
                     }
                     UdpPidResolution::UnverifiedWildcardV6 => {
                         "Outbound IPv4 UDP dropped: awaiting 5-tuple FLOW attribution for `[::]` socket"
+                    }
+                    UdpPidResolution::TableQueryFailed => {
+                        "Outbound IPv4 UDP dropped: kernel dual-stack UDP table query failed"
                     }
                     UdpPidResolution::NotFound if !flow_active => {
                         "Outbound IPv4 UDP dropped: unresolved PID while WinDivert FLOW attribution is unavailable"
@@ -4609,45 +4676,87 @@ fn lookup_tcp_pid_v6(src_port: u16, dst_port: u16) -> Option<u32> {
     }
 }
 
-fn collect_kernel_v4_udp_candidates(
+const MAX_WIN32_TABLE_RETRIES: usize = 5;
+const WIN32_TABLE_HEADROOM_BYTES: usize = 1024;
+const MAX_WIN32_TABLE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Calls a Windows `GetExtended*Table` API with bounded retries on `ERROR_INSUFFICIENT_BUFFER`.
+///
+/// Returns `Ok(Vec::new())` when the API reports `ERROR_NO_DATA` (confirmed empty table),
+/// `Ok(buf)` (4-byte aligned `u32` buffer) on `NO_ERROR`, or `Err(win32_error)` on any failure.
+fn query_win32_table_with_retry<F>(mut fetch: F) -> std::result::Result<Vec<u32>, u32>
+where
+    F: FnMut(*mut c_void, &mut u32) -> u32,
+{
+    let mut size: u32 = 0;
+    let first_res = fetch(std::ptr::null_mut(), &mut size);
+    if first_res == ERROR_NO_DATA {
+        return Ok(Vec::new());
+    }
+    if first_res != ERROR_INSUFFICIENT_BUFFER || size == 0 {
+        return Err(if first_res == NO_ERROR {
+            ERROR_INVALID_DATA
+        } else {
+            first_res
+        });
+    }
+
+    for _attempt in 0..MAX_WIN32_TABLE_RETRIES {
+        let alloc_bytes = (size as usize).saturating_add(WIN32_TABLE_HEADROOM_BYTES);
+        if alloc_bytes > MAX_WIN32_TABLE_BYTES {
+            return Err(ERROR_NOT_ENOUGH_MEMORY);
+        }
+        let word_count = alloc_bytes.div_ceil(std::mem::size_of::<u32>());
+        let mut buf = vec![0u32; word_count];
+        let buf_bytes = buf.len() * std::mem::size_of::<u32>();
+        let mut buf_size = u32::try_from(buf_bytes).map_err(|_| ERROR_NOT_ENOUGH_MEMORY)?;
+
+        let res = fetch(buf.as_mut_ptr() as *mut c_void, &mut buf_size);
+        match res {
+            NO_ERROR => return Ok(buf),
+            ERROR_NO_DATA => return Ok(Vec::new()),
+            ERROR_INSUFFICIENT_BUFFER => {
+                if buf_size == 0 {
+                    return Err(ERROR_INSUFFICIENT_BUFFER);
+                }
+                size = buf_size.max(size.saturating_add(WIN32_TABLE_HEADROOM_BYTES as u32));
+            }
+            other => return Err(other),
+        }
+    }
+
+    Err(ERROR_INSUFFICIENT_BUFFER)
+}
+
+fn collect_kernel_v4_udp_candidates_with<F>(
     src_ip: Ipv4Addr,
     src_port: u16,
-    candidates: &mut UdpCandidateSet,
-) {
-    let mut size: u32 = 0;
+    fetch: F,
+) -> std::result::Result<UdpCandidateSet, u32>
+where
+    F: FnMut(*mut c_void, &mut u32) -> u32,
+{
+    let buf = query_win32_table_with_retry(fetch)?;
+    let mut candidates = UdpCandidateSet::default();
+    if buf.is_empty() {
+        return Ok(candidates);
+    }
+    let buf_bytes = buf.len() * std::mem::size_of::<u32>();
+    if buf_bytes < std::mem::size_of::<u32>() {
+        return Err(ERROR_INVALID_DATA);
+    }
+    let count = buf[0] as usize;
+    if count == 0 {
+        return Ok(candidates);
+    }
+    let max_rows =
+        (buf_bytes - std::mem::size_of::<u32>()) / std::mem::size_of::<MIB_UDPROW_OWNER_PID>();
+    if count > max_rows {
+        return Err(ERROR_INVALID_DATA);
+    }
     unsafe {
-        let res = GetExtendedUdpTable(
-            std::ptr::null_mut(),
-            &mut size,
-            0,
-            AF_INET as u32,
-            UDP_TABLE_OWNER_PID,
-            0,
-        );
-        if res != ERROR_INSUFFICIENT_BUFFER || size == 0 {
-            return;
-        }
-        let mut buf = vec![0u8; size as usize + 1024];
-        let mut buf_size = buf.len() as u32;
-        if GetExtendedUdpTable(
-            buf.as_mut_ptr() as *mut c_void,
-            &mut buf_size,
-            0,
-            AF_INET as u32,
-            UDP_TABLE_OWNER_PID,
-            0,
-        ) != NO_ERROR
-        {
-            return;
-        }
-        if buf.len() < std::mem::size_of::<MIB_UDPTABLE_OWNER_PID>() {
-            return;
-        }
         let table = &*(buf.as_ptr() as *const MIB_UDPTABLE_OWNER_PID);
-        let count = table.dwNumEntries as usize;
-        let max_rows = (buf.len() - std::mem::size_of::<u32>())
-            / std::mem::size_of::<MIB_UDPROW_OWNER_PID>();
-        let rows = std::slice::from_raw_parts(table.table.as_ptr(), count.min(max_rows));
+        let rows = std::slice::from_raw_parts(table.table.as_ptr(), count);
 
         for row in rows {
             let l_port = u16::from_be(row.dwLocalPort as u16);
@@ -4660,50 +4769,59 @@ fn collect_kernel_v4_udp_candidates(
             }
         }
     }
+    Ok(candidates)
+}
+
+fn collect_kernel_v4_udp_candidates(
+    src_ip: Ipv4Addr,
+    src_port: u16,
+) -> std::result::Result<UdpCandidateSet, u32> {
+    collect_kernel_v4_udp_candidates_with(src_ip, src_port, |ptr, size_ptr| unsafe {
+        GetExtendedUdpTable(ptr, size_ptr, 0, AF_INET as u32, UDP_TABLE_OWNER_PID, 0)
+    })
+}
+
+fn aggregate_kernel_ipv4_udp_tables(
+    v4_res: std::result::Result<UdpCandidateSet, u32>,
+    v6_res: std::result::Result<UdpCandidateSet, u32>,
+) -> UdpPidResolution {
+    let (Ok(mut v4), Ok(v6)) = (v4_res, v6_res) else {
+        return UdpPidResolution::TableQueryFailed;
+    };
+    v4.merge(v6);
+    v4.finalize()
 }
 
 fn lookup_kernel_ipv4_udp_pid(src_ip: Ipv4Addr, src_port: u16) -> UdpPidResolution {
-    let mut candidates = UdpCandidateSet::default();
-    collect_kernel_v4_udp_candidates(src_ip, src_port, &mut candidates);
-    collect_kernel_v6_udp_candidates_for_v4(src_ip, src_port, &mut candidates);
-    candidates.finalize()
+    let v4_res = collect_kernel_v4_udp_candidates(src_ip, src_port);
+    let v6_res = collect_kernel_v6_udp_candidates_for_v4(src_ip, src_port);
+    aggregate_kernel_ipv4_udp_tables(v4_res, v6_res)
 }
 
 fn lookup_udp_pid_v6(src_port: u16) -> Option<u32> {
-    let mut size: u32 = 0;
+    let buf = query_win32_table_with_retry(|ptr, size_ptr| unsafe {
+        GetExtendedUdpTable(ptr, size_ptr, 0, AF_INET6 as u32, UDP_TABLE_OWNER_PID, 0)
+    })
+    .ok()?;
+    if buf.is_empty() {
+        return None;
+    }
+    let buf_bytes = buf.len() * std::mem::size_of::<u32>();
+    if buf_bytes < std::mem::size_of::<u32>() {
+        return None;
+    }
+    let count = buf[0] as usize;
+    if count == 0 {
+        return None;
+    }
+    let max_rows =
+        (buf_bytes - std::mem::size_of::<u32>()) / std::mem::size_of::<MIB_UDP6ROW_OWNER_PID>();
+    if count > max_rows {
+        return None;
+    }
     unsafe {
-        let res = GetExtendedUdpTable(
-            std::ptr::null_mut(),
-            &mut size,
-            0,
-            AF_INET6 as u32,
-            UDP_TABLE_OWNER_PID,
-            0,
-        );
-        if res != ERROR_INSUFFICIENT_BUFFER || size == 0 {
-            return None;
-        }
-        let mut buf = vec![0u8; size as usize + 1024];
-        let mut buf_size = buf.len() as u32;
-        if GetExtendedUdpTable(
-            buf.as_mut_ptr() as *mut c_void,
-            &mut buf_size,
-            0,
-            AF_INET6 as u32,
-            UDP_TABLE_OWNER_PID,
-            0,
-        ) != NO_ERROR
-        {
-            return None;
-        }
-        if buf.len() < std::mem::size_of::<MIB_UDP6TABLE_OWNER_PID>() {
-            return None;
-        }
         let table = &*(buf.as_ptr() as *const MIB_UDP6TABLE_OWNER_PID);
-        let count = table.dwNumEntries as usize;
-        let max_rows = (buf.len() - std::mem::size_of::<u32>())
-            / std::mem::size_of::<MIB_UDP6ROW_OWNER_PID>();
-        let rows = std::slice::from_raw_parts(table.table.as_ptr(), count.min(max_rows));
+        let rows = std::slice::from_raw_parts(table.table.as_ptr(), count);
 
         for row in rows {
             let l_port = u16::from_be(row.dwLocalPort as u16);
@@ -4784,48 +4902,39 @@ enum DualStackUdpLookup {
     Found(u32),
     Ambiguous,
     UnverifiedWildcardV6,
+    TableQueryFailed,
     NotFound,
 }
 
-fn collect_kernel_v6_udp_candidates_for_v4(
+fn collect_kernel_v6_udp_candidates_for_v4_with<F>(
     src_ip: Ipv4Addr,
     src_port: u16,
-    candidates: &mut UdpCandidateSet,
-) {
-    let mut size: u32 = 0;
+    fetch: F,
+) -> std::result::Result<UdpCandidateSet, u32>
+where
+    F: FnMut(*mut c_void, &mut u32) -> u32,
+{
+    let buf = query_win32_table_with_retry(fetch)?;
+    let mut candidates = UdpCandidateSet::default();
+    if buf.is_empty() {
+        return Ok(candidates);
+    }
+    let buf_bytes = buf.len() * std::mem::size_of::<u32>();
+    if buf_bytes < std::mem::size_of::<u32>() {
+        return Err(ERROR_INVALID_DATA);
+    }
+    let count = buf[0] as usize;
+    if count == 0 {
+        return Ok(candidates);
+    }
+    let max_rows =
+        (buf_bytes - std::mem::size_of::<u32>()) / std::mem::size_of::<MIB_UDP6ROW_OWNER_PID>();
+    if count > max_rows {
+        return Err(ERROR_INVALID_DATA);
+    }
     unsafe {
-        let res = GetExtendedUdpTable(
-            std::ptr::null_mut(),
-            &mut size,
-            0,
-            AF_INET6 as u32,
-            UDP_TABLE_OWNER_PID,
-            0,
-        );
-        if res != ERROR_INSUFFICIENT_BUFFER || size == 0 {
-            return;
-        }
-        let mut buf = vec![0u8; size as usize + 1024];
-        let mut buf_size = buf.len() as u32;
-        if GetExtendedUdpTable(
-            buf.as_mut_ptr() as *mut c_void,
-            &mut buf_size,
-            0,
-            AF_INET6 as u32,
-            UDP_TABLE_OWNER_PID,
-            0,
-        ) != NO_ERROR
-        {
-            return;
-        }
-        if buf.len() < std::mem::size_of::<MIB_UDP6TABLE_OWNER_PID>() {
-            return;
-        }
         let table = &*(buf.as_ptr() as *const MIB_UDP6TABLE_OWNER_PID);
-        let count = table.dwNumEntries as usize;
-        let max_rows = (buf.len() - std::mem::size_of::<u32>())
-            / std::mem::size_of::<MIB_UDP6ROW_OWNER_PID>();
-        let rows = std::slice::from_raw_parts(table.table.as_ptr(), count.min(max_rows));
+        let rows = std::slice::from_raw_parts(table.table.as_ptr(), count);
 
         for row in rows {
             let l_port = u16::from_be(row.dwLocalPort as u16);
@@ -4847,17 +4956,29 @@ fn collect_kernel_v6_udp_candidates_for_v4(
             }
         }
     }
+    Ok(candidates)
+}
+
+fn collect_kernel_v6_udp_candidates_for_v4(
+    src_ip: Ipv4Addr,
+    src_port: u16,
+) -> std::result::Result<UdpCandidateSet, u32> {
+    collect_kernel_v6_udp_candidates_for_v4_with(src_ip, src_port, |ptr, size_ptr| unsafe {
+        GetExtendedUdpTable(ptr, size_ptr, 0, AF_INET6 as u32, UDP_TABLE_OWNER_PID, 0)
+    })
 }
 
 #[cfg(test)]
 fn lookup_dual_stack_udp_pid_for_v4(src_ip: Ipv4Addr, src_port: u16) -> DualStackUdpLookup {
-    let mut candidates = UdpCandidateSet::default();
-    collect_kernel_v6_udp_candidates_for_v4(src_ip, src_port, &mut candidates);
-    match candidates.finalize() {
-        UdpPidResolution::Resolved(pid) => DualStackUdpLookup::Found(pid),
-        UdpPidResolution::Ambiguous => DualStackUdpLookup::Ambiguous,
-        UdpPidResolution::UnverifiedWildcardV6 => DualStackUdpLookup::UnverifiedWildcardV6,
-        UdpPidResolution::NotFound => DualStackUdpLookup::NotFound,
+    match collect_kernel_v6_udp_candidates_for_v4(src_ip, src_port) {
+        Err(_) => DualStackUdpLookup::TableQueryFailed,
+        Ok(candidates) => match candidates.finalize() {
+            UdpPidResolution::Resolved(pid) => DualStackUdpLookup::Found(pid),
+            UdpPidResolution::Ambiguous => DualStackUdpLookup::Ambiguous,
+            UdpPidResolution::UnverifiedWildcardV6 => DualStackUdpLookup::UnverifiedWildcardV6,
+            UdpPidResolution::TableQueryFailed => DualStackUdpLookup::TableQueryFailed,
+            UdpPidResolution::NotFound => DualStackUdpLookup::NotFound,
+        },
     }
 }
 
@@ -5946,7 +6067,7 @@ mod tests {
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
             mihomo_system_updater_route: RwLock::new(None),
-            default_gateways: RwLock::new(Vec::new()),
+            default_gateways: RwLock::new(Some(Vec::new())),
             compiled_lan_targets: RwLock::new(Vec::new()),
             direct_bypass_log_last: DashMap::new(),
             ipv6_log_last: DashMap::new(),
@@ -6092,7 +6213,7 @@ mod tests {
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
             mihomo_system_updater_route: RwLock::new(None),
-            default_gateways: RwLock::new(Vec::new()),
+            default_gateways: RwLock::new(Some(Vec::new())),
             compiled_lan_targets: RwLock::new(Vec::new()),
             direct_bypass_log_last: DashMap::new(),
             ipv6_log_last: DashMap::new(),
@@ -6256,7 +6377,7 @@ mod tests {
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
             mihomo_system_updater_route: RwLock::new(None),
-            default_gateways: RwLock::new(Vec::new()),
+            default_gateways: RwLock::new(Some(Vec::new())),
             compiled_lan_targets: RwLock::new(Vec::new()),
             direct_bypass_log_last: DashMap::new(),
             ipv6_log_last: DashMap::new(),
@@ -6420,7 +6541,7 @@ mod tests {
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(Some(31020)),
             mihomo_system_updater_route: RwLock::new(initial_route),
-            default_gateways: RwLock::new(Vec::new()),
+            default_gateways: RwLock::new(Some(Vec::new())),
             compiled_lan_targets: RwLock::new(Vec::new()),
             direct_bypass_log_last: DashMap::new(),
             ipv6_log_last: DashMap::new(),
@@ -6674,7 +6795,7 @@ mod tests {
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
             mihomo_system_updater_route: RwLock::new(None),
-            default_gateways: RwLock::new(Vec::new()),
+            default_gateways: RwLock::new(Some(Vec::new())),
             compiled_lan_targets: RwLock::new(Vec::new()),
             direct_bypass_log_last: DashMap::new(),
             ipv6_log_last: DashMap::new(),
@@ -6771,7 +6892,7 @@ mod tests {
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
             mihomo_system_updater_route: RwLock::new(None),
-            default_gateways: RwLock::new(Vec::new()),
+            default_gateways: RwLock::new(Some(Vec::new())),
             compiled_lan_targets: RwLock::new(Vec::new()),
             direct_bypass_log_last: DashMap::new(),
             ipv6_log_last: DashMap::new(),
@@ -6892,7 +7013,7 @@ mod tests {
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
             mihomo_system_updater_route: RwLock::new(None),
-            default_gateways: RwLock::new(Vec::new()),
+            default_gateways: RwLock::new(Some(Vec::new())),
             compiled_lan_targets: RwLock::new(Vec::new()),
             direct_bypass_log_last: DashMap::new(),
             ipv6_log_last: DashMap::new(),
@@ -7011,7 +7132,7 @@ mod tests {
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
             mihomo_system_updater_route: RwLock::new(None),
-            default_gateways: RwLock::new(Vec::new()),
+            default_gateways: RwLock::new(Some(Vec::new())),
             compiled_lan_targets: RwLock::new(Vec::new()),
             direct_bypass_log_last: DashMap::new(),
             ipv6_log_last: DashMap::new(),
@@ -7195,7 +7316,7 @@ mod tests {
             mihomo_ks_strict_epoch: AtomicU64::new(1),
             mihomo_system_updater_port: RwLock::new(None),
             mihomo_system_updater_route: RwLock::new(None),
-            default_gateways: RwLock::new(Vec::new()),
+            default_gateways: RwLock::new(Some(Vec::new())),
             compiled_lan_targets: RwLock::new(Vec::new()),
             direct_bypass_log_last: DashMap::new(),
             ipv6_log_last: DashMap::new(),
@@ -7284,7 +7405,7 @@ mod tests {
             mihomo_ks_strict_epoch: AtomicU64::new(1),
             mihomo_system_updater_port: RwLock::new(None),
             mihomo_system_updater_route: RwLock::new(None),
-            default_gateways: RwLock::new(Vec::new()),
+            default_gateways: RwLock::new(Some(Vec::new())),
             compiled_lan_targets: RwLock::new(Vec::new()),
             direct_bypass_log_last: DashMap::new(),
             ipv6_log_last: DashMap::new(),
@@ -7851,20 +7972,20 @@ mod tests {
         // Tailscale IPv4
         let ts_v4 = IpAddr::V4(Ipv4Addr::new(100, 100, 100, 100));
         assert_eq!(
-            evaluate_direct_bypass(&cfg, true, false, ts_v4, 445, &compiled, &gateways),
+            evaluate_direct_bypass(&cfg, true, false, ts_v4, 445, &compiled, Some(&gateways)),
             Some(DirectBypassMatch::Tailscale)
         );
         assert_eq!(
-            evaluate_direct_bypass(&cfg, false, true, ts_v4, 445, &compiled, &gateways),
+            evaluate_direct_bypass(&cfg, false, true, ts_v4, 445, &compiled, Some(&gateways)),
             None
         );
         // DNS ports 53 and 853 are NEVER bypassed (even for Tailscale MagicDNS)
         assert_eq!(
-            evaluate_direct_bypass(&cfg, true, true, ts_v4, 53, &compiled, &gateways),
+            evaluate_direct_bypass(&cfg, true, true, ts_v4, 53, &compiled, Some(&gateways)),
             None
         );
         assert_eq!(
-            evaluate_direct_bypass(&cfg, true, true, ts_v4, 853, &compiled, &gateways),
+            evaluate_direct_bypass(&cfg, true, true, ts_v4, 853, &compiled, Some(&gateways)),
             None
         );
 
@@ -7873,42 +7994,42 @@ mod tests {
         let lan_v6_host: IpAddr = "fd00::10".parse().unwrap();
         let lan_v6_cidr: IpAddr = "fd00:1::42".parse().unwrap();
         assert_eq!(
-            evaluate_direct_bypass(&cfg, true, true, ts_v6, 445, &compiled, &gateways),
+            evaluate_direct_bypass(&cfg, true, true, ts_v6, 445, &compiled, Some(&gateways)),
             None
         );
         assert_eq!(
-            evaluate_direct_bypass(&cfg, true, true, lan_v6_host, 445, &compiled, &gateways),
+            evaluate_direct_bypass(&cfg, true, true, lan_v6_host, 445, &compiled, Some(&gateways)),
             None
         );
         assert_eq!(
-            evaluate_direct_bypass(&cfg, true, true, lan_v6_cidr, 8080, &compiled, &gateways),
+            evaluate_direct_bypass(&cfg, true, true, lan_v6_cidr, 8080, &compiled, Some(&gateways)),
             None
         );
 
         // Disabling block_ipv6_on_proxy permits IPv6 Tailscale and LAN direct bypass (except 53/853)
         cfg.block_ipv6_on_proxy = false;
         assert_eq!(
-            evaluate_direct_bypass(&cfg, true, false, ts_v6, 445, &compiled, &gateways),
+            evaluate_direct_bypass(&cfg, true, false, ts_v6, 445, &compiled, Some(&gateways)),
             Some(DirectBypassMatch::Tailscale)
         );
         assert_eq!(
-            evaluate_direct_bypass(&cfg, true, false, ts_v6, 53, &compiled, &gateways),
+            evaluate_direct_bypass(&cfg, true, false, ts_v6, 53, &compiled, Some(&gateways)),
             None
         );
         assert_eq!(
-            evaluate_direct_bypass(&cfg, false, true, lan_v6_host, 445, &compiled, &gateways),
+            evaluate_direct_bypass(&cfg, false, true, lan_v6_host, 445, &compiled, Some(&gateways)),
             Some(DirectBypassMatch::LanAllowlist)
         );
         assert_eq!(
-            evaluate_direct_bypass(&cfg, false, true, lan_v6_host, 446, &compiled, &gateways),
+            evaluate_direct_bypass(&cfg, false, true, lan_v6_host, 446, &compiled, Some(&gateways)),
             None
         );
         assert_eq!(
-            evaluate_direct_bypass(&cfg, false, true, lan_v6_cidr, 8080, &compiled, &gateways),
+            evaluate_direct_bypass(&cfg, false, true, lan_v6_cidr, 8080, &compiled, Some(&gateways)),
             Some(DirectBypassMatch::LanAllowlist)
         );
         assert_eq!(
-            evaluate_direct_bypass(&cfg, false, true, lan_v6_cidr, 853, &compiled, &gateways),
+            evaluate_direct_bypass(&cfg, false, true, lan_v6_cidr, 853, &compiled, Some(&gateways)),
             None
         );
 
@@ -7917,27 +8038,58 @@ mod tests {
         let nas_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 8, 100));
         // Non-gateway host inside 192.168.8.0/24 bypasses
         assert_eq!(
-            evaluate_direct_bypass(&cfg, false, true, nas_ip, 445, &compiled, &gateways),
+            evaluate_direct_bypass(&cfg, false, true, nas_ip, 445, &compiled, Some(&gateways)),
             Some(DirectBypassMatch::LanAllowlist)
         );
         // Explicit host 192.168.8.1:80 overrides default gateway CIDR exclusion
         assert_eq!(
-            evaluate_direct_bypass(&cfg, false, true, gw_ip, 80, &compiled, &gateways),
+            evaluate_direct_bypass(&cfg, false, true, gw_ip, 80, &compiled, Some(&gateways)),
             Some(DirectBypassMatch::LanAllowlist)
         );
         // Non-matching port on default gateway falls back to 192.168.8.0/24 CIDR -> excluded!
         assert_eq!(
-            evaluate_direct_bypass(&cfg, false, true, gw_ip, 443, &compiled, &gateways),
+            evaluate_direct_bypass(&cfg, false, true, gw_ip, 443, &compiled, Some(&gateways)),
             None
         );
-        // Turning exclude_default_gateway off allows CIDR match on gateway IP (still never 53/853)
-        cfg.direct_bypass.exclude_default_gateway = false;
+        // When default_gateways is None (startup route-table query failed) and exclude_default_gateway=true:
+        // wide IPv4 CIDR bypass MUST be deferred, while explicit /32 host, IPv6, and Tailscale remain allowed!
         assert_eq!(
-            evaluate_direct_bypass(&cfg, false, true, gw_ip, 443, &compiled, &gateways),
+            evaluate_direct_bypass(&cfg, false, true, nas_ip, 445, &compiled, None),
+            None
+        );
+        assert_eq!(
+            evaluate_direct_bypass(&cfg, false, true, gw_ip, 443, &compiled, None),
+            None
+        );
+        assert_eq!(
+            evaluate_direct_bypass(&cfg, false, true, gw_ip, 80, &compiled, None),
             Some(DirectBypassMatch::LanAllowlist)
         );
         assert_eq!(
-            evaluate_direct_bypass(&cfg, false, true, gw_ip, 53, &compiled, &gateways),
+            evaluate_direct_bypass(&cfg, false, true, lan_v6_cidr, 8080, &compiled, None),
+            Some(DirectBypassMatch::LanAllowlist)
+        );
+        assert_eq!(
+            evaluate_direct_bypass(&cfg, true, true, ts_v4, 445, &compiled, None),
+            Some(DirectBypassMatch::Tailscale)
+        );
+        // Confirmed empty gateways (Some(&[])) unlocks wide IPv4 CIDR bypass cleanly
+        assert_eq!(
+            evaluate_direct_bypass(&cfg, false, true, nas_ip, 445, &compiled, Some(&[])),
+            Some(DirectBypassMatch::LanAllowlist)
+        );
+        // Turning exclude_default_gateway off allows CIDR match on gateway IP (even when gateways unknown; never 53/853)
+        cfg.direct_bypass.exclude_default_gateway = false;
+        assert_eq!(
+            evaluate_direct_bypass(&cfg, false, true, gw_ip, 443, &compiled, Some(&gateways)),
+            Some(DirectBypassMatch::LanAllowlist)
+        );
+        assert_eq!(
+            evaluate_direct_bypass(&cfg, false, true, nas_ip, 445, &compiled, None),
+            Some(DirectBypassMatch::LanAllowlist)
+        );
+        assert_eq!(
+            evaluate_direct_bypass(&cfg, false, true, gw_ip, 53, &compiled, Some(&gateways)),
             None
         );
         cfg.direct_bypass.exclude_default_gateway = true;
@@ -7945,28 +8097,28 @@ mod tests {
         // Port range matching and DNS redline even inside 1-1024 range
         let range_host = IpAddr::V4(Ipv4Addr::new(10, 10, 0, 5));
         assert_eq!(
-            evaluate_direct_bypass(&cfg, false, true, range_host, 5000, &compiled, &gateways),
+            evaluate_direct_bypass(&cfg, false, true, range_host, 5000, &compiled, Some(&gateways)),
             Some(DirectBypassMatch::LanAllowlist)
         );
         assert_eq!(
-            evaluate_direct_bypass(&cfg, false, true, range_host, 5001, &compiled, &gateways),
+            evaluate_direct_bypass(&cfg, false, true, range_host, 5001, &compiled, Some(&gateways)),
             Some(DirectBypassMatch::LanAllowlist)
         );
         assert_eq!(
-            evaluate_direct_bypass(&cfg, false, true, range_host, 5002, &compiled, &gateways),
+            evaluate_direct_bypass(&cfg, false, true, range_host, 5002, &compiled, Some(&gateways)),
             None
         );
         let wide_range_host = IpAddr::V4(Ipv4Addr::new(10, 20, 1, 2));
         assert_eq!(
-            evaluate_direct_bypass(&cfg, false, true, wide_range_host, 443, &compiled, &gateways),
+            evaluate_direct_bypass(&cfg, false, true, wide_range_host, 443, &compiled, Some(&gateways)),
             Some(DirectBypassMatch::LanAllowlist)
         );
         assert_eq!(
-            evaluate_direct_bypass(&cfg, false, true, wide_range_host, 53, &compiled, &gateways),
+            evaluate_direct_bypass(&cfg, false, true, wide_range_host, 53, &compiled, Some(&gateways)),
             None
         );
         assert_eq!(
-            evaluate_direct_bypass(&cfg, false, true, wide_range_host, 853, &compiled, &gateways),
+            evaluate_direct_bypass(&cfg, false, true, wide_range_host, 853, &compiled, Some(&gateways)),
             None
         );
 
@@ -7979,12 +8131,12 @@ mod tests {
                 IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
                 443,
                 &compiled,
-                &gateways,
+                Some(&gateways),
             ),
             None
         );
         assert_eq!(
-            evaluate_direct_bypass(&cfg, false, false, nas_ip, 445, &compiled, &gateways),
+            evaluate_direct_bypass(&cfg, false, false, nas_ip, 445, &compiled, Some(&gateways)),
             None
         );
     }
@@ -8073,7 +8225,7 @@ mod tests {
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
             mihomo_system_updater_route: RwLock::new(None),
-            default_gateways: RwLock::new(Vec::new()),
+            default_gateways: RwLock::new(Some(Vec::new())),
             compiled_lan_targets: RwLock::new(Vec::new()),
             direct_bypass_log_last: DashMap::new(),
             ipv6_log_last: DashMap::new(),
@@ -8272,7 +8424,7 @@ mod tests {
             mihomo_ks_strict_epoch: AtomicU64::new(1),
             mihomo_system_updater_port: RwLock::new(None),
             mihomo_system_updater_route: RwLock::new(None),
-            default_gateways: RwLock::new(Vec::new()),
+            default_gateways: RwLock::new(Some(Vec::new())),
             compiled_lan_targets: RwLock::new(Vec::new()),
             direct_bypass_log_last: DashMap::new(),
             ipv6_log_last: DashMap::new(),
@@ -8385,5 +8537,282 @@ mod tests {
         // Dropping mihomo_ks_quic_rules_port revokes the KS allow_quic=true public TCP flow (fail-closed)
         *state.mihomo_ks_quic_rules_port.write().unwrap() = None;
         assert!(!is_tcp_flow_still_authorized(&state, &flow, public_ip));
+    }
+
+    #[test]
+    fn dual_stack_udp_table_partial_failure_retries_and_blocks_cache_fallback() {
+        let src_ip = Ipv4Addr::new(192, 168, 1, 50);
+        let dst_ip = Ipv4Addr::new(1, 1, 1, 1);
+        let src_port = 55123u16;
+
+        let mut v4_single = UdpCandidateSet::default();
+        v4_single.record_v4_pid(1001);
+        let mut v6_single_mapped = UdpCandidateSet::default();
+        v6_single_mapped.record_v4_pid(1001);
+        let mut v6_conflict_mapped = UdpCandidateSet::default();
+        v6_conflict_mapped.record_v4_pid(2002);
+        let mut v6_wildcard_same = UdpCandidateSet::default();
+        v6_wildcard_same.record_wildcard_v6_pid(1001);
+        let mut v6_wildcard_other = UdpCandidateSet::default();
+        v6_wildcard_other.record_wildcard_v6_pid(2002);
+
+        // 1. Only IPv4 table failed while IPv6 table returned unique mapped-v4 candidate -> MUST fail closed!
+        assert_eq!(
+            aggregate_kernel_ipv4_udp_tables(Err(ERROR_INSUFFICIENT_BUFFER), Ok(v6_single_mapped.clone())),
+            UdpPidResolution::TableQueryFailed
+        );
+        // 2. Only IPv6 table failed while IPv4 table returned unique candidate -> MUST fail closed!
+        assert_eq!(
+            aggregate_kernel_ipv4_udp_tables(Ok(v4_single.clone()), Err(ERROR_INSUFFICIENT_BUFFER)),
+            UdpPidResolution::TableQueryFailed
+        );
+        // 3. One table failed and other is empty -> TableQueryFailed (never NotFound)
+        assert_eq!(
+            aggregate_kernel_ipv4_udp_tables(Err(5), Ok(UdpCandidateSet::default())),
+            UdpPidResolution::TableQueryFailed
+        );
+        assert_eq!(
+            aggregate_kernel_ipv4_udp_tables(Ok(UdpCandidateSet::default()), Err(5)),
+            UdpPidResolution::TableQueryFailed
+        );
+        // 4. Both tables succeeded: unique, cross-family same/conflict, wildcard-only, and confirmed empty
+        assert_eq!(
+            aggregate_kernel_ipv4_udp_tables(Ok(v4_single.clone()), Ok(UdpCandidateSet::default())),
+            UdpPidResolution::Resolved(1001)
+        );
+        assert_eq!(
+            aggregate_kernel_ipv4_udp_tables(Ok(UdpCandidateSet::default()), Ok(v6_single_mapped)),
+            UdpPidResolution::Resolved(1001)
+        );
+        assert_eq!(
+            aggregate_kernel_ipv4_udp_tables(Ok(v4_single.clone()), Ok(v6_wildcard_same)),
+            UdpPidResolution::Resolved(1001)
+        );
+        assert_eq!(
+            aggregate_kernel_ipv4_udp_tables(Ok(v4_single.clone()), Ok(v6_conflict_mapped)),
+            UdpPidResolution::Ambiguous
+        );
+        assert_eq!(
+            aggregate_kernel_ipv4_udp_tables(Ok(v4_single), Ok(v6_wildcard_other.clone())),
+            UdpPidResolution::Ambiguous
+        );
+        assert_eq!(
+            aggregate_kernel_ipv4_udp_tables(Ok(UdpCandidateSet::default()), Ok(v6_wildcard_other)),
+            UdpPidResolution::UnverifiedWildcardV6
+        );
+        assert_eq!(
+            aggregate_kernel_ipv4_udp_tables(
+                Ok(UdpCandidateSet::default()),
+                Ok(UdpCandidateSet::default())
+            ),
+            UdpPidResolution::NotFound
+        );
+
+        // 5. Bounded retry on ERROR_INSUFFICIENT_BUFFER succeeds for both IPv4 & IPv6 UDP tables
+        let mut v4_calls = 0usize;
+        let v4_retried = collect_kernel_v4_udp_candidates_with(src_ip, src_port, |ptr, size_ptr| {
+            v4_calls += 1;
+            let needed =
+                std::mem::size_of::<u32>() + std::mem::size_of::<MIB_UDPROW_OWNER_PID>();
+            if v4_calls == 1 {
+                *size_ptr = needed as u32;
+                return ERROR_INSUFFICIENT_BUFFER;
+            }
+            if v4_calls == 2 {
+                *size_ptr = (needed + 4096) as u32;
+                return ERROR_INSUFFICIENT_BUFFER;
+            }
+            unsafe {
+                let table = &mut *(ptr as *mut MIB_UDPTABLE_OWNER_PID);
+                table.dwNumEntries = 1;
+                table.table[0] = MIB_UDPROW_OWNER_PID {
+                    dwLocalAddr: u32::from_ne_bytes(src_ip.octets()),
+                    dwLocalPort: src_port.to_be() as u32,
+                    dwOwningPid: 4242,
+                };
+            }
+            NO_ERROR
+        })
+        .expect("v4 UDP table query should succeed after buffer growth retry");
+        assert_eq!(v4_calls, 3);
+        assert_eq!(v4_retried.finalize(), UdpPidResolution::Resolved(4242));
+
+        let mut v6_calls = 0usize;
+        let v6_retried =
+            collect_kernel_v6_udp_candidates_for_v4_with(src_ip, src_port, |ptr, size_ptr| {
+                v6_calls += 1;
+                let needed =
+                    std::mem::size_of::<u32>() + std::mem::size_of::<MIB_UDP6ROW_OWNER_PID>();
+                if v6_calls == 1 {
+                    *size_ptr = needed as u32;
+                    return ERROR_INSUFFICIENT_BUFFER;
+                }
+                if v6_calls == 2 {
+                    *size_ptr = (needed + 4096) as u32;
+                    return ERROR_INSUFFICIENT_BUFFER;
+                }
+                unsafe {
+                    let table = &mut *(ptr as *mut MIB_UDP6TABLE_OWNER_PID);
+                    table.dwNumEntries = 1;
+                    table.table[0] = MIB_UDP6ROW_OWNER_PID {
+                        ucLocalAddr: src_ip.to_ipv6_mapped().octets(),
+                        dwLocalScopeId: 0,
+                        dwLocalPort: src_port.to_be() as u32,
+                        dwOwningPid: 4242,
+                    };
+                }
+                NO_ERROR
+            })
+            .expect("v6 UDP table query should succeed after buffer growth retry");
+        assert_eq!(v6_calls, 3);
+        assert_eq!(v6_retried.finalize(), UdpPidResolution::Resolved(4242));
+
+        // ERROR_NO_DATA is confirmed empty; exhausted retries fail with ERROR_INSUFFICIENT_BUFFER
+        let no_data = collect_kernel_v4_udp_candidates_with(src_ip, src_port, |_, _| ERROR_NO_DATA)
+            .expect("ERROR_NO_DATA must yield empty candidate set");
+        assert_eq!(no_data.finalize(), UdpPidResolution::NotFound);
+        let exhausted = collect_kernel_v4_udp_candidates_with(src_ip, src_port, |_, size_ptr| {
+            *size_ptr = size_ptr.saturating_add(2048);
+            ERROR_INSUFFICIENT_BUFFER
+        });
+        assert_eq!(exhausted, Err(ERROR_INSUFFICIENT_BUFFER));
+
+        // 6. Without FLOW evidence, TableQueryFailed MUST NOT fall back to SOCKET cache,
+        //    whereas confirmed NotFound allows cache fallback and FLOW still takes precedence.
+        struct NoopSink;
+        impl EventSink for NoopSink {
+            fn emit(&self, _event: ConnectionEvent) {}
+        }
+        let (policy_tx, _) = tokio::sync::watch::channel(0u64);
+        let state = SharedInterceptorState {
+            config: RwLock::new(AppConfig::default()),
+            health: RwLock::new(std::collections::HashMap::new()),
+            process_tree: Arc::new(ProcessTreeTracker::new()),
+            service_resolver: Arc::new(ServicePidResolver::new()),
+            nat_table: Arc::new(NatTable::new()),
+            socket_pids: DashMap::new(),
+            udp_flow_pids: DashMap::new(),
+            flow_layer_active: AtomicBool::new(true),
+            tcp_bypass: DashMap::new(),
+            udp_policies: DashMap::new(),
+            udp_relays: DashMap::new(),
+            policy_tx,
+            counters: InterceptorCounters::default(),
+            event_sink: Arc::new(NoopSink),
+            next_event_id: AtomicU64::new(0),
+            next_flow_id: AtomicU64::new(0),
+            self_pid: 1,
+            mihomo_pid: Arc::new(AtomicU32::new(0)),
+            mihomo_proxy: RwLock::new(None),
+            mihomo_target_ports: RwLock::new(std::collections::HashMap::new()),
+            mihomo_quic_rules_port: RwLock::new(None),
+            mihomo_ks_rules_port: RwLock::new(None),
+            mihomo_ks_quic_rules_port: RwLock::new(None),
+            mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
+            mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
+            mihomo_ks_strict_epoch: AtomicU64::new(0),
+            mihomo_system_updater_port: RwLock::new(None),
+            mihomo_system_updater_route: RwLock::new(None),
+            default_gateways: RwLock::new(None),
+            compiled_lan_targets: RwLock::new(Vec::new()),
+            direct_bypass_log_last: DashMap::new(),
+            ipv6_log_last: DashMap::new(),
+            dns_state: RwLock::new(RuntimeDnsState::default()),
+            dns_inflight: DashMap::new(),
+            next_dns_tx_id: AtomicU16::new(1),
+            dns_log_last: DashMap::new(),
+            dns_forward_tx: RwLock::new(None),
+            traffic_stats: TrafficStatsCollector::new_in_memory(),
+        };
+        // Populate clean single-PID SOCKET cache entry
+        state.record_socket_pid(
+            false,
+            17,
+            src_port,
+            SocketPidEntry {
+                pid: 7777,
+                v4_eligibility: DualStackV4Eligibility::NativeV4 {
+                    local_ip: src_ip,
+                    remote_ip: None,
+                    remote_port: 0,
+                },
+            },
+        );
+        // Kernel query failed -> MUST return TableQueryFailed, NOT Resolved(7777) from cache!
+        assert_eq!(
+            state.resolve_ipv4_udp_pid_with_kernel(src_ip, src_port, dst_ip, 443, |_, _| {
+                UdpPidResolution::TableQueryFailed
+            }),
+            UdpPidResolution::TableQueryFailed
+        );
+        // Both kernel tables confirmed empty -> cache fallback resolves 7777
+        assert_eq!(
+            state.resolve_ipv4_udp_pid_with_kernel(src_ip, src_port, dst_ip, 443, |_, _| {
+                UdpPidResolution::NotFound
+            }),
+            UdpPidResolution::Resolved(7777)
+        );
+        // Exact 5-tuple FLOW overrides even when kernel table queries fail
+        state.record_ipv4_udp_flow(src_ip, src_port, dst_ip, 443, 8888);
+        assert_eq!(
+            state.resolve_ipv4_udp_pid_with_kernel(src_ip, src_port, dst_ip, 443, |_, _| {
+                UdpPidResolution::TableQueryFailed
+            }),
+            UdpPidResolution::Resolved(8888)
+        );
+
+        // 7. should_drop_unknown_pid_ipv4_udp drops TableQueryFailed under any protective rule
+        let mut proxy_cfg = AppConfig::default();
+        proxy_cfg.engine_enabled = true;
+        proxy_cfg.rules.push(AppRule {
+            id: Uuid::new_v4(),
+            name: "NonKsProxy".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "app.exe".into(),
+            include_children: false,
+            action: RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+            kill_switch: false,
+            mihomo_target: None,
+            allow_quic: true,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+        });
+        let dns_with_bootstrap = RuntimeDnsState {
+            scope: DnsProxyScope::ControlledApps,
+            bootstrap_ips: vec![IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5))],
+            ..RuntimeDnsState::default()
+        };
+        assert!(should_drop_unknown_pid_ipv4_udp(
+            &proxy_cfg,
+            &dns_with_bootstrap,
+            dst_ip,
+            443,
+            true,
+            UdpPidResolution::TableQueryFailed,
+        ));
+        assert!(!should_drop_unknown_pid_ipv4_udp(
+            &proxy_cfg,
+            &dns_with_bootstrap,
+            Ipv4Addr::new(223, 5, 5, 5),
+            53,
+            true,
+            UdpPidResolution::TableQueryFailed,
+        ));
+
+        // 8. State transition from None (unknown startup gateways) -> Some([]) reports change
+        assert_eq!(state.current_default_gateways_opt(), None);
+        assert!(state.update_default_gateways(Vec::new()));
+        assert_eq!(state.current_default_gateways_opt(), Some(Vec::new()));
+        assert!(!state.update_default_gateways(Vec::new()));
+        // update_direct_bypass_runtime_opt(targets, None) preserves confirmed gateways
+        assert!(state.update_default_gateways(vec![Ipv4Addr::new(192, 168, 1, 1)]));
+        state.update_direct_bypass_runtime_opt(Vec::new(), None);
+        assert_eq!(
+            state.current_default_gateways_opt(),
+            Some(vec![Ipv4Addr::new(192, 168, 1, 1)])
+        );
     }
 }

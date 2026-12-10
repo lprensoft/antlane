@@ -306,7 +306,7 @@ impl WfpManager {
         windivert_active: bool,
         health: &HashMap<Uuid, ProxyHealthStatus>,
         direct_blocked_rule_ids: &HashSet<Uuid>,
-        default_gateways: &[Ipv4Addr],
+        default_gateways: Option<&[Ipv4Addr]>,
     ) -> Result<WfpSyncReport> {
         let collection = collect_wfp_sync_targets_with_extra(
             config,
@@ -1529,7 +1529,7 @@ fn lan_port_spec_to_wfp(port: LanPortSpec) -> WfpRemotePortCondition {
 pub fn build_persistent_direct_plan(
     config: &AppConfig,
     collection: &WfpTargetsCollection,
-    default_gateways: &[Ipv4Addr],
+    default_gateways: Option<&[Ipv4Addr]>,
 ) -> WfpPersistentDirectPlan {
     if !config.direct_bypass.allow_during_kill_switch {
         return WfpPersistentDirectPlan::default();
@@ -1537,11 +1537,15 @@ pub fn build_persistent_direct_plan(
 
     let compiled_targets = compile_valid_lan_targets(&config.direct_bypass.lan_targets);
     let mut unique_gateways: Vec<Ipv4Addr> = Vec::new();
-    for &gw in default_gateways {
-        if !gw.is_unspecified() && !gw.is_loopback() && !unique_gateways.contains(&gw) {
-            unique_gateways.push(gw);
+    if let Some(gws) = default_gateways {
+        for &gw in gws {
+            if !gw.is_unspecified() && !gw.is_loopback() && !unique_gateways.contains(&gw) {
+                unique_gateways.push(gw);
+            }
         }
     }
+    let defer_wide_v4_cidr =
+        config.direct_bypass.exclude_default_gateway && default_gateways.is_none();
 
     let mut filters = Vec::new();
 
@@ -1578,6 +1582,9 @@ pub fn build_persistent_direct_plan(
                 let Some((addr, mask)) = target.v4_addr_and_mask() else {
                     continue;
                 };
+                if !target.is_explicit_host && defer_wide_v4_cidr {
+                    continue;
+                }
                 let weight = if target.is_explicit_host {
                     WEIGHT_PERSISTENT_DIRECT_HOST_PERMIT
                 } else {
@@ -3408,7 +3415,8 @@ mod tests {
             })
         );
 
-        let plan = build_persistent_direct_plan(&cfg, &collected, &[Ipv4Addr::new(192, 168, 8, 1)]);
+        let plan =
+            build_persistent_direct_plan(&cfg, &collected, Some(&[Ipv4Addr::new(192, 168, 8, 1)]));
         assert!(plan.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -3442,7 +3450,7 @@ mod tests {
             Ipv4Addr::new(10, 0, 0, 1),    // Not covered by any wide LAN CIDR -> no Weight 6 block
         ];
         let collected = collect_kill_switch_targets(&cfg);
-        let plan = build_persistent_direct_plan(&cfg, &collected, &gateways);
+        let plan = build_persistent_direct_plan(&cfg, &collected, Some(&gateways));
 
         // Expect: Tailscale V4 (W5), 192.168.8.0/24 (W5), 192.168.8.100:445 (W7),
         // 192.168.8.101:5000-5001 (W7), GatewayGuard 192.168.8.1 (W6), DnsGuard V4 (W8)
@@ -3549,8 +3557,11 @@ mod tests {
             .push(make_test_ks_proxy_rule("Agent", &app_exe, proxy_id, false, true));
 
         let collected = collect_kill_switch_targets(&cfg);
-        let plan_disabled =
-            build_persistent_direct_plan(&cfg, &collected, &[Ipv4Addr::new(192, 168, 8, 1)]);
+        let plan_disabled = build_persistent_direct_plan(
+            &cfg,
+            &collected,
+            Some(&[Ipv4Addr::new(192, 168, 8, 1)]),
+        );
         assert!(plan_disabled
             .filters
             .iter()
@@ -3561,8 +3572,11 @@ mod tests {
         // no Weight 6 gateway guard is needed because Weight 1 blocks everything else.
         cfg.direct_bypass.exclude_default_gateway = true;
         cfg.direct_bypass.lan_targets = vec!["192.168.8.1:80".into()];
-        let plan_explicit_only =
-            build_persistent_direct_plan(&cfg, &collected, &[Ipv4Addr::new(192, 168, 8, 1)]);
+        let plan_explicit_only = build_persistent_direct_plan(
+            &cfg,
+            &collected,
+            Some(&[Ipv4Addr::new(192, 168, 8, 1)]),
+        );
         assert!(plan_explicit_only
             .filters
             .iter()
@@ -3650,7 +3664,7 @@ mod tests {
                 })
             );
 
-            let plan = build_persistent_direct_plan(&cfg, &collected, &[]);
+            let plan = build_persistent_direct_plan(&cfg, &collected, Some(&[]));
             assert!(plan.filters.iter().all(|f| f.exe_key != overlap_key));
             assert!(plan.filters.iter().any(|f| f.exe_key == clean_key));
         }
@@ -3705,7 +3719,8 @@ mod tests {
         assert!(!collected.exe_direct_bypass.contains_key(&disjoint_key));
         assert!(!collected.exe_direct_bypass.contains_key(&false_first_key));
 
-        let plan = build_persistent_direct_plan(&cfg, &collected, &[Ipv4Addr::new(192, 168, 8, 1)]);
+        let plan =
+            build_persistent_direct_plan(&cfg, &collected, Some(&[Ipv4Addr::new(192, 168, 8, 1)]));
         // Only partial.exe should appear: Tailscale V4 (W5) + DnsGuard V4 (W8); NO LAN or GatewayGuard!
         assert_eq!(plan.len(), 2);
         assert!(plan.filters.iter().all(|f| f.exe_key == partial_key));
@@ -3748,7 +3763,7 @@ mod tests {
 
         // Case 1: block_ipv6_on_proxy = true -> ZERO ConnectV6 direct-bypass filters!
         cfg.block_ipv6_on_proxy = true;
-        let plan_v6_blocked = build_persistent_direct_plan(&cfg, &collected, &[]);
+        let plan_v6_blocked = build_persistent_direct_plan(&cfg, &collected, Some(&[]));
         assert!(plan_v6_blocked
             .filters
             .iter()
@@ -3759,7 +3774,7 @@ mod tests {
         // Case 2: block_ipv6_on_proxy = false -> emits V6 Tailscale (W5), V6 CIDR (W5),
         // V6 explicit hosts (W7 with Single & Range ports), and ONE V6 DnsGuard (W8).
         cfg.block_ipv6_on_proxy = false;
-        let plan_v6_allowed = build_persistent_direct_plan(&cfg, &collected, &[]);
+        let plan_v6_allowed = build_persistent_direct_plan(&cfg, &collected, Some(&[]));
         let v6_filters: Vec<&WfpPersistentDirectFilterSpec> = plan_v6_allowed
             .filters
             .iter()
@@ -3841,12 +3856,98 @@ mod tests {
             true,
         )];
         let collected_v4_only = collect_kill_switch_targets(&cfg);
-        let plan_v4_only = build_persistent_direct_plan(&cfg, &collected_v4_only, &[]);
+        let plan_v4_only = build_persistent_direct_plan(&cfg, &collected_v4_only, Some(&[]));
         assert!(plan_v4_only
             .filters
             .iter()
             .all(|f| f.layer == WfpFilterLayer::ConnectV4));
         assert_eq!(plan_v4_only.len(), 2); // 192.168.8.100:445 (W7) + DnsGuard V4 (W8)
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scheme_a_defers_wide_v4_cidr_permits_when_default_gateways_unknown_at_startup() {
+        let dir = std::env::temp_dir().join(format!("antlane-wfp-unknown-gw-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let app_exe = dir.join("agent.exe");
+        std::fs::write(&app_exe, b"MZ").unwrap();
+
+        let proxy_id = Uuid::new_v4();
+        let mut cfg = AppConfig::default();
+        cfg.scan_app_dir_for_kill_switch = false;
+        cfg.block_ipv6_on_proxy = false;
+        cfg.direct_bypass.allow_during_kill_switch = true;
+        cfg.direct_bypass.exclude_default_gateway = true;
+        cfg.direct_bypass.lan_targets = vec![
+            "192.168.8.0/24".into(),
+            "192.168.8.100:445".into(),
+            "fd00::/64".into(),
+        ];
+        cfg.rules
+            .push(make_test_ks_proxy_rule("Agent", &app_exe, proxy_id, true, true));
+
+        let collected = collect_kill_switch_targets(&cfg);
+
+        // 1. Unknown gateways (None) + exclude_default_gateway=true:
+        //    Wide IPv4 CIDR 192.168.8.0/24 MUST be deferred; Tailscale, explicit /32, and IPv6 remain active!
+        let plan_unknown = build_persistent_direct_plan(&cfg, &collected, None);
+        assert!(
+            !plan_unknown.filters.iter().any(|f| {
+                f.remote_addr
+                    == WfpRemoteAddrCondition::V4Mask {
+                        addr: 0xC0A8_0800,
+                        mask: 0xFFFF_FF00,
+                    }
+            }),
+            "wide IPv4 CIDR permit must be deferred while default gateways are unknown"
+        );
+        assert!(plan_unknown.filters.iter().any(|f| {
+            f.weight == WEIGHT_PERSISTENT_DIRECT_HOST_PERMIT
+                && f.remote_addr
+                    == WfpRemoteAddrCondition::V4Mask {
+                        addr: u32::from(Ipv4Addr::new(192, 168, 8, 100)),
+                        mask: u32::MAX,
+                    }
+        }));
+        assert!(plan_unknown.filters.iter().any(|f| {
+            f.remote_addr
+                == WfpRemoteAddrCondition::V4Mask {
+                    addr: TAILSCALE_V4_ADDR,
+                    mask: TAILSCALE_V4_MASK,
+                }
+        }));
+        assert!(plan_unknown
+            .filters
+            .iter()
+            .any(|f| f.layer == WfpFilterLayer::ConnectV6));
+
+        // 2. Confirmed empty gateways (Some(&[])): wide IPv4 CIDR permit activates without gateway guard
+        let plan_confirmed_empty = build_persistent_direct_plan(&cfg, &collected, Some(&[]));
+        assert!(plan_confirmed_empty.filters.iter().any(|f| {
+            f.weight == WEIGHT_PERSISTENT_DIRECT_CIDR_PERMIT
+                && f.remote_addr
+                    == WfpRemoteAddrCondition::V4Mask {
+                        addr: 0xC0A8_0800,
+                        mask: 0xFFFF_FF00,
+                    }
+        }));
+        assert!(plan_confirmed_empty
+            .filters
+            .iter()
+            .all(|f| f.weight != WEIGHT_PERSISTENT_GATEWAY_GUARD_BLOCK));
+
+        // 3. Unknown gateways (None) when exclude_default_gateway=false: wide IPv4 CIDR is allowed
+        cfg.direct_bypass.exclude_default_gateway = false;
+        let plan_opt_out = build_persistent_direct_plan(&cfg, &collected, None);
+        assert!(plan_opt_out.filters.iter().any(|f| {
+            f.weight == WEIGHT_PERSISTENT_DIRECT_CIDR_PERMIT
+                && f.remote_addr
+                    == WfpRemoteAddrCondition::V4Mask {
+                        addr: 0xC0A8_0800,
+                        mask: 0xFFFF_FF00,
+                    }
+        }));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
