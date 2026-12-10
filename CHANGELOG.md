@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 > **Format Convention / 格式约定**：严格遵循 Keep a Changelog 1.1.0 规范与项目约定（见 `AGENTS.md`）。每个版本章节（`## [version] - YYYY-MM-DD`）均采用「中文在上（`### 中文说明`）、英文在下（`### English`）」的独立分栏排版，避免行内中英混编；版本内仅按顺序使用标准分类 `新增 / 变更 / 弃用 / 移除 / 修复 / 安全`（对应 `Added / Changed / Deprecated / Removed / Fixed / Security`），且禁止使用 `## [` 级标题，以便 GitHub Release 工作流自动提取完整双语发布说明。
 
+## [Unreleased]
+
+### 中文说明
+
+#### 修复
+
+- **修复未安装运行库的干净 Windows 电脑无法安装或启动后台服务的问题**：为后台服务程序静态链接微软运行时库，彻底移除对 `VCRUNTIME140.dll` 的外部动态依赖，解决在未预装对应运行库的电脑上执行安装程序时于预检阶段以 `-1073741515`（`0xC0000135`）中止安装的问题；同步优化安装程序在预检程序启动失败时的错误提示并展示具体退出码。
+
+---
+
+### English
+
+#### Fixed
+
+- **Fixed Installer and Background Service Failures on Clean Windows Machines Without Visual C++ Redistributable**: Statically linked the MSVC runtime into `antlane-service.exe` to eliminate the external `VCRUNTIME140.dll` dependency that caused installer pre-write verification to abort with exit code `-1073741515` (`0xC0000135`) on machines without the redistributable installed; also improved the installer preflight failure dialog to accurately report helper execution failures along with the exit code.
+
 ## [0.8.0] - 2026-12-10
 
 ### 中文说明

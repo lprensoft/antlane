@@ -1,4 +1,9 @@
 fn main() {
+    // Statically link the MSVC VC runtime (libvcruntime/libcmt) while keeping
+    // the OS-provided Universal CRT dynamically linked so antlane-service.exe
+    // runs on clean Windows 10/11 machines without VC++ Redistributable.
+    static_vcruntime::metabuild();
+
     #[cfg(target_os = "windows")]
     {
         println!("cargo:rerun-if-changed=../../src-tauri/icons/icon.ico");
