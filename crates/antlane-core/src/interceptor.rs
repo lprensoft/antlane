@@ -803,6 +803,7 @@ pub(crate) enum TcpPidResolution {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TcpV4TableMatch {
     Exact(u32),
+    Wildcard(u32),
     LocalOnly(u32),
     Ambiguous,
     TableQueryFailed,
@@ -1077,6 +1078,7 @@ impl SharedInterceptorState {
         FV6: FnOnce(Ipv4Addr, u16, Ipv4Addr, u16) -> DualStackTcpTableMatch,
     {
         let resolve_dual_stack = |fallback: Option<u32>,
+                                  v4_wildcard_pid: Option<u32>,
                                   require_exact_only: bool,
                                   v4_failed: bool,
                                   v4_ambiguous: bool|
@@ -1090,23 +1092,28 @@ impl SharedInterceptorState {
                     TcpPidResolution::Ambiguous
                 }
             };
+            let resolve_ds_wildcard = |pid: u32| -> TcpPidResolution {
+                if require_exact_only {
+                    unresolved_reason(false)
+                } else if v4_wildcard_pid.is_some_and(|v4_pid| v4_pid != pid) {
+                    TcpPidResolution::Ambiguous
+                } else {
+                    TcpPidResolution::Resolved(pid)
+                }
+            };
             match self.lookup_cached_dual_stack_v4_tcp_pid(src_ip, src_port, dst_ip, dst_port) {
                 CachedSocketMatch::Exact(pid) => TcpPidResolution::Resolved(pid),
                 CachedSocketMatch::Weak(ds_weak_pid) => {
                     match lookup_dual_stack(src_ip, src_port, dst_ip, dst_port) {
                         DualStackTcpTableMatch::Exact(pid) => TcpPidResolution::Resolved(pid),
-                        DualStackTcpTableMatch::Wildcard(pid) => {
-                            if require_exact_only {
-                                unresolved_reason(false)
-                            } else {
-                                TcpPidResolution::Resolved(pid)
-                            }
-                        }
+                        DualStackTcpTableMatch::Wildcard(pid) => resolve_ds_wildcard(pid),
                         DualStackTcpTableMatch::Ambiguous => TcpPidResolution::Ambiguous,
                         DualStackTcpTableMatch::TableQueryFailed => unresolved_reason(true),
                         DualStackTcpTableMatch::NotFound => {
                             if require_exact_only {
                                 unresolved_reason(false)
+                            } else if v4_wildcard_pid.is_some_and(|v4_pid| v4_pid != ds_weak_pid) {
+                                TcpPidResolution::Ambiguous
                             } else {
                                 TcpPidResolution::Resolved(ds_weak_pid)
                             }
@@ -1116,28 +1123,16 @@ impl SharedInterceptorState {
                 CachedSocketMatch::Ambiguous => {
                     match lookup_dual_stack(src_ip, src_port, dst_ip, dst_port) {
                         DualStackTcpTableMatch::Exact(pid) => TcpPidResolution::Resolved(pid),
-                        DualStackTcpTableMatch::Wildcard(pid) => {
-                            if require_exact_only {
-                                unresolved_reason(false)
-                            } else {
-                                TcpPidResolution::Resolved(pid)
-                            }
-                        }
-                        DualStackTcpTableMatch::Ambiguous => TcpPidResolution::Ambiguous,
+                        DualStackTcpTableMatch::Wildcard(_)
+                        | DualStackTcpTableMatch::Ambiguous
+                        | DualStackTcpTableMatch::NotFound => TcpPidResolution::Ambiguous,
                         DualStackTcpTableMatch::TableQueryFailed => unresolved_reason(true),
-                        DualStackTcpTableMatch::NotFound => TcpPidResolution::Ambiguous,
                     }
                 }
                 CachedSocketMatch::NotFound => {
                     match lookup_dual_stack(src_ip, src_port, dst_ip, dst_port) {
                         DualStackTcpTableMatch::Exact(pid) => TcpPidResolution::Resolved(pid),
-                        DualStackTcpTableMatch::Wildcard(pid) => {
-                            if require_exact_only {
-                                unresolved_reason(false)
-                            } else {
-                                TcpPidResolution::Resolved(pid)
-                            }
-                        }
+                        DualStackTcpTableMatch::Wildcard(pid) => resolve_ds_wildcard(pid),
                         DualStackTcpTableMatch::Ambiguous => TcpPidResolution::Ambiguous,
                         DualStackTcpTableMatch::TableQueryFailed => unresolved_reason(true),
                         DualStackTcpTableMatch::NotFound => {
@@ -1160,26 +1155,40 @@ impl SharedInterceptorState {
             CachedSocketMatch::Exact(pid) => TcpPidResolution::Resolved(pid),
             CachedSocketMatch::Weak(weak_pid) => match lookup_v4(src_ip, src_port, dst_ip, dst_port) {
                 TcpV4TableMatch::Exact(table_pid) => TcpPidResolution::Resolved(table_pid),
-                TcpV4TableMatch::Ambiguous => resolve_dual_stack(None, true, false, true),
-                TcpV4TableMatch::TableQueryFailed => resolve_dual_stack(None, true, true, false),
+                TcpV4TableMatch::Wildcard(table_pid) => {
+                    resolve_dual_stack(Some(table_pid), Some(table_pid), false, false, false)
+                }
+                TcpV4TableMatch::Ambiguous => resolve_dual_stack(None, None, true, false, true),
+                TcpV4TableMatch::TableQueryFailed => {
+                    resolve_dual_stack(None, None, true, true, false)
+                }
                 TcpV4TableMatch::LocalOnly(_) | TcpV4TableMatch::NotFound => {
-                    resolve_dual_stack(Some(weak_pid), false, false, false)
+                    resolve_dual_stack(Some(weak_pid), None, false, false, false)
                 }
             },
             CachedSocketMatch::Ambiguous => match lookup_v4(src_ip, src_port, dst_ip, dst_port) {
                 TcpV4TableMatch::Exact(table_pid) => TcpPidResolution::Resolved(table_pid),
-                TcpV4TableMatch::Ambiguous => resolve_dual_stack(None, true, false, true),
-                TcpV4TableMatch::TableQueryFailed => resolve_dual_stack(None, true, true, false),
-                TcpV4TableMatch::LocalOnly(_) | TcpV4TableMatch::NotFound => {
-                    resolve_dual_stack(None, true, false, true)
+                TcpV4TableMatch::Ambiguous => resolve_dual_stack(None, None, true, false, true),
+                TcpV4TableMatch::TableQueryFailed => {
+                    resolve_dual_stack(None, None, true, true, false)
                 }
+                TcpV4TableMatch::Wildcard(_)
+                | TcpV4TableMatch::LocalOnly(_)
+                | TcpV4TableMatch::NotFound => resolve_dual_stack(None, None, true, false, true),
             },
             CachedSocketMatch::NotFound => match lookup_v4(src_ip, src_port, dst_ip, dst_port) {
                 TcpV4TableMatch::Exact(table_pid) => TcpPidResolution::Resolved(table_pid),
-                TcpV4TableMatch::LocalOnly(pid) => resolve_dual_stack(Some(pid), false, false, false),
-                TcpV4TableMatch::Ambiguous => resolve_dual_stack(None, true, false, true),
-                TcpV4TableMatch::TableQueryFailed => resolve_dual_stack(None, true, true, false),
-                TcpV4TableMatch::NotFound => resolve_dual_stack(None, false, false, false),
+                TcpV4TableMatch::Wildcard(table_pid) => {
+                    resolve_dual_stack(Some(table_pid), Some(table_pid), false, false, false)
+                }
+                TcpV4TableMatch::LocalOnly(pid) => {
+                    resolve_dual_stack(Some(pid), None, false, false, false)
+                }
+                TcpV4TableMatch::Ambiguous => resolve_dual_stack(None, None, true, false, true),
+                TcpV4TableMatch::TableQueryFailed => {
+                    resolve_dual_stack(None, None, true, true, false)
+                }
+                TcpV4TableMatch::NotFound => resolve_dual_stack(None, None, false, false, false),
             },
         }
     }
@@ -4891,7 +4900,7 @@ where
         return TcpV4TableMatch::Ambiguous;
     }
     if let Some(pid) = exact_wildcard_pid {
-        return TcpV4TableMatch::Exact(pid);
+        return TcpV4TableMatch::Wildcard(pid);
     }
     if local_only_ambiguous {
         return TcpV4TableMatch::Ambiguous;
@@ -9500,6 +9509,30 @@ mod tests {
             ),
             TcpV4TableMatch::LocalOnly(7001)
         );
+        // Wildcard-local (0.0.0.0) row returns Wildcard (never Exact)
+        assert_eq!(
+            match_tcp_v4_rows(
+                src_ip,
+                61001,
+                dst_ip,
+                443,
+                [(unspec, 61001, dst_ip, 443, 5, 7002)],
+            ),
+            TcpV4TableMatch::Wildcard(7002)
+        );
+        assert_eq!(
+            match_tcp_v4_rows(
+                src_ip,
+                61001,
+                dst_ip,
+                443,
+                [
+                    (unspec, 61001, dst_ip, 443, 5, 7002),
+                    (unspec, 61001, dst_ip, 443, 5, 7003),
+                ],
+            ),
+            TcpV4TableMatch::Ambiguous
+        );
 
         // Dual-stack cache and dual-stack table beat LocalOnly IPv4 fallback
         state.record_socket_pid(
@@ -9598,6 +9631,44 @@ mod tests {
                 |_, _, _, _| DualStackTcpTableMatch::NotFound,
             ),
             TcpPidResolution::Resolved(1002)
+        );
+        // Ambiguous native v4 cache must NOT be resolved by IPv4 Wildcard (0.0.0.0);
+        // instead check dual-stack Exact 4-tuple, or remain Ambiguous on Wildcard/NotFound.
+        assert_eq!(
+            state.resolve_ipv4_tcp_pid_with(
+                src_ip,
+                61012,
+                dst_ip,
+                443,
+                |_, _, _, _| TcpV4TableMatch::Wildcard(7002),
+                |_, _, _, _| DualStackTcpTableMatch::Exact(6262),
+            ),
+            TcpPidResolution::Resolved(6262),
+            "ambiguous native cache + IPv4 Wildcard should still consult dual-stack Exact"
+        );
+        assert_eq!(
+            state.resolve_ipv4_tcp_pid_with(
+                src_ip,
+                61012,
+                dst_ip,
+                443,
+                |_, _, _, _| TcpV4TableMatch::Wildcard(7002),
+                |_, _, _, _| DualStackTcpTableMatch::Wildcard(5252),
+            ),
+            TcpPidResolution::Ambiguous,
+            "wildcard rows must not resolve an ambiguous native v4 cache"
+        );
+        assert_eq!(
+            state.resolve_ipv4_tcp_pid_with(
+                src_ip,
+                61012,
+                dst_ip,
+                443,
+                |_, _, _, _| TcpV4TableMatch::Wildcard(7002),
+                |_, _, _, _| DualStackTcpTableMatch::NotFound,
+            ),
+            TcpPidResolution::Ambiguous,
+            "IPv4 Wildcard alone must not resolve an ambiguous native v4 cache"
         );
 
         // Wildcard-local (0.0.0.0) native cache entry with matching remote IP/port is Weak:
@@ -9846,6 +9917,94 @@ mod tests {
                 |_, _, _, _| DualStackTcpTableMatch::Wildcard(5252),
             ),
             TcpPidResolution::Ambiguous
+        );
+        // Native v4 cache NotFound + IPv4 table Wildcard: exact dual-stack wins, conflicting
+        // dual-stack Wildcard stays Ambiguous, and dual-stack NotFound falls back to IPv4 Wildcard.
+        assert_eq!(
+            state.resolve_ipv4_tcp_pid_with(
+                src_ip,
+                61019,
+                dst_ip,
+                443,
+                |_, _, _, _| TcpV4TableMatch::Wildcard(7002),
+                |_, _, _, _| DualStackTcpTableMatch::Exact(6262),
+            ),
+            TcpPidResolution::Resolved(6262)
+        );
+        assert_eq!(
+            state.resolve_ipv4_tcp_pid_with(
+                src_ip,
+                61019,
+                dst_ip,
+                443,
+                |_, _, _, _| TcpV4TableMatch::Wildcard(7002),
+                |_, _, _, _| DualStackTcpTableMatch::Wildcard(5252),
+            ),
+            TcpPidResolution::Ambiguous
+        );
+        assert_eq!(
+            state.resolve_ipv4_tcp_pid_with(
+                src_ip,
+                61019,
+                dst_ip,
+                443,
+                |_, _, _, _| TcpV4TableMatch::Wildcard(7002),
+                |_, _, _, _| DualStackTcpTableMatch::NotFound,
+            ),
+            TcpPidResolution::Resolved(7002)
+        );
+
+        // Dual-stack cache Ambiguous: dual-stack Wildcard (::) must NOT resolve it,
+        // whereas dual-stack Exact 4-tuple may disambiguate it.
+        state.record_socket_pid(
+            true,
+            6,
+            61020,
+            SocketPidEntry {
+                pid: 4101,
+                v4_eligibility: DualStackV4Eligibility::MappedV4 {
+                    local_v4: None,
+                    remote_v4: Some(dst_ip),
+                    remote_port: 443,
+                },
+            },
+        );
+        state.record_socket_pid(
+            true,
+            6,
+            61020,
+            SocketPidEntry {
+                pid: 4102,
+                v4_eligibility: DualStackV4Eligibility::MappedV4 {
+                    local_v4: Some(unspec),
+                    remote_v4: Some(dst_ip),
+                    remote_port: 443,
+                },
+            },
+        );
+        assert_eq!(
+            state.resolve_ipv4_tcp_pid_with(
+                src_ip,
+                61020,
+                dst_ip,
+                443,
+                |_, _, _, _| TcpV4TableMatch::NotFound,
+                |_, _, _, _| DualStackTcpTableMatch::Wildcard(5252),
+            ),
+            TcpPidResolution::Ambiguous,
+            "dual-stack Wildcard (::) must NOT override ambiguous dual-stack cache"
+        );
+        assert_eq!(
+            state.resolve_ipv4_tcp_pid_with(
+                src_ip,
+                61020,
+                dst_ip,
+                443,
+                |_, _, _, _| TcpV4TableMatch::NotFound,
+                |_, _, _, _| DualStackTcpTableMatch::Exact(6262),
+            ),
+            TcpPidResolution::Resolved(6262),
+            "dual-stack Exact 4-tuple may resolve ambiguous dual-stack cache"
         );
 
         // match_tcp_v4_rows and match_dual_stack_tcp_v4_rows distinguish Exact, Wildcard, and Ambiguous
