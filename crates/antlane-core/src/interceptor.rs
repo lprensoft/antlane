@@ -711,6 +711,14 @@ pub fn parse_dns_query_name(dns_payload: &[u8]) -> Option<String> {
 pub(crate) enum TcpV4TableMatch {
     Exact(u32),
     LocalOnly(u32),
+    Ambiguous,
+    NotFound,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DualStackTcpTableMatch {
+    Found(u32),
+    Ambiguous,
     NotFound,
 }
 
@@ -970,19 +978,32 @@ impl SharedInterceptorState {
     ) -> Option<u32>
     where
         FV4: FnOnce(Ipv4Addr, u16, Ipv4Addr, u16) -> TcpV4TableMatch,
-        FV6: FnOnce(Ipv4Addr, u16, Ipv4Addr, u16) -> Option<u32>,
+        FV6: FnOnce(Ipv4Addr, u16, Ipv4Addr, u16) -> DualStackTcpTableMatch,
     {
-        let resolve_dual_stack = |fallback: Option<u32>| -> Option<u32> {
+        let resolve_dual_stack = |fallback: Option<u32>, allow_weak_ds_cache: bool| -> Option<u32> {
             match self.lookup_cached_dual_stack_v4_tcp_pid(src_ip, src_port, dst_ip, dst_port) {
                 CachedSocketMatch::Exact(pid) => Some(pid),
                 CachedSocketMatch::Weak(ds_weak_pid) => {
-                    lookup_dual_stack(src_ip, src_port, dst_ip, dst_port).or(Some(ds_weak_pid))
+                    match lookup_dual_stack(src_ip, src_port, dst_ip, dst_port) {
+                        DualStackTcpTableMatch::Found(pid) => Some(pid),
+                        DualStackTcpTableMatch::Ambiguous => None,
+                        DualStackTcpTableMatch::NotFound => {
+                            allow_weak_ds_cache.then_some(ds_weak_pid)
+                        }
+                    }
                 }
                 CachedSocketMatch::Ambiguous => {
-                    lookup_dual_stack(src_ip, src_port, dst_ip, dst_port)
+                    match lookup_dual_stack(src_ip, src_port, dst_ip, dst_port) {
+                        DualStackTcpTableMatch::Found(pid) => Some(pid),
+                        DualStackTcpTableMatch::Ambiguous | DualStackTcpTableMatch::NotFound => None,
+                    }
                 }
                 CachedSocketMatch::NotFound => {
-                    lookup_dual_stack(src_ip, src_port, dst_ip, dst_port).or(fallback)
+                    match lookup_dual_stack(src_ip, src_port, dst_ip, dst_port) {
+                        DualStackTcpTableMatch::Found(pid) => Some(pid),
+                        DualStackTcpTableMatch::Ambiguous => None,
+                        DualStackTcpTableMatch::NotFound => fallback,
+                    }
                 }
             }
         };
@@ -991,24 +1012,24 @@ impl SharedInterceptorState {
             CachedSocketMatch::Exact(pid) => Some(pid),
             CachedSocketMatch::Weak(weak_pid) => match lookup_v4(src_ip, src_port, dst_ip, dst_port) {
                 TcpV4TableMatch::Exact(table_pid) => Some(table_pid),
+                TcpV4TableMatch::Ambiguous => resolve_dual_stack(None, false),
                 TcpV4TableMatch::LocalOnly(_) | TcpV4TableMatch::NotFound => {
-                    resolve_dual_stack(Some(weak_pid))
+                    resolve_dual_stack(Some(weak_pid), true)
                 }
             },
             CachedSocketMatch::Ambiguous => match lookup_v4(src_ip, src_port, dst_ip, dst_port) {
                 TcpV4TableMatch::Exact(table_pid) => Some(table_pid),
+                TcpV4TableMatch::Ambiguous => resolve_dual_stack(None, false),
                 TcpV4TableMatch::LocalOnly(_) | TcpV4TableMatch::NotFound => {
-                    resolve_dual_stack(None)
+                    resolve_dual_stack(None, true)
                 }
             },
-            CachedSocketMatch::NotFound => {
-                let local_only = match lookup_v4(src_ip, src_port, dst_ip, dst_port) {
-                    TcpV4TableMatch::Exact(table_pid) => return Some(table_pid),
-                    TcpV4TableMatch::LocalOnly(pid) => Some(pid),
-                    TcpV4TableMatch::NotFound => None,
-                };
-                resolve_dual_stack(local_only)
-            }
+            CachedSocketMatch::NotFound => match lookup_v4(src_ip, src_port, dst_ip, dst_port) {
+                TcpV4TableMatch::Exact(table_pid) => Some(table_pid),
+                TcpV4TableMatch::LocalOnly(pid) => resolve_dual_stack(Some(pid), true),
+                TcpV4TableMatch::Ambiguous => resolve_dual_stack(None, false),
+                TcpV4TableMatch::NotFound => resolve_dual_stack(None, true),
+            },
         }
     }
 
@@ -4722,21 +4743,22 @@ where
     }
 
     if exact_local_ambiguous {
-        return TcpV4TableMatch::NotFound;
+        return TcpV4TableMatch::Ambiguous;
     }
     if let Some(pid) = exact_local_pid {
         return TcpV4TableMatch::Exact(pid);
     }
     if exact_wildcard_ambiguous {
-        return TcpV4TableMatch::NotFound;
+        return TcpV4TableMatch::Ambiguous;
     }
     if let Some(pid) = exact_wildcard_pid {
         return TcpV4TableMatch::Exact(pid);
     }
-    if !local_only_ambiguous {
-        if let Some(pid) = local_only_pid {
-            return TcpV4TableMatch::LocalOnly(pid);
-        }
+    if local_only_ambiguous {
+        return TcpV4TableMatch::Ambiguous;
+    }
+    if let Some(pid) = local_only_pid {
+        return TcpV4TableMatch::LocalOnly(pid);
     }
     TcpV4TableMatch::NotFound
 }
@@ -5010,12 +5032,61 @@ fn lookup_udp_pid_v6(src_port: u16) -> Option<u32> {
     }
 }
 
+fn match_dual_stack_tcp_v4_rows<I>(
+    src_ip: Ipv4Addr,
+    src_port: u16,
+    dst_ip: Ipv4Addr,
+    dst_port: u16,
+    rows: I,
+) -> DualStackTcpTableMatch
+where
+    I: IntoIterator<Item = (Ipv6Addr, u16, Ipv6Addr, u16, u32)>,
+{
+    let mut exact_pid: Option<u32> = None;
+    let mut exact_ambiguous = false;
+    let mut wildcard_pid: Option<u32> = None;
+    let mut wildcard_ambiguous = false;
+
+    for (l_ip6, l_port, r_ip6, r_port, pid) in rows {
+        if pid == 0 || l_port != src_port || r_port != dst_port {
+            continue;
+        }
+        if r_ip6.to_ipv4_mapped() != Some(dst_ip) {
+            continue;
+        }
+        if l_ip6.to_ipv4_mapped() == Some(src_ip) {
+            match exact_pid {
+                None => exact_pid = Some(pid),
+                Some(prev) if prev != pid => exact_ambiguous = true,
+                Some(_) => {}
+            }
+        } else if l_ip6.is_unspecified() {
+            match wildcard_pid {
+                None => wildcard_pid = Some(pid),
+                Some(prev) if prev != pid => wildcard_ambiguous = true,
+                Some(_) => {}
+            }
+        }
+    }
+    if exact_ambiguous {
+        DualStackTcpTableMatch::Ambiguous
+    } else if let Some(pid) = exact_pid {
+        DualStackTcpTableMatch::Found(pid)
+    } else if wildcard_ambiguous {
+        DualStackTcpTableMatch::Ambiguous
+    } else if let Some(pid) = wildcard_pid {
+        DualStackTcpTableMatch::Found(pid)
+    } else {
+        DualStackTcpTableMatch::NotFound
+    }
+}
+
 fn lookup_dual_stack_tcp_pid_for_v4(
     src_ip: Ipv4Addr,
     src_port: u16,
     dst_ip: Ipv4Addr,
     dst_port: u16,
-) -> Option<u32> {
+) -> DualStackTcpTableMatch {
     let mut size: u32 = 0;
     unsafe {
         let res = GetExtendedTcpTable(
@@ -5027,7 +5098,7 @@ fn lookup_dual_stack_tcp_pid_for_v4(
             0,
         );
         if res != ERROR_INSUFFICIENT_BUFFER || size == 0 {
-            return None;
+            return DualStackTcpTableMatch::NotFound;
         }
         let mut buf = vec![0u8; size as usize + 1024];
         let mut buf_size = buf.len() as u32;
@@ -5040,10 +5111,10 @@ fn lookup_dual_stack_tcp_pid_for_v4(
             0,
         ) != NO_ERROR
         {
-            return None;
+            return DualStackTcpTableMatch::NotFound;
         }
         if buf.len() < std::mem::size_of::<MIB_TCP6TABLE_OWNER_PID>() {
-            return None;
+            return DualStackTcpTableMatch::NotFound;
         }
         let table = &*(buf.as_ptr() as *const MIB_TCP6TABLE_OWNER_PID);
         let count = table.dwNumEntries as usize;
@@ -5051,51 +5122,21 @@ fn lookup_dual_stack_tcp_pid_for_v4(
             / std::mem::size_of::<MIB_TCP6ROW_OWNER_PID>();
         let rows = std::slice::from_raw_parts(table.table.as_ptr(), count.min(max_rows));
 
-        let mut exact_pid: Option<u32> = None;
-        let mut exact_ambiguous = false;
-        let mut wildcard_pid: Option<u32> = None;
-        let mut wildcard_ambiguous = false;
-
-        for row in rows {
-            if row.dwOwningPid == 0 {
-                continue;
-            }
-            let l_port = u16::from_be(row.dwLocalPort as u16);
-            if l_port != src_port {
-                continue;
-            }
-            let r_port = u16::from_be(row.dwRemotePort as u16);
-            if r_port != dst_port {
-                continue;
-            }
-            let r_ip6 = Ipv6Addr::from(row.ucRemoteAddr);
-            if r_ip6.to_ipv4_mapped() != Some(dst_ip) {
-                continue;
-            }
-            let l_ip6 = Ipv6Addr::from(row.ucLocalAddr);
-            if l_ip6.to_ipv4_mapped() == Some(src_ip) {
-                match exact_pid {
-                    None => exact_pid = Some(row.dwOwningPid),
-                    Some(prev) if prev != row.dwOwningPid => exact_ambiguous = true,
-                    Some(_) => {}
-                }
-            } else if l_ip6.is_unspecified() {
-                match wildcard_pid {
-                    None => wildcard_pid = Some(row.dwOwningPid),
-                    Some(prev) if prev != row.dwOwningPid => wildcard_ambiguous = true,
-                    Some(_) => {}
-                }
-            }
-        }
-        if exact_ambiguous {
-            None
-        } else if exact_pid.is_some() {
-            exact_pid
-        } else if wildcard_ambiguous {
-            None
-        } else {
-            wildcard_pid
-        }
+        match_dual_stack_tcp_v4_rows(
+            src_ip,
+            src_port,
+            dst_ip,
+            dst_port,
+            rows.iter().map(|row| {
+                (
+                    Ipv6Addr::from(row.ucLocalAddr),
+                    u16::from_be(row.dwLocalPort as u16),
+                    Ipv6Addr::from(row.ucRemoteAddr),
+                    u16::from_be(row.dwRemotePort as u16),
+                    row.dwOwningPid,
+                )
+            }),
+        )
     }
 }
 
@@ -7702,7 +7743,7 @@ mod tests {
             },
         );
         let no_v4_table = |_, _, _, _| TcpV4TableMatch::NotFound;
-        let no_v6_table = |_, _, _, _| None;
+        let no_v6_table = |_, _, _, _| DualStackTcpTableMatch::NotFound;
         let resolve_udp_no_kernel = |ip, port, dst, dport| {
             state.resolve_ipv4_udp_pid_with_kernel(ip, port, dst, dport, |_, _| {
                 UdpPidResolution::NotFound
@@ -9322,7 +9363,7 @@ mod tests {
                 dst_ip,
                 443,
                 |_, _, _, _| TcpV4TableMatch::LocalOnly(7001),
-                |_, _, _, _| None,
+                |_, _, _, _| DualStackTcpTableMatch::NotFound,
             ),
             Some(4242)
         );
@@ -9333,7 +9374,7 @@ mod tests {
                 dst_ip,
                 443,
                 |_, _, _, _| TcpV4TableMatch::LocalOnly(7001),
-                |_, _, _, _| Some(5252),
+                |_, _, _, _| DualStackTcpTableMatch::Found(5252),
             ),
             Some(5252)
         );
@@ -9345,7 +9386,7 @@ mod tests {
                 dst_ip,
                 443,
                 |_, _, _, _| TcpV4TableMatch::LocalOnly(7001),
-                |_, _, _, _| None,
+                |_, _, _, _| DualStackTcpTableMatch::NotFound,
             ),
             Some(7001)
         );
@@ -9384,7 +9425,7 @@ mod tests {
                 dst_ip,
                 443,
                 |_, _, _, _| TcpV4TableMatch::LocalOnly(7001),
-                |_, _, _, _| None,
+                |_, _, _, _| DualStackTcpTableMatch::NotFound,
             ),
             None
         );
@@ -9395,7 +9436,7 @@ mod tests {
                 dst_ip,
                 443,
                 |_, _, _, _| TcpV4TableMatch::Exact(1002),
-                |_, _, _, _| None,
+                |_, _, _, _| DualStackTcpTableMatch::NotFound,
             ),
             Some(1002)
         );
@@ -9422,7 +9463,7 @@ mod tests {
                 dst_ip,
                 443,
                 |_, _, _, _| TcpV4TableMatch::Exact(2468),
-                |_, _, _, _| None,
+                |_, _, _, _| DualStackTcpTableMatch::NotFound,
             ),
             Some(2468)
         );
@@ -9446,7 +9487,7 @@ mod tests {
                 dst_ip,
                 443,
                 |_, _, _, _| TcpV4TableMatch::NotFound,
-                |_, _, _, _| None,
+                |_, _, _, _| DualStackTcpTableMatch::NotFound,
             ),
             Some(4242)
         );
@@ -9471,13 +9512,14 @@ mod tests {
                 dst_ip,
                 443,
                 |_, _, _, _| TcpV4TableMatch::NotFound,
-                |_, _, _, _| None,
+                |_, _, _, _| DualStackTcpTableMatch::NotFound,
             ),
             Some(1337)
         );
 
         // Dual-stack wildcard-local cache (local_v4 = None or Some(0.0.0.0)) is Weak:
-        // full 4-tuple dual-stack kernel table match (6262) must win over it.
+        // full 4-tuple dual-stack kernel table match (6262) must win over it, and an
+        // Ambiguous kernel table conflict must return None instead of falling back to Weak cache.
         for (port, local_v4) in [(61015, None), (61016, Some(unspec))] {
             state.record_socket_pid(
                 true,
@@ -9499,7 +9541,7 @@ mod tests {
                     dst_ip,
                     443,
                     |_, _, _, _| TcpV4TableMatch::NotFound,
-                    |_, _, _, _| Some(6262),
+                    |_, _, _, _| DualStackTcpTableMatch::Found(6262),
                 ),
                 Some(6262)
             );
@@ -9510,11 +9552,105 @@ mod tests {
                     dst_ip,
                     443,
                     |_, _, _, _| TcpV4TableMatch::NotFound,
-                    |_, _, _, _| None,
+                    |_, _, _, _| DualStackTcpTableMatch::Ambiguous,
+                ),
+                None,
+                "kernel dual-stack conflict must NOT fall back to weak dual-stack cache"
+            );
+            assert_eq!(
+                state.resolve_ipv4_tcp_pid_with(
+                    src_ip,
+                    port,
+                    dst_ip,
+                    443,
+                    |_, _, _, _| TcpV4TableMatch::Ambiguous,
+                    |_, _, _, _| DualStackTcpTableMatch::NotFound,
+                ),
+                None,
+                "kernel IPv4 conflict must NOT fall back to weak dual-stack cache"
+            );
+            assert_eq!(
+                state.resolve_ipv4_tcp_pid_with(
+                    src_ip,
+                    port,
+                    dst_ip,
+                    443,
+                    |_, _, _, _| TcpV4TableMatch::NotFound,
+                    |_, _, _, _| DualStackTcpTableMatch::NotFound,
                 ),
                 Some(4242)
             );
         }
+
+        // Kernel dual-stack conflict also blocks fallback to weak native cache (1337)
+        assert_eq!(
+            state.resolve_ipv4_tcp_pid_with(
+                src_ip,
+                61014,
+                dst_ip,
+                443,
+                |_, _, _, _| TcpV4TableMatch::NotFound,
+                |_, _, _, _| DualStackTcpTableMatch::Ambiguous,
+            ),
+            None
+        );
+
+        // match_tcp_v4_rows and match_dual_stack_tcp_v4_rows report Ambiguous on conflicting PIDs
+        assert_eq!(
+            match_tcp_v4_rows(
+                src_ip,
+                61018,
+                dst_ip,
+                443,
+                [
+                    (src_ip, 61018, dst_ip, 443, 5, 7101),
+                    (src_ip, 61018, dst_ip, 443, 5, 7102),
+                ],
+            ),
+            TcpV4TableMatch::Ambiguous
+        );
+        assert_eq!(
+            match_tcp_v4_rows(
+                src_ip,
+                61018,
+                dst_ip,
+                443,
+                [
+                    (src_ip, 61018, unspec, 0, 3, 7101),
+                    (src_ip, 61018, unspec, 0, 3, 7102),
+                ],
+            ),
+            TcpV4TableMatch::Ambiguous
+        );
+        let mapped_src = src_ip.to_ipv6_mapped();
+        let mapped_dst = dst_ip.to_ipv6_mapped();
+        assert_eq!(
+            match_dual_stack_tcp_v4_rows(
+                src_ip,
+                61018,
+                dst_ip,
+                443,
+                [
+                    (mapped_src, 61018, mapped_dst, 443, 0),
+                    (Ipv6Addr::UNSPECIFIED, 61018, mapped_dst, 443, 8101),
+                    (mapped_src, 61018, mapped_dst, 443, 8102),
+                ],
+            ),
+            DualStackTcpTableMatch::Found(8102)
+        );
+        assert_eq!(
+            match_dual_stack_tcp_v4_rows(
+                src_ip,
+                61018,
+                dst_ip,
+                443,
+                [
+                    (Ipv6Addr::UNSPECIFIED, 61018, mapped_dst, 443, 8101),
+                    (Ipv6Addr::UNSPECIFIED, 61018, mapped_dst, 443, 8102),
+                ],
+            ),
+            DualStackTcpTableMatch::Ambiguous
+        );
 
         // Exact-local dual-stack cache entry (local_v4 = Some(src_ip)) returns immediately without
         // falling back to kernel dual-stack table.
