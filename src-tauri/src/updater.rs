@@ -45,6 +45,7 @@ const ALLOWED_STAGE_FILES: &[&str] = &[
     "README.md",
     "README.zh-TW.md",
     "README.en.md",
+    "README.ru.md",
 ];
 
 const MANDATORY_HASH_BINARIES: &[&str] = &[

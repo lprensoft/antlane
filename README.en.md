@@ -18,7 +18,7 @@
 </p>
 
 <p>
-  <a href="./README.md">简体中文</a> · <a href="./README.zh-TW.md">繁體中文</a> · <strong>English</strong> · <a href="./CHANGELOG.md">Changelog</a>
+  <a href="./README.md">简体中文</a> · <a href="./README.zh-TW.md">繁體中文</a> · <strong>English</strong> · <a href="./README.ru.md">Русский</a> · <a href="./CHANGELOG.md">Changelog</a>
 </p>
 
 </div>
@@ -107,7 +107,7 @@ Running AI IDEs, Coding Agents (such as Cursor, Claude Desktop, VS Code, or CLI 
 - **Pre-Restore Preview & Automatic Snapshots**: Preview backup contents before applying, retain the latest 3 automatic pre-restore snapshots under `%ProgramData%\Antlane\backups\`, and restore safely across versions.
 
 ### 6. Native Windows Desktop Experience, Quick Tray & Safe Updates
-- **Lightweight Native Stack**: Built with **Rust + Tauri v2 + React 19** across 9 full views (**Dashboard, App Rules, Routing Rules, Proxies, Profiles, Connection Logs, Traffic Stats, System Logs, Settings**), supporting **Light / Dark / System** themes and automatic **简体中文 / 繁體中文 / English** localization; bundles an offline Twemoji country flag color font so node and group names display crisp flag icons in Windows WebView2 instead of two-letter codes.
+- **Lightweight Native Stack**: Built with **Rust + Tauri v2 + React 19** across 9 full views (**Dashboard, App Rules, Routing Rules, Proxies, Profiles, Connection Logs, Traffic Stats, System Logs, Settings**), supporting **Light / Dark / System** themes and automatic **简体中文 / 繁體中文 / English / Русский** localization; bundles an offline Twemoji country flag color font so node and group names display crisp flag icons in Windows WebView2 instead of two-letter codes.
 - **Dashboard, Exit IP Probe, App Icons & Connection / System Logs**: Live **Dashboard** tracks throughput, memory usage, core/mode/Mixed/protection status (clicking Built-in Core, IPv6 Guard, or Transparent DNS rows jumps directly to and highlights the matching row in **Settings**), and **Proxy Exit IP & Geolocation** (automatic/manual multi-provider fallback probing public IPv4/IPv6, country flag, location, and ASN/ISP with click-to-copy and persistent masking); extracts authentic icons for both `.exe` and **MSIX / Microsoft Store** packages; compact single-line **Connection Logs** display native app icons, parent/child lineage, `SNI / Host`, Include/Exclude search, verdict filters, pause toggle, consecutive `×N` folding, and a detail modal; persistent **System Logs** provide filtered inspection and one-click sanitized diagnostic report copy/export.
 - **Proxied Traffic Statistics & Breakdowns**: Background traffic collector and **Traffic Stats** page count outbound proxied TCP and UDP traffic only (including mixed-port external proxy clients and the system app update channel, excluding direct, virtual, and blocked outbounds); persists up to 65 days of hourly aggregates locally within a 32 MiB budget (excluded from configuration backups), featuring 6 time ranges (**Today, Yesterday, Last 24 Hours, This Month, Last Month, Last 30 Days**), an interactive stacked upload/download bar chart, sortable **Rules / Proxies / Apps** breakdown tables, and one-click clear with confirmation.
 - **Lightweight Mode, Read-Only Status, System Tray & Service Lifecycle**: Enabled-by-default **Lightweight Mode** destroys the WebView2 window on close to stay resident in the tray with minimal memory, defers window creation at startup, and persists window bounds (with multi-monitor validation), theme, and language preferences (switchable anytime to hide-on-close under **Settings → General & Appearance**); launching non-elevated enters **Read-Only Status Mode** with one-click UAC elevation takeover; the tray menu offers quick engine toggle, `Rule / Global / Direct` mode switch, `Mixed` port toggle, one-click copy local proxy address, active profile/node shortcut, and jump to Connection Logs, alongside **Launch at Startup**, one-click UAC elevation or `AntlaneService` installation, and single-instance window wake.
@@ -140,7 +140,7 @@ flowchart LR
 | [`crates/antlane-service`](./crates/antlane-service) | Elevated daemon & Windows Service (`AntlaneService`), Named Pipe IPC server, persistent system log store, safe self-update swap & service migration / Uninstall registry sync, and CLI subcommands |
 | [`src-tauri`](./src-tauri) | Tauri v2 desktop shell (`antlane.exe`): Lightweight Mode (close-to-destroy WebView2 & persisted UI preferences), UAC service bootstrap, Windows startup registration, expanded system tray lifecycle, single-instance guard, native `.exe` & MSIX package icon extractor, and GitHub Releases auto-updater |
 | [`ui`](./ui) | React 19 + TypeScript + Vite frontend (Dashboard, App Rules, Routing Rules, Proxies, Profiles, Connection Logs, Traffic Stats, System Logs, Settings) |
-| [`installer`](./installer) | NSIS 3 x64 trilingual installer & safe uninstaller (`antlane.nsi`: architecture & WebView2 checks, `AntlaneService` setup/migration, safe WFP & driver cleanup) |
+| [`installer`](./installer) | NSIS 3 x64 multilingual installer & safe uninstaller (`antlane.nsi`: architecture & WebView2 checks, `AntlaneService` setup/migration, safe WFP & driver cleanup) |
 | [`scripts`](./scripts) | Helper scripts: `fetch-windivert.ps1` (downloads & SHA-256 verifies WinDivert 2.2.2), `fetch-mihomo.ps1` (downloads & SHA-256 verifies the built-in core & GeoIP database), `run-dev-elevated.ps1` (elevated dev launcher), and `package-release.ps1` (builds Portable ZIP, NSIS installer, and `SHA256SUMS.txt`) |
 
 ---
@@ -152,7 +152,7 @@ If you do not want to build from source, download a release from [GitHub Release
 ### Option 1: Windows Installer (Recommended)
 
 1. Download `Antlane-<version>-windows-x64-setup.exe` and `SHA256SUMS.txt` from the latest release.
-2. Run the trilingual setup wizard to install to `C:\Program Files\Antlane`, register and start `AntlaneService` (with safe cross-folder path migration on upgrades and UAC-free startup), create Start Menu / Desktop shortcuts, and provide a safe uninstaller (stops service/driver, clears WFP Kill Switch rules, and offers optional data cleanup).
+2. Run the multilingual setup wizard to install to `C:\Program Files\Antlane`, register and start `AntlaneService` (with safe cross-folder path migration on upgrades and UAC-free startup), create Start Menu / Desktop shortcuts, and provide a safe uninstaller (stops service/driver, clears WFP Kill Switch rules, and offers optional data cleanup).
 3. Launch Antlane, import a subscription or share links in **Profiles** (or add custom servers in **Proxies**), then configure rules in **App Rules** (optionally pinning a proxy group/node and enabling the kernel Kill Switch).
 
 ### Option 2: Portable ZIP

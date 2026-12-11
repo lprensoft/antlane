@@ -218,7 +218,8 @@ try {
         "LICENSE",
         "README.md",
         "README.zh-TW.md",
-        "README.en.md"
+        "README.en.md",
+        "README.ru.md"
     )
     foreach ($relPath in $stageSources) {
         $src = Join-Path $RootDir $relPath

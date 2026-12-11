@@ -748,6 +748,7 @@ Section "$(STR_SEC_CORE_NAME)" SecCore
   File "${STAGE_DIR}\README.md"
   File "${STAGE_DIR}\README.zh-TW.md"
   File "${STAGE_DIR}\README.en.md"
+  File "${STAGE_DIR}\README.ru.md"
 
   WriteUninstaller "$INSTDIR\uninstall.exe"
   ${If} ${Errors}
@@ -953,6 +954,7 @@ FunctionEnd
   !insertmacro DeleteManagedFileWithBackups "README.md"
   !insertmacro DeleteManagedFileWithBackups "README.zh-TW.md"
   !insertmacro DeleteManagedFileWithBackups "README.en.md"
+  !insertmacro DeleteManagedFileWithBackups "README.ru.md"
   Delete "$INSTDIR\uninstall.exe"
   Delete "$INSTDIR\.antlane-upd-*.lock"
   RMDir "$INSTDIR"
