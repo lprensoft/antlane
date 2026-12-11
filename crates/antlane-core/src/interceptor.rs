@@ -843,6 +843,14 @@ enum CachedSocketMatch {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DualStackCachedSocketMatch {
+    Exact(u32),
+    Wildcard(u32),
+    Ambiguous,
+    NotFound,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum UdpPidResolution {
     Resolved(u32),
     Ambiguous,
@@ -1052,9 +1060,9 @@ impl SharedInterceptorState {
         src_port: u16,
         dst_ip: Ipv4Addr,
         dst_port: u16,
-    ) -> CachedSocketMatch {
+    ) -> DualStackCachedSocketMatch {
         let Some(entries) = self.socket_pids.get(&(true, 6, src_port)) else {
-            return CachedSocketMatch::NotFound;
+            return DualStackCachedSocketMatch::NotFound;
         };
         let mut exact_pid: Option<u32> = None;
         let mut exact_ambiguous = false;
@@ -1079,15 +1087,15 @@ impl SharedInterceptorState {
             }
         }
         if exact_ambiguous {
-            CachedSocketMatch::Ambiguous
+            DualStackCachedSocketMatch::Ambiguous
         } else if let Some(pid) = exact_pid {
-            CachedSocketMatch::Exact(pid)
+            DualStackCachedSocketMatch::Exact(pid)
         } else if wildcard_ambiguous {
-            CachedSocketMatch::Ambiguous
+            DualStackCachedSocketMatch::Ambiguous
         } else if let Some(pid) = wildcard_pid {
-            CachedSocketMatch::Wildcard(pid)
+            DualStackCachedSocketMatch::Wildcard(pid)
         } else {
-            CachedSocketMatch::NotFound
+            DualStackCachedSocketMatch::NotFound
         }
     }
 
@@ -1129,8 +1137,8 @@ impl SharedInterceptorState {
                 }
             };
             match self.lookup_cached_dual_stack_v4_tcp_pid(src_ip, src_port, dst_ip, dst_port) {
-                CachedSocketMatch::Exact(pid) => TcpPidResolution::Resolved(pid),
-                CachedSocketMatch::Wildcard(ds_wildcard_pid) => {
+                DualStackCachedSocketMatch::Exact(pid) => TcpPidResolution::Resolved(pid),
+                DualStackCachedSocketMatch::Wildcard(ds_wildcard_pid) => {
                     match lookup_dual_stack(src_ip, src_port, dst_ip, dst_port) {
                         DualStackTcpTableMatch::Exact(pid) => TcpPidResolution::Resolved(pid),
                         DualStackTcpTableMatch::Wildcard(pid) => resolve_ds_wildcard(pid),
@@ -1149,7 +1157,7 @@ impl SharedInterceptorState {
                         }
                     }
                 }
-                CachedSocketMatch::Ambiguous => {
+                DualStackCachedSocketMatch::Ambiguous => {
                     match lookup_dual_stack(src_ip, src_port, dst_ip, dst_port) {
                         DualStackTcpTableMatch::Exact(pid) => TcpPidResolution::Resolved(pid),
                         DualStackTcpTableMatch::Wildcard(_)
@@ -1158,26 +1166,7 @@ impl SharedInterceptorState {
                         DualStackTcpTableMatch::TableQueryFailed => unresolved_reason(true),
                     }
                 }
-                CachedSocketMatch::LocalOnly(ds_local_pid) => {
-                    match lookup_dual_stack(src_ip, src_port, dst_ip, dst_port) {
-                        DualStackTcpTableMatch::Exact(pid) => TcpPidResolution::Resolved(pid),
-                        DualStackTcpTableMatch::Wildcard(pid) => resolve_ds_wildcard(pid),
-                        DualStackTcpTableMatch::Ambiguous => TcpPidResolution::Ambiguous,
-                        DualStackTcpTableMatch::TableQueryFailed => unresolved_reason(true),
-                        DualStackTcpTableMatch::NotFound => {
-                            if v4_ambiguous {
-                                TcpPidResolution::Ambiguous
-                            } else if v4_failed {
-                                TcpPidResolution::TableQueryFailed
-                            } else if let Some(pid) = fallback {
-                                TcpPidResolution::Resolved(pid)
-                            } else {
-                                TcpPidResolution::Resolved(ds_local_pid)
-                            }
-                        }
-                    }
-                }
-                CachedSocketMatch::NotFound => {
+                DualStackCachedSocketMatch::NotFound => {
                     match lookup_dual_stack(src_ip, src_port, dst_ip, dst_port) {
                         DualStackTcpTableMatch::Exact(pid) => TcpPidResolution::Resolved(pid),
                         DualStackTcpTableMatch::Wildcard(pid) => resolve_ds_wildcard(pid),
