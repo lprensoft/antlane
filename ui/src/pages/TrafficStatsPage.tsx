@@ -191,10 +191,11 @@ function formatXAxisLabel(
   }
   const day = d.getDate();
   if (range === "this_month" || range === "last_month") {
-    if (locale === "en") return String(day);
+    if (locale === "en" || locale === "ru") return String(day);
     return `${day}日`;
   }
   const month = d.getMonth() + 1;
+  if (locale === "ru") return `${pad2(day)}.${pad2(month)}`;
   if (locale === "en") return `${month}/${day}`;
   return `${month}月${day}日`;
 }
@@ -209,15 +210,15 @@ function formatTooltipTitle(spec: BucketSpec, locale: Locale): string {
     const startClock = `${pad2(start.getHours())}:00`;
     const endHour = end.getHours() === 0 && end.getDate() !== start.getDate() ? 24 : end.getHours();
     const endClock = `${pad2(endHour)}:00`;
-    if (locale === "en") {
-      const dayLabel = start.toLocaleDateString("en", { month: "short", day: "numeric" });
+    if (locale === "en" || locale === "ru") {
+      const dayLabel = start.toLocaleDateString(locale, { month: "short", day: "numeric" });
       return `${dayLabel} ${startClock} – ${endClock}`;
     }
     return `${m}月${d}日 ${startClock} – ${endClock}`;
   }
 
-  if (locale === "en") {
-    return start.toLocaleDateString("en", { month: "short", day: "numeric" });
+  if (locale === "en" || locale === "ru") {
+    return start.toLocaleDateString(locale, { month: "short", day: "numeric" });
   }
   return `${m}月${d}日`;
 }

@@ -403,7 +403,7 @@ export interface BackendStartupStatus {
 
 export type ThemeMode = "system" | "light" | "dark";
 export type ResolvedTheme = "light" | "dark";
-export type Locale = "zh-CN" | "zh-TW" | "en";
+export type Locale = "zh-CN" | "zh-TW" | "en" | "ru";
 
 export interface ConnectionEvent {
   id: number;

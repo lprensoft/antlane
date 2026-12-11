@@ -978,7 +978,12 @@ export default function App() {
     let restoreWarn: string | null = null;
     const prefs = result.ui_prefs;
     if (prefs) {
-      if (prefs.locale === "zh-CN" || prefs.locale === "zh-TW" || prefs.locale === "en") {
+      if (
+        prefs.locale === "zh-CN" ||
+        prefs.locale === "zh-TW" ||
+        prefs.locale === "en" ||
+        prefs.locale === "ru"
+      ) {
         setLocale(prefs.locale);
       }
       if (

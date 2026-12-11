@@ -31,6 +31,7 @@ pub enum AppLocale {
     ZhCn,
     ZhTw,
     En,
+    Ru,
 }
 
 impl AppLocale {
@@ -46,6 +47,8 @@ impl AppLocale {
             } else {
                 Self::ZhCn
             }
+        } else if parts.first() == Some(&"ru") {
+            Self::Ru
         } else {
             Self::En
         }
@@ -56,6 +59,7 @@ impl AppLocale {
             Self::ZhCn => "zh-CN",
             Self::ZhTw => "zh-TW",
             Self::En => "en",
+            Self::Ru => "ru",
         }
     }
 
@@ -68,6 +72,7 @@ impl AppLocale {
             Self::ZhCn => "显示主窗口",
             Self::ZhTw => "顯示主視窗",
             Self::En => "Show Main Window",
+            Self::Ru => "Показать главное окно",
         }
     }
 
@@ -76,6 +81,7 @@ impl AppLocale {
             Self::ZhCn => "启动后台引擎",
             Self::ZhTw => "啟動背景服務",
             Self::En => "Start Background Service",
+            Self::Ru => "Запустить фоновую службу",
         }
     }
 
@@ -84,6 +90,7 @@ impl AppLocale {
             Self::ZhCn => "以管理员身份重启以修改规则",
             Self::ZhTw => "以系統管理員身分重新啟動以修改規則",
             Self::En => "Restart as Administrator",
+            Self::Ru => "Перезапустить от администратора",
         }
     }
 
@@ -92,6 +99,7 @@ impl AppLocale {
             Self::ZhCn => "返回普通用户模式",
             Self::ZhTw => "返回一般使用者模式",
             Self::En => "Return to Standard User",
+            Self::Ru => "Вернуться в режим пользователя",
         }
     }
 
@@ -100,6 +108,7 @@ impl AppLocale {
             Self::ZhCn => "普通用户",
             Self::ZhTw => "一般使用者",
             Self::En => "Standard",
+            Self::Ru => "Обычный режим",
         }
     }
 
@@ -108,6 +117,7 @@ impl AppLocale {
             Self::ZhCn => "代理引擎",
             Self::ZhTw => "代理引擎",
             Self::En => "Proxy Engine",
+            Self::Ru => "Движок прокси",
         }
     }
 
@@ -116,6 +126,7 @@ impl AppLocale {
             Self::ZhCn => "内核模式",
             Self::ZhTw => "核心模式",
             Self::En => "Core Mode",
+            Self::Ru => "Режим ядра",
         }
     }
 
@@ -124,6 +135,7 @@ impl AppLocale {
             Self::ZhCn => "规则",
             Self::ZhTw => "規則",
             Self::En => "Rule",
+            Self::Ru => "Правила",
         }
     }
 
@@ -132,6 +144,7 @@ impl AppLocale {
             Self::ZhCn => "全局",
             Self::ZhTw => "全域",
             Self::En => "Global",
+            Self::Ru => "Глобальный",
         }
     }
 
@@ -140,6 +153,7 @@ impl AppLocale {
             Self::ZhCn => "直连",
             Self::ZhTw => "直連",
             Self::En => "Direct",
+            Self::Ru => "Прямой",
         }
     }
 
@@ -148,6 +162,7 @@ impl AppLocale {
             Self::ZhCn => format!("Mixed 端口 ({port})"),
             Self::ZhTw => format!("Mixed 連接埠 ({port})"),
             Self::En => format!("Mixed Port ({port})"),
+            Self::Ru => format!("Порт Mixed ({port})"),
         }
     }
 
@@ -156,6 +171,7 @@ impl AppLocale {
             Self::ZhCn => format!("复制代理地址 (127.0.0.1:{port})"),
             Self::ZhTw => format!("複製代理位址 (127.0.0.1:{port})"),
             Self::En => format!("Copy Proxy Address (127.0.0.1:{port})"),
+            Self::Ru => format!("Копировать адрес прокси (127.0.0.1:{port})"),
         }
     }
 
@@ -176,12 +192,14 @@ impl AppLocale {
                 Self::ZhCn => format!("当前：{summary}"),
                 Self::ZhTw => format!("目前：{summary}"),
                 Self::En => format!("Active: {summary}"),
+                Self::Ru => format!("Активно: {summary}"),
             }
         } else {
             match self {
                 Self::ZhCn => "打开代理节点".to_string(),
                 Self::ZhTw => "開啟代理節點".to_string(),
                 Self::En => "Open Proxies".to_string(),
+                Self::Ru => "Открыть прокси".to_string(),
             }
         }
     }
@@ -191,6 +209,7 @@ impl AppLocale {
             Self::ZhCn => "打开连接日志",
             Self::ZhTw => "開啟連線日誌",
             Self::En => "Open Connection Logs",
+            Self::Ru => "Открыть журнал соединений",
         }
     }
 
@@ -199,6 +218,7 @@ impl AppLocale {
             Self::ZhCn => "退出 Antlane",
             Self::ZhTw => "結束 Antlane",
             Self::En => "Quit Antlane",
+            Self::Ru => "Выйти из Antlane",
         }
     }
 
@@ -213,6 +233,9 @@ impl AppLocale {
             (Self::En, MihomoMode::Rule) => "Rule",
             (Self::En, MihomoMode::Global) => "Global",
             (Self::En, MihomoMode::Direct) => "Direct",
+            (Self::Ru, MihomoMode::Rule) => "Правила",
+            (Self::Ru, MihomoMode::Global) => "Глобальный",
+            (Self::Ru, MihomoMode::Direct) => "Прямой",
         }
     }
 }
@@ -1017,6 +1040,15 @@ fn format_tray_tooltip(
             (AppLocale::En, BackendStartupPhase::Failed) => {
                 "Antlane — Service Offline".to_string()
             }
+            (AppLocale::Ru, BackendStartupPhase::Running) => {
+                "Antlane — Служба работает".to_string()
+            }
+            (AppLocale::Ru, BackendStartupPhase::Checking | BackendStartupPhase::Starting) => {
+                "Antlane — Запуск службы...".to_string()
+            }
+            (AppLocale::Ru, BackendStartupPhase::Failed) => {
+                "Antlane — Служба не в сети".to_string()
+            }
         };
     }
 
@@ -1027,6 +1059,8 @@ fn format_tray_tooltip(
         (AppLocale::ZhTw, false) => "已暫停",
         (AppLocale::En, true) => "Running",
         (AppLocale::En, false) => "Paused",
+        (AppLocale::Ru, true) => "Работает",
+        (AppLocale::Ru, false) => "Пауза",
     };
 
     let mut parts = vec![engine_text.to_string()];
@@ -1705,6 +1739,10 @@ mod tests {
         assert_eq!(AppLocale::from_tag("zh-Hant-HK"), AppLocale::ZhTw);
         assert_eq!(AppLocale::from_tag("zh-Hant-MO"), AppLocale::ZhTw);
 
+        assert_eq!(AppLocale::from_tag("ru"), AppLocale::Ru);
+        assert_eq!(AppLocale::from_tag("ru-RU"), AppLocale::Ru);
+        assert_eq!(AppLocale::from_tag("ru_RU"), AppLocale::Ru);
+
         assert_eq!(AppLocale::from_tag("en-US"), AppLocale::En);
         assert_eq!(AppLocale::from_tag("en"), AppLocale::En);
         assert_eq!(AppLocale::from_tag("ja-JP"), AppLocale::En);
@@ -1843,6 +1881,21 @@ mod tests {
                 state.active_node_name.as_deref()
             ),
             "当前：Airport · HK-01"
+        );
+        assert_eq!(
+            format_tray_tooltip(AppLocale::Ru, None, &state),
+            "Antlane — Работает · Правила · Mixed :7897"
+        );
+        assert_eq!(
+            format_tray_tooltip(AppLocale::Ru, None, &ro_state),
+            "Antlane — Работает · Обычный режим · Правила · Mixed :7897"
+        );
+        assert_eq!(
+            AppLocale::Ru.current_route_label(
+                state.active_profile_name.as_deref(),
+                state.active_node_name.as_deref()
+            ),
+            "Активно: Airport · HK-01"
         );
     }
 

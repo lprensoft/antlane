@@ -207,6 +207,9 @@ fn localized_missing_exe_msg(locale: AppLocale) -> String {
         AppLocale::En => {
             "antlane-service.exe was not found in the application directory.".to_string()
         }
+        AppLocale::Ru => {
+            "Файл antlane-service.exe не найден в папке приложения.".to_string()
+        }
     }
 }
 
@@ -215,6 +218,7 @@ fn localized_uac_cancelled_msg(locale: AppLocale, code: isize) -> String {
         AppLocale::ZhCn => format!("已取消管理员提权或权限被拒绝 (code={code})"),
         AppLocale::ZhTw => format!("已取消系統管理員權限驗證或存取遭拒 (code={code})"),
         AppLocale::En => format!("Administrator elevation was cancelled or denied (code={code})."),
+        AppLocale::Ru => format!("Повышение прав администратора отменено или отклонено (code={code})."),
     }
 }
 
@@ -223,6 +227,7 @@ fn localized_uac_failed_msg(locale: AppLocale, code: isize) -> String {
         AppLocale::ZhCn => format!("UAC 提权启动失败 (ShellExecuteW={code})"),
         AppLocale::ZhTw => format!("UAC 提權啟動失敗 (ShellExecuteW={code})"),
         AppLocale::En => format!("UAC elevation failed (ShellExecuteW={code})."),
+        AppLocale::Ru => format!("Сбой повышения прав UAC (ShellExecuteW={code})."),
     }
 }
 
@@ -348,6 +353,9 @@ fn map_elevated_exit_code(exit_code: u32, locale: AppLocale) -> Option<(&'static
                 AppLocale::En => {
                     "Refused registering Windows Service: the current directory or one of its parent directories is writable by standard users (LocalSystem privilege-escalation risk). Please install Antlane into a protected directory such as C:\\Program Files\\Antlane, or run in temporary daemon mode.".to_string()
                 }
+                AppLocale::Ru => {
+                    "Регистрация службы Windows отклонена: текущий каталог или один из родительских каталогов доступен для записи обычным пользователям (риск повышения привилегий LocalSystem). Установите Antlane в защищённый каталог, например C:\\Program Files\\Antlane, или используйте временный фоновый режим.".to_string()
+                }
             },
         )),
         21 => Some((
@@ -361,6 +369,9 @@ fn map_elevated_exit_code(exit_code: u32, locale: AppLocale) -> Option<(&'static
                 }
                 AppLocale::En => {
                     "Refused registering Windows Service (unsafe directory permissions) AND disabling the existing unsafe AntlaneService failed. Please run 'sc stop AntlaneService' and 'sc delete AntlaneService' as Administrator.".to_string()
+                }
+                AppLocale::Ru => {
+                    "Регистрация службы Windows отклонена (небезопасные права каталога), И не удалось отключить существующую небезопасную службу AntlaneService. Выполните 'sc stop AntlaneService' и 'sc delete AntlaneService' от имени администратора.".to_string()
                 }
             },
         )),
@@ -377,6 +388,9 @@ fn map_elevated_exit_code(exit_code: u32, locale: AppLocale) -> Option<(&'static
                 AppLocale::En => {
                     "The registered Antlane service points to a standard-user-writable, untrusted, or ambiguous path, so starting it with LocalSystem privileges was blocked and its auto-start has been disabled. Please install Antlane into a protected directory such as C:\\Program Files\\Antlane and reinstall the service.".to_string()
                 }
+                AppLocale::Ru => {
+                    "Зарегистрированная служба Antlane указывает на небезопасный, недоверенный или неоднозначный путь, доступный для записи обычным пользователям; её запуск с правами LocalSystem заблокирован, а автозапуск отключён. Установите Antlane в защищённый каталог, например C:\\Program Files\\Antlane, и переустановите службу.".to_string()
+                }
             },
         )),
         // Mirrors service_security::EXIT_CODE_UNSAFE_SERVICE_START_DISABLE_FAILED in the antlane-service crate.
@@ -391,6 +405,9 @@ fn map_elevated_exit_code(exit_code: u32, locale: AppLocale) -> Option<(&'static
                 }
                 AppLocale::En => {
                     "Blocked starting an Antlane service with an unsafe or ambiguous path, AND disabling its auto-start failed. Please run 'sc stop AntlaneService' and 'sc delete AntlaneService' as Administrator immediately, then install Antlane into a protected directory such as C:\\Program Files\\Antlane and reinstall the service.".to_string()
+                }
+                AppLocale::Ru => {
+                    "Запуск службы Antlane с небезопасным или неоднозначным путём заблокирован, И не удалось отключить её автозапуск. Немедленно выполните 'sc stop AntlaneService' и 'sc delete AntlaneService' от имени администратора, затем установите Antlane в защищённый каталог, например C:\\Program Files\\Antlane, и переустановите службу.".to_string()
                 }
             },
         )),
@@ -455,6 +472,9 @@ fn run_elevated_service_args_and_wait_coded(
                 AppLocale::En => {
                     "Unable to obtain elevated process handle to verify completion.".to_string()
                 }
+                AppLocale::Ru => {
+                    "Не удалось получить дескриптор процесса с повышенными правами для проверки завершения.".to_string()
+                }
             },
         ));
     }
@@ -472,6 +492,7 @@ fn run_elevated_service_args_and_wait_coded(
                 AppLocale::ZhCn => "提权操作超时，请检查或手动运行管理员命令".to_string(),
                 AppLocale::ZhTw => "權限提升操作逾時，請檢查或手動執行系統管理員命令".to_string(),
                 AppLocale::En => "Elevated operation timed out.".to_string(),
+                AppLocale::Ru => "Превышено время ожидания операции с повышенными правами.".to_string(),
             },
         ));
     }
@@ -491,6 +512,7 @@ fn run_elevated_service_args_and_wait_coded(
                 AppLocale::ZhCn => "无法读取提权命令的退出状态码".to_string(),
                 AppLocale::ZhTw => "無法讀取權限提升命令的結束狀態碼".to_string(),
                 AppLocale::En => "Failed reading elevated process exit code.".to_string(),
+                AppLocale::Ru => "Не удалось прочитать код завершения процесса с повышенными правами.".to_string(),
             },
         ));
     }
@@ -509,6 +531,9 @@ fn run_elevated_service_args_and_wait_coded(
                 }
                 AppLocale::En => {
                     format!("Elevated command failed with exit code {exit_code}.")
+                }
+                AppLocale::Ru => {
+                    format!("Команда с повышенными правами завершилась с ошибкой (exit_code={exit_code}).")
                 }
             },
         ));
@@ -1164,6 +1189,7 @@ pub async fn ensure_service_running(app: AppHandle) -> Result<(), String> {
             AppLocale::ZhCn => "检测到后台服务正在初始化，正在等待连接...",
             AppLocale::ZhTw => "偵測到背景服務正在初始化，正在等待連線...",
             AppLocale::En => "Background service is initializing, waiting for connection...",
+            AppLocale::Ru => "Фоновая служба инициализируется, ожидание подключения...",
         };
         state.update_and_emit(
             &app,
@@ -1207,6 +1233,9 @@ pub async fn ensure_service_running(app: AppHandle) -> Result<(), String> {
             AppLocale::En => {
                 "Windows service is running, but IPC did not respond. Please check or restart the service."
             }
+            AppLocale::Ru => {
+                "Служба Windows запущена, но IPC не отвечает. Проверьте или перезапустите службу."
+            }
         }
         .to_string();
         state.update_and_emit(
@@ -1237,6 +1266,7 @@ pub async fn ensure_service_running(app: AppHandle) -> Result<(), String> {
         AppLocale::ZhCn => "未检测到后台服务，正在请求管理员权限启动...",
         AppLocale::ZhTw => "未偵測到背景服務，正在要求系統管理員權限啟動...",
         AppLocale::En => "Background service not detected. Requesting administrator elevation...",
+        AppLocale::Ru => "Фоновая служба не обнаружена. Запрос прав администратора...",
     };
     state.update_and_emit(
         &app,
@@ -1289,6 +1319,7 @@ pub async fn ensure_service_running(app: AppHandle) -> Result<(), String> {
         AppLocale::ZhCn => "后台服务已启动，正在等待连接...",
         AppLocale::ZhTw => "背景服務已啟動，正在等待連線...",
         AppLocale::En => "Background service started, waiting for IPC connection...",
+        AppLocale::Ru => "Фоновая служба запущена, ожидание подключения IPC...",
     };
     if deferred_launch_error.is_none() {
         state.update_and_emit(
@@ -1322,6 +1353,9 @@ pub async fn ensure_service_running(app: AppHandle) -> Result<(), String> {
         AppLocale::ZhTw => "背景服務已以管理員權限啟動，但暫時未回應 IPC，請稍候或手動重試",
         AppLocale::En => {
             "Background service was launched, but IPC did not respond in time. Please wait or retry."
+        }
+        AppLocale::Ru => {
+            "Фоновая служба запущена, но IPC не ответил вовремя. Подождите или повторите попытку."
         }
     }
     .to_string();
@@ -1612,6 +1646,10 @@ pub(crate) fn relaunch_gui_as_standard_user(
                     "Could not locate the desktop Explorer shell window to switch to standard user mode."
                         .to_string()
                 }
+                AppLocale::Ru => {
+                    "Не удалось найти окно оболочки рабочего стола Explorer для переключения в режим обычного пользователя."
+                        .to_string()
+                }
             })
         } else {
             let mut shell_pid: u32 = 0;
@@ -1621,6 +1659,7 @@ pub(crate) fn relaunch_gui_as_standard_user(
                     AppLocale::ZhCn => "无法解析桌面 Explorer 进程 PID".to_string(),
                     AppLocale::ZhTw => "無法解析桌面 Explorer 程序 PID".to_string(),
                     AppLocale::En => "Failed resolving desktop Explorer shell PID.".to_string(),
+                    AppLocale::Ru => "Не удалось определить PID оболочки рабочего стола Explorer.".to_string(),
                 })
             } else {
                 let proc_handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, shell_pid);
@@ -1635,6 +1674,9 @@ pub(crate) fn relaunch_gui_as_standard_user(
                         }
                         AppLocale::En => {
                             format!("Failed opening desktop Explorer process (win32={err}).")
+                        }
+                        AppLocale::Ru => {
+                            format!("Не удалось открыть процесс рабочего стола Explorer (win32={err}).")
                         }
                     })
                 } else {
@@ -1657,6 +1699,9 @@ pub(crate) fn relaunch_gui_as_standard_user(
                             }
                             AppLocale::En => {
                                 format!("OpenProcessToken(shell) failed (win32={tok_err}).")
+                            }
+                            AppLocale::Ru => {
+                                format!("Сбой OpenProcessToken(shell) (win32={tok_err}).")
                             }
                         })
                     } else {
@@ -1682,6 +1727,9 @@ pub(crate) fn relaunch_gui_as_standard_user(
                                 AppLocale::En => {
                                     format!("Failed querying desktop Explorer elevation status (win32={elev_err}).")
                                 }
+                                AppLocale::Ru => {
+                                    format!("Не удалось проверить статус повышения прав Explorer (win32={elev_err}).")
+                                }
                             })
                         } else if shell_elev.TokenIsElevated != 0 {
                             CloseHandle(shell_token);
@@ -1696,6 +1744,10 @@ pub(crate) fn relaunch_gui_as_standard_user(
                                 }
                                 AppLocale::En => {
                                     "The active desktop shell (Explorer) is itself elevated, so Antlane cannot de-elevate to a standard user session."
+                                        .to_string()
+                                }
+                                AppLocale::Ru => {
+                                    "Текущая оболочка рабочего стола (Explorer) сама запущена с повышенными правами, поэтому Antlane не может вернуться в режим обычного пользователя."
                                         .to_string()
                                 }
                             })
@@ -1723,6 +1775,9 @@ pub(crate) fn relaunch_gui_as_standard_user(
                                     AppLocale::En => {
                                         format!("DuplicateTokenEx failed (win32={dup_err}).")
                                     }
+                                    AppLocale::Ru => {
+                                        format!("Сбой DuplicateTokenEx (win32={dup_err}).")
+                                    }
                                 })
                             } else {
                                 let mut env_block: *mut c_void = std::ptr::null_mut();
@@ -1739,6 +1794,9 @@ pub(crate) fn relaunch_gui_as_standard_user(
                                         }
                                         AppLocale::En => {
                                             format!("CreateEnvironmentBlock failed (win32={err}).")
+                                        }
+                                        AppLocale::Ru => {
+                                            format!("Сбой CreateEnvironmentBlock (win32={err}).")
                                         }
                                     })
                                 } else {
@@ -1779,6 +1837,11 @@ pub(crate) fn relaunch_gui_as_standard_user(
                                             AppLocale::En => {
                                                 format!(
                                                     "CreateProcessWithTokenW failed (win32={proc_err})."
+                                                )
+                                            }
+                                            AppLocale::Ru => {
+                                                format!(
+                                                    "Сбой CreateProcessWithTokenW (win32={proc_err})."
                                                 )
                                             }
                                         })
@@ -1933,6 +1996,9 @@ fn spawn_elevated_export_helper(
             AppLocale::En => {
                 "Unable to obtain elevated process handle to verify completion.".to_string()
             }
+            AppLocale::Ru => {
+                "Не удалось получить дескриптор процесса с повышенными правами для проверки завершения.".to_string()
+            }
         });
     }
 
@@ -1943,6 +2009,7 @@ fn spawn_elevated_export_helper(
             AppLocale::ZhCn => "无法校验提权辅助进程的 PID".to_string(),
             AppLocale::ZhTw => "無法驗證權限提升輔助程序的 PID".to_string(),
             AppLocale::En => "Unable to verify PID of elevated backup export helper.".to_string(),
+            AppLocale::Ru => "Не удалось проверить PID вспомогательного процесса экспорта резервной копии.".to_string(),
         });
     }
 
