@@ -14836,23 +14836,30 @@ impl MihomoManager {
         .await
     }
 
-    fn is_remote_refresh_still_current(
+    fn check_remote_refresh_still_current_locked(
         &self,
+        _life: &tokio::sync::MutexGuard<'_, ()>,
         id: Uuid,
         start_restore_epoch: u64,
         expected_url: &str,
         expected_user_agent: &Option<String>,
-    ) -> bool {
+        expected_use_proxy: bool,
+    ) -> Result<bool> {
         if self.profile_restore_epoch.load(Ordering::Acquire) != start_restore_epoch {
-            return false;
+            bail!("下载期间订阅配置已被备份还原更新，已放弃过期的刷新结果");
         }
         let reg = self.profiles.read().unwrap();
-        reg.profiles.iter().any(|p| {
-            p.id == id
-                && p.source_type == ProfileSourceType::Remote
-                && p.url.as_deref() == Some(expected_url)
-                && p.user_agent == *expected_user_agent
-        })
+        let Some(current) = reg.profiles.iter().find(|p| p.id == id) else {
+            bail!("配置已被删除，取消刷新");
+        };
+        if current.source_type != ProfileSourceType::Remote
+            || current.url.as_deref() != Some(expected_url)
+            || current.user_agent != *expected_user_agent
+            || current.use_proxy_for_update != expected_use_proxy
+        {
+            bail!("下载期间订阅来源、地址或更新代理设置已变更，已放弃过期的刷新结果");
+        }
+        Ok(reg.active_profile_id == Some(id))
     }
 
     async fn refresh_remote_profile_with_fetcher<F, Fut>(
@@ -14896,35 +14903,26 @@ impl MihomoManager {
 
         let proxy_url = self.resolve_effective_proxy_url(use_proxy, fallback_proxy_url.as_deref());
         let blocked_ports = self.blocked_loopback_ports();
-        let fetched = match fetcher(url.clone(), user_agent.clone(), proxy_url, blocked_ports).await {
-            Ok(f) => f,
-            Err(e) => {
-                let safe_msg = sanitize_error_message_urls(&e.to_string(), Some(&url));
-                if self.is_remote_refresh_still_current(id, start_restore_epoch, &url, &user_agent) {
-                    self.record_profile_error(id, Some(safe_msg.clone()));
-                    self.bump_auto_update_cooldown(id);
-                }
-                return Err(anyhow!(safe_msg));
-            }
-        };
+        let fetch_res = fetcher(url.clone(), user_agent.clone(), proxy_url, blocked_ports).await;
 
         let _life = self.lifecycle_lock.lock().await;
         // Guard against TOCTOU if the profile was restored, deleted, or modified while downloading
-        if self.profile_restore_epoch.load(Ordering::Acquire) != start_restore_epoch {
-            bail!("下载期间订阅配置已被备份还原更新，已放弃过期的刷新结果");
-        }
-        let is_active_locked = {
-            let reg = self.profiles.read().unwrap();
-            let Some(current) = reg.profiles.iter().find(|p| p.id == id) else {
-                bail!("配置已被删除，取消刷新");
-            };
-            if current.source_type != ProfileSourceType::Remote
-                || current.url.as_deref() != Some(url.as_str())
-                || current.user_agent != user_agent
-            {
-                bail!("下载期间订阅来源或地址已变更，已放弃过期的刷新结果");
+        let is_active_locked = self.check_remote_refresh_still_current_locked(
+            &_life,
+            id,
+            start_restore_epoch,
+            &url,
+            &user_agent,
+            use_proxy,
+        )?;
+        let fetched = match fetch_res {
+            Ok(f) => f,
+            Err(e) => {
+                let safe_msg = sanitize_error_message_urls(&e.to_string(), Some(&url));
+                self.record_profile_error(id, Some(safe_msg.clone()));
+                self.bump_auto_update_cooldown(id);
+                return Err(anyhow!(safe_msg));
             }
-            reg.active_profile_id == Some(id)
         };
         if is_active_locked {
             let guard_res = if !caller_elevated {
@@ -42543,6 +42541,132 @@ rules:
         assert_eq!(
             mgr.profiles.read().unwrap().profiles[0].url.as_deref(),
             Some(url_c.as_str())
+        );
+
+        // Case 4: Failed stale refresh after same-ID same-URL backup restore does not write error or cooldown
+        let (started_tx4, started_rx4) = tokio::sync::oneshot::channel::<()>();
+        let (resume_tx4, resume_rx4) = tokio::sync::oneshot::channel::<()>();
+        let refresh_fut4 = mgr.refresh_remote_profile_with_fetcher(
+            id,
+            None,
+            true,
+            true,
+            move |_url, _ua, _proxy, _blocked| async move {
+                let _ = started_tx4.send(());
+                let _ = resume_rx4.await;
+                Err(anyhow!("stale fetch timeout"))
+            },
+        );
+        let restore_fut4 = async {
+            started_rx4.await.unwrap();
+            let restored_profile = MihomoProfile {
+                id,
+                name: "Sub Clean Restore".into(),
+                source_type: ProfileSourceType::Remote,
+                url: Some(url_c.clone()),
+                user_agent: None,
+                update_interval_minutes: 0,
+                use_proxy_for_update: false,
+                updated_at_ms: 4000,
+                subscription_info: None,
+                home_page: None,
+                last_error: None,
+            };
+            let restored_reg = MihomoProfileRegistry {
+                active_profile_id: Some(id),
+                profiles: vec![restored_profile],
+            };
+            let mut restored_cfg = MihomoConfig::default();
+            restored_cfg.enabled = false;
+            restored_cfg.active_profile_id = Some(id);
+            mgr.restore_from_backup(
+                restored_cfg,
+                Some((restored_reg, HashMap::from([(id, yaml_b_v2.to_string())]))),
+                None,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                SystemUpdaterProxyConfig::default(),
+                None,
+                true,
+                true,
+            )
+            .await
+            .unwrap();
+            let _ = resume_tx4.send(());
+        };
+        let (refresh_res4, _) = tokio::join!(refresh_fut4, restore_fut4);
+        assert!(refresh_res4.is_err());
+        assert_eq!(mgr.profiles.read().unwrap().profiles[0].last_error, None);
+        assert!(
+            mgr.auto_update_cooldowns.lock().unwrap().get(&id).is_none(),
+            "failed stale refresh after restore must not set auto_update_cooldown"
+        );
+
+        // Case 5: Toggling use_proxy_for_update mid-download rejects both Ok and Err stale results
+        let (started_tx5, started_rx5) = tokio::sync::oneshot::channel::<()>();
+        let (resume_tx5, resume_rx5) = tokio::sync::oneshot::channel::<()>();
+        let stale_yaml_5 = yaml_a_stale.to_string();
+        let refresh_fut5 = mgr.refresh_remote_profile_with_fetcher(
+            id,
+            None,
+            true,
+            true,
+            move |_url, _ua, _proxy, _blocked| async move {
+                let _ = started_tx5.send(());
+                let _ = resume_rx5.await;
+                Ok(FetchedSubscription {
+                    yaml_content: stale_yaml_5,
+                    suggested_name: None,
+                    update_interval_minutes: None,
+                    subscription_info: None,
+                    home_page: None,
+                })
+            },
+        );
+        let meta_fut5 = async {
+            started_rx5.await.unwrap();
+            mgr.update_profile_meta(id, "Sub Proxy On".into(), None, None, 0, true)
+                .await
+                .unwrap();
+            let _ = resume_tx5.send(());
+        };
+        let (refresh_res5, _) = tokio::join!(refresh_fut5, meta_fut5);
+        assert!(
+            refresh_res5.is_err(),
+            "stale Ok refresh after toggling use_proxy_for_update must be rejected"
+        );
+        assert_eq!(
+            fs::read_to_string(profile_file_path(&home_dir, id)).unwrap(),
+            yaml_b_v2
+        );
+
+        let (started_tx6, started_rx6) = tokio::sync::oneshot::channel::<()>();
+        let (resume_tx6, resume_rx6) = tokio::sync::oneshot::channel::<()>();
+        let refresh_fut6 = mgr.refresh_remote_profile_with_fetcher(
+            id,
+            None,
+            true,
+            true,
+            move |_url, _ua, _proxy, _blocked| async move {
+                let _ = started_tx6.send(());
+                let _ = resume_rx6.await;
+                Err(anyhow!("stale proxy fetch failed"))
+            },
+        );
+        let meta_fut6 = async {
+            started_rx6.await.unwrap();
+            mgr.update_profile_meta(id, "Sub Proxy Off".into(), None, None, 0, false)
+                .await
+                .unwrap();
+            let _ = resume_tx6.send(());
+        };
+        let (refresh_res6, _) = tokio::join!(refresh_fut6, meta_fut6);
+        assert!(refresh_res6.is_err());
+        assert_eq!(mgr.profiles.read().unwrap().profiles[0].last_error, None);
+        assert!(
+            mgr.auto_update_cooldowns.lock().unwrap().get(&id).is_none(),
+            "failed stale refresh after toggling use_proxy_for_update must not set cooldown"
         );
 
         let _ = fs::remove_dir_all(&dir);
