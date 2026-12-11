@@ -1,5 +1,14 @@
 # Project Conventions (Antlane)
 
+## Git Branch & Review Workflow
+
+All subsequent feature development, bug fixes, and code changes MUST follow this branch-and-review workflow (unless the user explicitly asks to work directly on `main`):
+
+1. **Create a Feature Branch from `main`**: Before making code changes, create and check out a dedicated branch from `main` (e.g., `feat/<topic>`, `fix/<topic>`, `refactor/<topic>`, or `chore/<topic>`).
+2. **Develop and Verify on the Branch**: Implement and verify changes (builds, tests, checks) on that feature branch without committing work-in-progress directly to `main`.
+3. **Commit Before Handing Over for Review**: When the work is complete and verified, create a clean commit (or logical series of commits) on the feature branch before presenting the result to the user for review.
+4. **Wait for Review Before Merging or Pushing**: Do not merge the feature branch into `main` or push to remote repositories unless the user explicitly instructs you to do so.
+
 ## Changelog Convention (`CHANGELOG.md`)
 
 All updates to `CHANGELOG.md` MUST strictly follow [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html), together with the release-automation rules below.
