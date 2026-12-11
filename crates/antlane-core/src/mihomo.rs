@@ -9370,6 +9370,7 @@ pub struct MihomoManager {
     cached_proxies_snap: RwLock<Option<Arc<MihomoProxiesSnapshot>>>,
     proxies_cache_epoch: AtomicU64,
     runtime_config_generation: AtomicU64,
+    profile_restore_epoch: AtomicU64,
 }
 
 fn hash_profile_yaml_bytes(yaml: &str) -> [u8; 32] {
@@ -9625,6 +9626,7 @@ impl MihomoManager {
             cached_proxies_snap: RwLock::new(None),
             proxies_cache_epoch: AtomicU64::new(0),
             runtime_config_generation: AtomicU64::new(0),
+            profile_restore_epoch: AtomicU64::new(0),
         });
         mgr.prepare_home_dir_and_geoip();
         mgr
@@ -14039,6 +14041,7 @@ impl MihomoManager {
 
         let mut restore_warnings = Vec::new();
         if let Some((ref reg, _)) = new_profiles {
+            self.profile_restore_epoch.fetch_add(1, Ordering::Release);
             let keep_ids: HashSet<Uuid> = reg.profiles.iter().map(|p| p.id).collect();
             let orphan_errs =
                 Self::remove_orphan_uuid_yamls_checked(&profiles_dir(&self.home_dir), &keep_ids);
@@ -14833,6 +14836,25 @@ impl MihomoManager {
         .await
     }
 
+    fn is_remote_refresh_still_current(
+        &self,
+        id: Uuid,
+        start_restore_epoch: u64,
+        expected_url: &str,
+        expected_user_agent: &Option<String>,
+    ) -> bool {
+        if self.profile_restore_epoch.load(Ordering::Acquire) != start_restore_epoch {
+            return false;
+        }
+        let reg = self.profiles.read().unwrap();
+        reg.profiles.iter().any(|p| {
+            p.id == id
+                && p.source_type == ProfileSourceType::Remote
+                && p.url.as_deref() == Some(expected_url)
+                && p.user_agent == *expected_user_agent
+        })
+    }
+
     async fn refresh_remote_profile_with_fetcher<F, Fut>(
         &self,
         id: Uuid,
@@ -14845,7 +14867,7 @@ impl MihomoManager {
         F: FnOnce(String, Option<String>, Option<String>, Vec<u16>) -> Fut,
         Fut: std::future::Future<Output = Result<FetchedSubscription>>,
     {
-        let (url, user_agent, use_proxy, name, is_active_pre) = {
+        let (url, user_agent, use_proxy, name, is_active_pre, start_restore_epoch) = {
             let reg = self.profiles.read().unwrap();
             let p = reg
                 .profiles
@@ -14865,6 +14887,7 @@ impl MihomoManager {
                 p.use_proxy_for_update,
                 p.name.clone(),
                 reg.active_profile_id == Some(id),
+                self.profile_restore_epoch.load(Ordering::Acquire),
             )
         };
         if !caller_elevated && is_active_pre {
@@ -14873,22 +14896,33 @@ impl MihomoManager {
 
         let proxy_url = self.resolve_effective_proxy_url(use_proxy, fallback_proxy_url.as_deref());
         let blocked_ports = self.blocked_loopback_ports();
-        let fetched = match fetcher(url.clone(), user_agent, proxy_url, blocked_ports).await {
+        let fetched = match fetcher(url.clone(), user_agent.clone(), proxy_url, blocked_ports).await {
             Ok(f) => f,
             Err(e) => {
                 let safe_msg = sanitize_error_message_urls(&e.to_string(), Some(&url));
-                self.record_profile_error(id, Some(safe_msg.clone()));
-                self.bump_auto_update_cooldown(id);
+                if self.is_remote_refresh_still_current(id, start_restore_epoch, &url, &user_agent) {
+                    self.record_profile_error(id, Some(safe_msg.clone()));
+                    self.bump_auto_update_cooldown(id);
+                }
                 return Err(anyhow!(safe_msg));
             }
         };
 
         let _life = self.lifecycle_lock.lock().await;
-        // Guard against TOCTOU if the profile was deleted while downloading
+        // Guard against TOCTOU if the profile was restored, deleted, or modified while downloading
+        if self.profile_restore_epoch.load(Ordering::Acquire) != start_restore_epoch {
+            bail!("下载期间订阅配置已被备份还原更新，已放弃过期的刷新结果");
+        }
         let is_active_locked = {
             let reg = self.profiles.read().unwrap();
-            if !reg.profiles.iter().any(|p| p.id == id) {
+            let Some(current) = reg.profiles.iter().find(|p| p.id == id) else {
                 bail!("配置已被删除，取消刷新");
+            };
+            if current.source_type != ProfileSourceType::Remote
+                || current.url.as_deref() != Some(url.as_str())
+                || current.user_agent != user_agent
+            {
+                bail!("下载期间订阅来源或地址已变更，已放弃过期的刷新结果");
             }
             reg.active_profile_id == Some(id)
         };
@@ -42283,5 +42317,234 @@ rules:
                 "{sub_name}: no rule covering UDP/443 should remain: {lines:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn refresh_remote_profile_rejects_stale_response_after_backup_restore_or_url_change() {
+        let dir = std::env::temp_dir().join(format!("antlane-refresh-stale-{}", Uuid::new_v4().simple()));
+        let cfg_file = dir.join("mihomo.json");
+        let home_dir = dir.join("mihomo");
+        fs::create_dir_all(&home_dir).unwrap();
+
+        let id = Uuid::new_v4();
+        let url_a = "https://sub.example.com/a.yaml".to_string();
+        let url_b = "https://sub.example.com/b.yaml".to_string();
+        let yaml_a_old = "proxies:\n  - name: \"A-Old\"\n    type: ss\n    server: 198.51.100.1\n    port: 8388\n    cipher: aes-128-gcm\n    password: secret\nproxy-groups:\n  - name: \"Proxy\"\n    type: select\n    proxies: [\"A-Old\"]\nrules:\n  - MATCH,Proxy\n";
+        let yaml_a_stale = "proxies:\n  - name: \"A-Stale\"\n    type: ss\n    server: 198.51.100.2\n    port: 8388\n    cipher: aes-128-gcm\n    password: secret\nproxy-groups:\n  - name: \"Proxy\"\n    type: select\n    proxies: [\"A-Stale\"]\nrules:\n  - MATCH,Proxy\n";
+        let yaml_b_restored = "proxies:\n  - name: \"B-Restored\"\n    type: ss\n    server: 198.51.100.3\n    port: 8388\n    cipher: aes-128-gcm\n    password: secret\nproxy-groups:\n  - name: \"Proxy\"\n    type: select\n    proxies: [\"B-Restored\"]\nrules:\n  - MATCH,Proxy\n";
+
+        let profile_a = MihomoProfile {
+            id,
+            name: "Sub".into(),
+            source_type: ProfileSourceType::Remote,
+            url: Some(url_a.clone()),
+            user_agent: None,
+            update_interval_minutes: 0,
+            use_proxy_for_update: false,
+            updated_at_ms: 1000,
+            subscription_info: None,
+            home_page: None,
+            last_error: None,
+        };
+        let reg_a = MihomoProfileRegistry {
+            active_profile_id: Some(id),
+            profiles: vec![profile_a],
+        };
+        write_profile_yaml(&home_dir, id, yaml_a_old).unwrap();
+        save_registry(&home_dir, &reg_a).unwrap();
+        let mut init_cfg = MihomoConfig::default();
+        init_cfg.enabled = false;
+        init_cfg.active_profile_id = Some(id);
+        save_mihomo_config_file(&cfg_file, &init_cfg).unwrap();
+
+        let mgr = MihomoManager::new(&cfg_file, Arc::new(AtomicU32::new(0)));
+
+        // Case 1: Backup restores the SAME profile ID with a DIFFERENT URL while download is in flight
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (resume_tx, resume_rx) = tokio::sync::oneshot::channel::<()>();
+        let mgr_ref = &mgr;
+        let stale_yaml_1 = yaml_a_stale.to_string();
+        let refresh_fut = mgr_ref.refresh_remote_profile_with_fetcher(
+            id,
+            None,
+            true,
+            true,
+            move |_url, _ua, _proxy, _blocked| async move {
+                let _ = started_tx.send(());
+                let _ = resume_rx.await;
+                Ok(FetchedSubscription {
+                    yaml_content: stale_yaml_1,
+                    suggested_name: None,
+                    update_interval_minutes: None,
+                    subscription_info: None,
+                    home_page: None,
+                })
+            },
+        );
+        let restore_fut = async {
+            started_rx.await.unwrap();
+            let restored_profile = MihomoProfile {
+                id,
+                name: "Sub Restored".into(),
+                source_type: ProfileSourceType::Remote,
+                url: Some(url_b.clone()),
+                user_agent: None,
+                update_interval_minutes: 0,
+                use_proxy_for_update: false,
+                updated_at_ms: 2000,
+                subscription_info: None,
+                home_page: None,
+                last_error: None,
+            };
+            let restored_reg = MihomoProfileRegistry {
+                active_profile_id: Some(id),
+                profiles: vec![restored_profile],
+            };
+            let mut restored_cfg = MihomoConfig::default();
+            restored_cfg.enabled = false;
+            restored_cfg.active_profile_id = Some(id);
+            mgr.restore_from_backup(
+                restored_cfg,
+                Some((restored_reg, HashMap::from([(id, yaml_b_restored.to_string())]))),
+                None,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                SystemUpdaterProxyConfig::default(),
+                None,
+                true,
+                true,
+            )
+            .await
+            .unwrap();
+            let _ = resume_tx.send(());
+        };
+        let (refresh_res, _) = tokio::join!(refresh_fut, restore_fut);
+        assert!(
+            refresh_res.is_err(),
+            "stale refresh completing after backup restore must be rejected"
+        );
+        assert_eq!(
+            fs::read_to_string(profile_file_path(&home_dir, id)).unwrap(),
+            yaml_b_restored
+        );
+        let stored_after_restore = mgr.profiles.read().unwrap().profiles[0].clone();
+        assert_eq!(stored_after_restore.url.as_deref(), Some(url_b.as_str()));
+        assert_eq!(stored_after_restore.last_error, None);
+
+        // Case 2: Backup restores the SAME profile ID with the SAME URL (different YAML) while download is in flight
+        let yaml_b_v2 = "proxies:\n  - name: \"B-V2\"\n    type: ss\n    server: 198.51.100.4\n    port: 8388\n    cipher: aes-128-gcm\n    password: secret\nproxy-groups:\n  - name: \"Proxy\"\n    type: select\n    proxies: [\"B-V2\"]\nrules:\n  - MATCH,Proxy\n";
+        let (started_tx2, started_rx2) = tokio::sync::oneshot::channel::<()>();
+        let (resume_tx2, resume_rx2) = tokio::sync::oneshot::channel::<()>();
+        let stale_yaml_2 = yaml_a_stale.to_string();
+        let refresh_fut2 = mgr.refresh_remote_profile_with_fetcher(
+            id,
+            None,
+            true,
+            true,
+            move |_url, _ua, _proxy, _blocked| async move {
+                let _ = started_tx2.send(());
+                let _ = resume_rx2.await;
+                Ok(FetchedSubscription {
+                    yaml_content: stale_yaml_2,
+                    suggested_name: None,
+                    update_interval_minutes: None,
+                    subscription_info: None,
+                    home_page: None,
+                })
+            },
+        );
+        let restore_fut2 = async {
+            started_rx2.await.unwrap();
+            let restored_profile = MihomoProfile {
+                id,
+                name: "Sub Restored Same URL".into(),
+                source_type: ProfileSourceType::Remote,
+                url: Some(url_b.clone()),
+                user_agent: None,
+                update_interval_minutes: 0,
+                use_proxy_for_update: false,
+                updated_at_ms: 3000,
+                subscription_info: None,
+                home_page: None,
+                last_error: None,
+            };
+            let restored_reg = MihomoProfileRegistry {
+                active_profile_id: Some(id),
+                profiles: vec![restored_profile],
+            };
+            let mut restored_cfg = MihomoConfig::default();
+            restored_cfg.enabled = false;
+            restored_cfg.active_profile_id = Some(id);
+            mgr.restore_from_backup(
+                restored_cfg,
+                Some((restored_reg, HashMap::from([(id, yaml_b_v2.to_string())]))),
+                None,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                SystemUpdaterProxyConfig::default(),
+                None,
+                true,
+                true,
+            )
+            .await
+            .unwrap();
+            let _ = resume_tx2.send(());
+        };
+        let (refresh_res2, _) = tokio::join!(refresh_fut2, restore_fut2);
+        assert!(
+            refresh_res2.is_err(),
+            "stale refresh completing after same-URL backup restore must still be rejected by restore epoch"
+        );
+        assert_eq!(
+            fs::read_to_string(profile_file_path(&home_dir, id)).unwrap(),
+            yaml_b_v2
+        );
+
+        // Case 3: update_profile_meta changes the profile URL while download is in flight
+        let url_c = "https://sub.example.com/c.yaml".to_string();
+        let (started_tx3, started_rx3) = tokio::sync::oneshot::channel::<()>();
+        let (resume_tx3, resume_rx3) = tokio::sync::oneshot::channel::<()>();
+        let stale_yaml_3 = yaml_a_stale.to_string();
+        let refresh_fut3 = mgr.refresh_remote_profile_with_fetcher(
+            id,
+            None,
+            true,
+            true,
+            move |_url, _ua, _proxy, _blocked| async move {
+                let _ = started_tx3.send(());
+                let _ = resume_rx3.await;
+                Ok(FetchedSubscription {
+                    yaml_content: stale_yaml_3,
+                    suggested_name: None,
+                    update_interval_minutes: None,
+                    subscription_info: None,
+                    home_page: None,
+                })
+            },
+        );
+        let meta_fut3 = async {
+            started_rx3.await.unwrap();
+            mgr.update_profile_meta(id, "Sub Updated".into(), Some(url_c.clone()), None, 0, false)
+                .await
+                .unwrap();
+            let _ = resume_tx3.send(());
+        };
+        let (refresh_res3, _) = tokio::join!(refresh_fut3, meta_fut3);
+        assert!(
+            refresh_res3.is_err(),
+            "stale refresh completing after URL change must be rejected"
+        );
+        assert_eq!(
+            fs::read_to_string(profile_file_path(&home_dir, id)).unwrap(),
+            yaml_b_v2
+        );
+        assert_eq!(
+            mgr.profiles.read().unwrap().profiles[0].url.as_deref(),
+            Some(url_c.as_str())
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -479,6 +479,20 @@ impl SocketPidEntry {
         }
     }
 
+    fn is_exact_tcp_v4_tuple(&self, src_ip: Ipv4Addr, dst_ip: Ipv4Addr, dst_port: u16) -> bool {
+        matches!(
+            self.v4_eligibility,
+            DualStackV4Eligibility::NativeV4 {
+                local_ip,
+                remote_ip: Some(r_ip),
+                remote_port,
+            } if (local_ip == src_ip || local_ip.is_unspecified())
+                && r_ip == dst_ip
+                && remote_port != 0
+                && remote_port == dst_port
+        )
+    }
+
     fn matches_ipv4_tcp(&self, src_ip: Ipv4Addr, dst_ip: Ipv4Addr, dst_port: u16) -> bool {
         match self.v4_eligibility {
             DualStackV4Eligibility::NativeV4 {
@@ -498,7 +512,8 @@ impl SocketPidEntry {
             } => {
                 local_v4.map_or(true, |l| l == src_ip || l.is_unspecified())
                     && remote_v4 == Some(dst_ip)
-                    && (remote_port == 0 || remote_port == dst_port)
+                    && remote_port != 0
+                    && remote_port == dst_port
             }
             DualStackV4Eligibility::PureV6Only { .. } => false,
         }
@@ -702,7 +717,7 @@ pub(crate) enum TcpV4TableMatch {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CachedSocketMatch {
     Exact(u32),
-    Wildcard(u32),
+    Weak(u32),
     Ambiguous,
     NotFound,
 }
@@ -846,9 +861,12 @@ impl SharedInterceptorState {
         let Some(entries) = self.socket_pids.get(&(false, protocol, src_port)) else {
             return CachedSocketMatch::NotFound;
         };
-        let mut exact_pid: Option<u32> = None;
-        let mut wildcard_pid: Option<u32> = None;
-        let mut wildcard_ambiguous = false;
+        let mut exact_local_pid: Option<u32> = None;
+        let mut exact_local_ambiguous = false;
+        let mut exact_wildcard_pid: Option<u32> = None;
+        let mut exact_wildcard_ambiguous = false;
+        let mut weak_pid: Option<u32> = None;
+        let mut weak_ambiguous = false;
         for entry in entries.iter() {
             let matched = if protocol == 6 {
                 entry.matches_ipv4_tcp(src_ip, dst_ip, dst_port)
@@ -858,30 +876,44 @@ impl SharedInterceptorState {
             if !matched {
                 continue;
             }
-            if entry.is_exact_local_v4(src_ip) {
-                match exact_pid {
-                    None => exact_pid = Some(entry.pid),
-                    Some(prev) if prev != entry.pid => return CachedSocketMatch::Ambiguous,
-                    Some(_) => {}
+            if protocol == 6 && entry.is_exact_tcp_v4_tuple(src_ip, dst_ip, dst_port) {
+                if entry.is_exact_local_v4(src_ip) {
+                    match exact_local_pid {
+                        None => exact_local_pid = Some(entry.pid),
+                        Some(prev) if prev != entry.pid => exact_local_ambiguous = true,
+                        Some(_) => {}
+                    }
+                } else {
+                    match exact_wildcard_pid {
+                        None => exact_wildcard_pid = Some(entry.pid),
+                        Some(prev) if prev != entry.pid => exact_wildcard_ambiguous = true,
+                        Some(_) => {}
+                    }
                 }
             } else {
-                match wildcard_pid {
-                    None => wildcard_pid = Some(entry.pid),
-                    Some(prev) if prev != entry.pid => wildcard_ambiguous = true,
+                match weak_pid {
+                    None => weak_pid = Some(entry.pid),
+                    Some(prev) if prev != entry.pid => weak_ambiguous = true,
                     Some(_) => {}
                 }
             }
         }
-        if let Some(pid) = exact_pid {
-            if wildcard_ambiguous || wildcard_pid.is_some_and(|w| w != pid) {
+        if exact_local_ambiguous {
+            CachedSocketMatch::Ambiguous
+        } else if let Some(pid) = exact_local_pid {
+            if exact_wildcard_ambiguous || exact_wildcard_pid.is_some_and(|w| w != pid) {
                 CachedSocketMatch::Ambiguous
             } else {
                 CachedSocketMatch::Exact(pid)
             }
-        } else if wildcard_ambiguous {
+        } else if exact_wildcard_ambiguous {
             CachedSocketMatch::Ambiguous
-        } else if let Some(pid) = wildcard_pid {
-            CachedSocketMatch::Wildcard(pid)
+        } else if let Some(pid) = exact_wildcard_pid {
+            CachedSocketMatch::Exact(pid)
+        } else if weak_ambiguous {
+            CachedSocketMatch::Ambiguous
+        } else if let Some(pid) = weak_pid {
+            CachedSocketMatch::Weak(pid)
         } else {
             CachedSocketMatch::NotFound
         }
@@ -936,12 +968,12 @@ impl SharedInterceptorState {
     {
         match self.lookup_cached_native_v4_socket_pid(6, src_ip, src_port, dst_ip, dst_port) {
             CachedSocketMatch::Exact(pid) => Some(pid),
-            CachedSocketMatch::Wildcard(wildcard_pid) => match lookup_v4(src_ip, src_port, dst_ip, dst_port) {
+            CachedSocketMatch::Weak(weak_pid) => match lookup_v4(src_ip, src_port, dst_ip, dst_port) {
                 TcpV4TableMatch::Exact(table_pid) => Some(table_pid),
                 TcpV4TableMatch::LocalOnly(_) | TcpV4TableMatch::NotFound => self
                     .lookup_cached_dual_stack_v4_tcp_pid(src_ip, src_port, dst_ip, dst_port)
                     .or_else(|| lookup_dual_stack(src_ip, src_port, dst_ip, dst_port))
-                    .or(Some(wildcard_pid)),
+                    .or(Some(weak_pid)),
             },
             CachedSocketMatch::Ambiguous => match lookup_v4(src_ip, src_port, dst_ip, dst_port) {
                 TcpV4TableMatch::Exact(table_pid) => Some(table_pid),
@@ -7690,7 +7722,8 @@ mod tests {
             None
         );
 
-        // Native AF_INET socket PID always wins over dual-stack AF_INET6 entry on the same local port
+        // Local-only native AF_INET BIND entry (remote_ip = None) is a weak candidate:
+        // full 4-tuple matches (dual-stack cache or IPv4 kernel table) must win over it.
         state.record_socket_pid(
             false,
             6,
@@ -7701,6 +7734,41 @@ mod tests {
                     local_ip: loop_ip,
                     remote_ip: None,
                     remote_port: 0,
+                },
+            },
+        );
+        assert_eq!(
+            state.resolve_ipv4_tcp_pid_with(loop_ip, 61001, probe_dst, 443, no_v4_table, no_v6_table),
+            Some(4242)
+        );
+        assert_eq!(
+            state.resolve_ipv4_tcp_pid_with(
+                loop_ip,
+                61001,
+                wrong_dst,
+                443,
+                |_, _, _, _| TcpV4TableMatch::Exact(8888),
+                no_v6_table,
+            ),
+            Some(8888)
+        );
+        // When no full 4-tuple exists anywhere, the local-only native BIND acts as weak fallback.
+        assert_eq!(
+            state.resolve_ipv4_tcp_pid_with(loop_ip, 61001, wrong_dst, 443, no_v4_table, no_v6_table),
+            Some(1337)
+        );
+
+        // Full 4-tuple native AF_INET CONNECT entry wins over dual-stack AF_INET6 on the same 4-tuple
+        state.record_socket_pid(
+            false,
+            6,
+            61001,
+            SocketPidEntry {
+                pid: 1337,
+                v4_eligibility: DualStackV4Eligibility::NativeV4 {
+                    local_ip: loop_ip,
+                    remote_ip: Some(probe_dst),
+                    remote_port: 443,
                 },
             },
         );
