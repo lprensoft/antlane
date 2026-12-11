@@ -303,6 +303,24 @@ impl RequestHandler for AntlaneEngine {
                         },
                     }
                 }
+                IpcRequest::SaveDirectBypassConfig { config } => {
+                    if !client_elevated {
+                        warn!(
+                            "Blocked non-elevated SaveDirectBypassConfig IPC request from PID {}",
+                            client_pid
+                        );
+                        return IpcResponse::Error {
+                            message: "拒绝访问：修改局域网直连白名单及 Kill Switch 直连策略需要管理员权限，请以管理员身份重启 Antlane"
+                                .into(),
+                        };
+                    }
+                    match self.save_direct_bypass_config(config).await {
+                        Ok(()) => IpcResponse::Ok,
+                        Err(e) => IpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
                 IpcRequest::EmergencyUnlock => match self.emergency_unlock().await {
                     Ok(()) => IpcResponse::Ok,
                     Err(e) => IpcResponse::Error {
@@ -592,12 +610,14 @@ impl RequestHandler for AntlaneEngine {
                         },
                     }
                 }
-                IpcRequest::SetMihomoMode { mode } => match self.set_mihomo_mode(mode).await {
-                    Ok(()) => IpcResponse::Ok,
-                    Err(e) => IpcResponse::Error {
-                        message: e.to_string(),
-                    },
-                },
+                IpcRequest::SetMihomoMode { mode } => {
+                    match self.set_mihomo_mode_for_caller(mode, client_elevated).await {
+                        Ok(()) => IpcResponse::Ok,
+                        Err(e) => IpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
                 IpcRequest::GetMihomoProxies => match self.get_mihomo_proxies().await {
                     Ok(data) => IpcResponse::MihomoProxies {
                         data: Box::new(data),
@@ -607,7 +627,10 @@ impl RequestHandler for AntlaneEngine {
                     },
                 },
                 IpcRequest::SelectMihomoProxy { group, proxy } => {
-                    match self.select_mihomo_proxy(&group, &proxy).await {
+                    match self
+                        .select_mihomo_proxy_for_caller(&group, &proxy, client_elevated)
+                        .await
+                    {
                         Ok(()) => IpcResponse::Ok,
                         Err(e) => IpcResponse::Error {
                             message: e.to_string(),
@@ -1600,6 +1623,9 @@ mod tests {
             IpcRequest::DeleteRule {
                 rule_id: uuid::Uuid::new_v4(),
             },
+            IpcRequest::SaveDirectBypassConfig {
+                config: antlane_common::DirectBypassConfig::default(),
+            },
         ] {
             let resp = send_single_ipc_request(&pipe, &req).await.unwrap();
             match resp {
@@ -2027,10 +2053,16 @@ mod tests {
                     kill_switch: true,
                     action: antlane_common::RuleAction::Block,
                     mihomo_target: None,
+                    allow_quic: false,
+                    bypass_tailscale: false,
+                    bypass_lan_direct: false,
                 },
             },
             IpcRequest::DeleteRule {
                 rule_id: uuid::Uuid::new_v4(),
+            },
+            IpcRequest::SaveDirectBypassConfig {
+                config: antlane_common::DirectBypassConfig::default(),
             },
             IpcRequest::SetEngineEnabled { enabled: false },
             IpcRequest::Shutdown,
@@ -2121,5 +2153,252 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("byte limit"));
+    }
+
+    #[tokio::test]
+    async fn standard_user_handler_protects_system_updater_outbound_while_admin_handler_allows() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-ipc-updater-guard-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let engine = AntlaneEngine::new_offline_for_test(cfg_path);
+
+        let yaml = r#"
+proxies:
+  - name: "US-01"
+    type: ss
+    server: 198.51.100.1
+    port: 8388
+    cipher: aes-128-gcm
+    password: secret
+proxy-groups:
+  - name: "UpdaterGroup"
+    type: select
+    proxies: ["SubUpdaterGroup", "DIRECT"]
+  - name: "SubUpdaterGroup"
+    type: select
+    proxies: ["US-01", "DIRECT"]
+  - name: "DailyGroup"
+    type: select
+    proxies: ["US-01", "DIRECT"]
+rules:
+  - MATCH,UpdaterGroup
+"#;
+        engine
+            .import_mihomo_local_yaml("sub".into(), yaml.into())
+            .await
+            .unwrap();
+        engine
+            .save_system_updater_config(antlane_common::SystemUpdaterProxyConfig {
+                enabled: true,
+                target_override: Some("UpdaterGroup".into()),
+                fallback_proxy_id: None,
+                bypass_microsoft_update: true,
+            })
+            .await
+            .unwrap();
+
+        let (shutdown_tx, _) = tokio::sync::watch::channel(false);
+        let user_handler = ServiceUserIpcHandler {
+            engine: Arc::clone(&engine),
+        };
+        let admin_handler = ServiceIpcHandler {
+            engine: Arc::clone(&engine),
+            shutdown_tx,
+            require_elevation: true,
+        };
+        let pid = std::process::id();
+
+        // Standard user cannot select bound UpdaterGroup or its nested SubUpdaterGroup
+        for grp in ["UpdaterGroup", "SubUpdaterGroup"] {
+            match user_handler
+                .handle(
+                    IpcRequest::SelectMihomoProxy {
+                        group: grp.into(),
+                        proxy: "DIRECT".into(),
+                    },
+                    pid,
+                    true, // ServiceUserIpcHandler must ignore claimed elevation and enforce false
+                )
+                .await
+            {
+                IpcResponse::Error { message } => {
+                    assert!(message.contains("系统更新组件代理"), "got: {message}");
+                }
+                other => panic!("expected Error for {grp}, got {other:?}"),
+            }
+        }
+
+        // Standard user CAN pass updater guard for unrelated DailyGroup (fails only on stopped controller)
+        match user_handler
+            .handle(
+                IpcRequest::SelectMihomoProxy {
+                    group: "DailyGroup".into(),
+                    proxy: "US-01".into(),
+                },
+                pid,
+                false,
+            )
+            .await
+        {
+            IpcResponse::Error { message } => {
+                assert!(
+                    !message.contains("系统更新组件代理"),
+                    "DailyGroup should pass updater guard, got: {message}"
+                );
+            }
+            IpcResponse::Ok => {}
+            other => panic!("unexpected response for DailyGroup: {other:?}"),
+        }
+
+        // Standard user cannot change mode via SetMihomoMode or SaveUserMihomoConfig
+        for req in [
+            IpcRequest::SetMihomoMode {
+                mode: antlane_common::MihomoMode::Direct,
+            },
+            IpcRequest::SaveUserMihomoConfig {
+                patch: antlane_common::UserMihomoConfigPatch {
+                    mode: Some(antlane_common::MihomoMode::Global),
+                    ..Default::default()
+                },
+            },
+        ] {
+            match user_handler.handle(req, pid, false).await {
+                IpcResponse::Error { message } => {
+                    assert!(message.contains("内核代理模式"), "got: {message}");
+                }
+                other => panic!("expected mode error, got {other:?}"),
+            }
+        }
+
+        // Elevated admin handler IS allowed to switch mode
+        let admin_mode_resp = admin_handler
+            .handle(
+                IpcRequest::SetMihomoMode {
+                    mode: antlane_common::MihomoMode::Global,
+                },
+                pid,
+                true,
+            )
+            .await;
+        assert!(matches!(admin_mode_resp, IpcResponse::Ok));
+
+        // Switch system_updater to ProfileRules -> standard user blocked from modifying custom_rules
+        engine
+            .save_system_updater_config(antlane_common::SystemUpdaterProxyConfig {
+                enabled: true,
+                target_override: None,
+                fallback_proxy_id: None,
+                bypass_microsoft_update: true,
+            })
+            .await
+            .unwrap();
+        match user_handler
+            .handle(
+                IpcRequest::SaveUserMihomoConfig {
+                    patch: antlane_common::UserMihomoConfigPatch {
+                        custom_rules: Some(vec!["DOMAIN-SUFFIX,evil.example,REJECT".into()]),
+                        ..Default::default()
+                    },
+                },
+                pid,
+                false,
+            )
+            .await
+        {
+            IpcResponse::Error { message } => {
+                assert!(message.contains("自定义分流规则"), "got: {message}");
+            }
+            other => panic!("expected custom_rules error, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn save_direct_bypass_config_ipc_enforces_admin_only_on_user_and_engine_handlers() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-ipc-direct-bypass-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let engine = AntlaneEngine::new_offline_for_test(cfg_path.clone());
+
+        let (shutdown_tx, _) = tokio::sync::watch::channel(false);
+        let user_handler = ServiceUserIpcHandler {
+            engine: Arc::clone(&engine),
+        };
+        let admin_handler = ServiceIpcHandler {
+            engine: Arc::clone(&engine),
+            shutdown_tx,
+            require_elevation: true,
+        };
+        let pid = std::process::id();
+        let cfg = antlane_common::DirectBypassConfig {
+            lan_targets: vec!["192.168.10.20:5000".into()],
+            exclude_default_gateway: true,
+            allow_during_kill_switch: true,
+        };
+
+        // 1. Standard-user pipe rejects SaveDirectBypassConfig even if claimed elevated.
+        match user_handler
+            .handle(
+                IpcRequest::SaveDirectBypassConfig {
+                    config: cfg.clone(),
+                },
+                pid,
+                true,
+            )
+            .await
+        {
+            IpcResponse::Error { message } => {
+                assert!(message.contains("管理员权限"), "got: {message}");
+            }
+            other => panic!("expected admin rejection on user handler, got {other:?}"),
+        }
+
+        // 2. Direct AntlaneEngine::handle also enforces client_elevated == true.
+        match engine
+            .handle(
+                IpcRequest::SaveDirectBypassConfig {
+                    config: cfg.clone(),
+                },
+                pid,
+                false,
+            )
+            .await
+        {
+            IpcResponse::Error { message } => {
+                assert!(message.contains("管理员权限"), "got: {message}");
+            }
+            other => panic!("expected admin rejection on engine handler, got {other:?}"),
+        }
+
+        // 3. Elevated admin handler accepts valid config (tolerating un-elevated test WFP error).
+        match admin_handler
+            .handle(
+                IpcRequest::SaveDirectBypassConfig { config: cfg },
+                pid,
+                true,
+            )
+            .await
+        {
+            IpcResponse::Ok => {}
+            IpcResponse::Error { message } => {
+                assert!(message.contains("WFP"), "unexpected error: {message}");
+            }
+            other => panic!("unexpected response from admin handler: {other:?}"),
+        }
+        let status = engine.get_status().await;
+        assert_eq!(
+            status.config.direct_bypass.lan_targets,
+            vec!["192.168.10.20:5000"]
+        );
+        assert!(status.config.direct_bypass.allow_during_kill_switch);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

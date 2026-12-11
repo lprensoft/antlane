@@ -3,10 +3,11 @@ use crate::interceptor::{
     SharedInterceptorState, WinDivertInterceptor, DEFAULT_RELAY_PORT,
 };
 use crate::mihomo::{
-    fetch_controller_connections, is_direct_like_outbound, is_loopback_host_str,
-    is_valid_rule_target_input, resolve_system_updater_fallback_proxy_id, KillSwitchRulePolicy,
-    MihomoConnectionsSnapshot, MihomoManager, RuleTargetBinding, SelectProxyOutcome,
-    SystemUpdaterRuntimeRoute,
+    capture_mihomo_pre_import_disk_snapshot, fetch_controller_connections, is_direct_like_outbound,
+    is_loopback_host_str, is_valid_rule_target_input, resolve_system_updater_fallback_proxy_id,
+    restore_mihomo_pre_import_disk_snapshot, KillSwitchRulePolicy, MihomoBackupRestoreError,
+    MihomoConnectionsSnapshot, MihomoManager, MihomoPreImportDiskSnapshot, RuleTargetBinding,
+    SelectProxyOutcome, SystemUpdaterRuntimeRoute,
 };
 pub use crate::mihomo::validate_standard_user_mihomo_config_change;
 use crate::mihomo_profiles::now_unix_ms;
@@ -20,10 +21,11 @@ use crate::traffic_stats::{
 use crate::wfp::{write_wfp_audit_manifest, WfpManager};
 use crate::windivert_ffi::WinDivertApi;
 use antlane_common::{
-    custom_proxy_mihomo_name, is_valid_package_family_name, parse_custom_proxy_mihomo_name,
-    AppConfig, AppRule, BackupEnvelopeInfo, BackupImportResult, BackupPreview, BackupUiPrefs,
-    BackupWarning, ConnectionEvent, DiagnosticsSnapshot, DnsProxyScope, EngineStatus, ExitIpInfo,
-    GeoAssetInfo, MatchMode, MihomoConfig, MihomoDnsConfig, MihomoMode, MihomoProfile,
+    compile_valid_lan_targets, custom_proxy_mihomo_name, is_valid_package_family_name,
+    normalize_and_validate_direct_bypass_config, parse_custom_proxy_mihomo_name, AppConfig,
+    AppRule, BackupEnvelopeInfo, BackupImportResult, BackupPreview, BackupUiPrefs, BackupWarning,
+    ConnectionEvent, DiagnosticsSnapshot, DirectBypassConfig, DnsProxyScope, EngineStatus,
+    ExitIpInfo, GeoAssetInfo, MatchMode, MihomoConfig, MihomoDnsConfig, MihomoMode, MihomoProfile,
     MihomoProxiesSnapshot, MihomoRuleItem, MinimalEngineStatus, ProxyHealthStatus, ProxyProtocol,
     ProxyServerConfig, RoutingTemplate, RoutingTemplateDetail, RuleAction, RuleDirectBlockInfo,
     RunningProcessInfo, SystemUpdaterProxyConfig, TrafficBucketWindow, TrafficStatsSnapshot,
@@ -184,8 +186,33 @@ pub fn extract_mihomo_kill_switch_rules(rules: &[AppRule]) -> Vec<KillSwitchRule
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
                 .map(ToString::to_string),
+            allow_quic: r.allow_quic,
         })
         .collect()
+}
+
+pub fn has_non_ks_allow_quic_auto_rules(rules: &[AppRule]) -> bool {
+    rules.iter().any(|r| {
+        r.enabled
+            && !r.kill_switch
+            && r.allow_quic
+            && r.id != SYSTEM_UPDATER_RULE_ID
+            && matches!(
+                r.action,
+                RuleAction::Proxy { proxy_id } if proxy_id == BUILTIN_MIHOMO_PROXY_ID
+            )
+            && r.mihomo_target
+                .as_deref()
+                .map(str::trim)
+                .map(str::is_empty)
+                .unwrap_or(true)
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WfpAppliedGatewayState {
+    Unsynced,
+    Applied(Option<Vec<std::net::Ipv4Addr>>),
 }
 
 pub struct AntlaneEngine {
@@ -206,6 +233,7 @@ pub struct AntlaneEngine {
     persistent_rules: Arc<std::sync::atomic::AtomicUsize>,
     wfp_error: RwLock<Option<String>>,
     wfp_filters: RwLock<Vec<WfpFilterRecord>>,
+    wfp_applied_default_gateways: RwLock<WfpAppliedGatewayState>,
     github_bridges: AsyncMutex<HashMap<Uuid, CachedGitHubBridge>>,
     rule_mutation_lock: AsyncMutex<()>,
     started_at_ms: u64,
@@ -223,7 +251,7 @@ impl AntlaneEngine {
 
     pub async fn start(config_path: Option<PathBuf>) -> Result<Arc<Self>> {
         let config_path = config_path.unwrap_or_else(Self::default_config_path);
-        let (mut config, config_error) = match load_config_state(&config_path) {
+        let (mut config, config_error) = match load_config_state_with_recovery(&config_path) {
             ConfigLoadState::NotFound => (AppConfig::default(), None),
             ConfigLoadState::Loaded(cfg) => (cfg, None),
             ConfigLoadState::Failed(err) => {
@@ -279,6 +307,28 @@ impl AntlaneEngine {
 
         let initial_health = HashMap::new();
         let (policy_tx, _) = tokio::sync::watch::channel(0u64);
+        let initial_default_gateways =
+            match tokio::task::spawn_blocking(crate::gateway::try_detect_default_ipv4_gateways)
+                .await
+            {
+                Ok(Ok(gws)) => Some(gws),
+                Ok(Err(code)) => {
+                    warn!(
+                        "Initial IPv4 default gateway detection failed (Win32 error {}); deferring wide-CIDR LAN bypass while exclude_default_gateway is enabled",
+                        code
+                    );
+                    None
+                }
+                Err(e) => {
+                    warn!(
+                        "Initial IPv4 default gateway detection task failed: {}; deferring wide-CIDR LAN bypass while exclude_default_gateway is enabled",
+                        e
+                    );
+                    None
+                }
+            };
+        let initial_compiled_lan_targets =
+            compile_valid_lan_targets(&config.direct_bypass.lan_targets);
 
         let state = Arc::new(SharedInterceptorState {
             config: RwLock::new(config.clone()),
@@ -287,6 +337,8 @@ impl AntlaneEngine {
             service_resolver,
             nat_table: Arc::new(NatTable::new()),
             socket_pids: dashmap::DashMap::new(),
+            udp_flow_pids: dashmap::DashMap::new(),
+            flow_layer_active: AtomicBool::new(false),
             tcp_bypass: dashmap::DashMap::new(),
             udp_policies: dashmap::DashMap::new(),
             udp_relays: dashmap::DashMap::new(),
@@ -299,12 +351,17 @@ impl AntlaneEngine {
             mihomo_pid,
             mihomo_proxy: RwLock::new(None),
             mihomo_target_ports: RwLock::new(HashMap::new()),
+            mihomo_quic_rules_port: RwLock::new(None),
             mihomo_ks_rules_port: RwLock::new(None),
+            mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(HashMap::new()),
             mihomo_direct_blocked_rules: RwLock::new(HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
             mihomo_system_updater_route: RwLock::new(None),
+            default_gateways: RwLock::new(initial_default_gateways),
+            compiled_lan_targets: RwLock::new(initial_compiled_lan_targets),
+            direct_bypass_log_last: dashmap::DashMap::new(),
             ipv6_log_last: dashmap::DashMap::new(),
             dns_state: RwLock::new(RuntimeDnsState::default()),
             dns_inflight: dashmap::DashMap::new(),
@@ -411,9 +468,14 @@ impl AntlaneEngine {
         mihomo.set_initial_rule_policies(
             extract_mihomo_rule_bindings(&config.rules),
             extract_mihomo_kill_switch_rules(&config.rules),
+            has_non_ks_allow_quic_auto_rules(&config.rules),
         );
         mihomo.set_initial_system_updater(config.system_updater.clone(), config.default_proxy_id);
-        if mihomo.config().enabled {
+        if config_load_failed {
+            if mihomo.config().enabled {
+                warn!("Config load failed; skipping built-in mihomo auto-start until configuration is recovered.");
+            }
+        } else if mihomo.config().enabled {
             if let Err(e) = mihomo.start(config.block_ipv6_on_proxy).await {
                 warn!("Failed starting built-in mihomo sidecar: {}", e);
             }
@@ -421,7 +483,9 @@ impl AntlaneEngine {
                 &state,
                 mihomo.runtime_proxy(),
                 mihomo.runtime_target_ports(),
+                mihomo.runtime_quic_rules_port(),
                 mihomo.runtime_ks_rules_port(),
+                mihomo.runtime_ks_quic_rules_port(),
                 mihomo.runtime_ks_target_ports(),
                 mihomo.runtime_direct_blocked_rules(),
                 mihomo.runtime_ks_strict_epoch(),
@@ -429,7 +493,7 @@ impl AntlaneEngine {
                 mihomo.runtime_system_updater_route(),
             );
         }
-        if mihomo.config().enabled || config_references_builtin_mihomo(&config) {
+        if !config_load_failed && (mihomo.config().enabled || config_references_builtin_mihomo(&config)) {
             let mihomo_health = mihomo.probe_health().await;
             state
                 .health
@@ -438,6 +502,7 @@ impl AntlaneEngine {
                 .insert(BUILTIN_MIHOMO_PROXY_ID, mihomo_health);
         }
 
+        let mut initial_wfp_applied_gateways = WfpAppliedGatewayState::Unsynced;
         if let Some(wfp_mgr) = wfp_opt.as_mut() {
             let health_snapshot = state.health.read().unwrap().clone();
             let direct_blocked_ids: HashSet<Uuid> = state
@@ -447,16 +512,20 @@ impl AntlaneEngine {
                 .keys()
                 .copied()
                 .collect();
+            let default_gateways = state.current_default_gateways_opt();
             match wfp_mgr.sync_rules(
                 &config,
                 windivert_loaded,
                 &health_snapshot,
                 &direct_blocked_ids,
+                default_gateways.as_deref(),
             ) {
                 Ok(report) => {
                     persistent_count = report.persistent_count;
                     initial_wfp_filters = report.filters;
                     target_executables = report.target_executables;
+                    initial_wfp_applied_gateways =
+                        WfpAppliedGatewayState::Applied(default_gateways);
                 }
                 Err(e) => {
                     let err_msg = e.to_string();
@@ -496,6 +565,7 @@ impl AntlaneEngine {
             persistent_rules: Arc::new(std::sync::atomic::AtomicUsize::new(persistent_count)),
             wfp_error: RwLock::new(initial_wfp_error),
             wfp_filters: RwLock::new(initial_wfp_filters),
+            wfp_applied_default_gateways: RwLock::new(initial_wfp_applied_gateways),
             github_bridges: AsyncMutex::new(HashMap::new()),
             mixed_events: Arc::new(RingEventSink::new(1000)),
             next_mixed_event_id: AtomicU64::new(0),
@@ -508,6 +578,97 @@ impl AntlaneEngine {
         engine.sync_dns_state();
         engine.spawn_background_workers();
         Ok(engine)
+    }
+
+    #[doc(hidden)]
+    pub fn new_offline_for_test(config_path: PathBuf) -> Arc<Self> {
+        let (config, initial_config_error) = match load_config_state_with_recovery(&config_path) {
+            ConfigLoadState::Loaded(cfg) => (cfg, None),
+            ConfigLoadState::NotFound => (AppConfig::default(), None),
+            ConfigLoadState::Failed(err) => (AppConfig::default(), Some(err)),
+        };
+        let mihomo_pid = Arc::new(AtomicU32::new(0));
+        let mihomo = MihomoManager::new(&config_path, Arc::clone(&mihomo_pid));
+        mihomo.set_initial_custom_proxies(config.proxies.clone());
+        mihomo.set_initial_rule_policies(
+            extract_mihomo_rule_bindings(&config.rules),
+            extract_mihomo_kill_switch_rules(&config.rules),
+            has_non_ks_allow_quic_auto_rules(&config.rules),
+        );
+        mihomo.set_initial_system_updater(config.system_updater.clone(), config.default_proxy_id);
+
+        let process_tree = Arc::new(ProcessTreeTracker::new());
+        process_tree.update_rules(&config.rules);
+        let initial_compiled_lan_targets =
+            compile_valid_lan_targets(&config.direct_bypass.lan_targets);
+        let events = Arc::new(RingEventSink::new(100));
+        let event_sink: Arc<dyn EventSink> = events.clone();
+        let (policy_tx, _) = tokio::sync::watch::channel(0u64);
+        let state = Arc::new(SharedInterceptorState {
+            config: RwLock::new(config),
+            health: RwLock::new(HashMap::new()),
+            process_tree,
+            service_resolver: Arc::new(ServicePidResolver::new()),
+            nat_table: Arc::new(NatTable::new()),
+            socket_pids: dashmap::DashMap::new(),
+            udp_flow_pids: dashmap::DashMap::new(),
+            flow_layer_active: AtomicBool::new(false),
+            tcp_bypass: dashmap::DashMap::new(),
+            udp_policies: dashmap::DashMap::new(),
+            udp_relays: dashmap::DashMap::new(),
+            policy_tx,
+            counters: InterceptorCounters::default(),
+            event_sink,
+            next_event_id: AtomicU64::new(0),
+            next_flow_id: AtomicU64::new(0),
+            self_pid: std::process::id(),
+            mihomo_pid,
+            mihomo_proxy: RwLock::new(None),
+            mihomo_target_ports: RwLock::new(HashMap::new()),
+            mihomo_quic_rules_port: RwLock::new(None),
+            mihomo_ks_rules_port: RwLock::new(None),
+            mihomo_ks_quic_rules_port: RwLock::new(None),
+            mihomo_ks_target_ports: RwLock::new(HashMap::new()),
+            mihomo_direct_blocked_rules: RwLock::new(HashMap::new()),
+            mihomo_ks_strict_epoch: AtomicU64::new(0),
+            mihomo_system_updater_port: RwLock::new(None),
+            mihomo_system_updater_route: RwLock::new(None),
+            default_gateways: RwLock::new(Some(Vec::new())),
+            compiled_lan_targets: RwLock::new(initial_compiled_lan_targets),
+            direct_bypass_log_last: dashmap::DashMap::new(),
+            ipv6_log_last: dashmap::DashMap::new(),
+            dns_state: RwLock::new(RuntimeDnsState::default()),
+            dns_inflight: dashmap::DashMap::new(),
+            next_dns_tx_id: AtomicU16::new(1),
+            dns_log_last: dashmap::DashMap::new(),
+            dns_forward_tx: RwLock::new(None),
+            traffic_stats: TrafficStatsCollector::new_in_memory(),
+        });
+
+        Arc::new(Self {
+            config_path,
+            state,
+            mihomo,
+            traffic_stats: TrafficStatsCollector::new_in_memory(),
+            events,
+            windivert_loaded: AtomicBool::new(false),
+            windivert_error: RwLock::new(None),
+            config_error: RwLock::new(initial_config_error),
+            interceptor: AsyncMutex::new(None),
+            wfp: AsyncMutex::new(None),
+            wfp_active: Arc::new(AtomicBool::new(false)),
+            persistent_rules: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            wfp_error: RwLock::new(None),
+            wfp_filters: RwLock::new(Vec::new()),
+            wfp_applied_default_gateways: RwLock::new(WfpAppliedGatewayState::Unsynced),
+            github_bridges: AsyncMutex::new(HashMap::new()),
+            mixed_events: Arc::new(RingEventSink::new(100)),
+            next_mixed_event_id: AtomicU64::new(0),
+            seen_mixed_event_ids: Mutex::new(HashSet::new()),
+            rule_mutation_lock: AsyncMutex::new(()),
+            started_at_ms: 0,
+            bg_tasks: Mutex::new(Vec::new()),
+        })
     }
 
     fn spawn_background_workers(self: &Arc<Self>) {
@@ -535,6 +696,7 @@ impl AntlaneEngine {
                 eng1.state
                     .tcp_bypass
                     .retain(|_, ts| now.duration_since(*ts) < Duration::from_secs(300));
+                eng1.state.prune_idle_udp_flows(Duration::from_secs(300));
                 eng1.state
                     .udp_relays
                     .retain(|_, ch| ch.is_recent(now, Duration::from_secs(65)));
@@ -547,6 +709,8 @@ impl AntlaneEngine {
                 eng1.state
                     .dns_log_last
                     .retain(|_, ts| now.duration_since(*ts) < Duration::from_secs(30));
+                eng1.state
+                    .prune_direct_bypass_log_last(Duration::from_secs(30));
             }
         }));
 
@@ -566,6 +730,17 @@ impl AntlaneEngine {
             loop {
                 ticker.tick().await;
                 eng2.check_all_proxies_and_sync_wfp().await;
+                let poll_res = match tokio::task::spawn_blocking(
+                    crate::gateway::try_detect_default_ipv4_gateways,
+                )
+                .await
+                {
+                    Ok(Ok(gws)) => Ok(gws),
+                    Ok(Err(code)) => Err(format!("Win32 error {code}")),
+                    Err(e) => Err(e.to_string()),
+                };
+                eng2.apply_default_gateway_poll_result(poll_res, || eng2.sync_wfp_state())
+                    .await;
                 pkg_check_ticks = pkg_check_ticks.wrapping_add(1);
                 if pkg_check_ticks % 6 == 0 {
                     let pkg_rules = collect_protected_package_family_rules(
@@ -617,6 +792,9 @@ impl AntlaneEngine {
             let mut last_pid = eng3.mihomo.runtime_pid();
             loop {
                 ticker.tick().await;
+                if eng3.config_error.read().unwrap().is_some() {
+                    continue;
+                }
                 let block_ipv6 = eng3.state.config.read().unwrap().block_ipv6_on_proxy;
                 let changed = eng3.mihomo.reconcile_watchdog(block_ipv6).await;
                 let cur_pid = eng3.mihomo.runtime_pid();
@@ -645,6 +823,9 @@ impl AntlaneEngine {
             ticker.tick().await;
             loop {
                 ticker.tick().await;
+                if eng4.config_error.read().unwrap().is_some() {
+                    continue;
+                }
                 let due_ids = eng4.mihomo.due_auto_update_profile_ids();
                 for id in due_ids {
                     if let Err(e) = eng4.refresh_mihomo_profile(id).await {
@@ -786,7 +967,9 @@ impl AntlaneEngine {
             &self.state,
             self.mihomo.runtime_proxy(),
             self.mihomo.runtime_target_ports(),
+            self.mihomo.runtime_quic_rules_port(),
             self.mihomo.runtime_ks_rules_port(),
+            self.mihomo.runtime_ks_quic_rules_port(),
             self.mihomo.runtime_ks_target_ports(),
             next_blocked,
             self.mihomo.runtime_ks_strict_epoch(),
@@ -948,6 +1131,65 @@ impl AntlaneEngine {
         Ok(())
     }
 
+    async fn apply_default_gateway_poll_result<F, Fut>(
+        &self,
+        poll_result: std::result::Result<Vec<std::net::Ipv4Addr>, String>,
+        sync_wfp: F,
+    ) -> bool
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<()>>,
+    {
+        let gw_changed = match poll_result {
+            Ok(gws) => self.state.update_default_gateways(gws),
+            Err(err) => {
+                warn!(
+                    "Periodic IPv4 default gateway detection failed ({}); retaining last valid gateway state",
+                    err
+                );
+                false
+            }
+        };
+        let (should_clear_caches, needs_wfp_gw_policy) = {
+            let cfg = self.state.config.read().unwrap();
+            let has_lan_bypass = cfg.rules.iter().any(|r| {
+                r.enabled
+                    && r.bypass_lan_direct
+                    && matches!(r.action, RuleAction::Proxy { .. })
+            });
+            let needs_wfp = cfg.direct_bypass.allow_during_kill_switch
+                && cfg.direct_bypass.exclude_default_gateway
+                && cfg.rules.iter().any(|r| {
+                    r.enabled
+                        && r.kill_switch
+                        && r.bypass_lan_direct
+                        && matches!(r.action, RuleAction::Proxy { .. })
+                });
+            (
+                gw_changed && has_lan_bypass && cfg.direct_bypass.exclude_default_gateway,
+                needs_wfp,
+            )
+        };
+        if should_clear_caches {
+            self.state.clear_caches();
+        }
+        let current_gws = self.state.current_default_gateways_opt();
+        let wfp_gw_out_of_sync = needs_wfp_gw_policy
+            && *self.wfp_applied_default_gateways.read().unwrap()
+                != WfpAppliedGatewayState::Applied(current_gws);
+        if wfp_gw_out_of_sync && self.config_error.read().unwrap().is_none() {
+            info!("Detected IPv4 default gateway change or pending WFP gateway sync; resyncing WFP rules");
+            if let Err(e) = sync_wfp().await {
+                warn!(
+                    "Failed resyncing WFP for IPv4 default gateway state (will retry): {}",
+                    e
+                );
+            }
+            return true;
+        }
+        false
+    }
+
     pub async fn sync_wfp_state(&self) -> Result<()> {
         if self.config_error.read().unwrap().is_some() {
             return Err(anyhow!("配置文件加载失败，已跳过 WFP 同步以保留现有内核规则"));
@@ -984,6 +1226,8 @@ impl AntlaneEngine {
                         self.wfp_active.store(false, Ordering::Relaxed);
                         self.wfp_filters.write().unwrap().clear();
                         *self.wfp_error.write().unwrap() = None;
+                        *self.wfp_applied_default_gateways.write().unwrap() =
+                            WfpAppliedGatewayState::Unsynced;
                         if let Err(e) = write_wfp_audit_manifest(&self.config_path, &[], &[]) {
                             warn!("Failed writing WFP audit manifest: {}", e);
                         }
@@ -993,6 +1237,8 @@ impl AntlaneEngine {
                         let msg = e.to_string();
                         warn!("WFP cleanup during sync failed: {}", msg);
                         *self.wfp_error.write().unwrap() = Some(msg);
+                        *self.wfp_applied_default_gateways.write().unwrap() =
+                            WfpAppliedGatewayState::Unsynced;
                         self.refresh_wfp_state_from_bfe(&[]);
                         return Err(e);
                     }
@@ -1002,6 +1248,8 @@ impl AntlaneEngine {
                 self.wfp_active.store(false, Ordering::Relaxed);
                 self.wfp_filters.write().unwrap().clear();
                 *self.wfp_error.write().unwrap() = None;
+                *self.wfp_applied_default_gateways.write().unwrap() =
+                    WfpAppliedGatewayState::Unsynced;
                 let _ = write_wfp_audit_manifest(&self.config_path, &[], &[]);
                 return Ok(());
             }
@@ -1018,6 +1266,8 @@ impl AntlaneEngine {
                     let msg = e.to_string();
                     warn!("Failed re-initializing WFP Kill Switch: {}", msg);
                     *self.wfp_error.write().unwrap() = Some(msg);
+                    *self.wfp_applied_default_gateways.write().unwrap() =
+                        WfpAppliedGatewayState::Unsynced;
                     self.refresh_wfp_state_from_bfe(&[]);
                     return Err(e);
                 }
@@ -1028,6 +1278,8 @@ impl AntlaneEngine {
                 let msg = e.to_string();
                 warn!("WFP relay port exemption update failed: {}", msg);
                 *self.wfp_error.write().unwrap() = Some(msg);
+                *self.wfp_applied_default_gateways.write().unwrap() =
+                    WfpAppliedGatewayState::Unsynced;
                 self.refresh_wfp_state_from_bfe(&[]);
                 return Err(e);
             }
@@ -1039,11 +1291,13 @@ impl AntlaneEngine {
                 .keys()
                 .copied()
                 .collect();
+            let default_gateways = self.state.current_default_gateways_opt();
             match wfp.sync_rules(
                 &cfg,
                 self.is_windivert_loaded(),
                 &health,
                 &direct_blocked_ids,
+                default_gateways.as_deref(),
             ) {
                 Ok(report) => {
                     self.persistent_rules
@@ -1051,6 +1305,8 @@ impl AntlaneEngine {
                     self.wfp_active.store(true, Ordering::Relaxed);
                     *self.wfp_filters.write().unwrap() = report.filters.clone();
                     *self.wfp_error.write().unwrap() = None;
+                    *self.wfp_applied_default_gateways.write().unwrap() =
+                        WfpAppliedGatewayState::Applied(default_gateways);
                     if let Err(e) = write_wfp_audit_manifest(
                         &self.config_path,
                         &report.target_executables,
@@ -1064,6 +1320,8 @@ impl AntlaneEngine {
                     let msg = e.to_string();
                     warn!("WFP sync_rules failed: {}", msg);
                     *self.wfp_error.write().unwrap() = Some(msg);
+                    *self.wfp_applied_default_gateways.write().unwrap() =
+                        WfpAppliedGatewayState::Unsynced;
                     self.refresh_wfp_state_from_bfe(&[]);
                     return Err(e);
                 }
@@ -1102,9 +1360,12 @@ impl AntlaneEngine {
         let total_proxied = self.state.counters.total_proxied.load(Ordering::Relaxed);
         let total_blocked = self.state.counters.total_blocked.load(Ordering::Relaxed);
         let active_tracked_pids = self.state.process_tree.tracked_count();
-        let privileged_proxy_ids = collect_privileged_proxy_ids(&redacted_cfg)
+        let privileged_proxy_ids = self
+            .collect_effective_privileged_proxy_ids(&redacted_cfg)
             .into_iter()
             .collect();
+        let detected_default_gateways =
+            crate::gateway::format_ipv4_gateways(&self.state.current_default_gateways());
 
         EngineStatus {
             service_running: true,
@@ -1126,6 +1387,7 @@ impl AntlaneEngine {
             total_blocked: Some(total_blocked),
             privileged_proxy_ids,
             user_scoped: false,
+            detected_default_gateways,
             config: redacted_cfg,
             diagnostics: Some(DiagnosticsSnapshot {
                 relay_port,
@@ -1155,7 +1417,7 @@ impl AntlaneEngine {
             raw_proxies,
         ) = {
             let cfg = self.state.config.read().unwrap();
-            let priv_ids = collect_privileged_proxy_ids(&cfg);
+            let priv_ids = self.collect_effective_privileged_proxy_ids(&cfg);
             let enabled_cnt = cfg.rules.iter().filter(|r| r.enabled).count();
             let ks_cnt = cfg
                 .rules
@@ -1706,6 +1968,65 @@ impl AntlaneEngine {
         Ok(())
     }
 
+    pub async fn save_direct_bypass_config(&self, config: DirectBypassConfig) -> Result<()> {
+        self.save_direct_bypass_config_for_caller(config, true)
+            .await
+    }
+
+    pub async fn save_direct_bypass_config_for_caller(
+        &self,
+        config: DirectBypassConfig,
+        caller_elevated: bool,
+    ) -> Result<()> {
+        if !caller_elevated {
+            return Err(anyhow!(
+                "拒绝访问：修改局域网直连白名单及 Kill Switch 直连策略需要管理员权限，请以管理员身份重启 Antlane"
+            ));
+        }
+        self.ensure_config_writable()?;
+        let _rule_guard = self.rule_mutation_lock.lock().await;
+        let (normalized_cfg, compiled_targets) =
+            normalize_and_validate_direct_bypass_config(&config).map_err(|e| anyhow!(e))?;
+
+        {
+            let mut cfg = self.state.config.write().unwrap();
+            let prev_direct_bypass = cfg.direct_bypass.clone();
+            cfg.direct_bypass = normalized_cfg;
+            if let Err(e) = save_config(&self.config_path, &cfg) {
+                cfg.direct_bypass = prev_direct_bypass;
+                return Err(e);
+            }
+        }
+
+        let refreshed_gateways =
+            match tokio::task::spawn_blocking(crate::gateway::try_detect_default_ipv4_gateways)
+                .await
+            {
+                Ok(Ok(gws)) => Some(gws),
+                Ok(Err(code)) => {
+                    warn!(
+                        "IPv4 default gateway detection failed (Win32 error {}) while saving direct-bypass config; retaining previous gateway state",
+                        code
+                    );
+                    None
+                }
+                Err(e) => {
+                    warn!(
+                        "IPv4 default gateway detection task failed while saving direct-bypass config: {}; retaining previous gateway state",
+                        e
+                    );
+                    None
+                }
+            };
+        self.state
+            .update_direct_bypass_runtime_opt(compiled_targets, refreshed_gateways);
+        self.state.clear_caches();
+        self.sync_wfp_state()
+            .await
+            .map_err(|e| anyhow!("直连绕过策略已保存，但 WFP 内核同步失败: {e}"))?;
+        Ok(())
+    }
+
     fn validate_custom_proxy_loopback_conflict(
         &self,
         host: &str,
@@ -1758,13 +2079,26 @@ impl AntlaneEngine {
             let cfg = self.state.config.read().unwrap();
             let existing_match = cfg.proxies.iter().any(|p| p.id == proxy.id);
             if !caller_elevated {
+                let (all_updater_custom_protected, updater_reachable_ids) = self
+                    .mihomo
+                    .collect_system_updater_reachable_custom_proxy_ids(&cfg.system_updater);
                 if existing_match {
                     if let Some(reason) =
                         proxy_referenced_by_privileged_policy(&cfg, proxy.id, "修改")
                     {
                         return Err(anyhow!(reason));
                     }
+                    if all_updater_custom_protected || updater_reachable_ids.contains(&proxy.id) {
+                        return Err(anyhow!(
+                            "该独立代理正被「系统应用更新通道」经由订阅策略组或拨号链间接引用，非管理员模式禁止修改，请以管理员身份重启 Antlane 后修改"
+                        ));
+                    }
                 } else {
+                    if all_updater_custom_protected {
+                        return Err(anyhow!(
+                            "当前「系统应用更新通道」关联策略组包含动态节点源或全量代理收集（include-all-proxies / GLOBAL），新增独立代理可能被系统更新出站选中，请以管理员身份操作"
+                        ));
+                    }
                     let no_explicit_target_override = cfg
                         .system_updater
                         .target_override
@@ -1864,6 +2198,14 @@ impl AntlaneEngine {
                 if let Some(reason) = proxy_referenced_by_privileged_policy(&cfg, proxy_id, "删除")
                 {
                     return Err(anyhow!(reason));
+                }
+                let (all_updater_custom_protected, updater_reachable_ids) = self
+                    .mihomo
+                    .collect_system_updater_reachable_custom_proxy_ids(&cfg.system_updater);
+                if all_updater_custom_protected || updater_reachable_ids.contains(&proxy_id) {
+                    return Err(anyhow!(
+                        "该独立代理正被「系统应用更新通道」经由订阅策略组或拨号链间接引用，非管理员模式禁止删除，请以管理员身份重启 Antlane 后删除"
+                    ));
                 }
             }
             if let Some(rule) = cfg.rules.iter().find(|r| {
@@ -2077,6 +2419,9 @@ impl AntlaneEngine {
                 }
                 RuleAction::Direct | RuleAction::Block => {
                     rule.mihomo_target = None;
+                    rule.allow_quic = false;
+                    rule.bypass_tailscale = false;
+                    rule.bypass_lan_direct = false;
                 }
             }
             let prev = cfg.rules.clone();
@@ -2104,24 +2449,34 @@ impl AntlaneEngine {
                 "已开启防泄露（Kill Switch）的代理规则不允许直接绑定 DIRECT / PASS / COMPATIBLE，请先关闭防泄露或改为有效代理组/节点"
             ));
         }
-        let activates_policy =
-            rule.enabled && uses_builtin_mihomo && (rule.mihomo_target.is_some() || rule.kill_switch);
+        let activates_policy = rule.enabled
+            && uses_builtin_mihomo
+            && (rule.mihomo_target.is_some() || rule.kill_switch || rule.allow_quic);
         let next_bindings = extract_mihomo_rule_bindings(&next_rules_preview);
         let prev_ks_rules = extract_mihomo_kill_switch_rules(&prev_rules);
         let next_ks_rules = extract_mihomo_kill_switch_rules(&next_rules_preview);
+        let prev_non_ks_quic = has_non_ks_allow_quic_auto_rules(&prev_rules);
+        let next_non_ks_quic = has_non_ks_allow_quic_auto_rules(&next_rules_preview);
 
         // Create dedicated IN-NAME listeners / KS strict sub-rules and publish ports+blocks BEFORE routing traffic
         let mut pre_reloaded = false;
         if activates_policy {
             pre_reloaded = self
                 .mihomo
-                .set_rule_policies(next_bindings.clone(), next_ks_rules.clone(), block_ipv6)
+                .set_rule_policies(
+                    next_bindings.clone(),
+                    next_ks_rules.clone(),
+                    next_non_ks_quic,
+                    block_ipv6,
+                )
                 .await?;
             apply_mihomo_runtime_snapshot_to_state(
                 &self.state,
                 self.mihomo.runtime_proxy(),
                 self.mihomo.runtime_target_ports(),
+                self.mihomo.runtime_quic_rules_port(),
                 self.mihomo.runtime_ks_rules_port(),
+                self.mihomo.runtime_ks_quic_rules_port(),
                 self.mihomo.runtime_ks_target_ports(),
                 self.mihomo.runtime_direct_blocked_rules(),
                 self.mihomo.runtime_ks_strict_epoch(),
@@ -2150,7 +2505,12 @@ impl AntlaneEngine {
                 if activates_policy {
                     let rb_reloaded = self
                         .mihomo
-                        .set_rule_policies(prev_bindings, prev_ks_rules, block_ipv6)
+                        .set_rule_policies(
+                            prev_bindings,
+                            prev_ks_rules,
+                            prev_non_ks_quic,
+                            block_ipv6,
+                        )
                         .await
                         .unwrap_or(false);
                     if pre_reloaded || rb_reloaded {
@@ -2160,7 +2520,9 @@ impl AntlaneEngine {
                             &self.state,
                             self.mihomo.runtime_proxy(),
                             self.mihomo.runtime_target_ports(),
+                            self.mihomo.runtime_quic_rules_port(),
                             self.mihomo.runtime_ks_rules_port(),
+                            self.mihomo.runtime_ks_quic_rules_port(),
                             self.mihomo.runtime_ks_target_ports(),
                             self.mihomo.runtime_direct_blocked_rules(),
                             self.mihomo.runtime_ks_strict_epoch(),
@@ -2181,7 +2543,7 @@ impl AntlaneEngine {
         } else if !activates_policy {
             match self
                 .mihomo
-                .set_rule_policies(next_bindings, next_ks_rules, block_ipv6)
+                .set_rule_policies(next_bindings, next_ks_rules, next_non_ks_quic, block_ipv6)
                 .await
             {
                 Ok(true) => self.sync_mihomo_runtime_to_state().await,
@@ -2197,7 +2559,9 @@ impl AntlaneEngine {
                         &self.state,
                         self.mihomo.runtime_proxy(),
                         self.mihomo.runtime_target_ports(),
+                        self.mihomo.runtime_quic_rules_port(),
                         self.mihomo.runtime_ks_rules_port(),
+                        self.mihomo.runtime_ks_quic_rules_port(),
                         self.mihomo.runtime_ks_target_ports(),
                         next_blocked,
                         self.mihomo.runtime_ks_strict_epoch(),
@@ -2232,6 +2596,7 @@ impl AntlaneEngine {
             .set_rule_policies(
                 extract_mihomo_rule_bindings(&rules_snapshot),
                 extract_mihomo_kill_switch_rules(&rules_snapshot),
+                has_non_ks_allow_quic_auto_rules(&rules_snapshot),
                 block_ipv6,
             )
             .await
@@ -2249,7 +2614,9 @@ impl AntlaneEngine {
                     &self.state,
                     self.mihomo.runtime_proxy(),
                     self.mihomo.runtime_target_ports(),
+                    self.mihomo.runtime_quic_rules_port(),
                     self.mihomo.runtime_ks_rules_port(),
+                    self.mihomo.runtime_ks_quic_rules_port(),
                     self.mihomo.runtime_ks_target_ports(),
                     next_blocked,
                     self.mihomo.runtime_ks_strict_epoch(),
@@ -2400,6 +2767,7 @@ impl AntlaneEngine {
         mutation: MihomoConfigMutation,
         caller_elevated: bool,
     ) -> Result<()> {
+        self.ensure_config_writable()?;
         let relay_port = self
             .interceptor
             .lock()
@@ -2483,6 +2851,7 @@ impl AntlaneEngine {
     }
 
     pub async fn save_user_mihomo_config(&self, patch: UserMihomoConfigPatch) -> Result<()> {
+        self.ensure_config_writable()?;
         let relay_port = self
             .interceptor
             .lock()
@@ -2522,6 +2891,7 @@ impl AntlaneEngine {
         yaml_content: String,
         caller_elevated: bool,
     ) -> Result<MihomoProfile> {
+        self.ensure_config_writable()?;
         let _rule_guard = self.rule_mutation_lock.lock().await;
         let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
         let res = self
@@ -2533,6 +2903,7 @@ impl AntlaneEngine {
     }
 
     pub async fn reload_mihomo(&self) -> Result<()> {
+        self.ensure_config_writable()?;
         let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
         let prev_dns_port = self.mihomo.runtime_dns_port();
         let prev_applied_dns = self.mihomo.applied_dns_state();
@@ -2568,6 +2939,7 @@ impl AntlaneEngine {
         &self,
         log_level: antlane_common::MihomoLogLevel,
     ) -> Result<()> {
+        self.ensure_config_writable()?;
         let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
         let res = self.mihomo.set_log_level(log_level, block_ipv6).await;
         self.sync_mihomo_runtime_to_state().await;
@@ -2619,6 +2991,7 @@ impl AntlaneEngine {
         activate: bool,
         caller_elevated: bool,
     ) -> Result<MihomoProfile> {
+        self.ensure_config_writable()?;
         let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
         let fallback_proxy = if use_proxy_for_update {
             self.resolve_subscription_proxy_url()
@@ -2675,6 +3048,7 @@ impl AntlaneEngine {
         use_proxy_for_update: bool,
         caller_elevated: bool,
     ) -> Result<()> {
+        self.ensure_config_writable()?;
         let _rule_guard = self.rule_mutation_lock.lock().await;
         self.mihomo
             .update_profile_meta_for_caller(
@@ -2698,6 +3072,7 @@ impl AntlaneEngine {
         id: Uuid,
         caller_elevated: bool,
     ) -> Result<MihomoProfile> {
+        self.ensure_config_writable()?;
         let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
         let fallback_proxy = self.resolve_subscription_proxy_url();
         let res = self
@@ -2717,6 +3092,7 @@ impl AntlaneEngine {
         id: Uuid,
         caller_elevated: bool,
     ) -> Result<()> {
+        self.ensure_config_writable()?;
         let _rule_guard = self.rule_mutation_lock.lock().await;
         let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
         let res = self
@@ -2736,6 +3112,7 @@ impl AntlaneEngine {
         id: Uuid,
         caller_elevated: bool,
     ) -> Result<()> {
+        self.ensure_config_writable()?;
         let _rule_guard = self.rule_mutation_lock.lock().await;
         let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
         let res = self
@@ -2802,6 +3179,7 @@ impl AntlaneEngine {
         apply: bool,
         caller_elevated: bool,
     ) -> Result<(RoutingTemplate, Vec<String>)> {
+        self.ensure_config_writable()?;
         let _rule_guard = self.rule_mutation_lock.lock().await;
         let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
         let (tpl, stripped, reloaded) = self
@@ -2837,6 +3215,7 @@ impl AntlaneEngine {
         name: Option<String>,
         caller_elevated: bool,
     ) -> Result<(RoutingTemplate, Vec<String>)> {
+        self.ensure_config_writable()?;
         let _rule_guard = self.rule_mutation_lock.lock().await;
         let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
         self.mihomo
@@ -2853,6 +3232,7 @@ impl AntlaneEngine {
         id: Option<Uuid>,
         caller_elevated: bool,
     ) -> Result<()> {
+        self.ensure_config_writable()?;
         let _rule_guard = self.rule_mutation_lock.lock().await;
         let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
         let res = self
@@ -2874,6 +3254,7 @@ impl AntlaneEngine {
         id: Uuid,
         caller_elevated: bool,
     ) -> Result<()> {
+        self.ensure_config_writable()?;
         let _rule_guard = self.rule_mutation_lock.lock().await;
         let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
         let res = self
@@ -2908,6 +3289,17 @@ impl AntlaneEngine {
     }
 
     pub async fn set_mihomo_mode(&self, mode: MihomoMode) -> Result<()> {
+        self.set_mihomo_mode_for_caller(mode, true).await
+    }
+
+    pub async fn set_mihomo_mode_for_caller(
+        &self,
+        mode: MihomoMode,
+        caller_elevated: bool,
+    ) -> Result<()> {
+        self.ensure_config_writable()?;
+        self.mihomo
+            .check_mode_change_allowed_for_caller(mode, caller_elevated)?;
         let prev_cfg = self.mihomo.config();
         let dns_active = prev_cfg.enabled && prev_cfg.dns.scope != DnsProxyScope::Off;
         let system_updater_active = self.state.config.read().unwrap().system_updater.enabled;
@@ -2917,7 +3309,10 @@ impl AntlaneEngine {
             self.state.clear_caches();
             let _ = self.sync_wfp_state().await;
         }
-        let res = self.mihomo.set_mode(mode, block_ipv6).await;
+        let res = self
+            .mihomo
+            .set_mode_for_caller(mode, block_ipv6, caller_elevated)
+            .await;
         self.sync_mihomo_runtime_to_state().await;
         if res.is_ok() && prev_cfg.mode != mode && (dns_active || system_updater_active) {
             self.state.clear_caches();
@@ -2935,6 +3330,18 @@ impl AntlaneEngine {
     }
 
     pub async fn select_mihomo_proxy(&self, group: &str, proxy: &str) -> Result<()> {
+        self.select_mihomo_proxy_for_caller(group, proxy, true).await
+    }
+
+    pub async fn select_mihomo_proxy_for_caller(
+        &self,
+        group: &str,
+        proxy: &str,
+        caller_elevated: bool,
+    ) -> Result<()> {
+        self.ensure_config_writable()?;
+        self.mihomo
+            .check_select_proxy_allowed_for_caller(group, caller_elevated)?;
         let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
         let preview = self.mihomo.preview_direct_blocks_for_selection(group, proxy);
         let pre_blocked = self.apply_direct_block_preview(&preview);
@@ -2942,14 +3349,17 @@ impl AntlaneEngine {
             self.state.clear_caches();
             let _ = self.sync_wfp_state().await;
         }
-        let outcome: SelectProxyOutcome =
-            match self.mihomo.select_proxy(group, proxy, block_ipv6).await {
-                Ok(outcome) => outcome,
-                Err(e) => {
-                    self.sync_mihomo_runtime_to_state().await;
-                    return Err(e);
-                }
-            };
+        let outcome: SelectProxyOutcome = match self
+            .mihomo
+            .select_proxy_for_caller(group, proxy, block_ipv6, caller_elevated)
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                self.sync_mihomo_runtime_to_state().await;
+                return Err(e);
+            }
+        };
         if outcome.reloaded_yaml
             || outcome.dns_changed
             || outcome.direct_blocks_changed
@@ -3005,6 +3415,7 @@ impl AntlaneEngine {
         activate: bool,
         caller_elevated: bool,
     ) -> Result<MihomoProfile> {
+        self.ensure_config_writable()?;
         let _rule_guard = self.rule_mutation_lock.lock().await;
         let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
         let res = self
@@ -3030,6 +3441,7 @@ impl AntlaneEngine {
     }
 
     pub async fn update_geo_asset(&self, name: &str, use_proxy: bool) -> Result<Vec<GeoAssetInfo>> {
+        self.ensure_config_writable()?;
         let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
         let proxy_url = if use_proxy {
             self.resolve_subscription_proxy_url()
@@ -3170,11 +3582,24 @@ impl AntlaneEngine {
         let prev_app_config = self.state.config.read().unwrap().clone();
         let prev_mihomo_cfg = self.mihomo.config();
         let had_config_error = self.config_error.read().unwrap().is_some();
-        let prev_config_raw = if had_config_error {
-            std::fs::read(&self.config_path).ok()
-        } else {
-            None
-        };
+        let journal_path = pending_backup_import_journal_path(&self.config_path);
+        let mihomo_snapshot_path = pending_backup_import_mihomo_snapshot_path(&self.config_path);
+        let (baseline_raw, mut active_journal, created_new_journal, prefer_raw_from_prior_journal) =
+            match prepare_backup_import_journal_and_snapshot(
+                &self.config_path,
+                &journal_path,
+                &mihomo_snapshot_path,
+                prepared.profiles.is_some(),
+                prepared.routing_templates.is_some(),
+            ) {
+                Ok(prepared_journal) => prepared_journal,
+                Err(prep_err) => {
+                    let detail = prep_err.to_string();
+                    error!("{}", detail);
+                    *self.config_error.write().unwrap() = Some(detail);
+                    return Err(prep_err);
+                }
+            };
 
         let rollback_backup_path = if had_config_error {
             None
@@ -3197,10 +3622,57 @@ impl AntlaneEngine {
         if disabling_engine {
             staged_app_config.engine_enabled = true;
         }
-        save_config(&self.config_path, &staged_app_config)?;
+        if let Err(save_err) = save_config(&self.config_path, &staged_app_config) {
+            if created_new_journal && std::fs::read(&self.config_path).ok() == baseline_raw {
+                if remove_pending_backup_import_journal(&journal_path).is_ok() {
+                    let _ = remove_pending_mihomo_snapshot(&mihomo_snapshot_path);
+                }
+            }
+            return Err(save_err);
+        }
+
+        // Transition journal to MutatingMihomo BEFORE touching any Mihomo files so an abrupt
+        // crash or kill mid-restore always knows both config.json and Mihomo require recovery.
+        active_journal.stage = BackupImportJournalStage::MutatingMihomo;
+        if let Err(stage_err) = write_pending_backup_import_journal(&journal_path, &active_journal) {
+            let prefer_raw_restore = had_config_error
+                || !created_new_journal
+                || prefer_raw_from_prior_journal
+                || baseline_raw.is_none();
+            let (mut rollback_err, main_rollback_ok) =
+                rollback_main_config_after_backup_failure_with_status(
+                    &self.config_error,
+                    had_config_error,
+                    prefer_raw_restore,
+                    &prev_app_config,
+                    baseline_raw.as_deref(),
+                    anyhow!(
+                        "进入 Mihomo 还原阶段前更新恢复日志 ({}) 失败，已中止并回滚主配置: {stage_err}",
+                        journal_path.display()
+                    ),
+                    |cfg| save_config(&self.config_path, cfg),
+                    |raw| restore_raw_config_file_atomic(&self.config_path, raw),
+                );
+            if main_rollback_ok && !active_journal.mihomo_rollback_incomplete {
+                if let Err(rm_err) = remove_pending_backup_import_journal(&journal_path) {
+                    let rm_msg = format!(
+                        "主配置已回滚，但清理恢复日志 ({}) 失败；已暂停后续写入以防重启误触发恢复: {rm_err}",
+                        journal_path.display()
+                    );
+                    error!("{}", rm_msg);
+                    *self.config_error.write().unwrap() = Some(rm_msg.clone());
+                    rollback_err = anyhow!("{rollback_err}；{rm_msg}");
+                } else {
+                    let _ = remove_pending_mihomo_snapshot(&mihomo_snapshot_path);
+                }
+            }
+            return Err(rollback_err);
+        }
 
         let new_bindings = extract_mihomo_rule_bindings(&prepared.app_config.rules);
         let new_ks_rules = extract_mihomo_kill_switch_rules(&prepared.app_config.rules);
+        let new_non_ks_allow_quic_auto =
+            has_non_ks_allow_quic_auto_rules(&prepared.app_config.rules);
         let profiles_preserved_existing = prepared.profiles.is_none();
         let profiles_imported = prepared
             .profiles
@@ -3216,13 +3688,14 @@ impl AntlaneEngine {
 
         let mihomo_restore_warnings = match self
             .mihomo
-            .restore_from_backup(
+            .restore_from_backup_with_quic(
                 prepared.mihomo_config,
                 profiles_arg,
                 templates_arg,
                 prepared.app_config.proxies.clone(),
                 new_bindings,
                 new_ks_rules,
+                new_non_ks_allow_quic_auto,
                 prepared.app_config.system_updater.clone(),
                 prepared.app_config.default_proxy_id,
                 prepared.app_config.block_ipv6_on_proxy,
@@ -3232,23 +3705,57 @@ impl AntlaneEngine {
         {
             Ok(w) => w,
             Err(e) => {
-                if had_config_error {
-                    if let Some(raw) = prev_config_raw {
-                        let tmp = self
-                            .config_path
-                            .with_extension(format!("rollback.{}.tmp", std::process::id()));
-                        if std::fs::write(&tmp, &raw).is_ok() {
-                            if std::fs::rename(&tmp, &self.config_path).is_err() {
-                                let _ = std::fs::remove_file(&tmp);
-                            } else {
-                                harden_program_data_path(&self.config_path);
-                            }
-                        }
+                self.sync_mihomo_runtime_to_state().await;
+                let mihomo_rollback_incomplete = active_journal.mihomo_rollback_incomplete
+                    || e.downcast_ref::<MihomoBackupRestoreError>()
+                        .is_some_and(|m| m.rollback_incomplete);
+                let prefer_raw_restore = had_config_error
+                    || !created_new_journal
+                    || prefer_raw_from_prior_journal
+                    || baseline_raw.is_none();
+                let (mut rollback_err, main_rollback_ok) =
+                    rollback_main_config_after_backup_failure_with_status(
+                        &self.config_error,
+                        had_config_error,
+                        prefer_raw_restore,
+                        &prev_app_config,
+                        baseline_raw.as_deref(),
+                        e,
+                        |cfg| save_config(&self.config_path, cfg),
+                        |raw| restore_raw_config_file_atomic(&self.config_path, raw),
+                    );
+                if main_rollback_ok && !mihomo_rollback_incomplete {
+                    if let Err(rm_err) = remove_pending_backup_import_journal(&journal_path) {
+                        let rm_msg = format!(
+                            "还原备份失败且主配置已回滚，但清理恢复日志 ({}) 失败；已暂停后续写入以防下次启动误触发旧基线恢复，请检查文件锁定/权限: {rm_err}",
+                            journal_path.display()
+                        );
+                        error!("{}", rm_msg);
+                        *self.config_error.write().unwrap() = Some(rm_msg.clone());
+                        rollback_err = anyhow!("{rollback_err}；{rm_msg}");
+                    } else {
+                        let _ = remove_pending_mihomo_snapshot(&mihomo_snapshot_path);
                     }
                 } else {
-                    let _ = save_config(&self.config_path, &prev_app_config);
+                    active_journal.mihomo_rollback_incomplete = mihomo_rollback_incomplete;
+                    active_journal.detail = Some(rollback_err.to_string());
+                    if mihomo_rollback_incomplete && self.config_error.read().unwrap().is_none() {
+                        *self.config_error.write().unwrap() = Some(format!(
+                            "备份导入失败且内置 Mihomo 回滚未完成，磁盘与内存规则可能不一致（已保留恢复日志并暂停后续配置写入，请检查文件锁定/权限后重新导入有效备份）: {rollback_err}"
+                        ));
+                    }
+                    if let Err(j_err) =
+                        write_pending_backup_import_journal(&journal_path, &active_journal)
+                    {
+                        let j_msg = format!(
+                            "更新恢复日志 ({}) 状态失败（原导入前基线仍保留）: {j_err}",
+                            journal_path.display()
+                        );
+                        error!("{}", j_msg);
+                        rollback_err = anyhow!("{rollback_err}；{j_msg}");
+                    }
                 }
-                return Err(e);
+                return Err(rollback_err);
             }
         };
 
@@ -3257,7 +3764,9 @@ impl AntlaneEngine {
             &self.state,
             self.mihomo.runtime_proxy(),
             self.mihomo.runtime_target_ports(),
+            self.mihomo.runtime_quic_rules_port(),
             self.mihomo.runtime_ks_rules_port(),
+            self.mihomo.runtime_ks_quic_rules_port(),
             self.mihomo.runtime_ks_target_ports(),
             self.mihomo.runtime_direct_blocked_rules(),
             self.mihomo.runtime_ks_strict_epoch(),
@@ -3298,6 +3807,36 @@ impl AntlaneEngine {
         self.sync_mihomo_runtime_to_state().await;
         let _ = self.flush_dns_cache();
 
+        if let Err(rm_err) = remove_pending_backup_import_journal(&journal_path) {
+            // Both config.json and Mihomo are already committed; mark journal CommittedPendingCleanup
+            // so a restart will clean it up instead of rolling back only config.json.
+            let committed_marker = PendingBackupImportJournal {
+                schema_version: 1,
+                created_at_ms: now_unix_ms(),
+                stage: BackupImportJournalStage::CommittedPendingCleanup,
+                prev_config_present: false,
+                prev_config_raw_b64: None,
+                mihomo_snapshot_sha256: None,
+                mihomo_rollback_incomplete: false,
+                detail: Some(format!("清理恢复日志失败: {rm_err}")),
+            };
+            if write_pending_backup_import_journal(&journal_path, &committed_marker).is_ok() {
+                let _ = remove_pending_mihomo_snapshot(&mihomo_snapshot_path);
+            }
+            let msg = format!(
+                "配置已导入并应用，但清理备份导入恢复日志 ({}) 失败；已暂停后续配置写入，请检查文件锁定/权限后重新导入或确认处理恢复日志再继续: {rm_err}",
+                journal_path.display()
+            );
+            error!("{}", msg);
+            *self.config_error.write().unwrap() = Some(msg.clone());
+            warnings.push(BackupWarning {
+                code: "recovery_journal_cleanup_failed".to_string(),
+                message: msg,
+            });
+        } else {
+            let _ = remove_pending_mihomo_snapshot(&mihomo_snapshot_path);
+        }
+
         info!(
             "Configuration backup restored: rules={}, custom_proxies={}, custom_rules={}, profiles_imported={}, preserved_existing={}",
             rules_imported,
@@ -3319,6 +3858,19 @@ impl AntlaneEngine {
         })
     }
 
+    fn collect_effective_privileged_proxy_ids(&self, cfg: &AppConfig) -> HashSet<Uuid> {
+        let mut ids = collect_privileged_proxy_ids(cfg);
+        let (all_updater_custom_protected, updater_reachable_ids) = self
+            .mihomo
+            .collect_system_updater_reachable_custom_proxy_ids(&cfg.system_updater);
+        if all_updater_custom_protected {
+            ids.extend(cfg.proxies.iter().map(|p| p.id));
+        } else {
+            ids.extend(updater_reachable_ids);
+        }
+        ids
+    }
+
     pub async fn shutdown(&self) {
         let had_active_dns = self.state.dns_state.read().unwrap().scope != DnsProxyScope::Off;
         *self.state.dns_state.write().unwrap() = RuntimeDnsState::default();
@@ -3328,6 +3880,8 @@ impl AntlaneEngine {
         self.mihomo.stop().await;
         self.state.mihomo_pid.store(0, Ordering::SeqCst);
         *self.state.mihomo_proxy.write().unwrap() = None;
+        *self.state.mihomo_quic_rules_port.write().unwrap() = None;
+        *self.state.mihomo_ks_quic_rules_port.write().unwrap() = None;
         if let Some(mut interceptor) = self.interceptor.lock().await.take() {
             interceptor.stop();
         }
@@ -3498,14 +4052,130 @@ fn ensure_backup_export_authorized(encrypted: bool, caller_elevated: bool) -> Re
     Ok(())
 }
 
+fn read_pre_import_config_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(anyhow!(
+            "还原备份前读取现有主配置文件（{}）失败，为避免回滚快照不完整已中止操作: {e}",
+            path.display()
+        )),
+    }
+}
+
+fn restore_raw_config_file_atomic(target: &Path, raw: Option<&[u8]>) -> Result<()> {
+    match raw {
+        Some(bytes) => {
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)?;
+                harden_program_data_dir(parent);
+            }
+            let file_name = target
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("config.json");
+            let tmp = target.with_file_name(format!(
+                "{file_name}.rollback.{}.tmp",
+                Uuid::new_v4().simple()
+            ));
+            if let Err(e) = std::fs::write(&tmp, bytes) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e.into());
+            }
+            if let Err(e) = std::fs::rename(&tmp, target) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e.into());
+            }
+            harden_program_data_path(target);
+            Ok(())
+        }
+        None => match std::fs::remove_file(target) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.into()),
+        },
+    }
+}
+
+fn rollback_main_config_after_backup_failure_with_status<FSave, FRestoreRaw>(
+    config_error: &RwLock<Option<String>>,
+    had_config_error: bool,
+    prefer_raw_restore: bool,
+    prev_app_config: &AppConfig,
+    prev_config_raw: Option<&[u8]>,
+    primary_err: anyhow::Error,
+    save_prev_cfg: FSave,
+    restore_raw_cfg: FRestoreRaw,
+) -> (anyhow::Error, bool)
+where
+    FSave: FnOnce(&AppConfig) -> Result<()>,
+    FRestoreRaw: FnOnce(Option<&[u8]>) -> Result<()>,
+{
+    let rb_res = if had_config_error || prefer_raw_restore {
+        restore_raw_cfg(prev_config_raw)
+    } else {
+        save_prev_cfg(prev_app_config)
+    };
+    match rb_res {
+        Ok(()) => (primary_err, true),
+        Err(rb_err) => {
+            let full_msg = format!(
+                "还原备份失败: {primary_err}；且自动回滚主配置 (config.json) 失败（磁盘与内存规则可能不一致，已保留恢复日志并暂停后续配置写入，请检查文件锁定/权限后重新导入；重启服务将重新尝试恢复旧配置，请在恢复后核实配置状态）: {rb_err}"
+            );
+            error!("{}", full_msg);
+            let prev_err = config_error.read().unwrap().clone();
+            let err_state = match prev_err {
+                Some(old) if had_config_error => format!(
+                    "备份导入失败后主配置回滚写入失败，磁盘与内存状态可能不一致: {rb_err}（原加载错误: {old}）"
+                ),
+                _ => format!(
+                    "备份导入失败后主配置回滚写入失败，磁盘与内存状态可能不一致: {rb_err}"
+                ),
+            };
+            *config_error.write().unwrap() = Some(err_state);
+            (anyhow!(full_msg), false)
+        }
+    }
+}
+
+#[cfg(test)]
+fn rollback_main_config_after_backup_failure<FSave, FRestoreRaw>(
+    config_error: &RwLock<Option<String>>,
+    had_config_error: bool,
+    prev_app_config: &AppConfig,
+    prev_config_raw: Option<&[u8]>,
+    primary_err: anyhow::Error,
+    save_prev_cfg: FSave,
+    restore_raw_cfg: FRestoreRaw,
+) -> anyhow::Error
+where
+    FSave: FnOnce(&AppConfig) -> Result<()>,
+    FRestoreRaw: FnOnce(Option<&[u8]>) -> Result<()>,
+{
+    rollback_main_config_after_backup_failure_with_status(
+        config_error,
+        had_config_error,
+        false,
+        prev_app_config,
+        prev_config_raw,
+        primary_err,
+        save_prev_cfg,
+        restore_raw_cfg,
+    )
+    .0
+}
+
 fn commit_restored_app_state(
     state: &SharedInterceptorState,
     config_error: &RwLock<Option<String>>,
     app_config: AppConfig,
 ) {
     let rules_snapshot = app_config.rules.clone();
+    let compiled_lan_targets =
+        compile_valid_lan_targets(&app_config.direct_bypass.lan_targets);
     *state.config.write().unwrap() = app_config;
     *config_error.write().unwrap() = None;
+    state.update_compiled_lan_targets(compiled_lan_targets);
     state.process_tree.update_rules(&rules_snapshot);
     state.clear_caches();
 }
@@ -3600,11 +4270,14 @@ where
     warnings
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_mihomo_runtime_snapshot_to_state(
     state: &SharedInterceptorState,
     next_proxy: Option<ProxyServerConfig>,
     next_target_ports: HashMap<String, u16>,
+    next_quic_rules_port: Option<u16>,
     next_ks_rules_port: Option<u16>,
+    next_ks_quic_rules_port: Option<u16>,
     next_ks_target_ports: HashMap<String, u16>,
     next_direct_blocked_rules: Vec<RuleDirectBlockInfo>,
     next_ks_strict_epoch: u64,
@@ -3623,10 +4296,22 @@ fn apply_mihomo_runtime_snapshot_to_state(
         *guard = next_target_ports;
         changed
     };
+    let quic_rules_port_changed = {
+        let mut guard = state.mihomo_quic_rules_port.write().unwrap();
+        let changed = *guard != next_quic_rules_port;
+        *guard = next_quic_rules_port;
+        changed
+    };
     let ks_rules_port_changed = {
         let mut guard = state.mihomo_ks_rules_port.write().unwrap();
         let changed = *guard != next_ks_rules_port;
         *guard = next_ks_rules_port;
+        changed
+    };
+    let ks_quic_rules_port_changed = {
+        let mut guard = state.mihomo_ks_quic_rules_port.write().unwrap();
+        let changed = *guard != next_ks_quic_rules_port;
+        *guard = next_ks_quic_rules_port;
         changed
     };
     let ks_target_ports_changed = {
@@ -3662,7 +4347,9 @@ fn apply_mihomo_runtime_snapshot_to_state(
 
     let changed = proxy_changed
         || target_ports_changed
+        || quic_rules_port_changed
         || ks_rules_port_changed
+        || ks_quic_rules_port_changed
         || ks_target_ports_changed
         || direct_blocked_changed
         || ks_epoch_changed
@@ -3788,6 +4475,490 @@ pub(crate) fn validate_rule_target(
         }
     }
     Ok(())
+}
+
+const PENDING_BACKUP_IMPORT_JOURNAL_NAME: &str = "pending-backup-import.json";
+const PENDING_BACKUP_IMPORT_MIHOMO_SNAPSHOT_NAME: &str = "pending-backup-import-mihomo.json";
+
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+enum BackupImportJournalStage {
+    #[default]
+    StagingMainConfig,
+    MutatingMihomo,
+    CommittedPendingCleanup,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+struct PendingBackupImportJournal {
+    schema_version: u32,
+    created_at_ms: u64,
+    #[serde(default)]
+    stage: BackupImportJournalStage,
+    prev_config_present: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prev_config_raw_b64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mihomo_snapshot_sha256: Option<String>,
+    #[serde(default)]
+    mihomo_rollback_incomplete: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    detail: Option<String>,
+}
+
+fn pending_backup_import_journal_path(config_path: &Path) -> PathBuf {
+    config_path.with_file_name(PENDING_BACKUP_IMPORT_JOURNAL_NAME)
+}
+
+fn pending_backup_import_mihomo_snapshot_path(config_path: &Path) -> PathBuf {
+    config_path.with_file_name(PENDING_BACKUP_IMPORT_MIHOMO_SNAPSHOT_NAME)
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+fn write_pending_mihomo_snapshot(
+    path: &Path,
+    snapshot: &MihomoPreImportDiskSnapshot,
+) -> Result<String> {
+    let json = serde_json::to_vec(snapshot)?;
+    let hash = sha256_hex(&json);
+    restore_raw_config_file_atomic(path, Some(&json))?;
+    Ok(hash)
+}
+
+fn read_and_verify_pending_mihomo_snapshot(
+    path: &Path,
+    expected_sha256: &str,
+) -> Result<MihomoPreImportDiskSnapshot> {
+    let bytes = std::fs::read(path).map_err(|e| {
+        anyhow!(
+            "读取 Mihomo 导入前恢复快照 ({}) 失败: {e}",
+            path.display()
+        )
+    })?;
+    let actual_sha = sha256_hex(&bytes);
+    if !actual_sha.eq_ignore_ascii_case(expected_sha256.trim()) {
+        return Err(anyhow!(
+            "Mihomo 导入前恢复快照 ({}) 完整性校验失败（SHA-256 不匹配）",
+            path.display()
+        ));
+    }
+    let snapshot: MihomoPreImportDiskSnapshot = serde_json::from_slice(&bytes).map_err(|e| {
+        anyhow!(
+            "解析 Mihomo 导入前恢复快照 ({}) 失败: {e}",
+            path.display()
+        )
+    })?;
+    if snapshot.schema_version != 1 {
+        return Err(anyhow!(
+            "Mihomo 导入前恢复快照 ({}) 版本不受支持: schema_version={}",
+            path.display(),
+            snapshot.schema_version
+        ));
+    }
+    Ok(snapshot)
+}
+
+fn remove_pending_mihomo_snapshot(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(anyhow!(
+            "清理 Mihomo 导入前恢复快照 ({}) 失败: {e}",
+            path.display()
+        )),
+    }
+}
+
+fn write_pending_backup_import_journal(
+    path: &Path,
+    journal: &PendingBackupImportJournal,
+) -> Result<()> {
+    let json = serde_json::to_vec_pretty(journal)?;
+    restore_raw_config_file_atomic(path, Some(&json))
+}
+
+fn read_pending_backup_import_journal(path: &Path) -> Result<Option<PendingBackupImportJournal>> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(anyhow!(
+                "读取备份导入恢复日志 ({}) 失败: {e}",
+                path.display()
+            ))
+        }
+    };
+    let journal: PendingBackupImportJournal = serde_json::from_str(&text).map_err(|e| {
+        anyhow!("解析备份导入恢复日志 ({}) 失败: {e}", path.display())
+    })?;
+    if journal.schema_version != 1 {
+        return Err(anyhow!(
+            "备份导入恢复日志 ({}) 版本不受支持: schema_version={}",
+            path.display(),
+            journal.schema_version
+        ));
+    }
+    if journal.stage != BackupImportJournalStage::CommittedPendingCleanup
+        && journal.prev_config_present
+        && journal.prev_config_raw_b64.is_none()
+    {
+        return Err(anyhow!(
+            "备份导入恢复日志 ({}) 缺少备份前主配置原始内容",
+            path.display()
+        ));
+    }
+    Ok(Some(journal))
+}
+
+fn decode_journal_prev_config_raw(
+    journal: &PendingBackupImportJournal,
+    journal_path: &Path,
+) -> Result<Option<Vec<u8>>> {
+    if !journal.prev_config_present {
+        return Ok(None);
+    }
+    let Some(b64) = journal.prev_config_raw_b64.as_deref() else {
+        return Err(anyhow!(
+            "备份导入恢复日志 ({}) 缺少备份前主配置数据",
+            journal_path.display()
+        ));
+    };
+    let bytes = base64_decode(b64).ok_or_else(|| {
+        anyhow!(
+            "备份导入恢复日志 ({}) 中的备份前主配置编码损坏，无法安全解码",
+            journal_path.display()
+        )
+    })?;
+    Ok(Some(bytes))
+}
+
+fn remove_pending_backup_import_journal(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(anyhow!(
+            "清理备份导入恢复日志 ({}) 失败: {e}",
+            path.display()
+        )),
+    }
+}
+
+/// Prepares (reuses, safely recovers+widens, or creates) the crash-recovery journal and full
+/// Mihomo pre-import disk snapshot before writing any backup files.
+///
+/// Returns `(baseline_raw, active_journal, created_new_journal, prefer_raw_from_prior_journal)`.
+fn prepare_backup_import_journal_and_snapshot(
+    config_path: &Path,
+    journal_path: &Path,
+    mihomo_snapshot_path: &Path,
+    needs_profiles: bool,
+    needs_template_yamls: bool,
+) -> Result<(Option<Vec<u8>>, PendingBackupImportJournal, bool, bool)> {
+    let existing_journal = read_pending_backup_import_journal(journal_path).map_err(|journal_err| {
+        anyhow!(
+            "检测到未完成备份导入恢复日志 ({})，但读取或校验失败；为防覆盖导入前基线配置已中止操作，请检查文件权限/完整性后重新导入（若确认旧配置已无需恢复，可先手工核查并清理该日志后再重试）: {journal_err}",
+            journal_path.display()
+        )
+    })?;
+
+    let reusable_journal = match existing_journal {
+        Some(prev) if prev.stage == BackupImportJournalStage::CommittedPendingCleanup => None,
+        other => other,
+    };
+
+    if let Some(prev_journal) = reusable_journal {
+        let decoded_raw = decode_journal_prev_config_raw(&prev_journal, journal_path)?;
+        match prev_journal.mihomo_snapshot_sha256.as_deref() {
+            Some(expected_sha) => {
+                let prev_snapshot = read_and_verify_pending_mihomo_snapshot(
+                    mihomo_snapshot_path,
+                    expected_sha,
+                )
+                .map_err(|snap_err| {
+                    anyhow!(
+                        "检测到未完成备份导入的 Mihomo 恢复快照 ({}) 缺失或校验失败；为防覆盖导入前基线已中止操作，请核查后重试: {snap_err}",
+                        mihomo_snapshot_path.display()
+                    )
+                })?;
+
+                if prev_snapshot.covers_import_scope(needs_profiles, true, needs_template_yamls) {
+                    return Ok((decoded_raw, prev_journal, false, true));
+                }
+
+                // Existing snapshot was captured for a narrower import scope than this retry.
+                // First recover and verify the old narrow transaction completely back to baseline
+                // on disk BEFORE removing the old journal and creating a full-baseline snapshot.
+                restore_raw_config_file_atomic(config_path, decoded_raw.as_deref()).map_err(
+                    |e| {
+                        anyhow!(
+                            "检测到旧恢复日志快照范围小于本次备份导入，尝试先恢复旧主配置基线 ({}) 失败，已中止操作以保留原恢复快照: {e}",
+                            config_path.display()
+                        )
+                    },
+                )?;
+                restore_mihomo_pre_import_disk_snapshot(config_path, &prev_snapshot).map_err(
+                    |e| {
+                        anyhow!(
+                            "检测到旧恢复日志快照范围小于本次备份导入，尝试先恢复旧 Mihomo 基线快照失败，已中止操作以保留原恢复快照: {e}"
+                        )
+                    },
+                )?;
+
+                // Disk is now verified at pre-import baseline; capture full baseline in memory
+                // before retiring the narrow journal so we never overwrite mihomo_snapshot_path
+                // while the old journal still references its previous SHA-256.
+                let full_snapshot =
+                    capture_mihomo_pre_import_disk_snapshot(config_path, true, true, true)?;
+                remove_pending_backup_import_journal(journal_path).map_err(|e| {
+                    anyhow!(
+                        "旧窄范围恢复事务已回滚至基线，但清理旧恢复日志 ({}) 失败，无法安全扩展快照范围: {e}",
+                        journal_path.display()
+                    )
+                })?;
+                let full_snapshot_sha256 =
+                    write_pending_mihomo_snapshot(mihomo_snapshot_path, &full_snapshot).map_err(
+                        |e| {
+                            anyhow!(
+                                "旧窄范围恢复事务已回滚至基线，但写入全量 Mihomo 导入前快照 ({}) 失败，已中止本次导入: {e}",
+                                mihomo_snapshot_path.display()
+                            )
+                        },
+                    )?;
+                let (prev_config_present, prev_config_raw_b64) = match decoded_raw.as_deref() {
+                    Some(bytes) => (true, Some(base64_encode(bytes))),
+                    None => (false, None),
+                };
+                let widened_journal = PendingBackupImportJournal {
+                    schema_version: 1,
+                    created_at_ms: now_unix_ms(),
+                    stage: BackupImportJournalStage::StagingMainConfig,
+                    prev_config_present,
+                    prev_config_raw_b64,
+                    mihomo_snapshot_sha256: Some(full_snapshot_sha256),
+                    mihomo_rollback_incomplete: prev_journal.mihomo_rollback_incomplete,
+                    detail: prev_journal.detail,
+                };
+                if let Err(e) = write_pending_backup_import_journal(journal_path, &widened_journal)
+                {
+                    let _ = remove_pending_mihomo_snapshot(mihomo_snapshot_path);
+                    return Err(anyhow!(
+                        "写入扩展后的恢复日志 ({}) 失败，为避免中断后状态不可恢复已中止操作: {e}",
+                        journal_path.display()
+                    ));
+                }
+                let created_new_journal = !widened_journal.mihomo_rollback_incomplete;
+                return Ok((decoded_raw, widened_journal, created_new_journal, true));
+            }
+            None => {
+                if prev_journal.mihomo_rollback_incomplete
+                    || prev_journal.stage == BackupImportJournalStage::MutatingMihomo
+                {
+                    return Err(anyhow!(
+                        "检测到未完成备份导入恢复日志 ({}) 缺少 Mihomo 基线快照校验信息，无法确认同版本基线范围，已中止操作以防状态分裂",
+                        journal_path.display()
+                    ));
+                }
+                // StagingMainConfig without Mihomo snapshot: Mihomo was not mutated yet.
+                // Recover config.json to baseline and retire the old journal before creating
+                // a fresh full-baseline snapshot.
+                restore_raw_config_file_atomic(config_path, decoded_raw.as_deref())?;
+                remove_pending_backup_import_journal(journal_path)?;
+                let _ = remove_pending_mihomo_snapshot(mihomo_snapshot_path);
+            }
+        }
+    }
+
+    let disk_raw = read_pre_import_config_bytes(config_path)?;
+    // Always capture the full Mihomo baseline (mihomo.json + profiles + routing templates) on
+    // initial import so any future retry with a wider backup is already covered without widening.
+    let mihomo_snapshot = capture_mihomo_pre_import_disk_snapshot(config_path, true, true, true)?;
+    let mihomo_snapshot_sha256 =
+        write_pending_mihomo_snapshot(mihomo_snapshot_path, &mihomo_snapshot).map_err(|e| {
+            anyhow!(
+                "还原备份前持久化 Mihomo 导入前快照 ({}) 失败，为避免中断后主配置与内核版本分裂已中止操作: {e}",
+                mihomo_snapshot_path.display()
+            )
+        })?;
+    let (prev_config_present, prev_config_raw_b64) = match disk_raw.as_deref() {
+        Some(bytes) => (true, Some(base64_encode(bytes))),
+        None => (false, None),
+    };
+    let journal = PendingBackupImportJournal {
+        schema_version: 1,
+        created_at_ms: now_unix_ms(),
+        stage: BackupImportJournalStage::StagingMainConfig,
+        prev_config_present,
+        prev_config_raw_b64,
+        mihomo_snapshot_sha256: Some(mihomo_snapshot_sha256),
+        mihomo_rollback_incomplete: false,
+        detail: None,
+    };
+    if let Err(e) = write_pending_backup_import_journal(journal_path, &journal) {
+        let _ = remove_pending_mihomo_snapshot(mihomo_snapshot_path);
+        return Err(anyhow!(
+            "还原备份前持久化恢复日志 ({}) 失败，为避免中断后状态不可恢复已中止操作: {e}",
+            journal_path.display()
+        ));
+    }
+    Ok((disk_raw, journal, true, false))
+}
+
+fn load_config_state_with_recovery(path: &Path) -> ConfigLoadState {
+    let journal_path = pending_backup_import_journal_path(path);
+    let snapshot_path = pending_backup_import_mihomo_snapshot_path(path);
+    let journal = match read_pending_backup_import_journal(&journal_path) {
+        Ok(Some(j)) => j,
+        Ok(None) => {
+            let _ = remove_pending_mihomo_snapshot(&snapshot_path);
+            return load_config_state(path);
+        }
+        Err(err) => {
+            return ConfigLoadState::Failed(format!(
+                "检测到未完成或回滚失败的备份导入恢复日志 ({}) 但读取/校验失败，已拒绝加载可能未提交的 {} 并暂停后续写入；请检查文件锁定/权限后重新导入有效备份: {}",
+                journal_path.display(),
+                path.display(),
+                err
+            ));
+        }
+    };
+
+    if journal.stage == BackupImportJournalStage::CommittedPendingCleanup {
+        if let Err(rm_err) = remove_pending_backup_import_journal(&journal_path) {
+            return ConfigLoadState::Failed(format!(
+                "上次备份导入已提交，但启动时清理恢复日志 ({}) 仍失败；已暂停后续配置写入，请检查文件锁定/权限后处理恢复日志: {}",
+                journal_path.display(),
+                rm_err
+            ));
+        }
+        let _ = remove_pending_mihomo_snapshot(&snapshot_path);
+        return load_config_state(path);
+    }
+
+    let prev_raw = match decode_journal_prev_config_raw(&journal, &journal_path) {
+        Ok(raw) => raw,
+        Err(err) => {
+            return ConfigLoadState::Failed(format!(
+                "检测到备份导入恢复日志 ({}) 数据损坏，已拒绝加载可能未提交的 {} 并暂停后续写入；请核查后重新导入有效备份: {}",
+                journal_path.display(),
+                path.display(),
+                err
+            ));
+        }
+    };
+
+    let restore_res = restore_raw_config_file_atomic(path, prev_raw.as_deref());
+    let needs_mihomo_recovery = journal.mihomo_rollback_incomplete
+        || journal.stage == BackupImportJournalStage::MutatingMihomo;
+
+    if needs_mihomo_recovery {
+        let mihomo_restore_res = match journal.mihomo_snapshot_sha256.as_deref() {
+            Some(expected_sha) => {
+                read_and_verify_pending_mihomo_snapshot(&snapshot_path, expected_sha)
+                    .and_then(|snap| restore_mihomo_pre_import_disk_snapshot(path, &snap))
+            }
+            None => Err(anyhow!(
+                "恢复日志 ({}) 未包含导入前 Mihomo 磁盘快照，无法自动核验并恢复同版本内核配置",
+                journal_path.display()
+            )),
+        };
+
+        let detail_suffix = journal
+            .detail
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| format!("（原失败详情: {s}）"))
+            .unwrap_or_default();
+
+        if journal.mihomo_rollback_incomplete {
+            return match (&restore_res, &mihomo_restore_res) {
+                (Ok(()), Ok(())) => ConfigLoadState::Failed(format!(
+                    "检测到上次备份导入在回滚内置 Mihomo 内核配置时未完成；启动时已将主配置 ({}) 与 Mihomo 快照优先恢复至导入前同一版本，但仍保持恢复写暂停限制，请确认配置状态无误后重新导入有效备份{detail_suffix}",
+                    path.display()
+                )),
+                (Ok(()), Err(m_err)) => ConfigLoadState::Failed(format!(
+                    "检测到上次备份导入在回滚内置 Mihomo 内核配置时未完成，磁盘与内核运行状态可能不一致；已恢复主配置 ({}) 至导入前基线，但自动恢复 Mihomo 快照失败（仍暂停后续配置写入，请检查文件锁定/权限后重新导入有效备份）: {m_err}{detail_suffix}",
+                    path.display()
+                )),
+                (Err(restore_err), Ok(())) => ConfigLoadState::Failed(format!(
+                    "检测到上次备份导入回滚失败且内置 Mihomo 回滚未完成；启动自动恢复 Mihomo 快照成功，但恢复主配置 ({}) 失败（已拒绝加载未提交配置并暂停后续写入，请检查文件锁定/权限后重新导入有效备份）: {restore_err}{detail_suffix}",
+                    path.display()
+                )),
+                (Err(restore_err), Err(m_err)) => ConfigLoadState::Failed(format!(
+                    "检测到上次备份导入回滚失败且内置 Mihomo 回滚未完成；启动自动恢复主配置 ({}) 与 Mihomo 快照均失败（已拒绝加载未提交配置并暂停后续写入，请检查文件锁定/权限后重新导入有效备份）: 主配置={restore_err}；Mihomo={m_err}{detail_suffix}",
+                    path.display()
+                )),
+            };
+        }
+
+        if let Err(restore_err) = restore_res {
+            let m_suffix = match mihomo_restore_res {
+                Ok(()) => "（Mihomo 快照已恢复至导入前基线）".to_string(),
+                Err(m_err) => format!("；且恢复 Mihomo 快照失败: {m_err}"),
+            };
+            return ConfigLoadState::Failed(format!(
+                "检测到导入中途中断的备份恢复日志，启动自动恢复主配置 ({}) 失败（已拒绝加载未提交配置并暂停后续写入，请检查文件锁定/权限后重新导入有效备份）: {restore_err}{m_suffix}",
+                path.display()
+            ));
+        }
+
+        if let Err(m_err) = mihomo_restore_res {
+            return ConfigLoadState::Failed(format!(
+                "检测到导入中途中断的备份恢复日志，已恢复主配置 ({}) 至导入前基线，但恢复同版本 Mihomo 快照失败（已拒绝解除写暂停限制，请检查文件锁定/权限后重新导入有效备份）: {m_err}",
+                path.display()
+            ));
+        }
+
+        if let Err(rm_err) = remove_pending_backup_import_journal(&journal_path) {
+            return ConfigLoadState::Failed(format!(
+                "已从恢复日志与快照将主配置 ({}) 及 Mihomo 恢复至导入前同一版本，但清理恢复日志 ({}) 失败；为防重启再次误触发回滚已暂停后续写入，请检查文件锁定/权限: {}",
+                path.display(),
+                journal_path.display(),
+                rm_err
+            ));
+        }
+        let _ = remove_pending_mihomo_snapshot(&snapshot_path);
+        warn!(
+            "Recovered same-version pre-import config ({}) and Mihomo snapshot from interrupted backup import journal ({})",
+            path.display(),
+            journal_path.display()
+        );
+        return load_config_state(path);
+    }
+
+    if let Err(restore_err) = restore_res {
+        return ConfigLoadState::Failed(format!(
+            "检测到未完成或回滚失败的备份导入，启动自动恢复主配置 ({}) 失败（已拒绝加载可能未提交的配置并暂停后续写入，请检查文件锁定/权限后重新导入有效备份）: {}",
+            path.display(),
+            restore_err
+        ));
+    }
+
+    if let Err(rm_err) = remove_pending_backup_import_journal(&journal_path) {
+        return ConfigLoadState::Failed(format!(
+            "已从恢复日志还原导入前主配置 ({})，但清理恢复日志 ({}) 失败；为防重启再次误触发回滚已暂停后续写入，请检查文件锁定/权限: {}",
+            path.display(),
+            journal_path.display(),
+            rm_err
+        ));
+    }
+    let _ = remove_pending_mihomo_snapshot(&snapshot_path);
+
+    warn!(
+        "Recovered pre-import config ({}) from pending backup import journal ({})",
+        path.display(),
+        journal_path.display()
+    );
+    load_config_state(path)
 }
 
 #[derive(Debug)]
@@ -4502,6 +5673,8 @@ mod tests {
             service_resolver: Arc::new(ServicePidResolver::new()),
             nat_table: Arc::new(NatTable::new()),
             socket_pids: dashmap::DashMap::new(),
+            udp_flow_pids: dashmap::DashMap::new(),
+            flow_layer_active: AtomicBool::new(false),
             tcp_bypass: dashmap::DashMap::new(),
             udp_policies: dashmap::DashMap::new(),
             udp_relays: dashmap::DashMap::new(),
@@ -4514,12 +5687,17 @@ mod tests {
             mihomo_pid,
             mihomo_proxy: RwLock::new(None),
             mihomo_target_ports: RwLock::new(HashMap::new()),
+            mihomo_quic_rules_port: RwLock::new(None),
             mihomo_ks_rules_port: RwLock::new(None),
+            mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(HashMap::new()),
             mihomo_direct_blocked_rules: RwLock::new(HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
             mihomo_system_updater_route: RwLock::new(None),
+            default_gateways: RwLock::new(Some(Vec::new())),
+            compiled_lan_targets: RwLock::new(Vec::new()),
+            direct_bypass_log_last: dashmap::DashMap::new(),
             ipv6_log_last: dashmap::DashMap::new(),
             dns_state: RwLock::new(RuntimeDnsState::default()),
             dns_inflight: dashmap::DashMap::new(),
@@ -4543,6 +5721,7 @@ mod tests {
             persistent_rules: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wfp_error: RwLock::new(None),
             wfp_filters: RwLock::new(Vec::new()),
+            wfp_applied_default_gateways: RwLock::new(WfpAppliedGatewayState::Unsynced),
             github_bridges: AsyncMutex::new(HashMap::new()),
             mixed_events: Arc::new(RingEventSink::new(1000)),
             next_mixed_event_id: AtomicU64::new(0),
@@ -4609,6 +5788,9 @@ mod tests {
             kill_switch: true,
             action: RuleAction::Proxy { proxy_id },
             mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
         });
         assert!(!config_needs_wfp(&cfg, None));
 
@@ -4628,6 +5810,9 @@ mod tests {
             kill_switch: true,
             action: RuleAction::Proxy { proxy_id },
             mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
         });
         assert!(config_needs_wfp(&cfg, None));
         assert!(!config_needs_wfp(&cfg, Some(&exe)));
@@ -4672,6 +5857,9 @@ mod tests {
             kill_switch: true,
             action: RuleAction::Proxy { proxy_id },
             mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
         });
         cfg.rules.push(AppRule {
             id: Uuid::new_v4(),
@@ -4683,6 +5871,9 @@ mod tests {
             kill_switch: true,
             action: RuleAction::Block,
             mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
         });
         cfg.rules.push(AppRule {
             id: Uuid::new_v4(),
@@ -4694,6 +5885,9 @@ mod tests {
             kill_switch: false,
             action: RuleAction::Direct,
             mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
         });
 
         save_config(&cfg_path, &cfg).unwrap();
@@ -4763,6 +5957,9 @@ mod tests {
                 proxy_id: BUILTIN_MIHOMO_PROXY_ID,
             },
             mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
         });
         assert!(config_references_builtin_mihomo(&cfg));
         let json = serde_json::to_string(&cfg).unwrap();
@@ -4787,6 +5984,9 @@ mod tests {
                     proxy_id: BUILTIN_MIHOMO_PROXY_ID,
                 },
                 mihomo_target: Some("🇺🇸 美国节点".into()),
+                allow_quic: false,
+                bypass_tailscale: false,
+                bypass_lan_direct: false,
             },
             AppRule {
                 id: Uuid::new_v4(),
@@ -4800,6 +6000,9 @@ mod tests {
                     proxy_id: BUILTIN_MIHOMO_PROXY_ID,
                 },
                 mihomo_target: Some("DIRECT".into()),
+                allow_quic: false,
+                bypass_tailscale: false,
+                bypass_lan_direct: false,
             },
         ];
         let bindings = extract_mihomo_rule_bindings(&rules);
@@ -5036,6 +6239,9 @@ mod tests {
                     kill_switch: true,
                     action: RuleAction::Proxy { proxy_id: ext_id },
                     mihomo_target: None,
+                    allow_quic: false,
+                    bypass_tailscale: false,
+                    bypass_lan_direct: false,
                 },
                 AppRule {
                     id: Uuid::new_v4(),
@@ -5049,6 +6255,9 @@ mod tests {
                         proxy_id: disabled_ext_id,
                     },
                     mihomo_target: None,
+                    allow_quic: false,
+                    bypass_tailscale: false,
+                    bypass_lan_direct: false,
                 },
                 AppRule {
                     id: Uuid::new_v4(),
@@ -5062,6 +6271,9 @@ mod tests {
                         proxy_id: BUILTIN_MIHOMO_PROXY_ID,
                     },
                     mihomo_target: Some("HK-Group".into()),
+                    allow_quic: false,
+                    bypass_tailscale: false,
+                    bypass_lan_direct: false,
                 },
                 AppRule {
                     id: Uuid::new_v4(),
@@ -5073,6 +6285,9 @@ mod tests {
                     kill_switch: false,
                     action: RuleAction::Direct,
                     mihomo_target: None,
+                    allow_quic: false,
+                    bypass_tailscale: false,
+                    bypass_lan_direct: false,
                 },
                 AppRule {
                     id: Uuid::new_v4(),
@@ -5084,6 +6299,9 @@ mod tests {
                     kill_switch: true,
                     action: RuleAction::Block,
                     mihomo_target: None,
+                    allow_quic: false,
+                    bypass_tailscale: false,
+                    bypass_lan_direct: false,
                 },
             ],
             ..AppConfig::default()
@@ -5297,6 +6515,8 @@ mod tests {
     fn make_test_shared_state(initial_cfg: AppConfig) -> Arc<SharedInterceptorState> {
         let process_tree = Arc::new(ProcessTreeTracker::new());
         process_tree.update_rules(&initial_cfg.rules);
+        let compiled_lan_targets =
+            compile_valid_lan_targets(&initial_cfg.direct_bypass.lan_targets);
         let (policy_tx, _) = tokio::sync::watch::channel(0u64);
         Arc::new(SharedInterceptorState {
             config: RwLock::new(initial_cfg),
@@ -5305,6 +6525,8 @@ mod tests {
             service_resolver: Arc::new(ServicePidResolver::new()),
             nat_table: Arc::new(NatTable::new()),
             socket_pids: dashmap::DashMap::new(),
+            udp_flow_pids: dashmap::DashMap::new(),
+            flow_layer_active: AtomicBool::new(false),
             tcp_bypass: dashmap::DashMap::new(),
             udp_policies: dashmap::DashMap::new(),
             udp_relays: dashmap::DashMap::new(),
@@ -5317,12 +6539,17 @@ mod tests {
             mihomo_pid: Arc::new(AtomicU32::new(0)),
             mihomo_proxy: RwLock::new(None),
             mihomo_target_ports: RwLock::new(HashMap::new()),
+            mihomo_quic_rules_port: RwLock::new(None),
             mihomo_ks_rules_port: RwLock::new(None),
+            mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(HashMap::new()),
             mihomo_direct_blocked_rules: RwLock::new(HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
             mihomo_system_updater_route: RwLock::new(None),
+            default_gateways: RwLock::new(Some(Vec::new())),
+            compiled_lan_targets: RwLock::new(compiled_lan_targets),
+            direct_bypass_log_last: dashmap::DashMap::new(),
             ipv6_log_last: dashmap::DashMap::new(),
             dns_state: RwLock::new(RuntimeDnsState::default()),
             dns_inflight: dashmap::DashMap::new(),
@@ -5353,6 +6580,9 @@ mod tests {
                 proxy_id: BUILTIN_MIHOMO_PROXY_ID,
             },
             mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
         };
         let test_proc = crate::process_tree::ProcessRecord {
             pid: 999901,
@@ -5673,6 +6903,9 @@ mod tests {
                     kill_switch: false,
                     action: RuleAction::Direct,
                     mihomo_target: None,
+                    allow_quic: false,
+                    bypass_tailscale: false,
+                    bypass_lan_direct: false,
                 },
                 AppRule {
                     id: normal_id,
@@ -5684,6 +6917,9 @@ mod tests {
                     kill_switch: true,
                     action: RuleAction::Block,
                     mihomo_target: None,
+                    allow_quic: false,
+                    bypass_tailscale: false,
+                    bypass_lan_direct: false,
                 },
             ],
             ..AppConfig::default()
@@ -5724,6 +6960,8 @@ mod tests {
             proxy.clone(),
             ports.clone(),
             None,
+            None,
+            None,
             HashMap::new(),
             Vec::new(),
             0,
@@ -5739,6 +6977,8 @@ mod tests {
             proxy.clone(),
             ports.clone(),
             None,
+            None,
+            None,
             HashMap::new(),
             Vec::new(),
             0,
@@ -5752,6 +6992,8 @@ mod tests {
             &state,
             proxy.clone(),
             ports.clone(),
+            None,
+            None,
             None,
             HashMap::new(),
             Vec::new(),
@@ -5768,6 +7010,8 @@ mod tests {
             proxy.clone(),
             ports.clone(),
             None,
+            None,
+            None,
             HashMap::new(),
             Vec::new(),
             0,
@@ -5783,6 +7027,8 @@ mod tests {
             proxy.clone(),
             ports.clone(),
             None,
+            None,
+            None,
             HashMap::new(),
             Vec::new(),
             0,
@@ -5793,8 +7039,10 @@ mod tests {
         assert_ne!(p4, p3);
         assert!(apply_mihomo_runtime_snapshot_to_state(
             &state,
-            proxy,
-            ports,
+            proxy.clone(),
+            ports.clone(),
+            None,
+            None,
             None,
             HashMap::new(),
             Vec::new(),
@@ -5804,6 +7052,41 @@ mod tests {
         ));
         let p5 = *rx.borrow();
         assert_ne!(p5, p4);
+
+        // Publishing non-KS and KS QUIC rules ports must also notify policy_tx and update state.
+        assert!(apply_mihomo_runtime_snapshot_to_state(
+            &state,
+            proxy.clone(),
+            ports.clone(),
+            Some(31031),
+            None,
+            None,
+            HashMap::new(),
+            Vec::new(),
+            0,
+            Some(31020),
+            Some(SystemUpdaterRuntimeRoute::PinnedSubscriptionTarget(0xbbbb)),
+        ));
+        assert_eq!(*state.mihomo_quic_rules_port.read().unwrap(), Some(31031));
+        let p6 = *rx.borrow();
+        assert_ne!(p6, p5);
+
+        assert!(apply_mihomo_runtime_snapshot_to_state(
+            &state,
+            proxy,
+            ports,
+            Some(31031),
+            None,
+            Some(31032),
+            HashMap::new(),
+            Vec::new(),
+            0,
+            Some(31020),
+            Some(SystemUpdaterRuntimeRoute::PinnedSubscriptionTarget(0xbbbb)),
+        ));
+        assert_eq!(*state.mihomo_ks_quic_rules_port.read().unwrap(), Some(31032));
+        let p7 = *rx.borrow();
+        assert_ne!(p7, p6);
     }
 
     #[tokio::test]
@@ -5826,6 +7109,8 @@ mod tests {
             service_resolver: Arc::new(ServicePidResolver::new()),
             nat_table: Arc::new(NatTable::new()),
             socket_pids: dashmap::DashMap::new(),
+            udp_flow_pids: dashmap::DashMap::new(),
+            flow_layer_active: AtomicBool::new(false),
             tcp_bypass: dashmap::DashMap::new(),
             udp_policies: dashmap::DashMap::new(),
             udp_relays: dashmap::DashMap::new(),
@@ -5838,12 +7123,17 @@ mod tests {
             mihomo_pid,
             mihomo_proxy: RwLock::new(None),
             mihomo_target_ports: RwLock::new(HashMap::new()),
+            mihomo_quic_rules_port: RwLock::new(None),
             mihomo_ks_rules_port: RwLock::new(None),
+            mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(HashMap::new()),
             mihomo_direct_blocked_rules: RwLock::new(HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
             mihomo_system_updater_route: RwLock::new(None),
+            default_gateways: RwLock::new(Some(Vec::new())),
+            compiled_lan_targets: RwLock::new(Vec::new()),
+            direct_bypass_log_last: dashmap::DashMap::new(),
             ipv6_log_last: dashmap::DashMap::new(),
             dns_state: RwLock::new(RuntimeDnsState::default()),
             dns_inflight: dashmap::DashMap::new(),
@@ -5867,6 +7157,7 @@ mod tests {
             persistent_rules: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wfp_error: RwLock::new(None),
             wfp_filters: RwLock::new(Vec::new()),
+            wfp_applied_default_gateways: RwLock::new(WfpAppliedGatewayState::Unsynced),
             github_bridges: AsyncMutex::new(HashMap::new()),
             mixed_events: Arc::new(RingEventSink::new(1000)),
             next_mixed_event_id: AtomicU64::new(0),
@@ -5889,6 +7180,9 @@ mod tests {
                     proxy_id: BUILTIN_MIHOMO_PROXY_ID,
                 },
                 mihomo_target: Some(direct_target.into()),
+                allow_quic: false,
+                bypass_tailscale: false,
+                bypass_lan_direct: false,
             };
             let err = engine
                 .save_rule(ks_rule)
@@ -5911,6 +7205,9 @@ mod tests {
                 proxy_id: BUILTIN_MIHOMO_PROXY_ID,
             },
             mihomo_target: Some("DIRECT".into()),
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
         };
         match engine.save_rule(non_ks_rule).await {
             Ok(()) => {}
@@ -5977,6 +7274,8 @@ mod tests {
             service_resolver: Arc::new(ServicePidResolver::new()),
             nat_table: Arc::new(NatTable::new()),
             socket_pids: dashmap::DashMap::new(),
+            udp_flow_pids: dashmap::DashMap::new(),
+            flow_layer_active: AtomicBool::new(false),
             tcp_bypass: dashmap::DashMap::new(),
             udp_policies: dashmap::DashMap::new(),
             udp_relays: dashmap::DashMap::new(),
@@ -5989,12 +7288,17 @@ mod tests {
             mihomo_pid,
             mihomo_proxy: RwLock::new(None),
             mihomo_target_ports: RwLock::new(HashMap::new()),
+            mihomo_quic_rules_port: RwLock::new(None),
             mihomo_ks_rules_port: RwLock::new(None),
+            mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(HashMap::new()),
             mihomo_direct_blocked_rules: RwLock::new(HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
             mihomo_system_updater_route: RwLock::new(None),
+            default_gateways: RwLock::new(Some(Vec::new())),
+            compiled_lan_targets: RwLock::new(Vec::new()),
+            direct_bypass_log_last: dashmap::DashMap::new(),
             ipv6_log_last: dashmap::DashMap::new(),
             dns_state: RwLock::new(RuntimeDnsState::default()),
             dns_inflight: dashmap::DashMap::new(),
@@ -6018,6 +7322,7 @@ mod tests {
             persistent_rules: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wfp_error: RwLock::new(None),
             wfp_filters: RwLock::new(Vec::new()),
+            wfp_applied_default_gateways: RwLock::new(WfpAppliedGatewayState::Unsynced),
             github_bridges: AsyncMutex::new(HashMap::new()),
             mixed_events: Arc::new(RingEventSink::new(1000)),
             next_mixed_event_id: AtomicU64::new(0),
@@ -6174,6 +7479,9 @@ mod tests {
                 proxy_id: BUILTIN_MIHOMO_PROXY_ID,
             },
             mihomo_target: Some(custom_proxy_mihomo_name(bound_id)),
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
         });
         cfg.system_updater = SystemUpdaterProxyConfig {
             enabled: true,
@@ -6195,6 +7503,8 @@ mod tests {
             service_resolver: Arc::new(ServicePidResolver::new()),
             nat_table: Arc::new(NatTable::new()),
             socket_pids: dashmap::DashMap::new(),
+            udp_flow_pids: dashmap::DashMap::new(),
+            flow_layer_active: AtomicBool::new(false),
             tcp_bypass: dashmap::DashMap::new(),
             udp_policies: dashmap::DashMap::new(),
             udp_relays: dashmap::DashMap::new(),
@@ -6207,12 +7517,17 @@ mod tests {
             mihomo_pid,
             mihomo_proxy: RwLock::new(None),
             mihomo_target_ports: RwLock::new(HashMap::new()),
+            mihomo_quic_rules_port: RwLock::new(None),
             mihomo_ks_rules_port: RwLock::new(None),
+            mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(HashMap::new()),
             mihomo_direct_blocked_rules: RwLock::new(HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
             mihomo_system_updater_route: RwLock::new(None),
+            default_gateways: RwLock::new(Some(Vec::new())),
+            compiled_lan_targets: RwLock::new(Vec::new()),
+            direct_bypass_log_last: dashmap::DashMap::new(),
             ipv6_log_last: dashmap::DashMap::new(),
             dns_state: RwLock::new(RuntimeDnsState::default()),
             dns_inflight: dashmap::DashMap::new(),
@@ -6236,6 +7551,7 @@ mod tests {
             persistent_rules: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wfp_error: RwLock::new(None),
             wfp_filters: RwLock::new(Vec::new()),
+            wfp_applied_default_gateways: RwLock::new(WfpAppliedGatewayState::Unsynced),
             github_bridges: AsyncMutex::new(HashMap::new()),
             mixed_events: Arc::new(RingEventSink::new(1000)),
             next_mixed_event_id: AtomicU64::new(0),
@@ -6302,6 +7618,8 @@ mod tests {
             service_resolver: Arc::new(ServicePidResolver::new()),
             nat_table: Arc::new(NatTable::new()),
             socket_pids: dashmap::DashMap::new(),
+            udp_flow_pids: dashmap::DashMap::new(),
+            flow_layer_active: AtomicBool::new(false),
             tcp_bypass: dashmap::DashMap::new(),
             udp_policies: dashmap::DashMap::new(),
             udp_relays: dashmap::DashMap::new(),
@@ -6314,12 +7632,17 @@ mod tests {
             mihomo_pid,
             mihomo_proxy: RwLock::new(None),
             mihomo_target_ports: RwLock::new(HashMap::new()),
+            mihomo_quic_rules_port: RwLock::new(None),
             mihomo_ks_rules_port: RwLock::new(None),
+            mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(HashMap::new()),
             mihomo_direct_blocked_rules: RwLock::new(HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
             mihomo_system_updater_route: RwLock::new(None),
+            default_gateways: RwLock::new(Some(Vec::new())),
+            compiled_lan_targets: RwLock::new(Vec::new()),
+            direct_bypass_log_last: dashmap::DashMap::new(),
             ipv6_log_last: dashmap::DashMap::new(),
             dns_state: RwLock::new(RuntimeDnsState::default()),
             dns_inflight: dashmap::DashMap::new(),
@@ -6345,6 +7668,7 @@ mod tests {
             persistent_rules: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wfp_error: RwLock::new(None),
             wfp_filters: RwLock::new(Vec::new()),
+            wfp_applied_default_gateways: RwLock::new(WfpAppliedGatewayState::Unsynced),
             github_bridges: AsyncMutex::new(HashMap::new()),
             mixed_events: Arc::new(RingEventSink::new(1000)),
             next_mixed_event_id: AtomicU64::new(0),
@@ -6432,6 +7756,8 @@ mod tests {
             service_resolver: Arc::new(ServicePidResolver::new()),
             nat_table: Arc::new(NatTable::new()),
             socket_pids: dashmap::DashMap::new(),
+            udp_flow_pids: dashmap::DashMap::new(),
+            flow_layer_active: AtomicBool::new(false),
             tcp_bypass: dashmap::DashMap::new(),
             udp_policies: dashmap::DashMap::new(),
             udp_relays: dashmap::DashMap::new(),
@@ -6444,12 +7770,17 @@ mod tests {
             mihomo_pid,
             mihomo_proxy: RwLock::new(None),
             mihomo_target_ports: RwLock::new(HashMap::new()),
+            mihomo_quic_rules_port: RwLock::new(None),
             mihomo_ks_rules_port: RwLock::new(None),
+            mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(HashMap::new()),
             mihomo_direct_blocked_rules: RwLock::new(HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
             mihomo_system_updater_route: RwLock::new(None),
+            default_gateways: RwLock::new(Some(Vec::new())),
+            compiled_lan_targets: RwLock::new(Vec::new()),
+            direct_bypass_log_last: dashmap::DashMap::new(),
             ipv6_log_last: dashmap::DashMap::new(),
             dns_state: RwLock::new(RuntimeDnsState::default()),
             dns_inflight: dashmap::DashMap::new(),
@@ -6473,6 +7804,7 @@ mod tests {
             persistent_rules: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wfp_error: RwLock::new(None),
             wfp_filters: RwLock::new(Vec::new()),
+            wfp_applied_default_gateways: RwLock::new(WfpAppliedGatewayState::Unsynced),
             github_bridges: AsyncMutex::new(HashMap::new()),
             mixed_events: Arc::new(RingEventSink::new(1000)),
             next_mixed_event_id: AtomicU64::new(0),
@@ -6620,6 +7952,9 @@ mod tests {
                 proxy_id: bound_proxy_id,
             },
             mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
         });
         save_config(&cfg_path, &cfg).unwrap();
 
@@ -6644,6 +7979,8 @@ mod tests {
             service_resolver: Arc::new(ServicePidResolver::new()),
             nat_table: Arc::new(NatTable::new()),
             socket_pids: dashmap::DashMap::new(),
+            udp_flow_pids: dashmap::DashMap::new(),
+            flow_layer_active: AtomicBool::new(false),
             tcp_bypass: dashmap::DashMap::new(),
             udp_policies: dashmap::DashMap::new(),
             udp_relays: dashmap::DashMap::new(),
@@ -6656,12 +7993,17 @@ mod tests {
             mihomo_pid,
             mihomo_proxy: RwLock::new(None),
             mihomo_target_ports: RwLock::new(HashMap::new()),
+            mihomo_quic_rules_port: RwLock::new(None),
             mihomo_ks_rules_port: RwLock::new(None),
+            mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(HashMap::new()),
             mihomo_direct_blocked_rules: RwLock::new(HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
             mihomo_system_updater_route: RwLock::new(None),
+            default_gateways: RwLock::new(Some(Vec::new())),
+            compiled_lan_targets: RwLock::new(Vec::new()),
+            direct_bypass_log_last: dashmap::DashMap::new(),
             ipv6_log_last: dashmap::DashMap::new(),
             dns_state: RwLock::new(RuntimeDnsState::default()),
             dns_inflight: dashmap::DashMap::new(),
@@ -6695,6 +8037,7 @@ mod tests {
                 weight: Some(1),
                 legacy: false,
             }]),
+            wfp_applied_default_gateways: RwLock::new(WfpAppliedGatewayState::Unsynced),
             github_bridges: AsyncMutex::new(HashMap::new()),
             mixed_events: Arc::new(RingEventSink::new(1000)),
             next_mixed_event_id: AtomicU64::new(0),
@@ -6886,6 +8229,8 @@ rules:
             service_resolver: Arc::new(ServicePidResolver::new()),
             nat_table: Arc::new(NatTable::new()),
             socket_pids: dashmap::DashMap::new(),
+            udp_flow_pids: dashmap::DashMap::new(),
+            flow_layer_active: AtomicBool::new(false),
             tcp_bypass: dashmap::DashMap::new(),
             udp_policies: dashmap::DashMap::new(),
             udp_relays: dashmap::DashMap::new(),
@@ -6898,12 +8243,17 @@ rules:
             mihomo_pid,
             mihomo_proxy: RwLock::new(None),
             mihomo_target_ports: RwLock::new(HashMap::new()),
+            mihomo_quic_rules_port: RwLock::new(None),
             mihomo_ks_rules_port: RwLock::new(None),
+            mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(HashMap::new()),
             mihomo_direct_blocked_rules: RwLock::new(HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
             mihomo_system_updater_route: RwLock::new(None),
+            default_gateways: RwLock::new(Some(Vec::new())),
+            compiled_lan_targets: RwLock::new(Vec::new()),
+            direct_bypass_log_last: dashmap::DashMap::new(),
             ipv6_log_last: dashmap::DashMap::new(),
             dns_state: RwLock::new(RuntimeDnsState::default()),
             dns_inflight: dashmap::DashMap::new(),
@@ -6927,6 +8277,7 @@ rules:
             persistent_rules: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wfp_error: RwLock::new(None),
             wfp_filters: RwLock::new(Vec::new()),
+            wfp_applied_default_gateways: RwLock::new(WfpAppliedGatewayState::Unsynced),
             github_bridges: AsyncMutex::new(HashMap::new()),
             mixed_events: Arc::new(RingEventSink::new(1000)),
             next_mixed_event_id: AtomicU64::new(0),
@@ -6986,6 +8337,9 @@ rules:
                 proxy_id: BUILTIN_MIHOMO_PROXY_ID,
             },
             mihomo_target: Some("HK-01".into()),
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
         });
         let (policy_tx, _) = tokio::sync::watch::channel(0u64);
         let mihomo_pid = Arc::new(AtomicU32::new(0));
@@ -6997,6 +8351,8 @@ rules:
             service_resolver: Arc::new(ServicePidResolver::new()),
             nat_table: Arc::new(NatTable::new()),
             socket_pids: dashmap::DashMap::new(),
+            udp_flow_pids: dashmap::DashMap::new(),
+            flow_layer_active: AtomicBool::new(false),
             tcp_bypass: dashmap::DashMap::new(),
             udp_policies: dashmap::DashMap::new(),
             udp_relays: dashmap::DashMap::new(),
@@ -7009,12 +8365,17 @@ rules:
             mihomo_pid,
             mihomo_proxy: RwLock::new(None),
             mihomo_target_ports: RwLock::new(HashMap::new()),
+            mihomo_quic_rules_port: RwLock::new(None),
             mihomo_ks_rules_port: RwLock::new(None),
+            mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(HashMap::new()),
             mihomo_direct_blocked_rules: RwLock::new(HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
             mihomo_system_updater_route: RwLock::new(None),
+            default_gateways: RwLock::new(Some(Vec::new())),
+            compiled_lan_targets: RwLock::new(Vec::new()),
+            direct_bypass_log_last: dashmap::DashMap::new(),
             ipv6_log_last: dashmap::DashMap::new(),
             dns_state: RwLock::new(RuntimeDnsState::default()),
             dns_inflight: dashmap::DashMap::new(),
@@ -7041,6 +8402,7 @@ rules:
             persistent_rules: Arc::new(std::sync::atomic::AtomicUsize::new(1)),
             wfp_error: RwLock::new(None),
             wfp_filters: RwLock::new(Vec::new()),
+            wfp_applied_default_gateways: RwLock::new(WfpAppliedGatewayState::Unsynced),
             github_bridges: AsyncMutex::new(HashMap::new()),
             rule_mutation_lock: AsyncMutex::new(()),
             started_at_ms: 0,
@@ -7196,6 +8558,9 @@ rules:
                 proxy_id: BUILTIN_MIHOMO_PROXY_ID,
             },
             mihomo_target: Some(custom_proxy_mihomo_name(proxy_id)),
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
         });
         save_config(&cfg_path, &cfg).unwrap();
 
@@ -7211,6 +8576,8 @@ rules:
             service_resolver: Arc::new(ServicePidResolver::new()),
             nat_table: Arc::new(NatTable::new()),
             socket_pids: dashmap::DashMap::new(),
+            udp_flow_pids: dashmap::DashMap::new(),
+            flow_layer_active: AtomicBool::new(false),
             tcp_bypass: dashmap::DashMap::new(),
             udp_policies: dashmap::DashMap::new(),
             udp_relays: dashmap::DashMap::new(),
@@ -7223,12 +8590,17 @@ rules:
             mihomo_pid,
             mihomo_proxy: RwLock::new(None),
             mihomo_target_ports: RwLock::new(HashMap::new()),
+            mihomo_quic_rules_port: RwLock::new(None),
             mihomo_ks_rules_port: RwLock::new(None),
+            mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(HashMap::new()),
             mihomo_direct_blocked_rules: RwLock::new(HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
             mihomo_system_updater_route: RwLock::new(None),
+            default_gateways: RwLock::new(Some(Vec::new())),
+            compiled_lan_targets: RwLock::new(Vec::new()),
+            direct_bypass_log_last: dashmap::DashMap::new(),
             ipv6_log_last: dashmap::DashMap::new(),
             dns_state: RwLock::new(RuntimeDnsState::default()),
             dns_inflight: dashmap::DashMap::new(),
@@ -7252,6 +8624,7 @@ rules:
             persistent_rules: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wfp_error: RwLock::new(None),
             wfp_filters: RwLock::new(Vec::new()),
+            wfp_applied_default_gateways: RwLock::new(WfpAppliedGatewayState::Unsynced),
             github_bridges: AsyncMutex::new(HashMap::new()),
             mixed_events: Arc::new(RingEventSink::new(1000)),
             next_mixed_event_id: AtomicU64::new(0),
@@ -7294,6 +8667,1388 @@ rules:
             del_admin_err.contains("SecretCorpAppRule"),
             "admin delete rejection should retain rule name: {del_admin_err}"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backup_main_config_rollback_reports_write_and_read_failures_and_marks_config_error() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-backup-main-rollback-{}",
+            Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let prev_cfg = AppConfig::default();
+
+        // 1. Normal config where write-back succeeds -> preserves original error and keeps config_error = None
+        let err_slot_ok = RwLock::new(None);
+        let returned_ok = rollback_main_config_after_backup_failure(
+            &err_slot_ok,
+            false,
+            &prev_cfg,
+            None,
+            anyhow!("mihomo restore failed"),
+            |_| Ok(()),
+            |_| unreachable!("corrupted path should not run"),
+        );
+        assert_eq!(returned_ok.to_string(), "mihomo restore failed");
+        assert!(err_slot_ok.read().unwrap().is_none());
+
+        // 2. Normal config where write-back FAILS -> merges primary + rollback errors & marks config_error
+        let err_slot_write_fail = RwLock::new(None);
+        let returned_write_fail = rollback_main_config_after_backup_failure(
+            &err_slot_write_fail,
+            false,
+            &prev_cfg,
+            None,
+            anyhow!("mihomo restore failed"),
+            |_| Err(anyhow!("disk write denied")),
+            |_| unreachable!(),
+        );
+        let msg_write_fail = returned_write_fail.to_string();
+        assert!(msg_write_fail.contains("mihomo restore failed"), "got: {msg_write_fail}");
+        assert!(msg_write_fail.contains("自动回滚主配置 (config.json) 失败"), "got: {msg_write_fail}");
+        assert!(msg_write_fail.contains("disk write denied"), "got: {msg_write_fail}");
+        let recorded_err = err_slot_write_fail.read().unwrap().clone().unwrap();
+        assert!(recorded_err.contains("disk write denied"), "got: {recorded_err}");
+
+        // 3. Corrupted config where real filesystem raw restore fails (target replaced with non-empty dir)
+        let blocked_cfg_path = dir.join("blocked-config.json");
+        std::fs::create_dir_all(blocked_cfg_path.join("lock-entry")).unwrap();
+        let err_slot_corrupt = RwLock::new(Some("parse syntax error".into()));
+        let returned_corrupt = rollback_main_config_after_backup_failure(
+            &err_slot_corrupt,
+            true,
+            &prev_cfg,
+            Some(br#"{broken json"#),
+            anyhow!("mihomo restore failed"),
+            |_| unreachable!(),
+            |raw| restore_raw_config_file_atomic(&blocked_cfg_path, raw),
+        );
+        let msg_corrupt = returned_corrupt.to_string();
+        assert!(msg_corrupt.contains("mihomo restore failed"), "got: {msg_corrupt}");
+        assert!(msg_corrupt.contains("自动回滚主配置 (config.json) 失败"), "got: {msg_corrupt}");
+        let corrupt_state = err_slot_corrupt.read().unwrap().clone().unwrap();
+        assert!(corrupt_state.contains("回滚写入失败"), "got: {corrupt_state}");
+        assert!(corrupt_state.contains("parse syntax error"), "got: {corrupt_state}");
+
+        // 4. Corrupted config where pre-import config.json did not exist -> removes staged file;
+        //    and fails cleanly if removal is blocked (non-empty dir at target path)
+        let staged_path = dir.join("missing-before.json");
+        std::fs::write(&staged_path, b"staged").unwrap();
+        assert!(staged_path.exists());
+        let err_slot_missing = RwLock::new(Some("missing".into()));
+        let returned_missing_ok = rollback_main_config_after_backup_failure(
+            &err_slot_missing,
+            true,
+            &prev_cfg,
+            None,
+            anyhow!("mihomo restore failed"),
+            |_| unreachable!(),
+            |raw| restore_raw_config_file_atomic(&staged_path, raw),
+        );
+        assert_eq!(returned_missing_ok.to_string(), "mihomo restore failed");
+        assert!(!staged_path.exists(), "staged config.json must be removed on rollback");
+
+        // 5. Unreadable pre-import file (directory instead of file) fails fast before overwrite
+        let unreadable_err = read_pre_import_config_bytes(&blocked_cfg_path)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            unreadable_err.contains("读取现有主配置文件"),
+            "got: {unreadable_err}"
+        );
+
+        let absent_path = dir.join("absent-config.json");
+        assert_eq!(read_pre_import_config_bytes(&absent_path).unwrap(), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backup_rollback_error_message_avoids_direct_restart_claim() {
+        let err_slot = RwLock::new(None);
+        let prev_cfg = AppConfig::default();
+        let err = rollback_main_config_after_backup_failure(
+            &err_slot,
+            false,
+            &prev_cfg,
+            None,
+            anyhow!("mihomo failed"),
+            |_| Err(anyhow!("access denied")),
+            |_| unreachable!(),
+        );
+        let msg = err.to_string();
+        assert!(!msg.contains("或重启服务"), "unexpected restart advice: {msg}");
+        assert!(msg.contains("恢复日志"), "expected journal note: {msg}");
+    }
+
+    #[tokio::test]
+    async fn pending_backup_import_journal_recovers_or_blocks_uncommitted_config_on_restart() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-backup-recovery-journal-{}",
+            Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let old_proxy_id = Uuid::new_v4();
+        let new_proxy_id = Uuid::new_v4();
+        let mut old_cfg = AppConfig::default();
+        old_cfg.default_proxy_id = Some(old_proxy_id);
+        let mut new_staged_cfg = AppConfig::default();
+        new_staged_cfg.default_proxy_id = Some(new_proxy_id);
+
+        // 1. Parseable uncommitted config.json on disk, corrupt/unreadable journal -> MUST refuse new config, keep config_error & keep journal
+        let blocked_dir = dir.join("blocked-dir");
+        std::fs::create_dir_all(&blocked_dir).unwrap();
+        let blocked_cfg_path = blocked_dir.join("config.json");
+        let blocked_journal_path = pending_backup_import_journal_path(&blocked_cfg_path);
+        let old_bytes = serde_json::to_vec_pretty(&old_cfg).unwrap();
+        let journal = PendingBackupImportJournal {
+            schema_version: 1,
+            created_at_ms: 123,
+            stage: BackupImportJournalStage::StagingMainConfig,
+            prev_config_present: true,
+            prev_config_raw_b64: Some(base64_encode(&old_bytes)),
+            mihomo_snapshot_sha256: None,
+            mihomo_rollback_incomplete: false,
+            detail: Some("rollback denied".to_string()),
+        };
+        write_pending_backup_import_journal(&blocked_journal_path, &journal).unwrap();
+        save_config(&blocked_cfg_path, &new_staged_cfg).unwrap();
+        std::fs::write(&blocked_journal_path, b"{corrupt json").unwrap();
+        let restarted_corrupt_journal = AntlaneEngine::new_offline_for_test(blocked_cfg_path.clone());
+        assert_ne!(
+            restarted_corrupt_journal.state.config.read().unwrap().default_proxy_id,
+            Some(new_proxy_id),
+            "corrupt journal must block loading uncommitted new config.json"
+        );
+        assert!(
+            restarted_corrupt_journal.config_error.read().unwrap().is_some(),
+            "corrupt journal must keep config_error / write pause active"
+        );
+        assert!(blocked_journal_path.exists());
+
+        // (1b) mihomo_rollback_incomplete = true + parseable new config.json on disk -> restores old config bytes on disk, keeps journal, keeps config_error & refuses clean load!
+        let mihomo_dir = dir.join("mihomo-incomplete");
+        std::fs::create_dir_all(&mihomo_dir).unwrap();
+        let mihomo_cfg_path = mihomo_dir.join("config.json");
+        let mihomo_journal_path = pending_backup_import_journal_path(&mihomo_cfg_path);
+        save_config(&mihomo_cfg_path, &new_staged_cfg).unwrap();
+        let mihomo_journal = PendingBackupImportJournal {
+            schema_version: 1,
+            created_at_ms: 456,
+            stage: BackupImportJournalStage::MutatingMihomo,
+            prev_config_present: true,
+            prev_config_raw_b64: Some(base64_encode(&old_bytes)),
+            mihomo_snapshot_sha256: None,
+            mihomo_rollback_incomplete: true,
+            detail: Some("自动回滚恢复失败: mihomo locked".to_string()),
+        };
+        write_pending_backup_import_journal(&mihomo_journal_path, &mihomo_journal).unwrap();
+        let restarted_mihomo = AntlaneEngine::new_offline_for_test(mihomo_cfg_path.clone());
+        assert_ne!(
+            restarted_mihomo.state.config.read().unwrap().default_proxy_id,
+            Some(new_proxy_id),
+            "incomplete mihomo rollback must not activate uncommitted new config"
+        );
+        assert!(
+            restarted_mihomo.config_error.read().unwrap().is_some(),
+            "incomplete mihomo rollback must keep write pause active after restart"
+        );
+        assert!(
+            mihomo_journal_path.exists(),
+            "journal must stay until manually reconciled or fresh import completes"
+        );
+        assert_eq!(std::fs::read(&mihomo_cfg_path).unwrap(), old_bytes);
+
+        // Write pause (config_error) MUST also block Mihomo mutations (mode, user config, local yaml, etc.)
+        assert!(
+            restarted_mihomo
+                .set_mihomo_mode_for_caller(MihomoMode::Direct, false)
+                .await
+                .is_err(),
+            "write pause must block standard-user Mihomo mode switch"
+        );
+        assert!(
+            restarted_mihomo
+                .save_user_mihomo_config(UserMihomoConfigPatch {
+                    mode: Some(MihomoMode::Direct),
+                    ..UserMihomoConfigPatch::default()
+                })
+                .await
+                .is_err(),
+            "write pause must block SaveUserMihomoConfig"
+        );
+        assert!(
+            restarted_mihomo
+                .select_mihomo_proxy_for_caller("Proxy", "Node1", false)
+                .await
+                .is_err(),
+            "write pause must block SelectMihomoProxy"
+        );
+        assert!(
+            restarted_mihomo
+                .import_mihomo_local_yaml_for_caller("x".into(), "proxies: []\n".into(), false)
+                .await
+                .is_err(),
+            "write pause must block ImportMihomoLocalYaml"
+        );
+
+        // (1c) Valid journal + parseable uncommitted new config.json, overwrite blocked (readonly target) ->
+        // MUST refuse loading uncommitted new config.json, keep config_error, keep journal!
+        let ro_dir = dir.join("readonly-cfg");
+        std::fs::create_dir_all(&ro_dir).unwrap();
+        let ro_cfg_path = ro_dir.join("config.json");
+        let ro_journal_path = pending_backup_import_journal_path(&ro_cfg_path);
+        save_config(&ro_cfg_path, &new_staged_cfg).unwrap();
+        write_pending_backup_import_journal(&ro_journal_path, &journal).unwrap();
+        let mut perms = std::fs::metadata(&ro_cfg_path).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&ro_cfg_path, perms).unwrap();
+        let restarted_ro = AntlaneEngine::new_offline_for_test(ro_cfg_path.clone());
+        // Always restore writable flag immediately so cleanup succeeds even if assertions fail
+        let mut clear_perms = std::fs::metadata(&ro_cfg_path).unwrap().permissions();
+        clear_perms.set_readonly(false);
+        let _ = std::fs::set_permissions(&ro_cfg_path, clear_perms);
+        assert_ne!(
+            restarted_ro.state.config.read().unwrap().default_proxy_id,
+            Some(new_proxy_id),
+            "readonly blocked restore must not activate uncommitted new config.json"
+        );
+        assert!(
+            restarted_ro.config_error.read().unwrap().is_some(),
+            "readonly blocked restore must keep config_error / write pause active"
+        );
+        assert!(
+            ro_journal_path.exists(),
+            "readonly blocked restore must keep recovery journal on disk"
+        );
+
+        // 2. Clean recovery on restart when only config.json was left uncommitted and rollback succeeds -> restores old_cfg and cleans journal!
+        let clean_dir = dir.join("clean-recover");
+        std::fs::create_dir_all(&clean_dir).unwrap();
+        let clean_cfg_path = clean_dir.join("config.json");
+        let clean_journal_path = pending_backup_import_journal_path(&clean_cfg_path);
+        save_config(&clean_cfg_path, &new_staged_cfg).unwrap();
+        let clean_journal = PendingBackupImportJournal {
+            schema_version: 1,
+            created_at_ms: 789,
+            stage: BackupImportJournalStage::StagingMainConfig,
+            prev_config_present: true,
+            prev_config_raw_b64: Some(base64_encode(&old_bytes)),
+            mihomo_snapshot_sha256: None,
+            mihomo_rollback_incomplete: false,
+            detail: None,
+        };
+        write_pending_backup_import_journal(&clean_journal_path, &clean_journal).unwrap();
+        let restarted_clean = AntlaneEngine::new_offline_for_test(clean_cfg_path.clone());
+        assert_eq!(
+            restarted_clean.state.config.read().unwrap().default_proxy_id,
+            Some(old_proxy_id),
+            "restart must roll back uncommitted new config.json back to old_cfg"
+        );
+        assert!(
+            restarted_clean.config_error.read().unwrap().is_none(),
+            "clean restart recovery should clear config_error: {:?}",
+            *restarted_clean.config_error.read().unwrap()
+        );
+        assert!(!clean_journal_path.exists(), "clean recovery removes journal");
+
+        // (2b) Crash mid-MutatingMihomo with valid SHA-256 Mihomo snapshot -> restores BOTH config.json AND
+        //      Mihomo (mihomo.json, profiles.json, baseline profile YAML) to the exact same pre-import version
+        //      and deletes newly added orphan profile YAMLs!
+        let crash_dir = dir.join("crash-mutating-mihomo");
+        std::fs::create_dir_all(&crash_dir).unwrap();
+        let crash_cfg_path = crash_dir.join("config.json");
+        let crash_home = crate::mihomo::mihomo_home_dir(&crash_cfg_path);
+        let crash_mihomo_cfg_path = crate::mihomo::mihomo_config_path(&crash_cfg_path);
+        let old_prof_id = Uuid::new_v4();
+        let orphan_prof_id = Uuid::new_v4();
+        save_config(&crash_cfg_path, &old_cfg).unwrap();
+        let mut old_mcfg = MihomoConfig::default();
+        old_mcfg.mode = MihomoMode::Rule;
+        old_mcfg.active_profile_id = Some(old_prof_id);
+        std::fs::write(
+            &crash_mihomo_cfg_path,
+            serde_json::to_vec_pretty(&old_mcfg).unwrap(),
+        )
+        .unwrap();
+        let old_prof_dir = crate::mihomo_profiles::profiles_dir(&crash_home);
+        std::fs::create_dir_all(&old_prof_dir).unwrap();
+        let old_prof_yaml = "proxies: []\nproxy-groups: []\nrules:\n  - MATCH,DIRECT\n";
+        std::fs::write(
+            crate::mihomo_profiles::profile_file_path(&crash_home, old_prof_id),
+            old_prof_yaml,
+        )
+        .unwrap();
+        let mut old_reg = crate::mihomo_profiles::MihomoProfileRegistry::default();
+        old_reg.active_profile_id = Some(old_prof_id);
+        crate::mihomo_profiles::save_registry(&crash_home, &old_reg).unwrap();
+
+        let snap = capture_mihomo_pre_import_disk_snapshot(&crash_cfg_path, true, true, true).unwrap();
+        let crash_snap_path = pending_backup_import_mihomo_snapshot_path(&crash_cfg_path);
+        let snap_sha = write_pending_mihomo_snapshot(&crash_snap_path, &snap).unwrap();
+        let crash_journal_path = pending_backup_import_journal_path(&crash_cfg_path);
+        let crash_journal = PendingBackupImportJournal {
+            schema_version: 1,
+            created_at_ms: 888,
+            stage: BackupImportJournalStage::MutatingMihomo,
+            prev_config_present: true,
+            prev_config_raw_b64: Some(base64_encode(&old_bytes)),
+            mihomo_snapshot_sha256: Some(snap_sha.clone()),
+            mihomo_rollback_incomplete: false,
+            detail: None,
+        };
+        write_pending_backup_import_journal(&crash_journal_path, &crash_journal).unwrap();
+
+        // Simulate abrupt crash AFTER both config.json and Mihomo were overwritten with new/partial data!
+        save_config(&crash_cfg_path, &new_staged_cfg).unwrap();
+        let mut new_mcfg = MihomoConfig::default();
+        new_mcfg.mode = MihomoMode::Direct;
+        new_mcfg.active_profile_id = Some(orphan_prof_id);
+        std::fs::write(
+            &crash_mihomo_cfg_path,
+            serde_json::to_vec_pretty(&new_mcfg).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            crate::mihomo_profiles::profile_file_path(&crash_home, orphan_prof_id),
+            "proxies: []\nrules:\n  - MATCH,REJECT\n",
+        )
+        .unwrap();
+        std::fs::remove_file(crate::mihomo_profiles::profile_file_path(&crash_home, old_prof_id))
+            .unwrap();
+
+        let restarted_crash = AntlaneEngine::new_offline_for_test(crash_cfg_path.clone());
+        assert_eq!(
+            restarted_crash.state.config.read().unwrap().default_proxy_id,
+            Some(old_proxy_id),
+            "crash mid-MutatingMihomo must restore pre-import config.json"
+        );
+        assert_eq!(
+            restarted_crash.mihomo.config().mode,
+            MihomoMode::Rule,
+            "crash mid-MutatingMihomo must restore pre-import mihomo.json to same version"
+        );
+        assert_eq!(
+            restarted_crash.mihomo.config().active_profile_id,
+            Some(old_prof_id)
+        );
+        assert_eq!(
+            std::fs::read_to_string(crate::mihomo_profiles::profile_file_path(
+                &crash_home,
+                old_prof_id
+            ))
+            .unwrap(),
+            old_prof_yaml
+        );
+        assert!(
+            !crate::mihomo_profiles::profile_file_path(&crash_home, orphan_prof_id).exists(),
+            "orphan profile YAML added during interrupted import must be removed on recovery"
+        );
+        assert!(restarted_crash.config_error.read().unwrap().is_none());
+        assert!(!crash_journal_path.exists());
+        assert!(!crash_snap_path.exists());
+
+        // (2c) Crash mid-MutatingMihomo with tampered/missing Mihomo snapshot MUST NOT silently boot
+        //      mismatched old config.json + new Mihomo; it must stay in write-pause recovery lock!
+        let tamper_dir = dir.join("crash-tampered-snap");
+        std::fs::create_dir_all(&tamper_dir).unwrap();
+        let tamper_cfg_path = tamper_dir.join("config.json");
+        let tamper_journal_path = pending_backup_import_journal_path(&tamper_cfg_path);
+        let tamper_snap_path = pending_backup_import_mihomo_snapshot_path(&tamper_cfg_path);
+        save_config(&tamper_cfg_path, &new_staged_cfg).unwrap();
+        std::fs::write(&tamper_snap_path, b"{\"tampered\":true}").unwrap();
+        write_pending_backup_import_journal(&tamper_journal_path, &crash_journal).unwrap();
+        let restarted_tamper = AntlaneEngine::new_offline_for_test(tamper_cfg_path.clone());
+        assert!(
+            restarted_tamper.config_error.read().unwrap().is_some(),
+            "tampered Mihomo snapshot must keep write pause active instead of booting split-brain state"
+        );
+        assert!(tamper_journal_path.exists());
+        assert_ne!(
+            restarted_tamper.state.config.read().unwrap().default_proxy_id,
+            Some(new_proxy_id)
+        );
+
+        // (2d) CommittedPendingCleanup journal after a completed import MUST NOT roll back new config.json
+        //      back to old version on restart; it cleans up the marker and loads the committed new config!
+        let committed_dir = dir.join("committed-cleanup");
+        std::fs::create_dir_all(&committed_dir).unwrap();
+        let committed_cfg_path = committed_dir.join("config.json");
+        let committed_journal_path = pending_backup_import_journal_path(&committed_cfg_path);
+        save_config(&committed_cfg_path, &new_staged_cfg).unwrap();
+        let committed_journal = PendingBackupImportJournal {
+            schema_version: 1,
+            created_at_ms: 901,
+            stage: BackupImportJournalStage::CommittedPendingCleanup,
+            prev_config_present: false,
+            prev_config_raw_b64: None,
+            mihomo_snapshot_sha256: None,
+            mihomo_rollback_incomplete: false,
+            detail: Some("transient lock".into()),
+        };
+        write_pending_backup_import_journal(&committed_journal_path, &committed_journal).unwrap();
+        let restarted_committed = AntlaneEngine::new_offline_for_test(committed_cfg_path.clone());
+        assert_eq!(
+            restarted_committed
+                .state
+                .config
+                .read()
+                .unwrap()
+                .default_proxy_id,
+            Some(new_proxy_id),
+            "CommittedPendingCleanup must preserve committed new config.json instead of rolling back"
+        );
+        assert!(restarted_committed.config_error.read().unwrap().is_none());
+        assert!(!committed_journal_path.exists());
+
+        // 3. Recovery when pre-import config.json did not exist -> removes uncommitted staged config.json and clears journal
+        let absent_dir = dir.join("absent-before");
+        std::fs::create_dir_all(&absent_dir).unwrap();
+        let absent_cfg_path = absent_dir.join("config.json");
+        let absent_journal_path = pending_backup_import_journal_path(&absent_cfg_path);
+        save_config(&absent_cfg_path, &new_staged_cfg).unwrap();
+        let absent_journal = PendingBackupImportJournal {
+            schema_version: 1,
+            created_at_ms: 999,
+            stage: BackupImportJournalStage::StagingMainConfig,
+            prev_config_present: false,
+            prev_config_raw_b64: None,
+            mihomo_snapshot_sha256: None,
+            mihomo_rollback_incomplete: false,
+            detail: None,
+        };
+        write_pending_backup_import_journal(&absent_journal_path, &absent_journal).unwrap();
+        let restarted_absent = AntlaneEngine::new_offline_for_test(absent_cfg_path.clone());
+        assert_eq!(
+            restarted_absent.state.config.read().unwrap().default_proxy_id,
+            None
+        );
+        assert!(!absent_cfg_path.exists());
+        assert!(!absent_journal_path.exists());
+
+        // 4. End-to-end import_backup fails on mihomo.restore_from_backup (blocked profiles.json dir) -> preserves pre-import config & cleans journal cleanly
+        let pass = "antlane-test-pass-12345";
+        let e2e_dir = dir.join("e2e-import");
+        std::fs::create_dir_all(&e2e_dir).unwrap();
+        let e2e_cfg_path = e2e_dir.join("config.json");
+        save_config(&e2e_cfg_path, &old_cfg).unwrap();
+        let engine = AntlaneEngine::new_offline_for_test(e2e_cfg_path.clone());
+        std::fs::create_dir_all(
+            crate::mihomo_profiles::registry_path(&crate::mihomo::mihomo_home_dir(&e2e_cfg_path))
+                .join("lock-entry"),
+        )
+        .unwrap();
+        let mut failing_backup_cfg = old_cfg.clone();
+        failing_backup_cfg.default_proxy_id = Some(new_proxy_id);
+        let raw_envelope = crate::backup::build_backup_json(
+            &failing_backup_cfg,
+            &MihomoConfig::default(),
+            Some((
+                crate::mihomo_profiles::MihomoProfileRegistry::default(),
+                HashMap::new(),
+            )),
+            None,
+            None,
+            true,
+            Some(pass),
+        )
+        .unwrap();
+        let imported_res = engine.import_backup(raw_envelope, Some(pass.to_string())).await;
+        assert!(imported_res.is_err(), "blocked profiles.json should fail backup import");
+        let e2e_journal_path = pending_backup_import_journal_path(&e2e_cfg_path);
+        assert!(
+            !e2e_journal_path.exists(),
+            "clean rollback after mihomo failure should remove recovery journal"
+        );
+        let disk_after_fail: AppConfig =
+            serde_json::from_slice(&std::fs::read(&e2e_cfg_path).unwrap()).unwrap();
+        assert_eq!(disk_after_fail.default_proxy_id, Some(old_proxy_id));
+
+        // 5. Repeat-import preserves existing journal baseline when previous attempt left journal behind
+        let repeat_dir = dir.join("repeat-preserve-baseline");
+        std::fs::create_dir_all(&repeat_dir).unwrap();
+        let repeat_cfg_path = repeat_dir.join("config.json");
+        save_config(&repeat_cfg_path, &new_staged_cfg).unwrap();
+        let repeat_engine = AntlaneEngine::new_offline_for_test(repeat_cfg_path.clone());
+        let repeat_journal_path = pending_backup_import_journal_path(&repeat_cfg_path);
+        // Simulate an active interrupted state leaving uncommitted new_staged_cfg on disk + clean_journal holding old_bytes
+        save_config(&repeat_cfg_path, &new_staged_cfg).unwrap();
+        write_pending_backup_import_journal(&repeat_journal_path, &clean_journal).unwrap();
+        std::fs::create_dir_all(
+            crate::mihomo_profiles::registry_path(&crate::mihomo::mihomo_home_dir(&repeat_cfg_path))
+                .join("lock-entry"),
+        )
+        .unwrap();
+        let repeat_envelope = crate::backup::build_backup_json(
+            &new_staged_cfg,
+            &MihomoConfig::default(),
+            Some((
+                crate::mihomo_profiles::MihomoProfileRegistry::default(),
+                HashMap::new(),
+            )),
+            None,
+            None,
+            true,
+            Some(pass),
+        )
+        .unwrap();
+        let _ = repeat_engine
+            .import_backup(repeat_envelope, Some(pass.to_string()))
+            .await
+            .unwrap_err();
+        assert!(!repeat_journal_path.exists());
+        let disk_after_repeat: AppConfig =
+            serde_json::from_slice(&std::fs::read(&repeat_cfg_path).unwrap()).unwrap();
+        assert_eq!(
+            disk_after_repeat.default_proxy_id,
+            Some(old_proxy_id),
+            "re-import after interrupted backup must restore original baseline from journal, not staged config"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn save_direct_bypass_config_validates_persists_compiles_and_enforces_admin_only() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-direct-bypass-save-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        save_config(&cfg_path, &AppConfig::default()).unwrap();
+        let engine = AntlaneEngine::new_offline_for_test(cfg_path.clone());
+
+        // 1. Standard user is rejected immediately before validation or disk mutation.
+        let std_err = engine
+            .save_direct_bypass_config_for_caller(
+                DirectBypassConfig {
+                    lan_targets: vec!["192.168.1.100".into()],
+                    exclude_default_gateway: true,
+                    allow_during_kill_switch: false,
+                },
+                false,
+            )
+            .await
+            .expect_err("standard user must be rejected on SaveDirectBypassConfig");
+        assert!(std_err.to_string().contains("管理员权限"), "got: {std_err}");
+        assert!(engine.state.compiled_lan_targets.read().unwrap().is_empty());
+
+        // 2. Public IP, non-zero host bits CIDR, and DNS ports 53/853 are rejected without modifying config or compiled targets.
+        for bad_target in [
+            "8.8.8.8",
+            "192.168.1.50:53",
+            "192.168.1.50:853",
+            "10.0.0.1:53-53",
+            "10.0.50.25/24",
+        ] {
+            let err = engine
+                .save_direct_bypass_config(DirectBypassConfig {
+                    lan_targets: vec![bad_target.into()],
+                    exclude_default_gateway: true,
+                    allow_during_kill_switch: false,
+                })
+                .await
+                .expect_err(&format!("expected invalid LAN target '{bad_target}' to fail"));
+            assert!(!err.to_string().is_empty());
+        }
+        assert!(engine.state.config.read().unwrap().direct_bypass.lan_targets.is_empty());
+        assert!(engine.state.compiled_lan_targets.read().unwrap().is_empty());
+
+        // 3. Valid NAS IP, CIDR, and port targets normalize, persist to disk, and update compiled runtime state.
+        let policy_rx = engine.state.policy_tx.subscribe();
+        let valid_cfg = DirectBypassConfig {
+            lan_targets: vec![
+                " 192.168.1.100 ".into(),
+                "192.168.1.100/32".into(), // canonicalizes to 192.168.1.100 and dedupes
+                "10.0.50.0/24".into(),
+                "192.168.1.100:5000".into(),
+                "[fd00::10]:445".into(),
+            ],
+            exclude_default_gateway: false,
+            allow_during_kill_switch: true,
+        };
+        match engine.save_direct_bypass_config(valid_cfg).await {
+            Ok(()) => {}
+            Err(e) => assert!(
+                e.to_string().contains("WFP"),
+                "unexpected non-WFP error saving valid direct_bypass config: {e}"
+            ),
+        }
+        assert!(
+            policy_rx.has_changed().unwrap(),
+            "save_direct_bypass_config must clear caches / bump policy_tx"
+        );
+
+        let mem_cfg = engine.state.config.read().unwrap().direct_bypass.clone();
+        assert_eq!(
+            mem_cfg.lan_targets,
+            vec![
+                "192.168.1.100",
+                "10.0.50.0/24",
+                "192.168.1.100:5000",
+                "[fd00::10]:445",
+            ]
+        );
+        assert!(!mem_cfg.exclude_default_gateway);
+        assert!(mem_cfg.allow_during_kill_switch);
+
+        let disk_cfg: AppConfig =
+            serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(disk_cfg.direct_bypass, mem_cfg);
+
+        let compiled = engine.state.compiled_lan_targets.read().unwrap().clone();
+        assert_eq!(compiled.len(), 4);
+        assert!(compiled
+            .iter()
+            .any(|t| t.matches_v4(std::net::Ipv4Addr::new(192, 168, 1, 100), 445)));
+        assert!(compiled
+            .iter()
+            .any(|t| t.matches_v4(std::net::Ipv4Addr::new(10, 0, 50, 99), 8080)));
+        assert!(!compiled
+            .iter()
+            .any(|t| t.matches_v4(std::net::Ipv4Addr::new(192, 168, 1, 100), 53)));
+
+        // 4. Reloading from disk initializes compiled_lan_targets automatically.
+        let reloaded = AntlaneEngine::new_offline_for_test(cfg_path);
+        assert_eq!(reloaded.state.compiled_lan_targets.read().unwrap().len(), 4);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn save_rule_normalizes_direct_block_flags_preserves_proxy_flags_and_tracks_quic_policies() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-rule-flags-quic-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        save_config(&cfg_path, &AppConfig::default()).unwrap();
+        let engine = AntlaneEngine::new_offline_for_test(cfg_path);
+
+        let allow_wfp_err = |res: Result<()>| match res {
+            Ok(()) => {}
+            Err(e) => assert!(
+                e.to_string().contains("WFP"),
+                "unexpected non-WFP error: {e}"
+            ),
+        };
+
+        // Direct and Block rules must force allow_quic / bypass_tailscale / bypass_lan_direct to false.
+        let direct_id = Uuid::new_v4();
+        allow_wfp_err(
+            engine
+                .save_rule(AppRule {
+                    id: direct_id,
+                    name: "DirectWithFlags".into(),
+                    enabled: true,
+                    match_mode: MatchMode::ProcessName,
+                    pattern: "direct-app.exe".into(),
+                    include_children: false,
+                    kill_switch: false,
+                    action: RuleAction::Direct,
+                    mihomo_target: Some("Proxy".into()),
+                    allow_quic: true,
+                    bypass_tailscale: true,
+                    bypass_lan_direct: true,
+                })
+                .await,
+        );
+        let block_id = Uuid::new_v4();
+        allow_wfp_err(
+            engine
+                .save_rule(AppRule {
+                    id: block_id,
+                    name: "BlockWithFlags".into(),
+                    enabled: true,
+                    match_mode: MatchMode::ProcessName,
+                    pattern: "block-app.exe".into(),
+                    include_children: false,
+                    kill_switch: true,
+                    action: RuleAction::Block,
+                    mihomo_target: Some("Proxy".into()),
+                    allow_quic: true,
+                    bypass_tailscale: true,
+                    bypass_lan_direct: true,
+                })
+                .await,
+        );
+
+        // Proxy rules preserve all 3 flags and drive QUIC policy extraction.
+        let auto_quic_id = Uuid::new_v4();
+        allow_wfp_err(
+            engine
+                .save_rule(AppRule {
+                    id: auto_quic_id,
+                    name: "BrowserAutoQuic".into(),
+                    enabled: true,
+                    match_mode: MatchMode::ProcessName,
+                    pattern: "chrome.exe".into(),
+                    include_children: true,
+                    kill_switch: false,
+                    action: RuleAction::Proxy {
+                        proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                    },
+                    mihomo_target: None,
+                    allow_quic: true,
+                    bypass_tailscale: true,
+                    bypass_lan_direct: true,
+                })
+                .await,
+        );
+        let ks_quic_id = Uuid::new_v4();
+        allow_wfp_err(
+            engine
+                .save_rule(AppRule {
+                    id: ks_quic_id,
+                    name: "StrictQuicApp".into(),
+                    enabled: true,
+                    match_mode: MatchMode::ProcessName,
+                    pattern: "strict-app.exe".into(),
+                    include_children: true,
+                    kill_switch: true,
+                    action: RuleAction::Proxy {
+                        proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                    },
+                    mihomo_target: None,
+                    allow_quic: true,
+                    bypass_tailscale: true,
+                    bypass_lan_direct: false,
+                })
+                .await,
+        );
+
+        let rules = engine.state.config.read().unwrap().rules.clone();
+        let direct_saved = rules.iter().find(|r| r.id == direct_id).unwrap();
+        assert_eq!(direct_saved.mihomo_target, None);
+        assert!(!direct_saved.allow_quic);
+        assert!(!direct_saved.bypass_tailscale);
+        assert!(!direct_saved.bypass_lan_direct);
+
+        let block_saved = rules.iter().find(|r| r.id == block_id).unwrap();
+        assert_eq!(block_saved.mihomo_target, None);
+        assert!(!block_saved.allow_quic);
+        assert!(!block_saved.bypass_tailscale);
+        assert!(!block_saved.bypass_lan_direct);
+
+        let auto_saved = rules.iter().find(|r| r.id == auto_quic_id).unwrap();
+        assert!(auto_saved.allow_quic);
+        assert!(auto_saved.bypass_tailscale);
+        assert!(auto_saved.bypass_lan_direct);
+
+        assert!(has_non_ks_allow_quic_auto_rules(&rules));
+        let ks_policies = extract_mihomo_kill_switch_rules(&rules);
+        assert_eq!(ks_policies.len(), 1);
+        assert_eq!(ks_policies[0].rule_id, ks_quic_id);
+        assert!(ks_policies[0].allow_quic);
+
+        // Targeting an explicit mihomo_target or disabling the auto rule turns has_non_ks_allow_quic_auto_rules off.
+        let mut targeted_auto = auto_saved.clone();
+        targeted_auto.mihomo_target = Some("US-01".into());
+        assert!(!has_non_ks_allow_quic_auto_rules(&[targeted_auto]));
+        let mut disabled_auto = auto_saved.clone();
+        disabled_auto.enabled = false;
+        assert!(!has_non_ks_allow_quic_auto_rules(&[disabled_auto]));
+        let mut sys_updater_quic = auto_saved.clone();
+        sys_updater_quic.id = SYSTEM_UPDATER_RULE_ID;
+        assert!(!has_non_ks_allow_quic_auto_rules(&[sys_updater_quic]));
+
+        // Deleting the non-KS auto QUIC rule clears has_non_ks_allow_quic_auto_rules.
+        allow_wfp_err(engine.delete_rule(auto_quic_id).await);
+        let remaining_rules = engine.state.config.read().unwrap().rules.clone();
+        assert!(!has_non_ks_allow_quic_auto_rules(&remaining_rules));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn status_exposes_detected_gateways_to_admin_only_and_hides_direct_bypass_from_user_status() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-status-gateways-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let mut cfg = AppConfig::default();
+        cfg.direct_bypass = DirectBypassConfig {
+            lan_targets: vec!["192.168.50.10:5000".into()],
+            exclude_default_gateway: false,
+            allow_during_kill_switch: true,
+        };
+        save_config(&cfg_path, &cfg).unwrap();
+
+        let engine = AntlaneEngine::new_offline_for_test(cfg_path);
+        assert!(engine.state.update_default_gateways(vec![
+            std::net::Ipv4Addr::new(192, 168, 50, 1),
+            std::net::Ipv4Addr::new(10, 0, 0, 1),
+        ]));
+
+        let admin_status = engine.get_status().await;
+        assert_eq!(
+            admin_status.detected_default_gateways,
+            vec!["10.0.0.1".to_string(), "192.168.50.1".to_string()]
+        );
+        assert_eq!(admin_status.config.direct_bypass, cfg.direct_bypass);
+
+        let user_status = engine.get_user_status().await;
+        let user_json = serde_json::to_string(&user_status).unwrap();
+        assert!(!user_json.contains("192.168.50.1"));
+        assert!(!user_json.contains("192.168.50.10:5000"));
+        assert!(!user_json.contains("detected_default_gateways"));
+
+        let mapped = EngineStatus::from_user_status(user_status);
+        assert!(mapped.detected_default_gateways.is_empty());
+        assert_eq!(mapped.config.direct_bypass, DirectBypassConfig::default());
+
+        // commit_restored_app_state updates compiled_lan_targets while preserving current_default_gateways.
+        let mut restored_cfg = AppConfig::default();
+        restored_cfg.direct_bypass.lan_targets = vec!["172.16.10.20:8443".into()];
+        commit_restored_app_state(&engine.state, &engine.config_error, restored_cfg);
+        assert_eq!(
+            engine.state.current_default_gateways(),
+            vec![
+                std::net::Ipv4Addr::new(10, 0, 0, 1),
+                std::net::Ipv4Addr::new(192, 168, 50, 1),
+            ]
+        );
+        let compiled = engine.state.compiled_lan_targets.read().unwrap().clone();
+        assert_eq!(compiled.len(), 1);
+        assert!(compiled[0].matches_v4(std::net::Ipv4Addr::new(172, 16, 10, 20), 8443));
+
+        // commit_restored_app_state also preserves startup-unknown None gateway state instead of coercing to Some([])
+        *engine.state.default_gateways.write().unwrap() = None;
+        commit_restored_app_state(&engine.state, &engine.config_error, AppConfig::default());
+        assert_eq!(engine.state.current_default_gateways_opt(), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backup_retry_widens_narrow_snapshot_after_recovering_prior_transaction_and_fresh_import_captures_full() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-backup-widen-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let journal_path = pending_backup_import_journal_path(&cfg_path);
+        let snap_path = pending_backup_import_mihomo_snapshot_path(&cfg_path);
+        let home_dir = crate::mihomo::mihomo_home_dir(&cfg_path);
+        let mihomo_cfg_path = crate::mihomo::mihomo_config_path(&cfg_path);
+
+        // Baseline V0 on disk: config.json + mihomo.json + profile V0 + routing template V0
+        let v0_proxy_id = Uuid::new_v4();
+        let v0_prof_id = Uuid::new_v4();
+        let v0_tpl_id = Uuid::new_v4();
+        let mut v0_cfg = AppConfig::default();
+        v0_cfg.default_proxy_id = Some(v0_proxy_id);
+        save_config(&cfg_path, &v0_cfg).unwrap();
+        let v0_cfg_bytes = std::fs::read(&cfg_path).unwrap();
+
+        let mut v0_mcfg = MihomoConfig::default();
+        v0_mcfg.mode = MihomoMode::Rule;
+        v0_mcfg.active_profile_id = Some(v0_prof_id);
+        v0_mcfg.active_routing_template_id = Some(v0_tpl_id);
+        std::fs::create_dir_all(mihomo_cfg_path.parent().unwrap()).unwrap();
+        std::fs::write(&mihomo_cfg_path, serde_json::to_vec_pretty(&v0_mcfg).unwrap()).unwrap();
+
+        let v0_prof_yaml = "proxies: []\nproxy-groups: []\nrules:\n  - MATCH,DIRECT\n";
+        let prof_dir = crate::mihomo_profiles::profiles_dir(&home_dir);
+        std::fs::create_dir_all(&prof_dir).unwrap();
+        std::fs::write(
+            crate::mihomo_profiles::profile_file_path(&home_dir, v0_prof_id),
+            v0_prof_yaml,
+        )
+        .unwrap();
+        let mut v0_prof_reg = crate::mihomo_profiles::MihomoProfileRegistry::default();
+        v0_prof_reg.active_profile_id = Some(v0_prof_id);
+        crate::mihomo_profiles::save_registry(&home_dir, &v0_prof_reg).unwrap();
+        let v0_prof_reg_bytes =
+            std::fs::read(crate::mihomo_profiles::registry_path(&home_dir)).unwrap();
+
+        let v0_tpl_yaml = "rules:\n  - DOMAIN,v0.example,DIRECT\n";
+        let tpl_dir = crate::mihomo_templates::templates_dir(&home_dir);
+        std::fs::create_dir_all(&tpl_dir).unwrap();
+        std::fs::write(
+            crate::mihomo_templates::template_file_path(&home_dir, v0_tpl_id),
+            v0_tpl_yaml,
+        )
+        .unwrap();
+        let mut v0_tpl_reg = crate::mihomo_templates::RoutingTemplateRegistry::default();
+        v0_tpl_reg.active_template_id = Some(v0_tpl_id);
+        crate::mihomo_templates::save_template_registry(&home_dir, &v0_tpl_reg).unwrap();
+        let v0_tpl_reg_bytes =
+            std::fs::read(crate::mihomo_templates::template_registry_path(&home_dir)).unwrap();
+
+        // Simulate Attempt 1 (narrow import: profiles=false, templates_yamls=false) leaving a
+        // narrow pending journal on disk with mutated config.json & mihomo.json (V1).
+        let narrow_snap =
+            capture_mihomo_pre_import_disk_snapshot(&cfg_path, false, true, false).unwrap();
+        assert!(!narrow_snap.profiles_captured);
+        assert!(narrow_snap.templates_registry_captured);
+        assert!(!narrow_snap.templates_yamls_captured);
+        assert!(!narrow_snap.covers_import_scope(true, true, false));
+        assert!(!narrow_snap.covers_import_scope(false, true, true));
+        assert!(narrow_snap.covers_import_scope(false, true, false));
+
+        let narrow_sha = write_pending_mihomo_snapshot(&snap_path, &narrow_snap).unwrap();
+        let narrow_journal = PendingBackupImportJournal {
+            schema_version: 1,
+            created_at_ms: 1000,
+            stage: BackupImportJournalStage::MutatingMihomo,
+            prev_config_present: true,
+            prev_config_raw_b64: Some(base64_encode(&v0_cfg_bytes)),
+            mihomo_snapshot_sha256: Some(narrow_sha),
+            mihomo_rollback_incomplete: false,
+            detail: None,
+        };
+        write_pending_backup_import_journal(&journal_path, &narrow_journal).unwrap();
+
+        // Attempt 1 overwrote config.json & mihomo.json to V1 before failing/interrupting
+        let mut v1_cfg = AppConfig::default();
+        v1_cfg.default_proxy_id = Some(Uuid::new_v4());
+        save_config(&cfg_path, &v1_cfg).unwrap();
+        let mut v1_mcfg = MihomoConfig::default();
+        v1_mcfg.mode = MihomoMode::Direct;
+        std::fs::write(&mihomo_cfg_path, serde_json::to_vec_pretty(&v1_mcfg).unwrap()).unwrap();
+
+        // Attempt 2 retries with a WIDER backup (profiles=true, routing_templates=true)!
+        // prepare_backup_import_journal_and_snapshot must FIRST recover V1 -> V0, then persist a
+        // FULL baseline snapshot covering profiles + templates!
+        let (baseline_raw, mut widened_journal, _, prefer_raw) =
+            prepare_backup_import_journal_and_snapshot(&cfg_path, &journal_path, &snap_path, true, true)
+                .expect("widening narrow pending journal must succeed");
+        assert!(prefer_raw);
+        assert_eq!(baseline_raw.as_deref(), Some(v0_cfg_bytes.as_slice()));
+        let widened_sha = widened_journal
+            .mihomo_snapshot_sha256
+            .clone()
+            .expect("widened journal must have full Mihomo snapshot hash");
+        let widened_snap =
+            read_and_verify_pending_mihomo_snapshot(&snap_path, &widened_sha).unwrap();
+        assert!(widened_snap.covers_import_scope(true, true, true));
+
+        // Transition Attempt 2 to MutatingMihomo and simulate Attempt 2 overwriting config, mihomo,
+        // profiles, and routing templates to V2, then abruptly crashing before commit!
+        widened_journal.stage = BackupImportJournalStage::MutatingMihomo;
+        write_pending_backup_import_journal(&journal_path, &widened_journal).unwrap();
+
+        let v2_proxy_id = Uuid::new_v4();
+        let v2_prof_id = Uuid::new_v4();
+        let v2_tpl_id = Uuid::new_v4();
+        let mut v2_cfg = AppConfig::default();
+        v2_cfg.default_proxy_id = Some(v2_proxy_id);
+        save_config(&cfg_path, &v2_cfg).unwrap();
+        let mut v2_mcfg = MihomoConfig::default();
+        v2_mcfg.mode = MihomoMode::Global;
+        v2_mcfg.active_profile_id = Some(v2_prof_id);
+        v2_mcfg.active_routing_template_id = Some(v2_tpl_id);
+        std::fs::write(&mihomo_cfg_path, serde_json::to_vec_pretty(&v2_mcfg).unwrap()).unwrap();
+
+        std::fs::remove_file(crate::mihomo_profiles::profile_file_path(&home_dir, v0_prof_id))
+            .unwrap();
+        std::fs::write(
+            crate::mihomo_profiles::profile_file_path(&home_dir, v2_prof_id),
+            "proxies: []\nrules:\n  - MATCH,REJECT\n",
+        )
+        .unwrap();
+        let mut v2_prof_reg = crate::mihomo_profiles::MihomoProfileRegistry::default();
+        v2_prof_reg.active_profile_id = Some(v2_prof_id);
+        crate::mihomo_profiles::save_registry(&home_dir, &v2_prof_reg).unwrap();
+
+        std::fs::remove_file(crate::mihomo_templates::template_file_path(&home_dir, v0_tpl_id))
+            .unwrap();
+        std::fs::write(
+            crate::mihomo_templates::template_file_path(&home_dir, v2_tpl_id),
+            "rules:\n  - DOMAIN,v2.example,REJECT\n",
+        )
+        .unwrap();
+        let mut v2_tpl_reg = crate::mihomo_templates::RoutingTemplateRegistry::default();
+        v2_tpl_reg.active_template_id = Some(v2_tpl_id);
+        crate::mihomo_templates::save_template_registry(&home_dir, &v2_tpl_reg).unwrap();
+
+        // Restart recovery MUST restore EVERY artifact (config.json, mihomo.json, profiles.json,
+        // profile YAML, routing_templates.json, template YAML) back to exact V0 and delete V2 orphans!
+        let restarted = AntlaneEngine::new_offline_for_test(cfg_path.clone());
+        assert!(restarted.config_error.read().unwrap().is_none());
+        assert_eq!(
+            restarted.state.config.read().unwrap().default_proxy_id,
+            Some(v0_proxy_id)
+        );
+        assert_eq!(restarted.mihomo.config().mode, MihomoMode::Rule);
+        assert_eq!(restarted.mihomo.config().active_profile_id, Some(v0_prof_id));
+        assert_eq!(
+            restarted.mihomo.config().active_routing_template_id,
+            Some(v0_tpl_id)
+        );
+        assert_eq!(
+            std::fs::read(crate::mihomo_profiles::registry_path(&home_dir)).unwrap(),
+            v0_prof_reg_bytes
+        );
+        assert_eq!(
+            std::fs::read_to_string(crate::mihomo_profiles::profile_file_path(
+                &home_dir, v0_prof_id
+            ))
+            .unwrap(),
+            v0_prof_yaml
+        );
+        assert!(!crate::mihomo_profiles::profile_file_path(&home_dir, v2_prof_id).exists());
+        assert_eq!(
+            std::fs::read(crate::mihomo_templates::template_registry_path(&home_dir)).unwrap(),
+            v0_tpl_reg_bytes
+        );
+        assert_eq!(
+            std::fs::read_to_string(crate::mihomo_templates::template_file_path(
+                &home_dir, v0_tpl_id
+            ))
+            .unwrap(),
+            v0_tpl_yaml
+        );
+        assert!(!crate::mihomo_templates::template_file_path(&home_dir, v2_tpl_id).exists());
+        assert!(!journal_path.exists());
+        assert!(!snap_path.exists());
+
+        // Fresh narrow import (no prior journal) now ALWAYS captures the full baseline upfront!
+        let (_, fresh_journal, fresh_created, _) = prepare_backup_import_journal_and_snapshot(
+            &cfg_path,
+            &journal_path,
+            &snap_path,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(fresh_created);
+        let fresh_snap = read_and_verify_pending_mihomo_snapshot(
+            &snap_path,
+            fresh_journal.mihomo_snapshot_sha256.as_deref().unwrap(),
+        )
+        .unwrap();
+        assert!(fresh_snap.covers_import_scope(true, true, true));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn gateway_poll_preserves_last_valid_on_failure_and_retries_wfp_until_converged() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-gw-convergence-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let mut cfg = AppConfig::default();
+        cfg.direct_bypass = DirectBypassConfig {
+            lan_targets: vec!["192.168.8.0/24".into()],
+            exclude_default_gateway: true,
+            allow_during_kill_switch: true,
+        };
+        cfg.rules.push(AppRule {
+            id: Uuid::new_v4(),
+            name: "KsLanApp".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "app.exe".into(),
+            include_children: false,
+            action: RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+            kill_switch: true,
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: true,
+        });
+        save_config(&cfg_path, &cfg).unwrap();
+
+        let engine = AntlaneEngine::new_offline_for_test(cfg_path);
+        // Simulate startup route-table failure (unknown gateways = None)
+        *engine.state.default_gateways.write().unwrap() = None;
+        *engine.wfp_applied_default_gateways.write().unwrap() = WfpAppliedGatewayState::Unsynced;
+
+        // 1. Poll fails at startup -> stays None, wide-CIDR LAN bypass remains deferred
+        let sync_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sc = Arc::clone(&sync_calls);
+        let attempted = engine
+            .apply_default_gateway_poll_result(Err("Win32 error 122".into()), || async move {
+                sc.fetch_add(1, Ordering::SeqCst);
+                Err(anyhow!("WFP unavailable"))
+            })
+            .await;
+        assert!(attempted);
+        assert_eq!(sync_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(engine.state.current_default_gateways_opt(), None);
+
+        // 2. Poll detects gateway 192.168.8.1, but WFP sync fails -> state records gateway,
+        //    wfp_applied_default_gateways stays Unsynced!
+        let gw1 = std::net::Ipv4Addr::new(192, 168, 8, 1);
+        let sc = Arc::clone(&sync_calls);
+        let attempted = engine
+            .apply_default_gateway_poll_result(Ok(vec![gw1]), || async move {
+                sc.fetch_add(1, Ordering::SeqCst);
+                Err(anyhow!("transient BFE failure"))
+            })
+            .await;
+        assert!(attempted);
+        assert_eq!(sync_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(engine.state.current_default_gateways_opt(), Some(vec![gw1]));
+        assert_eq!(
+            *engine.wfp_applied_default_gateways.read().unwrap(),
+            WfpAppliedGatewayState::Unsynced
+        );
+
+        // 3. Next poll returns the SAME gateway [192.168.8.1] -> MUST STILL retry WFP sync
+        //    and converge once WFP succeeds!
+        let eng_ref = Arc::clone(&engine);
+        let sc = Arc::clone(&sync_calls);
+        let attempted = engine
+            .apply_default_gateway_poll_result(Ok(vec![gw1]), move || async move {
+                sc.fetch_add(1, Ordering::SeqCst);
+                let cur = eng_ref.state.current_default_gateways_opt();
+                *eng_ref.wfp_applied_default_gateways.write().unwrap() =
+                    WfpAppliedGatewayState::Applied(cur);
+                Ok(())
+            })
+            .await;
+        assert!(attempted);
+        assert_eq!(sync_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            *engine.wfp_applied_default_gateways.read().unwrap(),
+            WfpAppliedGatewayState::Applied(Some(vec![gw1]))
+        );
+
+        // 4. Subsequent poll returns same gateway [192.168.8.1] -> already converged, NO redundant sync!
+        let sc = Arc::clone(&sync_calls);
+        let attempted = engine
+            .apply_default_gateway_poll_result(Ok(vec![gw1]), || async move {
+                sc.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+            .await;
+        assert!(!attempted);
+        assert_eq!(sync_calls.load(Ordering::SeqCst), 3);
+
+        // 5. Transient route-table failure -> MUST retain [192.168.8.1], NEVER revoke to []!
+        let sc = Arc::clone(&sync_calls);
+        let attempted = engine
+            .apply_default_gateway_poll_result(Err("Win32 error 122".into()), || async move {
+                sc.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+            .await;
+        assert!(!attempted);
+        assert_eq!(sync_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(engine.state.current_default_gateways_opt(), Some(vec![gw1]));
+
+        // 6. Confirmed empty route table Ok([]) -> clears gateway exclusion and resyncs WFP to Some([])!
+        let eng_ref = Arc::clone(&engine);
+        let sc = Arc::clone(&sync_calls);
+        let attempted = engine
+            .apply_default_gateway_poll_result(Ok(Vec::new()), move || async move {
+                sc.fetch_add(1, Ordering::SeqCst);
+                let cur = eng_ref.state.current_default_gateways_opt();
+                *eng_ref.wfp_applied_default_gateways.write().unwrap() =
+                    WfpAppliedGatewayState::Applied(cur);
+                Ok(())
+            })
+            .await;
+        assert!(attempted);
+        assert_eq!(sync_calls.load(Ordering::SeqCst), 4);
+        assert_eq!(engine.state.current_default_gateways_opt(), Some(Vec::new()));
+        assert_eq!(
+            *engine.wfp_applied_default_gateways.read().unwrap(),
+            WfpAppliedGatewayState::Applied(Some(Vec::new()))
+        );
+
+        // 7. While config_error write-pause is active, gateway poll skips WFP sync (avoiding log spam)
+        //    and immediately converges once config_error clears.
+        *engine.config_error.write().unwrap() = Some("recovery paused".into());
+        let sc = Arc::clone(&sync_calls);
+        let attempted = engine
+            .apply_default_gateway_poll_result(Ok(vec![gw1]), || async move {
+                sc.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+            .await;
+        assert!(!attempted);
+        assert_eq!(sync_calls.load(Ordering::SeqCst), 4);
+        assert_eq!(engine.state.current_default_gateways_opt(), Some(vec![gw1]));
+
+        *engine.config_error.write().unwrap() = None;
+        let eng_ref = Arc::clone(&engine);
+        let sc = Arc::clone(&sync_calls);
+        let attempted = engine
+            .apply_default_gateway_poll_result(Ok(vec![gw1]), move || async move {
+                sc.fetch_add(1, Ordering::SeqCst);
+                let cur = eng_ref.state.current_default_gateways_opt();
+                *eng_ref.wfp_applied_default_gateways.write().unwrap() =
+                    WfpAppliedGatewayState::Applied(cur);
+                Ok(())
+            })
+            .await;
+        assert!(attempted);
+        assert_eq!(sync_calls.load(Ordering::SeqCst), 5);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn standard_user_cannot_mutate_custom_proxy_indirectly_referenced_by_system_updater_profile() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-indirect-custom-proxy-guard-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+
+        let chained_id = Uuid::new_v4();
+        let free_id = Uuid::new_v4();
+        let make_proxy = |id: Uuid, name: &str, port: u16| ProxyServerConfig {
+            id,
+            name: name.into(),
+            protocol: ProxyProtocol::Socks5,
+            host: "198.51.100.10".into(),
+            port,
+            username: None,
+            password: None,
+            udp_enabled: false,
+            probe_target: None,
+            tls: false,
+            tls_server_name: None,
+        };
+
+        let mut cfg = AppConfig::default();
+        cfg.proxies = vec![
+            make_proxy(chained_id, "Chained Custom", 1081),
+            make_proxy(free_id, "Free Custom", 1082),
+        ];
+        cfg.system_updater = SystemUpdaterProxyConfig {
+            enabled: true,
+            target_override: Some("UpdaterGroup".into()),
+            fallback_proxy_id: None,
+            bypass_microsoft_update: true,
+        };
+        save_config(&cfg_path, &cfg).unwrap();
+
+        let engine = AntlaneEngine::new_offline_for_test(cfg_path);
+        let chained_mihomo_name = custom_proxy_mihomo_name(chained_id);
+        let yaml = format!(
+            r#"
+proxies:
+  - name: "ExitNode"
+    type: ss
+    server: 198.51.100.20
+    port: 8388
+    cipher: aes-128-gcm
+    password: secret
+    dialer-proxy: "{chained_mihomo_name}"
+  - name: "PlainNode"
+    type: ss
+    server: 198.51.100.21
+    port: 8388
+    cipher: aes-128-gcm
+    password: secret
+proxy-groups:
+  - name: "UpdaterGroup"
+    type: select
+    proxies: ["ExitNode"]
+  - name: "AllProxiesUpdater"
+    type: url-test
+    url: "http://www.gstatic.com/generate_204"
+    interval: 300
+    include-all-proxies: true
+rules:
+  - MATCH,UpdaterGroup
+"#
+        );
+        let prof = engine
+            .mihomo
+            .import_local_yaml_for_caller("indirect-custom".into(), yaml, true, true)
+            .await
+            .unwrap();
+        engine
+            .mihomo
+            .activate_profile_for_caller(prof.id, true, true)
+            .await
+            .unwrap();
+
+        // 1. Custom proxy reachable via UpdaterGroup -> ExitNode -> dialer-proxy MUST be protected
+        //    from standard-user edit/delete AND flagged in user_status privileged_bound!
+        let user_status = engine.get_user_status().await;
+        assert!(
+            user_status
+                .proxies
+                .iter()
+                .find(|p| p.id == chained_id)
+                .unwrap()
+                .privileged_bound
+        );
+        assert!(
+            !user_status
+                .proxies
+                .iter()
+                .find(|p| p.id == free_id)
+                .unwrap()
+                .privileged_bound
+        );
+        assert!(engine
+            .save_proxy_with_tls_policy_for_caller(
+                make_proxy(chained_id, "Hijack Chained", 9999),
+                true,
+                false,
+            )
+            .await
+            .is_err());
+        assert!(engine
+            .delete_proxy_for_caller(chained_id, false)
+            .await
+            .is_err());
+
+        // 2. Unrelated free custom proxy stays editable & deletable by standard user
+        engine
+            .save_proxy_with_tls_policy_for_caller(
+                make_proxy(free_id, "Free Custom Edited", 1099),
+                true,
+                false,
+            )
+            .await
+            .expect("standard user should edit unrelated custom proxy");
+
+        // 3. When SystemUpdater targets an `include-all-proxies: true` group, standard user MUST NOT
+        //    mutate free proxies OR insert a brand-new custom proxy that would enter that group!
+        {
+            let mut w = engine.state.config.write().unwrap();
+            w.system_updater.target_override = Some("AllProxiesUpdater".into());
+        }
+        assert!(engine
+            .save_proxy_with_tls_policy_for_caller(
+                make_proxy(free_id, "Hijack AllProxies", 8888),
+                true,
+                false,
+            )
+            .await
+            .is_err());
+        assert!(engine
+            .save_proxy_with_tls_policy_for_caller(
+                make_proxy(Uuid::new_v4(), "Inject Into AllProxies", 7777),
+                true,
+                false,
+            )
+            .await
+            .is_err());
+        assert!(engine
+            .delete_proxy_for_caller(free_id, false)
+            .await
+            .is_err());
+        // Admin still succeeds
+        engine
+            .delete_proxy_for_caller(free_id, true)
+            .await
+            .expect("admin should still delete custom proxy");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

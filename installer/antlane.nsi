@@ -96,6 +96,7 @@ LangString STR_INSTALL_SERVICE_DISABLE_FAILED ${LANG_ENGLISH} "The selected fold
 LangString STR_ERR_DRIVE_ROOT_INSTDIR ${LANG_ENGLISH} "Installing Antlane directly into a drive root (such as C:\ or D:\) is not supported. Please choose a dedicated folder such as C:\Program Files\Antlane."
 LangString STR_ERR_REPARSE_INSTDIR ${LANG_ENGLISH} "The selected installation folder is a symbolic link or junction point, which is not allowed for security reasons. Please choose a real local directory."
 LangString STR_INSTALL_FILES_FAILED ${LANG_ENGLISH} "Failed to write one or more Antlane files to the installation folder (a file may be locked by a running process or security software).$\r$\n$\r$\nInstallation was aborted. Please close any running Antlane processes and retry."
+LangString STR_INSTALL_PREFLIGHT_FAILED ${LANG_ENGLISH} "Failed to run the Antlane installation verification helper (it may have been blocked by security software or failed to start).$\r$\n$\r$\nInstallation was aborted before modifying files. Please check the installation details log, allow Antlane in security software if needed, and retry."
 LangString STR_UPDATE_IN_PROGRESS ${LANG_ENGLISH} "Another Antlane installation, uninstallation, or in-app update is currently in progress. To avoid file conflicts or incomplete files, please wait a moment for it to finish and then retry."
 LangString STR_PROC_CHECK_FAILED ${LANG_ENGLISH} "Failed to verify whether an Antlane update or target process is currently running (Windows process inspection failed or timed out).$\r$\n$\r$\nOperation was aborted to avoid corrupting active files. Please close Antlane and retry as Administrator."
 LangString STR_GUI_STILL_RUNNING ${LANG_ENGLISH} "Antlane GUI (antlane.exe) in this folder is still running and could not be closed.$\r$\n$\r$\nUninstallation was aborted so the uninstaller and Windows Apps entry remain available. Please close Antlane manually and retry."
@@ -130,6 +131,7 @@ LangString STR_INSTALL_SERVICE_DISABLE_FAILED ${LANG_SIMPCHINESE} "目标目录�
 LangString STR_ERR_DRIVE_ROOT_INSTDIR ${LANG_SIMPCHINESE} "不支持将 Antlane 直接安装到磁盘根目录（如 C:\ 或 D:\）。请选择专用安装目录（推荐 C:\Program Files\Antlane）。"
 LangString STR_ERR_REPARSE_INSTDIR ${LANG_SIMPCHINESE} "所选安装目录是符号链接或目录联接点（Reparse Point），出于安全原因已禁止安装。请选择真实的本地目录。"
 LangString STR_INSTALL_FILES_FAILED ${LANG_SIMPCHINESE} "写入一个或多个 Antlane 文件到安装目录失败（文件可能被运行中的进程或安全软件占用）。$\r$\n$\r$\n已中止安装，请关闭正在运行的 Antlane 进程后重试。"
+LangString STR_INSTALL_PREFLIGHT_FAILED ${LANG_SIMPCHINESE} "运行 Antlane 安装预检程序失败（可能被安全软件拦截或缺少系统运行组件导致无法启动）。$\r$\n$\r$\n已在修改文件前中止安装，请查看安装详情日志中的退出码，并在安全软件中放行后重试。"
 LangString STR_UPDATE_IN_PROGRESS ${LANG_SIMPCHINESE} "检测到另一个 Antlane 安装、卸载或应用内更新正在进行。为避免文件冲突或留下不完整文件，请稍候片刻待其完成后再重试。"
 LangString STR_PROC_CHECK_FAILED ${LANG_SIMPCHINESE} "无法确认当前是否存在正在运行的 Antlane 更新或目标进程（Windows 进程查询失败或超时）。$\r$\n$\r$\n为避免损坏正在使用的文件已中止操作，请关闭 Antlane 后以管理员身份重试。"
 LangString STR_GUI_STILL_RUNNING ${LANG_SIMPCHINESE} "当前目录中的 Antlane 界面程序（antlane.exe）仍在运行且未能关闭。$\r$\n$\r$\n已中止卸载并保留卸载程序与系统应用入口，请手动退出 Antlane 后重试。"
@@ -164,6 +166,7 @@ LangString STR_INSTALL_SERVICE_DISABLE_FAILED ${LANG_TRADCHINESE} "目標目錄�
 LangString STR_ERR_DRIVE_ROOT_INSTDIR ${LANG_TRADCHINESE} "不支援將 Antlane 直接安裝至磁碟機根目錄（例如 C:\ 或 D:\）。請選擇專用安裝資料夾（建議 C:\Program Files\Antlane）。"
 LangString STR_ERR_REPARSE_INSTDIR ${LANG_TRADCHINESE} "所選安裝資料夾為符號連結或目錄連接點（Reparse Point），基於安全原因已禁止安裝。請選擇真實的本機資料夾。"
 LangString STR_INSTALL_FILES_FAILED ${LANG_TRADCHINESE} "寫入一個或多個 Antlane 檔案至安裝資料夾失敗（檔案可能正被執行中的程序或安全軟體鎖定）。$\r$\n$\r$\n已中止安裝，請關閉正在執行的 Antlane 程序後重試。"
+LangString STR_INSTALL_PREFLIGHT_FAILED ${LANG_TRADCHINESE} "執行 Antlane 安裝預檢程式失敗（可能遭安全軟體攔截或缺少系統執行階段元件導致無法啟動）。$\r$\n$\r$\n已在修改檔案前中止安裝，請檢視安裝詳細記錄中的結束代碼，並在安全軟體中允許後重試。"
 LangString STR_UPDATE_IN_PROGRESS ${LANG_TRADCHINESE} "偵測到另一個 Antlane 安裝、解除安裝或應用程式內更新正在進行。為避免檔案衝突或留下不完整檔案，請稍候片刻待其完成後再重試。"
 LangString STR_PROC_CHECK_FAILED ${LANG_TRADCHINESE} "無法確認目前是否存在正在執行的 Antlane 更新或目標程序（Windows 程序查詢失敗或逾時）。$\r$\n$\r$\n為避免損壞正在使用的檔案已中止操作，請關閉 Antlane 後以系統管理員身分重試。"
 LangString STR_GUI_STILL_RUNNING ${LANG_TRADCHINESE} "目前資料夾中的 Antlane 介面程式（antlane.exe）仍在執行且未能關閉。$\r$\n$\r$\n已中止解除安裝並保留解除安裝程式與系統應用程式入口，請手動結束 Antlane 後重試。"
@@ -544,7 +547,7 @@ Var MUTATION_MUTEX
     DetailPrint "Error: ${STAGE_DESC} failed (exit=$0); aborting installation."
     SetErrorLevel 1
     ${IfNot} ${Silent}
-      MessageBox MB_OK|MB_ICONSTOP "$(STR_INSTALL_FILES_FAILED)"
+      MessageBox MB_OK|MB_ICONSTOP "$(STR_INSTALL_PREFLIGHT_FAILED)$\r$\n$\r$\n(exit=$0)"
     ${EndIf}
     Abort
   ${EndIf}
@@ -633,7 +636,7 @@ Section "$(STR_SEC_CORE_NAME)" SecCore
     DetailPrint "Error: pre-write directory verification failed (exit=$0)."
     SetErrorLevel 1
     ${IfNot} ${Silent}
-      MessageBox MB_OK|MB_ICONSTOP "$(STR_INSTALL_FILES_FAILED)"
+      MessageBox MB_OK|MB_ICONSTOP "$(STR_INSTALL_PREFLIGHT_FAILED)$\r$\n$\r$\n(exit=$0)"
     ${EndIf}
     Abort
   ${EndIf}

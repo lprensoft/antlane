@@ -260,6 +260,12 @@ export interface SystemUpdaterProxyConfig {
   bypass_microsoft_update: boolean;
 }
 
+export interface DirectBypassConfig {
+  lan_targets: string[];
+  exclude_default_gateway: boolean;
+  allow_during_kill_switch: boolean;
+}
+
 export type RuleAction =
   | { type: "proxy"; proxy_id: string }
   | { type: "direct" }
@@ -275,6 +281,9 @@ export interface AppRule {
   kill_switch: boolean;
   action: RuleAction;
   mihomo_target?: string | null;
+  allow_quic?: boolean;
+  bypass_tailscale?: boolean;
+  bypass_lan_direct?: boolean;
 }
 
 export interface AppConfig {
@@ -285,6 +294,7 @@ export interface AppConfig {
   block_ipv6_on_proxy: boolean;
   scan_app_dir_for_kill_switch: boolean;
   system_updater?: SystemUpdaterProxyConfig;
+  direct_bypass?: DirectBypassConfig;
 }
 
 export interface ProxyHealthStatus {
@@ -363,6 +373,7 @@ export interface EngineStatus {
   total_proxied?: number | null;
   total_blocked?: number | null;
   privileged_proxy_ids?: string[];
+  detected_default_gateways?: string[];
   user_scoped?: boolean;
   config: AppConfig;
   diagnostics?: DiagnosticsSnapshot | null;

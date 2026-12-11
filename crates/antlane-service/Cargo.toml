@@ -6,6 +6,7 @@ license.workspace = true
 description = "Antlane Background Proxy & Kill Switch Service"
 
 [build-dependencies]
+static_vcruntime = "3"
 tauri-winres = "0.3"
 
 [dependencies]

@@ -173,6 +173,143 @@ If WinDivert64.sys is locked by the kernel driver, run these commands in an Admi
     }
 }
 
+function Get-PeImportedDlls {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    $bytes = [System.IO.File]::ReadAllBytes($Path)
+    if ($bytes.Length -lt 0x40 -or $bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) {
+        throw "Invalid PE header (missing MZ signature): $Path"
+    }
+    $peOffset = [BitConverter]::ToInt32($bytes, 0x3C)
+    if ($peOffset -lt 0 -or ($peOffset + 24) -gt $bytes.Length) {
+        throw "Invalid PE offset in: $Path"
+    }
+    if ($bytes[$peOffset] -ne 0x50 -or $bytes[$peOffset + 1] -ne 0x45 -or $bytes[$peOffset + 2] -ne 0 -or $bytes[$peOffset + 3] -ne 0) {
+        throw "Invalid PE signature in: $Path"
+    }
+
+    $numSections = [BitConverter]::ToUInt16($bytes, $peOffset + 6)
+    $optHeaderSize = [BitConverter]::ToUInt16($bytes, $peOffset + 20)
+    $optHeaderOffset = $peOffset + 24
+    $magic = [BitConverter]::ToUInt16($bytes, $optHeaderOffset)
+    if ($magic -eq 0x20B) {
+        $numRvaAndSizes = [BitConverter]::ToUInt32($bytes, $optHeaderOffset + 108)
+        $dataDirOffset = $optHeaderOffset + 112
+    } elseif ($magic -eq 0x10B) {
+        $numRvaAndSizes = [BitConverter]::ToUInt32($bytes, $optHeaderOffset + 92)
+        $dataDirOffset = $optHeaderOffset + 96
+    } else {
+        throw ("Unsupported PE optional header magic 0x{0:X} in: {1}" -f $magic, $Path)
+    }
+
+    $sectionsOffset = $optHeaderOffset + $optHeaderSize
+    $sections = New-Object System.Collections.Generic.List[object]
+    for ($i = 0; $i -lt $numSections; $i++) {
+        $s = $sectionsOffset + ($i * 40)
+        $vaddr = [BitConverter]::ToUInt32($bytes, $s + 12)
+        $rsize = [BitConverter]::ToUInt32($bytes, $s + 16)
+        $rptr = [BitConverter]::ToUInt32($bytes, $s + 20)
+        $sections.Add([pscustomobject]@{
+            VirtualAddress = [int64]$vaddr
+            RawSize        = [int64]$rsize
+            RawPointer     = [int64]$rptr
+        })
+    }
+
+    $rvaToOffset = {
+        param([int64]$Rva)
+        foreach ($sec in $sections) {
+            if ($sec.RawSize -gt 0 -and $Rva -ge $sec.VirtualAddress -and $Rva -lt ($sec.VirtualAddress + $sec.RawSize)) {
+                $off = $sec.RawPointer + ($Rva - $sec.VirtualAddress)
+                if ($off -ge 0 -and $off -lt $bytes.Length) {
+                    return [int]$off
+                }
+            }
+        }
+        return -1
+    }
+
+    $readAsciiZ = {
+        param([int]$Offset)
+        if ($Offset -lt 0 -or $Offset -ge $bytes.Length) {
+            return ""
+        }
+        $end = $Offset
+        while ($end -lt $bytes.Length -and $bytes[$end] -ne 0) {
+            $end++
+        }
+        return [System.Text.Encoding]::ASCII.GetString($bytes, $Offset, $end - $Offset)
+    }
+
+    $dlls = New-Object System.Collections.Generic.List[string]
+
+    # Standard Import Directory (DataDirectory[1])
+    if ($numRvaAndSizes -gt 1) {
+        $impRva = [int64]([BitConverter]::ToUInt32($bytes, $dataDirOffset + 8))
+        if ($impRva -ne 0) {
+            $off = & $rvaToOffset $impRva
+            while ($off -ge 0 -and ($off + 20) -le $bytes.Length) {
+                $ilt = [BitConverter]::ToUInt32($bytes, $off)
+                $ts = [BitConverter]::ToUInt32($bytes, $off + 4)
+                $fc = [BitConverter]::ToUInt32($bytes, $off + 8)
+                $nameRva = [int64]([BitConverter]::ToUInt32($bytes, $off + 12))
+                $iat = [BitConverter]::ToUInt32($bytes, $off + 16)
+                if ($ilt -eq 0 -and $ts -eq 0 -and $fc -eq 0 -and $nameRva -eq 0 -and $iat -eq 0) {
+                    break
+                }
+                $nameOff = & $rvaToOffset $nameRva
+                $name = & $readAsciiZ $nameOff
+                if ($name) {
+                    $dlls.Add($name)
+                }
+                $off += 20
+            }
+        }
+    }
+
+    # Delay-Load Import Directory (DataDirectory[13])
+    if ($numRvaAndSizes -gt 13) {
+        $delayRva = [int64]([BitConverter]::ToUInt32($bytes, $dataDirOffset + (13 * 8)))
+        if ($delayRva -ne 0) {
+            $off = & $rvaToOffset $delayRva
+            while ($off -ge 0 -and ($off + 32) -le $bytes.Length) {
+                $attrs = [BitConverter]::ToUInt32($bytes, $off)
+                $nameRva = [int64]([BitConverter]::ToUInt32($bytes, $off + 4))
+                if ($nameRva -eq 0) {
+                    break
+                }
+                if (($attrs -band 1) -ne 0) {
+                    $nameOff = & $rvaToOffset $nameRva
+                    $name = & $readAsciiZ $nameOff
+                    if ($name) {
+                        $dlls.Add($name)
+                    }
+                }
+                $off += 32
+            }
+        }
+    }
+
+    return @($dlls | Select-Object -Unique)
+}
+
+function Assert-NoForbiddenRuntimeDllImports {
+    param([Parameter(Mandatory = $true)][string[]]$BinaryPaths)
+
+    # Reject non-OS MSVC / WebView2 loader DLLs that cause 0xC0000135 (STATUS_DLL_NOT_FOUND)
+    # on clean Windows 10/11 machines without Visual C++ Redistributable installed.
+    $forbiddenPattern = '^(vcruntime\d*.*|msvcp\d+.*|msvcr\d+.*|concrt\d+.*|vccorlib\d+.*|ucrtbased|webview2loader)\.dll$'
+
+    foreach ($binPath in $BinaryPaths) {
+        $imports = Get-PeImportedDlls -Path $binPath
+        $bad = @($imports | Where-Object { $_ -imatch $forbiddenPattern })
+        if ($bad.Count -gt 0) {
+            $leaf = Split-Path -Leaf $binPath
+            throw "Release binary '$leaf' dynamically imports non-OS runtime DLL(s) [$($bad -join ', ')], which will fail with 0xC0000135 on clean Windows machines without VC++ Redistributable. Ensure static_vcruntime is enabled for this binary."
+        }
+    }
+}
+
 $RootDir = Split-Path -Parent $PSScriptRoot
 Push-Location $RootDir
 try {
@@ -227,6 +364,14 @@ try {
         }
         Copy-Item $src $stageDir -Force
     }
+
+    Write-Host "Verifying PE DLL imports for clean-Windows portability..."
+    Assert-NoForbiddenRuntimeDllImports -BinaryPaths @(
+        (Join-Path $stageDir "antlane.exe"),
+        (Join-Path $stageDir "antlane-service.exe"),
+        (Join-Path $stageDir "WinDivert.dll"),
+        (Join-Path $stageDir "mihomo.exe")
+    )
 
     Write-Host "Creating portable ZIP archive: $zipPath"
     Compress-Archive -Path "$stageDir\*" -DestinationPath $zipPath -CompressionLevel Optimal

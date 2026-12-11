@@ -15,15 +15,21 @@ import {
 } from "../types";
 import {
   AlertIcon,
+  CheckCircleIcon,
+  ChevronDownIcon,
   CpuIcon,
   DownloadIcon,
   FileIcon,
   FolderIcon,
+  InfoIcon,
   PlusIcon,
   RefreshIcon,
+  RouteIcon,
+  ServerIcon,
   SettingsIcon,
   ShieldIcon,
   TrashIcon,
+  ZapIcon,
 } from "../components/Icons";
 import { RuleAppIcon } from "../components/RuleAppIcon";
 import {
@@ -73,6 +79,52 @@ function extractPackageFamilyFromPath(rawPath: string): string | null {
   return candidate;
 }
 
+function parseLanTargetsText(raw: string): string[] {
+  const expanded: string[] = [];
+  for (const rawLine of raw.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    let hostPart: string | null = null;
+    let portPart: string | null = null;
+    if (line.startsWith("[")) {
+      const closeBracket = line.indexOf("]");
+      if (closeBracket > 1 && line[closeBracket + 1] === ":") {
+        hostPart = line.slice(0, closeBracket + 1).trim();
+        portPart = line.slice(closeBracket + 2).trim();
+      }
+    } else {
+      const colonIdx = line.indexOf(":");
+      if (colonIdx > 0 && line.indexOf(":", colonIdx + 1) === -1) {
+        hostPart = line.slice(0, colonIdx).trim();
+        portPart = line.slice(colonIdx + 1).trim();
+      }
+    }
+    if (hostPart && portPart && /[，,]/.test(portPart)) {
+      const portTokens = portPart
+        .split(/[，,]/)
+        .map((p) => p.trim())
+        .filter(Boolean);
+      if (portTokens.length > 0) {
+        for (const token of portTokens) {
+          expanded.push(`${hostPart}:${token}`);
+        }
+        continue;
+      }
+    }
+    expanded.push(line);
+  }
+  const seen = new Set<string>();
+  const deduped: string[] = [];
+  for (const entry of expanded) {
+    const key = entry.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      deduped.push(entry);
+    }
+  }
+  return deduped;
+}
+
 interface RulesPageProps {
   status: EngineStatus | null;
   serviceOffline: boolean;
@@ -110,6 +162,10 @@ export function RulesPage({
 }: RulesPageProps) {
   const processReqSeqRef = useRef(0);
   const pendingRuleIdsRef = useRef<Set<string>>(new Set());
+  const directBypassGroupRef = useRef<HTMLDivElement | null>(null);
+  const lanTargetsTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const directBypassHighlightTimerRef = useRef<number | null>(null);
+  const ignoreStaleDirectBypassKeyRef = useRef<string | null>(null);
 
   const [showRuleForm, setShowRuleForm] = useState(false);
   const [ruleId, setRuleId] = useState<string>(() => crypto.randomUUID());
@@ -122,8 +178,22 @@ export function RulesPage({
   const [ruleMihomoTarget, setRuleMihomoTarget] = useState("");
   const [includeChildren, setIncludeChildren] = useState(true);
   const [killSwitch, setKillSwitch] = useState(false);
+  const [allowQuic, setAllowQuic] = useState(false);
+  const [bypassTailscale, setBypassTailscale] = useState(false);
+  const [bypassLanDirect, setBypassLanDirect] = useState(false);
   const [pendingRuleOps, setPendingRuleOps] = useState<Record<string, boolean>>({});
   const [sysUpdaterQuickPending, setSysUpdaterQuickPending] = useState(false);
+
+  // Shared Direct Bypass Policy state
+  const [directBypassExpanded, setDirectBypassExpanded] = useState(false);
+  const [directBypassHighlight, setDirectBypassHighlight] = useState(false);
+  const [lanTargetsText, setLanTargetsText] = useState("");
+  const [excludeDefaultGateway, setExcludeDefaultGateway] = useState(true);
+  const [allowDuringKillSwitch, setAllowDuringKillSwitch] = useState(false);
+  const [directBypassDirty, setDirectBypassDirty] = useState(false);
+  const [directBypassSaving, setDirectBypassSaving] = useState(false);
+  const [directBypassSavedNotice, setDirectBypassSavedNotice] = useState<string | null>(null);
+  const [directBypassError, setDirectBypassError] = useState<string | null>(null);
 
   // Process picker modal state
   const [showProcessPicker, setShowProcessPicker] = useState(false);
@@ -168,9 +238,53 @@ export function RulesPage({
     );
     setIncludeChildren(true);
     setKillSwitch(false);
+    setAllowQuic(false);
+    setBypassTailscale(false);
+    setBypassLanDirect(false);
     processReqSeqRef.current += 1;
     setShowProcessPicker(false);
   };
+
+  useEffect(() => {
+    return () => {
+      if (directBypassHighlightTimerRef.current !== null) {
+        window.clearTimeout(directBypassHighlightTimerRef.current);
+      }
+    };
+  }, []);
+
+  const savedDirectBypass = status?.config.direct_bypass;
+  const savedDirectBypassKey = useMemo(
+    () =>
+      JSON.stringify({
+        lan_targets: savedDirectBypass?.lan_targets ?? [],
+        exclude_default_gateway: savedDirectBypass?.exclude_default_gateway ?? true,
+        allow_during_kill_switch: savedDirectBypass?.allow_during_kill_switch ?? false,
+      }),
+    [savedDirectBypass],
+  );
+
+  useEffect(() => {
+    if (directBypassDirty) return;
+    if (
+      ignoreStaleDirectBypassKeyRef.current !== null &&
+      savedDirectBypassKey === ignoreStaleDirectBypassKeyRef.current
+    ) {
+      return;
+    }
+    ignoreStaleDirectBypassKeyRef.current = null;
+    setLanTargetsText((savedDirectBypass?.lan_targets ?? []).join("\n"));
+    setExcludeDefaultGateway(savedDirectBypass?.exclude_default_gateway ?? true);
+    setAllowDuringKillSwitch(savedDirectBypass?.allow_during_kill_switch ?? false);
+  }, [savedDirectBypassKey, directBypassDirty, savedDirectBypass]);
+
+  const savedLanTargetsCount = savedDirectBypass?.lan_targets.length ?? 0;
+  const savedAllowDuringKs = Boolean(savedDirectBypass?.allow_during_kill_switch);
+  const parsedLanTargetsCount = useMemo(
+    () => parseLanTargetsText(lanTargetsText).length,
+    [lanTargetsText],
+  );
+  const detectedDefaultGateways = status?.detected_default_gateways ?? [];
 
   useEffect(() => {
     if (adminUnavailable) {
@@ -198,6 +312,95 @@ export function RulesPage({
     }
     return map;
   }, [proxies]);
+
+  const selectedCustomProxyId =
+    actionType === "proxy" ? parseCustomProxyMihomoName(ruleMihomoTarget) : null;
+  const selectedCustomProxy = selectedCustomProxyId
+    ? proxiesMap.get(selectedCustomProxyId.toLowerCase())
+    : undefined;
+  const quicUnsupportedReason: "http" | "udp_disabled" | null =
+    actionType === "proxy" && selectedCustomProxy
+      ? selectedCustomProxy.protocol === "http"
+        ? "http"
+        : !selectedCustomProxy.udp_enabled
+          ? "udp_disabled"
+          : null
+      : null;
+  const quicDisabled = quicUnsupportedReason !== null;
+
+  useEffect(() => {
+    if (quicDisabled && allowQuic) {
+      setAllowQuic(false);
+    }
+  }, [quicDisabled, allowQuic]);
+
+  const handleJumpToDirectBypass = () => {
+    setDirectBypassExpanded(true);
+    setDirectBypassHighlight(true);
+    window.setTimeout(() => {
+      directBypassGroupRef.current?.scrollIntoView({
+        behavior: "smooth",
+        block: "start",
+      });
+      lanTargetsTextareaRef.current?.focus({ preventScroll: true });
+    }, 60);
+    if (directBypassHighlightTimerRef.current !== null) {
+      window.clearTimeout(directBypassHighlightTimerRef.current);
+    }
+    directBypassHighlightTimerRef.current = window.setTimeout(() => {
+      setDirectBypassHighlight(false);
+      directBypassHighlightTimerRef.current = null;
+    }, 1900);
+  };
+
+  const handleDiscardDirectBypass = () => {
+    ignoreStaleDirectBypassKeyRef.current = null;
+    setLanTargetsText((savedDirectBypass?.lan_targets ?? []).join("\n"));
+    setExcludeDefaultGateway(savedDirectBypass?.exclude_default_gateway ?? true);
+    setAllowDuringKillSwitch(savedDirectBypass?.allow_during_kill_switch ?? false);
+    setDirectBypassDirty(false);
+    setDirectBypassError(null);
+    setDirectBypassSavedNotice(null);
+  };
+
+  const handleSaveDirectBypass = async () => {
+    if (adminUnavailable || directBypassSaving) return;
+    setDirectBypassError(null);
+    setDirectBypassSavedNotice(null);
+    onError(null);
+    const normalizedTargets = parseLanTargetsText(lanTargetsText);
+    if (normalizedTargets.length > 32) {
+      setDirectBypassError(
+        t("rules.directBypassErrTooMany", { count: normalizedTargets.length }),
+      );
+      return;
+    }
+    const preSaveKey = savedDirectBypassKey;
+    const submittedKey = JSON.stringify({
+      lan_targets: normalizedTargets,
+      exclude_default_gateway: excludeDefaultGateway,
+      allow_during_kill_switch: allowDuringKillSwitch,
+    });
+    setDirectBypassSaving(true);
+    try {
+      await api.saveDirectBypassConfig({
+        lan_targets: normalizedTargets,
+        exclude_default_gateway: excludeDefaultGateway,
+        allow_during_kill_switch: allowDuringKillSwitch,
+      });
+      ignoreStaleDirectBypassKeyRef.current =
+        submittedKey !== preSaveKey ? preSaveKey : null;
+      await onRefreshStatus(true);
+      setLanTargetsText(normalizedTargets.join("\n"));
+      setDirectBypassDirty(false);
+      setDirectBypassSavedNotice(t("rules.directBypassSavedNotice"));
+    } catch (err) {
+      setDirectBypassError(String(err));
+      await onRefreshStatus(true);
+    } finally {
+      setDirectBypassSaving(false);
+    }
+  };
 
   const filteredProcesses = useMemo(() => {
     const q = processSearch.trim().toLowerCase();
@@ -341,6 +544,13 @@ export function RulesPage({
       return;
     }
 
+    const finalAllowQuic =
+      actionType === "proxy" && !quicDisabled ? allowQuic : false;
+    const finalBypassTailscale =
+      actionType === "proxy" ? bypassTailscale : false;
+    const finalBypassLanDirect =
+      actionType === "proxy" ? bypassLanDirect : false;
+
     const rule: AppRule = {
       id: ruleId,
       name: ruleName.trim() || pattern.trim(),
@@ -351,6 +561,9 @@ export function RulesPage({
       kill_switch: finalKillSwitch,
       action,
       mihomo_target: mihomoTarget,
+      allow_quic: finalAllowQuic,
+      bypass_tailscale: finalBypassTailscale,
+      bypass_lan_direct: finalBypassLanDirect,
     };
     try {
       await api.saveRule(rule);
@@ -381,9 +594,15 @@ export function RulesPage({
           ? customProxyMihomoName(rule.action.proxy_id)
           : (rule.mihomo_target ?? ""),
       );
+      setAllowQuic(Boolean(rule.allow_quic));
+      setBypassTailscale(Boolean(rule.bypass_tailscale));
+      setBypassLanDirect(Boolean(rule.bypass_lan_direct));
     } else {
       setActionType(rule.action.type);
       setRuleMihomoTarget("");
+      setAllowQuic(false);
+      setBypassTailscale(false);
+      setBypassLanDirect(false);
     }
     onScrollTop();
   };
@@ -787,7 +1006,83 @@ export function RulesPage({
                 }
               />
             )}
+            {actionType === "proxy" && (
+              <>
+                <SettingRow
+                  icon={<ZapIcon />}
+                  iconTone={quicDisabled ? "neutral" : allowQuic ? "info" : "neutral"}
+                  title={t("rules.allowQuicTitle")}
+                  description={
+                    <>
+                      <div>{t("rules.allowQuicDesc")}</div>
+                      {quicUnsupportedReason === "http" && (
+                        <div className="setting-hint-warn">
+                          {t("rules.allowQuicHttpHint")}
+                        </div>
+                      )}
+                      {quicUnsupportedReason === "udp_disabled" && (
+                        <div className="setting-hint-warn">
+                          {t("rules.allowQuicUdpDisabledHint")}
+                        </div>
+                      )}
+                    </>
+                  }
+                  control={
+                    <ToggleSwitch
+                      checked={quicDisabled ? false : allowQuic}
+                      disabled={quicDisabled}
+                      onChange={setAllowQuic}
+                      ariaLabel={t("rules.allowQuicAria")}
+                    />
+                  }
+                />
+                <SettingRow
+                  icon={<RouteIcon />}
+                  iconTone={bypassTailscale ? "info" : "neutral"}
+                  title={t("rules.bypassTailscaleTitle")}
+                  description={t("rules.bypassTailscaleDesc")}
+                  control={
+                    <ToggleSwitch
+                      checked={bypassTailscale}
+                      onChange={setBypassTailscale}
+                      ariaLabel={t("rules.bypassTailscaleAria")}
+                    />
+                  }
+                />
+                <SettingRow
+                  icon={<ServerIcon />}
+                  iconTone={bypassLanDirect ? "info" : "neutral"}
+                  title={t("rules.bypassLanTitle")}
+                  description={t("rules.bypassLanDesc")}
+                  control={
+                    <ToggleSwitch
+                      checked={bypassLanDirect}
+                      onChange={setBypassLanDirect}
+                      ariaLabel={t("rules.bypassLanAria")}
+                    />
+                  }
+                />
+              </>
+            )}
           </div>
+
+          {actionType === "proxy" &&
+            bypassLanDirect &&
+            savedLanTargetsCount === 0 && (
+              <div className="inline-hint direct-bypass-inline-hint">
+                <span>
+                  <InfoIcon
+                    width={14}
+                    height={14}
+                    style={{ verticalAlign: "middle", marginRight: 6 }}
+                  />
+                  {t("rules.bypassLanEmptyHint")}
+                </span>
+                <Button size="sm" onClick={handleJumpToDirectBypass}>
+                  {t("rules.bypassLanConfigureBtn")}
+                </Button>
+              </div>
+            )}
 
           {actionType !== "direct" && killSwitch && matchMode === "process_name" && (
             <div className="inline-hint warn">{t("rules.processNameHint")}</div>
@@ -1065,6 +1360,33 @@ export function RulesPage({
                                 <span className="rule-proxy-sub" title={boundTarget}>
                                   {boundTarget}
                                 </span>
+                                {r.allow_quic && (
+                                  <Badge
+                                    tone="info"
+                                    className="rule-feature-badge"
+                                    title={t("rules.badgeQuicTip")}
+                                  >
+                                    QUIC
+                                  </Badge>
+                                )}
+                                {r.bypass_tailscale && (
+                                  <Badge
+                                    tone="neutral"
+                                    className="rule-feature-badge"
+                                    title={t("rules.badgeTailscaleTip")}
+                                  >
+                                    Tailscale
+                                  </Badge>
+                                )}
+                                {r.bypass_lan_direct && (
+                                  <Badge
+                                    tone="neutral"
+                                    className="rule-feature-badge"
+                                    title={t("rules.badgeLanTip")}
+                                  >
+                                    LAN
+                                  </Badge>
+                                )}
                                 {directBlockInfo && (
                                   <Badge
                                     tone="danger"
@@ -1142,6 +1464,231 @@ export function RulesPage({
           </div>
         )}
       </SettingGroup>
+
+      {isElevated !== false && !status?.user_scoped && (
+        <div ref={directBypassGroupRef} className="direct-bypass-anchor">
+          <SettingGroup
+            title={t("rules.directBypassGroupTitle")}
+            action={
+              <>
+                <Badge tone={savedLanTargetsCount > 0 ? "info" : "neutral"}>
+                  {t("rules.directBypassLanCountBadge", {
+                    count: savedLanTargetsCount,
+                  })}
+                </Badge>
+                <Badge tone={savedAllowDuringKs ? "warn" : "accent"}>
+                  {savedAllowDuringKs
+                    ? t("rules.directBypassModePracticalBadge")
+                    : t("rules.directBypassModeStrictBadge")}
+                </Badge>
+              </>
+            }
+          >
+            <SettingRow
+              highlighted={directBypassHighlight}
+              icon={<RouteIcon />}
+              iconTone={
+                savedLanTargetsCount > 0 || savedAllowDuringKs
+                  ? "info"
+                  : "neutral"
+              }
+              title={t("rules.directBypassSummaryTitle")}
+              description={t("rules.directBypassSummaryDesc")}
+              control={
+                <Button
+                  size="sm"
+                  disabled={adminUnavailable}
+                  onClick={() => setDirectBypassExpanded((v) => !v)}
+                >
+                  <span>
+                    {directBypassExpanded
+                      ? t("rules.directBypassCollapseBtn")
+                      : t("rules.directBypassExpandBtn")}
+                  </span>
+                  <ChevronDownIcon
+                    width={14}
+                    height={14}
+                    className={`direct-bypass-chevron ${directBypassExpanded ? "is-open" : ""}`}
+                  />
+                </Button>
+              }
+            />
+
+            {directBypassExpanded && (
+              <div className="direct-bypass-panel">
+                <div className="direct-bypass-field">
+                  <div className="direct-bypass-field-head">
+                    <label
+                      htmlFor="direct-bypass-lan-targets"
+                      className="direct-bypass-field-label"
+                    >
+                      {t("rules.directBypassTargetsLabel")}
+                    </label>
+                    <Badge
+                      tone={parsedLanTargetsCount > 32 ? "danger" : "neutral"}
+                      mono
+                    >
+                      {t("rules.directBypassTargetsCount", {
+                        count: parsedLanTargetsCount,
+                      })}
+                    </Badge>
+                  </div>
+                  <textarea
+                    id="direct-bypass-lan-targets"
+                    ref={lanTargetsTextareaRef}
+                    className="input mono direct-bypass-textarea"
+                    rows={5}
+                    value={lanTargetsText}
+                    disabled={adminUnavailable || directBypassSaving}
+                    placeholder={
+                      "192.168.8.100\n192.168.8.100:445\n192.168.8.100:5000-5001\n192.168.8.0/24"
+                    }
+                    onChange={(e) => {
+                      setLanTargetsText(e.target.value);
+                      setDirectBypassDirty(true);
+                      setDirectBypassSavedNotice(null);
+                      setDirectBypassError(null);
+                    }}
+                  />
+                  <div className="direct-bypass-field-hint">
+                    {t("rules.directBypassTargetsHint")}
+                  </div>
+                </div>
+
+                <div className="direct-bypass-toggles">
+                  <SettingRow
+                    icon={<ShieldIcon />}
+                    iconTone={excludeDefaultGateway ? "accent" : "warn"}
+                    title={t("rules.directBypassExcludeGwTitle")}
+                    description={
+                      <>
+                        <div>{t("rules.directBypassExcludeGwDesc")}</div>
+                        {detectedDefaultGateways.length > 0 ? (
+                          <div className="direct-bypass-gw-list">
+                            <span className="direct-bypass-gw-label">
+                              {excludeDefaultGateway
+                                ? t("rules.directBypassProtectedGwLabel")
+                                : t("rules.directBypassDetectedGwLabel")}
+                            </span>
+                            {detectedDefaultGateways.map((gw) => (
+                              <Badge
+                                key={gw}
+                                tone={excludeDefaultGateway ? "accent" : "neutral"}
+                                mono
+                              >
+                                {gw}
+                              </Badge>
+                            ))}
+                          </div>
+                        ) : (
+                          <div className="setting-hint-muted">
+                            {t("rules.directBypassNoGwDetected")}
+                          </div>
+                        )}
+                      </>
+                    }
+                    control={
+                      <ToggleSwitch
+                        checked={excludeDefaultGateway}
+                        disabled={adminUnavailable || directBypassSaving}
+                        onChange={(next) => {
+                          setExcludeDefaultGateway(next);
+                          setDirectBypassDirty(true);
+                          setDirectBypassSavedNotice(null);
+                          setDirectBypassError(null);
+                        }}
+                        ariaLabel={t("rules.directBypassExcludeGwAria")}
+                      />
+                    }
+                  />
+
+                  <SettingRow
+                    icon={<AlertIcon />}
+                    iconTone={allowDuringKillSwitch ? "warn" : "accent"}
+                    title={
+                      <>
+                        <span>{t("rules.directBypassKsTitle")}</span>
+                        <Badge tone={allowDuringKillSwitch ? "warn" : "accent"}>
+                          {allowDuringKillSwitch
+                            ? t("rules.directBypassModePracticalBadge")
+                            : t("rules.directBypassModeStrictBadge")}
+                        </Badge>
+                      </>
+                    }
+                    description={
+                      allowDuringKillSwitch
+                        ? t("rules.directBypassKsDescPractical")
+                        : t("rules.directBypassKsDescStrict")
+                    }
+                    control={
+                      <ToggleSwitch
+                        checked={allowDuringKillSwitch}
+                        disabled={adminUnavailable || directBypassSaving}
+                        onChange={(next) => {
+                          setAllowDuringKillSwitch(next);
+                          setDirectBypassDirty(true);
+                          setDirectBypassSavedNotice(null);
+                          setDirectBypassError(null);
+                        }}
+                        ariaLabel={t("rules.directBypassKsAria")}
+                      />
+                    }
+                  />
+                </div>
+
+                {status?.config.block_ipv6_on_proxy && (
+                  <div className="direct-bypass-note">
+                    <InfoIcon width={14} height={14} />
+                    <span>{t("rules.directBypassIpv6Note")}</span>
+                  </div>
+                )}
+
+                {directBypassError && (
+                  <div className="inline-hint danger selectable">
+                    {directBypassError}
+                  </div>
+                )}
+
+                <div className="direct-bypass-footer">
+                  <div className="direct-bypass-status">
+                    {directBypassSavedNotice && !directBypassDirty ? (
+                      <span className="direct-bypass-saved">
+                        <CheckCircleIcon width={14} height={14} />
+                        <span>{directBypassSavedNotice}</span>
+                      </span>
+                    ) : directBypassDirty ? (
+                      <span className="direct-bypass-unsaved">
+                        {t("rules.directBypassUnsavedHint")}
+                      </span>
+                    ) : null}
+                  </div>
+                  <div className="direct-bypass-actions">
+                    {directBypassDirty && (
+                      <Button
+                        size="sm"
+                        disabled={directBypassSaving}
+                        onClick={handleDiscardDirectBypass}
+                      >
+                        {t("rules.directBypassDiscardBtn")}
+                      </Button>
+                    )}
+                    <Button
+                      size="sm"
+                      variant="primary"
+                      disabled={adminUnavailable || directBypassSaving}
+                      onClick={() => void handleSaveDirectBypass()}
+                    >
+                      {directBypassSaving
+                        ? t("rules.directBypassSavingBtn")
+                        : t("rules.directBypassSaveBtn")}
+                    </Button>
+                  </div>
+                </div>
+              </div>
+            )}
+          </SettingGroup>
+        </div>
+      )}
 
       <Modal
         open={showProcessPicker}

@@ -120,16 +120,47 @@ const CUSTOM_RULE_TYPES = [
 
 const NO_RESOLVE_RULE_TYPES = new Set(["IP-CIDR", "IP-CIDR6", "GEOIP"]);
 
+const ANTLANE_INJECTED_IN_NAME_PREFIXES = [
+  "antlane-t-",
+  "antlane-ks-",
+  "antlane-quic-",
+  "antlane-sys-updater",
+];
+
+const ANTLANE_INJECTED_SUB_RULE_MARKERS = [
+  "antlane-ks-rules",
+  "antlane-ks-sub",
+  "antlane-quic-rules",
+  "antlane-quic-sub",
+  "antlane-ks-quic-rules",
+  "antlane-ks-quic-sub",
+];
+
 function isAntlaneInjectedRule(rule: MihomoRuleItem): boolean {
-  return (
-    rule.type.trim().toUpperCase() === "IN-NAME" &&
-    rule.payload.trim().startsWith("antlane-t-")
-  );
+  const ruleType = rule.type.trim().toUpperCase();
+  const payload = rule.payload.trim().toLowerCase();
+  const proxy = rule.proxy.trim().toLowerCase();
+  if (ruleType === "IN-NAME") {
+    return ANTLANE_INJECTED_IN_NAME_PREFIXES.some((prefix) =>
+      payload.startsWith(prefix),
+    );
+  }
+  if (ruleType === "SUB-RULE") {
+    return (
+      ANTLANE_INJECTED_SUB_RULE_MARKERS.some(
+        (marker) => payload.includes(marker) || proxy.includes(marker),
+      ) ||
+      ANTLANE_INJECTED_IN_NAME_PREFIXES.some((prefix) =>
+        payload.includes(prefix),
+      )
+    );
+  }
+  return false;
 }
 
-function ruleTypeToneClass(ruleType: string): string {
+function ruleTypeToneClass(ruleType: string, isInjected = false): string {
   const upper = ruleType.trim().toUpperCase();
-  if (upper === "IN-NAME") return "is-injected";
+  if (isInjected || upper === "IN-NAME") return "is-injected";
   if (upper.startsWith("DOMAIN") || upper === "GEOSITE") return "is-domain";
   if (upper.startsWith("IP-CIDR") || upper === "GEOIP") return "is-ip";
   if (upper === "MATCH") return "is-match";
@@ -1126,7 +1157,7 @@ export function RoutingRulesPage({
                               </span>
                               <span className="routing-col-type">
                                 <span
-                                  className={`routing-type-pill mono ${ruleTypeToneClass(row.rule.type)}`}
+                                  className={`routing-type-pill mono ${ruleTypeToneClass(row.rule.type, row.isInjected)}`}
                                 >
                                   {row.rule.type}
                                 </span>

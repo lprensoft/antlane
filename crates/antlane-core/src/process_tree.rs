@@ -877,6 +877,12 @@ impl ProcessTreeTracker {
             .cloned()
             .map(|entry| (entry.rule.id, entry))
             .collect();
+        let rule_index_map: HashMap<Uuid, usize> = rules
+            .iter()
+            .enumerate()
+            .map(|(idx, entry)| (entry.rule.id, idx))
+            .collect();
+        let ordered_rule_ids: Vec<Uuid> = rules.iter().map(|entry| entry.rule.id).collect();
         let creation_time = live.creation_time;
 
         // 1. Fast cache check ensuring no PID reuse mismatch
@@ -902,8 +908,21 @@ impl ProcessTreeTracker {
             }
         }
 
-        // 2. Kernel Job Object check (~1us)
-        if let Some(rule_id) = self.find_job_for_pid(pid) {
+        let direct_match = find_direct_rule_index_and_entry(
+            &rules,
+            &live.exe_path,
+            &live.exe_name,
+            live.package_family_name.as_deref(),
+        );
+
+        // 2. Kernel Job Object check (~1us): only consider jobs belonging to rules strictly higher
+        // priority than any direct match on this executable, so a lower-priority inherited job
+        // can never shadow a higher-priority direct Block/Proxy rule.
+        let higher_job_slice = match &direct_match {
+            Some((direct_idx, _)) => &ordered_rule_ids[..*direct_idx],
+            None => &ordered_rule_ids[..],
+        };
+        if let Some(rule_id) = self.find_job_for_pid_in_order(pid, higher_job_slice) {
             if let Some(entry) = rule_map.get(&rule_id) {
                 let root_name = self
                     .find_root_name_for_pid(&live)
@@ -926,12 +945,7 @@ impl ProcessTreeTracker {
         }
 
         // 3. Direct rule match on this executable itself
-        if let Some(entry) = find_direct_rule_entry(
-            &rules,
-            &live.exe_path,
-            &live.exe_name,
-            live.package_family_name.as_deref(),
-        ) {
+        if let Some((_, entry)) = direct_match {
             if entry.rule.include_children {
                 self.assign_pid_to_rule_job_inner(
                     pid,
@@ -967,16 +981,37 @@ impl ProcessTreeTracker {
                 break;
             };
 
-            // Check if parent is already assigned to a rule job (only inherit cached match at current epoch)
-            if let Some(rule_id) = parent_rec
+            let parent_direct = find_direct_rule_index_and_entry(
+                &rules,
+                &parent_rec.exe_path,
+                &parent_rec.exe_name,
+                parent_rec.package_family_name.as_deref(),
+            )
+            .filter(|(_, e)| e.rule.include_children);
+            let parent_job_slice = match &parent_direct {
+                Some((parent_direct_idx, _)) => &ordered_rule_ids[..*parent_direct_idx],
+                None => &ordered_rule_ids[..],
+            };
+
+            // Inherit parent's cached or job match only when strictly higher priority than parent_direct.
+            let parent_inherited_rule_id = parent_rec
                 .matched_rule_id
-                .filter(|_| parent_rec.evaluated_epoch == epoch)
-                .or_else(|| {
-                    (!parent_rec.exited)
-                        .then(|| self.find_job_for_pid(parent_rec.pid))
-                        .flatten()
+                .filter(|id| {
+                    parent_rec.evaluated_epoch == epoch
+                        && match &parent_direct {
+                            Some((p_idx, _)) => rule_index_map
+                                .get(id)
+                                .is_some_and(|cached_idx| cached_idx < p_idx),
+                            None => true,
+                        }
                 })
-            {
+                .or_else(|| {
+                    (!parent_rec.exited && !parent_job_slice.is_empty())
+                        .then(|| self.find_job_for_pid_in_order(parent_rec.pid, parent_job_slice))
+                        .flatten()
+                });
+
+            if let Some(rule_id) = parent_inherited_rule_id {
                 if let Some(entry) = rule_map.get(&rule_id).filter(|e| e.rule.include_children) {
                     let root_name = parent_rec
                         .root_process_name
@@ -1005,14 +1040,7 @@ impl ProcessTreeTracker {
                 }
             }
 
-            if let Some(entry) = find_direct_rule_entry(
-                &rules,
-                &parent_rec.exe_path,
-                &parent_rec.exe_name,
-                parent_rec.package_family_name.as_deref(),
-            )
-            .filter(|e| e.rule.include_children)
-            {
+            if let Some((_, entry)) = parent_direct {
                 let root_name = Some(parent_rec.exe_name.clone());
                 let expected_gen = Some(entry.job_generation);
                 if !parent_rec.exited {
@@ -1418,7 +1446,15 @@ impl ProcessTreeTracker {
     }
 
     pub fn find_job_for_pid(&self, pid: u32) -> Option<Uuid> {
-        if self.jobs.is_empty() {
+        let ordered_rule_ids: Vec<Uuid> = {
+            let guard = self.rules.lock().unwrap();
+            guard.entries.iter().map(|entry| entry.rule.id).collect()
+        };
+        self.find_job_for_pid_in_order(pid, &ordered_rule_ids)
+    }
+
+    fn find_job_for_pid_in_order(&self, pid: u32, ordered_rule_ids: &[Uuid]) -> Option<Uuid> {
+        if self.jobs.is_empty() || ordered_rule_ids.is_empty() {
             return None;
         }
         unsafe {
@@ -1427,12 +1463,14 @@ impl ProcessTreeTracker {
                 return None;
             }
             let mut matched = None;
-            'outer: for entry in self.jobs.iter() {
-                for job in entry.value().jobs.iter() {
-                    let mut in_job: i32 = 0;
-                    if IsProcessInJob(proc_handle, job.0, &mut in_job) != 0 && in_job != 0 {
-                        matched = Some(*entry.key());
-                        break 'outer;
+            'outer: for rule_id in ordered_rule_ids {
+                if let Some(entry) = self.jobs.get(rule_id) {
+                    for job in entry.value().jobs.iter() {
+                        let mut in_job: i32 = 0;
+                        if IsProcessInJob(proc_handle, job.0, &mut in_job) != 0 && in_job != 0 {
+                            matched = Some(*rule_id);
+                            break 'outer;
+                        }
                     }
                 }
             }
@@ -1509,19 +1547,32 @@ fn rule_matches_process(
     }
 }
 
+fn find_direct_rule_index_and_entry(
+    entries: &[ActiveRuleEntry],
+    exe_path: &str,
+    exe_name: &str,
+    package_family_name: Option<&str>,
+) -> Option<(usize, ActiveRuleEntry)> {
+    let norm_path = exe_path.to_ascii_lowercase();
+    let norm_name = exe_name.to_ascii_lowercase();
+    let norm_pfn = package_family_name.map(|p| p.trim().to_ascii_lowercase());
+    entries
+        .iter()
+        .enumerate()
+        .find(|(_, entry)| {
+            rule_matches_process(&entry.rule, &norm_path, &norm_name, norm_pfn.as_deref())
+        })
+        .map(|(idx, entry)| (idx, entry.clone()))
+}
+
 fn find_direct_rule_entry(
     entries: &[ActiveRuleEntry],
     exe_path: &str,
     exe_name: &str,
     package_family_name: Option<&str>,
 ) -> Option<ActiveRuleEntry> {
-    let norm_path = exe_path.to_ascii_lowercase();
-    let norm_name = exe_name.to_ascii_lowercase();
-    let norm_pfn = package_family_name.map(|p| p.trim().to_ascii_lowercase());
-    entries
-        .iter()
-        .find(|entry| rule_matches_process(&entry.rule, &norm_path, &norm_name, norm_pfn.as_deref()))
-        .cloned()
+    find_direct_rule_index_and_entry(entries, exe_path, exe_name, package_family_name)
+        .map(|(_, entry)| entry)
 }
 
 pub fn find_direct_rule(
@@ -1876,6 +1927,9 @@ mod tests {
                 proxy_id: Uuid::new_v4(),
             },
             mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
         };
 
         let tracker = ProcessTreeTracker::new();
@@ -1922,6 +1976,9 @@ mod tests {
                 proxy_id: fake_proxy,
             },
             mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
         };
         tracker.update_rules(&[rule]);
 
@@ -1993,6 +2050,9 @@ mod tests {
             kill_switch: false,
             action: RuleAction::Direct,
             mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
         };
         tracker.update_rules(std::slice::from_ref(&initial_rule));
 
@@ -2030,6 +2090,9 @@ mod tests {
             kill_switch: true,
             action: RuleAction::Block,
             mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
         };
         tracker.update_rules(&[initial_rule, curl_rule]);
 
@@ -2070,6 +2133,9 @@ mod tests {
             include_children: true,
             kill_switch: false,
             mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
             action: RuleAction::Proxy { proxy_id },
         };
 
@@ -2116,6 +2182,9 @@ mod tests {
                 proxy_id: Uuid::new_v4(),
             },
             mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
         };
         tracker.update_rules(&[rule]);
 
@@ -2233,6 +2302,9 @@ mod tests {
                 proxy_id: Uuid::new_v4(),
             },
             mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
         };
         tracker.update_rules(&[rule]);
 
@@ -2384,6 +2456,9 @@ mod tests {
                 proxy_id: Uuid::new_v4(),
             },
             mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
         };
 
         let tracker = ProcessTreeTracker::new();
@@ -2428,6 +2503,9 @@ mod tests {
                 proxy_id: Uuid::new_v4(),
             },
             mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
         };
 
         let mut tracker = ProcessTreeTracker::new();
@@ -2474,6 +2552,9 @@ mod tests {
             kill_switch: false,
             action: RuleAction::Direct,
             mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
         };
         tracker.update_rules(&[rule.clone(), unrelated_rule.clone()]);
         assert!(
@@ -2561,6 +2642,9 @@ mod tests {
                 proxy_id: Uuid::new_v4(),
             },
             mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
         };
 
         let reset_job_so_pid_is_unassigned = |tracker: &ProcessTreeTracker| {
@@ -2618,6 +2702,9 @@ mod tests {
                 proxy_id: Uuid::new_v4(),
             },
             mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
         };
 
         let mut tracker = ProcessTreeTracker::new();
@@ -2666,6 +2753,9 @@ mod tests {
                 proxy_id: Uuid::new_v4(),
             },
             mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
         };
         tracker.update_rules(std::slice::from_ref(&initial_rule));
         let gen1 = tracker.jobs.get(&rule_id).expect("initial job group").generation;
@@ -2713,6 +2803,9 @@ mod tests {
                 proxy_id: Uuid::new_v4(),
             },
             mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
         };
 
         let tracker = ProcessTreeTracker::new();
@@ -2764,6 +2857,9 @@ mod tests {
                 proxy_id: Uuid::new_v4(),
             },
             mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
         };
 
         let mut tracker = ProcessTreeTracker::new();
@@ -2806,6 +2902,9 @@ mod tests {
                 proxy_id: Uuid::new_v4(),
             },
             mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
         };
         tracker.update_rules(&[rule]);
         let current_epoch = tracker.rules.lock().unwrap().epoch;
@@ -2921,6 +3020,9 @@ mod tests {
                 proxy_id: Uuid::new_v4(),
             },
             mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
         };
 
         let tracker = ProcessTreeTracker::new();
@@ -3002,6 +3104,9 @@ mod tests {
                 proxy_id: Uuid::new_v4(),
             },
             mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
         };
 
         let tracker = ProcessTreeTracker::new();
@@ -3068,5 +3173,227 @@ mod tests {
         tracker.refresh_snapshot();
         tracker.attach_matching_running_roots();
         assert_eq!(tracker.find_job_for_pid(reused_pid), None);
+    }
+
+    #[test]
+    fn overlapping_rule_jobs_prefer_highest_priority_rule_order() {
+        let child = test_support::IsolatedTestExe::spawn("overlap_job_order", 3000);
+        let pid = child.pid();
+        let exe_path = child.normalized_path();
+        let dir_prefix = Path::new(&exe_path)
+            .parent()
+            .expect("parent dir")
+            .to_string_lossy()
+            .into_owned();
+
+        let rule_exe = AppRule {
+            id: Uuid::new_v4(),
+            name: "ExeSpecific".into(),
+            enabled: true,
+            match_mode: MatchMode::ExecutablePath,
+            pattern: exe_path,
+            include_children: true,
+            kill_switch: false,
+            mihomo_target: Some("TargetA".into()),
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            action: RuleAction::Proxy {
+                proxy_id: Uuid::new_v4(),
+            },
+        };
+        let rule_dir = AppRule {
+            id: Uuid::new_v4(),
+            name: "DirPrefix".into(),
+            enabled: true,
+            match_mode: MatchMode::DirectoryPrefix,
+            pattern: dir_prefix,
+            include_children: true,
+            kill_switch: false,
+            mihomo_target: Some("TargetB".into()),
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            action: RuleAction::Proxy {
+                proxy_id: Uuid::new_v4(),
+            },
+        };
+
+        let tracker = ProcessTreeTracker::new();
+        // Assign the process to BOTH rules' nested JobObjects.
+        tracker.update_rules(&[rule_exe.clone(), rule_dir.clone()]);
+        assert!(tracker.assign_pid_to_rule_job(pid, rule_exe.id));
+        assert!(tracker.assign_pid_to_rule_job(pid, rule_dir.id));
+
+        for _ in 0..8 {
+            assert_eq!(tracker.find_job_for_pid(pid), Some(rule_exe.id));
+            let resolved = tracker.resolve_pid(pid).expect("resolve overlapping pid");
+            assert_eq!(resolved.rule.id, rule_exe.id);
+        }
+
+        // Flip rule precedence so DirPrefix comes first while both jobs still hold the PID.
+        tracker.update_rules(&[rule_dir.clone(), rule_exe.clone()]);
+        assert!(tracker.assign_pid_to_rule_job(pid, rule_exe.id));
+        assert!(tracker.assign_pid_to_rule_job(pid, rule_dir.id));
+
+        for _ in 0..8 {
+            assert_eq!(tracker.find_job_for_pid(pid), Some(rule_dir.id));
+            let resolved = tracker
+                .resolve_pid(pid)
+                .expect("resolve reordered overlapping pid");
+            assert_eq!(resolved.rule.id, rule_dir.id);
+        }
+    }
+
+    #[test]
+    fn higher_priority_direct_block_rule_overrides_lower_priority_inherited_job() {
+        let child = test_support::IsolatedTestExe::spawn("direct_block_over_job", 3000);
+        let pid = child.pid();
+        let exe_path = child.normalized_path();
+        let dir_prefix = Path::new(&exe_path)
+            .parent()
+            .expect("parent dir")
+            .to_string_lossy()
+            .into_owned();
+
+        let block_rule = AppRule {
+            id: Uuid::new_v4(),
+            name: "BlockSpecificExe".into(),
+            enabled: true,
+            match_mode: MatchMode::ExecutablePath,
+            pattern: exe_path,
+            include_children: false,
+            kill_switch: false,
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            action: RuleAction::Block,
+        };
+        let direct_dir_rule = AppRule {
+            id: Uuid::new_v4(),
+            name: "AllowDirWithJob".into(),
+            enabled: true,
+            match_mode: MatchMode::DirectoryPrefix,
+            pattern: dir_prefix,
+            include_children: true,
+            kill_switch: false,
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            action: RuleAction::Direct,
+        };
+
+        let tracker = ProcessTreeTracker::new();
+        tracker.update_rules(&[block_rule.clone(), direct_dir_rule.clone()]);
+        assert!(tracker.assign_pid_to_rule_job(pid, direct_dir_rule.id));
+
+        let resolved = tracker
+            .resolve_pid(pid)
+            .expect("direct block rule must win over lower-priority job");
+        assert_eq!(resolved.rule.id, block_rule.id);
+        assert!(matches!(resolved.rule.action, RuleAction::Block));
+    }
+
+    #[test]
+    fn higher_priority_direct_proxy_rule_overrides_and_attaches_over_lower_priority_job() {
+        let child = test_support::IsolatedTestExe::spawn("direct_proxy_over_job", 3000);
+        let pid = child.pid();
+        let exe_path = child.normalized_path();
+        let dir_prefix = Path::new(&exe_path)
+            .parent()
+            .expect("parent dir")
+            .to_string_lossy()
+            .into_owned();
+
+        let high_proxy_rule = AppRule {
+            id: Uuid::new_v4(),
+            name: "HighPriorityProxy".into(),
+            enabled: true,
+            match_mode: MatchMode::ExecutablePath,
+            pattern: exe_path,
+            include_children: true,
+            kill_switch: true,
+            mihomo_target: Some("StrictTarget".into()),
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            action: RuleAction::Proxy {
+                proxy_id: Uuid::new_v4(),
+            },
+        };
+        let low_direct_rule = AppRule {
+            id: Uuid::new_v4(),
+            name: "LowPriorityDirect".into(),
+            enabled: true,
+            match_mode: MatchMode::DirectoryPrefix,
+            pattern: dir_prefix,
+            include_children: true,
+            kill_switch: false,
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            action: RuleAction::Direct,
+        };
+
+        let tracker = ProcessTreeTracker::new();
+        tracker.update_rules(&[high_proxy_rule.clone(), low_direct_rule.clone()]);
+        // Simulate process already sitting inside the lower-priority job without being attached to high_proxy_rule yet.
+        assert!(tracker.assign_pid_to_rule_job(pid, low_direct_rule.id));
+
+        let resolved = tracker
+            .resolve_pid(pid)
+            .expect("higher-priority direct proxy rule must win over lower-priority job");
+        assert_eq!(resolved.rule.id, high_proxy_rule.id);
+        assert_eq!(tracker.find_job_for_pid(pid), Some(high_proxy_rule.id));
+    }
+
+    #[test]
+    fn higher_priority_inherited_job_still_wins_over_lower_priority_direct_rule() {
+        let child = test_support::IsolatedTestExe::spawn("high_job_over_low_direct", 3000);
+        let pid = child.pid();
+        let exe_path = child.normalized_path();
+
+        let high_job_rule = AppRule {
+            id: Uuid::new_v4(),
+            name: "HighParentJob".into(),
+            enabled: true,
+            match_mode: MatchMode::ExecutablePath,
+            pattern: r"c:\nonexistent\launcher.exe".into(),
+            include_children: true,
+            kill_switch: true,
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            action: RuleAction::Proxy {
+                proxy_id: Uuid::new_v4(),
+            },
+        };
+        let low_direct_rule = AppRule {
+            id: Uuid::new_v4(),
+            name: "LowDirectExe".into(),
+            enabled: true,
+            match_mode: MatchMode::ExecutablePath,
+            pattern: exe_path,
+            include_children: false,
+            kill_switch: false,
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            action: RuleAction::Direct,
+        };
+
+        let tracker = ProcessTreeTracker::new();
+        tracker.update_rules(&[high_job_rule.clone(), low_direct_rule.clone()]);
+        assert!(tracker.assign_pid_to_rule_job(pid, high_job_rule.id));
+
+        let resolved = tracker
+            .resolve_pid(pid)
+            .expect("higher-priority inherited job must beat lower-priority direct rule");
+        assert_eq!(resolved.rule.id, high_job_rule.id);
     }
 }

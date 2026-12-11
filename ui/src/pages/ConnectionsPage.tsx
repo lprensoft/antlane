@@ -34,7 +34,7 @@ interface DecisionMeta {
   labelKey: TranslationKey;
   tipKey: TranslationKey;
   badgeClass: string;
-  noteTone: "danger" | "warn";
+  noteTone: "danger" | "warn" | "accent";
   filterGroup: "proxy" | "direct" | "block";
 }
 
@@ -56,6 +56,16 @@ const KNOWN_DECISIONS = new Map<string, DecisionMeta>([
       tipKey: "conn.decisionTip.direct",
       badgeClass: "direct",
       noteTone: "danger",
+      filterGroup: "direct",
+    },
+  ],
+  [
+    "direct_bypass",
+    {
+      labelKey: "conn.decision.direct_bypass",
+      tipKey: "conn.decisionTip.direct_bypass",
+      badgeClass: "direct_bypass",
+      noteTone: "accent",
       filterGroup: "direct",
     },
   ],
@@ -161,6 +171,7 @@ const DECISION_ACRONYMS = new Set([
   "DNS",
   "SNI",
   "WFP",
+  "LAN",
   "HTTP",
   "HTTPS",
   "SOCKS5",
@@ -649,7 +660,9 @@ export function ConnectionsPage({
                         note
                           ? decision.noteTone === "warn"
                             ? "has-warn"
-                            : "has-note"
+                            : decision.noteTone === "accent"
+                              ? "has-accent"
+                              : "has-note"
                           : ""
                       }`}
                       title={
@@ -812,7 +825,11 @@ export function ConnectionsPage({
                 <div className="conn-detail-value">
                   <div
                     className={
-                      detail.decision.noteTone === "warn" ? "text-warn" : "text-danger"
+                      detail.decision.noteTone === "warn"
+                        ? "text-warn"
+                        : detail.decision.noteTone === "accent"
+                          ? "text-accent"
+                          : "text-danger"
                     }
                     title={detail.note !== detail.rawError ? detail.rawError : undefined}
                   >
