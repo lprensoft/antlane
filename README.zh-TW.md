@@ -18,7 +18,7 @@
 </p>
 
 <p>
-  <a href="./README.md">简体中文</a> · <strong>繁體中文</strong> · <a href="./README.en.md">English</a> · <a href="./CHANGELOG.md">更新日誌</a>
+  <a href="./README.md">简体中文</a> · <strong>繁體中文</strong> · <a href="./README.en.md">English</a> · <a href="./README.ru.md">Русский</a> · <a href="./CHANGELOG.md">更新日誌</a>
 </p>
 
 </div>

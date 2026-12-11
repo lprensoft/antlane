@@ -38,6 +38,7 @@ const INSTALLER_TARGET_FILES: &[&str] = &[
     "README.md",
     "README.zh-TW.md",
     "README.en.md",
+    "README.ru.md",
 ];
 
 const SID_LOCAL_SYSTEM: &str = "S-1-5-18";

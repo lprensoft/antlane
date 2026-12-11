@@ -680,7 +680,7 @@ export function SettingsPage({
   const formatBackupTimestamp = (tsMs: number): string => {
     if (!tsMs) return "-";
     try {
-      return new Date(tsMs).toLocaleString();
+      return new Date(tsMs).toLocaleString(locale);
     } catch {
       return String(tsMs);
     }
@@ -1030,6 +1030,7 @@ export function SettingsPage({
                 { value: "zh-CN", label: "简体中文" },
                 { value: "zh-TW", label: "繁體中文" },
                 { value: "en", label: "English" },
+                { value: "ru", label: "Русский" },
               ]}
             />
           }

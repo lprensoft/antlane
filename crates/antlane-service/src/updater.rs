@@ -61,6 +61,7 @@ pub const ALLOWED_UPDATE_FILES: &[&str] = &[
     "README.md",
     "README.zh-TW.md",
     "README.en.md",
+    "README.ru.md",
 ];
 
 #[derive(Debug, Clone)]

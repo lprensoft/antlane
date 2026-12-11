@@ -69,6 +69,7 @@ ShowUninstDetails show
 !insertmacro MUI_LANGUAGE "English"
 !insertmacro MUI_LANGUAGE "SimpChinese"
 !insertmacro MUI_LANGUAGE "TradChinese"
+!insertmacro MUI_LANGUAGE "Russian"
 
 ; Executable Version Info
 VIProductVersion "${VI_PRODUCT_VERSION}"
@@ -184,6 +185,40 @@ LangString STR_INSTALLING_SERVICE ${LANG_TRADCHINESE} "正在註冊並啟動 Ant
 LangString STR_STOPPING_RUNNING ${LANG_TRADCHINESE} "正在停止執行中的 Antlane 程序與服務..."
 LangString STR_UNINSTALLING_SERVICE ${LANG_TRADCHINESE} "正在解除核心網路鎖並移除 AntlaneService..."
 
+; Localized Strings - Russian
+LangString STR_SEC_CORE_NAME ${LANG_RUSSIAN} "Ядро Antlane и служба Windows (обязательно)"
+LangString STR_SEC_CORE_DESC ${LANG_RUSSIAN} "Устанавливает приложение Antlane, фоновую службу, драйвер WinDivert, ядро mihomo и ярлыки в меню «Пуск»."
+LangString STR_SEC_DESKTOP_NAME ${LANG_RUSSIAN} "Создать ярлык на рабочем столе"
+LangString STR_SEC_DESKTOP_DESC ${LANG_RUSSIAN} "Размещает ярлык Antlane на рабочем столе."
+LangString STR_SEC_AUTOSTART_NAME ${LANG_RUSSIAN} "Запускать при старте Windows"
+LangString STR_SEC_AUTOSTART_DESC ${LANG_RUSSIAN} "Автоматически запускать Antlane в системном трее при входе в систему (служба AntlaneService уже запускается вместе с Windows)."
+LangString STR_FINISH_LAUNCH ${LANG_RUSSIAN} "Запустить Antlane сейчас"
+LangString STR_ERR_X64_ONLY ${LANG_RUSSIAN} "Antlane требуется 64-разрядная версия Windows x64 (AMD64). 32-разрядные системы и Windows ARM64 не поддерживаются."
+LangString STR_INSTALL_SERVICE_WARN ${LANG_RUSSIAN} "Файлы Antlane установлены, но не удалось зарегистрировать или запустить службу AntlaneService (возможно, действие заблокировано антивирусом).$\r$\n$\r$\nВы можете открыть Antlane и повторить установку службы Windows в Настройках."
+LangString STR_INSTALL_SERVICE_UNSAFE_DIR ${LANG_RUSSIAN} "Файлы Antlane установлены, но служба AntlaneService (LocalSystem) НЕ зарегистрирована, так как папка установки или её родительский каталог доступны для записи обычным пользователям.$\r$\n$\r$\nДля безопасного включения службы переустановите Antlane в защищённый каталог, например C:\Program Files\Antlane."
+LangString STR_INSTALL_SERVICE_UNSAFE_START ${LANG_RUSSIAN} "Файлы Antlane установлены, но запуск AntlaneService отклонён, так как зарегистрированный путь запуска службы небезопасен или неоднозначен (автозапуск отключён).$\r$\n$\r$\nПроверьте и удалите существующую регистрацию службы ('sc.exe stop AntlaneService' и 'sc.exe delete AntlaneService') в терминале от администратора, затем повторите установку."
+LangString STR_INSTALL_ABORT_UNSAFE_DIR ${LANG_RUSSIAN} "Установка прервана ДО записи файлов, так как выбранная папка или родительский каталог доступны для записи обычным пользователям, содержат символическую ссылку/точку соединения или не могут быть защищены.$\r$\n$\r$\nВыберите защищённый каталог, например C:\Program Files\Antlane."
+LangString STR_INSTALL_SERVICE_DISABLE_FAILED ${LANG_RUSSIAN} "Выбранная папка или существующий каталог AntlaneService небезопасны, И не удалось отключить существующую службу AntlaneService (LocalSystem).$\r$\n$\r$\nВыполните 'sc.exe stop AntlaneService' и 'sc.exe delete AntlaneService' в терминале от администратора, затем переустановите Antlane в C:\Program Files\Antlane."
+LangString STR_ERR_DRIVE_ROOT_INSTDIR ${LANG_RUSSIAN} "Установка Antlane напрямую в корень диска (например, C:\ или D:\) не поддерживается. Выберите отдельную папку, например C:\Program Files\Antlane."
+LangString STR_ERR_REPARSE_INSTDIR ${LANG_RUSSIAN} "Выбранная папка установки является символической ссылкой или точкой соединения, что запрещено по соображениям безопасности. Выберите реальный локальный каталог."
+LangString STR_INSTALL_FILES_FAILED ${LANG_RUSSIAN} "Не удалось записать один или несколько файлов Antlane в папку установки (файл может быть заблокирован запущенным процессом или антивирусом).$\r$\n$\r$\nУстановка прервана. Закройте все запущенные процессы Antlane и повторите попытку."
+LangString STR_UPDATE_IN_PROGRESS ${LANG_RUSSIAN} "Сейчас выполняется другая установка, удаление или обновление Antlane. Чтобы избежать конфликтов или повреждения файлов, дождитесь завершения и повторите попытку."
+LangString STR_PROC_CHECK_FAILED ${LANG_RUSSIAN} "Не удалось проверить, запущен ли процесс обновления или целевой процесс Antlane (сбой или тайм-аут проверки процессов Windows).$\r$\n$\r$\nОперация прервана во избежание повреждения активных файлов. Закройте Antlane и повторите от имени администратора."
+LangString STR_GUI_STILL_RUNNING ${LANG_RUSSIAN} "Интерфейс Antlane (antlane.exe) в этой папке всё ещё запущен и не смог закрыться.$\r$\n$\r$\nУдаление прервано, чтобы деинсталлятор и запись в приложениях Windows остались доступны. Закройте Antlane вручную и повторите попытку."
+LangString STR_SERVICE_STILL_RUNNING ${LANG_RUSSIAN} "Фоновая служба Antlane (antlane-service.exe) всё ещё работает и не смогла остановиться.$\r$\n$\r$\nОперация прервана, существующие файлы и записи удаления сохранены. Повторите от имени администратора или перезагрузите Windows."
+LangString STR_WINDIVERT_BUSY ${LANG_RUSSIAN} "Драйвер ядра WinDivert всё ещё используется другим процессом и не смог выгрузиться.$\r$\n$\r$\nУстановка прервана до изменения файлов. Закройте сетевые/VPN/прокси-программы, использующие WinDivert (или перезагрузите Windows), и повторите."
+LangString STR_WEBVIEW2_MISSING ${LANG_RUSSIAN} "Среда выполнения Microsoft Edge WebView2 Runtime не обнаружена в системе. Она необходима Antlane для отображения интерфейса.$\r$\n$\r$\nОткрыть страницу загрузки Microsoft WebView2 сейчас?"
+LangString STR_UNINSTALL_REMOVE_DATA ${LANG_RUSSIAN} "Удалить также все настройки, профили, логи и кэш интерфейса Antlane?$\r$\n$\r$\nВыберите «Нет», чтобы сохранить настройки для будущей переустановки."
+LangString STR_UNINSTALL_UNLOCK_FAILED ${LANG_RUSSIAN} "Не удалось остановить AntlaneService или очистить постоянные правила Kill Switch. Удаление прервано, чтобы antlane-service.exe и деинсталлятор остались доступны.$\r$\n$\r$\nПовторите удаление или выполните 'antlane-service.exe unlock-all' от имени администратора."
+LangString STR_UNINSTALL_SERVICE_EXE_MISSING ${LANG_RUSSIAN} "Файл antlane-service.exe не найден в папке установки, поэтому постоянные правила Kill Switch (WFP) нельзя проверить автоматически.$\r$\n$\r$\nВыберите «Нет», чтобы прервать удаление (рекомендуется, если Kill Switch был включён; сначала скачайте портативную версию и выполните 'antlane-service.exe unlock-all' от администратора). Выберите «Да», только если уверены, что Kill Switch отключён."
+LangString STR_UNINSTALL_SERVICE_STILL_BOUND ${LANG_RUSSIAN} "В приложениях Windows зарегистрирована другая установка Antlane, но служба AntlaneService всё ещё запущена из этой папки.$\r$\n$\r$\nУдаление прервано, чтобы не удалить файлы работающей службы. Сначала восстановите или повторно запустите новый установщик Antlane."
+LangString STR_UNINSTALL_SERVICE_QUERY_FAILED ${LANG_RUSSIAN} "Не удалось запросить состояние AntlaneService. Удаление прервано, чтобы не удалить файлы, которые могут использоваться активной службой.$\r$\n$\r$\nПовторите удаление от имени администратора."
+LangString STR_UNINSTALL_STALE_COPY ${LANG_RUSSIAN} "Обнаружена активная установка Antlane в другой папке; глобальная служба, ярлыки и записи реестра сохраняются, очищается только эта папка."
+LangString STR_SHORTCUT_UNINSTALL ${LANG_RUSSIAN} "Удалить Antlane"
+LangString STR_INSTALLING_SERVICE ${LANG_RUSSIAN} "Регистрация и запуск службы AntlaneService..."
+LangString STR_STOPPING_RUNNING ${LANG_RUSSIAN} "Остановка запущенных процессов и службы Antlane..."
+LangString STR_UNINSTALLING_SERVICE ${LANG_RUSSIAN} "Снятие правил Kill Switch и удаление AntlaneService..."
+
 !macro DetectAndSetUILang
   System::Call "kernel32::GetUserDefaultUILanguage() i .r0"
   IntOp $0 $0 & 0xFFFF
@@ -194,6 +229,8 @@ LangString STR_UNINSTALLING_SERVICE ${LANG_TRADCHINESE} "正在解除核心網�
   ${OrIf} $0 == 3076
   ${OrIf} $0 == 5124
     StrCpy $LANGUAGE ${LANG_TRADCHINESE}
+  ${ElseIf} $0 == 1049
+    StrCpy $LANGUAGE ${LANG_RUSSIAN}
   ${Else}
     StrCpy $LANGUAGE ${LANG_ENGLISH}
   ${EndIf}
@@ -714,6 +751,7 @@ Section "$(STR_SEC_CORE_NAME)" SecCore
   File "${STAGE_DIR}\README.md"
   File "${STAGE_DIR}\README.zh-TW.md"
   File "${STAGE_DIR}\README.en.md"
+  File "${STAGE_DIR}\README.ru.md"
 
   WriteUninstaller "$INSTDIR\uninstall.exe"
   ${If} ${Errors}
@@ -919,6 +957,7 @@ FunctionEnd
   !insertmacro DeleteManagedFileWithBackups "README.md"
   !insertmacro DeleteManagedFileWithBackups "README.zh-TW.md"
   !insertmacro DeleteManagedFileWithBackups "README.en.md"
+  !insertmacro DeleteManagedFileWithBackups "README.ru.md"
   Delete "$INSTDIR\uninstall.exe"
   Delete "$INSTDIR\.antlane-upd-*.lock"
   RMDir "$INSTDIR"

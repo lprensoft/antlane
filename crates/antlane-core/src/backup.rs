@@ -1239,7 +1239,7 @@ fn parse_tolerant_ui_prefs(raw: Option<Value>, warnings: &mut Vec<BackupWarning>
 
     let mut dropped = Vec::new();
     if let Some(ref loc) = prefs.locale {
-        if !matches!(loc.as_str(), "zh-CN" | "zh-TW" | "en") {
+        if !matches!(loc.as_str(), "zh-CN" | "zh-TW" | "en" | "ru") {
             dropped.push(format!("locale={loc}"));
             prefs.locale = None;
         }
@@ -2290,6 +2290,20 @@ mod tests {
         assert_eq!(
             prepared.ui_prefs.as_ref().unwrap().theme_mode.as_deref(),
             Some("dark")
+        );
+    }
+
+    #[test]
+    fn backup_preserves_ru_locale_in_ui_prefs() {
+        let (app, mihomo, snap, mut prefs) = sample_configs();
+        prefs.locale = Some("ru".to_string());
+        let json =
+            build_backup_json(&app, &mihomo, Some(snap), None, Some(prefs.clone()), false, None)
+                .unwrap();
+        let prepared = prepare_backup_import(&json, None, 19081, &[], None).unwrap();
+        assert_eq!(
+            prepared.ui_prefs.as_ref().unwrap().locale.as_deref(),
+            Some("ru")
         );
     }
 
