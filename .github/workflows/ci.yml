@@ -18,10 +18,32 @@ jobs:
   build-and-test:
     name: Windows x64 Build & Test
     runs-on: windows-latest
+    timeout-minutes: 45
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+
+      - name: Exclude build and temp paths from Windows Defender
+        shell: pwsh
+        run: |
+          $rawPaths = @(
+            $env:GITHUB_WORKSPACE,
+            $env:TEMP,
+            $env:TMP,
+            $(if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA "Temp" }),
+            $env:RUNNER_TEMP,
+            $env:CARGO_HOME,
+            $(if ($env:USERPROFILE) { Join-Path $env:USERPROFILE ".cargo" })
+          ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique
+          foreach ($p in $rawPaths) {
+            try {
+              Add-MpPreference -ExclusionPath $p -ErrorAction Stop
+              Write-Host "Added Defender exclusion: $p"
+            } catch {
+              Write-Warning "Skipping Defender exclusion for ${p}: $($_.Exception.Message)"
+            }
+          }
 
       - name: Setup Node.js
         uses: actions/setup-node@v7
