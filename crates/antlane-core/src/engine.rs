@@ -3543,6 +3543,9 @@ impl AntlaneEngine {
         .map_err(|e| anyhow!("备份校验任务异常中止: {e}"))??;
 
         let _rule_guard = self.rule_mutation_lock.lock().await;
+        // Hold Mihomo's lifecycle_lock across pre-import snapshot capture, journal staging, and
+        // Mihomo restore so concurrent subscription refreshes cannot split profiles.json / YAML.
+        let mihomo_life_guard = self.mihomo.lock_lifecycle().await;
 
         let current_relay_port = self
             .interceptor
@@ -3688,7 +3691,8 @@ impl AntlaneEngine {
 
         let mihomo_restore_warnings = match self
             .mihomo
-            .restore_from_backup_with_quic(
+            .restore_from_backup_with_quic_locked(
+                &mihomo_life_guard,
                 prepared.mihomo_config,
                 profiles_arg,
                 templates_arg,
@@ -10049,6 +10053,53 @@ rules:
             .delete_proxy_for_caller(free_id, true)
             .await
             .expect("admin should still delete custom proxy");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn import_backup_acquires_mihomo_lifecycle_lock_before_snapshot_capture() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-backup-mihomo-lock-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        save_config(&cfg_path, &AppConfig::default()).unwrap();
+
+        let engine = std::sync::Arc::new(AntlaneEngine::new_offline_for_test(cfg_path.clone()));
+        let backup_json = crate::backup::build_backup_json(
+            &AppConfig::default(),
+            &MihomoConfig::default(),
+            None,
+            None,
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+
+        let life_guard = engine.mihomo.lock_lifecycle().await;
+        let engine_clone = std::sync::Arc::clone(&engine);
+        let import_handle =
+            tokio::spawn(async move { engine_clone.import_backup(backup_json, None).await });
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let mihomo_snapshot_path = pending_backup_import_mihomo_snapshot_path(&cfg_path);
+        assert!(
+            !mihomo_snapshot_path.exists(),
+            "import_backup must wait on mihomo lifecycle_lock before capturing Mihomo disk snapshot"
+        );
+        assert!(
+            !import_handle.is_finished(),
+            "import_backup must block while mihomo lifecycle_lock is held"
+        );
+
+        drop(life_guard);
+        import_handle
+            .await
+            .expect("import task should not panic")
+            .expect("import_backup should succeed after lifecycle_lock is released");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -3555,11 +3555,23 @@ fn is_network_udp_condition(cond: &str) -> bool {
         && parts[1].eq_ignore_ascii_case("UDP")
 }
 
-fn parse_dst_port_spec_covers_443(spec: &str) -> Option<bool> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DstPortRewrite {
+    Unchanged,
+    RemovedAll,
+    Rewritten(String),
+}
+
+fn rewrite_dst_port_spec_without_443(spec: &str) -> Option<DstPortRewrite> {
     let trimmed = spec.trim();
     if trimmed.is_empty() {
         return None;
     }
+    enum Token {
+        Single(u16),
+        Range(u16, u16),
+    }
+    let mut tokens = Vec::new();
     let mut covers_443 = false;
     for part in trimmed.split('/') {
         let token = part.trim();
@@ -3575,37 +3587,103 @@ fn parse_dst_port_spec_covers_443(spec: &str) -> Option<bool> {
             if start <= 443 && 443 <= end {
                 covers_443 = true;
             }
+            tokens.push(Token::Range(start, end));
         } else {
             let port = token.parse::<u16>().ok()?;
             if port == 443 {
                 covers_443 = true;
             }
+            tokens.push(Token::Single(port));
         }
     }
-    Some(covers_443)
+    if !covers_443 {
+        return Some(DstPortRewrite::Unchanged);
+    }
+
+    let mut remaining = Vec::new();
+    for tok in tokens {
+        match tok {
+            Token::Single(p) => {
+                if p != 443 {
+                    remaining.push(p.to_string());
+                }
+            }
+            Token::Range(start, end) => {
+                if start <= 443 && 443 <= end {
+                    if start < 443 {
+                        if start == 442 {
+                            remaining.push("442".to_string());
+                        } else {
+                            remaining.push(format!("{start}-442"));
+                        }
+                    }
+                    if end > 443 {
+                        if end == 444 {
+                            remaining.push("444".to_string());
+                        } else {
+                            remaining.push(format!("444-{end}"));
+                        }
+                    }
+                } else {
+                    remaining.push(format!("{start}-{end}"));
+                }
+            }
+        }
+    }
+
+    if remaining.is_empty() {
+        Some(DstPortRewrite::RemovedAll)
+    } else {
+        Some(DstPortRewrite::Rewritten(remaining.join("/")))
+    }
 }
 
-fn eval_dst_port_condition_covers_443(cond: &str, depth: usize) -> Option<bool> {
+fn rewrite_dst_port_condition_without_443(cond: &str, depth: usize) -> Option<DstPortRewrite> {
     if depth > 8 {
         return None;
     }
     let parts = split_rule_top_level_commas(cond.trim());
     if parts.len() == 2 && parts[0].eq_ignore_ascii_case("DST-PORT") {
-        return parse_dst_port_spec_covers_443(parts[1]);
+        return match rewrite_dst_port_spec_without_443(parts[1])? {
+            DstPortRewrite::Unchanged => Some(DstPortRewrite::Unchanged),
+            DstPortRewrite::RemovedAll => Some(DstPortRewrite::RemovedAll),
+            DstPortRewrite::Rewritten(next_spec) => {
+                Some(DstPortRewrite::Rewritten(format!("DST-PORT,{next_spec}")))
+            }
+        };
     }
     if parts.len() == 2 && parts[0].eq_ignore_ascii_case("OR") {
         let operands = parse_logical_operands(parts[1])?;
         if operands.is_empty() {
             return None;
         }
-        let mut any_covers_443 = false;
+        let mut changed = false;
+        let mut kept: Vec<String> = Vec::with_capacity(operands.len());
         for op in operands {
-            let op_covers = eval_dst_port_condition_covers_443(op, depth + 1)?;
-            if op_covers {
-                any_covers_443 = true;
+            match rewrite_dst_port_condition_without_443(op, depth + 1)? {
+                DstPortRewrite::Unchanged => kept.push(op.trim().to_string()),
+                DstPortRewrite::RemovedAll => changed = true,
+                DstPortRewrite::Rewritten(next_op) => {
+                    changed = true;
+                    kept.push(next_op);
+                }
             }
         }
-        return Some(any_covers_443);
+        if !changed {
+            return Some(DstPortRewrite::Unchanged);
+        }
+        if kept.is_empty() {
+            return Some(DstPortRewrite::RemovedAll);
+        }
+        if kept.len() == 1 {
+            return Some(DstPortRewrite::Rewritten(kept.into_iter().next().unwrap()));
+        }
+        let wrapped = kept
+            .into_iter()
+            .map(|c| format!("({c})"))
+            .collect::<Vec<_>>()
+            .join(",");
+        return Some(DstPortRewrite::Rewritten(format!("OR,({wrapped})")));
     }
     None
 }
@@ -3648,14 +3726,21 @@ fn is_broad_regional_negation(cond: &str) -> bool {
     is_broad_regional_condition(target_cond, 0)
 }
 
-pub(crate) fn is_quic_reject_rule(line: &str) -> bool {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum QuicRejectRuleRewrite {
+    KeepOriginal,
+    Drop,
+    Rewrite(String),
+}
+
+pub(crate) fn rewrite_quic_reject_rule(line: &str) -> QuicRejectRuleRewrite {
     let trimmed = line.trim();
     if trimmed.is_empty() {
-        return false;
+        return QuicRejectRuleRewrite::KeepOriginal;
     }
     let parts = split_rule_top_level_commas(trimmed);
     if parts.len() < 3 || !parts[0].eq_ignore_ascii_case("AND") {
-        return false;
+        return QuicRejectRuleRewrite::KeepOriginal;
     }
     let mut end = parts.len();
     while end >= 4
@@ -3665,32 +3750,63 @@ pub(crate) fn is_quic_reject_rule(line: &str) -> bool {
         end -= 1;
     }
     if end != 3 {
-        return false;
+        return QuicRejectRuleRewrite::KeepOriginal;
     }
     let target = parts[end - 1].trim();
     if !(target.eq_ignore_ascii_case("REJECT") || target.eq_ignore_ascii_case("REJECT-DROP")) {
-        return false;
+        return QuicRejectRuleRewrite::KeepOriginal;
     }
     let Some(sub_conditions) = parse_logical_operands(parts[1]) else {
-        return false;
+        return QuicRejectRuleRewrite::KeepOriginal;
     };
     if sub_conditions.len() < 2 {
-        return false;
+        return QuicRejectRuleRewrite::KeepOriginal;
     }
     let mut has_udp = false;
-    let mut has_port_443 = false;
+    let mut touched_443 = false;
+    let mut dropped_whole_and = false;
+    let mut rebuilt_conds: Vec<String> = Vec::with_capacity(sub_conditions.len());
     for cond in sub_conditions {
         if is_network_udp_condition(cond) {
             has_udp = true;
-        } else if eval_dst_port_condition_covers_443(cond, 0) == Some(true) {
-            has_port_443 = true;
+            rebuilt_conds.push(cond.trim().to_string());
+        } else if let Some(dst_rw) = rewrite_dst_port_condition_without_443(cond, 0) {
+            match dst_rw {
+                DstPortRewrite::Unchanged => rebuilt_conds.push(cond.trim().to_string()),
+                DstPortRewrite::RemovedAll => {
+                    touched_443 = true;
+                    dropped_whole_and = true;
+                }
+                DstPortRewrite::Rewritten(next_cond) => {
+                    touched_443 = true;
+                    rebuilt_conds.push(next_cond);
+                }
+            }
         } else if is_broad_regional_negation(cond) {
             // Broad regional exclusion (e.g. NOT,((GEOIP,CN))) is allowed.
+            rebuilt_conds.push(cond.trim().to_string());
         } else {
-            return false;
+            return QuicRejectRuleRewrite::KeepOriginal;
         }
     }
-    has_udp && has_port_443
+    if !has_udp || !touched_443 {
+        return QuicRejectRuleRewrite::KeepOriginal;
+    }
+    if dropped_whole_and {
+        return QuicRejectRuleRewrite::Drop;
+    }
+    let conds_expr = rebuilt_conds
+        .into_iter()
+        .map(|c| format!("({c})"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let suffix = parts[2..].join(",");
+    QuicRejectRuleRewrite::Rewrite(format!("AND,({conds_expr}),{suffix}"))
+}
+
+#[cfg(test)]
+pub(crate) fn is_quic_reject_rule(line: &str) -> bool {
+    !matches!(rewrite_quic_reject_rule(line), QuicRejectRuleRewrite::KeepOriginal)
 }
 
 fn build_default_quic_sniff_entry() -> Value {
@@ -3866,8 +3982,13 @@ fn rewrite_rule_sequence_strip_quic(
         if is_inbound_rule_type(&parts[0]) || contains_forbidden_inbound_rule(trimmed) {
             continue;
         }
-        if is_quic_reject_rule(trimmed) {
-            continue;
+        match rewrite_quic_reject_rule(trimmed) {
+            QuicRejectRuleRewrite::Drop => continue,
+            QuicRejectRuleRewrite::Rewrite(rewritten) => {
+                out_lines.push(rewritten);
+                continue;
+            }
+            QuicRejectRuleRewrite::KeepOriginal => {}
         }
         if parts[0].eq_ignore_ascii_case("MATCH") {
             out_lines.push(trimmed.to_string());
@@ -5278,8 +5399,15 @@ fn rewrite_rule_sequence_strict(
         if is_inbound_rule_type(&parts[0]) || contains_forbidden_inbound_rule(trimmed) {
             continue;
         }
-        if strip_quic_reject && is_quic_reject_rule(trimmed) {
-            continue;
+        if strip_quic_reject {
+            match rewrite_quic_reject_rule(trimmed) {
+                QuicRejectRuleRewrite::Drop => continue,
+                QuicRejectRuleRewrite::Rewrite(rewritten) => {
+                    out_lines.push(rewritten);
+                    continue;
+                }
+                QuicRejectRuleRewrite::KeepOriginal => {}
+            }
         }
 
         if parts[0].eq_ignore_ascii_case("MATCH") {
@@ -13267,6 +13395,10 @@ impl MihomoManager {
         }
     }
 
+    pub(crate) async fn lock_lifecycle(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.lifecycle_lock.lock().await
+    }
+
     pub async fn export_backup_snapshot(
         &self,
         include_profiles: bool,
@@ -13352,6 +13484,40 @@ impl MihomoManager {
     #[allow(clippy::too_many_arguments)]
     pub async fn restore_from_backup_with_quic(
         &self,
+        new_cfg: MihomoConfig,
+        new_profiles: Option<(MihomoProfileRegistry, HashMap<Uuid, String>)>,
+        new_routing_templates: Option<(RoutingTemplateRegistry, HashMap<Uuid, String>)>,
+        new_custom_proxies: Vec<ProxyServerConfig>,
+        new_rule_bindings: Vec<RuleTargetBinding>,
+        new_kill_switch_rules: Vec<KillSwitchRulePolicy>,
+        new_non_ks_allow_quic_auto: bool,
+        new_system_updater: SystemUpdaterProxyConfig,
+        new_default_proxy_id: Option<Uuid>,
+        block_ipv6_on_proxy: bool,
+        prev_block_ipv6_on_proxy: bool,
+    ) -> Result<Vec<BackupWarning>> {
+        let life = self.lifecycle_lock.lock().await;
+        self.restore_from_backup_with_quic_locked(
+            &life,
+            new_cfg,
+            new_profiles,
+            new_routing_templates,
+            new_custom_proxies,
+            new_rule_bindings,
+            new_kill_switch_rules,
+            new_non_ks_allow_quic_auto,
+            new_system_updater,
+            new_default_proxy_id,
+            block_ipv6_on_proxy,
+            prev_block_ipv6_on_proxy,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn restore_from_backup_with_quic_locked(
+        &self,
+        _life: &tokio::sync::MutexGuard<'_, ()>,
         mut new_cfg: MihomoConfig,
         new_profiles: Option<(MihomoProfileRegistry, HashMap<Uuid, String>)>,
         new_routing_templates: Option<(RoutingTemplateRegistry, HashMap<Uuid, String>)>,
@@ -13364,7 +13530,6 @@ impl MihomoManager {
         block_ipv6_on_proxy: bool,
         prev_block_ipv6_on_proxy: bool,
     ) -> Result<Vec<BackupWarning>> {
-        let _life = self.lifecycle_lock.lock().await;
 
         let existing_cfg = self.config.read().unwrap().clone();
         let existing_config_load_failed = self.config_load_failed.load(Ordering::Acquire);
@@ -40966,46 +41131,94 @@ rules:
 
     #[test]
     fn is_quic_reject_rule_matches_generic_quic_blocks_and_preserves_targeted_rules() {
-        // Built-in templates' exact line and common variants
-        assert!(is_quic_reject_rule(
-            "AND,((NETWORK,UDP),(DST-PORT,443)),REJECT"
-        ));
-        assert!(is_quic_reject_rule(
-            "and,((dst-port,443),(network,udp)),reject"
-        ));
-        assert!(is_quic_reject_rule(
-            "AND, ( ( DST-PORT , 443 ) , ( NETWORK , UDP ) ) , REJECT-DROP"
-        ));
-        assert!(is_quic_reject_rule(
-            "and,((network,udp),(dst-port,443)),reject-drop"
-        ));
-        assert!(is_quic_reject_rule(
-            "AND,((NETWORK,UDP),(DST-PORT,443)),REJECT,no-resolve"
-        ));
-        assert!(is_quic_reject_rule(
-            "AND,((NETWORK,UDP),(DST-PORT,443/8443)),REJECT"
-        ));
-        assert!(is_quic_reject_rule(
-            "AND,((NETWORK,UDP),(DST-PORT,80/443/8443)),REJECT"
-        ));
-        assert!(is_quic_reject_rule(
-            "AND,((NETWORK,UDP),(DST-PORT,443-443)),REJECT"
-        ));
-        assert!(is_quic_reject_rule(
-            "AND,((NETWORK,UDP),(OR,((DST-PORT,443),(DST-PORT,8443)))),REJECT"
-        ));
-        assert!(is_quic_reject_rule(
-            "AND,((NETWORK,UDP),(DST-PORT,443),(NOT,((GEOIP,CN)))),REJECT"
-        ));
-        assert!(is_quic_reject_rule(
-            "AND,((NOT,((GEOSITE,cn))),(DST-PORT,443),(NETWORK,UDP)),REJECT"
-        ));
-        assert!(is_quic_reject_rule(
-            "AND,((NETWORK,UDP),(DST-PORT,443),(NOT,((RULE-SET,GeoIP-CN)))),REJECT-DROP"
-        ));
-        assert!(is_quic_reject_rule(
-            "AND,((NETWORK,UDP),(DST-PORT,443),(NOT,(GEOIP,CN,no-resolve))),REJECT"
-        ));
+        // Pure UDP/443 QUIC blocks are dropped entirely
+        assert_eq!(
+            rewrite_quic_reject_rule("AND,((NETWORK,UDP),(DST-PORT,443)),REJECT"),
+            QuicRejectRuleRewrite::Drop
+        );
+        assert_eq!(
+            rewrite_quic_reject_rule("and,((dst-port,443),(network,udp)),reject"),
+            QuicRejectRuleRewrite::Drop
+        );
+        assert_eq!(
+            rewrite_quic_reject_rule(
+                "AND, ( ( DST-PORT , 443 ) , ( NETWORK , UDP ) ) , REJECT-DROP"
+            ),
+            QuicRejectRuleRewrite::Drop
+        );
+        assert_eq!(
+            rewrite_quic_reject_rule("and,((network,udp),(dst-port,443)),reject-drop"),
+            QuicRejectRuleRewrite::Drop
+        );
+        assert_eq!(
+            rewrite_quic_reject_rule("AND,((NETWORK,UDP),(DST-PORT,443)),REJECT,no-resolve"),
+            QuicRejectRuleRewrite::Drop
+        );
+        assert_eq!(
+            rewrite_quic_reject_rule("AND,((NETWORK,UDP),(DST-PORT,443-443)),REJECT"),
+            QuicRejectRuleRewrite::Drop
+        );
+        assert_eq!(
+            rewrite_quic_reject_rule(
+                "AND,((NETWORK,UDP),(DST-PORT,443),(NOT,((GEOIP,CN)))),REJECT"
+            ),
+            QuicRejectRuleRewrite::Drop
+        );
+        assert_eq!(
+            rewrite_quic_reject_rule(
+                "AND,((NOT,((GEOSITE,cn))),(DST-PORT,443),(NETWORK,UDP)),REJECT"
+            ),
+            QuicRejectRuleRewrite::Drop
+        );
+        assert_eq!(
+            rewrite_quic_reject_rule(
+                "AND,((NETWORK,UDP),(DST-PORT,443),(NOT,((RULE-SET,GeoIP-CN)))),REJECT-DROP"
+            ),
+            QuicRejectRuleRewrite::Drop
+        );
+        assert_eq!(
+            rewrite_quic_reject_rule(
+                "AND,((NETWORK,UDP),(DST-PORT,443),(NOT,(GEOIP,CN,no-resolve))),REJECT"
+            ),
+            QuicRejectRuleRewrite::Drop
+        );
+
+        // Multi-port / range / OR UDP REJECT rules strip ONLY port 443 while preserving other ports
+        assert_eq!(
+            rewrite_quic_reject_rule("AND,((NETWORK,UDP),(DST-PORT,443/8443)),REJECT"),
+            QuicRejectRuleRewrite::Rewrite("AND,((NETWORK,UDP),(DST-PORT,8443)),REJECT".into())
+        );
+        assert_eq!(
+            rewrite_quic_reject_rule("AND,((NETWORK,UDP),(DST-PORT,80/443/8443)),REJECT"),
+            QuicRejectRuleRewrite::Rewrite("AND,((NETWORK,UDP),(DST-PORT,80/8443)),REJECT".into())
+        );
+        assert_eq!(
+            rewrite_quic_reject_rule(
+                "AND,((NETWORK,UDP),(DST-PORT,440-445),(NOT,((GEOIP,CN)))),REJECT-DROP,no-resolve"
+            ),
+            QuicRejectRuleRewrite::Rewrite(
+                "AND,((NETWORK,UDP),(DST-PORT,440-442/444-445),(NOT,((GEOIP,CN)))),REJECT-DROP,no-resolve"
+                    .into()
+            )
+        );
+        assert_eq!(
+            rewrite_quic_reject_rule("AND,((NETWORK,UDP),(DST-PORT,442-444)),REJECT"),
+            QuicRejectRuleRewrite::Rewrite("AND,((NETWORK,UDP),(DST-PORT,442/444)),REJECT".into())
+        );
+        assert_eq!(
+            rewrite_quic_reject_rule(
+                "AND,((NETWORK,UDP),(OR,((DST-PORT,443),(DST-PORT,8443)))),REJECT"
+            ),
+            QuicRejectRuleRewrite::Rewrite("AND,((NETWORK,UDP),(DST-PORT,8443)),REJECT".into())
+        );
+        assert_eq!(
+            rewrite_quic_reject_rule(
+                "AND,((NETWORK,UDP),(OR,((DST-PORT,80),(DST-PORT,443),(DST-PORT,8443)))),REJECT"
+            ),
+            QuicRejectRuleRewrite::Rewrite(
+                "AND,((NETWORK,UDP),(OR,((DST-PORT,80),(DST-PORT,8443)))),REJECT".into()
+            )
+        );
 
         // Must NOT strip targeted domain/ad-blocking rules or non-QUIC rules
         assert!(!is_quic_reject_rule(
@@ -41978,5 +42191,97 @@ rules:
         assert_eq!(mgr.runtime_ks_quic_rules_port(), None);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn allow_quic_narrows_multi_port_udp_reject_rules_preserving_other_ports() {
+        let profile_yaml = r#"
+proxies:
+  - name: "HK-01"
+    type: ss
+    server: 198.51.100.1
+    port: 8388
+    cipher: aes-128-gcm
+    password: secret
+proxy-groups:
+  - name: "Proxy"
+    type: select
+    proxies: ["HK-01"]
+rules:
+  - AND,((NETWORK,UDP),(DST-PORT,80/443/8443)),REJECT
+  - AND,((NETWORK,UDP),(OR,((DST-PORT,443),(DST-PORT,8443)))),REJECT-DROP
+  - AND,((NETWORK,UDP),(DST-PORT,443)),REJECT
+  - MATCH,Proxy
+"#;
+        let cfg = MihomoConfig {
+            mode: MihomoMode::Rule,
+            ..MihomoConfig::default()
+        };
+        let ks_rules = vec![KillSwitchRulePolicy {
+            rule_id: Uuid::new_v4(),
+            target: None,
+            allow_quic: true,
+        }];
+        let live = LiveProxySelections::from_selected(HashMap::from([(
+            "Proxy".to_string(),
+            "HK-01".to_string(),
+        )]));
+        let built = build_runtime_yaml_with_kill_switch_and_quic(
+            Some(profile_yaml),
+            &cfg,
+            true,
+            19080,
+            "pass",
+            19090,
+            "secret",
+            None,
+            &[],
+            &ks_rules,
+            true,
+            &[],
+            &live,
+            None,
+            None,
+            None,
+            &HashMap::new(),
+        )
+        .unwrap();
+
+        let parsed: Value = serde_yaml::from_str(&built.yaml).unwrap();
+        let root = parsed.as_mapping().unwrap();
+        let top_rules: Vec<&str> = mapping_get_ci(root, "rules")
+            .and_then(Value::as_sequence)
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(top_rules.contains(&"AND,((NETWORK,UDP),(DST-PORT,80/443/8443)),REJECT"));
+        assert!(top_rules
+            .contains(&"AND,((NETWORK,UDP),(OR,((DST-PORT,443),(DST-PORT,8443)))),REJECT-DROP"));
+        assert!(top_rules.contains(&"AND,((NETWORK,UDP),(DST-PORT,443)),REJECT"));
+
+        let sr = mapping_get_ci(root, "sub-rules")
+            .and_then(Value::as_mapping)
+            .unwrap();
+        for sub_name in [QUIC_SUBRULE_NAME, KS_QUIC_SUBRULE_NAME] {
+            let lines: Vec<&str> = mapping_get_ci(sr, sub_name)
+                .and_then(Value::as_sequence)
+                .unwrap()
+                .iter()
+                .filter_map(Value::as_str)
+                .collect();
+            assert!(
+                lines.contains(&"AND,((NETWORK,UDP),(DST-PORT,80/8443)),REJECT"),
+                "{sub_name}: expected narrowed 80/8443 rule, got {lines:?}"
+            );
+            assert!(
+                lines.contains(&"AND,((NETWORK,UDP),(DST-PORT,8443)),REJECT-DROP"),
+                "{sub_name}: expected narrowed 8443 REJECT-DROP rule, got {lines:?}"
+            );
+            assert!(
+                !lines.iter().any(|r| is_quic_reject_rule(r)),
+                "{sub_name}: no rule covering UDP/443 should remain: {lines:?}"
+            );
+        }
     }
 }
