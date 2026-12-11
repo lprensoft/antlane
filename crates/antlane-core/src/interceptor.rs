@@ -416,6 +416,91 @@ fn should_drop_unknown_pid_dns(
     managed_port && !dns_state.bootstrap_ips.contains(&dst_ip)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnresolvedTcpAction {
+    PassThrough,
+    DropDnsFailClosed,
+    DropProtectedAmbiguous,
+    DropProtectedTableQueryFailed,
+}
+
+fn classify_unresolved_ipv4_tcp_packet(
+    cfg: &AppConfig,
+    dns_state: &RuntimeDnsState,
+    dst_ip: Ipv4Addr,
+    dst_port: u16,
+    resolution: TcpPidResolution,
+) -> UnresolvedTcpAction {
+    if !cfg.engine_enabled || matches!(resolution, TcpPidResolution::Resolved(_)) {
+        return UnresolvedTcpAction::PassThrough;
+    }
+    if should_drop_unknown_pid_dns(dns_state, IpAddr::V4(dst_ip), dst_port) {
+        return UnresolvedTcpAction::DropDnsFailClosed;
+    }
+    if dst_port == 53
+        && dns_state.scope != DnsProxyScope::Off
+        && dns_state.bootstrap_ips.contains(&IpAddr::V4(dst_ip))
+    {
+        return UnresolvedTcpAction::PassThrough;
+    }
+    let has_protective_rules = cfg
+        .rules
+        .iter()
+        .any(|r| r.enabled && matches!(r.action, RuleAction::Block | RuleAction::Proxy { .. }))
+        || cfg.system_updater.enabled;
+    if !has_protective_rules {
+        return UnresolvedTcpAction::PassThrough;
+    }
+    match resolution {
+        TcpPidResolution::Ambiguous => UnresolvedTcpAction::DropProtectedAmbiguous,
+        TcpPidResolution::TableQueryFailed => UnresolvedTcpAction::DropProtectedTableQueryFailed,
+        TcpPidResolution::NotFound | TcpPidResolution::Resolved(_) => {
+            UnresolvedTcpAction::PassThrough
+        }
+    }
+}
+
+fn handle_unresolved_ipv4_tcp_resolution(
+    state: &SharedInterceptorState,
+    cfg: &AppConfig,
+    dst_ip: Ipv4Addr,
+    dst_port: u16,
+    resolution: TcpPidResolution,
+) -> bool {
+    let dns_state = state.dns_state.read().unwrap().clone();
+    let action = classify_unresolved_ipv4_tcp_packet(cfg, &dns_state, dst_ip, dst_port, resolution);
+    let (rule_name, reason) = match action {
+        UnresolvedTcpAction::PassThrough => return false,
+        UnresolvedTcpAction::DropDnsFailClosed => (
+            "System DNS",
+            "IPv4 TCP DNS blocked: strict fail-closed on unresolved socket PID",
+        ),
+        UnresolvedTcpAction::DropProtectedAmbiguous => (
+            "System TCP Guard",
+            "Outbound IPv4 TCP dropped: ambiguous multi-process socket ownership",
+        ),
+        UnresolvedTcpAction::DropProtectedTableQueryFailed => (
+            "System TCP Guard",
+            "Outbound IPv4 TCP dropped: kernel TCP table query failed",
+        ),
+    };
+    state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
+    state.emit_dns_event_rate_limited(
+        0,
+        "system".to_string(),
+        String::new(),
+        None,
+        "TCP",
+        dst_ip.to_string(),
+        dst_port,
+        None,
+        "KILL_SWITCH_DROP",
+        Some(rule_name.to_string()),
+        Some(reason.into()),
+    );
+    true
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct DnsInflightEntry {
     pub orig_tx_id: u16,
@@ -708,17 +793,28 @@ pub fn parse_dns_query_name(dns_payload: &[u8]) -> Option<String> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TcpPidResolution {
+    Resolved(u32),
+    Ambiguous,
+    TableQueryFailed,
+    NotFound,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TcpV4TableMatch {
     Exact(u32),
     LocalOnly(u32),
     Ambiguous,
+    TableQueryFailed,
     NotFound,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DualStackTcpTableMatch {
-    Found(u32),
+    Exact(u32),
+    Wildcard(u32),
     Ambiguous,
+    TableQueryFailed,
     NotFound,
 }
 
@@ -975,60 +1071,115 @@ impl SharedInterceptorState {
         dst_port: u16,
         lookup_v4: FV4,
         lookup_dual_stack: FV6,
-    ) -> Option<u32>
+    ) -> TcpPidResolution
     where
         FV4: FnOnce(Ipv4Addr, u16, Ipv4Addr, u16) -> TcpV4TableMatch,
         FV6: FnOnce(Ipv4Addr, u16, Ipv4Addr, u16) -> DualStackTcpTableMatch,
     {
-        let resolve_dual_stack = |fallback: Option<u32>, allow_weak_ds_cache: bool| -> Option<u32> {
+        let resolve_dual_stack = |fallback: Option<u32>,
+                                  require_exact_only: bool,
+                                  v4_failed: bool,
+                                  v4_ambiguous: bool|
+         -> TcpPidResolution {
+            let unresolved_reason = |ds_failed: bool| -> TcpPidResolution {
+                if v4_ambiguous {
+                    TcpPidResolution::Ambiguous
+                } else if v4_failed || ds_failed {
+                    TcpPidResolution::TableQueryFailed
+                } else {
+                    TcpPidResolution::Ambiguous
+                }
+            };
             match self.lookup_cached_dual_stack_v4_tcp_pid(src_ip, src_port, dst_ip, dst_port) {
-                CachedSocketMatch::Exact(pid) => Some(pid),
+                CachedSocketMatch::Exact(pid) => TcpPidResolution::Resolved(pid),
                 CachedSocketMatch::Weak(ds_weak_pid) => {
                     match lookup_dual_stack(src_ip, src_port, dst_ip, dst_port) {
-                        DualStackTcpTableMatch::Found(pid) => Some(pid),
-                        DualStackTcpTableMatch::Ambiguous => None,
+                        DualStackTcpTableMatch::Exact(pid) => TcpPidResolution::Resolved(pid),
+                        DualStackTcpTableMatch::Wildcard(pid) => {
+                            if require_exact_only {
+                                unresolved_reason(false)
+                            } else {
+                                TcpPidResolution::Resolved(pid)
+                            }
+                        }
+                        DualStackTcpTableMatch::Ambiguous => TcpPidResolution::Ambiguous,
+                        DualStackTcpTableMatch::TableQueryFailed => unresolved_reason(true),
                         DualStackTcpTableMatch::NotFound => {
-                            allow_weak_ds_cache.then_some(ds_weak_pid)
+                            if require_exact_only {
+                                unresolved_reason(false)
+                            } else {
+                                TcpPidResolution::Resolved(ds_weak_pid)
+                            }
                         }
                     }
                 }
                 CachedSocketMatch::Ambiguous => {
                     match lookup_dual_stack(src_ip, src_port, dst_ip, dst_port) {
-                        DualStackTcpTableMatch::Found(pid) => Some(pid),
-                        DualStackTcpTableMatch::Ambiguous | DualStackTcpTableMatch::NotFound => None,
+                        DualStackTcpTableMatch::Exact(pid) => TcpPidResolution::Resolved(pid),
+                        DualStackTcpTableMatch::Wildcard(pid) => {
+                            if require_exact_only {
+                                unresolved_reason(false)
+                            } else {
+                                TcpPidResolution::Resolved(pid)
+                            }
+                        }
+                        DualStackTcpTableMatch::Ambiguous => TcpPidResolution::Ambiguous,
+                        DualStackTcpTableMatch::TableQueryFailed => unresolved_reason(true),
+                        DualStackTcpTableMatch::NotFound => TcpPidResolution::Ambiguous,
                     }
                 }
                 CachedSocketMatch::NotFound => {
                     match lookup_dual_stack(src_ip, src_port, dst_ip, dst_port) {
-                        DualStackTcpTableMatch::Found(pid) => Some(pid),
-                        DualStackTcpTableMatch::Ambiguous => None,
-                        DualStackTcpTableMatch::NotFound => fallback,
+                        DualStackTcpTableMatch::Exact(pid) => TcpPidResolution::Resolved(pid),
+                        DualStackTcpTableMatch::Wildcard(pid) => {
+                            if require_exact_only {
+                                unresolved_reason(false)
+                            } else {
+                                TcpPidResolution::Resolved(pid)
+                            }
+                        }
+                        DualStackTcpTableMatch::Ambiguous => TcpPidResolution::Ambiguous,
+                        DualStackTcpTableMatch::TableQueryFailed => unresolved_reason(true),
+                        DualStackTcpTableMatch::NotFound => {
+                            if v4_ambiguous {
+                                TcpPidResolution::Ambiguous
+                            } else if v4_failed {
+                                TcpPidResolution::TableQueryFailed
+                            } else if let Some(pid) = fallback {
+                                TcpPidResolution::Resolved(pid)
+                            } else {
+                                TcpPidResolution::NotFound
+                            }
+                        }
                     }
                 }
             }
         };
 
         match self.lookup_cached_native_v4_socket_pid(6, src_ip, src_port, dst_ip, dst_port) {
-            CachedSocketMatch::Exact(pid) => Some(pid),
+            CachedSocketMatch::Exact(pid) => TcpPidResolution::Resolved(pid),
             CachedSocketMatch::Weak(weak_pid) => match lookup_v4(src_ip, src_port, dst_ip, dst_port) {
-                TcpV4TableMatch::Exact(table_pid) => Some(table_pid),
-                TcpV4TableMatch::Ambiguous => resolve_dual_stack(None, false),
+                TcpV4TableMatch::Exact(table_pid) => TcpPidResolution::Resolved(table_pid),
+                TcpV4TableMatch::Ambiguous => resolve_dual_stack(None, true, false, true),
+                TcpV4TableMatch::TableQueryFailed => resolve_dual_stack(None, true, true, false),
                 TcpV4TableMatch::LocalOnly(_) | TcpV4TableMatch::NotFound => {
-                    resolve_dual_stack(Some(weak_pid), true)
+                    resolve_dual_stack(Some(weak_pid), false, false, false)
                 }
             },
             CachedSocketMatch::Ambiguous => match lookup_v4(src_ip, src_port, dst_ip, dst_port) {
-                TcpV4TableMatch::Exact(table_pid) => Some(table_pid),
-                TcpV4TableMatch::Ambiguous => resolve_dual_stack(None, false),
+                TcpV4TableMatch::Exact(table_pid) => TcpPidResolution::Resolved(table_pid),
+                TcpV4TableMatch::Ambiguous => resolve_dual_stack(None, true, false, true),
+                TcpV4TableMatch::TableQueryFailed => resolve_dual_stack(None, true, true, false),
                 TcpV4TableMatch::LocalOnly(_) | TcpV4TableMatch::NotFound => {
-                    resolve_dual_stack(None, true)
+                    resolve_dual_stack(None, true, false, true)
                 }
             },
             CachedSocketMatch::NotFound => match lookup_v4(src_ip, src_port, dst_ip, dst_port) {
-                TcpV4TableMatch::Exact(table_pid) => Some(table_pid),
-                TcpV4TableMatch::LocalOnly(pid) => resolve_dual_stack(Some(pid), true),
-                TcpV4TableMatch::Ambiguous => resolve_dual_stack(None, false),
-                TcpV4TableMatch::NotFound => resolve_dual_stack(None, true),
+                TcpV4TableMatch::Exact(table_pid) => TcpPidResolution::Resolved(table_pid),
+                TcpV4TableMatch::LocalOnly(pid) => resolve_dual_stack(Some(pid), false, false, false),
+                TcpV4TableMatch::Ambiguous => resolve_dual_stack(None, true, false, true),
+                TcpV4TableMatch::TableQueryFailed => resolve_dual_stack(None, true, true, false),
+                TcpV4TableMatch::NotFound => resolve_dual_stack(None, false, false, false),
             },
         }
     }
@@ -1039,7 +1190,7 @@ impl SharedInterceptorState {
         src_port: u16,
         dst_ip: Ipv4Addr,
         dst_port: u16,
-    ) -> Option<u32> {
+    ) -> TcpPidResolution {
         self.resolve_ipv4_tcp_pid_with(
             src_ip,
             src_port,
@@ -2432,27 +2583,15 @@ fn handle_ipv4_tcp_packet(
         return false;
     }
 
-    let Some(pid) = state.resolve_ipv4_tcp_pid(src_ip, src_port, dst_ip, dst_port) else {
-        let dns_state = state.dns_state.read().unwrap().clone();
-        if should_drop_unknown_pid_dns(&dns_state, IpAddr::V4(dst_ip), dst_port) {
-            state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
-            state.emit_dns_event_rate_limited(
-                0,
-                "system".to_string(),
-                String::new(),
-                None,
-                "TCP",
-                dst_ip.to_string(),
-                dst_port,
-                None,
-                "KILL_SWITCH_DROP",
-                Some("System DNS".to_string()),
-                Some("IPv4 TCP DNS blocked: strict fail-closed on unresolved socket PID".into()),
-            );
-            inject_ipv4_tcp_rst_to_client(pkt_slice, addr, api, handle);
-            return true;
+    let pid = match state.resolve_ipv4_tcp_pid(src_ip, src_port, dst_ip, dst_port) {
+        TcpPidResolution::Resolved(pid) => pid,
+        other => {
+            if handle_unresolved_ipv4_tcp_resolution(state, &cfg, dst_ip, dst_port, other) {
+                inject_ipv4_tcp_rst_to_client(pkt_slice, addr, api, handle);
+                return true;
+            }
+            return false;
         }
-        return false;
     };
 
     if state.is_ignored_pid(pid) {
@@ -4763,46 +4902,38 @@ where
     TcpV4TableMatch::NotFound
 }
 
-fn lookup_tcp_pid_v4(
+fn lookup_tcp_pid_v4_with<F>(
     src_ip: Ipv4Addr,
     src_port: u16,
     dst_ip: Ipv4Addr,
     dst_port: u16,
-) -> TcpV4TableMatch {
-    let mut size: u32 = 0;
+    fetch: F,
+) -> TcpV4TableMatch
+where
+    F: FnMut(*mut c_void, &mut u32) -> u32,
+{
+    let Ok(buf) = query_win32_table_with_retry(fetch) else {
+        return TcpV4TableMatch::TableQueryFailed;
+    };
+    if buf.is_empty() {
+        return TcpV4TableMatch::NotFound;
+    }
+    let buf_bytes = buf.len() * std::mem::size_of::<u32>();
+    if buf_bytes < std::mem::size_of::<u32>() {
+        return TcpV4TableMatch::TableQueryFailed;
+    }
+    let count = buf[0] as usize;
+    if count == 0 {
+        return TcpV4TableMatch::NotFound;
+    }
+    let max_rows =
+        (buf_bytes - std::mem::size_of::<u32>()) / std::mem::size_of::<MIB_TCPROW_OWNER_PID>();
+    if count > max_rows {
+        return TcpV4TableMatch::TableQueryFailed;
+    }
     unsafe {
-        let res = GetExtendedTcpTable(
-            std::ptr::null_mut(),
-            &mut size,
-            0,
-            AF_INET as u32,
-            TCP_TABLE_OWNER_PID_ALL,
-            0,
-        );
-        if res != ERROR_INSUFFICIENT_BUFFER || size == 0 {
-            return TcpV4TableMatch::NotFound;
-        }
-        let mut buf = vec![0u8; size as usize + 1024];
-        let mut buf_size = buf.len() as u32;
-        if GetExtendedTcpTable(
-            buf.as_mut_ptr() as *mut c_void,
-            &mut buf_size,
-            0,
-            AF_INET as u32,
-            TCP_TABLE_OWNER_PID_ALL,
-            0,
-        ) != NO_ERROR
-        {
-            return TcpV4TableMatch::NotFound;
-        }
-        if buf.len() < std::mem::size_of::<MIB_TCPTABLE_OWNER_PID>() {
-            return TcpV4TableMatch::NotFound;
-        }
         let table = &*(buf.as_ptr() as *const MIB_TCPTABLE_OWNER_PID);
-        let count = table.dwNumEntries as usize;
-        let max_rows = (buf.len() - std::mem::size_of::<u32>())
-            / std::mem::size_of::<MIB_TCPROW_OWNER_PID>();
-        let rows = std::slice::from_raw_parts(table.table.as_ptr(), count.min(max_rows));
+        let rows = std::slice::from_raw_parts(table.table.as_ptr(), count);
 
         match_tcp_v4_rows(
             src_ip,
@@ -4821,6 +4952,24 @@ fn lookup_tcp_pid_v4(
             }),
         )
     }
+}
+
+fn lookup_tcp_pid_v4(
+    src_ip: Ipv4Addr,
+    src_port: u16,
+    dst_ip: Ipv4Addr,
+    dst_port: u16,
+) -> TcpV4TableMatch {
+    lookup_tcp_pid_v4_with(src_ip, src_port, dst_ip, dst_port, |ptr, size| unsafe {
+        GetExtendedTcpTable(
+            ptr,
+            size,
+            0,
+            AF_INET as u32,
+            TCP_TABLE_OWNER_PID_ALL,
+            0,
+        )
+    })
 }
 
 fn lookup_tcp_pid_v6(src_port: u16, dst_port: u16) -> Option<u32> {
@@ -5071,56 +5220,48 @@ where
     if exact_ambiguous {
         DualStackTcpTableMatch::Ambiguous
     } else if let Some(pid) = exact_pid {
-        DualStackTcpTableMatch::Found(pid)
+        DualStackTcpTableMatch::Exact(pid)
     } else if wildcard_ambiguous {
         DualStackTcpTableMatch::Ambiguous
     } else if let Some(pid) = wildcard_pid {
-        DualStackTcpTableMatch::Found(pid)
+        DualStackTcpTableMatch::Wildcard(pid)
     } else {
         DualStackTcpTableMatch::NotFound
     }
 }
 
-fn lookup_dual_stack_tcp_pid_for_v4(
+fn lookup_dual_stack_tcp_pid_for_v4_with<F>(
     src_ip: Ipv4Addr,
     src_port: u16,
     dst_ip: Ipv4Addr,
     dst_port: u16,
-) -> DualStackTcpTableMatch {
-    let mut size: u32 = 0;
+    fetch: F,
+) -> DualStackTcpTableMatch
+where
+    F: FnMut(*mut c_void, &mut u32) -> u32,
+{
+    let Ok(buf) = query_win32_table_with_retry(fetch) else {
+        return DualStackTcpTableMatch::TableQueryFailed;
+    };
+    if buf.is_empty() {
+        return DualStackTcpTableMatch::NotFound;
+    }
+    let buf_bytes = buf.len() * std::mem::size_of::<u32>();
+    if buf_bytes < std::mem::size_of::<u32>() {
+        return DualStackTcpTableMatch::TableQueryFailed;
+    }
+    let count = buf[0] as usize;
+    if count == 0 {
+        return DualStackTcpTableMatch::NotFound;
+    }
+    let max_rows =
+        (buf_bytes - std::mem::size_of::<u32>()) / std::mem::size_of::<MIB_TCP6ROW_OWNER_PID>();
+    if count > max_rows {
+        return DualStackTcpTableMatch::TableQueryFailed;
+    }
     unsafe {
-        let res = GetExtendedTcpTable(
-            std::ptr::null_mut(),
-            &mut size,
-            0,
-            AF_INET6 as u32,
-            TCP_TABLE_OWNER_PID_ALL,
-            0,
-        );
-        if res != ERROR_INSUFFICIENT_BUFFER || size == 0 {
-            return DualStackTcpTableMatch::NotFound;
-        }
-        let mut buf = vec![0u8; size as usize + 1024];
-        let mut buf_size = buf.len() as u32;
-        if GetExtendedTcpTable(
-            buf.as_mut_ptr() as *mut c_void,
-            &mut buf_size,
-            0,
-            AF_INET6 as u32,
-            TCP_TABLE_OWNER_PID_ALL,
-            0,
-        ) != NO_ERROR
-        {
-            return DualStackTcpTableMatch::NotFound;
-        }
-        if buf.len() < std::mem::size_of::<MIB_TCP6TABLE_OWNER_PID>() {
-            return DualStackTcpTableMatch::NotFound;
-        }
         let table = &*(buf.as_ptr() as *const MIB_TCP6TABLE_OWNER_PID);
-        let count = table.dwNumEntries as usize;
-        let max_rows = (buf.len() - std::mem::size_of::<u32>())
-            / std::mem::size_of::<MIB_TCP6ROW_OWNER_PID>();
-        let rows = std::slice::from_raw_parts(table.table.as_ptr(), count.min(max_rows));
+        let rows = std::slice::from_raw_parts(table.table.as_ptr(), count);
 
         match_dual_stack_tcp_v4_rows(
             src_ip,
@@ -5138,6 +5279,24 @@ fn lookup_dual_stack_tcp_pid_for_v4(
             }),
         )
     }
+}
+
+fn lookup_dual_stack_tcp_pid_for_v4(
+    src_ip: Ipv4Addr,
+    src_port: u16,
+    dst_ip: Ipv4Addr,
+    dst_port: u16,
+) -> DualStackTcpTableMatch {
+    lookup_dual_stack_tcp_pid_for_v4_with(src_ip, src_port, dst_ip, dst_port, |ptr, size| unsafe {
+        GetExtendedTcpTable(
+            ptr,
+            size,
+            0,
+            AF_INET6 as u32,
+            TCP_TABLE_OWNER_PID_ALL,
+            0,
+        )
+    })
 }
 
 #[cfg(test)]
@@ -7751,7 +7910,7 @@ mod tests {
         };
         assert_eq!(
             state.resolve_ipv4_tcp_pid_with(loop_ip, 61001, probe_dst, 443, no_v4_table, no_v6_table),
-            None
+            TcpPidResolution::NotFound
         );
 
         // Dual-stack IPv4-mapped TCP matches ONLY exact local + remote IPv4/port tuple
@@ -7770,15 +7929,15 @@ mod tests {
         );
         assert_eq!(
             state.resolve_ipv4_tcp_pid_with(loop_ip, 61001, probe_dst, 443, no_v4_table, no_v6_table),
-            Some(4242)
+            TcpPidResolution::Resolved(4242)
         );
         assert_eq!(
             state.resolve_ipv4_tcp_pid_with(loop_ip, 61001, wrong_dst, 443, no_v4_table, no_v6_table),
-            None
+            TcpPidResolution::NotFound
         );
         assert_eq!(
             state.resolve_ipv4_tcp_pid_with(loop_ip, 61001, probe_dst, 8443, no_v4_table, no_v6_table),
-            None
+            TcpPidResolution::NotFound
         );
 
         // Local-only native AF_INET BIND entry (remote_ip = None) is a weak candidate:
@@ -7798,7 +7957,7 @@ mod tests {
         );
         assert_eq!(
             state.resolve_ipv4_tcp_pid_with(loop_ip, 61001, probe_dst, 443, no_v4_table, no_v6_table),
-            Some(4242)
+            TcpPidResolution::Resolved(4242)
         );
         assert_eq!(
             state.resolve_ipv4_tcp_pid_with(
@@ -7809,12 +7968,12 @@ mod tests {
                 |_, _, _, _| TcpV4TableMatch::Exact(8888),
                 no_v6_table,
             ),
-            Some(8888)
+            TcpPidResolution::Resolved(8888)
         );
         // When no full 4-tuple exists anywhere, the local-only native BIND acts as weak fallback.
         assert_eq!(
             state.resolve_ipv4_tcp_pid_with(loop_ip, 61001, wrong_dst, 443, no_v4_table, no_v6_table),
-            Some(1337)
+            TcpPidResolution::Resolved(1337)
         );
 
         // Full 4-tuple native AF_INET CONNECT entry wins over dual-stack AF_INET6 on the same 4-tuple
@@ -7833,7 +7992,7 @@ mod tests {
         );
         assert_eq!(
             state.resolve_ipv4_tcp_pid_with(loop_ip, 61001, probe_dst, 443, no_v4_table, no_v6_table),
-            Some(1337)
+            TcpPidResolution::Resolved(1337)
         );
 
         // Pure IPv6 / wildcard `[::]:port` UDP socket returns UnverifiedWildcardV6 (never Resolved)
@@ -9172,7 +9331,7 @@ mod tests {
                 loop_ip,
                 server_addr.port(),
             ),
-            Some(std::process::id())
+            TcpPidResolution::Resolved(std::process::id())
         );
     }
 
@@ -9365,7 +9524,7 @@ mod tests {
                 |_, _, _, _| TcpV4TableMatch::LocalOnly(7001),
                 |_, _, _, _| DualStackTcpTableMatch::NotFound,
             ),
-            Some(4242)
+            TcpPidResolution::Resolved(4242)
         );
         assert_eq!(
             state.resolve_ipv4_tcp_pid_with(
@@ -9374,9 +9533,9 @@ mod tests {
                 dst_ip,
                 443,
                 |_, _, _, _| TcpV4TableMatch::LocalOnly(7001),
-                |_, _, _, _| DualStackTcpTableMatch::Found(5252),
+                |_, _, _, _| DualStackTcpTableMatch::Exact(5252),
             ),
-            Some(5252)
+            TcpPidResolution::Resolved(5252)
         );
         // Only when dual-stack also has no match does LocalOnly apply
         assert_eq!(
@@ -9388,10 +9547,10 @@ mod tests {
                 |_, _, _, _| TcpV4TableMatch::LocalOnly(7001),
                 |_, _, _, _| DualStackTcpTableMatch::NotFound,
             ),
-            Some(7001)
+            TcpPidResolution::Resolved(7001)
         );
 
-        // Ambiguous native v4 cache uses Exact v4 or dual-stack, never weak LocalOnly
+        // Ambiguous native v4 cache uses Exact v4 or Exact dual-stack, never weak LocalOnly or Ambiguous
         state.record_socket_pid(
             false,
             6,
@@ -9427,7 +9586,7 @@ mod tests {
                 |_, _, _, _| TcpV4TableMatch::LocalOnly(7001),
                 |_, _, _, _| DualStackTcpTableMatch::NotFound,
             ),
-            None
+            TcpPidResolution::Ambiguous
         );
         assert_eq!(
             state.resolve_ipv4_tcp_pid_with(
@@ -9438,7 +9597,7 @@ mod tests {
                 |_, _, _, _| TcpV4TableMatch::Exact(1002),
                 |_, _, _, _| DualStackTcpTableMatch::NotFound,
             ),
-            Some(1002)
+            TcpPidResolution::Resolved(1002)
         );
 
         // Wildcard-local (0.0.0.0) native cache entry with matching remote IP/port is Weak:
@@ -9465,7 +9624,7 @@ mod tests {
                 |_, _, _, _| TcpV4TableMatch::Exact(2468),
                 |_, _, _, _| DualStackTcpTableMatch::NotFound,
             ),
-            Some(2468)
+            TcpPidResolution::Resolved(2468)
         );
         state.record_socket_pid(
             true,
@@ -9489,7 +9648,7 @@ mod tests {
                 |_, _, _, _| TcpV4TableMatch::NotFound,
                 |_, _, _, _| DualStackTcpTableMatch::NotFound,
             ),
-            Some(4242)
+            TcpPidResolution::Resolved(4242)
         );
         // Without exact kernel or dual-stack match, wildcard-local native entry acts as weak fallback.
         state.record_socket_pid(
@@ -9514,12 +9673,12 @@ mod tests {
                 |_, _, _, _| TcpV4TableMatch::NotFound,
                 |_, _, _, _| DualStackTcpTableMatch::NotFound,
             ),
-            Some(1337)
+            TcpPidResolution::Resolved(1337)
         );
 
         // Dual-stack wildcard-local cache (local_v4 = None or Some(0.0.0.0)) is Weak:
-        // full 4-tuple dual-stack kernel table match (6262) must win over it, and an
-        // Ambiguous kernel table conflict must return None instead of falling back to Weak cache.
+        // full 4-tuple dual-stack kernel table match (6262) must win over it, and Ambiguous or
+        // TableQueryFailed must be preserved instead of falling back to Weak cache.
         for (port, local_v4) in [(61015, None), (61016, Some(unspec))] {
             state.record_socket_pid(
                 true,
@@ -9541,9 +9700,9 @@ mod tests {
                     dst_ip,
                     443,
                     |_, _, _, _| TcpV4TableMatch::NotFound,
-                    |_, _, _, _| DualStackTcpTableMatch::Found(6262),
+                    |_, _, _, _| DualStackTcpTableMatch::Exact(6262),
                 ),
-                Some(6262)
+                TcpPidResolution::Resolved(6262)
             );
             assert_eq!(
                 state.resolve_ipv4_tcp_pid_with(
@@ -9554,7 +9713,7 @@ mod tests {
                     |_, _, _, _| TcpV4TableMatch::NotFound,
                     |_, _, _, _| DualStackTcpTableMatch::Ambiguous,
                 ),
-                None,
+                TcpPidResolution::Ambiguous,
                 "kernel dual-stack conflict must NOT fall back to weak dual-stack cache"
             );
             assert_eq!(
@@ -9566,8 +9725,68 @@ mod tests {
                     |_, _, _, _| TcpV4TableMatch::Ambiguous,
                     |_, _, _, _| DualStackTcpTableMatch::NotFound,
                 ),
-                None,
+                TcpPidResolution::Ambiguous,
                 "kernel IPv4 conflict must NOT fall back to weak dual-stack cache"
+            );
+            assert_eq!(
+                state.resolve_ipv4_tcp_pid_with(
+                    src_ip,
+                    port,
+                    dst_ip,
+                    443,
+                    |_, _, _, _| TcpV4TableMatch::Ambiguous,
+                    |_, _, _, _| DualStackTcpTableMatch::Wildcard(5252),
+                ),
+                TcpPidResolution::Ambiguous,
+                "dual-stack Wildcard (::) must NOT override IPv4 exact conflict"
+            );
+            assert_eq!(
+                state.resolve_ipv4_tcp_pid_with(
+                    src_ip,
+                    port,
+                    dst_ip,
+                    443,
+                    |_, _, _, _| TcpV4TableMatch::Ambiguous,
+                    |_, _, _, _| DualStackTcpTableMatch::Exact(6262),
+                ),
+                TcpPidResolution::Resolved(6262),
+                "dual-stack Exact 4-tuple may resolve when IPv4 table is ambiguous"
+            );
+            assert_eq!(
+                state.resolve_ipv4_tcp_pid_with(
+                    src_ip,
+                    port,
+                    dst_ip,
+                    443,
+                    |_, _, _, _| TcpV4TableMatch::TableQueryFailed,
+                    |_, _, _, _| DualStackTcpTableMatch::NotFound,
+                ),
+                TcpPidResolution::TableQueryFailed,
+                "IPv4 table query failure must NOT fall back to weak dual-stack cache"
+            );
+            assert_eq!(
+                state.resolve_ipv4_tcp_pid_with(
+                    src_ip,
+                    port,
+                    dst_ip,
+                    443,
+                    |_, _, _, _| TcpV4TableMatch::TableQueryFailed,
+                    |_, _, _, _| DualStackTcpTableMatch::Wildcard(5252),
+                ),
+                TcpPidResolution::TableQueryFailed,
+                "dual-stack Wildcard (::) must NOT override IPv4 table query failure"
+            );
+            assert_eq!(
+                state.resolve_ipv4_tcp_pid_with(
+                    src_ip,
+                    port,
+                    dst_ip,
+                    443,
+                    |_, _, _, _| TcpV4TableMatch::NotFound,
+                    |_, _, _, _| DualStackTcpTableMatch::TableQueryFailed,
+                ),
+                TcpPidResolution::TableQueryFailed,
+                "dual-stack table query failure must NOT fall back to weak dual-stack cache"
             );
             assert_eq!(
                 state.resolve_ipv4_tcp_pid_with(
@@ -9578,11 +9797,12 @@ mod tests {
                     |_, _, _, _| TcpV4TableMatch::NotFound,
                     |_, _, _, _| DualStackTcpTableMatch::NotFound,
                 ),
-                Some(4242)
+                TcpPidResolution::Resolved(4242)
             );
         }
 
-        // Kernel dual-stack conflict also blocks fallback to weak native cache (1337)
+        // Kernel dual-stack conflict or table failure also blocks fallback to weak native cache (1337)
+        // and IPv4 LocalOnly (7001).
         assert_eq!(
             state.resolve_ipv4_tcp_pid_with(
                 src_ip,
@@ -9592,10 +9812,43 @@ mod tests {
                 |_, _, _, _| TcpV4TableMatch::NotFound,
                 |_, _, _, _| DualStackTcpTableMatch::Ambiguous,
             ),
-            None
+            TcpPidResolution::Ambiguous
+        );
+        assert_eq!(
+            state.resolve_ipv4_tcp_pid_with(
+                src_ip,
+                61014,
+                dst_ip,
+                443,
+                |_, _, _, _| TcpV4TableMatch::NotFound,
+                |_, _, _, _| DualStackTcpTableMatch::TableQueryFailed,
+            ),
+            TcpPidResolution::TableQueryFailed
+        );
+        assert_eq!(
+            state.resolve_ipv4_tcp_pid_with(
+                src_ip,
+                61019,
+                dst_ip,
+                443,
+                |_, _, _, _| TcpV4TableMatch::LocalOnly(7001),
+                |_, _, _, _| DualStackTcpTableMatch::TableQueryFailed,
+            ),
+            TcpPidResolution::TableQueryFailed
+        );
+        assert_eq!(
+            state.resolve_ipv4_tcp_pid_with(
+                src_ip,
+                61019,
+                dst_ip,
+                443,
+                |_, _, _, _| TcpV4TableMatch::Ambiguous,
+                |_, _, _, _| DualStackTcpTableMatch::Wildcard(5252),
+            ),
+            TcpPidResolution::Ambiguous
         );
 
-        // match_tcp_v4_rows and match_dual_stack_tcp_v4_rows report Ambiguous on conflicting PIDs
+        // match_tcp_v4_rows and match_dual_stack_tcp_v4_rows distinguish Exact, Wildcard, and Ambiguous
         assert_eq!(
             match_tcp_v4_rows(
                 src_ip,
@@ -9636,7 +9889,17 @@ mod tests {
                     (mapped_src, 61018, mapped_dst, 443, 8102),
                 ],
             ),
-            DualStackTcpTableMatch::Found(8102)
+            DualStackTcpTableMatch::Exact(8102)
+        );
+        assert_eq!(
+            match_dual_stack_tcp_v4_rows(
+                src_ip,
+                61018,
+                dst_ip,
+                443,
+                [(Ipv6Addr::UNSPECIFIED, 61018, mapped_dst, 443, 8101)],
+            ),
+            DualStackTcpTableMatch::Wildcard(8101)
         );
         assert_eq!(
             match_dual_stack_tcp_v4_rows(
@@ -9650,6 +9913,98 @@ mod tests {
                 ],
             ),
             DualStackTcpTableMatch::Ambiguous
+        );
+
+        // Bounded retry on ERROR_INSUFFICIENT_BUFFER and TableQueryFailed on persistent errors
+        let mut v4_attempts = 0usize;
+        let v4_retry_ok = lookup_tcp_pid_v4_with(src_ip, 61018, dst_ip, 443, |ptr, size| {
+            v4_attempts += 1;
+            if ptr.is_null() {
+                *size = std::mem::size_of::<u32>() as u32;
+                return ERROR_INSUFFICIENT_BUFFER;
+            }
+            if v4_attempts == 2 {
+                *size = (std::mem::size_of::<u32>() + std::mem::size_of::<MIB_TCPROW_OWNER_PID>())
+                    as u32;
+                return ERROR_INSUFFICIENT_BUFFER;
+            }
+            let row = MIB_TCPROW_OWNER_PID {
+                dwState: 5,
+                dwLocalAddr: u32::from_ne_bytes(src_ip.octets()),
+                dwLocalPort: u32::from(61018u16.to_be()),
+                dwRemoteAddr: u32::from_ne_bytes(dst_ip.octets()),
+                dwRemotePort: u32::from(443u16.to_be()),
+                dwOwningPid: 7373,
+            };
+            unsafe {
+                let table = &mut *(ptr as *mut MIB_TCPTABLE_OWNER_PID);
+                table.dwNumEntries = 1;
+                *table.table.as_mut_ptr() = row;
+            }
+            NO_ERROR
+        });
+        assert_eq!(v4_retry_ok, TcpV4TableMatch::Exact(7373));
+        assert_eq!(v4_attempts, 3);
+        assert_eq!(
+            lookup_tcp_pid_v4_with(src_ip, 61018, dst_ip, 443, |ptr, size| {
+                if ptr.is_null() {
+                    *size = 64;
+                } else {
+                    *size = 128;
+                }
+                ERROR_INSUFFICIENT_BUFFER
+            }),
+            TcpV4TableMatch::TableQueryFailed
+        );
+        assert_eq!(
+            lookup_tcp_pid_v4_with(src_ip, 61018, dst_ip, 443, |_, _| ERROR_NO_DATA),
+            TcpV4TableMatch::NotFound
+        );
+
+        let mut v6_attempts = 0usize;
+        let v6_retry_ok =
+            lookup_dual_stack_tcp_pid_for_v4_with(src_ip, 61018, dst_ip, 443, |ptr, size| {
+                v6_attempts += 1;
+                if ptr.is_null() {
+                    *size = std::mem::size_of::<u32>() as u32;
+                    return ERROR_INSUFFICIENT_BUFFER;
+                }
+                if v6_attempts == 2 {
+                    *size = (std::mem::size_of::<u32>()
+                        + std::mem::size_of::<MIB_TCP6ROW_OWNER_PID>())
+                        as u32;
+                    return ERROR_INSUFFICIENT_BUFFER;
+                }
+                let row = MIB_TCP6ROW_OWNER_PID {
+                    ucLocalAddr: mapped_src.octets(),
+                    dwLocalScopeId: 0,
+                    dwLocalPort: u32::from(61018u16.to_be()),
+                    ucRemoteAddr: mapped_dst.octets(),
+                    dwRemoteScopeId: 0,
+                    dwRemotePort: u32::from(443u16.to_be()),
+                    dwState: 5,
+                    dwOwningPid: 8383,
+                };
+                unsafe {
+                    let table = &mut *(ptr as *mut MIB_TCP6TABLE_OWNER_PID);
+                    table.dwNumEntries = 1;
+                    *table.table.as_mut_ptr() = row;
+                }
+                NO_ERROR
+            });
+        assert_eq!(v6_retry_ok, DualStackTcpTableMatch::Exact(8383));
+        assert_eq!(v6_attempts, 3);
+        assert_eq!(
+            lookup_dual_stack_tcp_pid_for_v4_with(src_ip, 61018, dst_ip, 443, |_, _| {
+                windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED
+            }),
+            DualStackTcpTableMatch::TableQueryFailed
+        );
+        assert_eq!(
+            lookup_dual_stack_tcp_pid_for_v4_with(src_ip, 61018, dst_ip, 443, |_, _| {
+                ERROR_NO_DATA
+            }),
+            DualStackTcpTableMatch::NotFound
         );
 
         // Exact-local dual-stack cache entry (local_v4 = Some(src_ip)) returns immediately without
@@ -9676,7 +10031,174 @@ mod tests {
                 |_, _, _, _| TcpV4TableMatch::NotFound,
                 |_, _, _, _| panic!("exact-local dual-stack cache must not query kernel dual-stack table"),
             ),
-            Some(4242)
+            TcpPidResolution::Resolved(4242)
+        );
+    }
+
+    #[test]
+    fn unresolved_ipv4_tcp_packet_fails_closed_on_ambiguous_or_query_failed_under_protective_rules()
+    {
+        let emitted = Arc::new(std::sync::Mutex::new(Vec::<ConnectionEvent>::new()));
+        struct RecordingSink(Arc<std::sync::Mutex<Vec<ConnectionEvent>>>);
+        impl EventSink for RecordingSink {
+            fn emit(&self, event: ConnectionEvent) {
+                self.0.lock().unwrap().push(event);
+            }
+        }
+
+        let (policy_tx, _) = tokio::sync::watch::channel(0u64);
+        let state = SharedInterceptorState {
+            config: RwLock::new(AppConfig::default()),
+            health: RwLock::new(std::collections::HashMap::new()),
+            process_tree: Arc::new(ProcessTreeTracker::new()),
+            service_resolver: Arc::new(ServicePidResolver::new()),
+            nat_table: Arc::new(NatTable::new()),
+            socket_pids: DashMap::new(),
+            udp_flow_pids: DashMap::new(),
+            flow_layer_active: AtomicBool::new(false),
+            tcp_bypass: DashMap::new(),
+            udp_policies: DashMap::new(),
+            udp_relays: DashMap::new(),
+            policy_tx,
+            counters: InterceptorCounters::default(),
+            event_sink: Arc::new(RecordingSink(Arc::clone(&emitted))),
+            next_event_id: AtomicU64::new(0),
+            next_flow_id: AtomicU64::new(0),
+            self_pid: std::process::id(),
+            mihomo_pid: Arc::new(AtomicU32::new(0)),
+            mihomo_proxy: RwLock::new(None),
+            mihomo_target_ports: RwLock::new(std::collections::HashMap::new()),
+            mihomo_quic_rules_port: RwLock::new(None),
+            mihomo_ks_rules_port: RwLock::new(None),
+            mihomo_ks_quic_rules_port: RwLock::new(None),
+            mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
+            mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
+            mihomo_ks_strict_epoch: AtomicU64::new(1),
+            mihomo_system_updater_port: RwLock::new(None),
+            mihomo_system_updater_route: RwLock::new(None),
+            default_gateways: RwLock::new(Some(Vec::new())),
+            compiled_lan_targets: RwLock::new(Vec::new()),
+            direct_bypass_log_last: DashMap::new(),
+            ipv6_log_last: DashMap::new(),
+            dns_state: RwLock::new(RuntimeDnsState {
+                scope: DnsProxyScope::SystemTransparent,
+                fail_closed: true,
+                bootstrap_ips: vec![IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5))],
+                ..RuntimeDnsState::default()
+            }),
+            dns_inflight: DashMap::new(),
+            next_dns_tx_id: AtomicU16::new(1),
+            dns_log_last: DashMap::new(),
+            dns_forward_tx: RwLock::new(None),
+            traffic_stats: TrafficStatsCollector::new_in_memory(),
+        };
+
+        let dst_ip = Ipv4Addr::new(93, 184, 216, 34);
+        let mut protected_cfg = AppConfig::default();
+        protected_cfg.engine_enabled = true;
+        protected_cfg.rules.push(AppRule {
+            id: Uuid::new_v4(),
+            name: "ProxyBrowser".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "browser.exe".into(),
+            include_children: false,
+            kill_switch: false,
+            action: RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+        });
+
+        // Ambiguous and TableQueryFailed must drop ordinary outbound TCP SYN when protective rules exist
+        assert!(handle_unresolved_ipv4_tcp_resolution(
+            &state,
+            &protected_cfg,
+            dst_ip,
+            443,
+            TcpPidResolution::Ambiguous,
+        ));
+        assert!(handle_unresolved_ipv4_tcp_resolution(
+            &state,
+            &protected_cfg,
+            dst_ip,
+            8443,
+            TcpPidResolution::TableQueryFailed,
+        ));
+        assert_eq!(state.counters.total_blocked.load(Ordering::Relaxed), 2);
+        {
+            let events = emitted.lock().unwrap();
+            assert_eq!(events.len(), 2);
+            assert_eq!(events[0].decision, "KILL_SWITCH_DROP");
+            assert_eq!(events[0].rule_name.as_deref(), Some("System TCP Guard"));
+            assert_eq!(events[1].decision, "KILL_SWITCH_DROP");
+            assert_eq!(events[1].rule_name.as_deref(), Some("System TCP Guard"));
+        }
+
+        // NotFound on ordinary port passes through; NotFound on managed DNS TCP/53 drops fail-closed;
+        // bootstrap DNS IP on port 53 always passes through.
+        assert!(!handle_unresolved_ipv4_tcp_resolution(
+            &state,
+            &protected_cfg,
+            dst_ip,
+            443,
+            TcpPidResolution::NotFound,
+        ));
+        assert!(handle_unresolved_ipv4_tcp_resolution(
+            &state,
+            &protected_cfg,
+            dst_ip,
+            53,
+            TcpPidResolution::NotFound,
+        ));
+        assert!(!handle_unresolved_ipv4_tcp_resolution(
+            &state,
+            &protected_cfg,
+            Ipv4Addr::new(223, 5, 5, 5),
+            53,
+            TcpPidResolution::Ambiguous,
+        ));
+
+        // Direct-only or disabled engine does not drop ambiguous non-DNS TCP
+        let mut direct_only_cfg = AppConfig::default();
+        direct_only_cfg.engine_enabled = true;
+        direct_only_cfg.rules.push(AppRule {
+            id: Uuid::new_v4(),
+            name: "DirectOnly".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "direct.exe".into(),
+            include_children: false,
+            kill_switch: false,
+            action: RuleAction::Direct,
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+        });
+        assert_eq!(
+            classify_unresolved_ipv4_tcp_packet(
+                &direct_only_cfg,
+                &RuntimeDnsState::default(),
+                dst_ip,
+                443,
+                TcpPidResolution::Ambiguous,
+            ),
+            UnresolvedTcpAction::PassThrough
+        );
+        protected_cfg.engine_enabled = false;
+        assert_eq!(
+            classify_unresolved_ipv4_tcp_packet(
+                &protected_cfg,
+                &RuntimeDnsState::default(),
+                dst_ip,
+                443,
+                TcpPidResolution::Ambiguous,
+            ),
+            UnresolvedTcpAction::PassThrough
         );
     }
 }
