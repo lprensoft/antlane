@@ -274,11 +274,11 @@ export function RulesPage({
     if (serviceOffline) {
       return t("rules.wslStateCoreStopped");
     }
-    if (wslStatus?.active_port) {
-      return t("rules.wslStatePortOnly", { port: wslStatus.active_port });
-    }
     if (wslCoreStopped) {
       return t("rules.wslStateCoreStopped");
+    }
+    if (wslStatus?.active_port) {
+      return t("rules.wslStatePortOnly", { port: wslStatus.active_port });
     }
     return t("rules.wslStateWaiting");
   })();
@@ -287,16 +287,18 @@ export function RulesPage({
     ? "neutral"
     : serviceOffline
       ? "neutral"
-      : wslStatus?.active_port
-        ? "accent"
-        : "warn";
+      : wslCoreStopped
+        ? "warn"
+        : wslStatus?.active_port
+          ? "accent"
+          : "warn";
 
   const wslAdapterCidrs = (wslStatus?.adapters ?? []).map((a) => a.subnet_cidr);
   const wslEnvPort = wslStatus?.active_port ?? savedWslConfig.port;
   const wslEnvSnippet =
     wslStatus?.detected_network_mode === "mirrored"
       ? `export http_proxy=http://127.0.0.1:${wslEnvPort} https_proxy=http://127.0.0.1:${wslEnvPort} all_proxy=socks5h://127.0.0.1:${wslEnvPort}`
-      : `HOST_IP=$(ip route show default | awk 'NR==1 {print $3; exit}') && export http_proxy=http://\${HOST_IP}:${wslEnvPort} https_proxy=http://\${HOST_IP}:${wslEnvPort} all_proxy=socks5h://\${HOST_IP}:${wslEnvPort}`;
+      : `HOST_IP=$(ip route show default | awk 'NR==1 {print $3; exit}') && [ -n "\${HOST_IP}" ] && export http_proxy=http://\${HOST_IP}:${wslEnvPort} https_proxy=http://\${HOST_IP}:${wslEnvPort} all_proxy=socks5h://\${HOST_IP}:${wslEnvPort}`;
 
   const wslDescription = (() => {
     if (!wslStatus?.wsl_installed) return t("rules.wslDescNoWsl");

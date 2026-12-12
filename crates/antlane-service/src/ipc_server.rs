@@ -1960,6 +1960,7 @@ mod tests {
                             wsl_proxy_mode: Default::default(),
                             wsl_proxy_port: 7898,
                             wsl_proxy_port_enabled: true,
+                            wsl_proxy_bypass_lan: true,
                             wsl_status: Default::default(),
                         }),
                     },

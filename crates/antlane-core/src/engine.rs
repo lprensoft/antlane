@@ -398,6 +398,18 @@ impl AntlaneEngine {
         }
 
         let relay_port = interceptor_opt.as_ref().map(|i| i.relay_port()).unwrap_or(DEFAULT_RELAY_PORT);
+        if !config_load_failed
+            && migrate_wsl_proxy_startup_config(&mut config, &mihomo.config(), relay_port)
+        {
+            *state.config.write().unwrap() = config.clone();
+            if let Err(e) = save_config(&config_path, &config) {
+                warn!(
+                    "Failed persisting migrated WSL proxy config {}: {}",
+                    config_path.display(),
+                    e
+                );
+            }
+        }
 
         let needs_wfp = config_needs_wfp(&config, mihomo_exe.as_deref());
         let mut wfp_opt = None;
@@ -848,6 +860,7 @@ impl AntlaneEngine {
                     let pid_unchanged = cur_pid == last_pid;
                     last_pid = cur_pid;
                     eng3.sync_mihomo_runtime_to_state().await;
+                    eng3.refresh_wsl_after_mihomo_change().await;
                     if changed && pid_unchanged {
                         eng3.state.clear_caches();
                         if let Err(e) = flush_windows_dns_cache() {
@@ -1069,6 +1082,11 @@ impl AntlaneEngine {
             self.mihomo.runtime_wsl_route(),
         );
         self.sync_dns_state();
+        {
+            let mut wsl_status = self.state.wsl.status.write().unwrap();
+            wsl_status.active_port = self.mihomo.runtime_wsl_mixed_port();
+            wsl_status.active_listen_ips = self.mihomo.runtime_wsl_listen_ips();
+        }
 
         let mihomo_exe = self.mihomo.verified_wfp_exempt_binary_path();
         {
@@ -1095,6 +1113,11 @@ impl AntlaneEngine {
         let mihomo_enabled = self.mihomo.config().enabled;
         if !mihomo_enabled && !has_builtin_rule {
             self.sync_dns_state();
+        {
+            let mut wsl_status = self.state.wsl.status.write().unwrap();
+            wsl_status.active_port = self.mihomo.runtime_wsl_mixed_port();
+            wsl_status.active_listen_ips = self.mihomo.runtime_wsl_listen_ips();
+        }
             return;
         }
         let mut changed = false;
@@ -1133,6 +1156,11 @@ impl AntlaneEngine {
         }
 
         self.sync_dns_state();
+        {
+            let mut wsl_status = self.state.wsl.status.write().unwrap();
+            wsl_status.active_port = self.mihomo.runtime_wsl_mixed_port();
+            wsl_status.active_listen_ips = self.mihomo.runtime_wsl_listen_ips();
+        }
 
         if changed {
             self.state.clear_caches();
@@ -1214,6 +1242,11 @@ impl AntlaneEngine {
         let relay_port = self.try_load_windivert_locked().await?;
         self.state.clear_caches();
         self.sync_dns_state();
+        {
+            let mut wsl_status = self.state.wsl.status.write().unwrap();
+            wsl_status.active_port = self.mihomo.runtime_wsl_mixed_port();
+            wsl_status.active_listen_ips = self.mihomo.runtime_wsl_listen_ips();
+        }
         if self.config_error.read().unwrap().is_none() {
             let mut wfp_guard = self.wfp.lock().await;
             if let Err(e) = self.sync_wfp_state_locked(&mut wfp_guard, relay_port) {
@@ -1576,13 +1609,20 @@ impl AntlaneEngine {
         let config_error = self.config_error.read().unwrap().clone();
         let has_wfp_error = self.wfp_error.read().unwrap().is_some();
         let mihomo = self.mihomo.status().await;
-        let (wsl_proxy_enabled, wsl_proxy_mode, wsl_proxy_port, wsl_proxy_port_enabled) = {
+        let (
+            wsl_proxy_enabled,
+            wsl_proxy_mode,
+            wsl_proxy_port,
+            wsl_proxy_port_enabled,
+            wsl_proxy_bypass_lan,
+        ) = {
             let cfg = self.state.config.read().unwrap();
             (
                 cfg.wsl_proxy.enabled,
                 cfg.wsl_proxy.mode,
                 cfg.wsl_proxy.port,
                 cfg.wsl_proxy.port_enabled,
+                cfg.wsl_proxy.bypass_lan,
             )
         };
         let wsl_status = self.state.wsl.status.read().unwrap().clone();
@@ -1613,6 +1653,7 @@ impl AntlaneEngine {
             wsl_proxy_mode,
             wsl_proxy_port,
             wsl_proxy_port_enabled,
+            wsl_proxy_bypass_lan,
             wsl_status,
             mihomo: UserMihomoStatus {
                 enabled: mihomo.enabled,
@@ -5943,6 +5984,64 @@ pub(crate) fn migrate_legacy_external_proxy_rules(cfg: &mut AppConfig) -> (usize
         total_changes += 1;
     }
     (total_changes, enabled_migrated)
+}
+
+pub(crate) fn migrate_wsl_proxy_startup_config(
+    config: &mut AppConfig,
+    mihomo_cfg: &MihomoConfig,
+    relay_port: u16,
+) -> bool {
+    let mut changed = false;
+    if config.wsl_proxy.port == 0 {
+        config.wsl_proxy.port = 7898;
+        changed = true;
+    }
+    if config.wsl_proxy.enabled {
+        if config.wsl_proxy.mode != antlane_common::WslProxyMode::Port {
+            config.wsl_proxy.mode = antlane_common::WslProxyMode::Port;
+            changed = true;
+        }
+        if !config.wsl_proxy.port_enabled {
+            config.wsl_proxy.port_enabled = true;
+            changed = true;
+        }
+        let mut reserved: HashSet<u16> = HashSet::new();
+        if relay_port > 0 {
+            reserved.insert(relay_port);
+        }
+        if mihomo_cfg.mixed_port_enabled && mihomo_cfg.mixed_port > 0 {
+            reserved.insert(mihomo_cfg.mixed_port);
+        }
+        for proxy in &config.proxies {
+            if proxy.port > 0 && is_loopback_host_str(&proxy.host) {
+                reserved.insert(proxy.port);
+            }
+        }
+        if reserved.contains(&config.wsl_proxy.port) {
+            let original = config.wsl_proxy.port;
+            let mut replacement = 7898u16;
+            let mut found = None;
+            for _ in 0..u16::MAX {
+                if replacement != 0 && !reserved.contains(&replacement) {
+                    found = Some(replacement);
+                    break;
+                }
+                replacement = replacement.wrapping_add(1);
+                if replacement == 0 {
+                    replacement = 1;
+                }
+            }
+            if let Some(new_port) = found {
+                warn!(
+                    "Migrated legacy WSL proxy config: reassigned conflicting mixed port {} -> {}",
+                    original, new_port
+                );
+                config.wsl_proxy.port = new_port;
+                changed = true;
+            }
+        }
+    }
+    changed
 }
 
 fn is_program_data_path(path: &Path) -> bool {
@@ -11330,6 +11429,83 @@ rules:
         mihomo.mixed_port_enabled = false;
         mihomo.mixed_port = 17898;
         assert!(engine.validate_wsl_mixed_port_collision(&mihomo).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrate_wsl_proxy_startup_config_reassigns_legacy_port_collision_and_normalizes_fields() {
+        let mut cfg = AppConfig::default();
+        cfg.proxies.push(ProxyServerConfig {
+            id: Uuid::new_v4(),
+            name: "Local Loopback".into(),
+            protocol: ProxyProtocol::Socks5,
+            host: "127.0.0.1".into(),
+            port: 7898,
+            username: None,
+            password: None,
+            udp_enabled: true,
+            probe_target: None,
+            tls: false,
+            tls_server_name: None,
+        });
+        cfg.wsl_proxy = WslProxyConfig {
+            enabled: true,
+            mode: antlane_common::WslProxyMode::Transparent,
+            port_enabled: false,
+            port: 7898,
+            ..WslProxyConfig::default()
+        };
+        let mut mihomo_cfg = MihomoConfig::default();
+        mihomo_cfg.mixed_port_enabled = true;
+        mihomo_cfg.mixed_port = 7899;
+
+        assert!(migrate_wsl_proxy_startup_config(
+            &mut cfg,
+            &mihomo_cfg,
+            19081
+        ));
+        assert_eq!(cfg.wsl_proxy.mode, antlane_common::WslProxyMode::Port);
+        assert!(cfg.wsl_proxy.port_enabled);
+        assert_eq!(cfg.wsl_proxy.port, 7900);
+        assert!(!migrate_wsl_proxy_startup_config(
+            &mut cfg,
+            &mihomo_cfg,
+            19081
+        ));
+
+        let mut disabled_cfg = AppConfig::default();
+        disabled_cfg.proxies = cfg.proxies.clone();
+        disabled_cfg.wsl_proxy.enabled = false;
+        disabled_cfg.wsl_proxy.port = 7898;
+        assert!(!migrate_wsl_proxy_startup_config(
+            &mut disabled_cfg,
+            &mihomo_cfg,
+            19081
+        ));
+        assert_eq!(disabled_cfg.wsl_proxy.port, 7898);
+    }
+
+    #[tokio::test]
+    async fn sync_mihomo_runtime_to_state_clears_stale_wsl_port_and_ips() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-wsl-sync-clear-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        save_config(&cfg_path, &AppConfig::default()).unwrap();
+        let engine = AntlaneEngine::new_offline_for_test(cfg_path);
+        {
+            let mut status = engine.state.wsl.status.write().unwrap();
+            status.active_port = Some(7898);
+            status.active_listen_ips = vec!["127.0.0.1".into(), "172.18.176.1".into()];
+        }
+
+        engine.sync_mihomo_runtime_to_state().await;
+
+        let status = engine.state.wsl.status.read().unwrap().clone();
+        assert_eq!(status.active_port, None);
+        assert!(status.active_listen_ips.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

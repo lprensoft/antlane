@@ -12,6 +12,10 @@ pub const CONTROL_PIPE_NAME: &str = r"\\.\pipe\AntlaneControl";
 pub const STATUS_PIPE_NAME: &str = r"\\.\pipe\AntlaneStatus";
 pub const USER_PIPE_NAME: &str = r"\\.\pipe\AntlaneUser";
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProxyHealthStatus {
     pub proxy_id: Uuid,
@@ -480,6 +484,8 @@ pub struct UserEngineStatus {
     pub wsl_proxy_port: u16,
     #[serde(default)]
     pub wsl_proxy_port_enabled: bool,
+    #[serde(default = "default_true")]
+    pub wsl_proxy_bypass_lan: bool,
     #[serde(default)]
     pub wsl_status: WslRuntimeStatus,
 }
@@ -563,7 +569,7 @@ impl EngineStatus {
                     target_override: None,
                     fallback_proxy_id: None,
                     proxy_dns: true,
-                    bypass_lan: true,
+                    bypass_lan: u.wsl_proxy_bypass_lan,
                     port_enabled: u.wsl_proxy_port_enabled,
                     port: u.wsl_proxy_port,
                 },
@@ -1293,6 +1299,7 @@ mod tests {
             wsl_proxy_mode: WslProxyMode::Transparent,
             wsl_proxy_port: 17898,
             wsl_proxy_port_enabled: true,
+            wsl_proxy_bypass_lan: false,
             wsl_status: WslRuntimeStatus {
                 wsl_installed: true,
                 detected_network_mode: WslNetworkMode::Nat,
@@ -1305,12 +1312,20 @@ mod tests {
         assert_eq!(mapped.config.wsl_proxy.mode, WslProxyMode::Transparent);
         assert_eq!(mapped.config.wsl_proxy.port, 17898);
         assert!(mapped.config.wsl_proxy.port_enabled);
+        assert!(!mapped.config.wsl_proxy.bypass_lan);
         assert!(mapped.wsl_status.wsl_installed);
         assert_eq!(
             mapped.wsl_status.effective_mode,
             WslEffectiveMode::TransparentNat
         );
         assert!(mapped.user_scoped);
+
+        let legacy_user: UserEngineStatus = serde_json::from_str(
+            r#"{"service_running":true,"engine_enabled":true,"windivert_loaded":true,"wfp_active":false,"persistent_kill_switch_rules":0,"block_ipv6_on_proxy":true,"system_updater_enabled":false,"rules_count":0}"#,
+        )
+        .unwrap();
+        assert!(legacy_user.wsl_proxy_bypass_lan);
+        assert!(EngineStatus::from_user_status(legacy_user).config.wsl_proxy.bypass_lan);
     }
 
     #[test]

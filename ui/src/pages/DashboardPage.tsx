@@ -843,15 +843,15 @@ export function DashboardPage({
                   if (serviceOffline) {
                     return <Badge tone="neutral">{t("rules.wslStateCoreStopped")}</Badge>;
                   }
+                  if (status?.mihomo && !status.mihomo.running) {
+                    return <Badge tone="warn">{t("rules.wslStateCoreStopped")}</Badge>;
+                  }
                   if (wsl?.active_port) {
                     return (
                       <Badge tone="accent" mono>
                         {t("rules.wslStatePortOnly", { port: wsl.active_port })}
                       </Badge>
                     );
-                  }
-                  if (status?.mihomo && !status.mihomo.running) {
-                    return <Badge tone="warn">{t("rules.wslStateCoreStopped")}</Badge>;
                   }
                   return <Badge tone="warn">{t("rules.wslStateWaiting")}</Badge>;
                 })()}

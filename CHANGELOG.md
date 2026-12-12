@@ -13,12 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### 新增
 
-- **WSL 2 代理通道**：在「应用规则」页新增「系统与子系统通道」卡片，支持 WSL 2 NAT 透明接管、Mirrored 网络端口模式，以及可选的 `127.0.0.1` / WSL 宿主网卡混合端口监听；自动接管 WSL 网关 DNS、按 WSL 网段下发 Windows 防火墙规则，并提供一键复制的 WSL 环境变量片段。
-- **WSL 流量归属**：连接日志与流量统计新增「WSL 代理」条目，WSL 2 流量不再错误归属到 Windows 进程，并在新建 `wsl.exe` / `vmmem` 等进程规则时提示改用 WSL 代理通道。
+- **WSL 2 混合代理通道**：在「应用规则」页新增「WSL 子系统代理」卡片，支持在 `127.0.0.1` 与检测到的 WSL 宿主机虚拟网卡上提供 HTTP / SOCKS5 混合代理端口；支持指定出站目标与宿主机/局域网直连，按 WSL 网段自动同步 Windows 防火墙放行规则，并提供一键复制的 WSL 环境变量配置命令（兼容 WSL 2 NAT 与 Mirrored 网络模式，通过 `socks5h://` 远端解析域名以避免 DNS 污染）。
+- **WSL 流量归属**：连接日志与流量统计新增「WSL 代理」条目，并在新建 `wsl.exe` / `vmmem` 等进程规则时提示改用下方的 WSL 代理通道。
 
 #### 变更
 
-- **WSL 代理配置持久化与备份**：WSL 代理配置随主配置保存、随备份导入导出，并在导入时校验端口冲突与失效的出站目标。
+- **WSL 代理配置持久化与备份**：WSL 代理配置随主配置保存、随备份导入导出，并在启动迁移与备份导入时自动处理混合端口冲突和失效的出站目标。
 
 ---
 
@@ -26,12 +26,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### Added
 
-- **WSL 2 Proxy Channel**: Added a "System & Subsystem Channels" card to the App Rules page with WSL 2 NAT transparent interception, Mirrored networking port mode, and optional mixed-port listeners on `127.0.0.1` and the WSL host adapter; WSL gateway DNS is intercepted automatically, Windows Firewall rules are scoped to WSL subnets, and a one-click WSL environment snippet is provided.
-- **WSL Traffic Attribution**: Connections and traffic statistics now show a dedicated "WSL Proxy" entry so WSL 2 traffic is no longer misattributed to Windows processes, and creating `wsl.exe` / `vmmem` process rules now suggests the WSL Proxy channel instead.
+- **WSL 2 Mixed Proxy Channel**: Added a "WSL Subsystem Proxy" card to the App Rules page that provides an HTTP / SOCKS5 mixed proxy port on `127.0.0.1` and detected WSL host virtual adapters; supports outbound target selection and direct host/LAN bypass, automatically syncs Windows Firewall rules scoped to WSL subnets, and provides a one-click WSL environment snippet (compatible with both WSL 2 NAT and Mirrored networking, using `socks5h://` remote DNS resolution to prevent DNS poisoning).
+- **WSL Traffic Attribution**: Connections and traffic statistics now include a dedicated "WSL Proxy" entry, and creating process rules for `wsl.exe` / `vmmem` suggests using the WSL Proxy channel below instead.
 
 #### Changed
 
-- **WSL Proxy Persistence and Backup**: WSL proxy settings are saved with the main configuration and included in backups, with import-time validation for port conflicts and stale outbound targets.
+- **WSL Proxy Persistence and Backup**: WSL proxy settings are saved with the main configuration and included in backups, with automatic mixed-port conflict resolution on startup migration and backup import as well as stale outbound target handling.
 
 ## [0.8.1] - 2026-12-11
 
