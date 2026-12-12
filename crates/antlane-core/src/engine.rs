@@ -413,25 +413,6 @@ impl AntlaneEngine {
         }
 
         let relay_port = interceptor_opt.as_ref().map(|i| i.relay_port()).unwrap_or(DEFAULT_RELAY_PORT);
-        if !config_load_failed
-            && migrate_wsl_proxy_startup_config(&mut config, &mihomo.config(), relay_port)
-        {
-            *state.config.write().unwrap() = config.clone();
-            if should_persist_startup_migration(config_load_failed, has_dpapi_decrypt_failure) {
-                if let Err(e) = save_config(&config_path, &config) {
-                    warn!(
-                        "Failed persisting migrated WSL proxy config {}: {}",
-                        config_path.display(),
-                        e
-                    );
-                }
-            } else {
-                warn!(
-                    "Skipping persisting migrated WSL proxy config to {} because DPAPI decryption failed for one or more proxy credentials",
-                    config_path.display()
-                );
-            }
-        }
 
         let needs_wfp = config_needs_wfp(&config, mihomo_exe.as_deref());
         let mut wfp_opt = None;
@@ -508,6 +489,30 @@ impl AntlaneEngine {
         );
         mihomo.set_initial_system_updater(config.system_updater.clone(), config.default_proxy_id);
         let initial_wsl_env = crate::wsl::detect_wsl_environment();
+        if !config_load_failed
+            && migrate_wsl_proxy_startup_config(
+                &mut config,
+                &mihomo.config(),
+                relay_port,
+                initial_wsl_env.resolved_mode,
+            )
+        {
+            *state.config.write().unwrap() = config.clone();
+            if should_persist_startup_migration(config_load_failed, has_dpapi_decrypt_failure) {
+                if let Err(e) = save_config(&config_path, &config) {
+                    warn!(
+                        "Failed persisting migrated WSL proxy config {}: {}",
+                        config_path.display(),
+                        e
+                    );
+                }
+            } else {
+                warn!(
+                    "Skipping persisting migrated WSL proxy config to {} because DPAPI decryption failed for one or more proxy credentials",
+                    config_path.display()
+                );
+            }
+        }
         *state.wsl.adapters.write().unwrap() = initial_wsl_env.adapters.clone();
         let initial_wsl_listen_ips: Vec<String> = if config.wsl_proxy.enabled {
             initial_wsl_env
@@ -6023,11 +6028,13 @@ pub(crate) fn migrate_wsl_proxy_startup_config(
     config: &mut AppConfig,
     mihomo_cfg: &MihomoConfig,
     relay_port: u16,
+    detected_network_mode: antlane_common::ipc::WslNetworkMode,
 ) -> bool {
     migrate_wsl_proxy_startup_config_with(
         config,
         mihomo_cfg,
         relay_port,
+        detected_network_mode,
         is_loopback_tcp_udp_port_bindable,
         crate::mihomo::allocate_loopback_tcp_udp_port,
     )
@@ -6037,6 +6044,7 @@ fn migrate_wsl_proxy_startup_config_with<F, A>(
     config: &mut AppConfig,
     mihomo_cfg: &MihomoConfig,
     relay_port: u16,
+    detected_network_mode: antlane_common::ipc::WslNetworkMode,
     mut is_port_bindable: F,
     mut allocate_fallback: A,
 ) -> bool
@@ -6050,9 +6058,11 @@ where
         changed = true;
     }
     if config.wsl_proxy.enabled {
-        let migrated_from_legacy_without_mixed_port =
-            config.wsl_proxy.mode != antlane_common::WslProxyMode::Port
-                && !config.wsl_proxy.port_enabled;
+        let legacy_mixed_port_was_enabled = config.wsl_proxy.port_enabled
+            || config.wsl_proxy.mode == antlane_common::WslProxyMode::Port
+            || (config.wsl_proxy.mode == antlane_common::WslProxyMode::Auto
+                && detected_network_mode == antlane_common::ipc::WslNetworkMode::Mirrored);
+        let migrated_from_legacy_without_mixed_port = !legacy_mixed_port_was_enabled;
         if config.wsl_proxy.mode != antlane_common::WslProxyMode::Port {
             config.wsl_proxy.mode = antlane_common::WslProxyMode::Port;
             changed = true;
@@ -11561,6 +11571,7 @@ rules:
             &mut cfg,
             &mihomo_cfg,
             19081,
+            antlane_common::ipc::WslNetworkMode::Nat,
             |port| port != 7900,
             |_| unreachable!("nearby port should succeed"),
         ));
@@ -11571,6 +11582,7 @@ rules:
             &mut cfg,
             &mihomo_cfg,
             19081,
+            antlane_common::ipc::WslNetworkMode::Nat,
             |_| true,
             |_| unreachable!(),
         ));
@@ -11588,6 +11600,7 @@ rules:
             &mut fallback_cfg,
             &mihomo_cfg,
             19081,
+            antlane_common::ipc::WslNetworkMode::Nat,
             |_| false,
             |used| {
                 assert!(used.contains(&7898));
@@ -11612,6 +11625,7 @@ rules:
             &mut disabled_cfg,
             &mihomo_cfg,
             19081,
+            antlane_common::ipc::WslNetworkMode::Nat,
             |_| true,
             |_| unreachable!(),
         ));
@@ -11630,6 +11644,7 @@ rules:
             &mut legacy_os_conflict,
             &MihomoConfig::default(),
             19081,
+            antlane_common::ipc::WslNetworkMode::Nat,
             |port| port != 7898,
             |_| unreachable!("7899 should be chosen first"),
         ));
@@ -11640,14 +11655,57 @@ rules:
         assert!(legacy_os_conflict.wsl_proxy.port_enabled);
         assert_eq!(legacy_os_conflict.wsl_proxy.port, 7899);
 
-        // Verify all 6 (mode, port_enabled) combinations when original port 17898 is temporarily unbindable.
-        for (mode, port_enabled, expect_reassigned) in [
-            (antlane_common::WslProxyMode::Transparent, false, true),
-            (antlane_common::WslProxyMode::Auto, false, true),
-            (antlane_common::WslProxyMode::Transparent, true, false),
-            (antlane_common::WslProxyMode::Auto, true, false),
-            (antlane_common::WslProxyMode::Port, true, false),
-            (antlane_common::WslProxyMode::Port, false, false),
+        // Verify all (mode, port_enabled, detected_network_mode) combinations including Auto+Mirrored
+        // when original port 17898 is temporarily unbindable.
+        for (mode, port_enabled, detected_mode, expect_reassigned) in [
+            (
+                antlane_common::WslProxyMode::Transparent,
+                false,
+                antlane_common::ipc::WslNetworkMode::Nat,
+                true,
+            ),
+            (
+                antlane_common::WslProxyMode::Transparent,
+                false,
+                antlane_common::ipc::WslNetworkMode::Mirrored,
+                true,
+            ),
+            (
+                antlane_common::WslProxyMode::Auto,
+                false,
+                antlane_common::ipc::WslNetworkMode::Nat,
+                true,
+            ),
+            (
+                antlane_common::WslProxyMode::Auto,
+                false,
+                antlane_common::ipc::WslNetworkMode::Mirrored,
+                false,
+            ),
+            (
+                antlane_common::WslProxyMode::Transparent,
+                true,
+                antlane_common::ipc::WslNetworkMode::Nat,
+                false,
+            ),
+            (
+                antlane_common::WslProxyMode::Auto,
+                true,
+                antlane_common::ipc::WslNetworkMode::Nat,
+                false,
+            ),
+            (
+                antlane_common::WslProxyMode::Port,
+                true,
+                antlane_common::ipc::WslNetworkMode::Nat,
+                false,
+            ),
+            (
+                antlane_common::WslProxyMode::Port,
+                false,
+                antlane_common::ipc::WslNetworkMode::Nat,
+                false,
+            ),
         ] {
             let mut case_cfg = AppConfig::default();
             case_cfg.wsl_proxy = WslProxyConfig {
@@ -11665,10 +11723,14 @@ rules:
                 &mut case_cfg,
                 &mihomo_no_conflict,
                 19081,
+                detected_mode,
                 |port| port != 17898,
                 |_| unreachable!("nearby 7898 should succeed"),
             );
-            assert_eq!(changed, expected_changed, "mode={mode:?}, port_enabled={port_enabled}");
+            assert_eq!(
+                changed, expected_changed,
+                "mode={mode:?}, port_enabled={port_enabled}, detected={detected_mode:?}"
+            );
             assert_eq!(case_cfg.wsl_proxy.mode, antlane_common::WslProxyMode::Port);
             assert!(case_cfg.wsl_proxy.port_enabled);
             if expect_reassigned {
@@ -11679,7 +11741,7 @@ rules:
             } else {
                 assert_eq!(
                     case_cfg.wsl_proxy.port, 17898,
-                    "mode={mode:?}, port_enabled={port_enabled} must preserve user port 17898"
+                    "mode={mode:?}, port_enabled={port_enabled}, detected={detected_mode:?} must preserve user port 17898"
                 );
             }
         }
