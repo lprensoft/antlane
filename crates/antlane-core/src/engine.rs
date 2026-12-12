@@ -4289,6 +4289,7 @@ impl AntlaneEngine {
                 new_non_ks_allow_quic_auto,
                 prepared.app_config.system_updater.clone(),
                 prepared.app_config.default_proxy_id,
+                prepared.app_config.wsl_proxy.clone(),
                 prepared.app_config.block_ipv6_on_proxy,
                 prev_app_config.block_ipv6_on_proxy,
             )
@@ -11059,6 +11060,75 @@ rules:
         wsl.mode = antlane_common::WslProxyMode::Transparent;
         wsl.port_enabled = true;
         assert!(engine.save_wsl_proxy_config(wsl).await.is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn backup_import_accepts_disabled_wsl_with_loopback_proxy_on_old_mixed_port() {
+        let dir =
+            std::env::temp_dir().join(format!("antlane-wsl-import-{}", Uuid::new_v4().simple()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+
+        let mut current = AppConfig::default();
+        current.wsl_proxy = antlane_common::WslProxyConfig {
+            enabled: true,
+            mode: antlane_common::WslProxyMode::Port,
+            port_enabled: true,
+            port: 17897,
+            ..antlane_common::WslProxyConfig::default()
+        };
+        save_config(&cfg_path, &current).unwrap();
+        let engine = AntlaneEngine::new_offline_for_test(cfg_path.clone());
+
+        let mut imported = current.clone();
+        imported.wsl_proxy = antlane_common::WslProxyConfig {
+            enabled: false,
+            mode: antlane_common::WslProxyMode::Port,
+            port_enabled: true,
+            port: 17897,
+            ..antlane_common::WslProxyConfig::default()
+        };
+        imported.proxies = vec![ProxyServerConfig {
+            id: Uuid::new_v4(),
+            name: "Loopback Old WSL Port".into(),
+            protocol: ProxyProtocol::Socks5,
+            host: "127.0.0.1".into(),
+            port: 17897,
+            username: None,
+            password: None,
+            udp_enabled: true,
+            probe_target: None,
+            tls: false,
+            tls_server_name: None,
+        }];
+        let backup_json = crate::backup::build_backup_json(
+            &imported,
+            &MihomoConfig::default(),
+            Some((
+                crate::mihomo_profiles::MihomoProfileRegistry::default(),
+                HashMap::new(),
+            )),
+            None,
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+
+        engine
+            .preview_backup(backup_json.clone(), None)
+            .await
+            .expect("backup preview should succeed for a disabled-WSL backup");
+        let import_res = engine.import_backup(backup_json, None).await;
+        assert!(
+            import_res.is_ok(),
+            "backup import must not reuse the old enabled WSL proxy for validation: {:?}",
+            import_res.err()
+        );
+        assert!(!engine.state.config.read().unwrap().wsl_proxy.enabled);
+        assert!(!engine.mihomo.wsl_proxy_config().enabled);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -1232,6 +1232,7 @@ fn generate_high_entropy_secret() -> String {
     format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
 }
 
+#[cfg(test)]
 fn allocate_loopback_port() -> Result<u16> {
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     Ok(listener.local_addr()?.port())
@@ -1273,6 +1274,14 @@ fn allocate_loopback_tcp_udp_port(used: &HashSet<u16>) -> Result<u16> {
         }
     }
     bail!("无法在 127.0.0.1 上分配可用的 TCP/UDP 空闲端口")
+}
+
+fn reserved_wsl_mixed_port_for(wsl_proxy: &WslProxyConfig) -> Option<u16> {
+    if crate::wsl::wsl_config_reserves_mixed_port(wsl_proxy) && wsl_proxy.port > 0 {
+        Some(wsl_proxy.port)
+    } else {
+        None
+    }
 }
 
 fn short_sha256_hex16(input: &str) -> String {
@@ -5637,8 +5646,11 @@ fn build_runtime_yaml_inner(
 ) -> Result<BuiltRuntimeYaml> {
     inject_custom_proxies(root, custom_proxies);
 
-    if wsl_mixed_port_enabled && wsl_proxy.enabled && wsl_proxy.port > 0 {
-        // Reserve the user-facing WSL mixed port so internal listeners never steal it.
+    if reserved_wsl_mixed_port_for(wsl_proxy).is_some()
+        || (wsl_mixed_port_enabled && wsl_proxy.enabled && wsl_proxy.port > 0)
+    {
+        // Reserve the user-facing WSL mixed port so internal listeners never steal it,
+        // including Auto mode under NAT where the port is only a fallback reservation.
         used_ports.insert(wsl_proxy.port);
     }
 
@@ -11448,6 +11460,9 @@ impl MihomoManager {
                 used_ports.insert(p.port);
             }
         }
+        if let Some(port) = reserved_wsl_mixed_port_for(&wsl_proxy) {
+            used_ports.insert(port);
+        }
         let mut root = parse_and_harden_profile_mapping(
             profile.as_deref(),
             cfg,
@@ -11827,11 +11842,21 @@ impl MihomoManager {
         Ok(false)
     }
 
+    fn collect_startup_reserved_ports(&self, cfg: &MihomoConfig) -> HashSet<u16> {
+        let mut reserved = self.custom_proxy_loopback_ports();
+        if cfg.mixed_port_enabled && cfg.mixed_port > 0 {
+            reserved.insert(cfg.mixed_port);
+        }
+        if let Some(port) = reserved_wsl_mixed_port_for(&self.wsl_proxy.read().unwrap()) {
+            reserved.insert(port);
+        }
+        reserved
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn resolve_or_allocate_dns_port(
+    fn collect_dns_reserved_ports(
         &self,
         cfg: &MihomoConfig,
-        cur_dns_port: Option<u16>,
         ctrl_port: u16,
         socks_port: u16,
         existing_target_ports: &HashMap<String, u16>,
@@ -11839,13 +11864,7 @@ impl MihomoManager {
         existing_ks_rules_port: Option<u16>,
         existing_ks_quic_rules_port: Option<u16>,
         existing_ks_target_ports: &HashMap<String, u16>,
-    ) -> Result<Option<u16>> {
-        if cfg.dns.scope == DnsProxyScope::Off {
-            return Ok(None);
-        }
-        if let Some(existing) = cur_dns_port {
-            return Ok(Some(existing));
-        }
+    ) -> HashSet<u16> {
         let mut used: HashSet<u16> = self.custom_proxy_loopback_ports();
         used.insert(ctrl_port);
         used.insert(socks_port);
@@ -11866,6 +11885,47 @@ impl MihomoManager {
         if let Some(up) = *self.published_system_updater_port.read().unwrap() {
             used.insert(up);
         }
+        if let Some(wp) = *self.published_wsl_port.read().unwrap() {
+            used.insert(wp);
+        }
+        if let Some(wmp) = *self.published_wsl_mixed_port.read().unwrap() {
+            used.insert(wmp);
+        }
+        if let Some(port) = reserved_wsl_mixed_port_for(&self.wsl_proxy.read().unwrap()) {
+            used.insert(port);
+        }
+        used
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_or_allocate_dns_port(
+        &self,
+        cfg: &MihomoConfig,
+        cur_dns_port: Option<u16>,
+        ctrl_port: u16,
+        socks_port: u16,
+        existing_target_ports: &HashMap<String, u16>,
+        existing_quic_rules_port: Option<u16>,
+        existing_ks_rules_port: Option<u16>,
+        existing_ks_quic_rules_port: Option<u16>,
+        existing_ks_target_ports: &HashMap<String, u16>,
+    ) -> Result<Option<u16>> {
+        if cfg.dns.scope == DnsProxyScope::Off {
+            return Ok(None);
+        }
+        if let Some(existing) = cur_dns_port {
+            return Ok(Some(existing));
+        }
+        let used = self.collect_dns_reserved_ports(
+            cfg,
+            ctrl_port,
+            socks_port,
+            existing_target_ports,
+            existing_quic_rules_port,
+            existing_ks_rules_port,
+            existing_ks_quic_rules_port,
+            existing_ks_target_ports,
+        );
         Ok(Some(allocate_loopback_tcp_udp_port(&used)?))
     }
 
@@ -12235,10 +12295,7 @@ impl MihomoManager {
             bail!(msg);
         }
 
-        let mut reserved_ports = self.custom_proxy_loopback_ports();
-        if cfg.mixed_port_enabled && cfg.mixed_port > 0 {
-            reserved_ports.insert(cfg.mixed_port);
-        }
+        let mut reserved_ports = self.collect_startup_reserved_ports(&cfg);
         let controller_port = allocate_loopback_tcp_udp_port(&reserved_ports)?;
         reserved_ports.insert(controller_port);
         let internal_socks_port = allocate_loopback_tcp_udp_port(&reserved_ports)?;
@@ -13603,6 +13660,7 @@ impl MihomoManager {
         let custom_proxies = self.custom_proxies.read().unwrap().clone();
         let system_updater = self.system_updater.read().unwrap().clone();
         let default_proxy_id = *self.default_proxy_id.read().unwrap();
+        let wsl_proxy = self.wsl_proxy.read().unwrap().clone();
         self.validate_candidate_runtime_yaml_with_overrides_and_binary(
             cfg,
             profile_yaml,
@@ -13615,6 +13673,7 @@ impl MihomoManager {
             default_proxy_id,
             block_ipv6_on_proxy,
             explicit_binary,
+            &wsl_proxy,
         )
         .await
     }
@@ -13632,6 +13691,7 @@ impl MihomoManager {
         system_updater: &SystemUpdaterProxyConfig,
         default_proxy_id: Option<Uuid>,
         block_ipv6_on_proxy: bool,
+        wsl_proxy: &WslProxyConfig,
     ) -> Result<()> {
         self.validate_candidate_runtime_yaml_with_overrides_and_binary(
             cfg,
@@ -13645,6 +13705,7 @@ impl MihomoManager {
             default_proxy_id,
             block_ipv6_on_proxy,
             None,
+            wsl_proxy,
         )
         .await
     }
@@ -13663,26 +13724,10 @@ impl MihomoManager {
         default_proxy_id: Option<Uuid>,
         block_ipv6_on_proxy: bool,
         explicit_binary: Option<&Path>,
+        wsl_proxy: &WslProxyConfig,
     ) -> Result<()> {
         self.prepare_home_dir_and_geoip();
-        let test_ctrl = allocate_loopback_port().unwrap_or(19092);
-        let test_socks =
-            allocate_loopback_tcp_udp_port(&HashSet::from([test_ctrl])).unwrap_or(19091);
-        let test_dns = if cfg.dns.scope != DnsProxyScope::Off {
-            Some(
-                allocate_loopback_tcp_udp_port(&HashSet::from([test_ctrl, test_socks]))
-                    .unwrap_or(19093),
-            )
-        } else {
-            None
-        };
-        let mut used_ports: HashSet<u16> = HashSet::from([test_socks, test_ctrl]);
-        let wsl_proxy = self.wsl_proxy.read().unwrap().clone();
-        let wsl_listen_ips = self.wsl_listen_ips.read().unwrap().clone();
-        let wsl_detected_mode = *self.wsl_detected_mode.read().unwrap();
-        if let Some(dp) = test_dns {
-            used_ports.insert(dp);
-        }
+        let mut used_ports: HashSet<u16> = HashSet::new();
         if cfg.mixed_port_enabled && cfg.mixed_port > 0 {
             used_ports.insert(cfg.mixed_port);
         }
@@ -13691,6 +13736,38 @@ impl MihomoManager {
                 used_ports.insert(p.port);
             }
         }
+        if let Some(port) = reserved_wsl_mixed_port_for(wsl_proxy) {
+            used_ports.insert(port);
+        }
+        let pick_port = |used: &HashSet<u16>, fallback: u16| -> u16 {
+            match allocate_loopback_tcp_udp_port(used) {
+                Ok(port) => port,
+                Err(_) => {
+                    let mut port = fallback.max(1);
+                    while used.contains(&port) {
+                        port = if port == u16::MAX { 1 } else { port + 1 };
+                    }
+                    port
+                }
+            }
+        };
+        let test_ctrl = pick_port(&used_ports, 19092);
+        used_ports.insert(test_ctrl);
+        let test_socks = pick_port(&used_ports, 19091);
+        used_ports.insert(test_socks);
+        let test_dns = if cfg.dns.scope != DnsProxyScope::Off {
+            let port = pick_port(&used_ports, 19093);
+            used_ports.insert(port);
+            Some(port)
+        } else {
+            None
+        };
+        let wsl_listen_ips: Vec<String> = if wsl_proxy.enabled {
+            self.wsl_listen_ips.read().unwrap().clone()
+        } else {
+            Vec::new()
+        };
+        let wsl_detected_mode = *self.wsl_detected_mode.read().unwrap();
         let mut root = parse_and_harden_profile_mapping(
             profile_yaml,
             cfg,
@@ -13902,6 +13979,7 @@ impl MihomoManager {
         prev_block_ipv6_on_proxy: bool,
     ) -> Result<Vec<BackupWarning>> {
         let non_ks_allow_quic_auto = *self.non_ks_allow_quic_auto.read().unwrap();
+        let wsl_proxy = self.wsl_proxy.read().unwrap().clone();
         self.restore_from_backup_with_quic(
             new_cfg,
             new_profiles,
@@ -13912,6 +13990,7 @@ impl MihomoManager {
             non_ks_allow_quic_auto,
             new_system_updater,
             new_default_proxy_id,
+            wsl_proxy,
             block_ipv6_on_proxy,
             prev_block_ipv6_on_proxy,
         )
@@ -13930,6 +14009,7 @@ impl MihomoManager {
         new_non_ks_allow_quic_auto: bool,
         new_system_updater: SystemUpdaterProxyConfig,
         new_default_proxy_id: Option<Uuid>,
+        new_wsl_proxy: WslProxyConfig,
         block_ipv6_on_proxy: bool,
         prev_block_ipv6_on_proxy: bool,
     ) -> Result<Vec<BackupWarning>> {
@@ -13945,6 +14025,7 @@ impl MihomoManager {
             new_non_ks_allow_quic_auto,
             new_system_updater,
             new_default_proxy_id,
+            new_wsl_proxy,
             block_ipv6_on_proxy,
             prev_block_ipv6_on_proxy,
         )
@@ -13964,10 +14045,10 @@ impl MihomoManager {
         new_non_ks_allow_quic_auto: bool,
         new_system_updater: SystemUpdaterProxyConfig,
         new_default_proxy_id: Option<Uuid>,
+        new_wsl_proxy: WslProxyConfig,
         block_ipv6_on_proxy: bool,
         prev_block_ipv6_on_proxy: bool,
     ) -> Result<Vec<BackupWarning>> {
-
         let existing_cfg = self.config.read().unwrap().clone();
         let existing_config_load_failed = self.config_load_failed.load(Ordering::Acquire);
         let existing_cfg_raw =
@@ -13982,6 +14063,8 @@ impl MihomoManager {
         let existing_non_ks_allow_quic_auto = *self.non_ks_allow_quic_auto.read().unwrap();
         let existing_system_updater = self.system_updater.read().unwrap().clone();
         let existing_default_proxy_id = *self.default_proxy_id.read().unwrap();
+        let existing_wsl_proxy = self.wsl_proxy.read().unwrap().clone();
+        let existing_wsl_listen_ips = self.wsl_listen_ips.read().unwrap().clone();
 
         // Always keep target machine's local binary paths/aliases; never restore them from backups.
         new_cfg.custom_binary_path = existing_cfg.custom_binary_path.clone();
@@ -14063,6 +14146,7 @@ impl MihomoManager {
                 &new_system_updater,
                 new_default_proxy_id,
                 block_ipv6_on_proxy,
+                &new_wsl_proxy,
             )
             .await?;
         }
@@ -14343,6 +14427,10 @@ impl MihomoManager {
         *self.kill_switch_rules.write().unwrap() = new_kill_switch_rules;
         *self.non_ks_allow_quic_auto.write().unwrap() = new_non_ks_allow_quic_auto;
         *self.system_updater.write().unwrap() = new_system_updater;
+        *self.wsl_proxy.write().unwrap() = new_wsl_proxy.clone();
+        if !new_wsl_proxy.enabled {
+            self.wsl_listen_ips.write().unwrap().clear();
+        }
         *self.default_proxy_id.write().unwrap() = new_default_proxy_id;
         *self.consecutive_failures.lock().unwrap() = 0;
         *self.next_restart_at.lock().unwrap() = None;
@@ -14394,6 +14482,8 @@ impl MihomoManager {
                         *self.non_ks_allow_quic_auto.write().unwrap() =
                             existing_non_ks_allow_quic_auto;
                         *self.system_updater.write().unwrap() = existing_system_updater;
+                        *self.wsl_proxy.write().unwrap() = existing_wsl_proxy;
+                        *self.wsl_listen_ips.write().unwrap() = existing_wsl_listen_ips;
                         *self.default_proxy_id.write().unwrap() = existing_default_proxy_id;
                         self.config_load_failed
                             .store(existing_config_load_failed, Ordering::Release);
@@ -18714,6 +18804,415 @@ rules:
         )
         .unwrap_err();
         assert!(err.to_string().contains("7898"));
+    }
+
+    #[test]
+    fn auto_nat_wsl_reserved_port_is_skipped_by_runtime_allocator() {
+        let sample_profile = r#"
+proxies:
+  - name: "香港 01"
+    type: socks5
+    server: 127.0.0.1
+    port: 1080
+proxy-groups:
+  - name: "Proxy"
+    type: select
+    proxies:
+      - "香港 01"
+rules:
+  - MATCH,Proxy
+"#;
+        let cfg = MihomoConfig {
+            enabled: true,
+            mode: MihomoMode::Rule,
+            ..MihomoConfig::default()
+        };
+        let reserved = 27897u16;
+        let wsl = WslProxyConfig {
+            enabled: true,
+            mode: antlane_common::WslProxyMode::Auto,
+            port_enabled: false,
+            port: reserved,
+            ..WslProxyConfig::default()
+        };
+        let bindings = vec![RuleTargetBinding {
+            rule_id: Uuid::new_v4(),
+            target: "香港 01".into(),
+        }];
+        let mut root = parse_and_harden_profile_mapping(
+            Some(sample_profile),
+            &cfg,
+            true,
+            27898,
+            "nat-reserve-secret",
+            None,
+        )
+        .unwrap();
+        let mut used_ports: HashSet<u16> = HashSet::from([27898, 27899]);
+        let mut first_seen_used: Option<HashSet<u16>> = None;
+        let mut returned_reserved = false;
+        let alloc = |used: &HashSet<u16>| -> Result<u16> {
+            if first_seen_used.is_none() {
+                first_seen_used = Some(used.clone());
+            }
+            if !used.contains(&reserved) {
+                returned_reserved = true;
+                return Ok(reserved);
+            }
+            let mut candidate = 31000u16;
+            while used.contains(&candidate) {
+                candidate = candidate.wrapping_add(1);
+            }
+            Ok(candidate)
+        };
+        let built = build_runtime_yaml_inner(
+            &mut root,
+            true,
+            &cfg,
+            true,
+            27898,
+            "nat-reserve-pass",
+            27899,
+            "nat-reserve-secret",
+            None,
+            false,
+            false,
+            &bindings,
+            &[],
+            false,
+            &[],
+            &LiveProxySelections::default(),
+            &SystemUpdaterProxyConfig::default(),
+            None,
+            &wsl,
+            &[],
+            false,
+            None,
+            None,
+            &HashMap::new(),
+            None,
+            None,
+            None,
+            None,
+            &HashMap::new(),
+            &mut used_ports,
+            alloc,
+        )
+        .unwrap();
+        let first_used = first_seen_used.expect("allocator must be invoked for the rule target");
+        assert!(
+            first_used.contains(&reserved),
+            "Auto+NAT WSL reservation must be present before internal allocation"
+        );
+        assert!(
+            !returned_reserved,
+            "internal allocator must never hand out the reserved WSL mixed port"
+        );
+        assert!(built
+            .target_ports
+            .values()
+            .all(|port| *port != reserved));
+    }
+
+    #[test]
+    fn startup_and_dns_reservations_include_wsl_reserved_mixed_port() {
+        let dir =
+            std::env::temp_dir().join(format!("antlane-wsl-reserve-{}", Uuid::new_v4().simple()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mgr = MihomoManager::new(&dir.join("config.json"), Arc::new(AtomicU32::new(0)));
+        let cfg = MihomoConfig::default();
+
+        let cases: Vec<(WslProxyConfig, bool)> = vec![
+            (
+                WslProxyConfig {
+                    enabled: true,
+                    mode: antlane_common::WslProxyMode::Auto,
+                    port_enabled: false,
+                    port: 17897,
+                    ..WslProxyConfig::default()
+                },
+                true,
+            ),
+            (
+                WslProxyConfig {
+                    enabled: true,
+                    mode: antlane_common::WslProxyMode::Port,
+                    port_enabled: false,
+                    port: 17897,
+                    ..WslProxyConfig::default()
+                },
+                true,
+            ),
+            (
+                WslProxyConfig {
+                    enabled: true,
+                    mode: antlane_common::WslProxyMode::Transparent,
+                    port_enabled: true,
+                    port: 17897,
+                    ..WslProxyConfig::default()
+                },
+                true,
+            ),
+            (
+                WslProxyConfig {
+                    enabled: false,
+                    mode: antlane_common::WslProxyMode::Auto,
+                    port_enabled: true,
+                    port: 17897,
+                    ..WslProxyConfig::default()
+                },
+                false,
+            ),
+            (
+                WslProxyConfig {
+                    enabled: true,
+                    mode: antlane_common::WslProxyMode::Transparent,
+                    port_enabled: false,
+                    port: 17897,
+                    ..WslProxyConfig::default()
+                },
+                false,
+            ),
+        ];
+
+        for (wsl, expected) in cases {
+            *mgr.wsl_proxy.write().unwrap() = wsl.clone();
+            let startup = mgr.collect_startup_reserved_ports(&cfg);
+            assert_eq!(
+                startup.contains(&wsl.port),
+                expected,
+                "startup reservation mismatch for {:?}/port_enabled={}",
+                wsl.mode,
+                wsl.port_enabled
+            );
+        }
+
+        *mgr.wsl_proxy.write().unwrap() = WslProxyConfig {
+            enabled: true,
+            mode: antlane_common::WslProxyMode::Auto,
+            port_enabled: false,
+            port: 17897,
+            ..WslProxyConfig::default()
+        };
+        *mgr.published_wsl_port.write().unwrap() = Some(17898);
+        *mgr.published_wsl_mixed_port.write().unwrap() = Some(17899);
+        let dns = mgr.collect_dns_reserved_ports(
+            &cfg,
+            19091,
+            19092,
+            &HashMap::new(),
+            None,
+            None,
+            None,
+            &HashMap::new(),
+        );
+        assert!(dns.contains(&17897));
+        assert!(dns.contains(&17898));
+        assert!(dns.contains(&17899));
+        assert!(dns.contains(&19091));
+        assert!(dns.contains(&19092));
+
+        *mgr.wsl_proxy.write().unwrap() = WslProxyConfig {
+            enabled: false,
+            mode: antlane_common::WslProxyMode::Auto,
+            port_enabled: false,
+            port: 17897,
+            ..WslProxyConfig::default()
+        };
+        let dns_disabled = mgr.collect_dns_reserved_ports(
+            &cfg,
+            19091,
+            19092,
+            &HashMap::new(),
+            None,
+            None,
+            None,
+            &HashMap::new(),
+        );
+        assert!(!dns_disabled.contains(&17897));
+        assert!(dns_disabled.contains(&17898));
+        assert!(dns_disabled.contains(&17899));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn restore_from_backup_applies_new_wsl_proxy_even_when_old_config_conflicts() {
+        let dir =
+            std::env::temp_dir().join(format!("antlane-wsl-restore-{}", Uuid::new_v4().simple()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mgr = MihomoManager::new(&dir.join("config.json"), Arc::new(AtomicU32::new(0)));
+        mgr.set_initial_wsl_proxy(
+            WslProxyConfig {
+                enabled: true,
+                mode: antlane_common::WslProxyMode::Port,
+                port_enabled: true,
+                port: 17897,
+                ..WslProxyConfig::default()
+            },
+            vec!["172.20.1.2".into()],
+            WslNetworkMode::Nat,
+        );
+        let proxy = ProxyServerConfig {
+            id: Uuid::new_v4(),
+            name: "Loopback Old WSL Port".into(),
+            protocol: ProxyProtocol::Socks5,
+            host: "127.0.0.1".into(),
+            port: 17897,
+            username: None,
+            password: None,
+            udp_enabled: true,
+            probe_target: None,
+            tls: false,
+            tls_server_name: None,
+        };
+        let mut restored_cfg = MihomoConfig::default();
+        restored_cfg.enabled = false;
+        let restored_wsl = WslProxyConfig {
+            enabled: false,
+            mode: antlane_common::WslProxyMode::Port,
+            port_enabled: true,
+            port: 17897,
+            ..WslProxyConfig::default()
+        };
+        let res = mgr
+            .restore_from_backup_with_quic(
+                restored_cfg,
+                Some((MihomoProfileRegistry::default(), HashMap::new())),
+                None,
+                vec![proxy],
+                Vec::new(),
+                Vec::new(),
+                true,
+                SystemUpdaterProxyConfig::default(),
+                None,
+                restored_wsl,
+                false,
+                false,
+            )
+            .await;
+        assert!(
+            res.is_ok(),
+            "disabling WSL must not reuse the old enabled WSL proxy during candidate validation: {res:?}"
+        );
+        assert!(!mgr.wsl_proxy_config().enabled);
+        assert!(mgr.wsl_listen_ips.read().unwrap().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn restore_from_backup_rolls_back_wsl_proxy_and_listen_ips_on_reload_failure() {
+        let dir =
+            std::env::temp_dir().join(format!("antlane-wsl-rollback-{}", Uuid::new_v4().simple()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mgr = MihomoManager::new(&dir.join("config.json"), Arc::new(AtomicU32::new(0)));
+        let existing_wsl = WslProxyConfig {
+            enabled: true,
+            mode: antlane_common::WslProxyMode::Transparent,
+            port_enabled: false,
+            port: 17896,
+            ..WslProxyConfig::default()
+        };
+        mgr.set_initial_wsl_proxy(
+            existing_wsl.clone(),
+            vec!["172.20.1.9".into()],
+            WslNetworkMode::Nat,
+        );
+        let mut restored_cfg = MihomoConfig::default();
+        // No bundled/custom mihomo binary is available in this offline test home, so the
+        // post-commit reload necessarily fails and must roll the WSL snapshot back.
+        restored_cfg.enabled = true;
+        let restored_wsl = WslProxyConfig {
+            enabled: true,
+            mode: antlane_common::WslProxyMode::Port,
+            port_enabled: true,
+            port: 17897,
+            ..WslProxyConfig::default()
+        };
+        let res = mgr
+            .restore_from_backup_with_quic(
+                restored_cfg,
+                None,
+                None,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                true,
+                SystemUpdaterProxyConfig::default(),
+                None,
+                restored_wsl,
+                false,
+                false,
+            )
+            .await;
+        assert!(res.is_err(), "missing mihomo binary must fail the reload");
+        let rolled_back = mgr.wsl_proxy_config();
+        assert_eq!(rolled_back.enabled, existing_wsl.enabled);
+        assert_eq!(rolled_back.mode, existing_wsl.mode);
+        assert_eq!(rolled_back.port, existing_wsl.port);
+        assert_eq!(rolled_back.port_enabled, existing_wsl.port_enabled);
+        assert_eq!(
+            *mgr.wsl_listen_ips.read().unwrap(),
+            vec!["172.20.1.9".to_string()]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn restore_from_backup_rejects_enabling_wsl_mixed_port_conflicting_with_loopback_proxy() {
+        let dir =
+            std::env::temp_dir().join(format!("antlane-wsl-conflict-{}", Uuid::new_v4().simple()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mgr = MihomoManager::new(&dir.join("config.json"), Arc::new(AtomicU32::new(0)));
+        let existing_wsl = WslProxyConfig::default();
+        mgr.set_initial_wsl_proxy(
+            existing_wsl.clone(),
+            Vec::new(),
+            WslNetworkMode::NotDetected,
+        );
+        let proxy = ProxyServerConfig {
+            id: Uuid::new_v4(),
+            name: "Loopback Reserved Port".into(),
+            protocol: ProxyProtocol::Socks5,
+            host: "127.0.0.1".into(),
+            port: 17897,
+            username: None,
+            password: None,
+            udp_enabled: true,
+            probe_target: None,
+            tls: false,
+            tls_server_name: None,
+        };
+        let restored_wsl = WslProxyConfig {
+            enabled: true,
+            mode: antlane_common::WslProxyMode::Port,
+            port_enabled: true,
+            port: 17897,
+            ..WslProxyConfig::default()
+        };
+        let err = mgr
+            .restore_from_backup_with_quic(
+                MihomoConfig::default(),
+                Some((MihomoProfileRegistry::default(), HashMap::new())),
+                None,
+                vec![proxy],
+                Vec::new(),
+                Vec::new(),
+                true,
+                SystemUpdaterProxyConfig::default(),
+                None,
+                restored_wsl,
+                false,
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("17897"));
+        assert!(!mgr.wsl_proxy_config().enabled);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
