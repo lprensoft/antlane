@@ -6050,9 +6050,9 @@ where
         changed = true;
     }
     if config.wsl_proxy.enabled {
-        let migrated_from_legacy =
+        let migrated_from_legacy_without_mixed_port =
             config.wsl_proxy.mode != antlane_common::WslProxyMode::Port
-                || !config.wsl_proxy.port_enabled;
+                && !config.wsl_proxy.port_enabled;
         if config.wsl_proxy.mode != antlane_common::WslProxyMode::Port {
             config.wsl_proxy.mode = antlane_common::WslProxyMode::Port;
             changed = true;
@@ -6074,7 +6074,8 @@ where
             }
         }
         let needs_port_reassignment = reserved.contains(&config.wsl_proxy.port)
-            || (migrated_from_legacy && !is_port_bindable(config.wsl_proxy.port));
+            || (migrated_from_legacy_without_mixed_port
+                && !is_port_bindable(config.wsl_proxy.port));
         if needs_port_reassignment {
             let original = config.wsl_proxy.port;
             reserved.insert(original);
@@ -11639,23 +11640,49 @@ rules:
         assert!(legacy_os_conflict.wsl_proxy.port_enabled);
         assert_eq!(legacy_os_conflict.wsl_proxy.port, 7899);
 
-        // Explicit Port mode must preserve user's configured port across temporary OS occupation.
-        let mut explicit_port_cfg = AppConfig::default();
-        explicit_port_cfg.wsl_proxy = WslProxyConfig {
-            enabled: true,
-            mode: antlane_common::WslProxyMode::Port,
-            port_enabled: true,
-            port: 7898,
-            ..WslProxyConfig::default()
-        };
-        assert!(!migrate_wsl_proxy_startup_config_with(
-            &mut explicit_port_cfg,
-            &MihomoConfig::default(),
-            19081,
-            |port| port != 7898,
-            |_| unreachable!("explicit port mode must not reassign for transient OS occupation"),
-        ));
-        assert_eq!(explicit_port_cfg.wsl_proxy.port, 7898);
+        // Verify all 6 (mode, port_enabled) combinations when original port 17898 is temporarily unbindable.
+        for (mode, port_enabled, expect_reassigned) in [
+            (antlane_common::WslProxyMode::Transparent, false, true),
+            (antlane_common::WslProxyMode::Auto, false, true),
+            (antlane_common::WslProxyMode::Transparent, true, false),
+            (antlane_common::WslProxyMode::Auto, true, false),
+            (antlane_common::WslProxyMode::Port, true, false),
+            (antlane_common::WslProxyMode::Port, false, false),
+        ] {
+            let mut case_cfg = AppConfig::default();
+            case_cfg.wsl_proxy = WslProxyConfig {
+                enabled: true,
+                mode,
+                port_enabled,
+                port: 17898,
+                ..WslProxyConfig::default()
+            };
+            let mut mihomo_no_conflict = MihomoConfig::default();
+            mihomo_no_conflict.mixed_port_enabled = false;
+            let expected_changed =
+                mode != antlane_common::WslProxyMode::Port || !port_enabled || expect_reassigned;
+            let changed = migrate_wsl_proxy_startup_config_with(
+                &mut case_cfg,
+                &mihomo_no_conflict,
+                19081,
+                |port| port != 17898,
+                |_| unreachable!("nearby 7898 should succeed"),
+            );
+            assert_eq!(changed, expected_changed, "mode={mode:?}, port_enabled={port_enabled}");
+            assert_eq!(case_cfg.wsl_proxy.mode, antlane_common::WslProxyMode::Port);
+            assert!(case_cfg.wsl_proxy.port_enabled);
+            if expect_reassigned {
+                assert_ne!(
+                    case_cfg.wsl_proxy.port, 17898,
+                    "legacy without mixed port must reassign occupied original port"
+                );
+            } else {
+                assert_eq!(
+                    case_cfg.wsl_proxy.port, 17898,
+                    "mode={mode:?}, port_enabled={port_enabled} must preserve user port 17898"
+                );
+            }
+        }
     }
 
     #[tokio::test]
