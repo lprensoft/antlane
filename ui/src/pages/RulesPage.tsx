@@ -271,17 +271,39 @@ export function RulesPage({
     const port = wslStatus?.active_port ?? savedWslConfig.port;
     switch (wslStatus?.effective_mode) {
       case "transparent_nat":
-        return t("rules.wslStateTransparentNat");
+        return wslStatus.transparent_active
+          ? t("rules.wslStateTransparentNat")
+          : t("rules.wslStateTransparentDegraded");
       case "port_only":
         return t("rules.wslStatePortOnly", { port });
       case "transparent_and_port":
-        return t("rules.wslStateTransparentAndPort", { port });
+        if (wslStatus.transparent_active) {
+          return t("rules.wslStateTransparentAndPort", { port });
+        }
+        return wslStatus.active_port
+          ? t("rules.wslStatePortOnly", { port })
+          : t("rules.wslStateTransparentDegraded");
       case "waiting_for_wsl":
         return t("rules.wslStateWaiting");
       default:
         return t("rules.wslStateDisabled");
     }
   })();
+
+  const wslEffectiveTone =
+    wslStatus?.effective_mode === "transparent_nat"
+      ? wslStatus.transparent_active
+        ? "accent"
+        : "warn"
+      : wslStatus?.effective_mode === "transparent_and_port"
+        ? wslStatus.transparent_active
+          ? "accent"
+          : wslStatus.active_port
+            ? "info"
+            : "warn"
+        : wslStatus?.effective_mode === "port_only"
+          ? "info"
+          : "neutral";
 
   const wslAdapterIps = (wslStatus?.adapters ?? []).map((a) => a.host_ip);
   const wslAdapterCidrs = (wslStatus?.adapters ?? []).map((a) => a.subnet_cidr);
@@ -946,14 +968,7 @@ export function RulesPage({
                 {wslNetworkBadge}
               </Badge>
               <Badge
-                tone={
-                  wslStatus?.effective_mode === "transparent_nat" ||
-                  wslStatus?.effective_mode === "transparent_and_port"
-                    ? "accent"
-                    : wslStatus?.effective_mode === "port_only"
-                      ? "info"
-                      : "neutral"
-                }
+                tone={wslEffectiveTone}
               >
                 {wslEffectiveLabel}
               </Badge>
@@ -2141,8 +2156,7 @@ export function RulesPage({
               </Button>
             </div>
             <div className="setting-hint-muted">{t("rules.wslEnvHint")}</div>
-            {(wslStatus?.effective_mode === "transparent_nat" ||
-              wslStatus?.effective_mode === "transparent_and_port") && (
+            {wslStatus?.transparent_active === true && (
               <div className="inline-hint" style={{ marginTop: 8 }}>
                 {t("rules.wslNoManualExport")}
               </div>

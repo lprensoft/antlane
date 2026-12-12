@@ -840,12 +840,25 @@ export function DashboardPage({
                   const port = wsl?.active_port ?? status?.config.wsl_proxy?.port ?? 7898;
                   switch (wsl?.effective_mode) {
                     case "transparent_nat":
-                      return <Badge tone="accent">{t("rules.wslStateTransparentNat")}</Badge>;
+                      return wsl.transparent_active ? (
+                        <Badge tone="accent">{t("rules.wslStateTransparentNat")}</Badge>
+                      ) : (
+                        <Badge tone="warn">{t("rules.wslStateTransparentDegraded")}</Badge>
+                      );
                     case "transparent_and_port":
-                      return (
-                        <Badge tone="accent" mono>
-                          {t("rules.wslStateTransparentAndPort", { port })}
+                      if (wsl.transparent_active) {
+                        return (
+                          <Badge tone="accent" mono>
+                            {t("rules.wslStateTransparentAndPort", { port })}
+                          </Badge>
+                        );
+                      }
+                      return wsl.active_port ? (
+                        <Badge tone="info" mono>
+                          {t("rules.wslStatePortOnly", { port })}
                         </Badge>
+                      ) : (
+                        <Badge tone="warn">{t("rules.wslStateTransparentDegraded")}</Badge>
                       );
                     case "port_only":
                       return (

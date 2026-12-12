@@ -236,6 +236,8 @@ pub struct AntlaneEngine {
     wfp_applied_default_gateways: RwLock<WfpAppliedGatewayState>,
     github_bridges: AsyncMutex<HashMap<Uuid, CachedGitHubBridge>>,
     rule_mutation_lock: AsyncMutex<()>,
+    wsl_runtime_lock: AsyncMutex<()>,
+    wsl_config_generation: AtomicU64,
     started_at_ms: u64,
     bg_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
@@ -596,6 +598,8 @@ impl AntlaneEngine {
             next_mixed_event_id: AtomicU64::new(0),
             seen_mixed_event_ids: Mutex::new(HashSet::new()),
             rule_mutation_lock: AsyncMutex::new(()),
+            wsl_runtime_lock: AsyncMutex::new(()),
+            wsl_config_generation: AtomicU64::new(0),
             started_at_ms: now_unix_ms(),
             bg_tasks: Mutex::new(Vec::new()),
         });
@@ -704,6 +708,8 @@ impl AntlaneEngine {
             next_mixed_event_id: AtomicU64::new(0),
             seen_mixed_event_ids: Mutex::new(HashSet::new()),
             rule_mutation_lock: AsyncMutex::new(()),
+            wsl_runtime_lock: AsyncMutex::new(()),
+            wsl_config_generation: AtomicU64::new(0),
             started_at_ms: 0,
             bg_tasks: Mutex::new(Vec::new()),
         })
@@ -921,10 +927,13 @@ impl AntlaneEngine {
                 );
 
                 if let Some((port, secret)) = controller {
-                    if eng5.traffic_stats.has_active_flows()
-                        || mixed_port_enabled
-                        || eng5.traffic_stats.has_active_mixed_conns()
-                    {
+                    let wsl_mixed_port_active = eng5.mihomo.runtime_wsl_mixed_port().is_some();
+                    if should_poll_mihomo_connections(
+                        eng5.traffic_stats.has_active_flows(),
+                        mixed_port_enabled,
+                        wsl_mixed_port_active,
+                        eng5.traffic_stats.has_active_mixed_conns(),
+                    ) {
                         match fetch_controller_connections(port, &secret).await {
                             Ok(snap) => {
                                 last_conn_err_log_tick = None;
@@ -1954,6 +1963,7 @@ impl AntlaneEngine {
                     save_config(&self.config_path, &next_cfg)?;
                     cfg.engine_enabled = enabled;
                 }
+                self.bump_wsl_config_generation();
                 self.state.clear_caches();
                 Ok(())
             },
@@ -2147,6 +2157,17 @@ impl AntlaneEngine {
             return Err(anyhow!("WSL 混合端口不能与透明代理中继端口冲突"));
         }
         {
+            let cfg = self.state.config.read().unwrap();
+            if cfg.proxies.iter().any(|p| {
+                p.port == next.port && crate::mihomo::is_loopback_host_str(&p.host)
+            }) {
+                return Err(anyhow!(
+                    "WSL 混合端口 {} 与已配置的本机独立代理服务器端口冲突，请更换端口以防流量死循环",
+                    next.port
+                ));
+            }
+        }
+        {
             let mihomo_cfg = self.mihomo.config();
             if mihomo_cfg.mixed_port_enabled && mihomo_cfg.mixed_port == next.port {
                 return Err(anyhow!("WSL 混合端口不能与内置内核混合端口冲突"));
@@ -2172,6 +2193,7 @@ impl AntlaneEngine {
                 return Err(e);
             }
         }
+        self.bump_wsl_config_generation();
 
         match self.apply_wsl_runtime(&next, block_ipv6).await {
             Ok(_) => {
@@ -2185,6 +2207,7 @@ impl AntlaneEngine {
                     cfg.wsl_proxy = prev_wsl.clone();
                     let _ = save_config(&self.config_path, &cfg);
                 }
+                self.bump_wsl_config_generation();
                 let _ = self.apply_wsl_runtime(&prev_wsl, block_ipv6).await;
                 Err(e)
             }
@@ -2192,11 +2215,27 @@ impl AntlaneEngine {
     }
 
     pub async fn refresh_wsl_status(&self) -> Result<antlane_common::WslRuntimeStatus> {
-        let (cfg, block_ipv6) = {
+        self.apply_wsl_runtime_current().await
+    }
+
+    fn bump_wsl_config_generation(&self) {
+        self.wsl_config_generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    async fn apply_wsl_runtime_current(&self) -> Result<antlane_common::WslRuntimeStatus> {
+        let _wsl_guard = self.wsl_runtime_lock.lock().await;
+        let env = match tokio::task::spawn_blocking(crate::wsl::detect_wsl_environment).await {
+            Ok(env) => env,
+            Err(e) => {
+                return Err(anyhow!("WSL 环境检测任务失败: {e}"));
+            }
+        };
+        let (wsl_proxy, block_ipv6_on_proxy) = {
             let cfg = self.state.config.read().unwrap();
             (cfg.wsl_proxy.clone(), cfg.block_ipv6_on_proxy)
         };
-        self.apply_wsl_runtime(&cfg, block_ipv6).await
+        self.apply_wsl_runtime_with_env(&wsl_proxy, block_ipv6_on_proxy, env)
+            .await
     }
 
     async fn apply_wsl_runtime(
@@ -2204,12 +2243,23 @@ impl AntlaneEngine {
         wsl_proxy: &WslProxyConfig,
         block_ipv6_on_proxy: bool,
     ) -> Result<antlane_common::WslRuntimeStatus> {
+        let _wsl_guard = self.wsl_runtime_lock.lock().await;
         let env = match tokio::task::spawn_blocking(crate::wsl::detect_wsl_environment).await {
             Ok(env) => env,
             Err(e) => {
                 return Err(anyhow!("WSL 环境检测任务失败: {e}"));
             }
         };
+        self.apply_wsl_runtime_with_env(wsl_proxy, block_ipv6_on_proxy, env)
+            .await
+    }
+
+    async fn apply_wsl_runtime_with_env(
+        &self,
+        wsl_proxy: &WslProxyConfig,
+        block_ipv6_on_proxy: bool,
+        env: crate::wsl::WslEnvironment,
+    ) -> Result<antlane_common::WslRuntimeStatus> {
         *self.state.wsl.adapters.write().unwrap() = env.adapters.clone();
         let listen_ips: Vec<String> = env.adapters.iter().map(|a| a.host_ip.to_string()).collect();
         let reloaded = self
@@ -2315,15 +2365,46 @@ impl AntlaneEngine {
             env.resolved_mode,
             !env.adapters.is_empty(),
         );
-        let transparent_active = wsl_transparent_active(engine_enabled, wsl_proxy.enabled, effective);
+        let desired_transparent =
+            wsl_transparent_active(engine_enabled, wsl_proxy.enabled, effective);
+        let mut forward_error: Option<String> = None;
         {
             let mut interceptor = self.interceptor.lock().await;
-            if let Some(interceptor) = interceptor.as_mut() {
-                if let Err(e) = interceptor.sync_wsl_forward_layer(transparent_active) {
-                    warn!("Failed syncing WSL FORWARD layer: {}", e);
+            match interceptor.as_mut() {
+                Some(interceptor) => {
+                    if desired_transparent {
+                        if let Err(e) = interceptor.sync_wsl_forward_layer(true) {
+                            forward_error =
+                                Some(format!("WinDivert FORWARD 层启动失败: {e}"));
+                        }
+                    } else if let Err(e) = interceptor.sync_wsl_forward_layer(false) {
+                        warn!("Failed stopping WSL FORWARD layer: {}", e);
+                    }
                 }
+                None if desired_transparent => {
+                    forward_error =
+                        Some("WinDivert 驱动未就绪，无法启动 WSL 透明接管".to_string());
+                }
+                None => {}
             }
         }
+        let forward_actually_running = self.state.wsl.forward_active.load(Ordering::Acquire);
+        let mihomo_wsl_port_ready = self.mihomo.runtime_wsl_port().is_some();
+        let mihomo_healthy = self
+            .state
+            .health
+            .read()
+            .unwrap()
+            .get(&BUILTIN_MIHOMO_PROXY_ID)
+            .map(|h| h.healthy)
+            .unwrap_or(false);
+        let transparent_active = compute_actual_wsl_transparent_active(
+            desired_transparent,
+            forward_actually_running,
+            mihomo_wsl_port_ready,
+            mihomo_healthy,
+            forward_error.is_some(),
+        );
 
         let target_stale = wsl_proxy.target_override.as_deref().is_some_and(|target| {
             target
@@ -2339,7 +2420,7 @@ impl AntlaneEngine {
                     .all(|p| custom_proxy_mihomo_name(p.id) != target)
         }) || (wsl_proxy.enabled && self.mihomo.wsl_target_stale());
 
-        let last_error = env.last_error.clone();
+        let last_error = forward_error.or_else(|| env.last_error.clone());
         let runtime_active_port = self.mihomo.runtime_wsl_mixed_port();
         let runtime_listen_ips = self.mihomo.runtime_wsl_listen_ips();
         let status = crate::wsl::build_runtime_status(
@@ -2470,6 +2551,8 @@ impl AntlaneEngine {
                 let (all_updater_custom_protected, updater_reachable_ids) = self
                     .mihomo
                     .collect_system_updater_reachable_custom_proxy_ids(&cfg.system_updater);
+                let (all_wsl_custom_protected, wsl_reachable_ids) =
+                    self.mihomo.collect_wsl_reachable_custom_proxy_ids(&cfg.wsl_proxy);
                 if existing_match {
                     if let Some(reason) =
                         proxy_referenced_by_privileged_policy(&cfg, proxy.id, "修改")
@@ -2479,6 +2562,11 @@ impl AntlaneEngine {
                     if all_updater_custom_protected || updater_reachable_ids.contains(&proxy.id) {
                         return Err(anyhow!(
                             "该独立代理正被「系统应用更新通道」经由订阅策略组或拨号链间接引用，非管理员模式禁止修改，请以管理员身份重启 Antlane 后修改"
+                        ));
+                    }
+                    if all_wsl_custom_protected || wsl_reachable_ids.contains(&proxy.id) {
+                        return Err(anyhow!(
+                            "该独立代理正被「WSL 代理」经由订阅策略组或拨号链间接引用，非管理员模式禁止修改，请以管理员身份重启 Antlane 后修改"
                         ));
                     }
                     let wsl_target = cfg
@@ -2499,6 +2587,11 @@ impl AntlaneEngine {
                             "当前「系统应用更新通道」关联策略组包含动态节点源或全量代理收集（include-all-proxies / GLOBAL），新增独立代理可能被系统更新出站选中，请以管理员身份操作"
                         ));
                     }
+                    if all_wsl_custom_protected {
+                        return Err(anyhow!(
+                            "当前「WSL 代理」关联策略组包含动态节点源或全量代理收集（include-all-proxies / GLOBAL），新增独立代理可能被 WSL 代理出站选中，请以管理员身份操作"
+                        ));
+                    }
                     let no_explicit_target_override = cfg
                         .system_updater
                         .target_override
@@ -2512,6 +2605,21 @@ impl AntlaneEngine {
                     {
                         return Err(anyhow!(
                             "当前已开启「系统应用更新通道」自动选路且尚无代理节点，首个新增节点将被作为更新通道回退代理，请以管理员身份添加或先指定固定更新目标"
+                        ));
+                    }
+                    let no_explicit_wsl_override = cfg
+                        .wsl_proxy
+                        .target_override
+                        .as_deref()
+                        .map(str::trim)
+                        .map(str::is_empty)
+                        .unwrap_or(true);
+                    if cfg.proxies.is_empty()
+                        && cfg.wsl_proxy.enabled
+                        && no_explicit_wsl_override
+                    {
+                        return Err(anyhow!(
+                            "当前已开启「WSL 代理」自动选路且尚无代理节点，首个新增节点将被作为 WSL 代理回退代理，请以管理员身份添加或先指定固定出站目标"
                         ));
                     }
                 }
@@ -2605,6 +2713,13 @@ impl AntlaneEngine {
                 if all_updater_custom_protected || updater_reachable_ids.contains(&proxy_id) {
                     return Err(anyhow!(
                         "该独立代理正被「系统应用更新通道」经由订阅策略组或拨号链间接引用，非管理员模式禁止删除，请以管理员身份重启 Antlane 后删除"
+                    ));
+                }
+                let (all_wsl_custom_protected, wsl_reachable_ids) =
+                    self.mihomo.collect_wsl_reachable_custom_proxy_ids(&cfg.wsl_proxy);
+                if all_wsl_custom_protected || wsl_reachable_ids.contains(&proxy_id) {
+                    return Err(anyhow!(
+                        "该独立代理正被「WSL 代理」经由订阅策略组或拨号链间接引用，非管理员模式禁止删除，请以管理员身份重启 Antlane 后删除"
                     ));
                 }
             }
@@ -3780,6 +3895,7 @@ impl AntlaneEngine {
         let prev_cfg = self.mihomo.config();
         let dns_active = prev_cfg.enabled && prev_cfg.dns.scope != DnsProxyScope::Off;
         let system_updater_active = self.state.config.read().unwrap().system_updater.enabled;
+        let wsl_proxy_active = self.state.config.read().unwrap().wsl_proxy.enabled;
         let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
         let preview = self.mihomo.preview_direct_blocks_for_mode(mode);
         if self.apply_direct_block_preview(&preview) {
@@ -3791,7 +3907,10 @@ impl AntlaneEngine {
             .set_mode_for_caller(mode, block_ipv6, caller_elevated)
             .await;
         self.sync_mihomo_runtime_to_state().await;
-        if res.is_ok() && prev_cfg.mode != mode && (dns_active || system_updater_active) {
+        if res.is_ok()
+            && prev_cfg.mode != mode
+            && (dns_active || system_updater_active || wsl_proxy_active)
+        {
             self.state.clear_caches();
             if dns_active {
                 if let Err(e) = flush_windows_dns_cache() {
@@ -4351,10 +4470,17 @@ impl AntlaneEngine {
         let (all_updater_custom_protected, updater_reachable_ids) = self
             .mihomo
             .collect_system_updater_reachable_custom_proxy_ids(&cfg.system_updater);
+        let (all_wsl_custom_protected, wsl_reachable_ids) =
+            self.mihomo.collect_wsl_reachable_custom_proxy_ids(&cfg.wsl_proxy);
         if all_updater_custom_protected {
             ids.extend(cfg.proxies.iter().map(|p| p.id));
         } else {
             ids.extend(updater_reachable_ids);
+        }
+        if all_wsl_custom_protected {
+            ids.extend(cfg.proxies.iter().map(|p| p.id));
+        } else {
+            ids.extend(wsl_reachable_ids);
         }
         let wsl_target = cfg
             .wsl_proxy
@@ -4507,6 +4633,45 @@ pub(crate) fn collect_privileged_proxy_ids(cfg: &AppConfig) -> HashSet<Uuid> {
             }
         }
     }
+    if let Some(id) = cfg
+        .wsl_proxy
+        .target_override
+        .as_deref()
+        .and_then(parse_custom_proxy_mihomo_name)
+    {
+        ids.insert(id);
+    }
+    if let Some(fb_id) = cfg.wsl_proxy.fallback_proxy_id {
+        ids.insert(fb_id);
+    }
+    if cfg.wsl_proxy.enabled {
+        if let Some(def_id) = cfg.default_proxy_id {
+            if cfg.proxies.iter().any(|p| p.id == def_id) {
+                ids.insert(def_id);
+            }
+        }
+        let has_wsl_override = cfg
+            .wsl_proxy
+            .target_override
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        if !has_wsl_override {
+            let wsl_view = SystemUpdaterProxyConfig {
+                enabled: cfg.wsl_proxy.enabled,
+                target_override: cfg.wsl_proxy.target_override.clone(),
+                fallback_proxy_id: cfg.wsl_proxy.fallback_proxy_id,
+                bypass_microsoft_update: false,
+            };
+            if let Some(active_fallback_id) = resolve_system_updater_fallback_proxy_id(
+                &wsl_view,
+                cfg.default_proxy_id,
+                &cfg.proxies,
+            ) {
+                ids.insert(active_fallback_id);
+            }
+        }
+    }
     ids
 }
 
@@ -4537,7 +4702,7 @@ fn proxy_referenced_by_privileged_policy(
     }
     if collect_privileged_proxy_ids(cfg).contains(&proxy_id) {
         return Some(format!(
-            "该独立代理正被「系统应用更新通道」引用或作为其默认/回退代理，非管理员模式禁止{}，请以管理员身份重启 Antlane 后{}",
+            "该独立代理正被「系统应用更新通道」或「WSL 代理」引用，或作为其默认/回退代理，非管理员模式禁止{}，请以管理员身份重启 Antlane 后{}",
             action_verb, action_verb
         ));
     }
@@ -4907,6 +5072,29 @@ fn resolve_protected_package_family_exes(
     }
     out.sort_by_key(|(id, _)| *id);
     out
+}
+
+fn compute_actual_wsl_transparent_active(
+    desired_transparent: bool,
+    forward_actually_running: bool,
+    mihomo_wsl_port_ready: bool,
+    mihomo_healthy: bool,
+    has_forward_error: bool,
+) -> bool {
+    desired_transparent
+        && forward_actually_running
+        && mihomo_wsl_port_ready
+        && mihomo_healthy
+        && !has_forward_error
+}
+
+fn should_poll_mihomo_connections(
+    has_active_flows: bool,
+    mixed_port_enabled: bool,
+    wsl_mixed_port_active: bool,
+    has_active_mixed_conns: bool,
+) -> bool {
+    has_active_flows || mixed_port_enabled || wsl_mixed_port_active || has_active_mixed_conns
 }
 
 fn wsl_firewall_cache_matches(
@@ -6268,6 +6456,8 @@ mod tests {
             next_mixed_event_id: AtomicU64::new(0),
             seen_mixed_event_ids: Mutex::new(HashSet::new()),
             rule_mutation_lock: AsyncMutex::new(()),
+            wsl_runtime_lock: AsyncMutex::new(()),
+            wsl_config_generation: AtomicU64::new(0),
             started_at_ms: 0,
             bg_tasks: Mutex::new(Vec::new()),
         };
@@ -7722,6 +7912,8 @@ mod tests {
             next_mixed_event_id: AtomicU64::new(0),
             seen_mixed_event_ids: Mutex::new(HashSet::new()),
             rule_mutation_lock: AsyncMutex::new(()),
+            wsl_runtime_lock: AsyncMutex::new(()),
+            wsl_config_generation: AtomicU64::new(0),
             started_at_ms: 0,
             bg_tasks: Mutex::new(Vec::new()),
         };
@@ -7888,6 +8080,8 @@ mod tests {
             next_mixed_event_id: AtomicU64::new(0),
             seen_mixed_event_ids: Mutex::new(HashSet::new()),
             rule_mutation_lock: AsyncMutex::new(()),
+            wsl_runtime_lock: AsyncMutex::new(()),
+            wsl_config_generation: AtomicU64::new(0),
             started_at_ms: 0,
             bg_tasks: Mutex::new(Vec::new()),
         };
@@ -8118,6 +8312,8 @@ mod tests {
             next_mixed_event_id: AtomicU64::new(0),
             seen_mixed_event_ids: Mutex::new(HashSet::new()),
             rule_mutation_lock: AsyncMutex::new(()),
+            wsl_runtime_lock: AsyncMutex::new(()),
+            wsl_config_generation: AtomicU64::new(0),
             started_at_ms: 0,
             bg_tasks: Mutex::new(Vec::new()),
         };
@@ -8236,6 +8432,8 @@ mod tests {
             next_mixed_event_id: AtomicU64::new(0),
             seen_mixed_event_ids: Mutex::new(HashSet::new()),
             rule_mutation_lock: AsyncMutex::new(()),
+            wsl_runtime_lock: AsyncMutex::new(()),
+            wsl_config_generation: AtomicU64::new(0),
             started_at_ms: 42,
             bg_tasks: Mutex::new(Vec::new()),
         };
@@ -8373,6 +8571,8 @@ mod tests {
             next_mixed_event_id: AtomicU64::new(0),
             seen_mixed_event_ids: Mutex::new(HashSet::new()),
             rule_mutation_lock: AsyncMutex::new(()),
+            wsl_runtime_lock: AsyncMutex::new(()),
+            wsl_config_generation: AtomicU64::new(0),
             started_at_ms: 0,
             bg_tasks: Mutex::new(Vec::new()),
         };
@@ -8607,6 +8807,8 @@ mod tests {
             next_mixed_event_id: AtomicU64::new(0),
             seen_mixed_event_ids: Mutex::new(HashSet::new()),
             rule_mutation_lock: AsyncMutex::new(()),
+            wsl_runtime_lock: AsyncMutex::new(()),
+            wsl_config_generation: AtomicU64::new(0),
             started_at_ms: 999,
             bg_tasks: Mutex::new(Vec::new()),
         };
@@ -8848,6 +9050,8 @@ rules:
             next_mixed_event_id: AtomicU64::new(0),
             seen_mixed_event_ids: Mutex::new(HashSet::new()),
             rule_mutation_lock: AsyncMutex::new(()),
+            wsl_runtime_lock: AsyncMutex::new(()),
+            wsl_config_generation: AtomicU64::new(0),
             started_at_ms: 0,
             bg_tasks: Mutex::new(Vec::new()),
         };
@@ -8971,6 +9175,8 @@ rules:
             wfp_applied_default_gateways: RwLock::new(WfpAppliedGatewayState::Unsynced),
             github_bridges: AsyncMutex::new(HashMap::new()),
             rule_mutation_lock: AsyncMutex::new(()),
+            wsl_runtime_lock: AsyncMutex::new(()),
+            wsl_config_generation: AtomicU64::new(0),
             started_at_ms: 0,
             bg_tasks: Mutex::new(Vec::new()),
         };
@@ -9197,6 +9403,8 @@ rules:
             next_mixed_event_id: AtomicU64::new(0),
             seen_mixed_event_ids: Mutex::new(HashSet::new()),
             rule_mutation_lock: AsyncMutex::new(()),
+            wsl_runtime_lock: AsyncMutex::new(()),
+            wsl_config_generation: AtomicU64::new(0),
             started_at_ms: 0,
             bg_tasks: Mutex::new(Vec::new()),
         };
@@ -10668,6 +10876,47 @@ rules:
     }
 
     #[test]
+    fn actual_wsl_transparent_state_requires_forward_port_and_healthy_core() {
+        assert!(compute_actual_wsl_transparent_active(
+            true, true, true, true, false
+        ));
+        assert!(!compute_actual_wsl_transparent_active(
+            true, false, true, true, false
+        ));
+        assert!(!compute_actual_wsl_transparent_active(
+            true, true, false, true, false
+        ));
+        assert!(!compute_actual_wsl_transparent_active(
+            true, true, true, false, false
+        ));
+        assert!(!compute_actual_wsl_transparent_active(
+            true, true, true, true, true
+        ));
+        assert!(!compute_actual_wsl_transparent_active(
+            false, true, true, true, false
+        ));
+    }
+
+    #[test]
+    fn mihomo_connections_are_polled_when_wsl_mixed_port_is_active() {
+        assert!(should_poll_mihomo_connections(
+            false, false, true, false
+        ));
+        assert!(should_poll_mihomo_connections(
+            false, true, false, false
+        ));
+        assert!(should_poll_mihomo_connections(
+            false, false, false, true
+        ));
+        assert!(should_poll_mihomo_connections(
+            true, false, false, false
+        ));
+        assert!(!should_poll_mihomo_connections(
+            false, false, false, false
+        ));
+    }
+
+    #[test]
     fn wsl_firewall_cache_reuses_only_identical_successful_signatures() {
         let sig = Some((
             "C:\\Antlane\\mihomo.exe".to_string(),
@@ -10713,6 +10962,168 @@ rules:
             true,
             WslEffectiveMode::PortOnly
         ));
+    }
+
+    #[tokio::test]
+    async fn wsl_runtime_generation_and_refresh_use_latest_live_config() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-wsl-generation-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        save_config(&cfg_path, &AppConfig::default()).unwrap();
+        let engine = AntlaneEngine::new_offline_for_test(cfg_path);
+        let gen0 = engine
+            .wsl_config_generation
+            .load(std::sync::atomic::Ordering::Acquire);
+        {
+            let mut cfg = engine.state.config.write().unwrap();
+            cfg.wsl_proxy.port = 17898;
+            cfg.wsl_proxy.port_enabled = false;
+        }
+        engine.bump_wsl_config_generation();
+        let gen1 = engine
+            .wsl_config_generation
+            .load(std::sync::atomic::Ordering::Acquire);
+        assert!(gen1 > gen0);
+        engine.refresh_wsl_status().await.unwrap();
+        assert_eq!(engine.state.config.read().unwrap().wsl_proxy.port, 17898);
+        let gen2 = engine
+            .wsl_config_generation
+            .load(std::sync::atomic::Ordering::Acquire);
+        assert_eq!(gen1, gen2, "status refresh must not bump config generation");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn standard_user_wsl_proxy_outbound_guard_covers_explicit_and_auto_selection() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-wsl-proxy-guard-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        save_config(&cfg_path, &AppConfig::default()).unwrap();
+        let engine = AntlaneEngine::new_offline_for_test(cfg_path);
+        let proxy_id = Uuid::new_v4();
+        let proxy = ProxyServerConfig {
+            id: proxy_id,
+            name: "WSL Outbound".into(),
+            protocol: ProxyProtocol::Socks5,
+            host: "198.51.100.30".into(),
+            port: 1080,
+            username: None,
+            password: None,
+            udp_enabled: true,
+            probe_target: None,
+            tls: false,
+            tls_server_name: None,
+        };
+        {
+            let mut cfg = engine.state.config.write().unwrap();
+            cfg.proxies = vec![proxy.clone()];
+            cfg.wsl_proxy.enabled = true;
+            cfg.wsl_proxy.target_override = Some(custom_proxy_mihomo_name(proxy_id));
+        }
+        let delete_err = engine
+            .delete_proxy_for_caller(proxy_id, false)
+            .await
+            .unwrap_err();
+        assert!(delete_err.to_string().contains("WSL 代理"));
+        let modify_err = engine
+            .save_proxy_with_tls_policy_for_caller(proxy.clone(), false, false)
+            .await
+            .unwrap_err();
+        assert!(modify_err.to_string().contains("WSL 代理"));
+
+        {
+            let mut cfg = engine.state.config.write().unwrap();
+            cfg.proxies = vec![proxy.clone()];
+            cfg.wsl_proxy.target_override = None;
+            cfg.wsl_proxy.fallback_proxy_id = Some(proxy_id);
+        }
+        assert!(engine
+            .collect_effective_privileged_proxy_ids(&engine.state.config.read().unwrap())
+            .contains(&proxy_id));
+        assert!(engine
+            .delete_proxy_for_caller(proxy_id, false)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("WSL 代理"));
+        assert!(engine
+            .save_proxy_with_tls_policy_for_caller(proxy.clone(), false, false)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("WSL 代理"));
+
+        {
+            let mut cfg = engine.state.config.write().unwrap();
+            cfg.wsl_proxy.target_override = None;
+            cfg.wsl_proxy.fallback_proxy_id = None;
+        }
+        assert!(engine
+            .collect_effective_privileged_proxy_ids(&engine.state.config.read().unwrap())
+            .contains(&proxy_id));
+        assert!(engine
+            .delete_proxy_for_caller(proxy_id, false)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("WSL 代理"));
+        assert!(engine
+            .save_proxy_with_tls_policy_for_caller(proxy.clone(), false, false)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("WSL 代理"));
+
+        {
+            let mut cfg = engine.state.config.write().unwrap();
+            cfg.proxies.clear();
+            cfg.wsl_proxy.target_override = None;
+            cfg.wsl_proxy.fallback_proxy_id = None;
+        }
+        let add_err = engine
+            .save_proxy_with_tls_policy_for_caller(proxy, false, false)
+            .await
+            .unwrap_err();
+        assert!(
+            add_err.to_string().contains("WSL 代理"),
+            "unexpected add error: {add_err}"
+        );
+
+        let loopback_id = Uuid::new_v4();
+        let loopback_proxy = ProxyServerConfig {
+            id: loopback_id,
+            name: "Loopback Proxy".into(),
+            protocol: ProxyProtocol::Socks5,
+            host: "127.0.0.1".into(),
+            port: 17898,
+            username: None,
+            password: None,
+            udp_enabled: true,
+            probe_target: None,
+            tls: false,
+            tls_server_name: None,
+        };
+        {
+            let mut cfg = engine.state.config.write().unwrap();
+            cfg.proxies = vec![loopback_proxy];
+        }
+        let mut wsl = antlane_common::WslProxyConfig::default();
+        wsl.enabled = true;
+        wsl.mode = antlane_common::WslProxyMode::Transparent;
+        wsl.port_enabled = true;
+        wsl.port = 17898;
+        let collision_err = engine.save_wsl_proxy_config(wsl).await.unwrap_err();
+        assert!(
+            collision_err.to_string().contains("本机独立代理服务器端口冲突"),
+            "unexpected port collision error: {collision_err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

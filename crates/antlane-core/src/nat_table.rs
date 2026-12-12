@@ -1,8 +1,8 @@
 use crate::windivert_ffi::recalc_ipv4_checksums_in_place;
 use antlane_common::MatchMode;
-use dashmap::DashMap;
+use dashmap::{mapref::entry::Entry, DashMap};
 use std::net::Ipv4Addr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -119,9 +119,26 @@ pub struct WslNatKey {
     pub wsl_port: u16,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct WslForwardNatKey {
+    pub wsl_ip: Ipv4Addr,
+    pub wsl_port: u16,
+    pub orig_dst_ip: Ipv4Addr,
+    pub orig_dst_port: u16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct WslRelayNatKey {
+    pub wsl_ip: Ipv4Addr,
+    pub translated_src_port: u16,
+}
+
 #[derive(Debug, Clone)]
 pub struct WslNatFlowEntry {
     pub flow_id: u64,
+    pub wsl_ip: Ipv4Addr,
+    pub orig_wsl_port: u16,
+    pub translated_src_port: u16,
     pub orig_dst_ip: Ipv4Addr,
     pub orig_dst_port: u16,
     pub wsl_host_ip: Ipv4Addr,
@@ -131,11 +148,18 @@ pub struct WslNatFlowEntry {
     pub is_fake_ip_fallback: bool,
     pub created_at: Instant,
     pub relay_attached: Arc<AtomicBool>,
+    pub forward_key: WslForwardNatKey,
 }
 
 pub struct WslNatTable {
-    flows: DashMap<WslNatKey, WslNatFlowEntry>,
+    forward: DashMap<WslForwardNatKey, WslNatFlowEntry>,
+    reverse: DashMap<WslRelayNatKey, WslNatFlowEntry>,
+    next_translated_port: AtomicU16,
 }
+
+const WSL_TRANSLATED_PORT_START: u16 = 40000;
+const WSL_TRANSLATED_PORT_END: u16 = 65000;
+const WSL_TRANSLATED_PORT_SPAN: u16 = WSL_TRANSLATED_PORT_END - WSL_TRANSLATED_PORT_START;
 
 impl Default for WslNatTable {
     fn default() -> Self {
@@ -146,43 +170,132 @@ impl Default for WslNatTable {
 impl WslNatTable {
     pub fn new() -> Self {
         Self {
-            flows: DashMap::new(),
+            forward: DashMap::new(),
+            reverse: DashMap::new(),
+            next_translated_port: AtomicU16::new(0),
         }
     }
 
-    pub fn insert(&self, key: WslNatKey, entry: WslNatFlowEntry) {
-        self.flows.insert(key, entry);
+    fn allocate_candidate_port(&self) -> u16 {
+        WSL_TRANSLATED_PORT_START
+            + (self.next_translated_port.fetch_add(1, Ordering::Relaxed)
+                % WSL_TRANSLATED_PORT_SPAN)
     }
 
-    pub fn get(&self, key: &WslNatKey) -> Option<WslNatFlowEntry> {
-        self.flows.get(key).map(|v| v.clone())
+    #[allow(clippy::too_many_arguments)]
+    pub fn allocate_or_reuse_syn(
+        &self,
+        key: WslForwardNatKey,
+        direct_dns_port: Option<u16>,
+        wsl_host_ip: Ipv4Addr,
+        wsl_if_idx: u32,
+        wsl_sub_if_idx: u32,
+        is_fake_ip_fallback: bool,
+        flow_id: u64,
+    ) -> Option<(WslNatFlowEntry, bool)> {
+        if let Some(existing) = self.forward.get(&key) {
+            if existing.direct_dns_port == direct_dns_port
+                && existing.created_at.elapsed() < Duration::from_secs(5)
+            {
+                return Some((existing.clone(), true));
+            }
+        }
+
+        if let Some((_, old)) = self.forward.remove(&key) {
+            self.reverse.remove_if(
+                &WslRelayNatKey {
+                    wsl_ip: old.wsl_ip,
+                    translated_src_port: old.translated_src_port,
+                },
+                |_, v| v.flow_id == old.flow_id,
+            );
+        }
+
+        let mut reservation = None;
+        for _ in 0..WSL_TRANSLATED_PORT_SPAN {
+            let candidate = self.allocate_candidate_port();
+            let relay_key = WslRelayNatKey {
+                wsl_ip: key.wsl_ip,
+                translated_src_port: candidate,
+            };
+            if let Entry::Vacant(v) = self.reverse.entry(relay_key) {
+                reservation = Some((candidate, v));
+                break;
+            }
+        }
+        let (translated_src_port, reverse_slot) = reservation?;
+        let entry = WslNatFlowEntry {
+            flow_id,
+            wsl_ip: key.wsl_ip,
+            orig_wsl_port: key.wsl_port,
+            translated_src_port,
+            orig_dst_ip: key.orig_dst_ip,
+            orig_dst_port: key.orig_dst_port,
+            wsl_host_ip,
+            wsl_if_idx,
+            wsl_sub_if_idx,
+            direct_dns_port,
+            is_fake_ip_fallback,
+            created_at: Instant::now(),
+            relay_attached: Arc::new(AtomicBool::new(false)),
+            forward_key: key,
+        };
+        // Reserve the reverse mapping before publishing the forward entry so concurrent
+        // allocators can never observe a half-installed translation.
+        reverse_slot.insert(entry.clone());
+
+        if let Some(replaced) = self.forward.insert(key, entry.clone()) {
+            self.reverse.remove_if(
+                &WslRelayNatKey {
+                    wsl_ip: replaced.wsl_ip,
+                    translated_src_port: replaced.translated_src_port,
+                },
+                |_, v| v.flow_id == replaced.flow_id,
+            );
+        }
+        Some((entry, false))
     }
 
-    pub fn remove_if_flow_id(&self, key: &WslNatKey, flow_id: u64) {
-        self.flows.remove_if(key, |_, v| v.flow_id == flow_id);
+    pub fn get_forward(&self, key: &WslForwardNatKey) -> Option<WslNatFlowEntry> {
+        self.forward.get(key).map(|v| v.clone())
     }
 
-    pub fn remove(&self, key: &WslNatKey) {
-        self.flows.remove(key);
+    pub fn get_by_relay(&self, key: &WslRelayNatKey) -> Option<WslNatFlowEntry> {
+        self.reverse.get(key).map(|v| v.clone())
+    }
+
+    pub fn remove_if_flow_id(&self, flow: &WslNatFlowEntry) {
+        self.forward
+            .remove_if(&flow.forward_key, |_, v| v.flow_id == flow.flow_id);
+        self.reverse.remove_if(
+            &WslRelayNatKey {
+                wsl_ip: flow.wsl_ip,
+                translated_src_port: flow.translated_src_port,
+            },
+            |_, v| v.flow_id == flow.flow_id,
+        );
     }
 
     pub fn len(&self) -> usize {
-        self.flows.len()
+        self.forward.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.flows.is_empty()
+        self.forward.is_empty()
     }
 
     pub fn clear(&self) {
-        self.flows.clear();
+        self.forward.clear();
+        self.reverse.clear();
     }
 
     pub fn prune_expired(&self, max_age: Duration) {
         let now = Instant::now();
-        self.flows.retain(|_, v| {
+        let keep = |v: &WslNatFlowEntry| {
             v.relay_attached.load(Ordering::Acquire) || now.duration_since(v.created_at) < max_age
-        });
+        };
+        self.forward.retain(|_, v| keep(v));
+        self.reverse.retain(|_, v| keep(v));
     }
 }
 
@@ -202,8 +315,8 @@ pub enum WslReplyRewriteOutcome {
 }
 
 /// Rewrites an IPv4 TCP packet arriving on the WinDivert FORWARD layer from a WSL 2
-/// guest (`src_ip:src_port`) so it appears as an inbound connection to the Windows
-/// relay listener (`wsl_host_ip:relay_port`) while preserving the WSL source tuple.
+/// guest so it appears as an inbound connection from a unique translated source port
+/// to the Windows relay listener (`wsl_host_ip:relay_port`).
 pub fn rewrite_wsl_forward_ipv4_tcp_to_relay(
     packet: &mut [u8],
     relay_port: u16,
@@ -220,16 +333,16 @@ pub fn rewrite_wsl_forward_ipv4_tcp_to_relay(
     let src_port = u16::from_be_bytes([packet[ihl], packet[ihl + 1]]);
     let dst_ip = Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]);
     let dst_port = u16::from_be_bytes([packet[ihl + 2], packet[ihl + 3]]);
-    let key = WslNatKey {
+    let key = WslForwardNatKey {
         wsl_ip: src_ip,
         wsl_port: src_port,
+        orig_dst_ip: dst_ip,
+        orig_dst_port: dst_port,
     };
-    let Some(entry) = wsl_nat.get(&key) else {
+    let Some(entry) = wsl_nat.get_forward(&key) else {
         return WslForwardRewriteOutcome::Untouched;
     };
-    if entry.orig_dst_ip != dst_ip || entry.orig_dst_port != dst_port {
-        return WslForwardRewriteOutcome::Untouched;
-    }
+    packet[ihl..ihl + 2].copy_from_slice(&entry.translated_src_port.to_be_bytes());
     packet[16..20].copy_from_slice(&entry.wsl_host_ip.octets());
     packet[ihl + 2..ihl + 4].copy_from_slice(&relay_port.to_be_bytes());
     recalc_ipv4_checksums_in_place(packet);
@@ -239,8 +352,8 @@ pub fn rewrite_wsl_forward_ipv4_tcp_to_relay(
     }
 }
 
-/// Rewrites an outbound IPv4 TCP reply from the local relay (`src_port == relay_port`)
-/// back towards the WSL guest, restoring the original destination server tuple.
+/// Rewrites an outbound IPv4 TCP reply from the local relay back towards the WSL guest,
+/// restoring the original server tuple and the original WSL source port.
 pub fn rewrite_wsl_relay_reply_ipv4_tcp(
     packet: &mut [u8],
     relay_port: u16,
@@ -260,11 +373,11 @@ pub fn rewrite_wsl_relay_reply_ipv4_tcp(
     if src_port != relay_port {
         return WslReplyRewriteOutcome::Untouched;
     }
-    let key = WslNatKey {
+    let key = WslRelayNatKey {
         wsl_ip: dst_ip,
-        wsl_port: dst_port,
+        translated_src_port: dst_port,
     };
-    let Some(entry) = wsl_nat.get(&key) else {
+    let Some(entry) = wsl_nat.get_by_relay(&key) else {
         return WslReplyRewriteOutcome::Untouched;
     };
     if src_ip != entry.wsl_host_ip {
@@ -272,6 +385,7 @@ pub fn rewrite_wsl_relay_reply_ipv4_tcp(
     }
     packet[12..16].copy_from_slice(&entry.orig_dst_ip.octets());
     packet[ihl..ihl + 2].copy_from_slice(&entry.orig_dst_port.to_be_bytes());
+    packet[ihl + 2..ihl + 4].copy_from_slice(&entry.orig_wsl_port.to_be_bytes());
     recalc_ipv4_checksums_in_place(packet);
     WslReplyRewriteOutcome::ReflectedToWsl {
         if_idx: entry.wsl_if_idx,
@@ -566,19 +680,32 @@ mod tests {
         assert!(nat.get(&active_key).is_none());
     }
 
-    fn make_wsl_entry(flow_id: u64) -> WslNatFlowEntry {
-        WslNatFlowEntry {
-            flow_id,
-            orig_dst_ip: Ipv4Addr::new(104, 18, 1, 1),
-            orig_dst_port: 443,
-            wsl_host_ip: Ipv4Addr::new(172, 20, 112, 1),
-            wsl_if_idx: 17,
-            wsl_sub_if_idx: 0,
-            direct_dns_port: None,
-            is_fake_ip_fallback: false,
-            created_at: Instant::now(),
-            relay_attached: Arc::new(AtomicBool::new(false)),
-        }
+    fn make_wsl_flow(
+        table: &WslNatTable,
+        wsl_ip: Ipv4Addr,
+        wsl_port: u16,
+        dst_ip: Ipv4Addr,
+        dst_port: u16,
+        direct_dns_port: Option<u16>,
+        flow_id: u64,
+    ) -> WslNatFlowEntry {
+        table
+            .allocate_or_reuse_syn(
+                WslForwardNatKey {
+                    wsl_ip,
+                    wsl_port,
+                    orig_dst_ip: dst_ip,
+                    orig_dst_port: dst_port,
+                },
+                direct_dns_port,
+                Ipv4Addr::new(172, 20, 112, 1),
+                17,
+                0,
+                false,
+                flow_id,
+            )
+            .expect("translated port allocation should succeed")
+            .0
     }
 
     fn ipv4_tcp_checksums_valid(pkt: &[u8]) -> bool {
@@ -604,11 +731,9 @@ mod tests {
         if ihl < 20 || pkt.len() < ihl + 20 {
             return false;
         }
-        // IPv4 header checksum must sum to 0xFFFF.
         if sum16(&pkt[..ihl]) & 0xFFFF != 0xFFFF {
             return false;
         }
-        // TCP checksum with pseudo header.
         let tcp = &pkt[ihl..];
         let mut pseudo = Vec::with_capacity(12 + tcp.len());
         pseudo.extend_from_slice(&pkt[12..20]);
@@ -624,10 +749,10 @@ mod tests {
         let table = WslNatTable::new();
         let wsl_ip = Ipv4Addr::new(172, 20, 118, 42);
         let wsl_port = 51000u16;
-        let key = WslNatKey { wsl_ip, wsl_port };
-        table.insert(key, make_wsl_entry(7));
+        let dst_ip = Ipv4Addr::new(104, 18, 1, 1);
+        let entry = make_wsl_flow(&table, wsl_ip, wsl_port, dst_ip, 443, None, 7);
 
-        let mut pkt = make_ipv4_tcp_syn(wsl_ip.octets(), [104, 18, 1, 1], wsl_port, 443);
+        let mut pkt = make_ipv4_tcp_syn(wsl_ip.octets(), dst_ip.octets(), wsl_port, 443);
         let outcome = rewrite_wsl_forward_ipv4_tcp_to_relay(&mut pkt, 19081, &table);
         assert_eq!(
             outcome,
@@ -637,7 +762,10 @@ mod tests {
             }
         );
         assert_eq!(Ipv4Addr::new(pkt[12], pkt[13], pkt[14], pkt[15]), wsl_ip);
-        assert_eq!(u16::from_be_bytes([pkt[20], pkt[21]]), wsl_port);
+        assert_eq!(
+            u16::from_be_bytes([pkt[20], pkt[21]]),
+            entry.translated_src_port
+        );
         assert_eq!(
             Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19]),
             Ipv4Addr::new(172, 20, 112, 1)
@@ -645,8 +773,12 @@ mod tests {
         assert_eq!(u16::from_be_bytes([pkt[22], pkt[23]]), 19081);
         assert!(ipv4_tcp_checksums_valid(&pkt));
 
-        // Relay reply: host_ip:relay_port -> wsl_ip:wsl_port must restore orig tuple.
-        let mut reply = make_ipv4_tcp_syn([172, 20, 112, 1], wsl_ip.octets(), 19081, wsl_port);
+        let mut reply = make_ipv4_tcp_syn(
+            [172, 20, 112, 1],
+            wsl_ip.octets(),
+            19081,
+            entry.translated_src_port,
+        );
         let outcome = rewrite_wsl_relay_reply_ipv4_tcp(&mut reply, 19081, &table);
         assert_eq!(
             outcome,
@@ -657,7 +789,7 @@ mod tests {
         );
         assert_eq!(
             Ipv4Addr::new(reply[12], reply[13], reply[14], reply[15]),
-            Ipv4Addr::new(104, 18, 1, 1)
+            dst_ip
         );
         assert_eq!(u16::from_be_bytes([reply[20], reply[21]]), 443);
         assert_eq!(
@@ -668,29 +800,31 @@ mod tests {
         assert!(ipv4_tcp_checksums_valid(&reply));
 
         // Reply must be ignored when the local source does not match the WSL host IP.
-        let mut wrong_reply = make_ipv4_tcp_syn([127, 0, 0, 1], wsl_ip.octets(), 19081, wsl_port);
+        let mut wrong_reply = make_ipv4_tcp_syn(
+            [127, 0, 0, 1],
+            wsl_ip.octets(),
+            19081,
+            entry.translated_src_port,
+        );
         assert_eq!(
             rewrite_wsl_relay_reply_ipv4_tcp(&mut wrong_reply, 19081, &table),
             WslReplyRewriteOutcome::Untouched
         );
 
-        // Non-SYN forwarding for an established flow must still match by src tuple.
-        let mut ack = make_ipv4_tcp_syn(wsl_ip.octets(), [104, 18, 1, 1], wsl_port, 443);
+        // Non-SYN forwarding for an established flow must still match by 4-tuple.
+        let mut ack = make_ipv4_tcp_syn(wsl_ip.octets(), dst_ip.octets(), wsl_port, 443);
         ack[33] = 0x10;
         assert!(matches!(
             rewrite_wsl_forward_ipv4_tcp_to_relay(&mut ack, 19081, &table),
             WslForwardRewriteOutcome::Matched { .. }
         ));
 
-        // A reused WSL source tuple targeting a different destination must not be rewritten.
-        let mut wrong_dst =
-            make_ipv4_tcp_syn(wsl_ip.octets(), [104, 18, 1, 2], wsl_port, 443);
+        let mut wrong_dst = make_ipv4_tcp_syn(wsl_ip.octets(), [104, 18, 1, 2], wsl_port, 443);
         assert_eq!(
             rewrite_wsl_forward_ipv4_tcp_to_relay(&mut wrong_dst, 19081, &table),
             WslForwardRewriteOutcome::Untouched
         );
-        let mut wrong_port =
-            make_ipv4_tcp_syn(wsl_ip.octets(), [104, 18, 1, 1], wsl_port, 8443);
+        let mut wrong_port = make_ipv4_tcp_syn(wsl_ip.octets(), dst_ip.octets(), wsl_port, 8443);
         assert_eq!(
             rewrite_wsl_forward_ipv4_tcp_to_relay(&mut wrong_port, 19081, &table),
             WslForwardRewriteOutcome::Untouched
@@ -698,35 +832,131 @@ mod tests {
     }
 
     #[test]
+    fn wsl_same_source_tuple_to_two_destinations_gets_unique_translated_ports() {
+        let table = WslNatTable::new();
+        let wsl_ip = Ipv4Addr::new(172, 20, 118, 42);
+        let wsl_port = 51000u16;
+        let dst1 = (Ipv4Addr::new(104, 18, 1, 1), 443u16);
+        let dst2 = (Ipv4Addr::new(104, 18, 1, 2), 8443u16);
+        let e1 = make_wsl_flow(&table, wsl_ip, wsl_port, dst1.0, dst1.1, None, 1);
+        let e2 = make_wsl_flow(&table, wsl_ip, wsl_port, dst2.0, dst2.1, None, 2);
+        assert_ne!(e1.translated_src_port, e2.translated_src_port);
+        assert_eq!(table.len(), 2);
+
+        for (entry, dst) in [(&e1, dst1), (&e2, dst2)] {
+            let mut pkt = make_ipv4_tcp_syn(wsl_ip.octets(), dst.0.octets(), wsl_port, dst.1);
+            assert!(matches!(
+                rewrite_wsl_forward_ipv4_tcp_to_relay(&mut pkt, 19081, &table),
+                WslForwardRewriteOutcome::Matched { .. }
+            ));
+            assert_eq!(
+                u16::from_be_bytes([pkt[20], pkt[21]]),
+                entry.translated_src_port
+            );
+            assert!(ipv4_tcp_checksums_valid(&pkt));
+
+            let mut reply = make_ipv4_tcp_syn(
+                [172, 20, 112, 1],
+                wsl_ip.octets(),
+                19081,
+                entry.translated_src_port,
+            );
+            assert!(matches!(
+                rewrite_wsl_relay_reply_ipv4_tcp(&mut reply, 19081, &table),
+                WslReplyRewriteOutcome::ReflectedToWsl { .. }
+            ));
+            assert_eq!(u16::from_be_bytes([reply[20], reply[21]]), dst.1);
+            assert_eq!(u16::from_be_bytes([reply[22], reply[23]]), wsl_port);
+            assert!(ipv4_tcp_checksums_valid(&reply));
+        }
+
+        // Same forward tuple within the retransmit window reuses the existing mapping.
+        let reused = make_wsl_flow(&table, wsl_ip, wsl_port, dst1.0, dst1.1, None, 999);
+        assert_eq!(reused.flow_id, e1.flow_id);
+        assert_eq!(reused.translated_src_port, e1.translated_src_port);
+
+        table.remove_if_flow_id(&e1);
+        assert!(table.get_forward(&e1.forward_key).is_none());
+        assert!(table.get_by_relay(&WslRelayNatKey {
+            wsl_ip,
+            translated_src_port: e1.translated_src_port,
+        })
+        .is_none());
+        assert!(table.get_forward(&e2.forward_key).is_some());
+        assert!(table.get_by_relay(&WslRelayNatKey {
+            wsl_ip,
+            translated_src_port: e2.translated_src_port,
+        })
+        .is_some());
+    }
+
+    #[test]
     fn wsl_nat_table_generation_safe_cleanup_and_prune() {
         let table = WslNatTable::new();
-        let key = WslNatKey {
-            wsl_ip: Ipv4Addr::new(172, 20, 118, 42),
-            wsl_port: 51000,
-        };
-        let mut entry = make_wsl_entry(42);
+        let wsl_ip = Ipv4Addr::new(172, 20, 118, 42);
+        let mut entry = make_wsl_flow(
+            &table,
+            wsl_ip,
+            51000,
+            Ipv4Addr::new(104, 18, 1, 1),
+            443,
+            None,
+            42,
+        );
         entry.created_at = Instant::now() - Duration::from_secs(601);
-        table.insert(key, entry);
+        table.forward.insert(entry.forward_key, entry.clone());
+        table.reverse.insert(
+            WslRelayNatKey {
+                wsl_ip,
+                translated_src_port: entry.translated_src_port,
+            },
+            entry.clone(),
+        );
         assert_eq!(table.len(), 1);
 
-        table.remove_if_flow_id(&key, 999);
-        assert!(table.get(&key).is_some());
-        table.remove_if_flow_id(&key, 42);
-        assert!(table.get(&key).is_none());
+        let wrong_generation = WslNatFlowEntry {
+            flow_id: 999,
+            ..entry.clone()
+        };
+        table.remove_if_flow_id(&wrong_generation);
+        assert!(table.get_forward(&entry.forward_key).is_some());
+        table.remove_if_flow_id(&entry);
+        assert!(table.get_forward(&entry.forward_key).is_none());
+        assert!(table
+            .get_by_relay(&WslRelayNatKey {
+                wsl_ip,
+                translated_src_port: entry.translated_src_port,
+            })
+            .is_none());
 
         let attached_flag = Arc::new(AtomicBool::new(true));
-        let mut attached = make_wsl_entry(43);
+        let mut attached = make_wsl_flow(
+            &table,
+            wsl_ip,
+            51000,
+            Ipv4Addr::new(104, 18, 1, 1),
+            443,
+            None,
+            43,
+        );
         attached.created_at = Instant::now() - Duration::from_secs(601);
         attached.relay_attached = Arc::clone(&attached_flag);
-        table.insert(key, attached);
+        table.forward.insert(attached.forward_key, attached.clone());
+        table.reverse.insert(
+            WslRelayNatKey {
+                wsl_ip,
+                translated_src_port: attached.translated_src_port,
+            },
+            attached.clone(),
+        );
         table.prune_expired(Duration::from_secs(600));
-        assert!(table.get(&key).is_some());
+        assert!(table.get_forward(&attached.forward_key).is_some());
 
         attached_flag.store(false, Ordering::Release);
         table.prune_expired(Duration::from_secs(600));
-        assert!(table.get(&key).is_none());
+        assert!(table.get_forward(&attached.forward_key).is_none());
+        assert!(table.reverse.is_empty());
 
-        // Unknown or non-TCP packets must be left untouched.
         let mut udp = make_ipv4_tcp_syn([10, 0, 0, 1], [1, 1, 1, 1], 1000, 2000);
         udp[9] = 17;
         assert_eq!(

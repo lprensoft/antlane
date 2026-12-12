@@ -1723,6 +1723,11 @@ pub fn prepare_backup_import(
     if mihomo_config.mixed_port_enabled && mihomo_config.mixed_port > 0 {
         reserved_wsl_ports.insert(mihomo_config.mixed_port);
     }
+    for proxy in &app_config.proxies {
+        if proxy.port > 0 && is_loopback_host_str(&proxy.host) {
+            reserved_wsl_ports.insert(proxy.port);
+        }
+    }
     if reserved_wsl_ports.contains(&app_config.wsl_proxy.port) {
         let original = app_config.wsl_proxy.port;
         let mut replacement = 7898u16;
@@ -2918,6 +2923,40 @@ mod tests {
         let prepared = prepare_backup_import(&raw, None, 19081, &[31000], None).unwrap();
         assert_ne!(prepared.app_config.wsl_proxy.port, 19081);
         assert_ne!(prepared.app_config.wsl_proxy.port, 31000);
+        assert!(prepared
+            .preview
+            .warnings
+            .iter()
+            .any(|w| w.code == "wsl_proxy_port_reassigned"));
+
+        let proxy_id = Uuid::new_v4();
+        let raw = serde_json::to_string(&serde_json::json!({
+            "format": BACKUP_FORMAT_ID,
+            "schema_version": 1,
+            "min_reader_schema": 1,
+            "app_version": "0.2.0",
+            "exported_at_ms": 1700000000000u64,
+            "encrypted": false,
+            "includes_secrets": false,
+            "payload": {
+                "app_config": {
+                    "engine_enabled": true,
+                    "proxies": [{
+                        "id": proxy_id,
+                        "name": "Loopback",
+                        "protocol": "socks5",
+                        "host": "127.0.0.1",
+                        "port": 17899
+                    }],
+                    "rules": [],
+                    "wsl_proxy": { "enabled": true, "port_enabled": true, "port": 17899 }
+                },
+                "mihomo_config": { "enabled": false }
+            }
+        }))
+        .unwrap();
+        let prepared = prepare_backup_import(&raw, None, 19081, &[31000], None).unwrap();
+        assert_ne!(prepared.app_config.wsl_proxy.port, 17899);
         assert!(prepared
             .preview
             .warnings

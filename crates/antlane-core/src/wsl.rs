@@ -3,7 +3,7 @@ use antlane_common::ipc::{WslAdapterInfo, WslEffectiveMode, WslNetworkMode, WslR
 use antlane_common::WslProxyConfig;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
-use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_NO_DATA, NO_ERROR};
+use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_NO_DATA, NO_ERROR};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     GetAdaptersAddresses, GAA_FLAG_INCLUDE_PREFIX, IP_ADAPTER_ADDRESSES_LH,
     IP_ADAPTER_UNICAST_ADDRESS_LH,
@@ -517,14 +517,14 @@ fn enumerate_active_wsl_adapters() -> Result<Vec<WslAdapterSubnet>, u32> {
     if first == ERROR_NO_DATA {
         return Ok(Vec::new());
     }
-    if first != ERROR_INSUFFICIENT_BUFFER || size == 0 {
+    if first != ERROR_BUFFER_OVERFLOW || size == 0 {
         return Err(first);
     }
 
     for _ in 0..MAX_ADAPTER_RETRIES {
         let alloc = (size as usize).saturating_add(ADAPTER_HEADROOM_BYTES);
         if alloc > MAX_ADAPTER_BUFFER_BYTES {
-            return Err(ERROR_INSUFFICIENT_BUFFER);
+            return Err(ERROR_BUFFER_OVERFLOW);
         }
         let mut buf = vec![0u64; alloc.div_ceil(8)];
         let mut buf_size = (buf.len() * 8) as u32;
@@ -583,16 +583,16 @@ fn enumerate_active_wsl_adapters() -> Result<Vec<WslAdapterSubnet>, u32> {
                 return Ok(adapters);
             }
             ERROR_NO_DATA => return Ok(Vec::new()),
-            ERROR_INSUFFICIENT_BUFFER => {
+            ERROR_BUFFER_OVERFLOW => {
                 if buf_size == 0 {
-                    return Err(ERROR_INSUFFICIENT_BUFFER);
+                    return Err(ERROR_BUFFER_OVERFLOW);
                 }
                 size = buf_size.max(size.saturating_add(ADAPTER_HEADROOM_BYTES as u32));
             }
             other => return Err(other),
         }
     }
-    Err(ERROR_INSUFFICIENT_BUFFER)
+    Err(ERROR_BUFFER_OVERFLOW)
 }
 
 fn merge_ipv6_subnets(adapters: &mut [WslAdapterSubnet]) {
@@ -637,13 +637,13 @@ fn enumerate_wsl_ipv6_subnets() -> Result<Vec<(String, u32, Ipv6Addr, u8)>, u32>
     if first == ERROR_NO_DATA {
         return Ok(Vec::new());
     }
-    if first != ERROR_INSUFFICIENT_BUFFER || size == 0 {
+    if first != ERROR_BUFFER_OVERFLOW || size == 0 {
         return Err(first);
     }
     for _ in 0..MAX_ADAPTER_RETRIES {
         let alloc = (size as usize).saturating_add(ADAPTER_HEADROOM_BYTES);
         if alloc > MAX_ADAPTER_BUFFER_BYTES {
-            return Err(ERROR_INSUFFICIENT_BUFFER);
+            return Err(ERROR_BUFFER_OVERFLOW);
         }
         let mut buf = vec![0u64; alloc.div_ceil(8)];
         let mut buf_size = (buf.len() * 8) as u32;
@@ -695,16 +695,16 @@ fn enumerate_wsl_ipv6_subnets() -> Result<Vec<(String, u32, Ipv6Addr, u8)>, u32>
                 return Ok(out);
             }
             ERROR_NO_DATA => return Ok(Vec::new()),
-            ERROR_INSUFFICIENT_BUFFER => {
+            ERROR_BUFFER_OVERFLOW => {
                 if buf_size == 0 {
-                    return Err(ERROR_INSUFFICIENT_BUFFER);
+                    return Err(ERROR_BUFFER_OVERFLOW);
                 }
                 size = buf_size.max(size.saturating_add(ADAPTER_HEADROOM_BYTES as u32));
             }
             other => return Err(other),
         }
     }
-    Err(ERROR_INSUFFICIENT_BUFFER)
+    Err(ERROR_BUFFER_OVERFLOW)
 }
 
 unsafe fn pwstr_to_string(ptr: *const u16) -> String {
@@ -852,6 +852,24 @@ mod tests {
             "::".parse().unwrap(),
             0
         ));
+    }
+
+    #[test]
+    fn enumerate_active_wsl_adapters_and_ipv6_succeed_against_live_windows_api() {
+        let adapters = enumerate_active_wsl_adapters()
+            .expect("live GetAdaptersAddresses(AF_INET) WSL enumeration should succeed");
+        let _ipv6 = enumerate_wsl_ipv6_subnets()
+            .expect("live GetAdaptersAddresses(AF_INET6) WSL enumeration should succeed");
+        let env = detect_wsl_environment();
+        assert!(
+            env.last_error.is_none(),
+            "live WSL environment detection should not report an adapter error: {:?}",
+            env.last_error
+        );
+        for adapter in adapters {
+            assert!(!adapter.host_ip.is_loopback());
+            assert!(!adapter.host_ip.is_unspecified());
+        }
     }
 
     #[test]

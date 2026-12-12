@@ -7325,6 +7325,25 @@ pub async fn patch_controller_mode(port: u16, secret: &str, mode: MihomoMode) ->
     parse_patch_mode_response(status, &body)
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn can_fast_patch_mode_switch(
+    dns_active: bool,
+    system_updater_active: bool,
+    wsl_proxy_active: bool,
+    has_ks_rules: bool,
+    has_non_ks_quic: bool,
+    last_applied_mode: Option<MihomoMode>,
+    next_mode: MihomoMode,
+    alignment_pending: bool,
+) -> bool {
+    (!dns_active
+        && !system_updater_active
+        && !wsl_proxy_active
+        && !has_ks_rules
+        && !has_non_ks_quic)
+        || (last_applied_mode == Some(next_mode) && !alignment_pending)
+}
+
 pub async fn patch_controller_log_level(
     port: u16,
     secret: &str,
@@ -10995,7 +11014,15 @@ impl MihomoManager {
             return true;
         }
         let cfg = self.config.read().unwrap();
-        cfg.mixed_port_enabled && cfg.mixed_port == port
+        cfg.mixed_port_enabled
+            && cfg.mixed_port == port
+            || self.wsl_mixed_port_active(port)
+    }
+
+    fn wsl_mixed_port_active(&self, port: u16) -> bool {
+        let wsl_proxy = self.wsl_proxy.read().unwrap().clone();
+        let detected = *self.wsl_detected_mode.read().unwrap();
+        crate::wsl::should_enable_wsl_mixed_port(&wsl_proxy, detected) && wsl_proxy.port == port
     }
 
     pub fn enable_for_migration(&self) -> Result<()> {
@@ -11592,7 +11619,8 @@ impl MihomoManager {
                 && is_loopback_host_str(&p.host)
                 && !prev_loopback_ports.contains(&p.port)
                 && (blocked.contains(&p.port)
-                    || (cfg.mixed_port_enabled && cfg.mixed_port == p.port))
+                    || (cfg.mixed_port_enabled && cfg.mixed_port == p.port)
+                    || self.wsl_mixed_port_active(p.port))
             {
                 bail!(
                     "禁止将 Antlane 或内置内核自身监听端口 ({}) 设为独立代理服务器，以防流量死循环",
@@ -15616,6 +15644,7 @@ impl MihomoManager {
             mode,
         )?;
         let system_updater_active = self.system_updater.read().unwrap().enabled;
+        let wsl_proxy_active = self.wsl_proxy.read().unwrap().enabled;
         let has_ks_rules = !self.kill_switch_rules.read().unwrap().is_empty();
         let has_non_ks_quic = *self.non_ks_allow_quic_auto.read().unwrap();
         let last_applied_mode = *self.last_applied_mode.read().unwrap();
@@ -15634,9 +15663,16 @@ impl MihomoManager {
         if !enabled {
             return Ok(());
         }
-        if (!dns_active && !system_updater_active && !has_ks_rules && !has_non_ks_quic)
-            || (last_applied_mode == Some(mode) && !alignment_pending)
-        {
+        if can_fast_patch_mode_switch(
+            dns_active,
+            system_updater_active,
+            wsl_proxy_active,
+            has_ks_rules,
+            has_non_ks_quic,
+            last_applied_mode,
+            mode,
+            alignment_pending,
+        ) {
             let ctrl_opt = self.published_controller.read().unwrap().clone();
             if let Some((port, secret)) = ctrl_opt {
                 if patch_controller_mode(port, &secret, mode).await.is_ok() {
@@ -17320,6 +17356,19 @@ impl MihomoManager {
     /// active `system_updater` outbound through the effective Mihomo profile (groups, `dialer-proxy`
     /// chains, `include-all`/`include-all-proxies`, `ProfileRules`, `inline` providers, or dynamic
     /// providers). Returns `(all_custom_proxies_protected, specific_protected_ids)`.
+    pub(crate) fn collect_wsl_reachable_custom_proxy_ids(
+        &self,
+        wsl: &WslProxyConfig,
+    ) -> (bool, HashSet<Uuid>) {
+        let view = SystemUpdaterProxyConfig {
+            enabled: wsl.enabled,
+            target_override: wsl.target_override.clone(),
+            fallback_proxy_id: wsl.fallback_proxy_id,
+            bypass_microsoft_update: false,
+        };
+        self.collect_system_updater_reachable_custom_proxy_ids(&view)
+    }
+
     pub(crate) fn collect_system_updater_reachable_custom_proxy_ids(
         &self,
         sys_upd: &SystemUpdaterProxyConfig,
@@ -18472,6 +18521,46 @@ rules:
         .unwrap();
         parse_reload_response(st2, &b2).unwrap();
         srv2.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn active_wsl_mixed_port_blocks_loopback_custom_proxy_even_when_stopped() {
+        let dir =
+            std::env::temp_dir().join(format!("antlane-wsl-loop-{}", Uuid::new_v4().simple()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mgr = MihomoManager::new(&dir.join("config.json"), Arc::new(AtomicU32::new(0)));
+        let wsl = WslProxyConfig {
+            enabled: true,
+            mode: antlane_common::WslProxyMode::Auto,
+            target_override: None,
+            fallback_proxy_id: None,
+            proxy_dns: true,
+            bypass_lan: true,
+            port_enabled: true,
+            port: 17898,
+        };
+        mgr.set_initial_wsl_proxy(wsl, Vec::new(), WslNetworkMode::Mirrored);
+        assert!(mgr.is_loopback_port_blocked(17898));
+        let proxy = ProxyServerConfig {
+            id: Uuid::new_v4(),
+            name: "Loopback".into(),
+            protocol: ProxyProtocol::Socks5,
+            host: "127.0.0.1".into(),
+            port: 17898,
+            username: None,
+            password: None,
+            udp_enabled: true,
+            probe_target: None,
+            tls: false,
+            tls_server_name: None,
+        };
+        let err = mgr
+            .set_custom_proxies(vec![proxy], false)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("17898"));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -34750,6 +34839,26 @@ rules:
                 .and_then(Value::as_bool),
             Some(false)
         );
+    }
+
+    #[test]
+    fn wsl_proxy_forces_full_mode_reload_instead_of_controller_patch() {
+        assert!(!can_fast_patch_mode_switch(
+            false, false, true, false, false, Some(MihomoMode::Direct), MihomoMode::Rule, false
+        ));
+        assert!(!can_fast_patch_mode_switch(
+            false, false, true, false, false, Some(MihomoMode::Rule), MihomoMode::Global, false
+        ));
+        assert!(can_fast_patch_mode_switch(
+            false, false, false, false, false, Some(MihomoMode::Direct), MihomoMode::Rule, false
+        ));
+        // Same-mode alignment still permits the controller fast path when WSL is inactive.
+        assert!(can_fast_patch_mode_switch(
+            false, false, false, false, false, Some(MihomoMode::Rule), MihomoMode::Rule, false
+        ));
+        assert!(can_fast_patch_mode_switch(
+            false, false, false, false, false, Some(MihomoMode::Rule), MihomoMode::Rule, true
+        ));
     }
 
     #[test]

@@ -1,8 +1,9 @@
 use crate::mihomo::SystemUpdaterRuntimeRoute;
 use crate::nat_table::{
     rewrite_ipv4_tcp_packet, rewrite_wsl_forward_ipv4_tcp_to_relay, rewrite_wsl_relay_reply_ipv4_tcp,
-    NatFlowEntry, NatKey, NatTable, PacketRewriteOutcome, WslForwardRewriteOutcome, WslNatKey,
-    WslNatTable, WslReplyRewriteOutcome,
+    NatFlowEntry, NatKey, NatTable, PacketRewriteOutcome, WslForwardNatKey,
+    WslForwardRewriteOutcome, WslNatFlowEntry, WslNatKey, WslNatTable, WslRelayNatKey,
+    WslReplyRewriteOutcome,
 };
 use crate::process_tree::{query_live_process, ProcessTreeTracker, ResolvedProcess};
 use crate::proxy_client::{connect_via_proxy, Socks5UdpRelay, TargetAddr};
@@ -2756,9 +2757,11 @@ fn run_forward_loop(
             }
             let tcp_flags = pkt[ihl + 13];
             let is_syn = (tcp_flags & 0x02) != 0 && (tcp_flags & 0x10) == 0;
-            let key = WslNatKey {
+            let key = WslForwardNatKey {
                 wsl_ip: src_ip,
                 wsl_port: src_port,
+                orig_dst_ip: dst_ip,
+                orig_dst_port: dst_port,
             };
             let dns_state = state.dns_state.read().unwrap().clone();
             let direct_dns_port = if dst_port == 53
@@ -2788,45 +2791,29 @@ fn run_forward_loop(
                     let _ = forward_handle.send(pkt, &addr);
                     continue;
                 }
-                let existing = state.wsl.nat_table.get(&key);
-                let reuse = wsl_syn_reuse_matches(
-                    existing.as_ref(),
-                    dst_ip,
-                    dst_port,
+                let flow_id = state.next_flow_id.fetch_add(1, Ordering::Relaxed) + 1;
+                let Some((_, reused)) = state.wsl.nat_table.allocate_or_reuse_syn(
+                    key,
                     direct_dns_port,
-                );
-                if !reuse {
-                    let flow_id = state.next_flow_id.fetch_add(1, Ordering::Relaxed) + 1;
-                    state.wsl.nat_table.insert(
-                        key,
-                        crate::nat_table::WslNatFlowEntry {
-                            flow_id,
-                            orig_dst_ip: dst_ip,
-                            orig_dst_port: dst_port,
-                            wsl_host_ip: adapter.host_ip,
-                            wsl_if_idx: adapter.if_idx,
-                            wsl_sub_if_idx: 0,
-                            direct_dns_port,
-                            is_fake_ip_fallback: is_fake_ip_v4(dst_ip),
-                            created_at: Instant::now(),
-                            relay_attached: Arc::new(AtomicBool::new(false)),
-                        },
-                    );
+                    adapter.host_ip,
+                    adapter.if_idx,
+                    0,
+                    is_fake_ip_v4(dst_ip),
+                    flow_id,
+                ) else {
+                    let _ = forward_handle.send(pkt, &addr);
+                    continue;
+                };
+                if !reused {
                     state
                         .counters
                         .total_connections
                         .fetch_add(1, Ordering::Relaxed);
                     state.counters.total_proxied.fetch_add(1, Ordering::Relaxed);
                 }
-            } else {
-                let Some(entry) = state.wsl.nat_table.get(&key) else {
-                    let _ = forward_handle.send(pkt, &addr);
-                    continue;
-                };
-                if !wsl_flow_tuple_matches(&entry, dst_ip, dst_port, false) {
-                    let _ = forward_handle.send(pkt, &addr);
-                    continue;
-                }
+            } else if state.wsl.nat_table.get_forward(&key).is_none() {
+                let _ = forward_handle.send(pkt, &addr);
+                continue;
             }
 
             match rewrite_wsl_forward_ipv4_tcp_to_relay(pkt, relay_port, &state.wsl.nat_table) {
@@ -3130,19 +3117,6 @@ fn wsl_flow_tuple_matches(
     entry.orig_dst_ip == dst_ip
         && entry.orig_dst_port == dst_port
         && (!require_dns || entry.direct_dns_port.is_some())
-}
-
-fn wsl_syn_reuse_matches(
-    entry: Option<&crate::nat_table::WslNatFlowEntry>,
-    dst_ip: Ipv4Addr,
-    dst_port: u16,
-    direct_dns_port: Option<u16>,
-) -> bool {
-    entry.is_some_and(|entry| {
-        wsl_flow_tuple_matches(entry, dst_ip, dst_port, false)
-            && entry.direct_dns_port == direct_dns_port
-            && entry.created_at.elapsed() < Duration::from_secs(5)
-    })
 }
 
 fn remove_wsl_udp_relay_if_matching(
@@ -3998,35 +3972,26 @@ fn try_handle_wsl_inbound_tcp_dns(
     };
     let tcp_flags = pkt_slice[ihl + 13];
     let is_syn = (tcp_flags & 0x02) != 0 && (tcp_flags & 0x10) == 0;
-    let key = WslNatKey {
+    let key = WslForwardNatKey {
         wsl_ip: src_ip,
         wsl_port: src_port,
+        orig_dst_ip: dst_ip,
+        orig_dst_port: dst_port,
     };
     if is_syn {
-        let existing = state.wsl.nat_table.get(&key);
-        let reuse = wsl_syn_reuse_matches(
-            existing.as_ref(),
-            dst_ip,
-            dst_port,
+        let flow_id = state.next_flow_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let Some((_, reused)) = state.wsl.nat_table.allocate_or_reuse_syn(
+            key,
             Some(dns_port),
-        );
-        if !reuse {
-            let flow_id = state.next_flow_id.fetch_add(1, Ordering::Relaxed) + 1;
-            state.wsl.nat_table.insert(
-                key,
-                crate::nat_table::WslNatFlowEntry {
-                    flow_id,
-                    orig_dst_ip: dst_ip,
-                    orig_dst_port: dst_port,
-                    wsl_host_ip: adapter.host_ip,
-                    wsl_if_idx: adapter.if_idx,
-                    wsl_sub_if_idx: 0,
-                    direct_dns_port: Some(dns_port),
-                    is_fake_ip_fallback: false,
-                    created_at: Instant::now(),
-                    relay_attached: Arc::new(AtomicBool::new(false)),
-                },
-            );
+            adapter.host_ip,
+            adapter.if_idx,
+            0,
+            false,
+            flow_id,
+        ) else {
+            return false;
+        };
+        if !reused {
             state
                 .counters
                 .total_connections
@@ -4034,7 +3999,7 @@ fn try_handle_wsl_inbound_tcp_dns(
             state.counters.total_proxied.fetch_add(1, Ordering::Relaxed);
         }
     } else {
-        let Some(entry) = state.wsl.nat_table.get(&key) else {
+        let Some(entry) = state.wsl.nat_table.get_forward(&key) else {
             return false;
         };
         if !wsl_flow_tuple_matches(&entry, dst_ip, dst_port, true) {
@@ -6488,24 +6453,16 @@ impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for CountingStream<
 
 struct WslFlowCleanupGuard {
     state: Arc<SharedInterceptorState>,
-    key: WslNatKey,
-    flow_id: u64,
-    relay_attached: Arc<AtomicBool>,
+    flow: WslNatFlowEntry,
     armed: bool,
 }
 
 impl WslFlowCleanupGuard {
-    fn attach(
-        state: Arc<SharedInterceptorState>,
-        key: WslNatKey,
-        flow: &crate::nat_table::WslNatFlowEntry,
-    ) -> Self {
+    fn attach(state: Arc<SharedInterceptorState>, flow: &WslNatFlowEntry) -> Self {
         flow.relay_attached.store(true, Ordering::Release);
         Self {
             state,
-            key,
-            flow_id: flow.flow_id,
-            relay_attached: Arc::clone(&flow.relay_attached),
+            flow: flow.clone(),
             armed: true,
         }
     }
@@ -6513,13 +6470,11 @@ impl WslFlowCleanupGuard {
     fn finish_with_delay(mut self, delay: Duration) {
         self.armed = false;
         let state = Arc::clone(&self.state);
-        let key = self.key;
-        let flow_id = self.flow_id;
-        let relay_attached = Arc::clone(&self.relay_attached);
+        let flow = self.flow.clone();
         tokio::spawn(async move {
             tokio::time::sleep(delay).await;
-            relay_attached.store(false, Ordering::Release);
-            state.wsl.nat_table.remove_if_flow_id(&key, flow_id);
+            flow.relay_attached.store(false, Ordering::Release);
+            state.wsl.nat_table.remove_if_flow_id(&flow);
         });
     }
 }
@@ -6527,11 +6482,8 @@ impl WslFlowCleanupGuard {
 impl Drop for WslFlowCleanupGuard {
     fn drop(&mut self) {
         if self.armed {
-            self.relay_attached.store(false, Ordering::Release);
-            self.state
-                .wsl
-                .nat_table
-                .remove_if_flow_id(&self.key, self.flow_id);
+            self.flow.relay_attached.store(false, Ordering::Release);
+            self.state.wsl.nat_table.remove_if_flow_id(&self.flow);
         }
     }
 }
@@ -6605,12 +6557,11 @@ fn is_wsl_flow_still_authorized(
 
 async fn handle_relayed_wsl_tcp(
     mut client_stream: TcpStream,
-    key: WslNatKey,
-    flow: crate::nat_table::WslNatFlowEntry,
+    flow: WslNatFlowEntry,
     state: Arc<SharedInterceptorState>,
 ) -> Result<()> {
     let _ = client_stream.set_nodelay(true);
-    let flow_guard = WslFlowCleanupGuard::attach(Arc::clone(&state), key, &flow);
+    let flow_guard = WslFlowCleanupGuard::attach(Arc::clone(&state), &flow);
     let orig_dst_ip = flow.orig_dst_ip;
     let expected_port = *state.wsl.mihomo_port.read().unwrap();
     let expected_route = *state.wsl.mihomo_route.read().unwrap();
@@ -6860,13 +6811,13 @@ async fn handle_relayed_tcp(
     // WSL 2 DNAT keeps the guest source tuple; the relay sees
     // peer=(wsl_ip, wsl_port) and local=(wsl_host_ip, relay_port).
     if let IpAddr::V4(wsl_ip) = peer_addr.ip() {
-        let wsl_key = WslNatKey {
+        let relay_key = WslRelayNatKey {
             wsl_ip,
-            wsl_port: peer_addr.port(),
+            translated_src_port: peer_addr.port(),
         };
-        if let Some(flow) = state.wsl.nat_table.get(&wsl_key) {
+        if let Some(flow) = state.wsl.nat_table.get_by_relay(&relay_key) {
             if local_addr.ip() == IpAddr::V4(flow.wsl_host_ip) {
-                return handle_relayed_wsl_tcp(client_stream, wsl_key, flow, state).await;
+                return handle_relayed_wsl_tcp(client_stream, flow, state).await;
             }
         }
     }
@@ -7342,6 +7293,9 @@ mod tests {
     fn wsl_test_flow(created_at: Instant, dns: Option<u16>) -> crate::nat_table::WslNatFlowEntry {
         crate::nat_table::WslNatFlowEntry {
             flow_id: 1,
+            wsl_ip: Ipv4Addr::new(172, 20, 118, 42),
+            orig_wsl_port: 51000,
+            translated_src_port: 40000,
             orig_dst_ip: Ipv4Addr::new(1, 1, 1, 1),
             orig_dst_port: 443,
             wsl_host_ip: Ipv4Addr::new(172, 20, 112, 1),
@@ -7351,11 +7305,17 @@ mod tests {
             is_fake_ip_fallback: false,
             created_at,
             relay_attached: Arc::new(AtomicBool::new(false)),
+            forward_key: WslForwardNatKey {
+                wsl_ip: Ipv4Addr::new(172, 20, 118, 42),
+                wsl_port: 51000,
+                orig_dst_ip: Ipv4Addr::new(1, 1, 1, 1),
+                orig_dst_port: 443,
+            },
         }
     }
 
     #[test]
-    fn wsl_flow_tuple_and_syn_reuse_helpers_validate_stale_or_mismatched_flows() {
+    fn wsl_flow_tuple_helpers_validate_mismatched_flows() {
         let now = Instant::now();
         let entry = wsl_test_flow(now, None);
         assert!(wsl_flow_tuple_matches(
@@ -7383,11 +7343,6 @@ mod tests {
             true
         ));
 
-        assert!(wsl_syn_reuse_matches(Some(&entry), entry.orig_dst_ip, 443, None));
-        assert!(!wsl_syn_reuse_matches(Some(&entry), entry.orig_dst_ip, 443, Some(5353)));
-        let stale = wsl_test_flow(now - Duration::from_secs(6), None);
-        assert!(!wsl_syn_reuse_matches(Some(&stale), entry.orig_dst_ip, 443, None));
-        assert!(!wsl_syn_reuse_matches(None, entry.orig_dst_ip, 443, None));
         let dns_entry = wsl_test_flow(now, Some(5353));
         assert!(wsl_flow_tuple_matches(
             &dns_entry,
