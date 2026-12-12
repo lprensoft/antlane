@@ -167,6 +167,7 @@ export function RulesPage({
   const wslGroupRef = useRef<HTMLDivElement | null>(null);
   const lanTargetsTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const directBypassHighlightTimerRef = useRef<number | null>(null);
+  const wslSavedNoticeTimerRef = useRef<number | null>(null);
   const ignoreStaleDirectBypassKeyRef = useRef<string | null>(null);
 
   const [showRuleForm, setShowRuleForm] = useState(false);
@@ -190,6 +191,7 @@ export function RulesPage({
   const [wslRefreshing, setWslRefreshing] = useState(false);
   const [wslCopied, setWslCopied] = useState(false);
   const [wslError, setWslError] = useState<string | null>(null);
+  const [wslModalError, setWslModalError] = useState<string | null>(null);
   const [wslSavedNotice, setWslSavedNotice] = useState<string | null>(null);
   const [wslDraft, setWslDraft] = useState<WslProxyConfig | null>(null);
   const [wslPortInput, setWslPortInput] = useState("7898");
@@ -269,30 +271,32 @@ export function RulesPage({
     if (!savedWslConfig.enabled) {
       return t("rules.wslStateDisabled");
     }
-    const port = wslStatus?.active_port ?? savedWslConfig.port;
+    if (serviceOffline) {
+      return t("rules.wslStateCoreStopped");
+    }
     if (wslStatus?.active_port) {
-      return t("rules.wslStatePortOnly", { port });
+      return t("rules.wslStatePortOnly", { port: wslStatus.active_port });
     }
     if (wslCoreStopped) {
       return t("rules.wslStateCoreStopped");
     }
-    return t("rules.wslStatePortOnly", { port });
+    return t("rules.wslStateWaiting");
   })();
 
   const wslEffectiveTone = !savedWslConfig.enabled
     ? "neutral"
-    : wslStatus?.active_port
-      ? "accent"
-      : wslCoreStopped
-        ? "warn"
-        : "info";
+    : serviceOffline
+      ? "neutral"
+      : wslStatus?.active_port
+        ? "accent"
+        : "warn";
 
   const wslAdapterCidrs = (wslStatus?.adapters ?? []).map((a) => a.subnet_cidr);
   const wslEnvPort = wslStatus?.active_port ?? savedWslConfig.port;
   const wslEnvSnippet =
     wslStatus?.detected_network_mode === "mirrored"
       ? `export http_proxy=http://127.0.0.1:${wslEnvPort} https_proxy=http://127.0.0.1:${wslEnvPort} all_proxy=socks5h://127.0.0.1:${wslEnvPort}`
-      : `HOST_IP=$(ip route show default | awk '{print $3}') && export http_proxy=http://\${HOST_IP}:${wslEnvPort} https_proxy=http://\${HOST_IP}:${wslEnvPort} all_proxy=socks5h://\${HOST_IP}:${wslEnvPort}`;
+      : `HOST_IP=$(ip route show default | awk 'NR==1 {print $3; exit}') && export http_proxy=http://\${HOST_IP}:${wslEnvPort} https_proxy=http://\${HOST_IP}:${wslEnvPort} all_proxy=socks5h://\${HOST_IP}:${wslEnvPort}`;
 
   const wslDescription = (() => {
     if (!wslStatus?.wsl_installed) return t("rules.wslDescNoWsl");
@@ -360,28 +364,58 @@ export function RulesPage({
     );
   }, [pattern]);
 
+  const closeWslModal = () => {
+    setWslConfigOpen(false);
+    setWslModalError(null);
+  };
+
   const saveWslConfig = async (
     next: WslProxyConfig,
-    options?: { close?: boolean; notice?: boolean },
+    options?: { close?: boolean; notice?: boolean; source?: "card" | "modal" },
   ) => {
+    const source = options?.source ?? "card";
     if (adminUnavailable || wslSaving) return;
     if (!Number.isInteger(next.port) || next.port < 1 || next.port > 65535) {
-      setWslError(t("rules.wslErrPort"));
+      const msg = t("rules.wslErrPort");
+      if (source === "modal") {
+        setWslModalError(msg);
+      } else {
+        setWslError(msg);
+      }
       return;
     }
-    setWslError(null);
+    if (source === "modal") {
+      setWslModalError(null);
+    } else {
+      setWslError(null);
+    }
     setWslSavedNotice(null);
+    if (wslSavedNoticeTimerRef.current !== null) {
+      window.clearTimeout(wslSavedNoticeTimerRef.current);
+      wslSavedNoticeTimerRef.current = null;
+    }
     setWslSaving(true);
     try {
       await api.saveWslProxyConfig(next);
       await onRefreshStatus(true);
       setWslDraft(next);
+      setWslError(null);
+      setWslModalError(null);
       if (options?.close) setWslConfigOpen(false);
       if (options?.notice !== false) {
         setWslSavedNotice(t("rules.wslSaved"));
+        wslSavedNoticeTimerRef.current = window.setTimeout(() => {
+          setWslSavedNotice(null);
+          wslSavedNoticeTimerRef.current = null;
+        }, 3000);
       }
     } catch (err) {
-      setWslError(String(err));
+      const msg = String(err);
+      if (source === "modal") {
+        setWslModalError(msg);
+      } else {
+        setWslError(msg);
+      }
       await onRefreshStatus(true);
     } finally {
       setWslSaving(false);
@@ -396,7 +430,7 @@ export function RulesPage({
         mode: "port",
         port_enabled: true,
       },
-      { notice: false },
+      { notice: false, source: "card" },
     );
   };
 
@@ -407,7 +441,7 @@ export function RulesPage({
       parsedPort < 1 ||
       parsedPort > 65535
     ) {
-      setWslError(t("rules.wslErrPort"));
+      setWslModalError(t("rules.wslErrPort"));
       return;
     }
     void saveWslConfig(
@@ -417,19 +451,19 @@ export function RulesPage({
         port_enabled: true,
         port: parsedPort,
       },
-      { close: true },
+      { close: true, source: "modal" },
     );
   };
 
   const handleRefreshWsl = async () => {
     if (adminUnavailable || wslRefreshing) return;
     setWslRefreshing(true);
-    setWslError(null);
+    setWslModalError(null);
     try {
       await api.refreshWslStatus();
       await onRefreshStatus(true);
     } catch (err) {
-      setWslError(String(err));
+      setWslModalError(String(err));
     } finally {
       setWslRefreshing(false);
     }
@@ -475,6 +509,9 @@ export function RulesPage({
     return () => {
       if (directBypassHighlightTimerRef.current !== null) {
         window.clearTimeout(directBypassHighlightTimerRef.current);
+      }
+      if (wslSavedNoticeTimerRef.current !== null) {
+        window.clearTimeout(wslSavedNoticeTimerRef.current);
       }
     };
   }, []);
@@ -1738,7 +1775,9 @@ export function RulesPage({
                 {wslStatus?.target_stale && (
                   <div className="setting-hint-warn">{t("rules.wslWarnStale")}</div>
                 )}
-                {savedWslConfig.enabled &&
+                {!serviceOffline &&
+                  !wslCoreStopped &&
+                  savedWslConfig.enabled &&
                   (wslStatus?.adapters.length ?? 0) > 0 &&
                   !wslStatus?.firewall_rule_synced && (
                     <div className="setting-hint-warn">{t("rules.wslWarnFirewall")}</div>
@@ -1754,6 +1793,7 @@ export function RulesPage({
               <div className="wsl-row-controls">
                 <CustomSelect
                   size="sm"
+                  className="wsl-target-select"
                   value={savedWslConfig.target_override ?? ""}
                   onChange={(value) =>
                     void saveWslConfig(
@@ -1763,7 +1803,7 @@ export function RulesPage({
                         port_enabled: true,
                         target_override: value ? value : null,
                       },
-                      { notice: false },
+                      { notice: false, source: "card" },
                     )
                   }
                   options={wslTargetOptions}
@@ -1771,11 +1811,12 @@ export function RulesPage({
                 />
                 <Button
                   size="sm"
-                  disabled={adminUnavailable}
+                  disabled={serviceOffline || !status}
                   onClick={() => {
                     setWslDraft(savedWslConfig);
                     setWslPortInput(String(savedWslConfig.port));
-                    setWslError(null);
+                    setWslModalError(null);
+                    setWslSavedNotice(null);
                     setWslConfigOpen(true);
                   }}
                 >
@@ -2032,7 +2073,7 @@ export function RulesPage({
 
       <Modal
         open={wslConfigOpen}
-        onClose={() => setWslConfigOpen(false)}
+        onClose={closeWslModal}
         preventClose={wslSaving}
         size="md"
         ariaLabel={t("rules.wslTitle")}
@@ -2046,7 +2087,7 @@ export function RulesPage({
         bodyClassName="modal-body"
         footer={
           <>
-            <Button disabled={wslSaving} onClick={() => setWslConfigOpen(false)}>
+            <Button disabled={wslSaving} onClick={closeWslModal}>
               {t("common.cancel")}
             </Button>
             <Button
@@ -2137,7 +2178,9 @@ export function RulesPage({
           <div className="inline-hint wsl-modal-toggles">{t("rules.wslMirroredTip")}</div>
         </div>
 
-        {wslError && <div className="inline-hint danger selectable">{wslError}</div>}
+        {wslModalError && (
+          <div className="inline-hint danger selectable">{wslModalError}</div>
+        )}
       </Modal>
 
       <Modal

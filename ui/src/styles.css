@@ -5430,6 +5430,10 @@ tbody tr:hover td {
   flex-wrap: wrap;
 }
 
+.wsl-target-select {
+  max-width: 220px;
+}
+
 .wsl-saved-notice {
   display: flex;
   align-items: center;

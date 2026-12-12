@@ -475,11 +475,15 @@ impl AntlaneEngine {
         mihomo.set_initial_system_updater(config.system_updater.clone(), config.default_proxy_id);
         let initial_wsl_env = crate::wsl::detect_wsl_environment();
         *state.wsl.adapters.write().unwrap() = initial_wsl_env.adapters.clone();
-        let initial_wsl_listen_ips: Vec<String> = initial_wsl_env
-            .adapters
-            .iter()
-            .map(|a| a.host_ip.to_string())
-            .collect();
+        let initial_wsl_listen_ips: Vec<String> = if config.wsl_proxy.enabled {
+            initial_wsl_env
+                .adapters
+                .iter()
+                .map(|a| a.host_ip.to_string())
+                .collect()
+        } else {
+            Vec::new()
+        };
         *state.wsl.status.write().unwrap() = crate::wsl::build_runtime_status(
             &config.wsl_proxy,
             &initial_wsl_env,
@@ -992,7 +996,7 @@ impl AntlaneEngine {
                 let fingerprint = (
                     env.adapters
                         .iter()
-                        .map(|a| format!("{}:{}", a.if_idx, a.host_ip))
+                        .map(|a| format!("{}:{}:{}", a.if_idx, a.host_ip, a.subnet_cidr))
                         .collect::<Vec<_>>(),
                     format!("{:?}", env.resolved_mode),
                 );

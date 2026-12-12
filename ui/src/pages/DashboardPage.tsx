@@ -837,25 +837,23 @@ export function DashboardPage({
                 <span className="dash-kv-key">{t("dash.wslRowLabel")}</span>
                 {(() => {
                   const wsl = status?.wsl_status;
-                  const port = wsl?.active_port ?? status?.config.wsl_proxy?.port ?? 7898;
                   if (!status?.config.wsl_proxy?.enabled) {
                     return <Badge tone="neutral">{t("rules.wslStateDisabled")}</Badge>;
+                  }
+                  if (serviceOffline) {
+                    return <Badge tone="neutral">{t("rules.wslStateCoreStopped")}</Badge>;
                   }
                   if (wsl?.active_port) {
                     return (
                       <Badge tone="accent" mono>
-                        {t("rules.wslStatePortOnly", { port })}
+                        {t("rules.wslStatePortOnly", { port: wsl.active_port })}
                       </Badge>
                     );
                   }
-                  if (!serviceOffline && status?.mihomo && !status.mihomo.running) {
+                  if (status?.mihomo && !status.mihomo.running) {
                     return <Badge tone="warn">{t("rules.wslStateCoreStopped")}</Badge>;
                   }
-                  return (
-                    <Badge tone="info" mono>
-                      {t("rules.wslStatePortOnly", { port })}
-                    </Badge>
-                  );
+                  return <Badge tone="warn">{t("rules.wslStateWaiting")}</Badge>;
                 })()}
               </div>
             )}

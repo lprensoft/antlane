@@ -1284,6 +1284,23 @@ fn reserved_wsl_mixed_port_for(wsl_proxy: &WslProxyConfig) -> Option<u16> {
     }
 }
 
+fn wsl_runtime_yaml_inputs_changed(
+    prev_cfg: &WslProxyConfig,
+    prev_ips: &[String],
+    next_cfg: &WslProxyConfig,
+    next_ips: &[String],
+) -> bool {
+    if !prev_cfg.enabled && !next_cfg.enabled {
+        return false;
+    }
+    prev_cfg.enabled != next_cfg.enabled
+        || prev_cfg.port != next_cfg.port
+        || prev_cfg.bypass_lan != next_cfg.bypass_lan
+        || prev_cfg.target_override != next_cfg.target_override
+        || prev_cfg.fallback_proxy_id != next_cfg.fallback_proxy_id
+        || prev_ips != next_ips
+}
+
 fn short_sha256_hex16(input: &str) -> String {
     let digest = Sha256::digest(input.as_bytes());
     let mut hex16 = String::with_capacity(16);
@@ -10226,19 +10243,24 @@ impl MihomoManager {
                 );
             }
         }
-        let (prev_cfg, prev_ips, prev_mode) = {
+        let (runtime_changed, prev_cfg, prev_ips, prev_mode) = {
             let mut c = self.wsl_proxy.write().unwrap();
             let mut i = self.wsl_listen_ips.write().unwrap();
             let mut m = self.wsl_detected_mode.write().unwrap();
             if *c == wsl_proxy && *i == listen_ips && *m == detected_mode {
                 return Ok(false);
             }
+            let runtime_changed =
+                wsl_runtime_yaml_inputs_changed(&c, &i, &wsl_proxy, &listen_ips);
             let prev = (c.clone(), i.clone(), *m);
             *c = wsl_proxy;
             *i = listen_ips;
             *m = detected_mode;
-            prev
+            (runtime_changed, prev.0, prev.1, prev.2)
         };
+        if !runtime_changed {
+            return Ok(false);
+        }
         let cfg = cfg_snapshot;
         let is_running = self.is_sidecar_running_locked().await;
         if cfg.enabled && is_running {
@@ -18722,6 +18744,94 @@ rules:
             .await
             .unwrap_err();
         assert!(err.to_string().contains("7898"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn wsl_runtime_yaml_inputs_changed_skips_metadata_and_disabled_drift() {
+        let disabled = WslProxyConfig::default();
+        let mut enabled = WslProxyConfig {
+            enabled: true,
+            mode: antlane_common::WslProxyMode::Port,
+            port_enabled: true,
+            port: 7898,
+            ..WslProxyConfig::default()
+        };
+        assert!(!wsl_runtime_yaml_inputs_changed(
+            &disabled,
+            &[],
+            &disabled,
+            &["172.18.176.1".into()],
+        ));
+        let mut legacy_variant = enabled.clone();
+        legacy_variant.mode = antlane_common::WslProxyMode::Transparent;
+        legacy_variant.port_enabled = false;
+        legacy_variant.proxy_dns = false;
+        assert!(!wsl_runtime_yaml_inputs_changed(
+            &enabled,
+            &["172.18.176.1".into()],
+            &legacy_variant,
+            &["172.18.176.1".into()],
+        ));
+        assert!(wsl_runtime_yaml_inputs_changed(
+            &disabled,
+            &[],
+            &enabled,
+            &[],
+        ));
+        enabled.port = 17898;
+        assert!(wsl_runtime_yaml_inputs_changed(
+            &legacy_variant,
+            &[],
+            &enabled,
+            &[],
+        ));
+        let mut bypass_changed = enabled.clone();
+        bypass_changed.bypass_lan = false;
+        assert!(wsl_runtime_yaml_inputs_changed(
+            &enabled,
+            &[],
+            &bypass_changed,
+            &[],
+        ));
+        let mut target_changed = enabled.clone();
+        target_changed.target_override = Some("Proxy".into());
+        assert!(wsl_runtime_yaml_inputs_changed(
+            &enabled,
+            &[],
+            &target_changed,
+            &[],
+        ));
+        let mut fb_changed = enabled.clone();
+        fb_changed.fallback_proxy_id = Some(Uuid::new_v4());
+        assert!(wsl_runtime_yaml_inputs_changed(
+            &enabled,
+            &[],
+            &fb_changed,
+            &[],
+        ));
+        assert!(wsl_runtime_yaml_inputs_changed(
+            &enabled,
+            &["172.18.176.1".into()],
+            &enabled,
+            &["172.22.0.1".into()],
+        ));
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-wsl-noop-reload-{}",
+            Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mgr = MihomoManager::new(&dir.join("config.json"), Arc::new(AtomicU32::new(0)));
+        mgr.set_initial_wsl_proxy(disabled.clone(), Vec::new(), WslNetworkMode::NotDetected);
+        let reloaded = mgr
+            .set_wsl_proxy(disabled, vec!["172.18.176.1".into()], WslNetworkMode::Nat, false)
+            .await
+            .expect("metadata-only disabled WSL sync should succeed without reload");
+        assert!(!reloaded);
+        assert_eq!(mgr.candidate_yaml_validation_count(), 0);
+        assert_eq!(mgr.wsl_detected_mode_for_engine(), WslNetworkMode::Nat);
         let _ = fs::remove_dir_all(&dir);
     }
 

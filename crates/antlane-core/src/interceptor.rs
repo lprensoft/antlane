@@ -3288,7 +3288,12 @@ fn handle_ipv4_tcp_packet(
     state: &SharedInterceptorState,
 ) -> bool {
     // WSL 2 relay reply reflection: outbound host_ip:relay_port -> wsl_ip:wsl_port.
-    if addr.outbound() && pkt_slice.len() >= 40 && (pkt_slice[0] >> 4) == 4 && pkt_slice[9] == 6 {
+    if state.wsl.forward_active.load(Ordering::Acquire)
+        && addr.outbound()
+        && pkt_slice.len() >= 40
+        && (pkt_slice[0] >> 4) == 4
+        && pkt_slice[9] == 6
+    {
         let ihl = ((pkt_slice[0] & 0x0F) as usize) * 4;
         if ihl >= 20 && pkt_slice.len() >= ihl + 20 {
             let src_port = u16::from_be_bytes([pkt_slice[ihl], pkt_slice[ihl + 1]]);
@@ -4006,7 +4011,10 @@ fn try_handle_wsl_inbound_tcp_dns(
     let dst_ip = Ipv4Addr::new(pkt_slice[16], pkt_slice[17], pkt_slice[18], pkt_slice[19]);
     let src_port = u16::from_be_bytes([pkt_slice[ihl], pkt_slice[ihl + 1]]);
     let dst_port = u16::from_be_bytes([pkt_slice[ihl + 2], pkt_slice[ihl + 3]]);
-    if dst_port != 53 || state.wsl.adapters.read().unwrap().is_empty() {
+    if !state.wsl.forward_active.load(Ordering::Acquire)
+        || dst_port != 53
+        || state.wsl.adapters.read().unwrap().is_empty()
+    {
         return false;
     }
     let (engine_enabled, wsl_enabled, proxy_dns) = {
@@ -4858,7 +4866,10 @@ fn handle_inbound_wsl_udp(
     let dst_ip = Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]);
     let src_port = u16::from_be_bytes([packet[ihl], packet[ihl + 1]]);
     let dst_port = u16::from_be_bytes([packet[ihl + 2], packet[ihl + 3]]);
-    if dst_port != 53 || state.wsl.adapters.read().unwrap().is_empty() {
+    if !state.wsl.forward_active.load(Ordering::Acquire)
+        || dst_port != 53
+        || state.wsl.adapters.read().unwrap().is_empty()
+    {
         return false;
     }
     let (engine_enabled, wsl_enabled, proxy_dns) = {
@@ -7666,6 +7677,54 @@ mod tests {
         assert!(inject.outbound());
         assert_eq!(inject.network().if_idx, 17);
         assert!(ipv4_udp_checksums_valid(&packet));
+    }
+
+    #[test]
+    fn handle_inbound_wsl_udp_ignores_dns_when_forward_layer_is_inactive() {
+        let state = make_forward_test_state();
+        {
+            let mut cfg = state.config.write().unwrap();
+            cfg.engine_enabled = true;
+            cfg.wsl_proxy.enabled = true;
+            cfg.wsl_proxy.proxy_dns = true;
+        }
+        *state.wsl.adapters.write().unwrap() = vec![
+            crate::wsl::subnet_from_ip_prefix(
+                "vEthernet (WSL)",
+                17,
+                Ipv4Addr::new(172, 20, 112, 1),
+                20,
+            )
+            .unwrap(),
+        ];
+        *state.dns_state.write().unwrap() = RuntimeDnsState {
+            scope: DnsProxyScope::SystemTransparent,
+            enhanced_mode: DnsEnhancedMode::FakeIp,
+            block_dot_853: false,
+            fail_closed: false,
+            dns_port: Some(15353),
+            mihomo_healthy: true,
+            bootstrap_ips: Vec::new(),
+        };
+        assert!(!state.wsl.forward_active.load(Ordering::Acquire));
+
+        let mut pkt = vec![0u8; 28 + 12];
+        pkt[0] = 0x45;
+        pkt[3] = pkt.len() as u8;
+        pkt[9] = 17;
+        pkt[12..16].copy_from_slice(&[172, 20, 118, 42]);
+        pkt[16..20].copy_from_slice(&[172, 20, 112, 1]);
+        pkt[20..22].copy_from_slice(&51000u16.to_be_bytes());
+        pkt[22..24].copy_from_slice(&53u16.to_be_bytes());
+        pkt[24..26].copy_from_slice(&(8u16 + 12u16).to_be_bytes());
+        let addr = WinDivertAddress::default();
+
+        assert!(
+            !handle_inbound_wsl_udp(&pkt, &addr, &state),
+            "UDP/53 to WSL host IP must not be hijacked when forward layer is inactive"
+        );
+        assert_eq!(state.counters.total_connections.load(Ordering::Relaxed), 0);
+        assert_eq!(state.counters.total_proxied.load(Ordering::Relaxed), 0);
     }
 
     fn ipv4_udp_checksums_valid(packet: &[u8]) -> bool {
