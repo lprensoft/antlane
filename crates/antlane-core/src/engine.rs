@@ -252,14 +252,18 @@ impl AntlaneEngine {
 
     pub async fn start(config_path: Option<PathBuf>) -> Result<Arc<Self>> {
         let config_path = config_path.unwrap_or_else(Self::default_config_path);
-        let (mut config, config_error) = match load_config_state_with_recovery(&config_path) {
-            ConfigLoadState::NotFound => (AppConfig::default(), None),
-            ConfigLoadState::Loaded(cfg) => (cfg, None),
-            ConfigLoadState::Failed(err) => {
-                error!("{err}");
-                (AppConfig::default(), Some(err))
-            }
-        };
+        let (mut config, config_error, has_dpapi_decrypt_failure) =
+            match load_config_state_with_recovery(&config_path) {
+                ConfigLoadState::NotFound => (AppConfig::default(), None, false),
+                ConfigLoadState::Loaded {
+                    config,
+                    has_dpapi_decrypt_failure,
+                } => (config, None, has_dpapi_decrypt_failure),
+                ConfigLoadState::Failed(err) => {
+                    error!("{err}");
+                    (AppConfig::default(), Some(err), false)
+                }
+            };
         let config_load_failed = config_error.is_some();
         let mihomo_pid = Arc::new(AtomicU32::new(0));
         let mihomo = MihomoManager::new(&config_path, Arc::clone(&mihomo_pid));
@@ -274,8 +278,19 @@ impl AntlaneEngine {
                         "Migrated {migrated_count} legacy external-proxy config items ({enabled_migrated} enabled rules) to built-in mihomo"
                     );
                 }
-                if let Err(e) = save_config(&config_path, &config) {
-                    warn!("Failed persisting migrated config {}: {}", config_path.display(), e);
+                if should_persist_startup_migration(config_load_failed, has_dpapi_decrypt_failure) {
+                    if let Err(e) = save_config(&config_path, &config) {
+                        warn!(
+                            "Failed persisting migrated config {}: {}",
+                            config_path.display(),
+                            e
+                        );
+                    }
+                } else {
+                    warn!(
+                        "Skipping persisting startup migration to {} because DPAPI decryption failed for one or more proxy credentials",
+                        config_path.display()
+                    );
                 }
                 if enabled_migrated > 0 && !mihomo.config().enabled {
                     if let Err(e) = mihomo.enable_for_migration() {
@@ -402,11 +417,18 @@ impl AntlaneEngine {
             && migrate_wsl_proxy_startup_config(&mut config, &mihomo.config(), relay_port)
         {
             *state.config.write().unwrap() = config.clone();
-            if let Err(e) = save_config(&config_path, &config) {
+            if should_persist_startup_migration(config_load_failed, has_dpapi_decrypt_failure) {
+                if let Err(e) = save_config(&config_path, &config) {
+                    warn!(
+                        "Failed persisting migrated WSL proxy config {}: {}",
+                        config_path.display(),
+                        e
+                    );
+                }
+            } else {
                 warn!(
-                    "Failed persisting migrated WSL proxy config {}: {}",
-                    config_path.display(),
-                    e
+                    "Skipping persisting migrated WSL proxy config to {} because DPAPI decryption failed for one or more proxy credentials",
+                    config_path.display()
                 );
             }
         }
@@ -633,7 +655,7 @@ impl AntlaneEngine {
     #[doc(hidden)]
     pub fn new_offline_for_test(config_path: PathBuf) -> Arc<Self> {
         let (config, initial_config_error) = match load_config_state_with_recovery(&config_path) {
-            ConfigLoadState::Loaded(cfg) => (cfg, None),
+            ConfigLoadState::Loaded { config, .. } => (config, None),
             ConfigLoadState::NotFound => (AppConfig::default(), None),
             ConfigLoadState::Failed(err) => (AppConfig::default(), Some(err)),
         };
@@ -1058,6 +1080,12 @@ impl AntlaneEngine {
         flush_windows_dns_cache()
     }
 
+    fn sync_wsl_listener_status_from_mihomo(&self) {
+        let mut wsl_status = self.state.wsl.status.write().unwrap();
+        wsl_status.active_port = self.mihomo.runtime_wsl_mixed_port();
+        wsl_status.active_listen_ips = self.mihomo.runtime_wsl_listen_ips();
+    }
+
     async fn sync_mihomo_runtime_to_state(&self) {
         let next_blocked = self.mihomo.runtime_direct_blocked_rules();
         let next_blocked_map: HashMap<Uuid, String> = next_blocked
@@ -1082,11 +1110,7 @@ impl AntlaneEngine {
             self.mihomo.runtime_wsl_route(),
         );
         self.sync_dns_state();
-        {
-            let mut wsl_status = self.state.wsl.status.write().unwrap();
-            wsl_status.active_port = self.mihomo.runtime_wsl_mixed_port();
-            wsl_status.active_listen_ips = self.mihomo.runtime_wsl_listen_ips();
-        }
+        self.sync_wsl_listener_status_from_mihomo();
 
         let mihomo_exe = self.mihomo.verified_wfp_exempt_binary_path();
         {
@@ -1113,11 +1137,6 @@ impl AntlaneEngine {
         let mihomo_enabled = self.mihomo.config().enabled;
         if !mihomo_enabled && !has_builtin_rule {
             self.sync_dns_state();
-        {
-            let mut wsl_status = self.state.wsl.status.write().unwrap();
-            wsl_status.active_port = self.mihomo.runtime_wsl_mixed_port();
-            wsl_status.active_listen_ips = self.mihomo.runtime_wsl_listen_ips();
-        }
             return;
         }
         let mut changed = false;
@@ -1156,11 +1175,6 @@ impl AntlaneEngine {
         }
 
         self.sync_dns_state();
-        {
-            let mut wsl_status = self.state.wsl.status.write().unwrap();
-            wsl_status.active_port = self.mihomo.runtime_wsl_mixed_port();
-            wsl_status.active_listen_ips = self.mihomo.runtime_wsl_listen_ips();
-        }
 
         if changed {
             self.state.clear_caches();
@@ -1242,11 +1256,6 @@ impl AntlaneEngine {
         let relay_port = self.try_load_windivert_locked().await?;
         self.state.clear_caches();
         self.sync_dns_state();
-        {
-            let mut wsl_status = self.state.wsl.status.write().unwrap();
-            wsl_status.active_port = self.mihomo.runtime_wsl_mixed_port();
-            wsl_status.active_listen_ips = self.mihomo.runtime_wsl_listen_ips();
-        }
         if self.config_error.read().unwrap().is_none() {
             let mut wfp_guard = self.wfp.lock().await;
             if let Err(e) = self.sync_wfp_state_locked(&mut wfp_guard, relay_port) {
@@ -5722,7 +5731,10 @@ fn load_config_state_with_recovery(path: &Path) -> ConfigLoadState {
 #[derive(Debug)]
 enum ConfigLoadState {
     NotFound,
-    Loaded(AppConfig),
+    Loaded {
+        config: AppConfig,
+        has_dpapi_decrypt_failure: bool,
+    },
     Failed(String),
 }
 
@@ -5730,18 +5742,33 @@ fn should_sweep_wfp_on_startup(config_load_failed: bool, needs_wfp: bool) -> boo
     !config_load_failed && !needs_wfp
 }
 
+fn should_persist_startup_migration(
+    config_load_failed: bool,
+    has_dpapi_decrypt_failure: bool,
+) -> bool {
+    !config_load_failed && !has_dpapi_decrypt_failure
+}
+
 fn load_config_state(path: &Path) -> ConfigLoadState {
     match std::fs::read_to_string(path) {
         Ok(text) => match serde_json::from_str::<AppConfig>(&text) {
             Ok(mut cfg) => {
+                let mut has_dpapi_decrypt_failure = false;
                 for proxy in &mut cfg.proxies {
                     if let Some(stored) = proxy.password.as_deref() {
                         if stored.starts_with("dpapi:") {
-                            proxy.password = dpapi_decrypt_local_machine(stored);
+                            let decrypted = dpapi_decrypt_local_machine(stored);
+                            if decrypted.is_none() {
+                                has_dpapi_decrypt_failure = true;
+                            }
+                            proxy.password = decrypted;
                         }
                     }
                 }
-                ConfigLoadState::Loaded(cfg)
+                ConfigLoadState::Loaded {
+                    config: cfg,
+                    has_dpapi_decrypt_failure,
+                }
             }
             Err(e) => ConfigLoadState::Failed(format!("解析配置文件 {} 失败: {}", path.display(), e)),
         },
@@ -5986,11 +6013,37 @@ pub(crate) fn migrate_legacy_external_proxy_rules(cfg: &mut AppConfig) -> (usize
     (total_changes, enabled_migrated)
 }
 
+fn is_loopback_tcp_udp_port_bindable(port: u16) -> bool {
+    port != 0
+        && std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
+        && std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok()
+}
+
 pub(crate) fn migrate_wsl_proxy_startup_config(
     config: &mut AppConfig,
     mihomo_cfg: &MihomoConfig,
     relay_port: u16,
 ) -> bool {
+    migrate_wsl_proxy_startup_config_with(
+        config,
+        mihomo_cfg,
+        relay_port,
+        is_loopback_tcp_udp_port_bindable,
+        crate::mihomo::allocate_loopback_tcp_udp_port,
+    )
+}
+
+fn migrate_wsl_proxy_startup_config_with<F, A>(
+    config: &mut AppConfig,
+    mihomo_cfg: &MihomoConfig,
+    relay_port: u16,
+    mut is_port_bindable: F,
+    mut allocate_fallback: A,
+) -> bool
+where
+    F: FnMut(u16) -> bool,
+    A: FnMut(&HashSet<u16>) -> Result<u16>,
+{
     let mut changed = false;
     if config.wsl_proxy.port == 0 {
         config.wsl_proxy.port = 7898;
@@ -6021,8 +6074,11 @@ pub(crate) fn migrate_wsl_proxy_startup_config(
             let original = config.wsl_proxy.port;
             let mut replacement = 7898u16;
             let mut found = None;
-            for _ in 0..u16::MAX {
-                if replacement != 0 && !reserved.contains(&replacement) {
+            for _ in 0..128 {
+                if replacement != 0
+                    && !reserved.contains(&replacement)
+                    && is_port_bindable(replacement)
+                {
                     found = Some(replacement);
                     break;
                 }
@@ -6030,6 +6086,9 @@ pub(crate) fn migrate_wsl_proxy_startup_config(
                 if replacement == 0 {
                     replacement = 1;
                 }
+            }
+            if found.is_none() {
+                found = allocate_fallback(&reserved).ok();
             }
             if let Some(new_port) = found {
                 warn!(
@@ -6423,8 +6482,40 @@ mod tests {
         std::fs::write(&empty_valid, "{}").unwrap();
         assert!(matches!(
             load_config_state(&empty_valid),
-            ConfigLoadState::Loaded(_)
+            ConfigLoadState::Loaded {
+                has_dpapi_decrypt_failure: false,
+                ..
+            }
         ));
+
+        let dpapi_fail = dir.join("dpapi_fail.json");
+        let proxy_id = Uuid::new_v4();
+        std::fs::write(
+            &dpapi_fail,
+            serde_json::json!({
+                "proxies": [{
+                    "id": proxy_id,
+                    "name": "Encrypted",
+                    "protocol": "socks5",
+                    "host": "127.0.0.1",
+                    "port": 7898,
+                    "password": "dpapi:not-valid-base64",
+                    "udp_enabled": true
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(matches!(
+            load_config_state(&dpapi_fail),
+            ConfigLoadState::Loaded {
+                has_dpapi_decrypt_failure: true,
+                ..
+            }
+        ));
+        assert!(!should_persist_startup_migration(false, true));
+        assert!(!should_persist_startup_migration(true, false));
+        assert!(should_persist_startup_migration(false, false));
 
         let corrupted = dir.join("corrupted.json");
         std::fs::write(&corrupted, "{not valid json").unwrap();
@@ -11459,28 +11550,63 @@ rules:
         mihomo_cfg.mixed_port_enabled = true;
         mihomo_cfg.mixed_port = 7899;
 
-        assert!(migrate_wsl_proxy_startup_config(
+        assert!(migrate_wsl_proxy_startup_config_with(
             &mut cfg,
             &mihomo_cfg,
-            19081
+            19081,
+            |port| port != 7900,
+            |_| unreachable!("nearby port should succeed"),
         ));
         assert_eq!(cfg.wsl_proxy.mode, antlane_common::WslProxyMode::Port);
         assert!(cfg.wsl_proxy.port_enabled);
-        assert_eq!(cfg.wsl_proxy.port, 7900);
-        assert!(!migrate_wsl_proxy_startup_config(
+        assert_eq!(cfg.wsl_proxy.port, 7901);
+        assert!(!migrate_wsl_proxy_startup_config_with(
             &mut cfg,
             &mihomo_cfg,
-            19081
+            19081,
+            |_| true,
+            |_| unreachable!(),
         ));
+
+        let mut fallback_cfg = AppConfig::default();
+        fallback_cfg.proxies = cfg.proxies.clone();
+        fallback_cfg.wsl_proxy = WslProxyConfig {
+            enabled: true,
+            mode: antlane_common::WslProxyMode::Transparent,
+            port_enabled: false,
+            port: 7898,
+            ..WslProxyConfig::default()
+        };
+        assert!(migrate_wsl_proxy_startup_config_with(
+            &mut fallback_cfg,
+            &mihomo_cfg,
+            19081,
+            |_| false,
+            |used| {
+                assert!(used.contains(&7898));
+                assert!(used.contains(&7899));
+                assert!(used.contains(&19081));
+                Ok(31042)
+            },
+        ));
+        assert_eq!(fallback_cfg.wsl_proxy.port, 31042);
+
+        let tcp_guard = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let tcp_port = tcp_guard.local_addr().unwrap().port();
+        assert!(!is_loopback_tcp_udp_port_bindable(tcp_port));
+        drop(tcp_guard);
+        assert!(is_loopback_tcp_udp_port_bindable(tcp_port));
 
         let mut disabled_cfg = AppConfig::default();
         disabled_cfg.proxies = cfg.proxies.clone();
         disabled_cfg.wsl_proxy.enabled = false;
         disabled_cfg.wsl_proxy.port = 7898;
-        assert!(!migrate_wsl_proxy_startup_config(
+        assert!(!migrate_wsl_proxy_startup_config_with(
             &mut disabled_cfg,
             &mihomo_cfg,
-            19081
+            19081,
+            |_| true,
+            |_| unreachable!(),
         ));
         assert_eq!(disabled_cfg.wsl_proxy.port, 7898);
     }

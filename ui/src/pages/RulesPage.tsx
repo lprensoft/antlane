@@ -298,7 +298,7 @@ export function RulesPage({
   const wslEnvSnippet =
     wslStatus?.detected_network_mode === "mirrored"
       ? `export http_proxy=http://127.0.0.1:${wslEnvPort} https_proxy=http://127.0.0.1:${wslEnvPort} all_proxy=socks5h://127.0.0.1:${wslEnvPort}`
-      : `HOST_IP=$(ip route show default | awk 'NR==1 {print $3; exit}') && [ -n "\${HOST_IP}" ] && export http_proxy=http://\${HOST_IP}:${wslEnvPort} https_proxy=http://\${HOST_IP}:${wslEnvPort} all_proxy=socks5h://\${HOST_IP}:${wslEnvPort}`;
+      : `HOST_IP=$(ip -4 route show default | awk '$2=="via" {print $3; exit}') && [ -n "\${HOST_IP}" ] && export http_proxy=http://\${HOST_IP}:${wslEnvPort} https_proxy=http://\${HOST_IP}:${wslEnvPort} all_proxy=socks5h://\${HOST_IP}:${wslEnvPort}`;
 
   const wslDescription = (() => {
     if (!wslStatus?.wsl_installed) return t("rules.wslDescNoWsl");

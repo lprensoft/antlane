@@ -1238,7 +1238,7 @@ fn allocate_loopback_port() -> Result<u16> {
     Ok(listener.local_addr()?.port())
 }
 
-fn allocate_loopback_tcp_udp_port(used: &HashSet<u16>) -> Result<u16> {
+pub(crate) fn allocate_loopback_tcp_udp_port(used: &HashSet<u16>) -> Result<u16> {
     // Phase 1: ask OS for an ephemeral UDP port first (avoids Windows UDP excluded port ranges),
     // holding rejected UDP sockets open so Windows advances instead of returning the same port.
     let mut held_udp = Vec::with_capacity(64);
