@@ -9608,6 +9608,10 @@ pub struct MihomoManager {
     proxies_cache_epoch: AtomicU64,
     runtime_config_generation: AtomicU64,
     profile_restore_epoch: AtomicU64,
+    #[cfg(test)]
+    fail_next_reload_error: Mutex<Option<String>>,
+    #[cfg(test)]
+    candidate_yaml_validation_count: AtomicU64,
 }
 
 fn hash_profile_yaml_bytes(yaml: &str) -> [u8; 32] {
@@ -9872,6 +9876,10 @@ impl MihomoManager {
             proxies_cache_epoch: AtomicU64::new(0),
             runtime_config_generation: AtomicU64::new(0),
             profile_restore_epoch: AtomicU64::new(0),
+            #[cfg(test)]
+            fail_next_reload_error: Mutex::new(None),
+            #[cfg(test)]
+            candidate_yaml_validation_count: AtomicU64::new(0),
         });
         mgr.prepare_home_dir_and_geoip();
         mgr
@@ -10208,6 +10216,22 @@ impl MihomoManager {
     #[cfg(test)]
     pub(crate) fn wsl_proxy_config(&self) -> WslProxyConfig {
         self.wsl_proxy.read().unwrap().clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_custom_binary_path(&self, path: Option<String>) {
+        self.config.write().unwrap().custom_binary_path = path;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_next_reload_failure(&self, msg: impl Into<String>) {
+        *self.fail_next_reload_error.lock().unwrap() = Some(msg.into());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn candidate_yaml_validation_count(&self) -> u64 {
+        self.candidate_yaml_validation_count
+            .load(Ordering::Relaxed)
     }
 
     pub fn set_initial_wsl_proxy(
@@ -12630,6 +12654,10 @@ impl MihomoManager {
         live_override: Option<&LiveProxySelections>,
         defer_post_reload_align: bool,
     ) -> Result<bool> {
+        #[cfg(test)]
+        if let Some(err_msg) = self.fail_next_reload_error.lock().unwrap().take() {
+            bail!("{err_msg}");
+        }
         let cfg = self.config.read().unwrap().clone();
         if !cfg.enabled {
             self.stop_locked().await;
@@ -13726,6 +13754,9 @@ impl MihomoManager {
         explicit_binary: Option<&Path>,
         wsl_proxy: &WslProxyConfig,
     ) -> Result<()> {
+        #[cfg(test)]
+        self.candidate_yaml_validation_count
+            .fetch_add(1, Ordering::Relaxed);
         self.prepare_home_dir_and_geoip();
         let mut used_ports: HashSet<u16> = HashSet::new();
         if cfg.mixed_port_enabled && cfg.mixed_port > 0 {
@@ -14436,7 +14467,16 @@ impl MihomoManager {
         *self.next_restart_at.lock().unwrap() = None;
 
         if new_cfg.enabled {
-            match self.resolve_binary_path_for_config(&new_cfg) {
+            let binary_check = self.resolve_binary_path_for_config(&new_cfg);
+            // Deterministic test hook: an injected reload failure must reach the
+            // post-commit reload/rollback path even when no real binary exists.
+            #[cfg(test)]
+            let binary_check = if self.fail_next_reload_error.lock().unwrap().is_some() {
+                Ok(std::path::PathBuf::new())
+            } else {
+                binary_check
+            };
+            match binary_check {
                 Ok(_) => {
                     if let Err(reload_err) = self.reload_locked(block_ipv6_on_proxy).await {
                         warn!(
@@ -19043,6 +19083,11 @@ rules:
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let mgr = MihomoManager::new(&dir.join("config.json"), Arc::new(AtomicU32::new(0)));
+        mgr.set_test_custom_binary_path(Some(
+            dir.join("missing-test-mihomo.exe")
+                .to_string_lossy()
+                .into_owned(),
+        ));
         mgr.set_initial_wsl_proxy(
             WslProxyConfig {
                 enabled: true,
@@ -19108,6 +19153,11 @@ rules:
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let mgr = MihomoManager::new(&dir.join("config.json"), Arc::new(AtomicU32::new(0)));
+        mgr.set_test_custom_binary_path(Some(
+            dir.join("missing-test-mihomo.exe")
+                .to_string_lossy()
+                .into_owned(),
+        ));
         let existing_wsl = WslProxyConfig {
             enabled: true,
             mode: antlane_common::WslProxyMode::Transparent,
@@ -19121,16 +19171,17 @@ rules:
             WslNetworkMode::Nat,
         );
         let mut restored_cfg = MihomoConfig::default();
-        // No bundled/custom mihomo binary is available in this offline test home, so the
-        // post-commit reload necessarily fails and must roll the WSL snapshot back.
+        // Fault injection keeps this test deterministic regardless of whether a real
+        // mihomo binary exists beside the test executable.
         restored_cfg.enabled = true;
         let restored_wsl = WslProxyConfig {
-            enabled: true,
+            enabled: false,
             mode: antlane_common::WslProxyMode::Port,
             port_enabled: true,
             port: 17897,
             ..WslProxyConfig::default()
         };
+        mgr.inject_next_reload_failure("injected test reload failure");
         let res = mgr
             .restore_from_backup_with_quic(
                 restored_cfg,
@@ -19146,8 +19197,14 @@ rules:
                 false,
                 false,
             )
-            .await;
-        assert!(res.is_err(), "missing mihomo binary must fail the reload");
+            .await
+            .unwrap_err();
+        assert!(
+            res.to_string()
+                .contains("injected test reload failure"),
+            "unexpected restore error: {res}"
+        );
+        assert_eq!(mgr.candidate_yaml_validation_count(), 1);
         let rolled_back = mgr.wsl_proxy_config();
         assert_eq!(rolled_back.enabled, existing_wsl.enabled);
         assert_eq!(rolled_back.mode, existing_wsl.mode);
@@ -19167,6 +19224,11 @@ rules:
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let mgr = MihomoManager::new(&dir.join("config.json"), Arc::new(AtomicU32::new(0)));
+        mgr.set_test_custom_binary_path(Some(
+            dir.join("missing-test-mihomo.exe")
+                .to_string_lossy()
+                .into_owned(),
+        ));
         let existing_wsl = WslProxyConfig::default();
         mgr.set_initial_wsl_proxy(
             existing_wsl.clone(),

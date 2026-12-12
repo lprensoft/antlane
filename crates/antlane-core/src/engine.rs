@@ -11081,6 +11081,11 @@ rules:
         };
         save_config(&cfg_path, &current).unwrap();
         let engine = AntlaneEngine::new_offline_for_test(cfg_path.clone());
+        engine.mihomo.set_test_custom_binary_path(Some(
+            dir.join("missing-test-mihomo.exe")
+                .to_string_lossy()
+                .into_owned(),
+        ));
 
         let mut imported = current.clone();
         imported.wsl_proxy = antlane_common::WslProxyConfig {
@@ -11103,30 +11108,67 @@ rules:
             tls: false,
             tls_server_name: None,
         }];
+        let mihomo_cfg = MihomoConfig {
+            enabled: true,
+            ..MihomoConfig::default()
+        };
+        let profile_id = Uuid::new_v4();
+        let profile_yaml = r#"proxies:
+  - name: "Import Node"
+    type: socks5
+    server: 127.0.0.1
+    port: 1080
+rules:
+  - MATCH,DIRECT
+"#
+        .to_string();
+        let mut profile_registry = crate::mihomo_profiles::MihomoProfileRegistry::default();
+        profile_registry.active_profile_id = Some(profile_id);
+        profile_registry.profiles = vec![MihomoProfile {
+            id: profile_id,
+            name: "Import Profile".into(),
+            source_type: antlane_common::ProfileSourceType::Remote,
+            url: Some("https://example.com/import.yaml".into()),
+            user_agent: None,
+            update_interval_minutes: 0,
+            use_proxy_for_update: false,
+            updated_at_ms: 1,
+            subscription_info: None,
+            home_page: None,
+            last_error: None,
+        }];
+        let backup_pass = "test-backup-pass";
         let backup_json = crate::backup::build_backup_json(
             &imported,
-            &MihomoConfig::default(),
+            &mihomo_cfg,
             Some((
-                crate::mihomo_profiles::MihomoProfileRegistry::default(),
-                HashMap::new(),
+                profile_registry,
+                HashMap::from([(profile_id, profile_yaml)]),
             )),
             None,
             None,
-            false,
-            None,
+            true,
+            Some(backup_pass),
         )
         .unwrap();
 
         engine
-            .preview_backup(backup_json.clone(), None)
+            .preview_backup(backup_json.clone(), Some(backup_pass.to_string()))
             .await
             .expect("backup preview should succeed for a disabled-WSL backup");
-        let import_res = engine.import_backup(backup_json, None).await;
+        let import_res = engine
+            .import_backup(backup_json, Some(backup_pass.to_string()))
+            .await;
         assert!(
             import_res.is_ok(),
             "backup import must not reuse the old enabled WSL proxy for validation: {:?}",
             import_res.err()
         );
+        assert!(
+            engine.mihomo.candidate_yaml_validation_count() >= 1,
+            "candidate YAML validation must execute during backup import"
+        );
+        assert!(engine.mihomo.config().enabled);
         assert!(!engine.state.config.read().unwrap().wsl_proxy.enabled);
         assert!(!engine.mihomo.wsl_proxy_config().enabled);
         let _ = std::fs::remove_dir_all(&dir);
