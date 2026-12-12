@@ -1122,6 +1122,24 @@ textarea,
   font-weight: 600;
 }
 
+.badge.is-clickable {
+  border: none;
+  line-height: inherit;
+  cursor: pointer;
+  transition: background-color 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.badge.is-clickable:hover {
+  background: var(--accent-soft);
+  color: var(--accent);
+  box-shadow: inset 0 0 0 1px var(--accent-border);
+}
+
+.badge.is-clickable:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
 .decision-badge {
   white-space: nowrap;
   cursor: help;
@@ -1611,26 +1629,6 @@ textarea,
   flex-shrink: 0;
 }
 
-.routing-active-template-pill {
-  display: inline-flex;
-  align-items: center;
-  padding: 2px 9px;
-  border-radius: 999px;
-  border: 1px solid var(--border);
-  background: var(--card-bg);
-  color: var(--text-secondary);
-  font-size: 11.5px;
-  font-weight: 500;
-  cursor: pointer;
-  transition: border-color 0.14s ease, color 0.14s ease, background-color 0.14s ease;
-}
-
-.routing-active-template-pill:hover {
-  border-color: var(--accent-border);
-  color: var(--accent);
-  background: var(--accent-soft);
-}
-
 .routing-templates-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
@@ -1669,17 +1667,6 @@ textarea,
   align-items: center;
   gap: 6px;
   flex-wrap: wrap;
-}
-
-.routing-template-stat {
-  display: inline-flex;
-  align-items: center;
-  padding: 2px 8px;
-  border-radius: 999px;
-  background: var(--pane-bg);
-  border: 1px solid var(--border);
-  font-size: 11px;
-  color: var(--text-secondary);
 }
 
 .routing-template-modal-body {

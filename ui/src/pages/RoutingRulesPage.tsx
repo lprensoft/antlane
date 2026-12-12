@@ -1087,15 +1087,14 @@ export function RoutingRulesPage({
                       ? ` · ${t("routing.statsCappedHint", { max: MAX_BACKEND_RULES_LIMIT })}`
                       : ""}
                   </span>
-                  <button
-                    type="button"
-                    className="routing-active-template-pill"
+                  <Badge
+                    tone="neutral"
                     onClick={() => onSubTabChange("templates")}
                   >
                     {t("routing.activeTemplatePill", {
                       name: activeTemplateDisplayName,
                     })}
-                  </button>
+                  </Badge>
                 </div>
                 {hasActiveFilters && (
                   <button
@@ -1294,11 +1293,11 @@ export function RoutingRulesPage({
               </p>
 
               <div className="routing-template-meta">
-                <span className="routing-template-stat">
+                <Badge tone="neutral">
                   {hasActiveProfile && activeProfileName
                     ? t("routing.subDefaultActiveProfile", { name: activeProfileName })
                     : t("routing.subDefaultNoProfile")}
-                </span>
+                </Badge>
               </div>
 
               <div className="profile-card-actions">
@@ -1397,21 +1396,21 @@ export function RoutingRulesPage({
                   {desc && <p className="routing-template-desc">{desc}</p>}
 
                   <div className="routing-template-meta">
-                    <span className="routing-template-stat">
+                    <Badge tone="neutral">
                       {t("routing.tplStatGroups", { count: tpl.group_count })}
-                    </span>
-                    <span className="routing-template-stat">
+                    </Badge>
+                    <Badge tone="neutral">
                       {t("routing.tplStatProviders", {
                         count: tpl.rule_provider_count,
                       })}
-                    </span>
-                    <span className="routing-template-stat">
+                    </Badge>
+                    <Badge tone="neutral">
                       {t("routing.tplStatRules", { count: tpl.rule_count })}
-                    </span>
+                    </Badge>
                     {tpl.has_sniffer && (
-                      <span className="routing-template-stat">
+                      <Badge tone="neutral">
                         {t("routing.tplStatSniffer")}
-                      </span>
+                      </Badge>
                     )}
                   </div>
 
