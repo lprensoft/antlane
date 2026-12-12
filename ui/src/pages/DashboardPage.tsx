@@ -585,7 +585,7 @@ export function DashboardPage({
                 <button
                   type="button"
                   className={`dash-chip-toggle ${wslChipReady ? "is-on" : ""}`}
-                  aria-label={t("dash.wslRowLabel")}
+                  aria-label={chipTitle}
                   title={chipTitle}
                   onClick={() => onNavigate("rules")}
                 >
