@@ -557,7 +557,7 @@ export function DashboardPage({
       {/* Row 1 + Row 2 (2 Columns) */}
       <section className="dash-bento-grid">
         {/* Card 1: Routing & Mixed Port */}
-        <div className="dash-card">
+        <div className="dash-card dash-card-kv">
           <div className="dash-card-head">
             <div className="dash-card-title-wrap">
               <span className="dash-tile-icon is-blue">
@@ -565,6 +565,47 @@ export function DashboardPage({
               </span>
               <span className="dash-card-title">{t("dash.generalTitle")}</span>
             </div>
+            {status?.config.wsl_proxy?.enabled && (() => {
+              const wsl = status.wsl_status;
+              const wslCoreStopped = Boolean(
+                serviceOffline || (status.mihomo && !status.mihomo.running),
+              );
+              const wslActivePort = !wslCoreStopped ? (wsl?.active_port ?? null) : null;
+              const wslChipReady = Boolean(wslActivePort);
+              const listenIps =
+                wsl?.active_listen_ips && wsl.active_listen_ips.length > 0
+                  ? ` (${wsl.active_listen_ips.join(", ")})`
+                  : "";
+              const chipTitle = wslChipReady
+                ? `${t("dash.wslRowLabel")} · ${t("rules.wslStatePortOnly", { port: wslActivePort! })}${listenIps}`
+                : wslCoreStopped
+                  ? `${t("dash.wslRowLabel")} · ${t("rules.wslStateCoreStopped")}`
+                  : `${t("dash.wslRowLabel")} · ${t("rules.wslStateWaiting")}`;
+              return (
+                <button
+                  type="button"
+                  className={`dash-chip-toggle ${wslChipReady ? "is-on" : ""}`}
+                  aria-label={t("dash.wslRowLabel")}
+                  title={chipTitle}
+                  onClick={() => onNavigate("rules")}
+                >
+                  <span
+                    className={`status-dot ${
+                      serviceOffline ? "neutral" : wslChipReady ? "ok" : "warn"
+                    }`}
+                  />
+                  {wslChipReady ? (
+                    <span className="mono">{`WSL :${wslActivePort}`}</span>
+                  ) : (
+                    <span>
+                      {wslCoreStopped
+                        ? t("dash.wslChipStopped")
+                        : t("dash.wslChipPending")}
+                    </span>
+                  )}
+                </button>
+              );
+            })()}
           </div>
 
           <div className="dash-kv-list">
@@ -649,7 +690,7 @@ export function DashboardPage({
         </div>
 
         {/* Card 2: Built-in Core & Kernel Kill Switch */}
-        <div className="dash-card">
+        <div className="dash-card dash-card-kv">
           <div className="dash-card-head">
             <div className="dash-card-title-wrap">
               <span className="dash-tile-icon is-teal">
@@ -821,42 +862,6 @@ export function DashboardPage({
                 );
               })()}
             </div>
-            {status?.config.wsl_proxy?.enabled && (
-              <div
-                className="dash-kv-row is-clickable"
-                role="button"
-                tabIndex={0}
-                onClick={() => onNavigate("rules")}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" || e.key === " ") {
-                    e.preventDefault();
-                    onNavigate("rules");
-                  }
-                }}
-              >
-                <span className="dash-kv-key">{t("dash.wslRowLabel")}</span>
-                {(() => {
-                  const wsl = status?.wsl_status;
-                  if (!status?.config.wsl_proxy?.enabled) {
-                    return <Badge tone="neutral">{t("rules.wslStateDisabled")}</Badge>;
-                  }
-                  if (serviceOffline) {
-                    return <Badge tone="neutral">{t("rules.wslStateCoreStopped")}</Badge>;
-                  }
-                  if (status?.mihomo && !status.mihomo.running) {
-                    return <Badge tone="warn">{t("rules.wslStateCoreStopped")}</Badge>;
-                  }
-                  if (wsl?.active_port) {
-                    return (
-                      <Badge tone="accent" mono>
-                        {t("rules.wslStatePortOnly", { port: wsl.active_port })}
-                      </Badge>
-                    );
-                  }
-                  return <Badge tone="warn">{t("rules.wslStateWaiting")}</Badge>;
-                })()}
-              </div>
-            )}
           </div>
         </div>
 
