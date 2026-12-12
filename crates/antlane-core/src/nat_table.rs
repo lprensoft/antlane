@@ -2,7 +2,7 @@ use crate::windivert_ffi::recalc_ipv4_checksums_in_place;
 use antlane_common::MatchMode;
 use dashmap::{mapref::entry::Entry, DashMap};
 use std::net::Ipv4Addr;
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -154,7 +154,7 @@ pub struct WslNatFlowEntry {
 pub struct WslNatTable {
     forward: DashMap<WslForwardNatKey, WslNatFlowEntry>,
     reverse: DashMap<WslRelayNatKey, WslNatFlowEntry>,
-    next_translated_port: AtomicU16,
+    next_translated_port: AtomicU64,
 }
 
 const WSL_TRANSLATED_PORT_START: u16 = 40000;
@@ -172,14 +172,8 @@ impl WslNatTable {
         Self {
             forward: DashMap::new(),
             reverse: DashMap::new(),
-            next_translated_port: AtomicU16::new(0),
+            next_translated_port: AtomicU64::new(0),
         }
-    }
-
-    fn allocate_candidate_port(&self) -> u16 {
-        WSL_TRANSLATED_PORT_START
-            + (self.next_translated_port.fetch_add(1, Ordering::Relaxed)
-                % WSL_TRANSLATED_PORT_SPAN)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -211,9 +205,12 @@ impl WslNatTable {
             );
         }
 
+        let span = WSL_TRANSLATED_PORT_SPAN as usize;
+        let start = (self.next_translated_port.fetch_add(1, Ordering::Relaxed)
+            % (span as u64)) as usize;
         let mut reservation = None;
-        for _ in 0..WSL_TRANSLATED_PORT_SPAN {
-            let candidate = self.allocate_candidate_port();
+        for step in 0..span {
+            let candidate = WSL_TRANSLATED_PORT_START + ((start + step) % span) as u16;
             let relay_key = WslRelayNatKey {
                 wsl_ip: key.wsl_ip,
                 translated_src_port: candidate,
@@ -888,6 +885,102 @@ mod tests {
             translated_src_port: e2.translated_src_port,
         })
         .is_some());
+    }
+
+    #[test]
+    fn wsl_port_allocator_wraps_and_reports_exhaustion_only_when_pool_is_full() {
+        let table = WslNatTable::new();
+        let wsl_ip = Ipv4Addr::new(172, 20, 118, 42);
+        table
+            .next_translated_port
+            .store(65530, std::sync::atomic::Ordering::Relaxed);
+        for port in 40000u16..56000u16 {
+            let entry = WslNatFlowEntry {
+                flow_id: port as u64,
+                wsl_ip,
+                orig_wsl_port: 51000,
+                translated_src_port: port,
+                orig_dst_ip: Ipv4Addr::new(1, 1, 1, 1),
+                orig_dst_port: 443,
+                wsl_host_ip: Ipv4Addr::new(172, 20, 112, 1),
+                wsl_if_idx: 17,
+                wsl_sub_if_idx: 0,
+                direct_dns_port: None,
+                is_fake_ip_fallback: false,
+                created_at: Instant::now(),
+                relay_attached: Arc::new(AtomicBool::new(false)),
+                forward_key: WslForwardNatKey {
+                    wsl_ip,
+                    wsl_port: 51000,
+                    orig_dst_ip: Ipv4Addr::new(1, 1, 1, 1),
+                    orig_dst_port: 443,
+                },
+            };
+            table.reverse.insert(
+                WslRelayNatKey {
+                    wsl_ip,
+                    translated_src_port: port,
+                },
+                entry,
+            );
+        }
+
+        let mut allocated = std::collections::HashSet::new();
+        for i in 0..9000u64 {
+            let key = WslForwardNatKey {
+                wsl_ip,
+                wsl_port: 51000,
+                orig_dst_ip: Ipv4Addr::new(104, 18, 1, 1),
+                orig_dst_port: 443 + i as u16,
+            };
+            let (entry, reused) = table
+                .allocate_or_reuse_syn(key, None, Ipv4Addr::new(172, 20, 112, 1), 17, 0, false, i + 1)
+                .expect("remaining WSL ports must be allocatable after wrap");
+            assert!(!reused);
+            assert!(entry.translated_src_port >= 56000);
+            assert!(allocated.insert(entry.translated_src_port));
+        }
+        assert_eq!(allocated.len(), 9000);
+
+        let full_key = WslForwardNatKey {
+            wsl_ip,
+            wsl_port: 51000,
+            orig_dst_ip: Ipv4Addr::new(104, 18, 9, 9),
+            orig_dst_port: 443,
+        };
+        assert!(table
+            .allocate_or_reuse_syn(
+                full_key,
+                None,
+                Ipv4Addr::new(172, 20, 112, 1),
+                17,
+                0,
+                false,
+                999_999,
+            )
+            .is_none());
+
+        // Near-u64 overflow must not panic and must still allocate.
+        let fresh = WslNatTable::new();
+        fresh
+            .next_translated_port
+            .store(u64::MAX - 3, std::sync::atomic::Ordering::Relaxed);
+        assert!(fresh
+            .allocate_or_reuse_syn(
+                WslForwardNatKey {
+                    wsl_ip,
+                    wsl_port: 52000,
+                    orig_dst_ip: Ipv4Addr::new(1, 1, 1, 1),
+                    orig_dst_port: 443,
+                },
+                None,
+                Ipv4Addr::new(172, 20, 112, 1),
+                17,
+                0,
+                false,
+                1,
+            )
+            .is_some());
     }
 
     #[test]

@@ -252,6 +252,10 @@ export function RulesPage({
     wslConfig.mode === "port" ||
     (wslConfig.mode === "auto" &&
       wslStatus?.detected_network_mode === "mirrored");
+  const wslPortEditable =
+    wslConfig.port_enabled ||
+    wslConfig.mode === "port" ||
+    wslConfig.mode === "auto";
 
   useEffect(() => {
     if (!wslConfigOpen) setWslDraft(savedWslConfig);
@@ -2103,7 +2107,7 @@ export function RulesPage({
                     type="text"
                     inputMode="numeric"
                     value={wslPortInput}
-                    disabled={adminUnavailable || !wslPortActive}
+                    disabled={adminUnavailable || !wslPortEditable}
                     onChange={(e) => setWslPortInput(e.target.value)}
                     aria-label={t("rules.wslPortLabel")}
                   />

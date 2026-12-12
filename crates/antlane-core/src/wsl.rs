@@ -273,6 +273,16 @@ pub fn should_enable_wsl_mixed_port(cfg: &WslProxyConfig, detected: WslNetworkMo
         || (cfg.mode == WslProxyMode::Auto && detected == WslNetworkMode::Mirrored)
 }
 
+/// Returns `true` when the WSL configuration reserves `cfg.port` for mixed-port
+/// listening (either immediately in `Port` / `port_enabled` mode, or potentially
+/// in `Auto` mode if WSL switches to Mirrored networking).
+pub fn wsl_config_reserves_mixed_port(cfg: &WslProxyConfig) -> bool {
+    cfg.enabled
+        && (cfg.mode == WslProxyMode::Port
+            || cfg.port_enabled
+            || cfg.mode == WslProxyMode::Auto)
+}
+
 pub fn detect_wsl_installed() -> bool {
     let system_root = std::env::var_os("SystemRoot")
         .map(PathBuf::from)
@@ -870,6 +880,26 @@ mod tests {
             assert!(!adapter.host_ip.is_loopback());
             assert!(!adapter.host_ip.is_unspecified());
         }
+    }
+
+    #[test]
+    fn wsl_config_reservation_covers_auto_port_and_port_enabled_but_not_pure_transparent() {
+        let mut cfg = WslProxyConfig::default();
+        assert!(!wsl_config_reserves_mixed_port(&cfg));
+        cfg.enabled = true;
+        cfg.mode = WslProxyMode::Transparent;
+        cfg.port_enabled = false;
+        assert!(!wsl_config_reserves_mixed_port(&cfg));
+        cfg.port_enabled = true;
+        assert!(wsl_config_reserves_mixed_port(&cfg));
+        cfg.port_enabled = false;
+        cfg.mode = WslProxyMode::Auto;
+        assert!(wsl_config_reserves_mixed_port(&cfg));
+        cfg.mode = WslProxyMode::Port;
+        assert!(wsl_config_reserves_mixed_port(&cfg));
+        cfg.enabled = false;
+        cfg.mode = WslProxyMode::Auto;
+        assert!(!wsl_config_reserves_mixed_port(&cfg));
     }
 
     #[test]

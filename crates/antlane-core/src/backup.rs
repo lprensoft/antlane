@@ -1728,7 +1728,9 @@ pub fn prepare_backup_import(
             reserved_wsl_ports.insert(proxy.port);
         }
     }
-    if reserved_wsl_ports.contains(&app_config.wsl_proxy.port) {
+    if crate::wsl::wsl_config_reserves_mixed_port(&app_config.wsl_proxy)
+        && reserved_wsl_ports.contains(&app_config.wsl_proxy.port)
+    {
         let original = app_config.wsl_proxy.port;
         let mut replacement = 7898u16;
         loop {

@@ -237,7 +237,6 @@ pub struct AntlaneEngine {
     github_bridges: AsyncMutex<HashMap<Uuid, CachedGitHubBridge>>,
     rule_mutation_lock: AsyncMutex<()>,
     wsl_runtime_lock: AsyncMutex<()>,
-    wsl_config_generation: AtomicU64,
     started_at_ms: u64,
     bg_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
@@ -599,7 +598,6 @@ impl AntlaneEngine {
             seen_mixed_event_ids: Mutex::new(HashSet::new()),
             rule_mutation_lock: AsyncMutex::new(()),
             wsl_runtime_lock: AsyncMutex::new(()),
-            wsl_config_generation: AtomicU64::new(0),
             started_at_ms: now_unix_ms(),
             bg_tasks: Mutex::new(Vec::new()),
         });
@@ -709,7 +707,6 @@ impl AntlaneEngine {
             seen_mixed_event_ids: Mutex::new(HashSet::new()),
             rule_mutation_lock: AsyncMutex::new(()),
             wsl_runtime_lock: AsyncMutex::new(()),
-            wsl_config_generation: AtomicU64::new(0),
             started_at_ms: 0,
             bg_tasks: Mutex::new(Vec::new()),
         })
@@ -1963,7 +1960,6 @@ impl AntlaneEngine {
                     save_config(&self.config_path, &next_cfg)?;
                     cfg.engine_enabled = enabled;
                 }
-                self.bump_wsl_config_generation();
                 self.state.clear_caches();
                 Ok(())
             },
@@ -2153,36 +2149,38 @@ impl AntlaneEngine {
         if next.port == 0 {
             return Err(anyhow!("WSL 混合端口必须在 1..=65535 之间"));
         }
-        if next.port == relay_port {
-            return Err(anyhow!("WSL 混合端口不能与透明代理中继端口冲突"));
-        }
-        {
-            let cfg = self.state.config.read().unwrap();
-            if cfg.proxies.iter().any(|p| {
-                p.port == next.port && crate::mihomo::is_loopback_host_str(&p.host)
-            }) {
+        if crate::wsl::wsl_config_reserves_mixed_port(&next) {
+            if next.port == relay_port {
+                return Err(anyhow!("WSL 混合端口不能与透明代理中继端口冲突"));
+            }
+            {
+                let cfg = self.state.config.read().unwrap();
+                if cfg.proxies.iter().any(|p| {
+                    p.port == next.port && crate::mihomo::is_loopback_host_str(&p.host)
+                }) {
+                    return Err(anyhow!(
+                        "WSL 混合端口 {} 与已配置的本机独立代理服务器端口冲突，请更换端口以防流量死循环",
+                        next.port
+                    ));
+                }
+            }
+            {
+                let mihomo_cfg = self.mihomo.config();
+                if mihomo_cfg.mixed_port_enabled && mihomo_cfg.mixed_port == next.port {
+                    return Err(anyhow!("WSL 混合端口不能与内置内核混合端口冲突"));
+                }
+            }
+            if Some(next.port) != self.mihomo.runtime_wsl_mixed_port()
+                && self
+                    .mihomo
+                    .blocked_internal_loopback_ports()
+                    .contains(&next.port)
+            {
                 return Err(anyhow!(
-                    "WSL 混合端口 {} 与已配置的本机独立代理服务器端口冲突，请更换端口以防流量死循环",
+                    "WSL 混合端口不能使用内置内核内部监听端口 ({})",
                     next.port
                 ));
             }
-        }
-        {
-            let mihomo_cfg = self.mihomo.config();
-            if mihomo_cfg.mixed_port_enabled && mihomo_cfg.mixed_port == next.port {
-                return Err(anyhow!("WSL 混合端口不能与内置内核混合端口冲突"));
-            }
-        }
-        if Some(next.port) != self.mihomo.runtime_wsl_mixed_port()
-            && self
-                .mihomo
-                .blocked_internal_loopback_ports()
-                .contains(&next.port)
-        {
-            return Err(anyhow!(
-                "WSL 混合端口不能使用内置内核内部监听端口 ({})",
-                next.port
-            ));
         }
 
         {
@@ -2193,7 +2191,6 @@ impl AntlaneEngine {
                 return Err(e);
             }
         }
-        self.bump_wsl_config_generation();
 
         match self.apply_wsl_runtime(&next, block_ipv6).await {
             Ok(_) => {
@@ -2207,7 +2204,6 @@ impl AntlaneEngine {
                     cfg.wsl_proxy = prev_wsl.clone();
                     let _ = save_config(&self.config_path, &cfg);
                 }
-                self.bump_wsl_config_generation();
                 let _ = self.apply_wsl_runtime(&prev_wsl, block_ipv6).await;
                 Err(e)
             }
@@ -2216,10 +2212,6 @@ impl AntlaneEngine {
 
     pub async fn refresh_wsl_status(&self) -> Result<antlane_common::WslRuntimeStatus> {
         self.apply_wsl_runtime_current().await
-    }
-
-    fn bump_wsl_config_generation(&self) {
-        self.wsl_config_generation.fetch_add(1, Ordering::AcqRel);
     }
 
     async fn apply_wsl_runtime_current(&self) -> Result<antlane_common::WslRuntimeStatus> {
@@ -3304,11 +3296,7 @@ impl AntlaneEngine {
 
     fn validate_wsl_mixed_port_collision(&self, next: &MihomoConfig) -> Result<()> {
         let wsl_proxy = self.state.config.read().unwrap().wsl_proxy.clone();
-        if !wsl_proxy.enabled {
-            return Ok(());
-        }
-        let detected = self.mihomo.wsl_detected_mode_for_engine();
-        if !crate::wsl::should_enable_wsl_mixed_port(&wsl_proxy, detected) {
+        if !crate::wsl::wsl_config_reserves_mixed_port(&wsl_proxy) {
             return Ok(());
         }
         if next.mixed_port_enabled && next.mixed_port > 0 && next.mixed_port == wsl_proxy.port {
@@ -6457,7 +6445,6 @@ mod tests {
             seen_mixed_event_ids: Mutex::new(HashSet::new()),
             rule_mutation_lock: AsyncMutex::new(()),
             wsl_runtime_lock: AsyncMutex::new(()),
-            wsl_config_generation: AtomicU64::new(0),
             started_at_ms: 0,
             bg_tasks: Mutex::new(Vec::new()),
         };
@@ -7913,7 +7900,6 @@ mod tests {
             seen_mixed_event_ids: Mutex::new(HashSet::new()),
             rule_mutation_lock: AsyncMutex::new(()),
             wsl_runtime_lock: AsyncMutex::new(()),
-            wsl_config_generation: AtomicU64::new(0),
             started_at_ms: 0,
             bg_tasks: Mutex::new(Vec::new()),
         };
@@ -8081,7 +8067,6 @@ mod tests {
             seen_mixed_event_ids: Mutex::new(HashSet::new()),
             rule_mutation_lock: AsyncMutex::new(()),
             wsl_runtime_lock: AsyncMutex::new(()),
-            wsl_config_generation: AtomicU64::new(0),
             started_at_ms: 0,
             bg_tasks: Mutex::new(Vec::new()),
         };
@@ -8313,7 +8298,6 @@ mod tests {
             seen_mixed_event_ids: Mutex::new(HashSet::new()),
             rule_mutation_lock: AsyncMutex::new(()),
             wsl_runtime_lock: AsyncMutex::new(()),
-            wsl_config_generation: AtomicU64::new(0),
             started_at_ms: 0,
             bg_tasks: Mutex::new(Vec::new()),
         };
@@ -8433,7 +8417,6 @@ mod tests {
             seen_mixed_event_ids: Mutex::new(HashSet::new()),
             rule_mutation_lock: AsyncMutex::new(()),
             wsl_runtime_lock: AsyncMutex::new(()),
-            wsl_config_generation: AtomicU64::new(0),
             started_at_ms: 42,
             bg_tasks: Mutex::new(Vec::new()),
         };
@@ -8572,7 +8555,6 @@ mod tests {
             seen_mixed_event_ids: Mutex::new(HashSet::new()),
             rule_mutation_lock: AsyncMutex::new(()),
             wsl_runtime_lock: AsyncMutex::new(()),
-            wsl_config_generation: AtomicU64::new(0),
             started_at_ms: 0,
             bg_tasks: Mutex::new(Vec::new()),
         };
@@ -8808,7 +8790,6 @@ mod tests {
             seen_mixed_event_ids: Mutex::new(HashSet::new()),
             rule_mutation_lock: AsyncMutex::new(()),
             wsl_runtime_lock: AsyncMutex::new(()),
-            wsl_config_generation: AtomicU64::new(0),
             started_at_ms: 999,
             bg_tasks: Mutex::new(Vec::new()),
         };
@@ -9051,7 +9032,6 @@ rules:
             seen_mixed_event_ids: Mutex::new(HashSet::new()),
             rule_mutation_lock: AsyncMutex::new(()),
             wsl_runtime_lock: AsyncMutex::new(()),
-            wsl_config_generation: AtomicU64::new(0),
             started_at_ms: 0,
             bg_tasks: Mutex::new(Vec::new()),
         };
@@ -9176,7 +9156,6 @@ rules:
             github_bridges: AsyncMutex::new(HashMap::new()),
             rule_mutation_lock: AsyncMutex::new(()),
             wsl_runtime_lock: AsyncMutex::new(()),
-            wsl_config_generation: AtomicU64::new(0),
             started_at_ms: 0,
             bg_tasks: Mutex::new(Vec::new()),
         };
@@ -9404,7 +9383,6 @@ rules:
             seen_mixed_event_ids: Mutex::new(HashSet::new()),
             rule_mutation_lock: AsyncMutex::new(()),
             wsl_runtime_lock: AsyncMutex::new(()),
-            wsl_config_generation: AtomicU64::new(0),
             started_at_ms: 0,
             bg_tasks: Mutex::new(Vec::new()),
         };
@@ -10965,34 +10943,122 @@ rules:
     }
 
     #[tokio::test]
-    async fn wsl_runtime_generation_and_refresh_use_latest_live_config() {
+    async fn concurrent_wsl_refresh_and_save_cannot_reapply_stale_config() {
         let dir = std::env::temp_dir().join(format!(
-            "antlane-wsl-generation-{}",
+            "antlane-wsl-concurrency-{}",
             Uuid::new_v4().simple()
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let cfg_path = dir.join("config.json");
         save_config(&cfg_path, &AppConfig::default()).unwrap();
         let engine = AntlaneEngine::new_offline_for_test(cfg_path);
-        let gen0 = engine
-            .wsl_config_generation
-            .load(std::sync::atomic::Ordering::Acquire);
+        let mut enabled = antlane_common::WslProxyConfig::default();
+        enabled.enabled = true;
+        enabled.mode = antlane_common::WslProxyMode::Transparent;
+        enabled.port = 17898;
         {
             let mut cfg = engine.state.config.write().unwrap();
-            cfg.wsl_proxy.port = 17898;
-            cfg.wsl_proxy.port_enabled = false;
+            cfg.wsl_proxy = enabled.clone();
         }
-        engine.bump_wsl_config_generation();
-        let gen1 = engine
-            .wsl_config_generation
-            .load(std::sync::atomic::Ordering::Acquire);
-        assert!(gen1 > gen0);
-        engine.refresh_wsl_status().await.unwrap();
-        assert_eq!(engine.state.config.read().unwrap().wsl_proxy.port, 17898);
-        let gen2 = engine
-            .wsl_config_generation
-            .load(std::sync::atomic::Ordering::Acquire);
-        assert_eq!(gen1, gen2, "status refresh must not bump config generation");
+        engine.mihomo.set_initial_wsl_proxy(
+            enabled,
+            Vec::new(),
+            antlane_common::WslNetworkMode::NotDetected,
+        );
+
+        let guard = engine.wsl_runtime_lock.lock().await;
+        let refresh_engine = Arc::clone(&engine);
+        let refresh =
+            tokio::spawn(async move { refresh_engine.refresh_wsl_status().await });
+        let save_engine = Arc::clone(&engine);
+        let save = tokio::spawn(async move {
+            let mut disabled = antlane_common::WslProxyConfig::default();
+            disabled.enabled = false;
+            disabled.port = 17898;
+            save_engine.save_wsl_proxy_config(disabled).await
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if !engine.state.config.read().unwrap().wsl_proxy.enabled {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("save should persist disabled config while waiting for the WSL runtime lock");
+        drop(guard);
+
+        refresh.await.unwrap().unwrap();
+        save.await.unwrap().unwrap();
+        assert!(!engine.state.config.read().unwrap().wsl_proxy.enabled);
+        assert_eq!(
+            engine.state.wsl.status.read().unwrap().effective_mode,
+            antlane_common::ipc::WslEffectiveMode::Disabled
+        );
+        assert!(!engine.mihomo.wsl_proxy_config().enabled);
+        assert!(engine.mihomo.runtime_wsl_mixed_port().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn wsl_port_collision_checks_only_apply_when_mixed_port_is_reserved() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-wsl-reserve-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        save_config(&cfg_path, &AppConfig::default()).unwrap();
+        let engine = AntlaneEngine::new_offline_for_test(cfg_path);
+        {
+            let mut cfg = engine.state.config.write().unwrap();
+            cfg.proxies = vec![ProxyServerConfig {
+                id: Uuid::new_v4(),
+                name: "Loopback".into(),
+                protocol: ProxyProtocol::Socks5,
+                host: "127.0.0.1".into(),
+                port: 7898,
+                username: None,
+                password: None,
+                udp_enabled: true,
+                probe_target: None,
+                tls: false,
+                tls_server_name: None,
+            }];
+        }
+        let mut wsl = antlane_common::WslProxyConfig::default();
+        wsl.port = 7898;
+        wsl.enabled = false;
+        wsl.mode = antlane_common::WslProxyMode::Transparent;
+        wsl.port_enabled = false;
+        engine
+            .save_wsl_proxy_config(wsl.clone())
+            .await
+            .expect("disabled WSL must save even when a loopback proxy uses the port");
+
+        wsl.enabled = true;
+        wsl.mode = antlane_common::WslProxyMode::Transparent;
+        wsl.port_enabled = false;
+        engine
+            .save_wsl_proxy_config(wsl.clone())
+            .await
+            .expect("pure transparent WSL must save even when a loopback proxy uses the port");
+
+        wsl.mode = antlane_common::WslProxyMode::Auto;
+        assert!(engine
+            .save_wsl_proxy_config(wsl.clone())
+            .await
+            .is_err());
+        wsl.mode = antlane_common::WslProxyMode::Port;
+        assert!(engine
+            .save_wsl_proxy_config(wsl.clone())
+            .await
+            .is_err());
+        wsl.mode = antlane_common::WslProxyMode::Transparent;
+        wsl.port_enabled = true;
+        assert!(engine.save_wsl_proxy_config(wsl).await.is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

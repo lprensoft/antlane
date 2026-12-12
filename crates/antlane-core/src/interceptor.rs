@@ -2359,8 +2359,35 @@ impl WinDivertInterceptor {
 
     pub fn sync_wsl_forward_layer(&mut self, should_run: bool) -> Result<()> {
         if should_run {
-            if self.forward_handle.is_some() {
+            let thread_finished = self
+                .forward_thread
+                .as_ref()
+                .map(|t| t.is_finished())
+                .unwrap_or(true);
+            if is_wsl_forward_worker_alive(
+                self.forward_handle.is_some(),
+                thread_finished,
+                self.state.wsl.forward_active.load(Ordering::Acquire),
+            ) {
                 return Ok(());
+            }
+            if self.forward_handle.is_some()
+                || self.forward_running.is_some()
+                || self.forward_thread.is_some()
+            {
+                warn!("Reaping stale/dead WSL WinDivert FORWARD worker");
+                if let Some(running) = self.forward_running.take() {
+                    running.store(false, Ordering::SeqCst);
+                }
+                if let Some(handle) = self.forward_handle.take() {
+                    handle.shutdown_both();
+                }
+                if let Some(thread) = self.forward_thread.take() {
+                    let _ = thread.join();
+                }
+                self.state.wsl.forward_active.store(false, Ordering::Release);
+                self.state.wsl.nat_table.clear();
+                self.state.wsl.udp_relays.clear();
             }
             let forward_running = Arc::new(AtomicBool::new(true));
             let rt_handle = tokio::runtime::Handle::current();
@@ -2379,7 +2406,10 @@ impl WinDivertInterceptor {
             let state = Arc::clone(&self.state);
             let running = Arc::clone(&forward_running);
             let relay_port = self.relay_port;
-            let thread = std::thread::Builder::new()
+            // Publish the active flag before spawning so a worker that exits
+            // immediately cannot be overwritten by a late `true` store.
+            self.state.wsl.forward_active.store(true, Ordering::Release);
+            let thread = match std::thread::Builder::new()
                 .name("antlane-wd-forward".into())
                 .spawn(move || {
                     run_forward_loop(
@@ -2391,11 +2421,16 @@ impl WinDivertInterceptor {
                         rt_handle,
                         api_for_loop,
                     );
-                })?;
+                }) {
+                Ok(thread) => thread,
+                Err(e) => {
+                    self.state.wsl.forward_active.store(false, Ordering::Release);
+                    return Err(e.into());
+                }
+            };
             self.forward_handle = Some(forward_handle);
             self.forward_running = Some(forward_running);
             self.forward_thread = Some(thread);
-            self.state.wsl.forward_active.store(true, Ordering::Release);
             info!("WinDivert FORWARD layer started for WSL 2 NAT interception");
         } else if let Some(handle) = self.forward_handle.take() {
             if let Some(running) = self.forward_running.take() {
@@ -2656,6 +2691,32 @@ fn should_bypass_wsl_lan(
         && !(dst_ip == host_ip && dst_port == 53 && proxy_dns)
 }
 
+fn is_wsl_forward_worker_alive(
+    has_handle: bool,
+    thread_finished: bool,
+    forward_active: bool,
+) -> bool {
+    has_handle && !thread_finished && forward_active
+}
+
+struct ForwardActiveResetGuard {
+    state: Arc<SharedInterceptorState>,
+    running: Arc<AtomicBool>,
+}
+
+impl Drop for ForwardActiveResetGuard {
+    fn drop(&mut self) {
+        self.state
+            .wsl
+            .forward_active
+            .store(false, Ordering::Release);
+        if self.running.load(Ordering::Acquire) {
+            self.state.wsl.nat_table.clear();
+            self.state.wsl.udp_relays.clear();
+        }
+    }
+}
+
 fn run_forward_loop(
     forward_handle: Arc<WinDivertHandle>,
     network_handle: Arc<WinDivertHandle>,
@@ -2665,6 +2726,10 @@ fn run_forward_loop(
     rt: tokio::runtime::Handle,
     api: Arc<WinDivertApi>,
 ) {
+    let _active_guard = ForwardActiveResetGuard {
+        state: Arc::clone(&state),
+        running: Arc::clone(&running),
+    };
     let mut packet = vec![0u8; WINDIVERT_MTU_MAX];
     let mut addr = WinDivertAddress::default();
     while running.load(Ordering::Relaxed) {
@@ -2801,7 +2866,12 @@ fn run_forward_loop(
                     is_fake_ip_v4(dst_ip),
                     flow_id,
                 ) else {
-                    let _ = forward_handle.send(pkt, &addr);
+                    state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
+                    warn!(
+                        "WSL NAT translated port pool exhausted; resetting new SYN from {}:{} to {}:{}",
+                        src_ip, src_port, dst_ip, dst_port
+                    );
+                    inject_wsl_ipv4_tcp_rst(pkt, adapter.if_idx, &api, &network_handle);
                     continue;
                 };
                 if !reused {
@@ -3989,7 +4059,13 @@ fn try_handle_wsl_inbound_tcp_dns(
             false,
             flow_id,
         ) else {
-            return false;
+            state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
+            warn!(
+                "WSL NAT translated port pool exhausted; resetting DNS SYN from {}:{}",
+                src_ip, src_port
+            );
+            inject_wsl_ipv4_tcp_rst(pkt_slice, adapter.if_idx, api, handle);
+            return true;
         };
         if !reused {
             state
@@ -4020,6 +4096,50 @@ fn try_handle_wsl_inbound_tcp_dns(
         }
         WslForwardRewriteOutcome::Untouched => false,
     }
+}
+
+fn inject_wsl_ipv4_tcp_rst(
+    pkt: &[u8],
+    if_idx: u32,
+    api: &WinDivertApi,
+    network_handle: &WinDivertHandle,
+) {
+    let ihl = ((pkt[0] & 0x0F) as usize) * 4;
+    if ihl < 20 || pkt.len() < ihl + 20 {
+        return;
+    }
+    let tcp_flags = pkt[ihl + 13];
+    let is_ack = (tcp_flags & 0x10) != 0;
+
+    let mut rst = vec![0u8; 40];
+    rst[0] = 0x45;
+    rst[2..4].copy_from_slice(&40u16.to_be_bytes());
+    rst[8] = 64;
+    rst[9] = 6;
+    rst[12..16].copy_from_slice(&pkt[16..20]);
+    rst[16..20].copy_from_slice(&pkt[12..16]);
+    rst[20..22].copy_from_slice(&pkt[ihl + 2..ihl + 4]);
+    rst[22..24].copy_from_slice(&pkt[ihl..ihl + 2]);
+    rst[32] = 0x50;
+
+    if is_ack {
+        rst[24..28].copy_from_slice(&pkt[ihl + 8..ihl + 12]);
+        rst[33] = 0x04;
+    } else {
+        let client_seq =
+            u32::from_be_bytes([pkt[ihl + 4], pkt[ihl + 5], pkt[ihl + 6], pkt[ihl + 7]]);
+        rst[28..32].copy_from_slice(&client_seq.wrapping_add(1).to_be_bytes());
+        rst[33] = 0x14;
+    }
+
+    let mut reply_addr = WinDivertAddress::default();
+    reply_addr.set_outbound(true);
+    reply_addr.set_impostor(false);
+    reply_addr.network_mut().if_idx = if_idx;
+    reply_addr.network_mut().sub_if_idx = 0;
+    recalc_ipv4_checksums_in_place(&mut rst);
+    api.calc_checksums(&mut rst, Some(&mut reply_addr), 0);
+    let _ = network_handle.send(&rst, &reply_addr);
 }
 
 fn inject_ipv4_tcp_rst_to_client(
@@ -7274,6 +7394,90 @@ fn is_tcp_flow_still_authorized(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn make_forward_test_state() -> Arc<SharedInterceptorState> {
+        struct DummySink;
+        impl EventSink for DummySink {
+            fn emit(&self, _event: ConnectionEvent) {}
+        }
+        let (policy_tx, _) = tokio::sync::watch::channel(0u64);
+        Arc::new(SharedInterceptorState {
+            config: RwLock::new(AppConfig::default()),
+            health: RwLock::new(std::collections::HashMap::new()),
+            process_tree: Arc::new(ProcessTreeTracker::new()),
+            service_resolver: Arc::new(ServicePidResolver::new()),
+            nat_table: Arc::new(NatTable::new()),
+            socket_pids: DashMap::new(),
+            udp_flow_pids: DashMap::new(),
+            flow_layer_active: AtomicBool::new(false),
+            tcp_bypass: DashMap::new(),
+            udp_policies: DashMap::new(),
+            udp_relays: DashMap::new(),
+            policy_tx,
+            counters: InterceptorCounters::default(),
+            event_sink: Arc::new(DummySink),
+            next_event_id: AtomicU64::new(0),
+            next_flow_id: AtomicU64::new(0),
+            self_pid: std::process::id(),
+            mihomo_pid: Arc::new(AtomicU32::new(0)),
+            mihomo_proxy: RwLock::new(None),
+            mihomo_target_ports: RwLock::new(std::collections::HashMap::new()),
+            mihomo_quic_rules_port: RwLock::new(None),
+            mihomo_ks_rules_port: RwLock::new(None),
+            mihomo_ks_quic_rules_port: RwLock::new(None),
+            mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
+            mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
+            mihomo_ks_strict_epoch: AtomicU64::new(0),
+            mihomo_system_updater_port: RwLock::new(None),
+            mihomo_system_updater_route: RwLock::new(None),
+            default_gateways: RwLock::new(Some(Vec::new())),
+            compiled_lan_targets: RwLock::new(Vec::new()),
+            direct_bypass_log_last: DashMap::new(),
+            ipv6_log_last: DashMap::new(),
+            dns_state: RwLock::new(RuntimeDnsState::default()),
+            dns_inflight: DashMap::new(),
+            next_dns_tx_id: AtomicU16::new(1),
+            dns_log_last: DashMap::new(),
+            dns_forward_tx: RwLock::new(None),
+            wsl: WslState::default(),
+            traffic_stats: TrafficStatsCollector::new_in_memory(),
+        })
+    }
+
+    #[test]
+    fn forward_active_reset_guard_clears_state_on_drop_and_panic() {
+        let state = make_forward_test_state();
+        state.wsl.forward_active.store(true, Ordering::Release);
+        {
+            let _guard = ForwardActiveResetGuard {
+                state: Arc::clone(&state),
+                running: Arc::new(AtomicBool::new(false)),
+            };
+        }
+        assert!(!state.wsl.forward_active.load(Ordering::Acquire));
+
+        state.wsl.forward_active.store(true, Ordering::Release);
+        state.wsl.nat_table.clear();
+        let state_for_panic = Arc::clone(&state);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = ForwardActiveResetGuard {
+                state: state_for_panic,
+                running: Arc::new(AtomicBool::new(true)),
+            };
+            panic!("simulated forward worker panic");
+        }));
+        assert!(result.is_err());
+        assert!(!state.wsl.forward_active.load(Ordering::Acquire));
+        assert!(state.wsl.nat_table.is_empty());
+    }
+
+    #[test]
+    fn forward_worker_liveness_requires_handle_unfinished_thread_and_active_flag() {
+        assert!(is_wsl_forward_worker_alive(true, false, true));
+        assert!(!is_wsl_forward_worker_alive(false, false, true));
+        assert!(!is_wsl_forward_worker_alive(true, true, true));
+        assert!(!is_wsl_forward_worker_alive(true, false, false));
+    }
 
     #[test]
     fn verify_interceptor_filters_compile_in_windivert_dll() {
