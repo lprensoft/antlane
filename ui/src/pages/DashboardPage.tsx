@@ -821,6 +821,46 @@ export function DashboardPage({
                 );
               })()}
             </div>
+            {status?.config.wsl_proxy?.enabled && (
+              <div
+                className="dash-kv-row is-clickable"
+                role="button"
+                tabIndex={0}
+                onClick={() => onNavigate("rules")}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    onNavigate("rules");
+                  }
+                }}
+              >
+                <span className="dash-kv-key">{t("dash.wslRowLabel")}</span>
+                {(() => {
+                  const wsl = status?.wsl_status;
+                  const port = wsl?.active_port ?? status?.config.wsl_proxy?.port ?? 7898;
+                  switch (wsl?.effective_mode) {
+                    case "transparent_nat":
+                      return <Badge tone="accent">{t("rules.wslStateTransparentNat")}</Badge>;
+                    case "transparent_and_port":
+                      return (
+                        <Badge tone="accent" mono>
+                          {t("rules.wslStateTransparentAndPort", { port })}
+                        </Badge>
+                      );
+                    case "port_only":
+                      return (
+                        <Badge tone="info" mono>
+                          {t("rules.wslStatePortOnly", { port })}
+                        </Badge>
+                      );
+                    case "waiting_for_wsl":
+                      return <Badge tone="warn">{t("rules.wslStateWaiting")}</Badge>;
+                    default:
+                      return <Badge tone="neutral">{t("rules.wslStateDisabled")}</Badge>;
+                  }
+                })()}
+              </div>
+            )}
           </div>
         </div>
 

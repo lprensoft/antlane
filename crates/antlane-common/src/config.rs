@@ -9,8 +9,12 @@ pub const SYSTEM_UPDATER_RULE_ID: Uuid =
 
 pub const SYSTEM_UPDATER_LISTENER_NAME: &str = "antlane-sys-updater";
 pub const MIXED_PORT_LISTENER_NAME: &str = "antlane-mixed";
+pub const WSL_PROXY_RULE_ID: Uuid = Uuid::from_u128(0x0000_0000_0000_4000_8000_7773_6c70_7278);
+pub const WSL_PROXY_LISTENER_NAME: &str = "antlane-wsl";
+pub const WSL_MIXED_LISTENER_PREFIX: &str = "antlane-wsl-mixed";
 pub const TRAFFIC_MIXED_PORT_KEY: &str = "__mixed_port__";
 pub const TRAFFIC_SYSTEM_UPDATER_KEY: &str = "__system_updater__";
+pub const TRAFFIC_WSL_PROXY_KEY: &str = "__wsl_proxy__";
 pub const TRAFFIC_APP_RULES_SUMMARY_KEY: &str = "__app_rules_summary__";
 
 pub const KS_RULES_LISTENER_NAME: &str = "antlane-ks-rules";
@@ -402,6 +406,54 @@ impl Default for SystemUpdaterProxyConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WslProxyMode {
+    #[default]
+    Auto,
+    Transparent,
+    Port,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WslProxyConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub mode: WslProxyMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_override: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_proxy_id: Option<Uuid>,
+    #[serde(default = "default_true")]
+    pub proxy_dns: bool,
+    #[serde(default = "default_true")]
+    pub bypass_lan: bool,
+    #[serde(default)]
+    pub port_enabled: bool,
+    #[serde(default = "default_wsl_proxy_port")]
+    pub port: u16,
+}
+
+fn default_wsl_proxy_port() -> u16 {
+    7898
+}
+
+impl Default for WslProxyConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mode: WslProxyMode::Auto,
+            target_override: None,
+            fallback_proxy_id: None,
+            proxy_dns: true,
+            bypass_lan: true,
+            port_enabled: false,
+            port: default_wsl_proxy_port(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RuleAction {
@@ -470,6 +522,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub system_updater: SystemUpdaterProxyConfig,
     #[serde(default)]
+    pub wsl_proxy: WslProxyConfig,
+    #[serde(default)]
     pub direct_bypass: DirectBypassConfig,
 }
 
@@ -483,6 +537,7 @@ impl Default for AppConfig {
             block_ipv6_on_proxy: true,
             scan_app_dir_for_kill_switch: true,
             system_updater: SystemUpdaterProxyConfig::default(),
+            wsl_proxy: WslProxyConfig::default(),
             direct_bypass: DirectBypassConfig::default(),
         }
     }
@@ -667,6 +722,40 @@ mod tests {
             AppConfig::normalize_pattern(MatchMode::PackageFamily, "  Claude_pzs8sxrjxfjjc  "),
             "claude_pzs8sxrjxfjjc"
         );
+    }
+
+    #[test]
+    fn legacy_app_config_defaults_wsl_proxy_and_round_trips() {
+        let legacy: AppConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.wsl_proxy, WslProxyConfig::default());
+        assert!(!legacy.wsl_proxy.enabled);
+        assert_eq!(legacy.wsl_proxy.mode, WslProxyMode::Auto);
+        assert_eq!(legacy.wsl_proxy.target_override, None);
+        assert_eq!(legacy.wsl_proxy.fallback_proxy_id, None);
+        assert!(legacy.wsl_proxy.proxy_dns);
+        assert!(legacy.wsl_proxy.bypass_lan);
+        assert!(!legacy.wsl_proxy.port_enabled);
+        assert_eq!(legacy.wsl_proxy.port, 7898);
+
+        let custom = WslProxyConfig {
+            enabled: true,
+            mode: WslProxyMode::Transparent,
+            target_override: Some("HK Auto".to_string()),
+            fallback_proxy_id: Some(Uuid::new_v4()),
+            proxy_dns: false,
+            bypass_lan: false,
+            port_enabled: true,
+            port: 17898,
+        };
+        let encoded = serde_json::to_string(&custom).unwrap();
+        let decoded: WslProxyConfig = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, custom);
+
+        let mut app = AppConfig::default();
+        app.wsl_proxy = custom;
+        let encoded_app = serde_json::to_string(&app).unwrap();
+        let decoded_app: AppConfig = serde_json::from_str(&encoded_app).unwrap();
+        assert_eq!(decoded_app.wsl_proxy, app.wsl_proxy);
     }
 
     #[test]

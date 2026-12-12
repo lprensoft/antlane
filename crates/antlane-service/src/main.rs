@@ -1429,6 +1429,13 @@ fn uninstall_windows_service() -> Result<()> {
         Ok(false) => {}
         Err(e) => warn!("Failed removing Windows Firewall inbound rule during uninstall: {e}"),
     }
+    match antlane_core::firewall::remove_wsl_mixed_inbound_rules() {
+        Ok(true) => info!("Removed Windows Firewall WSL mixed proxy rules."),
+        Ok(false) => {}
+        Err(e) => {
+            warn!("Failed removing Windows Firewall WSL mixed proxy rules during uninstall: {e}")
+        }
+    }
 
     // Default behavior on uninstall: remove all Antlane & legacy AgentWall persistent WFP rules.
     let unlock_res = WfpManager::unlock_all_persistent();

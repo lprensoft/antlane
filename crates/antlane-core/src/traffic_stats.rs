@@ -5,7 +5,7 @@ use antlane_common::{
     ProxyServerConfig, TrafficAppStat, TrafficBucketPoint, TrafficBucketWindow, TrafficProxyStat,
     TrafficRuleStat, TrafficStatsSnapshot, KS_AUTO_GROUP_PREFIX, MIXED_PORT_LISTENER_NAME,
     SYSTEM_UPDATER_LISTENER_NAME, TRAFFIC_APP_RULES_SUMMARY_KEY, TRAFFIC_MIXED_PORT_KEY,
-    TRAFFIC_SYSTEM_UPDATER_KEY,
+    TRAFFIC_SYSTEM_UPDATER_KEY, TRAFFIC_WSL_PROXY_KEY,
 };
 use anyhow::{bail, Result};
 use dashmap::DashMap;
@@ -556,7 +556,11 @@ impl TrafficStatsCollector {
                 continue;
             }
 
-            if conn.metadata.inbound_name == MIXED_PORT_LISTENER_NAME {
+            let is_wsl = conn
+                .metadata
+                .inbound_name
+                .starts_with(antlane_common::WSL_MIXED_LISTENER_PREFIX);
+            if conn.metadata.inbound_name == MIXED_PORT_LISTENER_NAME || is_wsl {
                 seen_mixed_ids.insert(conn.id.clone());
                 let Some(proxy_name) = classify_mihomo_chains(
                     &conn.chains,
@@ -585,11 +589,26 @@ impl TrafficStatsCollector {
                 drop(mixed_guard);
 
                 if delta_up > 0 || delta_down > 0 || delta_conn > 0 {
+                    let (rule_key, rule_name, app_key, app_name) = if is_wsl {
+                        (
+                            TRAFFIC_WSL_PROXY_KEY.to_string(),
+                            TRAFFIC_WSL_PROXY_KEY.to_string(),
+                            TRAFFIC_WSL_PROXY_KEY.to_string(),
+                            "WSL 2".to_string(),
+                        )
+                    } else {
+                        (
+                            TRAFFIC_MIXED_PORT_KEY.to_string(),
+                            TRAFFIC_MIXED_PORT_KEY.to_string(),
+                            TRAFFIC_MIXED_PORT_KEY.to_string(),
+                            TRAFFIC_MIXED_PORT_KEY.to_string(),
+                        )
+                    };
                     pending_deltas.push((
-                        TRAFFIC_MIXED_PORT_KEY.to_string(),
-                        TRAFFIC_MIXED_PORT_KEY.to_string(),
-                        TRAFFIC_MIXED_PORT_KEY.to_string(),
-                        TRAFFIC_MIXED_PORT_KEY.to_string(),
+                        rule_key,
+                        rule_name,
+                        app_key,
+                        app_name,
                         String::new(),
                         proxy_name,
                         delta_up,
@@ -904,6 +923,7 @@ impl TrafficStatsCollector {
                 }
                 let resolved_rule_name = if rule_key == TRAFFIC_MIXED_PORT_KEY
                     || rule_key == TRAFFIC_SYSTEM_UPDATER_KEY
+                    || rule_key == TRAFFIC_WSL_PROXY_KEY
                 {
                     rule_key.clone()
                 } else {
@@ -1067,6 +1087,7 @@ impl TrafficStatsCollector {
         for rule in full.rules {
             if rule.rule_key == TRAFFIC_MIXED_PORT_KEY
                 || rule.rule_key == TRAFFIC_SYSTEM_UPDATER_KEY
+                || rule.rule_key == TRAFFIC_WSL_PROXY_KEY
             {
                 scoped_rules.push(TrafficRuleStat {
                     rule_key: rule.rule_key,
@@ -1098,7 +1119,7 @@ impl TrafficStatsCollector {
         let scoped_apps: Vec<TrafficAppStat> = full
             .apps
             .into_iter()
-            .filter(|a| a.app_key == TRAFFIC_MIXED_PORT_KEY)
+            .filter(|a| a.app_key == TRAFFIC_MIXED_PORT_KEY || a.app_key == TRAFFIC_WSL_PROXY_KEY)
             .map(|mut a| {
                 a.exe_path.clear();
                 a
@@ -1834,6 +1855,56 @@ mod tests {
         assert_eq!(res.rules[0].rule_key, TRAFFIC_MIXED_PORT_KEY);
         assert_eq!(res.apps[0].app_key, TRAFFIC_MIXED_PORT_KEY);
         assert_eq!(res.proxies[0].proxy_name, "US-01");
+    }
+
+    #[test]
+    fn wsl_mixed_port_connections_use_wsl_sentinel_for_rule_and_app_keys() {
+        let collector = TrafficStatsCollector::new_in_memory();
+        let hour = current_utc_hour_epoch();
+        let snap = MihomoConnectionsSnapshot {
+            connections: vec![make_conn(
+                "w1",
+                "tcp",
+                62001,
+                "antlane-wsl-mixed-lo",
+                vec!["US-01", "Proxy"],
+                120,
+                480,
+            )],
+        };
+        collector.reconcile_at_hour(&snap, &[], hour);
+        let windows = [TrafficBucketWindow {
+            start_hour_epoch: hour,
+            end_hour_epoch: hour + 1,
+        }];
+
+        let full = collector.query(&windows, &AppConfig::default()).unwrap();
+        let rule = full
+            .rules
+            .iter()
+            .find(|r| r.rule_key == TRAFFIC_WSL_PROXY_KEY)
+            .expect("WSL rule stats");
+        assert_eq!(rule.rule_name, TRAFFIC_WSL_PROXY_KEY);
+        assert!(rule
+            .apps
+            .iter()
+            .any(|a| a.app_key == TRAFFIC_WSL_PROXY_KEY && a.app_name == "WSL 2"));
+        assert!(full
+            .apps
+            .iter()
+            .any(|a| a.app_key == TRAFFIC_WSL_PROXY_KEY && a.app_name == "WSL 2"));
+
+        let scoped = collector
+            .query_for_caller(&windows, &AppConfig::default(), false)
+            .unwrap();
+        assert!(scoped
+            .rules
+            .iter()
+            .any(|r| r.rule_key == TRAFFIC_WSL_PROXY_KEY));
+        assert!(scoped
+            .apps
+            .iter()
+            .any(|a| a.app_key == TRAFFIC_WSL_PROXY_KEY));
     }
 
     #[test]

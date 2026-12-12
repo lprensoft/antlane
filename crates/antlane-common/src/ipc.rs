@@ -2,7 +2,7 @@ use crate::config::{
     AppConfig, AppRule, DirectBypassConfig, DnsEnhancedMode, DnsProxyScope, MihomoConfig,
     MihomoDnsConfig, MihomoLogLevel, MihomoMode, MihomoProfile, MixedDefaultPolicy, ProxyProtocol,
     ProxyServerConfig, RoutingTemplate, RoutingTemplateDetail, SystemUpdaterProxyConfig,
-    PASSWORD_MASK,
+    WslProxyConfig, WslProxyMode, PASSWORD_MASK,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -237,6 +237,59 @@ pub struct MihomoStatus {
     pub config: MihomoConfig,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WslNetworkMode {
+    #[default]
+    NotDetected,
+    Nat,
+    Mirrored,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WslEffectiveMode {
+    #[default]
+    Disabled,
+    TransparentNat,
+    PortOnly,
+    TransparentAndPort,
+    WaitingForWsl,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WslAdapterInfo {
+    pub name: String,
+    pub if_idx: u32,
+    pub host_ip: String,
+    pub subnet_cidr: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct WslRuntimeStatus {
+    #[serde(default)]
+    pub wsl_installed: bool,
+    #[serde(default)]
+    pub detected_network_mode: WslNetworkMode,
+    #[serde(default)]
+    pub effective_mode: WslEffectiveMode,
+    #[serde(default)]
+    pub adapters: Vec<WslAdapterInfo>,
+    #[serde(default)]
+    pub transparent_active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_port: Option<u16>,
+    #[serde(default)]
+    pub active_listen_ips: Vec<String>,
+    #[serde(default)]
+    pub firewall_rule_synced: bool,
+    #[serde(default)]
+    pub target_stale: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EngineStatus {
     pub service_running: bool,
@@ -279,6 +332,8 @@ pub struct EngineStatus {
     pub started_at_ms: u64,
     #[serde(default)]
     pub mihomo: MihomoStatus,
+    #[serde(default)]
+    pub wsl_status: WslRuntimeStatus,
 }
 
 /// Standard-user partial patch for built-in Mihomo runtime preferences.
@@ -417,6 +472,16 @@ pub struct UserEngineStatus {
     pub started_at_ms: u64,
     #[serde(default)]
     pub mihomo: UserMihomoStatus,
+    #[serde(default)]
+    pub wsl_proxy_enabled: bool,
+    #[serde(default)]
+    pub wsl_proxy_mode: WslProxyMode,
+    #[serde(default)]
+    pub wsl_proxy_port: u16,
+    #[serde(default)]
+    pub wsl_proxy_port_enabled: bool,
+    #[serde(default)]
+    pub wsl_status: WslRuntimeStatus,
 }
 
 impl EngineStatus {
@@ -492,10 +557,21 @@ impl EngineStatus {
                     fallback_proxy_id: None,
                     bypass_microsoft_update: true,
                 },
+                wsl_proxy: WslProxyConfig {
+                    enabled: u.wsl_proxy_enabled,
+                    mode: u.wsl_proxy_mode,
+                    target_override: None,
+                    fallback_proxy_id: None,
+                    proxy_dns: true,
+                    bypass_lan: true,
+                    port_enabled: u.wsl_proxy_port_enabled,
+                    port: u.wsl_proxy_port,
+                },
                 direct_bypass: DirectBypassConfig::default(),
             },
             diagnostics: None,
             started_at_ms: u.started_at_ms,
+            wsl_status: u.wsl_status,
             mihomo: MihomoStatus {
                 enabled: mihomo.enabled,
                 running: mihomo.running,
@@ -720,6 +796,8 @@ pub enum IpcRequest {
     SaveRule { rule: AppRule },
     DeleteRule { rule_id: Uuid },
     SaveSystemUpdaterConfig { config: SystemUpdaterProxyConfig },
+    SaveWslProxyConfig { config: WslProxyConfig },
+    RefreshWslStatus,
     SaveDirectBypassConfig { config: DirectBypassConfig },
     EmergencyUnlock,
     SyncWfp,
@@ -899,6 +977,8 @@ impl IpcRequest {
             | Self::ReloadWinDivert
             | Self::SetBlockIpv6OnProxy { .. }
             | Self::SaveSystemUpdaterConfig { .. }
+            | Self::SaveWslProxyConfig { .. }
+            | Self::RefreshWslStatus
             | Self::SaveDirectBypassConfig { .. }
             | Self::SetMihomoLogLevel { .. }
             | Self::SetMihomoBundledBinaryName { .. }
@@ -1159,6 +1239,10 @@ mod tests {
             IpcRequest::SaveSystemUpdaterConfig {
                 config: SystemUpdaterProxyConfig::default(),
             },
+            IpcRequest::SaveWslProxyConfig {
+                config: WslProxyConfig::default(),
+            },
+            IpcRequest::RefreshWslStatus,
             IpcRequest::SaveDirectBypassConfig {
                 config: DirectBypassConfig::default(),
             },
@@ -1200,6 +1284,33 @@ mod tests {
                 "expected admin-only: {req:?}"
             );
         }
+    }
+
+    #[test]
+    fn user_status_maps_wsl_proxy_fields_without_credentials() {
+        let mapped = EngineStatus::from_user_status(UserEngineStatus {
+            wsl_proxy_enabled: true,
+            wsl_proxy_mode: WslProxyMode::Transparent,
+            wsl_proxy_port: 17898,
+            wsl_proxy_port_enabled: true,
+            wsl_status: WslRuntimeStatus {
+                wsl_installed: true,
+                detected_network_mode: WslNetworkMode::Nat,
+                effective_mode: WslEffectiveMode::TransparentNat,
+                ..WslRuntimeStatus::default()
+            },
+            ..UserEngineStatus::default()
+        });
+        assert!(mapped.config.wsl_proxy.enabled);
+        assert_eq!(mapped.config.wsl_proxy.mode, WslProxyMode::Transparent);
+        assert_eq!(mapped.config.wsl_proxy.port, 17898);
+        assert!(mapped.config.wsl_proxy.port_enabled);
+        assert!(mapped.wsl_status.wsl_installed);
+        assert_eq!(
+            mapped.wsl_status.effective_mode,
+            WslEffectiveMode::TransparentNat
+        );
+        assert!(mapped.user_scoped);
     }
 
     #[test]

@@ -1,5 +1,9 @@
 use crate::mihomo::SystemUpdaterRuntimeRoute;
-use crate::nat_table::{rewrite_ipv4_tcp_packet, NatFlowEntry, NatKey, NatTable, PacketRewriteOutcome};
+use crate::nat_table::{
+    rewrite_ipv4_tcp_packet, rewrite_wsl_forward_ipv4_tcp_to_relay, rewrite_wsl_relay_reply_ipv4_tcp,
+    NatFlowEntry, NatKey, NatTable, PacketRewriteOutcome, WslForwardRewriteOutcome, WslNatKey,
+    WslNatTable, WslReplyRewriteOutcome,
+};
 use crate::process_tree::{query_live_process, ProcessTreeTracker, ResolvedProcess};
 use crate::proxy_client::{connect_via_proxy, Socks5UdpRelay, TargetAddr};
 use crate::service_resolver::{ServicePidResolver, TcpEndpointHint};
@@ -10,15 +14,16 @@ use crate::windivert_ffi::{
     WinDivertAddress, WinDivertApi, WinDivertHandle, WINDIVERT_EVENT_FLOW_DELETED,
     WINDIVERT_EVENT_FLOW_ESTABLISHED, WINDIVERT_EVENT_SOCKET_BIND, WINDIVERT_EVENT_SOCKET_CLOSE,
     WINDIVERT_EVENT_SOCKET_CONNECT, WINDIVERT_FLAG_RECV_ONLY, WINDIVERT_FLAG_SNIFF,
-    WINDIVERT_LAYER_FLOW, WINDIVERT_LAYER_NETWORK, WINDIVERT_LAYER_SOCKET, WINDIVERT_MTU_MAX,
-    WINDIVERT_PARAM_QUEUE_LENGTH, WINDIVERT_PARAM_QUEUE_SIZE, WINDIVERT_PARAM_QUEUE_TIME,
+    WINDIVERT_LAYER_FLOW, WINDIVERT_LAYER_NETWORK, WINDIVERT_LAYER_NETWORK_FORWARD,
+    WINDIVERT_LAYER_SOCKET, WINDIVERT_MTU_MAX, WINDIVERT_PARAM_QUEUE_LENGTH,
+    WINDIVERT_PARAM_QUEUE_SIZE, WINDIVERT_PARAM_QUEUE_TIME,
 };
 use antlane_common::{
     custom_proxy_mihomo_name, is_tailscale_ipv4, is_tailscale_ipv6,
     parse_custom_proxy_mihomo_name, AppConfig, AppRule, ConnectionEvent, DnsEnhancedMode,
     DnsProxyScope, MatchMode, ParsedLanTarget, ProxyHealthStatus, ProxyProtocol, ProxyServerConfig,
-    RuleAction, BUILTIN_MIHOMO_PROXY_ID, SYSTEM_UPDATER_LISTENER_NAME, SYSTEM_UPDATER_RULE_ID,
-    TRAFFIC_SYSTEM_UPDATER_KEY,
+    RuleAction, WslRuntimeStatus, BUILTIN_MIHOMO_PROXY_ID, SYSTEM_UPDATER_LISTENER_NAME,
+    SYSTEM_UPDATER_RULE_ID, TRAFFIC_SYSTEM_UPDATER_KEY, TRAFFIC_WSL_PROXY_KEY,
 };
 use anyhow::{anyhow, Result};
 use dashmap::{mapref::entry::Entry, DashMap};
@@ -49,6 +54,7 @@ pub const SOCKET_LAYER_FILTER: &str = "!loopback and (tcp or udp)";
 pub const FLOW_LAYER_FILTER: &str = "outbound and !loopback and udp";
 pub const NETWORK_LAYER_FILTER: &str =
     "!loopback and ((ip and (tcp or udp)) or (ipv6 and outbound and (tcp or udp)))";
+pub const FORWARD_LAYER_FILTER: &str = "(ip and (tcp or udp)) or (ipv6 and (tcp or udp))";
 
 static MONOTONIC_EPOCH: OnceLock<Instant> = OnceLock::new();
 
@@ -203,6 +209,61 @@ pub struct UdpRelayChannel {
 impl UdpRelayChannel {
     pub fn is_recent(&self, now: Instant, max_idle: Duration) -> bool {
         now.duration_since(self.last_active) < max_idle
+    }
+}
+
+pub struct WslUdpRelayEntry {
+    pub relay_id: u64,
+    pub wsl_host_ip: Ipv4Addr,
+    pub wsl_if_idx: u32,
+    pub wsl_sub_if_idx: u32,
+    pub tx: mpsc::Sender<(Ipv4Addr, u16, Vec<u8>)>,
+    pub last_active: Instant,
+}
+
+impl WslUdpRelayEntry {
+    pub fn is_recent(&self, now: Instant, max_idle: Duration) -> bool {
+        now.duration_since(self.last_active) < max_idle
+    }
+}
+
+pub struct WslState {
+    pub nat_table: WslNatTable,
+    pub udp_relays: DashMap<WslNatKey, WslUdpRelayEntry>,
+    pub adapters: RwLock<Vec<crate::wsl::WslAdapterSubnet>>,
+    pub mihomo_port: RwLock<Option<u16>>,
+    pub mihomo_route: RwLock<Option<SystemUpdaterRuntimeRoute>>,
+    pub forward_active: AtomicBool,
+    pub status: RwLock<WslRuntimeStatus>,
+    pub firewall_signature: RwLock<Option<(String, u16, Vec<String>)>>,
+}
+
+impl Default for WslState {
+    fn default() -> Self {
+        Self {
+            nat_table: WslNatTable::new(),
+            udp_relays: DashMap::new(),
+            adapters: RwLock::new(Vec::new()),
+            mihomo_port: RwLock::new(None),
+            mihomo_route: RwLock::new(None),
+            forward_active: AtomicBool::new(false),
+            status: RwLock::new(WslRuntimeStatus::default()),
+            firewall_signature: RwLock::new(None),
+        }
+    }
+}
+
+impl WslState {
+    pub fn find_adapter_for_client(
+        &self,
+        ip: Ipv4Addr,
+    ) -> Option<crate::wsl::WslAdapterSubnet> {
+        self.adapters
+            .read()
+            .unwrap()
+            .iter()
+            .find(|a| a.contains_client_ip(ip))
+            .cloned()
     }
 }
 
@@ -511,6 +572,7 @@ pub struct DnsInflightEntry {
     pub orig_dns_port: u16,
     pub if_idx: u32,
     pub sub_if_idx: u32,
+    pub reply_outbound: bool,
     pub created_at: Instant,
 }
 
@@ -764,6 +826,7 @@ pub struct SharedInterceptorState {
     pub dns_log_last: DashMap<(u32, String), Instant>,
     pub dns_forward_tx: RwLock<Option<mpsc::Sender<PendingDnsUdpQuery>>>,
     pub traffic_stats: Arc<TrafficStatsCollector>,
+    pub wsl: WslState,
 }
 
 pub fn is_fake_ip_v4(ip: Ipv4Addr) -> bool {
@@ -2067,11 +2130,15 @@ pub struct WinDivertInterceptor {
     socket_handle: Arc<WinDivertHandle>,
     flow_handle: Option<Arc<WinDivertHandle>>,
     network_handle: Arc<WinDivertHandle>,
+    forward_handle: Option<Arc<WinDivertHandle>>,
+    forward_running: Option<Arc<AtomicBool>>,
+    forward_thread: Option<JoinHandle<()>>,
     socket_thread: Option<JoinHandle<()>>,
     flow_thread: Option<JoinHandle<()>>,
     network_thread: Option<JoinHandle<()>>,
     relay_task: Option<tokio::task::JoinHandle<()>>,
     dns_task: Option<tokio::task::JoinHandle<()>>,
+    api: Arc<WinDivertApi>,
     state: Arc<SharedInterceptorState>,
 }
 
@@ -2262,19 +2329,87 @@ impl WinDivertInterceptor {
             "WinDivert multi-layer interceptor started (TCP relay port {})",
             relay_port
         );
-        Ok(Self {
+        let mut interceptor = Self {
             relay_port,
             running,
             socket_handle,
             flow_handle,
             network_handle,
+            forward_handle: None,
+            forward_running: None,
+            forward_thread: None,
             socket_thread: Some(socket_thread),
             flow_thread,
             network_thread: Some(network_thread),
             relay_task: Some(relay_task),
             dns_task: Some(dns_task),
+            api,
             state,
-        })
+        };
+        let cfg = interceptor.state.config.read().unwrap().clone();
+        let should_run = cfg.engine_enabled
+            && cfg.wsl_proxy.enabled
+            && cfg.wsl_proxy.mode != antlane_common::config::WslProxyMode::Port;
+        if let Err(e) = interceptor.sync_wsl_forward_layer(should_run) {
+            warn!("Failed opening WinDivert FORWARD layer for WSL proxy: {}", e);
+        }
+        Ok(interceptor)
+    }
+
+    pub fn sync_wsl_forward_layer(&mut self, should_run: bool) -> Result<()> {
+        if should_run {
+            if self.forward_handle.is_some() {
+                return Ok(());
+            }
+            let forward_running = Arc::new(AtomicBool::new(true));
+            let rt_handle = tokio::runtime::Handle::current();
+            let api = Arc::clone(&self.api);
+            let api_for_loop = Arc::clone(&api);
+            let forward_handle = Arc::new(api.open(
+                FORWARD_LAYER_FILTER,
+                WINDIVERT_LAYER_NETWORK_FORWARD,
+                85,
+                0,
+            )?);
+            let _ = forward_handle.set_param(WINDIVERT_PARAM_QUEUE_LENGTH, 16384);
+            let _ = forward_handle.set_param(WINDIVERT_PARAM_QUEUE_SIZE, 16 * 1024 * 1024);
+            let fh = Arc::clone(&forward_handle);
+            let net = Arc::clone(&self.network_handle);
+            let state = Arc::clone(&self.state);
+            let running = Arc::clone(&forward_running);
+            let relay_port = self.relay_port;
+            let thread = std::thread::Builder::new()
+                .name("antlane-wd-forward".into())
+                .spawn(move || {
+                    run_forward_loop(
+                        fh,
+                        net,
+                        relay_port,
+                        state,
+                        running,
+                        rt_handle,
+                        api_for_loop,
+                    );
+                })?;
+            self.forward_handle = Some(forward_handle);
+            self.forward_running = Some(forward_running);
+            self.forward_thread = Some(thread);
+            self.state.wsl.forward_active.store(true, Ordering::Release);
+            info!("WinDivert FORWARD layer started for WSL 2 NAT interception");
+        } else if let Some(handle) = self.forward_handle.take() {
+            if let Some(running) = self.forward_running.take() {
+                running.store(false, Ordering::SeqCst);
+            }
+            handle.shutdown_both();
+            if let Some(t) = self.forward_thread.take() {
+                let _ = t.join();
+            }
+            self.state.wsl.forward_active.store(false, Ordering::Release);
+            self.state.wsl.nat_table.clear();
+            self.state.wsl.udp_relays.clear();
+            info!("WinDivert FORWARD layer stopped for WSL 2 NAT interception");
+        }
+        Ok(())
     }
 
     pub fn relay_port(&self) -> u16 {
@@ -2282,6 +2417,7 @@ impl WinDivertInterceptor {
     }
 
     pub fn stop(&mut self) {
+        self.sync_wsl_forward_layer(false).ok();
         self.running.store(false, Ordering::SeqCst);
         self.state.flow_layer_active.store(false, Ordering::Release);
         *self.state.dns_forward_tx.write().unwrap() = None;
@@ -2367,7 +2503,7 @@ async fn run_dns_udp_task(
                                 &resp_payload,
                             );
                             let mut inject_addr = template_addr;
-                            inject_addr.set_outbound(false);
+                            inject_addr.set_outbound(entry.reply_outbound);
                             inject_addr.set_impostor(false);
                             inject_addr.network_mut().if_idx = entry.if_idx;
                             inject_addr.network_mut().sub_if_idx = entry.sub_if_idx;
@@ -2506,6 +2642,520 @@ fn run_flow_loop(
     }
 }
 
+fn should_bypass_wsl_lan(
+    bypass_lan: bool,
+    dst_ip: Ipv4Addr,
+    dst_port: u16,
+    host_ip: Ipv4Addr,
+    proxy_dns: bool,
+) -> bool {
+    bypass_lan
+        && is_non_global_ipv4(dst_ip)
+        && !is_fake_ip_v4(dst_ip)
+        && !(dst_ip == host_ip && dst_port == 53 && proxy_dns)
+}
+
+fn run_forward_loop(
+    forward_handle: Arc<WinDivertHandle>,
+    network_handle: Arc<WinDivertHandle>,
+    relay_port: u16,
+    state: Arc<SharedInterceptorState>,
+    running: Arc<AtomicBool>,
+    rt: tokio::runtime::Handle,
+    api: Arc<WinDivertApi>,
+) {
+    let mut packet = vec![0u8; WINDIVERT_MTU_MAX];
+    let mut addr = WinDivertAddress::default();
+    while running.load(Ordering::Relaxed) {
+        let len = match forward_handle.recv(&mut packet, &mut addr) {
+            Ok(n) => n,
+            Err(e) => {
+                if running.load(Ordering::Relaxed) {
+                    warn!("WinDivert FORWARD recv exited: {}", e);
+                }
+                break;
+            }
+        };
+        let pkt = &mut packet[..len];
+        let (engine_enabled, wsl_enabled, bypass_lan, proxy_dns, block_ipv6) = {
+            let cfg = state.config.read().unwrap();
+            (
+                cfg.engine_enabled,
+                cfg.wsl_proxy.enabled,
+                cfg.wsl_proxy.bypass_lan,
+                cfg.wsl_proxy.proxy_dns,
+                cfg.block_ipv6_on_proxy,
+            )
+        };
+        if !engine_enabled || !wsl_enabled {
+            let _ = forward_handle.send(pkt, &addr);
+            continue;
+        }
+
+        if pkt.len() < 20 {
+            let _ = forward_handle.send(pkt, &addr);
+            continue;
+        }
+        let version = pkt[0] >> 4;
+        if version == 6 {
+            // Drop global IPv6 from WSL when IPv6 blocking is enabled; keep link-local/ULA.
+            if block_ipv6 && pkt.len() >= 40 {
+                let src = Ipv6Addr::from(<[u8; 16]>::try_from(&pkt[8..24]).unwrap_or([0u8; 16]));
+                let is_wsl_source = state
+                    .wsl
+                    .adapters
+                    .read()
+                    .unwrap()
+                    .iter()
+                    .any(|a| a.contains_client_ipv6(src));
+                if is_wsl_source {
+                    let dst =
+                        Ipv6Addr::from(<[u8; 16]>::try_from(&pkt[24..40]).unwrap_or([0u8; 16]));
+                    if !is_non_global_ipv6(dst) {
+                        continue;
+                    }
+                }
+            }
+            let _ = forward_handle.send(pkt, &addr);
+            continue;
+        }
+        if version != 4 {
+            let _ = forward_handle.send(pkt, &addr);
+            continue;
+        }
+        let ihl = ((pkt[0] & 0x0F) as usize) * 4;
+        if ihl < 20 || pkt.len() < ihl + 8 {
+            let _ = forward_handle.send(pkt, &addr);
+            continue;
+        }
+        let proto = pkt[9];
+        let src_ip = Ipv4Addr::new(pkt[12], pkt[13], pkt[14], pkt[15]);
+        let dst_ip = Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19]);
+        let src_port = u16::from_be_bytes([pkt[ihl], pkt[ihl + 1]]);
+        let dst_port = u16::from_be_bytes([pkt[ihl + 2], pkt[ihl + 3]]);
+        let Some(adapter) = state.wsl.find_adapter_for_client(src_ip) else {
+            let _ = forward_handle.send(pkt, &addr);
+            continue;
+        };
+
+        if should_bypass_wsl_lan(
+            bypass_lan,
+            dst_ip,
+            dst_port,
+            adapter.host_ip,
+            proxy_dns,
+        ) {
+            let _ = forward_handle.send(pkt, &addr);
+            continue;
+        }
+
+        if proto == 6 {
+            if pkt.len() < ihl + 20 {
+                let _ = forward_handle.send(pkt, &addr);
+                continue;
+            }
+            let tcp_flags = pkt[ihl + 13];
+            let is_syn = (tcp_flags & 0x02) != 0 && (tcp_flags & 0x10) == 0;
+            let key = WslNatKey {
+                wsl_ip: src_ip,
+                wsl_port: src_port,
+            };
+            let dns_state = state.dns_state.read().unwrap().clone();
+            let direct_dns_port = if dst_port == 53
+                && proxy_dns
+                && dns_state.scope != DnsProxyScope::Off
+                && dns_state.mihomo_healthy
+            {
+                dns_state.dns_port
+            } else {
+                None
+            };
+            if dst_port == 53 && proxy_dns && direct_dns_port.is_none() {
+                let _ = forward_handle.send(pkt, &addr);
+                continue;
+            }
+            if is_syn {
+                let target_ready = direct_dns_port.is_some()
+                    || (state.wsl.mihomo_port.read().unwrap().is_some()
+                        && state
+                            .health
+                            .read()
+                            .unwrap()
+                            .get(&BUILTIN_MIHOMO_PROXY_ID)
+                            .map(|h| h.healthy)
+                            .unwrap_or(false));
+                if !target_ready {
+                    let _ = forward_handle.send(pkt, &addr);
+                    continue;
+                }
+                let existing = state.wsl.nat_table.get(&key);
+                let reuse = wsl_syn_reuse_matches(
+                    existing.as_ref(),
+                    dst_ip,
+                    dst_port,
+                    direct_dns_port,
+                );
+                if !reuse {
+                    let flow_id = state.next_flow_id.fetch_add(1, Ordering::Relaxed) + 1;
+                    state.wsl.nat_table.insert(
+                        key,
+                        crate::nat_table::WslNatFlowEntry {
+                            flow_id,
+                            orig_dst_ip: dst_ip,
+                            orig_dst_port: dst_port,
+                            wsl_host_ip: adapter.host_ip,
+                            wsl_if_idx: adapter.if_idx,
+                            wsl_sub_if_idx: 0,
+                            direct_dns_port,
+                            is_fake_ip_fallback: is_fake_ip_v4(dst_ip),
+                            created_at: Instant::now(),
+                            relay_attached: Arc::new(AtomicBool::new(false)),
+                        },
+                    );
+                    state
+                        .counters
+                        .total_connections
+                        .fetch_add(1, Ordering::Relaxed);
+                    state.counters.total_proxied.fetch_add(1, Ordering::Relaxed);
+                }
+            } else {
+                let Some(entry) = state.wsl.nat_table.get(&key) else {
+                    let _ = forward_handle.send(pkt, &addr);
+                    continue;
+                };
+                if !wsl_flow_tuple_matches(&entry, dst_ip, dst_port, false) {
+                    let _ = forward_handle.send(pkt, &addr);
+                    continue;
+                }
+            }
+
+            match rewrite_wsl_forward_ipv4_tcp_to_relay(pkt, relay_port, &state.wsl.nat_table) {
+                WslForwardRewriteOutcome::Matched { .. } => {
+                    let mut inject = WinDivertAddress::default();
+                    inject.set_outbound(false);
+                    inject.set_impostor(false);
+                    inject.set_ip_checksum(true);
+                    inject.set_tcp_checksum(true);
+                    inject.network_mut().if_idx = adapter.if_idx;
+                    inject.network_mut().sub_if_idx = 0;
+                    api.calc_checksums(pkt, Some(&mut inject), 0);
+                    let _ = network_handle.send(pkt, &inject);
+                    continue;
+                }
+                WslForwardRewriteOutcome::Untouched => {
+                    let _ = forward_handle.send(pkt, &addr);
+                    continue;
+                }
+            }
+        }
+
+        if proto == 17 {
+            if pkt.len() < ihl + 8 {
+                let _ = forward_handle.send(pkt, &addr);
+                continue;
+            }
+            let payload = &pkt[ihl + 8..];
+            if dst_port == 53 && proxy_dns {
+                let dns_state = state.dns_state.read().unwrap().clone();
+                if dns_state.scope != DnsProxyScope::Off && dns_state.mihomo_healthy {
+                    if let Some(dns_port) = dns_state.dns_port {
+                        if inject_wsl_dns_query(
+                            payload,
+                            src_ip,
+                            src_port,
+                            dst_ip,
+                            dst_port,
+                            adapter.if_idx,
+                            dns_port,
+                            &state,
+                        ) {
+                            continue;
+                        }
+                    }
+                }
+                let _ = forward_handle.send(pkt, &addr);
+                continue;
+            }
+
+            let mihomo_port = *state.wsl.mihomo_port.read().unwrap();
+            let healthy = state
+                .health
+                .read()
+                .unwrap()
+                .get(&BUILTIN_MIHOMO_PROXY_ID)
+                .map(|h| h.healthy)
+                .unwrap_or(false);
+            let Some(mihomo_port) = mihomo_port.filter(|_| healthy) else {
+                let _ = forward_handle.send(pkt, &addr);
+                continue;
+            };
+            let Some(proxy) = state.mihomo_proxy.read().unwrap().clone().map(|mut p| {
+                p.host = "127.0.0.1".to_string();
+                p.port = mihomo_port;
+                p
+            }) else {
+                let _ = forward_handle.send(pkt, &addr);
+                continue;
+            };
+            let expected_route = *state.wsl.mihomo_route.read().unwrap();
+            let key = WslNatKey {
+                wsl_ip: src_ip,
+                wsl_port: src_port,
+            };
+            ensure_wsl_udp_relay(
+                &state,
+                key,
+                adapter.host_ip,
+                adapter.if_idx,
+                proxy,
+                mihomo_port,
+                expected_route,
+                Arc::clone(&network_handle),
+                Arc::clone(&api),
+                &rt,
+            );
+            if let Some(entry) = state.wsl.udp_relays.get(&key) {
+                let _ = entry.tx.try_send((dst_ip, dst_port, payload.to_vec()));
+                continue;
+            }
+            let _ = forward_handle.send(pkt, &addr);
+            continue;
+        }
+
+        let _ = forward_handle.send(pkt, &addr);
+    }
+}
+
+fn inject_wsl_dns_query(
+    payload: &[u8],
+    src_ip: Ipv4Addr,
+    src_port: u16,
+    dst_ip: Ipv4Addr,
+    dst_port: u16,
+    if_idx: u32,
+    dns_port: u16,
+    state: &SharedInterceptorState,
+) -> bool {
+    if payload.len() < 12 || (payload[2] & 0x80) != 0 {
+        return false;
+    }
+    if state.dns_inflight.len() >= 4096 {
+        return false;
+    }
+    let sender = state.dns_forward_tx.read().unwrap().clone();
+    let Some(sender) = sender else {
+        return false;
+    };
+    let orig_tx_id = u16::from_be_bytes([payload[0], payload[1]]);
+    let entry = DnsInflightEntry {
+        orig_tx_id,
+        expected_dns_port: dns_port,
+        client_ip: src_ip,
+        client_port: src_port,
+        orig_dns_ip: dst_ip,
+        orig_dns_port: dst_port,
+        if_idx,
+        sub_if_idx: 0,
+        reply_outbound: true,
+        created_at: Instant::now(),
+    };
+    let mut allocated = None;
+    for _ in 0..64 {
+        let candidate = state.next_dns_tx_id.fetch_add(1, Ordering::Relaxed);
+        if let Entry::Vacant(v) = state.dns_inflight.entry(candidate) {
+            v.insert(entry);
+            allocated = Some(candidate);
+            break;
+        }
+    }
+    let Some(proxy_tx_id) = allocated else {
+        return false;
+    };
+    if sender
+        .try_send(PendingDnsUdpQuery {
+            proxy_tx_id,
+            dns_port,
+            payload: payload.to_vec(),
+        })
+        .is_err()
+    {
+        state.dns_inflight.remove(&proxy_tx_id);
+        return false;
+    }
+    true
+}
+
+fn ensure_wsl_udp_relay(
+    state: &Arc<SharedInterceptorState>,
+    key: WslNatKey,
+    wsl_host_ip: Ipv4Addr,
+    if_idx: u32,
+    proxy: ProxyServerConfig,
+    expected_port: u16,
+    expected_route: Option<SystemUpdaterRuntimeRoute>,
+    network_handle: Arc<WinDivertHandle>,
+    api: Arc<WinDivertApi>,
+    rt: &tokio::runtime::Handle,
+) {
+    if let Some(mut existing) = state.wsl.udp_relays.get_mut(&key) {
+        existing.last_active = Instant::now();
+        return;
+    }
+    let (tx, mut rx) = mpsc::channel::<(Ipv4Addr, u16, Vec<u8>)>(128);
+    let relay_id = state.next_flow_id.fetch_add(1, Ordering::Relaxed) + 1;
+    state.wsl.udp_relays.insert(
+        key,
+        WslUdpRelayEntry {
+            relay_id,
+            wsl_host_ip,
+            wsl_if_idx: if_idx,
+            wsl_sub_if_idx: 0,
+            tx,
+            last_active: Instant::now(),
+        },
+    );
+    let state_ref = Arc::clone(state);
+    rt.spawn(async move {
+        let target = state_ref
+            .config
+            .read()
+            .unwrap()
+            .wsl_proxy
+            .target_override
+            .clone();
+        let traffic_guard = state_ref.traffic_stats.register_flow(
+            FlowProto::Udp,
+            None,
+            TRAFFIC_WSL_PROXY_KEY.to_string(),
+            TRAFFIC_WSL_PROXY_KEY.to_string(),
+            TRAFFIC_WSL_PROXY_KEY.to_string(),
+            "WSL 2".to_string(),
+            String::new(),
+            target,
+            false,
+        );
+        let mut policy_rx = state_ref.policy_tx.subscribe();
+        let relay = match Socks5UdpRelay::establish(&proxy, Duration::from_secs(4)).await {
+            Ok(r) => r,
+            Err(e) => {
+                debug!("WSL SOCKS5 UDP ASSOCIATE failed: {}", e);
+                remove_wsl_udp_relay_if_matching(&state_ref, &key, relay_id);
+                return;
+            }
+        };
+        if !is_wsl_runtime_authorized(&state_ref, Some(expected_port), expected_route) {
+            remove_wsl_udp_relay_if_matching(&state_ref, &key, relay_id);
+            return;
+        }
+        let wait_revoked = async {
+            while policy_rx.changed().await.is_ok() {
+                if !is_wsl_runtime_authorized(
+                    &state_ref,
+                    Some(expected_port),
+                    expected_route,
+                ) {
+                    break;
+                }
+            }
+        };
+        tokio::pin!(wait_revoked);
+        let mut recv_buf = vec![0u8; 65535];
+        loop {
+            tokio::select! {
+                biased;
+                _ = relay.wait_control_closed() => break,
+                _ = &mut wait_revoked => break,
+                maybe = rx.recv() => {
+                    match maybe {
+                        Some((dst_ip, dst_port, data)) => {
+                            if relay.send_to(&TargetAddr::Ip(IpAddr::V4(dst_ip), dst_port), &data).await.is_ok() {
+                                traffic_guard.add_up(data.len() as u64);
+                            } else {
+                                break;
+                            }
+                        }
+                        None => break,
+                    }
+                }
+                res = tokio::time::timeout(Duration::from_secs(60), relay.recv_from(&mut recv_buf)) => {
+                    match res {
+                        Ok(Ok((TargetAddr::Ip(IpAddr::V4(ip), port), n))) => {
+                            traffic_guard.add_down(n as u64);
+                            let (raw, inject) = prepare_wsl_udp_reply(
+                                &api,
+                                ip,
+                                port,
+                                key.wsl_ip,
+                                key.wsl_port,
+                                if_idx,
+                                &recv_buf[..n],
+                            );
+                            let _ = network_handle.send(&raw, &inject);
+                        }
+                        Ok(Ok(_)) => {}
+                        Ok(Err(_)) | Err(_) => break,
+                    }
+                }
+            }
+        }
+        remove_wsl_udp_relay_if_matching(&state_ref, &key, relay_id);
+    });
+}
+
+fn prepare_wsl_udp_reply(
+    api: &WinDivertApi,
+    src_ip: Ipv4Addr,
+    src_port: u16,
+    dst_ip: Ipv4Addr,
+    dst_port: u16,
+    if_idx: u32,
+    payload: &[u8],
+) -> (Vec<u8>, WinDivertAddress) {
+    let mut raw = build_ipv4_udp_packet(src_ip, src_port, dst_ip, dst_port, payload);
+    let mut inject = WinDivertAddress::default();
+    inject.set_outbound(true);
+    inject.set_impostor(false);
+    inject.network_mut().if_idx = if_idx;
+    inject.network_mut().sub_if_idx = 0;
+    api.calc_checksums(&mut raw, Some(&mut inject), 0);
+    (raw, inject)
+}
+
+fn wsl_flow_tuple_matches(
+    entry: &crate::nat_table::WslNatFlowEntry,
+    dst_ip: Ipv4Addr,
+    dst_port: u16,
+    require_dns: bool,
+) -> bool {
+    entry.orig_dst_ip == dst_ip
+        && entry.orig_dst_port == dst_port
+        && (!require_dns || entry.direct_dns_port.is_some())
+}
+
+fn wsl_syn_reuse_matches(
+    entry: Option<&crate::nat_table::WslNatFlowEntry>,
+    dst_ip: Ipv4Addr,
+    dst_port: u16,
+    direct_dns_port: Option<u16>,
+) -> bool {
+    entry.is_some_and(|entry| {
+        wsl_flow_tuple_matches(entry, dst_ip, dst_port, false)
+            && entry.direct_dns_port == direct_dns_port
+            && entry.created_at.elapsed() < Duration::from_secs(5)
+    })
+}
+
+fn remove_wsl_udp_relay_if_matching(
+    state: &SharedInterceptorState,
+    key: &WslNatKey,
+    relay_id: u64,
+) {
+    state
+        .wsl
+        .udp_relays
+        .remove_if(key, |_, v| v.relay_id == relay_id);
+}
+
 fn run_network_loop(
     api: Arc<WinDivertApi>,
     handle: Arc<WinDivertHandle>,
@@ -2555,6 +3205,10 @@ fn run_network_loop(
                     ) {
                         continue;
                     }
+                } else if proto == 17 && !addr.outbound() {
+                    if handle_inbound_wsl_udp(pkt_slice, &addr, &state) {
+                        continue;
+                    }
                 }
             } else if version == 6
                 && addr.outbound()
@@ -2596,6 +3250,40 @@ fn handle_ipv4_tcp_packet(
     handle: &Arc<WinDivertHandle>,
     state: &SharedInterceptorState,
 ) -> bool {
+    // WSL 2 relay reply reflection: outbound host_ip:relay_port -> wsl_ip:wsl_port.
+    if addr.outbound() && pkt_slice.len() >= 40 && (pkt_slice[0] >> 4) == 4 && pkt_slice[9] == 6 {
+        let ihl = ((pkt_slice[0] & 0x0F) as usize) * 4;
+        if ihl >= 20 && pkt_slice.len() >= ihl + 20 {
+            let src_port = u16::from_be_bytes([pkt_slice[ihl], pkt_slice[ihl + 1]]);
+            if src_port == relay_port {
+                if let WslReplyRewriteOutcome::ReflectedToWsl { if_idx, sub_if_idx } =
+                    rewrite_wsl_relay_reply_ipv4_tcp(pkt_slice, relay_port, &state.wsl.nat_table)
+                {
+                    addr.set_outbound(true);
+                    addr.set_impostor(false);
+                    addr.set_ip_checksum(true);
+                    addr.set_tcp_checksum(true);
+                    addr.network_mut().if_idx = if_idx;
+                    addr.network_mut().sub_if_idx = sub_if_idx;
+                    let _ = api.calc_checksums(pkt_slice, Some(addr), 0);
+                    let _ = handle.send(pkt_slice, addr);
+                    return true;
+                }
+            }
+        }
+    }
+
+    // WSL 2 default gateway DNS (TCP/53) interception. WSL points at the host
+    // gateway IP; rewrite to the local relay and inject as inbound.
+    if !addr.outbound()
+        && pkt_slice.len() >= 40
+        && (pkt_slice[0] >> 4) == 4
+        && pkt_slice[9] == 6
+        && try_handle_wsl_inbound_tcp_dns(pkt_slice, addr, relay_port, api, handle, state)
+    {
+        return true;
+    }
+
     match rewrite_ipv4_tcp_packet(pkt_slice, addr.outbound(), relay_port, &state.nat_table) {
         PacketRewriteOutcome::DropInboundToRelay => return true,
         PacketRewriteOutcome::ReflectedToRelay => {
@@ -3262,6 +3950,110 @@ fn handle_ipv4_tcp_packet(
                 _ => false,
             }
         }
+    }
+}
+
+fn try_handle_wsl_inbound_tcp_dns(
+    pkt_slice: &mut [u8],
+    addr: &mut WinDivertAddress,
+    relay_port: u16,
+    api: &Arc<WinDivertApi>,
+    handle: &Arc<WinDivertHandle>,
+    state: &SharedInterceptorState,
+) -> bool {
+    let ihl = ((pkt_slice[0] & 0x0F) as usize) * 4;
+    if ihl < 20 || pkt_slice.len() < ihl + 20 {
+        return false;
+    }
+    let src_ip = Ipv4Addr::new(pkt_slice[12], pkt_slice[13], pkt_slice[14], pkt_slice[15]);
+    let dst_ip = Ipv4Addr::new(pkt_slice[16], pkt_slice[17], pkt_slice[18], pkt_slice[19]);
+    let src_port = u16::from_be_bytes([pkt_slice[ihl], pkt_slice[ihl + 1]]);
+    let dst_port = u16::from_be_bytes([pkt_slice[ihl + 2], pkt_slice[ihl + 3]]);
+    if dst_port != 53 || state.wsl.adapters.read().unwrap().is_empty() {
+        return false;
+    }
+    let (engine_enabled, wsl_enabled, proxy_dns) = {
+        let cfg = state.config.read().unwrap();
+        (
+            cfg.engine_enabled,
+            cfg.wsl_proxy.enabled,
+            cfg.wsl_proxy.proxy_dns,
+        )
+    };
+    if !engine_enabled || !wsl_enabled || !proxy_dns {
+        return false;
+    }
+    let Some(adapter) = state.wsl.find_adapter_for_client(src_ip) else {
+        return false;
+    };
+    if dst_ip != adapter.host_ip && !is_fake_ip_v4(dst_ip) {
+        return false;
+    }
+    let dns_state = state.dns_state.read().unwrap().clone();
+    let Some(dns_port) = dns_state
+        .dns_port
+        .filter(|_| dns_state.scope != DnsProxyScope::Off && dns_state.mihomo_healthy)
+    else {
+        return false;
+    };
+    let tcp_flags = pkt_slice[ihl + 13];
+    let is_syn = (tcp_flags & 0x02) != 0 && (tcp_flags & 0x10) == 0;
+    let key = WslNatKey {
+        wsl_ip: src_ip,
+        wsl_port: src_port,
+    };
+    if is_syn {
+        let existing = state.wsl.nat_table.get(&key);
+        let reuse = wsl_syn_reuse_matches(
+            existing.as_ref(),
+            dst_ip,
+            dst_port,
+            Some(dns_port),
+        );
+        if !reuse {
+            let flow_id = state.next_flow_id.fetch_add(1, Ordering::Relaxed) + 1;
+            state.wsl.nat_table.insert(
+                key,
+                crate::nat_table::WslNatFlowEntry {
+                    flow_id,
+                    orig_dst_ip: dst_ip,
+                    orig_dst_port: dst_port,
+                    wsl_host_ip: adapter.host_ip,
+                    wsl_if_idx: adapter.if_idx,
+                    wsl_sub_if_idx: 0,
+                    direct_dns_port: Some(dns_port),
+                    is_fake_ip_fallback: false,
+                    created_at: Instant::now(),
+                    relay_attached: Arc::new(AtomicBool::new(false)),
+                },
+            );
+            state
+                .counters
+                .total_connections
+                .fetch_add(1, Ordering::Relaxed);
+            state.counters.total_proxied.fetch_add(1, Ordering::Relaxed);
+        }
+    } else {
+        let Some(entry) = state.wsl.nat_table.get(&key) else {
+            return false;
+        };
+        if !wsl_flow_tuple_matches(&entry, dst_ip, dst_port, true) {
+            return false;
+        }
+    }
+    match rewrite_wsl_forward_ipv4_tcp_to_relay(pkt_slice, relay_port, &state.wsl.nat_table) {
+        WslForwardRewriteOutcome::Matched { .. } => {
+            addr.set_outbound(false);
+            addr.set_impostor(false);
+            addr.set_ip_checksum(true);
+            addr.set_tcp_checksum(true);
+            addr.network_mut().if_idx = adapter.if_idx;
+            addr.network_mut().sub_if_idx = 0;
+            let _ = api.calc_checksums(pkt_slice, Some(addr), 0);
+            let _ = handle.send(pkt_slice, addr);
+            true
+        }
+        WslForwardRewriteOutcome::Untouched => false,
     }
 }
 
@@ -3970,6 +4762,68 @@ fn prune_udp_relay_for_direct_packet(
     state.udp_relays.remove_if(key, |_, ch| {
         !(ch.route.is_fake_ip && ch.route.rule_id == rule_id && ch.route.roots_epoch == roots_epoch)
     });
+}
+
+fn handle_inbound_wsl_udp(
+    packet: &[u8],
+    _addr: &WinDivertAddress,
+    state: &SharedInterceptorState,
+) -> bool {
+    if packet.len() < 20 || (packet[0] >> 4) != 4 || packet[9] != 17 {
+        return false;
+    }
+    let ihl = ((packet[0] & 0x0F) as usize) * 4;
+    if ihl < 20 || packet.len() < ihl + 8 {
+        return false;
+    }
+    let src_ip = Ipv4Addr::new(packet[12], packet[13], packet[14], packet[15]);
+    let dst_ip = Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]);
+    let src_port = u16::from_be_bytes([packet[ihl], packet[ihl + 1]]);
+    let dst_port = u16::from_be_bytes([packet[ihl + 2], packet[ihl + 3]]);
+    if dst_port != 53 || state.wsl.adapters.read().unwrap().is_empty() {
+        return false;
+    }
+    let (engine_enabled, wsl_enabled, proxy_dns) = {
+        let cfg = state.config.read().unwrap();
+        (
+            cfg.engine_enabled,
+            cfg.wsl_proxy.enabled,
+            cfg.wsl_proxy.proxy_dns,
+        )
+    };
+    if !engine_enabled || !wsl_enabled || !proxy_dns {
+        return false;
+    }
+    let Some(adapter) = state.wsl.find_adapter_for_client(src_ip) else {
+        return false;
+    };
+    if dst_ip != adapter.host_ip && !is_fake_ip_v4(dst_ip) {
+        return false;
+    }
+    let dns_state = state.dns_state.read().unwrap().clone();
+    let Some(dns_port) = dns_state
+        .dns_port
+        .filter(|_| dns_state.scope != DnsProxyScope::Off && dns_state.mihomo_healthy)
+    else {
+        return false;
+    };
+    let payload = &packet[ihl + 8..];
+    if inject_wsl_dns_query(
+        payload,
+        src_ip,
+        src_port,
+        dst_ip,
+        dst_port,
+        adapter.if_idx,
+        dns_port,
+        state,
+    ) {
+        state.counters.total_connections.fetch_add(1, Ordering::Relaxed);
+        state.counters.total_proxied.fetch_add(1, Ordering::Relaxed);
+        true
+    } else {
+        false
+    }
 }
 
 fn handle_outbound_ipv4_udp(
@@ -4741,6 +5595,7 @@ fn try_handle_ipv4_udp_dns(
         orig_dns_port: dst_port,
         if_idx: net.if_idx,
         sub_if_idx: net.sub_if_idx,
+        reply_outbound: false,
         created_at: Instant::now(),
     };
     let mut allocated_tx_id = None;
@@ -5631,6 +6486,363 @@ impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for CountingStream<
     }
 }
 
+struct WslFlowCleanupGuard {
+    state: Arc<SharedInterceptorState>,
+    key: WslNatKey,
+    flow_id: u64,
+    relay_attached: Arc<AtomicBool>,
+    armed: bool,
+}
+
+impl WslFlowCleanupGuard {
+    fn attach(
+        state: Arc<SharedInterceptorState>,
+        key: WslNatKey,
+        flow: &crate::nat_table::WslNatFlowEntry,
+    ) -> Self {
+        flow.relay_attached.store(true, Ordering::Release);
+        Self {
+            state,
+            key,
+            flow_id: flow.flow_id,
+            relay_attached: Arc::clone(&flow.relay_attached),
+            armed: true,
+        }
+    }
+
+    fn finish_with_delay(mut self, delay: Duration) {
+        self.armed = false;
+        let state = Arc::clone(&self.state);
+        let key = self.key;
+        let flow_id = self.flow_id;
+        let relay_attached = Arc::clone(&self.relay_attached);
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            relay_attached.store(false, Ordering::Release);
+            state.wsl.nat_table.remove_if_flow_id(&key, flow_id);
+        });
+    }
+}
+
+impl Drop for WslFlowCleanupGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.relay_attached.store(false, Ordering::Release);
+            self.state
+                .wsl
+                .nat_table
+                .remove_if_flow_id(&self.key, self.flow_id);
+        }
+    }
+}
+
+fn wsl_runtime_signature_matches(
+    engine_enabled: bool,
+    wsl_enabled: bool,
+    current_port: Option<u16>,
+    expected_port: Option<u16>,
+    current_route: Option<SystemUpdaterRuntimeRoute>,
+    expected_route: Option<SystemUpdaterRuntimeRoute>,
+    healthy: bool,
+) -> bool {
+    engine_enabled
+        && wsl_enabled
+        && current_port == expected_port
+        && current_route == expected_route
+        && healthy
+}
+
+fn is_wsl_runtime_authorized(
+    state: &SharedInterceptorState,
+    expected_port: Option<u16>,
+    expected_route: Option<SystemUpdaterRuntimeRoute>,
+) -> bool {
+    let (engine_enabled, wsl_enabled) = {
+        let cfg = state.config.read().unwrap();
+        (cfg.engine_enabled, cfg.wsl_proxy.enabled)
+    };
+    let current_port = *state.wsl.mihomo_port.read().unwrap();
+    let current_route = *state.wsl.mihomo_route.read().unwrap();
+    let healthy = state
+        .health
+        .read()
+        .unwrap()
+        .get(&BUILTIN_MIHOMO_PROXY_ID)
+        .map(|h| h.healthy)
+        .unwrap_or(false);
+    wsl_runtime_signature_matches(
+        engine_enabled,
+        wsl_enabled,
+        current_port,
+        expected_port,
+        current_route,
+        expected_route,
+        healthy,
+    )
+}
+
+fn is_wsl_flow_still_authorized(
+    state: &SharedInterceptorState,
+    flow: &crate::nat_table::WslNatFlowEntry,
+    expected_port: Option<u16>,
+    expected_route: Option<SystemUpdaterRuntimeRoute>,
+) -> bool {
+    if flow.direct_dns_port.is_some() {
+        let (engine_enabled, wsl_enabled) = {
+            let cfg = state.config.read().unwrap();
+            (cfg.engine_enabled, cfg.wsl_proxy.enabled)
+        };
+        if !engine_enabled || !wsl_enabled {
+            return false;
+        }
+        let dns = state.dns_state.read().unwrap().clone();
+        return dns.scope != DnsProxyScope::Off
+            && dns.mihomo_healthy
+            && dns.dns_port == flow.direct_dns_port;
+    }
+    is_wsl_runtime_authorized(state, expected_port, expected_route)
+}
+
+async fn handle_relayed_wsl_tcp(
+    mut client_stream: TcpStream,
+    key: WslNatKey,
+    flow: crate::nat_table::WslNatFlowEntry,
+    state: Arc<SharedInterceptorState>,
+) -> Result<()> {
+    let _ = client_stream.set_nodelay(true);
+    let flow_guard = WslFlowCleanupGuard::attach(Arc::clone(&state), key, &flow);
+    let orig_dst_ip = flow.orig_dst_ip;
+    let expected_port = *state.wsl.mihomo_port.read().unwrap();
+    let expected_route = *state.wsl.mihomo_route.read().unwrap();
+
+    if !is_wsl_flow_still_authorized(&state, &flow, expected_port, expected_route) {
+        return Ok(());
+    }
+
+    if let Some(dns_port) = flow.direct_dns_port {
+        let mut first_buf = vec![0u8; 4096];
+        let first_len = match tokio::time::timeout(
+            Duration::from_millis(500),
+            client_stream.read(&mut first_buf),
+        )
+        .await
+        {
+            Ok(Ok(0)) => return Ok(()),
+            Ok(Ok(n)) => n,
+            Err(_) => 0,
+            Ok(Err(e)) => return Err(e.into()),
+        };
+        let qname = if first_len > 14 {
+            parse_dns_query_name(&first_buf[2..first_len])
+        } else {
+            None
+        };
+        let mut policy_rx = state.policy_tx.subscribe();
+        match tokio::time::timeout(
+            Duration::from_secs(4),
+            TcpStream::connect(("127.0.0.1", dns_port)),
+        )
+        .await
+        {
+            Ok(Ok(mut upstream)) => {
+                if !is_wsl_flow_still_authorized(
+                    &state,
+                    &flow,
+                    expected_port,
+                    expected_route,
+                ) {
+                    return Ok(());
+                }
+                state.emit_dns_event_rate_limited(
+                    0,
+                    "WSL 2".to_string(),
+                    String::new(),
+                    None,
+                    "TCP",
+                    orig_dst_ip.to_string(),
+                    flow.orig_dst_port,
+                    qname,
+                    "DNS_PROXY",
+                    Some("WSL 代理".to_string()),
+                    None,
+                );
+                if first_len > 0 {
+                    upstream.write_all(&first_buf[..first_len]).await?;
+                }
+                let wait_revoked = async {
+                    while policy_rx.changed().await.is_ok() {
+                        if !is_wsl_flow_still_authorized(
+                            &state,
+                            &flow,
+                            expected_port,
+                            expected_route,
+                        ) {
+                            break;
+                        }
+                    }
+                };
+                tokio::select! {
+                    _ = tokio::io::copy_bidirectional(&mut client_stream, &mut upstream) => {}
+                    _ = wait_revoked => {}
+                }
+            }
+            Ok(Err(e)) => {
+                state.emit_dns_event_rate_limited(
+                    0,
+                    "WSL 2".to_string(),
+                    String::new(),
+                    None,
+                    "TCP",
+                    orig_dst_ip.to_string(),
+                    flow.orig_dst_port,
+                    qname,
+                    "PROXY_ERROR",
+                    Some("WSL 代理".to_string()),
+                    Some(e.to_string()),
+                );
+                return Err(e.into());
+            }
+            Err(_) => {
+                return Err(anyhow!("Timed out connecting to mihomo DNS loopback port {dns_port}"));
+            }
+        }
+        flow_guard.finish_with_delay(Duration::from_secs(3));
+        return Ok(());
+    }
+
+    let Some(mihomo_port) = expected_port else {
+        return Err(anyhow!("Mihomo WSL listener is not ready"));
+    };
+    let proxy = state
+        .mihomo_proxy
+        .read()
+        .unwrap()
+        .clone()
+        .map(|mut p| {
+            p.host = "127.0.0.1".to_string();
+            p.port = mihomo_port;
+            p
+        })
+        .ok_or_else(|| anyhow!("WSL proxy listener is not available"))?;
+
+    let mut first_buf = vec![0u8; MAX_TLS_CLIENT_HELLO_SNIFF_LEN];
+    let mut first_len = 0usize;
+    let mut sniffed_domain = None;
+    let read_res = tokio::time::timeout(Duration::from_millis(120), async {
+        loop {
+            if first_len >= first_buf.len() {
+                break;
+            }
+            match client_stream.read(&mut first_buf[first_len..]).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    first_len += n;
+                    sniffed_domain = sniff_domain(&first_buf[..first_len]);
+                    if sniffed_domain.is_some() {
+                        break;
+                    }
+                    if let Some(expected) = tls_client_hello_expected_len(&first_buf[..first_len]) {
+                        if first_len < expected {
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                Err(e) => return Err::<(), anyhow::Error>(e.into()),
+            }
+        }
+        Ok(())
+    })
+    .await;
+    match read_res {
+        Ok(Err(e)) => return Err(e),
+        Ok(Ok(())) if first_len == 0 => return Ok(()),
+        Ok(Ok(())) | Err(_) => {
+            if first_len > 0 && sniffed_domain.is_none() {
+                sniffed_domain = sniff_domain(&first_buf[..first_len]);
+            }
+        }
+    }
+
+    let target = match &sniffed_domain {
+        Some(domain) => TargetAddr::Domain(domain.clone(), flow.orig_dst_port),
+        None => TargetAddr::Ip(IpAddr::V4(orig_dst_ip), flow.orig_dst_port),
+    };
+    let mut policy_rx = state.policy_tx.subscribe();
+    match connect_via_proxy(&proxy, &target, Duration::from_secs(10)).await {
+        Ok(mut upstream) => {
+            if !is_wsl_flow_still_authorized(&state, &flow, expected_port, expected_route) {
+                return Ok(());
+            }
+            state.emit_event(
+                0,
+                "WSL 2".to_string(),
+                String::new(),
+                None,
+                "TCP",
+                orig_dst_ip.to_string(),
+                flow.orig_dst_port,
+                sniffed_domain,
+                "PROXY",
+                Some("WSL 代理".to_string()),
+                None,
+            );
+            let local_port = upstream.local_addr().ok().map(|a| a.port());
+            let cfg = state.config.read().unwrap().clone();
+            let traffic_guard = state.traffic_stats.register_flow(
+                FlowProto::Tcp,
+                local_port,
+                TRAFFIC_WSL_PROXY_KEY.to_string(),
+                "WSL 代理".to_string(),
+                TRAFFIC_WSL_PROXY_KEY.to_string(),
+                "WSL 2".to_string(),
+                String::new(),
+                cfg.wsl_proxy.target_override.clone(),
+                false,
+            );
+            if first_len > 0 {
+                upstream.write_all(&first_buf[..first_len]).await?;
+                traffic_guard.add_up(first_len as u64);
+            }
+            let mut counted_upstream = CountingStream::new(upstream, traffic_guard.counters());
+            let wait_revoked = async {
+                while policy_rx.changed().await.is_ok() {
+                    if !is_wsl_flow_still_authorized(
+                        &state,
+                        &flow,
+                        expected_port,
+                        expected_route,
+                    ) {
+                        break;
+                    }
+                }
+            };
+            tokio::select! {
+                _ = tokio::io::copy_bidirectional(&mut client_stream, &mut counted_upstream) => {}
+                _ = wait_revoked => {}
+            }
+        }
+        Err(e) => {
+            state.emit_event(
+                0,
+                "WSL 2".to_string(),
+                String::new(),
+                None,
+                "TCP",
+                orig_dst_ip.to_string(),
+                flow.orig_dst_port,
+                sniffed_domain,
+                "PROXY_ERROR",
+                Some("WSL 代理".to_string()),
+                Some(e.to_string()),
+            );
+            return Err(e);
+        }
+    }
+    flow_guard.finish_with_delay(Duration::from_secs(3));
+    Ok(())
+}
+
 async fn handle_relayed_tcp(
     mut client_stream: TcpStream,
     peer_addr: SocketAddr,
@@ -5644,6 +6856,21 @@ async fn handle_relayed_tcp(
     else {
         return Err(anyhow!("Unexpected non-IPv4 address in TCP relay"));
     };
+
+    // WSL 2 DNAT keeps the guest source tuple; the relay sees
+    // peer=(wsl_ip, wsl_port) and local=(wsl_host_ip, relay_port).
+    if let IpAddr::V4(wsl_ip) = peer_addr.ip() {
+        let wsl_key = WslNatKey {
+            wsl_ip,
+            wsl_port: peer_addr.port(),
+        };
+        if let Some(flow) = state.wsl.nat_table.get(&wsl_key) {
+            if local_addr.ip() == IpAddr::V4(flow.wsl_host_ip) {
+                return handle_relayed_wsl_tcp(client_stream, wsl_key, flow, state).await;
+            }
+        }
+    }
+
     let key = NatKey {
         client_ip,
         client_port: peer_addr.port(),
@@ -6108,6 +7335,221 @@ mod tests {
             .expect("FLOW_LAYER_FILTER must compile cleanly");
         api.compile_filter(NETWORK_LAYER_FILTER, WINDIVERT_LAYER_NETWORK)
             .expect("NETWORK_LAYER_FILTER must compile cleanly");
+        api.compile_filter(FORWARD_LAYER_FILTER, WINDIVERT_LAYER_NETWORK_FORWARD)
+            .expect("FORWARD_LAYER_FILTER must compile cleanly");
+    }
+
+    fn wsl_test_flow(created_at: Instant, dns: Option<u16>) -> crate::nat_table::WslNatFlowEntry {
+        crate::nat_table::WslNatFlowEntry {
+            flow_id: 1,
+            orig_dst_ip: Ipv4Addr::new(1, 1, 1, 1),
+            orig_dst_port: 443,
+            wsl_host_ip: Ipv4Addr::new(172, 20, 112, 1),
+            wsl_if_idx: 17,
+            wsl_sub_if_idx: 0,
+            direct_dns_port: dns,
+            is_fake_ip_fallback: false,
+            created_at,
+            relay_attached: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    #[test]
+    fn wsl_flow_tuple_and_syn_reuse_helpers_validate_stale_or_mismatched_flows() {
+        let now = Instant::now();
+        let entry = wsl_test_flow(now, None);
+        assert!(wsl_flow_tuple_matches(
+            &entry,
+            Ipv4Addr::new(1, 1, 1, 1),
+            443,
+            false
+        ));
+        assert!(!wsl_flow_tuple_matches(
+            &entry,
+            Ipv4Addr::new(1, 1, 1, 2),
+            443,
+            false
+        ));
+        assert!(!wsl_flow_tuple_matches(
+            &entry,
+            Ipv4Addr::new(1, 1, 1, 1),
+            8443,
+            false
+        ));
+        assert!(!wsl_flow_tuple_matches(
+            &entry,
+            Ipv4Addr::new(1, 1, 1, 1),
+            443,
+            true
+        ));
+
+        assert!(wsl_syn_reuse_matches(Some(&entry), entry.orig_dst_ip, 443, None));
+        assert!(!wsl_syn_reuse_matches(Some(&entry), entry.orig_dst_ip, 443, Some(5353)));
+        let stale = wsl_test_flow(now - Duration::from_secs(6), None);
+        assert!(!wsl_syn_reuse_matches(Some(&stale), entry.orig_dst_ip, 443, None));
+        assert!(!wsl_syn_reuse_matches(None, entry.orig_dst_ip, 443, None));
+        let dns_entry = wsl_test_flow(now, Some(5353));
+        assert!(wsl_flow_tuple_matches(
+            &dns_entry,
+            Ipv4Addr::new(1, 1, 1, 1),
+            443,
+            true
+        ));
+    }
+
+    #[test]
+    fn wsl_runtime_signature_revokes_on_engine_port_route_or_health_changes() {
+        let route = Some(SystemUpdaterRuntimeRoute::ProfileRules(7));
+        assert!(wsl_runtime_signature_matches(
+            true,
+            true,
+            Some(31000),
+            Some(31000),
+            route,
+            route,
+            true
+        ));
+        assert!(!wsl_runtime_signature_matches(
+            false,
+            true,
+            Some(31000),
+            Some(31000),
+            route,
+            route,
+            true
+        ));
+        assert!(!wsl_runtime_signature_matches(
+            true,
+            false,
+            Some(31000),
+            Some(31000),
+            route,
+            route,
+            true
+        ));
+        assert!(!wsl_runtime_signature_matches(
+            true,
+            true,
+            Some(31001),
+            Some(31000),
+            route,
+            route,
+            true
+        ));
+        assert!(!wsl_runtime_signature_matches(
+            true,
+            true,
+            Some(31000),
+            Some(31000),
+            Some(SystemUpdaterRuntimeRoute::ProfileRules(8)),
+            route,
+            true
+        ));
+        assert!(!wsl_runtime_signature_matches(
+            true,
+            true,
+            Some(31000),
+            Some(31000),
+            route,
+            route,
+            false
+        ));
+    }
+
+    #[test]
+    fn wsl_bypass_lan_keeps_gateway_dns_proxied_but_directs_other_lan_hosts() {
+        let host_ip = Ipv4Addr::new(172, 20, 112, 1);
+        assert!(should_bypass_wsl_lan(
+            true,
+            Ipv4Addr::new(192, 168, 1, 10),
+            443,
+            host_ip,
+            true
+        ));
+        assert!(!should_bypass_wsl_lan(
+            true,
+            host_ip,
+            53,
+            host_ip,
+            true
+        ));
+        assert!(should_bypass_wsl_lan(
+            true,
+            host_ip,
+            53,
+            host_ip,
+            false
+        ));
+        assert!(!should_bypass_wsl_lan(
+            false,
+            Ipv4Addr::new(192, 168, 1, 10),
+            443,
+            host_ip,
+            true
+        ));
+        assert!(!should_bypass_wsl_lan(
+            true,
+            Ipv4Addr::new(1, 1, 1, 1),
+            443,
+            host_ip,
+            true
+        ));
+    }
+
+    #[test]
+    fn prepare_wsl_udp_reply_populates_ipv4_and_udp_checksums() {
+        let Ok(api) = WinDivertApi::load() else {
+            return;
+        };
+        let payload = [0x12, 0x34, 0x01, 0x00];
+        let (packet, inject) = prepare_wsl_udp_reply(
+            &api,
+            Ipv4Addr::new(1, 1, 1, 1),
+            53,
+            Ipv4Addr::new(172, 20, 118, 42),
+            51000,
+            17,
+            &payload,
+        );
+        assert!(inject.outbound());
+        assert_eq!(inject.network().if_idx, 17);
+        assert!(ipv4_udp_checksums_valid(&packet));
+    }
+
+    fn ipv4_udp_checksums_valid(packet: &[u8]) -> bool {
+        fn sum16(data: &[u8]) -> u32 {
+            let mut sum = 0u32;
+            for chunk in data.chunks(2) {
+                let word = if chunk.len() == 2 {
+                    u16::from_be_bytes([chunk[0], chunk[1]]) as u32
+                } else {
+                    (chunk[0] as u32) << 8
+                };
+                sum = sum.wrapping_add(word);
+            }
+            while (sum >> 16) != 0 {
+                sum = (sum & 0xFFFF) + (sum >> 16);
+            }
+            sum & 0xFFFF
+        }
+        if packet.len() < 28 {
+            return false;
+        }
+        let ihl = ((packet[0] & 0x0F) as usize) * 4;
+        if ihl < 20 || packet.len() < ihl + 8 {
+            return false;
+        }
+        if sum16(&packet[..ihl]) != 0xFFFF {
+            return false;
+        }
+        let udp = &packet[ihl..];
+        let mut pseudo = Vec::with_capacity(12 + udp.len());
+        pseudo.extend_from_slice(&packet[12..20]);
+        pseudo.push(0);
+        pseudo.push(17);
+        pseudo.extend_from_slice(&(udp.len() as u16).to_be_bytes());
+        pseudo.extend_from_slice(udp);
+        sum16(&pseudo) == 0xFFFF
     }
 
     #[test]
@@ -6548,6 +7990,7 @@ mod tests {
             next_dns_tx_id: AtomicU16::new(1),
             dns_log_last: DashMap::new(),
             dns_forward_tx: RwLock::new(None),
+            wsl: WslState::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         };
         assert!(state.resolve_proxy(http_id, &cfg).is_none());
@@ -6694,6 +8137,7 @@ mod tests {
             next_dns_tx_id: AtomicU16::new(1),
             dns_log_last: DashMap::new(),
             dns_forward_tx: RwLock::new(None),
+            wsl: WslState::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         };
 
@@ -6858,6 +8302,7 @@ mod tests {
             next_dns_tx_id: AtomicU16::new(1),
             dns_log_last: DashMap::new(),
             dns_forward_tx: RwLock::new(None),
+            wsl: WslState::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         };
 
@@ -7022,6 +8467,7 @@ mod tests {
             next_dns_tx_id: AtomicU16::new(1),
             dns_log_last: DashMap::new(),
             dns_forward_tx: RwLock::new(None),
+            wsl: WslState::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         };
 
@@ -7276,6 +8722,7 @@ mod tests {
             next_dns_tx_id: AtomicU16::new(1),
             dns_log_last: DashMap::new(),
             dns_forward_tx: RwLock::new(None),
+            wsl: WslState::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         };
 
@@ -7373,6 +8820,7 @@ mod tests {
             next_dns_tx_id: AtomicU16::new(1),
             dns_log_last: DashMap::new(),
             dns_forward_tx: RwLock::new(None),
+            wsl: WslState::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         };
 
@@ -7494,6 +8942,7 @@ mod tests {
             next_dns_tx_id: AtomicU16::new(1),
             dns_log_last: DashMap::new(),
             dns_forward_tx: RwLock::new(None),
+            wsl: WslState::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         };
 
@@ -7613,6 +9062,7 @@ mod tests {
             next_dns_tx_id: AtomicU16::new(1),
             dns_log_last: DashMap::new(),
             dns_forward_tx: RwLock::new(None),
+            wsl: WslState::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         };
 
@@ -7797,6 +9247,7 @@ mod tests {
             next_dns_tx_id: AtomicU16::new(1),
             dns_log_last: DashMap::new(),
             dns_forward_tx: RwLock::new(None),
+            wsl: WslState::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         };
         let flow = NatFlowEntry {
@@ -7886,6 +9337,7 @@ mod tests {
             next_dns_tx_id: AtomicU16::new(1),
             dns_log_last: DashMap::new(),
             dns_forward_tx: RwLock::new(None),
+            wsl: WslState::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         };
 
@@ -8713,6 +10165,7 @@ mod tests {
             next_dns_tx_id: AtomicU16::new(1),
             dns_log_last: DashMap::new(),
             dns_forward_tx: RwLock::new(None),
+            wsl: WslState::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         };
 
@@ -8912,6 +10365,7 @@ mod tests {
             next_dns_tx_id: AtomicU16::new(1),
             dns_log_last: DashMap::new(),
             dns_forward_tx: RwLock::new(None),
+            wsl: WslState::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         };
 
@@ -9201,6 +10655,7 @@ mod tests {
             next_dns_tx_id: AtomicU16::new(1),
             dns_log_last: DashMap::new(),
             dns_forward_tx: RwLock::new(None),
+            wsl: WslState::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         };
         // Populate clean single-PID SOCKET cache entry
@@ -9341,6 +10796,7 @@ mod tests {
             next_dns_tx_id: AtomicU16::new(1),
             dns_log_last: DashMap::new(),
             dns_forward_tx: RwLock::new(None),
+            wsl: WslState::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         };
 
@@ -9450,6 +10906,7 @@ mod tests {
             next_dns_tx_id: AtomicU16::new(1),
             dns_log_last: DashMap::new(),
             dns_forward_tx: RwLock::new(None),
+            wsl: WslState::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         };
 
@@ -9516,6 +10973,7 @@ mod tests {
             next_dns_tx_id: AtomicU16::new(1),
             dns_log_last: DashMap::new(),
             dns_forward_tx: RwLock::new(None),
+            wsl: WslState::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         };
 
@@ -10485,6 +11943,7 @@ mod tests {
             next_dns_tx_id: AtomicU16::new(1),
             dns_log_last: DashMap::new(),
             dns_forward_tx: RwLock::new(None),
+            wsl: WslState::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         };
 

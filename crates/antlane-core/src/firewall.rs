@@ -8,6 +8,8 @@ use tracing::debug;
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 pub const RELAY_FIREWALL_RULE_NAME: &str = "Antlane Service Transparent Relay";
+pub const WSL_MIXED_TCP_FIREWALL_RULE_NAME: &str = "Antlane WSL Mixed Proxy (TCP)";
+pub const WSL_MIXED_UDP_FIREWALL_RULE_NAME: &str = "Antlane WSL Mixed Proxy (UDP)";
 
 const RELAY_FIREWALL_RULE_DESCRIPTION: &str =
     "Allows reflected local transparent proxy traffic for AntlaneService";
@@ -87,6 +89,156 @@ fn build_delete_relay_rule_args() -> Vec<String> {
         "rule".into(),
         format!("name={RELAY_FIREWALL_RULE_NAME}"),
     ]
+}
+
+fn validate_wsl_subnet_cidrs(subnet_cidrs: &[String]) -> Result<String> {
+    if subnet_cidrs.is_empty() {
+        bail!("WSL firewall rules require at least one WSL subnet CIDR");
+    }
+    let mut valid = Vec::with_capacity(subnet_cidrs.len());
+    for raw in subnet_cidrs {
+        let trimmed = raw.trim();
+        let Some((ip_part, prefix_part)) = trimmed.split_once('/') else {
+            bail!("Invalid WSL subnet CIDR: {trimmed}");
+        };
+        let ip: std::net::Ipv4Addr = ip_part
+            .parse()
+            .with_context(|| format!("Invalid WSL subnet IPv4 address: {trimmed}"))?;
+        let prefix: u8 = prefix_part
+            .parse()
+            .with_context(|| format!("Invalid WSL subnet prefix: {trimmed}"))?;
+        if prefix == 0 || prefix > 32 {
+            bail!("Invalid WSL subnet prefix length: {trimmed}");
+        }
+        if ip.is_unspecified()
+            || ip.is_loopback()
+            || ip.is_link_local()
+            || ip.is_multicast()
+            || ip.is_broadcast()
+        {
+            bail!("WSL subnet CIDR must be a usable local IPv4 subnet: {trimmed}");
+        }
+        valid.push(format!("{ip}/{prefix}"));
+    }
+    valid.sort();
+    valid.dedup();
+    Ok(valid.join(","))
+}
+
+fn build_delete_wsl_mixed_rule_args(rule_name: &str) -> Vec<String> {
+    vec![
+        "advfirewall".into(),
+        "firewall".into(),
+        "delete".into(),
+        "rule".into(),
+        format!("name={rule_name}"),
+    ]
+}
+
+fn build_add_wsl_mixed_rule_args(
+    mihomo_exe: &Path,
+    port: u16,
+    protocol: &str,
+    subnet_cidrs: &[String],
+) -> Result<Vec<String>> {
+    if port == 0 {
+        bail!("Firewall WSL mixed port must be non-zero");
+    }
+    let clean_exe = validate_firewall_program_path(mihomo_exe)?;
+    let remote_ip = validate_wsl_subnet_cidrs(subnet_cidrs)?;
+    let protocol = protocol.trim().to_ascii_uppercase();
+    if protocol != "TCP" && protocol != "UDP" {
+        bail!("WSL mixed firewall protocol must be TCP or UDP");
+    }
+    let rule_name = if protocol == "TCP" {
+        WSL_MIXED_TCP_FIREWALL_RULE_NAME
+    } else {
+        WSL_MIXED_UDP_FIREWALL_RULE_NAME
+    };
+    Ok(vec![
+        "advfirewall".into(),
+        "firewall".into(),
+        "add".into(),
+        "rule".into(),
+        format!("name={rule_name}"),
+        "dir=in".into(),
+        "action=allow".into(),
+        format!("program={clean_exe}"),
+        format!("protocol={protocol}"),
+        format!("localport={port}"),
+        "profile=any".into(),
+        "enable=yes".into(),
+        format!("remoteip={remote_ip}"),
+        "description=Allows WSL 2 clients to reach the Antlane WSL mixed proxy".into(),
+    ])
+}
+
+fn ensure_wsl_mixed_inbound_rules_with<F>(
+    mihomo_exe: &Path,
+    port: u16,
+    subnet_cidrs: &[String],
+    mut runner: F,
+) -> Result<()>
+where
+    F: FnMut(&[String]) -> Result<NetshOutcome>,
+{
+    // Validate everything before issuing any netsh command.
+    let tcp_args = build_add_wsl_mixed_rule_args(mihomo_exe, port, "TCP", subnet_cidrs)?;
+    let udp_args = build_add_wsl_mixed_rule_args(mihomo_exe, port, "UDP", subnet_cidrs)?;
+
+    for rule_name in [
+        WSL_MIXED_TCP_FIREWALL_RULE_NAME,
+        WSL_MIXED_UDP_FIREWALL_RULE_NAME,
+    ] {
+        let outcome = runner(&build_delete_wsl_mixed_rule_args(rule_name))?;
+        if !outcome.success {
+            debug!(
+                "Pre-cleanup delete of WSL firewall rule '{}' returned {:?}: {}",
+                rule_name, outcome.exit_code, outcome.detail
+            );
+        }
+    }
+
+    for args in [&tcp_args, &udp_args] {
+        let outcome = runner(args)?;
+        if !outcome.success {
+            let code = outcome
+                .exit_code
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "unknown".into());
+            let detail = if outcome.detail.is_empty() {
+                "no output".to_string()
+            } else {
+                outcome.detail
+            };
+            return Err(anyhow!(
+                "netsh advfirewall add WSL mixed rule failed (exit={code}): {detail}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn remove_wsl_mixed_inbound_rules_with<F>(mut runner: F) -> Result<bool>
+where
+    F: FnMut(&[String]) -> Result<NetshOutcome>,
+{
+    let mut removed_any = false;
+    for rule_name in [
+        WSL_MIXED_TCP_FIREWALL_RULE_NAME,
+        WSL_MIXED_UDP_FIREWALL_RULE_NAME,
+    ] {
+        let outcome = runner(&build_delete_wsl_mixed_rule_args(rule_name))?;
+        if outcome.success {
+            removed_any = true;
+        } else {
+            debug!(
+                "netsh advfirewall delete WSL rule '{}' returned {:?}: {}",
+                rule_name, outcome.exit_code, outcome.detail
+            );
+        }
+    }
+    Ok(removed_any)
 }
 
 fn build_add_relay_rule_args(exe_path: &Path, relay_port: u16) -> Result<Vec<String>> {
@@ -297,6 +449,21 @@ pub fn remove_relay_inbound_rule() -> Result<bool> {
     remove_relay_inbound_rule_with(run_netsh)
 }
 
+/// Ensures inbound TCP+UDP rules for the Mihomo WSL mixed listeners are scoped to
+/// the active WSL virtual subnets (`remoteip=`) and the Mihomo executable.
+pub fn ensure_wsl_mixed_inbound_rules(
+    mihomo_exe: &Path,
+    port: u16,
+    subnet_cidrs: &[String],
+) -> Result<()> {
+    ensure_wsl_mixed_inbound_rules_with(mihomo_exe, port, subnet_cidrs, run_netsh)
+}
+
+/// Removes managed WSL mixed listener firewall rules.
+pub fn remove_wsl_mixed_inbound_rules() -> Result<bool> {
+    remove_wsl_mixed_inbound_rules_with(run_netsh)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -474,6 +641,129 @@ mod tests {
 
         assert_eq!(calls, 1, "must abort immediately without calling add");
         assert!(err.to_string().contains("timed out"));
+    }
+
+    #[test]
+    fn build_add_wsl_mixed_rule_args_validates_and_scopes_both_protocols() {
+        let cidrs = vec![
+            "172.20.112.0/20".to_string(),
+            "172.20.112.0/20".to_string(),
+            "192.168.50.0/24".to_string(),
+        ];
+        let tcp = build_add_wsl_mixed_rule_args(
+            Path::new(r"C:\Program Files\Antlane\mihomo.exe"),
+            7898,
+            "TCP",
+            &cidrs,
+        )
+        .expect("valid TCP args");
+        assert!(tcp.contains(&"name=Antlane WSL Mixed Proxy (TCP)".to_string()));
+        assert!(tcp.contains(&"protocol=TCP".to_string()));
+        assert!(tcp.contains(&"localport=7898".to_string()));
+        assert!(tcp.contains(&"remoteip=172.20.112.0/20,192.168.50.0/24".to_string()));
+        assert!(!tcp.iter().any(|a| a == "profile=domain"));
+
+        let udp = build_add_wsl_mixed_rule_args(
+            Path::new(r"C:\Program Files\Antlane\mihomo.exe"),
+            7898,
+            "udp",
+            &cidrs,
+        )
+        .expect("valid UDP args");
+        assert!(udp.contains(&"name=Antlane WSL Mixed Proxy (UDP)".to_string()));
+        assert!(udp.contains(&"protocol=UDP".to_string()));
+
+        for bad_cidr in [
+            "172.20.112.0",
+            "172.20.112.0/33",
+            "0.0.0.0/0",
+            "127.0.0.1/8",
+            "169.254.0.0/16",
+            "not-a-cidr/24",
+        ] {
+            let err = build_add_wsl_mixed_rule_args(
+                Path::new(r"C:\Program Files\Antlane\mihomo.exe"),
+                7898,
+                "TCP",
+                &[bad_cidr.to_string()],
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("WSL subnet") || err.to_string().contains("Invalid"),
+                "unexpected error for {bad_cidr}: {err}"
+            );
+        }
+
+        assert!(build_add_wsl_mixed_rule_args(
+            Path::new(r"C:\Program Files\Antlane\mihomo.exe"),
+            7898,
+            "TCP",
+            &[]
+        )
+        .is_err());
+        assert!(build_add_wsl_mixed_rule_args(
+            Path::new(r"relative\mihomo.exe"),
+            7898,
+            "TCP",
+            &cidrs
+        )
+        .is_err());
+        assert!(build_add_wsl_mixed_rule_args(
+            Path::new(r"C:\Program Files\Antlane\mihomo.exe"),
+            0,
+            "TCP",
+            &cidrs
+        )
+        .is_err());
+        assert!(build_add_wsl_mixed_rule_args(
+            Path::new(r"C:\Program Files\Antlane\mihomo.exe"),
+            7898,
+            "SCTP",
+            &cidrs
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn ensure_and_remove_wsl_mixed_rules_call_delete_then_add_both_protocols() {
+        let cidrs = vec!["172.20.112.0/20".to_string()];
+        let mut calls: Vec<Vec<String>> = Vec::new();
+        ensure_wsl_mixed_inbound_rules_with(
+            Path::new(r"C:\Program Files\Antlane\mihomo.exe"),
+            7898,
+            &cidrs,
+            |args| {
+                calls.push(args.to_vec());
+                Ok(NetshOutcome {
+                    success: !args.iter().any(|a| a == "delete"),
+                    exit_code: Some(0),
+                    detail: String::new(),
+                })
+            },
+        )
+        .expect("ensure should tolerate missing prior rules");
+        assert_eq!(calls.len(), 4);
+        assert!(calls[0]
+            .iter()
+            .any(|a| a == "name=Antlane WSL Mixed Proxy (TCP)"));
+        assert!(calls[1]
+            .iter()
+            .any(|a| a == "name=Antlane WSL Mixed Proxy (UDP)"));
+        assert!(calls[2].iter().any(|a| a == "protocol=TCP"));
+        assert!(calls[3].iter().any(|a| a == "protocol=UDP"));
+
+        let mut removed = Vec::new();
+        let ok = remove_wsl_mixed_inbound_rules_with(|args| {
+            removed.push(args.to_vec());
+            Ok(NetshOutcome {
+                success: true,
+                exit_code: Some(0),
+                detail: String::new(),
+            })
+        })
+        .unwrap();
+        assert!(ok);
+        assert_eq!(removed.len(), 2);
     }
 
     #[test]

@@ -303,6 +303,42 @@ impl RequestHandler for AntlaneEngine {
                         },
                     }
                 }
+                IpcRequest::SaveWslProxyConfig { config } => {
+                    if !client_elevated {
+                        warn!(
+                            "Blocked non-elevated SaveWslProxyConfig IPC request from PID {}",
+                            client_pid
+                        );
+                        return IpcResponse::Error {
+                            message: "拒绝访问：修改 WSL 代理配置需要管理员权限，请以管理员身份重启 Antlane"
+                                .into(),
+                        };
+                    }
+                    match self.save_wsl_proxy_config(config).await {
+                        Ok(()) => IpcResponse::Ok,
+                        Err(e) => IpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
+                IpcRequest::RefreshWslStatus => {
+                    if !client_elevated {
+                        warn!(
+                            "Blocked non-elevated RefreshWslStatus IPC request from PID {}",
+                            client_pid
+                        );
+                        return IpcResponse::Error {
+                            message: "拒绝访问：刷新 WSL 代理状态需要管理员权限，请以管理员身份重启 Antlane"
+                                .into(),
+                        };
+                    }
+                    match self.refresh_wsl_status().await {
+                        Ok(_) => IpcResponse::Ok,
+                        Err(e) => IpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
                 IpcRequest::SaveDirectBypassConfig { config } => {
                     if !client_elevated {
                         warn!(
@@ -1920,6 +1956,11 @@ mod tests {
                             upstream_health: std::collections::HashMap::new(),
                             started_at_ms: 1,
                             mihomo: Default::default(),
+                            wsl_proxy_enabled: false,
+                            wsl_proxy_mode: Default::default(),
+                            wsl_proxy_port: 7898,
+                            wsl_proxy_port_enabled: false,
+                            wsl_status: Default::default(),
                         }),
                     },
                     IpcRequest::ListMihomoProfiles => IpcResponse::MihomoProfiles {
@@ -2064,6 +2105,10 @@ mod tests {
             IpcRequest::SaveDirectBypassConfig {
                 config: antlane_common::DirectBypassConfig::default(),
             },
+            IpcRequest::SaveWslProxyConfig {
+                config: antlane_common::WslProxyConfig::default(),
+            },
+            IpcRequest::RefreshWslStatus,
             IpcRequest::SetEngineEnabled { enabled: false },
             IpcRequest::Shutdown,
             IpcRequest::EmergencyUnlock,

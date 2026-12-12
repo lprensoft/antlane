@@ -15,7 +15,7 @@ use antlane_common::{
     IpcResponse, MihomoConfig, MihomoLogLevel, MihomoMode, MihomoProfile, MihomoProxiesSnapshot,
     MihomoRuleItem, MinimalEngineStatus, ProxyHealthStatus, ProxyServerConfig, RoutingTemplate,
     RoutingTemplateDetail, RunningProcessInfo, SystemUpdaterProxyConfig, TrafficBucketWindow,
-    TrafficStatsSnapshot, UserMihomoConfigPatch,
+    TrafficStatsSnapshot, UserMihomoConfigPatch, WslProxyConfig,
 };
 use serde::Serialize;
 use service_bootstrap::{
@@ -265,6 +265,30 @@ async fn set_engine_enabled(enabled: bool) -> Result<(), String> {
 #[tauri::command]
 async fn set_block_ipv6_on_proxy(enabled: bool) -> Result<(), String> {
     match ipc_client::request(IpcRequest::SetBlockIpv6OnProxy { enabled })
+        .await
+        .map_err(map_err)?
+    {
+        IpcResponse::Ok => Ok(()),
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected IPC response".into()),
+    }
+}
+
+#[tauri::command]
+async fn save_wsl_proxy_config(config: WslProxyConfig) -> Result<(), String> {
+    match ipc_client::request(IpcRequest::SaveWslProxyConfig { config })
+        .await
+        .map_err(map_err)?
+    {
+        IpcResponse::Ok => Ok(()),
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected IPC response".into()),
+    }
+}
+
+#[tauri::command]
+async fn refresh_wsl_status() -> Result<(), String> {
+    match ipc_client::request(IpcRequest::RefreshWslStatus)
         .await
         .map_err(map_err)?
     {
@@ -1864,6 +1888,8 @@ pub fn run() {
             set_engine_enabled,
             set_block_ipv6_on_proxy,
             save_system_updater_config,
+            save_wsl_proxy_config,
+            refresh_wsl_status,
             save_direct_bypass_config,
             flush_dns_cache,
             save_proxy,

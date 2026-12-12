@@ -526,6 +526,8 @@ export function ConnectionsPage({
             {compactEvents.map((row) => {
               const ev = row.event;
               const isMixedEvent = ev.process_name === TRAFFIC_MIXED_PORT_KEY;
+              const isWslEvent = ev.process_name === "WSL 2";
+              const isVirtualEvent = isMixedEvent || isWslEvent;
               const decision = resolveDecisionDisplay(ev.decision, t);
               const rawError = ev.error?.trim() ?? "";
               const note = rawError ? formatEventNote(rawError, t) : null;
@@ -537,13 +539,13 @@ export function ConnectionsPage({
                     ? "is-udp"
                     : "is-other";
               const hasDistinctRoot = Boolean(
-                !isMixedEvent &&
+                !isVirtualEvent &&
                   ev.root_process_name &&
                   ev.root_process_name.toLowerCase() !==
                     ev.process_name.toLowerCase(),
               );
               const ruleIcon =
-                !isMixedEvent && ev.rule_name
+                !isVirtualEvent && ev.rule_name
                   ? (ruleIconByName.get(ev.rule_name) ?? undefined)
                   : undefined;
               const iconExePath =
@@ -572,7 +574,9 @@ export function ConnectionsPage({
                   : targetDisplay;
               const processTitle = isMixedEvent
                 ? t("conn.mixedPortLabel")
-                : hasDistinctRoot
+                : isWslEvent
+                  ? t("conn.wslProxyLabel")
+                  : hasDistinctRoot
                   ? `${ev.root_process_name} · ${ev.process_name} (PID ${ev.pid})\n${ev.process_path}`
                   : `${ev.process_name} (PID ${ev.pid})\n${ev.process_path}`;
 
@@ -607,6 +611,15 @@ export function ConnectionsPage({
                         </span>
                         <span className="conn-app-primary">
                           {t("conn.mixedPortLabel")}
+                        </span>
+                      </>
+                    ) : isWslEvent ? (
+                      <>
+                        <span className="conn-app-icon is-fallback">
+                          <GlobeIcon width={12} height={12} />
+                        </span>
+                        <span className="conn-app-primary">
+                          {t("conn.wslProxyLabel")}
                         </span>
                       </>
                     ) : (
@@ -690,7 +703,8 @@ export function ConnectionsPage({
         ariaLabel={t("conn.detailTitle")}
         headerLead={
           detail ? (
-            detail.ev.process_name === TRAFFIC_MIXED_PORT_KEY ? (
+            detail.ev.process_name === TRAFFIC_MIXED_PORT_KEY ||
+            detail.ev.process_name === "WSL 2" ? (
               <span className="conn-app-icon is-fallback">
                 <GlobeIcon width={16} height={16} />
               </span>
@@ -714,6 +728,8 @@ export function ConnectionsPage({
           detail ? (
             detail.ev.process_name === TRAFFIC_MIXED_PORT_KEY ? (
               <span className="mono">{t("conn.mixedPortLabel")}</span>
+            ) : detail.ev.process_name === "WSL 2" ? (
+              <span className="mono">{t("conn.wslProxyLabel")}</span>
             ) : (
               <span className="mono">
                 {detail.ev.process_name} (PID {detail.ev.pid})
@@ -749,7 +765,9 @@ export function ConnectionsPage({
               <span className="conn-detail-value mono">
                 {detail.ev.process_name === TRAFFIC_MIXED_PORT_KEY
                   ? t("conn.mixedPortLabel")
-                  : `${detail.ev.process_name} (PID ${detail.ev.pid})`}
+                  : detail.ev.process_name === "WSL 2"
+                    ? t("conn.wslProxyLabel")
+                    : `${detail.ev.process_name} (PID ${detail.ev.pid})`}
               </span>
             </div>
             {detail.ev.root_process_name && (

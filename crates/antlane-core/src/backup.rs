@@ -21,7 +21,8 @@ use antlane_common::{
     BackupUiPrefs, BackupWarning, DirectBypassConfig, DnsEnhancedMode, DnsProxyScope, MihomoConfig,
     MihomoLogLevel, MihomoMode, MihomoProfile, MixedDefaultPolicy, ProfileSourceType,
     ProxyServerConfig, RoutingTemplate, RoutingTemplateKind, RuleAction, SystemUpdaterProxyConfig,
-    BUILTIN_MIHOMO_PROXY_ID, CUSTOM_PROXY_MIHOMO_PREFIX, SYSTEM_UPDATER_LISTENER_NAME,
+    BUILTIN_MIHOMO_PROXY_ID, CUSTOM_PROXY_MIHOMO_PREFIX, MIXED_PORT_LISTENER_NAME,
+    SYSTEM_UPDATER_LISTENER_NAME,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
@@ -819,10 +820,28 @@ fn scan_unknown_fields(payload: &Value) -> Vec<String> {
                 "block_ipv6_on_proxy",
                 "scan_app_dir_for_kill_switch",
                 "system_updater",
+                "wsl_proxy",
                 "direct_bypass",
             ],
             &mut out,
         );
+        if let Some(wsl) = app_cfg.get("wsl_proxy") {
+            collect_unknown_object_keys(
+                wsl,
+                "app_config.wsl_proxy",
+                &[
+                    "enabled",
+                    "mode",
+                    "target_override",
+                    "fallback_proxy_id",
+                    "proxy_dns",
+                    "bypass_lan",
+                    "port_enabled",
+                    "port",
+                ],
+                &mut out,
+            );
+        }
         if let Some(sys_upd) = app_cfg.get("system_updater") {
             collect_unknown_object_keys(
                 sys_upd,
@@ -1042,6 +1061,8 @@ struct TolerantAppConfigShell {
     #[serde(default)]
     system_updater: Option<Value>,
     #[serde(default)]
+    wsl_proxy: Option<Value>,
+    #[serde(default)]
     direct_bypass: Option<Value>,
 }
 
@@ -1137,6 +1158,11 @@ fn parse_tolerant_app_config(
         Some(val) => serde_json::from_value::<DirectBypassConfig>(val)
             .context("解析 app_config.direct_bypass 配置失败")?,
     };
+    let wsl_proxy = match shell.wsl_proxy {
+        None | Some(Value::Null) => antlane_common::WslProxyConfig::default(),
+        Some(val) => serde_json::from_value::<antlane_common::WslProxyConfig>(val)
+            .context("解析 app_config.wsl_proxy 配置失败")?,
+    };
 
     Ok((
         AppConfig {
@@ -1147,6 +1173,7 @@ fn parse_tolerant_app_config(
             block_ipv6_on_proxy: shell.block_ipv6_on_proxy,
             scan_app_dir_for_kill_switch: shell.scan_app_dir_for_kill_switch,
             system_updater,
+            wsl_proxy,
             direct_bypass,
         },
         skipped_proxy_ids,
@@ -1645,6 +1672,78 @@ pub fn prepare_backup_import(
         }
     }
 
+    app_config.wsl_proxy.target_override = app_config
+        .wsl_proxy
+        .target_override
+        .take()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if let Some(ref target) = app_config.wsl_proxy.target_override {
+        if !is_valid_rule_target_input(target) {
+            bail!("备份中 WSL 代理指定的策略组或节点名称包含非法字符");
+        }
+        if target.eq_ignore_ascii_case("REJECT")
+            || target.eq_ignore_ascii_case("PASS")
+            || target.eq_ignore_ascii_case("COMPATIBLE")
+            || target.eq_ignore_ascii_case(antlane_common::WSL_PROXY_LISTENER_NAME)
+            || target.eq_ignore_ascii_case(SYSTEM_UPDATER_LISTENER_NAME)
+            || target.eq_ignore_ascii_case(MIXED_PORT_LISTENER_NAME)
+            || target
+                .to_ascii_lowercase()
+                .starts_with(antlane_common::WSL_MIXED_LISTENER_PREFIX)
+        {
+            bail!("备份中 WSL 代理指定的保留目标 '{}' 无效", target);
+        }
+        if target
+            .to_ascii_lowercase()
+            .starts_with(CUSTOM_PROXY_MIHOMO_PREFIX)
+        {
+            let Some(custom_id) = parse_custom_proxy_mihomo_name(target) else {
+                bail!("备份中 WSL 代理引用的独立代理标识格式无效");
+            };
+            if !valid_proxy_ids.contains(&custom_id) {
+                app_config.wsl_proxy.target_override = None;
+                warnings.push(BackupWarning {
+                    code: "wsl_proxy_target_cleared".into(),
+                    message: "WSL 代理引用的独立代理不存在，已重置为跟随规则".into(),
+                });
+            }
+        }
+    }
+    if let Some(fb_id) = app_config.wsl_proxy.fallback_proxy_id {
+        if !valid_proxy_ids.contains(&fb_id) {
+            app_config.wsl_proxy.fallback_proxy_id = None;
+        }
+    }
+    if app_config.wsl_proxy.port == 0 {
+        app_config.wsl_proxy.port = 7898;
+    }
+    let mut reserved_wsl_ports: HashSet<u16> = blocked_internal_ports.iter().copied().collect();
+    reserved_wsl_ports.insert(relay_port);
+    if mihomo_config.mixed_port_enabled && mihomo_config.mixed_port > 0 {
+        reserved_wsl_ports.insert(mihomo_config.mixed_port);
+    }
+    if reserved_wsl_ports.contains(&app_config.wsl_proxy.port) {
+        let original = app_config.wsl_proxy.port;
+        let mut replacement = 7898u16;
+        loop {
+            if replacement != 0 && !reserved_wsl_ports.contains(&replacement) {
+                break;
+            }
+            replacement = replacement.wrapping_add(1);
+            if replacement == 0 {
+                replacement = 1;
+            }
+        }
+        app_config.wsl_proxy.port = replacement;
+        warnings.push(BackupWarning {
+            code: "wsl_proxy_port_reassigned".into(),
+            message: format!(
+                "WSL 混合端口 {original} 与内置内核或中继端口冲突，已自动重新分配为 {replacement}"
+            ),
+        });
+    }
+
     // 4. Verify referential integrity from mihomo custom_rules -> imported proxies.
     let valid_custom_names: HashSet<String> = app_config
         .proxies
@@ -2003,6 +2102,7 @@ mod tests {
             block_ipv6_on_proxy: true,
             scan_app_dir_for_kill_switch: true,
             system_updater: SystemUpdaterProxyConfig::default(),
+            wsl_proxy: antlane_common::WslProxyConfig::default(),
             direct_bypass: DirectBypassConfig::default(),
         };
 
@@ -2733,6 +2833,120 @@ mod tests {
         assert_eq!(prof.items.len(), 1);
         assert!(prof.yaml_files.contains_key(&profile_id));
         assert!(!prepared.preview.skipped_items.is_empty());
+    }
+
+    #[test]
+    fn backup_round_trips_wsl_proxy_config_and_reassigns_port_collision() {
+        let (mut app, mut mihomo, profiles, ui) = sample_configs();
+        app.wsl_proxy = antlane_common::WslProxyConfig {
+            enabled: true,
+            mode: antlane_common::WslProxyMode::Transparent,
+            target_override: Some("ProxyGroup".into()),
+            fallback_proxy_id: None,
+            proxy_dns: false,
+            bypass_lan: false,
+            port_enabled: true,
+            port: 7898,
+        };
+        mihomo.mixed_port_enabled = true;
+        mihomo.mixed_port = 7898;
+        let exported =
+            build_backup_json(&app, &mihomo, Some(profiles), None, Some(ui), false, None).unwrap();
+        let prepared = prepare_backup_import(&exported, None, 19081, &[], None).unwrap();
+        let wsl = &prepared.app_config.wsl_proxy;
+        assert!(wsl.enabled);
+        assert_eq!(wsl.mode, antlane_common::WslProxyMode::Transparent);
+        assert_eq!(wsl.target_override.as_deref(), Some("ProxyGroup"));
+        assert!(!wsl.proxy_dns);
+        assert!(!wsl.bypass_lan);
+        assert!(wsl.port_enabled);
+        assert_ne!(wsl.port, 7898, "mixed port collision must be reassigned");
+        assert!(prepared
+            .preview
+            .warnings
+            .iter()
+            .any(|w| w.code == "wsl_proxy_port_reassigned"));
+
+        let raw = serde_json::to_string(&serde_json::json!({
+            "format": BACKUP_FORMAT_ID,
+            "schema_version": 1,
+            "min_reader_schema": 1,
+            "app_version": "0.2.0",
+            "exported_at_ms": 1700000000000u64,
+            "encrypted": false,
+            "includes_secrets": false,
+            "payload": {
+                "app_config": {
+                    "engine_enabled": true,
+                    "proxies": [],
+                    "rules": [],
+                    "wsl_proxy": {
+                        "enabled": true,
+                        "mode": "port",
+                        "port": 0,
+                        "target_override": "REJECT"
+                    }
+                },
+                "mihomo_config": { "enabled": false }
+            }
+        }))
+        .unwrap();
+        assert!(
+            prepare_backup_import(&raw, None, 19081, &[], None).is_err(),
+            "reserved WSL target must be rejected"
+        );
+
+        let raw = serde_json::to_string(&serde_json::json!({
+            "format": BACKUP_FORMAT_ID,
+            "schema_version": 1,
+            "min_reader_schema": 1,
+            "app_version": "0.2.0",
+            "exported_at_ms": 1700000000000u64,
+            "encrypted": false,
+            "includes_secrets": false,
+            "payload": {
+                "app_config": {
+                    "engine_enabled": true,
+                    "proxies": [],
+                    "rules": [],
+                    "wsl_proxy": { "enabled": true, "port_enabled": true, "port": 19081 }
+                },
+                "mihomo_config": { "enabled": false }
+            }
+        }))
+        .unwrap();
+        let prepared = prepare_backup_import(&raw, None, 19081, &[31000], None).unwrap();
+        assert_ne!(prepared.app_config.wsl_proxy.port, 19081);
+        assert_ne!(prepared.app_config.wsl_proxy.port, 31000);
+        assert!(prepared
+            .preview
+            .warnings
+            .iter()
+            .any(|w| w.code == "wsl_proxy_port_reassigned"));
+
+        let raw = serde_json::to_string(&serde_json::json!({
+            "format": BACKUP_FORMAT_ID,
+            "schema_version": 1,
+            "min_reader_schema": 1,
+            "app_version": "0.2.0",
+            "exported_at_ms": 1700000000000u64,
+            "encrypted": false,
+            "includes_secrets": false,
+            "payload": {
+                "app_config": {
+                    "engine_enabled": true,
+                    "proxies": [],
+                    "rules": [],
+                    "wsl_proxy": { "enabled": true, "port": "not-a-port" }
+                },
+                "mihomo_config": { "enabled": false }
+            }
+        }))
+        .unwrap();
+        assert!(
+            prepare_backup_import(&raw, None, 19081, &[], None).is_err(),
+            "invalid wsl_proxy payload must be rejected instead of silently defaulted"
+        );
     }
 
     #[test]

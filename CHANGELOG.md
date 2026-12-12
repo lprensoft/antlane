@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 > **Format Convention / 格式约定**：严格遵循 Keep a Changelog 1.1.0 规范与项目约定（见 `AGENTS.md`）。每个版本章节（`## [version] - YYYY-MM-DD`）均采用「中文在上（`### 中文说明`）、英文在下（`### English`）」的独立分栏排版，避免行内中英混编；版本内仅按顺序使用标准分类 `新增 / 变更 / 弃用 / 移除 / 修复 / 安全`（对应 `Added / Changed / Deprecated / Removed / Fixed / Security`），且禁止使用 `## [` 级标题，以便 GitHub Release 工作流自动提取完整双语发布说明。
 
+## [Unreleased]
+
+### 中文说明
+
+#### 新增
+
+- **WSL 2 代理通道**：在「应用规则」页新增「系统与子系统通道」卡片，支持 WSL 2 NAT 透明接管、Mirrored 网络端口模式，以及可选的 `127.0.0.1` / WSL 宿主网卡混合端口监听；自动接管 WSL 网关 DNS、按 WSL 网段下发 Windows 防火墙规则，并提供一键复制的 WSL 环境变量片段。
+- **WSL 流量归属**：连接日志与流量统计新增「WSL 代理」条目，WSL 2 流量不再错误归属到 Windows 进程，并在新建 `wsl.exe` / `vmmem` 等进程规则时提示改用 WSL 代理通道。
+
+#### 变更
+
+- **WSL 代理配置持久化与备份**：WSL 代理配置随主配置保存、随备份导入导出，并在导入时校验端口冲突与失效的出站目标。
+
+---
+
+### English
+
+#### Added
+
+- **WSL 2 Proxy Channel**: Added a "System & Subsystem Channels" card to the App Rules page with WSL 2 NAT transparent interception, Mirrored networking port mode, and optional mixed-port listeners on `127.0.0.1` and the WSL host adapter; WSL gateway DNS is intercepted automatically, Windows Firewall rules are scoped to WSL subnets, and a one-click WSL environment snippet is provided.
+- **WSL Traffic Attribution**: Connections and traffic statistics now show a dedicated "WSL Proxy" entry so WSL 2 traffic is no longer misattributed to Windows processes, and creating `wsl.exe` / `vmmem` process rules now suggests the WSL Proxy channel instead.
+
+#### Changed
+
+- **WSL Proxy Persistence and Backup**: WSL proxy settings are saved with the main configuration and included in backups, with import-time validation for port conflicts and stale outbound targets.
+
 ## [0.8.1] - 2026-12-11
 
 ### 中文说明

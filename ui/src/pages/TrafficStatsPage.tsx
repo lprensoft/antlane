@@ -5,6 +5,7 @@ import {
   TRAFFIC_APP_RULES_SUMMARY_KEY,
   TRAFFIC_MIXED_PORT_KEY,
   TRAFFIC_SYSTEM_UPDATER_KEY,
+  TRAFFIC_WSL_PROXY_KEY,
   type EngineStatus,
   type Locale,
   type TrafficAppStat,
@@ -430,6 +431,9 @@ export function TrafficStatsPage({
       if (rule.rule_key === TRAFFIC_SYSTEM_UPDATER_KEY) {
         return t("traffic.systemUpdaterLabel");
       }
+      if (rule.rule_key === TRAFFIC_WSL_PROXY_KEY) {
+        return t("traffic.wslProxyLabel");
+      }
       if (rule.rule_key === TRAFFIC_APP_RULES_SUMMARY_KEY) {
         return t("traffic.appRulesSummaryLabel");
       }
@@ -442,6 +446,9 @@ export function TrafficStatsPage({
     (app: TrafficAppStat): string => {
       if (app.app_key === TRAFFIC_MIXED_PORT_KEY) {
         return t("traffic.mixedPortLabel");
+      }
+      if (app.app_key === TRAFFIC_WSL_PROXY_KEY) {
+        return t("traffic.wslProxyLabel");
       }
       return app.app_name || app.app_key;
     },
@@ -1013,6 +1020,7 @@ export function TrafficStatsPage({
                   meta?.exePath ?? rule.apps[0]?.exe_path ?? undefined;
                 const isMixed = rule.rule_key === TRAFFIC_MIXED_PORT_KEY;
                 const isUpdater = rule.rule_key === TRAFFIC_SYSTEM_UPDATER_KEY;
+                const isWsl = rule.rule_key === TRAFFIC_WSL_PROXY_KEY;
                 const isAppRulesSummary =
                   rule.rule_key === TRAFFIC_APP_RULES_SUMMARY_KEY;
 
@@ -1049,6 +1057,10 @@ export function TrafficStatsPage({
                           <span className="conn-app-icon is-fallback">
                             <LayersIcon width={12} height={12} />
                           </span>
+                        ) : isWsl ? (
+                          <span className="conn-app-icon is-fallback">
+                            <LayersIcon width={12} height={12} />
+                          </span>
                         ) : isAppRulesSummary ? (
                           <span className="conn-app-icon is-fallback">
                             <ShieldIcon width={12} height={12} />
@@ -1077,6 +1089,7 @@ export function TrafficStatsPage({
                     {isExpanded &&
                       rule.apps.map((app) => {
                         const childMixed = app.app_key === TRAFFIC_MIXED_PORT_KEY;
+                        const childWsl = app.app_key === TRAFFIC_WSL_PROXY_KEY;
                         return (
                           <div
                             key={`${rule.rule_key}:${app.app_key}`}
@@ -1084,7 +1097,7 @@ export function TrafficStatsPage({
                             role="listitem"
                           >
                             <div className="traffic-row-name is-child-indent">
-                              {childMixed ? (
+                              {childMixed || childWsl ? (
                                 <span className="conn-app-icon is-fallback">
                                   <GlobeIcon width={12} height={12} />
                                 </span>

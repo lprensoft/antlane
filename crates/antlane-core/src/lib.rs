@@ -15,5 +15,6 @@ pub mod sniffer;
 pub mod traffic_stats;
 pub mod wfp;
 pub mod windivert_ffi;
+pub mod wsl;
 
 pub use engine::AntlaneEngine;

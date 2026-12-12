@@ -12,6 +12,7 @@ import {
   type ProxyServerConfig,
   type RuleAction,
   type RunningProcessInfo,
+  type WslProxyConfig,
 } from "../types";
 import {
   AlertIcon,
@@ -41,6 +42,7 @@ import {
   Modal,
   PageHeader,
   SearchInput,
+  SegmentedControl,
   SettingGroup,
   SettingRow,
   ToggleSwitch,
@@ -163,6 +165,7 @@ export function RulesPage({
   const processReqSeqRef = useRef(0);
   const pendingRuleIdsRef = useRef<Set<string>>(new Set());
   const directBypassGroupRef = useRef<HTMLDivElement | null>(null);
+  const wslGroupRef = useRef<HTMLDivElement | null>(null);
   const lanTargetsTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const directBypassHighlightTimerRef = useRef<number | null>(null);
   const ignoreStaleDirectBypassKeyRef = useRef<string | null>(null);
@@ -183,6 +186,14 @@ export function RulesPage({
   const [bypassLanDirect, setBypassLanDirect] = useState(false);
   const [pendingRuleOps, setPendingRuleOps] = useState<Record<string, boolean>>({});
   const [sysUpdaterQuickPending, setSysUpdaterQuickPending] = useState(false);
+  const [wslConfigOpen, setWslConfigOpen] = useState(false);
+  const [wslSaving, setWslSaving] = useState(false);
+  const [wslRefreshing, setWslRefreshing] = useState(false);
+  const [wslCopied, setWslCopied] = useState(false);
+  const [wslError, setWslError] = useState<string | null>(null);
+  const [wslSavedNotice, setWslSavedNotice] = useState<string | null>(null);
+  const [wslDraft, setWslDraft] = useState<WslProxyConfig | null>(null);
+  const [wslPortInput, setWslPortInput] = useState("7898");
 
   // Shared Direct Bypass Policy state
   const [directBypassExpanded, setDirectBypassExpanded] = useState(false);
@@ -222,6 +233,193 @@ export function RulesPage({
     }
     return extractPackageFamilyFromPath(pattern);
   }, [matchMode, pattern]);
+
+  const defaultWslConfig: WslProxyConfig = {
+    enabled: false,
+    mode: "auto",
+    target_override: null,
+    fallback_proxy_id: null,
+    proxy_dns: true,
+    bypass_lan: true,
+    port_enabled: false,
+    port: 7898,
+  };
+  const savedWslConfig = status?.config.wsl_proxy ?? defaultWslConfig;
+  const wslStatus = status?.wsl_status;
+  const wslConfig = wslConfigOpen ? (wslDraft ?? savedWslConfig) : savedWslConfig;
+  const wslPortActive =
+    wslConfig.port_enabled ||
+    wslConfig.mode === "port" ||
+    (wslConfig.mode === "auto" &&
+      wslStatus?.detected_network_mode === "mirrored");
+
+  useEffect(() => {
+    if (!wslConfigOpen) setWslDraft(savedWslConfig);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [status?.config.wsl_proxy, wslConfigOpen]);
+
+  const wslNetworkBadge =
+    wslStatus?.detected_network_mode === "mirrored"
+      ? t("rules.wslBadgeMirrored")
+      : wslStatus?.detected_network_mode === "nat"
+        ? t("rules.wslBadgeNat")
+        : wslStatus?.detected_network_mode === "unknown"
+          ? t("rules.wslBadgeUnknown")
+          : t("rules.wslBadgeNotDetected");
+
+  const wslEffectiveLabel = (() => {
+    const port = wslStatus?.active_port ?? savedWslConfig.port;
+    switch (wslStatus?.effective_mode) {
+      case "transparent_nat":
+        return t("rules.wslStateTransparentNat");
+      case "port_only":
+        return t("rules.wslStatePortOnly", { port });
+      case "transparent_and_port":
+        return t("rules.wslStateTransparentAndPort", { port });
+      case "waiting_for_wsl":
+        return t("rules.wslStateWaiting");
+      default:
+        return t("rules.wslStateDisabled");
+    }
+  })();
+
+  const wslAdapterIps = (wslStatus?.adapters ?? []).map((a) => a.host_ip);
+  const wslAdapterCidrs = (wslStatus?.adapters ?? []).map((a) => a.subnet_cidr);
+  const wslEnvIp =
+    wslStatus?.detected_network_mode === "mirrored"
+      ? "127.0.0.1"
+      : (wslAdapterIps[0] ?? "127.0.0.1");
+  const wslEnvPort = wslStatus?.active_port ?? savedWslConfig.port;
+  const wslEnvSnippet = `export http_proxy=http://${wslEnvIp}:${wslEnvPort} https_proxy=http://${wslEnvIp}:${wslEnvPort} all_proxy=socks5://${wslEnvIp}:${wslEnvPort}`;
+
+  const wslDescription = (() => {
+    if (!wslStatus?.wsl_installed) return t("rules.wslDescNoWsl");
+    if (wslStatus?.effective_mode === "waiting_for_wsl") {
+      return t("rules.wslDescWaiting");
+    }
+    if (wslStatus?.detected_network_mode === "mirrored") {
+      const mirroredIps =
+        wslStatus?.active_listen_ips && wslStatus.active_listen_ips.length > 0
+          ? wslStatus.active_listen_ips.join(", ")
+          : "127.0.0.1";
+      return t("rules.wslDescMirrored", {
+        ips: mirroredIps,
+      });
+    }
+    if (wslAdapterCidrs.length > 0) {
+      return t("rules.wslDescNat", { subnets: wslAdapterCidrs.join(", ") });
+    }
+    return t("rules.wslDescWaiting");
+  })();
+
+  const wslTargetOptions = useMemo<SelectOption[]>(() => {
+    const groups = (mihomoProxiesSnap?.groups ?? []).filter(
+      (g) => !g.hidden && g.name !== "GLOBAL",
+    );
+    const bindableNodes = (mihomoProxiesSnap?.bindable_nodes ?? []).filter(
+      (n) => !parseCustomProxyMihomoName(n),
+    );
+    const options: SelectOption[] = [
+      { value: "", label: t("rules.wslFollowRules") },
+      ...proxies.map((p) => ({
+        value: customProxyMihomoName(p.id),
+        group: t("rules.customProxyOptGroup"),
+        label: `${p.name} (${p.protocol.toUpperCase()} ${p.host}:${p.port})`,
+      })),
+      ...groups.map((g) => ({
+        value: g.name,
+        group: t("rules.mihomoGroupOptGroup"),
+        label: `${g.name} (${g.now || g.group_type})`,
+      })),
+      { value: "GLOBAL", group: t("rules.mihomoGroupOptGroup"), label: "GLOBAL" },
+      ...bindableNodes.map((nodeName) => {
+        const node = mihomoProxiesSnap?.nodes[nodeName];
+        return {
+          value: nodeName,
+          group: t("rules.mihomoNodeOptGroup"),
+          label: node ? `${nodeName} (${node.proxy_type})` : nodeName,
+        };
+      }),
+    ];
+    const savedTarget = savedWslConfig.target_override?.trim();
+    if (savedTarget && !options.some((option) => option.value === savedTarget)) {
+      options.push({ value: savedTarget, label: savedTarget });
+    }
+    return options;
+  }, [mihomoProxiesSnap, proxies, savedWslConfig.target_override, t]);
+
+  const wslPatternHint = useMemo(() => {
+    const base = pattern
+      .trim()
+      .split(/[/\\]/)
+      .pop()
+      ?.toLowerCase();
+    if (!base) return false;
+    return (
+      /^(wsl|wslhost|wslservice|vmmem|vmmemwsl|ubuntu|debian|kali|arch|fedora)\.exe$/.test(base) ||
+      /^opensuse.*\.exe$/.test(base)
+    );
+  }, [pattern]);
+
+  const saveWslConfig = async (
+    next: WslProxyConfig,
+    options?: { close?: boolean; notice?: boolean },
+  ) => {
+    if (adminUnavailable || wslSaving) return;
+    if (!Number.isInteger(next.port) || next.port < 1 || next.port > 65535) {
+      setWslError(t("rules.wslErrPort"));
+      return;
+    }
+    setWslError(null);
+    setWslSavedNotice(null);
+    setWslSaving(true);
+    try {
+      await api.saveWslProxyConfig(next);
+      await onRefreshStatus(true);
+      setWslDraft(next);
+      if (options?.close) setWslConfigOpen(false);
+      if (options?.notice !== false) {
+        setWslSavedNotice(t("rules.wslSaved"));
+      }
+    } catch (err) {
+      setWslError(String(err));
+      await onRefreshStatus(true);
+    } finally {
+      setWslSaving(false);
+    }
+  };
+
+  const handleToggleWsl = () => {
+    void saveWslConfig({ ...savedWslConfig, enabled: !savedWslConfig.enabled }, { notice: false });
+  };
+
+  const handleRefreshWsl = async () => {
+    if (adminUnavailable || wslRefreshing) return;
+    setWslRefreshing(true);
+    setWslError(null);
+    try {
+      await api.refreshWslStatus();
+      await onRefreshStatus(true);
+    } catch (err) {
+      setWslError(String(err));
+    } finally {
+      setWslRefreshing(false);
+    }
+  };
+
+  const handleCopyWslEnv = async () => {
+    try {
+      await navigator.clipboard.writeText(wslEnvSnippet);
+      setWslCopied(true);
+      window.setTimeout(() => setWslCopied(false), 1600);
+    } catch {
+      // Clipboard can be unavailable in restricted webviews.
+    }
+  };
+
+  const handleJumpToWsl = () => {
+    wslGroupRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+  };
 
   const resetRuleForm = () => {
     setRuleId(crypto.randomUUID());
@@ -739,6 +937,104 @@ export function RulesPage({
         />
       )}
 
+      <div ref={wslGroupRef}>
+        <SettingGroup
+          title={t("rules.wslGroupTitle")}
+          action={
+            <>
+              <Badge tone={wslStatus?.detected_network_mode === "mirrored" ? "info" : "neutral"}>
+                {wslNetworkBadge}
+              </Badge>
+              <Badge
+                tone={
+                  wslStatus?.effective_mode === "transparent_nat" ||
+                  wslStatus?.effective_mode === "transparent_and_port"
+                    ? "accent"
+                    : wslStatus?.effective_mode === "port_only"
+                      ? "info"
+                      : "neutral"
+                }
+              >
+                {wslEffectiveLabel}
+              </Badge>
+            </>
+          }
+        >
+          <SettingRow
+            icon={<CpuIcon />}
+            iconTone={savedWslConfig.enabled ? "accent" : "neutral"}
+            title={t("rules.wslTitle")}
+            description={
+              <>
+                <div>{wslDescription}</div>
+                {!serviceOffline && status?.mihomo && !status.mihomo.running && savedWslConfig.enabled && (
+                  <div className="setting-hint-warn">{t("rules.wslWarnMihomo")}</div>
+                )}
+                {wslStatus?.target_stale && (
+                  <div className="setting-hint-warn">{t("rules.wslWarnStale")}</div>
+                )}
+                {savedWslConfig.enabled &&
+                  (wslStatus?.effective_mode === "port_only" ||
+                    wslStatus?.effective_mode === "transparent_and_port") &&
+                  (wslStatus?.adapters.length ?? 0) > 0 &&
+                  !wslStatus?.firewall_rule_synced && (
+                    <div className="setting-hint-warn">{t("rules.wslWarnFirewall")}</div>
+                  )}
+                {wslStatus?.last_error && (
+                  <div className="setting-hint-muted">
+                    {t("rules.wslLastError", { error: wslStatus.last_error })}
+                  </div>
+                )}
+              </>
+            }
+            control={
+              <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                <CustomSelect
+                  value={savedWslConfig.target_override ?? ""}
+                  onChange={(value) =>
+                    void saveWslConfig(
+                      {
+                        ...savedWslConfig,
+                        target_override: value ? value : null,
+                      },
+                      { notice: false },
+                    )
+                  }
+                  options={wslTargetOptions}
+                  disabled={adminUnavailable}
+                />
+                <Button
+                  size="sm"
+                  disabled={adminUnavailable}
+                  onClick={() => {
+                    setWslDraft(savedWslConfig);
+                    setWslPortInput(String(savedWslConfig.port));
+                    setWslError(null);
+                    setWslConfigOpen(true);
+                  }}
+                >
+                  <SettingsIcon />
+                  <span>{t("rules.wslConfigBtn")}</span>
+                </Button>
+                <ToggleSwitch
+                  checked={savedWslConfig.enabled}
+                  disabled={adminUnavailable || wslSaving}
+                  onChange={handleToggleWsl}
+                  ariaLabel={t("rules.wslTitle")}
+                />
+              </div>
+            }
+          />
+          {wslSavedNotice && (
+            <div className="inline-hint">
+              <CheckCircleIcon width={14} height={14} style={{ verticalAlign: "middle", marginRight: 6 }} />
+              {wslSavedNotice}
+            </div>
+          )}
+          {wslError && <div className="inline-hint danger selectable">{wslError}</div>}
+        </SettingGroup>
+      </div>
+
       {ruleEditorOpen && (
         <form className="form-card" onSubmit={(e) => void handleSaveRule(e)}>
           <div className="form-card-header">
@@ -843,6 +1139,26 @@ export function RulesPage({
                 </div>
               )}
             </div>
+
+            {wslPatternHint && (
+              <div
+                className="inline-hint warn"
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 10,
+                }}
+              >
+                <span>
+                  <InfoIcon style={{ verticalAlign: "middle", marginRight: 6 }} />
+                  {t("rules.wslAntiFootgunHint")}
+                </span>
+                <Button size="sm" onClick={handleJumpToWsl}>
+                  {t("rules.wslAntiFootgunBtn")}
+                </Button>
+              </div>
+            )}
 
             <div className="field">
               <label>{t("rules.actionLabel")}</label>
@@ -1150,6 +1466,16 @@ export function RulesPage({
                   </span>
                   <span className="rules-summary-val is-state">
                     {status?.config.system_updater?.enabled
+                      ? t("rules.summaryStateEnabled")
+                      : t("rules.summaryStateDisabled")}
+                  </span>
+                </div>
+                <div className="rules-summary-tile">
+                  <span className="rules-summary-label">
+                    {t("rules.wslSummaryLabel")}
+                  </span>
+                  <span className="rules-summary-val is-state">
+                    {status?.config.wsl_proxy?.enabled
                       ? t("rules.summaryStateEnabled")
                       : t("rules.summaryStateDisabled")}
                   </span>
@@ -1689,6 +2015,175 @@ export function RulesPage({
           </SettingGroup>
         </div>
       )}
+
+      <Modal
+        open={wslConfigOpen}
+        onClose={() => setWslConfigOpen(false)}
+        ariaLabel={t("rules.wslTitle")}
+        title={t("rules.wslTitle")}
+        subtitle={t("rules.wslGroupTitle")}
+        headerActions={
+          <Button size="sm" onClick={() => setWslConfigOpen(false)}>
+            {t("common.close")}
+          </Button>
+        }
+      >
+        <div className="form-grid">
+          <div className="field span-2">
+            <label>{t("rules.wslModeLabel")}</label>
+            <SegmentedControl<WslProxyConfig["mode"]>
+              value={wslConfig.mode}
+              onChange={(mode) =>
+                setWslDraft({
+                  ...wslConfig,
+                  mode,
+                  port_enabled: mode === "port" ? true : wslConfig.port_enabled,
+                })
+              }
+              options={[
+                { value: "auto", label: t("rules.wslModeAuto") },
+                { value: "transparent", label: t("rules.wslModeTransparent") },
+                { value: "port", label: t("rules.wslModePort") },
+              ]}
+            />
+          </div>
+
+          <div className="field span-2">
+            <SettingRow
+              icon={<ShieldIcon />}
+              iconTone={wslConfig.proxy_dns ? "accent" : "neutral"}
+              title={t("rules.wslDnsTitle")}
+              description={t("rules.wslDnsDesc")}
+              control={
+                <ToggleSwitch
+                  checked={wslConfig.proxy_dns}
+                  onChange={(proxy_dns) => setWslDraft({ ...wslConfig, proxy_dns })}
+                  ariaLabel={t("rules.wslDnsTitle")}
+                />
+              }
+            />
+            <SettingRow
+              icon={<RouteIcon />}
+              iconTone={wslConfig.bypass_lan ? "info" : "neutral"}
+              title={t("rules.wslBypassLanTitle")}
+              description={t("rules.wslBypassLanDesc")}
+              control={
+                <ToggleSwitch
+                  checked={wslConfig.bypass_lan}
+                  onChange={(bypass_lan) => setWslDraft({ ...wslConfig, bypass_lan })}
+                  ariaLabel={t("rules.wslBypassLanTitle")}
+                />
+              }
+            />
+            <SettingRow
+              icon={<ServerIcon />}
+              iconTone={wslPortActive ? "info" : "neutral"}
+              title={t("rules.wslPortEnabledTitle")}
+              description={t("rules.wslPortEnabledDesc")}
+              control={
+                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <input
+                    className="input mono"
+                    style={{ width: 96 }}
+                    type="text"
+                    inputMode="numeric"
+                    value={wslPortInput}
+                    disabled={adminUnavailable || !wslPortActive}
+                    onChange={(e) => setWslPortInput(e.target.value)}
+                    aria-label={t("rules.wslPortLabel")}
+                  />
+                  <ToggleSwitch
+                    checked={wslConfig.mode === "port" ? true : wslConfig.port_enabled}
+                    disabled={adminUnavailable || wslConfig.mode === "port"}
+                    onChange={(port_enabled) =>
+                      setWslDraft({ ...wslConfig, port_enabled })
+                    }
+                    ariaLabel={t("rules.wslPortEnabledTitle")}
+                  />
+                </div>
+              }
+            />
+          </div>
+
+          <div className="field span-2">
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+              <label>{t("rules.wslAdaptersTitle")}</label>
+              <Button
+                size="sm"
+                disabled={adminUnavailable || wslRefreshing}
+                onClick={() => void handleRefreshWsl()}
+              >
+                <RefreshIcon />
+                <span>{t("rules.wslRefreshBtn")}</span>
+              </Button>
+            </div>
+            {wslStatus?.adapters && wslStatus.adapters.length > 0 ? (
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 8 }}>
+                {wslStatus.adapters.map((adapter) => (
+                  <Badge key={`${adapter.if_idx}-${adapter.host_ip}`} tone="neutral" mono>
+                    {adapter.name} · {adapter.host_ip} · {adapter.subnet_cidr}
+                  </Badge>
+                ))}
+              </div>
+            ) : (
+              <div className="setting-hint-muted" style={{ marginTop: 8 }}>
+                {t("rules.wslNoAdapters")}
+              </div>
+            )}
+          </div>
+
+          <div className="field span-2">
+            <label>{t("rules.wslEnvTitle")}</label>
+            <div className="input-row">
+              <input className="input mono" readOnly value={wslEnvSnippet} />
+              <Button size="sm" onClick={() => void handleCopyWslEnv()}>
+                {wslCopied ? t("rules.wslCopied") : t("rules.wslCopyEnvBtn")}
+              </Button>
+            </div>
+            <div className="setting-hint-muted">{t("rules.wslEnvHint")}</div>
+            {(wslStatus?.effective_mode === "transparent_nat" ||
+              wslStatus?.effective_mode === "transparent_and_port") && (
+              <div className="inline-hint" style={{ marginTop: 8 }}>
+                {t("rules.wslNoManualExport")}
+              </div>
+            )}
+          </div>
+        </div>
+
+        {wslError && <div className="inline-hint danger selectable">{wslError}</div>}
+        <div className="form-footer">
+          <Button size="sm" onClick={() => setWslConfigOpen(false)}>
+            {t("common.cancel")}
+          </Button>
+          <Button
+            size="sm"
+            variant="primary"
+            disabled={adminUnavailable || wslSaving}
+            onClick={() => {
+              const parsedPort = Number(wslPortInput.trim());
+              if (
+                !Number.isInteger(parsedPort) ||
+                parsedPort < 1 ||
+                parsedPort > 65535
+              ) {
+                setWslError(t("rules.wslErrPort"));
+                return;
+              }
+              void saveWslConfig(
+                {
+                  ...wslConfig,
+                  port: parsedPort,
+                  port_enabled:
+                    wslConfig.mode === "port" ? true : wslConfig.port_enabled,
+                },
+                { close: true },
+              );
+            }}
+          >
+            {wslSaving ? t("rules.wslSaving") : t("rules.wslSaveBtn")}
+          </Button>
+        </div>
+      </Modal>
 
       <Modal
         open={showProcessPicker}

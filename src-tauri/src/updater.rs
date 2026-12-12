@@ -1994,6 +1994,7 @@ mod tests {
             diagnostics: None,
             started_at_ms: 0,
             mihomo: Default::default(),
+            wsl_status: Default::default(),
         };
 
         // 1. Stopped mihomo -> only custom server

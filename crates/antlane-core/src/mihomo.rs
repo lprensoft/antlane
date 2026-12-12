@@ -25,10 +25,11 @@ use antlane_common::{
     MihomoProxyNode, MihomoRuleItem, MihomoStatus, MihomoTelemetry, ProfileSourceType,
     ProxyHealthStatus, ProxyProtocol, ProxyServerConfig, RoutingTemplate, RoutingTemplateDetail,
     RoutingTemplateKind, RuleDirectBlockInfo, SystemUpdaterProxyConfig, UserMihomoConfigPatch,
-    BUILTIN_MIHOMO_PROXY_ID, CUSTOM_PROXY_MIHOMO_PREFIX, KS_AUTO_GROUP_PREFIX,
-    KS_QUIC_RULES_LISTENER_NAME, KS_QUIC_SUBRULE_NAME, KS_QUIC_SUBRULE_PREFIX,
-    KS_RULES_LISTENER_NAME, KS_SUBRULE_NAME, KS_SUBRULE_PREFIX, QUIC_RULES_LISTENER_NAME,
-    QUIC_SUBRULE_NAME, QUIC_SUBRULE_PREFIX, SYSTEM_UPDATER_LISTENER_NAME,
+    WslNetworkMode, WslProxyConfig, BUILTIN_MIHOMO_PROXY_ID, CUSTOM_PROXY_MIHOMO_PREFIX,
+    KS_AUTO_GROUP_PREFIX, KS_QUIC_RULES_LISTENER_NAME, KS_QUIC_SUBRULE_NAME,
+    KS_QUIC_SUBRULE_PREFIX, KS_RULES_LISTENER_NAME, KS_SUBRULE_NAME, KS_SUBRULE_PREFIX,
+    QUIC_RULES_LISTENER_NAME, QUIC_SUBRULE_NAME, QUIC_SUBRULE_PREFIX, SYSTEM_UPDATER_LISTENER_NAME,
+    WSL_MIXED_LISTENER_PREFIX, WSL_PROXY_LISTENER_NAME,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
@@ -1361,6 +1362,8 @@ pub enum SystemUpdaterRuntimeRoute {
     PinnedCustomProxy(u64),
 }
 
+pub type WslRuntimeRoute = SystemUpdaterRuntimeRoute;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BuiltRuntimeYaml {
     pub yaml: String,
@@ -1380,6 +1383,11 @@ pub struct BuiltRuntimeYaml {
     pub system_updater_port: Option<u16>,
     pub(crate) system_updater_routing: SystemUpdaterRoutingMode,
     pub system_updater_target_stale: bool,
+    pub wsl_proxy_port: Option<u16>,
+    pub wsl_mixed_port: Option<u16>,
+    pub wsl_target_stale: bool,
+    pub wsl_listen_ips: Vec<String>,
+    pub(crate) wsl_routing: SystemUpdaterRoutingMode,
     pub(crate) dns_strategy: Option<DnsOutboundStrategy>,
     pub(crate) has_auto_selector_groups: bool,
     pub(crate) has_proxy_providers: bool,
@@ -2133,6 +2141,11 @@ fn build_runtime_yaml_with_selections_and_updater(
         live_selections,
         system_updater,
         default_proxy_id,
+        &WslProxyConfig::default(),
+        &[],
+        false,
+        None,
+        None,
         &HashMap::new(),
         None,
         None,
@@ -2249,6 +2262,11 @@ fn build_runtime_yaml_with_kill_switch_and_quic(
         live_selections,
         &SystemUpdaterProxyConfig::default(),
         None,
+        &WslProxyConfig::default(),
+        &[],
+        false,
+        None,
+        None,
         &HashMap::new(),
         None,
         existing_quic_rules_port,
@@ -2362,6 +2380,11 @@ fn build_runtime_yaml_with_os_ports_and_updater(
         live_selections,
         system_updater,
         default_proxy_id,
+        &WslProxyConfig::default(),
+        &[],
+        false,
+        None,
+        None,
         existing_target_ports,
         None,
         None,
@@ -5598,6 +5621,11 @@ fn build_runtime_yaml_inner(
     live_selections: &LiveProxySelections,
     system_updater: &SystemUpdaterProxyConfig,
     default_proxy_id: Option<Uuid>,
+    wsl_proxy: &WslProxyConfig,
+    wsl_listen_ips: &[String],
+    wsl_mixed_port_enabled: bool,
+    existing_wsl_port: Option<u16>,
+    _existing_wsl_mixed_port: Option<u16>,
     existing_target_ports: &HashMap<String, u16>,
     existing_system_updater_port: Option<u16>,
     existing_quic_rules_port: Option<u16>,
@@ -5609,9 +5637,13 @@ fn build_runtime_yaml_inner(
 ) -> Result<BuiltRuntimeYaml> {
     inject_custom_proxies(root, custom_proxies);
 
-    let dns_strategy = if let Some(dns_port) =
-        internal_dns_port.filter(|_| cfg.dns.scope != DnsProxyScope::Off)
-    {
+    if wsl_mixed_port_enabled && wsl_proxy.enabled && wsl_proxy.port > 0 {
+        // Reserve the user-facing WSL mixed port so internal listeners never steal it.
+        used_ports.insert(wsl_proxy.port);
+    }
+
+    let dns_strategy =
+        if let Some(dns_port) = internal_dns_port.filter(|_| cfg.dns.scope != DnsProxyScope::Off) {
         let strategy = determine_dns_outbound_strategy(
             root,
             cfg,
@@ -6286,6 +6318,147 @@ fn build_runtime_yaml_inner(
         }
     }
 
+    let mut wsl_proxy_port: Option<u16> = None;
+    let mut wsl_mixed_port: Option<u16> = None;
+    let mut wsl_target_stale = false;
+    let mut wsl_mixed_listen_ips: Vec<String> = Vec::new();
+    let mut wsl_routing = SystemUpdaterRoutingMode::Disabled;
+    if wsl_proxy.enabled {
+        let (resolved_routing, stale) = if cfg.mode == MihomoMode::Direct {
+            (SystemUpdaterRoutingMode::Disabled, false)
+        } else {
+            let wsl_as_updater = SystemUpdaterProxyConfig {
+                enabled: true,
+                target_override: wsl_proxy.target_override.clone(),
+                fallback_proxy_id: wsl_proxy.fallback_proxy_id,
+                bypass_microsoft_update: false,
+            };
+            resolve_system_updater_routing_mode(
+                root,
+                has_profile,
+                cfg,
+                &wsl_as_updater,
+                default_proxy_id,
+                custom_proxies,
+            )
+        };
+        wsl_routing = resolved_routing;
+        wsl_target_stale = stale;
+        if cfg.mode == MihomoMode::Direct || wsl_routing != SystemUpdaterRoutingMode::Disabled {
+            let port = match existing_wsl_port {
+                Some(existing) if existing != 0 && !used_ports.contains(&existing) => existing,
+                _ => alloc_port(used_ports)?,
+            };
+            used_ports.insert(port);
+            wsl_proxy_port = Some(port);
+            let listener_proxy_target = if cfg.mode == MihomoMode::Direct {
+                Some("DIRECT")
+            } else {
+                match (&cfg.mode, &wsl_routing) {
+                    (
+                        MihomoMode::Global,
+                        SystemUpdaterRoutingMode::PinnedTarget(target),
+                    ) => Some(target.as_str()),
+                    _ => None,
+                }
+            };
+            listeners.push(build_authenticated_socks_listener(
+                WSL_PROXY_LISTENER_NAME,
+                port,
+                internal_socks_pass,
+                listener_proxy_target,
+            ));
+            if listener_proxy_target.is_none() {
+                if wsl_proxy.bypass_lan {
+                    for cidr in [
+                        "10.0.0.0/8",
+                        "100.64.0.0/10",
+                        "127.0.0.0/8",
+                        "172.16.0.0/12",
+                        "192.168.0.0/16",
+                        "169.254.0.0/16",
+                    ] {
+                        prepended_rules.push(format!(
+                            "AND,((IN-NAME,{WSL_PROXY_LISTENER_NAME}),(IP-CIDR,{cidr},no-resolve)),DIRECT"
+                        ));
+                    }
+                }
+                if let SystemUpdaterRoutingMode::PinnedTarget(ref target) = wsl_routing {
+                    prepended_rules.push(format!("IN-NAME,{WSL_PROXY_LISTENER_NAME},{target}"));
+                }
+            }
+        }
+
+        if wsl_mixed_port_enabled && wsl_proxy.port > 0 {
+            used_ports.insert(wsl_proxy.port);
+            wsl_mixed_port = Some(wsl_proxy.port);
+            let mut listen_ips: Vec<String> = vec!["127.0.0.1".to_string()];
+            for ip in wsl_listen_ips {
+                let trimmed = ip.trim();
+                if trimmed.is_empty()
+                    || trimmed == "127.0.0.1"
+                    || listen_ips.iter().any(|existing| existing == trimmed)
+                {
+                    continue;
+                }
+                listen_ips.push(trimmed.to_string());
+            }
+            for (idx, listen_ip) in listen_ips.iter().enumerate() {
+                let name = if idx == 0 {
+                    format!("{WSL_MIXED_LISTENER_PREFIX}-lo")
+                } else {
+                    format!("{WSL_MIXED_LISTENER_PREFIX}-{idx}")
+                };
+                let mut mixed = Mapping::new();
+                mixed.insert(Value::String("name".into()), Value::String(name.clone()));
+                mixed.insert(Value::String("type".into()), Value::String("mixed".into()));
+                mixed.insert(
+                    Value::String("port".into()),
+                    Value::Number(wsl_proxy.port.into()),
+                );
+                mixed.insert(
+                    Value::String("listen".into()),
+                    Value::String(listen_ip.clone()),
+                );
+                mixed.insert(Value::String("udp".into()), Value::Bool(true));
+                if cfg.mode == MihomoMode::Direct {
+                    mixed.insert(
+                        Value::String("proxy".into()),
+                        Value::String("DIRECT".into()),
+                    );
+                } else if cfg.mode == MihomoMode::Global {
+                    if let SystemUpdaterRoutingMode::PinnedTarget(target) = &wsl_routing {
+                        mixed.insert(
+                            Value::String("proxy".into()),
+                            Value::String(target.clone()),
+                        );
+                    }
+                } else {
+                    // Rule mode must keep per-listener routing so bypass_lan CIDRs take effect.
+                    if wsl_proxy.bypass_lan {
+                        for cidr in [
+                            "10.0.0.0/8",
+                            "100.64.0.0/10",
+                            "127.0.0.0/8",
+                            "172.16.0.0/12",
+                            "192.168.0.0/16",
+                            "169.254.0.0/16",
+                        ] {
+                            prepended_rules.push(format!(
+                                "AND,((IN-NAME,{name}),(IP-CIDR,{cidr},no-resolve)),DIRECT"
+                            ));
+                        }
+                    }
+                    if let SystemUpdaterRoutingMode::PinnedTarget(ref target) = wsl_routing {
+                        prepended_rules.push(format!("IN-NAME,{name},{target}"));
+                    }
+                }
+                listeners.push(Value::Mapping(mixed));
+            }
+            wsl_mixed_listen_ips = listen_ips;
+        }
+    }
+
     if cfg.mixed_port_enabled && cfg.mixed_port > 0 {
         let mut mixed = Mapping::new();
         mixed.insert(
@@ -6337,6 +6510,11 @@ fn build_runtime_yaml_inner(
         system_updater_port,
         system_updater_routing: updater_routing,
         system_updater_target_stale,
+        wsl_proxy_port,
+        wsl_mixed_port,
+        wsl_target_stale,
+        wsl_listen_ips: wsl_mixed_listen_ips,
+        wsl_routing,
         dns_strategy,
         has_auto_selector_groups,
         has_proxy_providers,
@@ -9257,6 +9435,11 @@ struct GeneratedRuntimeYaml {
     system_updater_port: Option<u16>,
     system_updater_runtime_route: Option<SystemUpdaterRuntimeRoute>,
     system_updater_target_stale: bool,
+    wsl_proxy_port: Option<u16>,
+    wsl_mixed_port: Option<u16>,
+    wsl_listen_ips: Vec<String>,
+    wsl_target_stale: bool,
+    wsl_runtime_route: Option<WslRuntimeRoute>,
     dns_strategy: Option<DnsOutboundStrategy>,
     has_auto_selector_groups: bool,
     has_proxy_providers: bool,
@@ -9332,6 +9515,14 @@ pub struct MihomoManager {
     published_system_updater_port: RwLock<Option<u16>>,
     published_system_updater_route: RwLock<Option<SystemUpdaterRuntimeRoute>>,
     system_updater_target_stale: AtomicBool,
+    wsl_proxy: RwLock<WslProxyConfig>,
+    wsl_listen_ips: RwLock<Vec<String>>,
+    wsl_detected_mode: RwLock<WslNetworkMode>,
+    published_wsl_port: RwLock<Option<u16>>,
+    published_wsl_mixed_port: RwLock<Option<u16>>,
+    published_wsl_listen_ips: RwLock<Vec<String>>,
+    published_wsl_route: RwLock<Option<WslRuntimeRoute>>,
+    wsl_target_stale: AtomicBool,
     published_controller: Arc<RwLock<Option<(u16, String)>>>,
     published_version: RwLock<Option<String>>,
     published_ports: RwLock<(Option<u16>, Option<u16>, Option<u16>)>,
@@ -9588,6 +9779,14 @@ impl MihomoManager {
             published_system_updater_port: RwLock::new(None),
             published_system_updater_route: RwLock::new(None),
             system_updater_target_stale: AtomicBool::new(false),
+            wsl_proxy: RwLock::new(WslProxyConfig::default()),
+            wsl_listen_ips: RwLock::new(Vec::new()),
+            wsl_detected_mode: RwLock::new(WslNetworkMode::NotDetected),
+            published_wsl_port: RwLock::new(None),
+            published_wsl_mixed_port: RwLock::new(None),
+            published_wsl_listen_ips: RwLock::new(Vec::new()),
+            published_wsl_route: RwLock::new(None),
+            wsl_target_stale: AtomicBool::new(false),
             published_controller: Arc::new(RwLock::new(None)),
             published_version: RwLock::new(None),
             published_ports: RwLock::new((None, None, None)),
@@ -9934,6 +10133,105 @@ impl MihomoManager {
 
     pub fn runtime_system_updater_route(&self) -> Option<SystemUpdaterRuntimeRoute> {
         *self.published_system_updater_route.read().unwrap()
+    }
+
+    pub fn runtime_wsl_port(&self) -> Option<u16> {
+        *self.published_wsl_port.read().unwrap()
+    }
+
+    pub fn runtime_wsl_mixed_port(&self) -> Option<u16> {
+        *self.published_wsl_mixed_port.read().unwrap()
+    }
+
+    pub fn runtime_wsl_listen_ips(&self) -> Vec<String> {
+        self.published_wsl_listen_ips.read().unwrap().clone()
+    }
+
+    pub fn runtime_wsl_route(&self) -> Option<WslRuntimeRoute> {
+        *self.published_wsl_route.read().unwrap()
+    }
+
+    pub fn wsl_target_stale(&self) -> bool {
+        self.wsl_target_stale.load(Ordering::Acquire)
+    }
+
+    pub fn wsl_detected_mode_for_engine(&self) -> WslNetworkMode {
+        *self.wsl_detected_mode.read().unwrap()
+    }
+
+    pub fn set_initial_wsl_proxy(
+        &self,
+        wsl_proxy: WslProxyConfig,
+        listen_ips: Vec<String>,
+        detected_mode: WslNetworkMode,
+    ) {
+        *self.wsl_proxy.write().unwrap() = wsl_proxy;
+        *self.wsl_listen_ips.write().unwrap() = listen_ips;
+        *self.wsl_detected_mode.write().unwrap() = detected_mode;
+    }
+
+    pub async fn set_wsl_proxy(
+        &self,
+        wsl_proxy: WslProxyConfig,
+        listen_ips: Vec<String>,
+        detected_mode: WslNetworkMode,
+        block_ipv6_on_proxy: bool,
+    ) -> Result<bool> {
+        let _life = self.lifecycle_lock.lock().await;
+        let (prev_cfg, prev_ips, prev_mode) = {
+            let mut c = self.wsl_proxy.write().unwrap();
+            let mut i = self.wsl_listen_ips.write().unwrap();
+            let mut m = self.wsl_detected_mode.write().unwrap();
+            if *c == wsl_proxy && *i == listen_ips && *m == detected_mode {
+                return Ok(false);
+            }
+            let prev = (c.clone(), i.clone(), *m);
+            *c = wsl_proxy;
+            *i = listen_ips;
+            *m = detected_mode;
+            prev
+        };
+        let cfg = self.config.read().unwrap().clone();
+        let is_running = self.is_sidecar_running_locked().await;
+        if cfg.enabled && is_running {
+            if let Err(e) = self.reload_locked(block_ipv6_on_proxy).await {
+                *self.wsl_proxy.write().unwrap() = prev_cfg;
+                *self.wsl_listen_ips.write().unwrap() = prev_ips;
+                *self.wsl_detected_mode.write().unwrap() = prev_mode;
+                return Err(e);
+            }
+            return Ok(true);
+        }
+        if self.wsl_proxy.read().unwrap().enabled
+            && self
+                .resolve_binary_path_for_config(&cfg)
+                .is_ok_and(|p| p.is_file())
+        {
+            let (active_profile, has_profile) = match self.read_effective_profile_yaml() {
+                Ok(p) => p,
+                Err(e) => {
+                    *self.wsl_proxy.write().unwrap() = prev_cfg;
+                    *self.wsl_listen_ips.write().unwrap() = prev_ips;
+                    *self.wsl_detected_mode.write().unwrap() = prev_mode;
+                    return Err(e);
+                }
+            };
+            if let Err(e) = self
+                .validate_candidate_runtime_yaml_opt_with_flag(
+                    &cfg,
+                    active_profile.as_deref(),
+                    has_profile,
+                    block_ipv6_on_proxy,
+                )
+                .await
+            {
+                *self.wsl_proxy.write().unwrap() = prev_cfg;
+                *self.wsl_listen_ips.write().unwrap() = prev_ips;
+                *self.wsl_detected_mode.write().unwrap() = prev_mode;
+                return Err(e);
+            }
+        }
+        Ok(false)
     }
 
     pub fn runtime_controller(&self) -> Option<(u16, String)> {
@@ -10526,6 +10824,11 @@ impl MihomoManager {
         *self.published_system_updater_route.write().unwrap() = None;
         self.system_updater_target_stale
             .store(false, Ordering::Release);
+        *self.published_wsl_port.write().unwrap() = None;
+        *self.published_wsl_mixed_port.write().unwrap() = None;
+        *self.published_wsl_listen_ips.write().unwrap() = Vec::new();
+        *self.published_wsl_route.write().unwrap() = None;
+        self.wsl_target_stale.store(false, Ordering::Release);
         *self.published_controller.write().unwrap() = None;
         *self.published_version.write().unwrap() = None;
         *self.published_ports.write().unwrap() = (None, None, None);
@@ -10639,6 +10942,12 @@ impl MihomoManager {
         let mut ports = self.blocked_internal_loopback_ports();
         if let (_, _, Some(mixed)) = *self.published_ports.read().unwrap() {
             ports.push(mixed);
+        }
+        if let Some(wsl) = *self.published_wsl_port.read().unwrap() {
+            ports.push(wsl);
+        }
+        if let Some(wsl_mixed) = *self.published_wsl_mixed_port.read().unwrap() {
+            ports.push(wsl_mixed);
         }
         ports
     }
@@ -10941,6 +11250,9 @@ impl MihomoManager {
         let custom_proxies = self.custom_proxies.read().unwrap().clone();
         let system_updater = self.system_updater.read().unwrap().clone();
         let default_proxy_id = *self.default_proxy_id.read().unwrap();
+        let wsl_proxy = self.wsl_proxy.read().unwrap().clone();
+        let wsl_listen_ips = self.wsl_listen_ips.read().unwrap().clone();
+        let wsl_detected_mode = *self.wsl_detected_mode.read().unwrap();
         let mut used_ports: HashSet<u16> = HashSet::from([19091, 19092, 19093]);
         let mut root = parse_and_harden_profile_mapping(
             profile.as_deref(),
@@ -10970,6 +11282,11 @@ impl MihomoManager {
             live,
             &system_updater,
             default_proxy_id,
+            &wsl_proxy,
+            &wsl_listen_ips,
+            crate::wsl::should_enable_wsl_mixed_port(&wsl_proxy, wsl_detected_mode),
+            None,
+            None,
             &HashMap::new(),
             None,
             None,
@@ -11047,10 +11364,16 @@ impl MihomoManager {
         let system_updater = self.system_updater.read().unwrap().clone();
         let default_proxy_id = *self.default_proxy_id.read().unwrap();
         let existing_system_updater_port = *self.published_system_updater_port.read().unwrap();
-        let mut used_ports: HashSet<u16> = HashSet::from([
-            endpoints.internal_socks_port,
-            endpoints.controller_port,
-        ]);
+        let wsl_proxy = self.wsl_proxy.read().unwrap().clone();
+        let wsl_listen_ips = self.wsl_listen_ips.read().unwrap().clone();
+        let existing_wsl_port = *self.published_wsl_port.read().unwrap();
+        let existing_wsl_mixed_port = *self.published_wsl_mixed_port.read().unwrap();
+        let wsl_mixed_port_enabled = crate::wsl::should_enable_wsl_mixed_port(
+            &wsl_proxy,
+            *self.wsl_detected_mode.read().unwrap(),
+        );
+        let mut used_ports: HashSet<u16> =
+            HashSet::from([endpoints.internal_socks_port, endpoints.controller_port]);
         if let Some(dp) = endpoints.internal_dns_port {
             used_ports.insert(dp);
         }
@@ -11089,6 +11412,11 @@ impl MihomoManager {
             &selected_proxies,
             &system_updater,
             default_proxy_id,
+            &wsl_proxy,
+            &wsl_listen_ips,
+            wsl_mixed_port_enabled,
+            existing_wsl_port,
+            existing_wsl_mixed_port,
             existing_target_ports,
             existing_system_updater_port,
             existing_quic_rules_port,
@@ -11122,6 +11450,14 @@ impl MihomoManager {
             &cfg.custom_rules,
             &custom_proxies,
         );
+        let wsl_runtime_route = compute_system_updater_runtime_route(
+            cfg.mode,
+            &built.wsl_routing,
+            active_profile_id,
+            profile.as_deref(),
+            &cfg.custom_rules,
+            &custom_proxies,
+        );
         Ok(GeneratedRuntimeYaml {
             path: final_path,
             target_ports: built.target_ports,
@@ -11134,6 +11470,11 @@ impl MihomoManager {
             system_updater_port: built.system_updater_port,
             system_updater_runtime_route,
             system_updater_target_stale: built.system_updater_target_stale,
+            wsl_proxy_port: built.wsl_proxy_port,
+            wsl_mixed_port: built.wsl_mixed_port,
+            wsl_listen_ips: built.wsl_listen_ips.clone(),
+            wsl_target_stale: built.wsl_target_stale,
+            wsl_runtime_route,
             dns_strategy: built.dns_strategy,
             has_auto_selector_groups: built.has_auto_selector_groups,
             has_proxy_providers: built.has_proxy_providers,
@@ -11483,6 +11824,11 @@ impl MihomoManager {
         let system_updater_port = generated.system_updater_port;
         let system_updater_runtime_route = generated.system_updater_runtime_route;
         let system_updater_target_stale = generated.system_updater_target_stale;
+        let wsl_proxy_port = generated.wsl_proxy_port;
+        let wsl_mixed_port = generated.wsl_mixed_port;
+        let wsl_listen_ips = generated.wsl_listen_ips;
+        let wsl_target_stale = generated.wsl_target_stale;
+        let wsl_runtime_route = generated.wsl_runtime_route;
         let new_dns_strategy = generated.dns_strategy;
         let mixed_effective = if cfg.mixed_port_enabled && cfg.mixed_port > 0 {
             Some(cfg.mixed_port)
@@ -11532,6 +11878,12 @@ impl MihomoManager {
         *self.published_system_updater_route.write().unwrap() = system_updater_runtime_route;
         self.system_updater_target_stale
             .store(system_updater_target_stale, Ordering::Release);
+        *self.published_wsl_port.write().unwrap() = wsl_proxy_port;
+        *self.published_wsl_mixed_port.write().unwrap() = wsl_mixed_port;
+        *self.published_wsl_listen_ips.write().unwrap() = wsl_listen_ips;
+        *self.published_wsl_route.write().unwrap() = wsl_runtime_route;
+        self.wsl_target_stale
+            .store(wsl_target_stale, Ordering::Release);
         *self.published_ports.write().unwrap() =
             (Some(socks_port), Some(ctrl_port), mixed_effective);
         *self.last_dns_strategy.write().unwrap() = new_dns_strategy.clone();
@@ -11876,6 +12228,11 @@ impl MihomoManager {
         let system_updater_port = generated.system_updater_port;
         let system_updater_runtime_route = generated.system_updater_runtime_route;
         let system_updater_target_stale = generated.system_updater_target_stale;
+        let wsl_proxy_port = generated.wsl_proxy_port;
+        let wsl_mixed_port = generated.wsl_mixed_port;
+        let wsl_listen_ips = generated.wsl_listen_ips;
+        let wsl_target_stale = generated.wsl_target_stale;
+        let wsl_runtime_route = generated.wsl_runtime_route;
         let initial_dns_strategy = generated.dns_strategy;
 
         let job = create_kill_on_close_job()?;
@@ -11957,6 +12314,12 @@ impl MihomoManager {
         *self.published_system_updater_route.write().unwrap() = system_updater_runtime_route;
         self.system_updater_target_stale
             .store(system_updater_target_stale, Ordering::Release);
+        *self.published_wsl_port.write().unwrap() = wsl_proxy_port;
+        *self.published_wsl_mixed_port.write().unwrap() = wsl_mixed_port;
+        *self.published_wsl_listen_ips.write().unwrap() = wsl_listen_ips;
+        *self.published_wsl_route.write().unwrap() = wsl_runtime_route;
+        self.wsl_target_stale
+            .store(wsl_target_stale, Ordering::Release);
         *self.published_controller.write().unwrap() =
             Some((controller_port, controller_secret.clone()));
         let mixed_effective = if cfg.mixed_port_enabled && cfg.mixed_port > 0 {
@@ -13250,6 +13613,9 @@ impl MihomoManager {
             None
         };
         let mut used_ports: HashSet<u16> = HashSet::from([test_socks, test_ctrl]);
+        let wsl_proxy = self.wsl_proxy.read().unwrap().clone();
+        let wsl_listen_ips = self.wsl_listen_ips.read().unwrap().clone();
+        let wsl_detected_mode = *self.wsl_detected_mode.read().unwrap();
         if let Some(dp) = test_dns {
             used_ports.insert(dp);
         }
@@ -13288,6 +13654,11 @@ impl MihomoManager {
             &LiveProxySelections::default(),
             system_updater,
             default_proxy_id,
+            &wsl_proxy,
+            &wsl_listen_ips,
+            crate::wsl::should_enable_wsl_mixed_port(&wsl_proxy, wsl_detected_mode),
+            None,
+            None,
             &HashMap::new(),
             None,
             None,
@@ -18101,6 +18472,261 @@ rules:
         .unwrap();
         parse_reload_response(st2, &b2).unwrap();
         srv2.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn wsl_proxy_listeners_pass_mihomo_schema_check() {
+        let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("runtime")
+            .join("mihomo")
+            .join("x64")
+            .join("mihomo.exe");
+        if !bin.is_file() {
+            return;
+        }
+        let dir =
+            std::env::temp_dir().join(format!("antlane-wsl-mihomo-{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&dir).unwrap();
+        let profile = r#"
+proxies:
+  - name: "WSL Test Node"
+    type: socks5
+    server: 127.0.0.1
+    port: 1080
+proxy-groups:
+  - name: "WSL Test Group"
+    type: select
+    proxies:
+      - "WSL Test Node"
+      - DIRECT
+rules:
+  - MATCH,WSL Test Group
+"#;
+        let cfg = MihomoConfig {
+            enabled: true,
+            mode: MihomoMode::Rule,
+            ..MihomoConfig::default()
+        };
+        let wsl = WslProxyConfig {
+            enabled: true,
+            mode: antlane_common::WslProxyMode::Transparent,
+            target_override: Some("WSL Test Group".into()),
+            fallback_proxy_id: None,
+            proxy_dns: true,
+            bypass_lan: true,
+            port_enabled: true,
+            port: 17898,
+        };
+        let mut used_ports: HashSet<u16> = HashSet::from([27898, 27899]);
+        let mut root = parse_and_harden_profile_mapping(
+            Some(profile),
+            &cfg,
+            true,
+            27899,
+            "wsl-test-secret",
+            None,
+        )
+        .unwrap();
+        let built = build_runtime_yaml_inner(
+            &mut root,
+            true,
+            &cfg,
+            true,
+            27898,
+            "wsl-test-pass",
+            27899,
+            "wsl-test-secret",
+            None,
+            false,
+            false,
+            &[],
+            &[],
+            false,
+            &[],
+            &LiveProxySelections::default(),
+            &SystemUpdaterProxyConfig::default(),
+            None,
+            &wsl,
+            &["172.20.112.1".to_string(), "172.20.112.1".to_string()],
+            true,
+            None,
+            None,
+            &HashMap::new(),
+            None,
+            None,
+            None,
+            None,
+            &HashMap::new(),
+            &mut used_ports,
+            allocate_loopback_tcp_udp_port,
+        )
+        .expect("WSL runtime yaml should build");
+        assert!(built.wsl_proxy_port.is_some());
+        assert_eq!(built.wsl_mixed_port, Some(17898));
+        assert_eq!(
+            built.wsl_listen_ips,
+            vec!["127.0.0.1".to_string(), "172.20.112.1".to_string()]
+        );
+        let parsed: Value = serde_yaml::from_str(&built.yaml).unwrap();
+        let listeners = parsed
+            .get("listeners")
+            .and_then(Value::as_sequence)
+            .unwrap();
+        let names: Vec<&str> = listeners
+            .iter()
+            .filter_map(|l| l.get("name").and_then(Value::as_str))
+            .collect();
+        assert!(names.contains(&WSL_PROXY_LISTENER_NAME));
+        assert!(names.contains(&"antlane-wsl-mixed-lo"));
+        assert!(names.contains(&"antlane-wsl-mixed-1"));
+        assert!(!names.contains(&"antlane-wsl-mixed-2"));
+        for mixed_name in ["antlane-wsl-mixed-lo", "antlane-wsl-mixed-1"] {
+            let listener = listeners
+                .iter()
+                .find(|l| l.get("name").and_then(Value::as_str) == Some(mixed_name))
+                .unwrap();
+            assert!(
+                listener.get("proxy").is_none(),
+                "Rule mode mixed listeners must route through IN-NAME rules, not proxy"
+            );
+        }
+        let rules = parsed
+            .get("rules")
+            .and_then(Value::as_sequence)
+            .unwrap();
+        let rule_lines: Vec<&str> = rules.iter().filter_map(Value::as_str).collect();
+        assert!(rule_lines.iter().any(|r| r.starts_with(
+            "AND,((IN-NAME,antlane-wsl-mixed-lo),(IP-CIDR,172.16.0.0/12,no-resolve)),DIRECT"
+        )));
+        assert!(rule_lines
+            .iter()
+            .any(|r| *r == "IN-NAME,antlane-wsl-mixed-lo,WSL Test Group"));
+        assert!(rule_lines
+            .iter()
+            .any(|r| *r == "IN-NAME,antlane-wsl,WSL Test Group"));
+        assert_eq!(
+            parsed
+                .get("allow-lan")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            false
+        );
+        let candidate = dir.join("runtime.wsl.candidate.yaml");
+        validate_yaml_with_binary(&bin, &dir, &candidate, &built.yaml)
+            .await
+            .expect("mihomo -t should accept WSL listeners");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn direct_mode_keeps_wsl_listeners_active_and_routing_direct() {
+        let cfg = MihomoConfig {
+            enabled: true,
+            mode: MihomoMode::Direct,
+            ..MihomoConfig::default()
+        };
+        let wsl = WslProxyConfig {
+            enabled: true,
+            mode: antlane_common::WslProxyMode::Auto,
+            target_override: Some("WSL Test Group".into()),
+            fallback_proxy_id: None,
+            proxy_dns: true,
+            bypass_lan: true,
+            port_enabled: true,
+            port: 17898,
+        };
+        let mut used_ports: HashSet<u16> = HashSet::from([27898, 27899]);
+        let mut root = parse_and_harden_profile_mapping(
+            None,
+            &cfg,
+            true,
+            27899,
+            "wsl-direct-secret",
+            None,
+        )
+        .unwrap();
+        let built = build_runtime_yaml_inner(
+            &mut root,
+            false,
+            &cfg,
+            true,
+            27898,
+            "wsl-direct-pass",
+            27899,
+            "wsl-direct-secret",
+            None,
+            false,
+            false,
+            &[],
+            &[],
+            false,
+            &[],
+            &LiveProxySelections::default(),
+            &SystemUpdaterProxyConfig::default(),
+            None,
+            &wsl,
+            &["172.20.112.1".to_string()],
+            true,
+            None,
+            None,
+            &HashMap::new(),
+            None,
+            None,
+            None,
+            None,
+            &HashMap::new(),
+            &mut used_ports,
+            allocate_loopback_tcp_udp_port,
+        )
+        .expect("Direct-mode WSL yaml should build");
+        assert!(built.wsl_proxy_port.is_some());
+        assert_eq!(built.wsl_mixed_port, Some(17898));
+        let parsed: Value = serde_yaml::from_str(&built.yaml).unwrap();
+        let listeners = parsed
+            .get("listeners")
+            .and_then(Value::as_sequence)
+            .unwrap();
+        let wsl_listener = listeners
+            .iter()
+            .find(|l| l.get("name").and_then(Value::as_str) == Some(WSL_PROXY_LISTENER_NAME))
+            .expect("antlane-wsl listener must exist in Direct mode");
+        assert_eq!(
+            wsl_listener.get("proxy").and_then(Value::as_str),
+            Some("DIRECT")
+        );
+        for mixed_name in ["antlane-wsl-mixed-lo", "antlane-wsl-mixed-1"] {
+            let listener = listeners
+                .iter()
+                .find(|l| l.get("name").and_then(Value::as_str) == Some(mixed_name))
+                .expect("WSL mixed listener must exist in Direct mode");
+            assert_eq!(
+                listener.get("proxy").and_then(Value::as_str),
+                Some("DIRECT")
+            );
+        }
+    }
+
+    #[test]
+    fn clear_published_state_preserves_detected_wsl_network_mode() {
+        let dir =
+            std::env::temp_dir().join(format!("antlane-wsl-mode-{}", Uuid::new_v4().simple()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mgr = MihomoManager::new(&dir.join("config.json"), Arc::new(AtomicU32::new(0)));
+        mgr.set_initial_wsl_proxy(
+            WslProxyConfig::default(),
+            Vec::new(),
+            WslNetworkMode::Mirrored,
+        );
+        mgr.clear_published_state();
+        assert_eq!(
+            *mgr.wsl_detected_mode.read().unwrap(),
+            WslNetworkMode::Mirrored,
+            "detected WSL mode is input config state and must survive runtime reset"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

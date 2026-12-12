@@ -38,6 +38,8 @@ SetCompressor /SOLID lzma
 !define AUTOSTART_REG_KEY "Software\Microsoft\Windows\CurrentVersion\Run"
 !define SERVICE_NAME "AntlaneService"
 !define FIREWALL_RULE_NAME "Antlane Service Transparent Relay"
+!define WSL_MIXED_TCP_FIREWALL_RULE_NAME "Antlane WSL Mixed Proxy (TCP)"
+!define WSL_MIXED_UDP_FIREWALL_RULE_NAME "Antlane WSL Mixed Proxy (UDP)"
 
 Name "${PRODUCT_NAME} ${PRODUCT_VERSION}"
 OutFile "${OUTPUT_FILE}"
@@ -1092,6 +1094,12 @@ Section "Uninstall"
       ; Fallback cleanup of Windows Defender Firewall relay rule when uninstall-service did not run/succeed
       ${If} $R4 == 0
         nsExec::ExecToStack /TIMEOUT=5000 '"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="${FIREWALL_RULE_NAME}"'
+        Pop $0
+        Pop $1
+        nsExec::ExecToStack /TIMEOUT=5000 '"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="${WSL_MIXED_TCP_FIREWALL_RULE_NAME}"'
+        Pop $0
+        Pop $1
+        nsExec::ExecToStack /TIMEOUT=5000 '"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="${WSL_MIXED_UDP_FIREWALL_RULE_NAME}"'
         Pop $0
         Pop $1
       ${EndIf}

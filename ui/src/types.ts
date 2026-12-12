@@ -266,6 +266,48 @@ export interface DirectBypassConfig {
   allow_during_kill_switch: boolean;
 }
 
+export type WslProxyMode = "auto" | "transparent" | "port";
+
+export interface WslProxyConfig {
+  enabled: boolean;
+  mode: WslProxyMode;
+  target_override?: string | null;
+  fallback_proxy_id?: string | null;
+  proxy_dns: boolean;
+  bypass_lan: boolean;
+  port_enabled: boolean;
+  port: number;
+}
+
+export type WslNetworkMode = "not_detected" | "nat" | "mirrored" | "unknown";
+
+export type WslEffectiveMode =
+  | "disabled"
+  | "transparent_nat"
+  | "port_only"
+  | "transparent_and_port"
+  | "waiting_for_wsl";
+
+export interface WslAdapterInfo {
+  name: string;
+  if_idx: number;
+  host_ip: string;
+  subnet_cidr: string;
+}
+
+export interface WslRuntimeStatus {
+  wsl_installed: boolean;
+  detected_network_mode: WslNetworkMode;
+  effective_mode: WslEffectiveMode;
+  adapters: WslAdapterInfo[];
+  transparent_active: boolean;
+  active_port?: number | null;
+  active_listen_ips: string[];
+  firewall_rule_synced: boolean;
+  target_stale: boolean;
+  last_error?: string | null;
+}
+
 export type RuleAction =
   | { type: "proxy"; proxy_id: string }
   | { type: "direct" }
@@ -294,6 +336,7 @@ export interface AppConfig {
   block_ipv6_on_proxy: boolean;
   scan_app_dir_for_kill_switch: boolean;
   system_updater?: SystemUpdaterProxyConfig;
+  wsl_proxy?: WslProxyConfig;
   direct_bypass?: DirectBypassConfig;
 }
 
@@ -379,6 +422,7 @@ export interface EngineStatus {
   diagnostics?: DiagnosticsSnapshot | null;
   started_at_ms?: number;
   mihomo?: MihomoStatus;
+  wsl_status?: WslRuntimeStatus;
 }
 
 export interface MinimalEngineStatus {
@@ -531,6 +575,7 @@ export interface BackupImportResult {
 
 export const TRAFFIC_MIXED_PORT_KEY = "__mixed_port__";
 export const TRAFFIC_SYSTEM_UPDATER_KEY = "__system_updater__";
+export const TRAFFIC_WSL_PROXY_KEY = "__wsl_proxy__";
 export const TRAFFIC_APP_RULES_SUMMARY_KEY = "__app_rules_summary__";
 
 export type TrafficRange =
