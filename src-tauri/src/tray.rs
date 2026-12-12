@@ -90,7 +90,7 @@ impl AppLocale {
             Self::ZhCn => "以管理员身份重启以修改规则",
             Self::ZhTw => "以系統管理員身分重新啟動以修改規則",
             Self::En => "Restart as Administrator",
-            Self::Ru => "Перезапустить от администратора",
+            Self::Ru => "Перезапустить от имени администратора",
         }
     }
 
@@ -99,7 +99,7 @@ impl AppLocale {
             Self::ZhCn => "返回普通用户模式",
             Self::ZhTw => "返回一般使用者模式",
             Self::En => "Return to Standard User",
-            Self::Ru => "Вернуться в режим пользователя",
+            Self::Ru => "Вернуться в обычный режим",
         }
     }
 
@@ -135,7 +135,7 @@ impl AppLocale {
             Self::ZhCn => "规则",
             Self::ZhTw => "規則",
             Self::En => "Rule",
-            Self::Ru => "Правила",
+            Self::Ru => "По правилам",
         }
     }
 
@@ -233,7 +233,7 @@ impl AppLocale {
             (Self::En, MihomoMode::Rule) => "Rule",
             (Self::En, MihomoMode::Global) => "Global",
             (Self::En, MihomoMode::Direct) => "Direct",
-            (Self::Ru, MihomoMode::Rule) => "Правила",
+            (Self::Ru, MihomoMode::Rule) => "По правилам",
             (Self::Ru, MihomoMode::Global) => "Глобальный",
             (Self::Ru, MihomoMode::Direct) => "Прямой",
         }
@@ -1047,7 +1047,7 @@ fn format_tray_tooltip(
                 "Antlane — Запуск службы...".to_string()
             }
             (AppLocale::Ru, BackendStartupPhase::Failed) => {
-                "Antlane — Служба не в сети".to_string()
+                "Antlane — Служба не запущена".to_string()
             }
         };
     }
@@ -1884,11 +1884,11 @@ mod tests {
         );
         assert_eq!(
             format_tray_tooltip(AppLocale::Ru, None, &state),
-            "Antlane — Работает · Правила · Mixed :7897"
+            "Antlane — Работает · По правилам · Mixed :7897"
         );
         assert_eq!(
             format_tray_tooltip(AppLocale::Ru, None, &ro_state),
-            "Antlane — Работает · Обычный режим · Правила · Mixed :7897"
+            "Antlane — Работает · Обычный режим · По правилам · Mixed :7897"
         );
         assert_eq!(
             AppLocale::Ru.current_route_label(

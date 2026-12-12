@@ -218,7 +218,7 @@ fn localized_uac_cancelled_msg(locale: AppLocale, code: isize) -> String {
         AppLocale::ZhCn => format!("已取消管理员提权或权限被拒绝 (code={code})"),
         AppLocale::ZhTw => format!("已取消系統管理員權限驗證或存取遭拒 (code={code})"),
         AppLocale::En => format!("Administrator elevation was cancelled or denied (code={code})."),
-        AppLocale::Ru => format!("Повышение прав администратора отменено или отклонено (code={code})."),
+        AppLocale::Ru => format!("Повышение прав администратора отменено или отклонено (код: {code})."),
     }
 }
 
@@ -371,7 +371,7 @@ fn map_elevated_exit_code(exit_code: u32, locale: AppLocale) -> Option<(&'static
                     "Refused registering Windows Service (unsafe directory permissions) AND disabling the existing unsafe AntlaneService failed. Please run 'sc stop AntlaneService' and 'sc delete AntlaneService' as Administrator.".to_string()
                 }
                 AppLocale::Ru => {
-                    "Регистрация службы Windows отклонена (небезопасные права каталога), И не удалось отключить существующую небезопасную службу AntlaneService. Выполните 'sc stop AntlaneService' и 'sc delete AntlaneService' от имени администратора.".to_string()
+                    "Регистрация службы Windows отклонена (небезопасные права каталога), при этом не удалось отключить существующую небезопасную службу AntlaneService. Выполните 'sc stop AntlaneService' и 'sc delete AntlaneService' от имени администратора.".to_string()
                 }
             },
         )),
@@ -389,7 +389,7 @@ fn map_elevated_exit_code(exit_code: u32, locale: AppLocale) -> Option<(&'static
                     "The registered Antlane service points to a standard-user-writable, untrusted, or ambiguous path, so starting it with LocalSystem privileges was blocked and its auto-start has been disabled. Please install Antlane into a protected directory such as C:\\Program Files\\Antlane and reinstall the service.".to_string()
                 }
                 AppLocale::Ru => {
-                    "Зарегистрированная служба Antlane указывает на небезопасный, недоверенный или неоднозначный путь, доступный для записи обычным пользователям; её запуск с правами LocalSystem заблокирован, а автозапуск отключён. Установите Antlane в защищённый каталог, например C:\\Program Files\\Antlane, и переустановите службу.".to_string()
+                    "Зарегистрированная служба Antlane указывает на недоверенный, неоднозначный или доступный для записи обычным пользователям путь; её запуск с правами LocalSystem заблокирован, а автозапуск отключён. Установите Antlane в защищённый каталог, например C:\\Program Files\\Antlane, и переустановите службу.".to_string()
                 }
             },
         )),
@@ -407,7 +407,7 @@ fn map_elevated_exit_code(exit_code: u32, locale: AppLocale) -> Option<(&'static
                     "Blocked starting an Antlane service with an unsafe or ambiguous path, AND disabling its auto-start failed. Please run 'sc stop AntlaneService' and 'sc delete AntlaneService' as Administrator immediately, then install Antlane into a protected directory such as C:\\Program Files\\Antlane and reinstall the service.".to_string()
                 }
                 AppLocale::Ru => {
-                    "Запуск службы Antlane с небезопасным или неоднозначным путём заблокирован, И не удалось отключить её автозапуск. Немедленно выполните 'sc stop AntlaneService' и 'sc delete AntlaneService' от имени администратора, затем установите Antlane в защищённый каталог, например C:\\Program Files\\Antlane, и переустановите службу.".to_string()
+                    "Запуск службы Antlane с небезопасным или неоднозначным путём заблокирован, при этом не удалось отключить её автозапуск. Немедленно выполните 'sc stop AntlaneService' и 'sc delete AntlaneService' от имени администратора, затем установите Antlane в защищённый каталог, например C:\\Program Files\\Antlane, и переустановите службу.".to_string()
                 }
             },
         )),
@@ -533,7 +533,7 @@ fn run_elevated_service_args_and_wait_coded(
                     format!("Elevated command failed with exit code {exit_code}.")
                 }
                 AppLocale::Ru => {
-                    format!("Команда с повышенными правами завершилась с ошибкой (exit_code={exit_code}).")
+                    format!("Команда с повышенными правами завершилась с ошибкой (код выхода: {exit_code}).")
                 }
             },
         ));
@@ -1728,7 +1728,7 @@ pub(crate) fn relaunch_gui_as_standard_user(
                                     format!("Failed querying desktop Explorer elevation status (win32={elev_err}).")
                                 }
                                 AppLocale::Ru => {
-                                    format!("Не удалось проверить статус повышения прав Explorer (win32={elev_err}).")
+                                    format!("Не удалось проверить уровень привилегий процесса Explorer (win32={elev_err}).")
                                 }
                             })
                         } else if shell_elev.TokenIsElevated != 0 {
