@@ -78,7 +78,7 @@ impl AppLocale {
 
     fn start_service_label(self) -> &'static str {
         match self {
-            Self::ZhCn => "启动后台引擎",
+            Self::ZhCn => "启动后台服务",
             Self::ZhTw => "啟動背景服務",
             Self::En => "Start Background Service",
             Self::Ru => "Запустить фоновую службу",
@@ -1014,13 +1014,13 @@ fn format_tray_tooltip(
                 .unwrap_or(BackendStartupPhase::Failed),
         ) {
             (AppLocale::ZhCn, BackendStartupPhase::Running) => {
-                "Antlane — 后台引擎运行中".to_string()
+                "Antlane — 后台服务运行中".to_string()
             }
             (AppLocale::ZhCn, BackendStartupPhase::Checking | BackendStartupPhase::Starting) => {
-                "Antlane — 正在启动后台引擎...".to_string()
+                "Antlane — 正在启动后台服务...".to_string()
             }
             (AppLocale::ZhCn, BackendStartupPhase::Failed) => {
-                "Antlane — 后台引擎未运行".to_string()
+                "Antlane — 后台服务未运行".to_string()
             }
             (AppLocale::ZhTw, BackendStartupPhase::Running) => {
                 "Antlane — 背景服務運作中".to_string()

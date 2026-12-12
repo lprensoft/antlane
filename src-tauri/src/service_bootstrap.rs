@@ -225,7 +225,7 @@ fn localized_uac_cancelled_msg(locale: AppLocale, code: isize) -> String {
 fn localized_uac_failed_msg(locale: AppLocale, code: isize) -> String {
     match locale {
         AppLocale::ZhCn => format!("UAC 提权启动失败 (ShellExecuteW={code})"),
-        AppLocale::ZhTw => format!("UAC 提權啟動失敗 (ShellExecuteW={code})"),
+        AppLocale::ZhTw => format!("UAC 權限提升啟動失敗 (ShellExecuteW={code})"),
         AppLocale::En => format!("UAC elevation failed (ShellExecuteW={code})."),
         AppLocale::Ru => format!("Сбой повышения прав UAC (ShellExecuteW={code})."),
     }
@@ -348,7 +348,7 @@ fn map_elevated_exit_code(exit_code: u32, locale: AppLocale) -> Option<(&'static
                     "拒绝注册系统服务：当前所在目录或其上级目录允许普通用户写入，存在本地提权风险。请使用安装包将 Antlane 安装到 C:\\Program Files\\Antlane 等受保护目录后再启用系统服务；当前目录仅支持以临时后台模式运行。".to_string()
                 }
                 AppLocale::ZhTw => {
-                    "拒絕註冊系統服務：目前所在資料夾或其上層目錄允許一般使用者寫入，存在本機提權風險。請使用安裝程式將 Antlane 安裝至 C:\\Program Files\\Antlane 等受保護目錄後再啟用系統服務；目前資料夾僅支援以暫時背景模式執行。".to_string()
+                    "拒絕註冊系統服務：目前所在資料夾或其上層目錄允許一般使用者寫入，存在本機權限提升風險。請使用安裝程式將 Antlane 安裝至 C:\\Program Files\\Antlane 等受保護目錄後再啟用系統服務；目前資料夾僅支援以暫時背景模式執行。".to_string()
                 }
                 AppLocale::En => {
                     "Refused registering Windows Service: the current directory or one of its parent directories is writable by standard users (LocalSystem privilege-escalation risk). Please install Antlane into a protected directory such as C:\\Program Files\\Antlane, or run in temporary daemon mode.".to_string()
@@ -365,10 +365,10 @@ fn map_elevated_exit_code(exit_code: u32, locale: AppLocale) -> Option<(&'static
                     "拒绝注册系统服务（所在目录存在本地提权风险），且自动禁用指向不安全目录的旧版 AntlaneService 失败。请立即以管理员身份运行命令行执行 'sc stop AntlaneService' 与 'sc delete AntlaneService' 清理旧服务。".to_string()
                 }
                 AppLocale::ZhTw => {
-                    "拒絕註冊系統服務（所在資料夾存在本機提權風險），且自動停用指向不安全目錄的舊版 AntlaneService 失敗。請立即以系統管理員身分執行 'sc stop AntlaneService' 與 'sc delete AntlaneService' 清理舊服務。".to_string()
+                    "拒絕註冊系統服務（所在資料夾存在本機權限提升風險），且自動停用指向不安全目錄的舊版 AntlaneService 失敗。請立即以系統管理員身分執行 'sc stop AntlaneService' 與 'sc delete AntlaneService' 清理舊服務。".to_string()
                 }
                 AppLocale::En => {
-                    "Refused registering Windows Service (unsafe directory permissions) AND disabling the existing unsafe AntlaneService failed. Please run 'sc stop AntlaneService' and 'sc delete AntlaneService' as Administrator.".to_string()
+                    "Refused registering Windows Service (unsafe directory permissions); additionally, disabling the existing unsafe AntlaneService failed. Please run 'sc stop AntlaneService' and 'sc delete AntlaneService' as Administrator.".to_string()
                 }
                 AppLocale::Ru => {
                     "Регистрация службы Windows отклонена (небезопасные права каталога), при этом не удалось отключить существующую небезопасную службу AntlaneService. Выполните 'sc stop AntlaneService' и 'sc delete AntlaneService' от имени администратора.".to_string()
@@ -404,7 +404,7 @@ fn map_elevated_exit_code(exit_code: u32, locale: AppLocale) -> Option<(&'static
                     "已阻止啟動指向不安全或存在歧義路徑的 Antlane 服務，且自動停用其開機自啟失敗。請立即以系統管理員身分執行 'sc stop AntlaneService' 與 'sc delete AntlaneService' 清理舊服務，並使用安裝程式將 Antlane 安裝至受系統管理員保護的資料夾（例如 C:\\Program Files\\Antlane）後重新安裝服務。".to_string()
                 }
                 AppLocale::En => {
-                    "Blocked starting an Antlane service with an unsafe or ambiguous path, AND disabling its auto-start failed. Please run 'sc stop AntlaneService' and 'sc delete AntlaneService' as Administrator immediately, then install Antlane into a protected directory such as C:\\Program Files\\Antlane and reinstall the service.".to_string()
+                    "Blocked starting an Antlane service with an unsafe or ambiguous path; additionally, disabling its auto-start failed. Please run 'sc stop AntlaneService' and 'sc delete AntlaneService' as Administrator immediately, then install Antlane into a protected directory such as C:\\Program Files\\Antlane and reinstall the service.".to_string()
                 }
                 AppLocale::Ru => {
                     "Запуск службы Antlane с небезопасным или неоднозначным путём заблокирован, при этом не удалось отключить её автозапуск. Немедленно выполните 'sc stop AntlaneService' и 'sc delete AntlaneService' от имени администратора, затем установите Antlane в защищённый каталог, например C:\\Program Files\\Antlane, и переустановите службу.".to_string()
@@ -1350,7 +1350,7 @@ pub async fn ensure_service_running(app: AppHandle) -> Result<(), String> {
 
     let timeout_msg = match locale {
         AppLocale::ZhCn => "后台服务已提权启动但暂未响应 IPC，请稍候或手动重试",
-        AppLocale::ZhTw => "背景服務已以管理員權限啟動，但暫時未回應 IPC，請稍候或手動重試",
+        AppLocale::ZhTw => "背景服務已以系統管理員權限啟動，但暫時未回應 IPC，請稍候或手動重試",
         AppLocale::En => {
             "Background service was launched, but IPC did not respond in time. Please wait or retry."
         }
@@ -1722,7 +1722,7 @@ pub(crate) fn relaunch_gui_as_standard_user(
                                     format!("查询桌面 Explorer 提权状态失败，无法确认降权安全性 (win32={elev_err})")
                                 }
                                 AppLocale::ZhTw => {
-                                    format!("查詢桌面 Explorer 提權狀態失敗，無法確認降權安全性 (win32={elev_err})")
+                                    format!("查詢桌面 Explorer 權限提升狀態失敗，無法確認降權安全性 (win32={elev_err})")
                                 }
                                 AppLocale::En => {
                                     format!("Failed querying desktop Explorer elevation status (win32={elev_err}).")
@@ -1739,7 +1739,7 @@ pub(crate) fn relaunch_gui_as_standard_user(
                                         .to_string()
                                 }
                                 AppLocale::ZhTw => {
-                                    "目前桌面工作階段（Explorer）本身已處於提權狀態，無法降權返回一般使用者模式"
+                                    "目前桌面工作階段（Explorer）本身已處於系統管理員權限狀態，無法降權返回一般使用者模式"
                                         .to_string()
                                 }
                                 AppLocale::En => {

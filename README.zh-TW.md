@@ -91,8 +91,8 @@
 - **獨立分流規則與內建 Geo 資料庫**：提供虛擬化渲染的 **分流規則** 頁面（支援十萬級規則流暢檢索）、視覺化的前置自訂規則編輯器（`DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`IP-CIDR`、`GEOIP`、`GEOSITE` 等）以及內建 Geo 資料庫管理（`geoip.metadb`、`geoip.dat`、`geosite.dat`）。
 
 ### 3. 透明 DNS 代理、防外洩分流與三層 IPv6 防護
-- **透明 DNS 攔截**：透過 WinDivert 透明接管 UDP/TCP 53 連接埠 DNS 查詢，支援 **受控應用** 與 **全域系統** 兩種攔截範圍，無需修改 Windows 介面卡 DNS 設定即可防污染解析。
-- **雙模式與防外洩分流**：支援 `Redir-Host` 與 `Fake-IP` 兩種 DNS 運作模式，內建國內外防外洩分流 DNS 策略、自動清除 Windows DNS 快取，並自動封鎖 `DoT / DoQ（853 連接埠）` 加密旁路查詢。
+- **透明 DNS 攔截**：透過 WinDivert 透明接管 UDP/TCP 53 連接埠 DNS 查詢，支援 **受控應用** 與 **全域系統** 兩種攔截範圍，無需修改 Windows 網路卡 DNS 設定即可防污染解析。
+- **雙模式與防外洩分流**：支援 `Redir-Host` 與 `Fake-IP` 兩種 DNS 運作模式，內建直連與代理防外洩分流 DNS 策略、自動清除 Windows DNS 快取，並自動封鎖 `DoT / DoQ（853 連接埠）` 加密旁路查詢。
 - **嚴格 DNS Fail-Closed 與三層 IPv6 封鎖**：支援啟用嚴格 **DNS Fail-Closed**（解析異常即阻斷直連降級）；提供 **WinDivert 封包層 + DNS `AAAA` 抑制 + WFP 核心規則** 三層聯動 IPv6 防外洩封鎖；停用 UDP 轉發或使用僅支援 TCP 的上游代理時自動阻斷 QUIC（UDP 443），迫使連線安全改用 TCP 代理通道。
 
 ### 4. 系統核心級常駐網路鎖（Persistent Kernel Kill Switch）
@@ -103,15 +103,15 @@
 
 ### 5. 設定加密儲存與單檔備份還原
 - **DPAPI 靜態加密與嚴格權限防護**：設定檔儲存於 `%ProgramData%\Antlane\config.json`，代理密碼、驗證憑證等機密欄位採用 **Windows DPAPI**（`CryptProtectData` / `CRYPTPROTECT_LOCAL_MACHINE`）加密保護並設定檔案級 DACL；控制命名管道（`AntlaneControl`）僅對 `SYSTEM` 與系統管理員開放、唯讀狀態管道（`AntlaneStatus`）最小化暴露並拒絕遠端連線；註冊、更新與啟動 `AntlaneService` 前嚴格校驗 NTFS 擁有者、DACL 與重解析點，並自動停用非受保護目錄中的舊版服務以防劫持。
-- **單檔加密備份與去敏匯出**：支援密碼加密的單檔完整備份（`PBKDF2-HMAC-SHA256` + `AES-256-GCM` + `Gzip`，完整保留金鑰、訂閱與設定檔），亦支援去敏明文 JSON 匯出以供問題排查或範本分享。
+- **單檔加密備份與去識別化匯出**：支援密碼加密的單檔完整備份（`PBKDF2-HMAC-SHA256` + `AES-256-GCM` + `Gzip`，完整保留金鑰、訂閱與設定檔），亦支援去識別化明文 JSON 匯出以供問題排查或範本分享。
 - **安全預覽與還原快照**：匯入還原前支援內容預覽與驗證，還原前自動建立快照備份（於 `%ProgramData%\Antlane\backups\` 保留最近 3 份），並支援跨版本設定相容。
 
 ### 6. 原生 Windows 桌面體驗、系統匣快控與安全更新
-- **輕量高效能架構**：採用 **Rust + Tauri v2 + React 19** 開發，完整涵蓋 **儀表板、應用規則、分流規則、代理節點、訂閱設定、連線日誌、流量統計、系統日誌、設定** 九大檢視頁面，支援**淺色 / 深色 / 依系統設定**外觀主題與**简体中文 / 繁體中文 / English** 三語自動偵測切換；內建離線彩色國旗字型（Twemoji Country Flags），解決 Windows WebView2 下節點與策略群組國旗僅顯示雙字母縮寫的問題。
-- **儀表板、出口偵測、應用圖示與連線/系統日誌**：**儀表板**即時彙整傳輸速率、記憶體佔用、核心/模式/Mixed/防護狀態（點選核心、IPv6 與 DNS 狀態列可直達「設定」對應項目並高亮度定位）及 **代理出口 IP 與歸屬地**（自動/手動多來源回退偵測主出站公網 IPv4/IPv6、國旗歸屬地與 ASN/ISP，支援點擊複製與持久化遮罩）；支援原生 `.exe` 與 **MSIX / Microsoft Store** 應用程式圖示擷取；**連線日誌**以精簡單行流顯示原生應用圖示、父子血緣、`SNI / Host`、包含/排除搜尋、處置篩選、暫停記錄、連續重複摺疊（`×N`）與詳情彈窗；**系統日誌**支援常駐分級檢索與一鍵複製/匯出去敏診斷報告。
-- **代理流量統計與多維明細**：內建背景流量採集器與 **流量統計** 頁面，僅統計經代理出站的 TCP/UDP 流量（含混合連接埠外部代理接入與系統應用更新通道，自動排除直連、虛擬出站與遭封鎖連線）；支援本機依小時持久化保留最近 65 天記錄（設 32 MiB 儲存上限並排除於設定備份之外），提供「今天 / 昨天 / 最近 24 小時 / 本月 / 上月 / 最近 30 天」6 個時間範圍、互動式上傳/下載堆疊長條圖、依「規則 / 代理 / 應用」分類的可排序明細表，以及附確認的一鍵清除功能。
-- **輕量模式、唯讀狀態、快捷系統匣與服務生命週期**：預設開啟 **輕量模式**，關閉主視窗自動銷毀 WebView2 僅駐留低記憶體系統匣、開機自啟延遲建立視窗，並持久化視窗位置（含多螢幕邊界校驗）、主題與語言偏好（可在「設定 → 一般與外觀」隨時切換為隱藏視窗模式）；普通權限開啟桌面端可進入 **唯讀狀態模式** 安全檢視核心運作狀態並支援一鍵 UAC 提權接管；擴充系統匣右鍵選單支援引擎總開關、`Rule / Global / Direct` 模式切換、`Mixed` 連接埠開關、一鍵複製本地代理位址、目前啟用設定/節點快捷入口與直達連線日誌，並支援**開機自動啟動**、一鍵 UAC 權限提升或安裝 `AntlaneService` Windows 系統服務以及單一執行個體視窗喚醒。
-- **內建安全自動更新**：支援啟動靜默檢查 GitHub Releases（可選 Beta 測試頻道）、跨版本更新日誌彙整、優先透過上游代理檢查下載、嚴格驗證 `SHA256SUMS.txt` 與驅動雜湊、無感維持 WFP 常駐網路鎖重啟更新，並自動同步 Windows「已安裝的應用程式」解除安裝版本號。
+- **輕量高效能架構**：採用 **Rust + Tauri v2 + React 19** 開發，完整涵蓋 **儀表板、應用規則、分流規則、代理節點、訂閱設定、連線日誌、流量統計、系統日誌、設定** 九大檢視頁面，支援**淺色 / 深色 / 依系統設定**外觀主題與**简体中文 / 繁體中文 / English / Русский** 四語自動偵測切換；內建離線彩色國旗字型（Twemoji Country Flags），解決 Windows WebView2 下節點與策略群組國旗僅顯示雙字母縮寫的問題。
+- **儀表板、出口偵測、應用圖示與連線/系統日誌**：**儀表板**即時彙整傳輸速率、記憶體佔用、核心/模式/Mixed/防護狀態（點選核心、IPv6 與 DNS 狀態列可直達「設定」對應項目並高亮度定位）及 **代理出口 IP 與歸屬地**（自動/手動多來源回退偵測主出站公網 IPv4/IPv6、國旗歸屬地與 ASN/ISP，支援點擊複製與持久化遮罩）；支援原生 `.exe` 與 **MSIX / Microsoft Store** 應用程式圖示擷取；**連線日誌**以精簡單行流顯示原生應用圖示、父子血緣、`SNI / Host`、包含/排除搜尋、處置篩選、暫停記錄、連續重複摺疊（`×N`）與詳情彈窗；**系統日誌**支援常駐分級檢索與一鍵複製/匯出去識別化診斷報告。
+- **代理流量統計與多維明細**：內建背景流量採集器與 **流量統計** 頁面，僅統計經代理對外傳輸的 TCP/UDP 流量（含 Mixed 連接埠外部代理接入與系統應用更新通道，自動排除直連、虛擬出站與遭封鎖連線）；支援本機依小時持久化保留最近 65 天記錄（設 32 MiB 儲存上限並排除於設定備份之外），提供「今天 / 昨天 / 最近 24 小時 / 本月 / 上月 / 最近 30 天」6 個時間範圍、互動式上傳/下載堆疊長條圖、依「規則 / 代理 / 應用」分類的可排序明細表，以及附確認的一鍵清除功能。
+- **輕量模式、一般使用者模式、快捷系統匣與服務生命週期**：預設開啟 **輕量模式**，關閉主視窗自動釋放 WebView2 僅駐留低記憶體系統匣、開機自啟延遲建立視窗，並持久化視窗位置（含多螢幕邊界校驗）、主題與語言偏好（可在「設定 → 一般與外觀」隨時切換為隱藏視窗模式）；以一般使用者權限開啟桌面端可進入 **一般使用者模式**（安全管理訂閱、節點、模式、分流與 Mixed 連接埠，修改應用規則或安全設定時可一鍵透過 UAC 提升權限）；擴充系統匣右鍵選單支援引擎總開關、`Rule / Global / Direct` 模式切換、`Mixed` 連接埠開關、一鍵複製本地代理位址、目前啟用設定/節點快捷入口與直達連線日誌，並支援**開機自動啟動**、一鍵 UAC 權限提升或安裝 `AntlaneService` Windows 系統服務以及單一執行個體視窗喚醒。
+- **內建安全自動更新**：支援啟動靜默檢查 GitHub Releases（可選 Beta 測試頻道）、跨版本更新日誌彙整、優先透過上游代理檢查下載、嚴格驗證 `SHA256SUMS.txt` 與驅動雜湊、自動維持 WFP 常駐網路鎖不中斷地重啟更新，並自動同步 Windows「已安裝的應用程式」解除安裝版本號。
 
 ---
 
@@ -138,10 +138,10 @@ flowchart LR
 | [`crates/antlane-common`](./crates/antlane-common) | 共用設定結構（應用規則、訂閱/分流/DNS/備份模型）、IPC 通訊協定與診斷資料模型 |
 | [`crates/antlane-core`](./crates/antlane-core) | 核心引擎：WinDivert FFI 與攔截器、NAT 表、程序樹與 Job Object 溯源、Zero-MITM 嗅探器、透明 DNS 代理、代理流量統計採集與持久化、內建核心託管與訂閱/分享連結解析、WFP 網路鎖管理、DPAPI 持久化與單檔加密備份還原 |
 | [`crates/antlane-service`](./crates/antlane-service) | 高權限背景服務與 Windows 服務（`AntlaneService`）、Named Pipe IPC 伺服器、常駐系統日誌儲存、安全原地更新與服務遷移/解除安裝版本號同步、CLI 管理命令 |
-| [`src-tauri`](./src-tauri) | Tauri v2 桌面外殼（`antlane.exe`）：輕量模式（關閉銷毀 WebView2 與本機介面偏好持久化）、UAC 服務啟動引導、開機自動啟動登錄檔管理、快捷系統匣生命週期、單一執行個體鎖、Windows `.exe` 與 MSIX 應用套件圖示擷取、GitHub Releases 自動更新檢查與下載 |
+| [`src-tauri`](./src-tauri) | Tauri v2 桌面外殼（`antlane.exe`）：輕量模式（關閉釋放 WebView2 與本機介面偏好持久化）、UAC 服務啟動引導、開機自動啟動登錄檔管理、快捷系統匣生命週期、單一執行個體鎖、Windows `.exe` 與 MSIX 應用套件圖示擷取、GitHub Releases 自動更新檢查與下載 |
 | [`ui`](./ui) | React 19 + TypeScript + Vite 前端介面（儀表板、應用規則、分流規則、代理節點、訂閱設定、連線日誌、流量統計、系統日誌、設定） |
-| [`installer`](./installer) | NSIS 3 x64 三語安裝與安全解除安裝腳本（`antlane.nsi`：系統架構與 WebView2 檢查、`AntlaneService` 註冊與路徑遷移、驅動與 WFP 安全清理） |
-| [`scripts`](./scripts) | 輔助腳本：`fetch-windivert.ps1`（下載驗證 WinDivert 2.2.2）、`fetch-mihomo.ps1`（下載驗證內建核心與 GeoIP 資料庫）、`run-dev-elevated.ps1`（一鍵提權啟動）與 `package-release.ps1`（建置攜帶版、NSIS 安裝程式與雜湊清單） |
+| [`installer`](./installer) | NSIS 3 x64 四語安裝與安全解除安裝腳本（`antlane.nsi`：系統架構與 WebView2 檢查、`AntlaneService` 註冊與路徑遷移、驅動與 WFP 安全清理） |
+| [`scripts`](./scripts) | 輔助腳本：`fetch-windivert.ps1`（下載驗證 WinDivert 2.2.2）、`fetch-mihomo.ps1`（下載驗證內建核心與 GeoIP 資料庫）、`run-dev-elevated.ps1`（一鍵以系統管理員權限啟動）與 `package-release.ps1`（建置攜帶版、NSIS 安裝程式與雜湊清單） |
 
 ---
 
@@ -152,7 +152,7 @@ flowchart LR
 ### 方式一：標準安裝版（推薦多數使用者）
 
 1. 下載最新版本的 `Antlane-<version>-windows-x64-setup.exe`（與 `SHA256SUMS.txt`）。
-2. 執行三語安裝精靈，將自動部署至 `C:\Program Files\Antlane`、註冊並啟動 `AntlaneService` 系統服務（開機免 UAC，支援安全跨資料夾升級遷移）、建立開始功能表與桌面捷徑，並提供完整解除安裝程式（安全停止服務與驅動、清除 WFP 核心網路鎖並可選清理設定資料）。
+2. 執行四語安裝精靈，將自動部署至 `C:\Program Files\Antlane`、註冊並啟動 `AntlaneService` 系統服務（開機免 UAC，支援安全跨資料夾升級遷移）、建立開始功能表與桌面捷徑，並提供完整解除安裝程式（安全停止服務與驅動、清除 WFP 核心網路鎖並可選清理設定資料）。
 3. 啟動 Antlane 後，於 **「訂閱設定」** 匯入訂閱或分享連結（或於 **「代理節點」** 新增自訂代理），再到 **「應用規則」** 加入受控應用程式（可依需求固定策略群組/節點並開啟核心網路鎖）即可。
 
 ### 方式二：免安裝攜帶版
@@ -220,7 +220,7 @@ powershell -ExecutionPolicy Bypass -File scripts\run-dev-elevated.ps1
 
 | 命令 | 功能說明 |
 | :--- | :--- |
-| `antlane-service.exe daemon` | 以背景前景守護模式執行核心引擎（預設指令） |
+| `antlane-service.exe daemon` | 以背景常駐模式執行核心引擎（預設指令） |
 | `antlane-service.exe install-service` | 註冊並啟動 `AntlaneService` Windows 服務（`LocalSystem` 權限，開機自動啟動並設定異常自動重啟） |
 | `antlane-service.exe start-service` | 啟動已安裝的 `AntlaneService` 服務 |
 | `antlane-service.exe uninstall-service` | 停止並移除 `AntlaneService` 服務，同時清除常駐的 WFP 核心封鎖規則 |
