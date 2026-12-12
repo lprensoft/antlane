@@ -2330,7 +2330,7 @@ impl WinDivertInterceptor {
             "WinDivert multi-layer interceptor started (TCP relay port {})",
             relay_port
         );
-        let mut interceptor = Self {
+        let interceptor = Self {
             relay_port,
             running,
             socket_handle,
@@ -2347,13 +2347,6 @@ impl WinDivertInterceptor {
             api,
             state,
         };
-        let cfg = interceptor.state.config.read().unwrap().clone();
-        let should_run = cfg.engine_enabled
-            && cfg.wsl_proxy.enabled
-            && cfg.wsl_proxy.mode != antlane_common::config::WslProxyMode::Port;
-        if let Err(e) = interceptor.sync_wsl_forward_layer(should_run) {
-            warn!("Failed opening WinDivert FORWARD layer for WSL proxy: {}", e);
-        }
         Ok(interceptor)
     }
 

@@ -409,9 +409,9 @@ impl Default for SystemUpdaterProxyConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum WslProxyMode {
-    #[default]
     Auto,
     Transparent,
+    #[default]
     Port,
 }
 
@@ -429,7 +429,7 @@ pub struct WslProxyConfig {
     pub proxy_dns: bool,
     #[serde(default = "default_true")]
     pub bypass_lan: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub port_enabled: bool,
     #[serde(default = "default_wsl_proxy_port")]
     pub port: u16,
@@ -443,12 +443,12 @@ impl Default for WslProxyConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            mode: WslProxyMode::Auto,
+            mode: WslProxyMode::Port,
             target_override: None,
             fallback_proxy_id: None,
             proxy_dns: true,
             bypass_lan: true,
-            port_enabled: false,
+            port_enabled: true,
             port: default_wsl_proxy_port(),
         }
     }
@@ -729,12 +729,12 @@ mod tests {
         let legacy: AppConfig = serde_json::from_str("{}").unwrap();
         assert_eq!(legacy.wsl_proxy, WslProxyConfig::default());
         assert!(!legacy.wsl_proxy.enabled);
-        assert_eq!(legacy.wsl_proxy.mode, WslProxyMode::Auto);
+        assert_eq!(legacy.wsl_proxy.mode, WslProxyMode::Port);
         assert_eq!(legacy.wsl_proxy.target_override, None);
         assert_eq!(legacy.wsl_proxy.fallback_proxy_id, None);
         assert!(legacy.wsl_proxy.proxy_dns);
         assert!(legacy.wsl_proxy.bypass_lan);
-        assert!(!legacy.wsl_proxy.port_enabled);
+        assert!(legacy.wsl_proxy.port_enabled);
         assert_eq!(legacy.wsl_proxy.port, 7898);
 
         let custom = WslProxyConfig {

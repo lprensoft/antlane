@@ -1,4 +1,3 @@
-use antlane_common::config::WslProxyMode;
 use antlane_common::ipc::{WslAdapterInfo, WslEffectiveMode, WslNetworkMode, WslRuntimeStatus};
 use antlane_common::WslProxyConfig;
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -225,62 +224,23 @@ pub fn resolve_wsl_network_mode(
 
 pub fn resolve_wsl_effective_mode(
     cfg: &WslProxyConfig,
-    detected: WslNetworkMode,
-    has_adapters: bool,
+    _detected: WslNetworkMode,
+    _has_adapters: bool,
 ) -> WslEffectiveMode {
     if !cfg.enabled {
-        return WslEffectiveMode::Disabled;
-    }
-    match cfg.mode {
-        WslProxyMode::Port => WslEffectiveMode::PortOnly,
-        WslProxyMode::Transparent => {
-            if has_adapters {
-                if cfg.port_enabled {
-                    WslEffectiveMode::TransparentAndPort
-                } else {
-                    WslEffectiveMode::TransparentNat
-                }
-            } else if cfg.port_enabled {
-                WslEffectiveMode::PortOnly
-            } else {
-                WslEffectiveMode::WaitingForWsl
-            }
-        }
-        WslProxyMode::Auto => {
-            if detected == WslNetworkMode::Mirrored {
-                WslEffectiveMode::PortOnly
-            } else if has_adapters {
-                if cfg.port_enabled {
-                    WslEffectiveMode::TransparentAndPort
-                } else {
-                    WslEffectiveMode::TransparentNat
-                }
-            } else if cfg.port_enabled {
-                WslEffectiveMode::PortOnly
-            } else {
-                WslEffectiveMode::WaitingForWsl
-            }
-        }
+        WslEffectiveMode::Disabled
+    } else {
+        WslEffectiveMode::PortOnly
     }
 }
 
-pub fn should_enable_wsl_mixed_port(cfg: &WslProxyConfig, detected: WslNetworkMode) -> bool {
-    if !cfg.enabled {
-        return false;
-    }
-    cfg.mode == WslProxyMode::Port
-        || cfg.port_enabled
-        || (cfg.mode == WslProxyMode::Auto && detected == WslNetworkMode::Mirrored)
+pub fn should_enable_wsl_mixed_port(cfg: &WslProxyConfig, _detected: WslNetworkMode) -> bool {
+    cfg.enabled
 }
 
-/// Returns `true` when the WSL configuration reserves `cfg.port` for mixed-port
-/// listening (either immediately in `Port` / `port_enabled` mode, or potentially
-/// in `Auto` mode if WSL switches to Mirrored networking).
+/// Returns `true` when the WSL configuration reserves `cfg.port` for mixed-port listening.
 pub fn wsl_config_reserves_mixed_port(cfg: &WslProxyConfig) -> bool {
     cfg.enabled
-        && (cfg.mode == WslProxyMode::Port
-            || cfg.port_enabled
-            || cfg.mode == WslProxyMode::Auto)
 }
 
 pub fn detect_wsl_installed() -> bool {
@@ -828,6 +788,7 @@ pub fn disabled_status(env: &WslEnvironment) -> WslRuntimeStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use antlane_common::config::WslProxyMode;
 
     #[test]
     fn ipv6_subnet_matching_rejects_link_local_and_matches_prefix() {
@@ -883,13 +844,13 @@ mod tests {
     }
 
     #[test]
-    fn wsl_config_reservation_covers_auto_port_and_port_enabled_but_not_pure_transparent() {
+    fn wsl_config_reservation_matches_wsl_enablement_across_legacy_modes() {
         let mut cfg = WslProxyConfig::default();
         assert!(!wsl_config_reserves_mixed_port(&cfg));
         cfg.enabled = true;
         cfg.mode = WslProxyMode::Transparent;
         cfg.port_enabled = false;
-        assert!(!wsl_config_reserves_mixed_port(&cfg));
+        assert!(wsl_config_reserves_mixed_port(&cfg));
         cfg.port_enabled = true;
         assert!(wsl_config_reserves_mixed_port(&cfg));
         cfg.port_enabled = false;
@@ -1005,14 +966,15 @@ autoMemoryReclaim=gradual
 
         cfg.enabled = true;
         cfg.mode = WslProxyMode::Transparent;
+        cfg.port_enabled = false;
         assert_eq!(
             resolve_wsl_effective_mode(&cfg, WslNetworkMode::Nat, true),
-            WslEffectiveMode::TransparentNat
+            WslEffectiveMode::PortOnly
         );
         cfg.port_enabled = true;
         assert_eq!(
             resolve_wsl_effective_mode(&cfg, WslNetworkMode::Nat, true),
-            WslEffectiveMode::TransparentAndPort
+            WslEffectiveMode::PortOnly
         );
         assert_eq!(
             resolve_wsl_effective_mode(&cfg, WslNetworkMode::Nat, false),
@@ -1033,25 +995,20 @@ autoMemoryReclaim=gradual
         );
         assert_eq!(
             resolve_wsl_effective_mode(&cfg, WslNetworkMode::Nat, false),
-            WslEffectiveMode::WaitingForWsl
-        );
-        assert_eq!(
-            resolve_wsl_effective_mode(&cfg, WslNetworkMode::Nat, true),
-            WslEffectiveMode::TransparentNat
+            WslEffectiveMode::PortOnly
         );
     }
 
     #[test]
-    fn mixed_port_enablement_tracks_mode_and_port_toggle() {
+    fn mixed_port_enablement_tracks_wsl_enablement() {
         let mut cfg = WslProxyConfig::default();
         assert!(!should_enable_wsl_mixed_port(&cfg, WslNetworkMode::Nat));
         cfg.enabled = true;
-        assert!(!should_enable_wsl_mixed_port(&cfg, WslNetworkMode::Nat));
+        cfg.mode = WslProxyMode::Transparent;
+        cfg.port_enabled = false;
+        assert!(should_enable_wsl_mixed_port(&cfg, WslNetworkMode::Nat));
         assert!(should_enable_wsl_mixed_port(&cfg, WslNetworkMode::Mirrored));
         cfg.mode = WslProxyMode::Port;
-        assert!(should_enable_wsl_mixed_port(&cfg, WslNetworkMode::Nat));
-        cfg.mode = WslProxyMode::Transparent;
-        cfg.port_enabled = true;
         assert!(should_enable_wsl_mixed_port(&cfg, WslNetworkMode::Nat));
     }
 

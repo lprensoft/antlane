@@ -29,7 +29,7 @@ use antlane_common::{
     KS_AUTO_GROUP_PREFIX, KS_QUIC_RULES_LISTENER_NAME, KS_QUIC_SUBRULE_NAME,
     KS_QUIC_SUBRULE_PREFIX, KS_RULES_LISTENER_NAME, KS_SUBRULE_NAME, KS_SUBRULE_PREFIX,
     QUIC_RULES_LISTENER_NAME, QUIC_SUBRULE_NAME, QUIC_SUBRULE_PREFIX, SYSTEM_UPDATER_LISTENER_NAME,
-    WSL_MIXED_LISTENER_PREFIX, WSL_PROXY_LISTENER_NAME,
+    WSL_MIXED_LISTENER_PREFIX,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
@@ -5633,7 +5633,7 @@ fn build_runtime_yaml_inner(
     wsl_proxy: &WslProxyConfig,
     wsl_listen_ips: &[String],
     wsl_mixed_port_enabled: bool,
-    existing_wsl_port: Option<u16>,
+    _existing_wsl_port: Option<u16>,
     _existing_wsl_mixed_port: Option<u16>,
     existing_target_ports: &HashMap<String, u16>,
     existing_system_updater_port: Option<u16>,
@@ -6330,7 +6330,7 @@ fn build_runtime_yaml_inner(
         }
     }
 
-    let mut wsl_proxy_port: Option<u16> = None;
+    let wsl_proxy_port: Option<u16> = None;
     let mut wsl_mixed_port: Option<u16> = None;
     let mut wsl_target_stale = false;
     let mut wsl_mixed_listen_ips: Vec<String> = Vec::new();
@@ -6356,50 +6356,6 @@ fn build_runtime_yaml_inner(
         };
         wsl_routing = resolved_routing;
         wsl_target_stale = stale;
-        if cfg.mode == MihomoMode::Direct || wsl_routing != SystemUpdaterRoutingMode::Disabled {
-            let port = match existing_wsl_port {
-                Some(existing) if existing != 0 && !used_ports.contains(&existing) => existing,
-                _ => alloc_port(used_ports)?,
-            };
-            used_ports.insert(port);
-            wsl_proxy_port = Some(port);
-            let listener_proxy_target = if cfg.mode == MihomoMode::Direct {
-                Some("DIRECT")
-            } else {
-                match (&cfg.mode, &wsl_routing) {
-                    (
-                        MihomoMode::Global,
-                        SystemUpdaterRoutingMode::PinnedTarget(target),
-                    ) => Some(target.as_str()),
-                    _ => None,
-                }
-            };
-            listeners.push(build_authenticated_socks_listener(
-                WSL_PROXY_LISTENER_NAME,
-                port,
-                internal_socks_pass,
-                listener_proxy_target,
-            ));
-            if listener_proxy_target.is_none() {
-                if wsl_proxy.bypass_lan {
-                    for cidr in [
-                        "10.0.0.0/8",
-                        "100.64.0.0/10",
-                        "127.0.0.0/8",
-                        "172.16.0.0/12",
-                        "192.168.0.0/16",
-                        "169.254.0.0/16",
-                    ] {
-                        prepended_rules.push(format!(
-                            "AND,((IN-NAME,{WSL_PROXY_LISTENER_NAME}),(IP-CIDR,{cidr},no-resolve)),DIRECT"
-                        ));
-                    }
-                }
-                if let SystemUpdaterRoutingMode::PinnedTarget(ref target) = wsl_routing {
-                    prepended_rules.push(format!("IN-NAME,{WSL_PROXY_LISTENER_NAME},{target}"));
-                }
-            }
-        }
 
         if wsl_mixed_port_enabled && wsl_proxy.port > 0 {
             if custom_proxies
@@ -18420,6 +18376,7 @@ pub async fn install_custom_mihomo_binary_offline(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use antlane_common::WSL_PROXY_LISTENER_NAME;
 
     #[test]
     fn runtime_yaml_sanitizes_ports_forces_tun_off_and_respects_ipv6() {
@@ -19012,7 +18969,7 @@ rules:
                     port: 17897,
                     ..WslProxyConfig::default()
                 },
-                false,
+                true,
             ),
         ];
 
@@ -19406,7 +19363,7 @@ rules:
             allocate_loopback_tcp_udp_port,
         )
         .expect("WSL runtime yaml should build");
-        assert!(built.wsl_proxy_port.is_some());
+        assert!(built.wsl_proxy_port.is_none());
         assert_eq!(built.wsl_mixed_port, Some(17898));
         assert_eq!(
             built.wsl_listen_ips,
@@ -19421,7 +19378,7 @@ rules:
             .iter()
             .filter_map(|l| l.get("name").and_then(Value::as_str))
             .collect();
-        assert!(names.contains(&WSL_PROXY_LISTENER_NAME));
+        assert!(!names.contains(&WSL_PROXY_LISTENER_NAME));
         assert!(names.contains(&"antlane-wsl-mixed-lo"));
         assert!(names.contains(&"antlane-wsl-mixed-1"));
         assert!(!names.contains(&"antlane-wsl-mixed-2"));
@@ -19446,9 +19403,6 @@ rules:
         assert!(rule_lines
             .iter()
             .any(|r| *r == "IN-NAME,antlane-wsl-mixed-lo,WSL Test Group"));
-        assert!(rule_lines
-            .iter()
-            .any(|r| *r == "IN-NAME,antlane-wsl,WSL Test Group"));
         assert_eq!(
             parsed
                 .get("allow-lan")
@@ -19524,20 +19478,18 @@ rules:
             allocate_loopback_tcp_udp_port,
         )
         .expect("Direct-mode WSL yaml should build");
-        assert!(built.wsl_proxy_port.is_some());
+        assert!(built.wsl_proxy_port.is_none());
         assert_eq!(built.wsl_mixed_port, Some(17898));
         let parsed: Value = serde_yaml::from_str(&built.yaml).unwrap();
         let listeners = parsed
             .get("listeners")
             .and_then(Value::as_sequence)
             .unwrap();
-        let wsl_listener = listeners
-            .iter()
-            .find(|l| l.get("name").and_then(Value::as_str) == Some(WSL_PROXY_LISTENER_NAME))
-            .expect("antlane-wsl listener must exist in Direct mode");
-        assert_eq!(
-            wsl_listener.get("proxy").and_then(Value::as_str),
-            Some("DIRECT")
+        assert!(
+            listeners
+                .iter()
+                .all(|l| l.get("name").and_then(Value::as_str) != Some(WSL_PROXY_LISTENER_NAME)),
+            "internal antlane-wsl listener should not be created in mixed-port-only mode"
         );
         for mixed_name in ["antlane-wsl-mixed-lo", "antlane-wsl-mixed-1"] {
             let listener = listeners

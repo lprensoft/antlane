@@ -2093,6 +2093,8 @@ impl AntlaneEngine {
     pub async fn save_wsl_proxy_config(&self, mut next: WslProxyConfig) -> Result<()> {
         self.ensure_config_writable()?;
         let _rule_guard = self.rule_mutation_lock.lock().await;
+        next.mode = antlane_common::config::WslProxyMode::Port;
+        next.port_enabled = true;
         next.target_override = next
             .target_override
             .take()
@@ -5095,17 +5097,11 @@ fn wsl_firewall_cache_matches(
 }
 
 fn wsl_transparent_active(
-    engine_enabled: bool,
-    wsl_enabled: bool,
-    effective: antlane_common::ipc::WslEffectiveMode,
+    _engine_enabled: bool,
+    _wsl_enabled: bool,
+    _effective: antlane_common::ipc::WslEffectiveMode,
 ) -> bool {
-    engine_enabled
-        && wsl_enabled
-        && matches!(
-            effective,
-            antlane_common::ipc::WslEffectiveMode::TransparentNat
-                | antlane_common::ipc::WslEffectiveMode::TransparentAndPort
-        )
+    false
 }
 
 fn config_references_builtin_mihomo(cfg: &AppConfig) -> bool {
@@ -10914,14 +10910,14 @@ rules:
     }
 
     #[test]
-    fn wsl_transparent_active_respects_engine_and_wsl_enablement() {
+    fn wsl_transparent_active_is_always_disabled_in_mixed_port_mode() {
         use antlane_common::ipc::WslEffectiveMode;
-        assert!(wsl_transparent_active(
+        assert!(!wsl_transparent_active(
             true,
             true,
             WslEffectiveMode::TransparentNat
         ));
-        assert!(wsl_transparent_active(
+        assert!(!wsl_transparent_active(
             true,
             true,
             WslEffectiveMode::TransparentAndPort
@@ -11042,10 +11038,10 @@ rules:
         wsl.enabled = true;
         wsl.mode = antlane_common::WslProxyMode::Transparent;
         wsl.port_enabled = false;
-        engine
+        assert!(engine
             .save_wsl_proxy_config(wsl.clone())
             .await
-            .expect("pure transparent WSL must save even when a loopback proxy uses the port");
+            .is_err());
 
         wsl.mode = antlane_common::WslProxyMode::Auto;
         assert!(engine

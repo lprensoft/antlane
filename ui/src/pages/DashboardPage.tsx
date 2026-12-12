@@ -838,39 +838,24 @@ export function DashboardPage({
                 {(() => {
                   const wsl = status?.wsl_status;
                   const port = wsl?.active_port ?? status?.config.wsl_proxy?.port ?? 7898;
-                  switch (wsl?.effective_mode) {
-                    case "transparent_nat":
-                      return wsl.transparent_active ? (
-                        <Badge tone="accent">{t("rules.wslStateTransparentNat")}</Badge>
-                      ) : (
-                        <Badge tone="warn">{t("rules.wslStateTransparentDegraded")}</Badge>
-                      );
-                    case "transparent_and_port":
-                      if (wsl.transparent_active) {
-                        return (
-                          <Badge tone="accent" mono>
-                            {t("rules.wslStateTransparentAndPort", { port })}
-                          </Badge>
-                        );
-                      }
-                      return wsl.active_port ? (
-                        <Badge tone="info" mono>
-                          {t("rules.wslStatePortOnly", { port })}
-                        </Badge>
-                      ) : (
-                        <Badge tone="warn">{t("rules.wslStateTransparentDegraded")}</Badge>
-                      );
-                    case "port_only":
-                      return (
-                        <Badge tone="info" mono>
-                          {t("rules.wslStatePortOnly", { port })}
-                        </Badge>
-                      );
-                    case "waiting_for_wsl":
-                      return <Badge tone="warn">{t("rules.wslStateWaiting")}</Badge>;
-                    default:
-                      return <Badge tone="neutral">{t("rules.wslStateDisabled")}</Badge>;
+                  if (!status?.config.wsl_proxy?.enabled) {
+                    return <Badge tone="neutral">{t("rules.wslStateDisabled")}</Badge>;
                   }
+                  if (wsl?.active_port) {
+                    return (
+                      <Badge tone="accent" mono>
+                        {t("rules.wslStatePortOnly", { port })}
+                      </Badge>
+                    );
+                  }
+                  if (!serviceOffline && status?.mihomo && !status.mihomo.running) {
+                    return <Badge tone="warn">{t("rules.wslStateCoreStopped")}</Badge>;
+                  }
+                  return (
+                    <Badge tone="info" mono>
+                      {t("rules.wslStatePortOnly", { port })}
+                    </Badge>
+                  );
                 })()}
               </div>
             )}

@@ -5417,3 +5417,66 @@ tbody tr:hover td {
   align-items: center;
   gap: 8px;
 }
+
+/* WSL Subsystem Proxy & Modal Layout */
+.wsl-anchor {
+  scroll-margin-top: 16px;
+}
+
+.wsl-row-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.wsl-saved-notice {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 18px 14px;
+}
+
+.wsl-saved-notice svg {
+  flex-shrink: 0;
+}
+
+.wsl-inline-callout {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 0;
+}
+
+.wsl-inline-callout-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.wsl-inline-callout-text svg {
+  flex-shrink: 0;
+}
+
+.wsl-modal-toggles {
+  margin-top: 0;
+}
+
+.wsl-port-input {
+  width: 96px;
+}
+
+.wsl-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.wsl-badge-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
