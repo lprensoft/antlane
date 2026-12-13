@@ -174,13 +174,13 @@ pub fn builtin_templates() -> Vec<(RoutingTemplate, &'static str)> {
     vec![
         build_builtin_entry(
             BUILTIN_TEMPLATE_CLASH_FILTER_ID,
-            "精细分流 (clash-filter)",
+            "精细分流",
             "按 AI、Telegram、流媒体、游戏、港台日新美地区分流并过滤广告，自动匹配订阅全部节点",
             BUILTIN_CLASH_FILTER_YAML,
         ),
         build_builtin_entry(
             BUILTIN_TEMPLATE_CLASH_MINIMAL_ID,
-            "精简分流 (clash)",
+            "精简分流",
             "轻量直连中国大陆与私有网络、AI 独立分组、其余流量默认代理的精简规则集",
             BUILTIN_CLASH_MINIMAL_YAML,
         ),

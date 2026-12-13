@@ -122,8 +122,8 @@ export function Sidebar({
       : t("sidebar.relaunchAdminShortBtn");
   const privPending = isElevated ? relaunchingStandard : relaunchingAdmin;
   const privTooltip = isElevated
-    ? t("settings.privilegeAdminDesc")
-    : t("settings.privilegeStandardDesc");
+    ? t("sidebar.privTooltipAdmin")
+    : t("sidebar.privTooltipStandard");
 
   return (
     <aside className="sidebar">
