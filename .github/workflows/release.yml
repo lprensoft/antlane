@@ -17,7 +17,8 @@ permissions:
 jobs:
   release-windows-x64:
     name: Build & Package Windows x64 Release
-    # Pin to windows-2022 to avoid Windows Server 2025 (10.0.26100) C: drive I/O 483 & exit stack overflow instabilities
+    # Temporarily pin Windows Server 2022 while investigating
+    # intermittent CI filesystem errors (Win32 483) and stack overflows.
     runs-on: windows-2022
     timeout-minutes: 45
 
@@ -137,6 +138,7 @@ jobs:
 
       - name: Run workspace tests
         shell: pwsh
+        timeout-minutes: 20
         run: |
           $testTemp = Join-Path $env:RUNNER_TEMP "antlane-test-tmp"
           New-Item -ItemType Directory -Force -Path $testTemp | Out-Null
@@ -324,19 +326,24 @@ jobs:
         if: failure()
         shell: pwsh
         run: |
-          Write-Host "=== Disk Space ==="
+          Write-Host "=== Disk Space & Volumes ==="
           Get-PSDrive -PSProvider FileSystem | Format-Table Name, Used, Free, Root -AutoSize
+          try {
+            Get-Volume | Where-Object { $_.DriveLetter -in @('C', 'D') } | Format-Table DriveLetter, FileSystem, HealthStatus, SizeRemaining -AutoSize
+          } catch {
+            Write-Host "Unable to query volumes: $($_.Exception.Message)"
+          }
           Write-Host "=== Temp Paths ==="
-          Write-Host "TEMP=$env:TEMP"
-          Write-Host "TMP=$env:TMP"
+          Write-Host "STEP_TEMP=$env:TEMP"
+          Write-Host "STEP_TMP=$env:TMP"
           Write-Host "RUNNER_TEMP=$env:RUNNER_TEMP"
+          $testTemp = Join-Path $env:RUNNER_TEMP "antlane-test-tmp"
+          Write-Host "TEST_TEMP=$testTemp"
+          Write-Host "TEST_TEMP_EXISTS=$(Test-Path $testTemp)"
           Write-Host "=== Recent System Storage/FS Events (last 20) ==="
           try {
-            Get-WinEvent -FilterHashtable @{
-              LogName = 'System'
-              ProviderName = @('disk', 'Ntfs', 'volmgr', 'storahci', 'stornvme', 'vmbus', 'storvsc', 'Microsoft-Windows-Ntfs')
-              Level = @(1, 2, 3)
-            } -MaxEvents 20 -ErrorAction Stop | Format-Table TimeCreated, Id, LevelDisplayName, ProviderName, Message -Wrap
+            $xpath = "*[System[(Level=1 or Level=2 or Level=3) and Provider[@Name='disk' or @Name='Ntfs' or @Name='volmgr' or @Name='storahci' or @Name='stornvme' or @Name='vmbus' or @Name='storvsc' or @Name='Microsoft-Windows-Ntfs']]]"
+            Get-WinEvent -LogName 'System' -FilterXPath $xpath -MaxEvents 20 -ErrorAction Stop | Format-Table TimeCreated, Id, LevelDisplayName, ProviderName, Message -Wrap
           } catch {
             Write-Host "No matching System storage/FS events found (or unable to query): $($_.Exception.Message)"
           }
