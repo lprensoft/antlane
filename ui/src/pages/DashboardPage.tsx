@@ -290,7 +290,9 @@ function formatAiProbePill(
     statusText =
       probe.detail === "api_auth_required"
         ? t("dash.aiProbeAuthRequired")
-        : t("dash.aiProbeUnknown");
+        : probe.detail === "region_unverified"
+          ? t("dash.aiProbeRegionUnverified")
+          : t("dash.aiProbeUnknown");
   }
 
   const parts: string[] = [`${serviceLabel} · ${statusText}`];
@@ -1358,7 +1360,9 @@ export function DashboardPage({
 
             <div className="dash-ai-probes">
               {AI_PROBE_SERVICES.map(({ id, label }) => {
-                const activeProbes = aiExitProbes ?? exitIpInfo?.ai_probes ?? [];
+                const activeProbes = aiExitProbes?.length
+                  ? aiExitProbes
+                  : (exitIpInfo?.ai_probes ?? []);
                 const probe = activeProbes.find((p) => p.service === id);
                 const pill = formatAiProbePill(
                   label,

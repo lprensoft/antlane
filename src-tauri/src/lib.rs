@@ -252,7 +252,7 @@ async fn check_exit_ip() -> Result<ExitIpInfo, String> {
 }
 
 #[tauri::command]
-async fn check_ai_exit_probes() -> Result<Vec<AiServiceProbeResult>, String> {
+async fn check_ai_exit_probes() -> Result<Option<Vec<AiServiceProbeResult>>, String> {
     match ipc_client::request_with_timeout(
         IpcRequest::CheckAiExitProbes,
         std::time::Duration::from_secs(10),
@@ -260,13 +260,13 @@ async fn check_ai_exit_probes() -> Result<Vec<AiServiceProbeResult>, String> {
     .await
     .map_err(map_err)?
     {
-        IpcResponse::AiExitProbes { items } => Ok(items),
+        IpcResponse::AiExitProbes { items } => Ok(Some(items)),
         IpcResponse::Error { message }
             if message.contains("unknown variant")
                 || (message.contains("Invalid IPC request")
                     && message.contains("check_ai_exit_probes")) =>
         {
-            Ok(Vec::new())
+            Ok(None)
         }
         IpcResponse::Error { message } => Err(map_err(anyhow::anyhow!(message))),
         _ => Err("Unexpected IPC response".into()),

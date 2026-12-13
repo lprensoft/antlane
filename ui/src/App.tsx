@@ -167,19 +167,24 @@ export default function App() {
   const [aiProbesLoading, setAiProbesLoading] = useState(false);
   const [exitIpCacheVersion, setExitIpCacheVersion] = useState(0);
   const exitIpReqSeqRef = useRef(0);
+  const aiProbesReqSeqRef = useRef(0);
   const exitIpCacheRef = useRef<
     Map<
       string,
       {
         info: ExitIpInfo | null;
+        ipFetchedAt: number | null;
         aiProbes: AiServiceProbeResult[] | null;
-        fetchedAt: number;
+        aiFetchedAt: number | null;
+        aiLegacyUnsupported: boolean;
       }
     >
   >(new Map());
   const exitIpActiveKeyRef = useRef<string | null>(null);
   const exitIpLastFailedKeyRef = useRef<string | null>(null);
   const exitIpLastFailedAtRef = useRef(0);
+  const aiProbesLastFailedKeyRef = useRef<string | null>(null);
+  const aiProbesLastFailedAtRef = useRef(0);
   const [mihomoProxiesSnapToken, setMihomoProxiesSnapToken] = useState<string | null>(
     null,
   );
@@ -568,7 +573,10 @@ export default function App() {
     exitIpCacheRef.current.clear();
     exitIpLastFailedKeyRef.current = null;
     exitIpLastFailedAtRef.current = 0;
+    aiProbesLastFailedKeyRef.current = null;
+    aiProbesLastFailedAtRef.current = 0;
     exitIpReqSeqRef.current += 1;
+    aiProbesReqSeqRef.current += 1;
     setExitIpLoading(false);
     setAiProbesLoading(false);
     setExitIpInfo(null);
@@ -577,99 +585,162 @@ export default function App() {
     setExitIpCacheVersion((v) => v + 1);
   }, []);
 
-  const fetchExitIp = useCallback(async (targetKey: string | null, cacheable = true) => {
-    if (!targetKey) {
-      return;
-    }
-    const seq = ++exitIpReqSeqRef.current;
-    const cachedEntry = cacheable ? exitIpCacheRef.current.get(targetKey) : undefined;
-    if (!cachedEntry?.info) {
-      setExitIpInfo(null);
-    }
-    if (!cachedEntry?.aiProbes) {
-      setAiExitProbes(null);
-    }
-    setExitIpLoading(true);
-    setAiProbesLoading(true);
-    setExitIpError(null);
-
-    const upsertCache = (patch: {
-      info?: ExitIpInfo | null;
-      aiProbes?: AiServiceProbeResult[] | null;
-    }) => {
-      if (!cacheable) return;
-      const cache = exitIpCacheRef.current;
-      const prev = cache.get(targetKey);
-      cache.delete(targetKey);
-      cache.set(targetKey, {
-        info: patch.info !== undefined ? patch.info : (prev?.info ?? null),
-        aiProbes: patch.aiProbes !== undefined ? patch.aiProbes : (prev?.aiProbes ?? null),
-        fetchedAt: Date.now(),
-      });
-      while (cache.size > 8) {
-        const oldestKey = cache.keys().next().value;
-        if (oldestKey === undefined) break;
-        cache.delete(oldestKey);
+  const fetchExitIp = useCallback(
+    async (
+      targetKey: string | null,
+      cacheable = true,
+      opts?: { fetchIp?: boolean; fetchAi?: boolean },
+    ) => {
+      if (!targetKey) {
+        return;
       }
-    };
+      const runIp = opts?.fetchIp ?? true;
+      const runAi = opts?.fetchAi ?? true;
+      if (!runIp && !runAi) {
+        return;
+      }
+      const cachedEntry = cacheable ? exitIpCacheRef.current.get(targetKey) : undefined;
 
-    const exitIpTask = (async () => {
-      try {
-        const info = await api.checkExitIp();
-        if (seq !== exitIpReqSeqRef.current) {
-          return;
+      const upsertCache = (patch: {
+        info?: ExitIpInfo | null;
+        ipFetchedAt?: number | null;
+        aiProbes?: AiServiceProbeResult[] | null;
+        aiFetchedAt?: number | null;
+        aiLegacyUnsupported?: boolean;
+      }) => {
+        if (!cacheable) return;
+        const cache = exitIpCacheRef.current;
+        const prev = cache.get(targetKey);
+        const nextEntry = {
+          info: patch.info !== undefined ? patch.info : (prev?.info ?? null),
+          ipFetchedAt:
+            patch.ipFetchedAt !== undefined
+              ? patch.ipFetchedAt
+              : (prev?.ipFetchedAt ?? null),
+          aiProbes:
+            patch.aiProbes !== undefined ? patch.aiProbes : (prev?.aiProbes ?? null),
+          aiFetchedAt:
+            patch.aiFetchedAt !== undefined
+              ? patch.aiFetchedAt
+              : (prev?.aiFetchedAt ?? null),
+          aiLegacyUnsupported:
+            patch.aiLegacyUnsupported !== undefined
+              ? patch.aiLegacyUnsupported
+              : (prev?.aiLegacyUnsupported ?? false),
+        };
+        cache.delete(targetKey);
+        if (nextEntry.ipFetchedAt !== null || nextEntry.aiFetchedAt !== null) {
+          cache.set(targetKey, nextEntry);
         }
-        upsertCache({ info });
-        setExitIpInfo(info);
-        exitIpLastFailedKeyRef.current = null;
-        exitIpLastFailedAtRef.current = 0;
-      } catch (e) {
-        if (seq !== exitIpReqSeqRef.current) {
-          return;
+        while (cache.size > 8) {
+          const oldestKey = cache.keys().next().value;
+          if (oldestKey === undefined) break;
+          cache.delete(oldestKey);
         }
-        if (!cacheable || !exitIpCacheRef.current.get(targetKey)?.info) {
+      };
+
+      const tasks: Promise<void>[] = [];
+
+      if (runIp) {
+        const ipSeq = ++exitIpReqSeqRef.current;
+        if (!cacheable || !cachedEntry?.info) {
           setExitIpInfo(null);
         }
-        if (cacheable) {
-          exitIpLastFailedKeyRef.current = targetKey;
-          exitIpLastFailedAtRef.current = Date.now();
-        }
-        setExitIpError(String(e));
-      } finally {
-        if (seq === exitIpReqSeqRef.current) {
-          setExitIpLoading(false);
-        }
+        setExitIpLoading(true);
+        setExitIpError(null);
+        tasks.push(
+          (async () => {
+            try {
+              const info = await api.checkExitIp();
+              if (ipSeq !== exitIpReqSeqRef.current) {
+                return;
+              }
+              upsertCache({ info, ipFetchedAt: Date.now() });
+              setExitIpInfo(info);
+              exitIpLastFailedKeyRef.current = null;
+              exitIpLastFailedAtRef.current = 0;
+            } catch (e) {
+              if (ipSeq !== exitIpReqSeqRef.current) {
+                return;
+              }
+              upsertCache({ info: null, ipFetchedAt: null });
+              setExitIpInfo(null);
+              if (cacheable) {
+                exitIpLastFailedKeyRef.current = targetKey;
+                exitIpLastFailedAtRef.current = Date.now();
+              }
+              setExitIpError(String(e));
+            } finally {
+              if (ipSeq === exitIpReqSeqRef.current) {
+                setExitIpLoading(false);
+              }
+            }
+          })(),
+        );
       }
-    })();
 
-    const aiProbesTask = (async () => {
-      try {
-        const probes = await api.checkAiExitProbes();
-        if (seq !== exitIpReqSeqRef.current) {
-          return;
+      if (runAi) {
+        const aiSeq = ++aiProbesReqSeqRef.current;
+        if (!cacheable || !cachedEntry?.aiProbes) {
+          setAiExitProbes(null);
         }
-        upsertCache({ aiProbes: probes });
-        setAiExitProbes(probes);
-      } catch {
-        if (seq !== exitIpReqSeqRef.current) {
-          return;
-        }
-        if (!cacheable || !exitIpCacheRef.current.get(targetKey)?.aiProbes) {
-          setAiExitProbes([]);
-        }
-      } finally {
-        if (seq === exitIpReqSeqRef.current) {
-          setAiProbesLoading(false);
-        }
+        setAiProbesLoading(true);
+        tasks.push(
+          (async () => {
+            try {
+              const probes = await api.checkAiExitProbes();
+              if (aiSeq !== aiProbesReqSeqRef.current) {
+                return;
+              }
+              if (probes === null) {
+                upsertCache({
+                  aiProbes: null,
+                  aiFetchedAt: Date.now(),
+                  aiLegacyUnsupported: true,
+                });
+                setAiExitProbes(null);
+              } else {
+                upsertCache({
+                  aiProbes: probes,
+                  aiFetchedAt: Date.now(),
+                  aiLegacyUnsupported: false,
+                });
+                setAiExitProbes(probes);
+              }
+              aiProbesLastFailedKeyRef.current = null;
+              aiProbesLastFailedAtRef.current = 0;
+            } catch {
+              if (aiSeq !== aiProbesReqSeqRef.current) {
+                return;
+              }
+              upsertCache({
+                aiProbes: null,
+                aiFetchedAt: null,
+                aiLegacyUnsupported: false,
+              });
+              setAiExitProbes([]);
+              if (cacheable) {
+                aiProbesLastFailedKeyRef.current = targetKey;
+                aiProbesLastFailedAtRef.current = Date.now();
+              }
+            } finally {
+              if (aiSeq === aiProbesReqSeqRef.current) {
+                setAiProbesLoading(false);
+              }
+            }
+          })(),
+        );
       }
-    })();
 
-    await Promise.all([exitIpTask, aiProbesTask]);
-  }, []);
+      await Promise.all(tasks);
+    },
+    [],
+  );
 
   useEffect(() => {
     if (waitingMihomoSnap) {
       exitIpReqSeqRef.current += 1;
+      aiProbesReqSeqRef.current += 1;
       exitIpActiveKeyRef.current = null;
       setExitIpLoading(false);
       setAiProbesLoading(false);
@@ -680,10 +751,13 @@ export default function App() {
     }
     if (exitIpTriggerKey === null) {
       exitIpReqSeqRef.current += 1;
+      aiProbesReqSeqRef.current += 1;
       exitIpActiveKeyRef.current = null;
       exitIpCacheRef.current.clear();
       exitIpLastFailedKeyRef.current = null;
       exitIpLastFailedAtRef.current = 0;
+      aiProbesLastFailedKeyRef.current = null;
+      aiProbesLastFailedAtRef.current = 0;
       setExitIpLoading(false);
       setAiProbesLoading(false);
       setExitIpError(null);
@@ -691,52 +765,60 @@ export default function App() {
       setAiExitProbes(null);
       return;
     }
+    const now = Date.now();
+    const cached = canCacheExitIp
+      ? exitIpCacheRef.current.get(exitIpTriggerKey)
+      : undefined;
+    const ipFresh = Boolean(
+      cached?.info &&
+        cached.ipFetchedAt !== null &&
+        now - cached.ipFetchedAt < EXIT_IP_CACHE_TTL_MS,
+    );
+    const aiFresh = Boolean(
+      cached &&
+        cached.aiFetchedAt !== null &&
+        (cached.aiProbes !== null || cached.aiLegacyUnsupported) &&
+        now - cached.aiFetchedAt < EXIT_IP_CACHE_TTL_MS,
+    );
+
     if (exitIpActiveKeyRef.current !== exitIpTriggerKey) {
       exitIpReqSeqRef.current += 1;
+      aiProbesReqSeqRef.current += 1;
       exitIpActiveKeyRef.current = exitIpTriggerKey;
       setExitIpLoading(false);
       setAiProbesLoading(false);
-      const cachedOnSwitch = canCacheExitIp
-        ? exitIpCacheRef.current.get(exitIpTriggerKey)
-        : undefined;
-      if (
-        cachedOnSwitch?.info &&
-        Date.now() - cachedOnSwitch.fetchedAt < EXIT_IP_CACHE_TTL_MS
-      ) {
-        setExitIpInfo(cachedOnSwitch.info);
-        setAiExitProbes(cachedOnSwitch.aiProbes);
-        setExitIpError(null);
-      } else {
-        setExitIpInfo(null);
-        setAiExitProbes(null);
-        setExitIpError(null);
-      }
+      setExitIpInfo(ipFresh ? (cached?.info ?? null) : null);
+      setAiExitProbes(aiFresh ? (cached?.aiProbes ?? null) : null);
+      setExitIpError(null);
     }
     if (page !== "dashboard") {
       return;
     }
-    const cached = canCacheExitIp
-      ? exitIpCacheRef.current.get(exitIpTriggerKey)
-      : undefined;
-    if (
-      cached?.info &&
-      cached.aiProbes !== null &&
-      Date.now() - cached.fetchedAt < EXIT_IP_CACHE_TTL_MS
-    ) {
-      setExitIpInfo(cached.info);
-      setAiExitProbes(cached.aiProbes);
+    if (ipFresh) {
+      setExitIpInfo(cached?.info ?? null);
       setExitIpError(null);
-      return;
     }
-    const recentFailureBackoff =
+    if (aiFresh) {
+      setAiExitProbes(cached?.aiProbes ?? null);
+    }
+    const ipBackedOff =
       canCacheExitIp &&
       exitIpLastFailedKeyRef.current === exitIpTriggerKey &&
-      Date.now() - exitIpLastFailedAtRef.current < 10_000;
-    if (recentFailureBackoff) {
+      now - exitIpLastFailedAtRef.current < 10_000;
+    const aiBackedOff =
+      canCacheExitIp &&
+      aiProbesLastFailedKeyRef.current === exitIpTriggerKey &&
+      now - aiProbesLastFailedAtRef.current < 10_000;
+    const needIp = !ipFresh && !ipBackedOff;
+    const needAi = !aiFresh && !aiBackedOff;
+    if (!needIp && !needAi) {
       return;
     }
     const timer = window.setTimeout(() => {
-      void fetchExitIp(exitIpTriggerKey, canCacheExitIp);
+      void fetchExitIp(exitIpTriggerKey, canCacheExitIp, {
+        fetchIp: needIp,
+        fetchAi: needAi,
+      });
     }, 350);
     return () => window.clearTimeout(timer);
   }, [

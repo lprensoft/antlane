@@ -770,6 +770,7 @@ const zhCN = {
   "dash.aiProbeRegionRestricted": "地区受限（基于出口地区推断）",
   "dash.aiProbeUnknown": "未知",
   "dash.aiProbeAuthRequired": "API 需鉴权，无法确认区域可用性",
+  "dash.aiProbeRegionUnverified": "出口地区政策未收录，无法确认区域可用性",
 
   "proxies.tabMihomo": "内置内核策略组",
   "proxies.tabExternal": "独立代理服务器 ({count})",
@@ -1815,6 +1816,7 @@ const zhTW: Record<TranslationKey, string> = {
   "dash.aiProbeRegionRestricted": "地區受限（基於出口地區推斷）",
   "dash.aiProbeUnknown": "未知",
   "dash.aiProbeAuthRequired": "API 需驗證，無法確認區域可用性",
+  "dash.aiProbeRegionUnverified": "出口地區政策未收錄，無法確認區域可用性",
 
   "proxies.tabMihomo": "內建核心策略群組",
   "proxies.tabExternal": "獨立代理伺服器 ({count})",
@@ -2858,6 +2860,7 @@ const en: Record<TranslationKey, string> = {
   "dash.aiProbeRegionRestricted": "Region restricted (inferred from exit IP)",
   "dash.aiProbeUnknown": "Unknown",
   "dash.aiProbeAuthRequired": "API requires auth; regional availability unverified",
+  "dash.aiProbeRegionUnverified": "Exit region policy unverified; regional availability unknown",
 
   "proxies.tabMihomo": "Built-in Core Nodes",
   "proxies.tabExternal": "Custom Servers ({count})",
@@ -3901,6 +3904,7 @@ const ru: Record<TranslationKey, string> = {
   "dash.aiProbeRegionRestricted": "Регион ограничен (по выходному IP)",
   "dash.aiProbeUnknown": "Неизвестно",
   "dash.aiProbeAuthRequired": "API требует авторизации; доступность региона не подтверждена",
+  "dash.aiProbeRegionUnverified": "Политика для региона выхода не подтверждена",
 
   "proxies.tabMihomo": "Узлы встроенного ядра",
   "proxies.tabExternal": "Свои серверы ({count})",

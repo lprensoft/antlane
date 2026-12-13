@@ -55,7 +55,7 @@ export const api = {
     invoke<TrafficStatsSnapshot>("get_traffic_stats", { buckets }),
   clearTrafficStats: () => invoke<void>("clear_traffic_stats"),
   checkExitIp: () => invoke<ExitIpInfo>("check_exit_ip"),
-  checkAiExitProbes: () => invoke<AiServiceProbeResult[]>("check_ai_exit_probes"),
+  checkAiExitProbes: () => invoke<AiServiceProbeResult[] | null>("check_ai_exit_probes"),
   setEngineEnabled: (enabled: boolean) =>
     invoke<void>("set_engine_enabled", { enabled }),
   setBlockIpv6OnProxy: (enabled: boolean) =>
