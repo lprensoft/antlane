@@ -779,6 +779,7 @@ pub async fn probe_proxy(proxy: &ProxyServerConfig) -> ProxyHealthStatus {
 }
 
 const MAX_EXIT_IP_HEADER_BYTES: usize = 16 * 1024;
+const MAX_GEMINI_HEADER_BYTES: usize = 128 * 1024;
 const MAX_EXIT_IP_RESP_BYTES: usize = 64 * 1024;
 const MAX_GEMINI_RAW_RESP_BYTES: usize = 1024 * 1024;
 const MAX_GEMINI_DECOMPRESSED_BYTES: usize = 3 * 1024 * 1024;
@@ -818,6 +819,7 @@ struct FlexHttpOptions<'a> {
     accept_encoding: &'a str,
     accept_language: Option<&'a str>,
     extra_headers: &'a [(&'a str, &'a str)],
+    max_header_bytes: usize,
     max_raw_bytes: usize,
     max_decompressed_bytes: usize,
     allow_non_2xx: bool,
@@ -832,6 +834,7 @@ impl<'a> Default for FlexHttpOptions<'a> {
             accept_encoding: "identity",
             accept_language: None,
             extra_headers: &[],
+            max_header_bytes: MAX_EXIT_IP_HEADER_BYTES,
             max_raw_bytes: MAX_EXIT_IP_RESP_BYTES,
             max_decompressed_bytes: MAX_EXIT_IP_RESP_BYTES,
             allow_non_2xx: false,
@@ -1044,13 +1047,14 @@ async fn read_http_response_flex_from_stream<S: AsyncRead + Unpin>(
     stream: &mut S,
     host: &str,
     deadline: TokioInstant,
+    max_header_bytes: usize,
     max_raw_bytes: usize,
     max_decompressed_bytes: usize,
     allow_non_2xx: bool,
     allow_gzip: bool,
 ) -> Result<FlexHttpResponse> {
     let mut raw = Vec::with_capacity(2048);
-    let mut buf = [0u8; 4096];
+    let mut buf = [0u8; 16384];
     let mut parsed_headers: Option<(usize, ParsedHttpHeaders)> = None;
 
     loop {
@@ -1105,6 +1109,11 @@ async fn read_http_response_flex_from_stream<S: AsyncRead + Unpin>(
 
         if parsed_headers.is_none() {
             if let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                if hdr_end > max_header_bytes {
+                    return Err(anyhow!(
+                        "HTTP response headers from {host} exceeded {max_header_bytes} byte limit"
+                    ));
+                }
                 let hdrs = parse_http_headers_flex(
                     &raw[..hdr_end],
                     host,
@@ -1113,9 +1122,9 @@ async fn read_http_response_flex_from_stream<S: AsyncRead + Unpin>(
                     allow_gzip,
                 )?;
                 parsed_headers = Some((hdr_end + 4, hdrs));
-            } else if raw.len() > MAX_EXIT_IP_HEADER_BYTES {
+            } else if raw.len() > max_header_bytes {
                 return Err(anyhow!(
-                    "HTTP response headers from {host} exceeded {MAX_EXIT_IP_HEADER_BYTES} byte limit"
+                    "HTTP response headers from {host} exceeded {max_header_bytes} byte limit"
                 ));
             }
         }
@@ -1132,6 +1141,7 @@ async fn read_http_response_body_until<S: AsyncRead + Unpin>(
         stream,
         host,
         deadline,
+        MAX_EXIT_IP_HEADER_BYTES,
         MAX_EXIT_IP_RESP_BYTES,
         MAX_EXIT_IP_RESP_BYTES,
         false,
@@ -1452,6 +1462,7 @@ async fn https_get_over_proxy_flex_until(
         &mut tls_stream,
         host,
         deadline,
+        opts.max_header_bytes,
         opts.max_raw_bytes,
         opts.max_decompressed_bytes,
         opts.allow_non_2xx,
@@ -2225,6 +2236,7 @@ async fn probe_gemini_exit(proxy: &ProxyServerConfig) -> AiServiceProbeResult {
         accept_encoding: "gzip",
         accept_language: Some("en-US,en;q=0.9"),
         extra_headers: GEMINI_HTML_HEADERS,
+        max_header_bytes: MAX_GEMINI_HEADER_BYTES,
         max_raw_bytes: MAX_GEMINI_RAW_RESP_BYTES,
         max_decompressed_bytes: MAX_GEMINI_DECOMPRESSED_BYTES,
         allow_non_2xx: true,
@@ -2304,6 +2316,7 @@ async fn probe_gemini_exit(proxy: &ProxyServerConfig) -> AiServiceProbeResult {
         accept_encoding: "identity",
         accept_language: None,
         extra_headers: &[],
+        max_header_bytes: MAX_EXIT_IP_HEADER_BYTES,
         max_raw_bytes: 32 * 1024,
         max_decompressed_bytes: 32 * 1024,
         allow_non_2xx: true,
@@ -4235,6 +4248,7 @@ mod tests {
             &mut client,
             "gemini.google.com",
             TokioInstant::now() + Duration::from_secs(2),
+            MAX_EXIT_IP_HEADER_BYTES,
             1024,
             1024,
             true,
@@ -4264,6 +4278,7 @@ mod tests {
             &mut client2,
             "gemini.google.com",
             TokioInstant::now() + Duration::from_secs(2),
+            MAX_EXIT_IP_HEADER_BYTES,
             1024,
             128,
             true,
@@ -4272,5 +4287,56 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.to_string().contains("Decompressed HTTP response"));
+
+        // Large Gemini-style CSP headers (>16 KB) must succeed with MAX_GEMINI_HEADER_BYTES and fail under 16 KB
+        let big_csp = "https://www.google.com ".repeat(1400); // ~32 KB header
+        let chunked_hdr = format!(
+            "HTTP/1.1 200 OK\r\nContent-Security-Policy: {big_csp}\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n"
+        );
+        assert!(chunked_hdr.len() > MAX_EXIT_IP_HEADER_BYTES);
+        let chunked_body_head = format!("{:x}\r\n", gz_bytes.len());
+
+        let (mut client3, mut server3) = tokio::io::duplex(65536);
+        server3.write_all(chunked_hdr.as_bytes()).await.unwrap();
+        server3.write_all(chunked_body_head.as_bytes()).await.unwrap();
+        server3.write_all(&gz_bytes).await.unwrap();
+        server3.write_all(b"\r\n0\r\n\r\n").await.unwrap();
+        drop(server3);
+
+        let resp3 = read_http_response_flex_from_stream(
+            &mut client3,
+            "gemini.google.com",
+            TokioInstant::now() + Duration::from_secs(2),
+            MAX_GEMINI_HEADER_BYTES,
+            MAX_GEMINI_RAW_RESP_BYTES,
+            MAX_GEMINI_DECOMPRESSED_BYTES,
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp3.status_code, 200);
+        assert_eq!(resp3.body, html_payload);
+
+        let (mut client4, mut server4) = tokio::io::duplex(65536);
+        server4.write_all(chunked_hdr.as_bytes()).await.unwrap();
+        server4.write_all(chunked_body_head.as_bytes()).await.unwrap();
+        server4.write_all(&gz_bytes).await.unwrap();
+        server4.write_all(b"\r\n0\r\n\r\n").await.unwrap();
+        drop(server4);
+
+        let err4 = read_http_response_flex_from_stream(
+            &mut client4,
+            "gemini.google.com",
+            TokioInstant::now() + Duration::from_secs(2),
+            MAX_EXIT_IP_HEADER_BYTES,
+            MAX_GEMINI_RAW_RESP_BYTES,
+            MAX_GEMINI_DECOMPRESSED_BYTES,
+            true,
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert!(err4.to_string().contains("HTTP response headers"));
     }
 }
