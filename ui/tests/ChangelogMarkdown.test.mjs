@@ -227,6 +227,18 @@ describe("ChangelogMarkdown lists", () => {
       renderHtml(nestedMixedMd),
       '<div class="update-md"><ul class="update-md-list"><li>外层<ol class="update-md-list is-ordered"><li>子项 1</li><li>子项 2</li></ol></li><li>外层 2</li></ul></div>',
     );
+
+    const nestedSwitchMd = [
+      "1. 第一步",
+      "   - 子项 A",
+      "",
+      "   1. 子项 B",
+      "1. 第二步",
+    ].join("\n");
+    assert.equal(
+      renderHtml(nestedSwitchMd),
+      '<div class="update-md"><ol class="update-md-list is-ordered"><li>第一步<ul class="update-md-list"><li>子项 A</li></ul><ol class="update-md-list is-ordered"><li>子项 B</li></ol></li><li>第二步</li></ol></div>',
+    );
   });
 
   it("handles 16,000 consecutive blank lines and 2,000 loose list items in linear time", () => {
@@ -281,12 +293,17 @@ describe("ChangelogMarkdown inline links, escapes, and blockquotes", () => {
     assert.deepEqual(opened, [expectedUrl, expectedUrl]);
   });
 
-  it("handles escaped brackets in link labels and ASCII punctuation escapes in prose", () => {
-    const md = "[foo \\[bar\\]](https://github.com/wansyu) and \\*literal\\*";
+  it("handles escaped brackets in link labels, escaped scheme colons, and ASCII punctuation escapes in prose", () => {
+    const md = "[foo \\[bar\\]](https://github.com/wansyu), [docs](https\\://github.com/user/repo), and \\*literal\\*";
     const html = renderHtml(md);
     assert.ok(
       html.includes(
         '<a class="update-md-link" href="https://github.com/wansyu" title="https://github.com/wansyu" rel="noopener noreferrer">foo [bar]</a>',
+      ),
+    );
+    assert.ok(
+      html.includes(
+        '<a class="update-md-link" href="https://github.com/user/repo" title="https://github.com/user/repo" rel="noopener noreferrer">docs</a>',
       ),
     );
     assert.ok(html.includes("and *literal*"));

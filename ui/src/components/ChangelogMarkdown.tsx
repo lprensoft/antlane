@@ -20,7 +20,7 @@ const MAX_CHANGELOG_URL_LENGTH = 2048;
 const MAX_MARKDOWN_LINK_DEST_LENGTH = MAX_CHANGELOG_URL_LENGTH + 512;
 const CONTROL_OR_WHITESPACE_RE = /[\s\u0000-\u001f\u007f]/;
 const URI_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
-const LINK_DEST_SCHEME_PREFIX_RE = /^<?[a-zA-Z][a-zA-Z0-9+.-]*:/;
+const LINK_DEST_SCHEME_PREFIX_RE = /^<?[a-zA-Z](?:[a-zA-Z0-9]|\\?[+.-])*\\?:/;
 const ASCII_PUNCTUATION = "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~";
 const MARKDOWN_ESCAPE_RE = /\\([!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~])/g;
 
@@ -529,7 +529,10 @@ export function renderMarkdownBlocks(
     if (idx < 0) {
       return false;
     }
-    const target = activeListStack[idx];
+    if (idx > 0) {
+      return true;
+    }
+    const target = activeListStack[0];
     return (
       nextList.indent > target.indent || nextList.ordered === target.ordered
     );
