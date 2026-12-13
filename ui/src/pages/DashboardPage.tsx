@@ -34,6 +34,7 @@ import {
   ServerIcon,
   ShieldIcon,
   StopIcon,
+  XIcon,
 } from "../components/Icons";
 import {
   Badge,
@@ -247,17 +248,24 @@ function formatAiProbePill(
   loading: boolean,
   locale: Locale,
   t: (key: TranslationKey, params?: Record<string, string | number>) => string,
-): { toneClass: string; badgeText: string; title: string } {
+): {
+  toneClass: string;
+  icon: "check" | "cross" | null;
+  badgeText: string;
+  title: string;
+} {
   if (!probe) {
     if (loading) {
       return {
         toneClass: "is-loading",
+        icon: null,
         badgeText: "…",
         title: `${serviceLabel} · ${t("dash.aiProbeChecking")}`,
       };
     }
     return {
       toneClass: "is-err",
+      icon: null,
       badgeText: "—",
       title: `${serviceLabel} · ${t("dash.aiProbeError")}`,
     };
@@ -265,23 +273,27 @@ function formatAiProbePill(
 
   const cc = probe.country_code?.trim().toUpperCase() || "";
   let toneClass = "is-err";
+  let icon: "check" | "cross" | null = null;
   let badgeText = "—";
   let statusText = t("dash.aiProbeError");
 
   if (probe.status === "available") {
     toneClass = "is-ok";
-    badgeText = cc ? `✓ ${cc}` : "✓";
+    icon = "check";
+    badgeText = cc;
     statusText = probe.region_inferred
       ? t("dash.aiProbeRegionSupported")
       : t("dash.aiProbeAvailable");
   } else if (probe.status === "restricted") {
     toneClass = "is-restricted";
-    badgeText = cc ? `✗ ${cc}` : "✗";
+    icon = "cross";
+    badgeText = cc;
     statusText = probe.region_inferred
       ? t("dash.aiProbeRegionRestricted")
       : t("dash.aiProbeRestricted");
   } else if (probe.status === "unknown") {
     toneClass = "is-unknown";
+    icon = null;
     badgeText = cc ? `? ${cc}` : "?";
     statusText =
       probe.detail === "api_auth_required"
@@ -316,6 +328,7 @@ function formatAiProbePill(
 
   return {
     toneClass,
+    icon,
     badgeText,
     title: parts.join(" · "),
   };
@@ -1384,7 +1397,25 @@ export function DashboardPage({
                     title={pill.title}
                   >
                     <span className="dash-ai-name">{label}</span>
-                    <span className="dash-ai-status mono">{pill.badgeText}</span>
+                    <span className="dash-ai-status mono">
+                      {pill.icon === "check" && (
+                        <CheckIcon
+                          width={12}
+                          height={12}
+                          strokeWidth={2.4}
+                          className="dash-ai-status-icon"
+                        />
+                      )}
+                      {pill.icon === "cross" && (
+                        <XIcon
+                          width={12}
+                          height={12}
+                          strokeWidth={2.4}
+                          className="dash-ai-status-icon"
+                        />
+                      )}
+                      {pill.badgeText ? <span>{pill.badgeText}</span> : null}
+                    </span>
                   </div>
                 );
               })}
