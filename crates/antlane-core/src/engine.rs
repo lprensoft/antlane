@@ -11641,13 +11641,16 @@ rules:
         drop(udp_guard);
 
         // Verify a port that is free on both TCP and UDP is detected as bindable.
-        // `TcpListener::bind("127.0.0.1:0")` alone does not guarantee the same port is
-        // free on UDP, and parallel tests can grab an ephemeral port right after drop.
+        // Allocate UDP first (avoiding Windows UDP excluded port ranges) and hold
+        // rejected UDP sockets so the OS advances to fresh ephemeral ports; retry
+        // if a parallel test grabs the port between drop and re-check.
         let mut verified_free_port = false;
+        let mut held_udp = Vec::new();
         for _ in 0..16 {
-            let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let port = tcp.local_addr().unwrap().port();
-            let Ok(udp) = std::net::UdpSocket::bind(("127.0.0.1", port)) else {
+            let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let port = udp.local_addr().unwrap().port();
+            let Ok(tcp) = std::net::TcpListener::bind(("127.0.0.1", port)) else {
+                held_udp.push(udp);
                 continue;
             };
             assert!(!is_loopback_tcp_udp_port_bindable(port));
@@ -11657,9 +11660,20 @@ rules:
                 break;
             }
         }
+        drop(held_udp);
+        if !verified_free_port {
+            for _ in 0..4 {
+                if let Ok(port) = crate::mihomo::allocate_loopback_tcp_udp_port(&HashSet::new()) {
+                    if is_loopback_tcp_udp_port_bindable(port) {
+                        verified_free_port = true;
+                        break;
+                    }
+                }
+            }
+        }
         assert!(
             verified_free_port,
-            "failed to verify a free loopback TCP+UDP port across 16 attempts"
+            "failed to verify a free loopback TCP+UDP port"
         );
 
         let mut disabled_cfg = AppConfig::default();
