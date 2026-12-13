@@ -7,9 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 > **Format Convention / 格式约定**：严格遵循 Keep a Changelog 1.1.0 规范与项目约定（见 `AGENTS.md`）。每个版本章节（`## [version] - YYYY-MM-DD`）均采用「中文在上（`### 中文说明`）、英文在下（`### English`）」的独立分栏排版，避免行内中英混编；版本内仅按顺序使用标准分类 `新增 / 变更 / 弃用 / 移除 / 修复 / 安全`（对应 `Added / Changed / Deprecated / Removed / Fixed / Security`），且禁止使用 `## [` 级标题，以便 GitHub Release 工作流自动提取完整双语发布说明。
 
-## [Unreleased]
+## [0.9.0-beta.1] - 2026-12-13
 
 ### 中文说明
+
+> 特别感谢 [@wansyu](https://github.com/wansyu) 通过 [#4](https://github.com/lprensoft/antlane/pull/4) 贡献了 `antlane run` 命令行透明代理启动器及多项安全加固。
 
 #### 新增
 
@@ -24,6 +26,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 #### 修复
 
 - **命令行管理员权限检测**。修正 Windows `CheckTokenMembership` 对主进程令牌的调用方式，避免管理员身份在命令行入口被误判为普通用户并影响管道选择。
+- **更新日志渲染增强**：完善应用内更新弹窗对引用块、嵌套列表、混合列表及白名单链接的 Markdown 解析与渲染，避免长内容回溯卡顿与转义字符解析异常。
+- **WSL 环境变量提示文案修正**：修正简繁中文界面中 WSL 代理环境变量示例的方位描述（「以下命令」改为「上方命令」）。
 
 #### 安全
 
@@ -32,6 +36,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ---
 
 ### English
+
+> Special thanks to [@wansyu](https://github.com/wansyu) for contributing the `antlane run` transparent proxy CLI launcher and core security hardening in [#4](https://github.com/lprensoft/antlane/pull/4).
 
 #### Added
 
@@ -46,6 +52,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 #### Fixed
 
 - **CLI administrator elevation check**. Fixed the Windows `CheckTokenMembership` call against the current process token so elevated administrators are not misclassified as standard users when selecting IPC pipes.
+- **In-app changelog Markdown rendering**: Improved update-dialog rendering for blockquotes, nested and mixed lists, escaped URL characters, and allowlisted links with linear-time parsing.
+- **WSL environment hint wording**: Corrected the directional label for the WSL proxy environment command hint in Simplified and Traditional Chinese UI.
 
 #### Security
 
