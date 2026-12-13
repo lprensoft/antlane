@@ -214,7 +214,48 @@ powershell -ExecutionPolicy Bypass -File scripts\run-dev-elevated.ps1
 
 ---
 
-## 命令列管理與緊急解除
+## 命令列執行（`antlane run`）與背景服務管理
+
+### 1. 使用 `antlane run` 為任意命令列程式透明代理
+
+透過 `antlane.com`（安裝程式可選自動加入系統 `PATH`，`antlane.exe run` 亦相容），無需提前新增永久規則，即可直接以工作階段級透明代理執行任意程式及其子程序樹：
+
+```powershell
+antlane run [ANTLANE_OPTIONS...] [--] <COMMAND> [COMMAND_ARGS...]
+```
+
+- **參數邊界規則**：僅位於 `<COMMAND>`（或 `--`）之前的參數歸 `antlane run` 解析；遇到目標命令或 `--` 後立即停止解析，其後所有參數（包含 `-h`、`-p`、`-t`、`-v` 等）原樣透傳給 `<COMMAND>`。
+- **權限與優先順序**：一般使用者與系統管理員皆可直接使用；不會寫入 `config.json` 或常駐 WFP 網路鎖，既有系統管理員應用規則始終優先。
+
+| `antlane run` 參數 | 說明 |
+| :--- | :--- |
+| `-t, --target <GROUP_OR_NODE>` | 暫時綁定內建核心策略組或代理節點（與 `-p` 互斥） |
+| `-p, --proxy <NAME_OR_ID>` | 暫時綁定已設定的獨立代理伺服器名稱或 UUID（與 `-t` 互斥） |
+| `--no-children` | 僅代理目標主程序，不繼承至衍生子程序 |
+| `-d, --detach` | 背景啟動後立即返回（結束碼 `0`），服務將於程序樹結束後自動清理工作階段 |
+| `--wait-children` | 等待主程序及其所有子程序全部結束後再返回（與 `-d` / `--no-children` 互斥） |
+| `--fail-closed, --strict` | 啟用工作階段級嚴格防洩漏：停用 `DIRECT` 回退並在核心/上游異常時阻斷直連 |
+| `--allow-quic` | 允許此工作階段使用 QUIC（UDP 443） |
+| `--bypass-tailscale` | 放行 Tailscale 網段直連 |
+| `--bypass-lan` | 放行 Antlane 全域區域網路/NAS 直連白名單 |
+| `-C, --cwd <DIR>` | 指定目標程式的工作目錄 |
+| `-v, --verbose` | 將工作階段、路由與結束診斷資訊輸出至 `stderr` |
+| `-q, --quiet` | 靜默模式，抑制非致命警告提示（與 `-v` 互斥） |
+| `--dry-run` | 僅解析參數、定位命令並向服務驗證策略，不實際啟動目標程序 |
+| `-h, --help` | 顯示 `antlane run` 說明資訊 |
+
+```powershell
+# 範例：原樣透傳目標程式自身的 -v / --proxy / -h 參數
+antlane run -t Japan curl -v --proxy http://ignored.local https://api.ip.sb
+
+# 範例：嚴格防洩漏模式等待整棵子程序樹結束
+antlane run --fail-closed --wait-children cmd /c "git pull && npm install"
+
+# 範例：目標程式名稱以 '-' 開頭時使用 `--` 明確分隔
+antlane run -p MyProxy -- -custom-tool.exe --help
+```
+
+### 2. `antlane-service.exe` 背景服務與緊急解除
 
 `antlane-service.exe` 提供完整的背景與系統服務管理子命令（涉及核心規則或服務管理時需以系統管理員權限執行）：
 

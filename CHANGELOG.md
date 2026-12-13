@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **WSL 2 混合代理通道**：在「应用规则」页新增「WSL 子系统代理」卡片，支持在 `127.0.0.1` 与检测到的 WSL 宿主机虚拟网卡上提供 HTTP / SOCKS5 混合代理端口；支持指定出站目标与宿主机/局域网直连，按 WSL 网段自动同步 Windows 防火墙放行规则，并提供一键复制的 WSL 环境变量配置命令（兼容 WSL 2 NAT 与 Mirrored 网络模式，通过 `socks5h://` 远端解析域名以避免 DNS 污染）。
 - **WSL 流量归属**：连接日志与流量统计新增「WSL 代理」条目，并在新建 `wsl.exe` / `vmmem` 等进程规则时提示改用下方的 WSL 代理通道。
+- **命令行透明代理启动器（`antlane run`）与独立控制台入口**：新增轻量级控制台可执行入口 `antlane.com`（与 `antlane.exe` 同目录，支持通过安装器勾选自动加入系统 `PATH`，`antlane.exe run` 同样兼容调度），支持普通用户与管理员在不修改持久化规则和系统代理的前提下以临时进程树会话形式通过 Antlane 无感代理运行任意命令行程序及其派生子进程，并在流量统计中归入「命令行启动」分类。
+- **清晰的前置选项与命令参数透传分隔机制**：`antlane run [选项] [--] <命令> [命令参数...]` 仅解析目标命令或 `--` 之前的 Antlane 选项（包含 `-t/--target`、`-p/--proxy`、`--no-children`、`-d/--detach`、`--wait-children`、`--fail-closed`/`--strict`、`--allow-quic`、`--bypass-tailscale`、`--bypass-lan`、`-C/--cwd`、`-v/--verbose`、`-q/--quiet`、`--dry-run`、`-h/--help`），遇到目标命令或 `--` 后即停止解析并将后续全部参数原样透传给目标程序。
 
 #### 变更
 
@@ -34,6 +36,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **WSL 2 Mixed Proxy Channel**: Added a "WSL Subsystem Proxy" card to the App Rules page that provides an HTTP / SOCKS5 mixed proxy port on `127.0.0.1` and detected WSL host virtual adapters; supports outbound target selection and direct host/LAN bypass, automatically syncs Windows Firewall rules scoped to WSL subnets, and provides a one-click WSL environment snippet (compatible with both WSL 2 NAT and Mirrored networking, using `socks5h://` remote DNS resolution to prevent DNS poisoning).
 - **WSL Traffic Attribution**: Connections and traffic statistics now include a dedicated "WSL Proxy" entry, and creating process rules for `wsl.exe` / `vmmem` suggests using the WSL Proxy channel below instead.
+- **CLI Transparent Proxy Runner (`antlane run`) and Console Entrypoint**: Added a lightweight console executable `antlane.com` alongside `antlane.exe` (with optional system `PATH` registration in the installer and compatible `antlane.exe run` dispatch), enabling standard users and administrators to run any command and its child process tree transparently through Antlane via ephemeral in-memory PID-tree sessions without modifying persistent rules or system proxy settings, and aggregating their traffic under the CLI Run bucket in Traffic Stats.
+- **Prefix-Only Option Boundary and Verbatim Argument Forwarding**: `antlane run [OPTIONS] [--] <COMMAND> [COMMAND_ARGS...]` parses Antlane flags (`-t/--target`, `-p/--proxy`, `--no-children`, `-d/--detach`, `--wait-children`, `--fail-closed`/`--strict`, `--allow-quic`, `--bypass-tailscale`, `--bypass-lan`, `-C/--cwd`, `-v/--verbose`, `-q/--quiet`, `--dry-run`, `-h/--help`) only before `<COMMAND>` or `--`, forwarding all trailing arguments to `<COMMAND>` verbatim.
 
 #### Changed
 

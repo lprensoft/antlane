@@ -33,6 +33,7 @@ const AUTO_CHECK_CACHE_TTL: Duration = Duration::from_secs(6 * 3600);
 
 const ALLOWED_STAGE_FILES: &[&str] = &[
     "antlane.exe",
+    "antlane.com",
     "antlane-service.exe",
     "WinDivert.dll",
     "WinDivert64.sys",
@@ -50,6 +51,7 @@ const ALLOWED_STAGE_FILES: &[&str] = &[
 
 const MANDATORY_HASH_BINARIES: &[&str] = &[
     "antlane.exe",
+    "antlane.com",
     "antlane-service.exe",
     "WinDivert.dll",
     "WinDivert64.sys",

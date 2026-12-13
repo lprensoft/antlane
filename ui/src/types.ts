@@ -619,6 +619,7 @@ export const TRAFFIC_MIXED_PORT_KEY = "__mixed_port__";
 export const TRAFFIC_SYSTEM_UPDATER_KEY = "__system_updater__";
 export const TRAFFIC_WSL_PROXY_KEY = "__wsl_proxy__";
 export const TRAFFIC_APP_RULES_SUMMARY_KEY = "__app_rules_summary__";
+export const TRAFFIC_RUN_SESSION_KEY = "__cli_run__";
 
 export type TrafficRange =
   | "today"

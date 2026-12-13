@@ -214,7 +214,48 @@ powershell -ExecutionPolicy Bypass -File scripts\run-dev-elevated.ps1
 
 ---
 
-## CLI & Windows Service Commands
+## CLI Runner (`antlane run`) & Windows Service Commands
+
+### 1. Transparent Per-Command Proxy (`antlane run`)
+
+Using `antlane.com` (optionally added to the system `PATH` by the installer; `antlane.exe run` is also supported), you can launch any command and its child process tree transparently through Antlane without adding persistent App Rules:
+
+```powershell
+antlane run [ANTLANE_OPTIONS...] [--] <COMMAND> [COMMAND_ARGS...]
+```
+
+- **Argument boundary**: Only options before `<COMMAND>` (or `--`) belong to `antlane run`. Parsing stops immediately at `<COMMAND>` (or `--`), and all following flags (including `-h`, `-p`, `-t`, `-v`) are forwarded verbatim to `<COMMAND>`.
+- **Permissions & precedence**: Available to both standard users and administrators; creates an ephemeral session only (no `config.json` or persistent WFP edits), and existing persistent App Rules always take precedence.
+
+| `antlane run` Option | Description |
+| :--- | :--- |
+| `-t, --target <GROUP_OR_NODE>` | Temporarily bind to a built-in core policy group or proxy node (mutually exclusive with `-p`) |
+| `-p, --proxy <NAME_OR_ID>` | Temporarily bind to a configured standalone proxy by name or UUID (mutually exclusive with `-t`) |
+| `--no-children` | Proxy only the root process without inheriting to child processes |
+| `-d, --detach` | Launch detached and exit `0` immediately; the service reaps the session when the process tree exits |
+| `--wait-children` | Wait for the entire spawned process tree (Job Object) to exit before returning |
+| `--fail-closed, --strict` | Enable session-level strict anti-leak (disables `DIRECT` fallback and blocks direct leaks) |
+| `--allow-quic` | Allow QUIC (`UDP/443`) for this session |
+| `--bypass-tailscale` | Bypass Tailscale CIDR ranges for direct access |
+| `--bypass-lan` | Bypass Antlane's configured LAN/NAS direct allowlist |
+| `-C, --cwd <DIR>` | Set the working directory for `<COMMAND>` |
+| `-v, --verbose` | Print session, routing, and exit diagnostics to `stderr` |
+| `-q, --quiet` | Suppress non-fatal warnings (mutually exclusive with `-v`) |
+| `--dry-run` | Parse arguments, resolve `<COMMAND>`, and validate service/policy via IPC without spawning |
+| `-h, --help` | Show `antlane run` help |
+
+```powershell
+# Forward -v / --proxy cleanly to curl without affecting antlane run
+antlane run -t Japan curl -v --proxy http://ignored.local https://api.ip.sb
+
+# Strict fail-closed mode waiting for the full child process tree
+antlane run --fail-closed --wait-children cmd /c "git pull && npm install"
+
+# Use `--` explicitly when the command itself starts with '-'
+antlane run -p MyProxy -- -custom-tool.exe --help
+```
+
+### 2. `antlane-service.exe` Service & Recovery Commands
 
 `antlane-service.exe` provides subcommands for daemon, Windows Service, IPC, and emergency recovery (administrator privileges required for kernel/service actions):
 

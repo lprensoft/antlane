@@ -4,6 +4,7 @@ import type { TranslationKey } from "../i18n";
 import {
   TRAFFIC_APP_RULES_SUMMARY_KEY,
   TRAFFIC_MIXED_PORT_KEY,
+  TRAFFIC_RUN_SESSION_KEY,
   TRAFFIC_SYSTEM_UPDATER_KEY,
   TRAFFIC_WSL_PROXY_KEY,
   type EngineStatus,
@@ -436,6 +437,9 @@ export function TrafficStatsPage({
       }
       if (rule.rule_key === TRAFFIC_APP_RULES_SUMMARY_KEY) {
         return t("traffic.appRulesSummaryLabel");
+      }
+      if (rule.rule_key === TRAFFIC_RUN_SESSION_KEY) {
+        return t("traffic.cliRunLabel");
       }
       return rule.rule_name;
     },
@@ -1023,6 +1027,7 @@ export function TrafficStatsPage({
                 const isWsl = rule.rule_key === TRAFFIC_WSL_PROXY_KEY;
                 const isAppRulesSummary =
                   rule.rule_key === TRAFFIC_APP_RULES_SUMMARY_KEY;
+                const isCliRun = rule.rule_key === TRAFFIC_RUN_SESSION_KEY;
 
                 return (
                   <div key={rule.rule_key} className="traffic-rule-group">
@@ -1053,7 +1058,7 @@ export function TrafficStatsPage({
                           <span className="conn-app-icon is-fallback">
                             <GlobeIcon width={12} height={12} />
                           </span>
-                        ) : isUpdater ? (
+                        ) : isUpdater || isCliRun ? (
                           <span className="conn-app-icon is-fallback">
                             <LayersIcon width={12} height={12} />
                           </span>

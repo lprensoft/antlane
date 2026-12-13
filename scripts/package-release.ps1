@@ -366,9 +366,16 @@ try {
         Copy-Item $src $stageDir -Force
     }
 
+    $cliSrc = Join-Path $RootDir "target\release\antlane-cli.exe"
+    if (-not (Test-Path $cliSrc)) {
+        throw "Required release input missing: $cliSrc"
+    }
+    Copy-Item $cliSrc (Join-Path $stageDir "antlane.com") -Force
+
     Write-Host "Verifying PE DLL imports for clean-Windows portability..."
     Assert-NoForbiddenRuntimeDllImports -BinaryPaths @(
         (Join-Path $stageDir "antlane.exe"),
+        (Join-Path $stageDir "antlane.com"),
         (Join-Path $stageDir "antlane-service.exe"),
         (Join-Path $stageDir "WinDivert.dll"),
         (Join-Path $stageDir "mihomo.exe")
@@ -438,6 +445,7 @@ try {
         $hashTargets.Add($setupPath)
     }
     $hashTargets.Add($zipPath)
+    $hashTargets.Add((Join-Path $stageDir "antlane.com"))
     foreach ($relBin in @(
         "target\release\antlane.exe",
         "target\release\antlane-service.exe",

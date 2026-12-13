@@ -49,6 +49,7 @@ const UNINSTALL_REG_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\U
 /// Allowlisted files from a release archive that `apply-update` may install into `target_dir`.
 pub const ALLOWED_UPDATE_FILES: &[&str] = &[
     "antlane.exe",
+    "antlane.com",
     "antlane-service.exe",
     "WinDivert.dll",
     "WinDivert64.sys",

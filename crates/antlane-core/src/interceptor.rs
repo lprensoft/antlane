@@ -20,11 +20,11 @@ use crate::windivert_ffi::{
     WINDIVERT_PARAM_QUEUE_SIZE, WINDIVERT_PARAM_QUEUE_TIME,
 };
 use antlane_common::{
-    custom_proxy_mihomo_name, is_tailscale_ipv4, is_tailscale_ipv6,
+    custom_proxy_mihomo_name, is_run_session_id, is_tailscale_ipv4, is_tailscale_ipv6,
     parse_custom_proxy_mihomo_name, AppConfig, AppRule, ConnectionEvent, DnsEnhancedMode,
     DnsProxyScope, MatchMode, ParsedLanTarget, ProxyHealthStatus, ProxyProtocol, ProxyServerConfig,
     RuleAction, WslRuntimeStatus, BUILTIN_MIHOMO_PROXY_ID, SYSTEM_UPDATER_LISTENER_NAME,
-    SYSTEM_UPDATER_RULE_ID, TRAFFIC_SYSTEM_UPDATER_KEY, TRAFFIC_WSL_PROXY_KEY,
+    SYSTEM_UPDATER_RULE_ID, TRAFFIC_RUN_SESSION_KEY, TRAFFIC_SYSTEM_UPDATER_KEY, TRAFFIC_WSL_PROXY_KEY,
 };
 use anyhow::{anyhow, Result};
 use dashmap::{mapref::entry::Entry, DashMap};
@@ -6490,6 +6490,11 @@ fn traffic_rule_identity(rule_id: Uuid, rule_name: &str) -> (String, String) {
             TRAFFIC_SYSTEM_UPDATER_KEY.to_string(),
             TRAFFIC_SYSTEM_UPDATER_KEY.to_string(),
         )
+    } else if is_run_session_id(rule_id) {
+        (
+            TRAFFIC_RUN_SESSION_KEY.to_string(),
+            TRAFFIC_RUN_SESSION_KEY.to_string(),
+        )
     } else {
         (rule_id.to_string(), rule_name.to_string())
     }
@@ -12264,6 +12269,30 @@ mod tests {
                 TcpPidResolution::Ambiguous,
             ),
             UnresolvedTcpAction::PassThrough
+        );
+    }
+
+    #[test]
+    fn traffic_rule_identity_groups_ephemeral_run_sessions_separately() {
+        assert_eq!(
+            traffic_rule_identity(SYSTEM_UPDATER_RULE_ID, "sys"),
+            (
+                TRAFFIC_SYSTEM_UPDATER_KEY.to_string(),
+                TRAFFIC_SYSTEM_UPDATER_KEY.to_string(),
+            )
+        );
+        let run_id = antlane_common::new_run_session_id();
+        assert_eq!(
+            traffic_rule_identity(run_id, "run: curl.exe"),
+            (
+                TRAFFIC_RUN_SESSION_KEY.to_string(),
+                TRAFFIC_RUN_SESSION_KEY.to_string(),
+            )
+        );
+        let normal_id = Uuid::new_v4();
+        assert_eq!(
+            traffic_rule_identity(normal_id, "MyApp"),
+            (normal_id.to_string(), "MyApp".to_string())
         );
     }
 }

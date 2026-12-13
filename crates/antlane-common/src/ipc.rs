@@ -835,6 +835,38 @@ pub struct TrafficStatsSnapshot {
     pub apps: Vec<TrafficAppStat>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunSessionPolicy {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mihomo_target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_selector: Option<String>,
+    #[serde(default = "default_true")]
+    pub include_children: bool,
+    #[serde(default)]
+    pub fail_closed: bool,
+    #[serde(default)]
+    pub allow_quic: bool,
+    #[serde(default)]
+    pub bypass_tailscale: bool,
+    #[serde(default)]
+    pub bypass_lan_direct: bool,
+}
+
+impl Default for RunSessionPolicy {
+    fn default() -> Self {
+        Self {
+            mihomo_target: None,
+            proxy_selector: None,
+            include_children: true,
+            fail_closed: false,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum IpcRequest {
@@ -967,6 +999,19 @@ pub enum IpcRequest {
     ClearTrafficStats,
     CheckExitIp,
     CheckAiExitProbes,
+    RegisterRunSession {
+        pid: u32,
+        creation_time: u64,
+        policy: RunSessionPolicy,
+        #[serde(default)]
+        detached: bool,
+    },
+    UnregisterRunSession {
+        session_id: Uuid,
+    },
+    ValidateRunPolicy {
+        policy: RunSessionPolicy,
+    },
     Shutdown,
     Ping,
 }
@@ -1020,7 +1065,11 @@ impl IpcRequest {
             | Self::SaveUserMihomoConfig { .. }
             // Scoped read-only telemetry (engine restricts events to Mixed Port and redacts AppRule details in traffic stats)
             | Self::GetRecentEvents { .. }
-            | Self::GetTrafficStats { .. } => true,
+            | Self::GetTrafficStats { .. }
+            // Ephemeral CLI run sessions (scoped to caller PID tree & user SID; never mutates persistent rules/WFP)
+            | Self::RegisterRunSession { .. }
+            | Self::UnregisterRunSession { .. }
+            | Self::ValidateRunPolicy { .. } => true,
 
             // Admin-only: Full Machine Status, App Rules, WFP/Kill Switch, Engine/Core Control, Privacy/Logs/Backups
             Self::GetStatus
@@ -1122,6 +1171,22 @@ pub enum IpcResponse {
     },
     AiExitProbes {
         items: Vec<AiServiceProbeResult>,
+    },
+    RunSessionRegistered {
+        session_id: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effective_target: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shadowed_by_rule: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        warning: Option<String>,
+    },
+    RunPolicyValidated {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effective_target: Option<String>,
+        mihomo_mode: MihomoMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        warning: Option<String>,
     },
     Error { message: String },
 }
@@ -1279,6 +1344,18 @@ mod tests {
                 limit: 10,
             },
             IpcRequest::GetTrafficStats { buckets: vec![] },
+            IpcRequest::RegisterRunSession {
+                pid: 1234,
+                creation_time: 5678,
+                policy: RunSessionPolicy::default(),
+                detached: false,
+            },
+            IpcRequest::UnregisterRunSession {
+                session_id: dummy_id,
+            },
+            IpcRequest::ValidateRunPolicy {
+                policy: RunSessionPolicy::default(),
+            },
         ];
 
         for req in &allowed {
@@ -1560,5 +1637,72 @@ mod tests {
         let parsed_probe: AiServiceProbeResult = serde_json::from_str(legacy_probe_json).unwrap();
         assert_eq!(parsed_probe.status, AiServiceProbeStatus::Available);
         assert!(!parsed_probe.region_inferred);
+    }
+
+    #[test]
+    fn run_session_policy_and_ipc_variants_round_trip_with_defaults() {
+        let default_policy: RunSessionPolicy = serde_json::from_str("{}").unwrap();
+        assert_eq!(default_policy, RunSessionPolicy::default());
+        assert!(default_policy.include_children);
+        assert!(!default_policy.fail_closed);
+        assert!(!default_policy.allow_quic);
+        assert!(!default_policy.bypass_tailscale);
+        assert!(!default_policy.bypass_lan_direct);
+
+        let reg = IpcRequest::RegisterRunSession {
+            pid: 4242,
+            creation_time: 999_001,
+            policy: RunSessionPolicy {
+                mihomo_target: Some("Japan".to_string()),
+                proxy_selector: None,
+                include_children: false,
+                fail_closed: true,
+                allow_quic: true,
+                bypass_tailscale: true,
+                bypass_lan_direct: false,
+            },
+            detached: true,
+        };
+        assert!(reg.is_standard_user_allowed());
+        let encoded = serde_json::to_string(&reg).unwrap();
+        let decoded: IpcRequest = serde_json::from_str(&encoded).unwrap();
+        match decoded {
+            IpcRequest::RegisterRunSession {
+                pid,
+                creation_time,
+                policy,
+                detached,
+            } => {
+                assert_eq!(pid, 4242);
+                assert_eq!(creation_time, 999_001);
+                assert_eq!(policy.mihomo_target.as_deref(), Some("Japan"));
+                assert!(!policy.include_children);
+                assert!(policy.fail_closed);
+                assert!(policy.allow_quic);
+                assert!(policy.bypass_tailscale);
+                assert!(!policy.bypass_lan_direct);
+                assert!(detached);
+            }
+            other => panic!("unexpected decoded request: {other:?}"),
+        }
+
+        let resp = IpcResponse::RunSessionRegistered {
+            session_id: Uuid::nil(),
+            effective_target: Some("Japan".to_string()),
+            shadowed_by_rule: None,
+            warning: Some("note".to_string()),
+        };
+        let resp_json = serde_json::to_string(&resp).unwrap();
+        assert!(!resp_json.contains("shadowed_by_rule"));
+        let decoded_resp: IpcResponse = serde_json::from_str(&resp_json).unwrap();
+        assert!(matches!(
+            decoded_resp,
+            IpcResponse::RunSessionRegistered {
+                effective_target: Some(ref t),
+                shadowed_by_rule: None,
+                warning: Some(ref w),
+                ..
+            } if t == "Japan" && w == "note"
+        ));
     }
 }

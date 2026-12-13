@@ -38,6 +38,11 @@ if (Test-Path (Join-Path $MihomoSrc "geoip.metadb")) {
     Copy-Item (Join-Path $MihomoSrc "geoip.metadb") -Destination $TargetDir -Force
 }
 
+$CliExe = Join-Path $TargetDir "antlane-cli.exe"
+if (Test-Path $CliExe) {
+    Copy-Item $CliExe -Destination (Join-Path $TargetDir "antlane.com") -Force
+}
+
 $Arg = if ($InstallService) { "install-service" } else { "daemon" }
 Start-Process -FilePath $ServiceExe -ArgumentList $Arg -Verb RunAs -WorkingDirectory $TargetDir
 

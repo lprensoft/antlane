@@ -1,6 +1,6 @@
 use antlane_common::{
-    extract_package_family_from_folder_name, is_valid_package_family_name, AppConfig, AppRule,
-    MatchMode, RunningProcessInfo,
+    extract_package_family_from_folder_name, is_run_session_id, is_valid_package_family_name,
+    AppConfig, AppRule, MatchMode, RunningProcessInfo,
 };
 #[cfg(test)]
 use antlane_common::extract_package_family_from_windowsapps_path;
@@ -31,9 +31,13 @@ use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE,
     KEY_READ, REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE,
 };
+use windows_sys::Win32::Security::{
+    GetLengthSid, GetTokenInformation, IsValidSid, TokenUser, TOKEN_QUERY, TOKEN_USER,
+};
 use windows_sys::Win32::System::Threading::{
-    GetExitCodeProcess, GetProcessTimes, OpenProcess, QueryFullProcessImageNameW,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+    GetExitCodeProcess, GetProcessTimes, OpenProcess, OpenProcessToken,
+    QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
+    PROCESS_TERMINATE,
 };
 
 const STILL_ACTIVE: u32 = 259;
@@ -509,12 +513,35 @@ pub struct ResolvedProcess {
     pub root_process_name: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct EphemeralRunSession {
+    pub session_id: Uuid,
+    pub root_pid: u32,
+    pub root_creation_time: u64,
+    pub root_exe_name: String,
+    pub rule: AppRule,
+    pub owner_client_pid: u32,
+    pub owner_client_creation_time: u64,
+    pub owner_sid: Vec<u8>,
+    pub detached: bool,
+    pub created_at: Instant,
+}
+
+#[derive(Debug, Clone)]
+struct ActiveRunSessionEntry {
+    session: EphemeralRunSession,
+    job_generation: u64,
+}
+
 pub struct ProcessTreeTracker {
     records: DashMap<u32, ProcessRecord>,
     tombstones: DashMap<(u32, u64), ProcessRecord>,
     rules: Mutex<RuleSnapshot>,
+    run_sessions: Mutex<Vec<ActiveRunSessionEntry>>,
+    policy_epoch: AtomicU64,
     next_job_generation: AtomicU64,
     jobs: DashMap<Uuid, RuleJobGroup>,
+    session_jobs: DashMap<Uuid, RuleJobGroup>,
     job_assign_unassignable: DashSet<(u32, u64, Uuid)>,
     job_assign_cap_deferred: DashSet<(u32, u64, Uuid)>,
     job_assign_warned: DashSet<(u32, u64, Uuid)>,
@@ -559,8 +586,11 @@ impl ProcessTreeTracker {
                 epoch: 1,
                 entries: Vec::new(),
             }),
+            run_sessions: Mutex::new(Vec::new()),
+            policy_epoch: AtomicU64::new(1),
             next_job_generation: AtomicU64::new(1),
             jobs: DashMap::new(),
+            session_jobs: DashMap::new(),
             job_assign_unassignable: DashSet::new(),
             job_assign_cap_deferred: DashSet::new(),
             job_assign_warned: DashSet::new(),
@@ -633,7 +663,10 @@ impl ProcessTreeTracker {
             }
 
             rules_guard.entries = next_entries;
-            rules_guard.epoch = rules_guard.epoch.wrapping_add(1);
+            rules_guard.epoch = self
+                .policy_epoch
+                .fetch_add(1, Ordering::AcqRel)
+                .wrapping_add(1);
             keep_job_ids
         };
 
@@ -645,13 +678,197 @@ impl ProcessTreeTracker {
         }
         self.tombstones.clear();
         self.job_assign_unassignable
-            .retain(|(_, _, rule_id)| keep_job_ids.contains(rule_id));
+            .retain(|(_, _, rule_id)| keep_job_ids.contains(rule_id) || is_run_session_id(*rule_id));
         self.job_assign_cap_deferred
-            .retain(|(_, _, rule_id)| keep_job_ids.contains(rule_id));
+            .retain(|(_, _, rule_id)| keep_job_ids.contains(rule_id) || is_run_session_id(*rule_id));
         self.job_assign_warned
-            .retain(|(_, _, rule_id)| keep_job_ids.contains(rule_id));
+            .retain(|(_, _, rule_id)| keep_job_ids.contains(rule_id) || is_run_session_id(*rule_id));
         self.refresh_snapshot();
         self.attach_matching_running_roots();
+    }
+
+    pub fn register_run_session(&self, session: EphemeralRunSession) {
+        let session_id = session.session_id;
+        let root_pid = session.root_pid;
+        let root_creation_time = session.root_creation_time;
+        let include_children = session.rule.include_children;
+
+        let job_generation = if include_children {
+            if let Some(job) = create_nested_job() {
+                let generation = self.next_job_generation.fetch_add(1, Ordering::AcqRel);
+                self.session_jobs.insert(
+                    session_id,
+                    RuleJobGroup {
+                        generation,
+                        jobs: vec![Arc::new(job)],
+                    },
+                );
+                generation
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+
+        if include_children && job_generation != 0 {
+            self.assign_pid_to_job_map(
+                &self.session_jobs,
+                root_pid,
+                (root_creation_time != 0).then_some(root_creation_time),
+                session_id,
+                Some(job_generation),
+            );
+        }
+
+        {
+            let mut guard = self.run_sessions.lock().unwrap();
+            guard.push(ActiveRunSessionEntry {
+                session,
+                job_generation,
+            });
+            self.policy_epoch.fetch_add(1, Ordering::AcqRel);
+        }
+        self.records.remove(&root_pid);
+    }
+
+    fn clear_session_job_tracking(&self, session_id: Uuid) {
+        self.session_jobs.remove(&session_id);
+        self.job_assign_unassignable
+            .retain(|(_, _, id)| *id != session_id);
+        self.job_assign_cap_deferred
+            .retain(|(_, _, id)| *id != session_id);
+        self.job_assign_warned
+            .retain(|(_, _, id)| *id != session_id);
+    }
+
+    pub fn unregister_run_session(
+        &self,
+        session_id: Uuid,
+        caller_pid: u32,
+        caller_creation_time: u64,
+        caller_elevated: bool,
+    ) -> Result<Option<EphemeralRunSession>, String> {
+        let removed = {
+            let mut guard = self.run_sessions.lock().unwrap();
+            let Some(pos) = guard.iter().position(|e| e.session.session_id == session_id) else {
+                return Ok(None);
+            };
+            let entry = &guard[pos].session;
+            if !caller_elevated
+                && (entry.owner_client_pid != caller_pid
+                    || entry.owner_client_creation_time != caller_creation_time)
+            {
+                return Err("无权注销其他进程创建的运行会话".to_string());
+            }
+            let removed = guard.remove(pos).session;
+            self.policy_epoch.fetch_add(1, Ordering::AcqRel);
+            removed
+        };
+        self.clear_session_job_tracking(session_id);
+        Ok(Some(removed))
+    }
+
+    pub fn remove_run_session_internal(&self, session_id: Uuid) -> Option<EphemeralRunSession> {
+        let removed = {
+            let mut guard = self.run_sessions.lock().unwrap();
+            let pos = guard
+                .iter()
+                .position(|e| e.session.session_id == session_id)?;
+            let removed = guard.remove(pos).session;
+            self.policy_epoch.fetch_add(1, Ordering::AcqRel);
+            removed
+        };
+        self.clear_session_job_tracking(session_id);
+        Some(removed)
+    }
+
+    pub fn prune_exited_run_sessions(&self) -> Vec<EphemeralRunSession> {
+        let candidates: Vec<(Uuid, u32, u64, bool)> = {
+            let guard = self.run_sessions.lock().unwrap();
+            guard
+                .iter()
+                .map(|e| {
+                    (
+                        e.session.session_id,
+                        e.session.root_pid,
+                        e.session.root_creation_time,
+                        e.session.rule.include_children,
+                    )
+                })
+                .collect()
+        };
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+
+        let mut expired_ids = std::collections::HashSet::new();
+        for (session_id, root_pid, root_ct, include_children) in candidates {
+            if is_process_alive_with_creation_time(root_pid, root_ct) {
+                continue;
+            }
+            if include_children {
+                let job_still_active = self.session_jobs.get(&session_id).is_some_and(|grp| {
+                    grp.jobs
+                        .iter()
+                        .any(|j| job_active_process_count(j).unwrap_or(0) > 0)
+                });
+                if job_still_active {
+                    continue;
+                }
+                let tracked_live_descendant = self
+                    .records
+                    .iter()
+                    .any(|rec| !rec.exited && rec.matched_rule_id == Some(session_id));
+                if tracked_live_descendant {
+                    continue;
+                }
+            }
+            expired_ids.insert(session_id);
+        }
+
+        if expired_ids.is_empty() {
+            return Vec::new();
+        }
+
+        let mut removed = Vec::new();
+        {
+            let mut guard = self.run_sessions.lock().unwrap();
+            let mut idx = 0;
+            while idx < guard.len() {
+                if expired_ids.contains(&guard[idx].session.session_id) {
+                    removed.push(guard.remove(idx).session);
+                } else {
+                    idx += 1;
+                }
+            }
+            if !removed.is_empty() {
+                self.policy_epoch.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+        for s in &removed {
+            self.clear_session_job_tracking(s.session_id);
+        }
+        removed
+    }
+
+    pub fn active_run_session_rules(&self) -> Vec<AppRule> {
+        self.run_sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|e| e.session.rule.clone())
+            .collect()
+    }
+
+    pub fn active_run_session_counts(&self, owner_sid: &[u8]) -> (usize, usize) {
+        let guard = self.run_sessions.lock().unwrap();
+        let total = guard.len();
+        let per_user = guard
+            .iter()
+            .filter(|e| e.session.owner_sid.as_slice() == owner_sid)
+            .count();
+        (total, per_user)
     }
 
     pub fn get_cached_exe_info(&self, pid: u32) -> Option<(String, String, Option<String>)> {
@@ -670,7 +887,13 @@ impl ProcessTreeTracker {
     }
 
     pub fn active_job_count(&self) -> usize {
-        self.jobs.iter().map(|entry| entry.value().jobs.len()).sum()
+        let persistent: usize = self.jobs.iter().map(|entry| entry.value().jobs.len()).sum();
+        let ephemeral: usize = self
+            .session_jobs
+            .iter()
+            .map(|entry| entry.value().jobs.len())
+            .sum();
+        persistent + ephemeral
     }
 
     pub fn refresh_snapshot(&self) {
@@ -749,33 +972,8 @@ impl ProcessTreeTracker {
 
         // Prune empty extra jobs allocated for separate nested hierarchies (and single empty jobs
         // when another PID was previously deferred due to max_jobs_per_rule saturation).
-        let cap_deferred_rules: std::collections::HashSet<Uuid> = self
-            .job_assign_cap_deferred
-            .iter()
-            .map(|entry| entry.2)
-            .collect();
-        let mut freed_rules: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
-        for mut entry in self.jobs.iter_mut() {
-            let rule_id = *entry.key();
-            if entry.jobs.len() > 1 || cap_deferred_rules.contains(&rule_id) {
-                let before = entry.jobs.len();
-                entry
-                    .jobs
-                    .retain(|job| job_active_process_count(job) != Some(0));
-                if entry.jobs.len() < before || entry.jobs.len() < self.max_jobs_per_rule {
-                    freed_rules.insert(rule_id);
-                }
-                if entry.jobs.is_empty() {
-                    if let Some(fresh) = create_nested_job() {
-                        entry.jobs.push(Arc::new(fresh));
-                    }
-                }
-            }
-        }
-        if !freed_rules.is_empty() {
-            self.job_assign_cap_deferred
-                .retain(|(_, _, rule_id)| !freed_rules.contains(rule_id));
-        }
+        self.prune_empty_extra_jobs(&self.jobs);
+        self.prune_empty_extra_jobs(&self.session_jobs);
 
         // Prune tombstones older than 10 minutes
         self.tombstones
@@ -804,6 +1002,39 @@ impl ProcessTreeTracker {
                 }
                 self.records.insert(pid, info);
             }
+        }
+    }
+
+    fn prune_empty_extra_jobs(&self, job_map: &DashMap<Uuid, RuleJobGroup>) {
+        if job_map.is_empty() {
+            return;
+        }
+        let cap_deferred_rules: std::collections::HashSet<Uuid> = self
+            .job_assign_cap_deferred
+            .iter()
+            .map(|entry| entry.2)
+            .collect();
+        let mut freed_rules: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
+        for mut entry in job_map.iter_mut() {
+            let rule_id = *entry.key();
+            if entry.jobs.len() > 1 || cap_deferred_rules.contains(&rule_id) {
+                let before = entry.jobs.len();
+                entry
+                    .jobs
+                    .retain(|job| job_active_process_count(job) != Some(0));
+                if entry.jobs.len() < before || entry.jobs.len() < self.max_jobs_per_rule {
+                    freed_rules.insert(rule_id);
+                }
+                if entry.jobs.is_empty() {
+                    if let Some(fresh) = create_nested_job() {
+                        entry.jobs.push(Arc::new(fresh));
+                    }
+                }
+            }
+        }
+        if !freed_rules.is_empty() {
+            self.job_assign_cap_deferred
+                .retain(|(_, _, rule_id)| !freed_rules.contains(rule_id));
         }
     }
 
@@ -860,12 +1091,14 @@ impl ProcessTreeTracker {
             return None;
         }
 
-        let (epoch, rules) = {
-            let guard = self.rules.lock().unwrap();
-            (guard.epoch, guard.entries.clone())
+        let (epoch, rules, sessions) = {
+            let rules_guard = self.rules.lock().unwrap();
+            let sessions_guard = self.run_sessions.lock().unwrap();
+            let epoch = self.policy_epoch.load(Ordering::Acquire);
+            (epoch, rules_guard.entries.clone(), sessions_guard.clone())
         };
         let roots_epoch = registered_windowsapps_roots_epoch();
-        if rules.is_empty() {
+        if rules.is_empty() && sessions.is_empty() {
             let mut unmatched = live;
             unmatched.evaluated_epoch = epoch;
             unmatched.evaluated_roots_epoch = roots_epoch;
@@ -883,6 +1116,10 @@ impl ProcessTreeTracker {
             .map(|(idx, entry)| (entry.rule.id, idx))
             .collect();
         let ordered_rule_ids: Vec<Uuid> = rules.iter().map(|entry| entry.rule.id).collect();
+        let session_map: HashMap<Uuid, &ActiveRunSessionEntry> = sessions
+            .iter()
+            .map(|entry| (entry.session.session_id, entry))
+            .collect();
         let creation_time = live.creation_time;
 
         // 1. Fast cache check ensuring no PID reuse mismatch
@@ -902,127 +1139,41 @@ impl ProcessTreeTracker {
                             root_process_name: cached.root_process_name.clone(),
                         });
                     }
+                    if let Some(s_entry) = session_map.get(&rule_id) {
+                        return Some(ResolvedProcess {
+                            pid,
+                            exe_path: cached.exe_path.clone(),
+                            exe_name: cached.exe_name.clone(),
+                            rule: s_entry.session.rule.clone(),
+                            root_process_name: cached.root_process_name.clone(),
+                        });
+                    }
                 } else {
                     return None;
                 }
             }
         }
 
-        let direct_match = find_direct_rule_index_and_entry(
-            &rules,
-            &live.exe_path,
-            &live.exe_name,
-            live.package_family_name.as_deref(),
-        );
-
-        // 2. Kernel Job Object check (~1us): only consider jobs belonging to rules strictly higher
-        // priority than any direct match on this executable, so a lower-priority inherited job
-        // can never shadow a higher-priority direct Block/Proxy rule.
-        let higher_job_slice = match &direct_match {
-            Some((direct_idx, _)) => &ordered_rule_ids[..*direct_idx],
-            None => &ordered_rule_ids[..],
-        };
-        if let Some(rule_id) = self.find_job_for_pid_in_order(pid, higher_job_slice) {
-            if let Some(entry) = rule_map.get(&rule_id) {
-                let root_name = self
-                    .find_root_name_for_pid(&live)
-                    .or_else(|| Some(entry.rule.name.clone()));
-                self.save_matched_record(
-                    live.clone(),
-                    entry.rule.id,
-                    root_name.clone(),
-                    epoch,
-                    roots_epoch,
-                );
-                return Some(ResolvedProcess {
-                    pid,
-                    exe_path: live.exe_path,
-                    exe_name: live.exe_name,
-                    rule: entry.rule.clone(),
-                    root_process_name: root_name,
-                });
-            }
-        }
-
-        // 3. Direct rule match on this executable itself
-        if let Some((_, entry)) = direct_match {
-            if entry.rule.include_children {
-                self.assign_pid_to_rule_job_inner(
-                    pid,
-                    (creation_time != 0).then_some(creation_time),
-                    entry.rule.id,
-                    Some(entry.job_generation),
-                );
-            }
-            self.save_matched_record(live.clone(), entry.rule.id, None, epoch, roots_epoch);
-            return Some(ResolvedProcess {
-                pid,
-                exe_path: live.exe_path,
-                exe_name: live.exe_name,
-                rule: entry.rule,
-                root_process_name: None,
-            });
-        }
-
-        // 4. Ancestor chain walk (handles race where child launched before snapshot)
-        let mut cursor_pid = live.parent_pid;
-        let mut child_creation = live.creation_time;
-        let mut visited = Vec::with_capacity(16);
-        visited.push(pid);
-
-        for _ in 0..16 {
-            if cursor_pid <= 4 || visited.contains(&cursor_pid) {
-                break;
-            }
-            visited.push(cursor_pid);
-
-            let parent = self.lookup_process_for_parent(cursor_pid, child_creation);
-            let Some(parent_rec) = parent else {
-                break;
-            };
-
-            let parent_direct = find_direct_rule_index_and_entry(
+        if !rules.is_empty() {
+            let direct_match = find_direct_rule_index_and_entry(
                 &rules,
-                &parent_rec.exe_path,
-                &parent_rec.exe_name,
-                parent_rec.package_family_name.as_deref(),
-            )
-            .filter(|(_, e)| e.rule.include_children);
-            let parent_job_slice = match &parent_direct {
-                Some((parent_direct_idx, _)) => &ordered_rule_ids[..*parent_direct_idx],
+                &live.exe_path,
+                &live.exe_name,
+                live.package_family_name.as_deref(),
+            );
+
+            // 2. Kernel Job Object check (~1us): only consider jobs belonging to rules strictly higher
+            // priority than any direct match on this executable, so a lower-priority inherited job
+            // can never shadow a higher-priority direct Block/Proxy rule.
+            let higher_job_slice = match &direct_match {
+                Some((direct_idx, _)) => &ordered_rule_ids[..*direct_idx],
                 None => &ordered_rule_ids[..],
             };
-
-            // Inherit parent's cached or job match only when strictly higher priority than parent_direct.
-            let parent_inherited_rule_id = parent_rec
-                .matched_rule_id
-                .filter(|id| {
-                    parent_rec.evaluated_epoch == epoch
-                        && match &parent_direct {
-                            Some((p_idx, _)) => rule_index_map
-                                .get(id)
-                                .is_some_and(|cached_idx| cached_idx < p_idx),
-                            None => true,
-                        }
-                })
-                .or_else(|| {
-                    (!parent_rec.exited && !parent_job_slice.is_empty())
-                        .then(|| self.find_job_for_pid_in_order(parent_rec.pid, parent_job_slice))
-                        .flatten()
-                });
-
-            if let Some(rule_id) = parent_inherited_rule_id {
-                if let Some(entry) = rule_map.get(&rule_id).filter(|e| e.rule.include_children) {
-                    let root_name = parent_rec
-                        .root_process_name
-                        .clone()
-                        .or_else(|| Some(parent_rec.exe_name.clone()));
-                    self.assign_pid_to_rule_job_inner(
-                        pid,
-                        (creation_time != 0).then_some(creation_time),
-                        entry.rule.id,
-                        Some(entry.job_generation),
-                    );
+            if let Some(rule_id) = self.find_job_for_pid_in_order(pid, higher_job_slice) {
+                if let Some(entry) = rule_map.get(&rule_id) {
+                    let root_name = self
+                        .find_root_name_for_pid(&live)
+                        .or_else(|| Some(entry.rule.name.clone()));
                     self.save_matched_record(
                         live.clone(),
                         entry.rule.id,
@@ -1040,42 +1191,335 @@ impl ProcessTreeTracker {
                 }
             }
 
-            if let Some((_, entry)) = parent_direct {
-                let root_name = Some(parent_rec.exe_name.clone());
-                let expected_gen = Some(entry.job_generation);
-                if !parent_rec.exited {
+            // 3. Direct rule match on this executable itself
+            if let Some((_, entry)) = direct_match {
+                if entry.rule.include_children {
                     self.assign_pid_to_rule_job_inner(
-                        parent_rec.pid,
-                        (parent_rec.creation_time != 0).then_some(parent_rec.creation_time),
+                        pid,
+                        (creation_time != 0).then_some(creation_time),
+                        entry.rule.id,
+                        Some(entry.job_generation),
+                    );
+                }
+                self.save_matched_record(live.clone(), entry.rule.id, None, epoch, roots_epoch);
+                return Some(ResolvedProcess {
+                    pid,
+                    exe_path: live.exe_path,
+                    exe_name: live.exe_name,
+                    rule: entry.rule,
+                    root_process_name: None,
+                });
+            }
+
+            // 4. Ancestor chain walk (handles race where child launched before snapshot)
+            let mut cursor_pid = live.parent_pid;
+            let mut child_creation = live.creation_time;
+            let mut visited = Vec::with_capacity(16);
+            visited.push(pid);
+
+            for _ in 0..16 {
+                if cursor_pid <= 4 || visited.contains(&cursor_pid) {
+                    break;
+                }
+                visited.push(cursor_pid);
+
+                let parent = self.lookup_process_for_parent(cursor_pid, child_creation);
+                let Some(parent_rec) = parent else {
+                    break;
+                };
+
+                let parent_direct = find_direct_rule_index_and_entry(
+                    &rules,
+                    &parent_rec.exe_path,
+                    &parent_rec.exe_name,
+                    parent_rec.package_family_name.as_deref(),
+                )
+                .filter(|(_, e)| e.rule.include_children);
+                let parent_job_slice = match &parent_direct {
+                    Some((parent_direct_idx, _)) => &ordered_rule_ids[..*parent_direct_idx],
+                    None => &ordered_rule_ids[..],
+                };
+
+                // Inherit parent's cached or job match only when strictly higher priority than parent_direct.
+                let parent_inherited_rule_id = parent_rec
+                    .matched_rule_id
+                    .filter(|id| {
+                        parent_rec.evaluated_epoch == epoch
+                            && rule_map.contains_key(id)
+                            && match &parent_direct {
+                                Some((p_idx, _)) => rule_index_map
+                                    .get(id)
+                                    .is_some_and(|cached_idx| cached_idx < p_idx),
+                                None => true,
+                            }
+                    })
+                    .or_else(|| {
+                        (!parent_rec.exited && !parent_job_slice.is_empty())
+                            .then(|| self.find_job_for_pid_in_order(parent_rec.pid, parent_job_slice))
+                            .flatten()
+                    });
+
+                if let Some(rule_id) = parent_inherited_rule_id {
+                    if let Some(entry) = rule_map.get(&rule_id).filter(|e| e.rule.include_children) {
+                        let root_name = parent_rec
+                            .root_process_name
+                            .clone()
+                            .or_else(|| Some(parent_rec.exe_name.clone()));
+                        self.assign_pid_to_rule_job_inner(
+                            pid,
+                            (creation_time != 0).then_some(creation_time),
+                            entry.rule.id,
+                            Some(entry.job_generation),
+                        );
+                        self.save_matched_record(
+                            live.clone(),
+                            entry.rule.id,
+                            root_name.clone(),
+                            epoch,
+                            roots_epoch,
+                        );
+                        return Some(ResolvedProcess {
+                            pid,
+                            exe_path: live.exe_path,
+                            exe_name: live.exe_name,
+                            rule: entry.rule.clone(),
+                            root_process_name: root_name,
+                        });
+                    }
+                }
+
+                if let Some((_, entry)) = parent_direct {
+                    let root_name = Some(parent_rec.exe_name.clone());
+                    let expected_gen = Some(entry.job_generation);
+                    if !parent_rec.exited {
+                        self.assign_pid_to_rule_job_inner(
+                            parent_rec.pid,
+                            (parent_rec.creation_time != 0).then_some(parent_rec.creation_time),
+                            entry.rule.id,
+                            expected_gen,
+                        );
+                        self.save_matched_record(
+                            parent_rec.clone(),
+                            entry.rule.id,
+                            None,
+                            epoch,
+                            roots_epoch,
+                        );
+                    }
+                    self.assign_pid_to_rule_job_inner(
+                        pid,
+                        (creation_time != 0).then_some(creation_time),
                         entry.rule.id,
                         expected_gen,
                     );
                     self.save_matched_record(
-                        parent_rec.clone(),
+                        live.clone(),
                         entry.rule.id,
-                        None,
+                        root_name.clone(),
                         epoch,
                         roots_epoch,
                     );
+                    return Some(ResolvedProcess {
+                        pid,
+                        exe_path: live.exe_path,
+                        exe_name: live.exe_name,
+                        rule: entry.rule,
+                        root_process_name: root_name,
+                    });
                 }
-                self.assign_pid_to_rule_job_inner(
-                    pid,
-                    (creation_time != 0).then_some(creation_time),
-                    entry.rule.id,
-                    expected_gen,
-                );
+
+                child_creation = parent_rec.creation_time;
+                cursor_pid = parent_rec.parent_pid;
+            }
+        }
+
+        // 5. Ephemeral `antlane run` sessions (strictly lower precedence than persistent AppRules)
+        if !sessions.is_empty() {
+            if let Some(resolved) = self.resolve_run_session_for_record(
+                &live,
+                &sessions,
+                &session_map,
+                epoch,
+                roots_epoch,
+            ) {
+                return Some(resolved);
+            }
+        }
+
+        // Memoize negative match at current epoch so unmanaged processes resolve in O(1)
+        let mut unmatched = live;
+        unmatched.evaluated_epoch = epoch;
+        unmatched.evaluated_roots_epoch = roots_epoch;
+        self.records.insert(pid, unmatched);
+        None
+    }
+
+    fn resolve_run_session_for_record(
+        &self,
+        live: &ProcessRecord,
+        sessions: &[ActiveRunSessionEntry],
+        session_map: &HashMap<Uuid, &ActiveRunSessionEntry>,
+        epoch: u64,
+        roots_epoch: u64,
+    ) -> Option<ResolvedProcess> {
+        let pid = live.pid;
+        let creation_time = live.creation_time;
+
+        if creation_time != 0 {
+            if let Some(s_entry) = sessions.iter().rev().find(|entry| {
+                entry.session.root_pid == pid && entry.session.root_creation_time == creation_time
+            }) {
+                if s_entry.session.rule.include_children {
+                    self.assign_pid_to_job_map(
+                        &self.session_jobs,
+                        pid,
+                        Some(creation_time),
+                        s_entry.session.session_id,
+                        Some(s_entry.job_generation),
+                    );
+                }
                 self.save_matched_record(
                     live.clone(),
-                    entry.rule.id,
+                    s_entry.session.session_id,
+                    None,
+                    epoch,
+                    roots_epoch,
+                );
+                return Some(ResolvedProcess {
+                    pid,
+                    exe_path: live.exe_path.clone(),
+                    exe_name: live.exe_name.clone(),
+                    rule: s_entry.session.rule.clone(),
+                    root_process_name: None,
+                });
+            }
+        }
+
+        let ordered_child_session_ids: Vec<Uuid> = sessions
+            .iter()
+            .rev()
+            .filter(|entry| entry.session.rule.include_children)
+            .map(|entry| entry.session.session_id)
+            .collect();
+        if ordered_child_session_ids.is_empty() {
+            return None;
+        }
+
+        if let Some(session_id) =
+            self.find_job_in_map_for_pid(&self.session_jobs, pid, &ordered_child_session_ids)
+        {
+            if let Some(s_entry) = session_map.get(&session_id) {
+                let root_name = Some(s_entry.session.root_exe_name.clone());
+                self.save_matched_record(
+                    live.clone(),
+                    session_id,
                     root_name.clone(),
                     epoch,
                     roots_epoch,
                 );
                 return Some(ResolvedProcess {
                     pid,
-                    exe_path: live.exe_path,
-                    exe_name: live.exe_name,
-                    rule: entry.rule,
+                    exe_path: live.exe_path.clone(),
+                    exe_name: live.exe_name.clone(),
+                    rule: s_entry.session.rule.clone(),
+                    root_process_name: root_name,
+                });
+            }
+        }
+
+        let mut cursor_pid = live.parent_pid;
+        let mut child_creation = creation_time;
+        let mut visited = Vec::with_capacity(16);
+        visited.push(pid);
+
+        for _ in 0..16 {
+            if cursor_pid <= 4 || visited.contains(&cursor_pid) {
+                break;
+            }
+            visited.push(cursor_pid);
+
+            let Some(parent_rec) = self.lookup_process_for_parent(cursor_pid, child_creation) else {
+                break;
+            };
+
+            let matched_session = parent_rec
+                .matched_rule_id
+                .filter(|_| parent_rec.evaluated_epoch == epoch)
+                .and_then(|id| session_map.get(&id).copied())
+                .filter(|entry| entry.session.rule.include_children)
+                .or_else(|| {
+                    (!parent_rec.exited)
+                        .then(|| {
+                            self.find_job_in_map_for_pid(
+                                &self.session_jobs,
+                                parent_rec.pid,
+                                &ordered_child_session_ids,
+                            )
+                        })
+                        .flatten()
+                        .and_then(|id| session_map.get(&id).copied())
+                })
+                .or_else(|| {
+                    (parent_rec.creation_time != 0)
+                        .then(|| {
+                            sessions.iter().rev().find(|entry| {
+                                entry.session.rule.include_children
+                                    && entry.session.root_pid == parent_rec.pid
+                                    && entry.session.root_creation_time == parent_rec.creation_time
+                            })
+                        })
+                        .flatten()
+                });
+
+            if let Some(s_entry) = matched_session {
+                let expected_gen = Some(s_entry.job_generation);
+                if !parent_rec.exited {
+                    self.assign_pid_to_job_map(
+                        &self.session_jobs,
+                        parent_rec.pid,
+                        (parent_rec.creation_time != 0).then_some(parent_rec.creation_time),
+                        s_entry.session.session_id,
+                        expected_gen,
+                    );
+                    if parent_rec.matched_rule_id != Some(s_entry.session.session_id)
+                        || parent_rec.evaluated_epoch != epoch
+                    {
+                        let parent_root = if parent_rec.pid == s_entry.session.root_pid
+                            && parent_rec.creation_time == s_entry.session.root_creation_time
+                        {
+                            None
+                        } else {
+                            Some(s_entry.session.root_exe_name.clone())
+                        };
+                        self.save_matched_record(
+                            parent_rec.clone(),
+                            s_entry.session.session_id,
+                            parent_root,
+                            epoch,
+                            roots_epoch,
+                        );
+                    }
+                }
+                self.assign_pid_to_job_map(
+                    &self.session_jobs,
+                    pid,
+                    (creation_time != 0).then_some(creation_time),
+                    s_entry.session.session_id,
+                    expected_gen,
+                );
+                let root_name = Some(s_entry.session.root_exe_name.clone());
+                self.save_matched_record(
+                    live.clone(),
+                    s_entry.session.session_id,
+                    root_name.clone(),
+                    epoch,
+                    roots_epoch,
+                );
+                return Some(ResolvedProcess {
+                    pid,
+                    exe_path: live.exe_path.clone(),
+                    exe_name: live.exe_name.clone(),
+                    rule: s_entry.session.rule.clone(),
                     root_process_name: root_name,
                 });
             }
@@ -1084,11 +1528,6 @@ impl ProcessTreeTracker {
             cursor_pid = parent_rec.parent_pid;
         }
 
-        // Memoize negative match at current epoch so unmanaged processes resolve in O(1)
-        let mut unmatched = live;
-        unmatched.evaluated_epoch = epoch;
-        unmatched.evaluated_roots_epoch = roots_epoch;
-        self.records.insert(pid, unmatched);
         None
     }
 
@@ -1175,12 +1614,12 @@ impl ProcessTreeTracker {
     }
 
     fn is_job_tracked_for_generation(
-        &self,
+        job_map: &DashMap<Uuid, RuleJobGroup>,
         rule_id: Uuid,
         expected_generation: u64,
         job: &Arc<OwnedJobHandle>,
     ) -> Option<bool> {
-        let entry = self.jobs.get(&rule_id)?;
+        let entry = job_map.get(&rule_id)?;
         if entry.generation != expected_generation {
             return None;
         }
@@ -1189,13 +1628,14 @@ impl ProcessTreeTracker {
 
     fn try_register_rule_job(
         &self,
+        job_map: &DashMap<Uuid, RuleJobGroup>,
         rule_id: Uuid,
         expected_generation: u64,
         job: Arc<OwnedJobHandle>,
     ) -> JobRegisterOutcome {
         let mut pruned_any = false;
         let outcome = {
-            let Some(mut entry) = self.jobs.get_mut(&rule_id) else {
+            let Some(mut entry) = job_map.get_mut(&rule_id) else {
                 return JobRegisterOutcome::RuleChanged;
             };
             if entry.generation != expected_generation {
@@ -1236,6 +1676,23 @@ impl ProcessTreeTracker {
         rule_id: Uuid,
         expected_generation: Option<u64>,
     ) -> bool {
+        self.assign_pid_to_job_map(
+            &self.jobs,
+            pid,
+            expected_creation_time,
+            rule_id,
+            expected_generation,
+        )
+    }
+
+    fn assign_pid_to_job_map(
+        &self,
+        job_map: &DashMap<Uuid, RuleJobGroup>,
+        pid: u32,
+        expected_creation_time: Option<u64>,
+        rule_id: Uuid,
+        expected_generation: Option<u64>,
+    ) -> bool {
         if let Some(ct) = expected_creation_time {
             if ct != 0
                 && (self.job_assign_unassignable.contains(&(pid, ct, rule_id))
@@ -1245,7 +1702,7 @@ impl ProcessTreeTracker {
             }
         }
 
-        let (generation, existing_jobs) = match self.jobs.get(&rule_id) {
+        let (generation, existing_jobs) = match job_map.get(&rule_id) {
             Some(entry) => {
                 if let Some(expected) = expected_generation {
                     if entry.generation != expected {
@@ -1289,7 +1746,7 @@ impl ProcessTreeTracker {
             for job in &existing_jobs {
                 let mut in_job: i32 = 0;
                 if IsProcessInJob(proc_handle, job.0, &mut in_job) != 0 && in_job != 0 {
-                    match self.is_job_tracked_for_generation(rule_id, generation, job) {
+                    match Self::is_job_tracked_for_generation(job_map, rule_id, generation, job) {
                         Some(true) => {
                             CloseHandle(proc_handle);
                             return true;
@@ -1307,7 +1764,7 @@ impl ProcessTreeTracker {
             let mut hit_cap = false;
             for job in &existing_jobs {
                 if AssignProcessToJobObject(job.0, proc_handle) != 0 {
-                    match self.is_job_tracked_for_generation(rule_id, generation, job) {
+                    match Self::is_job_tracked_for_generation(job_map, rule_id, generation, job) {
                         Some(true) => {
                             CloseHandle(proc_handle);
                             debug!("Assigned pid {} to nested JobObject for rule {}", pid, rule_id);
@@ -1315,6 +1772,7 @@ impl ProcessTreeTracker {
                         }
                         Some(false) => {
                             match self.try_register_rule_job(
+                                job_map,
                                 rule_id,
                                 generation,
                                 Arc::clone(job),
@@ -1353,7 +1811,7 @@ impl ProcessTreeTracker {
                 if current_len >= self.max_jobs_per_rule {
                     let mut pruned_any = false;
                     let mut rule_still_valid = false;
-                    if let Some(mut entry) = self.jobs.get_mut(&rule_id) {
+                    if let Some(mut entry) = job_map.get_mut(&rule_id) {
                         if entry.generation == generation {
                             rule_still_valid = true;
                             let before = entry.jobs.len();
@@ -1382,6 +1840,7 @@ impl ProcessTreeTracker {
                     tried_fresh_job = true;
                     if AssignProcessToJobObject(new_job.0, proc_handle) != 0 {
                         match self.try_register_rule_job(
+                            job_map,
                             rule_id,
                             generation,
                             Arc::new(new_job),
@@ -1454,7 +1913,16 @@ impl ProcessTreeTracker {
     }
 
     fn find_job_for_pid_in_order(&self, pid: u32, ordered_rule_ids: &[Uuid]) -> Option<Uuid> {
-        if self.jobs.is_empty() || ordered_rule_ids.is_empty() {
+        self.find_job_in_map_for_pid(&self.jobs, pid, ordered_rule_ids)
+    }
+
+    fn find_job_in_map_for_pid(
+        &self,
+        job_map: &DashMap<Uuid, RuleJobGroup>,
+        pid: u32,
+        ordered_rule_ids: &[Uuid],
+    ) -> Option<Uuid> {
+        if job_map.is_empty() || ordered_rule_ids.is_empty() {
             return None;
         }
         unsafe {
@@ -1464,7 +1932,7 @@ impl ProcessTreeTracker {
             }
             let mut matched = None;
             'outer: for rule_id in ordered_rule_ids {
-                if let Some(entry) = self.jobs.get(rule_id) {
+                if let Some(entry) = job_map.get(rule_id) {
                     for job in entry.value().jobs.iter() {
                         let mut in_job: i32 = 0;
                         if IsProcessInJob(proc_handle, job.0, &mut in_job) != 0 && in_job != 0 {
@@ -1608,6 +2076,74 @@ fn query_process_creation_time(handle: HANDLE) -> u64 {
         } else {
             0
         }
+    }
+}
+
+/// Queries the user SID bytes from a process token for same-user authorization checks.
+pub fn query_process_user_sid(pid: u32) -> Option<Vec<u8>> {
+    if pid <= 4 {
+        return None;
+    }
+    unsafe {
+        let proc_handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if proc_handle.is_null() || proc_handle == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let mut token: HANDLE = std::ptr::null_mut();
+        let ok_token = OpenProcessToken(proc_handle, TOKEN_QUERY, &mut token);
+        CloseHandle(proc_handle);
+        if ok_token == 0 || token.is_null() || token == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let mut needed: u32 = 0;
+        let _ = GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
+        if needed == 0 {
+            CloseHandle(token);
+            return None;
+        }
+        let mut buf = vec![0u8; needed as usize];
+        let ok_info = GetTokenInformation(
+            token,
+            TokenUser,
+            buf.as_mut_ptr() as *mut c_void,
+            needed,
+            &mut needed,
+        );
+        CloseHandle(token);
+        if ok_info == 0 || (needed as usize) < std::mem::size_of::<TOKEN_USER>() {
+            return None;
+        }
+        let token_user = &*(buf.as_ptr() as *const TOKEN_USER);
+        if token_user.User.Sid.is_null() || IsValidSid(token_user.User.Sid) == 0 {
+            return None;
+        }
+        let sid_len = GetLengthSid(token_user.User.Sid) as usize;
+        if sid_len == 0 || sid_len > buf.len() {
+            return None;
+        }
+        Some(std::slice::from_raw_parts(token_user.User.Sid as *const u8, sid_len).to_vec())
+    }
+}
+
+/// Returns whether `pid` is currently alive and still matches `expected_creation_time`.
+pub fn is_process_alive_with_creation_time(pid: u32, expected_creation_time: u64) -> bool {
+    if pid <= 4 || expected_creation_time == 0 {
+        return false;
+    }
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            return false;
+        }
+        let mut exit_code: u32 = 0;
+        let alive = GetExitCodeProcess(handle, &mut exit_code) != 0 && exit_code == STILL_ACTIVE;
+        let ct = if alive {
+            query_process_creation_time(handle)
+        } else {
+            0
+        };
+        CloseHandle(handle);
+        alive && ct == expected_creation_time
     }
 }
 
@@ -2778,7 +3314,7 @@ mod tests {
 
         let stale_job = Arc::new(create_nested_job().expect("stale job"));
         assert_eq!(
-            tracker.try_register_rule_job(rule_id, gen1, Arc::clone(&stale_job)),
+            tracker.try_register_rule_job(&tracker.jobs, rule_id, gen1, Arc::clone(&stale_job)),
             JobRegisterOutcome::RuleChanged
         );
         let group = tracker.jobs.get(&rule_id).expect("retargeted job group");
@@ -3395,5 +3931,306 @@ mod tests {
             .resolve_pid(pid)
             .expect("higher-priority inherited job must beat lower-priority direct rule");
         assert_eq!(resolved.rule.id, high_job_rule.id);
+    }
+
+    fn make_test_run_session(
+        session_id: Uuid,
+        root_pid: u32,
+        root_creation_time: u64,
+        root_exe_name: &str,
+        include_children: bool,
+        owner_client_pid: u32,
+        owner_client_creation_time: u64,
+    ) -> EphemeralRunSession {
+        EphemeralRunSession {
+            session_id,
+            root_pid,
+            root_creation_time,
+            root_exe_name: root_exe_name.to_string(),
+            rule: AppRule {
+                id: session_id,
+                name: format!("run: {root_exe_name}"),
+                enabled: true,
+                match_mode: MatchMode::ProcessName,
+                pattern: root_exe_name.to_string(),
+                include_children,
+                kill_switch: false,
+                action: RuleAction::Proxy {
+                    proxy_id: antlane_common::BUILTIN_MIHOMO_PROXY_ID,
+                },
+                mihomo_target: Some("Japan".to_string()),
+                allow_quic: false,
+                bypass_tailscale: false,
+                bypass_lan_direct: false,
+            },
+            owner_client_pid,
+            owner_client_creation_time,
+            owner_sid: vec![1, 2, 3, 4],
+            detached: false,
+            created_at: Instant::now(),
+        }
+    }
+
+    #[test]
+    fn run_session_direct_match_rejects_pid_reuse_and_yields_to_persistent_rules() {
+        let tracker = ProcessTreeTracker::new();
+        let session_id = antlane_common::new_run_session_id();
+        let root_pid = 880_100;
+        let root_ct = 50_000;
+        tracker.register_run_session(make_test_run_session(
+            session_id,
+            root_pid,
+            root_ct,
+            "curl.exe",
+            true,
+            770_100,
+            40_000,
+        ));
+
+        let matching = ProcessRecord {
+            pid: root_pid,
+            creation_time: root_ct,
+            parent_pid: 770_100,
+            exe_path: r"c:\windows\system32\curl.exe".into(),
+            exe_name: "curl.exe".into(),
+            package_family_name: None,
+            kernel_package_family: false,
+            matched_rule_id: None,
+            root_process_name: None,
+            evaluated_epoch: 0,
+            evaluated_roots_epoch: 0,
+            last_seen: Instant::now(),
+            exited: false,
+        };
+        let resolved = tracker
+            .resolve_record(matching.clone())
+            .expect("matching (pid, creation_time) must resolve via run session");
+        assert_eq!(resolved.rule.id, session_id);
+        assert_eq!(resolved.root_process_name, None);
+
+        // PID reuse with a different creation_time must NOT match the run session.
+        let reused = ProcessRecord {
+            creation_time: root_ct + 123,
+            ..matching.clone()
+        };
+        assert!(tracker.resolve_record(reused).is_none());
+
+        // Persistent rules (Block, Direct, Proxy) must ALWAYS override ephemeral run sessions.
+        for action in [
+            RuleAction::Block,
+            RuleAction::Direct,
+            RuleAction::Proxy {
+                proxy_id: antlane_common::BUILTIN_MIHOMO_PROXY_ID,
+            },
+        ] {
+            let persistent_id = Uuid::new_v4();
+            tracker.update_rules(&[AppRule {
+                id: persistent_id,
+                name: "PersistentCurl".into(),
+                enabled: true,
+                match_mode: MatchMode::ProcessName,
+                pattern: "curl.exe".into(),
+                include_children: true,
+                kill_switch: false,
+                action: action.clone(),
+                mihomo_target: None,
+                allow_quic: false,
+                bypass_tailscale: false,
+                bypass_lan_direct: false,
+            }]);
+            // update_rules must preserve active run sessions.
+            assert_eq!(tracker.active_run_session_rules().len(), 1);
+            let res = tracker
+                .resolve_record(matching.clone())
+                .expect("persistent rule must resolve");
+            assert_eq!(res.rule.id, persistent_id);
+        }
+
+        // Removing persistent rules restores resolution to the preserved run session.
+        tracker.update_rules(&[]);
+        let restored = tracker
+            .resolve_record(matching)
+            .expect("preserved run session must apply once persistent rule is removed");
+        assert_eq!(restored.rule.id, session_id);
+    }
+
+    #[test]
+    fn run_session_child_inheritance_respects_include_children_and_tombstones() {
+        let tracker = ProcessTreeTracker::new();
+        let inherit_id = antlane_common::new_run_session_id();
+        let no_inherit_id = antlane_common::new_run_session_id();
+
+        let root_inherit_pid = 880_200;
+        let root_inherit_ct = 10_000;
+        tracker.register_run_session(make_test_run_session(
+            inherit_id,
+            root_inherit_pid,
+            root_inherit_ct,
+            "cmd.exe",
+            true,
+            770_200,
+            5_000,
+        ));
+        // Exited intermediate launcher parent under the root session
+        tracker.insert_tombstone_for_test(ProcessRecord {
+            pid: 880_201,
+            creation_time: 10_500,
+            parent_pid: root_inherit_pid,
+            exe_path: r"c:\tools\wrapper.exe".into(),
+            exe_name: "wrapper.exe".into(),
+            package_family_name: None,
+            kernel_package_family: false,
+            matched_rule_id: None,
+            root_process_name: None,
+            evaluated_epoch: 0,
+            evaluated_roots_epoch: 0,
+            last_seen: Instant::now(),
+            exited: true,
+        });
+        tracker.insert_tombstone_for_test(ProcessRecord {
+            pid: root_inherit_pid,
+            creation_time: root_inherit_ct,
+            parent_pid: 770_200,
+            exe_path: r"c:\windows\system32\cmd.exe".into(),
+            exe_name: "cmd.exe".into(),
+            package_family_name: None,
+            kernel_package_family: false,
+            matched_rule_id: None,
+            root_process_name: None,
+            evaluated_epoch: 0,
+            evaluated_roots_epoch: 0,
+            last_seen: Instant::now(),
+            exited: true,
+        });
+
+        let grandchild = ProcessRecord {
+            pid: 880_202,
+            creation_time: 11_000,
+            parent_pid: 880_201,
+            exe_path: r"c:\windows\system32\curl.exe".into(),
+            exe_name: "curl.exe".into(),
+            package_family_name: None,
+            kernel_package_family: false,
+            matched_rule_id: None,
+            root_process_name: None,
+            evaluated_epoch: 0,
+            evaluated_roots_epoch: 0,
+            last_seen: Instant::now(),
+            exited: false,
+        };
+        let resolved_grandchild = tracker
+            .resolve_record(grandchild)
+            .expect("grandchild must inherit run session through tombstone chain");
+        assert_eq!(resolved_grandchild.rule.id, inherit_id);
+        assert_eq!(
+            resolved_grandchild.root_process_name.as_deref(),
+            Some("cmd.exe")
+        );
+
+        // Session with include_children = false must NOT propagate to children.
+        let root_no_child_pid = 880_300;
+        let root_no_child_ct = 20_000;
+        tracker.register_run_session(make_test_run_session(
+            no_inherit_id,
+            root_no_child_pid,
+            root_no_child_ct,
+            "launcher.exe",
+            false,
+            770_300,
+            15_000,
+        ));
+        tracker.insert_tombstone_for_test(ProcessRecord {
+            pid: root_no_child_pid,
+            creation_time: root_no_child_ct,
+            parent_pid: 770_300,
+            exe_path: r"c:\tools\launcher.exe".into(),
+            exe_name: "launcher.exe".into(),
+            package_family_name: None,
+            kernel_package_family: false,
+            matched_rule_id: None,
+            root_process_name: None,
+            evaluated_epoch: 0,
+            evaluated_roots_epoch: 0,
+            last_seen: Instant::now(),
+            exited: true,
+        });
+        let child_of_no_inherit = ProcessRecord {
+            pid: 880_301,
+            creation_time: 21_000,
+            parent_pid: root_no_child_pid,
+            exe_path: r"c:\windows\system32\curl.exe".into(),
+            exe_name: "curl.exe".into(),
+            package_family_name: None,
+            kernel_package_family: false,
+            matched_rule_id: None,
+            root_process_name: None,
+            evaluated_epoch: 0,
+            evaluated_roots_epoch: 0,
+            last_seen: Instant::now(),
+            exited: false,
+        };
+        assert!(tracker.resolve_record(child_of_no_inherit).is_none());
+    }
+
+    #[test]
+    fn run_session_unregister_enforces_ownership_and_prune_tracks_live_root() {
+        let tracker = ProcessTreeTracker::new();
+        let owner_sid = query_process_user_sid(std::process::id()).expect("query current user sid");
+        assert!(!owner_sid.is_empty());
+
+        let child = test_support::IsolatedTestExe::spawn_idle("run_session_live");
+        let child_pid = child.pid();
+        let live = query_live_process(child_pid).expect("query live child");
+        assert!(is_process_alive_with_creation_time(
+            child_pid,
+            live.creation_time
+        ));
+
+        let sid1 = antlane_common::new_run_session_id();
+        let mut sess = make_test_run_session(
+            sid1,
+            child_pid,
+            live.creation_time,
+            &child.file_name(),
+            true,
+            11_111,
+            22_222,
+        );
+        sess.owner_sid = owner_sid.clone();
+        tracker.register_run_session(sess);
+
+        assert_eq!(tracker.active_run_session_counts(&owner_sid), (1, 1));
+        assert!(tracker.prune_exited_run_sessions().is_empty());
+
+        // Non-elevated mismatched caller is rejected
+        assert!(tracker
+            .unregister_run_session(sid1, 99_999, 22_222, false)
+            .is_err());
+        assert!(tracker
+            .unregister_run_session(sid1, 11_111, 33_333, false)
+            .is_err());
+
+        // Matching owner succeeds
+        let removed = tracker
+            .unregister_run_session(sid1, 11_111, 22_222, false)
+            .expect("owner unregister succeeds")
+            .expect("session existed");
+        assert_eq!(removed.session_id, sid1);
+        assert_eq!(tracker.active_run_session_counts(&owner_sid), (0, 0));
+
+        // Dead root gets pruned automatically
+        let dead_sid = antlane_common::new_run_session_id();
+        tracker.register_run_session(make_test_run_session(
+            dead_sid,
+            999_777,
+            12_345,
+            "gone.exe",
+            true,
+            11_111,
+            22_222,
+        ));
+        let pruned = tracker.prune_exited_run_sessions();
+        assert_eq!(pruned.len(), 1);
+        assert_eq!(pruned[0].session_id, dead_sid);
     }
 }

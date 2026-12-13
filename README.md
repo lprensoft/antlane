@@ -214,7 +214,48 @@ powershell -ExecutionPolicy Bypass -File scripts\run-dev-elevated.ps1
 
 ---
 
-## 命令行管理与紧急解锁
+## 命令行运行（`antlane run`）与后台服务管理
+
+### 1. 使用 `antlane run` 为任意命令行程序透明代理
+
+通过 `antlane.com`（安装版可选择自动加入系统 `PATH`，`antlane.exe run` 同样兼容），无需提前添加永久规则，即可直接以会话级透明代理运行任意程序及其子进程树：
+
+```powershell
+antlane run [ANTLANE_OPTIONS...] [--] <COMMAND> [COMMAND_ARGS...]
+```
+
+- **参数边界规则**：仅位于 `<COMMAND>`（或 `--`）之前的参数归 `antlane run` 解析；遇到目标命令或 `--` 后立即停止解析，其后所有参数（包括 `-h`、`-p`、`-t`、`-v` 等）原样透传给 `<COMMAND>`。
+- **权限与优先级**：普通用户与管理员均可直接使用；不修改 `config.json` 与持久化 WFP 网络锁，已有管理员应用规则始终优先。
+
+| `antlane run` 参数 | 说明 |
+| :--- | :--- |
+| `-t, --target <GROUP_OR_NODE>` | 临时绑定内置内核策略组或代理节点（与 `-p` 互斥） |
+| `-p, --proxy <NAME_OR_ID>` | 临时绑定已配置的独立代理服务器名称或 UUID（与 `-t` 互斥） |
+| `--no-children` | 仅代理目标主进程，不继承到衍生子进程 |
+| `-d, --detach` | 后台启动后立即返回（退出码 `0`），服务将在进程树退出后自动清理会话 |
+| `--wait-children` | 等待主进程及其全部子进程退出后再返回（与 `-d` / `--no-children` 互斥） |
+| `--fail-closed, --strict` | 开启会话级严格防泄漏：禁用 `DIRECT` 回退并在内核/上游异常时阻断直连 |
+| `--allow-quic` | 允许本次会话使用 QUIC（UDP 443） |
+| `--bypass-tailscale` | 放行 Tailscale 网段直连 |
+| `--bypass-lan` | 放行 Antlane 全局局域网/NAS 直连白名单 |
+| `-C, --cwd <DIR>` | 指定目标程序的工作目录 |
+| `-v, --verbose` | 将会话、路由与退出诊断信息输出到 `stderr` |
+| `-q, --quiet` | 静默模式，抑制非致命警告提示（与 `-v` 互斥） |
+| `--dry-run` | 仅解析参数、定位命令并向服务校验策略，不实际启动目标进程 |
+| `-h, --help` | 显示 `antlane run` 帮助信息 |
+
+```powershell
+# 示例：透传目标程序自身的 -v / --proxy / -h 参数
+antlane run -t Japan curl -v --proxy http://ignored.local https://api.ip.sb
+
+# 示例：严格防泄漏模式等待整棵子进程树退出
+antlane run --fail-closed --wait-children cmd /c "git pull && npm install"
+
+# 示例：目标程序名以 '-' 开头时使用 `--` 显式分隔
+antlane run -p MyProxy -- -custom-tool.exe --help
+```
+
+### 2. `antlane-service.exe` 后台服务与紧急解锁
 
 `antlane-service.exe` 提供完整的后台与系统服务管理子命令（涉及内核操作或系统服务管理时需以管理员权限运行）：
 
