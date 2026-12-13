@@ -2404,20 +2404,46 @@ fn compute_exit_ip_hop_deadline(
     Some((now + EXIT_IP_PROVIDER_TIMEOUT).min(total_deadline))
 }
 
+fn has_purity_data(parsed: &ParsedExitIp) -> bool {
+    parsed.risk_score.is_some()
+        || parsed
+            .network_type
+            .is_some_and(|t| t != ExitIpNetworkType::Unknown)
+}
+
+fn has_geo_data(parsed: &ParsedExitIp) -> bool {
+    parsed.country_code.is_some()
+        || parsed.country.is_some()
+        || parsed.city.is_some()
+        || parsed.asn.is_some()
+        || parsed.isp.is_some()
+        || parsed.organization.is_some()
+}
+
 fn resolve_ipquery_secondary(
     mut primary: ParsedExitIp,
     primary_provider: String,
     primary_latency_ms: u64,
-    mut secondary: ParsedExitIp,
+    secondary: ParsedExitIp,
     secondary_latency_ms: u64,
 ) -> (ParsedExitIp, String, u64) {
-    if is_ipv6_addr(&primary.ip) {
-        if secondary.ip == primary.ip {
-            merge_purity_enrichment(&mut secondary, primary);
-        }
-        return (secondary, "ipquery.io".to_string(), secondary_latency_ms);
+    if secondary.ip == primary.ip {
+        merge_purity_enrichment(&mut primary, secondary);
+        return (primary, primary_provider, primary_latency_ms);
     }
-    merge_purity_enrichment(&mut primary, secondary);
+
+    if is_ipv6_addr(&primary.ip) {
+        let secondary_has_purity = has_purity_data(&secondary);
+        let adopt_secondary = if !is_ipv6_addr(&secondary.ip) {
+            secondary_has_purity || (!has_purity_data(&primary) && has_geo_data(&secondary))
+        } else {
+            !has_purity_data(&primary) && secondary_has_purity
+        };
+        if adopt_secondary {
+            return (secondary, "ipquery.io".to_string(), secondary_latency_ms);
+        }
+    }
+
     (primary, primary_provider, primary_latency_ms)
 }
 
@@ -3624,6 +3650,76 @@ mod tests {
         );
         assert_eq!(parse_gemini_html("<html><body>consent</body></html>"), None);
 
+        // UTF-8 multi-byte boundary safety regression tests (must never panic)
+        assert_eq!(
+            parse_gemini_html("...45631641,null,true,[[...],2,1,200,\"中文测试\",0]..."),
+            Some((AiServiceProbeStatus::Available, None))
+        );
+        assert_eq!(
+            parse_gemini_html("...45631641,null,true,\"countryCode\":\"中\"..."),
+            Some((AiServiceProbeStatus::Available, None))
+        );
+        assert_eq!(
+            parse_gemini_html("...45631641,null,true,2,1,200,\"中\",2,1,200,\"SGP\"..."),
+            Some((AiServiceProbeStatus::Available, Some("SG".to_string())))
+        );
+
+        // Gemini API fallback: only explicit location-not-supported is Restricted; auth errors get api_auth_required; non-auth 4xx gets None
+        assert_eq!(
+            parse_gemini_api_fallback(
+                400,
+                r#"{"error":{"code":400,"message":"User location is not supported for the API use.","status":"FAILED_PRECONDITION"}}"#
+            ),
+            (
+                AiServiceProbeStatus::Restricted,
+                Some("api_region_unsupported".to_string())
+            )
+        );
+        assert_eq!(
+            parse_gemini_api_fallback(
+                400,
+                r#"{"error":{"code":400,"message":"Billing must be enabled.","status":"FAILED_PRECONDITION"}}"#
+            ),
+            (AiServiceProbeStatus::Unknown, None)
+        );
+        assert_eq!(
+            parse_gemini_api_fallback(
+                400,
+                r#"{"error":{"code":400,"message":"API key not valid. Please pass a valid API key.","status":"INVALID_ARGUMENT","details":[{"reason":"API_KEY_INVALID"}]}}"#
+            ),
+            (
+                AiServiceProbeStatus::Unknown,
+                Some("api_auth_required".to_string())
+            )
+        );
+        assert_eq!(
+            parse_gemini_api_fallback(
+                401,
+                r#"{"error":{"code":401,"message":"Request had invalid authentication credentials.","status":"UNAUTHENTICATED"}}"#
+            ),
+            (
+                AiServiceProbeStatus::Unknown,
+                Some("api_auth_required".to_string())
+            )
+        );
+        assert_eq!(
+            parse_gemini_api_fallback(
+                403,
+                r#"{"error":{"code":403,"message":"Method doesn't allow unregistered callers (callers without established identity). Please use API Key or other form of API credential.","status":"PERMISSION_DENIED"}}"#
+            ),
+            (
+                AiServiceProbeStatus::Unknown,
+                Some("api_auth_required".to_string())
+            )
+        );
+        assert_eq!(
+            parse_gemini_api_fallback(502, "Bad Gateway"),
+            (AiServiceProbeStatus::Error, Some("HTTP 502".to_string()))
+        );
+    }
+
+    #[test]
+    fn exit_ip_secondary_enrichment_and_deadline_logic() {
         // IPv6 purity enrichment: fills risk & network_type when primary IPPure omits them, ignores mismatched IP
         let mut ippure_v6 = parse_ippure_info(
             r#"{
@@ -3715,8 +3811,8 @@ mod tests {
             Some(ExitIpNetworkType::Mobile)
         )));
 
-        // IPv6 primary + IPv4 secondary adopts secondary completely without mixing primary fields
-        let v6_primary = ParsedExitIp {
+        // IPv6 primary (incomplete purity) + IPv4 secondary (complete) adopts secondary completely
+        let v6_primary_incomplete = ParsedExitIp {
             ip: "2a0c:4e04:8807:1a01:b99b:a5b2:538d:9ae5".to_string(),
             country: Some("Taiwan".to_string()),
             country_code: Some("TW".to_string()),
@@ -3740,7 +3836,7 @@ mod tests {
         )
         .unwrap();
         let (resolved_v4, resolved_provider, resolved_latency) = resolve_ipquery_secondary(
-            v6_primary.clone(),
+            v6_primary_incomplete.clone(),
             "IPPure".to_string(),
             120,
             v4_secondary,
@@ -3754,7 +3850,7 @@ mod tests {
         assert_eq!(resolved_v4.network_type, Some(ExitIpNetworkType::Datacenter));
         assert_eq!(resolved_v4.is_native, None);
 
-        // IPv6 primary + same-IPv6 secondary adopts secondary and backfills missing fields from primary
+        // IPv6 primary (incomplete) + same-IPv6 secondary merges into primary, preserving primary provider/latency
         let v6_secondary_partial = ParsedExitIp {
             ip: "2a0c:4e04:8807:1a01:b99b:a5b2:538d:9ae5".to_string(),
             country: None,
@@ -3770,15 +3866,19 @@ mod tests {
             is_native: None,
         };
         let (resolved_same_v6, same_v6_provider, same_v6_latency) = resolve_ipquery_secondary(
-            v6_primary,
+            v6_primary_incomplete.clone(),
             "IPPure".to_string(),
             120,
             v6_secondary_partial,
             95,
         );
-        assert_eq!(same_v6_provider, "ipquery.io");
-        assert_eq!(same_v6_latency, 95);
+        assert_eq!(same_v6_provider, "IPPure");
+        assert_eq!(same_v6_latency, 120);
         assert_eq!(resolved_same_v6.risk_score, Some(0));
+        assert_eq!(
+            resolved_same_v6.risk_provider.as_deref(),
+            Some("ipquery.io")
+        );
         assert_eq!(
             resolved_same_v6.network_type,
             Some(ExitIpNetworkType::Datacenter)
@@ -3787,6 +3887,109 @@ mod tests {
         assert_eq!(resolved_same_v6.city.as_deref(), Some("Taipei"));
         assert_eq!(resolved_same_v6.asn, Some(21859));
         assert_eq!(resolved_same_v6.is_native, Some(false));
+
+        // Boundary 1 & 2: bare IPv4 secondary (only IP) must NOT overwrite complete or incomplete IPv6 primary
+        let v6_primary_complete = ParsedExitIp {
+            ip: "2a0c:4e04:8807:1a01:b99b:a5b2:538d:9ae5".to_string(),
+            country: Some("Taiwan".to_string()),
+            country_code: Some("TW".to_string()),
+            region: None,
+            city: Some("Taipei".to_string()),
+            isp: Some("UAB Linama".to_string()),
+            asn: Some(21859),
+            organization: Some("UAB Linama".to_string()),
+            risk_score: Some(15),
+            risk_provider: Some("IPPure".to_string()),
+            network_type: Some(ExitIpNetworkType::Residential),
+            is_native: Some(true),
+        };
+        let bare_v4_secondary = parse_ipquery_info(r#"{"ip": "79.176.81.141"}"#).unwrap();
+        let (keep_complete_v6, keep_complete_provider, keep_complete_latency) =
+            resolve_ipquery_secondary(
+                v6_primary_complete.clone(),
+                "IPPure".to_string(),
+                120,
+                bare_v4_secondary.clone(),
+                75,
+            );
+        assert_eq!(keep_complete_provider, "IPPure");
+        assert_eq!(keep_complete_latency, 120);
+        assert_eq!(keep_complete_v6.ip, "2a0c:4e04:8807:1a01:b99b:a5b2:538d:9ae5");
+        assert_eq!(keep_complete_v6.risk_score, Some(15));
+        assert_eq!(keep_complete_v6.country_code.as_deref(), Some("TW"));
+
+        let (keep_incomplete_v6, keep_incomplete_provider, keep_incomplete_latency) =
+            resolve_ipquery_secondary(
+                v6_primary_incomplete.clone(),
+                "IPPure".to_string(),
+                120,
+                bare_v4_secondary,
+                75,
+            );
+        assert_eq!(keep_incomplete_provider, "IPPure");
+        assert_eq!(keep_incomplete_latency, 120);
+        assert_eq!(
+            keep_incomplete_v6.ip,
+            "2a0c:4e04:8807:1a01:b99b:a5b2:538d:9ae5"
+        );
+        assert_eq!(keep_incomplete_v6.city.as_deref(), Some("Taipei"));
+
+        // Boundary 3: different bare IPv6 secondary must NOT overwrite complete IPv6 primary
+        let bare_other_v6 = parse_ipquery_info(r#"{"ip": "2a0c:4e04::2"}"#).unwrap();
+        let (keep_vs_bare_v6, keep_bare_v6_provider, keep_bare_v6_latency) =
+            resolve_ipquery_secondary(
+                v6_primary_complete.clone(),
+                "IPPure".to_string(),
+                120,
+                bare_other_v6,
+                70,
+            );
+        assert_eq!(keep_bare_v6_provider, "IPPure");
+        assert_eq!(keep_bare_v6_latency, 120);
+        assert_eq!(keep_vs_bare_v6.ip, "2a0c:4e04:8807:1a01:b99b:a5b2:538d:9ae5");
+        assert_eq!(keep_vs_bare_v6.risk_score, Some(15));
+
+        // Boundary 4: complete IPv6 primary + same-IPv6 secondary with different risk preserves primary score/provider
+        let same_v6_different_score = parse_ipquery_info(
+            r#"{
+                "ip": "2a0c:4e04:8807:1a01:b99b:a5b2:538d:9ae5",
+                "risk": { "is_mobile": false, "is_datacenter": true, "risk_score": 40 }
+            }"#,
+        )
+        .unwrap();
+        let (preserved_v6, preserved_provider, preserved_latency) = resolve_ipquery_secondary(
+            v6_primary_complete,
+            "IPPure".to_string(),
+            120,
+            same_v6_different_score,
+            80,
+        );
+        assert_eq!(preserved_provider, "IPPure");
+        assert_eq!(preserved_latency, 120);
+        assert_eq!(preserved_v6.risk_score, Some(15));
+        assert_eq!(preserved_v6.risk_provider.as_deref(), Some("IPPure"));
+        assert_eq!(preserved_v6.network_type, Some(ExitIpNetworkType::Residential));
+
+        // Boundary 5: incomplete IPv6 primary + different IPv6 secondary WITH purity adopts secondary
+        let other_v6_with_purity = parse_ipquery_info(
+            r#"{
+                "ip": "2a0c:4e04::2",
+                "location": { "country": "Singapore", "country_code": "SG" },
+                "risk": { "is_mobile": false, "is_datacenter": true, "risk_score": 5 }
+            }"#,
+        )
+        .unwrap();
+        let (adopted_other_v6, adopted_provider, adopted_latency) = resolve_ipquery_secondary(
+            v6_primary_incomplete,
+            "IPPure".to_string(),
+            120,
+            other_v6_with_purity,
+            65,
+        );
+        assert_eq!(adopted_provider, "ipquery.io");
+        assert_eq!(adopted_latency, 65);
+        assert_eq!(adopted_other_v6.ip, "2a0c:4e04::2");
+        assert_eq!(adopted_other_v6.risk_score, Some(5));
 
         // IPv4 primary (risk=25, network=Unknown) + same-IPv4 secondary upgrades Unknown -> Datacenter while preserving primary risk/native/provider
         let v4_primary_unknown = make_probe_ip(
@@ -3851,73 +4054,6 @@ mod tests {
         assert_eq!(
             compute_exit_ip_hop_deadline(short_total + Duration::from_millis(1), short_total),
             None
-        );
-
-        // UTF-8 multi-byte boundary safety regression tests (must never panic)
-        assert_eq!(
-            parse_gemini_html("...45631641,null,true,[[...],2,1,200,\"中文测试\",0]..."),
-            Some((AiServiceProbeStatus::Available, None))
-        );
-        assert_eq!(
-            parse_gemini_html("...45631641,null,true,\"countryCode\":\"中\"..."),
-            Some((AiServiceProbeStatus::Available, None))
-        );
-        assert_eq!(
-            parse_gemini_html("...45631641,null,true,2,1,200,\"中\",2,1,200,\"SGP\"..."),
-            Some((AiServiceProbeStatus::Available, Some("SG".to_string())))
-        );
-
-        // Gemini API fallback: only explicit location-not-supported is Restricted; auth errors get api_auth_required; non-auth 4xx gets None
-        assert_eq!(
-            parse_gemini_api_fallback(
-                400,
-                r#"{"error":{"code":400,"message":"User location is not supported for the API use.","status":"FAILED_PRECONDITION"}}"#
-            ),
-            (
-                AiServiceProbeStatus::Restricted,
-                Some("api_region_unsupported".to_string())
-            )
-        );
-        assert_eq!(
-            parse_gemini_api_fallback(
-                400,
-                r#"{"error":{"code":400,"message":"Billing must be enabled.","status":"FAILED_PRECONDITION"}}"#
-            ),
-            (AiServiceProbeStatus::Unknown, None)
-        );
-        assert_eq!(
-            parse_gemini_api_fallback(
-                400,
-                r#"{"error":{"code":400,"message":"API key not valid. Please pass a valid API key.","status":"INVALID_ARGUMENT","details":[{"reason":"API_KEY_INVALID"}]}}"#
-            ),
-            (
-                AiServiceProbeStatus::Unknown,
-                Some("api_auth_required".to_string())
-            )
-        );
-        assert_eq!(
-            parse_gemini_api_fallback(
-                401,
-                r#"{"error":{"code":401,"message":"Request had invalid authentication credentials.","status":"UNAUTHENTICATED"}}"#
-            ),
-            (
-                AiServiceProbeStatus::Unknown,
-                Some("api_auth_required".to_string())
-            )
-        );
-        assert_eq!(
-            parse_gemini_api_fallback(
-                403,
-                r#"{"error":{"code":403,"message":"Method doesn't allow unregistered callers (callers without established identity). Please use API Key or other form of API credential.","status":"PERMISSION_DENIED"}}"#
-            ),
-            (
-                AiServiceProbeStatus::Unknown,
-                Some("api_auth_required".to_string())
-            )
-        );
-        assert_eq!(
-            parse_gemini_api_fallback(502, "Bad Gateway"),
-            (AiServiceProbeStatus::Error, Some("HTTP 502".to_string()))
         );
     }
 
