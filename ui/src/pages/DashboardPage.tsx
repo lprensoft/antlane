@@ -4,8 +4,10 @@ import type { SettingsFocusTarget } from "./SettingsPage";
 import {
   BUILTIN_MIHOMO_PROXY_ID,
   parseCustomProxyMihomoName,
+  type AiServiceProbeResult,
   type EngineStatus,
   type ExitIpInfo,
+  type ExitIpNetworkType,
   type Locale,
   type MihomoConfig,
   type MihomoMode,
@@ -174,6 +176,134 @@ function formatExitOrg(info: ExitIpInfo): string {
     return `AS${info.asn}`;
   }
   return orgRaw;
+}
+
+const AI_PROBE_SERVICES: ReadonlyArray<{ id: string; label: string }> = [
+  { id: "chatgpt", label: "ChatGPT" },
+  { id: "claude", label: "Claude" },
+  { id: "gemini", label: "Gemini" },
+];
+
+function getLocalizedCountryName(code: string | null | undefined, locale: Locale): string {
+  if (!code) return "";
+  const upper = code.trim().toUpperCase();
+  if (!upper) return "";
+  try {
+    const displayNames = new Intl.DisplayNames([locale], { type: "region" });
+    const localized = displayNames.of(upper);
+    if (localized && localized !== upper) {
+      return `${localized} (${upper})`;
+    }
+  } catch {
+    // ignore Intl errors on unsupported platforms
+  }
+  return upper;
+}
+
+function getRiskBadgeMeta(
+  score: number,
+  provider: string | null | undefined,
+  t: (key: TranslationKey, params?: Record<string, string | number>) => string,
+): { toneClass: string; label: string; title?: string } {
+  const clamped = Math.max(0, Math.min(100, Math.round(score)));
+  const toneClass =
+    clamped <= 25 ? "is-low" : clamped <= 60 ? "is-mid" : "is-high";
+  const key =
+    clamped <= 25
+      ? "dash.exitRiskLow"
+      : clamped <= 60
+        ? "dash.exitRiskMid"
+        : "dash.exitRiskHigh";
+  return {
+    toneClass,
+    label: t(key, { score: clamped }),
+    title: provider ? t("dash.exitRiskTip", { provider }) : undefined,
+  };
+}
+
+function getNetworkTypeTag(
+  networkType: ExitIpNetworkType | null | undefined,
+  t: (key: TranslationKey, params?: Record<string, string | number>) => string,
+): { cls: string; label: string } | null {
+  switch (networkType) {
+    case "residential":
+      return { cls: "is-residential", label: t("dash.exitTypeResidential") };
+    case "datacenter":
+      return { cls: "is-datacenter", label: t("dash.exitTypeDatacenter") };
+    case "mobile":
+      return { cls: "is-mobile", label: t("dash.exitTypeMobile") };
+    default:
+      return null;
+  }
+}
+
+function formatAiProbePill(
+  serviceLabel: string,
+  probe: AiServiceProbeResult | undefined,
+  mainIp: string | null,
+  maskExitIp: boolean,
+  loading: boolean,
+  locale: Locale,
+  t: (key: TranslationKey, params?: Record<string, string | number>) => string,
+): { toneClass: string; badgeText: string; title: string } {
+  if (!probe) {
+    if (loading) {
+      return {
+        toneClass: "is-loading",
+        badgeText: "…",
+        title: `${serviceLabel} · ${t("dash.aiProbeChecking")}`,
+      };
+    }
+    return {
+      toneClass: "is-err",
+      badgeText: "—",
+      title: `${serviceLabel} · ${t("dash.aiProbeError")}`,
+    };
+  }
+
+  const cc = probe.country_code?.trim().toUpperCase() || "";
+  let toneClass = "is-err";
+  let badgeText = "—";
+  let statusText = t("dash.aiProbeError");
+
+  if (probe.status === "available") {
+    toneClass = "is-ok";
+    badgeText = cc ? `✓ ${cc}` : "✓";
+    statusText = t("dash.aiProbeAvailable");
+  } else if (probe.status === "restricted") {
+    toneClass = "is-restricted";
+    badgeText = cc ? `✗ ${cc}` : "✗";
+    statusText = t("dash.aiProbeRestricted");
+  }
+
+  const parts: string[] = [`${serviceLabel} · ${statusText}`];
+  const locText = getLocalizedCountryName(cc, locale);
+  if (locText) {
+    parts.push(locText);
+  }
+  if (probe.latency_ms > 0) {
+    parts.push(`${probe.latency_ms} ms`);
+  }
+  if (probe.exit_ip) {
+    const shownIp = maskExitIp ? maskIpAddress(probe.exit_ip) : probe.exit_ip;
+    const isSplit = Boolean(mainIp && probe.exit_ip !== mainIp);
+    parts.push(
+      isSplit
+        ? `IP: ${shownIp} (${t("dash.aiProbeSplitExit")})`
+        : `IP: ${shownIp}`,
+    );
+  }
+  if (probe.detail === "api_fallback") {
+    parts.push(t("dash.aiProbeApiFallback"));
+  } else if (probe.detail && probe.status === "error") {
+    parts.push(probe.detail);
+  }
+
+  return {
+    toneClass,
+    badgeText,
+    title: parts.join(" · "),
+  };
 }
 
 export function countRealMihomoNodes(snapshot: MihomoProxiesSnapshot | null): number {
@@ -984,7 +1114,7 @@ export function DashboardPage({
           </div>
         </div>
 
-        {/* Row 2 Right: Exit IP Card + 3 Stacked Metric Cards */}
+        {/* Row 2 Right: Exit & AI Probe Card + Merged 3-Column Metric Strip */}
         <div className="dash-metrics-stack">
           <div className="dash-exit-card">
             <div className="dash-exit-head">
@@ -1102,7 +1232,72 @@ export function DashboardPage({
                       )}
                     </span>
                   </button>
+                  {typeof exitIpInfo.risk_score === "number" && (() => {
+                    const risk = getRiskBadgeMeta(
+                      exitIpInfo.risk_score,
+                      exitIpInfo.risk_provider,
+                      t,
+                    );
+                    return (
+                      <span
+                        className={`dash-exit-risk ${risk.toneClass}`}
+                        title={risk.title}
+                      >
+                        <span className="dash-exit-risk-dot" aria-hidden="true" />
+                        <span>{risk.label}</span>
+                      </span>
+                    );
+                  })()}
                 </div>
+
+                <div className="dash-exit-meta-row">
+                  <span
+                    className="dash-exit-loc"
+                    title={formatExitLocation(
+                      exitIpInfo,
+                      locale,
+                      t("dash.exitIpUnknownLoc"),
+                    )}
+                  >
+                    {countryCodeToFlag(exitIpInfo.country_code) ? (
+                      <span className="dash-exit-flag">
+                        {countryCodeToFlag(exitIpInfo.country_code)}
+                      </span>
+                    ) : null}
+                    <span className="dash-exit-loc-text">
+                      {formatExitLocation(
+                        exitIpInfo,
+                        locale,
+                        t("dash.exitIpUnknownLoc"),
+                      )}
+                    </span>
+                  </span>
+                  {(() => {
+                    const netTag = getNetworkTypeTag(exitIpInfo.network_type, t);
+                    const nativeTag =
+                      typeof exitIpInfo.is_native === "boolean"
+                        ? exitIpInfo.is_native
+                          ? { cls: "is-native", label: t("dash.exitNative") }
+                          : { cls: "is-broadcast", label: t("dash.exitBroadcast") }
+                        : null;
+                    if (!netTag && !nativeTag) return null;
+                    return (
+                      <span className="dash-exit-tags">
+                        {netTag && (
+                          <span className={`dash-exit-tag ${netTag.cls}`}>
+                            {netTag.label}
+                          </span>
+                        )}
+                        {nativeTag && (
+                          <span className={`dash-exit-tag ${nativeTag.cls}`}>
+                            {nativeTag.label}
+                          </span>
+                        )}
+                      </span>
+                    );
+                  })()}
+                </div>
+
                 <div className="dash-exit-meta">
                   <span
                     className="dash-exit-org"
@@ -1110,31 +1305,9 @@ export function DashboardPage({
                   >
                     {formatExitOrg(exitIpInfo) || exitIpInfo.provider}
                   </span>
-                  {exitIpError ? (
+                  {exitIpError && (
                     <span className="dash-exit-err-inline" title={exitIpError}>
                       {exitIpError}
-                    </span>
-                  ) : (
-                    <span
-                      className="dash-exit-loc"
-                      title={formatExitLocation(
-                        exitIpInfo,
-                        locale,
-                        t("dash.exitIpUnknownLoc"),
-                      )}
-                    >
-                      {countryCodeToFlag(exitIpInfo.country_code) ? (
-                        <span className="dash-exit-flag">
-                          {countryCodeToFlag(exitIpInfo.country_code)}
-                        </span>
-                      ) : null}
-                      <span className="dash-exit-loc-text">
-                        {formatExitLocation(
-                          exitIpInfo,
-                          locale,
-                          t("dash.exitIpUnknownLoc"),
-                        )}
-                      </span>
                     </span>
                   )}
                 </div>
@@ -1163,98 +1336,134 @@ export function DashboardPage({
                 )}
               </div>
             )}
+
+            <div className="dash-ai-probes">
+              {AI_PROBE_SERVICES.map(({ id, label }) => {
+                const probe = exitIpInfo?.ai_probes?.find((p) => p.service === id);
+                const pill = formatAiProbePill(
+                  label,
+                  probe,
+                  exitIpInfo?.ip ?? null,
+                  maskExitIp,
+                  exitIpLoading,
+                  locale,
+                  t,
+                );
+                return (
+                  <div
+                    key={id}
+                    className={`dash-ai-pill ${pill.toneClass}`}
+                    title={pill.title}
+                  >
+                    <span className="dash-ai-name">{label}</span>
+                    <span className="dash-ai-status mono">{pill.badgeText}</span>
+                  </div>
+                );
+              })}
+            </div>
           </div>
 
-          <div
-            className="dash-metric-card is-stacked"
-            onClick={() => onNavigate("proxies")}
-            role="button"
-            tabIndex={0}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" || e.key === " ") onNavigate("proxies");
-            }}
-          >
-            <div className="dash-metric-left">
-              <span className="dash-tile-icon is-blue">
-                <ServerIcon width={16} height={16} />
-              </span>
-              <span className="dash-metric-label">{t("dash.metricProxies")}</span>
-            </div>
-            <div className="dash-metric-right">
-              <span className="dash-metric-value mono">{totalProxiesMetric}</span>
-              <button
-                type="button"
-                className="dash-plus-btn"
-                aria-label={t("dash.metricProxies")}
-                onClick={(e) => {
-                  e.stopPropagation();
+          <div className="dash-metrics-strip">
+            <div
+              className="dash-metric-cell"
+              onClick={() => onNavigate("proxies")}
+              role="button"
+              tabIndex={0}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
                   onNavigate("proxies");
-                }}
-              >
-                <PlusIcon width={14} height={14} />
-              </button>
+                }
+              }}
+            >
+              <div className="dash-metric-cell-top">
+                <span className="dash-tile-icon is-blue is-sm">
+                  <ServerIcon width={15} height={15} />
+                </span>
+                <button
+                  type="button"
+                  className="dash-plus-btn"
+                  aria-label={t("dash.metricProxies")}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onNavigate("proxies");
+                  }}
+                >
+                  <PlusIcon width={13} height={13} />
+                </button>
+              </div>
+              <div className="dash-metric-cell-bottom">
+                <div className="dash-metric-value mono">{totalProxiesMetric}</div>
+                <div className="dash-metric-label">{t("dash.metricProxies")}</div>
+              </div>
             </div>
-          </div>
 
-          <div
-            className="dash-metric-card is-stacked"
-            onClick={() => onNavigate("rules")}
-            role="button"
-            tabIndex={0}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" || e.key === " ") onNavigate("rules");
-            }}
-          >
-            <div className="dash-metric-left">
-              <span className="dash-tile-icon is-magenta">
-                <RulesIcon width={16} height={16} />
-              </span>
-              <span className="dash-metric-label">{t("dash.metricRules")}</span>
+            <div
+              className="dash-metric-cell"
+              onClick={() => onNavigate("rules")}
+              role="button"
+              tabIndex={0}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  onNavigate("rules");
+                }
+              }}
+            >
+              <div className="dash-metric-cell-top">
+                <span className="dash-tile-icon is-magenta is-sm">
+                  <RulesIcon width={15} height={15} />
+                </span>
+                <button
+                  type="button"
+                  className="dash-plus-btn"
+                  aria-label={t("rules.newRule")}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onNavigate("rules", adminUnavailable ? undefined : { openNewRule: true });
+                  }}
+                >
+                  <PlusIcon width={13} height={13} />
+                </button>
+              </div>
+              <div className="dash-metric-cell-bottom">
+                <div className="dash-metric-value mono">{rulesCount}</div>
+                <div className="dash-metric-label">{t("dash.metricRules")}</div>
+              </div>
             </div>
-            <div className="dash-metric-right">
-              <span className="dash-metric-value mono">{rulesCount}</span>
-              <button
-                type="button"
-                className="dash-plus-btn"
-                aria-label={t("rules.newRule")}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onNavigate("rules", adminUnavailable ? undefined : { openNewRule: true });
-                }}
-              >
-                <PlusIcon width={14} height={14} />
-              </button>
-            </div>
-          </div>
 
-          <div
-            className="dash-metric-card is-stacked"
-            onClick={() => onNavigate("profiles")}
-            role="button"
-            tabIndex={0}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" || e.key === " ") onNavigate("profiles");
-            }}
-          >
-            <div className="dash-metric-left">
-              <span className="dash-tile-icon is-amber">
-                <LayersIcon width={16} height={16} />
-              </span>
-              <span className="dash-metric-label">{t("dash.metricProfiles")}</span>
-            </div>
-            <div className="dash-metric-right">
-              <span className="dash-metric-value mono">{profiles.length}</span>
-              <button
-                type="button"
-                className="dash-plus-btn"
-                aria-label={t("profiles.addRemoteBtn")}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onNavigate("profiles", { openAddSub: true });
-                }}
-              >
-                <PlusIcon width={14} height={14} />
-              </button>
+            <div
+              className="dash-metric-cell"
+              onClick={() => onNavigate("profiles")}
+              role="button"
+              tabIndex={0}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  onNavigate("profiles");
+                }
+              }}
+            >
+              <div className="dash-metric-cell-top">
+                <span className="dash-tile-icon is-amber is-sm">
+                  <LayersIcon width={15} height={15} />
+                </span>
+                <button
+                  type="button"
+                  className="dash-plus-btn"
+                  aria-label={t("profiles.addRemoteBtn")}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onNavigate("profiles", { openAddSub: true });
+                  }}
+                >
+                  <PlusIcon width={13} height={13} />
+                </button>
+              </div>
+              <div className="dash-metric-cell-bottom">
+                <div className="dash-metric-value mono">{profiles.length}</div>
+                <div className="dash-metric-label">{t("dash.metricProfiles")}</div>
+              </div>
             </div>
           </div>
         </div>

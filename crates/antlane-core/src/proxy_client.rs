@@ -1,7 +1,10 @@
 use antlane_common::{
-    ExitIpInfo, MihomoMode, ProxyHealthStatus, ProxyProtocol, ProxyServerConfig,
+    AiServiceProbeResult, AiServiceProbeStatus, ExitIpInfo, ExitIpNetworkType, MihomoMode,
+    ProxyHealthStatus, ProxyProtocol, ProxyServerConfig,
 };
 use anyhow::{anyhow, Context, Result};
+use flate2::read::GzDecoder;
+use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -777,7 +780,11 @@ pub async fn probe_proxy(proxy: &ProxyServerConfig) -> ProxyHealthStatus {
 
 const MAX_EXIT_IP_HEADER_BYTES: usize = 16 * 1024;
 const MAX_EXIT_IP_RESP_BYTES: usize = 64 * 1024;
-const EXIT_IP_PROVIDER_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_GEMINI_RAW_RESP_BYTES: usize = 256 * 1024;
+const MAX_GEMINI_DECOMPRESSED_BYTES: usize = 512 * 1024;
+const EXIT_IP_PROVIDER_TIMEOUT: Duration = Duration::from_millis(3500);
+const AI_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const AI_BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ChunkDecodeStatus {
@@ -787,8 +794,45 @@ enum ChunkDecodeStatus {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ParsedHttpHeaders {
+    status_code: u16,
     is_chunked: bool,
     content_length: Option<usize>,
+    content_encoding: Option<String>,
+    location: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FlexHttpResponse {
+    status_code: u16,
+    location: Option<String>,
+    body: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FlexHttpOptions<'a> {
+    user_agent: &'a str,
+    accept: &'a str,
+    accept_encoding: &'a str,
+    accept_language: Option<&'a str>,
+    max_raw_bytes: usize,
+    max_decompressed_bytes: usize,
+    allow_non_2xx: bool,
+    allow_gzip: bool,
+}
+
+impl<'a> Default for FlexHttpOptions<'a> {
+    fn default() -> Self {
+        Self {
+            user_agent: concat!("Antlane/", env!("CARGO_PKG_VERSION")),
+            accept: "application/json, text/plain",
+            accept_encoding: "identity",
+            accept_language: None,
+            max_raw_bytes: MAX_EXIT_IP_RESP_BYTES,
+            max_decompressed_bytes: MAX_EXIT_IP_RESP_BYTES,
+            allow_non_2xx: false,
+            allow_gzip: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -801,6 +845,10 @@ struct ParsedExitIp {
     isp: Option<String>,
     asn: Option<u32>,
     organization: Option<String>,
+    risk_score: Option<u8>,
+    risk_provider: Option<String>,
+    network_type: Option<ExitIpNetworkType>,
+    is_native: Option<bool>,
 }
 
 fn sanitize_geo_text(input: Option<&str>, max_chars: usize) -> Option<String> {
@@ -841,7 +889,7 @@ fn validate_ip_string(raw: &str) -> Result<String> {
     Ok(addr.to_string())
 }
 
-fn try_decode_chunked_body(raw: &[u8]) -> Result<ChunkDecodeStatus> {
+fn try_decode_chunked_body_with_limit(raw: &[u8], max_bytes: usize) -> Result<ChunkDecodeStatus> {
     let mut out = Vec::new();
     let mut rest = raw;
     loop {
@@ -860,9 +908,7 @@ fn try_decode_chunked_body(raw: &[u8]) -> Result<ChunkDecodeStatus> {
             }
             return Ok(ChunkDecodeStatus::Incomplete);
         }
-        if chunk_len > MAX_EXIT_IP_RESP_BYTES
-            || out.len().saturating_add(chunk_len) > MAX_EXIT_IP_RESP_BYTES
-        {
+        if chunk_len > max_bytes || out.len().saturating_add(chunk_len) > max_bytes {
             return Err(anyhow!("Chunked response body exceeded limit"));
         }
         let needed = chunk_len
@@ -879,14 +925,25 @@ fn try_decode_chunked_body(raw: &[u8]) -> Result<ChunkDecodeStatus> {
     }
 }
 
-fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>> {
-    match try_decode_chunked_body(raw)? {
+fn decode_chunked_body_with_limit(raw: &[u8], max_bytes: usize) -> Result<Vec<u8>> {
+    match try_decode_chunked_body_with_limit(raw, max_bytes)? {
         ChunkDecodeStatus::Complete(bytes) => Ok(bytes),
         ChunkDecodeStatus::Incomplete => Err(anyhow!("Malformed or truncated HTTP chunked response")),
     }
 }
 
-fn parse_http_headers(header_bytes: &[u8], host: &str) -> Result<ParsedHttpHeaders> {
+#[cfg(test)]
+fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>> {
+    decode_chunked_body_with_limit(raw, MAX_EXIT_IP_RESP_BYTES)
+}
+
+fn parse_http_headers_flex(
+    header_bytes: &[u8],
+    host: &str,
+    max_raw_bytes: usize,
+    allow_non_2xx: bool,
+    allow_gzip: bool,
+) -> Result<ParsedHttpHeaders> {
     let header_str =
         std::str::from_utf8(header_bytes).map_err(|_| anyhow!("Non-UTF8 HTTP headers from {host}"))?;
     let mut lines = header_str.split("\r\n");
@@ -896,12 +953,14 @@ fn parse_http_headers(header_bytes: &[u8], host: &str) -> Result<ParsedHttpHeade
         .nth(1)
         .and_then(|s| s.parse::<u16>().ok())
         .ok_or_else(|| anyhow!("Invalid HTTP status line from {host}: {status_line}"))?;
-    if !(200..300).contains(&status_code) {
+    if !allow_non_2xx && !(200..300).contains(&status_code) {
         return Err(anyhow!("HTTP {status_code} from {host}"));
     }
 
     let mut is_chunked = false;
     let mut content_length: Option<usize> = None;
+    let mut content_encoding: Option<String> = None;
+    let mut location: Option<String> = None;
     for line in lines {
         let Some((name, val)) = line.split_once(':') else {
             continue;
@@ -916,9 +975,9 @@ fn parse_http_headers(header_bytes: &[u8], host: &str) -> Result<ParsedHttpHeade
             let parsed_len = header_val
                 .parse::<usize>()
                 .map_err(|_| anyhow!("Invalid Content-Length '{header_val}' from {host}"))?;
-            if parsed_len > MAX_EXIT_IP_RESP_BYTES {
+            if parsed_len > max_raw_bytes {
                 return Err(anyhow!(
-                    "Content-Length {parsed_len} from {host} exceeded {MAX_EXIT_IP_RESP_BYTES} byte limit"
+                    "Content-Length {parsed_len} from {host} exceeded {max_raw_bytes} byte limit"
                 ));
             }
             content_length = Some(parsed_len);
@@ -926,23 +985,65 @@ fn parse_http_headers(header_bytes: &[u8], host: &str) -> Result<ParsedHttpHeade
             && !header_val.is_empty()
             && !header_val.eq_ignore_ascii_case("identity")
         {
-            return Err(anyhow!(
-                "Unsupported Content-Encoding '{header_val}' from {host}"
-            ));
+            if allow_gzip && header_val.eq_ignore_ascii_case("gzip") {
+                content_encoding = Some("gzip".to_string());
+            } else {
+                return Err(anyhow!(
+                    "Unsupported Content-Encoding '{header_val}' from {host}"
+                ));
+            }
+        } else if header_name.eq_ignore_ascii_case("location") && !header_val.is_empty() {
+            location = Some(header_val.to_string());
         }
     }
 
     Ok(ParsedHttpHeaders {
+        status_code,
         is_chunked,
         content_length,
+        content_encoding,
+        location,
     })
 }
 
-async fn read_http_response_body_until<S: AsyncRead + Unpin>(
+fn finalize_http_body(
+    host: &str,
+    hdrs: &ParsedHttpHeaders,
+    raw_body: Vec<u8>,
+    max_decompressed_bytes: usize,
+) -> Result<FlexHttpResponse> {
+    let body = if hdrs.content_encoding.as_deref() == Some("gzip") {
+        let mut decoder = GzDecoder::new(&raw_body[..]).take(max_decompressed_bytes as u64 + 1);
+        let mut decompressed = Vec::new();
+        decoder
+            .read_to_end(&mut decompressed)
+            .with_context(|| format!("Failed decompressing gzip response from {host}"))?;
+        if decompressed.len() > max_decompressed_bytes {
+            return Err(anyhow!(
+                "Decompressed HTTP response from {host} exceeded {max_decompressed_bytes} byte limit"
+            ));
+        }
+        decompressed
+    } else {
+        raw_body
+    };
+
+    Ok(FlexHttpResponse {
+        status_code: hdrs.status_code,
+        location: hdrs.location.clone(),
+        body,
+    })
+}
+
+async fn read_http_response_flex_from_stream<S: AsyncRead + Unpin>(
     stream: &mut S,
     host: &str,
     deadline: TokioInstant,
-) -> Result<String> {
+    max_raw_bytes: usize,
+    max_decompressed_bytes: usize,
+    allow_non_2xx: bool,
+    allow_gzip: bool,
+) -> Result<FlexHttpResponse> {
     let mut raw = Vec::with_capacity(2048);
     let mut buf = [0u8; 4096];
     let mut parsed_headers: Option<(usize, ParsedHttpHeaders)> = None;
@@ -951,15 +1052,15 @@ async fn read_http_response_body_until<S: AsyncRead + Unpin>(
         if let Some((body_start, ref hdrs)) = parsed_headers {
             let body_slice = &raw[body_start..];
             if hdrs.is_chunked {
-                if let ChunkDecodeStatus::Complete(bytes) = try_decode_chunked_body(body_slice)? {
-                    return String::from_utf8(bytes)
-                        .map_err(|_| anyhow!("Non-UTF8 response body from {host}"));
+                if let ChunkDecodeStatus::Complete(bytes) =
+                    try_decode_chunked_body_with_limit(body_slice, max_raw_bytes)?
+                {
+                    return finalize_http_body(host, hdrs, bytes, max_decompressed_bytes);
                 }
             } else if let Some(expected_len) = hdrs.content_length {
                 if body_slice.len() >= expected_len {
                     let bytes = body_slice[..expected_len].to_vec();
-                    return String::from_utf8(bytes)
-                        .map_err(|_| anyhow!("Non-UTF8 response body from {host}"));
+                    return finalize_http_body(host, hdrs, bytes, max_decompressed_bytes);
                 }
             }
         }
@@ -975,7 +1076,7 @@ async fn read_http_response_body_until<S: AsyncRead + Unpin>(
             };
             let body_slice = &raw[body_start..];
             let body_bytes = if hdrs.is_chunked {
-                decode_chunked_body(body_slice)?
+                decode_chunked_body_with_limit(body_slice, max_raw_bytes)?
             } else if let Some(expected_len) = hdrs.content_length {
                 if body_slice.len() < expected_len {
                     return Err(anyhow!(
@@ -987,20 +1088,25 @@ async fn read_http_response_body_until<S: AsyncRead + Unpin>(
             } else {
                 body_slice.to_vec()
             };
-            return String::from_utf8(body_bytes)
-                .map_err(|_| anyhow!("Non-UTF8 response body from {host}"));
+            return finalize_http_body(host, &hdrs, body_bytes, max_decompressed_bytes);
         }
 
-        if raw.len().saturating_add(n) > MAX_EXIT_IP_RESP_BYTES {
+        if raw.len().saturating_add(n) > max_raw_bytes {
             return Err(anyhow!(
-                "GeoIP HTTP response exceeded {MAX_EXIT_IP_RESP_BYTES} byte limit"
+                "GeoIP HTTP response exceeded {max_raw_bytes} byte limit"
             ));
         }
         raw.extend_from_slice(&buf[..n]);
 
         if parsed_headers.is_none() {
             if let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-                let hdrs = parse_http_headers(&raw[..hdr_end], host)?;
+                let hdrs = parse_http_headers_flex(
+                    &raw[..hdr_end],
+                    host,
+                    max_raw_bytes,
+                    allow_non_2xx,
+                    allow_gzip,
+                )?;
                 parsed_headers = Some((hdr_end + 4, hdrs));
             } else if raw.len() > MAX_EXIT_IP_HEADER_BYTES {
                 return Err(anyhow!(
@@ -1009,6 +1115,181 @@ async fn read_http_response_body_until<S: AsyncRead + Unpin>(
             }
         }
     }
+}
+
+#[cfg(test)]
+async fn read_http_response_body_until<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    host: &str,
+    deadline: TokioInstant,
+) -> Result<String> {
+    let resp = read_http_response_flex_from_stream(
+        stream,
+        host,
+        deadline,
+        MAX_EXIT_IP_RESP_BYTES,
+        MAX_EXIT_IP_RESP_BYTES,
+        false,
+        false,
+    )
+    .await?;
+    String::from_utf8(resp.body).map_err(|_| anyhow!("Non-UTF8 response body from {host}"))
+}
+
+fn parse_asn_value(val: &serde_json::Value) -> Option<u32> {
+    if let Some(n) = val.as_u64() {
+        return u32::try_from(n).ok();
+    }
+    let s = val.as_str()?.trim();
+    let stripped = s
+        .strip_prefix("AS")
+        .or_else(|| s.strip_prefix("as"))
+        .unwrap_or(s)
+        .trim();
+    stripped.parse::<u32>().ok()
+}
+
+fn parse_risk_score(val: Option<&serde_json::Value>) -> Option<u8> {
+    let v = val?;
+    if let Some(n) = v.as_u64() {
+        return Some(n.min(100) as u8);
+    }
+    if let Some(n) = v.as_i64() {
+        return Some(n.clamp(0, 100) as u8);
+    }
+    if let Some(f) = v.as_f64() {
+        if f.is_finite() {
+            return Some(f.round().clamp(0.0, 100.0) as u8);
+        }
+    }
+    None
+}
+
+fn parse_ippure_info(body: &str) -> Result<ParsedExitIp> {
+    let v: serde_json::Value =
+        serde_json::from_str(body.trim()).context("Invalid JSON from my.ippure.com")?;
+    let ip_str = v
+        .get("ip")
+        .and_then(|x| x.as_str())
+        .ok_or_else(|| anyhow!("Missing 'ip' in my.ippure.com response"))?;
+    let ip = validate_ip_string(ip_str)?;
+    let country_raw = v.get("country").and_then(|x| x.as_str());
+    let country_code = sanitize_country_code(
+        v.get("countryCode")
+            .or_else(|| v.get("country_code"))
+            .and_then(|x| x.as_str()),
+    )
+    .or_else(|| sanitize_country_code(country_raw));
+    let asn = v.get("asn").and_then(parse_asn_value);
+    let organization = sanitize_geo_text(
+        v.get("asOrganization")
+            .or_else(|| v.get("organization"))
+            .or_else(|| v.get("org"))
+            .and_then(|x| x.as_str()),
+        120,
+    );
+    let isp = sanitize_geo_text(v.get("isp").and_then(|x| x.as_str()), 120)
+        .or_else(|| organization.clone());
+    let risk_score = parse_risk_score(v.get("fraudScore"));
+    let risk_provider = risk_score.map(|_| "IPPure".to_string());
+    let is_residential = v.get("isResidential").and_then(|x| x.as_bool());
+    let is_datacenter = v
+        .get("isDataCenter")
+        .or_else(|| v.get("isDatacenter"))
+        .and_then(|x| x.as_bool());
+    let network_type = match (is_residential, is_datacenter) {
+        (Some(true), _) => Some(ExitIpNetworkType::Residential),
+        (Some(false), _) => Some(ExitIpNetworkType::Datacenter),
+        (None, Some(true)) => Some(ExitIpNetworkType::Datacenter),
+        (None, Some(false)) => Some(ExitIpNetworkType::Residential),
+        (None, None) => None,
+    };
+    let is_native = v.get("isBroadcast").and_then(|x| x.as_bool()).map(|b| !b);
+
+    Ok(ParsedExitIp {
+        ip,
+        country: sanitize_geo_text(country_raw, 80),
+        country_code,
+        region: sanitize_geo_text(
+            v.get("region")
+                .or_else(|| v.get("regionName"))
+                .and_then(|x| x.as_str()),
+            80,
+        ),
+        city: sanitize_geo_text(v.get("city").and_then(|x| x.as_str()), 80),
+        isp,
+        asn,
+        organization,
+        risk_score,
+        risk_provider,
+        network_type,
+        is_native,
+    })
+}
+
+fn parse_ipquery_info(body: &str) -> Result<ParsedExitIp> {
+    let v: serde_json::Value =
+        serde_json::from_str(body.trim()).context("Invalid JSON from api.ipquery.io")?;
+    let ip_str = v
+        .get("ip")
+        .and_then(|x| x.as_str())
+        .ok_or_else(|| anyhow!("Missing 'ip' in api.ipquery.io response"))?;
+    let ip = validate_ip_string(ip_str)?;
+    let loc = v.get("location");
+    let isp_obj = v.get("isp");
+    let risk_obj = v.get("risk");
+
+    let asn = isp_obj.and_then(|i| i.get("asn")).and_then(parse_asn_value);
+    let risk_score = parse_risk_score(risk_obj.and_then(|r| r.get("risk_score")));
+    let risk_provider = risk_score.map(|_| "ipquery.io".to_string());
+    let is_mobile = risk_obj
+        .and_then(|r| r.get("is_mobile"))
+        .and_then(|x| x.as_bool());
+    let is_datacenter = risk_obj
+        .and_then(|r| r.get("is_datacenter"))
+        .and_then(|x| x.as_bool());
+    let network_type = if is_mobile == Some(true) {
+        Some(ExitIpNetworkType::Mobile)
+    } else if is_datacenter == Some(true) {
+        Some(ExitIpNetworkType::Datacenter)
+    } else if is_datacenter == Some(false) {
+        Some(ExitIpNetworkType::Residential)
+    } else {
+        None
+    };
+
+    Ok(ParsedExitIp {
+        ip,
+        country: sanitize_geo_text(
+            loc.and_then(|l| l.get("country")).and_then(|x| x.as_str()),
+            80,
+        ),
+        country_code: sanitize_country_code(
+            loc.and_then(|l| l.get("country_code"))
+                .and_then(|x| x.as_str()),
+        ),
+        region: sanitize_geo_text(
+            loc.and_then(|l| l.get("state")).and_then(|x| x.as_str()),
+            80,
+        ),
+        city: sanitize_geo_text(
+            loc.and_then(|l| l.get("city")).and_then(|x| x.as_str()),
+            80,
+        ),
+        isp: sanitize_geo_text(
+            isp_obj.and_then(|i| i.get("isp")).and_then(|x| x.as_str()),
+            120,
+        ),
+        asn,
+        organization: sanitize_geo_text(
+            isp_obj.and_then(|i| i.get("org")).and_then(|x| x.as_str()),
+            120,
+        ),
+        risk_score,
+        risk_provider,
+        network_type,
+        is_native: None,
+    })
 }
 
 fn parse_ipsb_geoip(body: &str) -> Result<ParsedExitIp> {
@@ -1032,6 +1313,10 @@ fn parse_ipsb_geoip(body: &str) -> Result<ParsedExitIp> {
         isp: sanitize_geo_text(v.get("isp").and_then(|x| x.as_str()), 120),
         asn,
         organization: sanitize_geo_text(v.get("organization").and_then(|x| x.as_str()), 120),
+        risk_score: None,
+        risk_provider: None,
+        network_type: None,
+        is_native: None,
     })
 }
 
@@ -1065,6 +1350,10 @@ fn parse_ipwhois_geoip(body: &str) -> Result<ParsedExitIp> {
             conn.and_then(|c| c.get("org")).and_then(|x| x.as_str()),
             120,
         ),
+        risk_score: None,
+        risk_provider: None,
+        network_type: None,
+        is_native: None,
     })
 }
 
@@ -1090,15 +1379,20 @@ fn parse_cloudflare_trace(body: &str) -> Result<ParsedExitIp> {
         isp: None,
         asn: None,
         organization: None,
+        risk_score: None,
+        risk_provider: None,
+        network_type: None,
+        is_native: None,
     })
 }
 
-async fn https_get_over_proxy(
+async fn https_get_over_proxy_flex(
     proxy: &ProxyServerConfig,
     host: &str,
     path: &str,
     req_timeout: Duration,
-) -> Result<String> {
+    opts: &FlexHttpOptions<'_>,
+) -> Result<FlexHttpResponse> {
     let deadline = TokioInstant::now() + req_timeout;
     let remaining = deadline.saturating_duration_since(TokioInstant::now());
     if remaining.is_zero() {
@@ -1117,9 +1411,13 @@ async fn https_get_over_proxy(
         .with_context(|| format!("TLS handshake to {host} timed out"))?
         .with_context(|| format!("TLS handshake to {host} failed"))?;
 
-    let user_agent = concat!("Antlane/", env!("CARGO_PKG_VERSION"));
+    let lang_hdr = opts
+        .accept_language
+        .map(|l| format!("Accept-Language: {l}\r\n"))
+        .unwrap_or_default();
     let req = format!(
-        "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: {user_agent}\r\nAccept: application/json, text/plain\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
+        "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: {}\r\nAccept: {}\r\n{}Accept-Encoding: {}\r\nConnection: close\r\n\r\n",
+        opts.user_agent, opts.accept, lang_hdr, opts.accept_encoding
     );
     timeout_at(deadline, tls_stream.write_all(req.as_bytes()))
         .await
@@ -1128,17 +1426,608 @@ async fn https_get_over_proxy(
         .await
         .context("Timed out flushing HTTP request")??;
 
-    read_http_response_body_until(&mut tls_stream, host, deadline).await
+    read_http_response_flex_from_stream(
+        &mut tls_stream,
+        host,
+        deadline,
+        opts.max_raw_bytes,
+        opts.max_decompressed_bytes,
+        opts.allow_non_2xx,
+        opts.allow_gzip,
+    )
+    .await
 }
 
-pub async fn lookup_exit_ip_via_proxy(
+async fn https_get_over_proxy(
     proxy: &ProxyServerConfig,
-    via_kind: String,
-    via_label: String,
-    mihomo_mode: Option<MihomoMode>,
-) -> Result<ExitIpInfo> {
+    host: &str,
+    path: &str,
+    req_timeout: Duration,
+) -> Result<String> {
+    let resp =
+        https_get_over_proxy_flex(proxy, host, path, req_timeout, &FlexHttpOptions::default())
+            .await?;
+    String::from_utf8(resp.body).map_err(|_| anyhow!("Non-UTF8 response body from {host}"))
+}
+
+fn is_openai_unsupported_country(cc: &str) -> bool {
+    matches!(
+        cc,
+        "AF" | "BY"
+            | "CF"
+            | "CN"
+            | "CU"
+            | "ER"
+            | "HK"
+            | "IR"
+            | "KP"
+            | "LY"
+            | "MO"
+            | "RU"
+            | "SD"
+            | "SO"
+            | "SS"
+            | "SY"
+            | "VE"
+            | "YE"
+    )
+}
+
+fn is_anthropic_unsupported_country(cc: &str) -> bool {
+    is_openai_unsupported_country(cc)
+}
+
+fn is_gemini_unsupported_country(cc: &str) -> bool {
+    matches!(
+        cc,
+        "BY" | "CN" | "CU" | "HK" | "IR" | "KP" | "MO" | "RU" | "SY"
+    )
+}
+
+fn iso_alpha3_to_alpha2(code: &str) -> Option<&'static str> {
+    match code {
+        "ABW" => Some("AW"),
+        "AFG" => Some("AF"),
+        "AGO" => Some("AO"),
+        "AIA" => Some("AI"),
+        "ALA" => Some("AX"),
+        "ALB" => Some("AL"),
+        "AND" => Some("AD"),
+        "ARE" => Some("AE"),
+        "ARG" => Some("AR"),
+        "ARM" => Some("AM"),
+        "ASM" => Some("AS"),
+        "ATA" => Some("AQ"),
+        "ATF" => Some("TF"),
+        "ATG" => Some("AG"),
+        "AUS" => Some("AU"),
+        "AUT" => Some("AT"),
+        "AZE" => Some("AZ"),
+        "BDI" => Some("BI"),
+        "BEL" => Some("BE"),
+        "BEN" => Some("BJ"),
+        "BES" => Some("BQ"),
+        "BFA" => Some("BF"),
+        "BGD" => Some("BD"),
+        "BGR" => Some("BG"),
+        "BHR" => Some("BH"),
+        "BHS" => Some("BS"),
+        "BIH" => Some("BA"),
+        "BLM" => Some("BL"),
+        "BLR" => Some("BY"),
+        "BLZ" => Some("BZ"),
+        "BMU" => Some("BM"),
+        "BOL" => Some("BO"),
+        "BRA" => Some("BR"),
+        "BRB" => Some("BB"),
+        "BRN" => Some("BN"),
+        "BTN" => Some("BT"),
+        "BVT" => Some("BV"),
+        "BWA" => Some("BW"),
+        "CAF" => Some("CF"),
+        "CAN" => Some("CA"),
+        "CCK" => Some("CC"),
+        "CHE" => Some("CH"),
+        "CHL" => Some("CL"),
+        "CHN" => Some("CN"),
+        "CIV" => Some("CI"),
+        "CMR" => Some("CM"),
+        "COD" => Some("CD"),
+        "COG" => Some("CG"),
+        "COK" => Some("CK"),
+        "COL" => Some("CO"),
+        "COM" => Some("KM"),
+        "CPV" => Some("CV"),
+        "CRI" => Some("CR"),
+        "CUB" => Some("CU"),
+        "CUW" => Some("CW"),
+        "CXR" => Some("CX"),
+        "CYM" => Some("KY"),
+        "CYP" => Some("CY"),
+        "CZE" => Some("CZ"),
+        "DEU" => Some("DE"),
+        "DJI" => Some("DJ"),
+        "DMA" => Some("DM"),
+        "DNK" => Some("DK"),
+        "DOM" => Some("DO"),
+        "DZA" => Some("DZ"),
+        "ECU" => Some("EC"),
+        "EGY" => Some("EG"),
+        "ERI" => Some("ER"),
+        "ESH" => Some("EH"),
+        "ESP" => Some("ES"),
+        "EST" => Some("EE"),
+        "ETH" => Some("ET"),
+        "FIN" => Some("FI"),
+        "FJI" => Some("FJ"),
+        "FLK" => Some("FK"),
+        "FRA" => Some("FR"),
+        "FRO" => Some("FO"),
+        "FSM" => Some("FM"),
+        "GAB" => Some("GA"),
+        "GBR" => Some("GB"),
+        "GEO" => Some("GE"),
+        "GGY" => Some("GG"),
+        "GHA" => Some("GH"),
+        "GIB" => Some("GI"),
+        "GIN" => Some("GN"),
+        "GLP" => Some("GP"),
+        "GMB" => Some("GM"),
+        "GNB" => Some("GW"),
+        "GNQ" => Some("GQ"),
+        "GRC" => Some("GR"),
+        "GRD" => Some("GD"),
+        "GRL" => Some("GL"),
+        "GTM" => Some("GT"),
+        "GUF" => Some("GF"),
+        "GUM" => Some("GU"),
+        "GUY" => Some("GY"),
+        "HKG" => Some("HK"),
+        "HMD" => Some("HM"),
+        "HND" => Some("HN"),
+        "HRV" => Some("HR"),
+        "HTI" => Some("HT"),
+        "HUN" => Some("HU"),
+        "IDN" => Some("ID"),
+        "IMN" => Some("IM"),
+        "IND" => Some("IN"),
+        "IOT" => Some("IO"),
+        "IRL" => Some("IE"),
+        "IRN" => Some("IR"),
+        "IRQ" => Some("IQ"),
+        "ISL" => Some("IS"),
+        "ISR" => Some("IL"),
+        "ITA" => Some("IT"),
+        "JAM" => Some("JM"),
+        "JEY" => Some("JE"),
+        "JOR" => Some("JO"),
+        "JPN" => Some("JP"),
+        "KAZ" => Some("KZ"),
+        "KEN" => Some("KE"),
+        "KGZ" => Some("KG"),
+        "KHM" => Some("KH"),
+        "KIR" => Some("KI"),
+        "KNA" => Some("KN"),
+        "KOR" => Some("KR"),
+        "KWT" => Some("KW"),
+        "LAO" => Some("LA"),
+        "LBN" => Some("LB"),
+        "LBR" => Some("LR"),
+        "LBY" => Some("LY"),
+        "LCA" => Some("LC"),
+        "LIE" => Some("LI"),
+        "LKA" => Some("LK"),
+        "LSO" => Some("LS"),
+        "LTU" => Some("LT"),
+        "LUX" => Some("LU"),
+        "LVA" => Some("LV"),
+        "MAC" => Some("MO"),
+        "MAF" => Some("MF"),
+        "MAR" => Some("MA"),
+        "MCO" => Some("MC"),
+        "MDA" => Some("MD"),
+        "MDG" => Some("MG"),
+        "MDV" => Some("MV"),
+        "MEX" => Some("MX"),
+        "MHL" => Some("MH"),
+        "MKD" => Some("MK"),
+        "MLI" => Some("ML"),
+        "MLT" => Some("MT"),
+        "MMR" => Some("MM"),
+        "MNE" => Some("ME"),
+        "MNG" => Some("MN"),
+        "MNP" => Some("MP"),
+        "MOZ" => Some("MZ"),
+        "MRT" => Some("MR"),
+        "MSR" => Some("MS"),
+        "MTQ" => Some("MQ"),
+        "MUS" => Some("MU"),
+        "MWI" => Some("MW"),
+        "MYS" => Some("MY"),
+        "MYT" => Some("YT"),
+        "NAM" => Some("NA"),
+        "NCL" => Some("NC"),
+        "NER" => Some("NE"),
+        "NFK" => Some("NF"),
+        "NGA" => Some("NG"),
+        "NIC" => Some("NI"),
+        "NIU" => Some("NU"),
+        "NLD" => Some("NL"),
+        "NOR" => Some("NO"),
+        "NPL" => Some("NP"),
+        "NRU" => Some("NR"),
+        "NZL" => Some("NZ"),
+        "OMN" => Some("OM"),
+        "PAK" => Some("PK"),
+        "PAN" => Some("PA"),
+        "PCN" => Some("PN"),
+        "PER" => Some("PE"),
+        "PHL" => Some("PH"),
+        "PLW" => Some("PW"),
+        "PNG" => Some("PG"),
+        "POL" => Some("PL"),
+        "PRI" => Some("PR"),
+        "PRK" => Some("KP"),
+        "PRT" => Some("PT"),
+        "PRY" => Some("PY"),
+        "PSE" => Some("PS"),
+        "PYF" => Some("PF"),
+        "QAT" => Some("QA"),
+        "REU" => Some("RE"),
+        "ROU" => Some("RO"),
+        "RUS" => Some("RU"),
+        "RWA" => Some("RW"),
+        "SAU" => Some("SA"),
+        "SDN" => Some("SD"),
+        "SEN" => Some("SN"),
+        "SGP" => Some("SG"),
+        "SGS" => Some("GS"),
+        "SHN" => Some("SH"),
+        "SJM" => Some("SJ"),
+        "SLB" => Some("SB"),
+        "SLE" => Some("SL"),
+        "SLV" => Some("SV"),
+        "SMR" => Some("SM"),
+        "SOM" => Some("SO"),
+        "SPM" => Some("PM"),
+        "SRB" => Some("RS"),
+        "SSD" => Some("SS"),
+        "STP" => Some("ST"),
+        "SUR" => Some("SR"),
+        "SVK" => Some("SK"),
+        "SVN" => Some("SI"),
+        "SWE" => Some("SE"),
+        "SWZ" => Some("SZ"),
+        "SXM" => Some("SX"),
+        "SYC" => Some("SC"),
+        "SYR" => Some("SY"),
+        "TCA" => Some("TC"),
+        "TCD" => Some("TD"),
+        "TGO" => Some("TG"),
+        "THA" => Some("TH"),
+        "TJK" => Some("TJ"),
+        "TKL" => Some("TK"),
+        "TKM" => Some("TM"),
+        "TLS" => Some("TL"),
+        "TON" => Some("TO"),
+        "TTO" => Some("TT"),
+        "TUN" => Some("TN"),
+        "TUR" => Some("TR"),
+        "TUV" => Some("TV"),
+        "TWN" => Some("TW"),
+        "TZA" => Some("TZ"),
+        "UGA" => Some("UG"),
+        "UKR" => Some("UA"),
+        "UMI" => Some("UM"),
+        "URY" => Some("UY"),
+        "USA" => Some("US"),
+        "UZB" => Some("UZ"),
+        "VAT" => Some("VA"),
+        "VCT" => Some("VC"),
+        "VEN" => Some("VE"),
+        "VGB" => Some("VG"),
+        "VIR" => Some("VI"),
+        "VNM" => Some("VN"),
+        "VUT" => Some("VU"),
+        "WLF" => Some("WF"),
+        "WSM" => Some("WS"),
+        "XKX" => Some("XK"),
+        "YEM" => Some("YE"),
+        "ZAF" => Some("ZA"),
+        "ZMB" => Some("ZM"),
+        "ZWE" => Some("ZW"),
+        _ => None,
+    }
+}
+
+fn classify_ai_trace_result(
+    service: &str,
+    parsed: ParsedExitIp,
+    latency_ms: u64,
+    is_unsupported: fn(&str) -> bool,
+) -> AiServiceProbeResult {
+    match parsed.country_code {
+        Some(cc) => {
+            if is_unsupported(&cc) {
+                AiServiceProbeResult {
+                    service: service.to_string(),
+                    status: AiServiceProbeStatus::Restricted,
+                    country_code: Some(cc),
+                    exit_ip: Some(parsed.ip),
+                    latency_ms,
+                    detail: Some("region_unsupported".to_string()),
+                }
+            } else {
+                AiServiceProbeResult {
+                    service: service.to_string(),
+                    status: AiServiceProbeStatus::Available,
+                    country_code: Some(cc),
+                    exit_ip: Some(parsed.ip),
+                    latency_ms,
+                    detail: None,
+                }
+            }
+        }
+        None => AiServiceProbeResult {
+            service: service.to_string(),
+            status: AiServiceProbeStatus::Error,
+            country_code: None,
+            exit_ip: Some(parsed.ip),
+            latency_ms,
+            detail: Some("unknown_region".to_string()),
+        },
+    }
+}
+
+async fn probe_trace_ai_service(
+    proxy: &ProxyServerConfig,
+    service: &str,
+    host: &str,
+    is_unsupported: fn(&str) -> bool,
+) -> AiServiceProbeResult {
+    let started = Instant::now();
+    let res = https_get_over_proxy(proxy, host, "/cdn-cgi/trace", AI_PROBE_TIMEOUT)
+        .await
+        .and_then(|body| parse_cloudflare_trace(&body));
+    let latency_ms = started.elapsed().as_millis() as u64;
+    match res {
+        Ok(parsed) => classify_ai_trace_result(service, parsed, latency_ms, is_unsupported),
+        Err(e) => AiServiceProbeResult {
+            service: service.to_string(),
+            status: AiServiceProbeStatus::Error,
+            country_code: None,
+            exit_ip: None,
+            latency_ms,
+            detail: sanitize_geo_text(Some(&e.to_string()), 120),
+        },
+    }
+}
+
+fn parse_gemini_html(html: &str) -> Option<(AiServiceProbeStatus, Option<String>)> {
+    let has_true = html.contains("45631641,null,true");
+    let has_false = html.contains("45631641,null,false");
+    let mut country_code: Option<String> = None;
+
+    for marker in [",2,1,200,\"", ",2,1,200,\\\""] {
+        if let Some(idx) = html.find(marker) {
+            let after = &html[idx + marker.len()..];
+            if after.len() >= 3 {
+                let candidate = &after[..3];
+                if candidate.bytes().all(|b| b.is_ascii_alphabetic()) {
+                    let upper = candidate.to_ascii_uppercase();
+                    if let Some(cc) = iso_alpha3_to_alpha2(&upper) {
+                        country_code = Some(cc.to_string());
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if country_code.is_none() {
+        for marker in ["\"countryCode\":\"", "\\\"countryCode\\\":\\\""] {
+            if let Some(idx) = html.find(marker) {
+                let after = &html[idx + marker.len()..];
+                if after.len() >= 2 {
+                    if let Some(cc) = sanitize_country_code(Some(&after[..2])) {
+                        country_code = Some(cc);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(ref cc) = country_code {
+        if is_gemini_unsupported_country(cc) {
+            return Some((AiServiceProbeStatus::Restricted, country_code));
+        }
+    }
+    if has_true {
+        return Some((AiServiceProbeStatus::Available, country_code));
+    }
+    if has_false {
+        return Some((AiServiceProbeStatus::Restricted, country_code));
+    }
+    None
+}
+
+fn parse_gemini_api_fallback(status_code: u16, body: &str) -> (AiServiceProbeStatus, Option<String>) {
+    let lower = body.to_ascii_lowercase();
+    if lower.contains("user location is not supported") || lower.contains("failed_precondition") {
+        return (
+            AiServiceProbeStatus::Restricted,
+            Some("api_region_unsupported".to_string()),
+        );
+    }
+    if matches!(status_code, 400 | 401 | 403)
+        && (lower.contains("api key")
+            || lower.contains("api_key_invalid")
+            || lower.contains("unauthenticated")
+            || lower.contains("permission_denied"))
+    {
+        return (
+            AiServiceProbeStatus::Available,
+            Some("api_fallback".to_string()),
+        );
+    }
+    if (200..300).contains(&status_code) {
+        return (
+            AiServiceProbeStatus::Available,
+            Some("api_fallback".to_string()),
+        );
+    }
+    (
+        AiServiceProbeStatus::Error,
+        Some(format!("HTTP {status_code}")),
+    )
+}
+
+fn resolve_allowed_gemini_redirect(current_host: &str, location: &str) -> Option<(String, String)> {
+    let loc = location.trim();
+    if loc.starts_with('/') {
+        return Some((current_host.to_string(), loc.to_string()));
+    }
+    let rest = loc.strip_prefix("https://")?;
+    let (authority, path_part) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    if authority.contains('@') || authority.contains('?') || authority.contains('#') {
+        return None;
+    }
+    let host_only = authority.strip_suffix(":443").unwrap_or(authority);
+    if host_only.is_empty()
+        || host_only.contains(':')
+        || !host_only
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+    {
+        return None;
+    }
+    let lower_host = host_only.to_ascii_lowercase();
+    if lower_host == "gemini.google.com" || lower_host.ends_with(".google.com") {
+        Some((lower_host, path_part.to_string()))
+    } else {
+        None
+    }
+}
+
+async fn probe_gemini_exit(proxy: &ProxyServerConfig) -> AiServiceProbeResult {
+    let started = Instant::now();
+    let html_opts = FlexHttpOptions {
+        user_agent: AI_BROWSER_USER_AGENT,
+        accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        accept_encoding: "gzip",
+        accept_language: Some("en-US,en;q=0.9"),
+        max_raw_bytes: MAX_GEMINI_RAW_RESP_BYTES,
+        max_decompressed_bytes: MAX_GEMINI_DECOMPRESSED_BYTES,
+        allow_non_2xx: true,
+        allow_gzip: true,
+    };
+
+    let mut host = "gemini.google.com".to_string();
+    let mut path = "/".to_string();
+    let mut html_error: Option<String> = None;
+
+    for _hop in 0..=2 {
+        match https_get_over_proxy_flex(proxy, &host, &path, AI_PROBE_TIMEOUT, &html_opts).await {
+            Ok(resp) => {
+                if matches!(resp.status_code, 301 | 302 | 303 | 307 | 308) {
+                    if let Some(loc) = resp.location.as_deref() {
+                        if let Some((next_host, next_path)) =
+                            resolve_allowed_gemini_redirect(&host, loc)
+                        {
+                            if next_host == host && next_path == path {
+                                break;
+                            }
+                            host = next_host;
+                            path = next_path;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                if (200..300).contains(&resp.status_code) {
+                    let html = String::from_utf8_lossy(&resp.body);
+                    if let Some((status, country_code)) = parse_gemini_html(&html) {
+                        return AiServiceProbeResult {
+                            service: "gemini".to_string(),
+                            status,
+                            country_code,
+                            exit_ip: None,
+                            latency_ms: started.elapsed().as_millis() as u64,
+                            detail: if status == AiServiceProbeStatus::Restricted {
+                                Some("region_unsupported".to_string())
+                            } else {
+                                None
+                            },
+                        };
+                    }
+                } else {
+                    html_error = Some(format!("HTTP {}", resp.status_code));
+                }
+                break;
+            }
+            Err(e) => {
+                html_error = sanitize_geo_text(Some(&e.to_string()), 120);
+                break;
+            }
+        }
+    }
+
+    let api_opts = FlexHttpOptions {
+        user_agent: concat!("Antlane/", env!("CARGO_PKG_VERSION")),
+        accept: "application/json",
+        accept_encoding: "identity",
+        accept_language: None,
+        max_raw_bytes: 32 * 1024,
+        max_decompressed_bytes: 32 * 1024,
+        allow_non_2xx: true,
+        allow_gzip: false,
+    };
+    match https_get_over_proxy_flex(
+        proxy,
+        "generativelanguage.googleapis.com",
+        "/v1beta/models",
+        AI_PROBE_TIMEOUT,
+        &api_opts,
+    )
+    .await
+    {
+        Ok(resp) => {
+            let body = String::from_utf8_lossy(&resp.body);
+            let (status, detail) = parse_gemini_api_fallback(resp.status_code, &body);
+            AiServiceProbeResult {
+                service: "gemini".to_string(),
+                status,
+                country_code: None,
+                exit_ip: None,
+                latency_ms: started.elapsed().as_millis() as u64,
+                detail,
+            }
+        }
+        Err(e) => AiServiceProbeResult {
+            service: "gemini".to_string(),
+            status: AiServiceProbeStatus::Error,
+            country_code: None,
+            exit_ip: None,
+            latency_ms: started.elapsed().as_millis() as u64,
+            detail: html_error.or_else(|| sanitize_geo_text(Some(&e.to_string()), 120)),
+        },
+    }
+}
+
+async fn lookup_primary_exit_ip(proxy: &ProxyServerConfig) -> Result<(ParsedExitIp, String, u64)> {
     type ParserFn = fn(&str) -> Result<ParsedExitIp>;
     let providers: &[(&str, &str, &str, ParserFn)] = &[
+        ("IPPure", "my.ippure.com", "/v1/info", parse_ippure_info),
+        (
+            "ipquery.io",
+            "api.ipquery.io",
+            "/?format=json",
+            parse_ipquery_info,
+        ),
         ("api.ip.sb", "api.ip.sb", "/geoip", parse_ipsb_geoip),
         ("ipwho.is", "ipwho.is", "/", parse_ipwhois_geoip),
         (
@@ -1155,26 +2044,11 @@ pub async fn lookup_exit_ip_via_proxy(
         match https_get_over_proxy(proxy, host, path, EXIT_IP_PROVIDER_TIMEOUT).await {
             Ok(body) => match parser(&body) {
                 Ok(parsed) => {
-                    let checked_at_ms = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map(|d| d.as_millis() as u64)
-                        .unwrap_or(0);
-                    return Ok(ExitIpInfo {
-                        ip: parsed.ip,
-                        country: parsed.country,
-                        country_code: parsed.country_code,
-                        region: parsed.region,
-                        city: parsed.city,
-                        isp: parsed.isp,
-                        asn: parsed.asn,
-                        organization: parsed.organization,
-                        via_kind,
-                        via_label,
-                        mihomo_mode,
-                        provider: (*name).to_string(),
-                        latency_ms: started.elapsed().as_millis() as u64,
-                        checked_at_ms,
-                    });
+                    return Ok((
+                        parsed,
+                        (*name).to_string(),
+                        started.elapsed().as_millis() as u64,
+                    ));
                 }
                 Err(e) => errors.push(format!("{name}: {e}")),
             },
@@ -1183,6 +2057,58 @@ pub async fn lookup_exit_ip_via_proxy(
     }
 
     Err(anyhow!("出口 IP 查询失败（{}）", errors.join("；")))
+}
+
+pub async fn lookup_exit_ip_via_proxy(
+    proxy: &ProxyServerConfig,
+    via_kind: String,
+    via_label: String,
+    mihomo_mode: Option<MihomoMode>,
+) -> Result<ExitIpInfo> {
+    let (primary_res, chatgpt_probe, claude_probe, gemini_probe) = tokio::join!(
+        lookup_primary_exit_ip(proxy),
+        probe_trace_ai_service(
+            proxy,
+            "chatgpt",
+            "chatgpt.com",
+            is_openai_unsupported_country
+        ),
+        probe_trace_ai_service(
+            proxy,
+            "claude",
+            "claude.ai",
+            is_anthropic_unsupported_country
+        ),
+        probe_gemini_exit(proxy),
+    );
+
+    let (parsed, provider, latency_ms) = primary_res?;
+    let checked_at_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+
+    Ok(ExitIpInfo {
+        ip: parsed.ip,
+        country: parsed.country,
+        country_code: parsed.country_code,
+        region: parsed.region,
+        city: parsed.city,
+        isp: parsed.isp,
+        asn: parsed.asn,
+        organization: parsed.organization,
+        via_kind,
+        via_label,
+        mihomo_mode,
+        provider,
+        latency_ms,
+        checked_at_ms,
+        risk_score: parsed.risk_score,
+        risk_provider: parsed.risk_provider,
+        network_type: parsed.network_type,
+        is_native: parsed.is_native,
+        ai_probes: vec![chatgpt_probe, claude_probe, gemini_probe],
+    })
 }
 
 fn base64_encode(input: &[u8]) -> String {
@@ -2050,5 +2976,203 @@ mod tests {
         .await
         .unwrap_err();
         assert!(big_err.to_string().contains("Content-Length"));
+    }
+
+    #[test]
+    fn purity_providers_parse_risk_score_network_type_and_native_flags() {
+        let ippure_res = r#"{
+            "ip": "73.15.22.10",
+            "asn": 7922,
+            "asOrganization": "Comcast Cable Communications, LLC",
+            "country": "United States",
+            "countryCode": "us",
+            "region": "California",
+            "city": "San Jose",
+            "fraudScore": 12.6,
+            "isResidential": true,
+            "isBroadcast": false,
+            "isDataCenter": false
+        }"#;
+        let parsed = parse_ippure_info(ippure_res).unwrap();
+        assert_eq!(parsed.ip, "73.15.22.10");
+        assert_eq!(parsed.country_code.as_deref(), Some("US"));
+        assert_eq!(parsed.asn, Some(7922));
+        assert_eq!(parsed.risk_score, Some(13));
+        assert_eq!(parsed.risk_provider.as_deref(), Some("IPPure"));
+        assert_eq!(parsed.network_type, Some(ExitIpNetworkType::Residential));
+        assert_eq!(parsed.is_native, Some(true));
+
+        let ippure_dc = r#"{
+            "ip": "104.129.15.251",
+            "asn": "AS36352",
+            "asOrganization": "HostPapa",
+            "country": "US",
+            "fraudScore": 150,
+            "isResidential": false,
+            "isBroadcast": true
+        }"#;
+        let parsed_dc = parse_ippure_info(ippure_dc).unwrap();
+        assert_eq!(parsed_dc.country_code.as_deref(), Some("US"));
+        assert_eq!(parsed_dc.asn, Some(36352));
+        assert_eq!(parsed_dc.risk_score, Some(100));
+        assert_eq!(parsed_dc.network_type, Some(ExitIpNetworkType::Datacenter));
+        assert_eq!(parsed_dc.is_native, Some(false));
+
+        assert!(parse_ippure_info(r#"{"ip":"invalid"}"#).is_err());
+
+        let ipquery_dc = r#"{
+            "ip": "1.1.1.1",
+            "isp": { "asn": "AS13335", "org": "Cloudflare, Inc.", "isp": "Cloudflare" },
+            "location": { "country": "Australia", "country_code": "AU", "state": "NSW", "city": "Sydney" },
+            "risk": { "is_mobile": false, "is_datacenter": true, "risk_score": 55 }
+        }"#;
+        let parsed_iq = parse_ipquery_info(ipquery_dc).unwrap();
+        assert_eq!(parsed_iq.asn, Some(13335));
+        assert_eq!(parsed_iq.country_code.as_deref(), Some("AU"));
+        assert_eq!(parsed_iq.risk_score, Some(55));
+        assert_eq!(parsed_iq.risk_provider.as_deref(), Some("ipquery.io"));
+        assert_eq!(parsed_iq.network_type, Some(ExitIpNetworkType::Datacenter));
+        assert_eq!(parsed_iq.is_native, None);
+
+        let ipquery_mob = r#"{
+            "ip": "172.56.1.2",
+            "isp": { "asn": 21928, "org": "T-Mobile USA", "isp": "T-Mobile" },
+            "location": { "country": "United States", "country_code": "US", "state": "TX", "city": "Dallas" },
+            "risk": { "is_mobile": true, "is_datacenter": false, "risk_score": 8 }
+        }"#;
+        let parsed_mob = parse_ipquery_info(ipquery_mob).unwrap();
+        assert_eq!(parsed_mob.asn, Some(21928));
+        assert_eq!(parsed_mob.network_type, Some(ExitIpNetworkType::Mobile));
+        assert_eq!(parsed_mob.risk_score, Some(8));
+
+        let ipquery_res = r#"{
+            "ip": "24.5.1.2",
+            "isp": { "asn": 7922, "org": "Comcast" },
+            "location": { "country_code": "US" },
+            "risk": { "is_mobile": false, "is_datacenter": false, "risk_score": 0 }
+        }"#;
+        let parsed_res = parse_ipquery_info(ipquery_res).unwrap();
+        assert_eq!(parsed_res.network_type, Some(ExitIpNetworkType::Residential));
+    }
+
+    #[test]
+    fn ai_exit_probe_parsers_and_classifiers_work_for_chatgpt_claude_and_gemini() {
+        let cf_us = parse_cloudflare_trace("ip=73.15.22.10\nloc=US\n").unwrap();
+        let gpt_us = classify_ai_trace_result("chatgpt", cf_us.clone(), 42, is_openai_unsupported_country);
+        assert_eq!(gpt_us.status, AiServiceProbeStatus::Available);
+        assert_eq!(gpt_us.country_code.as_deref(), Some("US"));
+        assert_eq!(gpt_us.exit_ip.as_deref(), Some("73.15.22.10"));
+
+        let cf_hk = parse_cloudflare_trace("ip=45.64.240.1\nloc=HK\n").unwrap();
+        let claude_hk = classify_ai_trace_result("claude", cf_hk, 35, is_anthropic_unsupported_country);
+        assert_eq!(claude_hk.status, AiServiceProbeStatus::Restricted);
+        assert_eq!(claude_hk.country_code.as_deref(), Some("HK"));
+        assert_eq!(claude_hk.detail.as_deref(), Some("region_unsupported"));
+
+        let cf_cn = parse_cloudflare_trace("ip=223.5.5.5\nloc=CN\n").unwrap();
+        let gpt_cn = classify_ai_trace_result("chatgpt", cf_cn, 10, is_openai_unsupported_country);
+        assert_eq!(gpt_cn.status, AiServiceProbeStatus::Restricted);
+
+        assert_eq!(
+            parse_gemini_html("...45631641,null,true,[[...],2,1,200,\"USA\",0]..."),
+            Some((AiServiceProbeStatus::Available, Some("US".to_string())))
+        );
+        assert_eq!(
+            parse_gemini_html("...45631641,null,false,[[...],2,1,200,\"HKG\",0]..."),
+            Some((AiServiceProbeStatus::Restricted, Some("HK".to_string())))
+        );
+        assert_eq!(
+            parse_gemini_html("...45631641,null,true,[[...],2,1,200,\"CHN\",0]..."),
+            Some((AiServiceProbeStatus::Restricted, Some("CN".to_string())))
+        );
+        assert_eq!(parse_gemini_html("<html><body>consent</body></html>"), None);
+
+        assert_eq!(
+            parse_gemini_api_fallback(
+                400,
+                r#"{"error":{"code":400,"message":"User location is not supported for the API use.","status":"FAILED_PRECONDITION"}}"#
+            ),
+            (
+                AiServiceProbeStatus::Restricted,
+                Some("api_region_unsupported".to_string())
+            )
+        );
+        assert_eq!(
+            parse_gemini_api_fallback(
+                403,
+                r#"{"error":{"code":403,"message":"Method doesn't allow unregistered callers (callers without established identity). Please use API Key or other form of API credential."}}"#
+            ),
+            (
+                AiServiceProbeStatus::Available,
+                Some("api_fallback".to_string())
+            )
+        );
+        assert_eq!(
+            parse_gemini_api_fallback(502, "Bad Gateway"),
+            (AiServiceProbeStatus::Error, Some("HTTP 502".to_string()))
+        );
+    }
+
+    #[tokio::test]
+    async fn flex_http_reader_decompresses_gzip_and_rejects_oversized_gzip() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+
+        let html_payload = b"<html>45631641,null,true,2,1,200,\"SGP\"</html>";
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(html_payload).unwrap();
+        let gz_bytes = encoder.finish().unwrap();
+
+        let (mut client, mut server) = tokio::io::duplex(4096);
+        let hdr = format!(
+            "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",
+            gz_bytes.len()
+        );
+        server.write_all(hdr.as_bytes()).await.unwrap();
+        server.write_all(&gz_bytes).await.unwrap();
+        drop(server);
+
+        let resp = read_http_response_flex_from_stream(
+            &mut client,
+            "gemini.google.com",
+            TokioInstant::now() + Duration::from_secs(2),
+            1024,
+            1024,
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status_code, 200);
+        assert_eq!(resp.body, html_payload);
+
+        // Oversized decompressed payload check (gzip bomb guard)
+        let large_payload = vec![b'A'; 512];
+        let mut encoder2 = GzEncoder::new(Vec::new(), Compression::default());
+        encoder2.write_all(&large_payload).unwrap();
+        let gz_large = encoder2.finish().unwrap();
+
+        let (mut client2, mut server2) = tokio::io::duplex(4096);
+        let hdr2 = format!(
+            "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",
+            gz_large.len()
+        );
+        server2.write_all(hdr2.as_bytes()).await.unwrap();
+        server2.write_all(&gz_large).await.unwrap();
+        drop(server2);
+
+        let err = read_http_response_flex_from_stream(
+            &mut client2,
+            "gemini.google.com",
+            TokioInstant::now() + Duration::from_secs(2),
+            1024,
+            128,
+            true,
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("Decompressed HTTP response"));
     }
 }

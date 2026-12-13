@@ -239,7 +239,7 @@ fn map_check_exit_ip_error(message: String) -> String {
 async fn check_exit_ip() -> Result<ExitIpInfo, String> {
     match ipc_client::request_with_timeout(
         IpcRequest::CheckExitIp,
-        std::time::Duration::from_secs(20),
+        std::time::Duration::from_secs(25),
     )
     .await
     .map_err(map_err)?

@@ -45,6 +45,7 @@ import {
 
 const UPDATE_PRERELEASE_STORAGE_KEY = "antlane.update_prerelease";
 const UPDATE_AUTO_CHECK_STORAGE_KEY = "antlane.update_auto_check";
+const EXIT_IP_CACHE_TTL_MS = 180_000;
 
 function readStoredPrereleasePreference(): boolean {
   try {
@@ -638,7 +639,7 @@ export default function App() {
       const cachedOnSwitch = canCacheExitIp
         ? exitIpCacheRef.current.get(exitIpTriggerKey)
         : undefined;
-      if (cachedOnSwitch && Date.now() - cachedOnSwitch.fetchedAt < 60_000) {
+      if (cachedOnSwitch && Date.now() - cachedOnSwitch.fetchedAt < EXIT_IP_CACHE_TTL_MS) {
         setExitIpInfo(cachedOnSwitch.info);
         setExitIpError(null);
       } else {
@@ -652,7 +653,7 @@ export default function App() {
     const cached = canCacheExitIp
       ? exitIpCacheRef.current.get(exitIpTriggerKey)
       : undefined;
-    if (cached && Date.now() - cached.fetchedAt < 60_000) {
+    if (cached && Date.now() - cached.fetchedAt < EXIT_IP_CACHE_TTL_MS) {
       setExitIpInfo(cached.info);
       setExitIpError(null);
       return;
