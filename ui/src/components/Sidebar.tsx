@@ -7,7 +7,7 @@ import type {
 import { countRealMihomoNodes } from "../pages/DashboardPage";
 import {
   ActivityIcon,
-  ArrowUpDownIcon,
+  ArrowLeftRightIcon,
   BarChartIcon,
   DashboardIcon,
   LayersIcon,
@@ -300,7 +300,7 @@ export function Sidebar({
               <span className="sidebar-priv-sub">{actionLabel}</span>
             </span>
             <span className="sidebar-priv-switch" aria-hidden="true">
-              <ArrowUpDownIcon width={13} height={13} />
+              <ArrowLeftRightIcon width={13} height={13} />
             </span>
           </button>
         </div>

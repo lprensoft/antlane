@@ -391,11 +391,11 @@ export function ArrowDownIcon(props: IconProps) {
   );
 }
 
-export function ArrowUpDownIcon(props: IconProps) {
+export function ArrowLeftRightIcon(props: IconProps) {
   return (
     <IconBase {...props}>
-      <path d="M7 16V4M4 7l3-3 3 3" />
-      <path d="M17 8v12M14 17l3 3 3-3" />
+      <path d="M8 7H20M17 4l3 3-3 3" />
+      <path d="M16 17H4M7 14l-3 3 3 3" />
     </IconBase>
   );
 }
