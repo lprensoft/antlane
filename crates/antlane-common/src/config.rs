@@ -7,6 +7,20 @@ pub const BUILTIN_MIHOMO_PROXY_ID: Uuid =
 pub const SYSTEM_UPDATER_RULE_ID: Uuid =
     Uuid::from_u128(0x0000_0000_0000_4000_8000_7379_7375_7064);
 
+const RUN_SESSION_UUID_PREFIX: u128 = 0x616e_7472_756e_4000_8000_0000_0000_0000;
+const RUN_SESSION_UUID_MASK: u128 = 0xffff_ffff_ffff_f000_c000_0000_0000_0000;
+
+/// Allocates a reserved-prefix UUID for an ephemeral `antlane run` session.
+pub fn new_run_session_id() -> Uuid {
+    let random = Uuid::new_v4().as_u128();
+    Uuid::from_u128(RUN_SESSION_UUID_PREFIX | (random & !RUN_SESSION_UUID_MASK))
+}
+
+/// Returns whether `id` belongs to the reserved `antlane run` session UUID namespace.
+pub fn is_run_session_id(id: Uuid) -> bool {
+    (id.as_u128() & RUN_SESSION_UUID_MASK) == RUN_SESSION_UUID_PREFIX
+}
+
 pub const SYSTEM_UPDATER_LISTENER_NAME: &str = "antlane-sys-updater";
 pub const MIXED_PORT_LISTENER_NAME: &str = "antlane-mixed";
 pub const WSL_PROXY_RULE_ID: Uuid = Uuid::from_u128(0x0000_0000_0000_4000_8000_7773_6c70_7278);
@@ -16,6 +30,7 @@ pub const TRAFFIC_MIXED_PORT_KEY: &str = "__mixed_port__";
 pub const TRAFFIC_SYSTEM_UPDATER_KEY: &str = "__system_updater__";
 pub const TRAFFIC_WSL_PROXY_KEY: &str = "__wsl_proxy__";
 pub const TRAFFIC_APP_RULES_SUMMARY_KEY: &str = "__app_rules_summary__";
+pub const TRAFFIC_RUN_SESSION_KEY: &str = "__cli_run__";
 
 pub const KS_RULES_LISTENER_NAME: &str = "antlane-ks-rules";
 pub const KS_SUBRULE_NAME: &str = "antlane-ks-subrules";
@@ -977,5 +992,23 @@ mod tests {
         .unwrap();
         assert_eq!(legacy_empty.state, SubscriptionRoutingState::NoRouting);
         assert!(!legacy_empty.extractable);
+    }
+
+    #[test]
+    fn run_session_uuid_namespace_is_unique_and_disjoint_from_reserved_ids() {
+        let a = new_run_session_id();
+        let b = new_run_session_id();
+        assert_ne!(a, b);
+        assert!(is_run_session_id(a));
+        assert!(is_run_session_id(b));
+        assert_eq!(a.get_version_num(), 4);
+        assert!(!is_run_session_id(Uuid::nil()));
+        assert!(!is_run_session_id(BUILTIN_MIHOMO_PROXY_ID));
+        assert!(!is_run_session_id(SYSTEM_UPDATER_RULE_ID));
+        assert!(!is_run_session_id(BUILTIN_TEMPLATE_CLASH_FILTER_ID));
+        assert!(!is_run_session_id(BUILTIN_TEMPLATE_CLASH_MINIMAL_ID));
+        for _ in 0..32 {
+            assert!(!is_run_session_id(Uuid::new_v4()));
+        }
     }
 }

@@ -5,7 +5,9 @@ use crate::nat_table::{
     WslForwardRewriteOutcome, WslNatFlowEntry, WslNatKey, WslNatTable, WslRelayNatKey,
     WslReplyRewriteOutcome,
 };
-use crate::process_tree::{query_live_process, ProcessTreeTracker, ResolvedProcess};
+use crate::process_tree::{
+    query_live_process, ActiveRunProtection, ProcessTreeTracker, ResolvedProcess,
+};
 use crate::proxy_client::{connect_via_proxy, Socks5UdpRelay, TargetAddr};
 use crate::service_resolver::{ServicePidResolver, TcpEndpointHint};
 use crate::sniffer::{sniff_domain, tls_client_hello_expected_len, MAX_TLS_CLIENT_HELLO_SNIFF_LEN};
@@ -20,11 +22,12 @@ use crate::windivert_ffi::{
     WINDIVERT_PARAM_QUEUE_SIZE, WINDIVERT_PARAM_QUEUE_TIME,
 };
 use antlane_common::{
-    custom_proxy_mihomo_name, is_tailscale_ipv4, is_tailscale_ipv6,
+    custom_proxy_mihomo_name, is_run_session_id, is_tailscale_ipv4, is_tailscale_ipv6,
     parse_custom_proxy_mihomo_name, AppConfig, AppRule, ConnectionEvent, DnsEnhancedMode,
     DnsProxyScope, MatchMode, ParsedLanTarget, ProxyHealthStatus, ProxyProtocol, ProxyServerConfig,
     RuleAction, WslRuntimeStatus, BUILTIN_MIHOMO_PROXY_ID, SYSTEM_UPDATER_LISTENER_NAME,
-    SYSTEM_UPDATER_RULE_ID, TRAFFIC_SYSTEM_UPDATER_KEY, TRAFFIC_WSL_PROXY_KEY,
+    SYSTEM_UPDATER_RULE_ID, TRAFFIC_RUN_SESSION_KEY, TRAFFIC_SYSTEM_UPDATER_KEY,
+    TRAFFIC_WSL_PROXY_KEY,
 };
 use anyhow::{anyhow, Result};
 use dashmap::{mapref::entry::Entry, DashMap};
@@ -4399,12 +4402,16 @@ fn handle_outbound_ipv6_packet(
         } => (proto, src_port, dst_port, transport_offset),
         Ipv6ParseOutcome::NonInitialFragment | Ipv6ParseOutcome::MalformedOrExcessive => {
             let cfg = state.config.read().unwrap();
+            let run_prot = state.process_tree.active_run_protection();
             return cfg.engine_enabled
-                && cfg.rules.iter().any(|r| {
-                    r.enabled
-                        && (matches!(r.action, RuleAction::Block)
-                            || (cfg.block_ipv6_on_proxy && matches!(r.action, RuleAction::Proxy { .. })))
-                });
+                && (run_prot.has_strict
+                    || (cfg.block_ipv6_on_proxy && run_prot.has_proxy)
+                    || cfg.rules.iter().any(|r| {
+                        r.enabled
+                            && (matches!(r.action, RuleAction::Block)
+                                || (cfg.block_ipv6_on_proxy
+                                    && matches!(r.action, RuleAction::Proxy { .. })))
+                    }));
         }
     };
 
@@ -4746,6 +4753,7 @@ fn should_drop_unknown_pid_ipv4_udp(
     dst_port: u16,
     flow_layer_active: bool,
     resolution: UdpPidResolution,
+    run_protection: ActiveRunProtection,
 ) -> bool {
     if !cfg.engine_enabled || matches!(resolution, UdpPidResolution::Resolved(_)) {
         return false;
@@ -4756,12 +4764,14 @@ fn should_drop_unknown_pid_ipv4_udp(
     {
         return false;
     }
-    let has_strict_rules = cfg.rules.iter().any(|r| {
-        r.enabled
-            && (matches!(r.action, RuleAction::Block)
-                || (matches!(r.action, RuleAction::Proxy { .. }) && r.kill_switch))
-    });
+    let has_strict_rules = run_protection.has_strict
+        || cfg.rules.iter().any(|r| {
+            r.enabled
+                && (matches!(r.action, RuleAction::Block)
+                    || (matches!(r.action, RuleAction::Proxy { .. }) && r.kill_switch))
+        });
     let has_protective_rules = has_strict_rules
+        || run_protection.has_proxy
         || cfg
             .rules
             .iter()
@@ -5000,6 +5010,7 @@ fn handle_outbound_ipv4_udp(
                 dst_port,
                 flow_active,
                 other,
+                state.process_tree.active_run_protection(),
             ) {
                 state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
                 let reason = match other {
@@ -5532,6 +5543,7 @@ fn try_handle_ipv4_udp_dns(
                 dst_port,
                 state.flow_layer_active.load(Ordering::Acquire),
                 resolution,
+                state.process_tree.active_run_protection(),
             )
         {
             state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
@@ -5767,6 +5779,7 @@ fn try_handle_ipv4_udp_doq_block(
                 dst_port,
                 state.flow_layer_active.load(Ordering::Acquire),
                 resolution,
+                state.process_tree.active_run_protection(),
             )
         {
             state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
@@ -6489,6 +6502,11 @@ fn traffic_rule_identity(rule_id: Uuid, rule_name: &str) -> (String, String) {
         (
             TRAFFIC_SYSTEM_UPDATER_KEY.to_string(),
             TRAFFIC_SYSTEM_UPDATER_KEY.to_string(),
+        )
+    } else if is_run_session_id(rule_id) {
+        (
+            TRAFFIC_RUN_SESSION_KEY.to_string(),
+            TRAFFIC_RUN_SESSION_KEY.to_string(),
         )
     } else {
         (rule_id.to_string(), rule_name.to_string())
@@ -9979,6 +9997,7 @@ mod tests {
             443,
             true,
             pre_flow_res,
+            ActiveRunProtection::default(),
         ));
         // Once FLOW_ESTABLISHED arrives, exact 5-tuple resolves cleanly to PID 6161
         state.record_ipv4_udp_flow(loop_ip, 61003, probe_dst, 443, 6161);
@@ -9991,6 +10010,7 @@ mod tests {
             443,
             true,
             post_flow_res,
+            ActiveRunProtection::default(),
         ));
         // NotFound when FLOW layer is unavailable also fails closed under protective rules,
         // except bootstrap DNS on port 53.
@@ -10001,6 +10021,7 @@ mod tests {
             443,
             false,
             UdpPidResolution::NotFound,
+            ActiveRunProtection::default(),
         ));
         assert!(!should_drop_unknown_pid_ipv4_udp(
             &protected_cfg,
@@ -10009,6 +10030,7 @@ mod tests {
             53,
             false,
             UdpPidResolution::NotFound,
+            ActiveRunProtection::default(),
         ));
 
         // Close cleanup only removes matching PID + local IP (including PID-scoped udp_relays)
@@ -10937,6 +10959,7 @@ mod tests {
             443,
             true,
             UdpPidResolution::TableQueryFailed,
+            ActiveRunProtection::default(),
         ));
         assert!(!should_drop_unknown_pid_ipv4_udp(
             &proxy_cfg,
@@ -10945,6 +10968,7 @@ mod tests {
             53,
             true,
             UdpPidResolution::TableQueryFailed,
+            ActiveRunProtection::default(),
         ));
 
         // 8. State transition from None (unknown startup gateways) -> Some([]) reports change
@@ -12265,5 +12289,236 @@ mod tests {
             ),
             UnresolvedTcpAction::PassThrough
         );
+    }
+
+    #[test]
+    fn traffic_rule_identity_groups_ephemeral_run_sessions_separately() {
+        assert_eq!(
+            traffic_rule_identity(SYSTEM_UPDATER_RULE_ID, "sys"),
+            (
+                TRAFFIC_SYSTEM_UPDATER_KEY.to_string(),
+                TRAFFIC_SYSTEM_UPDATER_KEY.to_string(),
+            )
+        );
+        let run_id = antlane_common::new_run_session_id();
+        assert_eq!(
+            traffic_rule_identity(run_id, "run: curl.exe"),
+            (
+                TRAFFIC_RUN_SESSION_KEY.to_string(),
+                TRAFFIC_RUN_SESSION_KEY.to_string(),
+            )
+        );
+        let normal_id = Uuid::new_v4();
+        assert_eq!(
+            traffic_rule_identity(normal_id, "MyApp"),
+            (normal_id.to_string(), "MyApp".to_string())
+        );
+    }
+
+    #[test]
+    fn unknown_pid_ipv4_udp_respects_active_cli_run_session_protection_and_recovers_on_exit() {
+        let tracker = ProcessTreeTracker::new();
+        let mut cfg = AppConfig::default();
+        cfg.engine_enabled = true;
+        cfg.rules.clear();
+        cfg.system_updater.enabled = false;
+
+        let dns_with_bootstrap = RuntimeDnsState {
+            scope: DnsProxyScope::ControlledApps,
+            bootstrap_ips: vec![IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5))],
+            ..RuntimeDnsState::default()
+        };
+        let remote_ip = Ipv4Addr::new(1, 1, 1, 1);
+
+        // Baseline: no persistent rules and no active run sessions => unknown PID UDP is allowed
+        assert_eq!(
+            tracker.active_run_protection(),
+            ActiveRunProtection::default()
+        );
+        assert!(!should_drop_unknown_pid_ipv4_udp(
+            &cfg,
+            &dns_with_bootstrap,
+            remote_ip,
+            443,
+            true,
+            UdpPidResolution::NotFound,
+            tracker.active_run_protection(),
+        ));
+
+        // 1. Register non-strict proxy CLI run session
+        let proxy_sid = antlane_common::new_run_session_id();
+        tracker.register_run_session(crate::process_tree::EphemeralRunSession {
+            session_id: proxy_sid,
+            root_pid: 900_001,
+            root_creation_time: 100,
+            root_exe_path: r"c:\windows\system32\curl.exe".into(),
+            root_exe_name: "curl.exe".into(),
+            rule: AppRule {
+                id: proxy_sid,
+                name: "run: curl.exe".into(),
+                enabled: true,
+                match_mode: MatchMode::ProcessName,
+                pattern: "curl.exe".into(),
+                include_children: true,
+                kill_switch: false,
+                action: RuleAction::Proxy {
+                    proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                },
+                mihomo_target: None,
+                allow_quic: false,
+                bypass_tailscale: false,
+                bypass_lan_direct: false,
+            },
+            owner_client_pid: 900_000,
+            owner_client_creation_time: 50,
+            owner_sid: vec![1, 2],
+            detached: false,
+            created_at: Instant::now(),
+        });
+        let prot = tracker.active_run_protection();
+        assert!(prot.has_proxy && !prot.has_strict);
+        assert!(should_drop_unknown_pid_ipv4_udp(
+            &cfg,
+            &dns_with_bootstrap,
+            remote_ip,
+            443,
+            true,
+            UdpPidResolution::Ambiguous,
+            prot,
+        ));
+        assert!(should_drop_unknown_pid_ipv4_udp(
+            &cfg,
+            &dns_with_bootstrap,
+            remote_ip,
+            443,
+            true,
+            UdpPidResolution::UnverifiedWildcardV6,
+            prot,
+        ));
+        assert!(should_drop_unknown_pid_ipv4_udp(
+            &cfg,
+            &dns_with_bootstrap,
+            remote_ip,
+            443,
+            true,
+            UdpPidResolution::TableQueryFailed,
+            prot,
+        ));
+        assert!(should_drop_unknown_pid_ipv4_udp(
+            &cfg,
+            &dns_with_bootstrap,
+            remote_ip,
+            443,
+            false,
+            UdpPidResolution::NotFound,
+            prot,
+        ));
+        assert!(!should_drop_unknown_pid_ipv4_udp(
+            &cfg,
+            &dns_with_bootstrap,
+            remote_ip,
+            443,
+            true,
+            UdpPidResolution::NotFound,
+            prot,
+        ));
+
+        // 2. Register strict (--fail-closed) CLI run session
+        let strict_sid = antlane_common::new_run_session_id();
+        tracker.register_run_session(crate::process_tree::EphemeralRunSession {
+            session_id: strict_sid,
+            root_pid: 900_002,
+            root_creation_time: 200,
+            root_exe_path: r"c:\windows\system32\curl.exe".into(),
+            root_exe_name: "curl.exe".into(),
+            rule: AppRule {
+                id: strict_sid,
+                name: "run: curl.exe".into(),
+                enabled: true,
+                match_mode: MatchMode::ProcessName,
+                pattern: "curl.exe".into(),
+                include_children: true,
+                kill_switch: true,
+                action: RuleAction::Proxy {
+                    proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                },
+                mihomo_target: None,
+                allow_quic: false,
+                bypass_tailscale: false,
+                bypass_lan_direct: false,
+            },
+            owner_client_pid: 900_000,
+            owner_client_creation_time: 50,
+            owner_sid: vec![1, 2],
+            detached: false,
+            created_at: Instant::now(),
+        });
+        let strict_prot = tracker.active_run_protection();
+        assert!(strict_prot.has_proxy && strict_prot.has_strict);
+        for res in [
+            UdpPidResolution::NotFound,
+            UdpPidResolution::Ambiguous,
+            UdpPidResolution::UnverifiedWildcardV6,
+            UdpPidResolution::TableQueryFailed,
+        ] {
+            assert!(
+                should_drop_unknown_pid_ipv4_udp(
+                    &cfg,
+                    &dns_with_bootstrap,
+                    remote_ip,
+                    443,
+                    true,
+                    res,
+                    strict_prot,
+                ),
+                "expected unknown PID UDP drop for {res:?} under strict CLI session"
+            );
+            assert!(should_drop_unknown_pid_ipv4_udp(
+                &cfg,
+                &dns_with_bootstrap,
+                remote_ip,
+                443,
+                false,
+                res,
+                strict_prot,
+            ));
+        }
+        // Bootstrap DNS remains exempted even under strict CLI run session
+        assert!(!should_drop_unknown_pid_ipv4_udp(
+            &cfg,
+            &dns_with_bootstrap,
+            Ipv4Addr::new(223, 5, 5, 5),
+            53,
+            false,
+            UdpPidResolution::NotFound,
+            strict_prot,
+        ));
+
+        // 3. Reap/remove strict session -> returns to non-strict; remove proxy session -> returns to clear
+        tracker.remove_run_session_internal(strict_sid);
+        let after_strict = tracker.active_run_protection();
+        assert!(after_strict.has_proxy && !after_strict.has_strict);
+        assert!(!should_drop_unknown_pid_ipv4_udp(
+            &cfg,
+            &dns_with_bootstrap,
+            remote_ip,
+            443,
+            true,
+            UdpPidResolution::NotFound,
+            after_strict,
+        ));
+
+        tracker.remove_run_session_internal(proxy_sid);
+        let after_all = tracker.active_run_protection();
+        assert!(!after_all.has_proxy && !after_all.has_strict);
+        assert!(!should_drop_unknown_pid_ipv4_udp(
+            &cfg,
+            &dns_with_bootstrap,
+            remote_ip,
+            443,
+            false,
+            UdpPidResolution::TableQueryFailed,
+            after_all,
+        ));
     }
 }

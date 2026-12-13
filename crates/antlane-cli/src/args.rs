@@ -1,0 +1,658 @@
+use std::ffi::OsString;
+use std::fmt;
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunOptions {
+    pub target: Option<String>,
+    pub proxy: Option<String>,
+    pub include_children: bool,
+    pub detach: bool,
+    pub wait_children: bool,
+    pub fail_closed: bool,
+    pub allow_quic: bool,
+    pub bypass_tailscale: bool,
+    pub bypass_lan: bool,
+    pub cwd: Option<PathBuf>,
+    pub verbose: bool,
+    pub quiet: bool,
+    pub dry_run: bool,
+    pub command: OsString,
+    pub command_args: Vec<OsString>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TopLevelAction {
+    LaunchGui(Vec<OsString>),
+    Run(RunOptions),
+    Help { run_subcommand: bool },
+    Version,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunParseOutcome {
+    Run(RunOptions),
+    Help,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParseError(pub String);
+
+impl fmt::Display for ParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ParseError {}
+
+/// Returns whether argv (without argv[0]) passed to `antlane.exe` should be handled
+/// by the CLI runner instead of launching the GUI.
+pub fn should_dispatch_gui_args_to_cli(args: &[OsString]) -> bool {
+    let Some(first) = args.first().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    matches!(
+        first,
+        "run" | "help" | "version" | "-h" | "--help" | "-V" | "--version"
+    )
+}
+
+pub fn parse_top_level(args: &[OsString]) -> Result<TopLevelAction, ParseError> {
+    if args.is_empty() {
+        return Ok(TopLevelAction::LaunchGui(Vec::new()));
+    }
+
+    let first_os = &args[0];
+    let Some(first) = first_os.to_str() else {
+        return Err(ParseError(
+            "未知参数。要透明代理运行程序，请使用 `antlane run <命令> [参数...]`；运行 `antlane --help` 查看用法。"
+                .to_string(),
+        ));
+    };
+
+    match first {
+        "run" => match parse_run_args(&args[1..])? {
+            RunParseOutcome::Run(opts) => Ok(TopLevelAction::Run(opts)),
+            RunParseOutcome::Help => Ok(TopLevelAction::Help {
+                run_subcommand: true,
+            }),
+        },
+        "-h" | "--help" => Ok(TopLevelAction::Help {
+            run_subcommand: false,
+        }),
+        "help" => match args.get(1).and_then(|s| s.to_str()) {
+            None => Ok(TopLevelAction::Help {
+                run_subcommand: false,
+            }),
+            Some("run") if args.len() == 2 => Ok(TopLevelAction::Help {
+                run_subcommand: true,
+            }),
+            Some(other) => Err(ParseError(format!(
+                "未知帮助主题 '{other}'。用法: `antlane --help` 或 `antlane run --help`。"
+            ))),
+        },
+        "version" | "-V" | "--version" => Ok(TopLevelAction::Version),
+        "--autostart" | "--takeover-instance" => Ok(TopLevelAction::LaunchGui(args.to_vec())),
+        s if s.starts_with('-') => Err(ParseError(format!(
+            "未知参数 '{s}'。运行 `antlane --help` 或 `antlane run --help` 查看可用选项。"
+        ))),
+        other => Err(ParseError(format!(
+            "未知子命令 '{other}'。要通过代理运行命令，请使用 `antlane run {other} ...`；运行 `antlane --help` 查看用法。"
+        ))),
+    }
+}
+
+fn next_os_value<'a>(
+    args: &'a [OsString],
+    idx: &mut usize,
+    flag: &str,
+) -> Result<&'a OsString, ParseError> {
+    *idx += 1;
+    args.get(*idx)
+        .ok_or_else(|| ParseError(format!("参数 {flag} 缺少值")))
+}
+
+fn next_str_value(args: &[OsString], idx: &mut usize, flag: &str) -> Result<String, ParseError> {
+    let os_val = next_os_value(args, idx, flag)?;
+    let s = os_val
+        .to_str()
+        .ok_or_else(|| ParseError(format!("参数 {flag} 的值包含无效字符")))?;
+    if s.trim().is_empty() {
+        return Err(ParseError(format!("参数 {flag} 的值不能为空")));
+    }
+    Ok(s.to_string())
+}
+
+pub fn parse_run_args(args: &[OsString]) -> Result<RunParseOutcome, ParseError> {
+    let mut target: Option<String> = None;
+    let mut proxy: Option<String> = None;
+    let mut include_children = true;
+    let mut detach = false;
+    let mut wait_children = false;
+    let mut fail_closed = false;
+    let mut allow_quic = false;
+    let mut bypass_tailscale = false;
+    let mut bypass_lan = false;
+    let mut cwd: Option<PathBuf> = None;
+    let mut verbose = false;
+    let mut quiet = false;
+    let mut dry_run = false;
+
+    let mut command: Option<OsString> = None;
+    let mut command_args: Vec<OsString> = Vec::new();
+
+    let mut i = 0usize;
+    while i < args.len() {
+        let raw = &args[i];
+        let Some(s) = raw.to_str() else {
+            command = Some(raw.clone());
+            command_args = args[i + 1..].to_vec();
+            break;
+        };
+
+        if s == "--" {
+            let cmd = args.get(i + 1).ok_or_else(|| {
+                ParseError("`--` 之后缺少要运行的目标程序或命令".to_string())
+            })?;
+            command = Some(cmd.clone());
+            command_args = args[i + 2..].to_vec();
+            break;
+        }
+
+        if !s.starts_with('-') || s == "-" {
+            command = Some(raw.clone());
+            command_args = args[i + 1..].to_vec();
+            break;
+        }
+
+        if s.starts_with("--") {
+            let (flag, inline_val) = match s.split_once('=') {
+                Some((f, v)) => (f, Some(v)),
+                None => (s, None),
+            };
+            match flag {
+                "--help" => {
+                    if inline_val.is_some() {
+                        return Err(ParseError("参数 --help 不接受值".to_string()));
+                    }
+                    return Ok(RunParseOutcome::Help);
+                }
+                "--target" => {
+                    let val = match inline_val {
+                        Some(v) => {
+                            if v.trim().is_empty() {
+                                return Err(ParseError("参数 --target 的值不能为空".to_string()));
+                            }
+                            v.to_string()
+                        }
+                        None => next_str_value(args, &mut i, "--target")?,
+                    };
+                    target = Some(val);
+                }
+                "--proxy" => {
+                    let val = match inline_val {
+                        Some(v) => {
+                            if v.trim().is_empty() {
+                                return Err(ParseError("参数 --proxy 的值不能为空".to_string()));
+                            }
+                            v.to_string()
+                        }
+                        None => next_str_value(args, &mut i, "--proxy")?,
+                    };
+                    proxy = Some(val);
+                }
+                "--cwd" => {
+                    let val = match inline_val {
+                        Some(v) => {
+                            if v.trim().is_empty() {
+                                return Err(ParseError("参数 --cwd 的路径不能为空".to_string()));
+                            }
+                            PathBuf::from(v)
+                        }
+                        None => {
+                            let os_v = next_os_value(args, &mut i, "--cwd")?;
+                            if os_v.is_empty() || os_v.to_str().is_some_and(|x| x.trim().is_empty())
+                            {
+                                return Err(ParseError("参数 --cwd 的路径不能为空".to_string()));
+                            }
+                            PathBuf::from(os_v)
+                        }
+                    };
+                    cwd = Some(val);
+                }
+                "--no-children" => {
+                    if inline_val.is_some() {
+                        return Err(ParseError("参数 --no-children 不接受值".to_string()));
+                    }
+                    include_children = false;
+                }
+                "--detach" => {
+                    if inline_val.is_some() {
+                        return Err(ParseError("参数 --detach 不接受值".to_string()));
+                    }
+                    detach = true;
+                }
+                "--wait-children" => {
+                    if inline_val.is_some() {
+                        return Err(ParseError("参数 --wait-children 不接受值".to_string()));
+                    }
+                    wait_children = true;
+                }
+                "--fail-closed" | "--strict" => {
+                    if inline_val.is_some() {
+                        return Err(ParseError(format!("参数 {flag} 不接受值")));
+                    }
+                    fail_closed = true;
+                }
+                "--allow-quic" => {
+                    if inline_val.is_some() {
+                        return Err(ParseError("参数 --allow-quic 不接受值".to_string()));
+                    }
+                    allow_quic = true;
+                }
+                "--bypass-tailscale" => {
+                    if inline_val.is_some() {
+                        return Err(ParseError("参数 --bypass-tailscale 不接受值".to_string()));
+                    }
+                    bypass_tailscale = true;
+                }
+                "--bypass-lan" => {
+                    if inline_val.is_some() {
+                        return Err(ParseError("参数 --bypass-lan 不接受值".to_string()));
+                    }
+                    bypass_lan = true;
+                }
+                "--verbose" => {
+                    if inline_val.is_some() {
+                        return Err(ParseError("参数 --verbose 不接受值".to_string()));
+                    }
+                    verbose = true;
+                }
+                "--quiet" => {
+                    if inline_val.is_some() {
+                        return Err(ParseError("参数 --quiet 不接受值".to_string()));
+                    }
+                    quiet = true;
+                }
+                "--dry-run" => {
+                    if inline_val.is_some() {
+                        return Err(ParseError("参数 --dry-run 不接受值".to_string()));
+                    }
+                    dry_run = true;
+                }
+                other => {
+                    return Err(ParseError(format!(
+                        "未知选项 '{other}'。如果这是要传给目标程序的参数，请放在目标命令之后或使用 `--` 分隔；运行 `antlane run --help` 查看支持的参数。"
+                    )));
+                }
+            }
+            i += 1;
+            continue;
+        }
+
+        // Short flags (`-t`, `-dt`, `-t=Japan`, `-tJapan`, ...)
+        let rest = &s[1..];
+        let mut char_iter = rest.char_indices().peekable();
+        while let Some((idx, ch)) = char_iter.next() {
+            match ch {
+                'h' => {
+                    if rest[idx + 1..].starts_with('=') {
+                        return Err(ParseError("参数 -h 不接受值".to_string()));
+                    }
+                    return Ok(RunParseOutcome::Help);
+                }
+                'd' => detach = true,
+                'v' => verbose = true,
+                'q' => quiet = true,
+                't' | 'p' | 'C' => {
+                    let flag_str = match ch {
+                        't' => "-t",
+                        'p' => "-p",
+                        _ => "-C",
+                    };
+                    let tail = &rest[idx + ch.len_utf8()..];
+                    if ch == 'C' {
+                        let path_val = if let Some(eq_rest) = tail.strip_prefix('=') {
+                            if eq_rest.trim().is_empty() {
+                                return Err(ParseError("参数 -C 的路径不能为空".to_string()));
+                            }
+                            PathBuf::from(eq_rest)
+                        } else if !tail.is_empty() {
+                            PathBuf::from(tail)
+                        } else {
+                            let os_v = next_os_value(args, &mut i, flag_str)?;
+                            if os_v.is_empty() || os_v.to_str().is_some_and(|x| x.trim().is_empty())
+                            {
+                                return Err(ParseError("参数 -C 的路径不能为空".to_string()));
+                            }
+                            PathBuf::from(os_v)
+                        };
+                        cwd = Some(path_val);
+                    } else {
+                        let str_val = if let Some(eq_rest) = tail.strip_prefix('=') {
+                            if eq_rest.trim().is_empty() {
+                                return Err(ParseError(format!(
+                                    "参数 {flag_str} 的值不能为空"
+                                )));
+                            }
+                            eq_rest.to_string()
+                        } else if !tail.is_empty() {
+                            tail.to_string()
+                        } else {
+                            next_str_value(args, &mut i, flag_str)?
+                        };
+                        if ch == 't' {
+                            target = Some(str_val);
+                        } else {
+                            proxy = Some(str_val);
+                        }
+                    }
+                    break;
+                }
+                other => {
+                    return Err(ParseError(format!(
+                        "未知短选项 '-{other}'（位于 '{s}'）。如果这是要传给目标程序的参数，请放在目标命令之后或使用 `--` 分隔；运行 `antlane run --help` 查看支持的参数。"
+                    )));
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let Some(cmd) = command else {
+        return Err(ParseError(
+            "缺少要运行的目标程序或命令。用法: `antlane run [选项] [--] <命令> [参数...]`"
+                .to_string(),
+        ));
+    };
+
+    if target.is_some() && proxy.is_some() {
+        return Err(ParseError("-t/--target 与 -p/--proxy 不能同时使用".to_string()));
+    }
+    if detach && wait_children {
+        return Err(ParseError("-d/--detach 与 --wait-children 不能同时使用".to_string()));
+    }
+    if !include_children && wait_children {
+        return Err(ParseError(
+            "--no-children 与 --wait-children 不能同时使用".to_string(),
+        ));
+    }
+    if verbose && quiet {
+        return Err(ParseError("-v/--verbose 与 -q/--quiet 不能同时使用".to_string()));
+    }
+
+    Ok(RunParseOutcome::Run(RunOptions {
+        target,
+        proxy,
+        include_children,
+        detach,
+        wait_children,
+        fail_closed,
+        allow_quic,
+        bypass_tailscale,
+        bypass_lan,
+        cwd,
+        verbose,
+        quiet,
+        dry_run,
+        command: cmd,
+        command_args,
+    }))
+}
+
+pub fn top_level_help_text() -> String {
+    format!(
+        "\
+Antlane CLI v{version} — Windows 透明分应用代理命令行启动器
+
+用法:
+  antlane                            启动 Antlane 桌面端界面
+  antlane run [选项] [--] <命令> [命令参数...]
+                                     通过 Antlane 代理通道无感运行目标程序及其子进程
+  antlane help [run]                 显示帮助信息
+  antlane --version                  显示版本号
+
+参数划分规则:
+  - 写在 `<命令>`（或 `--`）之前的选项归 `antlane run` 解析；
+  - 遇到 `<命令>`（或 `--`）后立即停止解析，其后的所有参数（包括 `-h`, `-p`, `-t`, `-v` 等）原样透传给 `<命令>`。
+
+示例:
+  antlane run curl https://api.ip.sb
+  antlane run -t Japan curl -v --proxy http://ignored.local https://example.com
+  antlane run --fail-closed --wait-children cmd /c \"git pull && npm install\"
+  antlane run -- my-tool.exe --help
+
+运行 `antlane run --help` 查看 `antlane run` 完整选项列表。",
+        version = env!("CARGO_PKG_VERSION")
+    )
+}
+
+pub fn run_help_text() -> String {
+    "\
+antlane run — 无感透明代理运行指定命令及子进程树
+
+用法:
+  antlane run [ANTLANE_OPTIONS...] [--] <COMMAND> [COMMAND_ARGS...]
+
+参数边界说明:
+  `antlane run` 仅解析位于 `<COMMAND>`（或 `--`）之前的 Antlane 运行选项；
+  一旦遇到目标命令 `<COMMAND>` 或 `--`，对 `.exe`/`.com` 可执行文件后续所有参数都原样透传，不做任何改写；
+  若目标命令为 `.bat`/`.cmd` 批处理脚本，将通过 `cmd.exe /d /v:off /s /c` 隔离展开并用批处理规则引用，且会拒绝包含 `\"`、`%`、`\\r`、`\\n` 的参数（退出码 `126`）。
+  若目标命令路径以 `-` 开头，请在命令前加上 `--`。
+
+路由选项:
+  -t, --target <GROUP_OR_NODE>  临时绑定内置内核策略组或代理节点（与 -p 互斥）
+  -p, --proxy <NAME_OR_ID>      临时绑定已配置的独立代理服务器名称或 UUID（与 -t 互斥）
+
+进程树与生命周期:
+      --no-children             仅代理目标主进程，不继承到子进程（不可与 --wait-children 同用）
+  -d, --detach                  后台启动后立即返回（退出码 0），服务在进程树退出后自动清理会话
+      --wait-children           等待主进程及其所有派生子进程退出后再返回；若无法绑定作业跟踪会在启动前中止并返回 125
+  （默认前台模式返回主进程退出码；若主进程先行退出，服务会继续保持存活子进程的代理与严格策略直至整棵子进程树退出）
+
+网络策略（仅对本次会话生效，不写入持久配置或 WFP）:
+      --fail-closed, --strict   开启严格防泄漏：禁用 DIRECT 回退并在内核/上游异常时阻断直连
+      --allow-quic              允许本次会话走 QUIC（UDP 443）
+      --bypass-tailscale        放行 Tailscale 网段直连（100.64.0.0/10 等）
+      --bypass-lan              放行 Antlane 全局配置的局域网/NAS 白名单直连
+
+执行与诊断:
+  -C, --cwd <DIR>               指定目标程序的工作目录
+  -v, --verbose                 输出会话注册、路由与退出诊断信息到 stderr
+  -q, --quiet                   静默模式，抑制非致命警告提示（与 -v 互斥）
+      --dry-run                 仅解析参数、定位目标程序并向服务校验策略，不实际启动进程
+  -h, --help                    显示此帮助信息
+
+退出码约定:
+  0       成功（或 --detach / --dry-run / --help 完成）
+  2       antlane 参数解析错误
+  125     Antlane 后台服务离线、权限被拒或策略校验失败（目标程序未启动）
+  126     工作目录无效或目标程序无法执行
+  127     未找到目标程序或命令
+  其他    原样透传目标程序自身的退出码（未加 --detach 时）
+
+示例:
+  antlane run curl -s https://api.ip.sb
+  antlane run -t \"香港节点\" -v python fetch.py --proxy raw-arg
+  antlane run -p \"MySOCKS5\" --fail-closed -- git clone https://github.com/org/repo.git
+  antlane run -d notepad.exe"
+        .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn os_vec(items: &[&str]) -> Vec<OsString> {
+        items.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn parse_run_stops_at_first_positional_and_forwards_command_flags_verbatim() {
+        let args = os_vec(&[
+            "run",
+            "-t",
+            "Japan",
+            "--fail-closed",
+            "curl.exe",
+            "-v",
+            "--target",
+            "ignored-by-antlane",
+            "-p",
+            "http://local:1234",
+            "-h",
+            "--help",
+            "--",
+            "--extra",
+        ]);
+        let action = parse_top_level(&args).expect("parse ok");
+        let TopLevelAction::Run(opts) = action else {
+            panic!("expected Run action, got {action:?}");
+        };
+        assert_eq!(opts.target.as_deref(), Some("Japan"));
+        assert_eq!(opts.proxy, None);
+        assert!(opts.fail_closed);
+        assert!(!opts.verbose);
+        assert!(opts.include_children);
+        assert_eq!(opts.command, OsString::from("curl.exe"));
+        assert_eq!(
+            opts.command_args,
+            os_vec(&[
+                "-v",
+                "--target",
+                "ignored-by-antlane",
+                "-p",
+                "http://local:1234",
+                "-h",
+                "--help",
+                "--",
+                "--extra"
+            ])
+        );
+    }
+
+    #[test]
+    fn parse_run_supports_explicit_double_dash_for_hyphen_command() {
+        let args = os_vec(&[
+            "run",
+            "--proxy=MyProxy",
+            "--no-children",
+            "--",
+            "-weird.exe",
+            "--help",
+            "-d",
+        ]);
+        let TopLevelAction::Run(opts) = parse_top_level(&args).unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(opts.proxy.as_deref(), Some("MyProxy"));
+        assert!(!opts.include_children);
+        assert!(!opts.detach);
+        assert_eq!(opts.command, OsString::from("-weird.exe"));
+        assert_eq!(opts.command_args, os_vec(&["--help", "-d"]));
+    }
+
+    #[test]
+    fn parse_run_supports_bundled_short_flags_inline_values_and_all_long_flags() {
+        let args = os_vec(&[
+            "run",
+            "-dv",
+            "-tTokyo",
+            "-C=C:\\Work Dir",
+            "--strict",
+            "--allow-quic",
+            "--bypass-tailscale",
+            "--bypass-lan",
+            "--dry-run",
+            "tool.exe",
+            "arg1",
+        ]);
+        let TopLevelAction::Run(opts) = parse_top_level(&args).unwrap() else {
+            panic!("expected Run");
+        };
+        assert!(opts.detach);
+        assert!(opts.verbose);
+        assert_eq!(opts.target.as_deref(), Some("Tokyo"));
+        assert_eq!(opts.cwd, Some(PathBuf::from(r"C:\Work Dir")));
+        assert!(opts.fail_closed);
+        assert!(opts.allow_quic);
+        assert!(opts.bypass_tailscale);
+        assert!(opts.bypass_lan);
+        assert!(opts.dry_run);
+        assert_eq!(opts.command, OsString::from("tool.exe"));
+        assert_eq!(opts.command_args, os_vec(&["arg1"]));
+    }
+
+    #[test]
+    fn parse_run_rejects_conflicts_unknown_prefix_flags_and_missing_command() {
+        for bad in [
+            vec!["run"],
+            vec!["run", "--"],
+            vec!["run", "--target"],
+            vec!["run", "-t", "A", "-p", "B", "curl"],
+            vec!["run", "-d", "--wait-children", "curl"],
+            vec!["run", "--no-children", "--wait-children", "curl"],
+            vec!["run", "-v", "-q", "curl"],
+            vec!["run", "--unknown-flag", "curl"],
+            vec!["run", "-x", "curl"],
+            vec!["run", "--target=", "curl"],
+            vec!["run", "--detach=true", "curl"],
+        ] {
+            assert!(
+                parse_top_level(&os_vec(&bad)).is_err(),
+                "expected parse failure for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn top_level_handles_gui_help_version_and_unknown_subcommands() {
+        assert_eq!(
+            parse_top_level(&[]).unwrap(),
+            TopLevelAction::LaunchGui(Vec::new())
+        );
+        assert_eq!(
+            parse_top_level(&os_vec(&["--autostart"])).unwrap(),
+            TopLevelAction::LaunchGui(os_vec(&["--autostart"]))
+        );
+        assert_eq!(
+            parse_top_level(&os_vec(&["--help"])).unwrap(),
+            TopLevelAction::Help {
+                run_subcommand: false
+            }
+        );
+        assert_eq!(
+            parse_top_level(&os_vec(&["help", "run"])).unwrap(),
+            TopLevelAction::Help {
+                run_subcommand: true
+            }
+        );
+        assert_eq!(
+            parse_top_level(&os_vec(&["run", "--help"])).unwrap(),
+            TopLevelAction::Help {
+                run_subcommand: true
+            }
+        );
+        assert_eq!(
+            parse_top_level(&os_vec(&["run", "-dv", "-h"])).unwrap(),
+            TopLevelAction::Help {
+                run_subcommand: true
+            }
+        );
+        assert_eq!(
+            parse_top_level(&os_vec(&["--version"])).unwrap(),
+            TopLevelAction::Version
+        );
+        assert!(parse_top_level(&os_vec(&["curl.exe"])).is_err());
+
+        assert!(should_dispatch_gui_args_to_cli(&os_vec(&["run", "curl"])));
+        assert!(should_dispatch_gui_args_to_cli(&os_vec(&["--help"])));
+        assert!(should_dispatch_gui_args_to_cli(&os_vec(&["--version"])));
+        assert!(!should_dispatch_gui_args_to_cli(&[]));
+        assert!(!should_dispatch_gui_args_to_cli(&os_vec(&["--autostart"])));
+        assert!(!should_dispatch_gui_args_to_cli(&os_vec(&[
+            "--takeover-instance"
+        ])));
+    }
+}

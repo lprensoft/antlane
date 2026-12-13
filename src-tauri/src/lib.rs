@@ -1695,6 +1695,22 @@ async fn repair_bundled_mihomo(app: tauri::AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn get_cli_entrypoint_status() -> updater::CliEntrypointStatus {
+    updater::get_cli_entrypoint_status()
+}
+
+#[tauri::command]
+async fn repair_cli_launcher(app: tauri::AppHandle) -> Result<(), String> {
+    app_log::info("Starting CLI entrypoint antlane.com repair");
+    let res = updater::repair_cli_launcher(app).await;
+    match &res {
+        Ok(()) => app_log::info("CLI entrypoint repair launched updater"),
+        Err(e) => app_log::error(&format!("CLI entrypoint repair failed: {e}")),
+    }
+    res
+}
+
+#[tauri::command]
 fn take_last_update_error() -> Option<String> {
     updater::take_last_update_error()
 }
@@ -1993,6 +2009,8 @@ pub fn run() {
             check_for_updates,
             download_and_install_update,
             repair_bundled_mihomo,
+            get_cli_entrypoint_status,
+            repair_cli_launcher,
             take_last_update_error,
         ])
         .build(tauri::generate_context!())

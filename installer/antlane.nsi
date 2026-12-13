@@ -89,6 +89,8 @@ LangString STR_SEC_DESKTOP_NAME ${LANG_ENGLISH} "Create Desktop Shortcut"
 LangString STR_SEC_DESKTOP_DESC ${LANG_ENGLISH} "Places an Antlane shortcut on your Desktop."
 LangString STR_SEC_AUTOSTART_NAME ${LANG_ENGLISH} "Launch at Windows Startup"
 LangString STR_SEC_AUTOSTART_DESC ${LANG_ENGLISH} "Automatically start Antlane silently in the system tray at startup (AntlaneService already starts with Windows)."
+LangString STR_SEC_PATH_NAME ${LANG_ENGLISH} "Add Antlane to System PATH"
+LangString STR_SEC_PATH_DESC ${LANG_ENGLISH} "Adds the Antlane installation folder to the system PATH so you can run 'antlane run <command>' from any terminal."
 LangString STR_FINISH_LAUNCH ${LANG_ENGLISH} "Launch Antlane now"
 LangString STR_ERR_X64_ONLY ${LANG_ENGLISH} "Antlane requires a native 64-bit x64 (AMD64) version of Windows. 32-bit and ARM64 Windows are not supported."
 LangString STR_INSTALL_SERVICE_WARN ${LANG_ENGLISH} "Antlane files were installed, but registering or starting AntlaneService failed (it may have been blocked by security software).$\r$\n$\r$\nYou can open Antlane and retry installing the Windows Service from Settings."
@@ -124,6 +126,8 @@ LangString STR_SEC_DESKTOP_NAME ${LANG_SIMPCHINESE} "创建桌面快捷方式"
 LangString STR_SEC_DESKTOP_DESC ${LANG_SIMPCHINESE} "在桌面创建 Antlane 快捷方式。"
 LangString STR_SEC_AUTOSTART_NAME ${LANG_SIMPCHINESE} "开机自动启动"
 LangString STR_SEC_AUTOSTART_DESC ${LANG_SIMPCHINESE} "开机后自动静默启动并驻留系统托盘（后台服务本身已随系统自启）。"
+LangString STR_SEC_PATH_NAME ${LANG_SIMPCHINESE} "将 Antlane 添加到系统 PATH 环境变量"
+LangString STR_SEC_PATH_DESC ${LANG_SIMPCHINESE} "将 Antlane 安装目录添加到系统 PATH，以便在任意终端中直接执行 'antlane run <命令>'。"
 LangString STR_FINISH_LAUNCH ${LANG_SIMPCHINESE} "立即启动 Antlane"
 LangString STR_ERR_X64_ONLY ${LANG_SIMPCHINESE} "Antlane 仅支持原生 64 位 x64（AMD64）Windows 系统，不支持 32 位或 ARM64 系统。"
 LangString STR_INSTALL_SERVICE_WARN ${LANG_SIMPCHINESE} "Antlane 文件已安装完成，但注册或启动 AntlaneService 系统服务失败（可能被安全软件拦截）。$\r$\n$\r$\n您可以启动 Antlane 后，在「设置」中重试安装系统服务。"
@@ -159,6 +163,8 @@ LangString STR_SEC_DESKTOP_NAME ${LANG_TRADCHINESE} "建立桌面捷徑"
 LangString STR_SEC_DESKTOP_DESC ${LANG_TRADCHINESE} "在桌面建立 Antlane 捷徑。"
 LangString STR_SEC_AUTOSTART_NAME ${LANG_TRADCHINESE} "開機自動啟動"
 LangString STR_SEC_AUTOSTART_DESC ${LANG_TRADCHINESE} "開機後自動靜默啟動並駐留系統匣（背景服務本身已隨系統自動啟動）。"
+LangString STR_SEC_PATH_NAME ${LANG_TRADCHINESE} "將 Antlane 加入系統 PATH 環境變數"
+LangString STR_SEC_PATH_DESC ${LANG_TRADCHINESE} "將 Antlane 安裝資料夾加入系統 PATH，以便在任意終端機中直接執行 'antlane run <命令>'。"
 LangString STR_FINISH_LAUNCH ${LANG_TRADCHINESE} "立即啟動 Antlane"
 LangString STR_ERR_X64_ONLY ${LANG_TRADCHINESE} "Antlane 僅支援原生 64 位元 x64（AMD64）Windows 系統，不支援 32 位元或 ARM64 系統。"
 LangString STR_INSTALL_SERVICE_WARN ${LANG_TRADCHINESE} "Antlane 檔案已安裝完成，但註冊或啟動 AntlaneService 系統服務失敗（可能遭安全軟體攔截）。$\r$\n$\r$\n您可開啟 Antlane 後於「設定」中重試安裝系統服務。"
@@ -745,6 +751,7 @@ Section "$(STR_SEC_CORE_NAME)" SecCore
   ClearErrors
   SetOutPath "$INSTDIR"
   File "${STAGE_DIR}\antlane.exe"
+  File "${STAGE_DIR}\antlane.com"
   File "${STAGE_DIR}\antlane-service.exe"
   File "${STAGE_DIR}\WinDivert.dll"
   File "${STAGE_DIR}\WinDivert64.sys"
@@ -773,6 +780,7 @@ Section "$(STR_SEC_CORE_NAME)" SecCore
       DetailPrint "Warning: icacls /setowner failed for $R8 after extraction (exit=$0)."
     ${EndIf}
     !insertmacro ResetKnownFileAcl "$R8\antlane.exe"
+    !insertmacro ResetKnownFileAcl "$R8\antlane.com"
     !insertmacro ResetKnownFileAcl "$R8\antlane-service.exe"
     !insertmacro ResetKnownFileAcl "$R8\WinDivert.dll"
     !insertmacro ResetKnownFileAcl "$R8\WinDivert64.sys"
@@ -843,6 +851,16 @@ Section /o "$(STR_SEC_AUTOSTART_NAME)" SecAutostart
   WriteRegStr HKCU "${AUTOSTART_REG_KEY}" "${PRODUCT_NAME}" '"$INSTDIR\antlane.exe" --autostart'
 SectionEnd
 
+Section "$(STR_SEC_PATH_NAME)" SecAddToPath
+  nsExec::ExecToLog '"$PLUGINSDIR\antlane-service.exe" manage-path --add "$R8"'
+  Pop $0
+  ${If} $0 != 0
+    DetailPrint "Warning: failed adding $R8 to system PATH (exit=$0)."
+  ${Else}
+    WriteRegDWORD HKLM "${UNINSTALL_REG_KEY}" "AddToPath" 1
+  ${EndIf}
+SectionEnd
+
 Section -Post
   SectionGetFlags ${SecAutostart} $0
   IntOp $0 $0 & ${SF_SELECTED}
@@ -857,6 +875,13 @@ Section -Post
         DeleteRegValue HKCU "${AUTOSTART_REG_KEY}" "${PRODUCT_NAME}"
       ${EndIf}
     ${EndIf}
+  ${EndIf}
+  SectionGetFlags ${SecAddToPath} $0
+  IntOp $0 $0 & ${SF_SELECTED}
+  ${If} $0 == 0
+    nsExec::ExecToLog '"$PLUGINSDIR\antlane-service.exe" manage-path --remove "$R8"'
+    Pop $0
+    WriteRegDWORD HKLM "${UNINSTALL_REG_KEY}" "AddToPath" 0
   ${EndIf}
   !insertmacro ReleaseMutationMutex
 SectionEnd
@@ -893,6 +918,17 @@ Function .onInit
     Pop $2
     ${If} $2 == 1
       !insertmacro SelectSection ${SecAutostart}
+    ${EndIf}
+  ${EndIf}
+
+  ; Preserve previous system PATH selection when upgrading an installation that recorded it
+  ClearErrors
+  ReadRegDWORD $0 HKLM "${UNINSTALL_REG_KEY}" "AddToPath"
+  ${IfNot} ${Errors}
+    ${If} $0 == 0
+      !insertmacro UnselectSection ${SecAddToPath}
+    ${Else}
+      !insertmacro SelectSection ${SecAddToPath}
     ${EndIf}
   ${EndIf}
 
@@ -936,6 +972,7 @@ FunctionEnd
   !insertmacro MUI_DESCRIPTION_TEXT ${SecCore} "$(STR_SEC_CORE_DESC)"
   !insertmacro MUI_DESCRIPTION_TEXT ${SecDesktop} "$(STR_SEC_DESKTOP_DESC)"
   !insertmacro MUI_DESCRIPTION_TEXT ${SecAutostart} "$(STR_SEC_AUTOSTART_DESC)"
+  !insertmacro MUI_DESCRIPTION_TEXT ${SecAddToPath} "$(STR_SEC_PATH_DESC)"
 !insertmacro MUI_FUNCTION_DESCRIPTION_END
 
 !macro DeleteManagedFileWithBackups FILE_NAME
@@ -948,6 +985,7 @@ FunctionEnd
 !macro DeleteInstalledFiles
   SetOutPath "$TEMP"
   !insertmacro DeleteManagedFileWithBackups "antlane.exe"
+  !insertmacro DeleteManagedFileWithBackups "antlane.com"
   !insertmacro DeleteManagedFileWithBackups "antlane-service.exe"
   !insertmacro DeleteManagedFileWithBackups "WinDivert.dll"
   !insertmacro DeleteManagedFileWithBackups "WinDivert64.sys"
@@ -1133,6 +1171,11 @@ Section "Uninstall"
     RMDir "$SMPROGRAMS\${PRODUCT_NAME}"
     Delete "$DESKTOP\${PRODUCT_NAME}.lnk"
 
+    ${If} ${FileExists} "$R8\antlane-service.exe"
+      nsExec::ExecToLog '"$R8\antlane-service.exe" manage-path --remove "$R8"'
+      Pop $0
+    ${EndIf}
+
     !insertmacro DeleteInstalledFiles
     DeleteRegKey HKLM "${UNINSTALL_REG_KEY}"
 
@@ -1160,6 +1203,11 @@ Section "Uninstall"
     DetailPrint "$(STR_UNINSTALL_STALE_COPY)"
     !insertmacro RunProcHelper "stop-gui" "$R8\antlane.exe" 10000
     !insertmacro RemoveAutostartIfOwned "$R8"
+    ${If} ${FileExists} "$R8\antlane-service.exe"
+      nsExec::ExecToLog '"$R8\antlane-service.exe" manage-path --remove "$R8"'
+      Pop $0
+    ${EndIf}
+
     !insertmacro DeleteInstalledFiles
   ${EndIf}
   !insertmacro ReleaseMutationMutex

@@ -10152,6 +10152,10 @@ impl MihomoManager {
         self.published_direct_blocked_rules.read().unwrap().clone()
     }
 
+    pub fn runtime_stale_rule_bindings(&self) -> Vec<Uuid> {
+        self.stale_rule_bindings.read().unwrap().clone()
+    }
+
     pub fn runtime_ks_strict_epoch(&self) -> u64 {
         self.ks_strict_epoch.load(Ordering::Acquire)
     }

@@ -4,6 +4,7 @@ members = [
     "crates/antlane-common",
     "crates/antlane-core",
     "crates/antlane-service",
+    "crates/antlane-cli",
     "src-tauri",
 ]
 
@@ -35,6 +36,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_Security_Authorization",
     "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
+    "Win32_System_Console",
     "Win32_System_DataExchange",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Environment",
