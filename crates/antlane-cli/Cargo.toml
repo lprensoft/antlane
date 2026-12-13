@@ -1,0 +1,17 @@
+[package]
+name = "antlane-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Antlane CLI Runner"
+
+[build-dependencies]
+static_vcruntime = "3"
+tauri-winres = "0.3"
+
+[dependencies]
+antlane-common = { path = "../antlane-common" }
+anyhow.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+windows-sys.workspace = true

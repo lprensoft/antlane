@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 > **Format Convention / 格式约定**：严格遵循 Keep a Changelog 1.1.0 规范与项目约定（见 `AGENTS.md`）。每个版本章节（`## [version] - YYYY-MM-DD`）均采用「中文在上（`### 中文说明`）、英文在下（`### English`）」的独立分栏排版，避免行内中英混编；版本内仅按顺序使用标准分类 `新增 / 变更 / 弃用 / 移除 / 修复 / 安全`（对应 `Added / Changed / Deprecated / Removed / Fixed / Security`），且禁止使用 `## [` 级标题，以便 GitHub Release 工作流自动提取完整双语发布说明。
 
+## [Unreleased]
+
+### 中文说明
+
+#### 新增
+
+- **命令行透明代理**。普通用户和管理员可用 `antlane run` 为单次命令及其子进程选择代理节点、策略组或独立代理，无需更改系统代理或永久应用规则。流量统计单独列出「命令行启动」。
+- **参数与进程管理**。启动器仅解析命令名或 `--` 之前的选项，并对批处理参数进行安全检查。支持后台运行、严格模式和等待子进程树退出。默认前台模式返回主进程的退出码，服务继续跟踪仍在运行的子进程。
+- **控制台入口与升级**。安装程序可将 `antlane.com` 所在目录加入系统 `PATH`。通过旧版应用内更新器升级后若缺少该文件，可在设置中校验并补全，也可直接使用 `antlane.exe run`。
+
+---
+
+### English
+
+#### Added
+
+- **Transparent proxy for commands**. Standard users and administrators can use `antlane run` to select a node, group or standalone proxy for a command and its children without changing the system proxy or persistent app rules. Traffic Stats lists CLI runs separately.
+- **Arguments and process tracking**. The launcher parses options only before the command name or `--` and checks batch arguments for unsafe characters. It supports detached execution, strict mode and waiting for the whole process tree. By default, it returns the main process exit code while the service continues tracking surviving children.
+- **Console launcher and upgrades**. The installer can add the directory containing `antlane.com` to the system `PATH`. If a legacy in-app update leaves the file missing, use Settings to verify and restore it or run `antlane.exe run` directly.
+
 ## [0.8.0] - 2026-12-13
 
 ### 中文说明

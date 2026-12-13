@@ -5,7 +5,7 @@ use antlane_common::{
     ProxyServerConfig, TrafficAppStat, TrafficBucketPoint, TrafficBucketWindow, TrafficProxyStat,
     TrafficRuleStat, TrafficStatsSnapshot, KS_AUTO_GROUP_PREFIX, MIXED_PORT_LISTENER_NAME,
     SYSTEM_UPDATER_LISTENER_NAME, TRAFFIC_APP_RULES_SUMMARY_KEY, TRAFFIC_MIXED_PORT_KEY,
-    TRAFFIC_SYSTEM_UPDATER_KEY, TRAFFIC_WSL_PROXY_KEY,
+    TRAFFIC_RUN_SESSION_KEY, TRAFFIC_SYSTEM_UPDATER_KEY, TRAFFIC_WSL_PROXY_KEY,
 };
 use anyhow::{bail, Result};
 use dashmap::DashMap;
@@ -924,6 +924,7 @@ impl TrafficStatsCollector {
                 let resolved_rule_name = if rule_key == TRAFFIC_MIXED_PORT_KEY
                     || rule_key == TRAFFIC_SYSTEM_UPDATER_KEY
                     || rule_key == TRAFFIC_WSL_PROXY_KEY
+                    || rule_key == TRAFFIC_RUN_SESSION_KEY
                 {
                     rule_key.clone()
                 } else {
@@ -1088,6 +1089,7 @@ impl TrafficStatsCollector {
             if rule.rule_key == TRAFFIC_MIXED_PORT_KEY
                 || rule.rule_key == TRAFFIC_SYSTEM_UPDATER_KEY
                 || rule.rule_key == TRAFFIC_WSL_PROXY_KEY
+                || rule.rule_key == TRAFFIC_RUN_SESSION_KEY
             {
                 scoped_rules.push(TrafficRuleStat {
                     rule_key: rule.rule_key,
@@ -2547,5 +2549,50 @@ mod tests {
                 "sensitive token '{forbidden}' leaked into standard-user traffic stats: {json}"
             );
         }
+    }
+
+    #[test]
+    fn cli_run_session_traffic_is_preserved_for_admin_and_redacted_for_standard_user() {
+        let collector = TrafficStatsCollector::new_in_memory();
+        let cfg = AppConfig::default();
+        let h = current_utc_hour_epoch();
+        let windows = vec![TrafficBucketWindow {
+            start_hour_epoch: h,
+            end_hour_epoch: h + 1,
+        }];
+
+        {
+            let mut buckets = collector.buckets.lock().unwrap();
+            record_delta_locked(
+                &mut buckets,
+                h,
+                TRAFFIC_RUN_SESSION_KEY,
+                TRAFFIC_RUN_SESSION_KEY,
+                r"c:\users\alice\secret-tool.exe",
+                "secret-tool.exe",
+                r"C:\Users\alice\secret-tool.exe",
+                "Proxy",
+                120,
+                480,
+                2,
+            );
+        }
+
+        let admin = collector.query_for_caller(&windows, &cfg, true).unwrap();
+        assert_eq!(admin.rules.len(), 1);
+        assert_eq!(admin.rules[0].rule_key, TRAFFIC_RUN_SESSION_KEY);
+        assert_eq!(admin.rules[0].rule_name, TRAFFIC_RUN_SESSION_KEY);
+        assert_eq!(admin.rules[0].apps.len(), 1);
+
+        let std_snap = collector.query_for_caller(&windows, &cfg, false).unwrap();
+        assert_eq!(std_snap.rules.len(), 1);
+        assert_eq!(std_snap.rules[0].rule_key, TRAFFIC_RUN_SESSION_KEY);
+        assert_eq!(std_snap.rules[0].upload_bytes, 120);
+        assert_eq!(std_snap.rules[0].download_bytes, 480);
+        assert!(std_snap.rules[0].apps.is_empty());
+        assert!(std_snap.apps.is_empty());
+        let json = serde_json::to_string(&std_snap).unwrap();
+        assert!(!json.contains("secret-tool.exe"));
+        assert!(!json.contains("alice"));
     }
 }

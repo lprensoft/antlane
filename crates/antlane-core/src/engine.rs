@@ -12,7 +12,10 @@ use crate::mihomo::{
 pub use crate::mihomo::validate_standard_user_mihomo_config_change;
 use crate::mihomo_profiles::now_unix_ms;
 use crate::nat_table::NatTable;
-use crate::process_tree::ProcessTreeTracker;
+use crate::process_tree::{
+    find_direct_rule, is_process_alive_with_creation_time, query_live_process,
+    query_process_user_sid, EphemeralRunSession, ProcessTreeTracker,
+};
 use crate::proxy_client::{lookup_exit_ip_via_proxy, probe_ai_exits_via_proxy, probe_proxy};
 use crate::service_resolver::ServicePidResolver;
 use crate::traffic_stats::{
@@ -21,7 +24,8 @@ use crate::traffic_stats::{
 use crate::wfp::{write_wfp_audit_manifest, WfpManager};
 use crate::windivert_ffi::WinDivertApi;
 use antlane_common::{
-    compile_valid_lan_targets, custom_proxy_mihomo_name, is_valid_package_family_name,
+    compile_valid_lan_targets, custom_proxy_mihomo_name, is_run_session_id,
+    is_valid_package_family_name, new_run_session_id,
     normalize_and_validate_direct_bypass_config, parse_custom_proxy_mihomo_name,
     AiServiceProbeResult, AppConfig,
     AppRule, BackupEnvelopeInfo, BackupImportResult, BackupPreview, BackupUiPrefs, BackupWarning,
@@ -29,10 +33,11 @@ use antlane_common::{
     ExitIpInfo, GeoAssetInfo, MatchMode, MihomoConfig, MihomoDnsConfig, MihomoMode, MihomoProfile,
     MihomoProxiesSnapshot, MihomoRuleItem, MinimalEngineStatus, ProxyHealthStatus, ProxyProtocol,
     ProxyServerConfig, RoutingTemplate, RoutingTemplateDetail, RuleAction, RuleDirectBlockInfo,
-    RunningProcessInfo, SubscriptionRoutingSummary, SystemUpdaterProxyConfig, TrafficBucketWindow,
-    TrafficStatsSnapshot, UserEngineStatus, UserMihomoConfigPatch, UserMihomoStatus, UserProxyInfo,
-    WfpFilterRecord, WslProxyConfig, BUILTIN_MIHOMO_PROXY_ID, CUSTOM_PROXY_MIHOMO_PREFIX,
-    MIXED_PORT_LISTENER_NAME, SYSTEM_UPDATER_RULE_ID, TRAFFIC_MIXED_PORT_KEY,
+    RunSessionPolicy, RunningProcessInfo, SubscriptionRoutingSummary, SystemUpdaterProxyConfig,
+    TrafficBucketWindow, TrafficStatsSnapshot, UserEngineStatus, UserMihomoConfigPatch,
+    UserMihomoStatus, UserProxyInfo, WfpFilterRecord, WslProxyConfig, BUILTIN_MIHOMO_PROXY_ID,
+    CUSTOM_PROXY_MIHOMO_PREFIX, MIXED_PORT_LISTENER_NAME, SYSTEM_UPDATER_RULE_ID,
+    TRAFFIC_MIXED_PORT_KEY,
 };
 use anyhow::{anyhow, Result};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -56,6 +61,24 @@ use windows_sys::Win32::Security::{
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
 pub use antlane_common::PASSWORD_MASK;
+
+const MAX_ACTIVE_RUN_SESSIONS: usize = 64;
+const MAX_RUN_SESSIONS_PER_USER: usize = 32;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunSessionRegistration {
+    pub session_id: Uuid,
+    pub effective_target: Option<String>,
+    pub shadowed_by_rule: Option<String>,
+    pub warning: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResolvedRunPolicy {
+    mihomo_target: Option<String>,
+    display_target: Option<String>,
+    warning: Option<String>,
+}
 
 struct RingEventSink {
     events: Mutex<VecDeque<ConnectionEvent>>,
@@ -216,6 +239,13 @@ enum WfpAppliedGatewayState {
     Applied(Option<Vec<std::net::Ipv4Addr>>),
 }
 
+#[derive(Debug, Default)]
+struct MihomoPolicyResyncState {
+    dirty: bool,
+    consecutive_failures: u32,
+    next_retry_at: Option<std::time::Instant>,
+}
+
 pub struct AntlaneEngine {
     config_path: PathBuf,
     state: Arc<SharedInterceptorState>,
@@ -238,6 +268,7 @@ pub struct AntlaneEngine {
     github_bridges: AsyncMutex<HashMap<Uuid, CachedGitHubBridge>>,
     rule_mutation_lock: AsyncMutex<()>,
     wsl_runtime_lock: AsyncMutex<()>,
+    mihomo_policy_resync: Mutex<MihomoPolicyResyncState>,
     started_at_ms: u64,
     bg_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
@@ -642,6 +673,7 @@ impl AntlaneEngine {
             seen_mixed_event_ids: Mutex::new(HashSet::new()),
             rule_mutation_lock: AsyncMutex::new(()),
             wsl_runtime_lock: AsyncMutex::new(()),
+            mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
             started_at_ms: now_unix_ms(),
             bg_tasks: Mutex::new(Vec::new()),
         });
@@ -751,6 +783,7 @@ impl AntlaneEngine {
             seen_mixed_event_ids: Mutex::new(HashSet::new()),
             rule_mutation_lock: AsyncMutex::new(()),
             wsl_runtime_lock: AsyncMutex::new(()),
+            mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
             started_at_ms: 0,
             bg_tasks: Mutex::new(Vec::new()),
         })
@@ -770,6 +803,7 @@ impl AntlaneEngine {
                 let cur_roots_epoch =
                     crate::process_tree::refresh_registered_windowsapps_roots_if_expired();
                 eng1.state.process_tree.refresh_snapshot();
+                eng1.reap_exited_run_sessions().await;
                 eng1.state.process_tree.attach_matching_running_roots();
                 if cur_roots_epoch != last_roots_epoch {
                     last_roots_epoch = cur_roots_epoch;
@@ -1296,6 +1330,10 @@ impl AntlaneEngine {
                 r.enabled
                     && r.bypass_lan_direct
                     && matches!(r.action, RuleAction::Proxy { .. })
+            }) || self.state.process_tree.active_run_session_rules().iter().any(|r| {
+                r.enabled
+                    && r.bypass_lan_direct
+                    && matches!(r.action, RuleAction::Proxy { .. })
             });
             let needs_wfp = cfg.direct_bypass.allow_during_kill_switch
                 && cfg.direct_bypass.exclude_default_gateway
@@ -1486,7 +1524,11 @@ impl AntlaneEngine {
             .map(|i| i.relay_port())
             .unwrap_or(0);
 
-        let mihomo = self.mihomo.status().await;
+        let mut mihomo = self.mihomo.status().await;
+        mihomo.stale_rule_bindings.retain(|id| !is_run_session_id(*id));
+        mihomo
+            .direct_blocked_rules
+            .retain(|item| !is_run_session_id(item.rule_id));
         let rules_count = Some(redacted_cfg.rules.len());
         let enabled_rules_count = Some(redacted_cfg.rules.iter().filter(|r| r.enabled).count());
         let kill_switch_rules_count = Some(
@@ -2951,9 +2993,637 @@ impl AntlaneEngine {
         Ok(probe_proxy(&resolved).await)
     }
 
+    fn effective_mihomo_rules(&self, persistent_rules: &[AppRule]) -> Vec<AppRule> {
+        let mut combined = persistent_rules.to_vec();
+        combined.extend(self.state.process_tree.active_run_session_rules());
+        combined
+    }
+
+    fn apply_current_mihomo_snapshot(&self) {
+        apply_mihomo_runtime_snapshot_to_state(
+            &self.state,
+            self.mihomo.runtime_proxy(),
+            self.mihomo.runtime_target_ports(),
+            self.mihomo.runtime_quic_rules_port(),
+            self.mihomo.runtime_ks_rules_port(),
+            self.mihomo.runtime_ks_quic_rules_port(),
+            self.mihomo.runtime_ks_target_ports(),
+            self.mihomo.runtime_direct_blocked_rules(),
+            self.mihomo.runtime_ks_strict_epoch(),
+            self.mihomo.runtime_system_updater_port(),
+            self.mihomo.runtime_system_updater_route(),
+            self.mihomo.runtime_wsl_port(),
+            self.mihomo.runtime_wsl_route(),
+        );
+    }
+
+    fn mihomo_resync_backoff(failures: u32) -> Duration {
+        match failures {
+            0 | 1 => Duration::from_secs(2),
+            2 => Duration::from_secs(4),
+            3 => Duration::from_secs(8),
+            4 => Duration::from_secs(16),
+            _ => Duration::from_secs(30),
+        }
+    }
+
+    fn mark_mihomo_policy_resync_pending(&self, now: std::time::Instant) {
+        let mut guard = self.mihomo_policy_resync.lock().unwrap();
+        guard.dirty = true;
+        guard.consecutive_failures = guard.consecutive_failures.saturating_add(1);
+        guard.next_retry_at = Some(now + Self::mihomo_resync_backoff(guard.consecutive_failures));
+    }
+
+    fn clear_mihomo_policy_resync_pending(&self) {
+        let mut guard = self.mihomo_policy_resync.lock().unwrap();
+        guard.dirty = false;
+        guard.consecutive_failures = 0;
+        guard.next_retry_at = None;
+    }
+
+    fn should_retry_mihomo_policy_resync(&self, now: std::time::Instant) -> bool {
+        let guard = self.mihomo_policy_resync.lock().unwrap();
+        guard.dirty && guard.next_retry_at.is_none_or(|deadline| now >= deadline)
+    }
+
+    async fn sync_effective_mihomo_policies_with<F, Fut>(
+        &self,
+        now: std::time::Instant,
+        apply_fn: F,
+    ) -> Result<()>
+    where
+        F: FnOnce(
+            Vec<RuleTargetBinding>,
+            Vec<KillSwitchRulePolicy>,
+            bool,
+            bool,
+        ) -> Fut,
+        Fut: std::future::Future<Output = Result<bool>>,
+    {
+        let (combined, block_ipv6) = {
+            let cfg = self.state.config.read().unwrap();
+            (
+                self.effective_mihomo_rules(&cfg.rules),
+                cfg.block_ipv6_on_proxy,
+            )
+        };
+        match apply_fn(
+            extract_mihomo_rule_bindings(&combined),
+            extract_mihomo_kill_switch_rules(&combined),
+            has_non_ks_allow_quic_auto_rules(&combined),
+            block_ipv6,
+        )
+        .await
+        {
+            Ok(_) => {
+                self.apply_current_mihomo_snapshot();
+                self.sync_dns_state();
+                self.clear_mihomo_policy_resync_pending();
+                Ok(())
+            }
+            Err(e) => {
+                self.mark_mihomo_policy_resync_pending(now);
+                Err(e)
+            }
+        }
+    }
+
+    async fn reap_exited_run_sessions_with<F, Fut>(
+        &self,
+        now: std::time::Instant,
+        apply_fn: F,
+    ) where
+        F: FnOnce(
+            Vec<RuleTargetBinding>,
+            Vec<KillSwitchRulePolicy>,
+            bool,
+            bool,
+        ) -> Fut,
+        Fut: std::future::Future<Output = Result<bool>>,
+    {
+        let removed = self.state.process_tree.prune_exited_run_sessions();
+        if !removed.is_empty() {
+            self.state.clear_caches();
+        }
+        let needs_resync_now = removed.iter().any(|s| {
+            s.rule.mihomo_target.is_some() || s.rule.kill_switch || s.rule.allow_quic
+        });
+        let retry_due = self.should_retry_mihomo_policy_resync(now);
+        if needs_resync_now || retry_due {
+            let _rule_guard = self.rule_mutation_lock.lock().await;
+            if let Err(e) = self.sync_effective_mihomo_policies_with(now, apply_fn).await {
+                warn!(
+                    "Failed updating mihomo policies after reaping run sessions (will retry): {}",
+                    e
+                );
+            }
+        }
+    }
+
+    async fn reap_exited_run_sessions(&self) {
+        self.reap_exited_run_sessions_with(std::time::Instant::now(), |b, k, q, v6| {
+            self.mihomo.set_rule_policies(b, k, q, v6)
+        })
+        .await;
+    }
+
+    async fn ensure_run_ready(&self) -> Result<MihomoMode> {
+        let engine_enabled = self.state.config.read().unwrap().engine_enabled;
+        if !engine_enabled {
+            return Err(anyhow!("Antlane 代理引擎当前已关闭，请先在 Antlane 中启用引擎"));
+        }
+        if !self.is_windivert_loaded() {
+            let detail = self
+                .windivert_error
+                .read()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| "WinDivert 驱动未就绪".to_string());
+            return Err(anyhow!("Antlane 透明拦截驱动未加载：{detail}"));
+        }
+        let mihomo_cfg = self.mihomo.config();
+        if !mihomo_cfg.enabled {
+            return Err(anyhow!("Antlane 内置内核未启用，请先在 Antlane 设置中启用内置内核"));
+        }
+        if self.mihomo.runtime_pid() == 0 || self.mihomo.runtime_proxy().is_none() {
+            return Err(anyhow!("Antlane 内置内核当前未运行，请确认订阅或节点配置有效后重试"));
+        }
+        let already_healthy = self
+            .state
+            .health
+            .read()
+            .unwrap()
+            .get(&BUILTIN_MIHOMO_PROXY_ID)
+            .is_some_and(|h| h.healthy);
+        if !already_healthy {
+            let probed = self.mihomo.probe_health().await;
+            let healthy = probed.healthy;
+            let err = probed.last_error.clone();
+            self.state
+                .health
+                .write()
+                .unwrap()
+                .insert(BUILTIN_MIHOMO_PROXY_ID, probed);
+            if !healthy {
+                return Err(anyhow!(
+                    "Antlane 内置内核健康检查未通过：{}",
+                    err.unwrap_or_else(|| "代理端口未就绪".to_string())
+                ));
+            }
+        }
+        Ok(mihomo_cfg.mode)
+    }
+
+    async fn resolve_run_session_policy(
+        &self,
+        policy: &RunSessionPolicy,
+        cfg: &AppConfig,
+        mihomo_mode: MihomoMode,
+        check_mihomo_snapshot: bool,
+    ) -> Result<ResolvedRunPolicy> {
+        if policy
+            .mihomo_target
+            .as_ref()
+            .is_some_and(|s| s.trim().is_empty())
+        {
+            return Err(anyhow!("--target 目标策略组或节点名称不能为空"));
+        }
+        if policy
+            .proxy_selector
+            .as_ref()
+            .is_some_and(|s| s.trim().is_empty())
+        {
+            return Err(anyhow!("--proxy 代理名称或 UUID 不能为空"));
+        }
+        let target_opt = policy
+            .mihomo_target
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let proxy_opt = policy
+            .proxy_selector
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        if target_opt.is_some() && proxy_opt.is_some() {
+            return Err(anyhow!("--target 与 --proxy 不能同时使用"));
+        }
+
+        if policy.fail_closed && mihomo_mode == MihomoMode::Direct {
+            return Err(anyhow!(
+                "当前内置内核处于直连（Direct）模式，--fail-closed 严格防泄漏要求内核处于 Rule 或 Global 模式"
+            ));
+        }
+
+        if let Some(selector) = proxy_opt {
+            let matched_proxy = if let Ok(id) = Uuid::parse_str(&selector) {
+                cfg.proxies
+                    .iter()
+                    .find(|p| p.id == id)
+                    .ok_or_else(|| anyhow!("未找到 ID 为 '{selector}' 的独立代理服务器"))?
+            } else {
+                let matches: Vec<&ProxyServerConfig> = cfg
+                    .proxies
+                    .iter()
+                    .filter(|p| p.name.eq_ignore_ascii_case(&selector))
+                    .collect();
+                match matches.len() {
+                    0 => return Err(anyhow!("未找到名为 '{selector}' 的独立代理服务器")),
+                    1 => matches[0],
+                    _ => {
+                        return Err(anyhow!(
+                            "存在多个同名的独立代理服务器 '{selector}'，请改用代理 UUID 指定"
+                        ))
+                    }
+                }
+            };
+            let warning = if policy.allow_quic && !matched_proxy.udp_enabled {
+                Some(format!(
+                    "独立代理 '{}' 未开启 UDP 转发，--allow-quic 不会放行 QUIC（UDP 443）",
+                    matched_proxy.name
+                ))
+            } else {
+                None
+            };
+            return Ok(ResolvedRunPolicy {
+                mihomo_target: Some(custom_proxy_mihomo_name(matched_proxy.id)),
+                display_target: Some(matched_proxy.name.clone()),
+                warning,
+            });
+        }
+
+        if let Some(target) = target_opt {
+            if !is_valid_rule_target_input(&target) {
+                return Err(anyhow!(
+                    "所选 mihomo 策略组或节点名称 '{target}' 包含非法字符"
+                ));
+            }
+            if target
+                .to_ascii_lowercase()
+                .starts_with(CUSTOM_PROXY_MIHOMO_PREFIX)
+            {
+                let Some(custom_id) = parse_custom_proxy_mihomo_name(&target) else {
+                    return Err(anyhow!(
+                        "指定的独立代理内部标识 '{target}' 无效，请改用 -p/--proxy 指定代理名称或 UUID"
+                    ));
+                };
+                if !cfg.proxies.iter().any(|p| p.id == custom_id) {
+                    return Err(anyhow!(
+                        "指定的独立代理 '{target}' 不存在，请先在 Antlane 中添加并保存"
+                    ));
+                }
+            } else if policy.fail_closed && is_direct_like_outbound(&target) {
+                return Err(anyhow!(
+                    "已开启 --fail-closed / --strict，不允许将目标直接绑定到 DIRECT / PASS / COMPATIBLE"
+                ));
+            } else if check_mihomo_snapshot
+                && !matches!(
+                    target.as_str(),
+                    "DIRECT" | "REJECT" | "REJECT-DROP" | "GLOBAL" | "PASS" | "COMPATIBLE"
+                )
+            {
+                let in_cached = self.mihomo.cached_proxies_snapshot().is_some_and(|snap| {
+                    snap.groups.iter().any(|g| g.name == target)
+                        || snap.nodes.contains_key(&target)
+                });
+                if !in_cached {
+                    let snap = self.mihomo.get_proxies().await?;
+                    if !snap.groups.iter().any(|g| g.name == target)
+                        && !snap.nodes.contains_key(&target)
+                    {
+                        return Err(anyhow!(
+                            "内置内核中未找到策略组或代理节点 '{target}'"
+                        ));
+                    }
+                }
+            }
+            if policy.fail_closed && mihomo_mode == MihomoMode::Direct {
+                return Err(anyhow!(
+                    "当前内置内核处于直连（Direct）模式，--fail-closed 严格防泄漏要求内核处于 Rule 或 Global 模式"
+                ));
+            }
+            return Ok(ResolvedRunPolicy {
+                mihomo_target: Some(target.clone()),
+                display_target: Some(target),
+                warning: None,
+            });
+        }
+
+        if policy.fail_closed && mihomo_mode == MihomoMode::Direct {
+            return Err(anyhow!(
+                "当前内置内核处于直连（Direct）模式，--fail-closed 严格防泄漏要求内核处于 Rule 或 Global 模式"
+            ));
+        }
+
+        let warning = if mihomo_mode == MihomoMode::Direct {
+            Some("当前内置内核处于直连（Direct）模式，未指定 --target/--proxy 的流量将按直连规则处理".to_string())
+        } else {
+            None
+        };
+        Ok(ResolvedRunPolicy {
+            mihomo_target: None,
+            display_target: None,
+            warning,
+        })
+    }
+
+    pub async fn validate_run_policy(
+        &self,
+        policy: RunSessionPolicy,
+    ) -> Result<(Option<String>, MihomoMode, Option<String>)> {
+        let mode = self.ensure_run_ready().await?;
+        let cfg = self.state.config.read().unwrap().clone();
+        let resolved = self
+            .resolve_run_session_policy(&policy, &cfg, mode, true)
+            .await?;
+        Ok((resolved.display_target, mode, resolved.warning))
+    }
+
+    pub async fn register_run_session(
+        &self,
+        client_pid: u32,
+        client_elevated: bool,
+        target_pid: u32,
+        creation_time: u64,
+        policy: RunSessionPolicy,
+        detached: bool,
+    ) -> Result<RunSessionRegistration> {
+        let mihomo_mode = self.ensure_run_ready().await?;
+
+        if client_pid <= 4 || target_pid <= 4 {
+            return Err(anyhow!("无效的客户端或目标进程 PID"));
+        }
+        if target_pid == client_pid
+            || target_pid == self.state.self_pid
+            || target_pid == self.state.mihomo_pid.load(Ordering::Acquire)
+        {
+            return Err(anyhow!("目标进程 PID 无效或指向 Antlane 自身进程"));
+        }
+
+        let client_rec = query_live_process(client_pid)
+            .ok_or_else(|| anyhow!("无法获取调用方 CLI 进程信息 (PID {client_pid})"))?;
+        let target_rec = query_live_process(target_pid)
+            .ok_or_else(|| anyhow!("无法获取目标进程信息 (PID {target_pid})"))?;
+
+        if target_rec.creation_time == 0 || target_rec.creation_time != creation_time {
+            return Err(anyhow!(
+                "目标进程创建时间校验失败（可能已退出或发生了 PID 复用）"
+            ));
+        }
+        if target_rec.parent_pid != client_pid
+            || (client_rec.creation_time != 0 && target_rec.creation_time < client_rec.creation_time)
+        {
+            return Err(anyhow!(
+                "拒绝注册：目标进程不是当前 CLI 调用方刚拉起的直接子进程"
+            ));
+        }
+
+        let client_sid = query_process_user_sid(client_pid)
+            .ok_or_else(|| anyhow!("无法校验调用方进程用户身份 (SID)"))?;
+        let target_sid = query_process_user_sid(target_pid)
+            .ok_or_else(|| anyhow!("无法校验目标进程用户身份 (SID)"))?;
+        if client_sid != target_sid {
+            return Err(anyhow!("拒绝注册：目标进程与调用方进程的用户身份不一致"));
+        }
+
+        let mihomo_exe = self.mihomo.active_binary_path();
+        validate_run_target_process(
+            &target_rec.exe_path,
+            &target_rec.exe_name,
+            mihomo_exe.as_deref(),
+        )?;
+
+        let _rule_guard = self.rule_mutation_lock.lock().await;
+        let (total_sessions, user_sessions) =
+            self.state.process_tree.active_run_session_counts(&client_sid);
+        if total_sessions >= MAX_ACTIVE_RUN_SESSIONS || user_sessions >= MAX_RUN_SESSIONS_PER_USER {
+            return Err(anyhow!(
+                "当前活跃的 antlane run 会话数量已达上限，请等待既有会话结束后重试"
+            ));
+        }
+        let (cfg_snapshot, prev_persistent_rules, block_ipv6) = {
+            let cfg = self.state.config.read().unwrap();
+            (cfg.clone(), cfg.rules.clone(), cfg.block_ipv6_on_proxy)
+        };
+        let resolved = self
+            .resolve_run_session_policy(&policy, &cfg_snapshot, mihomo_mode, true)
+            .await?;
+
+        let persistent_match = find_direct_rule(
+            &prev_persistent_rules,
+            &target_rec.exe_path,
+            &target_rec.exe_name,
+            target_rec.package_family_name.as_deref(),
+        );
+        let (shadowed_by_rule, shadow_warning) = match persistent_match {
+            Some(r) if client_elevated => (
+                Some(r.name.clone()),
+                Some(format!(
+                    "目标程序匹配管理员持久化规则「{}」，该规则将优先于本次命令行临时参数生效",
+                    r.name
+                )),
+            ),
+            Some(_) => (
+                None,
+                Some("目标程序已匹配管理员配置的持久化应用规则，将优先按既有规则生效".to_string()),
+            ),
+            None => (None, None),
+        };
+        let warning = match (shadow_warning, resolved.warning) {
+            (Some(a), Some(b)) => Some(format!("{a}；{b}")),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+
+        let session_id = new_run_session_id();
+        let rule_exe_name = if target_rec.exe_name.is_empty() {
+            Path::new(&target_rec.exe_path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("command.exe")
+                .to_ascii_lowercase()
+        } else {
+            target_rec.exe_name.clone()
+        };
+        let rule = AppRule {
+            id: session_id,
+            name: format!("run: {rule_exe_name}"),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: rule_exe_name.clone(),
+            include_children: policy.include_children,
+            kill_switch: policy.fail_closed,
+            action: RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+            mihomo_target: resolved.mihomo_target.clone(),
+            allow_quic: policy.allow_quic,
+            bypass_tailscale: policy.bypass_tailscale,
+            bypass_lan_direct: policy.bypass_lan_direct,
+        };
+        let activates_policy =
+            rule.mihomo_target.is_some() || rule.kill_switch || rule.allow_quic;
+
+        let prev_combined = self.effective_mihomo_rules(&prev_persistent_rules);
+        if activates_policy {
+            let mut next_combined = prev_combined.clone();
+            next_combined.push(rule.clone());
+            self.mihomo
+                .set_rule_policies(
+                    extract_mihomo_rule_bindings(&next_combined),
+                    extract_mihomo_kill_switch_rules(&next_combined),
+                    has_non_ks_allow_quic_auto_rules(&next_combined),
+                    block_ipv6,
+                )
+                .await?;
+            self.apply_current_mihomo_snapshot();
+
+            let is_stale = self
+                .mihomo
+                .runtime_stale_rule_bindings()
+                .contains(&session_id);
+            let blocked_detail = if policy.fail_closed {
+                self.mihomo
+                    .runtime_direct_blocked_rules()
+                    .into_iter()
+                    .find(|item| item.rule_id == session_id)
+                    .map(|item| item.detail)
+            } else {
+                None
+            };
+            if is_stale || blocked_detail.is_some() {
+                match self
+                    .mihomo
+                    .set_rule_policies(
+                        extract_mihomo_rule_bindings(&prev_combined),
+                        extract_mihomo_kill_switch_rules(&prev_combined),
+                        has_non_ks_allow_quic_auto_rules(&prev_combined),
+                        block_ipv6,
+                    )
+                    .await
+                {
+                    Ok(_) => self.clear_mihomo_policy_resync_pending(),
+                    Err(e) => {
+                        warn!(
+                            "Failed rolling back mihomo policies after run session validation failure (will retry): {}",
+                            e
+                        );
+                        self.mark_mihomo_policy_resync_pending(std::time::Instant::now());
+                    }
+                }
+                self.apply_current_mihomo_snapshot();
+                if let Some(detail) = blocked_detail {
+                    return Err(anyhow!("--fail-closed 严格防泄漏校验未通过：{detail}"));
+                }
+                return Err(anyhow!(
+                    "所选代理目标 '{}' 在当前内置内核配置中不可用",
+                    resolved.display_target.as_deref().unwrap_or("")
+                ));
+            }
+        }
+
+        if !is_process_alive_with_creation_time(target_pid, creation_time) {
+            if activates_policy {
+                match self
+                    .mihomo
+                    .set_rule_policies(
+                        extract_mihomo_rule_bindings(&prev_combined),
+                        extract_mihomo_kill_switch_rules(&prev_combined),
+                        has_non_ks_allow_quic_auto_rules(&prev_combined),
+                        block_ipv6,
+                    )
+                    .await
+                {
+                    Ok(_) => self.clear_mihomo_policy_resync_pending(),
+                    Err(e) => {
+                        warn!(
+                            "Failed rolling back mihomo policies after early target exit (will retry): {}",
+                            e
+                        );
+                        self.mark_mihomo_policy_resync_pending(std::time::Instant::now());
+                    }
+                }
+                self.apply_current_mihomo_snapshot();
+            }
+            return Err(anyhow!("目标进程在注册会话期间已提前退出"));
+        }
+
+        self.state.process_tree.register_run_session(EphemeralRunSession {
+            session_id,
+            root_pid: target_pid,
+            root_creation_time: creation_time,
+            root_exe_path: target_rec.exe_path.clone(),
+            root_exe_name: rule_exe_name,
+            rule,
+            owner_client_pid: client_pid,
+            owner_client_creation_time: client_rec.creation_time,
+            owner_sid: client_sid,
+            detached,
+            created_at: std::time::Instant::now(),
+        });
+        self.state.clear_caches();
+        if activates_policy {
+            self.sync_dns_state();
+            self.clear_mihomo_policy_resync_pending();
+        }
+
+        Ok(RunSessionRegistration {
+            session_id,
+            effective_target: resolved.display_target,
+            shadowed_by_rule,
+            warning,
+        })
+    }
+
+    pub async fn unregister_run_session(
+        &self,
+        client_pid: u32,
+        client_elevated: bool,
+        session_id: Uuid,
+    ) -> Result<()> {
+        if !is_run_session_id(session_id) {
+            return Err(anyhow!("无效的运行会话 ID"));
+        }
+        let client_creation_time = query_live_process(client_pid)
+            .map(|r| r.creation_time)
+            .unwrap_or(0);
+        let _rule_guard = self.rule_mutation_lock.lock().await;
+        let removed = self
+            .state
+            .process_tree
+            .unregister_run_session(session_id, client_pid, client_creation_time, client_elevated)
+            .map_err(|msg| anyhow!(msg))?;
+        let Some(session) = removed else {
+            return Ok(());
+        };
+        self.state.clear_caches();
+        let needs_resync = session.rule.mihomo_target.is_some()
+            || session.rule.kill_switch
+            || session.rule.allow_quic;
+        if needs_resync {
+            if let Err(e) = self
+                .sync_effective_mihomo_policies_with(
+                    std::time::Instant::now(),
+                    |b, k, q, v6| self.mihomo.set_rule_policies(b, k, q, v6),
+                )
+                .await
+            {
+                warn!(
+                    "Failed updating mihomo policies after unregistering run session {} (will retry): {}",
+                    session_id, e
+                );
+            }
+        }
+        Ok(())
+    }
+
     pub async fn save_rule(&self, mut rule: AppRule) -> Result<()> {
         self.ensure_config_writable()?;
-        if rule.id == SYSTEM_UPDATER_RULE_ID {
+        if rule.id == SYSTEM_UPDATER_RULE_ID || is_run_session_id(rule.id) {
             return Err(anyhow!("规则 ID 为系统保留标识，不能用于普通应用规则"));
         }
         let _rule_guard = self.rule_mutation_lock.lock().await;
@@ -2980,7 +3650,7 @@ impl AntlaneEngine {
             };
         }
 
-        let (prev_rules, next_rules_preview, prev_bindings, block_ipv6) = {
+        let (prev_rules, next_rules_preview, block_ipv6) = {
             let cfg = self.state.config.read().unwrap();
             match rule.action {
                 RuleAction::Proxy { proxy_id } => {
@@ -3023,15 +3693,17 @@ impl AntlaneEngine {
                 }
             }
             let prev = cfg.rules.clone();
-            let prev_bindings = extract_mihomo_rule_bindings(&prev);
             let mut preview = prev.clone();
             if let Some(existing) = preview.iter_mut().find(|r| r.id == rule.id) {
                 *existing = rule.clone();
             } else {
                 preview.push(rule.clone());
             }
-            (prev, preview, prev_bindings, cfg.block_ipv6_on_proxy)
+            (prev, preview, cfg.block_ipv6_on_proxy)
         };
+        let prev_combined = self.effective_mihomo_rules(&prev_rules);
+        let next_combined = self.effective_mihomo_rules(&next_rules_preview);
+        let prev_bindings = extract_mihomo_rule_bindings(&prev_combined);
         let uses_builtin_mihomo = matches!(
             rule.action,
             RuleAction::Proxy { proxy_id } if proxy_id == BUILTIN_MIHOMO_PROXY_ID
@@ -3050,11 +3722,11 @@ impl AntlaneEngine {
         let activates_policy = rule.enabled
             && uses_builtin_mihomo
             && (rule.mihomo_target.is_some() || rule.kill_switch || rule.allow_quic);
-        let next_bindings = extract_mihomo_rule_bindings(&next_rules_preview);
-        let prev_ks_rules = extract_mihomo_kill_switch_rules(&prev_rules);
-        let next_ks_rules = extract_mihomo_kill_switch_rules(&next_rules_preview);
-        let prev_non_ks_quic = has_non_ks_allow_quic_auto_rules(&prev_rules);
-        let next_non_ks_quic = has_non_ks_allow_quic_auto_rules(&next_rules_preview);
+        let next_bindings = extract_mihomo_rule_bindings(&next_combined);
+        let prev_ks_rules = extract_mihomo_kill_switch_rules(&prev_combined);
+        let next_ks_rules = extract_mihomo_kill_switch_rules(&next_combined);
+        let prev_non_ks_quic = has_non_ks_allow_quic_auto_rules(&prev_combined);
+        let next_non_ks_quic = has_non_ks_allow_quic_auto_rules(&next_combined);
 
         // Create dedicated IN-NAME listeners / KS strict sub-rules and publish ports+blocks BEFORE routing traffic
         let mut pre_reloaded = false;
@@ -3142,14 +3814,19 @@ impl AntlaneEngine {
         let wfp_res = self.sync_wfp_state().await;
         if pre_reloaded {
             self.sync_mihomo_runtime_to_state().await;
+            self.clear_mihomo_policy_resync_pending();
         } else if !activates_policy {
             match self
                 .mihomo
                 .set_rule_policies(next_bindings, next_ks_rules, next_non_ks_quic, block_ipv6)
                 .await
             {
-                Ok(true) => self.sync_mihomo_runtime_to_state().await,
+                Ok(true) => {
+                    self.sync_mihomo_runtime_to_state().await;
+                    self.clear_mihomo_policy_resync_pending();
+                }
                 Ok(false) => {
+                    self.clear_mihomo_policy_resync_pending();
                     let next_blocked = self.mihomo.runtime_direct_blocked_rules();
                     let next_blocked_map: HashMap<Uuid, String> = next_blocked
                         .iter()
@@ -3176,7 +3853,10 @@ impl AntlaneEngine {
                         let _ = self.sync_wfp_state().await;
                     }
                 }
-                Err(e) => warn!("Failed updating mihomo rule policies after rule save: {}", e),
+                Err(e) => {
+                    warn!("Failed updating mihomo rule policies after rule save: {}", e);
+                    self.mark_mihomo_policy_resync_pending(std::time::Instant::now());
+                }
             }
         }
         wfp_res.map_err(|e| anyhow!("规则已保存，但 WFP 内核网络锁应用失败: {e}"))?;
@@ -3195,18 +3875,23 @@ impl AntlaneEngine {
         self.state.process_tree.update_rules(&rules_snapshot);
         self.state.clear_caches();
         let wfp_res = self.sync_wfp_state().await;
+        let effective_rules = self.effective_mihomo_rules(&rules_snapshot);
         match self
             .mihomo
             .set_rule_policies(
-                extract_mihomo_rule_bindings(&rules_snapshot),
-                extract_mihomo_kill_switch_rules(&rules_snapshot),
-                has_non_ks_allow_quic_auto_rules(&rules_snapshot),
+                extract_mihomo_rule_bindings(&effective_rules),
+                extract_mihomo_kill_switch_rules(&effective_rules),
+                has_non_ks_allow_quic_auto_rules(&effective_rules),
                 block_ipv6,
             )
             .await
         {
-            Ok(true) => self.sync_mihomo_runtime_to_state().await,
+            Ok(true) => {
+                self.sync_mihomo_runtime_to_state().await;
+                self.clear_mihomo_policy_resync_pending();
+            }
             Ok(false) => {
+                self.clear_mihomo_policy_resync_pending();
                 let next_blocked = self.mihomo.runtime_direct_blocked_rules();
                 let next_blocked_map: HashMap<Uuid, String> = next_blocked
                     .iter()
@@ -3233,10 +3918,13 @@ impl AntlaneEngine {
                     let _ = self.sync_wfp_state().await;
                 }
             }
-            Err(e) => warn!(
-                "Failed updating mihomo rule policies after rule deletion: {}",
-                e
-            ),
+            Err(e) => {
+                warn!(
+                    "Failed updating mihomo rule policies after rule deletion: {}",
+                    e
+                );
+                self.mark_mihomo_policy_resync_pending(std::time::Instant::now());
+            }
         }
         wfp_res.map_err(|e| anyhow!("规则已删除，但 WFP 内核同步失败: {e}"))?;
         Ok(())
@@ -4337,10 +5025,10 @@ impl AntlaneEngine {
             return Err(rollback_err);
         }
 
-        let new_bindings = extract_mihomo_rule_bindings(&prepared.app_config.rules);
-        let new_ks_rules = extract_mihomo_kill_switch_rules(&prepared.app_config.rules);
-        let new_non_ks_allow_quic_auto =
-            has_non_ks_allow_quic_auto_rules(&prepared.app_config.rules);
+        let effective_rules = self.effective_mihomo_rules(&prepared.app_config.rules);
+        let new_bindings = extract_mihomo_rule_bindings(&effective_rules);
+        let new_ks_rules = extract_mihomo_kill_switch_rules(&effective_rules);
+        let new_non_ks_allow_quic_auto = has_non_ks_allow_quic_auto_rules(&effective_rules);
         let profiles_preserved_existing = prepared.profiles.is_none();
         let profiles_imported = prepared
             .profiles
@@ -4373,7 +5061,10 @@ impl AntlaneEngine {
             )
             .await
         {
-            Ok(w) => w,
+            Ok(w) => {
+                self.clear_mihomo_policy_resync_pending();
+                w
+            }
             Err(e) => {
                 self.sync_mihomo_runtime_to_state().await;
                 let mihomo_rollback_incomplete = active_journal.mihomo_rollback_incomplete
@@ -5196,6 +5887,53 @@ fn config_needs_wfp(cfg: &AppConfig, extra_protected_exe: Option<&Path>) -> bool
     crate::wfp::config_has_persistent_wfp_targets_with_extra(cfg, extra_protected_exe)
 }
 
+pub(crate) fn validate_run_target_process(
+    exe_path: &str,
+    exe_name: &str,
+    extra_protected_exe: Option<&Path>,
+) -> Result<()> {
+    const PROTECTED_RUN_PROCS: &[&str] = &[
+        "antlane-service.exe",
+        "antlane.exe",
+        "antlane.com",
+        "mihomo.exe",
+        "agentwall-service.exe",
+        "agentwall.exe",
+        "svchost.exe",
+        "lsass.exe",
+        "services.exe",
+        "csrss.exe",
+        "wininit.exe",
+    ];
+    let norm_name = exe_name.trim().to_ascii_lowercase();
+    let path_name = Path::new(exe_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let matches_custom_mihomo = extra_protected_exe
+        .map(|p| {
+            crate::wfp::normalize_win_path(p)
+                == crate::wfp::normalize_win_path(Path::new(exe_path))
+        })
+        .unwrap_or(false);
+    if PROTECTED_RUN_PROCS.contains(&norm_name.as_str())
+        || PROTECTED_RUN_PROCS.contains(&path_name.as_str())
+        || matches_custom_mihomo
+    {
+        let display_name = if !norm_name.is_empty() {
+            norm_name
+        } else {
+            path_name
+        };
+        return Err(anyhow!(
+            "为防止系统或代理自身死锁，禁止通过 antlane run 启动关键进程 '{}'",
+            display_name
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_rule_target(
     mode: MatchMode,
     norm_pattern: &str,
@@ -5204,6 +5942,7 @@ pub(crate) fn validate_rule_target(
     const PROTECTED_PROCS: &[&str] = &[
         "antlane-service.exe",
         "antlane.exe",
+        "antlane.com",
         "mihomo.exe",
         "agentwall-service.exe",
         "agentwall.exe",
@@ -5987,17 +6726,20 @@ pub(crate) fn sanitize_reserved_rule_ids(cfg: &mut AppConfig) -> usize {
         .rules
         .iter()
         .map(|r| r.id)
-        .filter(|id| *id != SYSTEM_UPDATER_RULE_ID)
+        .filter(|id| *id != SYSTEM_UPDATER_RULE_ID && !is_run_session_id(*id))
         .collect();
     let mut sanitized = 0usize;
     for rule in &mut cfg.rules {
-        if rule.id == SYSTEM_UPDATER_RULE_ID {
+        if rule.id == SYSTEM_UPDATER_RULE_ID || is_run_session_id(rule.id) {
             let mut replacement = Uuid::new_v4();
-            while replacement == SYSTEM_UPDATER_RULE_ID || !used_ids.insert(replacement) {
+            while replacement == SYSTEM_UPDATER_RULE_ID
+                || is_run_session_id(replacement)
+                || !used_ids.insert(replacement)
+            {
                 replacement = Uuid::new_v4();
             }
             warn!(
-                "Rule '{}' used reserved SYSTEM_UPDATER_RULE_ID; reassigning to {}",
+                "Rule '{}' used reserved system rule ID; reassigning to {}",
                 rule.name, replacement
             );
             rule.id = replacement;
@@ -6670,6 +7412,7 @@ mod tests {
             seen_mixed_event_ids: Mutex::new(HashSet::new()),
             rule_mutation_lock: AsyncMutex::new(()),
             wsl_runtime_lock: AsyncMutex::new(()),
+            mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
             started_at_ms: 0,
             bg_tasks: Mutex::new(Vec::new()),
         };
@@ -8125,6 +8868,7 @@ mod tests {
             seen_mixed_event_ids: Mutex::new(HashSet::new()),
             rule_mutation_lock: AsyncMutex::new(()),
             wsl_runtime_lock: AsyncMutex::new(()),
+            mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
             started_at_ms: 0,
             bg_tasks: Mutex::new(Vec::new()),
         };
@@ -8292,6 +9036,7 @@ mod tests {
             seen_mixed_event_ids: Mutex::new(HashSet::new()),
             rule_mutation_lock: AsyncMutex::new(()),
             wsl_runtime_lock: AsyncMutex::new(()),
+            mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
             started_at_ms: 0,
             bg_tasks: Mutex::new(Vec::new()),
         };
@@ -8523,6 +9268,7 @@ mod tests {
             seen_mixed_event_ids: Mutex::new(HashSet::new()),
             rule_mutation_lock: AsyncMutex::new(()),
             wsl_runtime_lock: AsyncMutex::new(()),
+            mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
             started_at_ms: 0,
             bg_tasks: Mutex::new(Vec::new()),
         };
@@ -8642,6 +9388,7 @@ mod tests {
             seen_mixed_event_ids: Mutex::new(HashSet::new()),
             rule_mutation_lock: AsyncMutex::new(()),
             wsl_runtime_lock: AsyncMutex::new(()),
+            mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
             started_at_ms: 42,
             bg_tasks: Mutex::new(Vec::new()),
         };
@@ -8780,6 +9527,7 @@ mod tests {
             seen_mixed_event_ids: Mutex::new(HashSet::new()),
             rule_mutation_lock: AsyncMutex::new(()),
             wsl_runtime_lock: AsyncMutex::new(()),
+            mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
             started_at_ms: 0,
             bg_tasks: Mutex::new(Vec::new()),
         };
@@ -9015,6 +9763,7 @@ mod tests {
             seen_mixed_event_ids: Mutex::new(HashSet::new()),
             rule_mutation_lock: AsyncMutex::new(()),
             wsl_runtime_lock: AsyncMutex::new(()),
+            mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
             started_at_ms: 999,
             bg_tasks: Mutex::new(Vec::new()),
         };
@@ -9257,6 +10006,7 @@ rules:
             seen_mixed_event_ids: Mutex::new(HashSet::new()),
             rule_mutation_lock: AsyncMutex::new(()),
             wsl_runtime_lock: AsyncMutex::new(()),
+            mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
             started_at_ms: 0,
             bg_tasks: Mutex::new(Vec::new()),
         };
@@ -9381,6 +10131,7 @@ rules:
             github_bridges: AsyncMutex::new(HashMap::new()),
             rule_mutation_lock: AsyncMutex::new(()),
             wsl_runtime_lock: AsyncMutex::new(()),
+            mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
             started_at_ms: 0,
             bg_tasks: Mutex::new(Vec::new()),
         };
@@ -9608,6 +10359,7 @@ rules:
             seen_mixed_event_ids: Mutex::new(HashSet::new()),
             rule_mutation_lock: AsyncMutex::new(()),
             wsl_runtime_lock: AsyncMutex::new(()),
+            mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
             started_at_ms: 0,
             bg_tasks: Mutex::new(Vec::new()),
         };
@@ -11827,6 +12579,368 @@ rules:
         let status = engine.state.wsl.status.read().unwrap().clone();
         assert_eq!(status.active_port, None);
         assert!(status.active_listen_ips.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn run_policy_resolution_and_protected_process_validation() {
+        let dir = std::env::temp_dir().join(format!("antlane_run_policy_test_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = AntlaneEngine::new_offline_for_test(dir.join("config.json"));
+
+        // Standard Windows CLI tools under System32 are explicitly allowed for `antlane run`,
+        // while Antlane/Mihomo/OS-core daemons are blocked.
+        assert!(validate_run_target_process(
+            r"c:\windows\system32\curl.exe",
+            "curl.exe",
+            None
+        )
+        .is_ok());
+        assert!(validate_run_target_process(
+            r"c:\windows\system32\cmd.exe",
+            "cmd.exe",
+            None
+        )
+        .is_ok());
+        for forbidden in [
+            "antlane-service.exe",
+            "antlane.exe",
+            "antlane.com",
+            "mihomo.exe",
+            "svchost.exe",
+            "lsass.exe",
+        ] {
+            assert!(
+                validate_run_target_process(&format!(r"c:\tools\{forbidden}"), forbidden, None)
+                    .is_err(),
+                "{forbidden} must be rejected"
+            );
+        }
+        let custom_mihomo = Path::new(r"d:\custom\my-core.exe");
+        assert!(validate_run_target_process(
+            r"d:\custom\my-core.exe",
+            "my-core.exe",
+            Some(custom_mihomo)
+        )
+        .is_err());
+
+        // Custom proxy resolution (by UUID & case-insensitive name, rejecting ambiguity)
+        let proxy_a = ProxyServerConfig {
+            id: Uuid::new_v4(),
+            name: "Tokyo-SOCKS".into(),
+            protocol: ProxyProtocol::Socks5,
+            host: "127.0.0.1".into(),
+            port: 1080,
+            username: None,
+            password: None,
+            udp_enabled: true,
+            probe_target: None,
+            tls: false,
+            tls_server_name: None,
+        };
+        let proxy_b1 = ProxyServerConfig {
+            id: Uuid::new_v4(),
+            name: "DupName".into(),
+            ..proxy_a.clone()
+        };
+        let proxy_b2 = ProxyServerConfig {
+            id: Uuid::new_v4(),
+            name: "dupname".into(),
+            ..proxy_a.clone()
+        };
+        let cfg = AppConfig {
+            proxies: vec![proxy_a.clone(), proxy_b1.clone(), proxy_b2.clone()],
+            ..AppConfig::default()
+        };
+
+        // Mutually exclusive --target and --proxy
+        assert!(engine
+            .resolve_run_session_policy(
+                &RunSessionPolicy {
+                    mihomo_target: Some("Japan".into()),
+                    proxy_selector: Some("Tokyo-SOCKS".into()),
+                    ..Default::default()
+                },
+                &cfg,
+                MihomoMode::Rule,
+                false,
+            )
+            .await
+            .is_err());
+
+        // Case-insensitive unique name lookup
+        let by_name = engine
+            .resolve_run_session_policy(
+                &RunSessionPolicy {
+                    proxy_selector: Some("tokyo-socks".into()),
+                    ..Default::default()
+                },
+                &cfg,
+                MihomoMode::Rule,
+                false,
+            )
+            .await
+            .expect("resolve custom proxy by name");
+        assert_eq!(
+            by_name.mihomo_target.as_deref(),
+            Some(custom_proxy_mihomo_name(proxy_a.id).as_str())
+        );
+        assert_eq!(by_name.display_target.as_deref(), Some("Tokyo-SOCKS"));
+
+        // Ambiguous name rejected, UUID succeeds
+        assert!(engine
+            .resolve_run_session_policy(
+                &RunSessionPolicy {
+                    proxy_selector: Some("DupName".into()),
+                    ..Default::default()
+                },
+                &cfg,
+                MihomoMode::Rule,
+                false,
+            )
+            .await
+            .is_err());
+        let by_uuid = engine
+            .resolve_run_session_policy(
+                &RunSessionPolicy {
+                    proxy_selector: Some(proxy_b2.id.to_string()),
+                    ..Default::default()
+                },
+                &cfg,
+                MihomoMode::Rule,
+                false,
+            )
+            .await
+            .expect("resolve custom proxy by UUID");
+        assert_eq!(
+            by_uuid.mihomo_target.as_deref(),
+            Some(custom_proxy_mihomo_name(proxy_b2.id).as_str())
+        );
+
+        // Fail-closed rejects DIRECT target and Direct mode
+        assert!(engine
+            .resolve_run_session_policy(
+                &RunSessionPolicy {
+                    mihomo_target: Some("DIRECT".into()),
+                    fail_closed: true,
+                    ..Default::default()
+                },
+                &cfg,
+                MihomoMode::Rule,
+                false,
+            )
+            .await
+            .is_err());
+        assert!(engine
+            .resolve_run_session_policy(
+                &RunSessionPolicy {
+                    fail_closed: true,
+                    ..Default::default()
+                },
+                &cfg,
+                MihomoMode::Direct,
+                false,
+            )
+            .await
+            .is_err());
+
+        // Reserved run session IDs are rejected by save_rule and sanitized on load
+        let run_id = new_run_session_id();
+        assert!(engine
+            .save_rule(AppRule {
+                id: run_id,
+                name: "Bad".into(),
+                enabled: true,
+                match_mode: MatchMode::ProcessName,
+                pattern: "curl.exe".into(),
+                include_children: true,
+                kill_switch: false,
+                action: RuleAction::Proxy {
+                    proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                },
+                mihomo_target: None,
+                allow_quic: false,
+                bypass_tailscale: false,
+                bypass_lan_direct: false,
+            })
+            .await
+            .is_err());
+
+        let mut dirty_cfg = AppConfig {
+            rules: vec![AppRule {
+                id: run_id,
+                name: "DirtyRunId".into(),
+                enabled: true,
+                match_mode: MatchMode::ProcessName,
+                pattern: "curl.exe".into(),
+                include_children: true,
+                kill_switch: false,
+                action: RuleAction::Direct,
+                mihomo_target: None,
+                allow_quic: false,
+                bypass_tailscale: false,
+                bypass_lan_direct: false,
+            }],
+            ..AppConfig::default()
+        };
+        assert_eq!(sanitize_reserved_rule_ids(&mut dirty_cfg), 1);
+        assert!(!is_run_session_id(dirty_cfg.rules[0].id));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn reap_exited_run_sessions_retries_mihomo_resync_with_backoff_and_preserves_new_session() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_resync_retry_{}_{}",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = AntlaneEngine::new_offline_for_test(dir.join("config.json"));
+
+        let session_a = new_run_session_id();
+        engine
+            .state
+            .process_tree
+            .register_run_session(EphemeralRunSession {
+                session_id: session_a,
+                root_pid: 999_811,
+                root_creation_time: 12_345,
+                root_exe_path: r"c:\tools\gone_a.exe".into(),
+                root_exe_name: "gone_a.exe".into(),
+                rule: AppRule {
+                    id: session_a,
+                    name: "run: gone_a.exe".into(),
+                    enabled: true,
+                    match_mode: MatchMode::ProcessName,
+                    pattern: "gone_a.exe".into(),
+                    include_children: true,
+                    kill_switch: true,
+                    action: RuleAction::Proxy {
+                        proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                    },
+                    mihomo_target: Some("Japan".into()),
+                    allow_quic: false,
+                    bypass_tailscale: false,
+                    bypass_lan_direct: false,
+                },
+                owner_client_pid: 1,
+                owner_client_creation_time: 1,
+                owner_sid: vec![1, 2],
+                detached: false,
+                created_at: std::time::Instant::now(),
+            });
+
+        let t0 = std::time::Instant::now();
+        let mut calls: Vec<Vec<Uuid>> = Vec::new();
+
+        // 1. Session A is dead -> pruned immediately; simulated Mihomo reload error schedules retry (+2s backoff)
+        engine
+            .reap_exited_run_sessions_with(t0, |bindings, _ks, _quic, _v6| {
+                let ids: Vec<Uuid> = bindings.iter().map(|b| b.rule_id).collect();
+                async move {
+                    Err(anyhow!("simulated mihomo reload failure for {ids:?}"))
+                }
+            })
+            .await;
+        {
+            let resync = engine.mihomo_policy_resync.lock().unwrap();
+            assert!(resync.dirty);
+            assert_eq!(resync.consecutive_failures, 1);
+            assert!(resync.next_retry_at.is_some());
+        }
+
+        // 2. Immediate call (+500ms, before 2s backoff expires) must NOT invoke apply_fn
+        let mut called_before_backoff = false;
+        engine
+            .reap_exited_run_sessions_with(
+                t0 + Duration::from_millis(500),
+                |_bindings, _ks, _quic, _v6| {
+                    called_before_backoff = true;
+                    async move { Ok(true) }
+                },
+            )
+            .await;
+        assert!(
+            !called_before_backoff,
+            "resync must respect exponential backoff before retrying"
+        );
+
+        // 3. Register a live Session B (pointing at current test process so it is not pruned) while retry is pending
+        let session_b = new_run_session_id();
+        let self_pid = std::process::id();
+        let self_rec =
+            crate::process_tree::query_live_process(self_pid).expect("query self process");
+        engine
+            .state
+            .process_tree
+            .register_run_session(EphemeralRunSession {
+                session_id: session_b,
+                root_pid: self_pid,
+                root_creation_time: self_rec.creation_time,
+                root_exe_path: self_rec.exe_path.clone(),
+                root_exe_name: self_rec.exe_name.clone(),
+                rule: AppRule {
+                    id: session_b,
+                    name: "run: live_b.exe".into(),
+                    enabled: true,
+                    match_mode: MatchMode::ProcessName,
+                    pattern: self_rec.exe_name.clone(),
+                    include_children: false,
+                    kill_switch: true,
+                    action: RuleAction::Proxy {
+                        proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                    },
+                    mihomo_target: Some("Singapore".into()),
+                    allow_quic: false,
+                    bypass_tailscale: false,
+                    bypass_lan_direct: false,
+                },
+                owner_client_pid: self_pid,
+                owner_client_creation_time: self_rec.creation_time,
+                owner_sid: vec![1, 2],
+                detached: false,
+                created_at: std::time::Instant::now(),
+            });
+
+        // 4. Call after backoff (+3s): prune_exited_run_sessions returns empty, yet dirty flag triggers retry
+        //    with recomputed rules containing live Session B and excluding reaped Session A.
+        engine
+            .reap_exited_run_sessions_with(t0 + Duration::from_secs(3), |bindings, ks, _quic, _v6| {
+                let ids: Vec<Uuid> = bindings.iter().map(|b| b.rule_id).collect();
+                let ks_ids: Vec<Uuid> = ks.iter().map(|k| k.rule_id).collect();
+                calls.push(ids.clone());
+                async move {
+                    assert!(
+                        !ids.contains(&session_a),
+                        "reaped session A must not be present in retried bindings"
+                    );
+                    assert!(
+                        ids.contains(&session_b),
+                        "live session B must be preserved in retried bindings"
+                    );
+                    assert!(
+                        ks_ids.contains(&session_b) && !ks_ids.contains(&session_a),
+                        "kill switch policy must reflect only active session B"
+                    );
+                    Ok(true)
+                }
+            })
+            .await;
+        assert_eq!(calls.len(), 1);
+        {
+            let resync = engine.mihomo_policy_resync.lock().unwrap();
+            assert!(!resync.dirty);
+            assert_eq!(resync.consecutive_failures, 0);
+            assert_eq!(resync.next_retry_at, None);
+        }
+
+        let _ = engine
+            .state
+            .process_tree
+            .remove_run_session_internal(session_b);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

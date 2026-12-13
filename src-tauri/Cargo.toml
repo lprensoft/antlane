@@ -9,6 +9,7 @@ description = "Antlane — Windows Per-App Transparent Proxy & Kill Switch"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+antlane-cli = { path = "../crates/antlane-cli" }
 antlane-common = { path = "../crates/antlane-common" }
 anyhow.workspace = true
 base64 = "0.23"

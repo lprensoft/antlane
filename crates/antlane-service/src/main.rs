@@ -31,11 +31,20 @@ use windows_service::service::{
 use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 use windows_service::{define_windows_service, service_dispatcher};
+use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS};
+use windows_sys::Win32::System::Registry::{
+    RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegDeleteValueW, RegOpenKeyExW,
+    RegQueryValueExW, RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE,
+    KEY_WOW64_64KEY, REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE,
+};
 use windows_sys::Win32::System::Services::{
     ChangeServiceConfigW, CloseServiceHandle, OpenSCManagerW, OpenServiceW, SC_MANAGER_CONNECT,
     SERVICE_CHANGE_CONFIG, SERVICE_DISABLED, SERVICE_NO_CHANGE,
 };
 use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, DETACHED_PROCESS};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
+};
 
 const SERVICE_NAME: &str = "AntlaneService";
 const SERVICE_DISPLAY_NAME: &str = "Antlane Per-App Proxy & Kill Switch Service";
@@ -142,9 +151,13 @@ fn main() -> Result<()> {
             init_logging();
             run_export_backup(&args[2..])?;
         }
+        "manage-path" => {
+            init_logging();
+            run_manage_path(&args[2..])?;
+        }
         other => {
             eprintln!(
-                "Unknown subcommand '{other}'. Usage: antlane-service.exe [daemon|service|verify-install-dir|disable-unsafe-service|install-service|start-service|uninstall-service|unlock-all|wfp-status|status|stop|apply-update|set-mihomo-binary|export-backup]"
+                "Unknown subcommand '{other}'. Usage: antlane-service.exe [daemon|service|verify-install-dir|disable-unsafe-service|install-service|start-service|uninstall-service|unlock-all|wfp-status|status|stop|apply-update|set-mihomo-binary|export-backup|manage-path]"
             );
             std::process::exit(2);
         }
@@ -283,6 +296,448 @@ fn run_set_mihomo_binary(args: &[String]) -> Result<()> {
         )
         .await
     })
+}
+
+fn normalize_env_path_entry(raw: &str) -> String {
+    let mut s = raw.trim().replace('/', "\\");
+    if s.starts_with('"') && s.ends_with('"') && s.len() >= 2 {
+        s = s[1..s.len() - 1].trim().to_string();
+    }
+    while s.ends_with('\\') && !(s.len() == 3 && s.as_bytes().get(1) == Some(&b':')) {
+        s.pop();
+    }
+    s.to_ascii_lowercase()
+}
+
+fn clean_dir_for_path(raw: &str) -> String {
+    let mut s = raw.trim().replace('/', "\\");
+    if s.starts_with('"') && s.ends_with('"') && s.len() >= 2 {
+        s = s[1..s.len() - 1].trim().to_string();
+    }
+    while s.ends_with('\\') && !(s.len() == 3 && s.as_bytes().get(1) == Some(&b':')) {
+        s.pop();
+    }
+    s
+}
+
+fn add_dir_to_path_value(current: &str, dir: &str) -> (String, bool) {
+    let clean = clean_dir_for_path(dir);
+    let target_key = normalize_env_path_entry(&clean);
+    if target_key.is_empty() {
+        return (current.to_string(), false);
+    }
+    let existing: Vec<&str> = current
+        .split(';')
+        .filter(|seg| !seg.trim().is_empty())
+        .collect();
+    if existing
+        .iter()
+        .any(|seg| normalize_env_path_entry(seg) == target_key)
+    {
+        return (current.to_string(), false);
+    }
+    let mut out = existing
+        .into_iter()
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    out.push(clean);
+    (out.join(";"), true)
+}
+
+fn remove_dir_from_path_value(current: &str, dir: &str) -> (String, bool) {
+    let target_key = normalize_env_path_entry(dir);
+    if target_key.is_empty() {
+        return (current.to_string(), false);
+    }
+    let mut kept: Vec<&str> = Vec::new();
+    let mut removed = false;
+    for seg in current.split(';') {
+        if seg.trim().is_empty() {
+            continue;
+        }
+        if normalize_env_path_entry(seg) == target_key {
+            removed = true;
+        } else {
+            kept.push(seg);
+        }
+    }
+    if !removed {
+        return (current.to_string(), false);
+    }
+    (kept.join(";"), true)
+}
+
+enum ManagePathAction {
+    Add(String),
+    Remove(String),
+}
+
+fn parse_manage_path_args(args: &[String]) -> Result<ManagePathAction> {
+    match args {
+        [flag, dir] if flag == "--add" => {
+            let clean = clean_dir_for_path(dir);
+            if clean.is_empty() {
+                bail!("--add requires a non-empty directory path");
+            }
+            Ok(ManagePathAction::Add(clean))
+        }
+        [flag, dir] if flag == "--remove" => {
+            let clean = clean_dir_for_path(dir);
+            if clean.is_empty() {
+                bail!("--remove requires a non-empty directory path");
+            }
+            Ok(ManagePathAction::Remove(clean))
+        }
+        _ => bail!("Usage: antlane-service.exe manage-path (--add <dir> | --remove <dir>)"),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ManagedPathState {
+    path_value: String,
+    reg_type: REG_VALUE_TYPE,
+    owned_entries: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ManagedPathMutation {
+    path_changed: bool,
+    ownership_changed: bool,
+}
+
+fn decode_owned_entries(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for seg in raw.split(';') {
+        let clean = clean_dir_for_path(seg);
+        let key = normalize_env_path_entry(&clean);
+        if !key.is_empty()
+            && !out
+                .iter()
+                .any(|existing: &String| normalize_env_path_entry(existing) == key)
+        {
+            out.push(clean);
+        }
+    }
+    out
+}
+
+fn encode_owned_entries(entries: &[String]) -> String {
+    entries.join(";")
+}
+
+fn apply_managed_path_add(state: &mut ManagedPathState, dir: &str) -> ManagedPathMutation {
+    let clean = clean_dir_for_path(dir);
+    let target_key = normalize_env_path_entry(&clean);
+    if target_key.is_empty() {
+        return ManagedPathMutation {
+            path_changed: false,
+            ownership_changed: false,
+        };
+    }
+
+    let (next_path, path_changed) = add_dir_to_path_value(&state.path_value, &clean);
+    if !path_changed {
+        // Directory is already present in PATH: do NOT claim ownership over a manual user entry,
+        // while keeping any previously recorded installer ownership intact.
+        return ManagedPathMutation {
+            path_changed: false,
+            ownership_changed: false,
+        };
+    }
+
+    state.path_value = next_path;
+    let mut ownership_changed = false;
+    if !state
+        .owned_entries
+        .iter()
+        .any(|existing| normalize_env_path_entry(existing) == target_key)
+    {
+        state.owned_entries.push(clean);
+        ownership_changed = true;
+    }
+    ManagedPathMutation {
+        path_changed: true,
+        ownership_changed,
+    }
+}
+
+fn apply_managed_path_remove(state: &mut ManagedPathState, dir: &str) -> ManagedPathMutation {
+    let target_key = normalize_env_path_entry(dir);
+    if target_key.is_empty() {
+        return ManagedPathMutation {
+            path_changed: false,
+            ownership_changed: false,
+        };
+    }
+
+    let before_len = state.owned_entries.len();
+    state
+        .owned_entries
+        .retain(|existing| normalize_env_path_entry(existing) != target_key);
+    let ownership_changed = state.owned_entries.len() != before_len;
+    if !ownership_changed {
+        // Never remove PATH entries that were not added and owned by the Antlane installer.
+        return ManagedPathMutation {
+            path_changed: false,
+            ownership_changed: false,
+        };
+    }
+
+    let (next_path, path_changed) = remove_dir_from_path_value(&state.path_value, dir);
+    state.path_value = next_path;
+    ManagedPathMutation {
+        path_changed,
+        ownership_changed: true,
+    }
+}
+
+fn read_registry_string_with_type(
+    hkey: HKEY,
+    value_w: &[u16],
+    value_label: &str,
+) -> Result<Option<(String, REG_VALUE_TYPE)>> {
+    let mut reg_type: REG_VALUE_TYPE = 0;
+    let mut byte_len: u32 = 0;
+    let query_rc = unsafe {
+        RegQueryValueExW(
+            hkey,
+            value_w.as_ptr(),
+            std::ptr::null(),
+            &mut reg_type,
+            std::ptr::null_mut(),
+            &mut byte_len,
+        )
+    };
+    if query_rc == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
+    }
+    if query_rc != ERROR_SUCCESS {
+        bail!("Failed querying {value_label} value length (win32={query_rc})");
+    }
+
+    let mut buf: Vec<u16> = vec![0u16; (byte_len as usize).div_ceil(2) + 2];
+    loop {
+        let mut actual_bytes = (buf.len() * 2) as u32;
+        let rc2 = unsafe {
+            RegQueryValueExW(
+                hkey,
+                value_w.as_ptr(),
+                std::ptr::null(),
+                &mut reg_type,
+                buf.as_mut_ptr() as *mut u8,
+                &mut actual_bytes,
+            )
+        };
+        if rc2 == ERROR_MORE_DATA {
+            buf.resize((actual_bytes as usize).div_ceil(2) + 2, 0);
+            continue;
+        }
+        if rc2 != ERROR_SUCCESS {
+            bail!("Failed reading {value_label} value (win32={rc2})");
+        }
+        if reg_type != REG_EXPAND_SZ && reg_type != REG_SZ {
+            bail!("Unexpected registry value type for {value_label}: {reg_type}");
+        }
+        let u16_count = (actual_bytes as usize / 2).min(buf.len());
+        let end = buf[..u16_count]
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(u16_count);
+        return Ok(Some((String::from_utf16_lossy(&buf[..end]), reg_type)));
+    }
+}
+
+fn write_registry_string_with_type(
+    hkey: HKEY,
+    value_w: &[u16],
+    value: &str,
+    reg_type: REG_VALUE_TYPE,
+    value_label: &str,
+) -> Result<()> {
+    let wide: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
+    let cb_data = u32::try_from(wide.len() * 2)
+        .map_err(|_| anyhow!("{value_label} exceeded Windows registry size limit"))?;
+    let set_rc = unsafe {
+        RegSetValueExW(
+            hkey,
+            value_w.as_ptr(),
+            0,
+            reg_type,
+            wide.as_ptr() as *const u8,
+            cb_data,
+        )
+    };
+    if set_rc != ERROR_SUCCESS {
+        bail!("Failed writing {value_label} value (win32={set_rc})");
+    }
+    Ok(())
+}
+
+fn run_manage_path(args: &[String]) -> Result<()> {
+    const ENV_SUBKEY: &str = r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
+    const OWNERSHIP_SUBKEY: &str = r"Software\Antlane";
+    const OWNERSHIP_VALUE: &str = "ManagedPathEntries";
+
+    struct RegKeyGuard(HKEY);
+    impl Drop for RegKeyGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    RegCloseKey(self.0);
+                }
+            }
+        }
+    }
+
+    let action = parse_manage_path_args(args)?;
+    let env_subkey_w: Vec<u16> = ENV_SUBKEY
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let path_value_w: Vec<u16> = "Path".encode_utf16().chain(std::iter::once(0)).collect();
+    let own_subkey_w: Vec<u16> = OWNERSHIP_SUBKEY
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let own_value_w: Vec<u16> = OWNERSHIP_VALUE
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let mut env_hkey: HKEY = std::ptr::null_mut();
+    let open_rc = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            env_subkey_w.as_ptr(),
+            0,
+            KEY_QUERY_VALUE | KEY_SET_VALUE | KEY_WOW64_64KEY,
+            &mut env_hkey,
+        )
+    };
+    if open_rc != ERROR_SUCCESS || env_hkey.is_null() {
+        bail!("Failed opening machine Environment registry key (win32={open_rc})");
+    }
+    let _env_guard = RegKeyGuard(env_hkey);
+
+    let (current_path, path_reg_type) =
+        match read_registry_string_with_type(env_hkey, &path_value_w, "machine Path")? {
+            Some((val, ty)) => (val, ty),
+            None => (String::new(), REG_EXPAND_SZ),
+        };
+
+    let mut existing_own_hkey: HKEY = std::ptr::null_mut();
+    let own_open_rc = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            own_subkey_w.as_ptr(),
+            0,
+            KEY_QUERY_VALUE | KEY_WOW64_64KEY,
+            &mut existing_own_hkey,
+        )
+    };
+    let owned_entries = if own_open_rc == ERROR_SUCCESS && !existing_own_hkey.is_null() {
+        let _read_own_guard = RegKeyGuard(existing_own_hkey);
+        match read_registry_string_with_type(
+            existing_own_hkey,
+            &own_value_w,
+            "Antlane ManagedPathEntries",
+        )? {
+            Some((val, _)) => decode_owned_entries(&val),
+            None => Vec::new(),
+        }
+    } else if own_open_rc == ERROR_FILE_NOT_FOUND {
+        Vec::new()
+    } else {
+        bail!("Failed opening Antlane ownership registry key (win32={own_open_rc})");
+    };
+
+    let mut state = ManagedPathState {
+        path_value: current_path,
+        reg_type: path_reg_type,
+        owned_entries,
+    };
+
+    let mutation = match action {
+        ManagePathAction::Add(ref dir) => apply_managed_path_add(&mut state, dir),
+        ManagePathAction::Remove(ref dir) => apply_managed_path_remove(&mut state, dir),
+    };
+
+    if mutation.path_changed {
+        write_registry_string_with_type(
+            env_hkey,
+            &path_value_w,
+            &state.path_value,
+            state.reg_type,
+            "machine Path",
+        )?;
+
+        let env_w: Vec<u16> = "Environment"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut msg_result: usize = 0;
+        let _ = unsafe {
+            SendMessageTimeoutW(
+                HWND_BROADCAST,
+                WM_SETTINGCHANGE,
+                0,
+                env_w.as_ptr() as isize,
+                SMTO_ABORTIFHUNG,
+                2000,
+                &mut msg_result,
+            )
+        };
+    }
+
+    if mutation.ownership_changed {
+        if state.owned_entries.is_empty() {
+            let mut del_hkey: HKEY = std::ptr::null_mut();
+            let rc = unsafe {
+                RegOpenKeyExW(
+                    HKEY_LOCAL_MACHINE,
+                    own_subkey_w.as_ptr(),
+                    0,
+                    KEY_SET_VALUE | KEY_WOW64_64KEY,
+                    &mut del_hkey,
+                )
+            };
+            if rc == ERROR_SUCCESS && !del_hkey.is_null() {
+                {
+                    let _del_guard = RegKeyGuard(del_hkey);
+                    let _ = unsafe { RegDeleteValueW(del_hkey, own_value_w.as_ptr()) };
+                }
+                let _ = unsafe { RegDeleteKeyW(HKEY_LOCAL_MACHINE, own_subkey_w.as_ptr()) };
+            }
+        } else {
+            let mut write_own_hkey: HKEY = std::ptr::null_mut();
+            let create_rc = unsafe {
+                RegCreateKeyExW(
+                    HKEY_LOCAL_MACHINE,
+                    own_subkey_w.as_ptr(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    KEY_SET_VALUE | KEY_WOW64_64KEY,
+                    std::ptr::null(),
+                    &mut write_own_hkey,
+                    std::ptr::null_mut(),
+                )
+            };
+            if create_rc != ERROR_SUCCESS || write_own_hkey.is_null() {
+                bail!("Failed creating Antlane ownership registry key (win32={create_rc})");
+            }
+            let _write_own_guard = RegKeyGuard(write_own_hkey);
+            write_registry_string_with_type(
+                write_own_hkey,
+                &own_value_w,
+                &encode_owned_entries(&state.owned_entries),
+                REG_SZ,
+                "Antlane ManagedPathEntries",
+            )?;
+        }
+    }
+
+    Ok(())
 }
 
 fn run_unlock_all() -> Result<()> {
@@ -1860,5 +2315,155 @@ mod tests {
             ServiceState::Stopped,
             ServiceStartType::OnDemand,
         ));
+    }
+
+    #[test]
+    fn manage_path_helpers_preserve_entries_and_handle_long_paths() {
+        let mut long_base = vec![r"%SystemRoot%\system32".to_string(), r"%SystemRoot%".to_string()];
+        for i in 0..160 {
+            long_base.push(format!(r"C:\Tools\VeryLongDirectoryNameForSdk_{i:03}\bin"));
+        }
+        let initial = long_base.join(";");
+        assert!(initial.len() > 4096);
+
+        let (added, changed) = add_dir_to_path_value(&initial, r"C:\Program Files\Antlane\");
+        assert!(changed);
+        assert!(added.contains(r"%SystemRoot%\system32"));
+        assert!(added.ends_with(r";C:\Program Files\Antlane"));
+
+        // Case-insensitive + trailing slash idempotence
+        let (again, changed_again) = add_dir_to_path_value(&added, r"c:/program files/antlane");
+        assert!(!changed_again);
+        assert_eq!(again, added);
+
+        // Removing missing path is a no-op
+        let (unchanged, changed_missing) = remove_dir_from_path_value(&added, r"D:\Missing");
+        assert!(!changed_missing);
+        assert_eq!(unchanged, added);
+
+        // Removing existing path restores entries without losing %SystemRoot% or long items
+        let (removed, changed_rm) =
+            remove_dir_from_path_value(&added, r"C:\Program Files\Antlane\");
+        assert!(changed_rm);
+        assert_eq!(removed, initial);
+    }
+
+    #[test]
+    fn managed_path_ownership_protects_manual_entries_and_preserves_reg_type() {
+        // 1. Pre-existing manual PATH entry (REG_SZ): --add does NOT claim ownership,
+        //    and subsequent uncheck/uninstall --remove MUST keep the user's manual entry untouched.
+        let mut manual_state = ManagedPathState {
+            path_value: r"C:\Windows\System32;C:\Program Files\Antlane".into(),
+            reg_type: REG_SZ,
+            owned_entries: Vec::new(),
+        };
+        let add_manual = apply_managed_path_add(&mut manual_state, r"C:\Program Files\Antlane\");
+        assert_eq!(
+            add_manual,
+            ManagedPathMutation {
+                path_changed: false,
+                ownership_changed: false,
+            }
+        );
+        assert!(manual_state.owned_entries.is_empty());
+
+        let rm_manual = apply_managed_path_remove(&mut manual_state, r"C:\Program Files\Antlane");
+        assert_eq!(
+            rm_manual,
+            ManagedPathMutation {
+                path_changed: false,
+                ownership_changed: false,
+            }
+        );
+        assert_eq!(
+            manual_state.path_value,
+            r"C:\Windows\System32;C:\Program Files\Antlane"
+        );
+        assert_eq!(manual_state.reg_type, REG_SZ);
+
+        // 2. Clean install (--add) -> upgrade repeat (--add) -> upgrade uncheck (--remove)
+        //    -> re-check (--add) -> uninstall (--remove), preserving REG_SZ.
+        let mut state = ManagedPathState {
+            path_value: r"C:\Windows\System32".into(),
+            reg_type: REG_SZ,
+            owned_entries: Vec::new(),
+        };
+        assert_eq!(
+            apply_managed_path_add(&mut state, r"C:\Program Files\Antlane\"),
+            ManagedPathMutation {
+                path_changed: true,
+                ownership_changed: true,
+            }
+        );
+        assert_eq!(
+            state.path_value,
+            r"C:\Windows\System32;C:\Program Files\Antlane"
+        );
+        assert_eq!(state.owned_entries, vec![r"C:\Program Files\Antlane"]);
+        assert_eq!(state.reg_type, REG_SZ);
+
+        // Upgrade with option still checked (idempotent)
+        assert_eq!(
+            apply_managed_path_add(&mut state, r"c:/program files/antlane"),
+            ManagedPathMutation {
+                path_changed: false,
+                ownership_changed: false,
+            }
+        );
+        assert_eq!(state.owned_entries, vec![r"C:\Program Files\Antlane"]);
+
+        // Upgrade with option unchecked removes installer-owned entry and clears ownership
+        assert_eq!(
+            apply_managed_path_remove(&mut state, r"C:\Program Files\Antlane"),
+            ManagedPathMutation {
+                path_changed: true,
+                ownership_changed: true,
+            }
+        );
+        assert_eq!(state.path_value, r"C:\Windows\System32");
+        assert!(state.owned_entries.is_empty());
+        assert_eq!(state.reg_type, REG_SZ);
+
+        // Re-check adds back cleanly and uninstall removes again
+        assert_eq!(
+            apply_managed_path_add(&mut state, r"C:\Program Files\Antlane"),
+            ManagedPathMutation {
+                path_changed: true,
+                ownership_changed: true,
+            }
+        );
+        assert_eq!(
+            apply_managed_path_remove(&mut state, r"C:\Program Files\Antlane\"),
+            ManagedPathMutation {
+                path_changed: true,
+                ownership_changed: true,
+            }
+        );
+        assert_eq!(state.path_value, r"C:\Windows\System32");
+
+        // 3. Multi-install stale directory removal leaves active install and manual entries intact
+        let mut multi_state = ManagedPathState {
+            path_value: r"C:\Manual;D:\AntlaneOld;C:\Program Files\Antlane".into(),
+            reg_type: REG_EXPAND_SZ,
+            owned_entries: vec![r"D:\AntlaneOld".into(), r"C:\Program Files\Antlane".into()],
+        };
+        assert_eq!(
+            apply_managed_path_remove(&mut multi_state, r"D:\AntlaneOld"),
+            ManagedPathMutation {
+                path_changed: true,
+                ownership_changed: true,
+            }
+        );
+        assert_eq!(
+            multi_state.path_value,
+            r"C:\Manual;C:\Program Files\Antlane"
+        );
+        assert_eq!(
+            multi_state.owned_entries,
+            vec![r"C:\Program Files\Antlane"]
+        );
+        assert_eq!(multi_state.reg_type, REG_EXPAND_SZ);
+        let encoded = encode_owned_entries(&multi_state.owned_entries);
+        assert_eq!(decode_owned_entries(&encoded), multi_state.owned_entries);
     }
 }

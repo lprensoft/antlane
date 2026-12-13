@@ -831,6 +831,57 @@ impl RequestHandler for AntlaneEngine {
                         message: e.to_string(),
                     },
                 },
+                IpcRequest::RegisterRunSession {
+                    pid,
+                    creation_time,
+                    policy,
+                    detached,
+                } => match self
+                    .register_run_session(
+                        client_pid,
+                        client_elevated,
+                        pid,
+                        creation_time,
+                        policy,
+                        detached,
+                    )
+                    .await
+                {
+                    Ok(reg) => IpcResponse::RunSessionRegistered {
+                        session_id: reg.session_id,
+                        effective_target: reg.effective_target,
+                        shadowed_by_rule: reg.shadowed_by_rule,
+                        warning: reg.warning,
+                    },
+                    Err(e) => IpcResponse::Error {
+                        message: e.to_string(),
+                    },
+                },
+                IpcRequest::UnregisterRunSession { session_id } => {
+                    match self
+                        .unregister_run_session(client_pid, client_elevated, session_id)
+                        .await
+                    {
+                        Ok(()) => IpcResponse::Ok,
+                        Err(e) => IpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
+                IpcRequest::ValidateRunPolicy { policy } => {
+                    match self.validate_run_policy(policy).await {
+                        Ok((effective_target, mihomo_mode, warning)) => {
+                            IpcResponse::RunPolicyValidated {
+                                effective_target,
+                                mihomo_mode,
+                                warning,
+                            }
+                        }
+                        Err(e) => IpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
             }
         })
     }
@@ -2454,6 +2505,126 @@ rules:
         );
         assert!(status.config.direct_bypass.allow_during_kill_switch);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn standard_user_handler_allows_run_session_requests_and_rejects_controlled_pid() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_run_ipc_test_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = AntlaneEngine::new_offline_for_test(dir.join("config.json"));
+        let user_handler = ServiceUserIpcHandler {
+            engine: engine.clone(),
+        };
+
+        // 1. ValidateRunPolicy is permitted on standard-user pipe (reaches engine readiness check).
+        match user_handler
+            .handle(
+                IpcRequest::ValidateRunPolicy {
+                    policy: antlane_common::RunSessionPolicy::default(),
+                },
+                std::process::id(),
+                false,
+            )
+            .await
+        {
+            IpcResponse::Error { message } => {
+                assert!(
+                    !message.contains("拒绝访问"),
+                    "standard user must not be denied ValidateRunPolicy: {message}"
+                );
+            }
+            other => panic!("expected offline readiness error, got {other:?}"),
+        }
+
+        // 2. RegisterRunSession reaches engine readiness/validation for non-controlled standard user.
+        match user_handler
+            .handle(
+                IpcRequest::RegisterRunSession {
+                    pid: 999_999,
+                    creation_time: 12345,
+                    policy: antlane_common::RunSessionPolicy::default(),
+                    detached: false,
+                },
+                std::process::id(),
+                false,
+            )
+            .await
+        {
+            IpcResponse::Error { message } => {
+                assert!(
+                    !message.contains("拒绝访问"),
+                    "standard user must not be denied RegisterRunSession: {message}"
+                );
+            }
+            other => panic!("expected offline readiness error, got {other:?}"),
+        }
+
+        // 3. Controlled PID is rejected for ValidateRunPolicy and RegisterRunSession.
+        let comspec = std::env::var_os("COMSPEC")
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows\System32\cmd.exe"));
+        let controlled_exe = dir.join("controlled_test_client.exe");
+        std::fs::copy(&comspec, &controlled_exe).unwrap();
+        let mut controlled_child = std::process::Command::new(&controlled_exe)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let controlled_pid = controlled_child.id();
+
+        let rule = antlane_common::AppRule {
+            id: uuid::Uuid::new_v4(),
+            name: "BlockClient".into(),
+            enabled: true,
+            match_mode: antlane_common::MatchMode::ExecutablePath,
+            pattern: controlled_exe.to_string_lossy().to_string(),
+            include_children: true,
+            kill_switch: false,
+            action: antlane_common::RuleAction::Direct,
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+        };
+        match engine.save_rule(rule).await {
+            Ok(()) => {}
+            Err(e) => assert!(
+                e.to_string().contains("WFP"),
+                "unexpected save_rule error: {e}"
+            ),
+        }
+        assert!(
+            engine.is_pid_controlled(controlled_pid),
+            "expected controlled_pid to match saved rule even without WFP elevation"
+        );
+
+        for req in [
+            IpcRequest::ValidateRunPolicy {
+                policy: antlane_common::RunSessionPolicy::default(),
+            },
+            IpcRequest::RegisterRunSession {
+                pid: controlled_pid,
+                creation_time: 12345,
+                policy: antlane_common::RunSessionPolicy::default(),
+                detached: false,
+            },
+        ] {
+            match user_handler.handle(req, controlled_pid, false).await {
+                IpcResponse::Error { message } => {
+                    assert!(message.contains("拒绝访问"), "got: {message}");
+                }
+                other => panic!("expected controlled PID rejection, got {other:?}"),
+            }
+        }
+
+        let _ = controlled_child.kill();
+        let _ = controlled_child.wait();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
