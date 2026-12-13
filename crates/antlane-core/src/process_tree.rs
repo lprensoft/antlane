@@ -14,8 +14,9 @@ use std::time::{Duration, Instant};
 use tracing::{debug, error, warn};
 use uuid::Uuid;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_MORE_DATA,
-    ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, FILETIME, HANDLE, INVALID_HANDLE_VALUE,
+    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER,
+    ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, FILETIME,
+    HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
@@ -906,24 +907,24 @@ impl ProcessTreeTracker {
             |handle, code| unsafe { TerminateJobObject(handle, code) },
             job_active_process_count,
             initiate_terminate_untracked_strict_root,
-            is_process_alive_with_creation_time,
+            probe_process_exit_status,
             max_wait,
         )
     }
 
-    fn terminate_strict_run_sessions_with<FTerm, FCount, FUntrackedInit, FUntrackedAlive>(
+    fn terminate_strict_run_sessions_with<FTerm, FCount, FUntrackedInit, FUntrackedExit>(
         &self,
         terminate_fn: FTerm,
         active_count_fn: FCount,
         untracked_init_fn: FUntrackedInit,
-        untracked_alive_fn: FUntrackedAlive,
+        untracked_exit_fn: FUntrackedExit,
         max_wait: Duration,
     ) -> StrictTerminationReport
     where
         FTerm: Fn(HANDLE, u32) -> i32,
         FCount: Fn(&OwnedJobHandle) -> Option<u32>,
         FUntrackedInit: Fn(u32, u64) -> UntrackedTerminationInit,
-        FUntrackedAlive: Fn(u32, u64) -> bool,
+        FUntrackedExit: Fn(u32, u64) -> ProcessExitStatus,
     {
         enum PendingStrictTarget {
             GuardJob {
@@ -1010,7 +1011,9 @@ impl ProcessTreeTracker {
                         confirmed_terminated_ids.insert(session_id);
                     }
                     UntrackedTerminationInit::Terminating => {
-                        if !untracked_alive_fn(root_pid, root_ct) {
+                        if untracked_exit_fn(root_pid, root_ct)
+                            == ProcessExitStatus::ConfirmedExited
+                        {
                             confirmed_terminated_ids.insert(session_id);
                         } else {
                             pending.push(PendingStrictTarget::UntrackedRoot {
@@ -1049,7 +1052,10 @@ impl ProcessTreeTracker {
                         }
                         PendingStrictTarget::UntrackedRoot {
                             root_pid, root_ct, ..
-                        } => !untracked_alive_fn(*root_pid, *root_ct),
+                        } => {
+                            untracked_exit_fn(*root_pid, *root_ct)
+                                == ProcessExitStatus::ConfirmedExited
+                        }
                     };
                     if exited {
                         confirmed_terminated_ids.insert(item.session_id());
@@ -1127,6 +1133,23 @@ impl ProcessTreeTracker {
         &self,
         max_wait: Duration,
     ) -> Vec<Uuid> {
+        self.force_drop_strict_guard_jobs_for_shutdown_with(
+            query_job_process_ids_with_creation_times,
+            probe_process_exit_status,
+            max_wait,
+        )
+    }
+
+    fn force_drop_strict_guard_jobs_for_shutdown_with<FSnapshot, FProbe>(
+        &self,
+        snapshot_fn: FSnapshot,
+        probe_fn: FProbe,
+        max_wait: Duration,
+    ) -> Vec<Uuid>
+    where
+        FSnapshot: Fn(&OwnedJobHandle) -> JobPidSnapshot,
+        FProbe: Fn(u32, u64) -> ProcessExitStatus,
+    {
         let strict_sessions: Vec<EphemeralRunSession> = {
             let guard = self.run_sessions.lock().unwrap();
             guard
@@ -1144,25 +1167,21 @@ impl ProcessTreeTracker {
 
         // Snapshot all PIDs currently inside each guard job BEFORE dropping the handles, so we
         // can still verify exit of every descendant process after `KILL_ON_JOB_CLOSE` fires.
-        let mut guard_snapshots: Vec<(Uuid, Vec<(u32, u64)>)> = Vec::with_capacity(guard_ids.len());
+        // Incomplete or failed snapshots stay `JobPidSnapshot::Unconfirmed` so shutdown does not
+        // falsely conclude the tree has exited.
+        let mut guard_snapshots: Vec<(Uuid, JobPidSnapshot)> = Vec::with_capacity(guard_ids.len());
         let mut snapshotted_ids = std::collections::HashSet::with_capacity(guard_ids.len());
         for sid in &guard_ids {
             if snapshotted_ids.insert(*sid) {
                 if let Some(job_entry) = self.strict_session_guard_jobs.get(sid) {
-                    guard_snapshots.push((
-                        *sid,
-                        query_job_process_ids_with_creation_times(job_entry.value()),
-                    ));
+                    guard_snapshots.push((*sid, snapshot_fn(job_entry.value())));
                 }
             }
         }
         for sess in &strict_sessions {
             if snapshotted_ids.insert(sess.session_id) {
                 if let Some(job_entry) = self.strict_session_guard_jobs.get(&sess.session_id) {
-                    guard_snapshots.push((
-                        sess.session_id,
-                        query_job_process_ids_with_creation_times(job_entry.value()),
-                    ));
+                    guard_snapshots.push((sess.session_id, snapshot_fn(job_entry.value())));
                 }
             }
         }
@@ -1176,20 +1195,25 @@ impl ProcessTreeTracker {
             self.strict_session_guard_jobs.remove(&sess.session_id);
         }
 
-        let collect_surviving = || {
+        let collect_unconfirmed_or_alive = || {
             let mut surviving = Vec::new();
             let mut seen = std::collections::HashSet::new();
             for sess in &strict_sessions {
-                if self.is_run_session_tree_alive(sess) && seen.insert(sess.session_id) {
+                if self.check_run_session_tree_exit_status_with(sess, &probe_fn)
+                    != ProcessExitStatus::ConfirmedExited
+                    && seen.insert(sess.session_id)
+                {
                     surviving.push(sess.session_id);
                 }
             }
-            for (sid, pids) in &guard_snapshots {
-                if pids
-                    .iter()
-                    .any(|(pid, ct)| *pid > 4 && is_process_alive_with_creation_time(*pid, *ct))
-                    && seen.insert(*sid)
-                {
+            for (sid, snapshot) in &guard_snapshots {
+                let pending_or_alive = match snapshot {
+                    JobPidSnapshot::Unconfirmed => true,
+                    JobPidSnapshot::Complete(pids) => pids.iter().any(|(pid, ct)| {
+                        probe_fn(*pid, *ct) != ProcessExitStatus::ConfirmedExited
+                    }),
+                };
+                if pending_or_alive && seen.insert(*sid) {
                     surviving.push(*sid);
                 }
             }
@@ -1197,19 +1221,19 @@ impl ProcessTreeTracker {
         };
 
         let deadline = Instant::now() + max_wait;
-        let mut surviving = collect_surviving();
+        let mut surviving = collect_unconfirmed_or_alive();
         while !surviving.is_empty() {
             let now = Instant::now();
             if now >= deadline {
                 break;
             }
             std::thread::sleep(Duration::from_millis(10).min(deadline.saturating_duration_since(now)));
-            surviving = collect_surviving();
+            surviving = collect_unconfirmed_or_alive();
         }
 
         if !surviving.is_empty() {
             error!(
-                "Timed out after {:?} waiting for {} strict CLI process tree(s) to exit after KILL_ON_JOB_CLOSE guard drop: {:?}",
+                "Timed out after {:?} waiting for {} strict CLI process tree(s) to confirm exit after KILL_ON_JOB_CLOSE guard drop: {:?}",
                 max_wait,
                 surviving.len(),
                 surviving
@@ -1233,6 +1257,71 @@ impl ProcessTreeTracker {
         }
 
         surviving
+    }
+
+    fn check_run_session_tree_exit_status_with<FProbe>(
+        &self,
+        session: &EphemeralRunSession,
+        probe_fn: &FProbe,
+    ) -> ProcessExitStatus
+    where
+        FProbe: Fn(u32, u64) -> ProcessExitStatus,
+    {
+        let mut unconfirmed = false;
+        match probe_fn(session.root_pid, session.root_creation_time) {
+            ProcessExitStatus::Alive => return ProcessExitStatus::Alive,
+            ProcessExitStatus::Unconfirmed => unconfirmed = true,
+            ProcessExitStatus::ConfirmedExited => {}
+        }
+        if !session.rule.include_children {
+            return if unconfirmed {
+                ProcessExitStatus::Unconfirmed
+            } else {
+                ProcessExitStatus::ConfirmedExited
+            };
+        }
+        if let Some(grp) = self.session_jobs.get(&session.session_id) {
+            for job in &grp.jobs {
+                match job_active_process_count(job) {
+                    Some(n) if n > 0 => return ProcessExitStatus::Alive,
+                    Some(_) => {}
+                    None => unconfirmed = true,
+                }
+            }
+        }
+        if let Some(job) = self.strict_session_guard_jobs.get(&session.session_id) {
+            match job_active_process_count(&job) {
+                Some(n) if n > 0 => return ProcessExitStatus::Alive,
+                Some(_) => {}
+                None => unconfirmed = true,
+            }
+        }
+        let candidates: Vec<ProcessRecord> = self
+            .records
+            .iter()
+            .filter(|rec| !rec.exited)
+            .map(|rec| rec.value().clone())
+            .collect();
+        for rec in candidates {
+            if rec.matched_rule_id == Some(session.session_id)
+                || self.is_live_descendant_of_root(
+                    &rec,
+                    session.root_pid,
+                    session.root_creation_time,
+                )
+            {
+                match probe_fn(rec.pid, rec.creation_time) {
+                    ProcessExitStatus::Alive => return ProcessExitStatus::Alive,
+                    ProcessExitStatus::Unconfirmed => unconfirmed = true,
+                    ProcessExitStatus::ConfirmedExited => {}
+                }
+            }
+        }
+        if unconfirmed {
+            ProcessExitStatus::Unconfirmed
+        } else {
+            ProcessExitStatus::ConfirmedExited
+        }
     }
 
     fn is_live_descendant_of_root(
@@ -2749,99 +2838,141 @@ fn job_active_process_count(job: &OwnedJobHandle) -> Option<u32> {
     }
 }
 
-#[cfg(test)]
-fn terminate_guard_job_and_wait<FTerm, FCount>(
-    job: &OwnedJobHandle,
-    terminate_fn: FTerm,
-    active_count_fn: FCount,
-    max_wait: Duration,
-) -> Result<(), u32>
-where
-    FTerm: FnOnce(HANDLE, u32) -> i32,
-    FCount: Fn(&OwnedJobHandle) -> Option<u32>,
-{
-    let ok = terminate_fn(job.0, 1);
-    let term_err = if ok == 0 {
-        unsafe { GetLastError() }
-    } else {
-        0
-    };
-    if ok == 0 {
-        if active_count_fn(job) == Some(0) {
-            return Ok(());
-        }
-        warn!(
-            "TerminateJobObject failed for strict run guard job (win32={})",
-            term_err
-        );
-        return Err(if term_err != 0 { term_err } else { 1 });
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProcessExitStatus {
+    ConfirmedExited,
+    Alive,
+    Unconfirmed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum JobPidSnapshot {
+    Complete(Vec<(u32, u64)>),
+    Unconfirmed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JobPidProbeResult {
+    Exited,
+    Track { pid: u32, creation_time: u64 },
+}
+
+fn probe_live_pid_for_job_snapshot(pid: u32) -> JobPidProbeResult {
+    if pid <= 4 {
+        return JobPidProbeResult::Track {
+            pid,
+            creation_time: 0,
+        };
     }
-    let start = Instant::now();
-    loop {
-        if active_count_fn(job) == Some(0) {
-            return Ok(());
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            return if GetLastError() == ERROR_INVALID_PARAMETER {
+                JobPidProbeResult::Exited
+            } else {
+                JobPidProbeResult::Track {
+                    pid,
+                    creation_time: 0,
+                }
+            };
         }
-        if start.elapsed() >= max_wait {
-            let rem = active_count_fn(job);
-            warn!(
-                "Timed out waiting for strict run guard job processes to exit (remaining={:?})",
-                rem
-            );
-            return Err(ERROR_ACCESS_DENIED);
+        let mut exit_code: u32 = 0;
+        let exit_ok = GetExitCodeProcess(handle, &mut exit_code);
+        if exit_ok != 0 && exit_code != STILL_ACTIVE {
+            CloseHandle(handle);
+            return JobPidProbeResult::Exited;
         }
-        std::thread::sleep(Duration::from_millis(5));
+        let ct = if exit_ok != 0 {
+            query_process_creation_time(handle)
+        } else {
+            0
+        };
+        CloseHandle(handle);
+        JobPidProbeResult::Track {
+            pid,
+            creation_time: ct,
+        }
     }
 }
 
-fn query_job_process_ids_with_creation_times(job: &OwnedJobHandle) -> Vec<(u32, u64)> {
+fn query_job_process_ids_with_creation_times(job: &OwnedJobHandle) -> JobPidSnapshot {
+    query_job_pid_snapshot_with(
+        job,
+        |j, buf| {
+            let buf_bytes = (buf.len() * std::mem::size_of::<usize>()) as u32;
+            let mut ret_len: u32 = 0;
+            let ok = unsafe {
+                QueryInformationJobObject(
+                    j.0,
+                    JobObjectBasicProcessIdList,
+                    buf.as_mut_ptr().cast::<c_void>(),
+                    buf_bytes,
+                    &mut ret_len,
+                )
+            };
+            let err = if ok == 0 {
+                unsafe { GetLastError() }
+            } else {
+                0
+            };
+            (ok, err)
+        },
+        probe_live_pid_for_job_snapshot,
+    )
+}
+
+fn query_job_pid_snapshot_with<FQuery, FProbePid>(
+    job: &OwnedJobHandle,
+    query_fn: FQuery,
+    probe_pid_info_fn: FProbePid,
+) -> JobPidSnapshot
+where
+    FQuery: Fn(&OwnedJobHandle, &mut [usize]) -> (i32, u32),
+    FProbePid: Fn(u32) -> JobPidProbeResult,
+{
+    let header_words = (std::mem::size_of::<JOBOBJECT_BASIC_PROCESS_ID_LIST>()
+        + std::mem::size_of::<usize>()
+        - 1)
+        / std::mem::size_of::<usize>();
     let mut cap_pids = 64usize;
-    for _ in 0..3 {
-        let word_len = 2 + cap_pids;
+    for _ in 0..4 {
+        let word_len = header_words + cap_pids;
         let mut buf = vec![0usize; word_len];
-        let buf_bytes = (buf.len() * std::mem::size_of::<usize>()) as u32;
-        let mut ret_len: u32 = 0;
-        let ok = unsafe {
-            QueryInformationJobObject(
-                job.0,
-                JobObjectBasicProcessIdList,
-                buf.as_mut_ptr().cast::<c_void>(),
-                buf_bytes,
-                &mut ret_len,
-            )
-        };
+        let (ok, err) = query_fn(job, &mut buf);
+        let header = unsafe { &*(buf.as_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>()) };
+        let assigned = header.NumberOfAssignedProcesses as usize;
         if ok == 0 {
-            let err = unsafe { GetLastError() };
             if err == ERROR_MORE_DATA {
-                let header = unsafe { &*(buf.as_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>()) };
-                cap_pids = (header.NumberOfAssignedProcesses as usize).max(cap_pids * 2) + 16;
+                cap_pids = assigned.max(cap_pids * 2) + 16;
                 continue;
             }
-            return Vec::new();
+            return JobPidSnapshot::Unconfirmed;
         }
-        let header = unsafe { &*(buf.as_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>()) };
-        let count = header.NumberOfProcessIdsInList as usize;
+        let in_list = header.NumberOfProcessIdsInList as usize;
+        // Microsoft docs require checking `NumberOfProcessIdsInList < NumberOfAssignedProcesses`
+        // to detect an incomplete snapshot when new processes raced or buffer size fell short.
+        if in_list < assigned {
+            cap_pids = assigned.max(cap_pids * 2) + 16;
+            continue;
+        }
+        let available_slots = word_len.saturating_sub(header_words.saturating_sub(1));
+        if in_list > available_slots {
+            return JobPidSnapshot::Unconfirmed;
+        }
         let list_ptr = std::ptr::addr_of!(header.ProcessIdList).cast::<usize>();
-        let mut out = Vec::with_capacity(count);
-        for idx in 0..count {
+        let mut out = Vec::with_capacity(in_list);
+        for idx in 0..in_list {
             let pid = unsafe { *list_ptr.add(idx) } as u32;
             if pid <= 4 {
-                continue;
+                return JobPidSnapshot::Unconfirmed;
             }
-            let ct = unsafe {
-                let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-                if h.is_null() {
-                    0
-                } else {
-                    let ct = query_process_creation_time(h);
-                    CloseHandle(h);
-                    ct
-                }
-            };
-            out.push((pid, ct));
+            if let JobPidProbeResult::Track { pid, creation_time } = probe_pid_info_fn(pid) {
+                out.push((pid, creation_time));
+            }
         }
-        return out;
+        return JobPidSnapshot::Complete(out);
     }
-    Vec::new()
+    JobPidSnapshot::Unconfirmed
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2852,8 +2983,10 @@ enum UntrackedTerminationInit {
 }
 
 fn initiate_terminate_untracked_strict_root(root_pid: u32, root_ct: u64) -> UntrackedTerminationInit {
-    if !is_process_alive_with_creation_time(root_pid, root_ct) {
-        return UntrackedTerminationInit::AlreadyExited;
+    match probe_process_exit_status(root_pid, root_ct) {
+        ProcessExitStatus::ConfirmedExited => return UntrackedTerminationInit::AlreadyExited,
+        ProcessExitStatus::Unconfirmed => return UntrackedTerminationInit::Failed,
+        ProcessExitStatus::Alive => {}
     }
     unsafe {
         let proc_handle = OpenProcess(
@@ -2861,21 +2994,32 @@ fn initiate_terminate_untracked_strict_root(root_pid: u32, root_ct: u64) -> Untr
             0,
             root_pid,
         );
-        if proc_handle.is_null() {
-            return if !is_process_alive_with_creation_time(root_pid, root_ct) {
+        if proc_handle.is_null() || proc_handle == INVALID_HANDLE_VALUE {
+            return if probe_process_exit_status(root_pid, root_ct)
+                == ProcessExitStatus::ConfirmedExited
+            {
                 UntrackedTerminationInit::AlreadyExited
             } else {
                 UntrackedTerminationInit::Failed
             };
         }
-        if root_ct != 0 && query_process_creation_time(proc_handle) != root_ct {
-            CloseHandle(proc_handle);
-            return UntrackedTerminationInit::AlreadyExited;
+        if root_ct != 0 {
+            let actual_ct = query_process_creation_time(proc_handle);
+            if actual_ct == 0 {
+                CloseHandle(proc_handle);
+                return UntrackedTerminationInit::Failed;
+            }
+            if actual_ct != root_ct {
+                CloseHandle(proc_handle);
+                return UntrackedTerminationInit::AlreadyExited;
+            }
         }
         let ok = windows_sys::Win32::System::Threading::TerminateProcess(proc_handle, 1);
         CloseHandle(proc_handle);
         if ok == 0 {
-            return if !is_process_alive_with_creation_time(root_pid, root_ct) {
+            return if probe_process_exit_status(root_pid, root_ct)
+                == ProcessExitStatus::ConfirmedExited
+            {
                 UntrackedTerminationInit::AlreadyExited
             } else {
                 UntrackedTerminationInit::Failed
@@ -3111,26 +3255,50 @@ pub fn query_process_user_sid(pid: u32) -> Option<Vec<u8>> {
     }
 }
 
-/// Returns whether `pid` is currently alive and still matches `expected_creation_time`.
-pub fn is_process_alive_with_creation_time(pid: u32, expected_creation_time: u64) -> bool {
-    if pid <= 4 || expected_creation_time == 0 {
-        return false;
+/// Distinguishes confirmed exit (`ERROR_INVALID_PARAMETER`, non-`STILL_ACTIVE`, or PID reuse)
+/// from live processes or unconfirmable query failures (`OpenProcess` denial, zero creation time).
+fn probe_process_exit_status(pid: u32, expected_creation_time: u64) -> ProcessExitStatus {
+    if pid <= 4 {
+        return ProcessExitStatus::Unconfirmed;
     }
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if handle.is_null() || handle == INVALID_HANDLE_VALUE {
-            return false;
+            return if GetLastError() == ERROR_INVALID_PARAMETER {
+                ProcessExitStatus::ConfirmedExited
+            } else {
+                ProcessExitStatus::Unconfirmed
+            };
         }
         let mut exit_code: u32 = 0;
-        let alive = GetExitCodeProcess(handle, &mut exit_code) != 0 && exit_code == STILL_ACTIVE;
-        let ct = if alive {
-            query_process_creation_time(handle)
-        } else {
-            0
-        };
+        let exit_ok = GetExitCodeProcess(handle, &mut exit_code);
+        if exit_ok == 0 {
+            CloseHandle(handle);
+            return ProcessExitStatus::Unconfirmed;
+        }
+        if exit_code != STILL_ACTIVE {
+            CloseHandle(handle);
+            return ProcessExitStatus::ConfirmedExited;
+        }
+        if expected_creation_time == 0 {
+            CloseHandle(handle);
+            return ProcessExitStatus::Unconfirmed;
+        }
+        let ct = query_process_creation_time(handle);
         CloseHandle(handle);
-        alive && ct == expected_creation_time
+        if ct == 0 {
+            ProcessExitStatus::Unconfirmed
+        } else if ct == expected_creation_time {
+            ProcessExitStatus::Alive
+        } else {
+            ProcessExitStatus::ConfirmedExited
+        }
     }
+}
+
+/// Returns whether `pid` is currently alive and still matches `expected_creation_time`.
+pub fn is_process_alive_with_creation_time(pid: u32, expected_creation_time: u64) -> bool {
+    probe_process_exit_status(pid, expected_creation_time) == ProcessExitStatus::Alive
 }
 
 pub fn query_live_process(pid: u32) -> Option<ProcessRecord> {
@@ -5709,27 +5877,6 @@ mod tests {
 
     #[test]
     fn terminate_strict_run_sessions_keeps_protection_when_termination_fails_and_verifies_order() {
-        // 1. Failing TerminateJobObject (returning 0 while process count > 0) must return Err
-        let dummy_job = create_strict_session_guard_job(true).expect("create dummy job");
-        assert!(terminate_guard_job_and_wait(
-            &dummy_job,
-            |_, _| 0,
-            |_| Some(1),
-            Duration::from_millis(20),
-        )
-        .is_err());
-
-        // 2. Timed-out wait while active_count stays > 0 must also return Err
-        assert!(terminate_guard_job_and_wait(
-            &dummy_job,
-            |_, _| 1,
-            |_| Some(1),
-            Duration::from_millis(15),
-        )
-        .is_err());
-
-        // 3. When termination fails in terminate_strict_run_sessions_with, report records failure
-        //    and strict protection stays intact; real termination then confirms exit and cleans up.
         let tracker = ProcessTreeTracker::new();
         let owner_sid = query_process_user_sid(std::process::id()).expect("query current user sid");
         let child = test_support::IsolatedTestExe::spawn_idle("strict_terminate_order");
@@ -5752,11 +5899,12 @@ mod tests {
         sess.rule.kill_switch = true;
         tracker.register_run_session(sess);
 
+        // 1. Failing TerminateJobObject (returning 0 while process count > 0) keeps protection.
         let failed_report = tracker.terminate_strict_run_sessions_with(
             |_, _| 0,
             |_| Some(1),
             |_, _| UntrackedTerminationInit::Failed,
-            |_, _| true,
+            |_, _| ProcessExitStatus::Alive,
             Duration::from_millis(10),
         );
         assert!(!failed_report.all_terminated());
@@ -5765,6 +5913,21 @@ mod tests {
         assert!(tracker.has_active_strict_run_sessions());
         assert!(tracker.active_run_protection().has_strict);
 
+        // 2. Timed-out wait while active_count stays > 0 also fails and keeps protection.
+        let timeout_report = tracker.terminate_strict_run_sessions_with(
+            |_, _| 1,
+            |_| Some(1),
+            |_, _| UntrackedTerminationInit::Failed,
+            |_, _| ProcessExitStatus::Alive,
+            Duration::from_millis(15),
+        );
+        assert!(!timeout_report.all_terminated());
+        assert_eq!(timeout_report.terminated_count, 0);
+        assert_eq!(timeout_report.failed_session_ids, vec![sid]);
+        assert!(tracker.has_active_strict_run_sessions());
+        assert!(tracker.active_run_protection().has_strict);
+
+        // 3. Real termination confirms exit BEFORE returning and clearing protection.
         let ok_report = tracker.terminate_strict_run_sessions();
         assert!(ok_report.all_terminated());
         assert_eq!(ok_report.terminated_count, 1);
@@ -5807,7 +5970,7 @@ mod tests {
             },
             |_| Some(1),
             |_, _| UntrackedTerminationInit::Failed,
-            |_, _| true,
+            |_, _| ProcessExitStatus::Alive,
             Duration::from_millis(40),
         );
         let elapsed = start.elapsed();
@@ -5880,5 +6043,157 @@ mod tests {
             tracker2.force_drop_strict_guard_jobs_for_shutdown_with_timeout(Duration::from_millis(25));
         assert_eq!(surviving2, vec![sid2]);
         assert!(!tracker2.has_active_strict_run_sessions());
+    }
+
+    #[test]
+    fn probe_process_exit_status_distinguishes_alive_unconfirmed_and_confirmed_exited() {
+        let cur_pid = std::process::id();
+        let cur_live = query_live_process(cur_pid).expect("query self process");
+        assert_eq!(
+            probe_process_exit_status(cur_pid, cur_live.creation_time),
+            ProcessExitStatus::Alive
+        );
+        // Zero expected_creation_time for a still-alive PID must stay Unconfirmed, not false exit.
+        assert_eq!(
+            probe_process_exit_status(cur_pid, 0),
+            ProcessExitStatus::Unconfirmed
+        );
+        // Mismatched creation time proves PID reuse -> ConfirmedExited.
+        assert_eq!(
+            probe_process_exit_status(cur_pid, cur_live.creation_time.saturating_add(1)),
+            ProcessExitStatus::ConfirmedExited
+        );
+        assert_eq!(probe_process_exit_status(0, 1), ProcessExitStatus::Unconfirmed);
+
+        // Terminated process eventually yields ERROR_INVALID_PARAMETER / non-STILL_ACTIVE -> ConfirmedExited.
+        let child = test_support::IsolatedTestExe::spawn_idle("probe_exit_status");
+        let child_pid = child.pid();
+        let child_live = query_live_process(child_pid).expect("query live child");
+        drop(child);
+        let mut confirmed = false;
+        for _ in 0..40 {
+            if probe_process_exit_status(child_pid, child_live.creation_time)
+                == ProcessExitStatus::ConfirmedExited
+            {
+                confirmed = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(confirmed, "exited child must yield ConfirmedExited");
+    }
+
+    #[test]
+    fn query_job_pid_snapshot_treats_query_failure_and_truncated_list_as_unconfirmed() {
+        let dummy_job = create_strict_session_guard_job(true).expect("create dummy job");
+
+        // 1. Non-ERROR_MORE_DATA query failure -> Unconfirmed.
+        let failed = query_job_pid_snapshot_with(
+            &dummy_job,
+            |_, _| (0, ERROR_ACCESS_DENIED),
+            |pid| JobPidProbeResult::Track {
+                pid,
+                creation_time: 100,
+            },
+        );
+        assert_eq!(failed, JobPidSnapshot::Unconfirmed);
+
+        // 2. Partial list (`NumberOfProcessIdsInList < NumberOfAssignedProcesses`) -> retries then Unconfirmed.
+        let truncated = query_job_pid_snapshot_with(
+            &dummy_job,
+            |_, buf| {
+                let header = unsafe { &mut *(buf.as_mut_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>()) };
+                header.NumberOfAssignedProcesses = 2;
+                header.NumberOfProcessIdsInList = 1;
+                header.ProcessIdList[0] = 4321;
+                (1, 0)
+            },
+            |pid| JobPidProbeResult::Track {
+                pid,
+                creation_time: 100,
+            },
+        );
+        assert_eq!(truncated, JobPidSnapshot::Unconfirmed);
+
+        // 3. ERROR_MORE_DATA followed by complete list -> Complete.
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        let recovered = query_job_pid_snapshot_with(
+            &dummy_job,
+            |_, buf| {
+                if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                    let header =
+                        unsafe { &mut *(buf.as_mut_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>()) };
+                    header.NumberOfAssignedProcesses = 2;
+                    return (0, ERROR_MORE_DATA);
+                }
+                let header =
+                    unsafe { &mut *(buf.as_mut_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>()) };
+                header.NumberOfAssignedProcesses = 2;
+                header.NumberOfProcessIdsInList = 2;
+                unsafe {
+                    let list_ptr = std::ptr::addr_of_mut!(header.ProcessIdList).cast::<usize>();
+                    *list_ptr.add(0) = 4321;
+                    *list_ptr.add(1) = 4322;
+                }
+                (1, 0)
+            },
+            |pid| JobPidProbeResult::Track {
+                pid,
+                creation_time: 555,
+            },
+        );
+        assert_eq!(
+            recovered,
+            JobPidSnapshot::Complete(vec![(4321, 555), (4322, 555)])
+        );
+    }
+
+    #[test]
+    fn force_drop_strict_guard_jobs_waits_and_reports_unconfirmed_snapshot_or_probe() {
+        let owner_sid = query_process_user_sid(std::process::id()).expect("query current user sid");
+
+        // (a) Snapshot fails (`Unconfirmed`) even with dead root -> waits until deadline & returns sid.
+        let tracker1 = ProcessTreeTracker::new();
+        let sid1 = antlane_common::new_run_session_id();
+        let dummy1 = create_strict_session_guard_job(true).expect("create dummy job 1");
+        tracker1.strict_session_guard_jobs.insert(sid1, Arc::new(dummy1));
+        let mut sess1 = make_test_run_session(sid1, 999_991, 1, "cmd.exe", true, 999_990, 1);
+        sess1.owner_sid = owner_sid.clone();
+        sess1.rule.kill_switch = true;
+        tracker1.register_run_session(sess1);
+
+        let start1 = Instant::now();
+        let surviving1 = tracker1.force_drop_strict_guard_jobs_for_shutdown_with(
+            |_| JobPidSnapshot::Unconfirmed,
+            probe_process_exit_status,
+            Duration::from_millis(30),
+        );
+        assert_eq!(surviving1, vec![sid1]);
+        assert!(start1.elapsed() >= Duration::from_millis(20));
+
+        // (b) Snapshot has a tracked PID whose probe stays `Unconfirmed` -> waits & returns sid.
+        let tracker2 = ProcessTreeTracker::new();
+        let sid2 = antlane_common::new_run_session_id();
+        let dummy2 = create_strict_session_guard_job(true).expect("create dummy job 2");
+        tracker2.strict_session_guard_jobs.insert(sid2, Arc::new(dummy2));
+        let mut sess2 = make_test_run_session(sid2, 999_992, 1, "cmd.exe", false, 999_990, 1);
+        sess2.owner_sid = owner_sid;
+        sess2.rule.kill_switch = true;
+        tracker2.register_run_session(sess2);
+
+        let start2 = Instant::now();
+        let surviving2 = tracker2.force_drop_strict_guard_jobs_for_shutdown_with(
+            |_| JobPidSnapshot::Complete(vec![(12_345, 0)]),
+            |pid, _| {
+                if pid == 12_345 {
+                    ProcessExitStatus::Unconfirmed
+                } else {
+                    ProcessExitStatus::ConfirmedExited
+                }
+            },
+            Duration::from_millis(30),
+        );
+        assert_eq!(surviving2, vec![sid2]);
+        assert!(start2.elapsed() >= Duration::from_millis(20));
     }
 }
