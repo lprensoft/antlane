@@ -1681,6 +1681,53 @@ fn is_shared_supported_country(cc: &str) -> bool {
     )
 }
 
+fn is_supported_sovereign_territory(cc: &str) -> bool {
+    matches!(
+        cc,
+        // UK Overseas Territories & Crown Dependencies
+        "AI" | "BM"
+            | "FK"
+            | "GG"
+            | "GI"
+            | "IM"
+            | "JE"
+            | "KY"
+            | "MS"
+            | "PN"
+            | "SH"
+            | "TC"
+            | "VG"
+            // Kingdom of Denmark
+            | "FO"
+            | "GL"
+            // Kingdom of the Netherlands
+            | "AW"
+            | "BQ"
+            | "CW"
+            | "SX"
+            // French Overseas Territories / Collectivities
+            | "BL"
+            | "GF"
+            | "GP"
+            | "MF"
+            | "MQ"
+            | "NC"
+            | "PF"
+            | "PM"
+            | "RE"
+            | "WF"
+            | "YT"
+            // Finland / Australia / New Zealand territories
+            | "AX"
+            | "CC"
+            | "CK"
+            | "CX"
+            | "NF"
+            | "NU"
+            | "TK"
+    )
+}
+
 fn openai_region_policy(cc: &str) -> AiRegionPolicy {
     if matches!(
         cc,
@@ -1702,7 +1749,7 @@ fn anthropic_region_policy(cc: &str) -> AiRegionPolicy {
         "AF" | "BY" | "CN" | "CU" | "HK" | "IR" | "KP" | "MM" | "MO" | "RU" | "SY" | "VE" | "YE"
     ) {
         AiRegionPolicy::Unsupported
-    } else if is_shared_supported_country(cc) {
+    } else if is_shared_supported_country(cc) || is_supported_sovereign_territory(cc) {
         AiRegionPolicy::Supported
     } else {
         AiRegionPolicy::Unknown
@@ -3353,7 +3400,7 @@ mod tests {
             );
         }
 
-        // OpenAI-supported territories where Anthropic policy is not listed
+        // Territories of supported sovereign states (supported on both OpenAI and Anthropic)
         for cc in ["AW", "BM", "FO", "GL", "KY"] {
             let trace = parse_cloudflare_trace(&format!("ip=198.51.100.4\nloc={cc}\n")).unwrap();
             let gpt = classify_ai_trace_result("chatgpt", trace.clone(), 12, openai_region_policy);
@@ -3365,7 +3412,7 @@ mod tests {
             );
             assert_eq!(
                 claude.status,
-                AiServiceProbeStatus::Unknown,
+                AiServiceProbeStatus::Available,
                 "{cc} for Anthropic"
             );
         }
