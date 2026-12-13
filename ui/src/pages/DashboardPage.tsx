@@ -301,32 +301,33 @@ function formatAiProbePill(
         : t("dash.aiProbeUnknown");
   }
 
-  const parts: string[] = [`${serviceLabel} · ${statusText}`];
+  const lines: string[] = [`${serviceLabel} · ${statusText}`];
   const locText = getLocalizedCountryName(cc, locale);
-  if (locText) {
-    parts.push(locText);
-  }
-  if (probe.latency_ms > 0) {
-    parts.push(`${probe.latency_ms} ms`);
+  const metaParts = [
+    locText,
+    probe.latency_ms > 0 ? `${probe.latency_ms} ms` : "",
+  ].filter(Boolean);
+  if (metaParts.length > 0) {
+    lines.push(metaParts.join(" · "));
   }
   if (probe.exit_ip) {
     const shownIp = maskExitIp ? maskIpAddress(probe.exit_ip) : probe.exit_ip;
     const isSplit = Boolean(mainIp && probe.exit_ip !== mainIp);
-    parts.push(
+    lines.push(
       isSplit
         ? `IP: ${shownIp} (${t("dash.aiProbeSplitExit")})`
         : `IP: ${shownIp}`,
     );
   }
   if (probe.detail && probe.status === "error") {
-    parts.push(probe.detail);
+    lines.push(probe.detail);
   }
 
   return {
     toneClass,
     icon,
     badgeText,
-    title: parts.join(" · "),
+    title: lines.join("\n"),
   };
 }
 
