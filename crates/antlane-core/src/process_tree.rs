@@ -5424,18 +5424,19 @@ mod tests {
             .is_none());
         assert_eq!(tracker.active_run_session_counts(&owner_sid), (1, 1));
 
-        // Once root exits, owner unregister removes the session cleanly
+        // Once root and any headless conhost child exit, owner unregister removes the session cleanly
         drop(child);
-        for _ in 0..40 {
-            if !is_process_alive_with_creation_time(child_pid, live.creation_time) {
+        let mut removed = None;
+        for _ in 0..80 {
+            removed = tracker
+                .unregister_run_session(sid1, 11_111, 22_222, false)
+                .expect("owner unregister succeeds after exit");
+            if removed.is_some() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(25));
         }
-        let removed = tracker
-            .unregister_run_session(sid1, 11_111, 22_222, false)
-            .expect("owner unregister succeeds after exit")
-            .expect("session removed once exited");
+        let removed = removed.expect("session removed once exited");
         assert_eq!(removed.session_id, sid1);
         assert_eq!(tracker.active_run_session_counts(&owner_sid), (0, 0));
 
@@ -5520,7 +5521,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(25));
         }
         let child_pid = child_pid_opt.expect("child PID file written before launcher exited");
-        let child_live = query_live_process(child_pid).expect("surviving child must be live");
+        let _child_live = query_live_process(child_pid).expect("surviving child must be live");
 
         // Launcher (root_pid) has exited, but child_pid is still running:
         // unregister and prune MUST retain the session and continue resolving child_pid.
@@ -5549,14 +5550,15 @@ mod tests {
                 CloseHandle(h);
             }
         }
+        let mut pruned = Vec::new();
         for _ in 0..80 {
-            if !is_process_alive_with_creation_time(child_pid, child_live.creation_time) {
+            tracker.refresh_snapshot();
+            pruned = tracker.prune_exited_run_sessions();
+            if !pruned.is_empty() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(25));
         }
-        tracker.refresh_snapshot();
-        let pruned = tracker.prune_exited_run_sessions();
         assert_eq!(pruned.len(), 1);
         assert_eq!(pruned[0].session_id, sid);
         assert_eq!(tracker.active_run_protection(), ActiveRunProtection::default());
@@ -6308,7 +6310,7 @@ mod tests {
         // 3. Once both root probe and guard job confirm exit, real cleanup prunes cleanly.
         drop(child);
         let mut pruned = Vec::new();
-        for _ in 0..40 {
+        for _ in 0..80 {
             pruned = tracker.prune_exited_run_sessions();
             if !pruned.is_empty() {
                 break;
