@@ -780,12 +780,12 @@ pub async fn probe_proxy(proxy: &ProxyServerConfig) -> ProxyHealthStatus {
 
 const MAX_EXIT_IP_HEADER_BYTES: usize = 16 * 1024;
 const MAX_EXIT_IP_RESP_BYTES: usize = 64 * 1024;
-const MAX_GEMINI_RAW_RESP_BYTES: usize = 256 * 1024;
-const MAX_GEMINI_DECOMPRESSED_BYTES: usize = 512 * 1024;
+const MAX_GEMINI_RAW_RESP_BYTES: usize = 1024 * 1024;
+const MAX_GEMINI_DECOMPRESSED_BYTES: usize = 3 * 1024 * 1024;
 const EXIT_IP_PROVIDER_TIMEOUT: Duration = Duration::from_millis(3500);
 const AI_TRACE_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
-const AI_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
-const GEMINI_HTML_HOP_BUDGET: Duration = Duration::from_millis(3200);
+const AI_PROBE_TIMEOUT: Duration = Duration::from_secs(6);
+const GEMINI_HTML_HOP_BUDGET: Duration = Duration::from_millis(4500);
 const AI_BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -816,6 +816,7 @@ struct FlexHttpOptions<'a> {
     accept: &'a str,
     accept_encoding: &'a str,
     accept_language: Option<&'a str>,
+    extra_headers: &'a [(&'a str, &'a str)],
     max_raw_bytes: usize,
     max_decompressed_bytes: usize,
     allow_non_2xx: bool,
@@ -829,6 +830,7 @@ impl<'a> Default for FlexHttpOptions<'a> {
             accept: "application/json, text/plain",
             accept_encoding: "identity",
             accept_language: None,
+            extra_headers: &[],
             max_raw_bytes: MAX_EXIT_IP_RESP_BYTES,
             max_decompressed_bytes: MAX_EXIT_IP_RESP_BYTES,
             allow_non_2xx: false,
@@ -1427,9 +1429,16 @@ async fn https_get_over_proxy_flex_until(
         .accept_language
         .map(|l| format!("Accept-Language: {l}\r\n"))
         .unwrap_or_default();
+    let mut extra_hdrs = String::new();
+    for (name, val) in opts.extra_headers {
+        extra_hdrs.push_str(name);
+        extra_hdrs.push_str(": ");
+        extra_hdrs.push_str(val);
+        extra_hdrs.push_str("\r\n");
+    }
     let req = format!(
-        "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: {}\r\nAccept: {}\r\n{}Accept-Encoding: {}\r\nConnection: close\r\n\r\n",
-        opts.user_agent, opts.accept, lang_hdr, opts.accept_encoding
+        "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: {}\r\nAccept: {}\r\n{}{}Accept-Encoding: {}\r\nConnection: close\r\n\r\n",
+        opts.user_agent, opts.accept, lang_hdr, extra_hdrs, opts.accept_encoding
     );
     timeout_at(deadline, tls_stream.write_all(req.as_bytes()))
         .await
@@ -2115,8 +2124,12 @@ fn extract_gemini_country_code(html: &str) -> Option<String> {
 }
 
 fn parse_gemini_html(html: &str) -> Option<(AiServiceProbeStatus, Option<String>)> {
-    let has_true = html.contains("45631641,null,true");
-    let has_false = html.contains("45631641,null,false");
+    let has_true = html.contains("45631641,null,true")
+        || html.contains("\\\"45631641\\\":true")
+        || html.contains("\"45631641\":true");
+    let has_false = html.contains("45631641,null,false")
+        || html.contains("\\\"45631641\\\":false")
+        || html.contains("\"45631641\":false");
     let country_code = extract_gemini_country_code(html);
 
     if has_true {
@@ -2196,6 +2209,12 @@ fn resolve_allowed_gemini_redirect(current_host: &str, location: &str) -> Option
 }
 
 async fn probe_gemini_exit(proxy: &ProxyServerConfig) -> AiServiceProbeResult {
+    const GEMINI_HTML_HEADERS: &[(&str, &str)] = &[
+        ("Cookie", "SOCS=CAESEwgDEgk0ODE3Nzk3MjQaAmVuIAEaBgiA_LyaBg"),
+        ("Sec-Fetch-Dest", "document"),
+        ("Sec-Fetch-Mode", "navigate"),
+        ("Sec-Fetch-Site", "none"),
+    ];
     let started = Instant::now();
     let total_deadline = TokioInstant::now() + AI_PROBE_TIMEOUT;
     let html_deadline = (TokioInstant::now() + GEMINI_HTML_HOP_BUDGET).min(total_deadline);
@@ -2204,6 +2223,7 @@ async fn probe_gemini_exit(proxy: &ProxyServerConfig) -> AiServiceProbeResult {
         accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         accept_encoding: "gzip",
         accept_language: Some("en-US,en;q=0.9"),
+        extra_headers: GEMINI_HTML_HEADERS,
         max_raw_bytes: MAX_GEMINI_RAW_RESP_BYTES,
         max_decompressed_bytes: MAX_GEMINI_DECOMPRESSED_BYTES,
         allow_non_2xx: true,
@@ -2282,6 +2302,7 @@ async fn probe_gemini_exit(proxy: &ProxyServerConfig) -> AiServiceProbeResult {
         accept: "application/json",
         accept_encoding: "identity",
         accept_language: None,
+        extra_headers: &[],
         max_raw_bytes: 32 * 1024,
         max_decompressed_bytes: 32 * 1024,
         allow_non_2xx: true,
@@ -2321,6 +2342,48 @@ async fn probe_gemini_exit(proxy: &ProxyServerConfig) -> AiServiceProbeResult {
     }
 }
 
+fn merge_purity_enrichment(primary: &mut ParsedExitIp, enriched: ParsedExitIp) {
+    if primary.ip != enriched.ip {
+        return;
+    }
+    if primary.risk_score.is_none() {
+        primary.risk_score = enriched.risk_score;
+        primary.risk_provider = enriched.risk_provider;
+    }
+    let should_fill_network = primary.network_type.is_none()
+        || (primary.network_type == Some(ExitIpNetworkType::Unknown)
+            && enriched
+                .network_type
+                .is_some_and(|t| t != ExitIpNetworkType::Unknown));
+    if should_fill_network {
+        primary.network_type = enriched.network_type;
+    }
+    if primary.is_native.is_none() {
+        primary.is_native = enriched.is_native;
+    }
+    if primary.country.is_none() {
+        primary.country = enriched.country;
+    }
+    if primary.country_code.is_none() {
+        primary.country_code = enriched.country_code;
+    }
+    if primary.region.is_none() {
+        primary.region = enriched.region;
+    }
+    if primary.city.is_none() {
+        primary.city = enriched.city;
+    }
+    if primary.isp.is_none() {
+        primary.isp = enriched.isp;
+    }
+    if primary.asn.is_none() {
+        primary.asn = enriched.asn;
+    }
+    if primary.organization.is_none() {
+        primary.organization = enriched.organization;
+    }
+}
+
 async fn lookup_primary_exit_ip(proxy: &ProxyServerConfig) -> Result<(ParsedExitIp, String, u64)> {
     type ParserFn = fn(&str) -> Result<ParsedExitIp>;
     let providers: &[(&str, &str, &str, ParserFn)] = &[
@@ -2346,12 +2409,27 @@ async fn lookup_primary_exit_ip(proxy: &ProxyServerConfig) -> Result<(ParsedExit
         let started = Instant::now();
         match https_get_over_proxy(proxy, host, path, EXIT_IP_PROVIDER_TIMEOUT).await {
             Ok(body) => match parser(&body) {
-                Ok(parsed) => {
-                    return Ok((
-                        parsed,
-                        (*name).to_string(),
-                        started.elapsed().as_millis() as u64,
-                    ));
+                Ok(mut parsed) => {
+                    let latency_ms = started.elapsed().as_millis() as u64;
+                    if *name != "ipquery.io"
+                        && parsed.risk_score.is_none()
+                        && parsed.network_type.is_none()
+                    {
+                        let enrich_path = format!("/{}?format=json", parsed.ip);
+                        if let Ok(enrich_body) = https_get_over_proxy(
+                            proxy,
+                            "api.ipquery.io",
+                            &enrich_path,
+                            EXIT_IP_PROVIDER_TIMEOUT,
+                        )
+                        .await
+                        {
+                            if let Ok(enriched) = parse_ipquery_info(&enrich_body) {
+                                merge_purity_enrichment(&mut parsed, enriched);
+                            }
+                        }
+                    }
+                    return Ok((parsed, (*name).to_string(), latency_ms));
                 }
                 Err(e) => errors.push(format!("{name}: {e}")),
             },
@@ -3441,7 +3519,7 @@ mod tests {
         let gpt_cn = classify_ai_trace_result("chatgpt", cf_cn, 10, openai_region_policy);
         assert_eq!(gpt_cn.status, AiServiceProbeStatus::Restricted);
 
-        // Gemini web supports HK & MO; HTML parser trusts live 45631641 marker directly
+        // Gemini web supports HK & MO; HTML parser supports both legacy array and modern JSON map markers
         assert_eq!(
             parse_gemini_html("...45631641,null,true,[[...],2,1,200,\"USA\",0]..."),
             Some((AiServiceProbeStatus::Available, Some("US".to_string())))
@@ -3454,7 +3532,69 @@ mod tests {
             parse_gemini_html("...45631641,null,false,[[...],2,1,200,\"HKG\",0]..."),
             Some((AiServiceProbeStatus::Restricted, Some("HK".to_string())))
         );
+        assert_eq!(
+            parse_gemini_html(
+                r#"..."45772048\":false,\"45631641\":true,\"45841483\":true...["",2,1,200,"TWN",null]..."#
+            ),
+            Some((AiServiceProbeStatus::Available, Some("TW".to_string())))
+        );
+        assert_eq!(
+            parse_gemini_html(r#"..."45631641":true...["",2,1,200,"JPN",null]..."#),
+            Some((AiServiceProbeStatus::Available, Some("JP".to_string())))
+        );
+        assert_eq!(
+            parse_gemini_html(r#"..."45631641\":false...["",2,1,200,"RUS",null]..."#).is_none(),
+            true
+        );
+        assert_eq!(
+            parse_gemini_html(r#"..."45631641":false...["",2,1,200,"RUS",null]..."#),
+            Some((AiServiceProbeStatus::Restricted, Some("RU".to_string())))
+        );
+        assert_eq!(
+            parse_gemini_html(r#"..."\"45631641\":false...["",2,1,200,"RUS",null]..."#),
+            Some((AiServiceProbeStatus::Restricted, Some("RU".to_string())))
+        );
         assert_eq!(parse_gemini_html("<html><body>consent</body></html>"), None);
+
+        // IPv6 purity enrichment: fills risk & network_type when primary IPPure omits them, ignores mismatched IP
+        let mut ippure_v6 = parse_ippure_info(
+            r#"{
+                "ip": "2a0c:4e04:8807:1a01:b99b:a5b2:538d:9ae5",
+                "asn": 21859,
+                "asOrganization": "UAB Linama",
+                "country": "Taiwan",
+                "countryCode": "TW",
+                "city": "Taipei"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(ippure_v6.risk_score, None);
+        assert_eq!(ippure_v6.network_type, None);
+
+        let ipquery_wrong_ip = parse_ipquery_info(
+            r#"{
+                "ip": "79.176.81.141",
+                "risk": { "is_mobile": false, "is_datacenter": true, "risk_score": 40 }
+            }"#,
+        )
+        .unwrap();
+        merge_purity_enrichment(&mut ippure_v6, ipquery_wrong_ip);
+        assert_eq!(ippure_v6.risk_score, None);
+
+        let ipquery_v6 = parse_ipquery_info(
+            r#"{
+                "ip": "2a0c:4e04:8807:1a01:b99b:a5b2:538d:9ae5",
+                "isp": { "asn": "AS21859", "org": "Zenlayer Inc", "isp": "Zenlayer Inc" },
+                "location": { "country": "Taiwan", "country_code": "TW", "city": "Taipei" },
+                "risk": { "is_mobile": false, "is_datacenter": true, "risk_score": 0 }
+            }"#,
+        )
+        .unwrap();
+        merge_purity_enrichment(&mut ippure_v6, ipquery_v6);
+        assert_eq!(ippure_v6.risk_score, Some(0));
+        assert_eq!(ippure_v6.risk_provider.as_deref(), Some("ipquery.io"));
+        assert_eq!(ippure_v6.network_type, Some(ExitIpNetworkType::Datacenter));
+        assert_eq!(ippure_v6.organization.as_deref(), Some("UAB Linama"));
 
         // UTF-8 multi-byte boundary safety regression tests (must never panic)
         assert_eq!(

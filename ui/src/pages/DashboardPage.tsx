@@ -269,15 +269,11 @@ function formatAiProbePill(
   let statusText = t("dash.aiProbeError");
 
   if (probe.status === "available") {
-    if (probe.region_inferred) {
-      toneClass = "is-inferred";
-      badgeText = cc ? `• ${cc}` : "•";
-      statusText = t("dash.aiProbeRegionSupported");
-    } else {
-      toneClass = "is-ok";
-      badgeText = cc ? `✓ ${cc}` : "✓";
-      statusText = t("dash.aiProbeAvailable");
-    }
+    toneClass = "is-ok";
+    badgeText = cc ? `✓ ${cc}` : "✓";
+    statusText = probe.region_inferred
+      ? t("dash.aiProbeRegionSupported")
+      : t("dash.aiProbeAvailable");
   } else if (probe.status === "restricted") {
     toneClass = "is-restricted";
     badgeText = cc ? `✗ ${cc}` : "✗";

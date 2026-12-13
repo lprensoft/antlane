@@ -4263,19 +4263,6 @@ tbody tr:hover td {
   color: var(--accent);
 }
 
-.dash-ai-pill.is-inferred {
-  background: var(--info-soft);
-  border-color: rgba(83, 182, 232, 0.34);
-}
-
-.dash-ai-pill.is-inferred .dash-ai-name {
-  color: var(--text);
-}
-
-.dash-ai-pill.is-inferred .dash-ai-status {
-  color: var(--info);
-}
-
 .dash-ai-pill.is-unknown {
   background: var(--warn-soft);
   border-color: var(--warn-border);
