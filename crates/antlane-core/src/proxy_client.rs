@@ -1121,7 +1121,7 @@ async fn read_http_response_flex_from_stream<S: AsyncRead + Unpin>(
                     allow_gzip,
                 )?;
                 parsed_headers = Some((hdr_end + 4, hdrs));
-            } else if raw.len() > max_header_bytes {
+            } else if raw.len() > max_header_bytes.saturating_add(3) {
                 return Err(anyhow!(
                     "HTTP response headers from {host} exceeded {max_header_bytes} byte limit"
                 ));
@@ -4216,5 +4216,70 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err4.to_string().contains("HTTP response headers"));
+
+        // Exact max_header_bytes with \r\n\r\n terminator split across reads (after byte 1, 2, or 3) must succeed; +1 byte must fail
+        let exact_limit = 512usize;
+        let prefix = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nX-Pad: ",
+            html_payload.len()
+        );
+        let exact_hdr = format!("{prefix}{}", "a".repeat(exact_limit - prefix.len()));
+        assert_eq!(exact_hdr.len(), exact_limit);
+
+        for split_in_term in [1usize, 2, 3] {
+            let (mut client_split, mut server_split) = tokio::io::duplex(4096);
+            let hdr_clone = exact_hdr.clone();
+            let payload_vec = html_payload.to_vec();
+            tokio::spawn(async move {
+                server_split.write_all(hdr_clone.as_bytes()).await.unwrap();
+                server_split
+                    .write_all(&b"\r\n\r\n"[..split_in_term])
+                    .await
+                    .unwrap();
+                server_split.flush().await.unwrap();
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                server_split
+                    .write_all(&b"\r\n\r\n"[split_in_term..])
+                    .await
+                    .unwrap();
+                server_split.write_all(&payload_vec).await.unwrap();
+                server_split.flush().await.unwrap();
+            });
+
+            let resp_split = read_http_response_flex_from_stream(
+                &mut client_split,
+                "gemini.google.com",
+                TokioInstant::now() + Duration::from_secs(2),
+                exact_limit,
+                1024,
+                1024,
+                true,
+                true,
+            )
+            .await
+            .unwrap();
+            assert_eq!(resp_split.status_code, 200);
+            assert_eq!(resp_split.body, html_payload);
+        }
+
+        let over_hdr = format!("{exact_hdr}b\r\n\r\n");
+        let (mut client_over, mut server_over) = tokio::io::duplex(4096);
+        server_over.write_all(over_hdr.as_bytes()).await.unwrap();
+        server_over.write_all(html_payload).await.unwrap();
+        drop(server_over);
+
+        let err_over = read_http_response_flex_from_stream(
+            &mut client_over,
+            "gemini.google.com",
+            TokioInstant::now() + Duration::from_secs(2),
+            exact_limit,
+            1024,
+            1024,
+            true,
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert!(err_over.to_string().contains("HTTP response headers"));
     }
 }
