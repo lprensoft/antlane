@@ -1,8 +1,8 @@
 use crate::config::{
     AppConfig, AppRule, DirectBypassConfig, DnsEnhancedMode, DnsProxyScope, MihomoConfig,
     MihomoDnsConfig, MihomoLogLevel, MihomoMode, MihomoProfile, MixedDefaultPolicy, ProxyProtocol,
-    ProxyServerConfig, RoutingTemplate, RoutingTemplateDetail, SystemUpdaterProxyConfig,
-    WslProxyConfig, WslProxyMode, PASSWORD_MASK,
+    ProxyServerConfig, RoutingTemplate, RoutingTemplateDetail, SubscriptionRoutingSummary,
+    SystemUpdaterProxyConfig, WslProxyConfig, WslProxyMode, PASSWORD_MASK,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -212,6 +212,8 @@ pub struct MihomoStatus {
     #[serde(default)]
     pub active_profile_id: Option<Uuid>,
     pub active_profile_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_profile_updated_at_ms: Option<u64>,
     #[serde(default)]
     pub active_routing_template_id: Option<Uuid>,
     #[serde(default)]
@@ -401,6 +403,8 @@ pub struct UserMihomoStatus {
     #[serde(default)]
     pub active_profile_id: Option<Uuid>,
     pub active_profile_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_profile_updated_at_ms: Option<u64>,
     #[serde(default)]
     pub active_routing_template_id: Option<Uuid>,
     #[serde(default)]
@@ -589,6 +593,7 @@ impl EngineStatus {
                 has_profile: mihomo.has_profile,
                 active_profile_id: mihomo.active_profile_id,
                 active_profile_name: mihomo.active_profile_name.clone(),
+                active_profile_updated_at_ms: mihomo.active_profile_updated_at_ms,
                 active_routing_template_id: mihomo.active_routing_template_id,
                 active_routing_template_name: mihomo.active_routing_template_name.clone(),
                 runtime_config_generation: mihomo.runtime_config_generation,
@@ -1025,6 +1030,8 @@ pub enum IpcResponse {
     RoutingTemplates {
         items: Vec<RoutingTemplate>,
         active_template_id: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subscription_routing: Option<SubscriptionRoutingSummary>,
     },
     RoutingTemplateDetail {
         detail: Box<RoutingTemplateDetail>,

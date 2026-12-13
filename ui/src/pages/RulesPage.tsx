@@ -934,7 +934,6 @@ export function RulesPage({
     <>
       <PageHeader
         title={t("rules.title")}
-        subtitle={t("rules.subtitle")}
         actions={
           <Button
             variant="primary"

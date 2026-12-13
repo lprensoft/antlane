@@ -28,10 +28,10 @@ use antlane_common::{
     ExitIpInfo, GeoAssetInfo, MatchMode, MihomoConfig, MihomoDnsConfig, MihomoMode, MihomoProfile,
     MihomoProxiesSnapshot, MihomoRuleItem, MinimalEngineStatus, ProxyHealthStatus, ProxyProtocol,
     ProxyServerConfig, RoutingTemplate, RoutingTemplateDetail, RuleAction, RuleDirectBlockInfo,
-    RunningProcessInfo, SystemUpdaterProxyConfig, TrafficBucketWindow, TrafficStatsSnapshot,
-    UserEngineStatus, UserMihomoConfigPatch, UserMihomoStatus, UserProxyInfo, WfpFilterRecord,
-    WslProxyConfig, BUILTIN_MIHOMO_PROXY_ID, CUSTOM_PROXY_MIHOMO_PREFIX, MIXED_PORT_LISTENER_NAME,
-    SYSTEM_UPDATER_RULE_ID, TRAFFIC_MIXED_PORT_KEY,
+    RunningProcessInfo, SubscriptionRoutingSummary, SystemUpdaterProxyConfig, TrafficBucketWindow,
+    TrafficStatsSnapshot, UserEngineStatus, UserMihomoConfigPatch, UserMihomoStatus, UserProxyInfo,
+    WfpFilterRecord, WslProxyConfig, BUILTIN_MIHOMO_PROXY_ID, CUSTOM_PROXY_MIHOMO_PREFIX,
+    MIXED_PORT_LISTENER_NAME, SYSTEM_UPDATER_RULE_ID, TRAFFIC_MIXED_PORT_KEY,
 };
 use anyhow::{anyhow, Result};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -1678,6 +1678,7 @@ impl AntlaneEngine {
                 has_profile: mihomo.has_profile,
                 active_profile_id: mihomo.active_profile_id,
                 active_profile_name: mihomo.active_profile_name,
+                active_profile_updated_at_ms: mihomo.active_profile_updated_at_ms,
                 active_routing_template_id: mihomo.active_routing_template_id,
                 active_routing_template_name: mihomo.active_routing_template_name,
                 runtime_config_generation: mihomo.runtime_config_generation,
@@ -3766,6 +3767,10 @@ impl AntlaneEngine {
 
     pub fn list_routing_templates(&self) -> (Vec<RoutingTemplate>, Option<Uuid>) {
         self.mihomo.list_routing_templates()
+    }
+
+    pub fn get_subscription_routing_summary(&self) -> Option<SubscriptionRoutingSummary> {
+        self.mihomo.get_subscription_routing_summary()
     }
 
     pub fn get_routing_template(&self, id: Option<Uuid>) -> Result<RoutingTemplateDetail> {

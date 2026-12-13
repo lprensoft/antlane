@@ -325,7 +325,6 @@ export function ProfilesPage({
     <>
       <PageHeader
         title={t("sidebar.navProfiles")}
-        subtitle={t("profiles.subtitle")}
         actions={
           <>
             {hasRemotes && (

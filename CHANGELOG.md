@@ -20,6 +20,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **WSL 代理配置持久化与备份**：WSL 代理配置随主配置保存、随备份导入导出，并在启动迁移与备份导入时自动处理混合端口冲突和失效的出站目标。
 - **侧边栏权限切换与「应用规则」视图精简**：将左下角权限切换入口重构为紧凑的双行状态触发器，搭配锁形与盾牌图标及精简的多语言短文案以适应不同语种宽度；同时移除普通用户模式下「应用规则」页顶部的重复提权横幅以及概览网格中冗余的 WSL 代理卡片。
+- **订阅自带分流状态感知与页面页头统一**：在「分流规则 - 规则模板」页中，主卡片直接展示当前激活订阅的策略组、规则集与规则统计；若订阅仅含节点而无自带分流，则明确标示并禁用查看与复制操作以避免误点报错。同时统一移除各页面顶部多余的副标题，消除长语种下的页头换行挤压。
+
+#### 修复
+
+- **修复查看或复制含中文/表情名称的订阅自带分流时发生服务中断的问题**：修正规则模板提取中对 `rule-set:` 前缀进行固定字节偏移切片导致的 UTF-8 字符边界崩溃，避免返回 `Empty IPC response from service` 错误。
 
 ---
 
@@ -34,6 +39,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **WSL Proxy Persistence and Backup**: WSL proxy settings are saved with the main configuration and included in backups, with automatic mixed-port conflict resolution on startup migration and backup import as well as stale outbound target handling.
 - **Sidebar Privilege Switcher and App Rules Cleanup**: Redesigned the bottom-left privilege mode widget into a compact two-line trigger with semantic lock/shield icons and concise multilingual labels; removed the duplicate top elevation banner and redundant WSL summary tile from the standard-user App Rules view.
+- **Subscription Routing Summary & Consistent Page Headers**: The "Subscription Built-in" routing template card now proactively shows the active subscription's proxy-group, rule-provider, and rule counts, or clearly indicates when a nodes-only profile has no built-in routing rules while disabling View and Duplicate actions. Removed top page-header subtitles across all pages to keep header heights consistent and prevent narrow wrapping in verbose languages.
+
+#### Fixed
+
+- **UTF-8 Boundary Panic on Built-in Routing Inspection**: Fixed a byte-slice panic when checking the `rule-set:` prefix on rule or DNS lines containing Chinese characters or emojis around byte offset 9, preventing service pipe disconnects (`Empty IPC response from service`) when viewing or duplicating subscription routing rules.
 
 ## [0.8.1] - 2026-12-11
 

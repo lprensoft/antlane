@@ -382,7 +382,6 @@ export function ConnectionsPage({
     <>
       <PageHeader
         title={t("conn.title")}
-        subtitle={t("conn.subtitle")}
         actions={
           <Button
             disabled={serviceOffline || isElevated !== true}
