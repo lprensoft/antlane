@@ -1199,8 +1199,11 @@ impl ProcessTreeTracker {
             let mut surviving = Vec::new();
             let mut seen = std::collections::HashSet::new();
             for sess in &strict_sessions {
-                if self.check_run_session_tree_exit_status_with(sess, &probe_fn)
-                    != ProcessExitStatus::ConfirmedExited
+                if self.check_run_session_tree_exit_status_with(
+                    sess,
+                    &probe_fn,
+                    &job_active_process_count,
+                ) != ProcessExitStatus::ConfirmedExited
                     && seen.insert(sess.session_id)
                 {
                     surviving.push(sess.session_id);
@@ -1259,19 +1262,30 @@ impl ProcessTreeTracker {
         surviving
     }
 
-    fn check_run_session_tree_exit_status_with<FProbe>(
+    fn check_run_session_tree_exit_status_with<FProbe, FJobCount>(
         &self,
         session: &EphemeralRunSession,
         probe_fn: &FProbe,
+        job_count_fn: &FJobCount,
     ) -> ProcessExitStatus
     where
         FProbe: Fn(u32, u64) -> ProcessExitStatus,
+        FJobCount: Fn(&OwnedJobHandle) -> Option<u32>,
     {
         let mut unconfirmed = false;
         match probe_fn(session.root_pid, session.root_creation_time) {
             ProcessExitStatus::Alive => return ProcessExitStatus::Alive,
             ProcessExitStatus::Unconfirmed => unconfirmed = true,
             ProcessExitStatus::ConfirmedExited => {}
+        }
+        // Always verify the strict guard job even when `include_children` is false so `--strict
+        // --no-children` sessions retain protection if root query fails while guard job holds it.
+        if let Some(job) = self.strict_session_guard_jobs.get(&session.session_id) {
+            match job_count_fn(&job) {
+                Some(n) if n > 0 => return ProcessExitStatus::Alive,
+                Some(_) => {}
+                None => unconfirmed = true,
+            }
         }
         if !session.rule.include_children {
             return if unconfirmed {
@@ -1282,18 +1296,11 @@ impl ProcessTreeTracker {
         }
         if let Some(grp) = self.session_jobs.get(&session.session_id) {
             for job in &grp.jobs {
-                match job_active_process_count(job) {
+                match job_count_fn(job) {
                     Some(n) if n > 0 => return ProcessExitStatus::Alive,
                     Some(_) => {}
                     None => unconfirmed = true,
                 }
-            }
-        }
-        if let Some(job) = self.strict_session_guard_jobs.get(&session.session_id) {
-            match job_active_process_count(&job) {
-                Some(n) if n > 0 => return ProcessExitStatus::Alive,
-                Some(_) => {}
-                None => unconfirmed = true,
             }
         }
         let candidates: Vec<ProcessRecord> = self
@@ -1364,45 +1371,6 @@ impl ProcessTreeTracker {
         false
     }
 
-    fn is_run_session_tree_alive(&self, session: &EphemeralRunSession) -> bool {
-        if is_process_alive_with_creation_time(session.root_pid, session.root_creation_time) {
-            return true;
-        }
-        if !session.rule.include_children {
-            return false;
-        }
-        let job_still_active = self
-            .session_jobs
-            .get(&session.session_id)
-            .is_some_and(|grp| {
-                grp.jobs
-                    .iter()
-                    .any(|j| job_active_process_count(j).unwrap_or(0) > 0)
-            })
-            || self
-                .strict_session_guard_jobs
-                .get(&session.session_id)
-                .is_some_and(|job| job_active_process_count(&job).unwrap_or(0) > 0);
-        if job_still_active {
-            return true;
-        }
-        let candidates: Vec<ProcessRecord> = self
-            .records
-            .iter()
-            .filter(|rec| !rec.exited)
-            .map(|rec| rec.value().clone())
-            .collect();
-        candidates.into_iter().any(|rec| {
-            (rec.matched_rule_id == Some(session.session_id)
-                || self.is_live_descendant_of_root(
-                    &rec,
-                    session.root_pid,
-                    session.root_creation_time,
-                ))
-                && is_process_alive_with_creation_time(rec.pid, rec.creation_time)
-        })
-    }
-
     pub fn unregister_run_session(
         &self,
         session_id: Uuid,
@@ -1410,6 +1378,29 @@ impl ProcessTreeTracker {
         caller_creation_time: u64,
         caller_elevated: bool,
     ) -> Result<Option<EphemeralRunSession>, String> {
+        self.unregister_run_session_with(
+            session_id,
+            caller_pid,
+            caller_creation_time,
+            caller_elevated,
+            probe_process_exit_status,
+            job_active_process_count,
+        )
+    }
+
+    fn unregister_run_session_with<FProbe, FJobCount>(
+        &self,
+        session_id: Uuid,
+        caller_pid: u32,
+        caller_creation_time: u64,
+        caller_elevated: bool,
+        probe_fn: FProbe,
+        job_count_fn: FJobCount,
+    ) -> Result<Option<EphemeralRunSession>, String>
+    where
+        FProbe: Fn(u32, u64) -> ProcessExitStatus,
+        FJobCount: Fn(&OwnedJobHandle) -> Option<u32>,
+    {
         let session = {
             let guard = self.run_sessions.lock().unwrap();
             let Some(entry) = guard
@@ -1431,9 +1422,11 @@ impl ProcessTreeTracker {
         if session.rule.include_children {
             self.refresh_snapshot();
         }
-        if self.is_run_session_tree_alive(&session) {
+        if self.check_run_session_tree_exit_status_with(&session, &probe_fn, &job_count_fn)
+            != ProcessExitStatus::ConfirmedExited
+        {
             debug!(
-                "Retaining run session {} after unregister request because root or surviving child processes remain alive",
+                "Retaining run session {} after unregister request because root or surviving child processes could not be confirmed exited",
                 session_id
             );
             return Ok(None);
@@ -1469,6 +1462,18 @@ impl ProcessTreeTracker {
     }
 
     pub fn prune_exited_run_sessions(&self) -> Vec<EphemeralRunSession> {
+        self.prune_exited_run_sessions_with(probe_process_exit_status, job_active_process_count)
+    }
+
+    fn prune_exited_run_sessions_with<FProbe, FJobCount>(
+        &self,
+        probe_fn: FProbe,
+        job_count_fn: FJobCount,
+    ) -> Vec<EphemeralRunSession>
+    where
+        FProbe: Fn(u32, u64) -> ProcessExitStatus,
+        FJobCount: Fn(&OwnedJobHandle) -> Option<u32>,
+    {
         let candidates: Vec<EphemeralRunSession> = {
             let guard = self.run_sessions.lock().unwrap();
             guard.iter().map(|e| e.session.clone()).collect()
@@ -1479,7 +1484,9 @@ impl ProcessTreeTracker {
 
         let mut expired_ids = std::collections::HashSet::new();
         for session in candidates {
-            if !self.is_run_session_tree_alive(&session) {
+            if self.check_run_session_tree_exit_status_with(&session, &probe_fn, &job_count_fn)
+                == ProcessExitStatus::ConfirmedExited
+            {
                 expired_ids.insert(session.session_id);
             }
         }
@@ -6195,5 +6202,83 @@ mod tests {
         );
         assert_eq!(surviving2, vec![sid2]);
         assert!(start2.elapsed() >= Duration::from_millis(20));
+    }
+
+    #[test]
+    fn unregister_and_prune_retain_strict_session_when_exit_is_unconfirmed() {
+        let tracker = ProcessTreeTracker::new();
+        let owner_sid = query_process_user_sid(std::process::id()).expect("query current user sid");
+        let child = test_support::IsolatedTestExe::spawn_idle("strict_cleanup_unconfirmed");
+        let pid = child.pid();
+        let live = query_live_process(pid).expect("query live child");
+        let sid = antlane_common::new_run_session_id();
+        tracker
+            .attach_strict_run_session_guard_job(sid, pid, live.creation_time, false)
+            .expect("attach strict no-children guard job");
+        let mut sess = make_test_run_session(
+            sid,
+            pid,
+            live.creation_time,
+            &child.file_name(),
+            false,
+            11_111,
+            22_222,
+        );
+        sess.owner_sid = owner_sid;
+        sess.rule.kill_switch = true;
+        tracker.register_run_session(sess);
+
+        // 1. Root probe Unconfirmed (even with job count 0) must retain the session and guard job.
+        assert!(tracker
+            .unregister_run_session_with(
+                sid,
+                11_111,
+                22_222,
+                false,
+                |_, _| ProcessExitStatus::Unconfirmed,
+                |_| Some(0),
+            )
+            .unwrap()
+            .is_none());
+        assert!(tracker
+            .prune_exited_run_sessions_with(|_, _| ProcessExitStatus::Unconfirmed, |_| Some(0))
+            .is_empty());
+        assert!(tracker.has_active_strict_run_sessions());
+        assert!(is_process_alive_with_creation_time(pid, live.creation_time));
+
+        // 2. Guard job count None or >0 (even if root probe says ConfirmedExited) must retain it.
+        assert!(tracker
+            .unregister_run_session_with(
+                sid,
+                11_111,
+                22_222,
+                false,
+                |_, _| ProcessExitStatus::ConfirmedExited,
+                |_| None,
+            )
+            .unwrap()
+            .is_none());
+        assert!(tracker
+            .prune_exited_run_sessions_with(|_, _| ProcessExitStatus::ConfirmedExited, |_| None)
+            .is_empty());
+        assert!(tracker
+            .prune_exited_run_sessions_with(|_, _| ProcessExitStatus::ConfirmedExited, |_| Some(1))
+            .is_empty());
+        assert!(tracker.has_active_strict_run_sessions());
+        assert!(is_process_alive_with_creation_time(pid, live.creation_time));
+
+        // 3. Once both root probe and guard job confirm exit, real cleanup prunes cleanly.
+        drop(child);
+        let mut pruned = Vec::new();
+        for _ in 0..40 {
+            pruned = tracker.prune_exited_run_sessions();
+            if !pruned.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(pruned.len(), 1);
+        assert_eq!(pruned[0].session_id, sid);
+        assert!(!tracker.has_active_strict_run_sessions());
     }
 }
