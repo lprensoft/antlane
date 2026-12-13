@@ -6292,30 +6292,21 @@ where
     let mut exact_ambiguous = false;
     let mut wildcard_pid: Option<u32> = None;
     let mut wildcard_ambiguous = false;
-    let mut port_pid: Option<u32> = None;
-    let mut port_ambiguous = false;
 
     for (l_ip, l_port, r_ip, r_port, pid) in rows {
-        if pid == 0 || l_port != src_port {
+        if pid == 0 || l_port != src_port || r_ip != dst_ip || r_port != dst_port {
             continue;
         }
-        if l_ip == src_ip && r_ip == dst_ip && r_port == dst_port {
+        if l_ip == src_ip {
             match exact_pid {
                 None => exact_pid = Some(pid),
                 Some(prev) if prev != pid => exact_ambiguous = true,
                 Some(_) => {}
             }
-        } else if l_ip.is_unspecified() && r_ip == dst_ip && r_port == dst_port {
+        } else if l_ip.is_unspecified() {
             match wildcard_pid {
                 None => wildcard_pid = Some(pid),
                 Some(prev) if prev != pid => wildcard_ambiguous = true,
-                Some(_) => {}
-            }
-        } else if r_port == dst_port && (l_ip == src_ip || l_ip.is_unspecified() || r_ip == dst_ip)
-        {
-            match port_pid {
-                None => port_pid = Some(pid),
-                Some(prev) if prev != pid => port_ambiguous = true,
                 Some(_) => {}
             }
         }
@@ -6328,10 +6319,6 @@ where
     } else if wildcard_ambiguous {
         Ipv6PidResolution::Ambiguous
     } else if let Some(pid) = wildcard_pid {
-        Ipv6PidResolution::Resolved(pid)
-    } else if port_ambiguous {
-        Ipv6PidResolution::Ambiguous
-    } else if let Some(pid) = port_pid {
         Ipv6PidResolution::Resolved(pid)
     } else {
         Ipv6PidResolution::NotFound
@@ -13319,6 +13306,46 @@ mod tests {
                 ],
             ),
             Ipv6PidResolution::Ambiguous
+        );
+        assert_eq!(
+            match_tcp_v6_rows(
+                local_v6,
+                50000,
+                remote_v6,
+                443,
+                vec![(Ipv6Addr::UNSPECIFIED, 50000, remote_v6, 443, 100)],
+            ),
+            Ipv6PidResolution::Resolved(100)
+        );
+        assert_eq!(
+            match_tcp_v6_rows(
+                local_v6,
+                50000,
+                remote_v6,
+                443,
+                vec![
+                    (Ipv6Addr::UNSPECIFIED, 50000, remote_v6, 443, 100),
+                    (Ipv6Addr::UNSPECIFIED, 50000, remote_v6, 443, 101),
+                ],
+            ),
+            Ipv6PidResolution::Ambiguous
+        );
+        // Partial address/port mismatches MUST NOT guess a PID (must return NotFound for fail-closed handling)
+        let other_remote_v6: Ipv6Addr = "2001:4860:4860::8888".parse().unwrap();
+        let other_local_v6: Ipv6Addr = "2001:db8::99".parse().unwrap();
+        assert_eq!(
+            match_tcp_v6_rows(
+                local_v6,
+                50000,
+                remote_v6,
+                443,
+                vec![
+                    (local_v6, 50000, other_remote_v6, 443, 200),
+                    (Ipv6Addr::UNSPECIFIED, 50000, other_remote_v6, 443, 201),
+                    (other_local_v6, 50000, remote_v6, 443, 202),
+                ],
+            ),
+            Ipv6PidResolution::NotFound
         );
         assert_eq!(
             match_udp_v6_rows(

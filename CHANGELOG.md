@@ -27,7 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### 安全
 
-- **严格会话防泄漏加固**。`antlane run --strict`（`--fail-closed`）现独立强制阻断 IPv6 直连泄漏，并将临时命令行会话纳入 IPv4 TCP 与 IPv6 未知进程归属保护；若目标程序已被不兼容的持久化规则（如直连规则）覆盖则拒绝启动，同时为严格会话绑定服务持有的 `KILL_ON_JOB_CLOSE` 内核作业，在服务停止、关闭引擎或异常退出时自动中止严格进程树。
+- **严格会话防泄漏加固**。`antlane run --strict`（`--fail-closed`）现独立强制阻断 IPv6 直连泄漏，收紧 IPv6 TCP 连接归属匹配并将临时命令行会话纳入 IPv4 TCP 与 IPv6 未知进程保护；当主进程或衍生子进程被不兼容的持久化规则（如直连规则）覆盖时拒绝启动或阻断连接，并绑定服务持有的 `KILL_ON_JOB_CLOSE` 内核作业，在服务停止、通过设置或恢复备份关闭引擎及服务异常退出时先确认中止严格进程树再撤销保护，同时消除会话注册与关闭流程的并发竞态。
 
 ---
 
@@ -49,7 +49,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### Security
 
-- **Hardened strict CLI anti-leak guarantees**. `antlane run --strict` (`--fail-closed`) now enforces independent IPv6 leak blocking, covers IPv4 TCP and IPv6 unresolved-PID guards for active CLI sessions, refuses to launch when shadowed by incompatible persistent rules such as direct rules, and binds a service-owned `KILL_ON_JOB_CLOSE` Job Object so the OS terminates the strict process tree if the service stops, disables the engine, or exits unexpectedly.
+- **Hardened strict CLI anti-leak guarantees**. `antlane run --strict` (`--fail-closed`) now enforces independent IPv6 leak blocking, tightens IPv6 TCP socket attribution, covers IPv4 TCP and IPv6 unresolved-PID guards for active CLI sessions, rejects launch or blocks connections when root or child processes match incompatible persistent rules (such as direct rules), serializes session registration against engine disable and shutdown, and binds a service-owned `KILL_ON_JOB_CLOSE` Job Object whose process tree termination is confirmed before revoking protection across service shutdown, engine disable, backup restore, or unexpected exit.
 
 ## [0.8.0] - 2026-12-13
 
