@@ -3523,52 +3523,72 @@ pub fn list_running_processes() -> Vec<RunningProcessInfo> {
 
 #[cfg(test)]
 pub(crate) mod test_support {
-    use std::path::PathBuf;
+    use std::io::Write;
+    use std::os::windows::process::CommandExt;
+    use std::path::{Path, PathBuf};
     use std::process::{Child, Command, Stdio};
     use std::time::Duration;
     use uuid::Uuid;
+    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
     pub(crate) struct IsolatedTestExe {
+        dir: PathBuf,
         path: PathBuf,
         child: Child,
     }
 
     impl IsolatedTestExe {
-        fn spawn_with_args(label: &str, args: &[&str], stdin_piped: bool) -> Self {
+        fn copy_isolated_comspec(dir: &Path, label: &str) -> PathBuf {
             let comspec = std::env::var_os("COMSPEC")
                 .map(PathBuf::from)
                 .filter(|p| p.is_file())
                 .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\cmd.exe"));
-            let path = std::env::temp_dir().join(format!(
+            let path = dir.join(format!(
                 "antlane_test_{label}_{}_{}.exe",
                 std::process::id(),
                 Uuid::new_v4().simple()
             ));
             std::fs::copy(&comspec, &path).expect("copy COMSPEC to isolated temp exe");
-            let mut cmd = Command::new(&path);
-            if !args.is_empty() {
-                cmd.args(args);
-            }
-            if stdin_piped {
-                cmd.stdin(Stdio::piped());
-            }
-            let child = cmd
+            path
+        }
+
+        pub(crate) fn spawn_idle(label: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "antlane_test_{label}_{}_{}",
+                std::process::id(),
+                Uuid::new_v4().simple()
+            ));
+            std::fs::create_dir_all(&dir).expect("create isolated temp dir");
+            let path = Self::copy_isolated_comspec(&dir, label);
+            let child = Command::new(&path)
+                .arg("/d")
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdin(Stdio::piped())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn()
                 .expect("spawn isolated test exe child");
-            Self { path, child }
+            Self { dir, path, child }
         }
 
-        pub(crate) fn spawn(label: &str, sleep_ms: u64) -> Self {
-            let ps_cmd = format!(
-                "powershell.exe -NoProfile -Command Start-Sleep -Milliseconds {sleep_ms}"
-            );
-            Self::spawn_with_args(label, &["/c", &ps_cmd], false)
-        }
-
-        pub(crate) fn spawn_idle(label: &str) -> Self {
-            Self::spawn_with_args(label, &[], true)
+        pub(crate) fn launch_idle_child(&mut self, child_label: &str) -> String {
+            let child_path = Self::copy_isolated_comspec(&self.dir, child_label);
+            let file_name = child_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let line = format!("\"{}\" /d\r\n", child_path.display());
+            let stdin = self
+                .child
+                .stdin
+                .as_mut()
+                .expect("spawn_idle provides piped stdin");
+            stdin
+                .write_all(line.as_bytes())
+                .expect("write child launch command to idle test exe");
+            stdin.flush().expect("flush child launch command");
+            file_name
         }
 
         pub(crate) fn pid(&self) -> u32 {
@@ -3590,10 +3610,11 @@ pub(crate) mod test_support {
 
     impl Drop for IsolatedTestExe {
         fn drop(&mut self) {
+            drop(self.child.stdin.take());
             let _ = self.child.kill();
             let _ = self.child.wait();
-            for _ in 0..10 {
-                if std::fs::remove_file(&self.path).is_ok() {
+            for _ in 0..20 {
+                if std::fs::remove_dir_all(&self.dir).is_ok() {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(20));
@@ -3610,7 +3631,7 @@ mod tests {
     #[test]
     fn nested_job_object_and_parent_chain_resolution() {
         // Spawn an isolated per-test executable chain so parallel tests never contend on cmd.exe
-        let root = test_support::IsolatedTestExe::spawn("nested_job", 1500);
+        let mut root = test_support::IsolatedTestExe::spawn_idle("nested_job");
         let root_pid = root.pid();
         let rule_id = Uuid::new_v4();
         let rule = AppRule {
@@ -3634,13 +3655,15 @@ mod tests {
         tracker.update_rules(&[rule]);
         assert!(tracker.assign_pid_to_rule_job(root_pid, rule_id));
 
-        // Wait briefly for powershell.exe child to spawn
+        let child_name = root.launch_idle_child("nested_job_child");
+
+        // Wait briefly for child cmd.exe to spawn while both remain alive on piped stdin.
         let mut child_pid = None;
-        for _ in 0..20 {
-            std::thread::sleep(Duration::from_millis(60));
+        for _ in 0..40 {
+            std::thread::sleep(Duration::from_millis(50));
             tracker.refresh_snapshot();
             for rec in tracker.records.iter() {
-                if rec.parent_pid == root_pid {
+                if rec.parent_pid == root_pid && rec.exe_name == child_name {
                     child_pid = Some(rec.pid);
                     break;
                 }
@@ -3650,11 +3673,10 @@ mod tests {
             }
         }
 
-        if let Some(cpid) = child_pid {
-            // Child spawned inside nested JobObject must resolve to TestCmd rule!
-            let resolved = tracker.resolve_pid(cpid).expect("resolve child pid");
-            assert_eq!(resolved.rule.id, rule_id);
-        }
+        let cpid = child_pid.expect("expected idle child process under nested job");
+        // Child spawned inside nested JobObject must resolve to TestCmd rule!
+        let resolved = tracker.resolve_pid(cpid).expect("resolve child pid");
+        assert_eq!(resolved.rule.id, rule_id);
     }
 
     #[test]
@@ -3822,7 +3844,7 @@ mod tests {
 
     #[test]
     fn changing_rule_target_rebuilds_job_and_detaches_old_process() {
-        let child = test_support::IsolatedTestExe::spawn("retarget_job", 3000);
+        let child = test_support::IsolatedTestExe::spawn_idle("retarget_job");
         let pid = child.pid();
         let rule_id = Uuid::new_v4();
         let proxy_id = Uuid::new_v4();
@@ -4890,7 +4912,7 @@ mod tests {
 
     #[test]
     fn overlapping_rule_jobs_prefer_highest_priority_rule_order() {
-        let child = test_support::IsolatedTestExe::spawn("overlap_job_order", 3000);
+        let child = test_support::IsolatedTestExe::spawn_idle("overlap_job_order");
         let pid = child.pid();
         let exe_path = child.normalized_path();
         let dir_prefix = Path::new(&exe_path)
@@ -4960,7 +4982,7 @@ mod tests {
 
     #[test]
     fn higher_priority_direct_block_rule_overrides_lower_priority_inherited_job() {
-        let child = test_support::IsolatedTestExe::spawn("direct_block_over_job", 3000);
+        let child = test_support::IsolatedTestExe::spawn_idle("direct_block_over_job");
         let pid = child.pid();
         let exe_path = child.normalized_path();
         let dir_prefix = Path::new(&exe_path)
@@ -5011,7 +5033,7 @@ mod tests {
 
     #[test]
     fn higher_priority_direct_proxy_rule_overrides_and_attaches_over_lower_priority_job() {
-        let child = test_support::IsolatedTestExe::spawn("direct_proxy_over_job", 3000);
+        let child = test_support::IsolatedTestExe::spawn_idle("direct_proxy_over_job");
         let pid = child.pid();
         let exe_path = child.normalized_path();
         let dir_prefix = Path::new(&exe_path)
@@ -5065,7 +5087,7 @@ mod tests {
 
     #[test]
     fn higher_priority_inherited_job_still_wins_over_lower_priority_direct_rule() {
-        let child = test_support::IsolatedTestExe::spawn("high_job_over_low_direct", 3000);
+        let child = test_support::IsolatedTestExe::spawn_idle("high_job_over_low_direct");
         let pid = child.pid();
         let exe_path = child.normalized_path();
 
@@ -5805,11 +5827,26 @@ mod tests {
     #[test]
     fn strict_child_resolving_first_caches_parent_with_strict_conflict_block() {
         let tracker = ProcessTreeTracker::new();
-        let runner_pid = std::process::id();
-        let runner_live = query_live_process(runner_pid).expect("query test runner process");
+        let mut strict_root = test_support::IsolatedTestExe::spawn_idle("strict_root_cache");
+        let root_pid = strict_root.pid();
+        let root_live = query_live_process(root_pid).expect("query strict root process");
 
-        let strict_parent_exe = test_support::IsolatedTestExe::spawn_idle("strict_parent_cache");
-        let parent_pid = strict_parent_exe.pid();
+        let parent_file_name = strict_root.launch_idle_child("strict_parent_cache");
+        let mut parent_pid_opt = None;
+        for _ in 0..40 {
+            std::thread::sleep(Duration::from_millis(50));
+            tracker.refresh_snapshot();
+            for rec in tracker.records.iter() {
+                if rec.parent_pid == root_pid && rec.exe_name == parent_file_name {
+                    parent_pid_opt = Some(rec.pid);
+                    break;
+                }
+            }
+            if parent_pid_opt.is_some() {
+                break;
+            }
+        }
+        let parent_pid = parent_pid_opt.expect("strict root must spawn live idle parent child");
         let parent_live = query_live_process(parent_pid).expect("query live parent child");
 
         let direct_parent_rule = AppRule {
@@ -5817,7 +5854,7 @@ mod tests {
             name: "DirectParentWithChildren".into(),
             enabled: true,
             match_mode: MatchMode::ProcessName,
-            pattern: strict_parent_exe.file_name(),
+            pattern: parent_file_name,
             include_children: true,
             kill_switch: false,
             action: antlane_common::RuleAction::Direct,
@@ -5831,11 +5868,11 @@ mod tests {
         let strict_sid = antlane_common::new_run_session_id();
         let mut strict_sess = make_test_run_session(
             strict_sid,
-            runner_pid,
-            runner_live.creation_time,
-            &runner_live.exe_name,
+            root_pid,
+            root_live.creation_time,
+            &root_live.exe_name,
             true,
-            runner_live.parent_pid,
+            root_live.parent_pid,
             1,
         );
         strict_sess.rule.kill_switch = true;

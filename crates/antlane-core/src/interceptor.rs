@@ -8660,7 +8660,7 @@ mod tests {
             fn emit(&self, _event: ConnectionEvent) {}
         }
 
-        let helper = crate::process_tree::test_support::IsolatedTestExe::spawn("tcp_retarget", 3000);
+        let helper = crate::process_tree::test_support::IsolatedTestExe::spawn_idle("tcp_retarget");
         let live_pid = helper.pid();
 
         let proxy_id = BUILTIN_MIHOMO_PROXY_ID;
@@ -9772,7 +9772,7 @@ mod tests {
             DnsPort53Decision::BlockKillSwitch
         );
 
-        let helper = crate::process_tree::test_support::IsolatedTestExe::spawn("ks_revoke", 3000);
+        let helper = crate::process_tree::test_support::IsolatedTestExe::spawn_idle("ks_revoke");
         let rule_id = Uuid::new_v4();
         let rule = AppRule {
             id: rule_id,
