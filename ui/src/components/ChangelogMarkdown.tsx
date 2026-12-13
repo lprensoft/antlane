@@ -1,4 +1,4 @@
-import type { MouseEvent, ReactNode } from "react";
+import { memo, useMemo, type MouseEvent, type ReactNode } from "react";
 import { api } from "../api";
 
 interface ChangelogMarkdownProps {
@@ -11,9 +11,20 @@ interface InlineRenderOptions {
   openExternalUrl?: (url: string) => void;
 }
 
+interface LinkDelimiterIndex {
+  brackets: Map<number, number>;
+  parens: Map<number, number>;
+}
+
 const MAX_CHANGELOG_URL_LENGTH = 2048;
 const CONTROL_OR_WHITESPACE_RE = /[\s\u0000-\u001f\u007f]/;
 const URI_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
+const ASCII_PUNCTUATION = "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~";
+const MARKDOWN_ESCAPE_RE = /\\([!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~])/g;
+
+function unescapeMarkdown(text: string): string {
+  return text.replace(MARKDOWN_ESCAPE_RE, "$1");
+}
 
 function defaultOpenExternalUrl(url: string): void {
   void api.openExternalUrl(url).catch((err) => {
@@ -74,13 +85,19 @@ function findClosingDelimiter(
   delimiter: string,
 ): number {
   let i = startAfterOpen;
+  let backticksExhausted = false;
   while (i < text.length) {
-    if (text[i] === "`") {
+    if (text[i] === "\\") {
+      i += 2;
+      continue;
+    }
+    if (text[i] === "`" && !backticksExhausted) {
       const closeBt = text.indexOf("`", i + 1);
       if (closeBt !== -1) {
         i = closeBt + 1;
         continue;
       }
+      backticksExhausted = true;
     }
     if (text.startsWith(delimiter, i) && i > startAfterOpen) {
       return i;
@@ -90,58 +107,51 @@ function findClosingDelimiter(
   return -1;
 }
 
-function findClosingBracket(text: string, startAfterOpen: number): number {
-  let depth = 1;
-  let i = startAfterOpen;
-  while (i < text.length) {
-    const ch = text[i];
-    if (ch === "\\") {
-      i += 2;
-      continue;
-    }
-    if (ch === "`") {
-      const closeBt = text.indexOf("`", i + 1);
-      if (closeBt !== -1) {
-        i = closeBt + 1;
-        continue;
-      }
-    }
-    if (ch === "[") {
-      depth += 1;
-    } else if (ch === "]") {
-      depth -= 1;
-      if (depth === 0) {
-        return i;
-      }
-    }
-    i += 1;
+function buildLinkDelimiterIndex(text: string): LinkDelimiterIndex | null {
+  if (text.indexOf("[") === -1 || text.indexOf("](") === -1) {
+    return null;
   }
-  return -1;
-}
 
-function findClosingParen(text: string, startAfterOpen: number): number {
-  let depth = 1;
-  let i = startAfterOpen;
-  while (i < text.length) {
+  const bracketStack: number[] = [];
+  const parenStack: number[] = [];
+  const brackets = new Map<number, number>();
+  const parens = new Map<number, number>();
+  let backticksExhausted = false;
+
+  for (let i = 0; i < text.length; i += 1) {
     const ch = text[i];
     if (ch === "\n" || ch === "\r") {
-      return -1;
-    }
-    if (ch === "\\") {
-      i += 2;
+      parenStack.length = 0;
       continue;
     }
-    if (ch === "(") {
-      depth += 1;
+    if (ch === "\\") {
+      i += 1;
+      continue;
+    }
+    if (ch === "`" && !backticksExhausted) {
+      const closeBt = text.indexOf("`", i + 1);
+      if (closeBt !== -1) {
+        i = closeBt;
+        continue;
+      }
+      backticksExhausted = true;
+    }
+    if (ch === "[") {
+      bracketStack.push(i);
+    } else if (ch === "]") {
+      if (bracketStack.length > 0) {
+        brackets.set(bracketStack.pop()!, i);
+      }
+    } else if (ch === "(") {
+      parenStack.push(i);
     } else if (ch === ")") {
-      depth -= 1;
-      if (depth === 0) {
-        return i;
+      if (parenStack.length > 0) {
+        parens.set(parenStack.pop()!, i);
       }
     }
-    i += 1;
   }
-  return -1;
+
+  return { brackets, parens };
 }
 
 function extractMarkdownLinkTarget(rawDest: string): string | null {
@@ -152,19 +162,28 @@ function extractMarkdownLinkTarget(rawDest: string): string | null {
 
   let candidate: string | null = null;
   if (trimmed.startsWith("<")) {
-    const angleMatch = /^<([^>\r\n\s]+)>(?:\s+(?:"[^"]*"|'[^']*'))?$/.exec(
-      trimmed,
-    );
+    const angleMatch =
+      /^<((?:\\[^\r\n\s]|[^>\r\n\s\\])+)>(?:\s+(?:"(?:\\.|[^"])*"|'(?:\\.|[^'])*'))?$/.exec(
+        trimmed,
+      );
     candidate = angleMatch ? angleMatch[1] : null;
   } else {
-    const plainMatch = /^(\S+?)(?:\s+(?:"[^"]*"|'[^']*'))?$/.exec(trimmed);
+    const plainMatch =
+      /^((?:\\[^\r\n\s]|[^\s\\])+?)(?:\s+(?:"(?:\\.|[^"])*"|'(?:\\.|[^'])*'))?$/.exec(
+        trimmed,
+      );
     candidate = plainMatch ? plainMatch[1] : null;
   }
 
-  if (!candidate || !URI_SCHEME_RE.test(candidate)) {
+  if (!candidate) {
     return null;
   }
-  return candidate;
+
+  const unescaped = unescapeMarkdown(candidate);
+  if (!URI_SCHEME_RE.test(unescaped)) {
+    return null;
+  }
+  return unescaped;
 }
 
 function renderInline(
@@ -174,10 +193,14 @@ function renderInline(
 ): ReactNode[] {
   const { allowLinks = true, openExternalUrl = defaultOpenExternalUrl } =
     options;
+  const linkIndex = allowLinks ? buildLinkDelimiterIndex(text) : null;
   const nodes: ReactNode[] = [];
   let pos = 0;
   let idx = 0;
   let buf = "";
+  let backticksExhausted = false;
+  let noMoreBold = false;
+  let noMoreStrike = false;
 
   const flushBuf = () => {
     if (buf) {
@@ -187,7 +210,17 @@ function renderInline(
   };
 
   while (pos < text.length) {
-    if (text[pos] === "`") {
+    if (
+      text[pos] === "\\" &&
+      pos + 1 < text.length &&
+      ASCII_PUNCTUATION.includes(text[pos + 1])
+    ) {
+      buf += text[pos + 1];
+      pos += 2;
+      continue;
+    }
+
+    if (text[pos] === "`" && !backticksExhausted) {
       const closeBt = text.indexOf("`", pos + 1);
       if (closeBt !== -1) {
         flushBuf();
@@ -199,9 +232,10 @@ function renderInline(
         pos = closeBt + 1;
         continue;
       }
+      backticksExhausted = true;
     }
 
-    if (text.startsWith("**", pos)) {
+    if (!noMoreBold && text.startsWith("**", pos)) {
       const closeBold = findClosingDelimiter(text, pos + 2, "**");
       if (closeBold !== -1) {
         flushBuf();
@@ -215,9 +249,12 @@ function renderInline(
         pos = closeBold + 2;
         continue;
       }
+      if (!text.startsWith("**", pos + 2)) {
+        noMoreBold = true;
+      }
     }
 
-    if (text.startsWith("~~", pos)) {
+    if (!noMoreStrike && text.startsWith("~~", pos)) {
       const closeStrike = findClosingDelimiter(text, pos + 2, "~~");
       if (closeStrike !== -1) {
         flushBuf();
@@ -231,13 +268,16 @@ function renderInline(
         pos = closeStrike + 2;
         continue;
       }
+      if (!text.startsWith("~~", pos + 2)) {
+        noMoreStrike = true;
+      }
     }
 
-    if (allowLinks && text[pos] === "[") {
-      const closeBracket = findClosingBracket(text, pos + 1);
-      if (closeBracket !== -1 && text[closeBracket + 1] === "(") {
-        const closeParen = findClosingParen(text, closeBracket + 2);
-        if (closeParen !== -1) {
+    if (linkIndex !== null && text[pos] === "[") {
+      const closeBracket = linkIndex.brackets.get(pos);
+      if (closeBracket !== undefined && text[closeBracket + 1] === "(") {
+        const closeParen = linkIndex.parens.get(closeBracket + 1);
+        if (closeParen !== undefined) {
           const label = text.slice(pos + 1, closeBracket);
           const rawDest = text.slice(closeBracket + 2, closeParen);
           const linkTarget = extractMarkdownLinkTarget(rawDest);
@@ -293,61 +333,169 @@ function renderInline(
   return nodes;
 }
 
-interface BulletNode {
+interface RawListLine {
   indent: number;
+  ordered: boolean;
+  start: number;
   text: string;
 }
 
-export function ChangelogMarkdown({
-  markdown,
-  onOpenExternalUrl = defaultOpenExternalUrl,
-}: ChangelogMarkdownProps) {
+interface ListItemNode {
+  text: string;
+  children: ListBlockNode[];
+}
+
+interface ListBlockNode {
+  ordered: boolean;
+  start: number;
+  items: ListItemNode[];
+}
+
+function measureIndent(indentStr: string): number {
+  return indentStr.replace(/\t/g, "  ").length;
+}
+
+function parseListLine(rawLine: string): RawListLine | null {
+  const unorderedMatch = /^(\s*)[-*]\s+(.+)$/.exec(rawLine);
+  if (unorderedMatch) {
+    return {
+      indent: measureIndent(unorderedMatch[1]),
+      ordered: false,
+      start: 1,
+      text: unorderedMatch[2],
+    };
+  }
+
+  const orderedMatch = /^(\s*)(\d+)\.\s+(.+)$/.exec(rawLine);
+  if (orderedMatch) {
+    return {
+      indent: measureIndent(orderedMatch[1]),
+      ordered: true,
+      start: Number.parseInt(orderedMatch[2], 10),
+      text: orderedMatch[3],
+    };
+  }
+
+  return null;
+}
+
+function buildListTrees(rawLines: RawListLine[]): ListBlockNode[] {
+  const rootBlocks: ListBlockNode[] = [];
+  const stack: Array<{ indent: number; block: ListBlockNode }> = [];
+
+  for (const line of rawLines) {
+    while (stack.length > 0 && line.indent < stack[stack.length - 1].indent) {
+      stack.pop();
+    }
+
+    const item: ListItemNode = { text: line.text, children: [] };
+
+    if (stack.length === 0) {
+      const block: ListBlockNode = {
+        ordered: line.ordered,
+        start: line.start,
+        items: [item],
+      };
+      rootBlocks.push(block);
+      stack.push({ indent: line.indent, block });
+      continue;
+    }
+
+    const top = stack[stack.length - 1];
+    if (line.indent > top.indent) {
+      const parentItem = top.block.items[top.block.items.length - 1];
+      const childBlock: ListBlockNode = {
+        ordered: line.ordered,
+        start: line.start,
+        items: [item],
+      };
+      parentItem.children.push(childBlock);
+      stack.push({ indent: line.indent, block: childBlock });
+      continue;
+    }
+
+    if (top.block.ordered === line.ordered) {
+      top.block.items.push(item);
+      continue;
+    }
+
+    stack.pop();
+    const siblingBlock: ListBlockNode = {
+      ordered: line.ordered,
+      start: line.start,
+      items: [item],
+    };
+    if (stack.length === 0) {
+      rootBlocks.push(siblingBlock);
+    } else {
+      const parentBlock = stack[stack.length - 1].block;
+      parentBlock.items[parentBlock.items.length - 1].children.push(
+        siblingBlock,
+      );
+    }
+    stack.push({ indent: line.indent, block: siblingBlock });
+  }
+
+  return rootBlocks;
+}
+
+function renderListBlock(
+  block: ListBlockNode,
+  listKey: string,
+  inlineOpts: InlineRenderOptions,
+): ReactNode {
+  const children = block.items.map((item, idx) => {
+    const itemKey = `${listKey}-i-${idx}`;
+    return (
+      <li key={itemKey}>
+        {renderInline(item.text, itemKey, inlineOpts)}
+        {item.children.map((child, cIdx) =>
+          renderListBlock(child, `${itemKey}-c-${cIdx}`, inlineOpts),
+        )}
+      </li>
+    );
+  });
+
+  if (block.ordered) {
+    return (
+      <ol
+        key={listKey}
+        className="update-md-list is-ordered"
+        start={block.start !== 1 ? block.start : undefined}
+      >
+        {children}
+      </ol>
+    );
+  }
+
+  return (
+    <ul key={listKey} className="update-md-list">
+      {children}
+    </ul>
+  );
+}
+
+export function renderMarkdownBlocks(
+  markdown: string,
+  onOpenExternalUrl: (url: string) => void = defaultOpenExternalUrl,
+): ReactNode[] {
   const lines = markdown.replace(/\r\n/g, "\n").split("\n");
   const blocks: ReactNode[] = [];
   const inlineOpts: InlineRenderOptions = { openExternalUrl: onOpenExternalUrl };
-  let bullets: BulletNode[] = [];
-  let orderedItems: BulletNode[] = [];
+  let listLines: RawListLine[] = [];
   let quoteLines: string[] = [];
   let inCodeFence = false;
   let codeLines: string[] = [];
   let keyIdx = 0;
 
-  const flushBullets = () => {
-    if (bullets.length === 0) return;
-    const baseIndent = Math.min(...bullets.map((b) => b.indent));
-    const listKey = `ul-${keyIdx++}`;
-    blocks.push(
-      <ul key={listKey} className="update-md-list">
-        {bullets.map((b, idx) => (
-          <li
-            key={`li-${idx}`}
-            className={b.indent > baseIndent ? "is-nested" : undefined}
-          >
-            {renderInline(b.text, `${listKey}-${idx}`, inlineOpts)}
-          </li>
-        ))}
-      </ul>,
-    );
-    bullets = [];
-  };
-
-  const flushOrdered = () => {
-    if (orderedItems.length === 0) return;
-    const baseIndent = Math.min(...orderedItems.map((item) => item.indent));
-    const listKey = `ol-${keyIdx++}`;
-    blocks.push(
-      <ol key={listKey} className="update-md-list is-ordered">
-        {orderedItems.map((item, idx) => (
-          <li
-            key={`oli-${idx}`}
-            className={item.indent > baseIndent ? "is-nested" : undefined}
-          >
-            {renderInline(item.text, `${listKey}-${idx}`, inlineOpts)}
-          </li>
-        ))}
-      </ol>,
-    );
-    orderedItems = [];
+  const flushLists = () => {
+    if (listLines.length === 0) return;
+    const trees = buildListTrees(listLines);
+    listLines = [];
+    for (const tree of trees) {
+      const listKey = `${tree.ordered ? "ol" : "ul"}-${keyIdx++}`;
+      blocks.push(renderListBlock(tree, listKey, inlineOpts));
+    }
   };
 
   const flushQuote = () => {
@@ -384,8 +532,7 @@ export function ChangelogMarkdown({
   };
 
   const flushPending = () => {
-    flushBullets();
-    flushOrdered();
+    flushLists();
     flushQuote();
   };
 
@@ -398,7 +545,8 @@ export function ChangelogMarkdown({
     codeLines = [];
   };
 
-  for (const rawLine of lines) {
+  for (let lineIdx = 0; lineIdx < lines.length; lineIdx += 1) {
+    const rawLine = lines[lineIdx];
     const trimmed = rawLine.trim();
 
     if (trimmed.startsWith("```")) {
@@ -418,7 +566,23 @@ export function ChangelogMarkdown({
     }
 
     if (!trimmed) {
-      flushPending();
+      flushQuote();
+      if (listLines.length > 0) {
+        let nextIdx = lineIdx + 1;
+        while (nextIdx < lines.length && !lines[nextIdx].trim()) {
+          nextIdx += 1;
+        }
+        const nextList =
+          nextIdx < lines.length ? parseListLine(lines[nextIdx]) : null;
+        if (
+          nextList &&
+          (nextList.indent > listLines[0].indent ||
+            nextList.ordered === listLines[0].ordered)
+        ) {
+          continue;
+        }
+        flushLists();
+      }
       continue;
     }
 
@@ -452,31 +616,15 @@ export function ChangelogMarkdown({
 
     const quoteMatch = /^>\s?(.*)$/.exec(trimmed);
     if (quoteMatch) {
-      flushBullets();
-      flushOrdered();
+      flushLists();
       quoteLines.push(quoteMatch[1]);
       continue;
     }
 
-    const bulletMatch = /^(\s*)[-*]\s+(.+)$/.exec(rawLine);
-    if (bulletMatch) {
-      flushOrdered();
+    const listMatch = parseListLine(rawLine);
+    if (listMatch) {
       flushQuote();
-      bullets.push({
-        indent: bulletMatch[1].length,
-        text: bulletMatch[2],
-      });
-      continue;
-    }
-
-    const orderedMatch = /^(\s*)\d+\.\s+(.+)$/.exec(rawLine);
-    if (orderedMatch) {
-      flushBullets();
-      flushQuote();
-      orderedItems.push({
-        indent: orderedMatch[1].length,
-        text: orderedMatch[2],
-      });
+      listLines.push(listMatch);
       continue;
     }
 
@@ -493,5 +641,18 @@ export function ChangelogMarkdown({
     flushCodeFence();
   }
   flushPending();
+  return blocks;
+}
+
+function ChangelogMarkdownInner({
+  markdown,
+  onOpenExternalUrl = defaultOpenExternalUrl,
+}: ChangelogMarkdownProps) {
+  const blocks = useMemo(
+    () => renderMarkdownBlocks(markdown, onOpenExternalUrl),
+    [markdown, onOpenExternalUrl],
+  );
   return <div className="update-md">{blocks}</div>;
 }
+
+export const ChangelogMarkdown = memo(ChangelogMarkdownInner);

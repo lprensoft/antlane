@@ -3304,17 +3304,21 @@ tbody tr:hover td {
   padding-left: 18px;
 }
 
+.update-md-list .update-md-list {
+  margin: 4px 0 2px;
+  padding-left: 18px;
+}
+
 .update-md-list li {
   margin: 4px 0;
 }
 
-.update-md-list li.is-nested {
-  margin-left: 16px;
+ul.update-md-list ul.update-md-list {
   list-style-type: circle;
 }
 
-.update-md-list.is-ordered li.is-nested {
-  list-style-type: lower-alpha;
+ul.update-md-list ul.update-md-list ul.update-md-list {
+  list-style-type: square;
 }
 
 .update-md-code {
