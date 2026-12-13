@@ -1678,6 +1678,7 @@ impl AntlaneEngine {
                 has_profile: mihomo.has_profile,
                 active_profile_id: mihomo.active_profile_id,
                 active_profile_name: mihomo.active_profile_name,
+                active_profile_updated_at_ms: mihomo.active_profile_updated_at_ms,
                 active_routing_template_id: mihomo.active_routing_template_id,
                 active_routing_template_name: mihomo.active_routing_template_name,
                 runtime_config_generation: mihomo.runtime_config_generation,

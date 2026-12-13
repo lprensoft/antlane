@@ -16990,14 +16990,26 @@ impl MihomoManager {
             *self.published_ports.read().unwrap();
         let version = self.published_version.read().unwrap().clone();
         let last_error = self.last_error.read().unwrap().clone();
-        let (active_profile_id, profiles_count, active_profile_name) = {
+        let (
+            active_profile_id,
+            profiles_count,
+            active_profile_name,
+            active_profile_updated_at_ms,
+        ) = {
             let reg = self.profiles.read().unwrap();
-            let active_name = reg
+            let active_profile = reg
                 .active_profile_id
-                .and_then(|aid| reg.profiles.iter().find(|p| p.id == aid))
+                .and_then(|aid| reg.profiles.iter().find(|p| p.id == aid));
+            let active_name = active_profile
                 .map(|p| p.name.clone())
                 .or_else(|| cfg.active_profile_name.clone());
-            (reg.active_profile_id, reg.profiles.len(), active_name)
+            let active_updated_at_ms = active_profile.map(|p| p.updated_at_ms);
+            (
+                reg.active_profile_id,
+                reg.profiles.len(),
+                active_name,
+                active_updated_at_ms,
+            )
         };
         let has_profile = active_profile_id
             .map(|id| crate::mihomo_profiles::profile_file_path(&self.home_dir, id).is_file())
@@ -17029,6 +17041,7 @@ impl MihomoManager {
             has_profile,
             active_profile_id,
             active_profile_name,
+            active_profile_updated_at_ms,
             active_routing_template_id,
             active_routing_template_name,
             runtime_config_generation: self.runtime_config_generation.load(Ordering::Acquire),

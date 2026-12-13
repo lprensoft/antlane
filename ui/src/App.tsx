@@ -476,6 +476,7 @@ export default function App() {
     page,
     status?.mihomo?.running,
     status?.mihomo?.active_profile_id,
+    status?.mihomo?.active_profile_updated_at_ms,
     status?.mihomo?.active_routing_template_id,
     status?.mihomo?.runtime_config_generation,
     status?.mihomo?.profiles_count,
@@ -496,6 +497,7 @@ export default function App() {
     serviceOffline,
     status?.mihomo?.running,
     status?.mihomo?.active_profile_id,
+    status?.mihomo?.active_profile_updated_at_ms,
     status?.mihomo?.active_routing_template_id,
     status?.mihomo?.runtime_config_generation,
     status?.mihomo?.config.mode,
@@ -700,6 +702,8 @@ export default function App() {
   refreshStatusRef.current = refreshStatus;
   const refreshMihomoProfilesRef = useRef(refreshMihomoProfiles);
   refreshMihomoProfilesRef.current = refreshMihomoProfiles;
+  const refreshRoutingTemplatesRef = useRef(refreshRoutingTemplates);
+  refreshRoutingTemplatesRef.current = refreshRoutingTemplates;
 
   useEffect(() => {
     let active = true;
@@ -863,6 +867,7 @@ export default function App() {
         setErrorMsg(payload.errors[payload.errors.length - 1]);
       }
       void refreshMihomoProfilesRef.current(payload.ids);
+      void refreshRoutingTemplatesRef.current();
       void refreshStatusRef.current(true);
       void api.ackProfilesRefresh(payload.batch_id).catch(() => {});
     };

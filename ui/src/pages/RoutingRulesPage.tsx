@@ -12,6 +12,7 @@ import {
   type MihomoProxiesSnapshot,
   type MihomoRuleItem,
   type RoutingTemplate,
+  type SubscriptionRoutingState,
   type SubscriptionRoutingSummary,
 } from "../types";
 import {
@@ -303,14 +304,24 @@ export function RoutingRulesPage({
   const mihomoRunning = Boolean(!serviceOffline && status?.mihomo?.running);
   const hasActiveProfile = Boolean(status?.mihomo?.has_profile);
   const activeProfileName = status?.mihomo?.active_profile_name ?? null;
-  const subHasRouting = !hasActiveProfile
+  const subRoutingState: SubscriptionRoutingState | null = !hasActiveProfile
+    ? null
+    : subscriptionRouting
+      ? (subscriptionRouting.state ??
+        (subscriptionRouting.has_routing ? "available" : "no_routing"))
+      : null;
+  const subCanExtract = !hasActiveProfile
     ? false
     : subscriptionRouting
-      ? subscriptionRouting.has_routing
+      ? (subscriptionRouting.extractable ?? subRoutingState === "available")
       : true;
   const subExplicitlyNoRouting = Boolean(
-    hasActiveProfile && subscriptionRouting && !subscriptionRouting.has_routing,
+    hasActiveProfile && subRoutingState === "no_routing",
   );
+  const subExplicitlyUnavailable = Boolean(
+    hasActiveProfile && subRoutingState === "unavailable",
+  );
+  const subUnavailableReason = subscriptionRouting?.error_message?.trim() || null;
 
   const resolveTemplateTitle = useCallback(
     (tpl: RoutingTemplate): string => {
@@ -784,7 +795,7 @@ export function RoutingRulesPage({
     fallbackTitle?: string,
   ) => {
     if (tplBusy || serviceOffline) return;
-    if (id === null && subExplicitlyNoRouting) return;
+    if (id === null && !subCanExtract) return;
     onError(null);
     setTplNotice(null);
     setTplStrippedNotice(null);
@@ -831,7 +842,7 @@ export function RoutingRulesPage({
     displayName: string,
   ) => {
     if (tplBusy || serviceOffline) return;
-    if (sourceId === null && subExplicitlyNoRouting) return;
+    if (sourceId === null && !subCanExtract) return;
     onError(null);
     setTplNotice(null);
     setTplStrippedNotice(null);
@@ -1285,6 +1296,11 @@ export function RoutingRulesPage({
                           {t("routing.subDefaultNoRoutingBadge")}
                         </Badge>
                       )}
+                      {subExplicitlyUnavailable && (
+                        <Badge tone="warn">
+                          {t("routing.subDefaultUnavailableBadge")}
+                        </Badge>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -1306,9 +1322,18 @@ export function RoutingRulesPage({
               <p className="routing-template-desc">
                 {!hasActiveProfile || !activeProfileName
                   ? t("routing.subDefaultDescNoProfile")
-                  : subExplicitlyNoRouting
-                    ? t("routing.subDefaultDescNoRouting", { name: activeProfileName })
-                    : t("routing.subDefaultDesc", { name: activeProfileName })}
+                  : subExplicitlyUnavailable
+                    ? subUnavailableReason
+                      ? t("routing.subDefaultDescUnavailableDetail", {
+                          name: activeProfileName,
+                          reason: subUnavailableReason,
+                        })
+                      : t("routing.subDefaultDescUnavailable", {
+                          name: activeProfileName,
+                        })
+                    : subExplicitlyNoRouting
+                      ? t("routing.subDefaultDescNoRouting", { name: activeProfileName })
+                      : t("routing.subDefaultDesc", { name: activeProfileName })}
               </p>
 
               <div className="routing-template-meta">
@@ -1346,9 +1371,15 @@ export function RoutingRulesPage({
               <div className="profile-card-actions">
                 <Button
                   size="sm"
-                  disabled={serviceOffline || tplBusy || !hasActiveProfile || !subHasRouting}
+                  disabled={serviceOffline || tplBusy || !hasActiveProfile || !subCanExtract}
                   title={
-                    subExplicitlyNoRouting ? t("routing.subDefaultNoRoutingTip") : undefined
+                    subExplicitlyUnavailable
+                      ? subUnavailableReason
+                        ? `${t("routing.subDefaultUnavailableTip")} (${subUnavailableReason})`
+                        : t("routing.subDefaultUnavailableTip")
+                      : subExplicitlyNoRouting
+                        ? t("routing.subDefaultNoRoutingTip")
+                        : undefined
                   }
                   onClick={() =>
                     void handleOpenTemplateDetail(
@@ -1363,9 +1394,15 @@ export function RoutingRulesPage({
                 </Button>
                 <Button
                   size="sm"
-                  disabled={serviceOffline || tplBusy || !hasActiveProfile || !subHasRouting}
+                  disabled={serviceOffline || tplBusy || !hasActiveProfile || !subCanExtract}
                   title={
-                    subExplicitlyNoRouting ? t("routing.subDefaultNoRoutingTip") : undefined
+                    subExplicitlyUnavailable
+                      ? subUnavailableReason
+                        ? `${t("routing.subDefaultUnavailableTip")} (${subUnavailableReason})`
+                        : t("routing.subDefaultUnavailableTip")
+                      : subExplicitlyNoRouting
+                        ? t("routing.subDefaultNoRoutingTip")
+                        : undefined
                   }
                   onClick={() =>
                     void handleDuplicateTemplate(

@@ -74,8 +74,13 @@ export interface RoutingTemplateDetail {
   redacted?: boolean;
 }
 
+export type SubscriptionRoutingState = "available" | "no_routing" | "unavailable";
+
 export interface SubscriptionRoutingSummary {
+  state?: SubscriptionRoutingState;
   has_routing: boolean;
+  extractable?: boolean;
+  error_message?: string | null;
   group_count: number;
   rule_provider_count: number;
   rule_count: number;
@@ -159,6 +164,7 @@ export interface MihomoConfig {
   mixed_default_policy: MixedDefaultPolicy;
   active_profile_id?: string | null;
   active_profile_name?: string | null;
+  active_profile_updated_at_ms?: number | null;
   active_routing_template_id?: string | null;
   active_routing_template_name?: string | null;
   delay_test_url: string;
@@ -224,6 +230,7 @@ export interface MihomoStatus {
   has_profile: boolean;
   active_profile_id?: string | null;
   active_profile_name?: string | null;
+  active_profile_updated_at_ms?: number | null;
   active_routing_template_id?: string | null;
   active_routing_template_name?: string | null;
   runtime_config_generation?: number;

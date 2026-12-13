@@ -272,10 +272,25 @@ pub struct RoutingTemplateDetail {
     pub redacted: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SubscriptionRoutingState {
+    Available,
+    #[default]
+    NoRouting,
+    Unavailable,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct SubscriptionRoutingSummary {
     #[serde(default)]
+    pub state: SubscriptionRoutingState,
+    #[serde(default)]
     pub has_routing: bool,
+    #[serde(default)]
+    pub extractable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
     #[serde(default)]
     pub group_count: usize,
     #[serde(default)]
