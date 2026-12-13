@@ -487,6 +487,7 @@ enum UnresolvedTcpAction {
     DropDnsFailClosed,
     DropProtectedAmbiguous,
     DropProtectedTableQueryFailed,
+    DropStrictNotFound,
 }
 
 fn classify_unresolved_ipv4_tcp_packet(
@@ -494,7 +495,9 @@ fn classify_unresolved_ipv4_tcp_packet(
     dns_state: &RuntimeDnsState,
     dst_ip: Ipv4Addr,
     dst_port: u16,
+    is_syn: bool,
     resolution: TcpPidResolution,
+    run_protection: ActiveRunProtection,
 ) -> UnresolvedTcpAction {
     if !cfg.engine_enabled || matches!(resolution, TcpPidResolution::Resolved(_)) {
         return UnresolvedTcpAction::PassThrough;
@@ -508,10 +511,18 @@ fn classify_unresolved_ipv4_tcp_packet(
     {
         return UnresolvedTcpAction::PassThrough;
     }
-    let has_protective_rules = cfg
-        .rules
-        .iter()
-        .any(|r| r.enabled && matches!(r.action, RuleAction::Block | RuleAction::Proxy { .. }))
+    let has_strict_rules = run_protection.has_strict
+        || cfg.rules.iter().any(|r| {
+            r.enabled
+                && (matches!(r.action, RuleAction::Block)
+                    || (matches!(r.action, RuleAction::Proxy { .. }) && r.kill_switch))
+        });
+    let has_protective_rules = has_strict_rules
+        || run_protection.has_proxy
+        || cfg
+            .rules
+            .iter()
+            .any(|r| r.enabled && matches!(r.action, RuleAction::Proxy { .. }))
         || cfg.system_updater.enabled;
     if !has_protective_rules {
         return UnresolvedTcpAction::PassThrough;
@@ -519,23 +530,36 @@ fn classify_unresolved_ipv4_tcp_packet(
     match resolution {
         TcpPidResolution::Ambiguous => UnresolvedTcpAction::DropProtectedAmbiguous,
         TcpPidResolution::TableQueryFailed => UnresolvedTcpAction::DropProtectedTableQueryFailed,
+        TcpPidResolution::NotFound if is_syn && has_strict_rules => {
+            UnresolvedTcpAction::DropStrictNotFound
+        }
         TcpPidResolution::NotFound | TcpPidResolution::Resolved(_) => {
             UnresolvedTcpAction::PassThrough
         }
     }
 }
 
-fn handle_unresolved_ipv4_tcp_resolution(
+fn handle_unresolved_ipv4_tcp_resolution_action(
     state: &SharedInterceptorState,
     cfg: &AppConfig,
     dst_ip: Ipv4Addr,
     dst_port: u16,
+    is_syn: bool,
     resolution: TcpPidResolution,
-) -> bool {
+) -> UnresolvedTcpAction {
     let dns_state = state.dns_state.read().unwrap().clone();
-    let action = classify_unresolved_ipv4_tcp_packet(cfg, &dns_state, dst_ip, dst_port, resolution);
+    let run_protection = state.process_tree.active_run_protection();
+    let action = classify_unresolved_ipv4_tcp_packet(
+        cfg,
+        &dns_state,
+        dst_ip,
+        dst_port,
+        is_syn,
+        resolution,
+        run_protection,
+    );
     let (rule_name, reason) = match action {
-        UnresolvedTcpAction::PassThrough => return false,
+        UnresolvedTcpAction::PassThrough => return UnresolvedTcpAction::PassThrough,
         UnresolvedTcpAction::DropDnsFailClosed => (
             "System DNS",
             "IPv4 TCP DNS blocked: strict fail-closed on unresolved socket PID",
@@ -547,6 +571,10 @@ fn handle_unresolved_ipv4_tcp_resolution(
         UnresolvedTcpAction::DropProtectedTableQueryFailed => (
             "System TCP Guard",
             "Outbound IPv4 TCP dropped: kernel TCP table query failed",
+        ),
+        UnresolvedTcpAction::DropStrictNotFound => (
+            "System TCP Guard",
+            "Outbound IPv4 TCP SYN dropped: unresolved socket PID under strict protection",
         ),
     };
     state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
@@ -563,7 +591,20 @@ fn handle_unresolved_ipv4_tcp_resolution(
         Some(rule_name.to_string()),
         Some(reason.into()),
     );
-    true
+    action
+}
+
+#[cfg(test)]
+fn handle_unresolved_ipv4_tcp_resolution(
+    state: &SharedInterceptorState,
+    cfg: &AppConfig,
+    dst_ip: Ipv4Addr,
+    dst_port: u16,
+    is_syn: bool,
+    resolution: TcpPidResolution,
+) -> bool {
+    handle_unresolved_ipv4_tcp_resolution_action(state, cfg, dst_ip, dst_port, is_syn, resolution)
+        != UnresolvedTcpAction::PassThrough
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -882,6 +923,23 @@ pub(crate) enum TcpPidResolution {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Ipv6PidResolution {
+    Resolved(u32),
+    Ambiguous,
+    TableQueryFailed,
+    NotFound,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnresolvedIpv6Action {
+    PassThrough,
+    DropDnsFailClosed,
+    DropProtectedAmbiguous,
+    DropProtectedTableQueryFailed,
+    DropStrictNotFound,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TcpV4TableMatch {
     Exact(u32),
     Wildcard(u32),
@@ -1157,6 +1215,68 @@ impl SharedInterceptorState {
             DualStackCachedSocketMatch::Ambiguous
         } else if let Some(pid) = exact_pid {
             DualStackCachedSocketMatch::Exact(pid)
+        } else if wildcard_ambiguous {
+            DualStackCachedSocketMatch::Ambiguous
+        } else if let Some(pid) = wildcard_pid {
+            DualStackCachedSocketMatch::Wildcard(pid)
+        } else {
+            DualStackCachedSocketMatch::NotFound
+        }
+    }
+
+    fn lookup_cached_ipv6_socket_pid(
+        &self,
+        protocol: u8,
+        src_ip: Ipv6Addr,
+        src_port: u16,
+        dst_ip: Ipv6Addr,
+        dst_port: u16,
+    ) -> DualStackCachedSocketMatch {
+        let Some(entries) = self.socket_pids.get(&(true, protocol, src_port)) else {
+            return DualStackCachedSocketMatch::NotFound;
+        };
+        let mut exact_pid: Option<u32> = None;
+        let mut exact_ambiguous = false;
+        let mut wildcard_pid: Option<u32> = None;
+        let mut wildcard_ambiguous = false;
+        for entry in entries.iter() {
+            if !entry.matches_ipv6_packet(src_ip) {
+                continue;
+            }
+            if let DualStackV4Eligibility::PureV6Only {
+                local_ip,
+                remote_ip,
+                remote_port,
+            } = entry.v4_eligibility
+            {
+                if let Some(r_ip) = remote_ip {
+                    if r_ip != dst_ip || (remote_port != 0 && remote_port != dst_port) {
+                        continue;
+                    }
+                }
+                if local_ip == src_ip {
+                    match exact_pid {
+                        None => exact_pid = Some(entry.pid),
+                        Some(prev) if prev != entry.pid => exact_ambiguous = true,
+                        Some(_) => {}
+                    }
+                } else {
+                    match wildcard_pid {
+                        None => wildcard_pid = Some(entry.pid),
+                        Some(prev) if prev != entry.pid => wildcard_ambiguous = true,
+                        Some(_) => {}
+                    }
+                }
+            }
+        }
+        if exact_ambiguous {
+            DualStackCachedSocketMatch::Ambiguous
+        } else if let Some(pid) = exact_pid {
+            if wildcard_ambiguous || wildcard_pid.is_some_and(|w| w != pid) {
+                DualStackCachedSocketMatch::Ambiguous
+            } else {
+                DualStackCachedSocketMatch::Exact(pid)
+            }
         } else if wildcard_ambiguous {
             DualStackCachedSocketMatch::Ambiguous
         } else if let Some(pid) = wildcard_pid {
@@ -3388,8 +3508,18 @@ fn handle_ipv4_tcp_packet(
     let pid = match state.resolve_ipv4_tcp_pid(src_ip, src_port, dst_ip, dst_port) {
         TcpPidResolution::Resolved(pid) => pid,
         other => {
-            if handle_unresolved_ipv4_tcp_resolution(state, &cfg, dst_ip, dst_port, other) {
-                inject_ipv4_tcp_rst_to_client(pkt_slice, addr, api, handle);
+            let action = handle_unresolved_ipv4_tcp_resolution_action(
+                state,
+                &cfg,
+                dst_ip,
+                dst_port,
+                is_syn,
+                other,
+            );
+            if action != UnresolvedTcpAction::PassThrough {
+                if action != UnresolvedTcpAction::DropStrictNotFound {
+                    inject_ipv4_tcp_rst_to_client(pkt_slice, addr, api, handle);
+                }
                 return true;
             }
             return false;
@@ -4386,6 +4516,187 @@ fn should_block_ipv6_dns_53(dns_state: &RuntimeDnsState, action: Option<&RuleAct
     should_block_ipv6_dns_53_decision(dns_state, action, false, false) == Some("IPV6_BLOCK")
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Ipv6ProxyRuleAction {
+    Allow,
+    DirectBypass(DirectBypassMatch),
+    DropKillSwitch(String),
+    DropIpv6Block(&'static str),
+}
+
+fn should_force_block_ipv6_for_proxy_rule(cfg: &AppConfig, rule: &AppRule) -> bool {
+    cfg.block_ipv6_on_proxy || (is_run_session_id(rule.id) && rule.kill_switch)
+}
+
+fn decide_ipv6_proxy_rule_action(
+    cfg: &AppConfig,
+    rule: &AppRule,
+    healthy: bool,
+    direct_reason: Option<String>,
+    direct_bypass_match: Option<DirectBypassMatch>,
+) -> Ipv6ProxyRuleAction {
+    let force_block_ipv6 = should_force_block_ipv6_for_proxy_rule(cfg, rule);
+    if !force_block_ipv6 && rule.id != SYSTEM_UPDATER_RULE_ID {
+        if let Some(matched) = direct_bypass_match {
+            if direct_bypass_permitted_in_state(
+                cfg,
+                rule.kill_switch,
+                healthy,
+                direct_reason.is_some(),
+            ) {
+                return Ipv6ProxyRuleAction::DirectBypass(matched);
+            }
+        }
+    }
+    if let Some(reason) = direct_reason {
+        return Ipv6ProxyRuleAction::DropKillSwitch(reason);
+    }
+    if !healthy && rule.kill_switch {
+        return Ipv6ProxyRuleAction::DropKillSwitch(
+            "Upstream proxy unhealthy with Kill Switch enabled".into(),
+        );
+    }
+    if force_block_ipv6 {
+        let reason = if !cfg.block_ipv6_on_proxy
+            && is_run_session_id(rule.id)
+            && rule.kill_switch
+        {
+            "IPv6 blocked to enforce strict CLI session IPv4 proxy fallback"
+        } else {
+            "IPv6 blocked to force IPv4 proxy fallback"
+        };
+        return Ipv6ProxyRuleAction::DropIpv6Block(reason);
+    }
+    Ipv6ProxyRuleAction::Allow
+}
+
+#[allow(clippy::too_many_arguments)]
+fn classify_unresolved_ipv6_packet(
+    cfg: &AppConfig,
+    dns_state: &RuntimeDnsState,
+    next_hdr: u8,
+    dst_ip: Ipv6Addr,
+    dst_port: u16,
+    is_tcp_syn: bool,
+    flow_layer_active: bool,
+    resolution: Ipv6PidResolution,
+    run_protection: ActiveRunProtection,
+) -> UnresolvedIpv6Action {
+    if !cfg.engine_enabled || matches!(resolution, Ipv6PidResolution::Resolved(_)) {
+        return UnresolvedIpv6Action::PassThrough;
+    }
+    if should_drop_unknown_pid_dns(dns_state, IpAddr::V6(dst_ip), dst_port) {
+        return UnresolvedIpv6Action::DropDnsFailClosed;
+    }
+    if dst_port == 53
+        && dns_state.scope != DnsProxyScope::Off
+        && dns_state.bootstrap_ips.contains(&IpAddr::V6(dst_ip))
+    {
+        return UnresolvedIpv6Action::PassThrough;
+    }
+    let has_strict_ipv6 = run_protection.has_strict
+        || cfg.rules.iter().any(|r| {
+            r.enabled
+                && (matches!(r.action, RuleAction::Block)
+                    || (matches!(r.action, RuleAction::Proxy { .. })
+                        && r.kill_switch
+                        && cfg.block_ipv6_on_proxy))
+        });
+    let has_protective_ipv6 = has_strict_ipv6
+        || cfg.rules.iter().any(|r| {
+            r.enabled && matches!(r.action, RuleAction::Proxy { .. }) && r.kill_switch
+        })
+        || (cfg.block_ipv6_on_proxy
+            && (run_protection.has_proxy
+                || cfg
+                    .rules
+                    .iter()
+                    .any(|r| r.enabled && matches!(r.action, RuleAction::Proxy { .. }))
+                || cfg.system_updater.enabled));
+    if !has_protective_ipv6 {
+        return UnresolvedIpv6Action::PassThrough;
+    }
+    match resolution {
+        Ipv6PidResolution::Resolved(_) => UnresolvedIpv6Action::PassThrough,
+        Ipv6PidResolution::Ambiguous => UnresolvedIpv6Action::DropProtectedAmbiguous,
+        Ipv6PidResolution::TableQueryFailed => UnresolvedIpv6Action::DropProtectedTableQueryFailed,
+        Ipv6PidResolution::NotFound => {
+            if next_hdr == 17 {
+                if has_strict_ipv6 || !flow_layer_active {
+                    UnresolvedIpv6Action::DropStrictNotFound
+                } else {
+                    UnresolvedIpv6Action::PassThrough
+                }
+            } else if next_hdr == 6 && has_strict_ipv6 && is_tcp_syn {
+                UnresolvedIpv6Action::DropStrictNotFound
+            } else {
+                UnresolvedIpv6Action::PassThrough
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_unresolved_ipv6_resolution(
+    state: &SharedInterceptorState,
+    cfg: &AppConfig,
+    dns_state: &RuntimeDnsState,
+    next_hdr: u8,
+    proto_label: &str,
+    dst_ip: Ipv6Addr,
+    dst_port: u16,
+    is_tcp_syn: bool,
+    resolution: Ipv6PidResolution,
+) -> bool {
+    let flow_layer_active = state.flow_layer_active.load(Ordering::Acquire);
+    let run_protection = state.process_tree.active_run_protection();
+    let action = classify_unresolved_ipv6_packet(
+        cfg,
+        dns_state,
+        next_hdr,
+        dst_ip,
+        dst_port,
+        is_tcp_syn,
+        flow_layer_active,
+        resolution,
+        run_protection,
+    );
+    let (rule_name, reason) = match action {
+        UnresolvedIpv6Action::PassThrough => return false,
+        UnresolvedIpv6Action::DropDnsFailClosed => (
+            "System DNS",
+            "IPv6 DNS blocked: strict fail-closed on unresolved socket PID",
+        ),
+        UnresolvedIpv6Action::DropProtectedAmbiguous => (
+            "System IPv6 Guard",
+            "Outbound IPv6 dropped: ambiguous multi-process socket ownership",
+        ),
+        UnresolvedIpv6Action::DropProtectedTableQueryFailed => (
+            "System IPv6 Guard",
+            "Outbound IPv6 dropped: kernel IPv6 socket table query failed",
+        ),
+        UnresolvedIpv6Action::DropStrictNotFound => (
+            "System IPv6 Guard",
+            "Outbound IPv6 dropped: unresolved socket PID under strict protection",
+        ),
+    };
+    state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
+    emit_ipv6_block_event_rate_limited(
+        state,
+        0,
+        "system".into(),
+        String::new(),
+        None,
+        proto_label,
+        dst_ip,
+        dst_port,
+        "KILL_SWITCH_DROP",
+        rule_name.into(),
+        Some(reason.into()),
+    );
+    true
+}
+
 fn handle_outbound_ipv6_packet(
     pkt_slice: &[u8],
     addr: &WinDivertAddress,
@@ -4428,75 +4739,57 @@ fn handle_outbound_ipv6_packet(
     let proto_label = if next_hdr == 6 { "TCP" } else { "UDP" };
     let dns_state = state.dns_state.read().unwrap().clone();
 
-    let pid = state
-        .socket_pids
-        .get(&(true, next_hdr, src_port))
-        .and_then(|entries| {
-            let mut exact: Option<u32> = None;
-            let mut wildcard: Option<u32> = None;
-            let mut wildcard_ambiguous = false;
-            for entry in entries.iter() {
-                if !entry.matches_ipv6_packet(src_ip) {
-                    continue;
-                }
-                if let DualStackV4Eligibility::PureV6Only { local_ip, .. } = entry.v4_eligibility {
-                    if local_ip == src_ip {
-                        match exact {
-                            None => exact = Some(entry.pid),
-                            Some(prev) if prev != entry.pid => return None,
-                            Some(_) => {}
-                        }
-                    } else {
-                        match wildcard {
-                            None => wildcard = Some(entry.pid),
-                            Some(prev) if prev != entry.pid => wildcard_ambiguous = true,
-                            Some(_) => {}
-                        }
-                    }
-                }
-            }
-            match exact {
-                Some(pid) => {
-                    if wildcard_ambiguous || wildcard.is_some_and(|w| w != pid) {
-                        None
-                    } else {
-                        Some(pid)
-                    }
-                }
-                None if wildcard_ambiguous => None,
-                None => wildcard,
-            }
-        })
-        .or_else(|| {
+    let pid_res = match state.lookup_cached_ipv6_socket_pid(next_hdr, src_ip, src_port, dst_ip, dst_port) {
+        DualStackCachedSocketMatch::Exact(pid)
+        | DualStackCachedSocketMatch::Wildcard(pid) => Ipv6PidResolution::Resolved(pid),
+        DualStackCachedSocketMatch::Ambiguous => {
             if next_hdr == 6 {
-                lookup_tcp_pid_v6(src_port, dst_port)
+                match lookup_tcp_pid_v6(src_ip, src_port, dst_ip, dst_port) {
+                    Ipv6PidResolution::Resolved(pid) => Ipv6PidResolution::Resolved(pid),
+                    Ipv6PidResolution::TableQueryFailed => Ipv6PidResolution::TableQueryFailed,
+                    Ipv6PidResolution::Ambiguous | Ipv6PidResolution::NotFound => {
+                        Ipv6PidResolution::Ambiguous
+                    }
+                }
             } else {
-                lookup_udp_pid_v6(src_port)
+                Ipv6PidResolution::Ambiguous
             }
-        });
-
-    let Some(pid) = pid else {
-        if should_drop_unknown_pid_dns(&dns_state, IpAddr::V6(dst_ip), dst_port) {
-            state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
+        }
+        DualStackCachedSocketMatch::NotFound => {
             if next_hdr == 6 {
-                inject_ipv6_tcp_rst_to_client(pkt_slice, transport_offset, addr, api, handle);
+                lookup_tcp_pid_v6(src_ip, src_port, dst_ip, dst_port)
+            } else {
+                lookup_udp_pid_v6(src_ip, src_port)
             }
-            emit_ipv6_block_event_rate_limited(
+        }
+    };
+
+    let is_tcp_syn = next_hdr == 6
+        && pkt_slice.len() >= transport_offset + 14
+        && (pkt_slice[transport_offset + 13] & 0x02) != 0
+        && (pkt_slice[transport_offset + 13] & 0x10) == 0;
+
+    let pid = match pid_res {
+        Ipv6PidResolution::Resolved(pid) => pid,
+        other => {
+            if handle_unresolved_ipv6_resolution(
                 state,
-                0,
-                "system".into(),
-                String::new(),
-                None,
+                &cfg,
+                &dns_state,
+                next_hdr,
                 proto_label,
                 dst_ip,
                 dst_port,
-                "KILL_SWITCH_DROP",
-                "System DNS".into(),
-                Some("IPv6 DNS blocked: strict fail-closed on unresolved socket PID".into()),
-            );
-            return true;
+                is_tcp_syn,
+                other,
+            ) {
+                if next_hdr == 6 {
+                    inject_ipv6_tcp_rst_to_client(pkt_slice, transport_offset, addr, api, handle);
+                }
+                return true;
+            }
+            return false;
         }
-        return false;
     };
     if state.is_ignored_pid(pid) {
         return false;
@@ -4651,97 +4944,84 @@ fn handle_outbound_ipv6_packet(
                 .get(proxy_id)
                 .map(|h| h.healthy)
                 .unwrap_or(false);
-            if !cfg.block_ipv6_on_proxy && resolved.rule.id != SYSTEM_UPDATER_RULE_ID {
-                if let Some(matched) = state.check_direct_bypass(
-                    &cfg,
-                    resolved.rule.bypass_tailscale,
-                    resolved.rule.bypass_lan_direct,
-                    IpAddr::V6(dst_ip),
-                    dst_port,
-                ) {
-                    if direct_bypass_permitted_in_state(
+            let direct_bypass_match =
+                if !should_force_block_ipv6_for_proxy_rule(&cfg, &resolved.rule)
+                    && resolved.rule.id != SYSTEM_UPDATER_RULE_ID
+                {
+                    state.check_direct_bypass(
                         &cfg,
-                        resolved.rule.kill_switch,
-                        healthy,
-                        direct_reason.is_some(),
-                    ) {
-                        state.emit_direct_bypass_event_rate_limited(
-                            pid,
-                            resolved.exe_name,
-                            resolved.exe_path,
-                            resolved.root_process_name,
-                            proto_label,
-                            dst_ip.to_string(),
-                            dst_port,
-                            Some(resolved.rule.name),
-                            Some(direct_bypass_reason(matched).into()),
-                        );
-                        return false;
+                        resolved.rule.bypass_tailscale,
+                        resolved.rule.bypass_lan_direct,
+                        IpAddr::V6(dst_ip),
+                        dst_port,
+                    )
+                } else {
+                    None
+                };
+            match decide_ipv6_proxy_rule_action(
+                &cfg,
+                &resolved.rule,
+                healthy,
+                direct_reason,
+                direct_bypass_match,
+            ) {
+                Ipv6ProxyRuleAction::Allow => false,
+                Ipv6ProxyRuleAction::DirectBypass(matched) => {
+                    state.emit_direct_bypass_event_rate_limited(
+                        pid,
+                        resolved.exe_name,
+                        resolved.exe_path,
+                        resolved.root_process_name,
+                        proto_label,
+                        dst_ip.to_string(),
+                        dst_port,
+                        Some(resolved.rule.name),
+                        Some(direct_bypass_reason(matched).into()),
+                    );
+                    false
+                }
+                Ipv6ProxyRuleAction::DropKillSwitch(reason) => {
+                    state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
+                    if next_hdr == 6 {
+                        inject_ipv6_tcp_rst_to_client(pkt_slice, transport_offset, addr, api, handle);
                     }
+                    emit_ipv6_block_event_rate_limited(
+                        state,
+                        pid,
+                        resolved.exe_name,
+                        resolved.exe_path,
+                        resolved.root_process_name,
+                        proto_label,
+                        dst_ip,
+                        dst_port,
+                        "KILL_SWITCH_DROP",
+                        resolved.rule.name,
+                        Some(reason),
+                    );
+                    true
+                }
+                Ipv6ProxyRuleAction::DropIpv6Block(reason) => {
+                    state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
+                    // Fast RST so Happy Eyeballs falls back immediately to IPv4 transparent proxy
+                    if next_hdr == 6 {
+                        inject_ipv6_tcp_rst_to_client(pkt_slice, transport_offset, addr, api, handle);
+                    }
+                    emit_ipv6_block_event_rate_limited(
+                        state,
+                        pid,
+                        resolved.exe_name,
+                        resolved.exe_path,
+                        resolved.root_process_name,
+                        proto_label,
+                        dst_ip,
+                        dst_port,
+                        "IPV6_BLOCK",
+                        resolved.rule.name,
+                        Some(reason.into()),
+                    );
+                    true
                 }
             }
-            if let Some(direct_reason) = direct_reason {
-                state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
-                if next_hdr == 6 {
-                    inject_ipv6_tcp_rst_to_client(pkt_slice, transport_offset, addr, api, handle);
-                }
-                emit_ipv6_block_event_rate_limited(
-                    state,
-                    pid,
-                    resolved.exe_name,
-                    resolved.exe_path,
-                    resolved.root_process_name,
-                    proto_label,
-                    dst_ip,
-                    dst_port,
-                    "KILL_SWITCH_DROP",
-                    resolved.rule.name,
-                    Some(direct_reason),
-                );
-                return true;
-            }
-            if !healthy && resolved.rule.kill_switch {
-                state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
-                if next_hdr == 6 {
-                    inject_ipv6_tcp_rst_to_client(pkt_slice, transport_offset, addr, api, handle);
-                }
-                emit_ipv6_block_event_rate_limited(
-                    state,
-                    pid,
-                    resolved.exe_name,
-                    resolved.exe_path,
-                    resolved.root_process_name,
-                    proto_label,
-                    dst_ip,
-                    dst_port,
-                    "KILL_SWITCH_DROP",
-                    resolved.rule.name,
-                    Some("Upstream proxy unhealthy with Kill Switch enabled".into()),
-                );
-                return true;
-            }
-            if cfg.block_ipv6_on_proxy {
-                state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
-                // Fast RST so Happy Eyeballs falls back immediately to IPv4 transparent proxy
-                if next_hdr == 6 {
-                    inject_ipv6_tcp_rst_to_client(pkt_slice, transport_offset, addr, api, handle);
-                }
-                emit_ipv6_block_event_rate_limited(
-                    state,
-                    pid,
-                    resolved.exe_name,
-                    resolved.exe_path,
-                    resolved.root_process_name,
-                    proto_label,
-                    dst_ip,
-                    dst_port,
-                    "IPV6_BLOCK",
-                    resolved.rule.name,
-                    Some("IPv6 blocked to force IPv4 proxy fallback".into()),
-                );
-                return true;
-            }
-            false
         }
     }
 }
@@ -5998,56 +6278,119 @@ fn lookup_tcp_pid_v4(
     })
 }
 
-fn lookup_tcp_pid_v6(src_port: u16, dst_port: u16) -> Option<u32> {
-    let mut size: u32 = 0;
-    unsafe {
-        let res = GetExtendedTcpTable(
-            std::ptr::null_mut(),
-            &mut size,
-            0,
-            AF_INET6 as u32,
-            TCP_TABLE_OWNER_PID_ALL,
-            0,
-        );
-        if res != ERROR_INSUFFICIENT_BUFFER || size == 0 {
-            return None;
-        }
-        let mut buf = vec![0u8; size as usize + 1024];
-        let mut buf_size = buf.len() as u32;
-        if GetExtendedTcpTable(
-            buf.as_mut_ptr() as *mut c_void,
-            &mut buf_size,
-            0,
-            AF_INET6 as u32,
-            TCP_TABLE_OWNER_PID_ALL,
-            0,
-        ) != NO_ERROR
-        {
-            return None;
-        }
-        if buf.len() < std::mem::size_of::<MIB_TCP6TABLE_OWNER_PID>() {
-            return None;
-        }
-        let table = &*(buf.as_ptr() as *const MIB_TCP6TABLE_OWNER_PID);
-        let count = table.dwNumEntries as usize;
-        let max_rows = (buf.len() - std::mem::size_of::<u32>())
-            / std::mem::size_of::<MIB_TCP6ROW_OWNER_PID>();
-        let rows = std::slice::from_raw_parts(table.table.as_ptr(), count.min(max_rows));
+fn match_tcp_v6_rows<I>(
+    src_ip: Ipv6Addr,
+    src_port: u16,
+    dst_ip: Ipv6Addr,
+    dst_port: u16,
+    rows: I,
+) -> Ipv6PidResolution
+where
+    I: IntoIterator<Item = (Ipv6Addr, u16, Ipv6Addr, u16, u32)>,
+{
+    let mut exact_pid: Option<u32> = None;
+    let mut exact_ambiguous = false;
+    let mut wildcard_pid: Option<u32> = None;
+    let mut wildcard_ambiguous = false;
 
-        let mut port_fallback = None;
-        for row in rows {
-            let l_port = u16::from_be(row.dwLocalPort as u16);
-            if l_port != src_port {
-                continue;
-            }
-            let r_port = u16::from_be(row.dwRemotePort as u16);
-            if r_port == dst_port {
-                return Some(row.dwOwningPid);
-            }
-            port_fallback = Some(row.dwOwningPid);
+    for (l_ip, l_port, r_ip, r_port, pid) in rows {
+        if pid == 0 || l_port != src_port || r_ip != dst_ip || r_port != dst_port {
+            continue;
         }
-        port_fallback
+        if l_ip == src_ip {
+            match exact_pid {
+                None => exact_pid = Some(pid),
+                Some(prev) if prev != pid => exact_ambiguous = true,
+                Some(_) => {}
+            }
+        } else if l_ip.is_unspecified() {
+            match wildcard_pid {
+                None => wildcard_pid = Some(pid),
+                Some(prev) if prev != pid => wildcard_ambiguous = true,
+                Some(_) => {}
+            }
+        }
     }
+
+    if exact_ambiguous {
+        Ipv6PidResolution::Ambiguous
+    } else if let Some(pid) = exact_pid {
+        Ipv6PidResolution::Resolved(pid)
+    } else if wildcard_ambiguous {
+        Ipv6PidResolution::Ambiguous
+    } else if let Some(pid) = wildcard_pid {
+        Ipv6PidResolution::Resolved(pid)
+    } else {
+        Ipv6PidResolution::NotFound
+    }
+}
+
+fn lookup_tcp_pid_v6_with<F>(
+    src_ip: Ipv6Addr,
+    src_port: u16,
+    dst_ip: Ipv6Addr,
+    dst_port: u16,
+    fetch: F,
+) -> Ipv6PidResolution
+where
+    F: FnMut(*mut c_void, &mut u32) -> u32,
+{
+    let Ok(buf) = query_win32_table_with_retry(fetch) else {
+        return Ipv6PidResolution::TableQueryFailed;
+    };
+    if buf.is_empty() {
+        return Ipv6PidResolution::NotFound;
+    }
+    let buf_bytes = buf.len() * std::mem::size_of::<u32>();
+    if buf_bytes < std::mem::size_of::<u32>() {
+        return Ipv6PidResolution::TableQueryFailed;
+    }
+    let count = buf[0] as usize;
+    if count == 0 {
+        return Ipv6PidResolution::NotFound;
+    }
+    let max_rows =
+        (buf_bytes - std::mem::size_of::<u32>()) / std::mem::size_of::<MIB_TCP6ROW_OWNER_PID>();
+    if count > max_rows {
+        return Ipv6PidResolution::TableQueryFailed;
+    }
+    unsafe {
+        let table = &*(buf.as_ptr() as *const MIB_TCP6TABLE_OWNER_PID);
+        let rows = std::slice::from_raw_parts(table.table.as_ptr(), count);
+        match_tcp_v6_rows(
+            src_ip,
+            src_port,
+            dst_ip,
+            dst_port,
+            rows.iter().map(|row| {
+                (
+                    Ipv6Addr::from(row.ucLocalAddr),
+                    u16::from_be(row.dwLocalPort as u16),
+                    Ipv6Addr::from(row.ucRemoteAddr),
+                    u16::from_be(row.dwRemotePort as u16),
+                    row.dwOwningPid,
+                )
+            }),
+        )
+    }
+}
+
+fn lookup_tcp_pid_v6(
+    src_ip: Ipv6Addr,
+    src_port: u16,
+    dst_ip: Ipv6Addr,
+    dst_port: u16,
+) -> Ipv6PidResolution {
+    lookup_tcp_pid_v6_with(src_ip, src_port, dst_ip, dst_port, |ptr, size_ptr| unsafe {
+        GetExtendedTcpTable(
+            ptr,
+            size_ptr,
+            0,
+            AF_INET6 as u32,
+            TCP_TABLE_OWNER_PID_ALL,
+            0,
+        )
+    })
 }
 
 const MAX_WIN32_TABLE_RETRIES: usize = 5;
@@ -6172,39 +6515,77 @@ fn lookup_kernel_ipv4_udp_pid(src_ip: Ipv4Addr, src_port: u16) -> UdpPidResoluti
     aggregate_kernel_ipv4_udp_tables(v4_res, v6_res)
 }
 
-fn lookup_udp_pid_v6(src_port: u16) -> Option<u32> {
-    let buf = query_win32_table_with_retry(|ptr, size_ptr| unsafe {
-        GetExtendedUdpTable(ptr, size_ptr, 0, AF_INET6 as u32, UDP_TABLE_OWNER_PID, 0)
-    })
-    .ok()?;
+fn match_udp_v6_rows<I>(src_ip: Ipv6Addr, src_port: u16, rows: I) -> Ipv6PidResolution
+where
+    I: IntoIterator<Item = (Ipv6Addr, u16, u32)>,
+{
+    let mut candidate_pid: Option<u32> = None;
+    let mut ambiguous = false;
+    for (l_ip, l_port, pid) in rows {
+        if pid == 0 || l_port != src_port {
+            continue;
+        }
+        if l_ip == src_ip || l_ip.is_unspecified() {
+            match candidate_pid {
+                None => candidate_pid = Some(pid),
+                Some(prev) if prev != pid => ambiguous = true,
+                Some(_) => {}
+            }
+        }
+    }
+    if ambiguous {
+        Ipv6PidResolution::Ambiguous
+    } else if let Some(pid) = candidate_pid {
+        Ipv6PidResolution::Resolved(pid)
+    } else {
+        Ipv6PidResolution::NotFound
+    }
+}
+
+fn lookup_udp_pid_v6_with<F>(src_ip: Ipv6Addr, src_port: u16, fetch: F) -> Ipv6PidResolution
+where
+    F: FnMut(*mut c_void, &mut u32) -> u32,
+{
+    let Ok(buf) = query_win32_table_with_retry(fetch) else {
+        return Ipv6PidResolution::TableQueryFailed;
+    };
     if buf.is_empty() {
-        return None;
+        return Ipv6PidResolution::NotFound;
     }
     let buf_bytes = buf.len() * std::mem::size_of::<u32>();
     if buf_bytes < std::mem::size_of::<u32>() {
-        return None;
+        return Ipv6PidResolution::TableQueryFailed;
     }
     let count = buf[0] as usize;
     if count == 0 {
-        return None;
+        return Ipv6PidResolution::NotFound;
     }
     let max_rows =
         (buf_bytes - std::mem::size_of::<u32>()) / std::mem::size_of::<MIB_UDP6ROW_OWNER_PID>();
     if count > max_rows {
-        return None;
+        return Ipv6PidResolution::TableQueryFailed;
     }
     unsafe {
         let table = &*(buf.as_ptr() as *const MIB_UDP6TABLE_OWNER_PID);
         let rows = std::slice::from_raw_parts(table.table.as_ptr(), count);
-
-        for row in rows {
-            let l_port = u16::from_be(row.dwLocalPort as u16);
-            if l_port == src_port {
-                return Some(row.dwOwningPid);
-            }
-        }
-        None
+        match_udp_v6_rows(
+            src_ip,
+            src_port,
+            rows.iter().map(|row| {
+                (
+                    Ipv6Addr::from(row.ucLocalAddr),
+                    u16::from_be(row.dwLocalPort as u16),
+                    row.dwOwningPid,
+                )
+            }),
+        )
     }
+}
+
+fn lookup_udp_pid_v6(src_ip: Ipv6Addr, src_port: u16) -> Ipv6PidResolution {
+    lookup_udp_pid_v6_with(src_ip, src_port, |ptr, size_ptr| unsafe {
+        GetExtendedUdpTable(ptr, size_ptr, 0, AF_INET6 as u32, UDP_TABLE_OWNER_PID, 0)
+    })
 }
 
 fn match_dual_stack_tcp_v4_rows<I>(
@@ -8279,7 +8660,7 @@ mod tests {
             fn emit(&self, _event: ConnectionEvent) {}
         }
 
-        let helper = crate::process_tree::test_support::IsolatedTestExe::spawn("tcp_retarget", 3000);
+        let helper = crate::process_tree::test_support::IsolatedTestExe::spawn_idle("tcp_retarget");
         let live_pid = helper.pid();
 
         let proxy_id = BUILTIN_MIHOMO_PROXY_ID;
@@ -9391,7 +9772,7 @@ mod tests {
             DnsPort53Decision::BlockKillSwitch
         );
 
-        let helper = crate::process_tree::test_support::IsolatedTestExe::spawn("ks_revoke", 3000);
+        let helper = crate::process_tree::test_support::IsolatedTestExe::spawn_idle("ks_revoke");
         let rule_id = Uuid::new_v4();
         let rule = AppRule {
             id: rule_id,
@@ -12208,6 +12589,7 @@ mod tests {
             &protected_cfg,
             dst_ip,
             443,
+            true,
             TcpPidResolution::Ambiguous,
         ));
         assert!(handle_unresolved_ipv4_tcp_resolution(
@@ -12215,6 +12597,7 @@ mod tests {
             &protected_cfg,
             dst_ip,
             8443,
+            true,
             TcpPidResolution::TableQueryFailed,
         ));
         assert_eq!(state.counters.total_blocked.load(Ordering::Relaxed), 2);
@@ -12234,6 +12617,7 @@ mod tests {
             &protected_cfg,
             dst_ip,
             443,
+            true,
             TcpPidResolution::NotFound,
         ));
         assert!(handle_unresolved_ipv4_tcp_resolution(
@@ -12241,6 +12625,7 @@ mod tests {
             &protected_cfg,
             dst_ip,
             53,
+            true,
             TcpPidResolution::NotFound,
         ));
         assert!(!handle_unresolved_ipv4_tcp_resolution(
@@ -12248,6 +12633,7 @@ mod tests {
             &protected_cfg,
             Ipv4Addr::new(223, 5, 5, 5),
             53,
+            true,
             TcpPidResolution::Ambiguous,
         ));
 
@@ -12274,7 +12660,9 @@ mod tests {
                 &RuntimeDnsState::default(),
                 dst_ip,
                 443,
+                true,
                 TcpPidResolution::Ambiguous,
+                ActiveRunProtection::default(),
             ),
             UnresolvedTcpAction::PassThrough
         );
@@ -12285,7 +12673,9 @@ mod tests {
                 &RuntimeDnsState::default(),
                 dst_ip,
                 443,
+                true,
                 TcpPidResolution::Ambiguous,
+                ActiveRunProtection::default(),
             ),
             UnresolvedTcpAction::PassThrough
         );
@@ -12520,5 +12910,469 @@ mod tests {
             UdpPidResolution::TableQueryFailed,
             after_all,
         ));
+    }
+
+    #[test]
+    fn strict_cli_run_session_blocks_ipv6_even_when_global_ipv6_block_disabled() {
+        let mut cfg = AppConfig::default();
+        cfg.engine_enabled = true;
+        cfg.block_ipv6_on_proxy = false;
+
+        let strict_run_id = antlane_common::new_run_session_id();
+        let strict_rule = AppRule {
+            id: strict_run_id,
+            name: "run: curl.exe".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "curl.exe".into(),
+            include_children: true,
+            kill_switch: true,
+            action: RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: true,
+            bypass_lan_direct: true,
+        };
+        assert!(should_force_block_ipv6_for_proxy_rule(&cfg, &strict_rule));
+        assert_eq!(
+            decide_ipv6_proxy_rule_action(
+                &cfg,
+                &strict_rule,
+                true,
+                None,
+                Some(DirectBypassMatch::Tailscale),
+            ),
+            Ipv6ProxyRuleAction::DropIpv6Block(
+                "IPv6 blocked to enforce strict CLI session IPv4 proxy fallback"
+            )
+        );
+        assert_eq!(
+            decide_ipv6_proxy_rule_action(&cfg, &strict_rule, false, None, None),
+            Ipv6ProxyRuleAction::DropKillSwitch(
+                "Upstream proxy unhealthy with Kill Switch enabled".into()
+            )
+        );
+
+        let non_strict_rule = AppRule {
+            kill_switch: false,
+            ..strict_rule.clone()
+        };
+        assert!(!should_force_block_ipv6_for_proxy_rule(&cfg, &non_strict_rule));
+        assert_eq!(
+            decide_ipv6_proxy_rule_action(&cfg, &non_strict_rule, true, None, None),
+            Ipv6ProxyRuleAction::Allow
+        );
+        assert_eq!(
+            decide_ipv6_proxy_rule_action(
+                &cfg,
+                &non_strict_rule,
+                true,
+                None,
+                Some(DirectBypassMatch::LanAllowlist),
+            ),
+            Ipv6ProxyRuleAction::DirectBypass(DirectBypassMatch::LanAllowlist)
+        );
+    }
+
+    #[test]
+    fn unknown_pid_ipv4_tcp_respects_active_cli_run_session_protection_and_recovers_on_exit() {
+        let tracker = ProcessTreeTracker::new();
+        let mut cfg = AppConfig::default();
+        cfg.engine_enabled = true;
+        cfg.rules.clear();
+        cfg.system_updater.enabled = false;
+
+        let dns_with_bootstrap = RuntimeDnsState {
+            scope: DnsProxyScope::ControlledApps,
+            bootstrap_ips: vec![IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5))],
+            ..RuntimeDnsState::default()
+        };
+        let remote_ip = Ipv4Addr::new(93, 184, 216, 34);
+
+        assert_eq!(
+            classify_unresolved_ipv4_tcp_packet(
+                &cfg,
+                &dns_with_bootstrap,
+                remote_ip,
+                443,
+                true,
+                TcpPidResolution::Ambiguous,
+                tracker.active_run_protection(),
+            ),
+            UnresolvedTcpAction::PassThrough
+        );
+
+        // 1. Non-strict proxy CLI session drops Ambiguous & TableQueryFailed, allows NotFound
+        let proxy_sid = antlane_common::new_run_session_id();
+        tracker.register_run_session(crate::process_tree::EphemeralRunSession {
+            session_id: proxy_sid,
+            root_pid: 901_001,
+            root_creation_time: 100,
+            root_exe_path: r"c:\windows\system32\curl.exe".into(),
+            root_exe_name: "curl.exe".into(),
+            rule: AppRule {
+                id: proxy_sid,
+                name: "run: curl.exe".into(),
+                enabled: true,
+                match_mode: MatchMode::ProcessName,
+                pattern: "curl.exe".into(),
+                include_children: true,
+                kill_switch: false,
+                action: RuleAction::Proxy {
+                    proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                },
+                mihomo_target: None,
+                allow_quic: false,
+                bypass_tailscale: false,
+                bypass_lan_direct: false,
+            },
+            owner_client_pid: 901_000,
+            owner_client_creation_time: 50,
+            owner_sid: vec![1, 2],
+            detached: false,
+            created_at: Instant::now(),
+        });
+        let prot = tracker.active_run_protection();
+        assert_eq!(
+            classify_unresolved_ipv4_tcp_packet(
+                &cfg,
+                &dns_with_bootstrap,
+                remote_ip,
+                443,
+                true,
+                TcpPidResolution::Ambiguous,
+                prot,
+            ),
+            UnresolvedTcpAction::DropProtectedAmbiguous
+        );
+        assert_eq!(
+            classify_unresolved_ipv4_tcp_packet(
+                &cfg,
+                &dns_with_bootstrap,
+                remote_ip,
+                443,
+                true,
+                TcpPidResolution::TableQueryFailed,
+                prot,
+            ),
+            UnresolvedTcpAction::DropProtectedTableQueryFailed
+        );
+        assert_eq!(
+            classify_unresolved_ipv4_tcp_packet(
+                &cfg,
+                &dns_with_bootstrap,
+                remote_ip,
+                443,
+                true,
+                TcpPidResolution::NotFound,
+                prot,
+            ),
+            UnresolvedTcpAction::PassThrough
+        );
+
+        // 2. Strict CLI session drops NotFound on SYN, allows NotFound on non-SYN, exempts bootstrap DNS
+        let strict_sid = antlane_common::new_run_session_id();
+        tracker.register_run_session(crate::process_tree::EphemeralRunSession {
+            session_id: strict_sid,
+            root_pid: 901_002,
+            root_creation_time: 200,
+            root_exe_path: r"c:\windows\system32\curl.exe".into(),
+            root_exe_name: "curl.exe".into(),
+            rule: AppRule {
+                id: strict_sid,
+                name: "run: curl.exe".into(),
+                enabled: true,
+                match_mode: MatchMode::ProcessName,
+                pattern: "curl.exe".into(),
+                include_children: true,
+                kill_switch: true,
+                action: RuleAction::Proxy {
+                    proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                },
+                mihomo_target: None,
+                allow_quic: false,
+                bypass_tailscale: false,
+                bypass_lan_direct: false,
+            },
+            owner_client_pid: 901_000,
+            owner_client_creation_time: 50,
+            owner_sid: vec![1, 2],
+            detached: false,
+            created_at: Instant::now(),
+        });
+        let strict_prot = tracker.active_run_protection();
+        assert_eq!(
+            classify_unresolved_ipv4_tcp_packet(
+                &cfg,
+                &dns_with_bootstrap,
+                remote_ip,
+                443,
+                true,
+                TcpPidResolution::NotFound,
+                strict_prot,
+            ),
+            UnresolvedTcpAction::DropStrictNotFound
+        );
+        assert_eq!(
+            classify_unresolved_ipv4_tcp_packet(
+                &cfg,
+                &dns_with_bootstrap,
+                remote_ip,
+                443,
+                false,
+                TcpPidResolution::NotFound,
+                strict_prot,
+            ),
+            UnresolvedTcpAction::PassThrough
+        );
+        assert_eq!(
+            classify_unresolved_ipv4_tcp_packet(
+                &cfg,
+                &dns_with_bootstrap,
+                Ipv4Addr::new(223, 5, 5, 5),
+                53,
+                true,
+                TcpPidResolution::NotFound,
+                strict_prot,
+            ),
+            UnresolvedTcpAction::PassThrough
+        );
+
+        tracker.remove_run_session_internal(strict_sid);
+        tracker.remove_run_session_internal(proxy_sid);
+        assert_eq!(
+            classify_unresolved_ipv4_tcp_packet(
+                &cfg,
+                &dns_with_bootstrap,
+                remote_ip,
+                443,
+                true,
+                TcpPidResolution::Ambiguous,
+                tracker.active_run_protection(),
+            ),
+            UnresolvedTcpAction::PassThrough
+        );
+    }
+
+    #[test]
+    fn unknown_pid_ipv6_tcp_and_udp_respect_strict_cli_and_table_resolution() {
+        let mut cfg = AppConfig::default();
+        cfg.engine_enabled = true;
+        cfg.block_ipv6_on_proxy = false;
+        cfg.rules.clear();
+        cfg.system_updater.enabled = false;
+
+        let dns_state = RuntimeDnsState {
+            scope: DnsProxyScope::ControlledApps,
+            bootstrap_ips: vec![IpAddr::V6("2400:3200::1".parse().unwrap())],
+            ..RuntimeDnsState::default()
+        };
+        let remote_v6: Ipv6Addr = "2606:4700:4700::1111".parse().unwrap();
+        let local_v6: Ipv6Addr = "2001:db8::10".parse().unwrap();
+
+        // Baseline: no rules, no CLI sessions -> PassThrough
+        assert_eq!(
+            classify_unresolved_ipv6_packet(
+                &cfg,
+                &dns_state,
+                6,
+                remote_v6,
+                443,
+                true,
+                true,
+                Ipv6PidResolution::Ambiguous,
+                ActiveRunProtection::default(),
+            ),
+            UnresolvedIpv6Action::PassThrough
+        );
+
+        // Strict CLI session active even with block_ipv6_on_proxy = false:
+        let strict_prot = ActiveRunProtection {
+            has_proxy: true,
+            has_strict: true,
+        };
+        assert_eq!(
+            classify_unresolved_ipv6_packet(
+                &cfg,
+                &dns_state,
+                6,
+                remote_v6,
+                443,
+                true,
+                true,
+                Ipv6PidResolution::Ambiguous,
+                strict_prot,
+            ),
+            UnresolvedIpv6Action::DropProtectedAmbiguous
+        );
+        assert_eq!(
+            classify_unresolved_ipv6_packet(
+                &cfg,
+                &dns_state,
+                6,
+                remote_v6,
+                443,
+                true,
+                true,
+                Ipv6PidResolution::TableQueryFailed,
+                strict_prot,
+            ),
+            UnresolvedIpv6Action::DropProtectedTableQueryFailed
+        );
+        assert_eq!(
+            classify_unresolved_ipv6_packet(
+                &cfg,
+                &dns_state,
+                6,
+                remote_v6,
+                443,
+                true,
+                true,
+                Ipv6PidResolution::NotFound,
+                strict_prot,
+            ),
+            UnresolvedIpv6Action::DropStrictNotFound
+        );
+        assert_eq!(
+            classify_unresolved_ipv6_packet(
+                &cfg,
+                &dns_state,
+                6,
+                remote_v6,
+                443,
+                false,
+                true,
+                Ipv6PidResolution::NotFound,
+                strict_prot,
+            ),
+            UnresolvedIpv6Action::PassThrough
+        );
+        // IPv6 UDP NotFound drops under strict CLI session even when flow_layer_active = true
+        assert_eq!(
+            classify_unresolved_ipv6_packet(
+                &cfg,
+                &dns_state,
+                17,
+                remote_v6,
+                443,
+                false,
+                true,
+                Ipv6PidResolution::NotFound,
+                strict_prot,
+            ),
+            UnresolvedIpv6Action::DropStrictNotFound
+        );
+        // Bootstrap IPv6 DNS remains exempted
+        assert_eq!(
+            classify_unresolved_ipv6_packet(
+                &cfg,
+                &dns_state,
+                17,
+                "2400:3200::1".parse().unwrap(),
+                53,
+                false,
+                false,
+                Ipv6PidResolution::NotFound,
+                strict_prot,
+            ),
+            UnresolvedIpv6Action::PassThrough
+        );
+
+        // Verify match_tcp_v6_rows and match_udp_v6_rows ambiguity + exact preference
+        assert_eq!(
+            match_tcp_v6_rows(
+                local_v6,
+                50000,
+                remote_v6,
+                443,
+                vec![
+                    (Ipv6Addr::UNSPECIFIED, 50000, remote_v6, 443, 100),
+                    (local_v6, 50000, remote_v6, 443, 200),
+                ],
+            ),
+            Ipv6PidResolution::Resolved(200)
+        );
+        assert_eq!(
+            match_tcp_v6_rows(
+                local_v6,
+                50000,
+                remote_v6,
+                443,
+                vec![
+                    (local_v6, 50000, remote_v6, 443, 200),
+                    (local_v6, 50000, remote_v6, 443, 300),
+                ],
+            ),
+            Ipv6PidResolution::Ambiguous
+        );
+        assert_eq!(
+            match_tcp_v6_rows(
+                local_v6,
+                50000,
+                remote_v6,
+                443,
+                vec![(Ipv6Addr::UNSPECIFIED, 50000, remote_v6, 443, 100)],
+            ),
+            Ipv6PidResolution::Resolved(100)
+        );
+        assert_eq!(
+            match_tcp_v6_rows(
+                local_v6,
+                50000,
+                remote_v6,
+                443,
+                vec![
+                    (Ipv6Addr::UNSPECIFIED, 50000, remote_v6, 443, 100),
+                    (Ipv6Addr::UNSPECIFIED, 50000, remote_v6, 443, 101),
+                ],
+            ),
+            Ipv6PidResolution::Ambiguous
+        );
+        // Partial address/port mismatches MUST NOT guess a PID (must return NotFound for fail-closed handling)
+        let other_remote_v6: Ipv6Addr = "2001:4860:4860::8888".parse().unwrap();
+        let other_local_v6: Ipv6Addr = "2001:db8::99".parse().unwrap();
+        assert_eq!(
+            match_tcp_v6_rows(
+                local_v6,
+                50000,
+                remote_v6,
+                443,
+                vec![
+                    (local_v6, 50000, other_remote_v6, 443, 200),
+                    (Ipv6Addr::UNSPECIFIED, 50000, other_remote_v6, 443, 201),
+                    (other_local_v6, 50000, remote_v6, 443, 202),
+                ],
+            ),
+            Ipv6PidResolution::NotFound
+        );
+        assert_eq!(
+            match_udp_v6_rows(
+                local_v6,
+                5353,
+                vec![
+                    (local_v6, 5353, 101),
+                    (Ipv6Addr::UNSPECIFIED, 5353, 202),
+                ],
+            ),
+            Ipv6PidResolution::Ambiguous
+        );
+        assert_eq!(
+            match_udp_v6_rows(
+                local_v6,
+                5353,
+                vec![(Ipv6Addr::UNSPECIFIED, 5353, 202)],
+            ),
+            Ipv6PidResolution::Resolved(202)
+        );
+        assert_eq!(
+            lookup_tcp_pid_v6_with(local_v6, 50000, remote_v6, 443, |_, _| 5),
+            Ipv6PidResolution::TableQueryFailed
+        );
+        assert_eq!(
+            lookup_udp_pid_v6_with(local_v6, 5353, |_, _| ERROR_NO_DATA),
+            Ipv6PidResolution::NotFound
+        );
     }
 }

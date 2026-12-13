@@ -268,6 +268,7 @@ pub struct AntlaneEngine {
     github_bridges: AsyncMutex<HashMap<Uuid, CachedGitHubBridge>>,
     rule_mutation_lock: AsyncMutex<()>,
     wsl_runtime_lock: AsyncMutex<()>,
+    shutting_down: AtomicBool,
     mihomo_policy_resync: Mutex<MihomoPolicyResyncState>,
     started_at_ms: u64,
     bg_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
@@ -346,6 +347,7 @@ impl AntlaneEngine {
         };
 
         let process_tree = Arc::new(ProcessTreeTracker::new());
+        process_tree.set_block_ipv6_on_proxy(config.block_ipv6_on_proxy);
         process_tree.update_rules(&config.rules);
         let service_resolver = Arc::new(ServicePidResolver::new());
 
@@ -673,6 +675,7 @@ impl AntlaneEngine {
             seen_mixed_event_ids: Mutex::new(HashSet::new()),
             rule_mutation_lock: AsyncMutex::new(()),
             wsl_runtime_lock: AsyncMutex::new(()),
+            shutting_down: AtomicBool::new(false),
             mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
             started_at_ms: now_unix_ms(),
             bg_tasks: Mutex::new(Vec::new()),
@@ -713,6 +716,7 @@ impl AntlaneEngine {
         );
 
         let process_tree = Arc::new(ProcessTreeTracker::new());
+        process_tree.set_block_ipv6_on_proxy(config.block_ipv6_on_proxy);
         process_tree.update_rules(&config.rules);
         let initial_compiled_lan_targets =
             compile_valid_lan_targets(&config.direct_bypass.lan_targets);
@@ -783,6 +787,7 @@ impl AntlaneEngine {
             seen_mixed_event_ids: Mutex::new(HashSet::new()),
             rule_mutation_lock: AsyncMutex::new(()),
             wsl_runtime_lock: AsyncMutex::new(()),
+            shutting_down: AtomicBool::new(false),
             mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
             started_at_ms: 0,
             bg_tasks: Mutex::new(Vec::new()),
@@ -2031,6 +2036,21 @@ impl AntlaneEngine {
     }
 
     pub async fn set_engine_enabled(&self, enabled: bool) -> Result<()> {
+        self.set_engine_enabled_with_strict_terminator(
+            enabled,
+            terminate_strict_sessions_before_engine_disable,
+        )
+        .await
+    }
+
+    async fn set_engine_enabled_with_strict_terminator<FTerm>(
+        &self,
+        enabled: bool,
+        mut terminate_strict: FTerm,
+    ) -> Result<()>
+    where
+        FTerm: FnMut(&SharedInterceptorState, &str) -> Result<usize>,
+    {
         let _rule_guard = self.rule_mutation_lock.lock().await;
         self.ensure_config_writable()?;
         if enabled
@@ -2067,6 +2087,9 @@ impl AntlaneEngine {
                 Ok(())
             },
             || {
+                if !enabled {
+                    terminate_strict(&self.state, "engine disable")?;
+                }
                 {
                     let mut cfg = self.state.config.write().unwrap();
                     let mut next_cfg = cfg.clone();
@@ -2079,8 +2102,9 @@ impl AntlaneEngine {
             },
             |wfp_guard| {
                 if !enabled {
-                    // save_config failed after permits were revoked; restore permits under the same
-                    // critical section so kernel enforcement matches the unchanged engine_enabled=true state.
+                    // Abort before committing disabled state (strict termination or save_config
+                    // failed); restore permits under the same critical section so kernel enforcement
+                    // matches the unchanged engine_enabled=true state.
                     self.sync_wfp_state_locked(wfp_guard, relay_port)?;
                 }
                 Ok(())
@@ -2108,9 +2132,12 @@ impl AntlaneEngine {
         self.ensure_config_writable()?;
         {
             let mut cfg = self.state.config.write().unwrap();
+            let mut next_cfg = cfg.clone();
+            next_cfg.block_ipv6_on_proxy = enabled;
+            save_config(&self.config_path, &next_cfg)?;
             cfg.block_ipv6_on_proxy = enabled;
-            save_config(&self.config_path, &cfg)?;
         }
+        self.state.process_tree.set_block_ipv6_on_proxy(enabled);
         self.state.ipv6_log_last.clear();
         self.state.clear_caches();
         let wfp_res = self.sync_wfp_state().await;
@@ -3128,6 +3155,9 @@ impl AntlaneEngine {
     }
 
     async fn ensure_run_ready(&self) -> Result<MihomoMode> {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err(anyhow!("Antlane 后台服务正在关闭，无法启动新的代理会话"));
+        }
         let engine_enabled = self.state.config.read().unwrap().engine_enabled;
         if !engine_enabled {
             return Err(anyhow!("Antlane 代理引擎当前已关闭，请先在 Antlane 中启用引擎"));
@@ -3329,6 +3359,95 @@ impl AntlaneEngine {
             warning,
         })
     }
+}
+
+fn check_strict_run_persistent_rule_conflict(
+    persistent_match: Option<&AppRule>,
+    policy: &RunSessionPolicy,
+    block_ipv6_on_proxy: bool,
+    client_elevated: bool,
+) -> Result<()> {
+    if !policy.fail_closed {
+        return Ok(());
+    }
+    let Some(rule) = persistent_match else {
+        return Ok(());
+    };
+    let rule_label = if client_elevated {
+        format!("「{}」", rule.name)
+    } else {
+        String::new()
+    };
+    match rule.action {
+        RuleAction::Direct => Err(anyhow!(
+            "无法以 --fail-closed / --strict 模式启动：目标程序已被管理员持久化直连（DIRECT）规则{}覆盖，无法兑现严格防泄漏保护",
+            rule_label
+        )),
+        RuleAction::Proxy { .. } => {
+            if !rule.kill_switch {
+                return Err(anyhow!(
+                    "无法以 --fail-closed / --strict 模式启动：目标程序已匹配管理员持久化代理规则{}（未开启 Kill Switch），该规则优先于临时参数生效，无法兑现严格防泄漏保护",
+                    rule_label
+                ));
+            }
+            if !block_ipv6_on_proxy {
+                return Err(anyhow!(
+                    "无法以 --fail-closed / --strict 模式启动：目标程序已匹配管理员持久化代理规则{}且全局代理 IPv6 阻断未开启，严格防泄漏无法独立保证",
+                    rule_label
+                ));
+            }
+            if (rule.bypass_tailscale && !policy.bypass_tailscale)
+                || (rule.bypass_lan_direct && !policy.bypass_lan_direct)
+            {
+                return Err(anyhow!(
+                    "无法以 --fail-closed / --strict 模式启动：目标程序已匹配允许额外直连旁路的管理员持久化规则{}，与本次严格会话策略冲突",
+                    rule_label
+                ));
+            }
+            if rule
+                .mihomo_target
+                .as_deref()
+                .is_some_and(is_direct_like_outbound)
+            {
+                return Err(anyhow!(
+                    "无法以 --fail-closed / --strict 模式启动：目标程序已匹配指向直连出站的管理员持久化规则{}，无法兑现严格防泄漏保护",
+                    rule_label
+                ));
+            }
+            Ok(())
+        }
+        RuleAction::Block => Ok(()),
+    }
+}
+
+impl AntlaneEngine {
+    async fn rollback_run_session_mihomo_policies(
+        &self,
+        prev_combined: &[AppRule],
+        block_ipv6: bool,
+        context: &str,
+    ) {
+        match self
+            .mihomo
+            .set_rule_policies(
+                extract_mihomo_rule_bindings(prev_combined),
+                extract_mihomo_kill_switch_rules(prev_combined),
+                has_non_ks_allow_quic_auto_rules(prev_combined),
+                block_ipv6,
+            )
+            .await
+        {
+            Ok(_) => self.clear_mihomo_policy_resync_pending(),
+            Err(e) => {
+                warn!(
+                    "Failed rolling back mihomo policies after {} (will retry): {}",
+                    context, e
+                );
+                self.mark_mihomo_policy_resync_pending(std::time::Instant::now());
+            }
+        }
+        self.apply_current_mihomo_snapshot();
+    }
 
     pub async fn validate_run_policy(
         &self,
@@ -3351,7 +3470,7 @@ impl AntlaneEngine {
         policy: RunSessionPolicy,
         detached: bool,
     ) -> Result<RunSessionRegistration> {
-        let mihomo_mode = self.ensure_run_ready().await?;
+        let _ = self.ensure_run_ready().await?;
 
         if client_pid <= 4 || target_pid <= 4 {
             return Err(anyhow!("无效的客户端或目标进程 PID"));
@@ -3397,6 +3516,7 @@ impl AntlaneEngine {
         )?;
 
         let _rule_guard = self.rule_mutation_lock.lock().await;
+        let mihomo_mode = self.ensure_run_ready().await?;
         let (total_sessions, user_sessions) =
             self.state.process_tree.active_run_session_counts(&client_sid);
         if total_sessions >= MAX_ACTIVE_RUN_SESSIONS || user_sessions >= MAX_RUN_SESSIONS_PER_USER {
@@ -3418,6 +3538,12 @@ impl AntlaneEngine {
             &target_rec.exe_name,
             target_rec.package_family_name.as_deref(),
         );
+        check_strict_run_persistent_rule_conflict(
+            persistent_match.as_ref(),
+            &policy,
+            block_ipv6,
+            client_elevated,
+        )?;
         let (shadowed_by_rule, shadow_warning) = match persistent_match {
             Some(r) if client_elevated => (
                 Some(r.name.clone()),
@@ -3496,26 +3622,12 @@ impl AntlaneEngine {
                 None
             };
             if is_stale || blocked_detail.is_some() {
-                match self
-                    .mihomo
-                    .set_rule_policies(
-                        extract_mihomo_rule_bindings(&prev_combined),
-                        extract_mihomo_kill_switch_rules(&prev_combined),
-                        has_non_ks_allow_quic_auto_rules(&prev_combined),
-                        block_ipv6,
-                    )
-                    .await
-                {
-                    Ok(_) => self.clear_mihomo_policy_resync_pending(),
-                    Err(e) => {
-                        warn!(
-                            "Failed rolling back mihomo policies after run session validation failure (will retry): {}",
-                            e
-                        );
-                        self.mark_mihomo_policy_resync_pending(std::time::Instant::now());
-                    }
-                }
-                self.apply_current_mihomo_snapshot();
+                self.rollback_run_session_mihomo_policies(
+                    &prev_combined,
+                    block_ipv6,
+                    "run session validation failure",
+                )
+                .await;
                 if let Some(detail) = blocked_detail {
                     return Err(anyhow!("--fail-closed 严格防泄漏校验未通过：{detail}"));
                 }
@@ -3528,28 +3640,35 @@ impl AntlaneEngine {
 
         if !is_process_alive_with_creation_time(target_pid, creation_time) {
             if activates_policy {
-                match self
-                    .mihomo
-                    .set_rule_policies(
-                        extract_mihomo_rule_bindings(&prev_combined),
-                        extract_mihomo_kill_switch_rules(&prev_combined),
-                        has_non_ks_allow_quic_auto_rules(&prev_combined),
-                        block_ipv6,
-                    )
-                    .await
-                {
-                    Ok(_) => self.clear_mihomo_policy_resync_pending(),
-                    Err(e) => {
-                        warn!(
-                            "Failed rolling back mihomo policies after early target exit (will retry): {}",
-                            e
-                        );
-                        self.mark_mihomo_policy_resync_pending(std::time::Instant::now());
-                    }
-                }
-                self.apply_current_mihomo_snapshot();
+                self.rollback_run_session_mihomo_policies(
+                    &prev_combined,
+                    block_ipv6,
+                    "early target exit",
+                )
+                .await;
             }
             return Err(anyhow!("目标进程在注册会话期间已提前退出"));
+        }
+
+        if policy.fail_closed {
+            if let Err(e) = self.state.process_tree.attach_strict_run_session_guard_job(
+                session_id,
+                target_pid,
+                creation_time,
+                policy.include_children,
+            ) {
+                if activates_policy {
+                    self.rollback_run_session_mihomo_policies(
+                        &prev_combined,
+                        block_ipv6,
+                        "strict guard job attach failure",
+                    )
+                    .await;
+                }
+                return Err(anyhow!(
+                    "--fail-closed / --strict 无法绑定服务退出保护作业（Job Object），已拒绝启动以防服务异常退出时直连泄漏：{e}"
+                ));
+            }
         }
 
         self.state.process_tree.register_run_session(EphemeralRunSession {
@@ -5255,16 +5374,52 @@ impl AntlaneEngine {
     }
 
     pub async fn shutdown(&self) {
-        let had_active_dns = self.state.dns_state.read().unwrap().scope != DnsProxyScope::Off;
-        *self.state.dns_state.write().unwrap() = RuntimeDnsState::default();
+        self.shutting_down.store(true, Ordering::Release);
         for task in self.bg_tasks.lock().unwrap().drain(..) {
             task.abort();
         }
+        let _rule_guard = self.rule_mutation_lock.lock().await;
+        let strict_report = self.state.process_tree.terminate_strict_run_sessions();
+        if strict_report.terminated_count > 0 {
+            info!(
+                "Terminated {} active strict CLI run session(s) before service shutdown",
+                strict_report.terminated_count
+            );
+        }
+        let had_active_dns = self.state.dns_state.read().unwrap().scope != DnsProxyScope::Off;
+        *self.state.dns_state.write().unwrap() = RuntimeDnsState::default();
         self.mihomo.stop().await;
         self.state.mihomo_pid.store(0, Ordering::SeqCst);
         *self.state.mihomo_proxy.write().unwrap() = None;
         *self.state.mihomo_quic_rules_port.write().unwrap() = None;
         *self.state.mihomo_ks_quic_rules_port.write().unwrap() = None;
+        if !strict_report.all_terminated() {
+            warn!(
+                "Retrying strict CLI run session termination before stopping interceptor (remaining={})",
+                strict_report.failed_session_ids.len()
+            );
+            let retry_report = self
+                .state
+                .process_tree
+                .terminate_strict_run_sessions_with_timeout(Duration::from_millis(1000));
+            if !retry_report.all_terminated() {
+                warn!(
+                    "Force-dropping {} remaining strict CLI guard job handle(s) for shutdown",
+                    retry_report.failed_session_ids.len()
+                );
+                let surviving = self
+                    .state
+                    .process_tree
+                    .force_drop_strict_guard_jobs_for_shutdown();
+                if !surviving.is_empty() {
+                    error!(
+                        "Stopping interceptor during service shutdown with {} strict CLI session(s) still unconfirmed after KILL_ON_JOB_CLOSE wait: {:?}",
+                        surviving.len(),
+                        surviving
+                    );
+                }
+            }
+        }
         if let Some(mut interceptor) = self.interceptor.lock().await.take() {
             interceptor.stop();
         }
@@ -5589,17 +5744,41 @@ where
     .0
 }
 
+fn terminate_strict_sessions_before_engine_disable(
+    state: &SharedInterceptorState,
+    context: &str,
+) -> Result<usize> {
+    let report = state.process_tree.terminate_strict_run_sessions();
+    state.clear_caches();
+    if report.terminated_count > 0 {
+        info!(
+            "Terminated {} active strict CLI run session(s) before {}",
+            report.terminated_count, context
+        );
+    }
+    if !report.all_terminated() {
+        return Err(anyhow!(
+            "{} 个严格防泄漏 CLI 会话未能确认退出（{}），已保持引擎启用以防直连泄漏",
+            report.failed_session_ids.len(),
+            context
+        ));
+    }
+    Ok(report.terminated_count)
+}
+
 fn commit_restored_app_state(
     state: &SharedInterceptorState,
     config_error: &RwLock<Option<String>>,
     app_config: AppConfig,
 ) {
     let rules_snapshot = app_config.rules.clone();
+    let block_ipv6 = app_config.block_ipv6_on_proxy;
     let compiled_lan_targets =
         compile_valid_lan_targets(&app_config.direct_bypass.lan_targets);
     *state.config.write().unwrap() = app_config;
     *config_error.write().unwrap() = None;
     state.update_compiled_lan_targets(compiled_lan_targets);
+    state.process_tree.set_block_ipv6_on_proxy(block_ipv6);
     state.process_tree.update_rules(&rules_snapshot);
     state.clear_caches();
 }
@@ -5618,16 +5797,60 @@ async fn apply_backup_app_config_in_wfp_critical_section<
     target_app_config: AppConfig,
     staged_keep_enabled_config: AppConfig,
     disabling_engine: bool,
-    mut revoke_permits: FRevoke,
-    mut save_disk: FSave,
+    revoke_permits: FRevoke,
+    save_disk: FSave,
     sync_wfp: FSync,
-    mut on_revoke_err: FOnRevokeErr,
+    on_revoke_err: FOnRevokeErr,
 ) -> Vec<BackupWarning>
 where
     FRevoke: FnMut(&mut W) -> Result<()>,
     FSave: FnMut(&AppConfig) -> Result<()>,
     FSync: Fn(&mut W) -> Result<()>,
     FOnRevokeErr: FnMut(&anyhow::Error),
+{
+    apply_backup_app_config_in_wfp_critical_section_with(
+        wfp_lock,
+        state,
+        config_error,
+        target_app_config,
+        staged_keep_enabled_config,
+        disabling_engine,
+        revoke_permits,
+        save_disk,
+        sync_wfp,
+        on_revoke_err,
+        terminate_strict_sessions_before_engine_disable,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn apply_backup_app_config_in_wfp_critical_section_with<
+    W,
+    FRevoke,
+    FSave,
+    FSync,
+    FOnRevokeErr,
+    FTerminate,
+>(
+    wfp_lock: &AsyncMutex<W>,
+    state: &SharedInterceptorState,
+    config_error: &RwLock<Option<String>>,
+    target_app_config: AppConfig,
+    staged_keep_enabled_config: AppConfig,
+    disabling_engine: bool,
+    mut revoke_permits: FRevoke,
+    mut save_disk: FSave,
+    sync_wfp: FSync,
+    mut on_revoke_err: FOnRevokeErr,
+    mut terminate_strict: FTerminate,
+) -> Vec<BackupWarning>
+where
+    FRevoke: FnMut(&mut W) -> Result<()>,
+    FSave: FnMut(&AppConfig) -> Result<()>,
+    FSync: Fn(&mut W) -> Result<()>,
+    FOnRevokeErr: FnMut(&anyhow::Error),
+    FTerminate: FnMut(&SharedInterceptorState, &str) -> Result<usize>,
 {
     let mut warnings = Vec::new();
     if disabling_engine {
@@ -5644,6 +5867,7 @@ where
                 Ok(())
             },
             || {
+                terminate_strict(state, "backup restore disabling engine")?;
                 save_disk(&target_app_config)?;
                 commit_restored_app_state(state, config_error, target_app_config.clone());
                 Ok(())
@@ -5670,7 +5894,7 @@ where
             warnings.push(BackupWarning {
                 code: "wfp_sync_failed".to_string(),
                 message: format!(
-                    "配置已导入并保存，但未能安全关闭代理引擎（已保持引擎启用以防直连泄漏）：{disable_err}"
+                    "配置已导入，但未能安全关闭代理引擎（已保持引擎启用以防直连泄漏）：{disable_err}"
                 ),
             });
         } else if let Some(sync_err) = post_sync_err {
@@ -5681,8 +5905,43 @@ where
             });
         }
     } else {
+        let final_config = if !target_app_config.engine_enabled
+            && state.process_tree.has_active_strict_run_sessions()
+        {
+            if let Err(disable_err) = terminate_strict(state, "backup restore disabling engine") {
+                let mut keep_enabled_cfg = staged_keep_enabled_config;
+                keep_enabled_cfg.engine_enabled = true;
+                match save_disk(&keep_enabled_cfg) {
+                    Ok(()) => {
+                        warnings.push(BackupWarning {
+                            code: "wfp_sync_failed".to_string(),
+                            message: format!(
+                                "配置已导入，但未能安全关闭代理引擎（已保持引擎启用以防直连泄漏）：{disable_err}"
+                            ),
+                        });
+                    }
+                    Err(save_err) => {
+                        warn!(
+                            "Failed to persist forced engine_enabled=true fallback config after strict termination failure: {}",
+                            save_err
+                        );
+                        warnings.push(BackupWarning {
+                            code: "wfp_sync_failed".to_string(),
+                            message: format!(
+                                "配置已导入但写回保持启用状态失败（{save_err}），内存中已保持代理引擎启用以防直连泄漏：{disable_err}"
+                            ),
+                        });
+                    }
+                }
+                keep_enabled_cfg
+            } else {
+                target_app_config
+            }
+        } else {
+            target_app_config
+        };
         let mut wfp_guard = wfp_lock.lock().await;
-        commit_restored_app_state(state, config_error, target_app_config);
+        commit_restored_app_state(state, config_error, final_config);
         if let Err(e) = sync_wfp(&mut wfp_guard) {
             warn!("WFP sync failed after backup import: {}", e);
             warnings.push(BackupWarning {
@@ -7412,6 +7671,7 @@ mod tests {
             seen_mixed_event_ids: Mutex::new(HashSet::new()),
             rule_mutation_lock: AsyncMutex::new(()),
             wsl_runtime_lock: AsyncMutex::new(()),
+            shutting_down: AtomicBool::new(false),
             mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
             started_at_ms: 0,
             bg_tasks: Mutex::new(Vec::new()),
@@ -8280,6 +8540,7 @@ mod tests {
             package_family_name: None,
             kernel_package_family: false,
             matched_rule_id: None,
+            strict_conflict_blocked: false,
             root_process_name: None,
             evaluated_epoch: 0,
             evaluated_roots_epoch: 0,
@@ -8868,6 +9129,7 @@ mod tests {
             seen_mixed_event_ids: Mutex::new(HashSet::new()),
             rule_mutation_lock: AsyncMutex::new(()),
             wsl_runtime_lock: AsyncMutex::new(()),
+            shutting_down: AtomicBool::new(false),
             mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
             started_at_ms: 0,
             bg_tasks: Mutex::new(Vec::new()),
@@ -9036,6 +9298,7 @@ mod tests {
             seen_mixed_event_ids: Mutex::new(HashSet::new()),
             rule_mutation_lock: AsyncMutex::new(()),
             wsl_runtime_lock: AsyncMutex::new(()),
+            shutting_down: AtomicBool::new(false),
             mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
             started_at_ms: 0,
             bg_tasks: Mutex::new(Vec::new()),
@@ -9268,6 +9531,7 @@ mod tests {
             seen_mixed_event_ids: Mutex::new(HashSet::new()),
             rule_mutation_lock: AsyncMutex::new(()),
             wsl_runtime_lock: AsyncMutex::new(()),
+            shutting_down: AtomicBool::new(false),
             mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
             started_at_ms: 0,
             bg_tasks: Mutex::new(Vec::new()),
@@ -9388,6 +9652,7 @@ mod tests {
             seen_mixed_event_ids: Mutex::new(HashSet::new()),
             rule_mutation_lock: AsyncMutex::new(()),
             wsl_runtime_lock: AsyncMutex::new(()),
+            shutting_down: AtomicBool::new(false),
             mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
             started_at_ms: 42,
             bg_tasks: Mutex::new(Vec::new()),
@@ -9527,6 +9792,7 @@ mod tests {
             seen_mixed_event_ids: Mutex::new(HashSet::new()),
             rule_mutation_lock: AsyncMutex::new(()),
             wsl_runtime_lock: AsyncMutex::new(()),
+            shutting_down: AtomicBool::new(false),
             mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
             started_at_ms: 0,
             bg_tasks: Mutex::new(Vec::new()),
@@ -9763,6 +10029,7 @@ mod tests {
             seen_mixed_event_ids: Mutex::new(HashSet::new()),
             rule_mutation_lock: AsyncMutex::new(()),
             wsl_runtime_lock: AsyncMutex::new(()),
+            shutting_down: AtomicBool::new(false),
             mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
             started_at_ms: 999,
             bg_tasks: Mutex::new(Vec::new()),
@@ -10006,6 +10273,7 @@ rules:
             seen_mixed_event_ids: Mutex::new(HashSet::new()),
             rule_mutation_lock: AsyncMutex::new(()),
             wsl_runtime_lock: AsyncMutex::new(()),
+            shutting_down: AtomicBool::new(false),
             mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
             started_at_ms: 0,
             bg_tasks: Mutex::new(Vec::new()),
@@ -10131,6 +10399,7 @@ rules:
             github_bridges: AsyncMutex::new(HashMap::new()),
             rule_mutation_lock: AsyncMutex::new(()),
             wsl_runtime_lock: AsyncMutex::new(()),
+            shutting_down: AtomicBool::new(false),
             mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
             started_at_ms: 0,
             bg_tasks: Mutex::new(Vec::new()),
@@ -10359,6 +10628,7 @@ rules:
             seen_mixed_event_ids: Mutex::new(HashSet::new()),
             rule_mutation_lock: AsyncMutex::new(()),
             wsl_runtime_lock: AsyncMutex::new(()),
+            shutting_down: AtomicBool::new(false),
             mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
             started_at_ms: 0,
             bg_tasks: Mutex::new(Vec::new()),
@@ -12942,5 +13212,460 @@ rules:
             .process_tree
             .remove_run_session_internal(session_b);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strict_run_rejects_incompatible_persistent_rules_and_redacts_name_for_standard_user() {
+        let make_rule = |name: &str, action: RuleAction, kill_switch: bool| AppRule {
+            id: Uuid::new_v4(),
+            name: name.into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "curl.exe".into(),
+            include_children: true,
+            kill_switch,
+            action,
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+        };
+        let strict_policy = RunSessionPolicy {
+            fail_closed: true,
+            ..Default::default()
+        };
+        let non_strict_policy = RunSessionPolicy::default();
+
+        // 1. DIRECT rule blocks --strict for both elevated (with rule name) and standard user (without rule name)
+        let direct_rule = make_rule("CorpDirect", RuleAction::Direct, false);
+        let err_elev = check_strict_run_persistent_rule_conflict(
+            Some(&direct_rule),
+            &strict_policy,
+            true,
+            true,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err_elev.contains("CorpDirect"));
+        let err_std = check_strict_run_persistent_rule_conflict(
+            Some(&direct_rule),
+            &strict_policy,
+            true,
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(!err_std.contains("CorpDirect"));
+        assert!(check_strict_run_persistent_rule_conflict(
+            Some(&direct_rule),
+            &non_strict_policy,
+            true,
+            false,
+        )
+        .is_ok());
+
+        // 2. Proxy rule without Kill Switch blocks --strict
+        let proxy_no_ks = make_rule(
+            "NoKsProxy",
+            RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+            false,
+        );
+        assert!(check_strict_run_persistent_rule_conflict(
+            Some(&proxy_no_ks),
+            &strict_policy,
+            true,
+            true,
+        )
+        .is_err());
+
+        // 3. Proxy rule with Kill Switch still blocks --strict if global IPv6 blocking is disabled
+        let proxy_ks = make_rule(
+            "KsProxy",
+            RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+            true,
+        );
+        assert!(check_strict_run_persistent_rule_conflict(
+            Some(&proxy_ks),
+            &strict_policy,
+            false,
+            true,
+        )
+        .is_err());
+
+        // 4. Proxy rule with extra direct bypass or DIRECT mihomo_target blocks --strict
+        let mut proxy_lan = proxy_ks.clone();
+        proxy_lan.bypass_lan_direct = true;
+        assert!(check_strict_run_persistent_rule_conflict(
+            Some(&proxy_lan),
+            &strict_policy,
+            true,
+            true,
+        )
+        .is_err());
+        let mut proxy_direct_target = proxy_ks.clone();
+        proxy_direct_target.mihomo_target = Some("DIRECT".into());
+        assert!(check_strict_run_persistent_rule_conflict(
+            Some(&proxy_direct_target),
+            &strict_policy,
+            true,
+            true,
+        )
+        .is_err());
+
+        // 5. Compatible Proxy+KillSwitch+IPv6-block and Block rules allow --strict
+        assert!(check_strict_run_persistent_rule_conflict(
+            Some(&proxy_ks),
+            &strict_policy,
+            true,
+            true,
+        )
+        .is_ok());
+        let block_rule = make_rule("DenyApp", RuleAction::Block, true);
+        assert!(check_strict_run_persistent_rule_conflict(
+            Some(&block_rule),
+            &strict_policy,
+            false,
+            false,
+        )
+        .is_ok());
+    }
+
+    #[tokio::test]
+    async fn backup_restore_disabling_engine_terminates_active_strict_run_sessions_before_disabling() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_backup_disable_strict_{}",
+            Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let engine = AntlaneEngine::new_offline_for_test(cfg_path.clone());
+        engine.state.config.write().unwrap().engine_enabled = true;
+
+        let child =
+            crate::process_tree::test_support::IsolatedTestExe::spawn_idle("backup_disable_strict");
+        let pid = child.pid();
+        let live = query_live_process(pid).expect("query live child");
+        let sid = new_run_session_id();
+        engine
+            .state
+            .process_tree
+            .attach_strict_run_session_guard_job(sid, pid, live.creation_time, true)
+            .expect("attach strict guard job");
+        engine
+            .state
+            .process_tree
+            .register_run_session(EphemeralRunSession {
+                session_id: sid,
+                root_pid: pid,
+                root_creation_time: live.creation_time,
+                root_exe_path: live.exe_path.clone(),
+                root_exe_name: live.exe_name.clone(),
+                rule: AppRule {
+                    id: sid,
+                    name: "run: strict".into(),
+                    enabled: true,
+                    match_mode: MatchMode::ProcessName,
+                    pattern: live.exe_name.clone(),
+                    include_children: true,
+                    kill_switch: true,
+                    action: RuleAction::Proxy {
+                        proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                    },
+                    mihomo_target: None,
+                    allow_quic: false,
+                    bypass_tailscale: false,
+                    bypass_lan_direct: false,
+                },
+                owner_client_pid: std::process::id(),
+                owner_client_creation_time: 1,
+                owner_sid: vec![1, 2],
+                detached: false,
+                created_at: std::time::Instant::now(),
+            });
+        assert!(engine.state.process_tree.active_run_protection().has_strict);
+
+        let staged_keep_enabled = AppConfig {
+            engine_enabled: true,
+            ..AppConfig::default()
+        };
+        let target_disabled = AppConfig {
+            engine_enabled: false,
+            ..AppConfig::default()
+        };
+        let wfp_lock = AsyncMutex::new(());
+        let warnings = apply_backup_app_config_in_wfp_critical_section(
+            &wfp_lock,
+            &engine.state,
+            &engine.config_error,
+            target_disabled,
+            staged_keep_enabled,
+            true,
+            |_| Ok(()),
+            |cfg| {
+                // While writing to disk, engine_enabled in memory has not flipped to false yet
+                assert!(engine.state.config.read().unwrap().engine_enabled);
+                save_config(&cfg_path, cfg)
+            },
+            |_| Ok(()),
+            |_| {},
+        )
+        .await;
+        assert!(warnings.is_empty());
+        assert!(!engine.state.config.read().unwrap().engine_enabled);
+        assert!(!engine.state.process_tree.active_run_protection().has_strict);
+        assert!(
+            !is_process_alive_with_creation_time(pid, live.creation_time),
+            "strict process must be terminated before backup restore commits engine_enabled=false"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn shutdown_is_mutually_exclusive_with_rule_mutation_lock_and_rejects_new_run_sessions() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_shutdown_race_{}",
+            Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = AntlaneEngine::new_offline_for_test(dir.join("config.json"));
+
+        // 1. Holding rule_mutation_lock blocks shutdown() until the in-flight mutation finishes,
+        //    while setting shutting_down=true immediately rejects concurrent ensure_run_ready().
+        let guard = engine.rule_mutation_lock.lock().await;
+        let eng_for_shutdown = Arc::clone(&engine);
+        let shutdown_handle = tokio::spawn(async move {
+            eng_for_shutdown.shutdown().await;
+        });
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            !shutdown_handle.is_finished(),
+            "shutdown must wait for in-flight rule_mutation_lock holder"
+        );
+        let err = engine
+            .ensure_run_ready()
+            .await
+            .expect_err("ensure_run_ready must fail immediately once shutdown starts");
+        assert!(err.to_string().contains("正在关闭"));
+
+        drop(guard);
+        shutdown_handle.await.expect("shutdown completes cleanly");
+
+        // 2. Post-shutdown validation / registration remains rejected
+        let err_after = engine
+            .validate_run_policy(RunSessionPolicy::default())
+            .await
+            .expect_err("validate_run_policy must fail after shutdown");
+        assert!(err_after.to_string().contains("正在关闭"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn engine_disable_aborts_and_keeps_engine_enabled_when_strict_termination_fails() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_strict_disable_abort_{}",
+            Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let engine = AntlaneEngine::new_offline_for_test(cfg_path.clone());
+        let initial_cfg = AppConfig {
+            engine_enabled: true,
+            ..AppConfig::default()
+        };
+        save_config(&cfg_path, &initial_cfg).unwrap();
+        engine.state.config.write().unwrap().engine_enabled = true;
+
+        let err = engine
+            .set_engine_enabled_with_strict_terminator(false, |_, _| {
+                Err(anyhow!("simulated strict session termination failure"))
+            })
+            .await
+            .expect_err("engine disable must abort when strict termination fails");
+        assert!(err
+            .to_string()
+            .contains("simulated strict session termination failure"));
+        assert!(
+            engine.state.config.read().unwrap().engine_enabled,
+            "in-memory engine_enabled must stay true"
+        );
+        let disk_cfg: AppConfig =
+            serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert!(disk_cfg.engine_enabled, "disk engine_enabled must stay true");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn backup_restore_keeps_engine_enabled_when_strict_termination_fails() {
+        let state = make_test_shared_state(AppConfig {
+            engine_enabled: true,
+            ..AppConfig::default()
+        });
+        let config_error = RwLock::new(None);
+        let wfp_lock = AsyncMutex::new(false);
+        let staged_keep_enabled = AppConfig {
+            engine_enabled: true,
+            ..AppConfig::default()
+        };
+        let target_disabled = AppConfig {
+            engine_enabled: false,
+            ..AppConfig::default()
+        };
+        let disk_cfg = Mutex::new(staged_keep_enabled.clone());
+        let wfp_sync_calls = std::sync::atomic::AtomicUsize::new(0);
+
+        let warnings = apply_backup_app_config_in_wfp_critical_section_with(
+            &wfp_lock,
+            &state,
+            &config_error,
+            target_disabled,
+            staged_keep_enabled,
+            true,
+            |permits| {
+                *permits = false;
+                Ok(())
+            },
+            |cfg| {
+                *disk_cfg.lock().unwrap() = cfg.clone();
+                Ok(())
+            },
+            |permits| {
+                wfp_sync_calls.fetch_add(1, Ordering::SeqCst);
+                *permits = state.config.read().unwrap().engine_enabled;
+                Ok(())
+            },
+            |_| {},
+            |_, _| Err(anyhow!("strict termination timeout")),
+        )
+        .await;
+
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].code, "wfp_sync_failed");
+        assert!(
+            state.config.read().unwrap().engine_enabled,
+            "engine_enabled must remain true after strict termination failure"
+        );
+        assert!(
+            disk_cfg.lock().unwrap().engine_enabled,
+            "disk config must not be overwritten with engine_enabled=false"
+        );
+        assert!(*wfp_lock.lock().await, "WFP permits must be restored");
+        assert!(wfp_sync_calls.load(Ordering::SeqCst) >= 2);
+    }
+
+    #[tokio::test]
+    async fn set_block_ipv6_on_proxy_preserves_memory_and_process_tree_on_save_failure() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_ipv6_atomic_cfg_{}",
+            Uuid::new_v4()
+        ));
+        // Point config_path to an existing directory so save_config() fails on atomic rename.
+        let bad_cfg_path = dir.join("config_dir");
+        std::fs::create_dir_all(&bad_cfg_path).unwrap();
+        let engine = AntlaneEngine::new_offline_for_test(bad_cfg_path);
+        assert!(engine.state.config.read().unwrap().block_ipv6_on_proxy);
+        assert!(engine.state.process_tree.block_ipv6_on_proxy());
+
+        let err = engine
+            .set_block_ipv6_on_proxy(false)
+            .await
+            .expect_err("save_config against directory must fail");
+        let _ = err;
+        assert!(
+            engine.state.config.read().unwrap().block_ipv6_on_proxy,
+            "in-memory block_ipv6_on_proxy must remain unchanged after save_config failure"
+        );
+        assert!(
+            engine.state.process_tree.block_ipv6_on_proxy(),
+            "process_tree block_ipv6_on_proxy must remain unchanged after save_config failure"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn backup_restore_else_branch_forces_engine_enabled_and_reports_save_error() {
+        let state = make_test_shared_state(AppConfig {
+            engine_enabled: false,
+            ..AppConfig::default()
+        });
+        let sid = antlane_common::new_run_session_id();
+        state.process_tree.register_run_session(
+            crate::process_tree::EphemeralRunSession {
+                session_id: sid,
+                root_pid: 888_888,
+                root_creation_time: 1,
+                root_exe_path: r"c:\tools\curl.exe".into(),
+                root_exe_name: "curl.exe".into(),
+                rule: AppRule {
+                    id: sid,
+                    name: "StrictTest".into(),
+                    enabled: true,
+                    match_mode: MatchMode::ProcessName,
+                    pattern: "curl.exe".into(),
+                    include_children: true,
+                    kill_switch: true,
+                    action: RuleAction::Proxy {
+                        proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                    },
+                    mihomo_target: None,
+                    allow_quic: false,
+                    bypass_tailscale: false,
+                    bypass_lan_direct: false,
+                },
+                owner_client_pid: std::process::id(),
+                owner_client_creation_time: 1,
+                owner_sid: vec![1, 2],
+                detached: false,
+                created_at: std::time::Instant::now(),
+            },
+        );
+        let config_error = RwLock::new(None);
+        let wfp_lock = AsyncMutex::new(false);
+        let target_disabled = AppConfig {
+            engine_enabled: false,
+            ..AppConfig::default()
+        };
+        let staged_also_disabled = AppConfig {
+            engine_enabled: false,
+            ..AppConfig::default()
+        };
+
+        let warnings = apply_backup_app_config_in_wfp_critical_section_with(
+            &wfp_lock,
+            &state,
+            &config_error,
+            target_disabled,
+            staged_also_disabled,
+            false,
+            |_| Ok(()),
+            |cfg| {
+                assert!(
+                    cfg.engine_enabled,
+                    "fallback writeback must force engine_enabled=true"
+                );
+                Err(anyhow!("disk readonly"))
+            },
+            |_| Ok(()),
+            |_| {},
+            |_, _| Err(anyhow!("strict termination failed")),
+        )
+        .await;
+
+        assert!(
+            state.config.read().unwrap().engine_enabled,
+            "in-memory engine_enabled must be forced true"
+        );
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].code, "wfp_sync_failed");
+        assert!(warnings[0].message.contains("strict termination failed"));
+        assert!(warnings[0].message.contains("disk readonly"));
     }
 }

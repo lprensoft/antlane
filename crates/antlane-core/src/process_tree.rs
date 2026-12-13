@@ -8,23 +8,26 @@ use dashmap::{DashMap, DashSet};
 use std::collections::HashMap;
 use std::ffi::{c_void, CString};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tracing::{debug, warn};
+use tracing::{debug, error, warn};
 use uuid::Uuid;
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER,
-    ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, FILETIME, HANDLE, INVALID_HANDLE_VALUE,
+    ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, FILETIME,
+    HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, QueryInformationJobObject,
-    SetInformationJobObject, JobObjectBasicAccountingInformation,
-    JobObjectExtendedLimitInformation, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
+    AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JobObjectBasicAccountingInformation,
+    JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation, QueryInformationJobObject,
+    SetInformationJobObject, TerminateJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+    JOBOBJECT_BASIC_PROCESS_ID_LIST, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress, LoadLibraryA};
 use windows_sys::Win32::System::Registry::{
@@ -497,6 +500,7 @@ pub struct ProcessRecord {
     pub package_family_name: Option<String>,
     pub kernel_package_family: bool,
     pub matched_rule_id: Option<Uuid>,
+    pub strict_conflict_blocked: bool,
     pub root_process_name: Option<String>,
     pub evaluated_epoch: u64,
     pub evaluated_roots_epoch: u64,
@@ -517,6 +521,18 @@ pub struct ResolvedProcess {
 pub struct ActiveRunProtection {
     pub has_proxy: bool,
     pub has_strict: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StrictTerminationReport {
+    pub terminated_count: usize,
+    pub failed_session_ids: Vec<Uuid>,
+}
+
+impl StrictTerminationReport {
+    pub fn all_terminated(&self) -> bool {
+        self.failed_session_ids.is_empty()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -551,6 +567,8 @@ pub struct ProcessTreeTracker {
     next_job_generation: AtomicU64,
     jobs: DashMap<Uuid, RuleJobGroup>,
     session_jobs: DashMap<Uuid, RuleJobGroup>,
+    strict_session_guard_jobs: DashMap<Uuid, Arc<OwnedJobHandle>>,
+    block_ipv6_on_proxy: AtomicBool,
     job_assign_unassignable: DashSet<(u32, u64, Uuid)>,
     job_assign_cap_deferred: DashSet<(u32, u64, Uuid)>,
     job_assign_warned: DashSet<(u32, u64, Uuid)>,
@@ -602,6 +620,8 @@ impl ProcessTreeTracker {
             next_job_generation: AtomicU64::new(1),
             jobs: DashMap::new(),
             session_jobs: DashMap::new(),
+            strict_session_guard_jobs: DashMap::new(),
+            block_ipv6_on_proxy: AtomicBool::new(true),
             job_assign_unassignable: DashSet::new(),
             job_assign_cap_deferred: DashSet::new(),
             job_assign_warned: DashSet::new(),
@@ -684,6 +704,7 @@ impl ProcessTreeTracker {
         // Clear cached rule decisions so new rules apply immediately
         for mut rec in self.records.iter_mut() {
             rec.matched_rule_id = None;
+            rec.strict_conflict_blocked = false;
             rec.root_process_name = None;
             rec.evaluated_epoch = 0;
         }
@@ -696,6 +717,24 @@ impl ProcessTreeTracker {
             .retain(|(_, _, rule_id)| keep_job_ids.contains(rule_id) || is_run_session_id(*rule_id));
         self.refresh_snapshot();
         self.attach_matching_running_roots();
+    }
+
+    pub fn set_block_ipv6_on_proxy(&self, enabled: bool) {
+        let _rules_guard = self.rules.lock().unwrap();
+        let prev = self.block_ipv6_on_proxy.swap(enabled, Ordering::AcqRel);
+        if prev != enabled {
+            self.policy_epoch.fetch_add(1, Ordering::AcqRel);
+            for mut rec in self.records.iter_mut() {
+                rec.matched_rule_id = None;
+                rec.strict_conflict_blocked = false;
+                rec.root_process_name = None;
+                rec.evaluated_epoch = 0;
+            }
+        }
+    }
+
+    pub fn block_ipv6_on_proxy(&self) -> bool {
+        self.block_ipv6_on_proxy.load(Ordering::Acquire)
     }
 
     fn sync_run_protection_counts(&self, entries: &[ActiveRunSessionEntry]) {
@@ -750,6 +789,7 @@ impl ProcessTreeTracker {
             evaluated_epoch: 0,
             evaluated_roots_epoch: 0,
             last_seen: Instant::now(),
+            strict_conflict_blocked: false,
             exited: false,
         };
 
@@ -795,12 +835,500 @@ impl ProcessTreeTracker {
 
     fn clear_session_job_tracking(&self, session_id: Uuid) {
         self.session_jobs.remove(&session_id);
+        self.strict_session_guard_jobs.remove(&session_id);
         self.job_assign_unassignable
             .retain(|(_, _, id)| *id != session_id);
         self.job_assign_cap_deferred
             .retain(|(_, _, id)| *id != session_id);
         self.job_assign_warned
             .retain(|(_, _, id)| *id != session_id);
+    }
+
+    pub fn attach_strict_run_session_guard_job(
+        &self,
+        session_id: Uuid,
+        root_pid: u32,
+        root_creation_time: u64,
+        include_children: bool,
+    ) -> Result<(), String> {
+        if root_pid <= 4 {
+            return Err("目标进程 PID 无效".to_string());
+        }
+        let job = create_strict_session_guard_job(include_children)?;
+        unsafe {
+            let proc_handle = OpenProcess(
+                PROCESS_SET_QUOTA | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+                0,
+                root_pid,
+            );
+            if proc_handle.is_null() {
+                let err = GetLastError();
+                return Err(format!("OpenProcess 失败 (win32={err})"));
+            }
+            if root_creation_time != 0 {
+                let actual_ct = query_process_creation_time(proc_handle);
+                if actual_ct != root_creation_time {
+                    CloseHandle(proc_handle);
+                    return Err("目标进程创建时间校验失败（可能已退出或发生 PID 复用）".to_string());
+                }
+            }
+            let ok = AssignProcessToJobObject(job.0, proc_handle);
+            let err = if ok == 0 { GetLastError() } else { 0 };
+            CloseHandle(proc_handle);
+            if ok == 0 {
+                return Err(format!("AssignProcessToJobObject 失败 (win32={err})"));
+            }
+        }
+        self.strict_session_guard_jobs
+            .insert(session_id, Arc::new(job));
+        Ok(())
+    }
+
+    pub fn has_active_strict_run_sessions(&self) -> bool {
+        self.active_run_strict_count.load(Ordering::Acquire) > 0
+            || !self.strict_session_guard_jobs.is_empty()
+            || self
+                .run_sessions
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|entry| entry.session.rule.kill_switch)
+    }
+
+    pub fn terminate_strict_run_sessions(&self) -> StrictTerminationReport {
+        self.terminate_strict_run_sessions_with_timeout(Duration::from_millis(250))
+    }
+
+    pub fn terminate_strict_run_sessions_with_timeout(
+        &self,
+        max_wait: Duration,
+    ) -> StrictTerminationReport {
+        self.terminate_strict_run_sessions_with(
+            |handle, code| unsafe { TerminateJobObject(handle, code) },
+            job_active_process_count,
+            initiate_terminate_untracked_strict_root,
+            probe_process_exit_status,
+            max_wait,
+        )
+    }
+
+    fn terminate_strict_run_sessions_with<FTerm, FCount, FUntrackedInit, FUntrackedExit>(
+        &self,
+        terminate_fn: FTerm,
+        active_count_fn: FCount,
+        untracked_init_fn: FUntrackedInit,
+        untracked_exit_fn: FUntrackedExit,
+        max_wait: Duration,
+    ) -> StrictTerminationReport
+    where
+        FTerm: Fn(HANDLE, u32) -> i32,
+        FCount: Fn(&OwnedJobHandle) -> Option<u32>,
+        FUntrackedInit: Fn(u32, u64) -> UntrackedTerminationInit,
+        FUntrackedExit: Fn(u32, u64) -> ProcessExitStatus,
+    {
+        enum PendingStrictTarget {
+            GuardJob {
+                session_id: Uuid,
+                job: Arc<OwnedJobHandle>,
+            },
+            UntrackedRoot {
+                session_id: Uuid,
+                root_pid: u32,
+                root_ct: u64,
+            },
+        }
+
+        impl PendingStrictTarget {
+            fn session_id(&self) -> Uuid {
+                match self {
+                    Self::GuardJob { session_id, .. }
+                    | Self::UntrackedRoot { session_id, .. } => *session_id,
+                }
+            }
+        }
+
+        // Phase 1: Snapshot active strict sessions & guard jobs WITHOUT removing protection yet.
+        let mut strict_targets: Vec<(Uuid, u32, u64)> = {
+            let guard = self.run_sessions.lock().unwrap();
+            guard
+                .iter()
+                .filter(|entry| entry.session.rule.kill_switch)
+                .map(|entry| {
+                    (
+                        entry.session.session_id,
+                        entry.session.root_pid,
+                        entry.session.root_creation_time,
+                    )
+                })
+                .collect()
+        };
+        let mut seen_ids: std::collections::HashSet<Uuid> =
+            strict_targets.iter().map(|(id, _, _)| *id).collect();
+        for entry in self.strict_session_guard_jobs.iter() {
+            if seen_ids.insert(*entry.key()) {
+                strict_targets.push((*entry.key(), 0, 0));
+            }
+        }
+        if strict_targets.is_empty() {
+            return StrictTerminationReport::default();
+        }
+
+        // Phase 2a: Broadcast termination to EVERY target first before waiting so wait time stays
+        // bounded by a single shared deadline across all active sessions.
+        let mut confirmed_terminated_ids = std::collections::HashSet::new();
+        let mut failed_session_ids = Vec::new();
+        let mut pending: Vec<PendingStrictTarget> = Vec::new();
+        for (session_id, root_pid, root_ct) in strict_targets {
+            let job_opt = self
+                .strict_session_guard_jobs
+                .get(&session_id)
+                .map(|entry| Arc::clone(entry.value()));
+            if let Some(job) = job_opt {
+                let ok = terminate_fn(job.0, 1);
+                let term_err = if ok == 0 {
+                    unsafe { GetLastError() }
+                } else {
+                    0
+                };
+                if ok == 0 {
+                    if active_count_fn(&job) == Some(0) {
+                        confirmed_terminated_ids.insert(session_id);
+                    } else {
+                        failed_session_ids.push(session_id);
+                        warn!(
+                            "TerminateJobObject failed for strict run guard job {} (win32={}); retaining protection",
+                            session_id, term_err
+                        );
+                    }
+                } else if active_count_fn(&job) == Some(0) {
+                    confirmed_terminated_ids.insert(session_id);
+                } else {
+                    pending.push(PendingStrictTarget::GuardJob { session_id, job });
+                }
+            } else if root_pid > 4 {
+                match untracked_init_fn(root_pid, root_ct) {
+                    UntrackedTerminationInit::AlreadyExited => {
+                        confirmed_terminated_ids.insert(session_id);
+                    }
+                    UntrackedTerminationInit::Terminating => {
+                        if untracked_exit_fn(root_pid, root_ct)
+                            == ProcessExitStatus::ConfirmedExited
+                        {
+                            confirmed_terminated_ids.insert(session_id);
+                        } else {
+                            pending.push(PendingStrictTarget::UntrackedRoot {
+                                session_id,
+                                root_pid,
+                                root_ct,
+                            });
+                        }
+                    }
+                    UntrackedTerminationInit::Failed => {
+                        failed_session_ids.push(session_id);
+                        warn!(
+                            "Retaining strict session {} protection because untracked root process {} failed to terminate",
+                            session_id, root_pid
+                        );
+                    }
+                }
+            } else {
+                failed_session_ids.push(session_id);
+                warn!(
+                    "Retaining strict session {} protection because no guard job or valid root PID was present",
+                    session_id
+                );
+            }
+        }
+
+        // Phase 2b: Poll remaining pending sessions together under a single shared deadline.
+        if !pending.is_empty() {
+            let deadline = Instant::now() + max_wait;
+            loop {
+                let mut still_pending = Vec::with_capacity(pending.len());
+                for item in pending {
+                    let exited = match &item {
+                        PendingStrictTarget::GuardJob { job, .. } => {
+                            active_count_fn(job) == Some(0)
+                        }
+                        PendingStrictTarget::UntrackedRoot {
+                            root_pid, root_ct, ..
+                        } => {
+                            untracked_exit_fn(*root_pid, *root_ct)
+                                == ProcessExitStatus::ConfirmedExited
+                        }
+                    };
+                    if exited {
+                        confirmed_terminated_ids.insert(item.session_id());
+                    } else {
+                        still_pending.push(item);
+                    }
+                }
+                pending = still_pending;
+                if pending.is_empty() {
+                    break;
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5).min(deadline.saturating_duration_since(now)));
+            }
+
+            for item in pending {
+                let session_id = item.session_id();
+                match item {
+                    PendingStrictTarget::GuardJob { job, .. } => {
+                        let rem = active_count_fn(&job);
+                        warn!(
+                            "Timed out waiting for strict run guard job {} processes to exit (remaining={:?}); retaining protection",
+                            session_id, rem
+                        );
+                    }
+                    PendingStrictTarget::UntrackedRoot { root_pid, .. } => {
+                        warn!(
+                            "Retaining strict session {} protection because process {} exit was not confirmed within {:?}",
+                            session_id, root_pid, max_wait
+                        );
+                    }
+                }
+                failed_session_ids.push(session_id);
+            }
+        }
+
+        if confirmed_terminated_ids.is_empty() {
+            return StrictTerminationReport {
+                terminated_count: 0,
+                failed_session_ids,
+            };
+        }
+
+        // Phase 3: Only after confirmed exit, remove sessions, update protection counts, and drop handles.
+        {
+            let mut guard = self.run_sessions.lock().unwrap();
+            let prev_len = guard.len();
+            guard.retain(|entry| !confirmed_terminated_ids.contains(&entry.session.session_id));
+            if guard.len() != prev_len {
+                self.sync_run_protection_counts(&guard);
+                self.policy_epoch.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+        for session_id in &confirmed_terminated_ids {
+            self.clear_session_job_tracking(*session_id);
+        }
+        StrictTerminationReport {
+            terminated_count: confirmed_terminated_ids.len(),
+            failed_session_ids,
+        }
+    }
+
+    /// Last-resort cleanup during service shutdown after retry: captures guard-job PIDs, drops
+    /// strict guard job handles so `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` closes kernel-side while
+    /// active strict rules and WinDivert remain intact, waits across full process trees, and
+    /// returns any session IDs that remained alive at timeout.
+    pub fn force_drop_strict_guard_jobs_for_shutdown(&self) -> Vec<Uuid> {
+        self.force_drop_strict_guard_jobs_for_shutdown_with_timeout(Duration::from_millis(500))
+    }
+
+    fn force_drop_strict_guard_jobs_for_shutdown_with_timeout(
+        &self,
+        max_wait: Duration,
+    ) -> Vec<Uuid> {
+        self.force_drop_strict_guard_jobs_for_shutdown_with(
+            query_job_process_ids_with_creation_times,
+            probe_process_exit_status,
+            max_wait,
+        )
+    }
+
+    fn force_drop_strict_guard_jobs_for_shutdown_with<FSnapshot, FProbe>(
+        &self,
+        snapshot_fn: FSnapshot,
+        probe_fn: FProbe,
+        max_wait: Duration,
+    ) -> Vec<Uuid>
+    where
+        FSnapshot: Fn(&OwnedJobHandle) -> JobPidSnapshot,
+        FProbe: Fn(u32, u64) -> ProcessExitStatus,
+    {
+        let strict_sessions: Vec<EphemeralRunSession> = {
+            let guard = self.run_sessions.lock().unwrap();
+            guard
+                .iter()
+                .filter(|entry| entry.session.rule.kill_switch)
+                .map(|entry| entry.session.clone())
+                .collect()
+        };
+
+        let guard_ids: Vec<Uuid> = self
+            .strict_session_guard_jobs
+            .iter()
+            .map(|e| *e.key())
+            .collect();
+
+        // Snapshot all PIDs currently inside each guard job BEFORE dropping the handles, so we
+        // can still verify exit of every descendant process after `KILL_ON_JOB_CLOSE` fires.
+        // Incomplete or failed snapshots stay `JobPidSnapshot::Unconfirmed` so shutdown does not
+        // falsely conclude the tree has exited.
+        let mut guard_snapshots: Vec<(Uuid, JobPidSnapshot)> = Vec::with_capacity(guard_ids.len());
+        let mut snapshotted_ids = std::collections::HashSet::with_capacity(guard_ids.len());
+        for sid in &guard_ids {
+            if snapshotted_ids.insert(*sid) {
+                if let Some(job_entry) = self.strict_session_guard_jobs.get(sid) {
+                    guard_snapshots.push((*sid, snapshot_fn(job_entry.value())));
+                }
+            }
+        }
+        for sess in &strict_sessions {
+            if snapshotted_ids.insert(sess.session_id) {
+                if let Some(job_entry) = self.strict_session_guard_jobs.get(&sess.session_id) {
+                    guard_snapshots.push((sess.session_id, snapshot_fn(job_entry.value())));
+                }
+            }
+        }
+
+        // Drop guard job handles now (triggering `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) while
+        // `run_sessions`, `session_jobs`, and WinDivert remain armed.
+        for sid in &guard_ids {
+            self.strict_session_guard_jobs.remove(sid);
+        }
+        for sess in &strict_sessions {
+            self.strict_session_guard_jobs.remove(&sess.session_id);
+        }
+
+        let collect_unconfirmed_or_alive = || {
+            let mut surviving = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            for sess in &strict_sessions {
+                if self.check_run_session_tree_exit_status_with(
+                    sess,
+                    &probe_fn,
+                    &job_active_process_count,
+                ) != ProcessExitStatus::ConfirmedExited
+                    && seen.insert(sess.session_id)
+                {
+                    surviving.push(sess.session_id);
+                }
+            }
+            for (sid, snapshot) in &guard_snapshots {
+                let pending_or_alive = match snapshot {
+                    JobPidSnapshot::Unconfirmed => true,
+                    JobPidSnapshot::Complete(pids) => pids.iter().any(|(pid, ct)| {
+                        probe_fn(*pid, *ct) != ProcessExitStatus::ConfirmedExited
+                    }),
+                };
+                if pending_or_alive && seen.insert(*sid) {
+                    surviving.push(*sid);
+                }
+            }
+            surviving
+        };
+
+        let deadline = Instant::now() + max_wait;
+        let mut surviving = collect_unconfirmed_or_alive();
+        while !surviving.is_empty() {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10).min(deadline.saturating_duration_since(now)));
+            surviving = collect_unconfirmed_or_alive();
+        }
+
+        if !surviving.is_empty() {
+            error!(
+                "Timed out after {:?} waiting for {} strict CLI process tree(s) to confirm exit after KILL_ON_JOB_CLOSE guard drop: {:?}",
+                max_wait,
+                surviving.len(),
+                surviving
+            );
+        }
+
+        {
+            let mut guard = self.run_sessions.lock().unwrap();
+            let prev_len = guard.len();
+            guard.retain(|entry| !entry.session.rule.kill_switch);
+            if guard.len() != prev_len {
+                self.sync_run_protection_counts(&guard);
+                self.policy_epoch.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+        for sid in &guard_ids {
+            self.clear_session_job_tracking(*sid);
+        }
+        for sess in &strict_sessions {
+            self.clear_session_job_tracking(sess.session_id);
+        }
+
+        surviving
+    }
+
+    fn check_run_session_tree_exit_status_with<FProbe, FJobCount>(
+        &self,
+        session: &EphemeralRunSession,
+        probe_fn: &FProbe,
+        job_count_fn: &FJobCount,
+    ) -> ProcessExitStatus
+    where
+        FProbe: Fn(u32, u64) -> ProcessExitStatus,
+        FJobCount: Fn(&OwnedJobHandle) -> Option<u32>,
+    {
+        let mut unconfirmed = false;
+        match probe_fn(session.root_pid, session.root_creation_time) {
+            ProcessExitStatus::Alive => return ProcessExitStatus::Alive,
+            ProcessExitStatus::Unconfirmed => unconfirmed = true,
+            ProcessExitStatus::ConfirmedExited => {}
+        }
+        // Always verify the strict guard job even when `include_children` is false so `--strict
+        // --no-children` sessions retain protection if root query fails while guard job holds it.
+        if let Some(job) = self.strict_session_guard_jobs.get(&session.session_id) {
+            match job_count_fn(&job) {
+                Some(n) if n > 0 => return ProcessExitStatus::Alive,
+                Some(_) => {}
+                None => unconfirmed = true,
+            }
+        }
+        if !session.rule.include_children {
+            return if unconfirmed {
+                ProcessExitStatus::Unconfirmed
+            } else {
+                ProcessExitStatus::ConfirmedExited
+            };
+        }
+        if let Some(grp) = self.session_jobs.get(&session.session_id) {
+            for job in &grp.jobs {
+                match job_count_fn(job) {
+                    Some(n) if n > 0 => return ProcessExitStatus::Alive,
+                    Some(_) => {}
+                    None => unconfirmed = true,
+                }
+            }
+        }
+        let candidates: Vec<ProcessRecord> = self
+            .records
+            .iter()
+            .filter(|rec| !rec.exited)
+            .map(|rec| rec.value().clone())
+            .collect();
+        for rec in candidates {
+            if rec.matched_rule_id == Some(session.session_id)
+                || self.is_live_descendant_of_root(
+                    &rec,
+                    session.root_pid,
+                    session.root_creation_time,
+                )
+            {
+                match probe_fn(rec.pid, rec.creation_time) {
+                    ProcessExitStatus::Alive => return ProcessExitStatus::Alive,
+                    ProcessExitStatus::Unconfirmed => unconfirmed = true,
+                    ProcessExitStatus::ConfirmedExited => {}
+                }
+            }
+        }
+        if unconfirmed {
+            ProcessExitStatus::Unconfirmed
+        } else {
+            ProcessExitStatus::ConfirmedExited
+        }
     }
 
     fn is_live_descendant_of_root(
@@ -843,41 +1371,6 @@ impl ProcessTreeTracker {
         false
     }
 
-    fn is_run_session_tree_alive(&self, session: &EphemeralRunSession) -> bool {
-        if is_process_alive_with_creation_time(session.root_pid, session.root_creation_time) {
-            return true;
-        }
-        if !session.rule.include_children {
-            return false;
-        }
-        let job_still_active = self
-            .session_jobs
-            .get(&session.session_id)
-            .is_some_and(|grp| {
-                grp.jobs
-                    .iter()
-                    .any(|j| job_active_process_count(j).unwrap_or(0) > 0)
-            });
-        if job_still_active {
-            return true;
-        }
-        let candidates: Vec<ProcessRecord> = self
-            .records
-            .iter()
-            .filter(|rec| !rec.exited)
-            .map(|rec| rec.value().clone())
-            .collect();
-        candidates.into_iter().any(|rec| {
-            (rec.matched_rule_id == Some(session.session_id)
-                || self.is_live_descendant_of_root(
-                    &rec,
-                    session.root_pid,
-                    session.root_creation_time,
-                ))
-                && is_process_alive_with_creation_time(rec.pid, rec.creation_time)
-        })
-    }
-
     pub fn unregister_run_session(
         &self,
         session_id: Uuid,
@@ -885,6 +1378,29 @@ impl ProcessTreeTracker {
         caller_creation_time: u64,
         caller_elevated: bool,
     ) -> Result<Option<EphemeralRunSession>, String> {
+        self.unregister_run_session_with(
+            session_id,
+            caller_pid,
+            caller_creation_time,
+            caller_elevated,
+            probe_process_exit_status,
+            job_active_process_count,
+        )
+    }
+
+    fn unregister_run_session_with<FProbe, FJobCount>(
+        &self,
+        session_id: Uuid,
+        caller_pid: u32,
+        caller_creation_time: u64,
+        caller_elevated: bool,
+        probe_fn: FProbe,
+        job_count_fn: FJobCount,
+    ) -> Result<Option<EphemeralRunSession>, String>
+    where
+        FProbe: Fn(u32, u64) -> ProcessExitStatus,
+        FJobCount: Fn(&OwnedJobHandle) -> Option<u32>,
+    {
         let session = {
             let guard = self.run_sessions.lock().unwrap();
             let Some(entry) = guard
@@ -906,9 +1422,11 @@ impl ProcessTreeTracker {
         if session.rule.include_children {
             self.refresh_snapshot();
         }
-        if self.is_run_session_tree_alive(&session) {
+        if self.check_run_session_tree_exit_status_with(&session, &probe_fn, &job_count_fn)
+            != ProcessExitStatus::ConfirmedExited
+        {
             debug!(
-                "Retaining run session {} after unregister request because root or surviving child processes remain alive",
+                "Retaining run session {} after unregister request because root or surviving child processes could not be confirmed exited",
                 session_id
             );
             return Ok(None);
@@ -944,6 +1462,18 @@ impl ProcessTreeTracker {
     }
 
     pub fn prune_exited_run_sessions(&self) -> Vec<EphemeralRunSession> {
+        self.prune_exited_run_sessions_with(probe_process_exit_status, job_active_process_count)
+    }
+
+    fn prune_exited_run_sessions_with<FProbe, FJobCount>(
+        &self,
+        probe_fn: FProbe,
+        job_count_fn: FJobCount,
+    ) -> Vec<EphemeralRunSession>
+    where
+        FProbe: Fn(u32, u64) -> ProcessExitStatus,
+        FJobCount: Fn(&OwnedJobHandle) -> Option<u32>,
+    {
         let candidates: Vec<EphemeralRunSession> = {
             let guard = self.run_sessions.lock().unwrap();
             guard.iter().map(|e| e.session.clone()).collect()
@@ -954,7 +1484,9 @@ impl ProcessTreeTracker {
 
         let mut expired_ids = std::collections::HashSet::new();
         for session in candidates {
-            if !self.is_run_session_tree_alive(&session) {
+            if self.check_run_session_tree_exit_status_with(&session, &probe_fn, &job_count_fn)
+                == ProcessExitStatus::ConfirmedExited
+            {
                 expired_ids.insert(session.session_id);
             }
         }
@@ -1233,6 +1765,7 @@ impl ProcessTreeTracker {
         let roots_epoch = registered_windowsapps_roots_epoch();
         if rules.is_empty() && sessions.is_empty() {
             let mut unmatched = live;
+            unmatched.strict_conflict_blocked = false;
             unmatched.evaluated_epoch = epoch;
             unmatched.evaluated_roots_epoch = roots_epoch;
             self.records.insert(pid, unmatched);
@@ -1264,11 +1797,16 @@ impl ProcessTreeTracker {
             {
                 if let Some(rule_id) = cached.matched_rule_id {
                     if let Some(entry) = rule_map.get(&rule_id) {
+                        let effective_rule = if cached.strict_conflict_blocked {
+                            synthesize_strict_conflict_block_rule(&entry.rule)
+                        } else {
+                            entry.rule.clone()
+                        };
                         return Some(ResolvedProcess {
                             pid,
                             exe_path: cached.exe_path.clone(),
                             exe_name: cached.exe_name.clone(),
-                            rule: entry.rule.clone(),
+                            rule: effective_rule,
                             root_process_name: cached.root_process_name.clone(),
                         });
                     }
@@ -1307,20 +1845,15 @@ impl ProcessTreeTracker {
                     let root_name = self
                         .find_root_name_for_pid(&live)
                         .or_else(|| Some(entry.rule.name.clone()));
-                    self.save_matched_record(
-                        live.clone(),
-                        entry.rule.id,
-                        root_name.clone(),
+                    return Some(self.finalize_persistent_rule_match(
+                        live,
+                        entry.rule.clone(),
+                        root_name,
+                        &sessions,
+                        &session_map,
                         epoch,
                         roots_epoch,
-                    );
-                    return Some(ResolvedProcess {
-                        pid,
-                        exe_path: live.exe_path,
-                        exe_name: live.exe_name,
-                        rule: entry.rule.clone(),
-                        root_process_name: root_name,
-                    });
+                    ));
                 }
             }
 
@@ -1334,14 +1867,15 @@ impl ProcessTreeTracker {
                         Some(entry.job_generation),
                     );
                 }
-                self.save_matched_record(live.clone(), entry.rule.id, None, epoch, roots_epoch);
-                return Some(ResolvedProcess {
-                    pid,
-                    exe_path: live.exe_path,
-                    exe_name: live.exe_name,
-                    rule: entry.rule,
-                    root_process_name: None,
-                });
+                return Some(self.finalize_persistent_rule_match(
+                    live,
+                    entry.rule,
+                    None,
+                    &sessions,
+                    &session_map,
+                    epoch,
+                    roots_epoch,
+                ));
             }
 
             // 4. Ancestor chain walk (handles race where child launched before snapshot)
@@ -1404,20 +1938,15 @@ impl ProcessTreeTracker {
                             entry.rule.id,
                             Some(entry.job_generation),
                         );
-                        self.save_matched_record(
-                            live.clone(),
-                            entry.rule.id,
-                            root_name.clone(),
+                        return Some(self.finalize_persistent_rule_match(
+                            live,
+                            entry.rule.clone(),
+                            root_name,
+                            &sessions,
+                            &session_map,
                             epoch,
                             roots_epoch,
-                        );
-                        return Some(ResolvedProcess {
-                            pid,
-                            exe_path: live.exe_path,
-                            exe_name: live.exe_name,
-                            rule: entry.rule.clone(),
-                            root_process_name: root_name,
-                        });
+                        ));
                     }
                 }
 
@@ -1431,10 +1960,12 @@ impl ProcessTreeTracker {
                             entry.rule.id,
                             expected_gen,
                         );
-                        self.save_matched_record(
+                        let _ = self.finalize_persistent_rule_match(
                             parent_rec.clone(),
-                            entry.rule.id,
+                            entry.rule.clone(),
                             None,
+                            &sessions,
+                            &session_map,
                             epoch,
                             roots_epoch,
                         );
@@ -1445,20 +1976,15 @@ impl ProcessTreeTracker {
                         entry.rule.id,
                         expected_gen,
                     );
-                    self.save_matched_record(
-                        live.clone(),
-                        entry.rule.id,
-                        root_name.clone(),
+                    return Some(self.finalize_persistent_rule_match(
+                        live,
+                        entry.rule,
+                        root_name,
+                        &sessions,
+                        &session_map,
                         epoch,
                         roots_epoch,
-                    );
-                    return Some(ResolvedProcess {
-                        pid,
-                        exe_path: live.exe_path,
-                        exe_name: live.exe_name,
-                        rule: entry.rule,
-                        root_process_name: root_name,
-                    });
+                    ));
                 }
 
                 child_creation = parent_rec.creation_time;
@@ -1481,6 +2007,7 @@ impl ProcessTreeTracker {
 
         // Memoize negative match at current epoch so unmanaged processes resolve in O(1)
         let mut unmatched = live;
+        unmatched.strict_conflict_blocked = false;
         unmatched.evaluated_epoch = epoch;
         unmatched.evaluated_roots_epoch = roots_epoch;
         self.records.insert(pid, unmatched);
@@ -1515,6 +2042,7 @@ impl ProcessTreeTracker {
                     live.clone(),
                     s_entry.session.session_id,
                     None,
+                    false,
                     epoch,
                     roots_epoch,
                 );
@@ -1538,8 +2066,11 @@ impl ProcessTreeTracker {
             return None;
         }
 
-        if let Some(session_id) =
-            self.find_job_in_map_for_pid(&self.session_jobs, pid, &ordered_child_session_ids)
+        if let Some(session_id) = self
+            .find_strict_guard_job_for_pid(pid, &ordered_child_session_ids)
+            .or_else(|| {
+                self.find_job_in_map_for_pid(&self.session_jobs, pid, &ordered_child_session_ids)
+            })
         {
             if let Some(s_entry) = session_map.get(&session_id) {
                 let root_name = Some(s_entry.session.root_exe_name.clone());
@@ -1547,6 +2078,7 @@ impl ProcessTreeTracker {
                     live.clone(),
                     session_id,
                     root_name.clone(),
+                    false,
                     epoch,
                     roots_epoch,
                 );
@@ -1583,11 +2115,17 @@ impl ProcessTreeTracker {
                 .or_else(|| {
                     (!parent_rec.exited)
                         .then(|| {
-                            self.find_job_in_map_for_pid(
-                                &self.session_jobs,
+                            self.find_strict_guard_job_for_pid(
                                 parent_rec.pid,
                                 &ordered_child_session_ids,
                             )
+                            .or_else(|| {
+                                self.find_job_in_map_for_pid(
+                                    &self.session_jobs,
+                                    parent_rec.pid,
+                                    &ordered_child_session_ids,
+                                )
+                            })
                         })
                         .flatten()
                         .and_then(|id| session_map.get(&id).copied())
@@ -1628,6 +2166,7 @@ impl ProcessTreeTracker {
                             parent_rec.clone(),
                             s_entry.session.session_id,
                             parent_root,
+                            false,
                             epoch,
                             roots_epoch,
                         );
@@ -1645,6 +2184,7 @@ impl ProcessTreeTracker {
                     live.clone(),
                     s_entry.session.session_id,
                     root_name.clone(),
+                    false,
                     epoch,
                     roots_epoch,
                 );
@@ -1669,11 +2209,13 @@ impl ProcessTreeTracker {
         mut rec: ProcessRecord,
         rule_id: Uuid,
         root_process_name: Option<String>,
+        strict_conflict_blocked: bool,
         epoch: u64,
         roots_epoch: u64,
     ) {
         rec.matched_rule_id = Some(rule_id);
         rec.root_process_name = root_process_name;
+        rec.strict_conflict_blocked = strict_conflict_blocked;
         rec.evaluated_epoch = epoch;
         rec.evaluated_roots_epoch = roots_epoch;
         rec.last_seen = Instant::now();
@@ -2037,6 +2579,204 @@ impl ProcessTreeTracker {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn finalize_persistent_rule_match(
+        &self,
+        live: ProcessRecord,
+        persistent_rule: AppRule,
+        root_process_name: Option<String>,
+        sessions: &[ActiveRunSessionEntry],
+        session_map: &HashMap<Uuid, &ActiveRunSessionEntry>,
+        epoch: u64,
+        roots_epoch: u64,
+    ) -> ResolvedProcess {
+        let pid = live.pid;
+        let exe_path = live.exe_path.clone();
+        let exe_name = live.exe_name.clone();
+        let persistent_rule_id = persistent_rule.id;
+
+        let (effective_rule, strict_conflict_blocked) =
+            if self.active_run_strict_count.load(Ordering::Acquire) > 0 {
+                if let Some(strict_session) = self
+                    .find_matching_strict_run_session_for_record(&live, sessions, session_map, epoch)
+                {
+                    let block_ipv6 = self.block_ipv6_on_proxy.load(Ordering::Acquire);
+                    if !is_persistent_rule_compatible_with_strict_policy(
+                        &persistent_rule,
+                        strict_session.rule.bypass_tailscale,
+                        strict_session.rule.bypass_lan_direct,
+                        block_ipv6,
+                    ) {
+                        (
+                            synthesize_strict_conflict_block_rule(&persistent_rule),
+                            true,
+                        )
+                    } else {
+                        (persistent_rule, false)
+                    }
+                } else {
+                    (persistent_rule, false)
+                }
+            } else {
+                (persistent_rule, false)
+            };
+
+        // Store `strict_conflict_blocked` on the same `ProcessRecord` entry so `records.insert`
+        // publishes the effective conflict verdict atomically with `matched_rule_id`.
+        self.save_matched_record(
+            live,
+            persistent_rule_id,
+            root_process_name.clone(),
+            strict_conflict_blocked,
+            epoch,
+            roots_epoch,
+        );
+
+        ResolvedProcess {
+            pid,
+            exe_path,
+            exe_name,
+            rule: effective_rule,
+            root_process_name,
+        }
+    }
+
+    fn find_matching_strict_run_session_for_record(
+        &self,
+        live: &ProcessRecord,
+        sessions: &[ActiveRunSessionEntry],
+        session_map: &HashMap<Uuid, &ActiveRunSessionEntry>,
+        epoch: u64,
+    ) -> Option<EphemeralRunSession> {
+        if sessions.is_empty() {
+            return None;
+        }
+        let pid = live.pid;
+        let creation_time = live.creation_time;
+
+        if creation_time != 0 {
+            if let Some(s_entry) = sessions.iter().rev().find(|entry| {
+                entry.session.rule.kill_switch
+                    && entry.session.root_pid == pid
+                    && entry.session.root_creation_time == creation_time
+            }) {
+                return Some(s_entry.session.clone());
+            }
+        }
+
+        let ordered_strict_child_ids: Vec<Uuid> = sessions
+            .iter()
+            .rev()
+            .filter(|entry| entry.session.rule.kill_switch && entry.session.rule.include_children)
+            .map(|entry| entry.session.session_id)
+            .collect();
+        if ordered_strict_child_ids.is_empty() {
+            return None;
+        }
+
+        if let Some(session_id) = self
+            .find_strict_guard_job_for_pid(pid, &ordered_strict_child_ids)
+            .or_else(|| {
+                self.find_job_in_map_for_pid(&self.session_jobs, pid, &ordered_strict_child_ids)
+            })
+        {
+            if let Some(s_entry) = session_map.get(&session_id) {
+                return Some(s_entry.session.clone());
+            }
+        }
+
+        let mut cursor_pid = live.parent_pid;
+        let mut child_creation = creation_time;
+        let mut visited = Vec::with_capacity(16);
+        visited.push(pid);
+
+        for _ in 0..16 {
+            if cursor_pid <= 4 || visited.contains(&cursor_pid) {
+                break;
+            }
+            visited.push(cursor_pid);
+
+            let Some(parent_rec) = self.lookup_process_for_parent(cursor_pid, child_creation) else {
+                break;
+            };
+
+            let matched = parent_rec
+                .matched_rule_id
+                .filter(|_| parent_rec.evaluated_epoch == epoch)
+                .and_then(|id| session_map.get(&id).copied())
+                .filter(|entry| {
+                    entry.session.rule.kill_switch && entry.session.rule.include_children
+                })
+                .or_else(|| {
+                    (!parent_rec.exited)
+                        .then(|| {
+                            self.find_strict_guard_job_for_pid(
+                                parent_rec.pid,
+                                &ordered_strict_child_ids,
+                            )
+                            .or_else(|| {
+                                self.find_job_in_map_for_pid(
+                                    &self.session_jobs,
+                                    parent_rec.pid,
+                                    &ordered_strict_child_ids,
+                                )
+                            })
+                        })
+                        .flatten()
+                        .and_then(|id| session_map.get(&id).copied())
+                })
+                .or_else(|| {
+                    (parent_rec.creation_time != 0)
+                        .then(|| {
+                            sessions.iter().rev().find(|entry| {
+                                entry.session.rule.kill_switch
+                                    && entry.session.rule.include_children
+                                    && entry.session.root_pid == parent_rec.pid
+                                    && entry.session.root_creation_time == parent_rec.creation_time
+                            })
+                        })
+                        .flatten()
+                });
+
+            if let Some(s_entry) = matched {
+                return Some(s_entry.session.clone());
+            }
+
+            child_creation = parent_rec.creation_time;
+            cursor_pid = parent_rec.parent_pid;
+        }
+
+        None
+    }
+
+    fn find_strict_guard_job_for_pid(
+        &self,
+        pid: u32,
+        ordered_session_ids: &[Uuid],
+    ) -> Option<Uuid> {
+        if self.strict_session_guard_jobs.is_empty() || ordered_session_ids.is_empty() {
+            return None;
+        }
+        unsafe {
+            let proc_handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if proc_handle.is_null() {
+                return None;
+            }
+            let mut matched = None;
+            for session_id in ordered_session_ids {
+                if let Some(job) = self.strict_session_guard_jobs.get(session_id) {
+                    let mut in_job: i32 = 0;
+                    if IsProcessInJob(proc_handle, job.value().0, &mut in_job) != 0 && in_job != 0 {
+                        matched = Some(*session_id);
+                        break;
+                    }
+                }
+            }
+            CloseHandle(proc_handle);
+            matched
+        }
+    }
+
     pub fn find_job_for_pid(&self, pid: u32) -> Option<Uuid> {
         let ordered_rule_ids: Vec<Uuid> = {
             let guard = self.rules.lock().unwrap();
@@ -2105,6 +2845,240 @@ fn job_active_process_count(job: &OwnedJobHandle) -> Option<u32> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProcessExitStatus {
+    ConfirmedExited,
+    Alive,
+    Unconfirmed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum JobPidSnapshot {
+    Complete(Vec<(u32, u64)>),
+    Unconfirmed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JobPidProbeResult {
+    Exited,
+    Track { pid: u32, creation_time: u64 },
+}
+
+fn probe_live_pid_for_job_snapshot(pid: u32) -> JobPidProbeResult {
+    if pid <= 4 {
+        return JobPidProbeResult::Track {
+            pid,
+            creation_time: 0,
+        };
+    }
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            return if GetLastError() == ERROR_INVALID_PARAMETER {
+                JobPidProbeResult::Exited
+            } else {
+                JobPidProbeResult::Track {
+                    pid,
+                    creation_time: 0,
+                }
+            };
+        }
+        let mut exit_code: u32 = 0;
+        let exit_ok = GetExitCodeProcess(handle, &mut exit_code);
+        if exit_ok != 0 && exit_code != STILL_ACTIVE {
+            CloseHandle(handle);
+            return JobPidProbeResult::Exited;
+        }
+        let ct = if exit_ok != 0 {
+            query_process_creation_time(handle)
+        } else {
+            0
+        };
+        CloseHandle(handle);
+        JobPidProbeResult::Track {
+            pid,
+            creation_time: ct,
+        }
+    }
+}
+
+fn query_job_process_ids_with_creation_times(job: &OwnedJobHandle) -> JobPidSnapshot {
+    query_job_pid_snapshot_with(
+        job,
+        |j, buf| {
+            let buf_bytes = (buf.len() * std::mem::size_of::<usize>()) as u32;
+            let mut ret_len: u32 = 0;
+            let ok = unsafe {
+                QueryInformationJobObject(
+                    j.0,
+                    JobObjectBasicProcessIdList,
+                    buf.as_mut_ptr().cast::<c_void>(),
+                    buf_bytes,
+                    &mut ret_len,
+                )
+            };
+            let err = if ok == 0 {
+                unsafe { GetLastError() }
+            } else {
+                0
+            };
+            (ok, err)
+        },
+        probe_live_pid_for_job_snapshot,
+    )
+}
+
+fn query_job_pid_snapshot_with<FQuery, FProbePid>(
+    job: &OwnedJobHandle,
+    query_fn: FQuery,
+    probe_pid_info_fn: FProbePid,
+) -> JobPidSnapshot
+where
+    FQuery: Fn(&OwnedJobHandle, &mut [usize]) -> (i32, u32),
+    FProbePid: Fn(u32) -> JobPidProbeResult,
+{
+    let header_words = (std::mem::size_of::<JOBOBJECT_BASIC_PROCESS_ID_LIST>()
+        + std::mem::size_of::<usize>()
+        - 1)
+        / std::mem::size_of::<usize>();
+    let mut cap_pids = 64usize;
+    for _ in 0..4 {
+        let word_len = header_words + cap_pids;
+        let mut buf = vec![0usize; word_len];
+        let (ok, err) = query_fn(job, &mut buf);
+        let header = unsafe { &*(buf.as_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>()) };
+        let assigned = header.NumberOfAssignedProcesses as usize;
+        if ok == 0 {
+            if err == ERROR_MORE_DATA {
+                cap_pids = assigned.max(cap_pids * 2) + 16;
+                continue;
+            }
+            return JobPidSnapshot::Unconfirmed;
+        }
+        let in_list = header.NumberOfProcessIdsInList as usize;
+        // Microsoft docs require checking `NumberOfProcessIdsInList < NumberOfAssignedProcesses`
+        // to detect an incomplete snapshot when new processes raced or buffer size fell short.
+        if in_list < assigned {
+            cap_pids = assigned.max(cap_pids * 2) + 16;
+            continue;
+        }
+        let available_slots = word_len.saturating_sub(header_words.saturating_sub(1));
+        if in_list > available_slots {
+            return JobPidSnapshot::Unconfirmed;
+        }
+        let list_ptr = std::ptr::addr_of!(header.ProcessIdList).cast::<usize>();
+        let mut out = Vec::with_capacity(in_list);
+        for idx in 0..in_list {
+            let pid = unsafe { *list_ptr.add(idx) } as u32;
+            if pid <= 4 {
+                return JobPidSnapshot::Unconfirmed;
+            }
+            if let JobPidProbeResult::Track { pid, creation_time } = probe_pid_info_fn(pid) {
+                out.push((pid, creation_time));
+            }
+        }
+        return JobPidSnapshot::Complete(out);
+    }
+    JobPidSnapshot::Unconfirmed
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UntrackedTerminationInit {
+    AlreadyExited,
+    Terminating,
+    Failed,
+}
+
+fn initiate_terminate_untracked_strict_root(root_pid: u32, root_ct: u64) -> UntrackedTerminationInit {
+    match probe_process_exit_status(root_pid, root_ct) {
+        ProcessExitStatus::ConfirmedExited => return UntrackedTerminationInit::AlreadyExited,
+        ProcessExitStatus::Unconfirmed => return UntrackedTerminationInit::Failed,
+        ProcessExitStatus::Alive => {}
+    }
+    unsafe {
+        let proc_handle = OpenProcess(
+            PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+            0,
+            root_pid,
+        );
+        if proc_handle.is_null() || proc_handle == INVALID_HANDLE_VALUE {
+            return if probe_process_exit_status(root_pid, root_ct)
+                == ProcessExitStatus::ConfirmedExited
+            {
+                UntrackedTerminationInit::AlreadyExited
+            } else {
+                UntrackedTerminationInit::Failed
+            };
+        }
+        if root_ct != 0 {
+            let actual_ct = query_process_creation_time(proc_handle);
+            if actual_ct == 0 {
+                CloseHandle(proc_handle);
+                return UntrackedTerminationInit::Failed;
+            }
+            if actual_ct != root_ct {
+                CloseHandle(proc_handle);
+                return UntrackedTerminationInit::AlreadyExited;
+            }
+        }
+        let ok = windows_sys::Win32::System::Threading::TerminateProcess(proc_handle, 1);
+        CloseHandle(proc_handle);
+        if ok == 0 {
+            return if probe_process_exit_status(root_pid, root_ct)
+                == ProcessExitStatus::ConfirmedExited
+            {
+                UntrackedTerminationInit::AlreadyExited
+            } else {
+                UntrackedTerminationInit::Failed
+            };
+        }
+    }
+    UntrackedTerminationInit::Terminating
+}
+
+pub fn is_persistent_rule_compatible_with_strict_policy(
+    persistent_rule: &AppRule,
+    strict_bypass_tailscale: bool,
+    strict_bypass_lan_direct: bool,
+    block_ipv6_on_proxy: bool,
+) -> bool {
+    match persistent_rule.action {
+        antlane_common::RuleAction::Block => true,
+        antlane_common::RuleAction::Direct => false,
+        antlane_common::RuleAction::Proxy { .. } => {
+            if !persistent_rule.kill_switch || !block_ipv6_on_proxy {
+                return false;
+            }
+            if (persistent_rule.bypass_tailscale && !strict_bypass_tailscale)
+                || (persistent_rule.bypass_lan_direct && !strict_bypass_lan_direct)
+            {
+                return false;
+            }
+            if persistent_rule
+                .mihomo_target
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|t| {
+                    t.eq_ignore_ascii_case("DIRECT")
+                        || t.eq_ignore_ascii_case("PASS")
+                        || t.eq_ignore_ascii_case("COMPATIBLE")
+                })
+            {
+                return false;
+            }
+            true
+        }
+    }
+}
+
+fn synthesize_strict_conflict_block_rule(persistent_rule: &AppRule) -> AppRule {
+    let mut blocked = persistent_rule.clone();
+    blocked.name = format!("{} [strict conflict]", persistent_rule.name);
+    blocked.action = antlane_common::RuleAction::Block;
+    blocked.kill_switch = true;
+    blocked
+}
+
 fn create_nested_job() -> Option<OwnedJobHandle> {
     unsafe {
         let handle = CreateJobObjectW(std::ptr::null(), std::ptr::null());
@@ -2124,6 +3098,36 @@ fn create_nested_job() -> Option<OwnedJobHandle> {
             warn!("SetInformationJobObject(BREAKAWAY_OK) failed");
         }
         Some(OwnedJobHandle(handle))
+    }
+}
+
+fn create_strict_session_guard_job(include_children: bool) -> Result<OwnedJobHandle, String> {
+    unsafe {
+        let handle = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if handle.is_null() {
+            let err = GetLastError();
+            return Err(format!("CreateJobObjectW 失败 (win32={err})"));
+        }
+        let job = OwnedJobHandle(handle);
+        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        limits.BasicLimitInformation.LimitFlags = if include_children {
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        } else {
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK
+        };
+        let ok = SetInformationJobObject(
+            job.0,
+            JobObjectExtendedLimitInformation,
+            &limits as *const _ as *const c_void,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        );
+        if ok == 0 {
+            let err = GetLastError();
+            return Err(format!(
+                "SetInformationJobObject(KILL_ON_JOB_CLOSE) 失败 (win32={err})"
+            ));
+        }
+        Ok(job)
     }
 }
 
@@ -2258,26 +3262,50 @@ pub fn query_process_user_sid(pid: u32) -> Option<Vec<u8>> {
     }
 }
 
-/// Returns whether `pid` is currently alive and still matches `expected_creation_time`.
-pub fn is_process_alive_with_creation_time(pid: u32, expected_creation_time: u64) -> bool {
-    if pid <= 4 || expected_creation_time == 0 {
-        return false;
+/// Distinguishes confirmed exit (`ERROR_INVALID_PARAMETER`, non-`STILL_ACTIVE`, or PID reuse)
+/// from live processes or unconfirmable query failures (`OpenProcess` denial, zero creation time).
+fn probe_process_exit_status(pid: u32, expected_creation_time: u64) -> ProcessExitStatus {
+    if pid <= 4 {
+        return ProcessExitStatus::Unconfirmed;
     }
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if handle.is_null() || handle == INVALID_HANDLE_VALUE {
-            return false;
+            return if GetLastError() == ERROR_INVALID_PARAMETER {
+                ProcessExitStatus::ConfirmedExited
+            } else {
+                ProcessExitStatus::Unconfirmed
+            };
         }
         let mut exit_code: u32 = 0;
-        let alive = GetExitCodeProcess(handle, &mut exit_code) != 0 && exit_code == STILL_ACTIVE;
-        let ct = if alive {
-            query_process_creation_time(handle)
-        } else {
-            0
-        };
+        let exit_ok = GetExitCodeProcess(handle, &mut exit_code);
+        if exit_ok == 0 {
+            CloseHandle(handle);
+            return ProcessExitStatus::Unconfirmed;
+        }
+        if exit_code != STILL_ACTIVE {
+            CloseHandle(handle);
+            return ProcessExitStatus::ConfirmedExited;
+        }
+        if expected_creation_time == 0 {
+            CloseHandle(handle);
+            return ProcessExitStatus::Unconfirmed;
+        }
+        let ct = query_process_creation_time(handle);
         CloseHandle(handle);
-        alive && ct == expected_creation_time
+        if ct == 0 {
+            ProcessExitStatus::Unconfirmed
+        } else if ct == expected_creation_time {
+            ProcessExitStatus::Alive
+        } else {
+            ProcessExitStatus::ConfirmedExited
+        }
     }
+}
+
+/// Returns whether `pid` is currently alive and still matches `expected_creation_time`.
+pub fn is_process_alive_with_creation_time(pid: u32, expected_creation_time: u64) -> bool {
+    probe_process_exit_status(pid, expected_creation_time) == ProcessExitStatus::Alive
 }
 
 pub fn query_live_process(pid: u32) -> Option<ProcessRecord> {
@@ -2345,6 +3373,7 @@ pub fn query_live_process(pid: u32) -> Option<ProcessRecord> {
             evaluated_epoch: 0,
             evaluated_roots_epoch: 0,
             last_seen: Instant::now(),
+            strict_conflict_blocked: false,
             exited: false,
         })
     }
@@ -2494,52 +3523,73 @@ pub fn list_running_processes() -> Vec<RunningProcessInfo> {
 
 #[cfg(test)]
 pub(crate) mod test_support {
-    use std::path::PathBuf;
+    use std::io::Write;
+    use std::os::windows::process::CommandExt;
+    use std::path::{Path, PathBuf};
     use std::process::{Child, Command, Stdio};
     use std::time::Duration;
     use uuid::Uuid;
+    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
     pub(crate) struct IsolatedTestExe {
+        dir: PathBuf,
         path: PathBuf,
         child: Child,
     }
 
     impl IsolatedTestExe {
-        fn spawn_with_args(label: &str, args: &[&str], stdin_piped: bool) -> Self {
+        fn copy_isolated_comspec(dir: &Path, label: &str) -> PathBuf {
             let comspec = std::env::var_os("COMSPEC")
                 .map(PathBuf::from)
                 .filter(|p| p.is_file())
                 .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\cmd.exe"));
-            let path = std::env::temp_dir().join(format!(
+            let path = dir.join(format!(
                 "antlane_test_{label}_{}_{}.exe",
                 std::process::id(),
                 Uuid::new_v4().simple()
             ));
             std::fs::copy(&comspec, &path).expect("copy COMSPEC to isolated temp exe");
-            let mut cmd = Command::new(&path);
-            if !args.is_empty() {
-                cmd.args(args);
-            }
-            if stdin_piped {
-                cmd.stdin(Stdio::piped());
-            }
-            let child = cmd
+            path
+        }
+
+        pub(crate) fn spawn_idle(label: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "antlane_test_{label}_{}_{}",
+                std::process::id(),
+                Uuid::new_v4().simple()
+            ));
+            std::fs::create_dir_all(&dir).expect("create isolated temp dir");
+            let path = Self::copy_isolated_comspec(&dir, label);
+            let child = Command::new(&path)
+                .current_dir(&dir)
+                .arg("/d")
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdin(Stdio::piped())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn()
                 .expect("spawn isolated test exe child");
-            Self { path, child }
+            Self { dir, path, child }
         }
 
-        pub(crate) fn spawn(label: &str, sleep_ms: u64) -> Self {
-            let ps_cmd = format!(
-                "powershell.exe -NoProfile -Command Start-Sleep -Milliseconds {sleep_ms}"
-            );
-            Self::spawn_with_args(label, &["/c", &ps_cmd], false)
-        }
-
-        pub(crate) fn spawn_idle(label: &str) -> Self {
-            Self::spawn_with_args(label, &[], true)
+        pub(crate) fn launch_idle_child(&mut self, child_label: &str) -> String {
+            let child_path = Self::copy_isolated_comspec(&self.dir, child_label);
+            let file_name = child_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let line = format!(".\\{file_name} /d\r\n");
+            let stdin = self
+                .child
+                .stdin
+                .as_mut()
+                .expect("spawn_idle provides piped stdin");
+            stdin
+                .write_all(line.as_bytes())
+                .expect("write child launch command to idle test exe");
+            stdin.flush().expect("flush child launch command");
+            file_name
         }
 
         pub(crate) fn pid(&self) -> u32 {
@@ -2561,10 +3611,11 @@ pub(crate) mod test_support {
 
     impl Drop for IsolatedTestExe {
         fn drop(&mut self) {
+            drop(self.child.stdin.take());
             let _ = self.child.kill();
             let _ = self.child.wait();
-            for _ in 0..10 {
-                if std::fs::remove_file(&self.path).is_ok() {
+            for _ in 0..20 {
+                if std::fs::remove_dir_all(&self.dir).is_ok() {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(20));
@@ -2581,7 +3632,7 @@ mod tests {
     #[test]
     fn nested_job_object_and_parent_chain_resolution() {
         // Spawn an isolated per-test executable chain so parallel tests never contend on cmd.exe
-        let root = test_support::IsolatedTestExe::spawn("nested_job", 1500);
+        let mut root = test_support::IsolatedTestExe::spawn_idle("nested_job");
         let root_pid = root.pid();
         let rule_id = Uuid::new_v4();
         let rule = AppRule {
@@ -2605,13 +3656,15 @@ mod tests {
         tracker.update_rules(&[rule]);
         assert!(tracker.assign_pid_to_rule_job(root_pid, rule_id));
 
-        // Wait briefly for powershell.exe child to spawn
+        let child_name = root.launch_idle_child("nested_job_child");
+
+        // Wait briefly for child cmd.exe to spawn while both remain alive on piped stdin.
         let mut child_pid = None;
-        for _ in 0..20 {
-            std::thread::sleep(Duration::from_millis(60));
+        for _ in 0..40 {
+            std::thread::sleep(Duration::from_millis(50));
             tracker.refresh_snapshot();
             for rec in tracker.records.iter() {
-                if rec.parent_pid == root_pid {
+                if rec.parent_pid == root_pid && rec.exe_name == child_name {
                     child_pid = Some(rec.pid);
                     break;
                 }
@@ -2621,11 +3674,10 @@ mod tests {
             }
         }
 
-        if let Some(cpid) = child_pid {
-            // Child spawned inside nested JobObject must resolve to TestCmd rule!
-            let resolved = tracker.resolve_pid(cpid).expect("resolve child pid");
-            assert_eq!(resolved.rule.id, rule_id);
-        }
+        let cpid = child_pid.expect("expected idle child process under nested job");
+        // Child spawned inside nested JobObject must resolve to TestCmd rule!
+        let resolved = tracker.resolve_pid(cpid).expect("resolve child pid");
+        assert_eq!(resolved.rule.id, rule_id);
     }
 
     #[test]
@@ -2665,6 +3717,7 @@ mod tests {
             evaluated_epoch: 0,
             evaluated_roots_epoch: 0,
             last_seen: Instant::now(),
+            strict_conflict_blocked: false,
             exited: true,
         });
         tracker.insert_tombstone_for_test(ProcessRecord {
@@ -2680,6 +3733,7 @@ mod tests {
             evaluated_epoch: 0,
             evaluated_roots_epoch: 0,
             last_seen: Instant::now(),
+            strict_conflict_blocked: false,
             exited: true,
         });
 
@@ -2696,6 +3750,7 @@ mod tests {
             evaluated_epoch: 0,
             evaluated_roots_epoch: 0,
             last_seen: Instant::now(),
+            strict_conflict_blocked: false,
             exited: false,
         };
 
@@ -2738,6 +3793,7 @@ mod tests {
             evaluated_epoch: 0,
             evaluated_roots_epoch: 0,
             last_seen: Instant::now(),
+            strict_conflict_blocked: false,
             exited: false,
         };
         assert!(tracker.resolve_record(rec.clone()).is_none());
@@ -2789,7 +3845,7 @@ mod tests {
 
     #[test]
     fn changing_rule_target_rebuilds_job_and_detaches_old_process() {
-        let child = test_support::IsolatedTestExe::spawn("retarget_job", 3000);
+        let child = test_support::IsolatedTestExe::spawn_idle("retarget_job");
         let pid = child.pid();
         let rule_id = Uuid::new_v4();
         let proxy_id = Uuid::new_v4();
@@ -2871,6 +3927,7 @@ mod tests {
             evaluated_epoch: 0,
             evaluated_roots_epoch: 0,
             last_seen: Instant::now(),
+            strict_conflict_blocked: false,
             exited: false,
         };
         let resolved = tracker.resolve_record(upgraded_rec).expect("match upgraded MSIX");
@@ -2894,6 +3951,7 @@ mod tests {
             evaluated_epoch: 0,
             evaluated_roots_epoch: 0,
             last_seen: Instant::now(),
+            strict_conflict_blocked: false,
             exited: false,
         };
         assert!(tracker.resolve_record(rec).is_none());
@@ -2991,6 +4049,7 @@ mod tests {
             evaluated_epoch: 0,
             evaluated_roots_epoch: 0,
             last_seen: Instant::now(),
+            strict_conflict_blocked: false,
             exited: false,
         };
         assert!(tracker.resolve_record(live.clone()).is_none());
@@ -3592,6 +4651,7 @@ mod tests {
             evaluated_epoch: current_epoch - 1,
             evaluated_roots_epoch: 0,
             last_seen: Instant::now(),
+            strict_conflict_blocked: false,
             exited: true,
         });
 
@@ -3608,6 +4668,7 @@ mod tests {
             evaluated_epoch: 0,
             evaluated_roots_epoch: 0,
             last_seen: Instant::now(),
+            strict_conflict_blocked: false,
             exited: false,
         };
         assert!(tracker.resolve_record(child.clone()).is_none());
@@ -3627,6 +4688,7 @@ mod tests {
             evaluated_epoch: current_epoch,
             evaluated_roots_epoch: 0,
             last_seen: Instant::now(),
+            strict_conflict_blocked: false,
             exited: true,
         });
         let mut child_current = child.clone();
@@ -3654,6 +4716,7 @@ mod tests {
             evaluated_epoch: current_epoch - 1,
             evaluated_roots_epoch: 0,
             last_seen: Instant::now(),
+            strict_conflict_blocked: false,
             exited: true,
         });
         let mut child_direct_parent = child;
@@ -3713,6 +4776,7 @@ mod tests {
             evaluated_epoch: 0,
             evaluated_roots_epoch: 0,
             last_seen: Instant::now(),
+            strict_conflict_blocked: false,
             exited: true,
         });
 
@@ -3729,6 +4793,7 @@ mod tests {
             evaluated_epoch: 0,
             evaluated_roots_epoch: 0,
             last_seen: Instant::now(),
+            strict_conflict_blocked: false,
             exited: false,
         };
 
@@ -3800,6 +4865,7 @@ mod tests {
                 evaluated_epoch: 0,
                 evaluated_roots_epoch: 0,
                 last_seen: Instant::now(),
+                strict_conflict_blocked: false,
                 exited: false,
             },
         );
@@ -3817,6 +4883,7 @@ mod tests {
             evaluated_epoch: 0,
             evaluated_roots_epoch: 0,
             last_seen: Instant::now(),
+            strict_conflict_blocked: false,
             exited: false,
         };
 
@@ -3846,7 +4913,7 @@ mod tests {
 
     #[test]
     fn overlapping_rule_jobs_prefer_highest_priority_rule_order() {
-        let child = test_support::IsolatedTestExe::spawn("overlap_job_order", 3000);
+        let child = test_support::IsolatedTestExe::spawn_idle("overlap_job_order");
         let pid = child.pid();
         let exe_path = child.normalized_path();
         let dir_prefix = Path::new(&exe_path)
@@ -3916,7 +4983,7 @@ mod tests {
 
     #[test]
     fn higher_priority_direct_block_rule_overrides_lower_priority_inherited_job() {
-        let child = test_support::IsolatedTestExe::spawn("direct_block_over_job", 3000);
+        let child = test_support::IsolatedTestExe::spawn_idle("direct_block_over_job");
         let pid = child.pid();
         let exe_path = child.normalized_path();
         let dir_prefix = Path::new(&exe_path)
@@ -3967,7 +5034,7 @@ mod tests {
 
     #[test]
     fn higher_priority_direct_proxy_rule_overrides_and_attaches_over_lower_priority_job() {
-        let child = test_support::IsolatedTestExe::spawn("direct_proxy_over_job", 3000);
+        let child = test_support::IsolatedTestExe::spawn_idle("direct_proxy_over_job");
         let pid = child.pid();
         let exe_path = child.normalized_path();
         let dir_prefix = Path::new(&exe_path)
@@ -4021,7 +5088,7 @@ mod tests {
 
     #[test]
     fn higher_priority_inherited_job_still_wins_over_lower_priority_direct_rule() {
-        let child = test_support::IsolatedTestExe::spawn("high_job_over_low_direct", 3000);
+        let child = test_support::IsolatedTestExe::spawn_idle("high_job_over_low_direct");
         let pid = child.pid();
         let exe_path = child.normalized_path();
 
@@ -4134,6 +5201,7 @@ mod tests {
             evaluated_epoch: 0,
             evaluated_roots_epoch: 0,
             last_seen: Instant::now(),
+            strict_conflict_blocked: false,
             exited: false,
         };
         let resolved = tracker
@@ -4219,6 +5287,7 @@ mod tests {
             evaluated_epoch: 0,
             evaluated_roots_epoch: 0,
             last_seen: Instant::now(),
+            strict_conflict_blocked: false,
             exited: true,
         });
         tracker.insert_tombstone_for_test(ProcessRecord {
@@ -4234,6 +5303,7 @@ mod tests {
             evaluated_epoch: 0,
             evaluated_roots_epoch: 0,
             last_seen: Instant::now(),
+            strict_conflict_blocked: false,
             exited: true,
         });
 
@@ -4250,6 +5320,7 @@ mod tests {
             evaluated_epoch: 0,
             evaluated_roots_epoch: 0,
             last_seen: Instant::now(),
+            strict_conflict_blocked: false,
             exited: false,
         };
         let resolved_grandchild = tracker
@@ -4286,6 +5357,7 @@ mod tests {
             evaluated_epoch: 0,
             evaluated_roots_epoch: 0,
             last_seen: Instant::now(),
+            strict_conflict_blocked: false,
             exited: true,
         });
         let child_of_no_inherit = ProcessRecord {
@@ -4301,6 +5373,7 @@ mod tests {
             evaluated_epoch: 0,
             evaluated_roots_epoch: 0,
             last_seen: Instant::now(),
+            strict_conflict_blocked: false,
             exited: false,
         };
         assert!(tracker.resolve_record(child_of_no_inherit).is_none());
@@ -4489,5 +5562,761 @@ mod tests {
         assert_eq!(tracker.active_run_protection(), ActiveRunProtection::default());
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn strict_run_session_guard_job_terminates_process_even_inside_outer_job() {
+        let tracker = ProcessTreeTracker::new();
+        let owner_sid = query_process_user_sid(std::process::id()).expect("query current user sid");
+        let child = test_support::IsolatedTestExe::spawn_idle("strict_guard_outer_job");
+        let pid = child.pid();
+        let live = query_live_process(pid).expect("query live child");
+
+        // Place child inside an outer non-kill job (simulating CLI ChildTreeWaitJob or terminal host job)
+        let _outer_job = assign_to_external_job(pid, false);
+
+        let sid = antlane_common::new_run_session_id();
+        tracker
+            .attach_strict_run_session_guard_job(sid, pid, live.creation_time, true)
+            .expect("attach strict guard job inside outer job");
+        let mut sess = make_test_run_session(
+            sid,
+            pid,
+            live.creation_time,
+            &child.file_name(),
+            true,
+            11_111,
+            22_222,
+        );
+        sess.owner_sid = owner_sid;
+        sess.rule.kill_switch = true;
+        tracker.register_run_session(sess);
+
+        assert!(is_process_alive_with_creation_time(pid, live.creation_time));
+        let terminated = tracker.terminate_strict_run_sessions();
+        assert!(terminated.all_terminated());
+        assert_eq!(terminated.terminated_count, 1);
+        assert_eq!(tracker.active_run_protection(), ActiveRunProtection::default());
+
+        let mut exited = false;
+        for _ in 0..80 {
+            if !is_process_alive_with_creation_time(pid, live.creation_time) {
+                exited = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(exited, "guarded strict process must be terminated immediately");
+    }
+
+    #[test]
+    fn strict_run_session_guard_job_drop_simulates_service_crash_and_no_children_works() {
+        for include_children in [true, false] {
+            let tracker = ProcessTreeTracker::new();
+            let owner_sid =
+                query_process_user_sid(std::process::id()).expect("query current user sid");
+            let child = test_support::IsolatedTestExe::spawn_idle(if include_children {
+                "strict_guard_drop_tree"
+            } else {
+                "strict_guard_drop_root"
+            });
+            let pid = child.pid();
+            let live = query_live_process(pid).expect("query live child");
+            let _outer_job = assign_to_external_job(pid, false);
+
+            let sid = antlane_common::new_run_session_id();
+            tracker
+                .attach_strict_run_session_guard_job(
+                    sid,
+                    pid,
+                    live.creation_time,
+                    include_children,
+                )
+                .expect("attach strict guard job");
+            let mut sess = make_test_run_session(
+                sid,
+                pid,
+                live.creation_time,
+                &child.file_name(),
+                include_children,
+                11_111,
+                22_222,
+            );
+            sess.owner_sid = owner_sid;
+            sess.rule.kill_switch = true;
+            tracker.register_run_session(sess);
+            assert!(is_process_alive_with_creation_time(pid, live.creation_time));
+
+            // Dropping the tracker closes the service's guard job handle, simulating service crash
+            drop(tracker);
+            let mut exited = false;
+            for _ in 0..80 {
+                if !is_process_alive_with_creation_time(pid, live.creation_time) {
+                    exited = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            assert!(
+                exited,
+                "dropping guard job (include_children={include_children}) must terminate strict root process"
+            );
+        }
+    }
+
+    #[test]
+    fn strict_child_process_blocked_when_matching_persistent_direct_or_incompatible_rule() {
+        let tracker = ProcessTreeTracker::new();
+        tracker.set_block_ipv6_on_proxy(true);
+
+        // Register persistent DIRECT rule for git.exe (does not match cmd.exe)
+        let direct_git_rule = AppRule {
+            id: Uuid::new_v4(),
+            name: "DirectGit".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "git.exe".into(),
+            include_children: true,
+            kill_switch: false,
+            action: antlane_common::RuleAction::Direct,
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+        };
+        tracker.update_rules(&[direct_git_rule.clone()]);
+
+        // Strict CLI run session rooted at cmd.exe (PID 600_000, no persistent rule on cmd.exe)
+        let strict_sid = antlane_common::new_run_session_id();
+        let mut strict_sess = make_test_run_session(
+            strict_sid,
+            600_000,
+            100,
+            "cmd.exe",
+            true,
+            599_000,
+            50,
+        );
+        strict_sess.rule.kill_switch = true;
+        tracker.register_run_session(strict_sess);
+
+        // Unrelated git.exe outside strict session -> still resolves to Direct
+        let unrelated_git = ProcessRecord {
+            pid: 600_050,
+            creation_time: 120,
+            parent_pid: 4_000,
+            exe_path: r"c:\program files\git\cmd\git.exe".into(),
+            exe_name: "git.exe".into(),
+            package_family_name: None,
+            kernel_package_family: false,
+            matched_rule_id: None,
+            root_process_name: None,
+            evaluated_epoch: 0,
+            evaluated_roots_epoch: 0,
+            last_seen: Instant::now(),
+            strict_conflict_blocked: false,
+            exited: false,
+        };
+        assert_eq!(
+            tracker.resolve_record(unrelated_git).unwrap().rule.action,
+            antlane_common::RuleAction::Direct
+        );
+
+        // git.exe spawned under strict cmd.exe -> MUST resolve to Block (both cold & cached fast path)
+        let strict_git_child = ProcessRecord {
+            pid: 600_001,
+            creation_time: 150,
+            parent_pid: 600_000,
+            exe_path: r"c:\program files\git\cmd\git.exe".into(),
+            exe_name: "git.exe".into(),
+            package_family_name: None,
+            kernel_package_family: false,
+            matched_rule_id: None,
+            root_process_name: None,
+            evaluated_epoch: 0,
+            evaluated_roots_epoch: 0,
+            last_seen: Instant::now(),
+            strict_conflict_blocked: false,
+            exited: false,
+        };
+        let resolved_cold = tracker.resolve_record(strict_git_child.clone()).unwrap();
+        assert_eq!(resolved_cold.rule.action, antlane_common::RuleAction::Block);
+        let resolved_cached = tracker.resolve_record(strict_git_child.clone()).unwrap();
+        assert_eq!(resolved_cached.rule.action, antlane_common::RuleAction::Block);
+
+        // Non-strict CLI run session rooted at powershell.exe -> git.exe child keeps Direct
+        let normal_sid = antlane_common::new_run_session_id();
+        let mut normal_sess = make_test_run_session(
+            normal_sid,
+            700_000,
+            100,
+            "powershell.exe",
+            true,
+            699_000,
+            50,
+        );
+        normal_sess.rule.kill_switch = false;
+        tracker.register_run_session(normal_sess);
+        let normal_git_child = ProcessRecord {
+            pid: 700_001,
+            creation_time: 150,
+            parent_pid: 700_000,
+            exe_path: r"c:\program files\git\cmd\git.exe".into(),
+            exe_name: "git.exe".into(),
+            package_family_name: None,
+            kernel_package_family: false,
+            matched_rule_id: None,
+            root_process_name: None,
+            evaluated_epoch: 0,
+            evaluated_roots_epoch: 0,
+            last_seen: Instant::now(),
+            strict_conflict_blocked: false,
+            exited: false,
+        };
+        assert_eq!(
+            tracker.resolve_record(normal_git_child).unwrap().rule.action,
+            antlane_common::RuleAction::Direct
+        );
+
+        // Live persistent rule change while strict session is active:
+        // Adding a compatible Proxy+KillSwitch rule for cmd.exe allows Proxy when block_ipv6=true,
+        // then flipping set_block_ipv6_on_proxy(false) immediately turns it into Block!
+        let cmd_proxy_ks = AppRule {
+            id: Uuid::new_v4(),
+            name: "ProxyCmdKs".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "cmd.exe".into(),
+            include_children: false,
+            kill_switch: true,
+            action: antlane_common::RuleAction::Proxy {
+                proxy_id: antlane_common::BUILTIN_MIHOMO_PROXY_ID,
+            },
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+        };
+        tracker.update_rules(&[direct_git_rule, cmd_proxy_ks]);
+        let strict_root_rec = ProcessRecord {
+            pid: 600_000,
+            creation_time: 100,
+            parent_pid: 599_000,
+            exe_path: r"c:\windows\system32\cmd.exe".into(),
+            exe_name: "cmd.exe".into(),
+            package_family_name: None,
+            kernel_package_family: false,
+            matched_rule_id: None,
+            root_process_name: None,
+            evaluated_epoch: 0,
+            evaluated_roots_epoch: 0,
+            last_seen: Instant::now(),
+            strict_conflict_blocked: false,
+            exited: false,
+        };
+        assert!(matches!(
+            tracker.resolve_record(strict_root_rec.clone()).unwrap().rule.action,
+            antlane_common::RuleAction::Proxy { .. }
+        ));
+        tracker.set_block_ipv6_on_proxy(false);
+        assert_eq!(
+            tracker.resolve_record(strict_root_rec).unwrap().rule.action,
+            antlane_common::RuleAction::Block
+        );
+    }
+
+    #[test]
+    fn strict_child_resolving_first_caches_parent_with_strict_conflict_block() {
+        let tracker = ProcessTreeTracker::new();
+        let mut strict_root = test_support::IsolatedTestExe::spawn_idle("strict_root_cache");
+        let root_pid = strict_root.pid();
+        let root_live = query_live_process(root_pid).expect("query strict root process");
+
+        let parent_file_name = strict_root.launch_idle_child("strict_parent_cache");
+        let mut parent_pid_opt = None;
+        for _ in 0..40 {
+            std::thread::sleep(Duration::from_millis(50));
+            tracker.refresh_snapshot();
+            for rec in tracker.records.iter() {
+                if rec.parent_pid == root_pid && rec.exe_name == parent_file_name {
+                    parent_pid_opt = Some(rec.pid);
+                    break;
+                }
+            }
+            if parent_pid_opt.is_some() {
+                break;
+            }
+        }
+        let parent_pid = parent_pid_opt.expect("strict root must spawn live idle parent child");
+        let parent_live = query_live_process(parent_pid).expect("query live parent child");
+
+        let direct_parent_rule = AppRule {
+            id: Uuid::new_v4(),
+            name: "DirectParentWithChildren".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: parent_file_name,
+            include_children: true,
+            kill_switch: false,
+            action: antlane_common::RuleAction::Direct,
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+        };
+        tracker.update_rules(&[direct_parent_rule]);
+
+        let strict_sid = antlane_common::new_run_session_id();
+        let mut strict_sess = make_test_run_session(
+            strict_sid,
+            root_pid,
+            root_live.creation_time,
+            &root_live.exe_name,
+            true,
+            root_live.parent_pid,
+            1,
+        );
+        strict_sess.rule.kill_switch = true;
+        tracker.register_run_session(strict_sess);
+
+        let strict_git_grandchild = ProcessRecord {
+            pid: 610_002,
+            creation_time: parent_live.creation_time.saturating_add(1),
+            parent_pid,
+            exe_path: r"c:\program files\git\cmd\git.exe".into(),
+            exe_name: "git.exe".into(),
+            package_family_name: None,
+            kernel_package_family: false,
+            matched_rule_id: None,
+            root_process_name: None,
+            evaluated_epoch: 0,
+            evaluated_roots_epoch: 0,
+            last_seen: Instant::now(),
+            strict_conflict_blocked: false,
+            exited: false,
+        };
+
+        // Grandchild resolves first via branch 4 (`parent_direct`), which also populates
+        // the live `parent_rec` in `self.records`.
+        assert_eq!(
+            tracker
+                .resolve_record(strict_git_grandchild)
+                .unwrap()
+                .rule
+                .action,
+            antlane_common::RuleAction::Block
+        );
+
+        // Resolving `parent_live` immediately via fast cache hit MUST also return Block, not Direct.
+        let cached_parent = tracker
+            .records
+            .get(&parent_pid)
+            .expect("branch 4 must cache live parent record");
+        assert!(cached_parent.strict_conflict_blocked);
+        drop(cached_parent);
+        assert_eq!(
+            tracker.resolve_record(parent_live).unwrap().rule.action,
+            antlane_common::RuleAction::Block
+        );
+    }
+
+    #[test]
+    fn terminate_strict_run_sessions_keeps_protection_when_termination_fails_and_verifies_order() {
+        let tracker = ProcessTreeTracker::new();
+        let owner_sid = query_process_user_sid(std::process::id()).expect("query current user sid");
+        let child = test_support::IsolatedTestExe::spawn_idle("strict_terminate_order");
+        let pid = child.pid();
+        let live = query_live_process(pid).expect("query live child");
+        let sid = antlane_common::new_run_session_id();
+        tracker
+            .attach_strict_run_session_guard_job(sid, pid, live.creation_time, true)
+            .expect("attach strict guard job");
+        let mut sess = make_test_run_session(
+            sid,
+            pid,
+            live.creation_time,
+            &child.file_name(),
+            true,
+            11_111,
+            22_222,
+        );
+        sess.owner_sid = owner_sid;
+        sess.rule.kill_switch = true;
+        tracker.register_run_session(sess);
+
+        // 1. Failing TerminateJobObject (returning 0 while process count > 0) keeps protection.
+        let failed_report = tracker.terminate_strict_run_sessions_with(
+            |_, _| 0,
+            |_| Some(1),
+            |_, _| UntrackedTerminationInit::Failed,
+            |_, _| ProcessExitStatus::Alive,
+            Duration::from_millis(10),
+        );
+        assert!(!failed_report.all_terminated());
+        assert_eq!(failed_report.terminated_count, 0);
+        assert_eq!(failed_report.failed_session_ids, vec![sid]);
+        assert!(tracker.has_active_strict_run_sessions());
+        assert!(tracker.active_run_protection().has_strict);
+
+        // 2. Timed-out wait while active_count stays > 0 also fails and keeps protection.
+        let timeout_report = tracker.terminate_strict_run_sessions_with(
+            |_, _| 1,
+            |_| Some(1),
+            |_, _| UntrackedTerminationInit::Failed,
+            |_, _| ProcessExitStatus::Alive,
+            Duration::from_millis(15),
+        );
+        assert!(!timeout_report.all_terminated());
+        assert_eq!(timeout_report.terminated_count, 0);
+        assert_eq!(timeout_report.failed_session_ids, vec![sid]);
+        assert!(tracker.has_active_strict_run_sessions());
+        assert!(tracker.active_run_protection().has_strict);
+
+        // 3. Real termination confirms exit BEFORE returning and clearing protection.
+        let ok_report = tracker.terminate_strict_run_sessions();
+        assert!(ok_report.all_terminated());
+        assert_eq!(ok_report.terminated_count, 1);
+        assert!(
+            !is_process_alive_with_creation_time(pid, live.creation_time),
+            "process must already be dead when terminate_strict_run_sessions returns"
+        );
+        assert_eq!(tracker.active_run_protection(), ActiveRunProtection::default());
+        assert!(!tracker.has_active_strict_run_sessions());
+    }
+
+    #[test]
+    fn terminate_strict_run_sessions_uses_global_deadline_across_many_sessions() {
+        let tracker = ProcessTreeTracker::new();
+        let owner_sid = query_process_user_sid(std::process::id()).expect("query current user sid");
+        for idx in 0..16u32 {
+            let sid = antlane_common::new_run_session_id();
+            let job = create_strict_session_guard_job(true).expect("create dummy guard job");
+            tracker.strict_session_guard_jobs.insert(sid, Arc::new(job));
+            let mut sess = make_test_run_session(
+                sid,
+                720_000 + idx,
+                100 + idx as u64,
+                "cmd.exe",
+                true,
+                719_000,
+                50,
+            );
+            sess.owner_sid = owner_sid.clone();
+            sess.rule.kill_switch = true;
+            tracker.register_run_session(sess);
+        }
+
+        let signaled = std::sync::atomic::AtomicUsize::new(0);
+        let start = Instant::now();
+        let report = tracker.terminate_strict_run_sessions_with(
+            |_, _| {
+                signaled.fetch_add(1, Ordering::SeqCst);
+                1
+            },
+            |_| Some(1),
+            |_, _| UntrackedTerminationInit::Failed,
+            |_, _| ProcessExitStatus::Alive,
+            Duration::from_millis(40),
+        );
+        let elapsed = start.elapsed();
+
+        assert_eq!(signaled.load(Ordering::SeqCst), 16);
+        assert_eq!(report.terminated_count, 0);
+        assert_eq!(report.failed_session_ids.len(), 16);
+        assert!(
+            elapsed < Duration::from_millis(300),
+            "expected shared global deadline across 16 sessions, took {:?}",
+            elapsed
+        );
+        assert!(tracker.has_active_strict_run_sessions());
+    }
+
+    #[test]
+    fn force_drop_strict_guard_jobs_for_shutdown_confirms_child_tree_and_reports_unconfirmed_timeout() {
+        // 1. Live descendant in guard job whose root is already dead: KILL_ON_JOB_CLOSE must kill
+        //    the descendant and wait until confirmed dead before returning empty surviving list.
+        let tracker1 = ProcessTreeTracker::new();
+        let owner_sid = query_process_user_sid(std::process::id()).expect("query current user sid");
+        let child = test_support::IsolatedTestExe::spawn_idle("strict_shutdown_child");
+        let child_pid = child.pid();
+        let child_live = query_live_process(child_pid).expect("query live child");
+        let sid1 = antlane_common::new_run_session_id();
+        tracker1
+            .attach_strict_run_session_guard_job(sid1, child_pid, child_live.creation_time, true)
+            .expect("attach child to guard job");
+        let mut sess1 = make_test_run_session(
+            sid1,
+            999_991,
+            1,
+            "cmd.exe",
+            true,
+            999_990,
+            1,
+        );
+        sess1.owner_sid = owner_sid.clone();
+        sess1.rule.kill_switch = true;
+        tracker1.register_run_session(sess1);
+
+        let surviving1 = tracker1.force_drop_strict_guard_jobs_for_shutdown();
+        assert!(surviving1.is_empty());
+        assert!(
+            !is_process_alive_with_creation_time(child_pid, child_live.creation_time),
+            "child inside dropped KILL_ON_JOB_CLOSE guard job must be dead on return"
+        );
+        assert!(!tracker1.has_active_strict_run_sessions());
+
+        // 2. Untracked live process with no guard job: timeout reports surviving session ID.
+        let tracker2 = ProcessTreeTracker::new();
+        let untracked = test_support::IsolatedTestExe::spawn_idle("strict_shutdown_untracked");
+        let untracked_pid = untracked.pid();
+        let untracked_live = query_live_process(untracked_pid).expect("query untracked live");
+        let sid2 = antlane_common::new_run_session_id();
+        let mut sess2 = make_test_run_session(
+            sid2,
+            untracked_pid,
+            untracked_live.creation_time,
+            &untracked.file_name(),
+            false,
+            std::process::id(),
+            1,
+        );
+        sess2.owner_sid = owner_sid;
+        sess2.rule.kill_switch = true;
+        tracker2.register_run_session(sess2);
+
+        let surviving2 =
+            tracker2.force_drop_strict_guard_jobs_for_shutdown_with_timeout(Duration::from_millis(25));
+        assert_eq!(surviving2, vec![sid2]);
+        assert!(!tracker2.has_active_strict_run_sessions());
+    }
+
+    #[test]
+    fn probe_process_exit_status_distinguishes_alive_unconfirmed_and_confirmed_exited() {
+        let cur_pid = std::process::id();
+        let cur_live = query_live_process(cur_pid).expect("query self process");
+        assert_eq!(
+            probe_process_exit_status(cur_pid, cur_live.creation_time),
+            ProcessExitStatus::Alive
+        );
+        // Zero expected_creation_time for a still-alive PID must stay Unconfirmed, not false exit.
+        assert_eq!(
+            probe_process_exit_status(cur_pid, 0),
+            ProcessExitStatus::Unconfirmed
+        );
+        // Mismatched creation time proves PID reuse -> ConfirmedExited.
+        assert_eq!(
+            probe_process_exit_status(cur_pid, cur_live.creation_time.saturating_add(1)),
+            ProcessExitStatus::ConfirmedExited
+        );
+        assert_eq!(probe_process_exit_status(0, 1), ProcessExitStatus::Unconfirmed);
+
+        // Terminated process eventually yields ERROR_INVALID_PARAMETER / non-STILL_ACTIVE -> ConfirmedExited.
+        let child = test_support::IsolatedTestExe::spawn_idle("probe_exit_status");
+        let child_pid = child.pid();
+        let child_live = query_live_process(child_pid).expect("query live child");
+        drop(child);
+        let mut confirmed = false;
+        for _ in 0..40 {
+            if probe_process_exit_status(child_pid, child_live.creation_time)
+                == ProcessExitStatus::ConfirmedExited
+            {
+                confirmed = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(confirmed, "exited child must yield ConfirmedExited");
+    }
+
+    #[test]
+    fn query_job_pid_snapshot_treats_query_failure_and_truncated_list_as_unconfirmed() {
+        let dummy_job = create_strict_session_guard_job(true).expect("create dummy job");
+
+        // 1. Non-ERROR_MORE_DATA query failure -> Unconfirmed.
+        let failed = query_job_pid_snapshot_with(
+            &dummy_job,
+            |_, _| (0, ERROR_ACCESS_DENIED),
+            |pid| JobPidProbeResult::Track {
+                pid,
+                creation_time: 100,
+            },
+        );
+        assert_eq!(failed, JobPidSnapshot::Unconfirmed);
+
+        // 2. Partial list (`NumberOfProcessIdsInList < NumberOfAssignedProcesses`) -> retries then Unconfirmed.
+        let truncated = query_job_pid_snapshot_with(
+            &dummy_job,
+            |_, buf| {
+                let header = unsafe { &mut *(buf.as_mut_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>()) };
+                header.NumberOfAssignedProcesses = 2;
+                header.NumberOfProcessIdsInList = 1;
+                header.ProcessIdList[0] = 4321;
+                (1, 0)
+            },
+            |pid| JobPidProbeResult::Track {
+                pid,
+                creation_time: 100,
+            },
+        );
+        assert_eq!(truncated, JobPidSnapshot::Unconfirmed);
+
+        // 3. ERROR_MORE_DATA followed by complete list -> Complete.
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        let recovered = query_job_pid_snapshot_with(
+            &dummy_job,
+            |_, buf| {
+                if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                    let header =
+                        unsafe { &mut *(buf.as_mut_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>()) };
+                    header.NumberOfAssignedProcesses = 2;
+                    return (0, ERROR_MORE_DATA);
+                }
+                let header =
+                    unsafe { &mut *(buf.as_mut_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>()) };
+                header.NumberOfAssignedProcesses = 2;
+                header.NumberOfProcessIdsInList = 2;
+                unsafe {
+                    let list_ptr = std::ptr::addr_of_mut!(header.ProcessIdList).cast::<usize>();
+                    *list_ptr.add(0) = 4321;
+                    *list_ptr.add(1) = 4322;
+                }
+                (1, 0)
+            },
+            |pid| JobPidProbeResult::Track {
+                pid,
+                creation_time: 555,
+            },
+        );
+        assert_eq!(
+            recovered,
+            JobPidSnapshot::Complete(vec![(4321, 555), (4322, 555)])
+        );
+    }
+
+    #[test]
+    fn force_drop_strict_guard_jobs_waits_and_reports_unconfirmed_snapshot_or_probe() {
+        let owner_sid = query_process_user_sid(std::process::id()).expect("query current user sid");
+
+        // (a) Snapshot fails (`Unconfirmed`) even with dead root -> waits until deadline & returns sid.
+        let tracker1 = ProcessTreeTracker::new();
+        let sid1 = antlane_common::new_run_session_id();
+        let dummy1 = create_strict_session_guard_job(true).expect("create dummy job 1");
+        tracker1.strict_session_guard_jobs.insert(sid1, Arc::new(dummy1));
+        let mut sess1 = make_test_run_session(sid1, 999_991, 1, "cmd.exe", true, 999_990, 1);
+        sess1.owner_sid = owner_sid.clone();
+        sess1.rule.kill_switch = true;
+        tracker1.register_run_session(sess1);
+
+        let start1 = Instant::now();
+        let surviving1 = tracker1.force_drop_strict_guard_jobs_for_shutdown_with(
+            |_| JobPidSnapshot::Unconfirmed,
+            probe_process_exit_status,
+            Duration::from_millis(30),
+        );
+        assert_eq!(surviving1, vec![sid1]);
+        assert!(start1.elapsed() >= Duration::from_millis(20));
+
+        // (b) Snapshot has a tracked PID whose probe stays `Unconfirmed` -> waits & returns sid.
+        let tracker2 = ProcessTreeTracker::new();
+        let sid2 = antlane_common::new_run_session_id();
+        let dummy2 = create_strict_session_guard_job(true).expect("create dummy job 2");
+        tracker2.strict_session_guard_jobs.insert(sid2, Arc::new(dummy2));
+        let mut sess2 = make_test_run_session(sid2, 999_992, 1, "cmd.exe", false, 999_990, 1);
+        sess2.owner_sid = owner_sid;
+        sess2.rule.kill_switch = true;
+        tracker2.register_run_session(sess2);
+
+        let start2 = Instant::now();
+        let surviving2 = tracker2.force_drop_strict_guard_jobs_for_shutdown_with(
+            |_| JobPidSnapshot::Complete(vec![(12_345, 0)]),
+            |pid, _| {
+                if pid == 12_345 {
+                    ProcessExitStatus::Unconfirmed
+                } else {
+                    ProcessExitStatus::ConfirmedExited
+                }
+            },
+            Duration::from_millis(30),
+        );
+        assert_eq!(surviving2, vec![sid2]);
+        assert!(start2.elapsed() >= Duration::from_millis(20));
+    }
+
+    #[test]
+    fn unregister_and_prune_retain_strict_session_when_exit_is_unconfirmed() {
+        let tracker = ProcessTreeTracker::new();
+        let owner_sid = query_process_user_sid(std::process::id()).expect("query current user sid");
+        let child = test_support::IsolatedTestExe::spawn_idle("strict_cleanup_unconfirmed");
+        let pid = child.pid();
+        let live = query_live_process(pid).expect("query live child");
+        let sid = antlane_common::new_run_session_id();
+        tracker
+            .attach_strict_run_session_guard_job(sid, pid, live.creation_time, false)
+            .expect("attach strict no-children guard job");
+        let mut sess = make_test_run_session(
+            sid,
+            pid,
+            live.creation_time,
+            &child.file_name(),
+            false,
+            11_111,
+            22_222,
+        );
+        sess.owner_sid = owner_sid;
+        sess.rule.kill_switch = true;
+        tracker.register_run_session(sess);
+
+        // 1. Root probe Unconfirmed (even with job count 0) must retain the session and guard job.
+        assert!(tracker
+            .unregister_run_session_with(
+                sid,
+                11_111,
+                22_222,
+                false,
+                |_, _| ProcessExitStatus::Unconfirmed,
+                |_| Some(0),
+            )
+            .unwrap()
+            .is_none());
+        assert!(tracker
+            .prune_exited_run_sessions_with(|_, _| ProcessExitStatus::Unconfirmed, |_| Some(0))
+            .is_empty());
+        assert!(tracker.has_active_strict_run_sessions());
+        assert!(is_process_alive_with_creation_time(pid, live.creation_time));
+
+        // 2. Guard job count None or >0 (even if root probe says ConfirmedExited) must retain it.
+        assert!(tracker
+            .unregister_run_session_with(
+                sid,
+                11_111,
+                22_222,
+                false,
+                |_, _| ProcessExitStatus::ConfirmedExited,
+                |_| None,
+            )
+            .unwrap()
+            .is_none());
+        assert!(tracker
+            .prune_exited_run_sessions_with(|_, _| ProcessExitStatus::ConfirmedExited, |_| None)
+            .is_empty());
+        assert!(tracker
+            .prune_exited_run_sessions_with(|_, _| ProcessExitStatus::ConfirmedExited, |_| Some(1))
+            .is_empty());
+        assert!(tracker.has_active_strict_run_sessions());
+        assert!(is_process_alive_with_creation_time(pid, live.creation_time));
+
+        // 3. Once both root probe and guard job confirm exit, real cleanup prunes cleanly.
+        drop(child);
+        let mut pruned = Vec::new();
+        for _ in 0..40 {
+            pruned = tracker.prune_exited_run_sessions();
+            if !pruned.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(pruned.len(), 1);
+        assert_eq!(pruned[0].session_id, sid);
+        assert!(!tracker.has_active_strict_run_sessions());
     }
 }
