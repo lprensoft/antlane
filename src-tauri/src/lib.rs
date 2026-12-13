@@ -10,7 +10,8 @@ mod ui_prefs;
 mod updater;
 
 use antlane_common::{
-    AppRule, BackupEnvelopeInfo, BackupImportResult, BackupPreview, BackupUiPrefs,
+    AiServiceProbeResult, AppRule, BackupEnvelopeInfo, BackupImportResult, BackupPreview,
+    BackupUiPrefs,
     ConnectionEvent, DirectBypassConfig, EngineStatus, ExitIpInfo, GeoAssetInfo, IpcRequest,
     IpcResponse, MihomoConfig, MihomoLogLevel, MihomoMode, MihomoProfile, MihomoProxiesSnapshot,
     MihomoRuleItem, MinimalEngineStatus, ProxyHealthStatus, ProxyServerConfig, RoutingTemplate,
@@ -246,6 +247,28 @@ async fn check_exit_ip() -> Result<ExitIpInfo, String> {
     {
         IpcResponse::ExitIp { data } => Ok(*data),
         IpcResponse::Error { message } => Err(map_check_exit_ip_error(message)),
+        _ => Err("Unexpected IPC response".into()),
+    }
+}
+
+#[tauri::command]
+async fn check_ai_exit_probes() -> Result<Option<Vec<AiServiceProbeResult>>, String> {
+    match ipc_client::request_with_timeout(
+        IpcRequest::CheckAiExitProbes,
+        std::time::Duration::from_secs(10),
+    )
+    .await
+    .map_err(map_err)?
+    {
+        IpcResponse::AiExitProbes { items } => Ok(Some(items)),
+        IpcResponse::Error { message }
+            if message.contains("unknown variant")
+                || (message.contains("Invalid IPC request")
+                    && message.contains("check_ai_exit_probes")) =>
+        {
+            Ok(None)
+        }
+        IpcResponse::Error { message } => Err(map_err(anyhow::anyhow!(message))),
         _ => Err("Unexpected IPC response".into()),
     }
 }
@@ -1888,6 +1911,7 @@ pub fn run() {
             get_traffic_stats,
             clear_traffic_stats,
             check_exit_ip,
+            check_ai_exit_probes,
             set_engine_enabled,
             set_block_ipv6_on_proxy,
             save_system_updater_config,

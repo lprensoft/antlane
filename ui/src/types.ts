@@ -371,6 +371,20 @@ export interface ProxyHealthStatus {
   last_error?: string | null;
 }
 
+export type ExitIpNetworkType = "residential" | "datacenter" | "mobile" | "unknown";
+
+export type AiServiceProbeStatus = "available" | "restricted" | "unknown" | "error";
+
+export interface AiServiceProbeResult {
+  service: string;
+  status: AiServiceProbeStatus;
+  country_code?: string | null;
+  exit_ip?: string | null;
+  latency_ms: number;
+  detail?: string | null;
+  region_inferred?: boolean;
+}
+
 export interface ExitIpInfo {
   ip: string;
   country?: string | null;
@@ -386,6 +400,11 @@ export interface ExitIpInfo {
   provider: string;
   latency_ms: number;
   checked_at_ms: number;
+  risk_score?: number | null;
+  risk_provider?: string | null;
+  network_type?: ExitIpNetworkType | null;
+  is_native?: boolean | null;
+  ai_probes?: AiServiceProbeResult[];
 }
 
 export interface DiagnosticsSnapshot {

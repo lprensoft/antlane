@@ -26,6 +26,40 @@ pub struct ProxyHealthStatus {
     pub last_error: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExitIpNetworkType {
+    Residential,
+    Datacenter,
+    Mobile,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiServiceProbeStatus {
+    Available,
+    Restricted,
+    Unknown,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiServiceProbeResult {
+    pub service: String,
+    pub status: AiServiceProbeStatus,
+    #[serde(default)]
+    pub country_code: Option<String>,
+    #[serde(default)]
+    pub exit_ip: Option<String>,
+    #[serde(default)]
+    pub latency_ms: u64,
+    #[serde(default)]
+    pub detail: Option<String>,
+    #[serde(default)]
+    pub region_inferred: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExitIpInfo {
     pub ip: String,
@@ -50,6 +84,16 @@ pub struct ExitIpInfo {
     pub provider: String,
     pub latency_ms: u64,
     pub checked_at_ms: u64,
+    #[serde(default)]
+    pub risk_score: Option<u8>,
+    #[serde(default)]
+    pub risk_provider: Option<String>,
+    #[serde(default)]
+    pub network_type: Option<ExitIpNetworkType>,
+    #[serde(default)]
+    pub is_native: Option<bool>,
+    #[serde(default)]
+    pub ai_probes: Vec<AiServiceProbeResult>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -922,6 +966,7 @@ pub enum IpcRequest {
     },
     ClearTrafficStats,
     CheckExitIp,
+    CheckAiExitProbes,
     Shutdown,
     Ping,
 }
@@ -959,6 +1004,7 @@ impl IpcRequest {
             | Self::TestMihomoProxyDelay { .. }
             | Self::TestMihomoGroupDelay { .. }
             | Self::CheckExitIp
+            | Self::CheckAiExitProbes
             | Self::ReloadMihomo
             | Self::GetMihomoRules
             | Self::ListGeoAssets
@@ -1073,6 +1119,9 @@ pub enum IpcResponse {
     },
     ExitIp {
         data: Box<ExitIpInfo>,
+    },
+    AiExitProbes {
+        items: Vec<AiServiceProbeResult>,
     },
     Error { message: String },
 }
@@ -1202,6 +1251,7 @@ mod tests {
                 timeout_ms: None,
             },
             IpcRequest::CheckExitIp,
+            IpcRequest::CheckAiExitProbes,
             IpcRequest::ReloadMihomo,
             IpcRequest::GetMihomoRules,
             IpcRequest::ListGeoAssets,
@@ -1473,5 +1523,42 @@ mod tests {
         assert!(mapped.user_scoped);
         assert!(mapped.detected_default_gateways.is_empty());
         assert_eq!(mapped.config.direct_bypass, DirectBypassConfig::default());
+    }
+
+    #[test]
+    fn legacy_exit_ip_info_without_purity_or_ai_fields_deserializes_with_defaults() {
+        let legacy_json = r#"{
+            "ip": "104.28.14.88",
+            "country": "United States",
+            "country_code": "US",
+            "region": "California",
+            "city": "Los Angeles",
+            "isp": "Cloudflare",
+            "asn": 13335,
+            "organization": "Cloudflare, Inc.",
+            "via_kind": "mihomo",
+            "via_label": "",
+            "mihomo_mode": "rule",
+            "provider": "api.ip.sb",
+            "latency_ms": 180,
+            "checked_at_ms": 1700000000000
+        }"#;
+        let parsed: ExitIpInfo = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.ip, "104.28.14.88");
+        assert_eq!(parsed.risk_score, None);
+        assert_eq!(parsed.risk_provider, None);
+        assert_eq!(parsed.network_type, None);
+        assert_eq!(parsed.is_native, None);
+        assert!(parsed.ai_probes.is_empty());
+
+        let legacy_probe_json = r#"{
+            "service": "chatgpt",
+            "status": "available",
+            "country_code": "US",
+            "latency_ms": 50
+        }"#;
+        let parsed_probe: AiServiceProbeResult = serde_json::from_str(legacy_probe_json).unwrap();
+        assert_eq!(parsed_probe.status, AiServiceProbeStatus::Available);
+        assert!(!parsed_probe.region_inferred);
     }
 }
