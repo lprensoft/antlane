@@ -959,28 +959,6 @@ export function RulesPage({
         }
       />
 
-      {!serviceOffline && isElevated === false && (
-        <Banner
-          tone="info"
-          compact
-          icon={<ShieldIcon />}
-          title={t("banner.adminRulesTitle")}
-          description={t("banner.adminRulesDesc")}
-          actions={
-            <Button
-              variant="primary"
-              size="sm"
-              disabled={relaunchingAdmin}
-              onClick={onRelaunchAsAdmin}
-            >
-              {relaunchingAdmin
-                ? t("banner.relaunchingAdminBtn")
-                : t("banner.relaunchAdminBtn")}
-            </Button>
-          }
-        />
-      )}
-
       {hasMsixRule &&
         status &&
         Boolean(status.mihomo?.config.enabled) &&
@@ -1427,16 +1405,6 @@ export function RulesPage({
                   </span>
                   <span className="rules-summary-val is-state">
                     {status?.config.system_updater?.enabled
-                      ? t("rules.summaryStateEnabled")
-                      : t("rules.summaryStateDisabled")}
-                  </span>
-                </div>
-                <div className="rules-summary-tile">
-                  <span className="rules-summary-label">
-                    {t("rules.wslSummaryLabel")}
-                  </span>
-                  <span className="rules-summary-val is-state">
-                    {status?.config.wsl_proxy?.enabled
                       ? t("rules.summaryStateEnabled")
                       : t("rules.summaryStateDisabled")}
                   </span>

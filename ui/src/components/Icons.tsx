@@ -119,6 +119,15 @@ export function TrashIcon(props: IconProps) {
   );
 }
 
+export function LockIcon(props: IconProps) {
+  return (
+    <IconBase {...props}>
+      <rect x="4" y="11" width="16" height="9" rx="2" />
+      <path d="M8 11V7a4 4 0 0 1 8 0v4" />
+    </IconBase>
+  );
+}
+
 export function UnlockIcon(props: IconProps) {
   return (
     <IconBase {...props}>
@@ -378,6 +387,15 @@ export function ArrowDownIcon(props: IconProps) {
     <IconBase {...props}>
       <path d="M12 5v14" />
       <path d="M19 12l-7 7-7-7" />
+    </IconBase>
+  );
+}
+
+export function ArrowUpDownIcon(props: IconProps) {
+  return (
+    <IconBase {...props}>
+      <path d="M7 16V4M4 7l3-3 3 3" />
+      <path d="M17 8v12M14 17l3 3 3-3" />
     </IconBase>
   );
 }

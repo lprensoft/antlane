@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 #### 变更
 
 - **WSL 代理配置持久化与备份**：WSL 代理配置随主配置保存、随备份导入导出，并在启动迁移与备份导入时自动处理混合端口冲突和失效的出站目标。
+- **侧边栏权限切换与「应用规则」视图精简**：将左下角权限切换入口重构为紧凑的双行状态触发器，搭配锁形与盾牌图标及精简的多语言短文案以适应不同语种宽度；同时移除普通用户模式下「应用规则」页顶部的重复提权横幅以及概览网格中冗余的 WSL 代理卡片。
 
 ---
 
@@ -32,6 +33,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 #### Changed
 
 - **WSL Proxy Persistence and Backup**: WSL proxy settings are saved with the main configuration and included in backups, with automatic mixed-port conflict resolution on startup migration and backup import as well as stale outbound target handling.
+- **Sidebar Privilege Switcher and App Rules Cleanup**: Redesigned the bottom-left privilege mode widget into a compact single-row trigger with semantic lock/shield icons and concise multilingual labels; removed the duplicate top elevation banner and redundant WSL summary tile from the standard-user App Rules view.
 
 ## [0.8.1] - 2026-12-11
 

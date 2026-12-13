@@ -7,10 +7,11 @@ import type {
 import { countRealMihomoNodes } from "../pages/DashboardPage";
 import {
   ActivityIcon,
+  ArrowUpDownIcon,
   BarChartIcon,
   DashboardIcon,
   LayersIcon,
-  RefreshIcon,
+  LockIcon,
   RouteIcon,
   RulesIcon,
   ServerIcon,
@@ -18,7 +19,6 @@ import {
   ShieldIcon,
   TerminalIcon,
 } from "./Icons";
-import { Button } from "./ui";
 
 export type NavPage =
   | "dashboard"
@@ -109,6 +109,21 @@ export function Sidebar({
       : effectiveEngineEnabled
         ? t("sidebar.statusRunning")
         : t("sidebar.statusPaused");
+
+  const modeLabel = isElevated
+    ? t("sidebar.modeAdmin")
+    : t("sidebar.modeStandard");
+  const actionLabel = isElevated
+    ? relaunchingStandard
+      ? t("sidebar.returningStandardBtn")
+      : t("sidebar.returnStandardBtn")
+    : relaunchingAdmin
+      ? t("sidebar.elevatingShortBtn")
+      : t("sidebar.relaunchAdminShortBtn");
+  const privPending = isElevated ? relaunchingStandard : relaunchingAdmin;
+  const privTooltip = isElevated
+    ? t("settings.privilegeAdminDesc")
+    : t("settings.privilegeStandardDesc");
 
   return (
     <aside className="sidebar">
@@ -265,48 +280,29 @@ export function Sidebar({
 
       {isElevated !== null && (
         <div className="sidebar-footer">
-          <div className="sidebar-priv-row">
-            <span
-              className={`sidebar-priv-icon ${isElevated ? "is-admin" : ""}`}
-            >
+          <button
+            type="button"
+            className={`sidebar-priv-trigger ${isElevated ? "is-admin" : ""}`}
+            disabled={privPending}
+            onClick={isElevated ? onRelaunchAsStandardUser : onRelaunchAsAdmin}
+            title={privTooltip}
+            aria-label={`${modeLabel} - ${actionLabel}`}
+          >
+            <span className="sidebar-priv-badge" aria-hidden="true">
               {isElevated ? (
                 <ShieldIcon width={14} height={14} />
               ) : (
-                <RefreshIcon width={13} height={13} />
+                <LockIcon width={14} height={14} />
               )}
             </span>
-            <span className="sidebar-priv-label">
-              {isElevated ? t("sidebar.modeAdmin") : t("sidebar.modeStandard")}
+            <span className="sidebar-priv-text">
+              <span className="sidebar-priv-label">{modeLabel}</span>
+              <span className="sidebar-priv-sub">{actionLabel}</span>
             </span>
-          </div>
-          {isElevated ? (
-            <Button
-              size="sm"
-              className="sidebar-priv-btn"
-              disabled={relaunchingStandard}
-              onClick={onRelaunchAsStandardUser}
-            >
-              <span>
-                {relaunchingStandard
-                  ? t("sidebar.returningStandardBtn")
-                  : t("sidebar.returnStandardBtn")}
-              </span>
-            </Button>
-          ) : (
-            <Button
-              variant="primary"
-              size="sm"
-              className="sidebar-priv-btn"
-              disabled={relaunchingAdmin}
-              onClick={onRelaunchAsAdmin}
-            >
-              <span>
-                {relaunchingAdmin
-                  ? t("banner.relaunchingAdminBtn")
-                  : t("sidebar.relaunchAdminShortBtn")}
-              </span>
-            </Button>
-          )}
+            <span className="sidebar-priv-switch" aria-hidden="true">
+              <ArrowUpDownIcon width={13} height={13} />
+            </span>
+          </button>
         </div>
       )}
     </aside>

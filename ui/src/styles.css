@@ -371,49 +371,130 @@ textarea,
 }
 
 .sidebar-footer {
-  margin-top: 10px;
-  padding: 10px;
-  border-radius: 10px;
-  background: var(--card-bg);
-  border: 1px solid var(--border);
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
+  margin-top: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--divider);
   flex-shrink: 0;
 }
 
-.sidebar-priv-row {
+.sidebar-priv-trigger {
+  width: 100%;
   display: flex;
   align-items: center;
-  gap: 7px;
-  min-width: 0;
-  font-size: 12px;
-  font-weight: 600;
+  gap: 9px;
+  padding: 7px 8px;
+  border-radius: 9px;
+  border: 1px solid transparent;
+  background: transparent;
   color: var(--text);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease, opacity 0.14s ease;
 }
 
-.sidebar-priv-icon {
-  display: inline-flex;
-  align-items: center;
-  color: var(--muted);
+.sidebar-priv-trigger:not(:disabled):hover {
+  background: var(--nav-hover-bg);
+  border-color: var(--border);
+}
+
+.sidebar-priv-trigger:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.sidebar-priv-trigger:disabled {
+  opacity: 0.65;
+  cursor: progress;
+}
+
+.sidebar-priv-trigger.is-admin {
+  background: var(--warn-soft);
+  border-color: var(--warn-border);
+}
+
+.sidebar-priv-trigger.is-admin:not(:disabled):hover {
+  border-color: var(--warn);
+}
+
+.sidebar-priv-badge {
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  display: grid;
+  place-items: center;
   flex-shrink: 0;
+  background: var(--icon-badge-bg);
+  border: 1px solid var(--border);
+  color: var(--muted);
+  transition: color 0.14s ease, border-color 0.14s ease, background-color 0.14s ease;
 }
 
-.sidebar-priv-icon.is-admin {
+.sidebar-priv-trigger:not(.is-admin):not(:disabled):hover .sidebar-priv-badge {
+  color: var(--text);
+  border-color: var(--border-strong);
+}
+
+.sidebar-priv-trigger.is-admin .sidebar-priv-badge {
+  background: var(--warn-soft);
+  border-color: var(--warn-border);
   color: var(--warn);
 }
 
-.sidebar-priv-label {
+.sidebar-priv-text {
   flex: 1;
   min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.sidebar-priv-label {
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--text);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.sidebar-priv-btn {
-  width: 100%;
+.sidebar-priv-sub {
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.3;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  transition: color 0.14s ease;
+}
+
+.sidebar-priv-trigger:not(.is-admin):not(:disabled):hover .sidebar-priv-sub {
+  color: var(--accent);
+}
+
+.sidebar-priv-trigger.is-admin .sidebar-priv-sub {
+  color: var(--warn);
+}
+
+.sidebar-priv-switch {
+  display: inline-flex;
+  align-items: center;
   justify-content: center;
+  flex-shrink: 0;
+  color: var(--muted);
+  opacity: 0.72;
+  transition: opacity 0.14s ease, color 0.14s ease;
+}
+
+.sidebar-priv-trigger:not(:disabled):hover .sidebar-priv-switch {
+  opacity: 1;
+  color: var(--text-secondary);
+}
+
+.sidebar-priv-trigger.is-admin .sidebar-priv-switch {
+  color: var(--warn);
+  opacity: 0.85;
 }
 
 /* Right Functional Workspace */
