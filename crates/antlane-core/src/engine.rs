@@ -11628,11 +11628,39 @@ rules:
         ));
         assert_eq!(fallback_cfg.wsl_proxy.port, 31042);
 
+        assert!(!is_loopback_tcp_udp_port_bindable(0));
+
         let tcp_guard = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let tcp_port = tcp_guard.local_addr().unwrap().port();
         assert!(!is_loopback_tcp_udp_port_bindable(tcp_port));
         drop(tcp_guard);
-        assert!(is_loopback_tcp_udp_port_bindable(tcp_port));
+
+        let udp_guard = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let udp_port = udp_guard.local_addr().unwrap().port();
+        assert!(!is_loopback_tcp_udp_port_bindable(udp_port));
+        drop(udp_guard);
+
+        // Verify a port that is free on both TCP and UDP is detected as bindable.
+        // `TcpListener::bind("127.0.0.1:0")` alone does not guarantee the same port is
+        // free on UDP, and parallel tests can grab an ephemeral port right after drop.
+        let mut verified_free_port = false;
+        for _ in 0..16 {
+            let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = tcp.local_addr().unwrap().port();
+            let Ok(udp) = std::net::UdpSocket::bind(("127.0.0.1", port)) else {
+                continue;
+            };
+            assert!(!is_loopback_tcp_udp_port_bindable(port));
+            drop((tcp, udp));
+            if is_loopback_tcp_udp_port_bindable(port) {
+                verified_free_port = true;
+                break;
+            }
+        }
+        assert!(
+            verified_free_port,
+            "failed to verify a free loopback TCP+UDP port across 16 attempts"
+        );
 
         let mut disabled_cfg = AppConfig::default();
         disabled_cfg.proxies = cfg.proxies.clone();
