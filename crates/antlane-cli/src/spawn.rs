@@ -897,50 +897,78 @@ mod tests {
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
+    const WAIT_JOB_ROOT_SENTINEL: &str = ".antlane_wait_job_root_sentinel";
+    const WAIT_JOB_GRANDCHILD_MARKER_ENV: &str = "ANTLANE_TEST_WAIT_JOB_GRANDCHILD_MARKER";
+    const WAIT_JOB_MARKER_FILE: &str = "child_done.txt";
+
     #[test]
-    fn child_tree_wait_job_waits_for_grandchild_after_root_exits() {
-        let cmd_exe = default_cmd_exe_path();
-        if !cmd_exe.is_file() {
+    fn child_tree_wait_job_helper() {
+        if let Some(marker) = std::env::var_os(WAIT_JOB_GRANDCHILD_MARKER_ENV) {
+            std::thread::sleep(std::time::Duration::from_millis(600));
+            std::fs::write(&marker, b"done").expect("grandchild write marker");
             return;
         }
+
+        let Ok(cwd) = std::env::current_dir() else {
+            return;
+        };
+        if !cwd.join(WAIT_JOB_ROOT_SENTINEL).is_file() {
+            return;
+        }
+
+        let exe = std::env::current_exe().expect("resolve current test binary");
+        let marker = cwd.join(WAIT_JOB_MARKER_FILE);
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+        let _grandchild = Command::new(&exe)
+            .args([
+                "--exact",
+                "spawn::tests::child_tree_wait_job_helper",
+                "--nocapture",
+            ])
+            .current_dir(std::env::temp_dir())
+            .env(WAIT_JOB_GRANDCHILD_MARKER_ENV, &marker)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .expect("spawn grandchild test helper");
+    }
+
+    #[test]
+    fn child_tree_wait_job_waits_for_grandchild_after_root_exits() {
         let temp_dir =
             std::env::temp_dir().join(format!("antlane_cli_wait_job_{}", Uuid::new_v4()));
         std::fs::create_dir_all(&temp_dir).unwrap();
-        let marker = temp_dir.join("child_done.txt");
-        let ps_script = format!(
-            "Start-Sleep -Milliseconds 600; Set-Content -LiteralPath '{}' -Value 'done' -Encoding ASCII",
-            marker.to_string_lossy().replace('\'', "''")
-        );
-        let launcher_script = format!(
-            "$null = Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile','-WindowStyle','Hidden','-Command','{}' -WindowStyle Hidden",
-            ps_script.replace('\'', "''")
-        );
-        let resolved = ResolvedCommand::Executable(
-            PathBuf::from(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"),
-        );
-        if !resolved.display_path().is_file() {
-            let _ = std::fs::remove_dir_all(&temp_dir);
-            return;
-        }
+        let sentinel = temp_dir.join(WAIT_JOB_ROOT_SENTINEL);
+        std::fs::write(&sentinel, b"root").unwrap();
+        let marker = temp_dir.join(WAIT_JOB_MARKER_FILE);
+
+        let exe = std::env::current_exe().expect("resolve current test binary");
+        let resolved = ResolvedCommand::Executable(exe);
         let args = vec![
-            OsString::from("-NoProfile"),
-            OsString::from("-WindowStyle"),
-            OsString::from("Hidden"),
-            OsString::from("-Command"),
-            OsString::from(launcher_script),
+            OsString::from("--exact"),
+            OsString::from("spawn::tests::child_tree_wait_job_helper"),
+            OsString::from("--nocapture"),
         ];
-        let mut child = spawn_suspended(&resolved, &args, Some(&temp_dir), false)
-            .expect("spawn suspended powershell launcher");
+        let mut child = spawn_suspended(&resolved, &args, Some(&temp_dir), true)
+            .expect("spawn suspended root test helper");
         let job = ChildTreeWaitJob::create_and_assign(child.process_handle())
             .expect("create and assign ChildTreeWaitJob");
         child.resume().expect("resume child");
         let code = child.wait_for_exit().expect("wait root exit");
         assert_eq!(code, 0);
-        // ChildTreeWaitJob must not return until the background PowerShell child finishes writing marker
+        // ChildTreeWaitJob must not return until the background grandchild finishes writing marker
         job.wait_all_exited().expect("wait entire child tree");
         assert!(
             marker.is_file(),
             "marker file must exist after ChildTreeWaitJob::wait_all_exited returns"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&marker).expect("read marker file"),
+            "done"
         );
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
