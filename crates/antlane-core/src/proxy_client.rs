@@ -2362,17 +2362,35 @@ fn merge_purity_enrichment(primary: &mut ParsedExitIp, enriched: ParsedExitIp) {
     if primary.is_native.is_none() {
         primary.is_native = enriched.is_native;
     }
-    if primary.country.is_none() {
-        primary.country = enriched.country;
-    }
-    if primary.country_code.is_none() {
-        primary.country_code = enriched.country_code;
-    }
-    if primary.region.is_none() {
-        primary.region = enriched.region;
-    }
-    if primary.city.is_none() {
-        primary.city = enriched.city;
+    let primary_has_any_geo = primary.country_code.is_some()
+        || primary.country.is_some()
+        || primary.region.is_some()
+        || primary.city.is_some();
+    let can_merge_geo = if !primary_has_any_geo {
+        true
+    } else {
+        match (&primary.country_code, &enriched.country_code) {
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+            (None, None) => match (&primary.country, &enriched.country) {
+                (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                _ => false,
+            },
+            _ => false,
+        }
+    };
+    if can_merge_geo {
+        if primary.country.is_none() {
+            primary.country = enriched.country;
+        }
+        if primary.country_code.is_none() {
+            primary.country_code = enriched.country_code;
+        }
+        if primary.region.is_none() {
+            primary.region = enriched.region;
+        }
+        if primary.city.is_none() {
+            primary.city = enriched.city;
+        }
     }
     if primary.isp.is_none() {
         primary.isp = enriched.isp;
@@ -2404,20 +2422,31 @@ fn compute_exit_ip_hop_deadline(
     Some((now + EXIT_IP_PROVIDER_TIMEOUT).min(total_deadline))
 }
 
-fn has_purity_data(parsed: &ParsedExitIp) -> bool {
-    parsed.risk_score.is_some()
-        || parsed
-            .network_type
-            .is_some_and(|t| t != ExitIpNetworkType::Unknown)
+fn has_location_data(parsed: &ParsedExitIp) -> bool {
+    parsed.country_code.is_some() || parsed.country.is_some()
 }
 
-fn has_geo_data(parsed: &ParsedExitIp) -> bool {
-    parsed.country_code.is_some()
-        || parsed.country.is_some()
-        || parsed.city.is_some()
-        || parsed.asn.is_some()
-        || parsed.isp.is_some()
-        || parsed.organization.is_some()
+fn has_concrete_network_type(parsed: &ParsedExitIp) -> bool {
+    parsed
+        .network_type
+        .is_some_and(|t| t != ExitIpNetworkType::Unknown)
+}
+
+fn should_adopt_different_ip_secondary(
+    primary: &ParsedExitIp,
+    secondary: &ParsedExitIp,
+) -> bool {
+    if !is_ipv6_addr(&primary.ip) {
+        return false;
+    }
+    if has_location_data(primary) && !has_location_data(secondary) {
+        return false;
+    }
+    if primary.risk_score.is_some() {
+        return !is_ipv6_addr(&secondary.ip) && secondary.risk_score.is_some();
+    }
+    secondary.risk_score.is_some()
+        || (!has_concrete_network_type(primary) && has_concrete_network_type(secondary))
 }
 
 fn resolve_ipquery_secondary(
@@ -2432,16 +2461,8 @@ fn resolve_ipquery_secondary(
         return (primary, primary_provider, primary_latency_ms);
     }
 
-    if is_ipv6_addr(&primary.ip) {
-        let secondary_has_purity = has_purity_data(&secondary);
-        let adopt_secondary = if !is_ipv6_addr(&secondary.ip) {
-            secondary_has_purity || (!has_purity_data(&primary) && has_geo_data(&secondary))
-        } else {
-            !has_purity_data(&primary) && secondary_has_purity
-        };
-        if adopt_secondary {
-            return (secondary, "ipquery.io".to_string(), secondary_latency_ms);
-        }
+    if should_adopt_different_ip_secondary(&primary, &secondary) {
+        return (secondary, "ipquery.io".to_string(), secondary_latency_ms);
     }
 
     (primary, primary_provider, primary_latency_ms)
@@ -3958,7 +3979,7 @@ mod tests {
         )
         .unwrap();
         let (preserved_v6, preserved_provider, preserved_latency) = resolve_ipquery_secondary(
-            v6_primary_complete,
+            v6_primary_complete.clone(),
             "IPPure".to_string(),
             120,
             same_v6_different_score,
@@ -3970,7 +3991,7 @@ mod tests {
         assert_eq!(preserved_v6.risk_provider.as_deref(), Some("IPPure"));
         assert_eq!(preserved_v6.network_type, Some(ExitIpNetworkType::Residential));
 
-        // Boundary 5: incomplete IPv6 primary + different IPv6 secondary WITH purity adopts secondary
+        // Boundary 5: incomplete IPv6 primary + different IPv6 secondary WITH location & purity adopts secondary
         let other_v6_with_purity = parse_ipquery_info(
             r#"{
                 "ip": "2a0c:4e04::2",
@@ -3980,7 +4001,7 @@ mod tests {
         )
         .unwrap();
         let (adopted_other_v6, adopted_provider, adopted_latency) = resolve_ipquery_secondary(
-            v6_primary_incomplete,
+            v6_primary_incomplete.clone(),
             "IPPure".to_string(),
             120,
             other_v6_with_purity,
@@ -3990,6 +4011,139 @@ mod tests {
         assert_eq!(adopted_latency, 65);
         assert_eq!(adopted_other_v6.ip, "2a0c:4e04::2");
         assert_eq!(adopted_other_v6.risk_score, Some(5));
+
+        // Boundary 6 (geo consistency): same IP with conflicting country codes keeps primary geo intact, still fills purity
+        let mut geo_conflict_primary = make_probe_ip("79.176.81.141", None, None);
+        geo_conflict_primary.country = Some("Taiwan".to_string());
+        geo_conflict_primary.country_code = Some("TW".to_string());
+        geo_conflict_primary.city = None;
+        let geo_conflict_secondary = parse_ipquery_info(
+            r#"{
+                "ip": "79.176.81.141",
+                "location": { "country": "United States", "country_code": "US", "state": "California", "city": "San Jose" },
+                "risk": { "is_mobile": false, "is_datacenter": true, "risk_score": 20 }
+            }"#,
+        )
+        .unwrap();
+        merge_purity_enrichment(&mut geo_conflict_primary, geo_conflict_secondary);
+        assert_eq!(geo_conflict_primary.country_code.as_deref(), Some("TW"));
+        assert_eq!(geo_conflict_primary.country.as_deref(), Some("Taiwan"));
+        assert_eq!(geo_conflict_primary.region, None);
+        assert_eq!(geo_conflict_primary.city, None);
+        assert_eq!(geo_conflict_primary.risk_score, Some(20));
+        assert_eq!(
+            geo_conflict_primary.network_type,
+            Some(ExitIpNetworkType::Datacenter)
+        );
+
+        // Boundary 7: same IP with matching country codes (case-insensitive) backfills missing city/region
+        let mut geo_match_primary = make_probe_ip("79.176.81.141", None, None);
+        geo_match_primary.country = Some("Taiwan".to_string());
+        geo_match_primary.country_code = Some("TW".to_string());
+        geo_match_primary.city = None;
+        let geo_match_secondary = parse_ipquery_info(
+            r#"{
+                "ip": "79.176.81.141",
+                "location": { "country": "Taiwan", "country_code": "tw", "city": "Taipei" }
+            }"#,
+        )
+        .unwrap();
+        merge_purity_enrichment(&mut geo_match_primary, geo_match_secondary);
+        assert_eq!(geo_match_primary.city.as_deref(), Some("Taipei"));
+
+        // Boundary 8: same IP where primary has TW and secondary lacks country_code does NOT fill foreign city
+        let mut geo_missing_cc_primary = make_probe_ip("79.176.81.141", None, None);
+        geo_missing_cc_primary.country = Some("Taiwan".to_string());
+        geo_missing_cc_primary.country_code = Some("TW".to_string());
+        geo_missing_cc_primary.city = None;
+        let geo_missing_cc_secondary = parse_ipquery_info(
+            r#"{
+                "ip": "79.176.81.141",
+                "location": { "city": "San Jose" }
+            }"#,
+        )
+        .unwrap();
+        merge_purity_enrichment(&mut geo_missing_cc_primary, geo_missing_cc_secondary);
+        assert_eq!(geo_missing_cc_primary.city, None);
+
+        // Boundary 9: complete IPv6 primary + partial IPv4 secondary (Datacenter only, no location/risk/ASN) keeps IPv6
+        let partial_v4_datacenter_only = parse_ipquery_info(
+            r#"{
+                "ip": "79.176.81.141",
+                "risk": { "is_mobile": false, "is_datacenter": true }
+            }"#,
+        )
+        .unwrap();
+        let (keep_vs_partial_v4, p9, l9) = resolve_ipquery_secondary(
+            v6_primary_complete.clone(),
+            "IPPure".to_string(),
+            120,
+            partial_v4_datacenter_only,
+            60,
+        );
+        assert_eq!(p9, "IPPure");
+        assert_eq!(l9, 120);
+        assert_eq!(keep_vs_partial_v4.ip, "2a0c:4e04:8807:1a01:b99b:a5b2:538d:9ae5");
+        assert_eq!(keep_vs_partial_v4.risk_score, Some(15));
+
+        // Boundary 10: incomplete IPv6 primary + ASN-only IPv4 secondary (no location/risk/network_type) keeps IPv6
+        let asn_only_v4 = parse_ipquery_info(
+            r#"{
+                "ip": "79.176.81.141",
+                "isp": { "asn": "AS13335", "org": "Cloudflare", "isp": "Cloudflare" }
+            }"#,
+        )
+        .unwrap();
+        let (keep_vs_asn_v4, p10, l10) = resolve_ipquery_secondary(
+            v6_primary_incomplete.clone(),
+            "IPPure".to_string(),
+            120,
+            asn_only_v4,
+            60,
+        );
+        assert_eq!(p10, "IPPure");
+        assert_eq!(l10, 120);
+        assert_eq!(keep_vs_asn_v4.ip, "2a0c:4e04:8807:1a01:b99b:a5b2:538d:9ae5");
+
+        // Boundary 11: complete IPv6 primary (risk=15) + IPv4 secondary with US + Datacenter but no risk_score keeps IPv6
+        let v4_no_risk = parse_ipquery_info(
+            r#"{
+                "ip": "79.176.81.141",
+                "location": { "country": "United States", "country_code": "US" },
+                "risk": { "is_mobile": false, "is_datacenter": true }
+            }"#,
+        )
+        .unwrap();
+        let (keep_vs_no_risk_v4, p11, l11) = resolve_ipquery_secondary(
+            v6_primary_complete,
+            "IPPure".to_string(),
+            120,
+            v4_no_risk,
+            60,
+        );
+        assert_eq!(p11, "IPPure");
+        assert_eq!(l11, 120);
+        assert_eq!(keep_vs_no_risk_v4.ip, "2a0c:4e04:8807:1a01:b99b:a5b2:538d:9ae5");
+        assert_eq!(keep_vs_no_risk_v4.risk_score, Some(15));
+
+        // Boundary 12: incomplete IPv6 primary + different IPv6 secondary with risk=5 but no location keeps primary IPv6
+        let other_v6_no_location = parse_ipquery_info(
+            r#"{
+                "ip": "2a0c:4e04::2",
+                "risk": { "is_mobile": false, "is_datacenter": true, "risk_score": 5 }
+            }"#,
+        )
+        .unwrap();
+        let (keep_vs_no_loc_v6, p12, l12) = resolve_ipquery_secondary(
+            v6_primary_incomplete,
+            "IPPure".to_string(),
+            120,
+            other_v6_no_location,
+            60,
+        );
+        assert_eq!(p12, "IPPure");
+        assert_eq!(l12, 120);
+        assert_eq!(keep_vs_no_loc_v6.ip, "2a0c:4e04:8807:1a01:b99b:a5b2:538d:9ae5");
 
         // IPv4 primary (risk=25, network=Unknown) + same-IPv4 secondary upgrades Unknown -> Datacenter while preserving primary risk/native/provider
         let v4_primary_unknown = make_probe_ip(
