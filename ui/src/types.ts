@@ -76,10 +76,17 @@ export interface RoutingTemplateDetail {
 
 export type SubscriptionRoutingState = "available" | "no_routing" | "unavailable";
 
+export type SubscriptionRoutingUnavailableReason =
+  | "empty_profile"
+  | "too_large"
+  | "invalid_yaml"
+  | "invalid_routing";
+
 export interface SubscriptionRoutingSummary {
   state?: SubscriptionRoutingState;
   has_routing: boolean;
   extractable?: boolean;
+  error_code?: SubscriptionRoutingUnavailableReason | null;
   error_message?: string | null;
   group_count: number;
   rule_provider_count: number;

@@ -321,7 +321,20 @@ export function RoutingRulesPage({
   const subExplicitlyUnavailable = Boolean(
     hasActiveProfile && subRoutingState === "unavailable",
   );
-  const subUnavailableReason = subscriptionRouting?.error_message?.trim() || null;
+  const subUnavailableReason = (() => {
+    switch (subscriptionRouting?.error_code) {
+      case "empty_profile":
+        return t("routing.subDefaultReasonEmptyProfile");
+      case "too_large":
+        return t("routing.subDefaultReasonTooLarge");
+      case "invalid_yaml":
+        return t("routing.subDefaultReasonInvalidYaml");
+      case "invalid_routing":
+        return t("routing.subDefaultReasonInvalidRouting");
+      default:
+        return null;
+    }
+  })();
 
   const resolveTemplateTitle = useCallback(
     (tpl: RoutingTemplate): string => {

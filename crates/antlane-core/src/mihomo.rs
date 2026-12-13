@@ -17770,11 +17770,7 @@ impl MihomoManager {
             }
         }
         let raw_yaml = fs::read_to_string(&path).ok()?;
-        let summary = if raw_yaml.trim().is_empty() {
-            SubscriptionRoutingSummary::default()
-        } else {
-            inspect_subscription_routing_summary(&raw_yaml)
-        };
+        let summary = inspect_subscription_routing_summary(&raw_yaml);
         *self.subscription_routing_cache.write().unwrap() =
             Some((active_id, file_len, mtime_nanos, summary.clone()));
         Some(summary)

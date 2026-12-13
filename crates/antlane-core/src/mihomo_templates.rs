@@ -6,11 +6,12 @@ use crate::mihomo::{
 use crate::mihomo_profiles::{redact_url_for_display, sanitize_error_message_urls};
 use antlane_common::{
     RoutingTemplate, RoutingTemplateKind, SubscriptionRoutingState, SubscriptionRoutingSummary,
-    BUILTIN_TEMPLATE_CLASH_FILTER_ID, BUILTIN_TEMPLATE_CLASH_MINIMAL_ID,
-    CUSTOM_PROXY_MIHOMO_PREFIX, KS_AUTO_GROUP_PREFIX, KS_QUIC_RULES_LISTENER_NAME,
-    KS_QUIC_SUBRULE_NAME, KS_QUIC_SUBRULE_PREFIX, KS_RULES_LISTENER_NAME, KS_SUBRULE_NAME,
-    KS_SUBRULE_PREFIX, MIXED_PORT_LISTENER_NAME, PASSWORD_MASK, QUIC_RULES_LISTENER_NAME,
-    QUIC_SUBRULE_NAME, QUIC_SUBRULE_PREFIX, SYSTEM_UPDATER_LISTENER_NAME,
+    SubscriptionRoutingUnavailableReason, BUILTIN_TEMPLATE_CLASH_FILTER_ID,
+    BUILTIN_TEMPLATE_CLASH_MINIMAL_ID, CUSTOM_PROXY_MIHOMO_PREFIX, KS_AUTO_GROUP_PREFIX,
+    KS_QUIC_RULES_LISTENER_NAME, KS_QUIC_SUBRULE_NAME, KS_QUIC_SUBRULE_PREFIX,
+    KS_RULES_LISTENER_NAME, KS_SUBRULE_NAME, KS_SUBRULE_PREFIX, MIXED_PORT_LISTENER_NAME,
+    PASSWORD_MASK, QUIC_RULES_LISTENER_NAME, QUIC_SUBRULE_NAME, QUIC_SUBRULE_PREFIX,
+    SYSTEM_UPDATER_LISTENER_NAME,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -961,29 +962,43 @@ fn compute_stats_from_mapping(root: &Mapping) -> TemplateStats {
     }
 }
 
-/// Extracts routing sections (`sniffer`, `proxy-groups`, `rule-providers`, `sub-rules`, `rules`)
-/// from an arbitrary Clash/Mihomo YAML, strips unsuitable keys (e.g. `external-ui`, `tun`, `dns`,
-/// `proxies`, `proxy-providers`, `external-controller`, `secret`), drops DNS-only `rule-providers`,
-/// enforces Antlane safety rules, and serializes clean template YAML.
-pub fn extract_and_validate_routing_template_yaml(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExtractFailureKind {
+    EmptyProfile,
+    TooLarge,
+    InvalidYaml,
+    NoRouting,
+    InvalidRouting,
+}
+
+fn extract_and_validate_routing_template_yaml_classified(
     raw_yaml: &str,
-) -> Result<ExtractedTemplateResult> {
+) -> std::result::Result<ExtractedTemplateResult, (ExtractFailureKind, anyhow::Error)> {
     if raw_yaml.trim().is_empty() {
-        bail!("模板 YAML 内容不能为空");
+        return Err((
+            ExtractFailureKind::EmptyProfile,
+            anyhow!("模板 YAML 内容不能为空"),
+        ));
     }
     if raw_yaml.len() > MAX_TEMPLATE_YAML_BYTES {
-        bail!("模板 YAML 体积超过 2 MB 上限");
+        return Err((
+            ExtractFailureKind::TooLarge,
+            anyhow!("模板 YAML 体积超过 2 MB 上限"),
+        ));
     }
 
-    let mut parsed: Value =
-        serde_yaml::from_str(raw_yaml).map_err(|e| anyhow!("YAML 解析失败: {e}"))?;
+    let mut parsed: Value = serde_yaml::from_str(raw_yaml)
+        .map_err(|e| (ExtractFailureKind::InvalidYaml, anyhow!("YAML 解析失败: {e}")))?;
     parsed
         .apply_merge()
-        .map_err(|e| anyhow!("YAML 锚点合并失败: {e}"))?;
+        .map_err(|e| (ExtractFailureKind::InvalidYaml, anyhow!("YAML 锚点合并失败: {e}")))?;
 
-    let orig_root = parsed
-        .as_mapping()
-        .ok_or_else(|| anyhow!("配置文件顶层必须是 YAML Mapping 对象"))?;
+    let orig_root = parsed.as_mapping().ok_or_else(|| {
+        (
+            ExtractFailureKind::InvalidYaml,
+            anyhow!("配置文件顶层必须是 YAML Mapping 对象"),
+        )
+    })?;
 
     let mut stripped_keys: Vec<String> = Vec::new();
     for (k, _) in orig_root {
@@ -996,12 +1011,24 @@ pub fn extract_and_validate_routing_template_yaml(
         }
     }
 
-    let dns_val = find_unique_section_ci(orig_root, "dns")?.filter(|v| !v.is_null());
-    let sniffer_raw = find_unique_section_ci(orig_root, "sniffer")?.filter(|v| !v.is_null());
-    let groups_raw = find_unique_section_ci(orig_root, "proxy-groups")?.filter(|v| !v.is_null());
-    let rp_raw = find_unique_section_ci(orig_root, "rule-providers")?.filter(|v| !v.is_null());
-    let sr_raw = find_unique_section_ci(orig_root, "sub-rules")?.filter(|v| !v.is_null());
-    let rules_raw = find_unique_section_ci(orig_root, "rules")?.filter(|v| !v.is_null());
+    let dns_val = find_unique_section_ci(orig_root, "dns")
+        .map_err(|e| (ExtractFailureKind::InvalidRouting, e))?
+        .filter(|v| !v.is_null());
+    let sniffer_raw = find_unique_section_ci(orig_root, "sniffer")
+        .map_err(|e| (ExtractFailureKind::InvalidRouting, e))?
+        .filter(|v| !v.is_null());
+    let groups_raw = find_unique_section_ci(orig_root, "proxy-groups")
+        .map_err(|e| (ExtractFailureKind::InvalidRouting, e))?
+        .filter(|v| !v.is_null());
+    let rp_raw = find_unique_section_ci(orig_root, "rule-providers")
+        .map_err(|e| (ExtractFailureKind::InvalidRouting, e))?
+        .filter(|v| !v.is_null());
+    let sr_raw = find_unique_section_ci(orig_root, "sub-rules")
+        .map_err(|e| (ExtractFailureKind::InvalidRouting, e))?
+        .filter(|v| !v.is_null());
+    let rules_raw = find_unique_section_ci(orig_root, "rules")
+        .map_err(|e| (ExtractFailureKind::InvalidRouting, e))?
+        .filter(|v| !v.is_null());
 
     let dns_only_refs = if let Some(dv) = dns_val {
         let mut dns_refs = HashSet::new();
@@ -1019,41 +1046,51 @@ pub fn extract_and_validate_routing_template_yaml(
 
     if let Some(sniffer_val) = sniffer_raw {
         if !sniffer_val.is_mapping() {
-            bail!("sniffer 必须是 YAML Mapping 对象");
+            return Err((
+                ExtractFailureKind::InvalidRouting,
+                anyhow!("sniffer 必须是 YAML Mapping 对象"),
+            ));
         }
         out_root.insert(Value::String("sniffer".into()), sniffer_val.clone());
     }
 
     if let Some(groups_val) = groups_raw {
-        let validated = validate_template_proxy_groups(groups_val)?;
+        let validated = validate_template_proxy_groups(groups_val)
+            .map_err(|e| (ExtractFailureKind::InvalidRouting, e))?;
         out_root.insert(Value::String("proxy-groups".into()), validated);
     }
 
     if let Some(rp_val) = rp_raw {
         if let Some(cleaned_rp) =
-            validate_and_filter_rule_providers(rp_val, &dns_only_refs, &mut stripped_keys)?
+            validate_and_filter_rule_providers(rp_val, &dns_only_refs, &mut stripped_keys)
+                .map_err(|e| (ExtractFailureKind::InvalidRouting, e))?
         {
             out_root.insert(Value::String("rule-providers".into()), cleaned_rp);
         }
     }
 
     if let Some(sr_val) = sr_raw {
-        let validated = validate_template_sub_rules(sr_val)?;
+        let validated = validate_template_sub_rules(sr_val)
+            .map_err(|e| (ExtractFailureKind::InvalidRouting, e))?;
         out_root.insert(Value::String("sub-rules".into()), validated);
     }
 
     if let Some(rules_val) = rules_raw {
-        let validated = validate_template_rules(rules_val)?;
+        let validated = validate_template_rules(rules_val)
+            .map_err(|e| (ExtractFailureKind::InvalidRouting, e))?;
         out_root.insert(Value::String("rules".into()), validated);
     }
 
     let stats = compute_stats_from_mapping(&out_root);
     if stats.group_count == 0 && stats.rule_count == 0 {
-        bail!("模板中未找到有效的 proxy-groups 或 rules 分流规则内容");
+        return Err((
+            ExtractFailureKind::NoRouting,
+            anyhow!("模板中未找到有效的 proxy-groups 或 rules 分流规则内容"),
+        ));
     }
 
     let yaml_content = serde_yaml::to_string(&Value::Mapping(out_root))
-        .map_err(|e| anyhow!("序列化规则模板失败: {e}"))?;
+        .map_err(|e| (ExtractFailureKind::InvalidYaml, anyhow!("序列化规则模板失败: {e}")))?;
 
     Ok(ExtractedTemplateResult {
         yaml_content,
@@ -1062,31 +1099,97 @@ pub fn extract_and_validate_routing_template_yaml(
     })
 }
 
-/// Inspects a subscription YAML to summarize its built-in routing sections (`proxy-groups`,
-/// `rule-providers`, `rules`, `sniffer`), distinguishing available routing, nodes-only configs
-/// with no routing, and unextractable configs (e.g. oversized > 2 MiB, corrupt YAML, or invalid sections).
-pub fn inspect_subscription_routing_summary(raw_yaml: &str) -> SubscriptionRoutingSummary {
-    if raw_yaml.trim().is_empty() {
-        return SubscriptionRoutingSummary::default();
+/// Extracts routing sections (`sniffer`, `proxy-groups`, `rule-providers`, `sub-rules`, `rules`)
+/// from an arbitrary Clash/Mihomo YAML, strips unsuitable keys (e.g. `external-ui`, `tun`, `dns`,
+/// `proxies`, `proxy-providers`, `external-controller`, `secret`), drops DNS-only `rule-providers`,
+/// enforces Antlane safety rules, and serializes clean template YAML.
+pub fn extract_and_validate_routing_template_yaml(
+    raw_yaml: &str,
+) -> Result<ExtractedTemplateResult> {
+    extract_and_validate_routing_template_yaml_classified(raw_yaml).map_err(|(_, err)| err)
+}
+
+fn check_oversized_empty_or_invalid_routing(
+    root: &Mapping,
+) -> std::result::Result<bool, anyhow::Error> {
+    for section in ["proxy-groups", "rules"] {
+        if let Some(val) = find_unique_section_ci(root, section)?.filter(|v| !v.is_null()) {
+            let Some(seq) = val.as_sequence() else {
+                bail!("{section} 必须是 YAML 列表");
+            };
+            if !seq.is_empty() {
+                return Ok(false);
+            }
+        }
     }
-    match extract_and_validate_routing_template_yaml(raw_yaml) {
+    for section in ["rule-providers", "sub-rules", "sniffer"] {
+        if let Some(val) = find_unique_section_ci(root, section)?.filter(|v| !v.is_null()) {
+            let Some(map) = val.as_mapping() else {
+                bail!("{section} 必须是 YAML Mapping 对象");
+            };
+            if !map.is_empty() {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Inspects a subscription YAML to summarize its built-in routing sections (`proxy-groups`,
+/// `rule-providers`, `rules`, `sniffer`), distinguishing available routing, valid nodes-only
+/// configs with no routing, and unextractable configs (empty, oversized, corrupt YAML, or invalid sections).
+pub fn inspect_subscription_routing_summary(raw_yaml: &str) -> SubscriptionRoutingSummary {
+    match extract_and_validate_routing_template_yaml_classified(raw_yaml) {
         Ok(extracted) => SubscriptionRoutingSummary {
             state: SubscriptionRoutingState::Available,
             has_routing: extracted.stats.group_count > 0 || extracted.stats.rule_count > 0,
             extractable: true,
+            error_code: None,
             error_message: None,
             group_count: extracted.stats.group_count,
             rule_provider_count: extracted.stats.rule_provider_count,
             rule_count: extracted.stats.rule_count,
             has_sniffer: extracted.stats.has_sniffer,
         },
-        Err(extract_err) => {
-            let sanitized_err = sanitize_error_message_urls(&extract_err.to_string(), None);
+        Err((ExtractFailureKind::NoRouting, _)) => SubscriptionRoutingSummary::default(),
+        Err((ExtractFailureKind::EmptyProfile, err)) => SubscriptionRoutingSummary {
+            state: SubscriptionRoutingState::Unavailable,
+            has_routing: false,
+            extractable: false,
+            error_code: Some(SubscriptionRoutingUnavailableReason::EmptyProfile),
+            error_message: Some(sanitize_error_message_urls(&err.to_string(), None)),
+            ..SubscriptionRoutingSummary::default()
+        },
+        Err((ExtractFailureKind::InvalidYaml, err)) => SubscriptionRoutingSummary {
+            state: SubscriptionRoutingState::Unavailable,
+            has_routing: false,
+            extractable: false,
+            error_code: Some(SubscriptionRoutingUnavailableReason::InvalidYaml),
+            error_message: Some(sanitize_error_message_urls(&err.to_string(), None)),
+            ..SubscriptionRoutingSummary::default()
+        },
+        Err((ExtractFailureKind::InvalidRouting, err)) => {
+            let stats = compute_template_stats(raw_yaml).unwrap_or_default();
+            SubscriptionRoutingSummary {
+                state: SubscriptionRoutingState::Unavailable,
+                has_routing: stats.group_count > 0 || stats.rule_count > 0,
+                extractable: false,
+                error_code: Some(SubscriptionRoutingUnavailableReason::InvalidRouting),
+                error_message: Some(sanitize_error_message_urls(&err.to_string(), None)),
+                group_count: stats.group_count,
+                rule_provider_count: stats.rule_provider_count,
+                rule_count: stats.rule_count,
+                has_sniffer: stats.has_sniffer,
+            }
+        }
+        Err((ExtractFailureKind::TooLarge, err)) => {
+            let sanitized_err = sanitize_error_message_urls(&err.to_string(), None);
             let Ok(mut parsed) = serde_yaml::from_str::<Value>(raw_yaml) else {
                 return SubscriptionRoutingSummary {
                     state: SubscriptionRoutingState::Unavailable,
                     has_routing: false,
                     extractable: false,
+                    error_code: Some(SubscriptionRoutingUnavailableReason::InvalidYaml),
                     error_message: Some(sanitized_err),
                     ..SubscriptionRoutingSummary::default()
                 };
@@ -1096,6 +1199,7 @@ pub fn inspect_subscription_routing_summary(raw_yaml: &str) -> SubscriptionRouti
                     state: SubscriptionRoutingState::Unavailable,
                     has_routing: false,
                     extractable: false,
+                    error_code: Some(SubscriptionRoutingUnavailableReason::InvalidYaml),
                     error_message: Some(sanitized_err),
                     ..SubscriptionRoutingSummary::default()
                 };
@@ -1105,35 +1209,40 @@ pub fn inspect_subscription_routing_summary(raw_yaml: &str) -> SubscriptionRouti
                     state: SubscriptionRoutingState::Unavailable,
                     has_routing: false,
                     extractable: false,
+                    error_code: Some(SubscriptionRoutingUnavailableReason::InvalidYaml),
                     error_message: Some(sanitized_err),
                     ..SubscriptionRoutingSummary::default()
                 };
             };
             let stats = compute_stats_from_mapping(root);
             let has_routing = stats.group_count > 0 || stats.rule_count > 0;
-            let has_any_non_empty_routing_key = [
-                "proxy-groups",
-                "rules",
-                "rule-providers",
-                "sub-rules",
-                "sniffer",
-            ]
-            .iter()
-            .any(|key| {
-                mapping_get_ci(root, key).is_some_and(|val| !is_empty_yaml_collection(val))
-            });
-            if !has_routing && !has_any_non_empty_routing_key {
-                return SubscriptionRoutingSummary::default();
-            }
-            SubscriptionRoutingSummary {
-                state: SubscriptionRoutingState::Unavailable,
-                has_routing,
-                extractable: false,
-                error_message: Some(sanitized_err),
-                group_count: stats.group_count,
-                rule_provider_count: stats.rule_provider_count,
-                rule_count: stats.rule_count,
-                has_sniffer: stats.has_sniffer,
+            match check_oversized_empty_or_invalid_routing(root) {
+                Ok(true) if !has_routing => SubscriptionRoutingSummary::default(),
+                Ok(_) => SubscriptionRoutingSummary {
+                    state: SubscriptionRoutingState::Unavailable,
+                    has_routing,
+                    extractable: false,
+                    error_code: Some(SubscriptionRoutingUnavailableReason::TooLarge),
+                    error_message: Some(sanitized_err),
+                    group_count: stats.group_count,
+                    rule_provider_count: stats.rule_provider_count,
+                    rule_count: stats.rule_count,
+                    has_sniffer: stats.has_sniffer,
+                },
+                Err(section_err) => SubscriptionRoutingSummary {
+                    state: SubscriptionRoutingState::Unavailable,
+                    has_routing,
+                    extractable: false,
+                    error_code: Some(SubscriptionRoutingUnavailableReason::InvalidRouting),
+                    error_message: Some(sanitize_error_message_urls(
+                        &section_err.to_string(),
+                        None,
+                    )),
+                    group_count: stats.group_count,
+                    rule_provider_count: stats.rule_provider_count,
+                    rule_count: stats.rule_count,
+                    has_sniffer: stats.has_sniffer,
+                },
             }
         }
     }
@@ -1864,6 +1973,7 @@ rules:
         assert_eq!(summary.state, SubscriptionRoutingState::Available);
         assert!(summary.has_routing);
         assert!(summary.extractable);
+        assert!(summary.error_code.is_none());
         assert!(summary.error_message.is_none());
         assert_eq!(summary.group_count, 2);
         assert_eq!(summary.rule_count, 2);
@@ -1884,15 +1994,34 @@ proxies:
         assert_eq!(summary.state, SubscriptionRoutingState::NoRouting);
         assert!(!summary.has_routing);
         assert!(!summary.extractable);
+        assert!(summary.error_code.is_none());
         assert!(summary.error_message.is_none());
         assert_eq!(summary.group_count, 0);
         assert_eq!(summary.rule_provider_count, 0);
         assert_eq!(summary.rule_count, 0);
         assert!(!summary.has_sniffer);
+
+        let empty_rules_seq = "proxies: []\nrules: []\n";
+        let empty_seq_summary = inspect_subscription_routing_summary(empty_rules_seq);
+        assert_eq!(empty_seq_summary.state, SubscriptionRoutingState::NoRouting);
+        assert!(empty_seq_summary.error_code.is_none());
     }
 
     #[test]
-    fn inspect_subscription_routing_summary_distinguishes_oversized_corrupt_and_invalid_routing() {
+    fn inspect_subscription_routing_summary_distinguishes_empty_oversized_corrupt_and_invalid_routing() {
+        // 0. Empty profile file -> Unavailable (EmptyProfile), not NoRouting
+        for empty_raw in ["", "   \n\t "] {
+            let empty_summary = inspect_subscription_routing_summary(empty_raw);
+            assert_eq!(empty_summary.state, SubscriptionRoutingState::Unavailable);
+            assert!(!empty_summary.has_routing);
+            assert!(!empty_summary.extractable);
+            assert_eq!(
+                empty_summary.error_code,
+                Some(SubscriptionRoutingUnavailableReason::EmptyProfile)
+            );
+            assert!(empty_summary.error_message.is_some());
+        }
+
         // 1. Over-2 MiB routing YAML: routing exists, but template extraction exceeds limit
         let mut oversized = String::from(
             "proxy-groups:\n  - name: \"Select\"\n    type: select\n    proxies: [DIRECT]\nrules:\n",
@@ -1905,23 +2034,39 @@ proxies:
         assert_eq!(oversized_summary.state, SubscriptionRoutingState::Unavailable);
         assert!(oversized_summary.has_routing);
         assert!(!oversized_summary.extractable);
+        assert_eq!(
+            oversized_summary.error_code,
+            Some(SubscriptionRoutingUnavailableReason::TooLarge)
+        );
         assert!(oversized_summary.error_message.is_some());
         assert_eq!(oversized_summary.group_count, 1);
         assert!(oversized_summary.rule_count > 0);
 
-        // 2. Corrupt YAML: must report Unavailable, not NoRouting
+        // 2. Corrupt YAML: must report Unavailable (InvalidYaml), not NoRouting
         let corrupt = "proxies:\n  - [broken: : yaml";
         let corrupt_summary = inspect_subscription_routing_summary(corrupt);
         assert_eq!(corrupt_summary.state, SubscriptionRoutingState::Unavailable);
         assert!(!corrupt_summary.has_routing);
         assert!(!corrupt_summary.extractable);
+        assert_eq!(
+            corrupt_summary.error_code,
+            Some(SubscriptionRoutingUnavailableReason::InvalidYaml)
+        );
         assert!(corrupt_summary.error_message.is_some());
 
-        // 3. Invalid routing section (e.g. non-sequence rules or unsafe rule-provider URL)
-        let invalid_rules = "proxies: []\nrules: \"not-a-list\"\n";
-        let invalid_summary = inspect_subscription_routing_summary(invalid_rules);
-        assert_eq!(invalid_summary.state, SubscriptionRoutingState::Unavailable);
-        assert!(!invalid_summary.extractable);
-        assert!(invalid_summary.error_message.is_some());
+        // 3. Invalid routing section type (e.g. rules: {} or rules: "not-a-list")
+        for invalid_yaml in [
+            "proxies: []\nrules: {}\n",
+            "proxies: []\nrules: \"not-a-list\"\n",
+        ] {
+            let invalid_summary = inspect_subscription_routing_summary(invalid_yaml);
+            assert_eq!(invalid_summary.state, SubscriptionRoutingState::Unavailable);
+            assert!(!invalid_summary.extractable);
+            assert_eq!(
+                invalid_summary.error_code,
+                Some(SubscriptionRoutingUnavailableReason::InvalidRouting)
+            );
+            assert!(invalid_summary.error_message.is_some());
+        }
     }
 }

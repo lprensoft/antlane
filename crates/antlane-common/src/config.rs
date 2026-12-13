@@ -281,7 +281,16 @@ pub enum SubscriptionRoutingState {
     Unavailable,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubscriptionRoutingUnavailableReason {
+    EmptyProfile,
+    TooLarge,
+    InvalidYaml,
+    InvalidRouting,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
 pub struct SubscriptionRoutingSummary {
     #[serde(default)]
     pub state: SubscriptionRoutingState,
@@ -289,6 +298,8 @@ pub struct SubscriptionRoutingSummary {
     pub has_routing: bool,
     #[serde(default)]
     pub extractable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<SubscriptionRoutingUnavailableReason>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_message: Option<String>,
     #[serde(default)]
@@ -299,6 +310,57 @@ pub struct SubscriptionRoutingSummary {
     pub rule_count: usize,
     #[serde(default)]
     pub has_sniffer: bool,
+}
+
+impl<'de> Deserialize<'de> for SubscriptionRoutingSummary {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct SubscriptionRoutingSummaryWire {
+            #[serde(default)]
+            state: Option<SubscriptionRoutingState>,
+            #[serde(default)]
+            has_routing: bool,
+            #[serde(default)]
+            extractable: Option<bool>,
+            #[serde(default)]
+            error_code: Option<SubscriptionRoutingUnavailableReason>,
+            #[serde(default)]
+            error_message: Option<String>,
+            #[serde(default)]
+            group_count: usize,
+            #[serde(default)]
+            rule_provider_count: usize,
+            #[serde(default)]
+            rule_count: usize,
+            #[serde(default)]
+            has_sniffer: bool,
+        }
+
+        let wire = SubscriptionRoutingSummaryWire::deserialize(deserializer)?;
+        let state = wire.state.unwrap_or(if wire.has_routing {
+            SubscriptionRoutingState::Available
+        } else {
+            SubscriptionRoutingState::NoRouting
+        });
+        let extractable = wire
+            .extractable
+            .unwrap_or_else(|| matches!(state, SubscriptionRoutingState::Available));
+
+        Ok(Self {
+            state,
+            has_routing: wire.has_routing,
+            extractable,
+            error_code: wire.error_code,
+            error_message: wire.error_message,
+            group_count: wire.group_count,
+            rule_provider_count: wire.rule_provider_count,
+            rule_count: wire.rule_count,
+            has_sniffer: wire.has_sniffer,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -897,5 +959,23 @@ mod tests {
         let encoded_cfg = serde_json::to_string(&custom_cfg).unwrap();
         let roundtrip_cfg: AppConfig = serde_json::from_str(&encoded_cfg).unwrap();
         assert_eq!(roundtrip_cfg, custom_cfg);
+    }
+
+    #[test]
+    fn legacy_subscription_routing_summary_derives_state_and_extractable() {
+        let legacy_available: SubscriptionRoutingSummary = serde_json::from_str(
+            r#"{"has_routing":true,"group_count":1,"rule_provider_count":0,"rule_count":1,"has_sniffer":false}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_available.state, SubscriptionRoutingState::Available);
+        assert!(legacy_available.extractable);
+        assert!(legacy_available.error_code.is_none());
+
+        let legacy_empty: SubscriptionRoutingSummary = serde_json::from_str(
+            r#"{"has_routing":false,"group_count":0,"rule_provider_count":0,"rule_count":0,"has_sniffer":false}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_empty.state, SubscriptionRoutingState::NoRouting);
+        assert!(!legacy_empty.extractable);
     }
 }
