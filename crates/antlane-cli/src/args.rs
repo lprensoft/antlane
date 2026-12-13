@@ -17,6 +17,7 @@ pub struct RunOptions {
     pub verbose: bool,
     pub quiet: bool,
     pub dry_run: bool,
+    pub show_args: bool,
     pub command: OsString,
     pub command_args: Vec<OsString>,
 }
@@ -138,6 +139,7 @@ pub fn parse_run_args(args: &[OsString]) -> Result<RunParseOutcome, ParseError> 
     let mut verbose = false;
     let mut quiet = false;
     let mut dry_run = false;
+    let mut show_args = false;
 
     let mut command: Option<OsString> = None;
     let mut command_args: Vec<OsString> = Vec::new();
@@ -281,6 +283,12 @@ pub fn parse_run_args(args: &[OsString]) -> Result<RunParseOutcome, ParseError> 
                     }
                     dry_run = true;
                 }
+                "--show-args" => {
+                    if inline_val.is_some() {
+                        return Err(ParseError("参数 --show-args 不接受值".to_string()));
+                    }
+                    show_args = true;
+                }
                 other => {
                     return Err(ParseError(format!(
                         "未知选项 '{other}'。如果这是要传给目标程序的参数，请放在目标命令之后或使用 `--` 分隔；运行 `antlane run --help` 查看支持的参数。"
@@ -381,6 +389,9 @@ pub fn parse_run_args(args: &[OsString]) -> Result<RunParseOutcome, ParseError> 
     if verbose && quiet {
         return Err(ParseError("-v/--verbose 与 -q/--quiet 不能同时使用".to_string()));
     }
+    if show_args && !dry_run {
+        return Err(ParseError("--show-args 仅可与 --dry-run 一起使用".to_string()));
+    }
 
     Ok(RunParseOutcome::Run(RunOptions {
         target,
@@ -396,6 +407,7 @@ pub fn parse_run_args(args: &[OsString]) -> Result<RunParseOutcome, ParseError> 
         verbose,
         quiet,
         dry_run,
+        show_args,
         command: cmd,
         command_args,
     }))
@@ -452,7 +464,7 @@ antlane run — 无感透明代理运行指定命令及子进程树
   （默认前台模式返回主进程退出码；若主进程先行退出，服务会继续保持存活子进程的代理与严格策略直至整棵子进程树退出）
 
 网络策略（仅对本次会话生效，不写入持久配置或 WFP）:
-      --fail-closed, --strict   开启严格防泄漏：禁用 DIRECT 回退并在内核/上游异常时阻断直连
+      --fail-closed, --strict   开启严格防泄漏：禁用 DIRECT 回退、独立阻断 IPv6 泄漏，若被不兼容的持久规则覆盖则拒绝启动，并绑定服务退出保护作业
       --allow-quic              允许本次会话走 QUIC（UDP 443）
       --bypass-tailscale        放行 Tailscale 网段直连（100.64.0.0/10 等）
       --bypass-lan              放行 Antlane 全局配置的局域网/NAS 白名单直连
@@ -461,8 +473,13 @@ antlane run — 无感透明代理运行指定命令及子进程树
   -C, --cwd <DIR>               指定目标程序的工作目录
   -v, --verbose                 输出会话注册、路由与退出诊断信息到 stderr
   -q, --quiet                   静默模式，抑制非致命警告提示（与 -v 互斥）
-      --dry-run                 仅解析参数、定位目标程序并向服务校验策略，不实际启动进程
+      --dry-run                 仅解析参数、定位目标程序并向服务校验策略，不实际启动进程（默认隐藏目标命令参数以防泄露凭据）
+      --show-args               与 --dry-run 联用，明文显示目标命令参数（注意：可能包含 API Key、Token 或带凭据的 URL）
   -h, --help                    显示此帮助信息
+
+记录与安全边界:
+  - 本地使用记录（非无痕运行）：临时会话不会修改 config.json 或持久化 WFP 规则，但代理流量仍会记录到本地 traffic_stats.json（保留 65 天，含程序名称、可执行文件路径、上传/下载流量、连接次数与代理使用信息；普通用户查询时隐藏应用明细，管理员可查看），连接日志亦按现有机制保留在内存中。
+  - 严格模式服务退出保护：--strict / --fail-closed 会将目标进程绑定至服务持有的 KILL_ON_JOB_CLOSE 内核作业（Job Object）；若服务停止、关闭引擎或异常崩溃退出，操作系统将自动中止严格会话进程树以防直连泄漏。如需跨重启或离线持久化网络锁，请在桌面端配置开启 Kill Switch 的持久化应用规则。
 
 退出码约定:
   0       成功（或 --detach / --dry-run / --help 完成）
@@ -580,8 +597,36 @@ mod tests {
         assert!(opts.bypass_tailscale);
         assert!(opts.bypass_lan);
         assert!(opts.dry_run);
+        assert!(!opts.show_args);
         assert_eq!(opts.command, OsString::from("tool.exe"));
         assert_eq!(opts.command_args, os_vec(&["arg1"]));
+    }
+
+    #[test]
+    fn parse_run_supports_show_args_only_with_dry_run() {
+        let args = os_vec(&["run", "--dry-run", "--show-args", "curl.exe", "--token", "secret"]);
+        let TopLevelAction::Run(opts) = parse_top_level(&args).unwrap() else {
+            panic!("expected Run");
+        };
+        assert!(opts.dry_run);
+        assert!(opts.show_args);
+        assert_eq!(opts.command_args, os_vec(&["--token", "secret"]));
+
+        for bad in [
+            vec!["run", "--show-args", "curl.exe"],
+            vec!["run", "--dry-run", "--show-args=true", "curl.exe"],
+        ] {
+            assert!(
+                parse_top_level(&os_vec(&bad)).is_err(),
+                "expected parse failure for {bad:?}"
+            );
+        }
+
+        let help = run_help_text();
+        assert!(help.contains("--show-args"));
+        assert!(help.contains("traffic_stats.json"));
+        assert!(help.contains("65"));
+        assert!(help.contains("KILL_ON_JOB_CLOSE"));
     }
 
     #[test]

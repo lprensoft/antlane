@@ -22,9 +22,10 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 };
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, QueryInformationJobObject,
-    SetInformationJobObject, JobObjectBasicAccountingInformation,
+    SetInformationJobObject, TerminateJobObject, JobObjectBasicAccountingInformation,
     JobObjectExtendedLimitInformation, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress, LoadLibraryA};
 use windows_sys::Win32::System::Registry::{
@@ -551,6 +552,7 @@ pub struct ProcessTreeTracker {
     next_job_generation: AtomicU64,
     jobs: DashMap<Uuid, RuleJobGroup>,
     session_jobs: DashMap<Uuid, RuleJobGroup>,
+    strict_session_guard_jobs: DashMap<Uuid, Arc<OwnedJobHandle>>,
     job_assign_unassignable: DashSet<(u32, u64, Uuid)>,
     job_assign_cap_deferred: DashSet<(u32, u64, Uuid)>,
     job_assign_warned: DashSet<(u32, u64, Uuid)>,
@@ -602,6 +604,7 @@ impl ProcessTreeTracker {
             next_job_generation: AtomicU64::new(1),
             jobs: DashMap::new(),
             session_jobs: DashMap::new(),
+            strict_session_guard_jobs: DashMap::new(),
             job_assign_unassignable: DashSet::new(),
             job_assign_cap_deferred: DashSet::new(),
             job_assign_warned: DashSet::new(),
@@ -795,12 +798,101 @@ impl ProcessTreeTracker {
 
     fn clear_session_job_tracking(&self, session_id: Uuid) {
         self.session_jobs.remove(&session_id);
+        self.strict_session_guard_jobs.remove(&session_id);
         self.job_assign_unassignable
             .retain(|(_, _, id)| *id != session_id);
         self.job_assign_cap_deferred
             .retain(|(_, _, id)| *id != session_id);
         self.job_assign_warned
             .retain(|(_, _, id)| *id != session_id);
+    }
+
+    pub fn attach_strict_run_session_guard_job(
+        &self,
+        session_id: Uuid,
+        root_pid: u32,
+        root_creation_time: u64,
+        include_children: bool,
+    ) -> Result<(), String> {
+        if root_pid <= 4 {
+            return Err("目标进程 PID 无效".to_string());
+        }
+        let job = create_strict_session_guard_job(include_children)?;
+        unsafe {
+            let proc_handle = OpenProcess(
+                PROCESS_SET_QUOTA | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+                0,
+                root_pid,
+            );
+            if proc_handle.is_null() {
+                let err = GetLastError();
+                return Err(format!("OpenProcess 失败 (win32={err})"));
+            }
+            if root_creation_time != 0 {
+                let actual_ct = query_process_creation_time(proc_handle);
+                if actual_ct != root_creation_time {
+                    CloseHandle(proc_handle);
+                    return Err("目标进程创建时间校验失败（可能已退出或发生 PID 复用）".to_string());
+                }
+            }
+            let ok = AssignProcessToJobObject(job.0, proc_handle);
+            let err = if ok == 0 { GetLastError() } else { 0 };
+            CloseHandle(proc_handle);
+            if ok == 0 {
+                return Err(format!("AssignProcessToJobObject 失败 (win32={err})"));
+            }
+        }
+        self.strict_session_guard_jobs
+            .insert(session_id, Arc::new(job));
+        Ok(())
+    }
+
+    pub fn terminate_strict_run_sessions(&self) -> usize {
+        let removed_ids: Vec<Uuid> = {
+            let mut guard = self.run_sessions.lock().unwrap();
+            let mut removed = Vec::new();
+            let mut idx = 0;
+            while idx < guard.len() {
+                if guard[idx].session.rule.kill_switch {
+                    removed.push(guard.remove(idx).session.session_id);
+                } else {
+                    idx += 1;
+                }
+            }
+            if !removed.is_empty() {
+                self.sync_run_protection_counts(&guard);
+                self.policy_epoch.fetch_add(1, Ordering::AcqRel);
+            }
+            removed
+        };
+
+        let mut terminated_ids = std::collections::HashSet::new();
+        for session_id in &removed_ids {
+            if let Some((_, job)) = self.strict_session_guard_jobs.remove(session_id) {
+                unsafe {
+                    let _ = TerminateJobObject(job.0, 1);
+                }
+                terminated_ids.insert(*session_id);
+            }
+            self.clear_session_job_tracking(*session_id);
+        }
+
+        let extra_guard_ids: Vec<Uuid> = self
+            .strict_session_guard_jobs
+            .iter()
+            .map(|entry| *entry.key())
+            .collect();
+        for session_id in extra_guard_ids {
+            if let Some((_, job)) = self.strict_session_guard_jobs.remove(&session_id) {
+                unsafe {
+                    let _ = TerminateJobObject(job.0, 1);
+                }
+                terminated_ids.insert(session_id);
+            }
+            self.clear_session_job_tracking(session_id);
+        }
+
+        removed_ids.len().max(terminated_ids.len())
     }
 
     fn is_live_descendant_of_root(
@@ -857,7 +949,11 @@ impl ProcessTreeTracker {
                 grp.jobs
                     .iter()
                     .any(|j| job_active_process_count(j).unwrap_or(0) > 0)
-            });
+            })
+            || self
+                .strict_session_guard_jobs
+                .get(&session.session_id)
+                .is_some_and(|job| job_active_process_count(&job).unwrap_or(0) > 0);
         if job_still_active {
             return true;
         }
@@ -2124,6 +2220,36 @@ fn create_nested_job() -> Option<OwnedJobHandle> {
             warn!("SetInformationJobObject(BREAKAWAY_OK) failed");
         }
         Some(OwnedJobHandle(handle))
+    }
+}
+
+fn create_strict_session_guard_job(include_children: bool) -> Result<OwnedJobHandle, String> {
+    unsafe {
+        let handle = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if handle.is_null() {
+            let err = GetLastError();
+            return Err(format!("CreateJobObjectW 失败 (win32={err})"));
+        }
+        let job = OwnedJobHandle(handle);
+        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        limits.BasicLimitInformation.LimitFlags = if include_children {
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        } else {
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK
+        };
+        let ok = SetInformationJobObject(
+            job.0,
+            JobObjectExtendedLimitInformation,
+            &limits as *const _ as *const c_void,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        );
+        if ok == 0 {
+            let err = GetLastError();
+            return Err(format!(
+                "SetInformationJobObject(KILL_ON_JOB_CLOSE) 失败 (win32={err})"
+            ));
+        }
+        Ok(job)
     }
 }
 
@@ -4489,5 +4615,104 @@ mod tests {
         assert_eq!(tracker.active_run_protection(), ActiveRunProtection::default());
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn strict_run_session_guard_job_terminates_process_even_inside_outer_job() {
+        let tracker = ProcessTreeTracker::new();
+        let owner_sid = query_process_user_sid(std::process::id()).expect("query current user sid");
+        let child = test_support::IsolatedTestExe::spawn_idle("strict_guard_outer_job");
+        let pid = child.pid();
+        let live = query_live_process(pid).expect("query live child");
+
+        // Place child inside an outer non-kill job (simulating CLI ChildTreeWaitJob or terminal host job)
+        let _outer_job = assign_to_external_job(pid, false);
+
+        let sid = antlane_common::new_run_session_id();
+        tracker
+            .attach_strict_run_session_guard_job(sid, pid, live.creation_time, true)
+            .expect("attach strict guard job inside outer job");
+        let mut sess = make_test_run_session(
+            sid,
+            pid,
+            live.creation_time,
+            &child.file_name(),
+            true,
+            11_111,
+            22_222,
+        );
+        sess.owner_sid = owner_sid;
+        sess.rule.kill_switch = true;
+        tracker.register_run_session(sess);
+
+        assert!(is_process_alive_with_creation_time(pid, live.creation_time));
+        let terminated = tracker.terminate_strict_run_sessions();
+        assert_eq!(terminated, 1);
+        assert_eq!(tracker.active_run_protection(), ActiveRunProtection::default());
+
+        let mut exited = false;
+        for _ in 0..80 {
+            if !is_process_alive_with_creation_time(pid, live.creation_time) {
+                exited = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(exited, "guarded strict process must be terminated immediately");
+    }
+
+    #[test]
+    fn strict_run_session_guard_job_drop_simulates_service_crash_and_no_children_works() {
+        for include_children in [true, false] {
+            let tracker = ProcessTreeTracker::new();
+            let owner_sid =
+                query_process_user_sid(std::process::id()).expect("query current user sid");
+            let child = test_support::IsolatedTestExe::spawn_idle(if include_children {
+                "strict_guard_drop_tree"
+            } else {
+                "strict_guard_drop_root"
+            });
+            let pid = child.pid();
+            let live = query_live_process(pid).expect("query live child");
+            let _outer_job = assign_to_external_job(pid, false);
+
+            let sid = antlane_common::new_run_session_id();
+            tracker
+                .attach_strict_run_session_guard_job(
+                    sid,
+                    pid,
+                    live.creation_time,
+                    include_children,
+                )
+                .expect("attach strict guard job");
+            let mut sess = make_test_run_session(
+                sid,
+                pid,
+                live.creation_time,
+                &child.file_name(),
+                include_children,
+                11_111,
+                22_222,
+            );
+            sess.owner_sid = owner_sid;
+            sess.rule.kill_switch = true;
+            tracker.register_run_session(sess);
+            assert!(is_process_alive_with_creation_time(pid, live.creation_time));
+
+            // Dropping the tracker closes the service's guard job handle, simulating service crash
+            drop(tracker);
+            let mut exited = false;
+            for _ in 0..80 {
+                if !is_process_alive_with_creation_time(pid, live.creation_time) {
+                    exited = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            assert!(
+                exited,
+                "dropping guard job (include_children={include_children}) must terminate strict root process"
+            );
+        }
     }
 }

@@ -229,7 +229,7 @@ antlane run [ANTLANE_OPTIONS...] [--] <COMMAND> [COMMAND_ARGS...]
 ```
 
 - **Argument boundary**: Only options before `<COMMAND>` (or `--`) belong to `antlane run`. Parsing stops immediately at `<COMMAND>` (or `--`), forwarding all trailing flags (including `-h`, `-p`, `-t`, `-v`) verbatim to `.exe`/`.com` targets. `.bat`/`.cmd` scripts are launched via `cmd.exe /d /v:off /s /c` with CMD-specific quoting and reject arguments containing `"`, `%`, or `CR`/`LF` (prefer `.exe` or `powershell.exe -File` when passing arbitrary untrusted strings).
-- **Permissions, child processes & upgrading**: Available to both standard users and administrators; creates an ephemeral session only (no `config.json` or persistent WFP edits), and existing persistent App Rules always take precedence. Default foreground mode returns the root process exit code while keeping surviving child processes protected until the process tree exits (use `--wait-children` to block until the entire child tree finishes). When upgrading from `v0.8.0` or earlier, running the `-setup.exe` installer is recommended to install `antlane.com` and register `PATH` together; if you updated via the legacy in-app updater and `antlane.com` is missing, click **Restore CLI Launcher** in **Settings** (`antlane.exe run` also works directly in the meantime).
+- **Permissions, child processes, strict boundaries & local telemetry**: Available to both standard users and administrators; creates an ephemeral session only (no `config.json` or persistent WFP edits), and existing persistent App Rules always take precedence. Default foreground mode returns the root process exit code while keeping surviving child processes protected until the process tree exits (use `--wait-children` to block until the entire child tree finishes). With `--fail-closed` / `--strict`, Antlane independently blocks IPv6 leaks, refuses to start if shadowed by an incompatible persistent rule (such as `DIRECT`), and binds a service-owned `KILL_ON_JOB_CLOSE` Job Object so the OS terminates the strict process tree if the service stops, crashes, or disables the engine (use persistent App Rules with Kill Switch for cross-reboot or offline network locks). Note that **ephemeral sessions are not incognito**: proxied traffic is still recorded in local `traffic_stats.json` (65-day retention of app name, executable path, byte counts, connection count, and proxy; app details are hidden for standard users and visible to administrators) and in-memory connection logs. When upgrading from `v0.8.0` or earlier, running the `-setup.exe` installer is recommended to install `antlane.com` and register `PATH` together; if you updated via the legacy in-app updater and `antlane.com` is missing, click **Restore CLI Launcher** in **Settings** (`antlane.exe run` also works directly in the meantime).
 
 | `antlane run` Option | Description |
 | :--- | :--- |
@@ -238,14 +238,15 @@ antlane run [ANTLANE_OPTIONS...] [--] <COMMAND> [COMMAND_ARGS...]
 | `--no-children` | Proxy only the root process without inheriting to child processes |
 | `-d, --detach` | Launch detached and exit `0` immediately; the service reaps the session when the process tree exits |
 | `--wait-children` | Wait for the entire spawned process tree (Job Object) to exit before returning |
-| `--fail-closed, --strict` | Enable session-level strict anti-leak (disables `DIRECT` fallback and blocks direct leaks) |
+| `--fail-closed, --strict` | Enable session-level strict anti-leak (disables `DIRECT` fallback, blocks IPv6 independently, rejects conflicting persistent rules, and binds a service-exit `KILL_ON_JOB_CLOSE` guard) |
 | `--allow-quic` | Allow QUIC (`UDP/443`) for this session |
 | `--bypass-tailscale` | Bypass Tailscale CIDR ranges for direct access |
 | `--bypass-lan` | Bypass Antlane's configured LAN/NAS direct allowlist |
 | `-C, --cwd <DIR>` | Set the working directory for `<COMMAND>` |
 | `-v, --verbose` | Print session, routing, and exit diagnostics to `stderr` |
 | `-q, --quiet` | Suppress non-fatal warnings (mutually exclusive with `-v`) |
-| `--dry-run` | Parse arguments, resolve `<COMMAND>`, and validate service/policy via IPC without spawning |
+| `--dry-run` | Parse arguments, resolve `<COMMAND>`, and validate service/policy via IPC without spawning (redacts target command arguments by default) |
+| `--show-args` | Used with `--dry-run` to print target command arguments in plaintext (may contain secrets/tokens) |
 | `-h, --help` | Show `antlane run` help |
 
 ```powershell

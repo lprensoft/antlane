@@ -2067,6 +2067,15 @@ impl AntlaneEngine {
                 Ok(())
             },
             || {
+                if !enabled {
+                    let terminated = self.state.process_tree.terminate_strict_run_sessions();
+                    if terminated > 0 {
+                        info!(
+                            "Terminated {} active strict CLI run session(s) before disabling engine",
+                            terminated
+                        );
+                    }
+                }
                 {
                     let mut cfg = self.state.config.write().unwrap();
                     let mut next_cfg = cfg.clone();
@@ -3329,6 +3338,95 @@ impl AntlaneEngine {
             warning,
         })
     }
+}
+
+fn check_strict_run_persistent_rule_conflict(
+    persistent_match: Option<&AppRule>,
+    policy: &RunSessionPolicy,
+    block_ipv6_on_proxy: bool,
+    client_elevated: bool,
+) -> Result<()> {
+    if !policy.fail_closed {
+        return Ok(());
+    }
+    let Some(rule) = persistent_match else {
+        return Ok(());
+    };
+    let rule_label = if client_elevated {
+        format!("「{}」", rule.name)
+    } else {
+        String::new()
+    };
+    match rule.action {
+        RuleAction::Direct => Err(anyhow!(
+            "无法以 --fail-closed / --strict 模式启动：目标程序已被管理员持久化直连（DIRECT）规则{}覆盖，无法兑现严格防泄漏保护",
+            rule_label
+        )),
+        RuleAction::Proxy { .. } => {
+            if !rule.kill_switch {
+                return Err(anyhow!(
+                    "无法以 --fail-closed / --strict 模式启动：目标程序已匹配管理员持久化代理规则{}（未开启 Kill Switch），该规则优先于临时参数生效，无法兑现严格防泄漏保护",
+                    rule_label
+                ));
+            }
+            if !block_ipv6_on_proxy {
+                return Err(anyhow!(
+                    "无法以 --fail-closed / --strict 模式启动：目标程序已匹配管理员持久化代理规则{}且全局代理 IPv6 阻断未开启，严格防泄漏无法独立保证",
+                    rule_label
+                ));
+            }
+            if (rule.bypass_tailscale && !policy.bypass_tailscale)
+                || (rule.bypass_lan_direct && !policy.bypass_lan_direct)
+            {
+                return Err(anyhow!(
+                    "无法以 --fail-closed / --strict 模式启动：目标程序已匹配允许额外直连旁路的管理员持久化规则{}，与本次严格会话策略冲突",
+                    rule_label
+                ));
+            }
+            if rule
+                .mihomo_target
+                .as_deref()
+                .is_some_and(is_direct_like_outbound)
+            {
+                return Err(anyhow!(
+                    "无法以 --fail-closed / --strict 模式启动：目标程序已匹配指向直连出站的管理员持久化规则{}，无法兑现严格防泄漏保护",
+                    rule_label
+                ));
+            }
+            Ok(())
+        }
+        RuleAction::Block => Ok(()),
+    }
+}
+
+impl AntlaneEngine {
+    async fn rollback_run_session_mihomo_policies(
+        &self,
+        prev_combined: &[AppRule],
+        block_ipv6: bool,
+        context: &str,
+    ) {
+        match self
+            .mihomo
+            .set_rule_policies(
+                extract_mihomo_rule_bindings(prev_combined),
+                extract_mihomo_kill_switch_rules(prev_combined),
+                has_non_ks_allow_quic_auto_rules(prev_combined),
+                block_ipv6,
+            )
+            .await
+        {
+            Ok(_) => self.clear_mihomo_policy_resync_pending(),
+            Err(e) => {
+                warn!(
+                    "Failed rolling back mihomo policies after {} (will retry): {}",
+                    context, e
+                );
+                self.mark_mihomo_policy_resync_pending(std::time::Instant::now());
+            }
+        }
+        self.apply_current_mihomo_snapshot();
+    }
 
     pub async fn validate_run_policy(
         &self,
@@ -3418,6 +3516,12 @@ impl AntlaneEngine {
             &target_rec.exe_name,
             target_rec.package_family_name.as_deref(),
         );
+        check_strict_run_persistent_rule_conflict(
+            persistent_match.as_ref(),
+            &policy,
+            block_ipv6,
+            client_elevated,
+        )?;
         let (shadowed_by_rule, shadow_warning) = match persistent_match {
             Some(r) if client_elevated => (
                 Some(r.name.clone()),
@@ -3496,26 +3600,12 @@ impl AntlaneEngine {
                 None
             };
             if is_stale || blocked_detail.is_some() {
-                match self
-                    .mihomo
-                    .set_rule_policies(
-                        extract_mihomo_rule_bindings(&prev_combined),
-                        extract_mihomo_kill_switch_rules(&prev_combined),
-                        has_non_ks_allow_quic_auto_rules(&prev_combined),
-                        block_ipv6,
-                    )
-                    .await
-                {
-                    Ok(_) => self.clear_mihomo_policy_resync_pending(),
-                    Err(e) => {
-                        warn!(
-                            "Failed rolling back mihomo policies after run session validation failure (will retry): {}",
-                            e
-                        );
-                        self.mark_mihomo_policy_resync_pending(std::time::Instant::now());
-                    }
-                }
-                self.apply_current_mihomo_snapshot();
+                self.rollback_run_session_mihomo_policies(
+                    &prev_combined,
+                    block_ipv6,
+                    "run session validation failure",
+                )
+                .await;
                 if let Some(detail) = blocked_detail {
                     return Err(anyhow!("--fail-closed 严格防泄漏校验未通过：{detail}"));
                 }
@@ -3528,28 +3618,35 @@ impl AntlaneEngine {
 
         if !is_process_alive_with_creation_time(target_pid, creation_time) {
             if activates_policy {
-                match self
-                    .mihomo
-                    .set_rule_policies(
-                        extract_mihomo_rule_bindings(&prev_combined),
-                        extract_mihomo_kill_switch_rules(&prev_combined),
-                        has_non_ks_allow_quic_auto_rules(&prev_combined),
-                        block_ipv6,
-                    )
-                    .await
-                {
-                    Ok(_) => self.clear_mihomo_policy_resync_pending(),
-                    Err(e) => {
-                        warn!(
-                            "Failed rolling back mihomo policies after early target exit (will retry): {}",
-                            e
-                        );
-                        self.mark_mihomo_policy_resync_pending(std::time::Instant::now());
-                    }
-                }
-                self.apply_current_mihomo_snapshot();
+                self.rollback_run_session_mihomo_policies(
+                    &prev_combined,
+                    block_ipv6,
+                    "early target exit",
+                )
+                .await;
             }
             return Err(anyhow!("目标进程在注册会话期间已提前退出"));
+        }
+
+        if policy.fail_closed {
+            if let Err(e) = self.state.process_tree.attach_strict_run_session_guard_job(
+                session_id,
+                target_pid,
+                creation_time,
+                policy.include_children,
+            ) {
+                if activates_policy {
+                    self.rollback_run_session_mihomo_policies(
+                        &prev_combined,
+                        block_ipv6,
+                        "strict guard job attach failure",
+                    )
+                    .await;
+                }
+                return Err(anyhow!(
+                    "--fail-closed / --strict 无法绑定服务退出保护作业（Job Object），已拒绝启动以防服务异常退出时直连泄漏：{e}"
+                ));
+            }
         }
 
         self.state.process_tree.register_run_session(EphemeralRunSession {
@@ -5255,6 +5352,13 @@ impl AntlaneEngine {
     }
 
     pub async fn shutdown(&self) {
+        let terminated_strict = self.state.process_tree.terminate_strict_run_sessions();
+        if terminated_strict > 0 {
+            info!(
+                "Terminated {} active strict CLI run session(s) before service shutdown",
+                terminated_strict
+            );
+        }
         let had_active_dns = self.state.dns_state.read().unwrap().scope != DnsProxyScope::Off;
         *self.state.dns_state.write().unwrap() = RuntimeDnsState::default();
         for task in self.bg_tasks.lock().unwrap().drain(..) {
@@ -12942,5 +13046,125 @@ rules:
             .process_tree
             .remove_run_session_internal(session_b);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strict_run_rejects_incompatible_persistent_rules_and_redacts_name_for_standard_user() {
+        let make_rule = |name: &str, action: RuleAction, kill_switch: bool| AppRule {
+            id: Uuid::new_v4(),
+            name: name.into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "curl.exe".into(),
+            include_children: true,
+            kill_switch,
+            action,
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+        };
+        let strict_policy = RunSessionPolicy {
+            fail_closed: true,
+            ..Default::default()
+        };
+        let non_strict_policy = RunSessionPolicy::default();
+
+        // 1. DIRECT rule blocks --strict for both elevated (with rule name) and standard user (without rule name)
+        let direct_rule = make_rule("CorpDirect", RuleAction::Direct, false);
+        let err_elev = check_strict_run_persistent_rule_conflict(
+            Some(&direct_rule),
+            &strict_policy,
+            true,
+            true,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err_elev.contains("CorpDirect"));
+        let err_std = check_strict_run_persistent_rule_conflict(
+            Some(&direct_rule),
+            &strict_policy,
+            true,
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(!err_std.contains("CorpDirect"));
+        assert!(check_strict_run_persistent_rule_conflict(
+            Some(&direct_rule),
+            &non_strict_policy,
+            true,
+            false,
+        )
+        .is_ok());
+
+        // 2. Proxy rule without Kill Switch blocks --strict
+        let proxy_no_ks = make_rule(
+            "NoKsProxy",
+            RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+            false,
+        );
+        assert!(check_strict_run_persistent_rule_conflict(
+            Some(&proxy_no_ks),
+            &strict_policy,
+            true,
+            true,
+        )
+        .is_err());
+
+        // 3. Proxy rule with Kill Switch still blocks --strict if global IPv6 blocking is disabled
+        let proxy_ks = make_rule(
+            "KsProxy",
+            RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+            true,
+        );
+        assert!(check_strict_run_persistent_rule_conflict(
+            Some(&proxy_ks),
+            &strict_policy,
+            false,
+            true,
+        )
+        .is_err());
+
+        // 4. Proxy rule with extra direct bypass or DIRECT mihomo_target blocks --strict
+        let mut proxy_lan = proxy_ks.clone();
+        proxy_lan.bypass_lan_direct = true;
+        assert!(check_strict_run_persistent_rule_conflict(
+            Some(&proxy_lan),
+            &strict_policy,
+            true,
+            true,
+        )
+        .is_err());
+        let mut proxy_direct_target = proxy_ks.clone();
+        proxy_direct_target.mihomo_target = Some("DIRECT".into());
+        assert!(check_strict_run_persistent_rule_conflict(
+            Some(&proxy_direct_target),
+            &strict_policy,
+            true,
+            true,
+        )
+        .is_err());
+
+        // 5. Compatible Proxy+KillSwitch+IPv6-block and Block rules allow --strict
+        assert!(check_strict_run_persistent_rule_conflict(
+            Some(&proxy_ks),
+            &strict_policy,
+            true,
+            true,
+        )
+        .is_ok());
+        let block_rule = make_rule("DenyApp", RuleAction::Block, true);
+        assert!(check_strict_run_persistent_rule_conflict(
+            Some(&block_rule),
+            &strict_policy,
+            false,
+            false,
+        )
+        .is_ok());
     }
 }

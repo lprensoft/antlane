@@ -100,9 +100,11 @@ fn format_mihomo_mode(mode: MihomoMode) -> &'static str {
     }
 }
 
-fn format_args_preview(args: &[OsString]) -> String {
+fn format_args_preview(args: &[OsString], show_args: bool) -> String {
     if args.is_empty() {
         "(none)".to_string()
+    } else if !show_args {
+        format!("<{} arg(s) redacted; pass --show-args to display>", args.len())
     } else {
         args.iter()
             .map(|a| format!("{:?}", a.to_string_lossy()))
@@ -150,7 +152,10 @@ fn execute_dry_run(
                     ""
                 }
             );
-            println!("  args:         {}", format_args_preview(&opts.command_args));
+            println!(
+                "  args:         {}",
+                format_args_preview(&opts.command_args, opts.show_args)
+            );
             println!("  cwd:          {cwd_display}");
             println!("  mihomo_mode:  {}", format_mihomo_mode(mihomo_mode));
             println!(
@@ -377,7 +382,11 @@ pub fn execute_run(opts: RunOptions) -> i32 {
         &IpcRequest::UnregisterRunSession { session_id },
         Duration::from_secs(5),
     ) {
-        if opts.verbose {
+        if opts.fail_closed && !opts.quiet {
+            eprintln!(
+                "antlane run: 警告：会话结束时无法连接 Antlane 后台服务（{e}）；若服务已退出或引擎已关闭，严格模式进程树已由服务退出保护中止以防直连泄漏。"
+            );
+        } else if opts.verbose {
             eprintln!("[antlane run] unregister session warning: {e}");
         }
     }
@@ -386,4 +395,31 @@ pub fn execute_run(opts: RunOptions) -> i32 {
         eprintln!("[antlane run] session={session_id} exited with code {exit_code}");
     }
     exit_code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dry_run_args_preview_redacts_secrets_by_default_and_shows_only_when_requested() {
+        assert_eq!(format_args_preview(&[], false), "(none)");
+        assert_eq!(format_args_preview(&[], true), "(none)");
+
+        let sensitive = vec![
+            OsString::from("-H"),
+            OsString::from("Authorization: Bearer sk-secret-12345"),
+            OsString::from("https://user:dbpass@api.example.com/v1?api_key=xyz"),
+        ];
+        let redacted = format_args_preview(&sensitive, false);
+        assert!(!redacted.contains("sk-secret-12345"));
+        assert!(!redacted.contains("dbpass"));
+        assert!(!redacted.contains("api_key"));
+        assert!(redacted.contains("3 arg(s) redacted"));
+        assert!(redacted.contains("--show-args"));
+
+        let explicit = format_args_preview(&sensitive, true);
+        assert!(explicit.contains("Authorization: Bearer sk-secret-12345"));
+        assert!(explicit.contains("https://user:dbpass@api.example.com/v1?api_key=xyz"));
+    }
 }

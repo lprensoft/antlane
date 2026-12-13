@@ -17,6 +17,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **参数与进程管理**。启动器仅解析命令名或 `--` 之前的选项，并对批处理参数进行安全检查。支持后台运行、严格模式和等待子进程树退出。默认前台模式返回主进程的退出码，服务继续跟踪仍在运行的子进程。
 - **控制台入口与升级**。安装程序可将 `antlane.com` 所在目录加入系统 `PATH`。通过旧版应用内更新器升级后若缺少该文件，可在设置中校验并补全，也可直接使用 `antlane.exe run`。
 
+#### 变更
+
+- **命令行预览参数脱敏**。`antlane run --dry-run` 现默认隐藏目标命令参数以防止密钥或带凭据的链接被日志记录，仅在显式传入 `--show-args` 时明文显示；帮助文档同步明确临时会话仍会按 65 天保留周期写入本地流量统计。
+
+#### 修复
+
+- **命令行管理员权限检测**。修正 Windows `CheckTokenMembership` 对主进程令牌的调用方式，避免管理员身份在命令行入口被误判为普通用户并影响管道选择。
+
+#### 安全
+
+- **严格会话防泄漏加固**。`antlane run --strict`（`--fail-closed`）现独立强制阻断 IPv6 直连泄漏，并将临时命令行会话纳入 IPv4 TCP 与 IPv6 未知进程归属保护；若目标程序已被不兼容的持久化规则（如直连规则）覆盖则拒绝启动，同时为严格会话绑定服务持有的 `KILL_ON_JOB_CLOSE` 内核作业，在服务停止、关闭引擎或异常退出时自动中止严格进程树。
+
 ---
 
 ### English
@@ -26,6 +38,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Transparent proxy for commands**. Standard users and administrators can use `antlane run` to select a node, group or standalone proxy for a command and its children without changing the system proxy or persistent app rules. Traffic Stats lists CLI runs separately.
 - **Arguments and process tracking**. The launcher parses options only before the command name or `--` and checks batch arguments for unsafe characters. It supports detached execution, strict mode and waiting for the whole process tree. By default, it returns the main process exit code while the service continues tracking surviving children.
 - **Console launcher and upgrades**. The installer can add the directory containing `antlane.com` to the system `PATH`. If a legacy in-app update leaves the file missing, use Settings to verify and restore it or run `antlane.exe run` directly.
+
+#### Changed
+
+- **Redacted command arguments in dry-run preview**. `antlane run --dry-run` now redacts target command arguments by default to avoid exposing secrets or credentialed URLs in logs, displaying them only when `--show-args` is explicitly passed; CLI help now documents that ephemeral runs still record 65-day local traffic statistics.
+
+#### Fixed
+
+- **CLI administrator elevation check**. Fixed the Windows `CheckTokenMembership` call against the current process token so elevated administrators are not misclassified as standard users when selecting IPC pipes.
+
+#### Security
+
+- **Hardened strict CLI anti-leak guarantees**. `antlane run --strict` (`--fail-closed`) now enforces independent IPv6 leak blocking, covers IPv4 TCP and IPv6 unresolved-PID guards for active CLI sessions, refuses to launch when shadowed by incompatible persistent rules such as direct rules, and binds a service-owned `KILL_ON_JOB_CLOSE` Job Object so the OS terminates the strict process tree if the service stops, disables the engine, or exits unexpectedly.
 
 ## [0.8.0] - 2026-12-13
 

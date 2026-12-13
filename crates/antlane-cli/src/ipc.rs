@@ -97,16 +97,31 @@ fn create_well_known_sid_bytes(sid_type: i32) -> Option<Vec<u8>> {
     }
 }
 
-fn check_well_known_sid_membership(token: HANDLE, sid_type: i32) -> bool {
+fn check_current_token_well_known_sid(sid_type: i32) -> bool {
     let Some(mut sid_buf) = create_well_known_sid_bytes(sid_type) else {
         return false;
     };
     let mut is_member: i32 = 0;
-    let ok = unsafe { CheckTokenMembership(token, sid_buf.as_mut_ptr() as PSID, &mut is_member) };
+    // Per Microsoft Learn docs, CheckTokenMembership requires an impersonation token or NULL
+    // (NULL uses the calling thread's impersonation token or duplicates the process primary token).
+    let ok = unsafe {
+        CheckTokenMembership(
+            std::ptr::null_mut(),
+            sid_buf.as_mut_ptr() as PSID,
+            &mut is_member,
+        )
+    };
     ok != 0 && is_member != 0
 }
 
 pub fn is_current_process_elevated() -> bool {
+    if check_current_token_well_known_sid(WinLocalSystemSid) {
+        return true;
+    }
+    if !check_current_token_well_known_sid(WinBuiltinAdministratorsSid) {
+        return false;
+    }
+
     unsafe {
         let mut token: HANDLE = std::ptr::null_mut();
         if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0
@@ -116,13 +131,6 @@ pub fn is_current_process_elevated() -> bool {
             return false;
         }
         let _guard = OwnedHandle(token);
-
-        if check_well_known_sid_membership(token, WinLocalSystemSid) {
-            return true;
-        }
-        if !check_well_known_sid_membership(token, WinBuiltinAdministratorsSid) {
-            return false;
-        }
 
         let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
         let mut ret_len: u32 = 0;
@@ -612,4 +620,25 @@ pub fn send_request_with_timeout(req: &IpcRequest, timeout: Duration) -> Result<
     let line = read_line_overlapped(pipe_handle.0, event.0, MAX_IPC_RESPONSE_BYTES, deadline)?;
     let resp: IpcResponse = serde_json::from_str(line.trim())?;
     Ok(resp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::Security::WinWorldSid;
+
+    #[test]
+    fn check_token_membership_uses_null_for_current_process_and_recognizes_everyone_sid() {
+        assert!(
+            check_current_token_well_known_sid(WinWorldSid),
+            "CheckTokenMembership(NULL, WinWorldSid) must succeed for the current process"
+        );
+        let expected_elevated = check_current_token_well_known_sid(WinLocalSystemSid)
+            || check_current_token_well_known_sid(WinBuiltinAdministratorsSid);
+        if !expected_elevated {
+            assert!(!is_current_process_elevated());
+        } else {
+            let _ = is_current_process_elevated();
+        }
+    }
 }
