@@ -787,7 +787,6 @@ const EXIT_IP_PROVIDER_TIMEOUT: Duration = Duration::from_millis(3500);
 const EXIT_IP_TOTAL_TIMEOUT: Duration = Duration::from_secs(16);
 const AI_TRACE_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 const AI_PROBE_TIMEOUT: Duration = Duration::from_secs(6);
-const GEMINI_HTML_HOP_BUDGET: Duration = Duration::from_millis(4500);
 const AI_BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2153,43 +2152,6 @@ fn parse_gemini_html(html: &str) -> Option<(AiServiceProbeStatus, Option<String>
     None
 }
 
-fn parse_gemini_api_fallback(status_code: u16, body: &str) -> (AiServiceProbeStatus, Option<String>) {
-    let lower = body.to_ascii_lowercase();
-    if lower.contains("user location is not supported") {
-        return (
-            AiServiceProbeStatus::Restricted,
-            Some("api_region_unsupported".to_string()),
-        );
-    }
-    if matches!(status_code, 400 | 401 | 403) {
-        let is_auth_error = lower.contains("api key")
-            || lower.contains("api_key_invalid")
-            || lower.contains("unauthenticated")
-            || lower.contains("permission_denied")
-            || lower.contains("unregistered callers")
-            || lower.contains("invalid authentication")
-            || lower.contains("credentials");
-        return (
-            AiServiceProbeStatus::Unknown,
-            if is_auth_error {
-                Some("api_auth_required".to_string())
-            } else {
-                None
-            },
-        );
-    }
-    if (200..300).contains(&status_code) {
-        return (
-            AiServiceProbeStatus::Available,
-            Some("api_fallback".to_string()),
-        );
-    }
-    (
-        AiServiceProbeStatus::Error,
-        Some(format!("HTTP {status_code}")),
-    )
-}
-
 fn resolve_allowed_gemini_redirect(current_host: &str, location: &str) -> Option<(String, String)> {
     let loc = location.trim();
     if loc.starts_with('/') {
@@ -2229,7 +2191,6 @@ async fn probe_gemini_exit(proxy: &ProxyServerConfig) -> AiServiceProbeResult {
     ];
     let started = Instant::now();
     let total_deadline = TokioInstant::now() + AI_PROBE_TIMEOUT;
-    let html_deadline = (TokioInstant::now() + GEMINI_HTML_HOP_BUDGET).min(total_deadline);
     let html_opts = FlexHttpOptions {
         user_agent: AI_BROWSER_USER_AGENT,
         accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -2246,9 +2207,11 @@ async fn probe_gemini_exit(proxy: &ProxyServerConfig) -> AiServiceProbeResult {
     let mut host = "gemini.google.com".to_string();
     let mut path = "/".to_string();
     let mut html_error: Option<String> = None;
+    let mut last_country_code: Option<String> = None;
+    let mut saw_2xx_without_marker = false;
 
     for _hop in 0..=2 {
-        match https_get_over_proxy_flex_until(proxy, &host, &path, html_deadline, &html_opts).await
+        match https_get_over_proxy_flex_until(proxy, &host, &path, total_deadline, &html_opts).await
         {
             Ok(resp) => {
                 if matches!(resp.status_code, 301 | 302 | 303 | 307 | 308) {
@@ -2257,12 +2220,16 @@ async fn probe_gemini_exit(proxy: &ProxyServerConfig) -> AiServiceProbeResult {
                             resolve_allowed_gemini_redirect(&host, loc)
                         {
                             if next_host == host && next_path == path {
+                                html_error = Some("redirect_loop".to_string());
                                 break;
                             }
                             host = next_host;
                             path = next_path;
                             continue;
                         }
+                        html_error = Some(format!("HTTP {} redirect blocked", resp.status_code));
+                    } else {
+                        html_error = Some(format!("HTTP {} missing Location", resp.status_code));
                     }
                     break;
                 }
@@ -2283,6 +2250,8 @@ async fn probe_gemini_exit(proxy: &ProxyServerConfig) -> AiServiceProbeResult {
                             region_inferred: false,
                         };
                     }
+                    last_country_code = extract_gemini_country_code(&html);
+                    saw_2xx_without_marker = true;
                 } else {
                     html_error = Some(format!("HTTP {}", resp.status_code));
                 }
@@ -2295,64 +2264,26 @@ async fn probe_gemini_exit(proxy: &ProxyServerConfig) -> AiServiceProbeResult {
         }
     }
 
-    if total_deadline
-        .saturating_duration_since(TokioInstant::now())
-        .is_zero()
-    {
+    if saw_2xx_without_marker {
         return AiServiceProbeResult {
             service: "gemini".to_string(),
-            status: AiServiceProbeStatus::Error,
-            country_code: None,
+            status: AiServiceProbeStatus::Unknown,
+            country_code: last_country_code,
             exit_ip: None,
             latency_ms: started.elapsed().as_millis() as u64,
-            detail: html_error.or_else(|| Some("timeout".to_string())),
+            detail: None,
             region_inferred: false,
         };
     }
 
-    let api_opts = FlexHttpOptions {
-        user_agent: concat!("Antlane/", env!("CARGO_PKG_VERSION")),
-        accept: "application/json",
-        accept_encoding: "identity",
-        accept_language: None,
-        extra_headers: &[],
-        max_header_bytes: MAX_EXIT_IP_HEADER_BYTES,
-        max_raw_bytes: 32 * 1024,
-        max_decompressed_bytes: 32 * 1024,
-        allow_non_2xx: true,
-        allow_gzip: false,
-    };
-    match https_get_over_proxy_flex_until(
-        proxy,
-        "generativelanguage.googleapis.com",
-        "/v1beta/models",
-        total_deadline,
-        &api_opts,
-    )
-    .await
-    {
-        Ok(resp) => {
-            let body = String::from_utf8_lossy(&resp.body);
-            let (status, detail) = parse_gemini_api_fallback(resp.status_code, &body);
-            AiServiceProbeResult {
-                service: "gemini".to_string(),
-                status,
-                country_code: None,
-                exit_ip: None,
-                latency_ms: started.elapsed().as_millis() as u64,
-                detail,
-                region_inferred: false,
-            }
-        }
-        Err(e) => AiServiceProbeResult {
-            service: "gemini".to_string(),
-            status: AiServiceProbeStatus::Error,
-            country_code: None,
-            exit_ip: None,
-            latency_ms: started.elapsed().as_millis() as u64,
-            detail: html_error.or_else(|| sanitize_geo_text(Some(&e.to_string()), 120)),
-            region_inferred: false,
-        },
+    AiServiceProbeResult {
+        service: "gemini".to_string(),
+        status: AiServiceProbeStatus::Error,
+        country_code: None,
+        exit_ip: None,
+        latency_ms: started.elapsed().as_millis() as u64,
+        detail: html_error.or_else(|| Some("redirect_limit_exceeded".to_string())),
+        region_inferred: false,
     }
 }
 
@@ -3696,59 +3627,6 @@ mod tests {
         assert_eq!(
             parse_gemini_html("...45631641,null,true,2,1,200,\"中\",2,1,200,\"SGP\"..."),
             Some((AiServiceProbeStatus::Available, Some("SG".to_string())))
-        );
-
-        // Gemini API fallback: only explicit location-not-supported is Restricted; auth errors get api_auth_required; non-auth 4xx gets None
-        assert_eq!(
-            parse_gemini_api_fallback(
-                400,
-                r#"{"error":{"code":400,"message":"User location is not supported for the API use.","status":"FAILED_PRECONDITION"}}"#
-            ),
-            (
-                AiServiceProbeStatus::Restricted,
-                Some("api_region_unsupported".to_string())
-            )
-        );
-        assert_eq!(
-            parse_gemini_api_fallback(
-                400,
-                r#"{"error":{"code":400,"message":"Billing must be enabled.","status":"FAILED_PRECONDITION"}}"#
-            ),
-            (AiServiceProbeStatus::Unknown, None)
-        );
-        assert_eq!(
-            parse_gemini_api_fallback(
-                400,
-                r#"{"error":{"code":400,"message":"API key not valid. Please pass a valid API key.","status":"INVALID_ARGUMENT","details":[{"reason":"API_KEY_INVALID"}]}}"#
-            ),
-            (
-                AiServiceProbeStatus::Unknown,
-                Some("api_auth_required".to_string())
-            )
-        );
-        assert_eq!(
-            parse_gemini_api_fallback(
-                401,
-                r#"{"error":{"code":401,"message":"Request had invalid authentication credentials.","status":"UNAUTHENTICATED"}}"#
-            ),
-            (
-                AiServiceProbeStatus::Unknown,
-                Some("api_auth_required".to_string())
-            )
-        );
-        assert_eq!(
-            parse_gemini_api_fallback(
-                403,
-                r#"{"error":{"code":403,"message":"Method doesn't allow unregistered callers (callers without established identity). Please use API Key or other form of API credential.","status":"PERMISSION_DENIED"}}"#
-            ),
-            (
-                AiServiceProbeStatus::Unknown,
-                Some("api_auth_required".to_string())
-            )
-        );
-        assert_eq!(
-            parse_gemini_api_fallback(502, "Bad Gateway"),
-            (AiServiceProbeStatus::Error, Some("HTTP 502".to_string()))
         );
     }
 

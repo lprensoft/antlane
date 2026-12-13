@@ -296,11 +296,9 @@ function formatAiProbePill(
     icon = null;
     badgeText = cc ? `? ${cc}` : "?";
     statusText =
-      probe.detail === "api_auth_required"
-        ? t("dash.aiProbeAuthRequired")
-        : probe.detail === "region_unverified"
-          ? t("dash.aiProbeRegionUnverified")
-          : t("dash.aiProbeUnknown");
+      probe.detail === "region_unverified"
+        ? t("dash.aiProbeRegionUnverified")
+        : t("dash.aiProbeUnknown");
   }
 
   const parts: string[] = [`${serviceLabel} · ${statusText}`];
@@ -320,9 +318,7 @@ function formatAiProbePill(
         : `IP: ${shownIp}`,
     );
   }
-  if (probe.detail === "api_fallback") {
-    parts.push(t("dash.aiProbeApiFallback"));
-  } else if (probe.detail && probe.status === "error") {
+  if (probe.detail && probe.status === "error") {
     parts.push(probe.detail);
   }
 
