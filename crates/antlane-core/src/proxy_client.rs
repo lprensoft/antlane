@@ -783,6 +783,7 @@ const MAX_EXIT_IP_RESP_BYTES: usize = 64 * 1024;
 const MAX_GEMINI_RAW_RESP_BYTES: usize = 1024 * 1024;
 const MAX_GEMINI_DECOMPRESSED_BYTES: usize = 3 * 1024 * 1024;
 const EXIT_IP_PROVIDER_TIMEOUT: Duration = Duration::from_millis(3500);
+const EXIT_IP_TOTAL_TIMEOUT: Duration = Duration::from_secs(16);
 const AI_TRACE_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 const AI_PROBE_TIMEOUT: Duration = Duration::from_secs(6);
 const GEMINI_HTML_HOP_BUDGET: Duration = Duration::from_millis(4500);
@@ -1459,21 +1460,21 @@ async fn https_get_over_proxy_flex_until(
     .await
 }
 
-async fn https_get_over_proxy_flex(
+async fn https_get_over_proxy_until(
     proxy: &ProxyServerConfig,
     host: &str,
     path: &str,
-    req_timeout: Duration,
-    opts: &FlexHttpOptions<'_>,
-) -> Result<FlexHttpResponse> {
-    https_get_over_proxy_flex_until(
+    deadline: TokioInstant,
+) -> Result<String> {
+    let resp = https_get_over_proxy_flex_until(
         proxy,
         host,
         path,
-        TokioInstant::now() + req_timeout,
-        opts,
+        deadline,
+        &FlexHttpOptions::default(),
     )
-    .await
+    .await?;
+    String::from_utf8(resp.body).map_err(|_| anyhow!("Non-UTF8 response body from {host}"))
 }
 
 async fn https_get_over_proxy(
@@ -1482,10 +1483,7 @@ async fn https_get_over_proxy(
     path: &str,
     req_timeout: Duration,
 ) -> Result<String> {
-    let resp =
-        https_get_over_proxy_flex(proxy, host, path, req_timeout, &FlexHttpOptions::default())
-            .await?;
-    String::from_utf8(resp.body).map_err(|_| anyhow!("Non-UTF8 response body from {host}"))
+    https_get_over_proxy_until(proxy, host, path, TokioInstant::now() + req_timeout).await
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2132,6 +2130,9 @@ fn parse_gemini_html(html: &str) -> Option<(AiServiceProbeStatus, Option<String>
         || html.contains("\"45631641\":false");
     let country_code = extract_gemini_country_code(html);
 
+    if has_true && has_false {
+        return None;
+    }
     if has_true {
         return Some((AiServiceProbeStatus::Available, country_code));
     }
@@ -2384,6 +2385,42 @@ fn merge_purity_enrichment(primary: &mut ParsedExitIp, enriched: ParsedExitIp) {
     }
 }
 
+fn is_ipv6_addr(ip: &str) -> bool {
+    ip.parse::<IpAddr>().is_ok_and(|addr| addr.is_ipv6())
+}
+
+fn needs_purity_enrichment(parsed: &ParsedExitIp) -> bool {
+    parsed.risk_score.is_none()
+        || matches!(parsed.network_type, None | Some(ExitIpNetworkType::Unknown))
+}
+
+fn compute_exit_ip_hop_deadline(
+    now: TokioInstant,
+    total_deadline: TokioInstant,
+) -> Option<TokioInstant> {
+    if now >= total_deadline {
+        return None;
+    }
+    Some((now + EXIT_IP_PROVIDER_TIMEOUT).min(total_deadline))
+}
+
+fn resolve_ipquery_secondary(
+    mut primary: ParsedExitIp,
+    primary_provider: String,
+    primary_latency_ms: u64,
+    mut secondary: ParsedExitIp,
+    secondary_latency_ms: u64,
+) -> (ParsedExitIp, String, u64) {
+    if is_ipv6_addr(&primary.ip) {
+        if secondary.ip == primary.ip {
+            merge_purity_enrichment(&mut secondary, primary);
+        }
+        return (secondary, "ipquery.io".to_string(), secondary_latency_ms);
+    }
+    merge_purity_enrichment(&mut primary, secondary);
+    (primary, primary_provider, primary_latency_ms)
+}
+
 async fn lookup_primary_exit_ip(proxy: &ProxyServerConfig) -> Result<(ParsedExitIp, String, u64)> {
     type ParserFn = fn(&str) -> Result<ParsedExitIp>;
     let providers: &[(&str, &str, &str, ParserFn)] = &[
@@ -2404,28 +2441,50 @@ async fn lookup_primary_exit_ip(proxy: &ProxyServerConfig) -> Result<(ParsedExit
         ),
     ];
 
+    let total_deadline = TokioInstant::now() + EXIT_IP_TOTAL_TIMEOUT;
+    let mut ipquery_attempted = false;
     let mut errors = Vec::new();
     for (name, host, path, parser) in providers {
+        let Some(hop_deadline) =
+            compute_exit_ip_hop_deadline(TokioInstant::now(), total_deadline)
+        else {
+            errors.push("total exit IP timeout exceeded".to_string());
+            break;
+        };
+        if *name == "ipquery.io" {
+            ipquery_attempted = true;
+        }
         let started = Instant::now();
-        match https_get_over_proxy(proxy, host, path, EXIT_IP_PROVIDER_TIMEOUT).await {
+        match https_get_over_proxy_until(proxy, host, path, hop_deadline).await {
             Ok(body) => match parser(&body) {
-                Ok(mut parsed) => {
+                Ok(parsed) => {
                     let latency_ms = started.elapsed().as_millis() as u64;
-                    if *name != "ipquery.io"
-                        && parsed.risk_score.is_none()
-                        && parsed.network_type.is_none()
+                    if !ipquery_attempted
+                        && (is_ipv6_addr(&parsed.ip) || needs_purity_enrichment(&parsed))
                     {
-                        let enrich_path = format!("/{}?format=json", parsed.ip);
-                        if let Ok(enrich_body) = https_get_over_proxy(
-                            proxy,
-                            "api.ipquery.io",
-                            &enrich_path,
-                            EXIT_IP_PROVIDER_TIMEOUT,
-                        )
-                        .await
+                        if let Some(secondary_deadline) =
+                            compute_exit_ip_hop_deadline(TokioInstant::now(), total_deadline)
                         {
-                            if let Ok(enriched) = parse_ipquery_info(&enrich_body) {
-                                merge_purity_enrichment(&mut parsed, enriched);
+                            let secondary_started = Instant::now();
+                            if let Ok(secondary_body) = https_get_over_proxy_until(
+                                proxy,
+                                "api.ipquery.io",
+                                "/?format=json",
+                                secondary_deadline,
+                            )
+                            .await
+                            {
+                                if let Ok(secondary) = parse_ipquery_info(&secondary_body) {
+                                    let secondary_latency_ms =
+                                        secondary_started.elapsed().as_millis() as u64;
+                                    return Ok(resolve_ipquery_secondary(
+                                        parsed,
+                                        (*name).to_string(),
+                                        latency_ms,
+                                        secondary,
+                                        secondary_latency_ms,
+                                    ));
+                                }
                             }
                         }
                     }
@@ -3554,6 +3613,15 @@ mod tests {
             parse_gemini_html(r#"..."\"45631641\":false...["",2,1,200,"RUS",null]..."#),
             Some((AiServiceProbeStatus::Restricted, Some("RU".to_string())))
         );
+        // Conflicting legacy and JSON markers in the same HTML must return None
+        assert_eq!(
+            parse_gemini_html(r#"...45631641,null,true..."45631641":false...["",2,1,200,"USA",null]..."#),
+            None
+        );
+        assert_eq!(
+            parse_gemini_html(r#"...45631641,null,false..."\"45631641\":true...["",2,1,200,"RUS",null]..."#),
+            None
+        );
         assert_eq!(parse_gemini_html("<html><body>consent</body></html>"), None);
 
         // IPv6 purity enrichment: fills risk & network_type when primary IPPure omits them, ignores mismatched IP
@@ -3595,6 +3663,195 @@ mod tests {
         assert_eq!(ippure_v6.risk_provider.as_deref(), Some("ipquery.io"));
         assert_eq!(ippure_v6.network_type, Some(ExitIpNetworkType::Datacenter));
         assert_eq!(ippure_v6.organization.as_deref(), Some("UAB Linama"));
+
+        // Purity enrichment trigger coverage (missing risk_score OR missing/Unknown network_type)
+        let make_probe_ip =
+            |ip: &str, risk_score: Option<u8>, network_type: Option<ExitIpNetworkType>| {
+                ParsedExitIp {
+                    ip: ip.to_string(),
+                    country: Some("United States".to_string()),
+                    country_code: Some("US".to_string()),
+                    region: None,
+                    city: Some("Los Angeles".to_string()),
+                    isp: Some("Example ISP".to_string()),
+                    asn: Some(64512),
+                    organization: Some("Example Org".to_string()),
+                    risk_score,
+                    risk_provider: risk_score.map(|_| "IPPure".to_string()),
+                    network_type,
+                    is_native: Some(true),
+                }
+            };
+        assert!(needs_purity_enrichment(&make_probe_ip("1.1.1.1", None, None)));
+        assert!(needs_purity_enrichment(&make_probe_ip(
+            "1.1.1.1",
+            None,
+            Some(ExitIpNetworkType::Unknown)
+        )));
+        assert!(needs_purity_enrichment(&make_probe_ip(
+            "1.1.1.1",
+            None,
+            Some(ExitIpNetworkType::Datacenter)
+        )));
+        assert!(needs_purity_enrichment(&make_probe_ip("1.1.1.1", Some(10), None)));
+        assert!(needs_purity_enrichment(&make_probe_ip(
+            "1.1.1.1",
+            Some(10),
+            Some(ExitIpNetworkType::Unknown)
+        )));
+        assert!(!needs_purity_enrichment(&make_probe_ip(
+            "1.1.1.1",
+            Some(10),
+            Some(ExitIpNetworkType::Residential)
+        )));
+        assert!(!needs_purity_enrichment(&make_probe_ip(
+            "1.1.1.1",
+            Some(10),
+            Some(ExitIpNetworkType::Datacenter)
+        )));
+        assert!(!needs_purity_enrichment(&make_probe_ip(
+            "1.1.1.1",
+            Some(10),
+            Some(ExitIpNetworkType::Mobile)
+        )));
+
+        // IPv6 primary + IPv4 secondary adopts secondary completely without mixing primary fields
+        let v6_primary = ParsedExitIp {
+            ip: "2a0c:4e04:8807:1a01:b99b:a5b2:538d:9ae5".to_string(),
+            country: Some("Taiwan".to_string()),
+            country_code: Some("TW".to_string()),
+            region: None,
+            city: Some("Taipei".to_string()),
+            isp: Some("UAB Linama".to_string()),
+            asn: Some(21859),
+            organization: Some("UAB Linama".to_string()),
+            risk_score: None,
+            risk_provider: None,
+            network_type: None,
+            is_native: Some(false),
+        };
+        let v4_secondary = parse_ipquery_info(
+            r#"{
+                "ip": "79.176.81.141",
+                "isp": { "asn": "AS13335", "org": "Cloudflare", "isp": "Cloudflare" },
+                "location": { "country": "United States", "country_code": "US", "city": "San Jose" },
+                "risk": { "is_mobile": false, "is_datacenter": true, "risk_score": 12 }
+            }"#,
+        )
+        .unwrap();
+        let (resolved_v4, resolved_provider, resolved_latency) = resolve_ipquery_secondary(
+            v6_primary.clone(),
+            "IPPure".to_string(),
+            120,
+            v4_secondary,
+            85,
+        );
+        assert_eq!(resolved_provider, "ipquery.io");
+        assert_eq!(resolved_latency, 85);
+        assert_eq!(resolved_v4.ip, "79.176.81.141");
+        assert_eq!(resolved_v4.country_code.as_deref(), Some("US"));
+        assert_eq!(resolved_v4.risk_score, Some(12));
+        assert_eq!(resolved_v4.network_type, Some(ExitIpNetworkType::Datacenter));
+        assert_eq!(resolved_v4.is_native, None);
+
+        // IPv6 primary + same-IPv6 secondary adopts secondary and backfills missing fields from primary
+        let v6_secondary_partial = ParsedExitIp {
+            ip: "2a0c:4e04:8807:1a01:b99b:a5b2:538d:9ae5".to_string(),
+            country: None,
+            country_code: Some("TW".to_string()),
+            region: None,
+            city: None,
+            isp: None,
+            asn: None,
+            organization: None,
+            risk_score: Some(0),
+            risk_provider: Some("ipquery.io".to_string()),
+            network_type: Some(ExitIpNetworkType::Datacenter),
+            is_native: None,
+        };
+        let (resolved_same_v6, same_v6_provider, same_v6_latency) = resolve_ipquery_secondary(
+            v6_primary,
+            "IPPure".to_string(),
+            120,
+            v6_secondary_partial,
+            95,
+        );
+        assert_eq!(same_v6_provider, "ipquery.io");
+        assert_eq!(same_v6_latency, 95);
+        assert_eq!(resolved_same_v6.risk_score, Some(0));
+        assert_eq!(
+            resolved_same_v6.network_type,
+            Some(ExitIpNetworkType::Datacenter)
+        );
+        assert_eq!(resolved_same_v6.country.as_deref(), Some("Taiwan"));
+        assert_eq!(resolved_same_v6.city.as_deref(), Some("Taipei"));
+        assert_eq!(resolved_same_v6.asn, Some(21859));
+        assert_eq!(resolved_same_v6.is_native, Some(false));
+
+        // IPv4 primary (risk=25, network=Unknown) + same-IPv4 secondary upgrades Unknown -> Datacenter while preserving primary risk/native/provider
+        let v4_primary_unknown = make_probe_ip(
+            "79.176.81.141",
+            Some(25),
+            Some(ExitIpNetworkType::Unknown),
+        );
+        let v4_same_secondary = parse_ipquery_info(
+            r#"{
+                "ip": "79.176.81.141",
+                "risk": { "is_mobile": false, "is_datacenter": true, "risk_score": 40 }
+            }"#,
+        )
+        .unwrap();
+        let (merged_v4, merged_provider, merged_latency) = resolve_ipquery_secondary(
+            v4_primary_unknown.clone(),
+            "IPPure".to_string(),
+            110,
+            v4_same_secondary,
+            90,
+        );
+        assert_eq!(merged_provider, "IPPure");
+        assert_eq!(merged_latency, 110);
+        assert_eq!(merged_v4.risk_score, Some(25));
+        assert_eq!(merged_v4.risk_provider.as_deref(), Some("IPPure"));
+        assert_eq!(merged_v4.is_native, Some(true));
+        assert_eq!(merged_v4.network_type, Some(ExitIpNetworkType::Datacenter));
+
+        // IPv4 primary + different-IPv4 secondary leaves primary untouched
+        let v4_other_secondary = parse_ipquery_info(
+            r#"{
+                "ip": "8.8.8.8",
+                "risk": { "is_mobile": false, "is_datacenter": true, "risk_score": 40 }
+            }"#,
+        )
+        .unwrap();
+        let (untouched_v4, untouched_provider, untouched_latency) = resolve_ipquery_secondary(
+            v4_primary_unknown,
+            "IPPure".to_string(),
+            110,
+            v4_other_secondary,
+            90,
+        );
+        assert_eq!(untouched_provider, "IPPure");
+        assert_eq!(untouched_latency, 110);
+        assert_eq!(untouched_v4.ip, "79.176.81.141");
+        assert_eq!(untouched_v4.network_type, Some(ExitIpNetworkType::Unknown));
+
+        // Total deadline clamping for sequential exit-IP hops
+        let base_now = TokioInstant::now();
+        let short_total = base_now + Duration::from_millis(1200);
+        assert_eq!(
+            compute_exit_ip_hop_deadline(base_now, short_total),
+            Some(short_total)
+        );
+        let long_total = base_now + Duration::from_secs(16);
+        assert_eq!(
+            compute_exit_ip_hop_deadline(base_now, long_total),
+            Some(base_now + EXIT_IP_PROVIDER_TIMEOUT)
+        );
+        assert_eq!(compute_exit_ip_hop_deadline(short_total, short_total), None);
+        assert_eq!(
+            compute_exit_ip_hop_deadline(short_total + Duration::from_millis(1), short_total),
+            None
+        );
 
         // UTF-8 multi-byte boundary safety regression tests (must never panic)
         assert_eq!(
