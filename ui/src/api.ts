@@ -6,6 +6,7 @@ import type {
   BackupImportResult,
   BackupPreview,
   BackupUiPrefs,
+  CliEntrypointStatus,
   ConnectionEvent,
   DirectBypassConfig,
   EngineStatus,
@@ -209,6 +210,8 @@ export const api = {
   downloadAndInstallUpdate: (tag: string) =>
     invoke<void>("download_and_install_update", { tag }),
   repairBundledMihomo: () => invoke<void>("repair_bundled_mihomo"),
+  getCliEntrypointStatus: () => invoke<CliEntrypointStatus>("get_cli_entrypoint_status"),
+  repairCliLauncher: () => invoke<void>("repair_cli_launcher"),
   flushDnsCache: () => invoke<void>("flush_dns_cache"),
   takeLastUpdateError: () => invoke<string | null>("take_last_update_error"),
   exportConfigBackup: (params: {

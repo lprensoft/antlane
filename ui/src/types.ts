@@ -676,3 +676,8 @@ export interface TrafficStatsSnapshot {
   proxies: TrafficProxyStat[];
   apps: TrafficAppStat[];
 }
+
+export interface CliEntrypointStatus {
+  cli_exists: boolean;
+  install_dir: string;
+}

@@ -856,6 +856,8 @@ Section "$(STR_SEC_PATH_NAME)" SecAddToPath
   Pop $0
   ${If} $0 != 0
     DetailPrint "Warning: failed adding $R8 to system PATH (exit=$0)."
+  ${Else}
+    WriteRegDWORD HKLM "${UNINSTALL_REG_KEY}" "AddToPath" 1
   ${EndIf}
 SectionEnd
 
@@ -879,6 +881,7 @@ Section -Post
   ${If} $0 == 0
     nsExec::ExecToLog '"$PLUGINSDIR\antlane-service.exe" manage-path --remove "$R8"'
     Pop $0
+    WriteRegDWORD HKLM "${UNINSTALL_REG_KEY}" "AddToPath" 0
   ${EndIf}
   !insertmacro ReleaseMutationMutex
 SectionEnd
@@ -915,6 +918,17 @@ Function .onInit
     Pop $2
     ${If} $2 == 1
       !insertmacro SelectSection ${SecAutostart}
+    ${EndIf}
+  ${EndIf}
+
+  ; Preserve previous system PATH selection when upgrading an installation that recorded it
+  ClearErrors
+  ReadRegDWORD $0 HKLM "${UNINSTALL_REG_KEY}" "AddToPath"
+  ${IfNot} ${Errors}
+    ${If} $0 == 0
+      !insertmacro UnselectSection ${SecAddToPath}
+    ${Else}
+      !insertmacro SelectSection ${SecAddToPath}
     ${EndIf}
   ${EndIf}
 

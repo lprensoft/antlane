@@ -224,8 +224,8 @@ powershell -ExecutionPolicy Bypass -File scripts\run-dev-elevated.ps1
 antlane run [ANTLANE_OPTIONS...] [--] <COMMAND> [COMMAND_ARGS...]
 ```
 
-- **参数边界规则**：仅位于 `<COMMAND>`（或 `--`）之前的参数归 `antlane run` 解析；遇到目标命令或 `--` 后立即停止解析，其后所有参数（包括 `-h`、`-p`、`-t`、`-v` 等）原样透传给 `<COMMAND>`。
-- **权限与优先级**：普通用户与管理员均可直接使用；不修改 `config.json` 与持久化 WFP 网络锁，已有管理员应用规则始终优先。
+- **参数边界规则**：仅位于 `<COMMAND>`（或 `--`）之前的参数归 `antlane run` 解析；遇到目标命令或 `--` 后立即停止解析，其后所有参数（包括 `-h`、`-p`、`-t`、`-v` 等）原样透传给 `.exe`/`.com` 程序。若目标为 `.bat`/`.cmd` 批处理脚本，将通过 `cmd.exe /d /v:off /s /c` 隔离环境变量展开并用批处理规则引用，且为防二次解析歧义会拒绝包含 `"`、`%`、`CR`/`LF` 的参数（建议改用 `.exe` 或 `powershell.exe -File`）。
+- **权限、子进程与升级说明**：普通用户与管理员均可直接使用；不修改 `config.json` 与持久化 WFP 网络锁，已有管理员应用规则始终优先。默认前台模式返回主进程退出码，若主进程先行退出，服务会继续保持存活子进程的代理与严格策略直至整棵子进程树退出（需要等待子进程树退出再返回可加 `--wait-children`）。从 `v0.8.1` 及更早版本首次升级时，推荐使用新版 `-setup.exe` 安装程序以一步释放 `antlane.com` 并配置系统 `PATH`；若通过旧版应用内更新器直接升级后缺少 `antlane.com`，可在 **设置 → 补全 CLI 入口** 中一键校验补全（期间亦可直接使用 `antlane.exe run`）。
 
 | `antlane run` 参数 | 说明 |
 | :--- | :--- |

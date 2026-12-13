@@ -8,7 +8,7 @@ use dashmap::{DashMap, DashSet};
 use std::collections::HashMap;
 use std::ffi::{c_void, CString};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tracing::{debug, warn};
@@ -513,11 +513,18 @@ pub struct ResolvedProcess {
     pub root_process_name: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ActiveRunProtection {
+    pub has_proxy: bool,
+    pub has_strict: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct EphemeralRunSession {
     pub session_id: Uuid,
     pub root_pid: u32,
     pub root_creation_time: u64,
+    pub root_exe_path: String,
     pub root_exe_name: String,
     pub rule: AppRule,
     pub owner_client_pid: u32,
@@ -538,6 +545,8 @@ pub struct ProcessTreeTracker {
     tombstones: DashMap<(u32, u64), ProcessRecord>,
     rules: Mutex<RuleSnapshot>,
     run_sessions: Mutex<Vec<ActiveRunSessionEntry>>,
+    active_run_proxy_count: AtomicUsize,
+    active_run_strict_count: AtomicUsize,
     policy_epoch: AtomicU64,
     next_job_generation: AtomicU64,
     jobs: DashMap<Uuid, RuleJobGroup>,
@@ -587,6 +596,8 @@ impl ProcessTreeTracker {
                 entries: Vec::new(),
             }),
             run_sessions: Mutex::new(Vec::new()),
+            active_run_proxy_count: AtomicUsize::new(0),
+            active_run_strict_count: AtomicUsize::new(0),
             policy_epoch: AtomicU64::new(1),
             next_job_generation: AtomicU64::new(1),
             jobs: DashMap::new(),
@@ -687,11 +698,60 @@ impl ProcessTreeTracker {
         self.attach_matching_running_roots();
     }
 
+    fn sync_run_protection_counts(&self, entries: &[ActiveRunSessionEntry]) {
+        let mut proxy_cnt = 0usize;
+        let mut strict_cnt = 0usize;
+        for entry in entries {
+            let rule = &entry.session.rule;
+            if !rule.enabled {
+                continue;
+            }
+            match rule.action {
+                antlane_common::RuleAction::Block => {
+                    strict_cnt += 1;
+                }
+                antlane_common::RuleAction::Proxy { .. } => {
+                    proxy_cnt += 1;
+                    if rule.kill_switch {
+                        strict_cnt += 1;
+                    }
+                }
+                antlane_common::RuleAction::Direct => {}
+            }
+        }
+        self.active_run_proxy_count
+            .store(proxy_cnt, Ordering::Release);
+        self.active_run_strict_count
+            .store(strict_cnt, Ordering::Release);
+    }
+
+    pub fn active_run_protection(&self) -> ActiveRunProtection {
+        ActiveRunProtection {
+            has_proxy: self.active_run_proxy_count.load(Ordering::Acquire) > 0,
+            has_strict: self.active_run_strict_count.load(Ordering::Acquire) > 0,
+        }
+    }
+
     pub fn register_run_session(&self, session: EphemeralRunSession) {
         let session_id = session.session_id;
         let root_pid = session.root_pid;
         let root_creation_time = session.root_creation_time;
         let include_children = session.rule.include_children;
+        let seeded_record = ProcessRecord {
+            pid: root_pid,
+            creation_time: root_creation_time,
+            parent_pid: session.owner_client_pid,
+            exe_path: session.root_exe_path.clone(),
+            exe_name: session.root_exe_name.clone(),
+            package_family_name: None,
+            kernel_package_family: false,
+            matched_rule_id: None,
+            root_process_name: None,
+            evaluated_epoch: 0,
+            evaluated_roots_epoch: 0,
+            last_seen: Instant::now(),
+            exited: false,
+        };
 
         let job_generation = if include_children {
             if let Some(job) = create_nested_job() {
@@ -727,9 +787,10 @@ impl ProcessTreeTracker {
                 session,
                 job_generation,
             });
+            self.sync_run_protection_counts(&guard);
             self.policy_epoch.fetch_add(1, Ordering::AcqRel);
         }
-        self.records.remove(&root_pid);
+        self.records.insert(root_pid, seeded_record);
     }
 
     fn clear_session_job_tracking(&self, session_id: Uuid) {
@@ -742,6 +803,81 @@ impl ProcessTreeTracker {
             .retain(|(_, _, id)| *id != session_id);
     }
 
+    fn is_live_descendant_of_root(
+        &self,
+        rec: &ProcessRecord,
+        root_pid: u32,
+        root_ct: u64,
+    ) -> bool {
+        let mut cursor_pid = rec.parent_pid;
+        let mut child_ct = rec.creation_time;
+        let mut visited = Vec::with_capacity(16);
+        visited.push(rec.pid);
+
+        for _ in 0..16 {
+            if cursor_pid <= 4 || visited.contains(&cursor_pid) {
+                break;
+            }
+            if cursor_pid == root_pid {
+                if root_ct != 0 && child_ct != 0 && child_ct < root_ct {
+                    return false;
+                }
+                if let Some(live_rec) = self.records.get(&root_pid) {
+                    if live_rec.creation_time != 0
+                        && root_ct != 0
+                        && live_rec.creation_time != root_ct
+                        && (child_ct == 0 || child_ct >= live_rec.creation_time)
+                    {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            visited.push(cursor_pid);
+            let Some(parent_rec) = self.lookup_process_for_parent(cursor_pid, child_ct) else {
+                break;
+            };
+            child_ct = parent_rec.creation_time;
+            cursor_pid = parent_rec.parent_pid;
+        }
+        false
+    }
+
+    fn is_run_session_tree_alive(&self, session: &EphemeralRunSession) -> bool {
+        if is_process_alive_with_creation_time(session.root_pid, session.root_creation_time) {
+            return true;
+        }
+        if !session.rule.include_children {
+            return false;
+        }
+        let job_still_active = self
+            .session_jobs
+            .get(&session.session_id)
+            .is_some_and(|grp| {
+                grp.jobs
+                    .iter()
+                    .any(|j| job_active_process_count(j).unwrap_or(0) > 0)
+            });
+        if job_still_active {
+            return true;
+        }
+        let candidates: Vec<ProcessRecord> = self
+            .records
+            .iter()
+            .filter(|rec| !rec.exited)
+            .map(|rec| rec.value().clone())
+            .collect();
+        candidates.into_iter().any(|rec| {
+            (rec.matched_rule_id == Some(session.session_id)
+                || self.is_live_descendant_of_root(
+                    &rec,
+                    session.root_pid,
+                    session.root_creation_time,
+                ))
+                && is_process_alive_with_creation_time(rec.pid, rec.creation_time)
+        })
+    }
+
     pub fn unregister_run_session(
         &self,
         session_id: Uuid,
@@ -749,19 +885,42 @@ impl ProcessTreeTracker {
         caller_creation_time: u64,
         caller_elevated: bool,
     ) -> Result<Option<EphemeralRunSession>, String> {
-        let removed = {
-            let mut guard = self.run_sessions.lock().unwrap();
-            let Some(pos) = guard.iter().position(|e| e.session.session_id == session_id) else {
+        let session = {
+            let guard = self.run_sessions.lock().unwrap();
+            let Some(entry) = guard
+                .iter()
+                .find(|e| e.session.session_id == session_id)
+                .map(|e| &e.session)
+            else {
                 return Ok(None);
             };
-            let entry = &guard[pos].session;
             if !caller_elevated
                 && (entry.owner_client_pid != caller_pid
                     || entry.owner_client_creation_time != caller_creation_time)
             {
                 return Err("无权注销其他进程创建的运行会话".to_string());
             }
+            entry.clone()
+        };
+
+        if session.rule.include_children {
+            self.refresh_snapshot();
+        }
+        if self.is_run_session_tree_alive(&session) {
+            debug!(
+                "Retaining run session {} after unregister request because root or surviving child processes remain alive",
+                session_id
+            );
+            return Ok(None);
+        }
+
+        let removed = {
+            let mut guard = self.run_sessions.lock().unwrap();
+            let Some(pos) = guard.iter().position(|e| e.session.session_id == session_id) else {
+                return Ok(None);
+            };
             let removed = guard.remove(pos).session;
+            self.sync_run_protection_counts(&guard);
             self.policy_epoch.fetch_add(1, Ordering::AcqRel);
             removed
         };
@@ -776,6 +935,7 @@ impl ProcessTreeTracker {
                 .iter()
                 .position(|e| e.session.session_id == session_id)?;
             let removed = guard.remove(pos).session;
+            self.sync_run_protection_counts(&guard);
             self.policy_epoch.fetch_add(1, Ordering::AcqRel);
             removed
         };
@@ -784,47 +944,19 @@ impl ProcessTreeTracker {
     }
 
     pub fn prune_exited_run_sessions(&self) -> Vec<EphemeralRunSession> {
-        let candidates: Vec<(Uuid, u32, u64, bool)> = {
+        let candidates: Vec<EphemeralRunSession> = {
             let guard = self.run_sessions.lock().unwrap();
-            guard
-                .iter()
-                .map(|e| {
-                    (
-                        e.session.session_id,
-                        e.session.root_pid,
-                        e.session.root_creation_time,
-                        e.session.rule.include_children,
-                    )
-                })
-                .collect()
+            guard.iter().map(|e| e.session.clone()).collect()
         };
         if candidates.is_empty() {
             return Vec::new();
         }
 
         let mut expired_ids = std::collections::HashSet::new();
-        for (session_id, root_pid, root_ct, include_children) in candidates {
-            if is_process_alive_with_creation_time(root_pid, root_ct) {
-                continue;
+        for session in candidates {
+            if !self.is_run_session_tree_alive(&session) {
+                expired_ids.insert(session.session_id);
             }
-            if include_children {
-                let job_still_active = self.session_jobs.get(&session_id).is_some_and(|grp| {
-                    grp.jobs
-                        .iter()
-                        .any(|j| job_active_process_count(j).unwrap_or(0) > 0)
-                });
-                if job_still_active {
-                    continue;
-                }
-                let tracked_live_descendant = self
-                    .records
-                    .iter()
-                    .any(|rec| !rec.exited && rec.matched_rule_id == Some(session_id));
-                if tracked_live_descendant {
-                    continue;
-                }
-            }
-            expired_ids.insert(session_id);
         }
 
         if expired_ids.is_empty() {
@@ -843,6 +975,7 @@ impl ProcessTreeTracker {
                 }
             }
             if !removed.is_empty() {
+                self.sync_run_protection_counts(&guard);
                 self.policy_epoch.fetch_add(1, Ordering::AcqRel);
             }
         }
@@ -3946,6 +4079,7 @@ mod tests {
             session_id,
             root_pid,
             root_creation_time,
+            root_exe_path: format!(r"c:\tools\{root_exe_name}"),
             root_exe_name: root_exe_name.to_string(),
             rule: AppRule {
                 id: session_id,
@@ -4210,11 +4344,25 @@ mod tests {
             .unregister_run_session(sid1, 11_111, 33_333, false)
             .is_err());
 
-        // Matching owner succeeds
+        // Matching owner while root is still live retains the session instead of dropping protection early
+        assert!(tracker
+            .unregister_run_session(sid1, 11_111, 22_222, false)
+            .expect("owner unregister returns Ok while live")
+            .is_none());
+        assert_eq!(tracker.active_run_session_counts(&owner_sid), (1, 1));
+
+        // Once root exits, owner unregister removes the session cleanly
+        drop(child);
+        for _ in 0..40 {
+            if !is_process_alive_with_creation_time(child_pid, live.creation_time) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
         let removed = tracker
             .unregister_run_session(sid1, 11_111, 22_222, false)
-            .expect("owner unregister succeeds")
-            .expect("session existed");
+            .expect("owner unregister succeeds after exit")
+            .expect("session removed once exited");
         assert_eq!(removed.session_id, sid1);
         assert_eq!(tracker.active_run_session_counts(&owner_sid), (0, 0));
 
@@ -4232,5 +4380,114 @@ mod tests {
         let pruned = tracker.prune_exited_run_sessions();
         assert_eq!(pruned.len(), 1);
         assert_eq!(pruned[0].session_id, dead_sid);
+    }
+
+    #[test]
+    fn run_session_retained_after_root_exits_while_child_survives_and_reaped_on_child_exit() {
+        let tracker = ProcessTreeTracker::new();
+        let owner_sid = query_process_user_sid(std::process::id()).expect("query current user sid");
+        let tmp_dir = std::env::temp_dir().join(format!("antlane_surviving_child_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let child_pid_file = tmp_dir.join("child.pid");
+        let ping_exe = PathBuf::from(
+            std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()),
+        )
+        .join("System32")
+        .join("PING.EXE");
+        let ping_out = tmp_dir.join("ping.out");
+
+        let script = format!(
+            "$p = Start-Process -FilePath '{}' -ArgumentList '-n','30','127.0.0.1' -NoNewWindow -RedirectStandardOutput '{}' -PassThru; Set-Content -LiteralPath '{}' -Value $p.Id -Encoding ASCII",
+            ping_exe.to_string_lossy().replace('\'', "''"),
+            ping_out.to_string_lossy().replace('\'', "''"),
+            child_pid_file.to_string_lossy().replace('\'', "''"),
+        );
+        let mut launcher = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
+            .spawn()
+            .expect("spawn powershell launcher");
+        let root_pid = launcher.id();
+        let root_live = query_live_process(root_pid).expect("query launcher process");
+
+        let sid = antlane_common::new_run_session_id();
+        let mut sess = make_test_run_session(
+            sid,
+            root_pid,
+            root_live.creation_time,
+            &root_live.exe_name,
+            true,
+            55_555,
+            66_666,
+        );
+        sess.root_exe_path = root_live.exe_path.clone();
+        sess.rule.kill_switch = true;
+        sess.owner_sid = owner_sid;
+        tracker.register_run_session(sess);
+        assert_eq!(
+            tracker.active_run_protection(),
+            ActiveRunProtection {
+                has_proxy: true,
+                has_strict: true,
+            }
+        );
+
+        let status = launcher.wait().expect("wait launcher exit");
+        assert!(status.success());
+
+        let mut child_pid_opt = None;
+        for _ in 0..80 {
+            if let Ok(text) = std::fs::read_to_string(&child_pid_file) {
+                if let Ok(parsed) = text.trim().parse::<u32>() {
+                    if parsed > 4 {
+                        child_pid_opt = Some(parsed);
+                        break;
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let child_pid = child_pid_opt.expect("child PID file written before launcher exited");
+        let child_live = query_live_process(child_pid).expect("surviving child must be live");
+
+        // Launcher (root_pid) has exited, but child_pid is still running:
+        // unregister and prune MUST retain the session and continue resolving child_pid.
+        assert!(tracker
+            .unregister_run_session(sid, 55_555, 66_666, false)
+            .expect("unregister ok")
+            .is_none());
+        assert!(tracker.prune_exited_run_sessions().is_empty());
+        assert_eq!(
+            tracker.active_run_protection(),
+            ActiveRunProtection {
+                has_proxy: true,
+                has_strict: true,
+            }
+        );
+        let resolved_child = tracker
+            .resolve_pid(child_pid)
+            .expect("surviving child must still resolve to run session");
+        assert_eq!(resolved_child.rule.id, sid);
+
+        // Terminate surviving child and wait for OS exit
+        unsafe {
+            let h = OpenProcess(PROCESS_TERMINATE, 0, child_pid);
+            if !h.is_null() && h != INVALID_HANDLE_VALUE {
+                windows_sys::Win32::System::Threading::TerminateProcess(h, 0);
+                CloseHandle(h);
+            }
+        }
+        for _ in 0..80 {
+            if !is_process_alive_with_creation_time(child_pid, child_live.creation_time) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        tracker.refresh_snapshot();
+        let pruned = tracker.prune_exited_run_sessions();
+        assert_eq!(pruned.len(), 1);
+        assert_eq!(pruned[0].session_id, sid);
+        assert_eq!(tracker.active_run_protection(), ActiveRunProtection::default());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

@@ -294,21 +294,79 @@ pub fn build_windows_command_line(program: &OsStr, args: &[OsString]) -> Vec<u16
     out
 }
 
-pub fn build_batch_command_line(cmd_exe: &Path, script: &Path, args: &[OsString]) -> Vec<u16> {
+fn validate_cmd_arg_safe(raw: &OsStr, label: &str) -> Result<(), SpawnError> {
+    for u in raw.encode_wide() {
+        let bad_desc = match u {
+            0 => "NUL 字符",
+            0x0D => "回车符 (\\r)",
+            0x0A => "换行符 (\\n)",
+            0x22 => "双引号 (\")",
+            0x25 => "百分号 (%)",
+            _ => continue,
+        };
+        return Err(SpawnError::NotExec(format!(
+            "批处理脚本 (.bat/.cmd) 的{label}包含无法通过 cmd.exe 可靠保真透传的字符：{bad_desc}。由于 cmd.exe 二次解析限制，请改用 .exe/.com 可执行文件（或通过 powershell.exe -File 启动）"
+        )));
+    }
+    Ok(())
+}
+
+pub fn validate_launch_args(resolved: &ResolvedCommand, args: &[OsString]) -> Result<(), SpawnError> {
+    if let ResolvedCommand::BatchScript(script) = resolved {
+        validate_cmd_arg_safe(script.as_os_str(), "脚本路径")?;
+        for (idx, arg) in args.iter().enumerate() {
+            validate_cmd_arg_safe(arg.as_os_str(), &format!("第 {} 个参数", idx + 1))?;
+        }
+    }
+    Ok(())
+}
+
+fn append_quoted_cmd_arg(out: &mut Vec<u16>, arg: &OsStr, always_quote: bool) {
+    let units: Vec<u16> = arg.encode_wide().collect();
+    let needs_quotes = always_quote
+        || units.is_empty()
+        || units.iter().any(|&u| {
+            matches!(
+                u as u8,
+                b' ' | b'\t' | b'&' | b'|' | b'<' | b'>' | b'(' | b')' | b'^' | b',' | b';' | b'=' | b'!'
+            ) && u <= 0x7F
+        });
+
+    if !needs_quotes {
+        out.extend_from_slice(&units);
+        return;
+    }
+
+    // cmd.exe does not treat `\` as a quote escape character, so closing quotes remain literal.
+    out.push(b'"' as u16);
+    out.extend_from_slice(&units);
+    out.push(b'"' as u16);
+}
+
+pub fn build_batch_command_line(
+    cmd_exe: &Path,
+    script: &Path,
+    args: &[OsString],
+) -> Result<Vec<u16>, SpawnError> {
+    validate_cmd_arg_safe(script.as_os_str(), "脚本路径")?;
+    for (idx, arg) in args.iter().enumerate() {
+        validate_cmd_arg_safe(arg.as_os_str(), &format!("第 {} 个参数", idx + 1))?;
+    }
+
     let mut inner = Vec::new();
-    append_quoted_win32_arg(&mut inner, script.as_os_str());
+    append_quoted_cmd_arg(&mut inner, script.as_os_str(), true);
     for arg in args {
         inner.push(b' ' as u16);
-        append_quoted_win32_arg(&mut inner, arg.as_os_str());
+        append_quoted_cmd_arg(&mut inner, arg.as_os_str(), false);
     }
 
     let mut out = Vec::new();
     append_quoted_win32_arg(&mut out, cmd_exe.as_os_str());
-    out.extend(" /d /c \"".encode_utf16());
+    out.extend(" /d /v:off /s /c \"".encode_utf16());
     out.extend_from_slice(&inner);
     out.push(b'"' as u16);
     out.push(0);
-    out
+    Ok(out)
 }
 
 pub fn default_cmd_exe_path() -> PathBuf {
@@ -353,6 +411,19 @@ impl SuspendedChild {
         self.process_handle
     }
 
+    pub fn terminate_and_wait(&mut self) {
+        if !self.resumed
+            && !self.process_handle.is_null()
+            && self.process_handle != INVALID_HANDLE_VALUE
+        {
+            unsafe {
+                if TerminateProcess(self.process_handle, 1) != 0 {
+                    let _ = WaitForSingleObject(self.process_handle, 3000);
+                }
+            }
+        }
+    }
+
     pub fn resume(&mut self) -> Result<()> {
         let rc = unsafe { ResumeThread(self.thread_handle) };
         if rc == u32::MAX {
@@ -386,12 +457,7 @@ impl SuspendedChild {
 
 impl Drop for SuspendedChild {
     fn drop(&mut self) {
-        if !self.resumed && !self.process_handle.is_null() && self.process_handle != INVALID_HANDLE_VALUE
-        {
-            unsafe {
-                let _ = TerminateProcess(self.process_handle, 1);
-            }
-        }
+        self.terminate_and_wait();
         if !self.thread_handle.is_null() && self.thread_handle != INVALID_HANDLE_VALUE {
             unsafe {
                 CloseHandle(self.thread_handle);
@@ -424,7 +490,7 @@ pub fn spawn_suspended(
                     cmd_exe.display()
                 )));
             }
-            let line = build_batch_command_line(&cmd_exe, script, args);
+            let line = build_batch_command_line(&cmd_exe, script, args)?;
             (cmd_exe, line)
         }
     };
@@ -615,10 +681,18 @@ impl ChildTreeWaitJob {
         }
     }
 
-    pub fn wait_all_exited(&self) {
+    pub fn wait_all_exited(&self) -> Result<()> {
+        let mut consecutive_query_failures = 0u32;
         loop {
-            if self.active_processes() == Some(0) {
-                return;
+            match self.active_processes() {
+                Some(0) => return Ok(()),
+                Some(_) => consecutive_query_failures = 0,
+                None => {
+                    consecutive_query_failures += 1;
+                    if consecutive_query_failures >= 10 {
+                        return Err(anyhow!("查询子进程树作业状态连续失败"));
+                    }
+                }
             }
             let mut msg_id: u32 = 0;
             let mut completion_key: usize = 0;
@@ -633,14 +707,24 @@ impl ChildTreeWaitJob {
                 )
             };
             if ok != 0 && msg_id == JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO {
-                return;
+                return Ok(());
             }
             if ok == 0 {
                 let err = unsafe { GetLastError() };
-                if err != WAIT_TIMEOUT {
-                    // Fallback check on active count if IOCP returns non-timeout error
-                    if self.active_processes() == Some(0) {
-                        return;
+                if err == WAIT_TIMEOUT {
+                    consecutive_query_failures = 0;
+                } else {
+                    match self.active_processes() {
+                        Some(0) => return Ok(()),
+                        Some(_) => consecutive_query_failures = 0,
+                        None => {
+                            consecutive_query_failures += 1;
+                            if consecutive_query_failures >= 10 {
+                                return Err(anyhow!(
+                                    "监控子进程树退出失败 (GetQueuedCompletionStatus win32={err})"
+                                ));
+                            }
+                        }
                     }
                     std::thread::sleep(std::time::Duration::from_millis(50));
                 }
@@ -692,13 +776,87 @@ mod tests {
         let line_u16 = build_batch_command_line(
             Path::new(r"C:\Windows\System32\cmd.exe"),
             Path::new(r"C:\My Scripts\run me.cmd"),
-            &[OsString::from("--flag"), OsString::from("hello world")],
-        );
+            &[
+                OsString::from("--flag"),
+                OsString::from("hello world"),
+                OsString::from(r"C:\dir with space\"),
+                OsString::from("a&b"),
+            ],
+        )
+        .expect("safe batch args build cleanly");
         let rendered = String::from_utf16_lossy(&line_u16[..line_u16.len() - 1]);
         assert_eq!(
             rendered,
-            r#"C:\Windows\System32\cmd.exe /d /c ""C:\My Scripts\run me.cmd" --flag "hello world"""#
+            r#"C:\Windows\System32\cmd.exe /d /v:off /s /c ""C:\My Scripts\run me.cmd" --flag "hello world" "C:\dir with space\" "a&b"""#
         );
+
+        for unsafe_arg in [r#"say "hi""#, "%OS%", "line1\nline2", "line1\rline2", "a\0b"] {
+            let err = build_batch_command_line(
+                Path::new(r"C:\Windows\System32\cmd.exe"),
+                Path::new(r"C:\My Scripts\run me.cmd"),
+                &[OsString::from(unsafe_arg)],
+            )
+            .unwrap_err();
+            assert_eq!(err.exit_code(), 126, "expected 126 for {unsafe_arg:?}");
+        }
+    }
+
+    #[test]
+    fn batch_command_real_cmd_readback_preserves_empty_spaces_unicode_and_metacharacters() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("antlane_cli_cmd_readback_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let bat_path = temp_dir.join("echo args.cmd");
+        let raw1_path = temp_dir.join("raw1.txt");
+        let env_path = temp_dir.join("env.txt");
+        let bat_body = format!(
+            "@echo off\r\nchcp 65001 >nul\r\nsetlocal DisableDelayedExpansion\r\n> \"{}\" echo %1\r\nset \"ANTLANE_ARG_2=%~2\"\r\nset \"ANTLANE_ARG_3=%~3\"\r\nset \"ANTLANE_ARG_4=%~4\"\r\nset \"ANTLANE_ARG_5=%~5\"\r\nset \"ANTLANE_ARG_6=%~6\"\r\nset \"ANTLANE_ARG_7=%~7\"\r\n(set ANTLANE_ARG_) > \"{}\"\r\n",
+            raw1_path.display(),
+            env_path.display(),
+        );
+        std::fs::write(&bat_path, bat_body.as_bytes()).unwrap();
+
+        let args = vec![
+            OsString::from(""),
+            OsString::from("hello world"),
+            OsString::from("a&b|c<d>e(f)^g,h;i=j!k"),
+            OsString::from(r"C:\dir with space\"),
+            OsString::from("中文参数 日本語"),
+            OsString::from("--flag"),
+            OsString::from("--key=val"),
+        ];
+        let resolved = ResolvedCommand::BatchScript(bat_path.clone());
+        let mut child = spawn_suspended(&resolved, &args, Some(&temp_dir), false)
+            .expect("spawn safe batch script");
+        child.resume().expect("resume batch script");
+        let code = child.wait_for_exit().expect("wait batch script exit");
+        assert_eq!(code, 0);
+
+        let raw1 = std::fs::read_to_string(&raw1_path).expect("read raw1.txt");
+        assert_eq!(raw1.trim(), "\"\"");
+        let env_out = std::fs::read_to_string(&env_path).expect("read env.txt");
+        let lines: Vec<&str> = env_out.lines().collect();
+        assert_eq!(
+            lines,
+            vec![
+                "ANTLANE_ARG_2=hello world",
+                "ANTLANE_ARG_3=a&b|c<d>e(f)^g,h;i=j!k",
+                r"ANTLANE_ARG_4=C:\dir with space\",
+                "ANTLANE_ARG_5=中文参数 日本語",
+                "ANTLANE_ARG_6=--flag",
+                "ANTLANE_ARG_7=--key=val",
+            ]
+        );
+
+        // Unsafe batch inputs must be rejected before launching cmd.exe
+        for rejected in [r#"say "hi""#, "%TEMP%"] {
+            let err = spawn_suspended(&resolved, &[OsString::from(rejected)], Some(&temp_dir), false)
+                .err()
+                .expect("unsafe batch argument must be rejected");
+            assert_eq!(err.exit_code(), 126);
+        }
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
     #[test]
@@ -736,6 +894,54 @@ mod tests {
                 .unwrap_err();
         assert_eq!(missing_err.exit_code(), 127);
 
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn child_tree_wait_job_waits_for_grandchild_after_root_exits() {
+        let cmd_exe = default_cmd_exe_path();
+        if !cmd_exe.is_file() {
+            return;
+        }
+        let temp_dir =
+            std::env::temp_dir().join(format!("antlane_cli_wait_job_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let marker = temp_dir.join("child_done.txt");
+        let ps_script = format!(
+            "Start-Sleep -Milliseconds 600; Set-Content -LiteralPath '{}' -Value 'done' -Encoding ASCII",
+            marker.to_string_lossy().replace('\'', "''")
+        );
+        let launcher_script = format!(
+            "$null = Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile','-WindowStyle','Hidden','-Command','{}' -WindowStyle Hidden",
+            ps_script.replace('\'', "''")
+        );
+        let resolved = ResolvedCommand::Executable(
+            PathBuf::from(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"),
+        );
+        if !resolved.display_path().is_file() {
+            let _ = std::fs::remove_dir_all(&temp_dir);
+            return;
+        }
+        let args = vec![
+            OsString::from("-NoProfile"),
+            OsString::from("-WindowStyle"),
+            OsString::from("Hidden"),
+            OsString::from("-Command"),
+            OsString::from(launcher_script),
+        ];
+        let mut child = spawn_suspended(&resolved, &args, Some(&temp_dir), false)
+            .expect("spawn suspended powershell launcher");
+        let job = ChildTreeWaitJob::create_and_assign(child.process_handle())
+            .expect("create and assign ChildTreeWaitJob");
+        child.resume().expect("resume child");
+        let code = child.wait_for_exit().expect("wait root exit");
+        assert_eq!(code, 0);
+        // ChildTreeWaitJob must not return until the background PowerShell child finishes writing marker
+        job.wait_all_exited().expect("wait entire child tree");
+        assert!(
+            marker.is_file(),
+            "marker file must exist after ChildTreeWaitJob::wait_all_exited returns"
+        );
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

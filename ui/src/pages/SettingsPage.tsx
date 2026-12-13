@@ -7,6 +7,7 @@ import {
   parseCustomProxyMihomoName,
   type BackupImportResult,
   type BackupPreview,
+  type CliEntrypointStatus,
   type DnsEnhancedMode,
   type DnsProxyScope,
   type EngineStatus,
@@ -387,6 +388,8 @@ export function SettingsPage({
   const [renameInput, setRenameInput] = useState("");
   const [renamePending, setRenamePending] = useState(false);
   const [renameModalError, setRenameModalError] = useState<string | null>(null);
+  const [cliStatus, setCliStatus] = useState<CliEntrypointStatus | null>(null);
+  const [cliRepairPending, setCliRepairPending] = useState(false);
 
   const isWindowsServiceInstalled =
     windowsServiceState !== null && windowsServiceState !== "not_installed";
@@ -502,6 +505,21 @@ export function SettingsPage({
     }
   };
 
+  useEffect(() => {
+    let active = true;
+    api
+      .getCliEntrypointStatus()
+      .then((res) => {
+        if (active) setCliStatus(res);
+      })
+      .catch(() => {
+        // Ignore outside Tauri runtime
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
   const handleRepairBundledMihomo = async () => {
     if (mihomoPending) return;
     onError(null);
@@ -511,6 +529,18 @@ export function SettingsPage({
     } catch (e) {
       onError(String(e));
       setMihomoPending(false);
+    }
+  };
+
+  const handleRepairCliLauncher = async () => {
+    if (cliRepairPending) return;
+    onError(null);
+    setCliRepairPending(true);
+    try {
+      await api.repairCliLauncher();
+    } catch (e) {
+      onError(String(e));
+      setCliRepairPending(false);
     }
   };
 
@@ -2267,6 +2297,29 @@ export function SettingsPage({
             />
           }
         />
+        {cliStatus && !cliStatus.cli_exists && (
+          <SettingRow
+            icon={<TerminalIcon />}
+            iconTone="warn"
+            title={t("settings.cliRepairTitle")}
+            description={t("settings.cliRepairDesc")}
+            control={
+              <Button
+                variant="primary"
+                size="sm"
+                disabled={cliRepairPending || updateRunning || updateChecking}
+                onClick={() => void handleRepairCliLauncher()}
+              >
+                <DownloadIcon />
+                <span>
+                  {cliRepairPending
+                    ? t("settings.cliRepairRunning")
+                    : t("settings.cliRepairBtn")}
+                </span>
+              </Button>
+            }
+          />
+        )}
       </SettingGroup>
 
       <Modal

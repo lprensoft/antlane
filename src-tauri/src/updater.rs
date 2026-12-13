@@ -63,6 +63,20 @@ const MANDATORY_HASH_BINARIES: &[&str] = &[
 ];
 
 const REQUIRED_MIHOMO_REPAIR_FILES: &[&str] = &["mihomo.exe", "geoip.metadb"];
+const REQUIRED_CLI_REPAIR_FILES: &[&str] = &["antlane.com"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RepairRequirement {
+    None,
+    BundledMihomo,
+    CliLauncher,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CliEntrypointStatus {
+    pub cli_exists: bool,
+    pub install_dir: String,
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ReleaseNoteEntry {
@@ -765,11 +779,17 @@ fn sha256_file_hex(path: &Path) -> Result<String, String> {
 fn validate_repair_checksums(
     tag: &str,
     checksums: &HashMap<String, String>,
+    requirement: RepairRequirement,
 ) -> Result<(), String> {
-    for required in REQUIRED_MIHOMO_REPAIR_FILES {
+    let (required_files, label) = match requirement {
+        RepairRequirement::None => return Ok(()),
+        RepairRequirement::BundledMihomo => (REQUIRED_MIHOMO_REPAIR_FILES, "built-in core file"),
+        RepairRequirement::CliLauncher => (REQUIRED_CLI_REPAIR_FILES, "CLI launcher file"),
+    };
+    for required in required_files {
         if !checksums.contains_key(&required.to_ascii_lowercase()) {
             return Err(format!(
-                "Release {tag} SHA256SUMS.txt does not list required built-in core file: {required}"
+                "Release {tag} SHA256SUMS.txt does not list required {label}: {required}"
             ));
         }
     }
@@ -782,14 +802,19 @@ fn extract_and_verify_zip(
     stage_dir: &Path,
     checksums: &HashMap<String, String>,
 ) -> Result<HashMap<String, String>, String> {
-    extract_and_verify_zip_with_requirements(zip_path, stage_dir, checksums, false)
+    extract_and_verify_zip_with_requirements(
+        zip_path,
+        stage_dir,
+        checksums,
+        RepairRequirement::None,
+    )
 }
 
 fn extract_and_verify_zip_with_requirements(
     zip_path: &Path,
     stage_dir: &Path,
     checksums: &HashMap<String, String>,
-    require_bundled_mihomo: bool,
+    requirement: RepairRequirement,
 ) -> Result<HashMap<String, String>, String> {
     let file = File::open(zip_path).map_err(|e| format!("Failed opening archive: {e}"))?;
     let mut archive =
@@ -892,19 +917,22 @@ fn extract_and_verify_zip_with_requirements(
         }
     }
 
-    if require_bundled_mihomo {
-        for required in REQUIRED_MIHOMO_REPAIR_FILES {
-            let lower = required.to_ascii_lowercase();
-            if !stage_dir.join(required).is_file() {
-                return Err(format!(
-                    "Built-in core repair archive does not contain required file: {required}"
-                ));
-            }
-            if !checksums.contains_key(&lower) || !verified_hashes.contains_key(&lower) {
-                return Err(format!(
-                    "Built-in core repair archive failed hash verification coverage for: {required}"
-                ));
-            }
+    let (repair_files, repair_label): (&[&str], &str) = match requirement {
+        RepairRequirement::None => (&[], ""),
+        RepairRequirement::BundledMihomo => (REQUIRED_MIHOMO_REPAIR_FILES, "Built-in core"),
+        RepairRequirement::CliLauncher => (REQUIRED_CLI_REPAIR_FILES, "CLI launcher"),
+    };
+    for required in repair_files {
+        let lower = required.to_ascii_lowercase();
+        if !stage_dir.join(required).is_file() {
+            return Err(format!(
+                "{repair_label} repair archive does not contain required file: {required}"
+            ));
+        }
+        if !checksums.contains_key(&lower) || !verified_hashes.contains_key(&lower) {
+            return Err(format!(
+                "{repair_label} repair archive failed hash verification coverage for: {required}"
+            ));
         }
     }
 
@@ -1395,14 +1423,34 @@ pub async fn check_for_updates(
     Ok(result)
 }
 
+pub fn get_cli_entrypoint_status() -> CliEntrypointStatus {
+    let install_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|p| p.to_path_buf()));
+    let cli_exists = install_dir
+        .as_ref()
+        .is_some_and(|dir| dir.join("antlane.com").is_file());
+    CliEntrypointStatus {
+        cli_exists,
+        install_dir: install_dir
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default(),
+    }
+}
+
 pub async fn repair_bundled_mihomo(app: AppHandle) -> Result<(), String> {
     let tag = format!("v{}", app.package_info().version);
-    install_release_tag(app, tag, true, true).await
+    install_release_tag(app, tag, true, RepairRequirement::BundledMihomo).await
+}
+
+pub async fn repair_cli_launcher(app: AppHandle) -> Result<(), String> {
+    let tag = format!("v{}", app.package_info().version);
+    install_release_tag(app, tag, true, RepairRequirement::CliLauncher).await
 }
 
 pub async fn download_and_install_update(app: AppHandle, tag: String) -> Result<(), String> {
     crate::app_log::info(&format!("Starting update download and install for tag {tag}"));
-    let res = install_release_tag(app, tag.clone(), false, false).await;
+    let res = install_release_tag(app, tag.clone(), false, RepairRequirement::None).await;
     if let Err(ref e) = res {
         crate::app_log::error(&format!("Update install for {tag} failed: {e}"));
     } else {
@@ -1415,7 +1463,7 @@ async fn install_release_tag(
     app: AppHandle,
     tag: String,
     allow_same_version: bool,
-    require_bundled_mihomo: bool,
+    repair_requirement: RepairRequirement,
 ) -> Result<(), String> {
     let state = app.state::<UpdaterState>();
     if state
@@ -1527,9 +1575,7 @@ async fn install_release_tag(
     }
     let sums_text = String::from_utf8_lossy(&sums_bytes);
     let checksums = parse_sha256sums(&sums_text);
-    if require_bundled_mihomo {
-        validate_repair_checksums(&target.tag, &checksums)?;
-    }
+    validate_repair_checksums(&target.tag, &checksums, repair_requirement)?;
     let expected_zip_hash = checksums
         .get(&target.asset_name.to_ascii_lowercase())
         .cloned()
@@ -1561,7 +1607,7 @@ async fn install_release_tag(
             &zip_path_clone,
             &stage_dir_clone,
             &checksums_clone,
-            require_bundled_mihomo,
+            repair_requirement,
         )
     })
     .await
@@ -1854,7 +1900,8 @@ mod tests {
         assert!(extract_and_verify_zip(&evil_zip, &root.join("stage3"), &HashMap::new()).is_err());
 
         // Repair mode checksum & zip requirements reject legacy v0.1.0 packages without mihomo.exe / geoip.metadb
-        assert!(validate_repair_checksums("v0.1.0", &sums).is_err());
+        assert!(validate_repair_checksums("v0.1.0", &sums, RepairRequirement::BundledMihomo).is_err());
+        assert!(validate_repair_checksums("v0.8.1", &sums, RepairRequirement::CliLauncher).is_err());
         let mut repair_sums = HashMap::new();
         repair_sums.insert("antlane.exe".to_string(), bytes_to_hex(&Sha256::digest(gui_bytes)));
         repair_sums.insert(
@@ -1871,14 +1918,23 @@ mod tests {
             "geoip.metadb".to_string(),
             bytes_to_hex(&Sha256::digest(geoip_bytes)),
         );
-        assert!(validate_repair_checksums("v0.2.0", &repair_sums).is_ok());
+        assert!(validate_repair_checksums("v0.2.0", &repair_sums, RepairRequirement::BundledMihomo).is_ok());
 
-        // Zip without mihomo.exe & geoip.metadb must fail when require_bundled_mihomo = true
+        // Zip without mihomo.exe & geoip.metadb must fail under BundledMihomo repair requirement
         assert!(extract_and_verify_zip_with_requirements(
             &zip_path,
             &root.join("stage_repair_missing"),
             &repair_sums,
-            true,
+            RepairRequirement::BundledMihomo,
+        )
+        .is_err());
+
+        // Zip without antlane.com must fail under CliLauncher repair requirement
+        assert!(extract_and_verify_zip_with_requirements(
+            &zip_path,
+            &root.join("stage_cli_missing"),
+            &repair_sums,
+            RepairRequirement::CliLauncher,
         )
         .is_err());
 
@@ -1901,11 +1957,40 @@ mod tests {
             &repair_zip,
             &root.join("stage_repair_ok"),
             &repair_sums,
-            true,
+            RepairRequirement::BundledMihomo,
         )
         .expect("complete package with mihomo.exe + geoip.metadb should pass repair verification");
         assert!(repair_verified.contains_key("mihomo.exe"));
         assert!(repair_verified.contains_key("geoip.metadb"));
+
+        let cli_bytes = b"antlane-cli-console-com";
+        let mut cli_sums = repair_sums.clone();
+        cli_sums.insert(
+            "antlane.com".to_string(),
+            bytes_to_hex(&Sha256::digest(cli_bytes)),
+        );
+        assert!(validate_repair_checksums("v0.8.2", &cli_sums, RepairRequirement::CliLauncher).is_ok());
+        let cli_repair_zip = root.join("cli_repair_ok.zip");
+        {
+            let f = File::create(&cli_repair_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("antlane.exe", opts).unwrap();
+            zw.write_all(gui_bytes).unwrap();
+            zw.start_file("antlane-service.exe", opts).unwrap();
+            zw.write_all(svc_bytes).unwrap();
+            zw.start_file("antlane.com", opts).unwrap();
+            zw.write_all(cli_bytes).unwrap();
+            zw.finish().unwrap();
+        }
+        let cli_verified = extract_and_verify_zip_with_requirements(
+            &cli_repair_zip,
+            &root.join("stage_cli_ok"),
+            &cli_sums,
+            RepairRequirement::CliLauncher,
+        )
+        .expect("complete package with antlane.com should pass CLI repair verification");
+        assert!(cli_verified.contains_key("antlane.com"));
 
         // Archives introducing mihomo.exe and geodata files for 0.2.x must require valid hashes
         // and extract cleanly when listed in SHA256SUMS.txt

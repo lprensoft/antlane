@@ -145,7 +145,7 @@ fn execute_dry_run(
                 "  command:      {}{}",
                 resolved.display_path().display(),
                 if resolved.is_batch() {
-                    " (via cmd.exe /d /c)"
+                    " (via cmd.exe /d /v:off /s /c)"
                 } else {
                     ""
                 }
@@ -213,6 +213,11 @@ pub fn execute_run(opts: RunOptions) -> i32 {
         }
     };
 
+    if let Err(e) = spawn::validate_launch_args(&resolved, &opts.command_args) {
+        eprintln!("antlane run: {}", e.message());
+        return e.exit_code();
+    }
+
     let policy = RunSessionPolicy {
         mihomo_target: opts.target.clone(),
         proxy_selector: opts.proxy.clone(),
@@ -246,6 +251,22 @@ pub fn execute_run(opts: RunOptions) -> i32 {
         }
     };
 
+    let wait_job = if opts.wait_children {
+        match spawn::ChildTreeWaitJob::create_and_assign(child.process_handle()) {
+            Ok(job) => Some(job),
+            Err(e) => {
+                child.terminate_and_wait();
+                drop(child);
+                eprintln!(
+                    "antlane run: --wait-children 无法可靠跟踪子进程树，已中止启动目标进程: {e}"
+                );
+                return 125;
+            }
+        }
+    } else {
+        None
+    };
+
     let reg_req = IpcRequest::RegisterRunSession {
         pid: child.pid,
         creation_time: child.creation_time,
@@ -261,16 +282,22 @@ pub fn execute_run(opts: RunOptions) -> i32 {
                 warning,
             }) => (session_id, effective_target, shadowed_by_rule, warning),
             Ok(IpcResponse::Error { message }) => {
+                child.terminate_and_wait();
+                drop(wait_job);
                 drop(child);
                 eprintln!("antlane run: {message}");
                 return 125;
             }
             Ok(other) => {
+                child.terminate_and_wait();
+                drop(wait_job);
                 drop(child);
                 eprintln!("antlane run: 服务返回了意外的响应: {other:?}");
                 return 125;
             }
             Err(e) => {
+                child.terminate_and_wait();
+                drop(wait_job);
                 drop(child);
                 eprintln!("antlane run: {e}");
                 return 125;
@@ -296,22 +323,6 @@ pub fn execute_run(opts: RunOptions) -> i32 {
         }
     }
 
-    let wait_job = if opts.wait_children {
-        match spawn::ChildTreeWaitJob::create_and_assign(child.process_handle()) {
-            Ok(job) => Some(job),
-            Err(e) => {
-                if !opts.quiet {
-                    eprintln!(
-                        "antlane run: 警告：无法创建子进程树等待作业 ({e})，将仅等待主进程退出"
-                    );
-                }
-                None
-            }
-        }
-    } else {
-        None
-    };
-
     let ctrl_guard = if !opts.detach {
         Some(spawn::ConsoleCtrlGuard::install())
     } else {
@@ -319,6 +330,7 @@ pub fn execute_run(opts: RunOptions) -> i32 {
     };
 
     if let Err(e) = child.resume() {
+        child.terminate_and_wait();
         drop(ctrl_guard);
         drop(wait_job);
         drop(child);
@@ -352,7 +364,11 @@ pub fn execute_run(opts: RunOptions) -> i32 {
         if opts.verbose {
             eprintln!("[antlane run] waiting for child process tree to exit...");
         }
-        job.wait_all_exited();
+        if let Err(e) = job.wait_all_exited() {
+            if !opts.quiet {
+                eprintln!("antlane run: 等待子进程树退出失败: {e}");
+            }
+        }
     }
 
     drop(ctrl_guard);
