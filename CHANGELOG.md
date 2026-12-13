@@ -33,7 +33,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 #### Changed
 
 - **WSL Proxy Persistence and Backup**: WSL proxy settings are saved with the main configuration and included in backups, with automatic mixed-port conflict resolution on startup migration and backup import as well as stale outbound target handling.
-- **Sidebar Privilege Switcher and App Rules Cleanup**: Redesigned the bottom-left privilege mode widget into a compact single-row trigger with semantic lock/shield icons and concise multilingual labels; removed the duplicate top elevation banner and redundant WSL summary tile from the standard-user App Rules view.
+- **Sidebar Privilege Switcher and App Rules Cleanup**: Redesigned the bottom-left privilege mode widget into a compact two-line trigger with semantic lock/shield icons and concise multilingual labels; removed the duplicate top elevation banner and redundant WSL summary tile from the standard-user App Rules view.
 
 ## [0.8.1] - 2026-12-11
 

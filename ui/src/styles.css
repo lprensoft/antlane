@@ -413,6 +413,12 @@ textarea,
 }
 
 .sidebar-priv-trigger.is-admin:not(:disabled):hover {
+  background: rgba(229, 169, 60, 0.19);
+  border-color: var(--warn);
+}
+
+[data-theme="light"] .sidebar-priv-trigger.is-admin:not(:disabled):hover {
+  background: rgba(217, 119, 6, 0.15);
   border-color: var(--warn);
 }
 
@@ -473,8 +479,16 @@ textarea,
   color: var(--accent);
 }
 
+[data-theme="light"] .sidebar-priv-trigger:not(.is-admin):not(:disabled):hover .sidebar-priv-sub {
+  color: #116f40;
+}
+
 .sidebar-priv-trigger.is-admin .sidebar-priv-sub {
   color: var(--warn);
+}
+
+[data-theme="light"] .sidebar-priv-trigger.is-admin .sidebar-priv-sub {
+  color: #92400e;
 }
 
 .sidebar-priv-switch {
