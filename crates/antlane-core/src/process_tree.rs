@@ -3561,6 +3561,7 @@ pub(crate) mod test_support {
             std::fs::create_dir_all(&dir).expect("create isolated temp dir");
             let path = Self::copy_isolated_comspec(&dir, label);
             let child = Command::new(&path)
+                .current_dir(&dir)
                 .arg("/d")
                 .creation_flags(CREATE_NO_WINDOW)
                 .stdin(Stdio::piped())
@@ -3578,7 +3579,7 @@ pub(crate) mod test_support {
                 .and_then(|s| s.to_str())
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            let line = format!("\"{}\" /d\r\n", child_path.display());
+            let line = format!(".\\{file_name} /d\r\n");
             let stdin = self
                 .child
                 .stdin
