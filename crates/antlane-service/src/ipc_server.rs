@@ -825,6 +825,12 @@ impl RequestHandler for AntlaneEngine {
                         message: e.to_string(),
                     },
                 },
+                IpcRequest::CheckAiExitProbes => match self.check_ai_exit_probes().await {
+                    Ok(items) => IpcResponse::AiExitProbes { items },
+                    Err(e) => IpcResponse::Error {
+                        message: e.to_string(),
+                    },
+                },
             }
         })
     }

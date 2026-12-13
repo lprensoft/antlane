@@ -766,6 +766,10 @@ const zhCN = {
   "dash.aiProbeChecking": "探测中",
   "dash.aiProbeSplitExit": "独立分流出口",
   "dash.aiProbeApiFallback": "API 区域检测",
+  "dash.aiProbeRegionSupported": "出口地区支持（仅地区推断，不代表实际风控放行）",
+  "dash.aiProbeRegionRestricted": "地区受限（基于出口地区推断）",
+  "dash.aiProbeUnknown": "未知",
+  "dash.aiProbeAuthRequired": "API 需鉴权，无法确认区域可用性",
 
   "proxies.tabMihomo": "内置内核策略组",
   "proxies.tabExternal": "独立代理服务器 ({count})",
@@ -1807,6 +1811,10 @@ const zhTW: Record<TranslationKey, string> = {
   "dash.aiProbeChecking": "偵測中",
   "dash.aiProbeSplitExit": "獨立分流出口",
   "dash.aiProbeApiFallback": "API 區域偵測",
+  "dash.aiProbeRegionSupported": "出口地區支援（僅地區推斷，不代表實際風控放行）",
+  "dash.aiProbeRegionRestricted": "地區受限（基於出口地區推斷）",
+  "dash.aiProbeUnknown": "未知",
+  "dash.aiProbeAuthRequired": "API 需驗證，無法確認區域可用性",
 
   "proxies.tabMihomo": "內建核心策略群組",
   "proxies.tabExternal": "獨立代理伺服器 ({count})",
@@ -2846,6 +2854,10 @@ const en: Record<TranslationKey, string> = {
   "dash.aiProbeChecking": "Checking",
   "dash.aiProbeSplitExit": "Routed via separate exit",
   "dash.aiProbeApiFallback": "API region check",
+  "dash.aiProbeRegionSupported": "Region supported (inferred from exit IP only, not verified by service)",
+  "dash.aiProbeRegionRestricted": "Region restricted (inferred from exit IP)",
+  "dash.aiProbeUnknown": "Unknown",
+  "dash.aiProbeAuthRequired": "API requires auth; regional availability unverified",
 
   "proxies.tabMihomo": "Built-in Core Nodes",
   "proxies.tabExternal": "Custom Servers ({count})",
@@ -3885,6 +3897,10 @@ const ru: Record<TranslationKey, string> = {
   "dash.aiProbeChecking": "Проверка",
   "dash.aiProbeSplitExit": "Отдельный выход",
   "dash.aiProbeApiFallback": "Проверка региона API",
+  "dash.aiProbeRegionSupported": "Регион поддерживается (по выходному IP, без проверки сервиса)",
+  "dash.aiProbeRegionRestricted": "Регион ограничен (по выходному IP)",
+  "dash.aiProbeUnknown": "Неизвестно",
+  "dash.aiProbeAuthRequired": "API требует авторизации; доступность региона не подтверждена",
 
   "proxies.tabMihomo": "Узлы встроенного ядра",
   "proxies.tabExternal": "Свои серверы ({count})",

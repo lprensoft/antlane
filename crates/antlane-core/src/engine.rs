@@ -13,7 +13,7 @@ pub use crate::mihomo::validate_standard_user_mihomo_config_change;
 use crate::mihomo_profiles::now_unix_ms;
 use crate::nat_table::NatTable;
 use crate::process_tree::ProcessTreeTracker;
-use crate::proxy_client::{lookup_exit_ip_via_proxy, probe_proxy};
+use crate::proxy_client::{lookup_exit_ip_via_proxy, probe_ai_exits_via_proxy, probe_proxy};
 use crate::service_resolver::ServicePidResolver;
 use crate::traffic_stats::{
     classify_mihomo_chains, traffic_stats_path, TrafficStatsCollector,
@@ -22,7 +22,8 @@ use crate::wfp::{write_wfp_audit_manifest, WfpManager};
 use crate::windivert_ffi::WinDivertApi;
 use antlane_common::{
     compile_valid_lan_targets, custom_proxy_mihomo_name, is_valid_package_family_name,
-    normalize_and_validate_direct_bypass_config, parse_custom_proxy_mihomo_name, AppConfig,
+    normalize_and_validate_direct_bypass_config, parse_custom_proxy_mihomo_name,
+    AiServiceProbeResult, AppConfig,
     AppRule, BackupEnvelopeInfo, BackupImportResult, BackupPreview, BackupUiPrefs, BackupWarning,
     ConnectionEvent, DiagnosticsSnapshot, DirectBypassConfig, DnsProxyScope, EngineStatus,
     ExitIpInfo, GeoAssetInfo, MatchMode, MihomoConfig, MihomoDnsConfig, MihomoMode, MihomoProfile,
@@ -1944,7 +1945,9 @@ impl AntlaneEngine {
         Ok((port, token))
     }
 
-    pub async fn check_exit_ip(&self) -> Result<ExitIpInfo> {
+    async fn resolve_exit_probe_proxy(
+        &self,
+    ) -> Result<(ProxyServerConfig, String, String, Option<MihomoMode>)> {
         let mihomo_status = self.mihomo.status().await;
         if mihomo_status.config.enabled {
             if !mihomo_status.running {
@@ -1954,13 +1957,12 @@ impl AntlaneEngine {
                 .mihomo
                 .runtime_proxy()
                 .ok_or_else(|| anyhow!("内置代理内核监听端口尚未就绪"))?;
-            return lookup_exit_ip_via_proxy(
-                &proxy,
+            return Ok((
+                proxy,
                 "mihomo".to_string(),
                 String::new(),
                 Some(mihomo_status.config.mode),
-            )
-            .await;
+            ));
         }
 
         let custom_proxy = {
@@ -1973,7 +1975,17 @@ impl AntlaneEngine {
         let proxy = custom_proxy
             .ok_or_else(|| anyhow!("未配置可用的代理服务器，请先启用内置内核或添加独立代理"))?;
         let via_label = proxy.name.clone();
-        lookup_exit_ip_via_proxy(&proxy, "custom_proxy".to_string(), via_label, None).await
+        Ok((proxy, "custom_proxy".to_string(), via_label, None))
+    }
+
+    pub async fn check_exit_ip(&self) -> Result<ExitIpInfo> {
+        let (proxy, via_kind, via_label, mihomo_mode) = self.resolve_exit_probe_proxy().await?;
+        lookup_exit_ip_via_proxy(&proxy, via_kind, via_label, mihomo_mode).await
+    }
+
+    pub async fn check_ai_exit_probes(&self) -> Result<Vec<AiServiceProbeResult>> {
+        let (proxy, _, _, _) = self.resolve_exit_probe_proxy().await?;
+        Ok(probe_ai_exits_via_proxy(&proxy).await)
     }
 
     pub async fn set_engine_enabled(&self, enabled: bool) -> Result<()> {

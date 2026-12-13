@@ -4263,6 +4263,32 @@ tbody tr:hover td {
   color: var(--accent);
 }
 
+.dash-ai-pill.is-inferred {
+  background: var(--info-soft);
+  border-color: rgba(83, 182, 232, 0.34);
+}
+
+.dash-ai-pill.is-inferred .dash-ai-name {
+  color: var(--text);
+}
+
+.dash-ai-pill.is-inferred .dash-ai-status {
+  color: var(--info);
+}
+
+.dash-ai-pill.is-unknown {
+  background: var(--warn-soft);
+  border-color: var(--warn-border);
+}
+
+.dash-ai-pill.is-unknown .dash-ai-name {
+  color: var(--text);
+}
+
+.dash-ai-pill.is-unknown .dash-ai-status {
+  color: var(--warn);
+}
+
 .dash-ai-pill.is-restricted {
   background: var(--danger-soft);
   border-color: var(--danger-border);

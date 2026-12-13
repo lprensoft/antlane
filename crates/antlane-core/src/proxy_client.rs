@@ -783,7 +783,9 @@ const MAX_EXIT_IP_RESP_BYTES: usize = 64 * 1024;
 const MAX_GEMINI_RAW_RESP_BYTES: usize = 256 * 1024;
 const MAX_GEMINI_DECOMPRESSED_BYTES: usize = 512 * 1024;
 const EXIT_IP_PROVIDER_TIMEOUT: Duration = Duration::from_millis(3500);
+const AI_TRACE_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 const AI_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const GEMINI_HTML_HOP_BUDGET: Duration = Duration::from_millis(3200);
 const AI_BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1193,16 +1195,27 @@ fn parse_ippure_info(body: &str) -> Result<ParsedExitIp> {
     let risk_score = parse_risk_score(v.get("fraudScore"));
     let risk_provider = risk_score.map(|_| "IPPure".to_string());
     let is_residential = v.get("isResidential").and_then(|x| x.as_bool());
+    let is_mobile = v
+        .get("isMobile")
+        .or_else(|| v.get("is_mobile"))
+        .and_then(|x| x.as_bool());
     let is_datacenter = v
         .get("isDataCenter")
         .or_else(|| v.get("isDatacenter"))
         .and_then(|x| x.as_bool());
-    let network_type = match (is_residential, is_datacenter) {
-        (Some(true), _) => Some(ExitIpNetworkType::Residential),
-        (Some(false), _) => Some(ExitIpNetworkType::Datacenter),
-        (None, Some(true)) => Some(ExitIpNetworkType::Datacenter),
-        (None, Some(false)) => Some(ExitIpNetworkType::Residential),
-        (None, None) => None,
+    let network_type = if is_residential == Some(true) {
+        Some(ExitIpNetworkType::Residential)
+    } else if is_mobile == Some(true) {
+        Some(ExitIpNetworkType::Mobile)
+    } else if is_datacenter == Some(true) {
+        Some(ExitIpNetworkType::Datacenter)
+    } else if is_residential == Some(false)
+        || is_mobile == Some(false)
+        || is_datacenter == Some(false)
+    {
+        Some(ExitIpNetworkType::Unknown)
+    } else {
+        None
     };
     let is_native = v.get("isBroadcast").and_then(|x| x.as_bool()).map(|b| !b);
 
@@ -1252,8 +1265,8 @@ fn parse_ipquery_info(body: &str) -> Result<ParsedExitIp> {
         Some(ExitIpNetworkType::Mobile)
     } else if is_datacenter == Some(true) {
         Some(ExitIpNetworkType::Datacenter)
-    } else if is_datacenter == Some(false) {
-        Some(ExitIpNetworkType::Residential)
+    } else if is_mobile == Some(false) || is_datacenter == Some(false) {
+        Some(ExitIpNetworkType::Unknown)
     } else {
         None
     };
@@ -1386,14 +1399,13 @@ fn parse_cloudflare_trace(body: &str) -> Result<ParsedExitIp> {
     })
 }
 
-async fn https_get_over_proxy_flex(
+async fn https_get_over_proxy_flex_until(
     proxy: &ProxyServerConfig,
     host: &str,
     path: &str,
-    req_timeout: Duration,
+    deadline: TokioInstant,
     opts: &FlexHttpOptions<'_>,
 ) -> Result<FlexHttpResponse> {
-    let deadline = TokioInstant::now() + req_timeout;
     let remaining = deadline.saturating_duration_since(TokioInstant::now());
     if remaining.is_zero() {
         return Err(anyhow!("Exit IP request timed out before connecting"));
@@ -1438,6 +1450,23 @@ async fn https_get_over_proxy_flex(
     .await
 }
 
+async fn https_get_over_proxy_flex(
+    proxy: &ProxyServerConfig,
+    host: &str,
+    path: &str,
+    req_timeout: Duration,
+    opts: &FlexHttpOptions<'_>,
+) -> Result<FlexHttpResponse> {
+    https_get_over_proxy_flex_until(
+        proxy,
+        host,
+        path,
+        TokioInstant::now() + req_timeout,
+        opts,
+    )
+    .await
+}
+
 async fn https_get_over_proxy(
     proxy: &ProxyServerConfig,
     host: &str,
@@ -1453,6 +1482,13 @@ async fn https_get_over_proxy(
 fn is_openai_unsupported_country(cc: &str) -> bool {
     matches!(
         cc,
+        "BY" | "CN" | "CU" | "HK" | "IR" | "KP" | "MO" | "RU" | "SY" | "VE"
+    )
+}
+
+fn is_anthropic_unsupported_country(cc: &str) -> bool {
+    matches!(
+        cc,
         "AF" | "BY"
             | "CF"
             | "CN"
@@ -1461,26 +1497,13 @@ fn is_openai_unsupported_country(cc: &str) -> bool {
             | "HK"
             | "IR"
             | "KP"
-            | "LY"
             | "MO"
             | "RU"
             | "SD"
-            | "SO"
             | "SS"
             | "SY"
             | "VE"
             | "YE"
-    )
-}
-
-fn is_anthropic_unsupported_country(cc: &str) -> bool {
-    is_openai_unsupported_country(cc)
-}
-
-fn is_gemini_unsupported_country(cc: &str) -> bool {
-    matches!(
-        cc,
-        "BY" | "CN" | "CU" | "HK" | "IR" | "KP" | "MO" | "RU" | "SY"
     )
 }
 
@@ -1756,6 +1779,7 @@ fn classify_ai_trace_result(
                     exit_ip: Some(parsed.ip),
                     latency_ms,
                     detail: Some("region_unsupported".to_string()),
+                    region_inferred: true,
                 }
             } else {
                 AiServiceProbeResult {
@@ -1764,7 +1788,8 @@ fn classify_ai_trace_result(
                     country_code: Some(cc),
                     exit_ip: Some(parsed.ip),
                     latency_ms,
-                    detail: None,
+                    detail: Some("region_supported".to_string()),
+                    region_inferred: true,
                 }
             }
         }
@@ -1775,6 +1800,7 @@ fn classify_ai_trace_result(
             exit_ip: Some(parsed.ip),
             latency_ms,
             detail: Some("unknown_region".to_string()),
+            region_inferred: false,
         },
     }
 }
@@ -1786,7 +1812,7 @@ async fn probe_trace_ai_service(
     is_unsupported: fn(&str) -> bool,
 ) -> AiServiceProbeResult {
     let started = Instant::now();
-    let res = https_get_over_proxy(proxy, host, "/cdn-cgi/trace", AI_PROBE_TIMEOUT)
+    let res = https_get_over_proxy(proxy, host, "/cdn-cgi/trace", AI_TRACE_PROBE_TIMEOUT)
         .await
         .and_then(|body| parse_cloudflare_trace(&body));
     let latency_ms = started.elapsed().as_millis() as u64;
@@ -1799,50 +1825,45 @@ async fn probe_trace_ai_service(
             exit_ip: None,
             latency_ms,
             detail: sanitize_geo_text(Some(&e.to_string()), 120),
+            region_inferred: false,
         },
     }
+}
+
+fn extract_gemini_country_code(html: &str) -> Option<String> {
+    for marker in [",2,1,200,\"", ",2,1,200,\\\""] {
+        for (idx, _) in html.match_indices(marker) {
+            let after = &html[idx + marker.len()..];
+            if let Some(candidate) = after.get(..3) {
+                if candidate.bytes().all(|b| b.is_ascii_alphabetic()) {
+                    let upper = candidate.to_ascii_uppercase();
+                    if let Some(cc) = iso_alpha3_to_alpha2(&upper) {
+                        return Some(cc.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    for marker in ["\"countryCode\":\"", "\\\"countryCode\\\":\\\""] {
+        for (idx, _) in html.match_indices(marker) {
+            let after = &html[idx + marker.len()..];
+            if let Some(candidate) = after.get(..2) {
+                if let Some(cc) = sanitize_country_code(Some(candidate)) {
+                    return Some(cc);
+                }
+            }
+        }
+    }
+
+    None
 }
 
 fn parse_gemini_html(html: &str) -> Option<(AiServiceProbeStatus, Option<String>)> {
     let has_true = html.contains("45631641,null,true");
     let has_false = html.contains("45631641,null,false");
-    let mut country_code: Option<String> = None;
+    let country_code = extract_gemini_country_code(html);
 
-    for marker in [",2,1,200,\"", ",2,1,200,\\\""] {
-        if let Some(idx) = html.find(marker) {
-            let after = &html[idx + marker.len()..];
-            if after.len() >= 3 {
-                let candidate = &after[..3];
-                if candidate.bytes().all(|b| b.is_ascii_alphabetic()) {
-                    let upper = candidate.to_ascii_uppercase();
-                    if let Some(cc) = iso_alpha3_to_alpha2(&upper) {
-                        country_code = Some(cc.to_string());
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    if country_code.is_none() {
-        for marker in ["\"countryCode\":\"", "\\\"countryCode\\\":\\\""] {
-            if let Some(idx) = html.find(marker) {
-                let after = &html[idx + marker.len()..];
-                if after.len() >= 2 {
-                    if let Some(cc) = sanitize_country_code(Some(&after[..2])) {
-                        country_code = Some(cc);
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    if let Some(ref cc) = country_code {
-        if is_gemini_unsupported_country(cc) {
-            return Some((AiServiceProbeStatus::Restricted, country_code));
-        }
-    }
     if has_true {
         return Some((AiServiceProbeStatus::Available, country_code));
     }
@@ -1854,21 +1875,16 @@ fn parse_gemini_html(html: &str) -> Option<(AiServiceProbeStatus, Option<String>
 
 fn parse_gemini_api_fallback(status_code: u16, body: &str) -> (AiServiceProbeStatus, Option<String>) {
     let lower = body.to_ascii_lowercase();
-    if lower.contains("user location is not supported") || lower.contains("failed_precondition") {
+    if lower.contains("user location is not supported") {
         return (
             AiServiceProbeStatus::Restricted,
             Some("api_region_unsupported".to_string()),
         );
     }
-    if matches!(status_code, 400 | 401 | 403)
-        && (lower.contains("api key")
-            || lower.contains("api_key_invalid")
-            || lower.contains("unauthenticated")
-            || lower.contains("permission_denied"))
-    {
+    if matches!(status_code, 400 | 401 | 403) {
         return (
-            AiServiceProbeStatus::Available,
-            Some("api_fallback".to_string()),
+            AiServiceProbeStatus::Unknown,
+            Some("api_auth_required".to_string()),
         );
     }
     if (200..300).contains(&status_code) {
@@ -1915,6 +1931,8 @@ fn resolve_allowed_gemini_redirect(current_host: &str, location: &str) -> Option
 
 async fn probe_gemini_exit(proxy: &ProxyServerConfig) -> AiServiceProbeResult {
     let started = Instant::now();
+    let total_deadline = TokioInstant::now() + AI_PROBE_TIMEOUT;
+    let html_deadline = (TokioInstant::now() + GEMINI_HTML_HOP_BUDGET).min(total_deadline);
     let html_opts = FlexHttpOptions {
         user_agent: AI_BROWSER_USER_AGENT,
         accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -1929,9 +1947,11 @@ async fn probe_gemini_exit(proxy: &ProxyServerConfig) -> AiServiceProbeResult {
     let mut host = "gemini.google.com".to_string();
     let mut path = "/".to_string();
     let mut html_error: Option<String> = None;
+    let mut extracted_country_code: Option<String> = None;
 
     for _hop in 0..=2 {
-        match https_get_over_proxy_flex(proxy, &host, &path, AI_PROBE_TIMEOUT, &html_opts).await {
+        match https_get_over_proxy_flex_until(proxy, &host, &path, html_deadline, &html_opts).await
+        {
             Ok(resp) => {
                 if matches!(resp.status_code, 301 | 302 | 303 | 307 | 308) {
                     if let Some(loc) = resp.location.as_deref() {
@@ -1950,6 +1970,9 @@ async fn probe_gemini_exit(proxy: &ProxyServerConfig) -> AiServiceProbeResult {
                 }
                 if (200..300).contains(&resp.status_code) {
                     let html = String::from_utf8_lossy(&resp.body);
+                    if extracted_country_code.is_none() {
+                        extracted_country_code = extract_gemini_country_code(&html);
+                    }
                     if let Some((status, country_code)) = parse_gemini_html(&html) {
                         return AiServiceProbeResult {
                             service: "gemini".to_string(),
@@ -1962,6 +1985,7 @@ async fn probe_gemini_exit(proxy: &ProxyServerConfig) -> AiServiceProbeResult {
                             } else {
                                 None
                             },
+                            region_inferred: false,
                         };
                     }
                 } else {
@@ -1976,6 +2000,21 @@ async fn probe_gemini_exit(proxy: &ProxyServerConfig) -> AiServiceProbeResult {
         }
     }
 
+    if total_deadline
+        .saturating_duration_since(TokioInstant::now())
+        .is_zero()
+    {
+        return AiServiceProbeResult {
+            service: "gemini".to_string(),
+            status: AiServiceProbeStatus::Error,
+            country_code: extracted_country_code,
+            exit_ip: None,
+            latency_ms: started.elapsed().as_millis() as u64,
+            detail: html_error.or_else(|| Some("timeout".to_string())),
+            region_inferred: false,
+        };
+    }
+
     let api_opts = FlexHttpOptions {
         user_agent: concat!("Antlane/", env!("CARGO_PKG_VERSION")),
         accept: "application/json",
@@ -1986,11 +2025,11 @@ async fn probe_gemini_exit(proxy: &ProxyServerConfig) -> AiServiceProbeResult {
         allow_non_2xx: true,
         allow_gzip: false,
     };
-    match https_get_over_proxy_flex(
+    match https_get_over_proxy_flex_until(
         proxy,
         "generativelanguage.googleapis.com",
         "/v1beta/models",
-        AI_PROBE_TIMEOUT,
+        total_deadline,
         &api_opts,
     )
     .await
@@ -2001,19 +2040,21 @@ async fn probe_gemini_exit(proxy: &ProxyServerConfig) -> AiServiceProbeResult {
             AiServiceProbeResult {
                 service: "gemini".to_string(),
                 status,
-                country_code: None,
+                country_code: extracted_country_code,
                 exit_ip: None,
                 latency_ms: started.elapsed().as_millis() as u64,
                 detail,
+                region_inferred: false,
             }
         }
         Err(e) => AiServiceProbeResult {
             service: "gemini".to_string(),
             status: AiServiceProbeStatus::Error,
-            country_code: None,
+            country_code: extracted_country_code,
             exit_ip: None,
             latency_ms: started.elapsed().as_millis() as u64,
             detail: html_error.or_else(|| sanitize_geo_text(Some(&e.to_string()), 120)),
+            region_inferred: false,
         },
     }
 }
@@ -2065,24 +2106,7 @@ pub async fn lookup_exit_ip_via_proxy(
     via_label: String,
     mihomo_mode: Option<MihomoMode>,
 ) -> Result<ExitIpInfo> {
-    let (primary_res, chatgpt_probe, claude_probe, gemini_probe) = tokio::join!(
-        lookup_primary_exit_ip(proxy),
-        probe_trace_ai_service(
-            proxy,
-            "chatgpt",
-            "chatgpt.com",
-            is_openai_unsupported_country
-        ),
-        probe_trace_ai_service(
-            proxy,
-            "claude",
-            "claude.ai",
-            is_anthropic_unsupported_country
-        ),
-        probe_gemini_exit(proxy),
-    );
-
-    let (parsed, provider, latency_ms) = primary_res?;
+    let (parsed, provider, latency_ms) = lookup_primary_exit_ip(proxy).await?;
     let checked_at_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -2107,8 +2131,27 @@ pub async fn lookup_exit_ip_via_proxy(
         risk_provider: parsed.risk_provider,
         network_type: parsed.network_type,
         is_native: parsed.is_native,
-        ai_probes: vec![chatgpt_probe, claude_probe, gemini_probe],
+        ai_probes: Vec::new(),
     })
+}
+
+pub async fn probe_ai_exits_via_proxy(proxy: &ProxyServerConfig) -> Vec<AiServiceProbeResult> {
+    let (chatgpt_probe, claude_probe, gemini_probe) = tokio::join!(
+        probe_trace_ai_service(
+            proxy,
+            "chatgpt",
+            "chatgpt.com",
+            is_openai_unsupported_country
+        ),
+        probe_trace_ai_service(
+            proxy,
+            "claude",
+            "claude.ai",
+            is_anthropic_unsupported_country
+        ),
+        probe_gemini_exit(proxy),
+    );
+    vec![chatgpt_probe, claude_probe, gemini_probe]
 }
 
 fn base64_encode(input: &[u8]) -> String {
@@ -3009,6 +3052,7 @@ mod tests {
             "country": "US",
             "fraudScore": 150,
             "isResidential": false,
+            "isDataCenter": true,
             "isBroadcast": true
         }"#;
         let parsed_dc = parse_ippure_info(ippure_dc).unwrap();
@@ -3017,6 +3061,17 @@ mod tests {
         assert_eq!(parsed_dc.risk_score, Some(100));
         assert_eq!(parsed_dc.network_type, Some(ExitIpNetworkType::Datacenter));
         assert_eq!(parsed_dc.is_native, Some(false));
+
+        let ippure_nonres_ambiguous = r#"{
+            "ip": "198.51.100.10",
+            "asn": 64512,
+            "asOrganization": "Campus Net",
+            "country": "US",
+            "fraudScore": 10,
+            "isResidential": false
+        }"#;
+        let parsed_amb = parse_ippure_info(ippure_nonres_ambiguous).unwrap();
+        assert_eq!(parsed_amb.network_type, Some(ExitIpNetworkType::Unknown));
 
         assert!(parse_ippure_info(r#"{"ip":"invalid"}"#).is_err());
 
@@ -3045,48 +3100,91 @@ mod tests {
         assert_eq!(parsed_mob.network_type, Some(ExitIpNetworkType::Mobile));
         assert_eq!(parsed_mob.risk_score, Some(8));
 
-        let ipquery_res = r#"{
+        let ipquery_unknown = r#"{
             "ip": "24.5.1.2",
             "isp": { "asn": 7922, "org": "Comcast" },
             "location": { "country_code": "US" },
             "risk": { "is_mobile": false, "is_datacenter": false, "risk_score": 0 }
         }"#;
-        let parsed_res = parse_ipquery_info(ipquery_res).unwrap();
-        assert_eq!(parsed_res.network_type, Some(ExitIpNetworkType::Residential));
+        let parsed_unk = parse_ipquery_info(ipquery_unknown).unwrap();
+        assert_eq!(parsed_unk.network_type, Some(ExitIpNetworkType::Unknown));
     }
 
     #[test]
     fn ai_exit_probe_parsers_and_classifiers_work_for_chatgpt_claude_and_gemini() {
         let cf_us = parse_cloudflare_trace("ip=73.15.22.10\nloc=US\n").unwrap();
-        let gpt_us = classify_ai_trace_result("chatgpt", cf_us.clone(), 42, is_openai_unsupported_country);
+        let gpt_us =
+            classify_ai_trace_result("chatgpt", cf_us.clone(), 42, is_openai_unsupported_country);
         assert_eq!(gpt_us.status, AiServiceProbeStatus::Available);
         assert_eq!(gpt_us.country_code.as_deref(), Some("US"));
         assert_eq!(gpt_us.exit_ip.as_deref(), Some("73.15.22.10"));
+        assert!(gpt_us.region_inferred);
+
+        // Divergent policy regions: AF is supported on OpenAI, restricted on Anthropic; LY/SO supported on both
+        let cf_af = parse_cloudflare_trace("ip=103.5.1.1\nloc=AF\n").unwrap();
+        let gpt_af =
+            classify_ai_trace_result("chatgpt", cf_af.clone(), 20, is_openai_unsupported_country);
+        let claude_af =
+            classify_ai_trace_result("claude", cf_af, 20, is_anthropic_unsupported_country);
+        assert_eq!(gpt_af.status, AiServiceProbeStatus::Available);
+        assert_eq!(claude_af.status, AiServiceProbeStatus::Restricted);
+
+        for cc in ["LY", "SO"] {
+            let trace = parse_cloudflare_trace(&format!("ip=198.51.100.2\nloc={cc}\n")).unwrap();
+            assert_eq!(
+                classify_ai_trace_result("chatgpt", trace.clone(), 15, is_openai_unsupported_country)
+                    .status,
+                AiServiceProbeStatus::Available
+            );
+            assert_eq!(
+                classify_ai_trace_result("claude", trace, 15, is_anthropic_unsupported_country)
+                    .status,
+                AiServiceProbeStatus::Available
+            );
+        }
 
         let cf_hk = parse_cloudflare_trace("ip=45.64.240.1\nloc=HK\n").unwrap();
-        let claude_hk = classify_ai_trace_result("claude", cf_hk, 35, is_anthropic_unsupported_country);
+        let claude_hk =
+            classify_ai_trace_result("claude", cf_hk, 35, is_anthropic_unsupported_country);
         assert_eq!(claude_hk.status, AiServiceProbeStatus::Restricted);
         assert_eq!(claude_hk.country_code.as_deref(), Some("HK"));
         assert_eq!(claude_hk.detail.as_deref(), Some("region_unsupported"));
+        assert!(claude_hk.region_inferred);
 
         let cf_cn = parse_cloudflare_trace("ip=223.5.5.5\nloc=CN\n").unwrap();
         let gpt_cn = classify_ai_trace_result("chatgpt", cf_cn, 10, is_openai_unsupported_country);
         assert_eq!(gpt_cn.status, AiServiceProbeStatus::Restricted);
 
+        // Gemini web supports HK & MO; HTML parser trusts live 45631641 marker directly
         assert_eq!(
             parse_gemini_html("...45631641,null,true,[[...],2,1,200,\"USA\",0]..."),
             Some((AiServiceProbeStatus::Available, Some("US".to_string())))
         );
         assert_eq!(
+            parse_gemini_html("...45631641,null,true,[[...],2,1,200,\"HKG\",0]..."),
+            Some((AiServiceProbeStatus::Available, Some("HK".to_string())))
+        );
+        assert_eq!(
             parse_gemini_html("...45631641,null,false,[[...],2,1,200,\"HKG\",0]..."),
             Some((AiServiceProbeStatus::Restricted, Some("HK".to_string())))
         );
-        assert_eq!(
-            parse_gemini_html("...45631641,null,true,[[...],2,1,200,\"CHN\",0]..."),
-            Some((AiServiceProbeStatus::Restricted, Some("CN".to_string())))
-        );
         assert_eq!(parse_gemini_html("<html><body>consent</body></html>"), None);
 
+        // UTF-8 multi-byte boundary safety regression tests (must never panic)
+        assert_eq!(
+            parse_gemini_html("...45631641,null,true,[[...],2,1,200,\"中文测试\",0]..."),
+            Some((AiServiceProbeStatus::Available, None))
+        );
+        assert_eq!(
+            parse_gemini_html("...45631641,null,true,\"countryCode\":\"中\"..."),
+            Some((AiServiceProbeStatus::Available, None))
+        );
+        assert_eq!(
+            parse_gemini_html("...45631641,null,true,2,1,200,\"中\",2,1,200,\"SGP\"..."),
+            Some((AiServiceProbeStatus::Available, Some("SG".to_string())))
+        );
+
+        // Gemini API fallback: only explicit location-not-supported is Restricted; auth errors are Unknown
         assert_eq!(
             parse_gemini_api_fallback(
                 400,
@@ -3099,12 +3197,42 @@ mod tests {
         );
         assert_eq!(
             parse_gemini_api_fallback(
-                403,
-                r#"{"error":{"code":403,"message":"Method doesn't allow unregistered callers (callers without established identity). Please use API Key or other form of API credential."}}"#
+                400,
+                r#"{"error":{"code":400,"message":"Billing must be enabled.","status":"FAILED_PRECONDITION"}}"#
             ),
             (
-                AiServiceProbeStatus::Available,
-                Some("api_fallback".to_string())
+                AiServiceProbeStatus::Unknown,
+                Some("api_auth_required".to_string())
+            )
+        );
+        assert_eq!(
+            parse_gemini_api_fallback(
+                400,
+                r#"{"error":{"code":400,"message":"API key not valid. Please pass a valid API key.","status":"INVALID_ARGUMENT","details":[{"reason":"API_KEY_INVALID"}]}}"#
+            ),
+            (
+                AiServiceProbeStatus::Unknown,
+                Some("api_auth_required".to_string())
+            )
+        );
+        assert_eq!(
+            parse_gemini_api_fallback(
+                401,
+                r#"{"error":{"code":401,"message":"Request had invalid authentication credentials.","status":"UNAUTHENTICATED"}}"#
+            ),
+            (
+                AiServiceProbeStatus::Unknown,
+                Some("api_auth_required".to_string())
+            )
+        );
+        assert_eq!(
+            parse_gemini_api_fallback(
+                403,
+                r#"{"error":{"code":403,"message":"Method doesn't allow unregistered callers (callers without established identity). Please use API Key or other form of API credential.","status":"PERMISSION_DENIED"}}"#
+            ),
+            (
+                AiServiceProbeStatus::Unknown,
+                Some("api_auth_required".to_string())
             )
         );
         assert_eq!(

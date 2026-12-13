@@ -373,7 +373,7 @@ export interface ProxyHealthStatus {
 
 export type ExitIpNetworkType = "residential" | "datacenter" | "mobile" | "unknown";
 
-export type AiServiceProbeStatus = "available" | "restricted" | "error";
+export type AiServiceProbeStatus = "available" | "restricted" | "unknown" | "error";
 
 export interface AiServiceProbeResult {
   service: string;
@@ -382,6 +382,7 @@ export interface AiServiceProbeResult {
   exit_ip?: string | null;
   latency_ms: number;
   detail?: string | null;
+  region_inferred?: boolean;
 }
 
 export interface ExitIpInfo {

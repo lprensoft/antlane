@@ -40,6 +40,7 @@ pub enum ExitIpNetworkType {
 pub enum AiServiceProbeStatus {
     Available,
     Restricted,
+    Unknown,
     Error,
 }
 
@@ -55,6 +56,8 @@ pub struct AiServiceProbeResult {
     pub latency_ms: u64,
     #[serde(default)]
     pub detail: Option<String>,
+    #[serde(default)]
+    pub region_inferred: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -963,6 +966,7 @@ pub enum IpcRequest {
     },
     ClearTrafficStats,
     CheckExitIp,
+    CheckAiExitProbes,
     Shutdown,
     Ping,
 }
@@ -1000,6 +1004,7 @@ impl IpcRequest {
             | Self::TestMihomoProxyDelay { .. }
             | Self::TestMihomoGroupDelay { .. }
             | Self::CheckExitIp
+            | Self::CheckAiExitProbes
             | Self::ReloadMihomo
             | Self::GetMihomoRules
             | Self::ListGeoAssets
@@ -1114,6 +1119,9 @@ pub enum IpcResponse {
     },
     ExitIp {
         data: Box<ExitIpInfo>,
+    },
+    AiExitProbes {
+        items: Vec<AiServiceProbeResult>,
     },
     Error { message: String },
 }
@@ -1243,6 +1251,7 @@ mod tests {
                 timeout_ms: None,
             },
             IpcRequest::CheckExitIp,
+            IpcRequest::CheckAiExitProbes,
             IpcRequest::ReloadMihomo,
             IpcRequest::GetMihomoRules,
             IpcRequest::ListGeoAssets,
@@ -1541,5 +1550,15 @@ mod tests {
         assert_eq!(parsed.network_type, None);
         assert_eq!(parsed.is_native, None);
         assert!(parsed.ai_probes.is_empty());
+
+        let legacy_probe_json = r#"{
+            "service": "chatgpt",
+            "status": "available",
+            "country_code": "US",
+            "latency_ms": 50
+        }"#;
+        let parsed_probe: AiServiceProbeResult = serde_json::from_str(legacy_probe_json).unwrap();
+        assert_eq!(parsed_probe.status, AiServiceProbeStatus::Available);
+        assert!(!parsed_probe.region_inferred);
     }
 }

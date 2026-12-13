@@ -61,6 +61,8 @@ interface DashboardPageProps {
   exitIpInfo: ExitIpInfo | null;
   exitIpLoading: boolean;
   exitIpError: string | null;
+  aiExitProbes: AiServiceProbeResult[] | null;
+  aiProbesLoading: boolean;
   onRefreshExitIp: () => void;
   t: (key: TranslationKey, params?: Record<string, string | number>) => string;
   onToggleEngine: () => void;
@@ -267,13 +269,28 @@ function formatAiProbePill(
   let statusText = t("dash.aiProbeError");
 
   if (probe.status === "available") {
-    toneClass = "is-ok";
-    badgeText = cc ? `✓ ${cc}` : "✓";
-    statusText = t("dash.aiProbeAvailable");
+    if (probe.region_inferred) {
+      toneClass = "is-inferred";
+      badgeText = cc ? `• ${cc}` : "•";
+      statusText = t("dash.aiProbeRegionSupported");
+    } else {
+      toneClass = "is-ok";
+      badgeText = cc ? `✓ ${cc}` : "✓";
+      statusText = t("dash.aiProbeAvailable");
+    }
   } else if (probe.status === "restricted") {
     toneClass = "is-restricted";
     badgeText = cc ? `✗ ${cc}` : "✗";
-    statusText = t("dash.aiProbeRestricted");
+    statusText = probe.region_inferred
+      ? t("dash.aiProbeRegionRestricted")
+      : t("dash.aiProbeRestricted");
+  } else if (probe.status === "unknown") {
+    toneClass = "is-unknown";
+    badgeText = cc ? `? ${cc}` : "?";
+    statusText =
+      probe.detail === "api_auth_required"
+        ? t("dash.aiProbeAuthRequired")
+        : t("dash.aiProbeUnknown");
   }
 
   const parts: string[] = [`${serviceLabel} · ${statusText}`];
@@ -473,6 +490,8 @@ export function DashboardPage({
   exitIpInfo,
   exitIpLoading,
   exitIpError,
+  aiExitProbes,
+  aiProbesLoading,
   onRefreshExitIp,
   t,
   onToggleEngine,
@@ -1190,7 +1209,7 @@ export function DashboardPage({
                 <button
                   type="button"
                   className="dash-icon-btn"
-                  disabled={!exitProbeAvailable || exitIpLoading}
+                  disabled={!exitProbeAvailable || exitIpLoading || aiProbesLoading}
                   aria-label={t("dash.exitIpRefreshAria")}
                   title={t("dash.exitIpRefreshAria")}
                   onClick={onRefreshExitIp}
@@ -1198,7 +1217,7 @@ export function DashboardPage({
                   <RefreshIcon
                     width={13}
                     height={13}
-                    className={exitIpLoading ? "dash-spin" : undefined}
+                    className={exitIpLoading || aiProbesLoading ? "dash-spin" : undefined}
                   />
                 </button>
               </div>
@@ -1339,13 +1358,14 @@ export function DashboardPage({
 
             <div className="dash-ai-probes">
               {AI_PROBE_SERVICES.map(({ id, label }) => {
-                const probe = exitIpInfo?.ai_probes?.find((p) => p.service === id);
+                const activeProbes = aiExitProbes ?? exitIpInfo?.ai_probes ?? [];
+                const probe = activeProbes.find((p) => p.service === id);
                 const pill = formatAiProbePill(
                   label,
                   probe,
                   exitIpInfo?.ip ?? null,
                   maskExitIp,
-                  exitIpLoading,
+                  aiProbesLoading,
                   locale,
                   t,
                 );
@@ -1370,6 +1390,7 @@ export function DashboardPage({
               role="button"
               tabIndex={0}
               onKeyDown={(e) => {
+                if (e.target !== e.currentTarget) return;
                 if (e.key === "Enter" || e.key === " ") {
                   e.preventDefault();
                   onNavigate("proxies");
@@ -1404,6 +1425,7 @@ export function DashboardPage({
               role="button"
               tabIndex={0}
               onKeyDown={(e) => {
+                if (e.target !== e.currentTarget) return;
                 if (e.key === "Enter" || e.key === " ") {
                   e.preventDefault();
                   onNavigate("rules");
@@ -1438,6 +1460,7 @@ export function DashboardPage({
               role="button"
               tabIndex={0}
               onKeyDown={(e) => {
+                if (e.target !== e.currentTarget) return;
                 if (e.key === "Enter" || e.key === " ") {
                   e.preventDefault();
                   onNavigate("profiles");
