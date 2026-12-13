@@ -17,8 +17,10 @@ interface LinkDelimiterIndex {
 }
 
 const MAX_CHANGELOG_URL_LENGTH = 2048;
+const MAX_MARKDOWN_LINK_DEST_LENGTH = MAX_CHANGELOG_URL_LENGTH + 512;
 const CONTROL_OR_WHITESPACE_RE = /[\s\u0000-\u001f\u007f]/;
 const URI_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
+const LINK_DEST_SCHEME_PREFIX_RE = /^<?[a-zA-Z][a-zA-Z0-9+.-]*:/;
 const ASCII_PUNCTUATION = "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~";
 const MARKDOWN_ESCAPE_RE = /\\([!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~])/g;
 
@@ -155,21 +157,25 @@ function buildLinkDelimiterIndex(text: string): LinkDelimiterIndex | null {
 }
 
 function extractMarkdownLinkTarget(rawDest: string): string | null {
+  if (rawDest.length > MAX_MARKDOWN_LINK_DEST_LENGTH) {
+    return null;
+  }
+
   const trimmed = rawDest.trim();
-  if (!trimmed) {
+  if (!trimmed || !LINK_DEST_SCHEME_PREFIX_RE.test(trimmed)) {
     return null;
   }
 
   let candidate: string | null = null;
   if (trimmed.startsWith("<")) {
     const angleMatch =
-      /^<((?:\\[^\r\n\s]|[^>\r\n\s\\])+)>(?:\s+(?:"(?:\\.|[^"])*"|'(?:\\.|[^'])*'))?$/.exec(
+      /^<((?:\\[^\r\n\s]|[^>\r\n\s\\])+)>(?:\s+(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'))?$/.exec(
         trimmed,
       );
     candidate = angleMatch ? angleMatch[1] : null;
   } else {
     const plainMatch =
-      /^((?:\\[^\r\n\s]|[^\s\\])+?)(?:\s+(?:"(?:\\.|[^"])*"|'(?:\\.|[^'])*'))?$/.exec(
+      /^((?:\\[^\r\n\s]|[^\s\\])+)(?:\s+(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'))?$/.exec(
         trimmed,
       );
     candidate = plainMatch ? plainMatch[1] : null;
@@ -278,48 +284,56 @@ function renderInline(
       if (closeBracket !== undefined && text[closeBracket + 1] === "(") {
         const closeParen = linkIndex.parens.get(closeBracket + 1);
         if (closeParen !== undefined) {
-          const label = text.slice(pos + 1, closeBracket);
-          const rawDest = text.slice(closeBracket + 2, closeParen);
-          const linkTarget = extractMarkdownLinkTarget(rawDest);
-          if (linkTarget !== null) {
-            flushBuf();
-            const curIdx = idx++;
-            const labelNodes = renderInline(label, `${keyPrefix}-li-${curIdx}`, {
-              allowLinks: false,
-              openExternalUrl,
-            });
-            const safeUrl = parseAllowedChangelogUrl(linkTarget);
-            if (safeUrl) {
-              const handleOpen = (e: MouseEvent<HTMLAnchorElement>) => {
-                e.preventDefault();
-                openExternalUrl(safeUrl);
-              };
-              const handleAuxOpen = (e: MouseEvent<HTMLAnchorElement>) => {
-                if (e.button === 1) {
+          const destStart = closeBracket + 2;
+          const destLen = closeParen - destStart;
+          if (destLen > 0 && destLen <= MAX_MARKDOWN_LINK_DEST_LENGTH) {
+            const rawDest = text.slice(destStart, closeParen);
+            const linkTarget = extractMarkdownLinkTarget(rawDest);
+            if (linkTarget !== null) {
+              flushBuf();
+              const label = text.slice(pos + 1, closeBracket);
+              const curIdx = idx++;
+              const labelNodes = renderInline(
+                label,
+                `${keyPrefix}-li-${curIdx}`,
+                {
+                  allowLinks: false,
+                  openExternalUrl,
+                },
+              );
+              const safeUrl = parseAllowedChangelogUrl(linkTarget);
+              if (safeUrl) {
+                const handleOpen = (e: MouseEvent<HTMLAnchorElement>) => {
                   e.preventDefault();
                   openExternalUrl(safeUrl);
-                }
-              };
-              nodes.push(
-                <a
-                  key={`${keyPrefix}-a-${curIdx}`}
-                  className="update-md-link"
-                  href={safeUrl}
-                  title={safeUrl}
-                  rel="noopener noreferrer"
-                  onClick={handleOpen}
-                  onAuxClick={handleAuxOpen}
-                >
-                  {labelNodes}
-                </a>,
-              );
-            } else {
-              nodes.push(
-                <span key={`${keyPrefix}-span-${curIdx}`}>{labelNodes}</span>,
-              );
+                };
+                const handleAuxOpen = (e: MouseEvent<HTMLAnchorElement>) => {
+                  if (e.button === 1) {
+                    e.preventDefault();
+                    openExternalUrl(safeUrl);
+                  }
+                };
+                nodes.push(
+                  <a
+                    key={`${keyPrefix}-a-${curIdx}`}
+                    className="update-md-link"
+                    href={safeUrl}
+                    title={safeUrl}
+                    rel="noopener noreferrer"
+                    onClick={handleOpen}
+                    onAuxClick={handleAuxOpen}
+                  >
+                    {labelNodes}
+                  </a>,
+                );
+              } else {
+                nodes.push(
+                  <span key={`${keyPrefix}-span-${curIdx}`}>{labelNodes}</span>,
+                );
+              }
+              pos = closeParen + 1;
+              continue;
             }
-            pos = closeParen + 1;
-            continue;
           }
         }
       }
@@ -483,15 +497,49 @@ export function renderMarkdownBlocks(
   const blocks: ReactNode[] = [];
   const inlineOpts: InlineRenderOptions = { openExternalUrl: onOpenExternalUrl };
   let listLines: RawListLine[] = [];
+  let activeListStack: Array<{ indent: number; ordered: boolean }> = [];
   let quoteLines: string[] = [];
   let inCodeFence = false;
   let codeLines: string[] = [];
   let keyIdx = 0;
 
+  const trackActiveListLevel = (line: RawListLine) => {
+    while (
+      activeListStack.length > 0 &&
+      line.indent < activeListStack[activeListStack.length - 1].indent
+    ) {
+      activeListStack.pop();
+    }
+    const top = activeListStack[activeListStack.length - 1];
+    if (!top || line.indent > top.indent) {
+      activeListStack.push({ indent: line.indent, ordered: line.ordered });
+    } else if (top.ordered !== line.ordered) {
+      activeListStack[activeListStack.length - 1] = {
+        indent: line.indent,
+        ordered: line.ordered,
+      };
+    }
+  };
+
+  const canContinueActiveList = (nextList: RawListLine): boolean => {
+    let idx = activeListStack.length - 1;
+    while (idx >= 0 && nextList.indent < activeListStack[idx].indent) {
+      idx -= 1;
+    }
+    if (idx < 0) {
+      return false;
+    }
+    const target = activeListStack[idx];
+    return (
+      nextList.indent > target.indent || nextList.ordered === target.ordered
+    );
+  };
+
   const flushLists = () => {
     if (listLines.length === 0) return;
     const trees = buildListTrees(listLines);
     listLines = [];
+    activeListStack = [];
     for (const tree of trees) {
       const listKey = `${tree.ordered ? "ol" : "ul"}-${keyIdx++}`;
       blocks.push(renderListBlock(tree, listKey, inlineOpts));
@@ -574,14 +622,12 @@ export function renderMarkdownBlocks(
         }
         const nextList =
           nextIdx < lines.length ? parseListLine(lines[nextIdx]) : null;
-        if (
-          nextList &&
-          (nextList.indent > listLines[0].indent ||
-            nextList.ordered === listLines[0].ordered)
-        ) {
+        if (nextList && canContinueActiveList(nextList)) {
+          lineIdx = nextIdx - 1;
           continue;
         }
         flushLists();
+        lineIdx = nextIdx - 1;
       }
       continue;
     }
@@ -624,6 +670,7 @@ export function renderMarkdownBlocks(
     const listMatch = parseListLine(rawLine);
     if (listMatch) {
       flushQuote();
+      trackActiveListLevel(listMatch);
       listLines.push(listMatch);
       continue;
     }

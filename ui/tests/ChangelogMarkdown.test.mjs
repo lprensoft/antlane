@@ -203,6 +203,48 @@ describe("ChangelogMarkdown lists", () => {
       '<div class="update-md"><ul class="update-md-list"><li>外层条目<ul class="update-md-list"><li>内层条目 1</li><li>内层条目 2</li></ul></li></ul></div>',
     );
   });
+
+  it("keeps ordered list continuity after blank lines in mixed lists", () => {
+    const md = [
+      "- 注意事项",
+      "1. 第一步",
+      "",
+      "1. 第二步",
+    ].join("\n");
+    assert.equal(
+      renderHtml(md),
+      '<div class="update-md"><ul class="update-md-list"><li>注意事项</li></ul><ol class="update-md-list is-ordered"><li>第一步</li><li>第二步</li></ol></div>',
+    );
+
+    const nestedMixedMd = [
+      "- 外层",
+      "  1. 子项 1",
+      "",
+      "  2. 子项 2",
+      "- 外层 2",
+    ].join("\n");
+    assert.equal(
+      renderHtml(nestedMixedMd),
+      '<div class="update-md"><ul class="update-md-list"><li>外层<ol class="update-md-list is-ordered"><li>子项 1</li><li>子项 2</li></ol></li><li>外层 2</li></ul></div>',
+    );
+  });
+
+  it("handles 16,000 consecutive blank lines and 2,000 loose list items in linear time", () => {
+    const manyBlankLines = "1. 第一步" + "\n".repeat(16000) + "2. 第二步";
+    const looseItems = Array.from({ length: 2000 }, (_, i) => `${i + 1}. item ${i + 1}`).join("\n\n");
+
+    const start = performance.now();
+    const blankHtml = renderHtml(manyBlankLines);
+    const looseHtml = renderHtml(looseItems);
+    const elapsedMs = performance.now() - start;
+
+    assert.equal(
+      blankHtml,
+      '<div class="update-md"><ol class="update-md-list is-ordered"><li>第一步</li><li>第二步</li></ol></div>',
+    );
+    assert.ok(looseHtml.startsWith('<div class="update-md"><ol class="update-md-list is-ordered"><li>item 1</li>'));
+    assert.ok(elapsedMs < 200, `Expected linear-time list parsing (<200ms), got ${elapsedMs.toFixed(1)}ms`);
+  });
 });
 
 describe("ChangelogMarkdown inline links, escapes, and blockquotes", () => {
@@ -274,10 +316,13 @@ describe("ChangelogMarkdown inline links, escapes, and blockquotes", () => {
     assert.ok(html.includes("[foo](bar)"));
   });
 
-  it("handles pathological unclosed brackets and delimiters in linear time", () => {
+  it("handles pathological unclosed brackets, nested invalid links, and delimiters in linear time", () => {
     const cases = [
       "[".repeat(16000),
       "[".repeat(16000) + "a](https://github.com/wansyu)",
+      "[".repeat(5000) + "x" + "](bad )".repeat(5000),
+      "[".repeat(5000) + "x" + "](https://github.com/a\\ b)".repeat(5000),
+      "[".repeat(3000) + "x" + '](https://github.com/a "t\\\\" '.repeat(3000) + ")".repeat(3000),
       "[]((".repeat(8000),
       "**".repeat(8000),
       "**unclosed " + "a ".repeat(8000),
@@ -290,7 +335,7 @@ describe("ChangelogMarkdown inline links, escapes, and blockquotes", () => {
       assert.ok(html.startsWith('<div class="update-md">'));
     }
     const elapsedMs = performance.now() - start;
-    assert.ok(elapsedMs < 300, `Expected linear-time rendering (<300ms), got ${elapsedMs.toFixed(1)}ms`);
+    assert.ok(elapsedMs < 250, `Expected linear-time rendering (<250ms), got ${elapsedMs.toFixed(1)}ms`);
   });
 
   it("renders CHANGELOG.md v0.8.0 bilingual sections cleanly", () => {
