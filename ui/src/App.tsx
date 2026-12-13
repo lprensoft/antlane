@@ -699,16 +699,33 @@ export default function App() {
                   aiLegacyUnsupported: true,
                 });
                 setAiExitProbes(null);
+                aiProbesLastFailedKeyRef.current = null;
+                aiProbesLastFailedAtRef.current = 0;
               } else {
-                upsertCache({
-                  aiProbes: probes,
-                  aiFetchedAt: Date.now(),
-                  aiLegacyUnsupported: false,
-                });
-                setAiExitProbes(probes);
+                const allNetworkFailed =
+                  probes.length > 0 && probes.every((p) => p.status === "error");
+                if (allNetworkFailed) {
+                  upsertCache({
+                    aiProbes: null,
+                    aiFetchedAt: null,
+                    aiLegacyUnsupported: false,
+                  });
+                  setAiExitProbes(probes);
+                  if (cacheable) {
+                    aiProbesLastFailedKeyRef.current = targetKey;
+                    aiProbesLastFailedAtRef.current = Date.now();
+                  }
+                } else {
+                  upsertCache({
+                    aiProbes: probes,
+                    aiFetchedAt: Date.now(),
+                    aiLegacyUnsupported: false,
+                  });
+                  setAiExitProbes(probes);
+                  aiProbesLastFailedKeyRef.current = null;
+                  aiProbesLastFailedAtRef.current = 0;
+                }
               }
-              aiProbesLastFailedKeyRef.current = null;
-              aiProbesLastFailedAtRef.current = 0;
             } catch {
               if (aiSeq !== aiProbesReqSeqRef.current) {
                 return;

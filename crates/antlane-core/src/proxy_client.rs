@@ -1486,11 +1486,10 @@ enum AiRegionPolicy {
     Unknown,
 }
 
-fn is_standard_recognized_country(cc: &str) -> bool {
+fn is_shared_supported_country(cc: &str) -> bool {
     matches!(
         cc,
         "AD" | "AE"
-            | "AF"
             | "AG"
             | "AL"
             | "AM"
@@ -1515,7 +1514,6 @@ fn is_standard_recognized_country(cc: &str) -> bool {
             | "BS"
             | "BT"
             | "BW"
-            | "BY"
             | "BZ"
             | "CA"
             | "CD"
@@ -1525,10 +1523,8 @@ fn is_standard_recognized_country(cc: &str) -> bool {
             | "CI"
             | "CL"
             | "CM"
-            | "CN"
             | "CO"
             | "CR"
-            | "CU"
             | "CV"
             | "CY"
             | "CZ"
@@ -1561,7 +1557,6 @@ fn is_standard_recognized_country(cc: &str) -> bool {
             | "GU"
             | "GW"
             | "GY"
-            | "HK"
             | "HN"
             | "HR"
             | "HT"
@@ -1571,7 +1566,6 @@ fn is_standard_recognized_country(cc: &str) -> bool {
             | "IL"
             | "IN"
             | "IQ"
-            | "IR"
             | "IS"
             | "IT"
             | "JM"
@@ -1583,7 +1577,6 @@ fn is_standard_recognized_country(cc: &str) -> bool {
             | "KI"
             | "KM"
             | "KN"
-            | "KP"
             | "KR"
             | "KW"
             | "KZ"
@@ -1606,9 +1599,7 @@ fn is_standard_recognized_country(cc: &str) -> bool {
             | "MH"
             | "MK"
             | "ML"
-            | "MM"
             | "MN"
-            | "MO"
             | "MP"
             | "MR"
             | "MT"
@@ -1642,7 +1633,6 @@ fn is_standard_recognized_country(cc: &str) -> bool {
             | "QA"
             | "RO"
             | "RS"
-            | "RU"
             | "RW"
             | "SA"
             | "SB"
@@ -1660,7 +1650,6 @@ fn is_standard_recognized_country(cc: &str) -> bool {
             | "SS"
             | "ST"
             | "SV"
-            | "SY"
             | "SZ"
             | "TD"
             | "TG"
@@ -1682,13 +1671,10 @@ fn is_standard_recognized_country(cc: &str) -> bool {
             | "UZ"
             | "VA"
             | "VC"
-            | "VE"
             | "VI"
             | "VN"
             | "VU"
             | "WS"
-            | "XK"
-            | "YE"
             | "ZA"
             | "ZM"
             | "ZW"
@@ -1701,7 +1687,9 @@ fn openai_region_policy(cc: &str) -> AiRegionPolicy {
         "BY" | "CN" | "CU" | "HK" | "IR" | "KP" | "MO" | "RU" | "SY" | "VE"
     ) {
         AiRegionPolicy::Unsupported
-    } else if is_standard_recognized_country(cc) {
+    } else if is_shared_supported_country(cc)
+        || matches!(cc, "AF" | "MM" | "YE" | "AW" | "BM" | "FO" | "GL" | "KY")
+    {
         AiRegionPolicy::Supported
     } else {
         AiRegionPolicy::Unknown
@@ -1714,7 +1702,7 @@ fn anthropic_region_policy(cc: &str) -> AiRegionPolicy {
         "AF" | "BY" | "CN" | "CU" | "HK" | "IR" | "KP" | "MM" | "MO" | "RU" | "SY" | "VE" | "YE"
     ) {
         AiRegionPolicy::Unsupported
-    } else if is_standard_recognized_country(cc) {
+    } else if is_shared_supported_country(cc) {
         AiRegionPolicy::Supported
     } else {
         AiRegionPolicy::Unknown
@@ -3365,8 +3353,25 @@ mod tests {
             );
         }
 
-        // Unlisted / ambiguous territories return Unknown (region_unverified)
-        for cc in ["AQ", "EH"] {
+        // OpenAI-supported territories where Anthropic policy is not listed
+        for cc in ["AW", "BM", "FO", "GL", "KY"] {
+            let trace = parse_cloudflare_trace(&format!("ip=198.51.100.4\nloc={cc}\n")).unwrap();
+            let gpt = classify_ai_trace_result("chatgpt", trace.clone(), 12, openai_region_policy);
+            let claude = classify_ai_trace_result("claude", trace, 12, anthropic_region_policy);
+            assert_eq!(
+                gpt.status,
+                AiServiceProbeStatus::Available,
+                "{cc} for OpenAI"
+            );
+            assert_eq!(
+                claude.status,
+                AiServiceProbeStatus::Unknown,
+                "{cc} for Anthropic"
+            );
+        }
+
+        // Unlisted / ambiguous territories return Unknown (region_unverified) for both
+        for cc in ["AQ", "EH", "XK"] {
             let trace = parse_cloudflare_trace(&format!("ip=198.51.100.3\nloc={cc}\n")).unwrap();
             let gpt = classify_ai_trace_result("chatgpt", trace.clone(), 12, openai_region_policy);
             let claude = classify_ai_trace_result("claude", trace, 12, anthropic_region_policy);

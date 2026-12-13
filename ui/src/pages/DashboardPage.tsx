@@ -1360,10 +1360,18 @@ export function DashboardPage({
 
             <div className="dash-ai-probes">
               {AI_PROBE_SERVICES.map(({ id, label }) => {
+                const usingLegacyEmbeddedProbes =
+                  !aiExitProbes?.length && Boolean(exitIpInfo?.ai_probes?.length);
                 const activeProbes = aiExitProbes?.length
                   ? aiExitProbes
                   : (exitIpInfo?.ai_probes ?? []);
-                const probe = activeProbes.find((p) => p.service === id);
+                const rawProbe = activeProbes.find((p) => p.service === id);
+                const probe =
+                  rawProbe &&
+                  usingLegacyEmbeddedProbes &&
+                  (id === "chatgpt" || id === "claude")
+                    ? { ...rawProbe, region_inferred: true }
+                    : rawProbe;
                 const pill = formatAiProbePill(
                   label,
                   probe,
