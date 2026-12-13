@@ -12,6 +12,7 @@ import {
   type MihomoProxiesSnapshot,
   type MihomoRuleItem,
   type RoutingTemplate,
+  type SubscriptionRoutingSummary,
 } from "../types";
 import {
   ArrowDownIcon,
@@ -61,6 +62,7 @@ interface RoutingRulesPageProps {
   activeRulesLoading: boolean;
   routingTemplates: RoutingTemplate[];
   activeRoutingTemplateId: string | null;
+  subscriptionRouting: SubscriptionRoutingSummary | null;
   locale: Locale;
   t: (key: TranslationKey, params?: Record<string, string | number>) => string;
   onRefreshActiveRules: (silent?: boolean) => Promise<void>;
@@ -249,6 +251,7 @@ export function RoutingRulesPage({
   activeRulesLoading,
   routingTemplates,
   activeRoutingTemplateId,
+  subscriptionRouting,
   locale,
   t,
   onRefreshActiveRules,
@@ -300,6 +303,14 @@ export function RoutingRulesPage({
   const mihomoRunning = Boolean(!serviceOffline && status?.mihomo?.running);
   const hasActiveProfile = Boolean(status?.mihomo?.has_profile);
   const activeProfileName = status?.mihomo?.active_profile_name ?? null;
+  const subHasRouting = !hasActiveProfile
+    ? false
+    : subscriptionRouting
+      ? subscriptionRouting.has_routing
+      : true;
+  const subExplicitlyNoRouting = Boolean(
+    hasActiveProfile && subscriptionRouting && !subscriptionRouting.has_routing,
+  );
 
   const resolveTemplateTitle = useCallback(
     (tpl: RoutingTemplate): string => {
@@ -773,6 +784,7 @@ export function RoutingRulesPage({
     fallbackTitle?: string,
   ) => {
     if (tplBusy || serviceOffline) return;
+    if (id === null && subExplicitlyNoRouting) return;
     onError(null);
     setTplNotice(null);
     setTplStrippedNotice(null);
@@ -819,6 +831,7 @@ export function RoutingRulesPage({
     displayName: string,
   ) => {
     if (tplBusy || serviceOffline) return;
+    if (sourceId === null && subExplicitlyNoRouting) return;
     onError(null);
     setTplNotice(null);
     setTplStrippedNotice(null);
@@ -923,7 +936,6 @@ export function RoutingRulesPage({
     <>
       <PageHeader
         title={t("routing.title")}
-        subtitle={t("routing.subtitle")}
         actions={
           activeSubTab === "active" ? (
             <Button
@@ -1268,6 +1280,11 @@ export function RoutingRulesPage({
                           <span>{t("routing.badgeActive")}</span>
                         </Badge>
                       )}
+                      {subExplicitlyNoRouting && (
+                        <Badge tone="warn">
+                          {t("routing.subDefaultNoRoutingBadge")}
+                        </Badge>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -1287,9 +1304,11 @@ export function RoutingRulesPage({
               </div>
 
               <p className="routing-template-desc">
-                {hasActiveProfile && activeProfileName
-                  ? t("routing.subDefaultDesc", { name: activeProfileName })
-                  : t("routing.subDefaultDescNoProfile")}
+                {!hasActiveProfile || !activeProfileName
+                  ? t("routing.subDefaultDescNoProfile")
+                  : subExplicitlyNoRouting
+                    ? t("routing.subDefaultDescNoRouting", { name: activeProfileName })
+                    : t("routing.subDefaultDesc", { name: activeProfileName })}
               </p>
 
               <div className="routing-template-meta">
@@ -1298,12 +1317,39 @@ export function RoutingRulesPage({
                     ? t("routing.subDefaultActiveProfile", { name: activeProfileName })
                     : t("routing.subDefaultNoProfile")}
                 </Badge>
+                {hasActiveProfile && subscriptionRouting?.has_routing && (
+                  <>
+                    <Badge tone="neutral">
+                      {t("routing.tplStatGroups", {
+                        count: subscriptionRouting.group_count,
+                      })}
+                    </Badge>
+                    {subscriptionRouting.rule_provider_count > 0 && (
+                      <Badge tone="neutral">
+                        {t("routing.tplStatProviders", {
+                          count: subscriptionRouting.rule_provider_count,
+                        })}
+                      </Badge>
+                    )}
+                    <Badge tone="neutral">
+                      {t("routing.tplStatRules", {
+                        count: subscriptionRouting.rule_count,
+                      })}
+                    </Badge>
+                    {subscriptionRouting.has_sniffer && (
+                      <Badge tone="neutral">{t("routing.tplStatSniffer")}</Badge>
+                    )}
+                  </>
+                )}
               </div>
 
               <div className="profile-card-actions">
                 <Button
                   size="sm"
-                  disabled={serviceOffline || tplBusy || !hasActiveProfile}
+                  disabled={serviceOffline || tplBusy || !hasActiveProfile || !subHasRouting}
+                  title={
+                    subExplicitlyNoRouting ? t("routing.subDefaultNoRoutingTip") : undefined
+                  }
                   onClick={() =>
                     void handleOpenTemplateDetail(
                       null,
@@ -1317,7 +1363,10 @@ export function RoutingRulesPage({
                 </Button>
                 <Button
                   size="sm"
-                  disabled={serviceOffline || tplBusy || !hasActiveProfile}
+                  disabled={serviceOffline || tplBusy || !hasActiveProfile || !subHasRouting}
+                  title={
+                    subExplicitlyNoRouting ? t("routing.subDefaultNoRoutingTip") : undefined
+                  }
                   onClick={() =>
                     void handleDuplicateTemplate(
                       null,

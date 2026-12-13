@@ -158,7 +158,6 @@ const zhCN = {
   "mode.package_family": "MSIX 应用包",
 
   "rules.title": "应用规则",
-  "rules.subtitle": "按可执行文件路径、应用目录、进程名称或 MSIX 应用包配置透明代理、子进程继承与内核网络锁。",
   "rules.newRule": "新建规则",
   "rules.collapseForm": "收起表单",
   "rules.formEditTitle": "编辑应用规则",
@@ -344,7 +343,6 @@ const zhCN = {
   "rules.directBypassErrTooMany": "内网白名单条目数（{count}）超过上限 32 条，请精简后再保存。",
 
   "proxies.title": "代理节点",
-  "proxies.subtitle": "管理内置内核策略组节点，以及独立添加的专属 SOCKS5 / HTTP 代理服务器。",
   "proxies.defaultName": "独立代理服务器",
   "proxies.addProxy": "添加服务器",
   "proxies.collapseForm": "收起表单",
@@ -398,7 +396,6 @@ const zhCN = {
   "proxies.rowTestTitle": "测试延迟",
 
   "conn.title": "连接日志",
-  "conn.subtitle": "实时查看受控应用连接流向、域名嗅探与网络锁拦截记录。",
   "conn.clearLogs": "清空日志",
   "conn.searchPlaceholder": "过滤进程名、域名/SNI、目标 IP、动作或规则...",
   "conn.filterAria": "按动作过滤",
@@ -474,7 +471,6 @@ const zhCN = {
   "conn.detailCount": "合并次数",
 
   "settings.title": "设置",
-  "settings.subtitle": "管理外观与语言、代理引擎、内置内核、DNS 防泄漏及系统服务。",
   "settings.appearance": "常规与外观",
   "settings.lightweightModeTitle": "轻量模式",
   "settings.lightweightModeDesc": "关闭主窗口时销毁界面进程仅驻留系统托盘，大幅降低后台内存占用；关闭后仅隐藏窗口，再次打开更快并保留当前页面状态。",
@@ -773,7 +769,6 @@ const zhCN = {
   "mihomoProxies.untestedLabel": "测速",
   "mihomoProxies.nodeCount": "{count} 个节点",
 
-  "profiles.subtitle": "管理远程订阅与本地 YAML 配置，支持自动更新、流量统计与安全校验回滚。",
   "profiles.addRemoteBtn": "添加远程订阅",
   "profiles.importLocalBtn": "导入本地 YAML",
   "profiles.refreshAllBtn": "全部刷新",
@@ -823,7 +818,6 @@ const zhCN = {
   "profiles.errShareRequired": "请粘贴至少一条代理分享链接或 Base64 内容",
 
   "routing.title": "分流规则",
-  "routing.subtitle": "完整查看内核生效的分流规则集，并管理优先于订阅生效的自定义前置规则。",
   "routing.refreshBtn": "刷新",
   "routing.unsavedHint": "有未保存的更改",
   "routing.discardBtn": "放弃修改",
@@ -883,6 +877,9 @@ const zhCN = {
   "routing.subDefaultDescNoProfile": "直接使用当前订阅自带的策略组与分流规则；尚未激活订阅时使用极简默认路由。",
   "routing.subDefaultActiveProfile": "当前订阅：{name}",
   "routing.subDefaultNoProfile": "暂无已激活订阅",
+  "routing.subDefaultNoRoutingBadge": "无自带分流",
+  "routing.subDefaultDescNoRouting": "当前订阅「{name}」仅包含代理节点，未自带策略组或分流规则；建议应用右侧内置规则模板或自定义模板。",
+  "routing.subDefaultNoRoutingTip": "当前订阅未自带分流规则，无法查看或复制",
   "routing.builtinFilterName": "精细分流 (clash-filter)",
   "routing.builtinFilterDesc": "按 AI、Telegram、流媒体、游戏及港台日新美地区智能分流并过滤广告，自动匹配订阅全部节点。",
   "routing.builtinMinimalName": "精简分流 (clash)",
@@ -938,7 +935,6 @@ const zhCN = {
   "settings.geoUpdatedNotice": "Geo 数据库已更新并在运行中自动重载。",
 
   "logs.title": "系统日志",
-  "logs.subtitle": "查看 Antlane 引擎与内置内核日志，支持脱敏导出。",
   "logs.tabAntlane": "Antlane 引擎",
   "logs.tabMihomo": "内置内核",
   "logs.searchPlaceholder": "搜索日志关键字、模块或错误信息...",
@@ -1178,7 +1174,6 @@ const zhTW: Record<TranslationKey, string> = {
   "mode.package_family": "MSIX 應用程式套件",
 
   "rules.title": "應用規則",
-  "rules.subtitle": "依執行檔路徑、資料夾、處理程序名稱或 MSIX 應用程式套件設定透明代理、子程序繼承與系統核心網路鎖。",
   "rules.newRule": "新增規則",
   "rules.collapseForm": "收合表單",
   "rules.formEditTitle": "編輯應用規則",
@@ -1364,7 +1359,6 @@ const zhTW: Record<TranslationKey, string> = {
   "rules.directBypassErrTooMany": "內網白名單項目數（{count}）超過上限 32 條，請精簡後再儲存。",
 
   "proxies.title": "代理節點",
-  "proxies.subtitle": "管理內建核心策略群組節點，以及獨立新增的專屬 SOCKS5 / HTTP 代理伺服器。",
   "proxies.defaultName": "獨立代理伺服器",
   "proxies.addProxy": "新增伺服器",
   "proxies.collapseForm": "收合表單",
@@ -1418,7 +1412,6 @@ const zhTW: Record<TranslationKey, string> = {
   "proxies.rowTestTitle": "測試延遲",
 
   "conn.title": "連線日誌",
-  "conn.subtitle": "即時檢視受控應用連線流向、網域嗅探與網路鎖攔截紀錄。",
   "conn.clearLogs": "清除紀錄",
   "conn.searchPlaceholder": "搜尋程序名稱、網域/SNI、目標 IP、動作或規則...",
   "conn.filterAria": "依動作篩選",
@@ -1494,7 +1487,6 @@ const zhTW: Record<TranslationKey, string> = {
   "conn.detailCount": "合併次數",
 
   "settings.title": "設定",
-  "settings.subtitle": "管理外觀與語言、代理引擎、內建核心、DNS 防外洩及系統服務。",
   "settings.appearance": "一般與外觀",
   "settings.lightweightModeTitle": "輕量模式",
   "settings.lightweightModeDesc": "關閉主視窗時釋放介面程序僅駐留系統匣，大幅降低背景記憶體佔用；關閉後僅隱藏視窗，再次開啟更快並保留目前頁面狀態。",
@@ -1793,7 +1785,6 @@ const zhTW: Record<TranslationKey, string> = {
   "mihomoProxies.untestedLabel": "測速",
   "mihomoProxies.nodeCount": "{count} 個節點",
 
-  "profiles.subtitle": "管理遠端訂閱與本機 YAML 設定，支援自動更新、流量統計及安全驗證與自動復原。",
   "profiles.addRemoteBtn": "新增遠端訂閱",
   "profiles.importLocalBtn": "匯入本機 YAML",
   "profiles.refreshAllBtn": "全部重新整理",
@@ -1843,7 +1834,6 @@ const zhTW: Record<TranslationKey, string> = {
   "profiles.errShareRequired": "請貼上至少一筆代理分享連結或 Base64 內容",
 
   "routing.title": "分流規則",
-  "routing.subtitle": "完整檢視核心生效的分流規則集，並管理優先於訂閱生效的自訂前置規則。",
   "routing.refreshBtn": "重新整理",
   "routing.unsavedHint": "有未儲存的變更",
   "routing.discardBtn": "放棄變更",
@@ -1903,6 +1893,9 @@ const zhTW: Record<TranslationKey, string> = {
   "routing.subDefaultDescNoProfile": "直接使用目前訂閱內建的策略群組與分流規則；尚未啟用訂閱時使用極簡預設路由。",
   "routing.subDefaultActiveProfile": "目前訂閱：{name}",
   "routing.subDefaultNoProfile": "尚無已啟用訂閱",
+  "routing.subDefaultNoRoutingBadge": "無內建分流",
+  "routing.subDefaultDescNoRouting": "目前訂閱「{name}」僅包含代理節點，未內建策略群組或分流規則；建議套用右側內建規則範本或自訂範本。",
+  "routing.subDefaultNoRoutingTip": "目前訂閱未內建分流規則，無法檢視或複製",
   "routing.builtinFilterName": "精細分流 (clash-filter)",
   "routing.builtinFilterDesc": "依 AI、Telegram、串流媒體、遊戲與港台日新美地區智慧分流並過濾廣告，自動匹配訂閱所有節點。",
   "routing.builtinMinimalName": "精簡分流 (clash)",
@@ -1958,7 +1951,6 @@ const zhTW: Record<TranslationKey, string> = {
   "settings.geoUpdatedNotice": "Geo 資料庫已更新並於運作中自動重載。",
 
   "logs.title": "系統日誌",
-  "logs.subtitle": "檢視 Antlane 引擎與內建核心日誌，支援去識別化匯出。",
   "logs.tabAntlane": "Antlane 引擎",
   "logs.tabMihomo": "內建核心",
   "logs.searchPlaceholder": "搜尋日誌關鍵字、模組或錯誤訊息...",
@@ -2196,7 +2188,6 @@ const en: Record<TranslationKey, string> = {
   "mode.package_family": "MSIX Package",
 
   "rules.title": "App Rules",
-  "rules.subtitle": "Configure per-app transparent proxying, child process inheritance, and kernel Kill Switch enforcement.",
   "rules.newRule": "New Rule",
   "rules.collapseForm": "Hide Form",
   "rules.formEditTitle": "Edit App Rule",
@@ -2382,7 +2373,6 @@ const en: Record<TranslationKey, string> = {
   "rules.directBypassErrTooMany": "LAN allowlist has {count} entries, exceeding the maximum of 32. Please reduce before saving.",
 
   "proxies.title": "Proxies",
-  "proxies.subtitle": "Manage built-in core node groups and dedicated SOCKS5 / HTTP proxy servers.",
   "proxies.defaultName": "Custom Proxy",
   "proxies.addProxy": "Add Server",
   "proxies.collapseForm": "Hide Form",
@@ -2436,7 +2426,6 @@ const en: Record<TranslationKey, string> = {
   "proxies.rowTestTitle": "Test Latency",
 
   "conn.title": "Connection Logs",
-  "conn.subtitle": "Inspect live app connections, domain sniffing, and Kill Switch blocks.",
   "conn.clearLogs": "Clear Logs",
   "conn.searchPlaceholder": "Filter by process, domain/SNI, destination IP, action, or rule...",
   "conn.filterAria": "Filter by action",
@@ -2512,7 +2501,6 @@ const en: Record<TranslationKey, string> = {
   "conn.detailCount": "Merged Count",
 
   "settings.title": "Settings",
-  "settings.subtitle": "Manage appearance, proxy engine, built-in core, DNS protection, and system service.",
   "settings.appearance": "General & Appearance",
   "settings.lightweightModeTitle": "Lightweight Mode",
   "settings.lightweightModeDesc": "Unload the window WebView on close to stay resident in the system tray with minimal memory; disable to keep the window hidden for instant reopen and preserved UI state.",
@@ -2811,7 +2799,6 @@ const en: Record<TranslationKey, string> = {
   "mihomoProxies.untestedLabel": "Ping",
   "mihomoProxies.nodeCount": "{count} nodes",
 
-  "profiles.subtitle": "Manage remote subscriptions and local YAML profiles with auto-update, traffic quota tracking, and rollback-safe validation.",
   "profiles.addRemoteBtn": "Add Subscription",
   "profiles.importLocalBtn": "Import Local YAML",
   "profiles.refreshAllBtn": "Refresh All",
@@ -2861,7 +2848,6 @@ const en: Record<TranslationKey, string> = {
   "profiles.errShareRequired": "Paste at least one proxy share URI or Base64 bundle",
 
   "routing.title": "Routing Rules",
-  "routing.subtitle": "Inspect the full built-in core ruleset and manage custom prepend rules evaluated before your profile.",
   "routing.refreshBtn": "Refresh",
   "routing.unsavedHint": "Unsaved changes",
   "routing.discardBtn": "Discard",
@@ -2921,6 +2907,9 @@ const en: Record<TranslationKey, string> = {
   "routing.subDefaultDescNoProfile": "Use proxy groups and routing rules directly from your active subscription (or minimal fallback when none is active).",
   "routing.subDefaultActiveProfile": "Active profile: {name}",
   "routing.subDefaultNoProfile": "No active subscription",
+  "routing.subDefaultNoRoutingBadge": "No built-in rules",
+  "routing.subDefaultDescNoRouting": "Profile \"{name}\" contains proxy nodes only without built-in proxy groups or routing rules. Apply a built-in or custom template instead.",
+  "routing.subDefaultNoRoutingTip": "Current profile has no built-in routing rules to view or duplicate",
   "routing.builtinFilterName": "Detailed Routing (clash-filter)",
   "routing.builtinFilterDesc": "Granular rules for AI, Telegram, streaming, games, and HK/TW/JP/SG/US regions with ad filtering and auto node matching.",
   "routing.builtinMinimalName": "Minimal Routing (clash)",
@@ -2976,7 +2965,6 @@ const en: Record<TranslationKey, string> = {
   "settings.geoUpdatedNotice": "Geo database updated and hot-reloaded if running.",
 
   "logs.title": "System Logs",
-  "logs.subtitle": "View Antlane engine & built-in core logs with sanitized export.",
   "logs.tabAntlane": "Antlane Engine",
   "logs.tabMihomo": "Built-in Core",
   "logs.searchPlaceholder": "Filter logs by keyword, module, or error...",
@@ -3214,7 +3202,6 @@ const ru: Record<TranslationKey, string> = {
   "mode.package_family": "Пакет MSIX",
 
   "rules.title": "Правила приложений",
-  "rules.subtitle": "Настройка прозрачного проксирования по приложениям, наследования дочерних процессов и блокировки Kill Switch на уровне ядра.",
   "rules.newRule": "Новое правило",
   "rules.collapseForm": "Скрыть форму",
   "rules.formEditTitle": "Редактирование правила",
@@ -3400,7 +3387,6 @@ const ru: Record<TranslationKey, string> = {
   "rules.directBypassErrTooMany": "Количество записей в белом списке LAN ({count}) превышает лимит (32). Сократите список перед сохранением.",
 
   "proxies.title": "Прокси",
-  "proxies.subtitle": "Управление группами узлов встроенного ядра и выделенными прокси-серверами SOCKS5 / HTTP.",
   "proxies.defaultName": "Свой прокси",
   "proxies.addProxy": "Добавить сервер",
   "proxies.collapseForm": "Скрыть форму",
@@ -3454,7 +3440,6 @@ const ru: Record<TranslationKey, string> = {
   "proxies.rowTestTitle": "Проверить задержку",
 
   "conn.title": "Журнал соединений",
-  "conn.subtitle": "Просмотр активных соединений приложений, определения доменов и блокировок Kill Switch.",
   "conn.clearLogs": "Очистить логи",
   "conn.searchPlaceholder": "Фильтр по процессу, домену/SNI, IP назначения, действию или правилу...",
   "conn.filterAria": "Фильтр по действию",
@@ -3530,7 +3515,6 @@ const ru: Record<TranslationKey, string> = {
   "conn.detailCount": "Объединено событий",
 
   "settings.title": "Настройки",
-  "settings.subtitle": "Управление внешним видом, движком прокси, встроенным ядром, защитой DNS и системной службой.",
   "settings.appearance": "Общие и внешний вид",
   "settings.lightweightModeTitle": "Облегчённый режим",
   "settings.lightweightModeDesc": "Выгружать WebView при закрытии окна для минимального потребления памяти в трее; отключите, чтобы просто скрывать окно для мгновенного открытия с сохранением состояния.",
@@ -3829,7 +3813,6 @@ const ru: Record<TranslationKey, string> = {
   "mihomoProxies.untestedLabel": "Пинг",
   "mihomoProxies.nodeCount": "узлов: {count}",
 
-  "profiles.subtitle": "Управление удалёнными подписками и локальными профилями YAML с автообновлением, учётом квоты трафика и проверкой конфигурации с безопасным откатом.",
   "profiles.addRemoteBtn": "Добавить подписку",
   "profiles.importLocalBtn": "Импорт YAML",
   "profiles.refreshAllBtn": "Обновить все",
@@ -3879,7 +3862,6 @@ const ru: Record<TranslationKey, string> = {
   "profiles.errShareRequired": "Вставьте хотя бы одну ссылку прокси или строку Base64",
 
   "routing.title": "Правила маршрутизации",
-  "routing.subtitle": "Просмотр полного набора правил встроенного ядра и управление пользовательскими приоритетными правилами, срабатывающими до правил профиля.",
   "routing.refreshBtn": "Обновить",
   "routing.unsavedHint": "Есть несохранённые изменения",
   "routing.discardBtn": "Отменить",
@@ -3939,6 +3921,9 @@ const ru: Record<TranslationKey, string> = {
   "routing.subDefaultDescNoProfile": "Использовать группы прокси и правила маршрутизации из активной подписки (либо минимальный резервный профиль при её отсутствии).",
   "routing.subDefaultActiveProfile": "Активный профиль: {name}",
   "routing.subDefaultNoProfile": "Нет активной подписки",
+  "routing.subDefaultNoRoutingBadge": "Нет правил",
+  "routing.subDefaultDescNoRouting": "Профиль «{name}» содержит только узлы прокси без встроенных групп и правил маршрутизации. Рекомендуется применить встроенный или свой шаблон.",
+  "routing.subDefaultNoRoutingTip": "В текущем профиле нет встроенных правил маршрутизации",
   "routing.builtinFilterName": "Детальная маршрутизация (clash-filter)",
   "routing.builtinFilterDesc": "Подробные правила для AI, Telegram, стриминга, игр и регионов HK/TW/JP/SG/US с фильтрацией рекламы и автоподбором узлов.",
   "routing.builtinMinimalName": "Минимальная маршрутизация (clash)",
@@ -3994,7 +3979,6 @@ const ru: Record<TranslationKey, string> = {
   "settings.geoUpdatedNotice": "Геобаза обновлена и применена (если ядро запущено).",
 
   "logs.title": "Системные логи",
-  "logs.subtitle": "Просмотр логов движка Antlane и встроенного ядра с безопасным экспортом без секретов.",
   "logs.tabAntlane": "Движок Antlane",
   "logs.tabMihomo": "Встроенное ядро",
   "logs.searchPlaceholder": "Фильтр логов по ключевому слову, модулю или ошибке...",

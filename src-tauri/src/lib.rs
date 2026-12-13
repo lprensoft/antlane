@@ -14,8 +14,8 @@ use antlane_common::{
     ConnectionEvent, DirectBypassConfig, EngineStatus, ExitIpInfo, GeoAssetInfo, IpcRequest,
     IpcResponse, MihomoConfig, MihomoLogLevel, MihomoMode, MihomoProfile, MihomoProxiesSnapshot,
     MihomoRuleItem, MinimalEngineStatus, ProxyHealthStatus, ProxyServerConfig, RoutingTemplate,
-    RoutingTemplateDetail, RunningProcessInfo, SystemUpdaterProxyConfig, TrafficBucketWindow,
-    TrafficStatsSnapshot, UserMihomoConfigPatch, WslProxyConfig,
+    RoutingTemplateDetail, RunningProcessInfo, SubscriptionRoutingSummary, SystemUpdaterProxyConfig,
+    TrafficBucketWindow, TrafficStatsSnapshot, UserMihomoConfigPatch, WslProxyConfig,
 };
 use serde::Serialize;
 use service_bootstrap::{
@@ -569,6 +569,7 @@ struct MihomoDelayResultDto {
 struct RoutingTemplatesResult {
     items: Vec<RoutingTemplate>,
     active_template_id: Option<Uuid>,
+    subscription_routing: Option<SubscriptionRoutingSummary>,
 }
 
 #[derive(Serialize)]
@@ -855,9 +856,11 @@ async fn list_routing_templates() -> Result<RoutingTemplatesResult, String> {
         IpcResponse::RoutingTemplates {
             items,
             active_template_id,
+            subscription_routing,
         } => Ok(RoutingTemplatesResult {
             items,
             active_template_id,
+            subscription_routing,
         }),
         IpcResponse::Error { message } => Err(message),
         _ => Err("Unexpected IPC response".into()),

@@ -1,8 +1,8 @@
 use crate::config::{
     AppConfig, AppRule, DirectBypassConfig, DnsEnhancedMode, DnsProxyScope, MihomoConfig,
     MihomoDnsConfig, MihomoLogLevel, MihomoMode, MihomoProfile, MixedDefaultPolicy, ProxyProtocol,
-    ProxyServerConfig, RoutingTemplate, RoutingTemplateDetail, SystemUpdaterProxyConfig,
-    WslProxyConfig, WslProxyMode, PASSWORD_MASK,
+    ProxyServerConfig, RoutingTemplate, RoutingTemplateDetail, SubscriptionRoutingSummary,
+    SystemUpdaterProxyConfig, WslProxyConfig, WslProxyMode, PASSWORD_MASK,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -1025,6 +1025,8 @@ pub enum IpcResponse {
     RoutingTemplates {
         items: Vec<RoutingTemplate>,
         active_template_id: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subscription_routing: Option<SubscriptionRoutingSummary>,
     },
     RoutingTemplateDetail {
         detail: Box<RoutingTemplateDetail>,

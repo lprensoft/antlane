@@ -883,7 +883,7 @@ export function SettingsPage({
 
   return (
     <>
-      <PageHeader title={t("settings.title")} subtitle={t("settings.subtitle")} />
+      <PageHeader title={t("settings.title")} />
 
       {!serviceOffline && isElevated === false && (
         <Banner

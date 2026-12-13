@@ -325,7 +325,6 @@ export function ProxiesPage({
     <>
       <PageHeader
         title={t("proxies.title")}
-        subtitle={t("proxies.subtitle")}
         actions={
           proxySubTab === "external" ? (
             <Button

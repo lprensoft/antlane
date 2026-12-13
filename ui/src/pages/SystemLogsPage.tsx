@@ -566,7 +566,6 @@ export function SystemLogsPage({
     <>
       <PageHeader
         title={t("logs.title")}
-        subtitle={t("logs.subtitle")}
         actions={
           <>
             <Button

@@ -74,9 +74,18 @@ export interface RoutingTemplateDetail {
   redacted?: boolean;
 }
 
+export interface SubscriptionRoutingSummary {
+  has_routing: boolean;
+  group_count: number;
+  rule_provider_count: number;
+  rule_count: number;
+  has_sniffer: boolean;
+}
+
 export interface RoutingTemplatesResult {
   items: RoutingTemplate[];
   active_template_id?: string | null;
+  subscription_routing?: SubscriptionRoutingSummary | null;
 }
 
 export interface ExtractedRoutingTemplateResult {

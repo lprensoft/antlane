@@ -272,6 +272,20 @@ pub struct RoutingTemplateDetail {
     pub redacted: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SubscriptionRoutingSummary {
+    #[serde(default)]
+    pub has_routing: bool,
+    #[serde(default)]
+    pub group_count: usize,
+    #[serde(default)]
+    pub rule_provider_count: usize,
+    #[serde(default)]
+    pub rule_count: usize,
+    #[serde(default)]
+    pub has_sniffer: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MihomoConfig {
     #[serde(default)]

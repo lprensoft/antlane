@@ -36,6 +36,7 @@ import {
   type MihomoRuleItem,
   type MinimalEngineStatus,
   type RoutingTemplate,
+  type SubscriptionRoutingSummary,
   type UpdateCheckResult,
   type UpdateProgressEvent,
   type UserMihomoConfigPatch,
@@ -180,6 +181,8 @@ export default function App() {
   const [activeProfileId, setActiveProfileId] = useState<string | null>(null);
   const [routingTemplates, setRoutingTemplates] = useState<RoutingTemplate[]>([]);
   const [activeRoutingTemplateId, setActiveRoutingTemplateId] = useState<string | null>(null);
+  const [subscriptionRouting, setSubscriptionRouting] =
+    useState<SubscriptionRoutingSummary | null>(null);
   const [refreshingAllProfiles, setRefreshingAllProfiles] = useState(false);
   const [mihomoProxiesSnap, setMihomoProxiesSnap] =
     useState<MihomoProxiesSnapshot | null>(null);
@@ -276,6 +279,7 @@ export default function App() {
       }
       setRoutingTemplates(res.items);
       setActiveRoutingTemplateId(res.active_template_id ?? null);
+      setSubscriptionRouting(res.subscription_routing ?? null);
     } catch {
       // ignore if service offline
     }
@@ -453,6 +457,7 @@ export default function App() {
       setMihomoProxiesSnapToken(null);
       setMihomoProxiesLoading(false);
       setMihomoProfilesSettled(false);
+      setSubscriptionRouting(null);
       return;
     }
     void refreshMihomoProfiles();
@@ -1806,6 +1811,7 @@ export default function App() {
               activeRulesLoading={mihomoRulesLoading}
               routingTemplates={routingTemplates}
               activeRoutingTemplateId={activeRoutingTemplateId}
+              subscriptionRouting={subscriptionRouting}
               locale={locale}
               t={t}
               onRefreshActiveRules={refreshMihomoRules}

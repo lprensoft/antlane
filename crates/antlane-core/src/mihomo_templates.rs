@@ -5,12 +5,12 @@ use crate::mihomo::{
 };
 use crate::mihomo_profiles::redact_url_for_display;
 use antlane_common::{
-    RoutingTemplate, RoutingTemplateKind, BUILTIN_TEMPLATE_CLASH_FILTER_ID,
-    BUILTIN_TEMPLATE_CLASH_MINIMAL_ID, CUSTOM_PROXY_MIHOMO_PREFIX, KS_AUTO_GROUP_PREFIX,
-    KS_QUIC_RULES_LISTENER_NAME, KS_QUIC_SUBRULE_NAME, KS_QUIC_SUBRULE_PREFIX,
-    KS_RULES_LISTENER_NAME, KS_SUBRULE_NAME, KS_SUBRULE_PREFIX, MIXED_PORT_LISTENER_NAME,
-    PASSWORD_MASK, QUIC_RULES_LISTENER_NAME, QUIC_SUBRULE_NAME, QUIC_SUBRULE_PREFIX,
-    SYSTEM_UPDATER_LISTENER_NAME,
+    RoutingTemplate, RoutingTemplateKind, SubscriptionRoutingSummary,
+    BUILTIN_TEMPLATE_CLASH_FILTER_ID, BUILTIN_TEMPLATE_CLASH_MINIMAL_ID,
+    CUSTOM_PROXY_MIHOMO_PREFIX, KS_AUTO_GROUP_PREFIX, KS_QUIC_RULES_LISTENER_NAME,
+    KS_QUIC_SUBRULE_NAME, KS_QUIC_SUBRULE_PREFIX, KS_RULES_LISTENER_NAME, KS_SUBRULE_NAME,
+    KS_SUBRULE_PREFIX, MIXED_PORT_LISTENER_NAME, PASSWORD_MASK, QUIC_RULES_LISTENER_NAME,
+    QUIC_SUBRULE_NAME, QUIC_SUBRULE_PREFIX, SYSTEM_UPDATER_LISTENER_NAME,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -213,7 +213,11 @@ pub fn sanitize_template_description(raw: &str) -> Result<String> {
 
 fn collect_rule_set_prefix_refs(s: &str, out: &mut HashSet<String>) {
     let trimmed = s.trim();
-    if trimmed.len() >= 9 && trimmed[..9].eq_ignore_ascii_case("rule-set:") {
+    if trimmed
+        .as_bytes()
+        .get(..9)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"rule-set:"))
+    {
         for part in trimmed[9..].split(',') {
             let name = part.trim();
             if !name.is_empty() {
@@ -1058,6 +1062,30 @@ pub fn extract_and_validate_routing_template_yaml(
     })
 }
 
+/// Inspects a subscription YAML to summarize its built-in routing sections (`proxy-groups`,
+/// `rule-providers`, `rules`, `sniffer`) without failing on nodes-only or imperfect configs.
+pub fn inspect_subscription_routing_summary(raw_yaml: &str) -> SubscriptionRoutingSummary {
+    match extract_and_validate_routing_template_yaml(raw_yaml) {
+        Ok(extracted) => SubscriptionRoutingSummary {
+            has_routing: extracted.stats.group_count > 0 || extracted.stats.rule_count > 0,
+            group_count: extracted.stats.group_count,
+            rule_provider_count: extracted.stats.rule_provider_count,
+            rule_count: extracted.stats.rule_count,
+            has_sniffer: extracted.stats.has_sniffer,
+        },
+        Err(_) => match compute_template_stats(raw_yaml) {
+            Ok(stats) => SubscriptionRoutingSummary {
+                has_routing: stats.group_count > 0 || stats.rule_count > 0,
+                group_count: stats.group_count,
+                rule_provider_count: stats.rule_provider_count,
+                rule_count: stats.rule_count,
+                has_sniffer: stats.has_sniffer,
+            },
+            Err(_) => SubscriptionRoutingSummary::default(),
+        },
+    }
+}
+
 /// Merges the active routing template's routing sections (`sniffer`, `proxy-groups`,
 /// `rule-providers`, `sub-rules`, `rules`) with the active subscription's nodes
 /// (`proxies` / `proxy-providers`).
@@ -1756,5 +1784,51 @@ rules:
                 "expected reserved rule '{reserved_rule}' to be rejected"
             );
         }
+    }
+
+    #[test]
+    fn extract_handles_multibyte_utf8_and_emoji_across_byte_9() {
+        let yaml = r#"
+dns:
+  nameserver-policy:
+    "geosite:中文测试": "https://dns.alidns.com/dns-query"
+proxy-groups:
+  - name: "🚀 节点选择"
+    type: select
+    proxies: [DIRECT]
+  - name: "🎯 全球直连"
+    type: select
+    proxies: [DIRECT]
+rules:
+  - "GEOIP,CN,🎯 全球直连"
+  - "MATCH,🚀 节点选择"
+"#;
+        let extracted = extract_and_validate_routing_template_yaml(yaml).unwrap();
+        assert_eq!(extracted.stats.group_count, 2);
+        assert_eq!(extracted.stats.rule_count, 2);
+
+        let summary = inspect_subscription_routing_summary(yaml);
+        assert!(summary.has_routing);
+        assert_eq!(summary.group_count, 2);
+        assert_eq!(summary.rule_count, 2);
+    }
+
+    #[test]
+    fn inspect_subscription_routing_summary_detects_nodes_only_yaml() {
+        let nodes_only = r#"
+proxies:
+  - name: "Node-1"
+    type: ss
+    server: 1.2.3.4
+    port: 443
+    cipher: aes-256-gcm
+    password: secret
+"#;
+        let summary = inspect_subscription_routing_summary(nodes_only);
+        assert!(!summary.has_routing);
+        assert_eq!(summary.group_count, 0);
+        assert_eq!(summary.rule_provider_count, 0);
+        assert_eq!(summary.rule_count, 0);
+        assert!(!summary.has_sniffer);
     }
 }

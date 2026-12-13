@@ -8,8 +8,8 @@ use crate::mihomo_profiles::{
     write_profile_yaml, FetchedSubscription, MihomoProfileRegistry, MAX_PROFILES,
 };
 use crate::mihomo_templates::{
-    builtin_templates, extract_and_validate_routing_template_yaml,
-    find_builtin_template, is_builtin_template_id, load_template_registry,
+    builtin_templates, extract_and_validate_routing_template_yaml, find_builtin_template,
+    inspect_subscription_routing_summary, is_builtin_template_id, load_template_registry,
     merge_profile_with_routing_template, read_template_yaml_by_id,
     redact_routing_template_yaml_for_standard_user, remove_template_yaml_by_id,
     sanitize_template_description, sanitize_template_name, save_template_registry,
@@ -24,12 +24,12 @@ use antlane_common::{
     MihomoLogLevel, MihomoMode, MihomoProfile, MihomoProxiesSnapshot, MihomoProxyGroup,
     MihomoProxyNode, MihomoRuleItem, MihomoStatus, MihomoTelemetry, ProfileSourceType,
     ProxyHealthStatus, ProxyProtocol, ProxyServerConfig, RoutingTemplate, RoutingTemplateDetail,
-    RoutingTemplateKind, RuleDirectBlockInfo, SystemUpdaterProxyConfig, UserMihomoConfigPatch,
-    WslNetworkMode, WslProxyConfig, BUILTIN_MIHOMO_PROXY_ID, CUSTOM_PROXY_MIHOMO_PREFIX,
-    KS_AUTO_GROUP_PREFIX, KS_QUIC_RULES_LISTENER_NAME, KS_QUIC_SUBRULE_NAME,
-    KS_QUIC_SUBRULE_PREFIX, KS_RULES_LISTENER_NAME, KS_SUBRULE_NAME, KS_SUBRULE_PREFIX,
-    QUIC_RULES_LISTENER_NAME, QUIC_SUBRULE_NAME, QUIC_SUBRULE_PREFIX, SYSTEM_UPDATER_LISTENER_NAME,
-    WSL_MIXED_LISTENER_PREFIX,
+    RoutingTemplateKind, RuleDirectBlockInfo, SubscriptionRoutingSummary,
+    SystemUpdaterProxyConfig, UserMihomoConfigPatch, WslNetworkMode, WslProxyConfig,
+    BUILTIN_MIHOMO_PROXY_ID, CUSTOM_PROXY_MIHOMO_PREFIX, KS_AUTO_GROUP_PREFIX,
+    KS_QUIC_RULES_LISTENER_NAME, KS_QUIC_SUBRULE_NAME, KS_QUIC_SUBRULE_PREFIX,
+    KS_RULES_LISTENER_NAME, KS_SUBRULE_NAME, KS_SUBRULE_PREFIX, QUIC_RULES_LISTENER_NAME,
+    QUIC_SUBRULE_NAME, QUIC_SUBRULE_PREFIX, SYSTEM_UPDATER_LISTENER_NAME, WSL_MIXED_LISTENER_PREFIX,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
@@ -9516,6 +9516,7 @@ pub struct MihomoManager {
     registry_error: RwLock<Option<String>>,
     routing_templates: RwLock<RoutingTemplateRegistry>,
     template_registry_error: RwLock<Option<String>>,
+    subscription_routing_cache: RwLock<Option<(Uuid, u64, u128, SubscriptionRoutingSummary)>>,
     auto_update_cooldowns: Mutex<HashMap<Uuid, (u32, Instant)>>,
     lifecycle_lock: AsyncMutex<()>,
     runtime: AsyncMutex<Option<MihomoRuntime>>,
@@ -9784,6 +9785,7 @@ impl MihomoManager {
             registry_error: RwLock::new(registry_error),
             routing_templates: RwLock::new(tpl_reg),
             template_registry_error: RwLock::new(tpl_registry_error),
+            subscription_routing_cache: RwLock::new(None),
             auto_update_cooldowns: Mutex::new(HashMap::new()),
             lifecycle_lock: AsyncMutex::new(()),
             runtime: AsyncMutex::new(None),
@@ -17731,6 +17733,38 @@ impl MihomoManager {
             .collect();
         items.extend(reg.templates.iter().cloned());
         (items, reg.active_template_id)
+    }
+
+    pub fn get_subscription_routing_summary(&self) -> Option<SubscriptionRoutingSummary> {
+        if self.registry_error.read().unwrap().is_some() {
+            return None;
+        }
+        let active_id = self.profiles.read().unwrap().active_profile_id?;
+        let path = profile_file_path(&self.home_dir, active_id);
+        let meta = fs::metadata(&path).ok()?;
+        let file_len = meta.len();
+        let mtime_nanos = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        if let Some((cached_id, cached_len, cached_mtime, ref summary)) =
+            *self.subscription_routing_cache.read().unwrap()
+        {
+            if cached_id == active_id && cached_len == file_len && cached_mtime == mtime_nanos {
+                return Some(summary.clone());
+            }
+        }
+        let raw_yaml = fs::read_to_string(&path).ok()?;
+        let summary = if raw_yaml.trim().is_empty() {
+            SubscriptionRoutingSummary::default()
+        } else {
+            inspect_subscription_routing_summary(&raw_yaml)
+        };
+        *self.subscription_routing_cache.write().unwrap() =
+            Some((active_id, file_len, mtime_nanos, summary.clone()));
+        Some(summary)
     }
 
     pub fn get_routing_template(&self, id: Option<Uuid>) -> Result<RoutingTemplateDetail> {

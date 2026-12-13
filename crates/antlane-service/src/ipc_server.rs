@@ -557,9 +557,11 @@ impl RequestHandler for AntlaneEngine {
                 }
                 IpcRequest::ListRoutingTemplates => {
                     let (items, active_template_id) = self.list_routing_templates();
+                    let subscription_routing = self.get_subscription_routing_summary();
                     IpcResponse::RoutingTemplates {
                         items,
                         active_template_id,
+                        subscription_routing,
                     }
                 }
                 IpcRequest::GetRoutingTemplate { id } => {
@@ -1971,6 +1973,7 @@ mod tests {
                     IpcRequest::ListRoutingTemplates => IpcResponse::RoutingTemplates {
                         items: vec![],
                         active_template_id: None,
+                        subscription_routing: None,
                     },
                     IpcRequest::GetRecentEvents { .. } => IpcResponse::Events { items: vec![] },
                     IpcRequest::GetTrafficStats { .. } => IpcResponse::TrafficStats {
