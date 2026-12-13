@@ -11,21 +11,22 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tracing::{debug, warn};
+use tracing::{debug, error, warn};
 use uuid::Uuid;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER,
+    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_MORE_DATA,
     ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, FILETIME, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, QueryInformationJobObject,
-    SetInformationJobObject, TerminateJobObject, JobObjectBasicAccountingInformation,
-    JobObjectExtendedLimitInformation, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
-    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
+    AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JobObjectBasicAccountingInformation,
+    JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation, QueryInformationJobObject,
+    SetInformationJobObject, TerminateJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+    JOBOBJECT_BASIC_PROCESS_ID_LIST, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress, LoadLibraryA};
 use windows_sys::Win32::System::Registry::{
@@ -904,23 +905,47 @@ impl ProcessTreeTracker {
         self.terminate_strict_run_sessions_with(
             |handle, code| unsafe { TerminateJobObject(handle, code) },
             job_active_process_count,
-            terminate_untracked_strict_root,
+            initiate_terminate_untracked_strict_root,
+            is_process_alive_with_creation_time,
             max_wait,
         )
     }
 
-    fn terminate_strict_run_sessions_with<FTerm, FCount, FUntracked>(
+    fn terminate_strict_run_sessions_with<FTerm, FCount, FUntrackedInit, FUntrackedAlive>(
         &self,
         terminate_fn: FTerm,
         active_count_fn: FCount,
-        untracked_fn: FUntracked,
+        untracked_init_fn: FUntrackedInit,
+        untracked_alive_fn: FUntrackedAlive,
         max_wait: Duration,
     ) -> StrictTerminationReport
     where
         FTerm: Fn(HANDLE, u32) -> i32,
         FCount: Fn(&OwnedJobHandle) -> Option<u32>,
-        FUntracked: Fn(u32, u64, Duration) -> bool,
+        FUntrackedInit: Fn(u32, u64) -> UntrackedTerminationInit,
+        FUntrackedAlive: Fn(u32, u64) -> bool,
     {
+        enum PendingStrictTarget {
+            GuardJob {
+                session_id: Uuid,
+                job: Arc<OwnedJobHandle>,
+            },
+            UntrackedRoot {
+                session_id: Uuid,
+                root_pid: u32,
+                root_ct: u64,
+            },
+        }
+
+        impl PendingStrictTarget {
+            fn session_id(&self) -> Uuid {
+                match self {
+                    Self::GuardJob { session_id, .. }
+                    | Self::UntrackedRoot { session_id, .. } => *session_id,
+                }
+            }
+        }
+
         // Phase 1: Snapshot active strict sessions & guard jobs WITHOUT removing protection yet.
         let mut strict_targets: Vec<(Uuid, u32, u64)> = {
             let guard = self.run_sessions.lock().unwrap();
@@ -947,31 +972,120 @@ impl ProcessTreeTracker {
             return StrictTerminationReport::default();
         }
 
-        // Phase 2: Terminate processes FIRST and confirm they have exited before revoking protection.
+        // Phase 2a: Broadcast termination to EVERY target first before waiting so wait time stays
+        // bounded by a single shared deadline across all active sessions.
         let mut confirmed_terminated_ids = std::collections::HashSet::new();
         let mut failed_session_ids = Vec::new();
+        let mut pending: Vec<PendingStrictTarget> = Vec::new();
         for (session_id, root_pid, root_ct) in strict_targets {
             let job_opt = self
                 .strict_session_guard_jobs
                 .get(&session_id)
                 .map(|entry| Arc::clone(entry.value()));
-            let terminated_ok = if let Some(job) = job_opt {
-                terminate_guard_job_and_wait(&job, &terminate_fn, &active_count_fn, max_wait)
-                    .is_ok()
+            if let Some(job) = job_opt {
+                let ok = terminate_fn(job.0, 1);
+                let term_err = if ok == 0 {
+                    unsafe { GetLastError() }
+                } else {
+                    0
+                };
+                if ok == 0 {
+                    if active_count_fn(&job) == Some(0) {
+                        confirmed_terminated_ids.insert(session_id);
+                    } else {
+                        failed_session_ids.push(session_id);
+                        warn!(
+                            "TerminateJobObject failed for strict run guard job {} (win32={}); retaining protection",
+                            session_id, term_err
+                        );
+                    }
+                } else if active_count_fn(&job) == Some(0) {
+                    confirmed_terminated_ids.insert(session_id);
+                } else {
+                    pending.push(PendingStrictTarget::GuardJob { session_id, job });
+                }
             } else if root_pid > 4 {
-                untracked_fn(root_pid, root_ct, max_wait)
-            } else {
-                false
-            };
-
-            if terminated_ok {
-                confirmed_terminated_ids.insert(session_id);
+                match untracked_init_fn(root_pid, root_ct) {
+                    UntrackedTerminationInit::AlreadyExited => {
+                        confirmed_terminated_ids.insert(session_id);
+                    }
+                    UntrackedTerminationInit::Terminating => {
+                        if !untracked_alive_fn(root_pid, root_ct) {
+                            confirmed_terminated_ids.insert(session_id);
+                        } else {
+                            pending.push(PendingStrictTarget::UntrackedRoot {
+                                session_id,
+                                root_pid,
+                                root_ct,
+                            });
+                        }
+                    }
+                    UntrackedTerminationInit::Failed => {
+                        failed_session_ids.push(session_id);
+                        warn!(
+                            "Retaining strict session {} protection because untracked root process {} failed to terminate",
+                            session_id, root_pid
+                        );
+                    }
+                }
             } else {
                 failed_session_ids.push(session_id);
                 warn!(
-                    "Retaining strict session {} protection because process termination was not confirmed",
+                    "Retaining strict session {} protection because no guard job or valid root PID was present",
                     session_id
                 );
+            }
+        }
+
+        // Phase 2b: Poll remaining pending sessions together under a single shared deadline.
+        if !pending.is_empty() {
+            let deadline = Instant::now() + max_wait;
+            loop {
+                let mut still_pending = Vec::with_capacity(pending.len());
+                for item in pending {
+                    let exited = match &item {
+                        PendingStrictTarget::GuardJob { job, .. } => {
+                            active_count_fn(job) == Some(0)
+                        }
+                        PendingStrictTarget::UntrackedRoot {
+                            root_pid, root_ct, ..
+                        } => !untracked_alive_fn(*root_pid, *root_ct),
+                    };
+                    if exited {
+                        confirmed_terminated_ids.insert(item.session_id());
+                    } else {
+                        still_pending.push(item);
+                    }
+                }
+                pending = still_pending;
+                if pending.is_empty() {
+                    break;
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5).min(deadline.saturating_duration_since(now)));
+            }
+
+            for item in pending {
+                let session_id = item.session_id();
+                match item {
+                    PendingStrictTarget::GuardJob { job, .. } => {
+                        let rem = active_count_fn(&job);
+                        warn!(
+                            "Timed out waiting for strict run guard job {} processes to exit (remaining={:?}); retaining protection",
+                            session_id, rem
+                        );
+                    }
+                    PendingStrictTarget::UntrackedRoot { root_pid, .. } => {
+                        warn!(
+                            "Retaining strict session {} protection because process {} exit was not confirmed within {:?}",
+                            session_id, root_pid, max_wait
+                        );
+                    }
+                }
+                failed_session_ids.push(session_id);
             }
         }
 
@@ -1001,23 +1115,24 @@ impl ProcessTreeTracker {
         }
     }
 
-    /// Last-resort cleanup during service shutdown after retry: drops strict guard job handles
-    /// so `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` closes kernel-side while active strict rules and
-    /// WinDivert remain intact, waits briefly for roots to exit, and only then removes session
-    /// tracking records.
-    pub fn force_drop_strict_guard_jobs_for_shutdown(&self) {
-        let strict_sessions: Vec<(Uuid, u32, u64)> = {
+    /// Last-resort cleanup during service shutdown after retry: captures guard-job PIDs, drops
+    /// strict guard job handles so `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` closes kernel-side while
+    /// active strict rules and WinDivert remain intact, waits across full process trees, and
+    /// returns any session IDs that remained alive at timeout.
+    pub fn force_drop_strict_guard_jobs_for_shutdown(&self) -> Vec<Uuid> {
+        self.force_drop_strict_guard_jobs_for_shutdown_with_timeout(Duration::from_millis(500))
+    }
+
+    fn force_drop_strict_guard_jobs_for_shutdown_with_timeout(
+        &self,
+        max_wait: Duration,
+    ) -> Vec<Uuid> {
+        let strict_sessions: Vec<EphemeralRunSession> = {
             let guard = self.run_sessions.lock().unwrap();
             guard
                 .iter()
                 .filter(|entry| entry.session.rule.kill_switch)
-                .map(|entry| {
-                    (
-                        entry.session.session_id,
-                        entry.session.root_pid,
-                        entry.session.root_creation_time,
-                    )
-                })
+                .map(|entry| entry.session.clone())
                 .collect()
         };
 
@@ -1026,23 +1141,79 @@ impl ProcessTreeTracker {
             .iter()
             .map(|e| *e.key())
             .collect();
+
+        // Snapshot all PIDs currently inside each guard job BEFORE dropping the handles, so we
+        // can still verify exit of every descendant process after `KILL_ON_JOB_CLOSE` fires.
+        let mut guard_snapshots: Vec<(Uuid, Vec<(u32, u64)>)> = Vec::with_capacity(guard_ids.len());
+        let mut snapshotted_ids = std::collections::HashSet::with_capacity(guard_ids.len());
+        for sid in &guard_ids {
+            if snapshotted_ids.insert(*sid) {
+                if let Some(job_entry) = self.strict_session_guard_jobs.get(sid) {
+                    guard_snapshots.push((
+                        *sid,
+                        query_job_process_ids_with_creation_times(job_entry.value()),
+                    ));
+                }
+            }
+        }
+        for sess in &strict_sessions {
+            if snapshotted_ids.insert(sess.session_id) {
+                if let Some(job_entry) = self.strict_session_guard_jobs.get(&sess.session_id) {
+                    guard_snapshots.push((
+                        sess.session_id,
+                        query_job_process_ids_with_creation_times(job_entry.value()),
+                    ));
+                }
+            }
+        }
+
+        // Drop guard job handles now (triggering `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) while
+        // `run_sessions`, `session_jobs`, and WinDivert remain armed.
         for sid in &guard_ids {
             self.strict_session_guard_jobs.remove(sid);
         }
-        for (sid, _, _) in &strict_sessions {
-            self.strict_session_guard_jobs.remove(sid);
+        for sess in &strict_sessions {
+            self.strict_session_guard_jobs.remove(&sess.session_id);
         }
 
-        let start = Instant::now();
-        let max_wait = Duration::from_millis(500);
-        while start.elapsed() < max_wait {
-            let any_alive = strict_sessions.iter().any(|(_, pid, ct)| {
-                *pid > 4 && is_process_alive_with_creation_time(*pid, *ct)
-            });
-            if !any_alive {
+        let collect_surviving = || {
+            let mut surviving = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            for sess in &strict_sessions {
+                if self.is_run_session_tree_alive(sess) && seen.insert(sess.session_id) {
+                    surviving.push(sess.session_id);
+                }
+            }
+            for (sid, pids) in &guard_snapshots {
+                if pids
+                    .iter()
+                    .any(|(pid, ct)| *pid > 4 && is_process_alive_with_creation_time(*pid, *ct))
+                    && seen.insert(*sid)
+                {
+                    surviving.push(*sid);
+                }
+            }
+            surviving
+        };
+
+        let deadline = Instant::now() + max_wait;
+        let mut surviving = collect_surviving();
+        while !surviving.is_empty() {
+            let now = Instant::now();
+            if now >= deadline {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(10));
+            std::thread::sleep(Duration::from_millis(10).min(deadline.saturating_duration_since(now)));
+            surviving = collect_surviving();
+        }
+
+        if !surviving.is_empty() {
+            error!(
+                "Timed out after {:?} waiting for {} strict CLI process tree(s) to exit after KILL_ON_JOB_CLOSE guard drop: {:?}",
+                max_wait,
+                surviving.len(),
+                surviving
+            );
         }
 
         {
@@ -1057,9 +1228,11 @@ impl ProcessTreeTracker {
         for sid in &guard_ids {
             self.clear_session_job_tracking(*sid);
         }
-        for (sid, _, _) in &strict_sessions {
-            self.clear_session_job_tracking(*sid);
+        for sess in &strict_sessions {
+            self.clear_session_job_tracking(sess.session_id);
         }
+
+        surviving
     }
 
     fn is_live_descendant_of_root(
@@ -2576,6 +2749,7 @@ fn job_active_process_count(job: &OwnedJobHandle) -> Option<u32> {
     }
 }
 
+#[cfg(test)]
 fn terminate_guard_job_and_wait<FTerm, FCount>(
     job: &OwnedJobHandle,
     terminate_fn: FTerm,
@@ -2619,9 +2793,67 @@ where
     }
 }
 
-fn terminate_untracked_strict_root(root_pid: u32, root_ct: u64, max_wait: Duration) -> bool {
+fn query_job_process_ids_with_creation_times(job: &OwnedJobHandle) -> Vec<(u32, u64)> {
+    let mut cap_pids = 64usize;
+    for _ in 0..3 {
+        let word_len = 2 + cap_pids;
+        let mut buf = vec![0usize; word_len];
+        let buf_bytes = (buf.len() * std::mem::size_of::<usize>()) as u32;
+        let mut ret_len: u32 = 0;
+        let ok = unsafe {
+            QueryInformationJobObject(
+                job.0,
+                JobObjectBasicProcessIdList,
+                buf.as_mut_ptr().cast::<c_void>(),
+                buf_bytes,
+                &mut ret_len,
+            )
+        };
+        if ok == 0 {
+            let err = unsafe { GetLastError() };
+            if err == ERROR_MORE_DATA {
+                let header = unsafe { &*(buf.as_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>()) };
+                cap_pids = (header.NumberOfAssignedProcesses as usize).max(cap_pids * 2) + 16;
+                continue;
+            }
+            return Vec::new();
+        }
+        let header = unsafe { &*(buf.as_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>()) };
+        let count = header.NumberOfProcessIdsInList as usize;
+        let list_ptr = std::ptr::addr_of!(header.ProcessIdList).cast::<usize>();
+        let mut out = Vec::with_capacity(count);
+        for idx in 0..count {
+            let pid = unsafe { *list_ptr.add(idx) } as u32;
+            if pid <= 4 {
+                continue;
+            }
+            let ct = unsafe {
+                let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+                if h.is_null() {
+                    0
+                } else {
+                    let ct = query_process_creation_time(h);
+                    CloseHandle(h);
+                    ct
+                }
+            };
+            out.push((pid, ct));
+        }
+        return out;
+    }
+    Vec::new()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UntrackedTerminationInit {
+    AlreadyExited,
+    Terminating,
+    Failed,
+}
+
+fn initiate_terminate_untracked_strict_root(root_pid: u32, root_ct: u64) -> UntrackedTerminationInit {
     if !is_process_alive_with_creation_time(root_pid, root_ct) {
-        return true;
+        return UntrackedTerminationInit::AlreadyExited;
     }
     unsafe {
         let proc_handle = OpenProcess(
@@ -2630,28 +2862,27 @@ fn terminate_untracked_strict_root(root_pid: u32, root_ct: u64, max_wait: Durati
             root_pid,
         );
         if proc_handle.is_null() {
-            return !is_process_alive_with_creation_time(root_pid, root_ct);
+            return if !is_process_alive_with_creation_time(root_pid, root_ct) {
+                UntrackedTerminationInit::AlreadyExited
+            } else {
+                UntrackedTerminationInit::Failed
+            };
         }
         if root_ct != 0 && query_process_creation_time(proc_handle) != root_ct {
             CloseHandle(proc_handle);
-            return true;
+            return UntrackedTerminationInit::AlreadyExited;
         }
         let ok = windows_sys::Win32::System::Threading::TerminateProcess(proc_handle, 1);
         CloseHandle(proc_handle);
         if ok == 0 {
-            return !is_process_alive_with_creation_time(root_pid, root_ct);
+            return if !is_process_alive_with_creation_time(root_pid, root_ct) {
+                UntrackedTerminationInit::AlreadyExited
+            } else {
+                UntrackedTerminationInit::Failed
+            };
         }
     }
-    let start = Instant::now();
-    loop {
-        if !is_process_alive_with_creation_time(root_pid, root_ct) {
-            return true;
-        }
-        if start.elapsed() >= max_wait {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    UntrackedTerminationInit::Terminating
 }
 
 pub fn is_persistent_rule_compatible_with_strict_policy(
@@ -5524,7 +5755,8 @@ mod tests {
         let failed_report = tracker.terminate_strict_run_sessions_with(
             |_, _| 0,
             |_| Some(1),
-            |_, _, _| false,
+            |_, _| UntrackedTerminationInit::Failed,
+            |_, _| true,
             Duration::from_millis(10),
         );
         assert!(!failed_report.all_terminated());
@@ -5542,5 +5774,111 @@ mod tests {
         );
         assert_eq!(tracker.active_run_protection(), ActiveRunProtection::default());
         assert!(!tracker.has_active_strict_run_sessions());
+    }
+
+    #[test]
+    fn terminate_strict_run_sessions_uses_global_deadline_across_many_sessions() {
+        let tracker = ProcessTreeTracker::new();
+        let owner_sid = query_process_user_sid(std::process::id()).expect("query current user sid");
+        for idx in 0..16u32 {
+            let sid = antlane_common::new_run_session_id();
+            let job = create_strict_session_guard_job(true).expect("create dummy guard job");
+            tracker.strict_session_guard_jobs.insert(sid, Arc::new(job));
+            let mut sess = make_test_run_session(
+                sid,
+                720_000 + idx,
+                100 + idx as u64,
+                "cmd.exe",
+                true,
+                719_000,
+                50,
+            );
+            sess.owner_sid = owner_sid.clone();
+            sess.rule.kill_switch = true;
+            tracker.register_run_session(sess);
+        }
+
+        let signaled = std::sync::atomic::AtomicUsize::new(0);
+        let start = Instant::now();
+        let report = tracker.terminate_strict_run_sessions_with(
+            |_, _| {
+                signaled.fetch_add(1, Ordering::SeqCst);
+                1
+            },
+            |_| Some(1),
+            |_, _| UntrackedTerminationInit::Failed,
+            |_, _| true,
+            Duration::from_millis(40),
+        );
+        let elapsed = start.elapsed();
+
+        assert_eq!(signaled.load(Ordering::SeqCst), 16);
+        assert_eq!(report.terminated_count, 0);
+        assert_eq!(report.failed_session_ids.len(), 16);
+        assert!(
+            elapsed < Duration::from_millis(300),
+            "expected shared global deadline across 16 sessions, took {:?}",
+            elapsed
+        );
+        assert!(tracker.has_active_strict_run_sessions());
+    }
+
+    #[test]
+    fn force_drop_strict_guard_jobs_for_shutdown_confirms_child_tree_and_reports_unconfirmed_timeout() {
+        // 1. Live descendant in guard job whose root is already dead: KILL_ON_JOB_CLOSE must kill
+        //    the descendant and wait until confirmed dead before returning empty surviving list.
+        let tracker1 = ProcessTreeTracker::new();
+        let owner_sid = query_process_user_sid(std::process::id()).expect("query current user sid");
+        let child = test_support::IsolatedTestExe::spawn_idle("strict_shutdown_child");
+        let child_pid = child.pid();
+        let child_live = query_live_process(child_pid).expect("query live child");
+        let sid1 = antlane_common::new_run_session_id();
+        tracker1
+            .attach_strict_run_session_guard_job(sid1, child_pid, child_live.creation_time, true)
+            .expect("attach child to guard job");
+        let mut sess1 = make_test_run_session(
+            sid1,
+            999_991,
+            1,
+            "cmd.exe",
+            true,
+            999_990,
+            1,
+        );
+        sess1.owner_sid = owner_sid.clone();
+        sess1.rule.kill_switch = true;
+        tracker1.register_run_session(sess1);
+
+        let surviving1 = tracker1.force_drop_strict_guard_jobs_for_shutdown();
+        assert!(surviving1.is_empty());
+        assert!(
+            !is_process_alive_with_creation_time(child_pid, child_live.creation_time),
+            "child inside dropped KILL_ON_JOB_CLOSE guard job must be dead on return"
+        );
+        assert!(!tracker1.has_active_strict_run_sessions());
+
+        // 2. Untracked live process with no guard job: timeout reports surviving session ID.
+        let tracker2 = ProcessTreeTracker::new();
+        let untracked = test_support::IsolatedTestExe::spawn_idle("strict_shutdown_untracked");
+        let untracked_pid = untracked.pid();
+        let untracked_live = query_live_process(untracked_pid).expect("query untracked live");
+        let sid2 = antlane_common::new_run_session_id();
+        let mut sess2 = make_test_run_session(
+            sid2,
+            untracked_pid,
+            untracked_live.creation_time,
+            &untracked.file_name(),
+            false,
+            std::process::id(),
+            1,
+        );
+        sess2.owner_sid = owner_sid;
+        sess2.rule.kill_switch = true;
+        tracker2.register_run_session(sess2);
+
+        let surviving2 =
+            tracker2.force_drop_strict_guard_jobs_for_shutdown_with_timeout(Duration::from_millis(25));
+        assert_eq!(surviving2, vec![sid2]);
+        assert!(!tracker2.has_active_strict_run_sessions());
     }
 }

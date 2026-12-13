@@ -5407,9 +5407,17 @@ impl AntlaneEngine {
                     "Force-dropping {} remaining strict CLI guard job handle(s) for shutdown",
                     retry_report.failed_session_ids.len()
                 );
-                self.state
+                let surviving = self
+                    .state
                     .process_tree
                     .force_drop_strict_guard_jobs_for_shutdown();
+                if !surviving.is_empty() {
+                    error!(
+                        "Stopping interceptor during service shutdown with {} strict CLI session(s) still unconfirmed after KILL_ON_JOB_CLOSE wait: {:?}",
+                        surviving.len(),
+                        surviving
+                    );
+                }
             }
         }
         if let Some(mut interceptor) = self.interceptor.lock().await.take() {
@@ -5901,14 +5909,31 @@ where
             && state.process_tree.has_active_strict_run_sessions()
         {
             if let Err(disable_err) = terminate_strict(state, "backup restore disabling engine") {
-                let _ = save_disk(&staged_keep_enabled_config);
-                warnings.push(BackupWarning {
-                    code: "wfp_sync_failed".to_string(),
-                    message: format!(
-                        "配置已导入，但未能安全关闭代理引擎（已保持引擎启用以防直连泄漏）：{disable_err}"
-                    ),
-                });
-                staged_keep_enabled_config
+                let mut keep_enabled_cfg = staged_keep_enabled_config;
+                keep_enabled_cfg.engine_enabled = true;
+                match save_disk(&keep_enabled_cfg) {
+                    Ok(()) => {
+                        warnings.push(BackupWarning {
+                            code: "wfp_sync_failed".to_string(),
+                            message: format!(
+                                "配置已导入，但未能安全关闭代理引擎（已保持引擎启用以防直连泄漏）：{disable_err}"
+                            ),
+                        });
+                    }
+                    Err(save_err) => {
+                        warn!(
+                            "Failed to persist forced engine_enabled=true fallback config after strict termination failure: {}",
+                            save_err
+                        );
+                        warnings.push(BackupWarning {
+                            code: "wfp_sync_failed".to_string(),
+                            message: format!(
+                                "配置已导入但写回保持启用状态失败（{save_err}），内存中已保持代理引擎启用以防直连泄漏：{disable_err}"
+                            ),
+                        });
+                    }
+                }
+                keep_enabled_cfg
             } else {
                 target_app_config
             }
@@ -13563,5 +13588,84 @@ rules:
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn backup_restore_else_branch_forces_engine_enabled_and_reports_save_error() {
+        let state = make_test_shared_state(AppConfig {
+            engine_enabled: false,
+            ..AppConfig::default()
+        });
+        let sid = antlane_common::new_run_session_id();
+        state.process_tree.register_run_session(
+            crate::process_tree::EphemeralRunSession {
+                session_id: sid,
+                root_pid: 888_888,
+                root_creation_time: 1,
+                root_exe_path: r"c:\tools\curl.exe".into(),
+                root_exe_name: "curl.exe".into(),
+                rule: AppRule {
+                    id: sid,
+                    name: "StrictTest".into(),
+                    enabled: true,
+                    match_mode: MatchMode::ProcessName,
+                    pattern: "curl.exe".into(),
+                    include_children: true,
+                    kill_switch: true,
+                    action: RuleAction::Proxy {
+                        proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                    },
+                    mihomo_target: None,
+                    allow_quic: false,
+                    bypass_tailscale: false,
+                    bypass_lan_direct: false,
+                },
+                owner_client_pid: std::process::id(),
+                owner_client_creation_time: 1,
+                owner_sid: vec![1, 2],
+                detached: false,
+                created_at: std::time::Instant::now(),
+            },
+        );
+        let config_error = RwLock::new(None);
+        let wfp_lock = AsyncMutex::new(false);
+        let target_disabled = AppConfig {
+            engine_enabled: false,
+            ..AppConfig::default()
+        };
+        let staged_also_disabled = AppConfig {
+            engine_enabled: false,
+            ..AppConfig::default()
+        };
+
+        let warnings = apply_backup_app_config_in_wfp_critical_section_with(
+            &wfp_lock,
+            &state,
+            &config_error,
+            target_disabled,
+            staged_also_disabled,
+            false,
+            |_| Ok(()),
+            |cfg| {
+                assert!(
+                    cfg.engine_enabled,
+                    "fallback writeback must force engine_enabled=true"
+                );
+                Err(anyhow!("disk readonly"))
+            },
+            |_| Ok(()),
+            |_| {},
+            |_, _| Err(anyhow!("strict termination failed")),
+        )
+        .await;
+
+        assert!(
+            state.config.read().unwrap().engine_enabled,
+            "in-memory engine_enabled must be forced true"
+        );
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].code, "wfp_sync_failed");
+        assert!(warnings[0].message.contains("strict termination failed"));
+        assert!(warnings[0].message.contains("disk readonly"));
     }
 }
