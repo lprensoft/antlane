@@ -2036,6 +2036,21 @@ impl AntlaneEngine {
     }
 
     pub async fn set_engine_enabled(&self, enabled: bool) -> Result<()> {
+        self.set_engine_enabled_with_strict_terminator(
+            enabled,
+            terminate_strict_sessions_before_engine_disable,
+        )
+        .await
+    }
+
+    async fn set_engine_enabled_with_strict_terminator<FTerm>(
+        &self,
+        enabled: bool,
+        mut terminate_strict: FTerm,
+    ) -> Result<()>
+    where
+        FTerm: FnMut(&SharedInterceptorState, &str) -> Result<usize>,
+    {
         let _rule_guard = self.rule_mutation_lock.lock().await;
         self.ensure_config_writable()?;
         if enabled
@@ -2073,7 +2088,7 @@ impl AntlaneEngine {
             },
             || {
                 if !enabled {
-                    terminate_strict_sessions_before_engine_disable(&self.state, "engine disable");
+                    terminate_strict(&self.state, "engine disable")?;
                 }
                 {
                     let mut cfg = self.state.config.write().unwrap();
@@ -2087,8 +2102,9 @@ impl AntlaneEngine {
             },
             |wfp_guard| {
                 if !enabled {
-                    // save_config failed after permits were revoked; restore permits under the same
-                    // critical section so kernel enforcement matches the unchanged engine_enabled=true state.
+                    // Abort before committing disabled state (strict termination or save_config
+                    // failed); restore permits under the same critical section so kernel enforcement
+                    // matches the unchanged engine_enabled=true state.
                     self.sync_wfp_state_locked(wfp_guard, relay_port)?;
                 }
                 Ok(())
@@ -2116,8 +2132,10 @@ impl AntlaneEngine {
         self.ensure_config_writable()?;
         {
             let mut cfg = self.state.config.write().unwrap();
+            let mut next_cfg = cfg.clone();
+            next_cfg.block_ipv6_on_proxy = enabled;
+            save_config(&self.config_path, &next_cfg)?;
             cfg.block_ipv6_on_proxy = enabled;
-            save_config(&self.config_path, &cfg)?;
         }
         self.state.process_tree.set_block_ipv6_on_proxy(enabled);
         self.state.ipv6_log_last.clear();
@@ -5361,11 +5379,11 @@ impl AntlaneEngine {
             task.abort();
         }
         let _rule_guard = self.rule_mutation_lock.lock().await;
-        let terminated_strict = self.state.process_tree.terminate_strict_run_sessions();
-        if terminated_strict > 0 {
+        let strict_report = self.state.process_tree.terminate_strict_run_sessions();
+        if strict_report.terminated_count > 0 {
             info!(
                 "Terminated {} active strict CLI run session(s) before service shutdown",
-                terminated_strict
+                strict_report.terminated_count
             );
         }
         let had_active_dns = self.state.dns_state.read().unwrap().scope != DnsProxyScope::Off;
@@ -5375,6 +5393,25 @@ impl AntlaneEngine {
         *self.state.mihomo_proxy.write().unwrap() = None;
         *self.state.mihomo_quic_rules_port.write().unwrap() = None;
         *self.state.mihomo_ks_quic_rules_port.write().unwrap() = None;
+        if !strict_report.all_terminated() {
+            warn!(
+                "Retrying strict CLI run session termination before stopping interceptor (remaining={})",
+                strict_report.failed_session_ids.len()
+            );
+            let retry_report = self
+                .state
+                .process_tree
+                .terminate_strict_run_sessions_with_timeout(Duration::from_millis(1000));
+            if !retry_report.all_terminated() {
+                warn!(
+                    "Force-dropping {} remaining strict CLI guard job handle(s) for shutdown",
+                    retry_report.failed_session_ids.len()
+                );
+                self.state
+                    .process_tree
+                    .force_drop_strict_guard_jobs_for_shutdown();
+            }
+        }
         if let Some(mut interceptor) = self.interceptor.lock().await.take() {
             interceptor.stop();
         }
@@ -5699,15 +5736,26 @@ where
     .0
 }
 
-fn terminate_strict_sessions_before_engine_disable(state: &SharedInterceptorState, context: &str) {
-    let terminated = state.process_tree.terminate_strict_run_sessions();
-    if terminated > 0 {
+fn terminate_strict_sessions_before_engine_disable(
+    state: &SharedInterceptorState,
+    context: &str,
+) -> Result<usize> {
+    let report = state.process_tree.terminate_strict_run_sessions();
+    state.clear_caches();
+    if report.terminated_count > 0 {
         info!(
             "Terminated {} active strict CLI run session(s) before {}",
-            terminated, context
+            report.terminated_count, context
         );
     }
-    state.clear_caches();
+    if !report.all_terminated() {
+        return Err(anyhow!(
+            "{} 个严格防泄漏 CLI 会话未能确认退出（{}），已保持引擎启用以防直连泄漏",
+            report.failed_session_ids.len(),
+            context
+        ));
+    }
+    Ok(report.terminated_count)
 }
 
 fn commit_restored_app_state(
@@ -5715,9 +5763,6 @@ fn commit_restored_app_state(
     config_error: &RwLock<Option<String>>,
     app_config: AppConfig,
 ) {
-    if !app_config.engine_enabled {
-        terminate_strict_sessions_before_engine_disable(state, "backup restore disabling engine");
-    }
     let rules_snapshot = app_config.rules.clone();
     let block_ipv6 = app_config.block_ipv6_on_proxy;
     let compiled_lan_targets =
@@ -5744,16 +5789,60 @@ async fn apply_backup_app_config_in_wfp_critical_section<
     target_app_config: AppConfig,
     staged_keep_enabled_config: AppConfig,
     disabling_engine: bool,
-    mut revoke_permits: FRevoke,
-    mut save_disk: FSave,
+    revoke_permits: FRevoke,
+    save_disk: FSave,
     sync_wfp: FSync,
-    mut on_revoke_err: FOnRevokeErr,
+    on_revoke_err: FOnRevokeErr,
 ) -> Vec<BackupWarning>
 where
     FRevoke: FnMut(&mut W) -> Result<()>,
     FSave: FnMut(&AppConfig) -> Result<()>,
     FSync: Fn(&mut W) -> Result<()>,
     FOnRevokeErr: FnMut(&anyhow::Error),
+{
+    apply_backup_app_config_in_wfp_critical_section_with(
+        wfp_lock,
+        state,
+        config_error,
+        target_app_config,
+        staged_keep_enabled_config,
+        disabling_engine,
+        revoke_permits,
+        save_disk,
+        sync_wfp,
+        on_revoke_err,
+        terminate_strict_sessions_before_engine_disable,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn apply_backup_app_config_in_wfp_critical_section_with<
+    W,
+    FRevoke,
+    FSave,
+    FSync,
+    FOnRevokeErr,
+    FTerminate,
+>(
+    wfp_lock: &AsyncMutex<W>,
+    state: &SharedInterceptorState,
+    config_error: &RwLock<Option<String>>,
+    target_app_config: AppConfig,
+    staged_keep_enabled_config: AppConfig,
+    disabling_engine: bool,
+    mut revoke_permits: FRevoke,
+    mut save_disk: FSave,
+    sync_wfp: FSync,
+    mut on_revoke_err: FOnRevokeErr,
+    mut terminate_strict: FTerminate,
+) -> Vec<BackupWarning>
+where
+    FRevoke: FnMut(&mut W) -> Result<()>,
+    FSave: FnMut(&AppConfig) -> Result<()>,
+    FSync: Fn(&mut W) -> Result<()>,
+    FOnRevokeErr: FnMut(&anyhow::Error),
+    FTerminate: FnMut(&SharedInterceptorState, &str) -> Result<usize>,
 {
     let mut warnings = Vec::new();
     if disabling_engine {
@@ -5770,6 +5859,7 @@ where
                 Ok(())
             },
             || {
+                terminate_strict(state, "backup restore disabling engine")?;
                 save_disk(&target_app_config)?;
                 commit_restored_app_state(state, config_error, target_app_config.clone());
                 Ok(())
@@ -5796,7 +5886,7 @@ where
             warnings.push(BackupWarning {
                 code: "wfp_sync_failed".to_string(),
                 message: format!(
-                    "配置已导入并保存，但未能安全关闭代理引擎（已保持引擎启用以防直连泄漏）：{disable_err}"
+                    "配置已导入，但未能安全关闭代理引擎（已保持引擎启用以防直连泄漏）：{disable_err}"
                 ),
             });
         } else if let Some(sync_err) = post_sync_err {
@@ -5807,8 +5897,26 @@ where
             });
         }
     } else {
+        let final_config = if !target_app_config.engine_enabled
+            && state.process_tree.has_active_strict_run_sessions()
+        {
+            if let Err(disable_err) = terminate_strict(state, "backup restore disabling engine") {
+                let _ = save_disk(&staged_keep_enabled_config);
+                warnings.push(BackupWarning {
+                    code: "wfp_sync_failed".to_string(),
+                    message: format!(
+                        "配置已导入，但未能安全关闭代理引擎（已保持引擎启用以防直连泄漏）：{disable_err}"
+                    ),
+                });
+                staged_keep_enabled_config
+            } else {
+                target_app_config
+            }
+        } else {
+            target_app_config
+        };
         let mut wfp_guard = wfp_lock.lock().await;
-        commit_restored_app_state(state, config_error, target_app_config);
+        commit_restored_app_state(state, config_error, final_config);
         if let Err(e) = sync_wfp(&mut wfp_guard) {
             warn!("WFP sync failed after backup import: {}", e);
             warnings.push(BackupWarning {
@@ -8407,6 +8515,7 @@ mod tests {
             package_family_name: None,
             kernel_package_family: false,
             matched_rule_id: None,
+            strict_conflict_blocked: false,
             root_process_name: None,
             evaluated_epoch: 0,
             evaluated_roots_epoch: 0,
@@ -13328,6 +13437,130 @@ rules:
             .await
             .expect_err("validate_run_policy must fail after shutdown");
         assert!(err_after.to_string().contains("正在关闭"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn engine_disable_aborts_and_keeps_engine_enabled_when_strict_termination_fails() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_strict_disable_abort_{}",
+            Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let engine = AntlaneEngine::new_offline_for_test(cfg_path.clone());
+        let initial_cfg = AppConfig {
+            engine_enabled: true,
+            ..AppConfig::default()
+        };
+        save_config(&cfg_path, &initial_cfg).unwrap();
+        engine.state.config.write().unwrap().engine_enabled = true;
+
+        let err = engine
+            .set_engine_enabled_with_strict_terminator(false, |_, _| {
+                Err(anyhow!("simulated strict session termination failure"))
+            })
+            .await
+            .expect_err("engine disable must abort when strict termination fails");
+        assert!(err
+            .to_string()
+            .contains("simulated strict session termination failure"));
+        assert!(
+            engine.state.config.read().unwrap().engine_enabled,
+            "in-memory engine_enabled must stay true"
+        );
+        let disk_cfg: AppConfig =
+            serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert!(disk_cfg.engine_enabled, "disk engine_enabled must stay true");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn backup_restore_keeps_engine_enabled_when_strict_termination_fails() {
+        let state = make_test_shared_state(AppConfig {
+            engine_enabled: true,
+            ..AppConfig::default()
+        });
+        let config_error = RwLock::new(None);
+        let wfp_lock = AsyncMutex::new(false);
+        let staged_keep_enabled = AppConfig {
+            engine_enabled: true,
+            ..AppConfig::default()
+        };
+        let target_disabled = AppConfig {
+            engine_enabled: false,
+            ..AppConfig::default()
+        };
+        let disk_cfg = Mutex::new(staged_keep_enabled.clone());
+        let wfp_sync_calls = std::sync::atomic::AtomicUsize::new(0);
+
+        let warnings = apply_backup_app_config_in_wfp_critical_section_with(
+            &wfp_lock,
+            &state,
+            &config_error,
+            target_disabled,
+            staged_keep_enabled,
+            true,
+            |permits| {
+                *permits = false;
+                Ok(())
+            },
+            |cfg| {
+                *disk_cfg.lock().unwrap() = cfg.clone();
+                Ok(())
+            },
+            |permits| {
+                wfp_sync_calls.fetch_add(1, Ordering::SeqCst);
+                *permits = state.config.read().unwrap().engine_enabled;
+                Ok(())
+            },
+            |_| {},
+            |_, _| Err(anyhow!("strict termination timeout")),
+        )
+        .await;
+
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].code, "wfp_sync_failed");
+        assert!(
+            state.config.read().unwrap().engine_enabled,
+            "engine_enabled must remain true after strict termination failure"
+        );
+        assert!(
+            disk_cfg.lock().unwrap().engine_enabled,
+            "disk config must not be overwritten with engine_enabled=false"
+        );
+        assert!(*wfp_lock.lock().await, "WFP permits must be restored");
+        assert!(wfp_sync_calls.load(Ordering::SeqCst) >= 2);
+    }
+
+    #[tokio::test]
+    async fn set_block_ipv6_on_proxy_preserves_memory_and_process_tree_on_save_failure() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_ipv6_atomic_cfg_{}",
+            Uuid::new_v4()
+        ));
+        // Point config_path to an existing directory so save_config() fails on atomic rename.
+        let bad_cfg_path = dir.join("config_dir");
+        std::fs::create_dir_all(&bad_cfg_path).unwrap();
+        let engine = AntlaneEngine::new_offline_for_test(bad_cfg_path);
+        assert!(engine.state.config.read().unwrap().block_ipv6_on_proxy);
+        assert!(engine.state.process_tree.block_ipv6_on_proxy());
+
+        let err = engine
+            .set_block_ipv6_on_proxy(false)
+            .await
+            .expect_err("save_config against directory must fail");
+        let _ = err;
+        assert!(
+            engine.state.config.read().unwrap().block_ipv6_on_proxy,
+            "in-memory block_ipv6_on_proxy must remain unchanged after save_config failure"
+        );
+        assert!(
+            engine.state.process_tree.block_ipv6_on_proxy(),
+            "process_tree block_ipv6_on_proxy must remain unchanged after save_config failure"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
