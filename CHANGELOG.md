@@ -7,115 +7,81 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 > **Format Convention / 格式约定**：严格遵循 Keep a Changelog 1.1.0 规范与项目约定（见 `AGENTS.md`）。每个版本章节（`## [version] - YYYY-MM-DD`）均采用「中文在上（`### 中文说明`）、英文在下（`### English`）」的独立分栏排版，避免行内中英混编；版本内仅按顺序使用标准分类 `新增 / 变更 / 弃用 / 移除 / 修复 / 安全`（对应 `Added / Changed / Deprecated / Removed / Fixed / Security`），且禁止使用 `## [` 级标题，以便 GitHub Release 工作流自动提取完整双语发布说明。
 
-## [Unreleased]
+## [0.8.0] - 2026-12-13
 
 ### 中文说明
+
+> 特别感谢 [@wansyu](https://github.com/wansyu) 通过 [#2](https://github.com/lprensoft/antlane/pull/2) 贡献了应用规则 QUIC / Tailscale / 内网直连放行、连接日志修复、三阶段备份恢复日志及多项核心安全加固，并感谢 [@AlexZander85](https://github.com/AlexZander85) 通过 [#3](https://github.com/lprensoft/antlane/pull/3) 贡献了完整的俄语本地化支持。
 
 #### 新增
 
-- **WSL 2 混合代理通道**：在「应用规则」页新增「WSL 子系统代理」卡片，支持在 `127.0.0.1` 与检测到的 WSL 宿主机虚拟网卡上提供 HTTP / SOCKS5 混合代理端口；支持指定出站目标与宿主机/局域网直连，按 WSL 网段自动同步 Windows 防火墙放行规则，并提供一键复制的 WSL 环境变量配置命令（兼容 WSL 2 NAT 与 Mirrored 网络模式，通过 `socks5h://` 远端解析域名以避免 DNS 污染）。
-- **WSL 流量归属**：连接日志与流量统计新增「WSL 代理」条目，并在新建 `wsl.exe` / `vmmem` 等进程规则时提示改用下方的 WSL 代理通道。
+- **仪表盘出口 IP 纯净度与 AI 服务出口探测**：扩展仪表盘「出口与 AI 探测」卡片，支持探测当前出口的风险评分与风险等级（低/中/高风险）、网络类型（家宽 / 机房 / 移动）与路由属性（原生 / 广播）；当主探测源对 IPv6 出口未提供纯净度评分时，支持安全切换到同出口自身查询补全 IPv4 与纯净度（对异国家地理字段严格隔离防拼接，并共享 16 秒总超时预算）；新增独立拆分的 ChatGPT、Claude 出口地区推断与 Gemini 网页实测可用性探测，搭配 SVG 状态图标、独立缓存与失败退避策略，以及分行悬浮详情（状态说明、地区与延迟、独立分流出口 IP）。
+- **WSL 2 混合代理通道与流量归属**：在「应用规则」页新增「WSL 子系统代理」卡片（并在页面头部展示运行状态标签），支持在 `127.0.0.1` 与检测到的 WSL 宿主机虚拟网卡上提供 HTTP / SOCKS5 混合代理端口；支持指定出站目标与宿主机/局域网直连，按 WSL 网段自动同步 Windows 防火墙放行规则，并提供一键复制的 WSL 环境变量配置命令（兼容 WSL 2 NAT 与 Mirrored 网络模式，通过 `socks5h://` 远端解析域名以避免 DNS 污染）；「连接日志」与「流量统计」同步新增「WSL 代理」归属条目，新建 `wsl.exe` / `vmmem` 等进程规则时提示改用下方的 WSL 代理通道。
+- **新增俄语（`ru`）多语言支持**：为桌面界面、系统托盘菜单、后台服务提权提示及 NSIS 安装程序新增完整俄语翻译（由 [@AlexZander85](https://github.com/AlexZander85) 在 [#3](https://github.com/lprensoft/antlane/pull/3) 贡献），并统一梳理润色简中、繁中、英文与俄语四套界面术语。
+- **应用规则「允许 QUIC 走代理」开关与内置分流 QUIC 自动适配**：为每条代理规则新增按规则控制的「允许 QUIC 走代理」选项（仅对支持 UDP 转发的代理生效）；在规则模式下对启用该选项的自动分流规则自动分配独立监听端口与子规则，精确剥离模板或订阅中拦截 `UDP/443` 的通用 QUIC `REJECT` 规则（保留非 443 端口规则、特定域名拦截规则与防泄露模式下的全部 `DIRECT` 转 `REJECT` 净化），并在缺失配置时自动补充安全 QUIC 协议嗅探（同时尊重用户显式关闭嗅探器的配置）（主体由 [@wansyu](https://github.com/wansyu) 在 [#2](https://github.com/lprensoft/antlane/pull/2) 贡献）。
+- **应用规则 Tailscale 内网直连放行与内网 / NAS 直连白名单**：为每条代理规则新增「放行 Tailscale IP 直连」开关，开启后受控应用访问 Tailscale `100.64.0.0/10` 网段（以及在关闭 IPv6 防泄漏时的 `fd7a:115c:a1e0::/48`）将绕过代理直接连通；在「应用规则」页新增全局共享的「内网 / NAS 直连白名单」管理员配置面板，支持填写私有内网 IPv4/IPv6 单主机、CIDR 网段及可选端口或端口范围（上限 32 条，支持配置备份与还原），内置自动识别本机默认网关并默认排除宽网段命中默认网关的开关、配合单条代理规则的「放行内网白名单直连」开关按需生效，并在「连接日志」中新增直连绕过与 QUIC 回退拦截记录；同步提供「防泄露离线时继续放行直连」开关（默认关闭以保持离线严格全阻断，开启后自动下发 WFP 持久化分层放行规则）（由 [@wansyu](https://github.com/wansyu) 在 [#2](https://github.com/lprensoft/antlane/pull/2) 贡献）。
 
 #### 变更
 
-- **WSL 代理配置持久化与备份**：WSL 代理配置随主配置保存、随备份导入导出，并在启动迁移与备份导入时自动处理混合端口冲突和失效的出站目标。
-- **侧边栏权限切换与「应用规则」视图精简**：将左下角权限切换入口重构为紧凑的双行状态触发器，搭配锁形与盾牌图标及精简的多语言短文案以适应不同语种宽度；同时移除普通用户模式下「应用规则」页顶部的重复提权横幅以及概览网格中冗余的 WSL 代理卡片。
-- **订阅自带分流状态感知与页面页头统一**：在「分流规则 - 规则模板」页中，主卡片直接展示当前激活订阅的策略组、规则集与规则统计；若订阅仅含节点而无自带分流，则明确标示并禁用查看与复制操作以避免误点报错。同时统一移除各页面顶部多余的副标题，消除长语种下的页头换行挤压。
+- **仪表盘紧凑指标条与全局圆角矩形风格统一**：将仪表盘原有的代理、规则、配置三张独立卡片融合为紧凑的三栏水平指标条（保留键盘可访问与快捷新增入口），为出口 IP 卡片留出更充裕的展示空间；并将出口风险徽标、侧边栏版本号、导航计数与分流模板标签统一为一致的圆角矩形风格。
+- **侧边栏权限切换与「应用规则」视图精简**：将左下角权限切换入口重构为紧凑的双行状态触发器，搭配锁形/盾牌与横向切换图标、亮色主题对比度优化及精简的多语言短文案以适应不同语种宽度；同时移除普通用户模式下「应用规则」页顶部的重复提权横幅以及概览网格中冗余的 WSL 代理卡片，并统一移除各页面顶部多余的副标题。
+- **订阅自带分流状态感知与预设模板精简**：在「分流规则 - 规则模板」页中，主卡片直接展示当前激活订阅的策略组、规则集与规则统计；若订阅仅含节点而无自带分流，则明确标示并禁用查看与复制操作以避免误点报错；同时简化默认规则模板名称。
+- **WSL 代理配置持久化与启动迁移**：WSL 代理配置随主配置保存、随备份导入导出，并在启动迁移与备份导入时结合端口可绑定性探测自动处理混合端口冲突、保留显式端口设置及清理失效的出站目标。
+- **代理规则默认阻止 UDP/443 QUIC 以自动回退 TCP**：为避免内置分流模板拦截或弱网环境下 QUIC 丢包导致网页与桌面应用卡顿，代理规则现默认关闭「允许 QUIC 走代理」并在透明拦截层直接丢弃 `UDP/443` 流量，使客户端稳定回退至经代理转发的 TCP（HTTP/2）连接；需要 HTTP/3 或 QUIC 传输的应用可按规则单独开启放行（由 [@wansyu](https://github.com/wansyu) 在 [#2](https://github.com/lprensoft/antlane/pull/2) 贡献）。
 
 #### 修复
 
-- **修复查看或复制含中文/表情名称的订阅自带分流时发生服务中断的问题**：修正规则模板提取中对 `rule-set:` 前缀进行固定字节偏移切片导致的 UTF-8 字符边界崩溃，避免返回 `Empty IPC response from service` 错误。
-
----
-
-### English
-
-#### Added
-
-- **WSL 2 Mixed Proxy Channel**: Added a "WSL Subsystem Proxy" card to the App Rules page that provides an HTTP / SOCKS5 mixed proxy port on `127.0.0.1` and detected WSL host virtual adapters; supports outbound target selection and direct host/LAN bypass, automatically syncs Windows Firewall rules scoped to WSL subnets, and provides a one-click WSL environment snippet (compatible with both WSL 2 NAT and Mirrored networking, using `socks5h://` remote DNS resolution to prevent DNS poisoning).
-- **WSL Traffic Attribution**: Connections and traffic statistics now include a dedicated "WSL Proxy" entry, and creating process rules for `wsl.exe` / `vmmem` suggests using the WSL Proxy channel below instead.
-
-#### Changed
-
-- **WSL Proxy Persistence and Backup**: WSL proxy settings are saved with the main configuration and included in backups, with automatic mixed-port conflict resolution on startup migration and backup import as well as stale outbound target handling.
-- **Sidebar Privilege Switcher and App Rules Cleanup**: Redesigned the bottom-left privilege mode widget into a compact two-line trigger with semantic lock/shield icons and concise multilingual labels; removed the duplicate top elevation banner and redundant WSL summary tile from the standard-user App Rules view.
-- **Subscription Routing Summary & Consistent Page Headers**: The "Subscription Built-in" routing template card now proactively shows the active subscription's proxy-group, rule-provider, and rule counts, or clearly indicates when a nodes-only profile has no built-in routing rules while disabling View and Duplicate actions. Removed top page-header subtitles across all pages to keep header heights consistent and prevent narrow wrapping in verbose languages.
-
-#### Fixed
-
-- **UTF-8 Boundary Panic on Built-in Routing Inspection**: Fixed a byte-slice panic when checking the `rule-set:` prefix on rule or DNS lines containing Chinese characters or emojis around byte offset 9, preventing service pipe disconnects (`Empty IPC response from service`) when viewing or duplicating subscription routing rules.
-
-## [0.8.1] - 2026-12-11
-
-### 中文说明
-
-#### 修复
-
-- **修复未安装运行库的干净 Windows 电脑无法安装或启动后台服务的问题**：为后台服务程序静态链接微软运行时库，彻底移除对 `VCRUNTIME140.dll` 的外部动态依赖，解决在未预装对应运行库的电脑上执行安装程序时于预检阶段以 `-1073741515`（`0xC0000135`）中止安装的问题；同步优化安装程序在预检程序启动失败时的错误提示并展示具体退出码。
-
----
-
-### English
-
-#### Fixed
-
-- **Fixed Installer and Background Service Failures on Clean Windows Machines Without Visual C++ Redistributable**: Statically linked the MSVC runtime into `antlane-service.exe` to eliminate the external `VCRUNTIME140.dll` dependency that caused installer pre-write verification to abort with exit code `-1073741515` (`0xC0000135`) on machines without the redistributable installed; also improved the installer preflight failure dialog to accurately report helper execution failures along with the exit code.
-
-## [0.8.0] - 2026-12-10
-
-### 中文说明
-
-#### 新增
-
-- **应用规则「允许 QUIC 走代理」开关与内置分流 QUIC 自动适配**：为每条代理规则新增按规则控制的「允许 QUIC 走代理」选项（仅对支持 UDP 转发的代理生效）；在规则模式下对启用该选项的自动分流规则自动分配独立监听端口与子规则，自动剔除模板或订阅中拦截 `UDP/443` 的通用 QUIC `REJECT` 规则（保留特定域名拦截规则与防泄露模式下的全部 `DIRECT` 转 `REJECT` 净化），并在缺失配置时自动补充安全 QUIC 协议嗅探（同时尊重用户显式关闭嗅探器的配置）。
-- **应用规则 Tailscale 内网直连放行**：为每条代理规则新增「放行 Tailscale IP 直连」开关，开启后受控应用访问 Tailscale `100.64.0.0/10` 网段（以及在关闭 IPv6 防泄漏时的 `fd7a:115c:a1e0::/48`）将绕过代理直接连通，无需手动维护节点地址。
-- **内网与 NAS 直连白名单及防泄露离线直连开关**：在「应用规则」页新增全局共享的「内网 / NAS 直连白名单」管理员配置面板，支持填写私有内网 IPv4/IPv6 单主机、CIDR 网段及可选端口或端口范围（上限 32 条，支持配置备份与还原），内置自动识别本机默认网关并默认排除宽网段命中默认网关的开关、配合单条代理规则的「放行内网白名单直连」开关按需生效，并在「连接日志」中新增直连绕过与 QUIC 回退拦截记录；同步提供「防泄露离线时继续放行直连」开关（默认关闭以保持离线严格全阻断，开启后自动下发 WFP 持久化分层放行规则）。
-
-#### 变更
-
-- **代理规则默认阻止 UDP/443 QUIC 以自动回退 TCP**：为避免内置分流模板拦截或弱网环境下 QUIC 丢包导致网页与桌面应用卡顿，代理规则现默认关闭「允许 QUIC 走代理」并在透明拦截层直接丢弃 `UDP/443` 流量，使客户端稳定回退至经代理转发的 TCP（HTTP/2）连接；需要 HTTP/3 或 QUIC 传输的应用可按规则单独开启放行。
-
-#### 修复
-
-- **修复启动时与服务重启后「连接日志」显示异常**：补充主界面连接日志轮询副作用对用户态服务就绪状态与服务启动时间戳的依赖监听，避免状态就绪后未自动启动轮询或服务快速重启后因游标未重置导致日志继续留空。
-- **修复备份导入失败时主配置回滚错误被静默吞掉的问题并持久化三阶段同版本恢复日志**：在备份还原失败回滚主配置（含异常损坏配置的原始字节或首次缺失文件的清理）时统一校验读写错误；导入前统一捕获完整基线的三阶段恢复日志与内置内核磁盘快照（含主配置、内核配置、订阅与规则模板索引及全部 YAML），重试复用已有恢复日志前校验已捕获范围覆盖本次全部写入并在需要扩大范围时先完成旧事务恢复与核验再创建全量快照，避免中断、重试或提交后清理失败导致主配置与内置内核版本分裂，同时在恢复写暂停状态下同步阻止内置内核的自动拉起与各类配置写入，并将提示调整为先排查权限锁定后重新导入并核实恢复状态。
+- **修复未安装运行库的干净 Windows 电脑无法安装或启动后台服务的问题**：仅在发布构建中为后台服务程序静态链接微软运行时库，彻底移除对 `VCRUNTIME140.dll` 的外部动态依赖并增加发行包 DLL 导入预检，解决在未预装对应运行库的电脑上执行安装程序时于预检阶段以 `-1073741515`（`0xC0000135`）中止安装的问题；同步优化安装程序在预检程序启动失败时的错误提示并展示具体退出码（主体由 [@wansyu](https://github.com/wansyu) 在 [#2](https://github.com/lprensoft/antlane/pull/2) 贡献）。
+- **修复查看或复制含中文/表情名称的订阅自带分流时发生服务中断的问题**：修正规则模板提取中对 `rule-set:` 前缀进行固定字节偏移切片导致的 UTF-8 字符边界崩溃，避免返回 `Empty IPC response from service` 错误，并完善超大配置摘要的校验与多语言错误提示。
+- **修复启动与服务重启后「连接日志」留空及并发订阅刷新竞态**：补充主界面连接日志轮询对用户态服务就绪状态与服务启动时间戳的依赖监听，避免状态就绪后未自动启动轮询或服务快速重启后游标未重置；并在远端订阅刷新提交前校验 `profile_restore_epoch` 与激活信息，防止旧异步刷新覆盖备份还原后的配置。
+- **修复备份导入失败时主配置回滚错误被静默吞掉的问题并持久化三阶段同版本恢复日志**：在核心生命周期锁内统一执行快照捕获与回滚校验，持久化三阶段恢复日志与内置内核磁盘快照（含 WSL 配置），重试扩大范围时先完成旧事务恢复与核验再捕获基线，避免中断或清理失败导致配置版本分裂，并在待恢复写暂停状态下同步阻止内置内核的自动拉起与各类配置写入（主体由 [@wansyu](https://github.com/wansyu) 在 [#2](https://github.com/lprensoft/antlane/pull/2) 贡献）。
 
 #### 安全
 
-- **加固重叠规则优先级、双栈 IPv4 PID 识别及 TLS SNI / Host 校验**：
+- **加固重叠规则优先级、双栈 TCP/UDP PID 识别及 TLS SNI / Host 校验**：
   - 修复进程已处于低优先级规则嵌套作业对象时绕过高优先级直接规则（如独占 `Block` 或更高优先级 `Proxy`）的优先级反转问题，并清理按 `DashMap` 无序兜底的残留分支。
-  - 彻底移除双栈 IPv4 UDP 对纯 IPv6 通配绑定（`[::]`）的回退归属，改为优先匹配 WinDivert `FLOW` 五元组流表，并在流表未命中时统一查询实时内核双栈 UDP 表（支持按返回大小有限重试，任一地址族表查询失败时按未知归属拦截且不回退缓存）与 `SOCKET` 缓存、完整检测精确与通配地址及跨族绑定冲突，同时为 UDP 中继会话绑定进程标识并随套接字关闭清理、按最近活跃时间续期 UDP 流表以防活跃长连接 5 分钟误淘汰，在存在保护性应用规则或全局代理时对无法唯一归因、表查询失败、疑似 `[::]` 首发竞态或 `FLOW` 不可用的出站 IPv4 UDP 流量执行 Fail-Closed 拦截丢弃（仅保留引导 DNS/53 例外）。
-  - 在 TLS `ClientHello` 与 HTTP `Host` 域名嗅探中拒绝 IP 字面量、`localhost` / `*.localhost`、首尾空白及非法 DNS 标签（防止通过伪造 SNI / `Host` 触发本机回环 SSRF 探测），并强制校验证书记录长度上限（`16384`）、TLS 次版本号及多记录分段数量上限。
-- **收紧普通用户对「系统更新组件代理」出站路径的策略修改权限**：在服务端的内置内核生命周期锁内校验调用者权限，当管理员启用系统更新代理通道时，禁止普通用户切换绑定策略组及其可达子组、`dialer-proxy` 链与规则引用组、修改或删除经由订阅策略组或拨号链被系统更新间接引用的独立代理（以及在关联组含全量代理收集或动态源时新增独立代理）、切换内核代理模式，以及在按订阅规则路由模式下修改自定义分流规则；当系统更新出站依赖可动态刷新的 `http`/`file` 外部节点源时，因后续自动刷新可能引入新拨号依赖而统一要求管理员权限；对静态 `inline` 节点源完整追踪 `override`、顶层与节点级 `dialer-proxy`，并在切换前核验运行中内核节点响应（严格区分空字符串与缺字段或非字符串类型，缺字段、类型异常或核验失败时 Fail-Closed 拒绝普通用户放行），同时保留与系统更新隔离的策略组供普通用户切换。
-- **直连绕过 DNS 防泄漏红线、WFP 六级权重防护与权限隔离**：无论是否启用 Tailscale 或内网白名单直连，目标端口 `53`（明文 DNS）与 `853`（DoT）在在线透明拦截与离线 WFP 持久规则中均始终禁止直连绕过，杜绝经由路由器或 Tailscale MagicDNS（`100.100.100.100:53`）泄漏 DNS；宽网段白名单默认自动排除探测到的本机 IPv4 默认网关（仅允许通过显式单主机条目覆盖，路由表读取区分确认无网关与查询失败、失败时保留最近有效结果并在启动未知时暂缓宽网段放行，同时记录 WFP 已应用网关集合以在同步失败后自动重试收敛）；当「阻止代理应用 IPv6 流量」开启时，IPv6 阻断优先级高于一切直连绕过且不下发任何 IPv6 直连 WFP 规则；离线直连放行采用原子提交的 WFP 六级权重分层，重叠防泄露代理规则间按安全收紧原则取交集且阻止规则始终优先覆盖；配置保存与备份导入均严格拒绝公网地址、跨网段 CIDR、含非零主机位的 CIDR、本机回环、Fake-IP、内网白名单中的 Tailscale 网段及显式 `53`/`853` 端口；直连白名单配置修改限定为管理员权限，普通用户状态接口不暴露内网白名单与探测到的本机网关信息。
+  - 修复跨族通配地址监听掩盖双向端口冲突的问题，使本地端口缓存中的纯本地绑定条目降级为弱匹配、优先采用完整四元组内核表匹配；按四元组键维护 `tcp_bypass` 并在新 TCP SYN 时重新评估规则；彻底移除双栈 IPv4 UDP 对 `[::]` 通配绑定的回退归属，在内核双栈 TCP/UDP 表查询失败或存在归属冲突时严格执行 Fail-Closed 拦截丢弃（仅保留引导 DNS/53 例外）；按最近活跃时间续期 UDP 流表并随套接字关闭清理中继会话。
+  - 在 TLS `ClientHello` 与 HTTP `Host` 域名嗅探中拒绝 IP 字面量、`localhost` / `*.localhost`、首尾空白及非法 DNS 标签（防止通过伪造 SNI / `Host` 触发本机回环 SSRF 探测），并强制校验证书记录长度上限（`16384`）、TLS 次版本号及多记录分段数量上限（由 [@wansyu](https://github.com/wansyu) 在 [#2](https://github.com/lprensoft/antlane/pull/2) 等提交中持续加固）。
+- **收紧普通用户对「系统更新组件代理」出站路径的策略修改权限**：在服务端的内置内核生命周期锁内校验调用者权限，当管理员启用系统更新代理通道时，禁止普通用户切换绑定策略组及其可达子组、`dialer-proxy` 链与规则引用组、修改或删除经由订阅策略组或拨号链被系统更新间接引用的独立代理（以及在关联组含全量代理收集或动态源时新增独立代理）、切换内核代理模式，以及在按订阅规则路由模式下修改自定义分流规则；当系统更新出站依赖可动态刷新的外部节点源时统一要求管理员权限，并在切换前核验运行中内核节点响应（由 [@wansyu](https://github.com/wansyu) 在 [#2](https://github.com/lprensoft/antlane/pull/2) 贡献）。
+- **直连绕过 DNS 防泄漏红线、WFP 六级权重防护与权限隔离**：无论是否启用 Tailscale 或内网白名单直连，目标端口 `53`（明文 DNS）与 `853`（DoT）在在线透明拦截与离线 WFP 持久规则中均始终禁止直连绕过；宽网段白名单默认自动排除探测到的本机 IPv4 默认网关并在同步失败后自动重试收敛；当「阻止代理应用 IPv6 流量」开启时，IPv6 阻断优先级高于一切直连绕过且不下发任何 IPv6 直连 WFP 规则；离线直连放行采用原子提交的 WFP 六级权重分层，重叠防泄露代理规则间按安全收紧原则取交集且阻止规则始终优先覆盖；配置保存与备份导入均严格拒绝公网地址、跨网段 CIDR、含非零主机位的 CIDR、本机回环、Fake-IP、内网白名单中的 Tailscale 网段及显式 `53`/`853` 端口；直连白名单配置修改限定为管理员权限，普通用户状态接口不暴露内网白名单与探测到的本机网关信息（由 [@wansyu](https://github.com/wansyu) 在 [#2](https://github.com/lprensoft/antlane/pull/2) 贡献）。
 
 ---
 
 ### English
 
+> Special thanks to [@wansyu](https://github.com/wansyu) for contributing per-rule QUIC/Tailscale/LAN direct bypass, connection log fixes, three-stage backup recovery journaling, and core security hardening in [#2](https://github.com/lprensoft/antlane/pull/2), and to [@AlexZander85](https://github.com/AlexZander85) for contributing full Russian localization in [#3](https://github.com/lprensoft/antlane/pull/3).
+
 #### Added
 
-- **Per-Rule Allow QUIC via Proxy with Automatic Core Routing Adaptation**: Added a per-rule **Allow QUIC via Proxy** toggle on proxy App Rules (available when the selected upstream supports UDP relay); for auto-routing rules in `Rule` mode, automatically provisions dedicated listeners and sub-rules that strip generic `UDP/443` QUIC `REJECT` rules from templates and subscriptions (preserving targeted domain/ad-block rules and full `DIRECT`-to-`REJECT` sanitization under Kill Switch), and auto-injects safe QUIC protocol sniffing when omitted while respecting an explicit `sniffer.enable: false`.
-- **Per-Rule Tailscale Direct Bypass**: Added a per-rule **Bypass Tailscale IPs** toggle so controlled apps can connect directly to Tailscale `100.64.0.0/10` addresses (and `fd7a:115c:a1e0::/48` when IPv6 proxy blocking is disabled) without traversing the proxy.
-- **Shared Private LAN / NAS Direct Allowlist & Kill Switch Offline Direct Toggle**: Added an Administrator **LAN / NAS Direct Allowlist** panel on the **App Rules** page supporting private IPv4/IPv6 hosts, CIDRs, and optional single ports or port ranges (up to 32 entries, preserved in configuration backups), with automatic local default-gateway detection and default exclusion for wide CIDRs, a per-rule **Bypass LAN Allowlist** toggle, dedicated direct-bypass and QUIC-fallback entries in **Connection Logs**, and an opt-in **Allow Direct Bypass During Kill Switch** toggle (disabled by default to preserve strict offline blocking; when enabled, installs persistent tiered WFP direct-bypass filters).
+- **Dashboard Exit IP Purity & AI Service Exit Probes**: Expanded the Dashboard **Exit & AI Probe** card to show exit risk scores and severity levels (Low / Medium / High), network classification (Residential / Datacenter / Mobile), and routing nature (Native / Broadcast); when the primary provider omits purity metrics for an IPv6 exit, safely queries the secondary provider's self-IP endpoint within a shared 16s deadline to adopt IPv4/purity metrics (strictly isolating mismatched-country geo fields against cross-country stitching); added split-IPC concurrent ChatGPT, Claude region-policy probes, and live `gemini.google.com` eligibility checks with SVG status icons, independent cache/backoff tracking, and structured multi-line tooltips (status, region & latency, and split-exit IP).
+- **WSL 2 Mixed Proxy Channel & Traffic Attribution**: Added a **WSL Subsystem Proxy** card on the **App Rules** page (with a header status chip) serving HTTP / SOCKS5 mixed ports on `127.0.0.1` and detected WSL host virtual adapters; supports outbound target selection, host/LAN direct bypass, automatic WSL-scoped Windows Firewall synchronization, and a one-click WSL environment command (compatible with both WSL 2 NAT and Mirrored networking, using `socks5h://` remote DNS resolution); **Connections** and **Traffic Statistics** now track dedicated **WSL Proxy** traffic, and creating process rules for `wsl.exe` / `vmmem` suggests using the WSL Proxy channel instead.
+- **Russian (`ru`) Localization Support**: Added complete Russian translations across the desktop UI, system tray, service bootstrap prompts, and NSIS installer (contributed by [@AlexZander85](https://github.com/AlexZander85) in [#3](https://github.com/lprensoft/antlane/pull/3)), alongside terminology polish across Simplified Chinese, Traditional Chinese, English, and Russian.
+- **Per-Rule Allow QUIC via Proxy with Automatic Core Routing Adaptation**: Added a per-rule **Allow QUIC via Proxy** toggle on proxy App Rules (available when the selected upstream supports UDP relay); for auto-routing rules in `Rule` mode, automatically provisions dedicated listeners and sub-rules that surgically strip generic `UDP/443` QUIC `REJECT` rules from templates and subscriptions (preserving non-443 rules, targeted domain/ad-block rules, and full `DIRECT`-to-`REJECT` sanitization under Kill Switch), and auto-injects safe QUIC protocol sniffing when omitted while respecting an explicit `sniffer.enable: false` (originally in [#2](https://github.com/lprensoft/antlane/pull/2) by [@wansyu](https://github.com/wansyu)).
+- **Per-Rule Tailscale Direct Bypass & Shared Private LAN / NAS Direct Allowlist**: Added a per-rule **Bypass Tailscale IPs** toggle for direct access to `100.64.0.0/10` (and `fd7a:115c:a1e0::/48` when IPv6 proxy blocking is disabled); added an Administrator **LAN / NAS Direct Allowlist** panel on **App Rules** supporting up to 32 private IPv4/IPv6 hosts, CIDRs, and optional ports/ranges (included in backups) with automatic local default-gateway exclusion for wide CIDRs, a per-rule **Bypass LAN Allowlist** toggle, dedicated direct-bypass and QUIC-fallback records in **Connection Logs**, and an opt-in **Allow Direct Bypass During Kill Switch** toggle installing persistent tiered WFP filters (contributed by [@wansyu](https://github.com/lprensoft/antlane/pull/2)).
 
 #### Changed
 
-- **Block UDP/443 QUIC by Default on Proxy Rules for Clean TCP Fallback**: Proxy App Rules now keep **Allow QUIC via Proxy** disabled by default and drop outbound `UDP/443` packets at the transparent interceptor so browsers and desktop apps fall back smoothly to proxied TCP (HTTP/2) connections; apps requiring HTTP/3 or QUIC can opt in per rule.
+- **Compact Dashboard Metric Strip & Unified Rounded-Rectangle Badge Styling**: Consolidated the Proxies, Rules, and Profiles cards into a single three-column metric strip with keyboard-accessible quick-add buttons, giving the Exit IP card more room; unified remaining capsule badges (exit risk badge, sidebar version badge, navigation counts, and routing template tags) to consistent rounded rectangles.
+- **Sidebar Privilege Switcher & Clean Page Headers**: Redesigned the bottom-left privilege widget into a compact two-line trigger with lock/shield and horizontal switch icons, improved light-theme contrast, and concise multilingual labels; removed the duplicate elevation banner and redundant WSL summary tile from the standard-user App Rules view, and removed redundant page-header subtitles across pages.
+- **Subscription Built-in Routing Summary & Simplified Template Names**: The **Subscription Built-in** card proactively displays the active subscription's proxy-group, rule-provider, and rule counts, disables View and Duplicate on nodes-only profiles, and uses cleaner default template names.
+- **WSL Proxy Config Persistence & Startup Migration**: Included WSL proxy settings in main config saves and backups, automatically resolving mixed-port conflicts (probing OS bindability), preserving explicit ports, and handling stale outbound targets during startup migration and restore.
+- **Block UDP/443 QUIC by Default on Proxy Rules for Clean TCP Fallback**: Kept **Allow QUIC via Proxy** disabled by default and dropped outbound `UDP/443` packets in the transparent interceptor so clients fall back cleanly to proxied TCP (HTTP/2), while allowing per-rule opt-in (contributed by [@wansyu](https://github.com/lprensoft/antlane/pull/2)).
 
 #### Fixed
 
-- **Fixed Empty Connection Logs on Startup and Fast Service Restart**: Added readiness and service startup-timestamp tracking to the main UI event-polling effect so connection logs start loading automatically on startup and reset `since_id` when the background service restarts cleanly between status polls.
-- **Surfaced Main Configuration Rollback Failures and Added Three-Stage Same-Version Recovery Journal on Backup Import**: Unified error propagation when restoring `config.json` (including raw/absent pre-import files) after a failed backup import, persisted a three-stage recovery journal together with an integrity-verified full pre-import Mihomo disk baseline snapshot (covering `mihomo.json`, profile and routing-template registries, and all YAML files), verified snapshot scope coverage before reusing a pending journal on retry (recovering and verifying the narrower prior transaction before capturing a full baseline snapshot when widening scope) so crashes mid-import, failed rollbacks, wider retries, or post-commit cleanup failures cannot split main and Mihomo versions across restarts, enforced write-pause protection across all Mihomo mutations and auto-start while recovery is pending, and replaced misleading direct-restart hints with recovery verification guidance.
+- **Fixed Installer & Background Service Failures on Clean Windows Without Visual C++ Redistributable**: Statically linked the MSVC runtime into release builds of `antlane-service.exe` (and added PE DLL import verification during packaging) to eliminate external `VCRUNTIME140.dll` dependencies that aborted pre-write verification with `-1073741515` (`0xC0000135`), and improved installer preflight failure reporting with exact exit codes (originally in [#2](https://github.com/lprensoft/antlane/pull/2) by [@wansyu](https://github.com/wansyu)).
+- **Fixed Service Crash on Built-in Routing Inspection with Chinese/Emoji Names**: Fixed a UTF-8 byte-slice panic on the `rule-set:` prefix (`Empty IPC response from service`), and unified oversized summary validation and localized error messages.
+- **Fixed Empty Connection Logs on Startup/Fast Restart & Stale Profile Refresh Race**: Added service readiness and startup-timestamp tracking to the UI polling loop so logs initialize reliably and reset `since_id` on fast restarts, and validated `profile_restore_epoch` before committing async subscription refreshes.
+- **Surfaced Backup Rollback Failures & Added Three-Stage Same-Version Recovery Journal**: Executed backup snapshot capture and rollback checks under `lifecycle_lock`, persisted a three-stage recovery journal covering `mihomo.json`, templates, profiles, and WSL settings, recovered narrower prior transactions before widening snapshot scope, and blocked Mihomo mutations and auto-start while recovery is pending (originally in [#2](https://github.com/lprensoft/antlane/pull/2) by [@wansyu](https://github.com/wansyu)).
 
 #### Security
 
 - **Hardened App-Rule Precedence, Dual-Stack IPv4 PID Attribution, and TLS SNI / HTTP Host Validation**:
-  - Eliminated a priority inversion where a process held by a lower-priority inherited nested Job Object bypassed higher-priority direct `Block` or `Proxy` rules, and removed unordered fallback scans from Job lookup.
-  - Removed `[::]` wildcard IPv6 fallback from IPv4 UDP PID resolution, prioritized WinDivert `FLOW` 5-tuple lookups before unified cross-family live kernel UDP table lookups (with bounded `ERROR_INSUFFICIENT_BUFFER` retries and fail-closed rejection without cache fallback whenever either IPv4 or IPv6 table query fails) and `SOCKET` cache lookups with exact-vs-wildcard and cross-family conflict detection, bound UDP relay sessions by PID with socket-close cleanup, switched UDP flow expiry from establishment time to last activity so active long-lived streams are not dropped after 5 minutes, and enforced fail-closed dropping (excluding bootstrap/DNS port 53) for unattributable, table-query-failed, `[::]`-contested, or `FLOW`-unavailable IPv4 UDP packets when protective rules apply.
-  - Rejected IP literals, `localhost` / `*.localhost`, leading/trailing whitespace, and malformed DNS labels in sniffed TLS SNI and HTTP `Host` headers to prevent localhost SSRF coercion, and enforced RFC 8446 record length bounds (`16384`), TLS minor-version checks, and a per-handshake record split limit (`16`).
-- **Protected System Updater Outbound Routing Against Unprivileged Mutations**: Enforced caller-elevation checks under the core lifecycle lock when `system_updater` is enabled, blocking standard users from switching bound/rule-reachable proxy groups (including nested sub-groups, static `inline` `proxy-providers` `override.dialer-proxy` / top-level `dialer-proxy` / node-level `dialer-proxy`, and live `/providers/proxies` verification that strictly distinguishes empty strings from missing or non-string `dialer-proxy` fields), editing or deleting custom proxies indirectly referenced through updater-reachable groups or `dialer-proxy` chains (and inserting new custom proxies when updater-reachable groups use `include-all-proxies` / `GLOBAL` / dynamic providers), requiring Administrator elevation whenever the updater outbound depends on auto-mutable `http`/`file` providers whose refreshes could later bind previously allowed groups, while keeping provably isolated groups selectable by standard users; also blocked standard users from changing the core routing mode, editing custom rules in `ProfileRules` mode, or modifying templates under `dialer-proxy`-chained static nodes.
-- **Direct-Bypass DNS Leak Redline, Six-Level WFP Weight Ladder & Privilege Isolation**: Outbound ports `53` (DNS) and `853` (DoT) can never bypass via Tailscale (including MagicDNS `100.100.100.100:53`) or the LAN allowlist—neither online in WinDivert nor offline under persistent WFP rules; wide LAN CIDRs automatically exclude detected IPv4 default gateways unless overridden by an explicit single-host entry (distinguishing confirmed-empty routing tables from query failures with bounded buffer retries, preserving the last valid gateway set on transient errors, deferring wide-CIDR IPv4 bypass when startup detection fails, and tracking the last WFP-applied gateway set so failed WFP resyncs retry until converged); **Block IPv6 on Proxied Apps** strictly takes precedence over all IPv6 direct bypass both online and in WFP; offline Kill Switch direct bypass uses an atomic six-level WFP weight ladder with fail-closed intersection across overlapping Kill Switch proxy rules and unconditional `Block` precedence; both live saves and backup imports strictly reject public IPs, spanning CIDRs, non-zero CIDR host bits, loopback, Fake-IP, Tailscale ranges in the LAN allowlist, and explicit ports `53`/`853`; and saving direct-bypass configuration is strictly Administrator-only while `UserEngineStatus` omits both `direct_bypass` settings and detected default gateways.
+  - Eliminated a priority inversion where inherited nested Job Objects bypassed higher-priority direct `Block` or `Proxy` rules, and removed unordered `DashMap` fallback scans.
+  - Keyed `tcp_bypass` by 4-tuple with re-evaluation on new TCP SYN, demoted local-only TCP cache hits to weak matches so full 4-tuple kernel matches win, removed `[::]` wildcard fallback for IPv4 UDP attribution, enforced symmetric cross-family wildcard conflict detection and fail-closed rejection whenever dual-stack kernel TCP/UDP table lookups fail or conflict (preserving only bootstrap DNS/53), and switched UDP flow expiry to last activity with socket-close relay cleanup.
+  - Rejected IP literals, `localhost` / `*.localhost`, leading/trailing whitespace, and malformed DNS labels in sniffed TLS SNI and HTTP `Host` headers to prevent localhost SSRF coercion, enforcing RFC 8446 record length bounds (`16384`), TLS minor-version checks, and handshake record split limits (hardened across [#2](https://github.com/lprensoft/antlane/pull/2) by [@wansyu](https://github.com/wansyu) and follow-up fixes).
+- **Protected System Updater Outbound Routing Against Unprivileged Mutations**: Enforced caller-elevation checks under `lifecycle_lock` when `system_updater` is enabled, blocking standard users from modifying updater-reachable proxy groups, `dialer-proxy` chains, dynamic external providers, indirect custom proxies, core mode, or `ProfileRules` routing while keeping provably isolated groups selectable by standard users (contributed by [@wansyu](https://github.com/lprensoft/antlane/pull/2)).
+- **Direct-Bypass DNS Leak Redline, Six-Level WFP Weight Ladder & Privilege Isolation**: Strictly blocked direct bypass on outbound ports `53` and `853` both online and in WFP, automatically excluded detected IPv4 default gateways from wide LAN CIDRs with retry-until-converged WFP tracking, prioritized **Block IPv6 on Proxied Apps** over all IPv6 direct bypass, enforced atomic six-level WFP weights with fail-closed intersection across overlapping Kill Switch rules and unconditional `Block` precedence, rejected public/spanning/unmasked CIDRs, loopback, Fake-IP, Tailscale-in-LAN, and ports `53`/`853`, and restricted direct-bypass settings to Administrators while omitting them from `UserEngineStatus` (contributed by [@wansyu](https://github.com/lprensoft/antlane/pull/2)).
 
 ## [0.7.1] - 2026-12-10
 
