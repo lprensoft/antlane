@@ -3582,20 +3582,6 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
   }
 }
 
-@media (min-width: 1280px) {
-  .conn-log-app {
-    max-width: 260px;
-  }
-
-  .conn-rule-pill {
-    max-width: 160px;
-  }
-
-  .proxy-group-now {
-    max-width: 320px;
-  }
-}
-
 /* ================================
  * Stage 2: Dashboard, Profiles & Mihomo Proxies
  * ================================ */
@@ -6368,5 +6354,19 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
 
   .rule-target-advanced-grid {
     grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (min-width: 1280px) {
+  .conn-log-app {
+    max-width: 260px;
+  }
+
+  .conn-rule-pill {
+    max-width: 160px;
+  }
+
+  .proxy-group-now {
+    max-width: 320px;
   }
 }
