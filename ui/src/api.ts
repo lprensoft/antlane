@@ -16,6 +16,9 @@ import type {
   InstalledAppInfo,
   Locale,
   MihomoConfig,
+  MihomoCoreChannel,
+  MihomoCoreUpdateCheckResult,
+  MihomoCoreUpdateProgress,
   MihomoDelayResult,
   MihomoLogLevel,
   MihomoMode,
@@ -223,6 +226,24 @@ export const api = {
   listGeoAssets: () => invoke<GeoAssetInfo[]>("list_geo_assets"),
   updateGeoAsset: (name: string, useProxy: boolean) =>
     invoke<GeoAssetInfo[]>("update_geo_asset", { name, useProxy }),
+  checkMihomoCoreUpdate: (channel: MihomoCoreChannel, useProxy: boolean) =>
+    invoke<MihomoCoreUpdateCheckResult>("check_mihomo_core_update", {
+      channel,
+      useProxy,
+    }),
+  getMihomoCoreUpdateProgress: () =>
+    invoke<MihomoCoreUpdateProgress>("get_mihomo_core_update_progress"),
+  startMihomoCoreUpdate: (
+    channel: MihomoCoreChannel,
+    useProxy: boolean,
+    expectedTag?: string | null,
+  ) =>
+    invoke<MihomoCoreUpdateProgress>("start_mihomo_core_update", {
+      channel,
+      useProxy,
+      expectedTag: expectedTag ?? null,
+    }),
+  resetMihomoManagedCore: () => invoke<void>("reset_mihomo_managed_core"),
   openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
   getExeIcon: (path: string) => invoke<string | null>("get_exe_icon", { path }),
   getPackageIcon: (packageFamily: string) =>

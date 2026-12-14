@@ -24,6 +24,7 @@ import {
   type UpdateCheckResult,
   type WindowsServiceState,
 } from "../types";
+import { MihomoCoreUpdateModal } from "../components/MihomoCoreUpdateModal";
 import {
   AlertIcon,
   CheckCircleIcon,
@@ -390,6 +391,7 @@ export function SettingsPage({
   const [importModalError, setImportModalError] = useState<string | null>(null);
 
   const [showRenameModal, setShowRenameModal] = useState(false);
+  const [showCoreUpdateModal, setShowCoreUpdateModal] = useState(false);
   const [renameInput, setRenameInput] = useState("");
   const [renamePending, setRenamePending] = useState(false);
   const [renameModalError, setRenameModalError] = useState<string | null>(null);
@@ -552,6 +554,19 @@ export function SettingsPage({
   const isUsingCustomBinary = Boolean(
     status?.mihomo?.config.custom_binary_path || status?.mihomo?.has_custom_binary,
   );
+  const managedCore = !isUsingCustomBinary
+    ? (status?.mihomo?.managed_core ?? null)
+    : null;
+  const coreSource = isUsingCustomBinary
+    ? "custom"
+    : managedCore
+      ? "managed"
+      : (status?.mihomo?.core_source ?? "bundled");
+  const coreVersionLabel =
+    status?.mihomo?.version?.trim() ||
+    managedCore?.version?.trim() ||
+    (!isUsingCustomBinary ? status?.mihomo?.bundled_version?.trim() : null) ||
+    null;
   const renamedBundledName = !isUsingCustomBinary
     ? (status?.mihomo?.config.bundled_binary_name?.trim() || null)
     : null;
@@ -559,7 +574,8 @@ export function SettingsPage({
     Boolean(status?.mihomo) &&
     !isUsingCustomBinary &&
     (!status?.mihomo?.binary_exists ||
-      status?.mihomo?.bundled_binary_exists === false);
+      (coreSource === "bundled" &&
+        status?.mihomo?.bundled_binary_exists === false));
   const renamedCopyWorkingWithoutSource =
     Boolean(status?.mihomo?.binary_exists) &&
     status?.mihomo?.bundled_binary_exists === false &&
@@ -1565,6 +1581,34 @@ export function SettingsPage({
           title={
             <>
               <span>{t("settings.mihomoBinaryTitle")}</span>
+              {coreVersionLabel && (
+                <Badge tone="info" mono>
+                  {coreVersionLabel}
+                </Badge>
+              )}
+              {status?.mihomo && (
+                <Badge
+                  tone={
+                    coreSource === "custom"
+                      ? "accent"
+                      : coreSource === "managed"
+                        ? managedCore?.channel === "alpha"
+                          ? "warn"
+                          : "info"
+                        : "neutral"
+                  }
+                >
+                  {t(
+                    coreSource === "custom"
+                      ? "mihomoCore.sourceCustom"
+                      : coreSource === "managed"
+                        ? managedCore?.channel === "alpha"
+                          ? "mihomoCore.sourceManagedAlpha"
+                          : "mihomoCore.sourceManagedStable"
+                        : "mihomoCore.sourceBundled",
+                  )}
+                </Badge>
+              )}
               {renamedBundledName && (
                 <Badge tone="accent" mono>
                   {renamedBundledName}
@@ -1616,6 +1660,14 @@ export function SettingsPage({
                   <span>{t("settings.mihomoRepairBtn")}</span>
                 </Button>
               )}
+              <Button
+                size="sm"
+                disabled={userUnavailable || !status || mihomoPending}
+                onClick={() => setShowCoreUpdateModal(true)}
+              >
+                <DownloadIcon />
+                <span>{t("mihomoCore.openModalBtn")}</span>
+              </Button>
               {!isUsingCustomBinary && supportsBundledRename && (
                 <Button
                   size="sm"
@@ -2885,6 +2937,19 @@ export function SettingsPage({
           {t("settings.mihomoRenameCallout")}
         </div>
       </Modal>
+
+      <MihomoCoreUpdateModal
+        open={showCoreUpdateModal}
+        onClose={() => setShowCoreUpdateModal(false)}
+        status={status}
+        locale={locale}
+        controlUnavailable={controlUnavailable}
+        isElevated={isElevated}
+        relaunchingAdmin={relaunchingAdmin}
+        onRelaunchAsAdmin={onRelaunchAsAdmin}
+        onRefreshStatus={onRefreshStatus}
+        t={t}
+      />
     </>
   );
 }

@@ -30,9 +30,10 @@ use antlane_common::{
     AiServiceProbeResult, AppConfig,
     AppRule, BackupEnvelopeInfo, BackupImportResult, BackupPreview, BackupUiPrefs, BackupWarning,
     ConnectionEvent, DiagnosticsSnapshot, DirectBypassConfig, DnsProxyScope, EngineStatus,
-    ExitIpInfo, GeoAssetInfo, MatchMode, MihomoConfig, MihomoDnsConfig, MihomoMode, MihomoProfile,
-    MihomoProxiesSnapshot, MihomoProxyProviderInfo, MihomoRuleItem, MihomoRuleProviderInfo,
-    MinimalEngineStatus, ProxyHealthStatus, ProxyProtocol,
+    ExitIpInfo, GeoAssetInfo, MatchMode, MihomoConfig, MihomoCoreChannel, MihomoCoreSource,
+    MihomoCoreUpdateCheckResult, MihomoCoreUpdatePhase, MihomoCoreUpdateProgress, MihomoDnsConfig,
+    MihomoMode, MihomoProfile, MihomoProxiesSnapshot, MihomoProxyProviderInfo, MihomoRuleItem,
+    MihomoRuleProviderInfo, MinimalEngineStatus, ProxyHealthStatus, ProxyProtocol,
     ProxyServerConfig, RoutingTemplate, RoutingTemplateDetail, RuleAction, RuleDeleteResult,
     RuleDirectBlockInfo, RuleSaveResult,
     RunSessionPolicy, RunningProcessInfo, SubscriptionRoutingSummary, SystemUpdaterProxyConfig,
@@ -280,6 +281,8 @@ pub struct AntlaneEngine {
     wsl_runtime_lock: AsyncMutex<()>,
     shutting_down: AtomicBool,
     mihomo_policy_resync: Mutex<MihomoPolicyResyncState>,
+    mihomo_core_update_progress: Arc<RwLock<MihomoCoreUpdateProgress>>,
+    mihomo_core_update_running: Arc<AtomicBool>,
     started_at_ms: u64,
     bg_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
@@ -343,6 +346,7 @@ impl AntlaneEngine {
             }
         }
 
+        mihomo.reconcile_managed_core_on_startup().await;
         let startup_alias_ok = match mihomo.sync_bundled_alias_on_startup().await {
             Ok(_) => true,
             Err(e) => {
@@ -688,6 +692,8 @@ impl AntlaneEngine {
             wsl_runtime_lock: AsyncMutex::new(()),
             shutting_down: AtomicBool::new(false),
             mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
+            mihomo_core_update_progress: Arc::new(RwLock::new(MihomoCoreUpdateProgress::default())),
+            mihomo_core_update_running: Arc::new(AtomicBool::new(false)),
             started_at_ms: now_unix_ms(),
             bg_tasks: Mutex::new(Vec::new()),
         });
@@ -803,6 +809,8 @@ impl AntlaneEngine {
             wsl_runtime_lock: AsyncMutex::new(()),
             shutting_down: AtomicBool::new(false),
             mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
+            mihomo_core_update_progress: Arc::new(RwLock::new(MihomoCoreUpdateProgress::default())),
+            mihomo_core_update_running: Arc::new(AtomicBool::new(false)),
             started_at_ms: 0,
             bg_tasks: Mutex::new(Vec::new()),
         })
@@ -1782,6 +1790,9 @@ impl AntlaneEngine {
                 dns_fail_closed: mihomo.config.dns.fail_closed,
                 has_custom_binary: mihomo.has_custom_binary,
                 bundled_binary_name: mihomo.config.bundled_binary_name,
+                core_source: mihomo.core_source,
+                managed_core: mihomo.managed_core,
+                bundled_version: mihomo.bundled_version,
                 log_level: mihomo.config.log_level,
             },
         }
@@ -5093,6 +5104,342 @@ impl AntlaneEngine {
         res
     }
 
+    pub async fn check_mihomo_core_update(
+        &self,
+        channel: MihomoCoreChannel,
+        use_proxy: bool,
+    ) -> Result<MihomoCoreUpdateCheckResult> {
+        let proxy_url = if use_proxy {
+            self.resolve_subscription_proxy_url()
+        } else {
+            None
+        };
+        let bundled_version = self.mihomo.probe_bundled_version().await;
+        let fetched =
+            crate::mihomo_updater::check_mihomo_release(channel, proxy_url.as_deref()).await?;
+        let status = self.mihomo.status().await;
+        let managed_version = status.managed_core.as_ref().map(|m| m.version.clone());
+        let current_version = match status.core_source {
+            MihomoCoreSource::Custom => status
+                .version
+                .as_deref()
+                .and_then(crate::mihomo_updater::parse_mihomo_version_token)
+                .or_else(|| status.version.clone()),
+            MihomoCoreSource::Managed => status
+                .version
+                .as_deref()
+                .and_then(crate::mihomo_updater::parse_mihomo_version_token)
+                .or_else(|| status.version.clone())
+                .or(managed_version),
+            MihomoCoreSource::Bundled => status
+                .version
+                .as_deref()
+                .and_then(crate::mihomo_updater::parse_mihomo_version_token)
+                .or_else(|| status.version.clone())
+                .or_else(|| bundled_version.clone()),
+        };
+        let has_update = crate::mihomo_updater::compute_has_update(
+            channel,
+            current_version.as_deref(),
+            &fetched.latest_version,
+        );
+        Ok(MihomoCoreUpdateCheckResult {
+            channel,
+            current_version,
+            current_source: status.core_source,
+            bundled_version,
+            managed_core: status.managed_core,
+            latest_version: fetched.latest_version,
+            latest_tag: fetched.latest_tag,
+            published_at: fetched.published_at,
+            release_notes: fetched.release_notes,
+            html_url: fetched.html_url,
+            asset_name: fetched.asset_name,
+            asset_size: fetched.asset_size,
+            asset_sha256: fetched.asset_sha256,
+            has_update,
+        })
+    }
+
+    pub fn get_mihomo_core_update_progress(&self) -> MihomoCoreUpdateProgress {
+        self.mihomo_core_update_progress.read().unwrap().clone()
+    }
+
+    fn set_mihomo_core_update_progress(&self, next: MihomoCoreUpdateProgress) {
+        *self.mihomo_core_update_progress.write().unwrap() = next;
+    }
+
+    pub fn start_mihomo_core_update(
+        self: &Arc<Self>,
+        channel: MihomoCoreChannel,
+        use_proxy: bool,
+        expected_tag: Option<String>,
+    ) -> Result<MihomoCoreUpdateProgress> {
+        self.ensure_config_writable()?;
+        if self
+            .mihomo_core_update_running
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Ok(self.get_mihomo_core_update_progress());
+        }
+
+        struct CoreUpdateRunningGuard(Arc<AtomicBool>);
+        impl Drop for CoreUpdateRunningGuard {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+
+        let initial = MihomoCoreUpdateProgress {
+            active: true,
+            phase: MihomoCoreUpdatePhase::Checking,
+            channel: Some(channel),
+            target_version: None,
+            downloaded_bytes: 0,
+            total_bytes: None,
+            percent: None,
+            message: Some("正在获取远端版本信息...".to_string()),
+            error: None,
+            updated_at_ms: now_unix_ms(),
+        };
+        self.set_mihomo_core_update_progress(initial.clone());
+
+        let eng = Arc::clone(self);
+        tokio::spawn(async move {
+            let _guard = CoreUpdateRunningGuard(Arc::clone(&eng.mihomo_core_update_running));
+            let proxy_url = if use_proxy {
+                eng.resolve_subscription_proxy_url()
+            } else {
+                None
+            };
+            let _ = eng.mihomo.probe_bundled_version().await;
+
+            let release =
+                match crate::mihomo_updater::check_mihomo_release(channel, proxy_url.as_deref())
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(e) => {
+                        eng.set_mihomo_core_update_progress(MihomoCoreUpdateProgress {
+                            active: false,
+                            phase: MihomoCoreUpdatePhase::Failed,
+                            channel: Some(channel),
+                            target_version: None,
+                            downloaded_bytes: 0,
+                            total_bytes: None,
+                            percent: None,
+                            message: None,
+                            error: Some(e.to_string()),
+                            updated_at_ms: now_unix_ms(),
+                        });
+                        return;
+                    }
+                };
+
+            if let Some(exp) = expected_tag
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if release.latest_tag != exp {
+                    eng.set_mihomo_core_update_progress(MihomoCoreUpdateProgress {
+                        active: false,
+                        phase: MihomoCoreUpdatePhase::Failed,
+                        channel: Some(channel),
+                        target_version: Some(release.latest_version.clone()),
+                        downloaded_bytes: 0,
+                        total_bytes: None,
+                        percent: None,
+                        message: None,
+                        error: Some(format!(
+                            "远端发布标签已变化（期望 {exp}，当前为 {}），请刷新版本后再试",
+                            release.latest_tag
+                        )),
+                        updated_at_ms: now_unix_ms(),
+                    });
+                    return;
+                }
+            }
+
+            let target_version = release.latest_version.clone();
+            let eng_dl = Arc::clone(&eng);
+            let target_ver_dl = target_version.clone();
+            let staged = match crate::mihomo_updater::download_and_stage_mihomo_binary(
+                eng.mihomo.home_dir(),
+                &release,
+                proxy_url.as_deref(),
+                move |downloaded, total| {
+                    let pct = total.and_then(|t| {
+                        if t > 0 {
+                            Some(((downloaded.saturating_mul(100)) / t).min(100) as u8)
+                        } else {
+                            None
+                        }
+                    });
+                    eng_dl.set_mihomo_core_update_progress(MihomoCoreUpdateProgress {
+                        active: true,
+                        phase: MihomoCoreUpdatePhase::Downloading,
+                        channel: Some(channel),
+                        target_version: Some(target_ver_dl.clone()),
+                        downloaded_bytes: downloaded,
+                        total_bytes: total,
+                        percent: pct,
+                        message: Some("正在下载内核安装包...".to_string()),
+                        error: None,
+                        updated_at_ms: now_unix_ms(),
+                    });
+                },
+            )
+            .await
+            {
+                Ok(s) => s,
+                Err(e) => {
+                    eng.set_mihomo_core_update_progress(MihomoCoreUpdateProgress {
+                        active: false,
+                        phase: MihomoCoreUpdatePhase::Failed,
+                        channel: Some(channel),
+                        target_version: Some(target_version),
+                        downloaded_bytes: 0,
+                        total_bytes: None,
+                        percent: None,
+                        message: None,
+                        error: Some(e.to_string()),
+                        updated_at_ms: now_unix_ms(),
+                    });
+                    return;
+                }
+            };
+
+            eng.set_mihomo_core_update_progress(MihomoCoreUpdateProgress {
+                active: true,
+                phase: MihomoCoreUpdatePhase::Verifying,
+                channel: Some(channel),
+                target_version: Some(staged.manifest.version.clone()),
+                downloaded_bytes: release.asset_size,
+                total_bytes: (release.asset_size > 0).then_some(release.asset_size),
+                percent: Some(100),
+                message: Some("内核文件已通过 SHA-256 与版本校验".to_string()),
+                error: None,
+                updated_at_ms: now_unix_ms(),
+            });
+
+            let block_ipv6 = eng.state.config.read().unwrap().block_ipv6_on_proxy;
+            let wfp_lock = &eng.wfp;
+            let pre_start_hook: Option<crate::mihomo::PreStartBinaryHook<'_>> =
+                Some(Box::new(move |exe| {
+                    Box::pin(async move {
+                        let mut wfp_guard = wfp_lock.lock().await;
+                        if let Some(wfp) = wfp_guard.as_mut() {
+                            wfp.set_extra_exempt_executable(exe)
+                                .map_err(|e| anyhow!("更新 WFP 内核出站豁免失败: {e}"))?;
+                        }
+                        Ok(())
+                    })
+                }));
+
+            let eng_phase = Arc::clone(&eng);
+            let verified_ver = staged.manifest.version.clone();
+            let apply_res = eng
+                .mihomo
+                .apply_staged_managed_core(
+                    &staged.staged_exe_path,
+                    staged.manifest,
+                    block_ipv6,
+                    pre_start_hook,
+                    move |phase| {
+                        let msg = match phase {
+                            MihomoCoreUpdatePhase::TestingConfig => {
+                                "正在使用新内核预检当前运行配置 (-t)..."
+                            }
+                            MihomoCoreUpdatePhase::Swapping => "正在替换托管内核文件...",
+                            MihomoCoreUpdatePhase::Restarting => "正在重启 Mihomo 内核...",
+                            _ => "正在应用内核更新...",
+                        };
+                        eng_phase.set_mihomo_core_update_progress(MihomoCoreUpdateProgress {
+                            active: true,
+                            phase,
+                            channel: Some(channel),
+                            target_version: Some(verified_ver.clone()),
+                            downloaded_bytes: release.asset_size,
+                            total_bytes: (release.asset_size > 0).then_some(release.asset_size),
+                            percent: Some(100),
+                            message: Some(msg.to_string()),
+                            error: None,
+                            updated_at_ms: now_unix_ms(),
+                        });
+                    },
+                )
+                .await;
+
+            eng.sync_mihomo_runtime_to_state().await;
+            eng.refresh_wsl_after_mihomo_change().await;
+
+            match apply_res {
+                Ok(info) => {
+                    let _ = eng.sync_wfp_state().await;
+                    eng.set_mihomo_core_update_progress(MihomoCoreUpdateProgress {
+                        active: false,
+                        phase: MihomoCoreUpdatePhase::Done,
+                        channel: Some(channel),
+                        target_version: Some(info.version),
+                        downloaded_bytes: release.asset_size,
+                        total_bytes: (release.asset_size > 0).then_some(release.asset_size),
+                        percent: Some(100),
+                        message: Some("Mihomo 内核更新完成".to_string()),
+                        error: None,
+                        updated_at_ms: now_unix_ms(),
+                    });
+                }
+                Err(e) => {
+                    let _ = eng.sync_wfp_state().await;
+                    eng.set_mihomo_core_update_progress(MihomoCoreUpdateProgress {
+                        active: false,
+                        phase: MihomoCoreUpdatePhase::Failed,
+                        channel: Some(channel),
+                        target_version: Some(target_version),
+                        downloaded_bytes: 0,
+                        total_bytes: None,
+                        percent: None,
+                        message: None,
+                        error: Some(e.to_string()),
+                        updated_at_ms: now_unix_ms(),
+                    });
+                }
+            }
+        });
+
+        Ok(initial)
+    }
+
+    pub async fn reset_mihomo_managed_core(&self) -> Result<()> {
+        self.ensure_config_writable()?;
+        if self.mihomo_core_update_running.load(Ordering::Acquire) {
+            return Err(anyhow!("当前正在更新 Mihomo 内核，请等待更新完成后再恢复内置版"));
+        }
+        let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
+        let wfp_lock = &self.wfp;
+        let pre_start_hook: Option<crate::mihomo::PreStartBinaryHook<'_>> =
+            Some(Box::new(move |exe| {
+                Box::pin(async move {
+                    let mut wfp_guard = wfp_lock.lock().await;
+                    if let Some(wfp) = wfp_guard.as_mut() {
+                        wfp.set_extra_exempt_executable(exe)
+                            .map_err(|e| anyhow!("更新 WFP 内核出站豁免失败: {e}"))?;
+                    }
+                    Ok(())
+                })
+            }));
+        let res = self
+            .mihomo
+            .reset_managed_core(block_ipv6, pre_start_hook)
+            .await;
+        self.sync_mihomo_runtime_to_state().await;
+        self.refresh_wsl_after_mihomo_change().await;
+        let _ = self.sync_wfp_state().await;
+        res
+    }
+
     pub async fn export_backup(
         &self,
         encrypted: bool,
@@ -7853,6 +8200,8 @@ mod tests {
             wsl_runtime_lock: AsyncMutex::new(()),
             shutting_down: AtomicBool::new(false),
             mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
+            mihomo_core_update_progress: Arc::new(RwLock::new(MihomoCoreUpdateProgress::default())),
+            mihomo_core_update_running: Arc::new(AtomicBool::new(false)),
             started_at_ms: 0,
             bg_tasks: Mutex::new(Vec::new()),
         };
@@ -9317,6 +9666,8 @@ mod tests {
             wsl_runtime_lock: AsyncMutex::new(()),
             shutting_down: AtomicBool::new(false),
             mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
+            mihomo_core_update_progress: Arc::new(RwLock::new(MihomoCoreUpdateProgress::default())),
+            mihomo_core_update_running: Arc::new(AtomicBool::new(false)),
             started_at_ms: 0,
             bg_tasks: Mutex::new(Vec::new()),
         };
@@ -9606,6 +9957,8 @@ mod tests {
             wsl_runtime_lock: AsyncMutex::new(()),
             shutting_down: AtomicBool::new(false),
             mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
+            mihomo_core_update_progress: Arc::new(RwLock::new(MihomoCoreUpdateProgress::default())),
+            mihomo_core_update_running: Arc::new(AtomicBool::new(false)),
             started_at_ms: 0,
             bg_tasks: Mutex::new(Vec::new()),
         };
@@ -9842,6 +10195,8 @@ mod tests {
             wsl_runtime_lock: AsyncMutex::new(()),
             shutting_down: AtomicBool::new(false),
             mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
+            mihomo_core_update_progress: Arc::new(RwLock::new(MihomoCoreUpdateProgress::default())),
+            mihomo_core_update_running: Arc::new(AtomicBool::new(false)),
             started_at_ms: 0,
             bg_tasks: Mutex::new(Vec::new()),
         };
@@ -9966,6 +10321,8 @@ mod tests {
             wsl_runtime_lock: AsyncMutex::new(()),
             shutting_down: AtomicBool::new(false),
             mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
+            mihomo_core_update_progress: Arc::new(RwLock::new(MihomoCoreUpdateProgress::default())),
+            mihomo_core_update_running: Arc::new(AtomicBool::new(false)),
             started_at_ms: 42,
             bg_tasks: Mutex::new(Vec::new()),
         };
@@ -10109,6 +10466,8 @@ mod tests {
             wsl_runtime_lock: AsyncMutex::new(()),
             shutting_down: AtomicBool::new(false),
             mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
+            mihomo_core_update_progress: Arc::new(RwLock::new(MihomoCoreUpdateProgress::default())),
+            mihomo_core_update_running: Arc::new(AtomicBool::new(false)),
             started_at_ms: 0,
             bg_tasks: Mutex::new(Vec::new()),
         };
@@ -10349,6 +10708,8 @@ mod tests {
             wsl_runtime_lock: AsyncMutex::new(()),
             shutting_down: AtomicBool::new(false),
             mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
+            mihomo_core_update_progress: Arc::new(RwLock::new(MihomoCoreUpdateProgress::default())),
+            mihomo_core_update_running: Arc::new(AtomicBool::new(false)),
             started_at_ms: 999,
             bg_tasks: Mutex::new(Vec::new()),
         };
@@ -10596,6 +10957,8 @@ rules:
             wsl_runtime_lock: AsyncMutex::new(()),
             shutting_down: AtomicBool::new(false),
             mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
+            mihomo_core_update_progress: Arc::new(RwLock::new(MihomoCoreUpdateProgress::default())),
+            mihomo_core_update_running: Arc::new(AtomicBool::new(false)),
             started_at_ms: 0,
             bg_tasks: Mutex::new(Vec::new()),
         };
@@ -10725,6 +11088,8 @@ rules:
             wsl_runtime_lock: AsyncMutex::new(()),
             shutting_down: AtomicBool::new(false),
             mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
+            mihomo_core_update_progress: Arc::new(RwLock::new(MihomoCoreUpdateProgress::default())),
+            mihomo_core_update_running: Arc::new(AtomicBool::new(false)),
             started_at_ms: 0,
             bg_tasks: Mutex::new(Vec::new()),
         };
@@ -10957,6 +11322,8 @@ rules:
             wsl_runtime_lock: AsyncMutex::new(()),
             shutting_down: AtomicBool::new(false),
             mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
+            mihomo_core_update_progress: Arc::new(RwLock::new(MihomoCoreUpdateProgress::default())),
+            mihomo_core_update_running: Arc::new(AtomicBool::new(false)),
             started_at_ms: 0,
             bg_tasks: Mutex::new(Vec::new()),
         };

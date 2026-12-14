@@ -20,8 +20,9 @@ use crate::mihomo_templates::{
 use antlane_common::{
     custom_proxy_mihomo_name, default_dns_default_nameservers, default_dns_fake_ip_filter,
     default_dns_fallback, default_dns_nameservers, parse_custom_proxy_mihomo_name, BackupWarning,
-    DirectBlockReason, DnsEnhancedMode, DnsProxyScope, GeoAssetInfo, MihomoConfig, MihomoDnsConfig,
-    MihomoLogLevel, MihomoMode, MihomoProfile, MihomoProviderSubscriptionInfo,
+    DirectBlockReason, DnsEnhancedMode, DnsProxyScope, GeoAssetInfo, MihomoConfig,
+    MihomoCoreChannel, MihomoCoreSource, MihomoCoreUpdatePhase, MihomoDnsConfig, MihomoLogLevel,
+    MihomoManagedCoreInfo, MihomoMode, MihomoProfile, MihomoProviderSubscriptionInfo,
     MihomoProxiesSnapshot, MihomoProxyGroup, MihomoProxyNode, MihomoProxyProviderInfo,
     MihomoRuleItem, MihomoRuleProviderInfo, MihomoStatus, MihomoTelemetry, ProfileSourceType,
     ProxyHealthStatus, ProxyProtocol, ProxyServerConfig, RoutingTemplate, RoutingTemplateDetail,
@@ -695,6 +696,9 @@ pub fn resolve_binary_path_with_home(cfg: &MihomoConfig, home_dir: &Path) -> Res
         }
         return Ok(alias_path);
     }
+    if let Some((managed_path, _)) = crate::mihomo_updater::load_valid_managed_core(home_dir) {
+        return Ok(managed_path);
+    }
     let bundled =
         default_bundled_mihomo_path().ok_or_else(|| anyhow!("无法定位内置 mihomo.exe 路径"))?;
     validate_path_no_reparse_ancestors(&bundled)?;
@@ -765,7 +769,7 @@ fn to_extended_win_wide(path: &Path) -> std::io::Result<Vec<u16>> {
     Ok(extended)
 }
 
-fn replace_file_atomic_win(src: &Path, dest: &Path) -> std::io::Result<()> {
+pub(crate) fn replace_file_atomic_win(src: &Path, dest: &Path) -> std::io::Result<()> {
     let src_w = to_extended_win_wide(src)?;
     let dest_w = to_extended_win_wide(dest)?;
     let ok = unsafe { MoveFileExW(src_w.as_ptr(), dest_w.as_ptr(), MOVEFILE_REPLACE_EXISTING) };
@@ -776,7 +780,7 @@ fn replace_file_atomic_win(src: &Path, dest: &Path) -> std::io::Result<()> {
     }
 }
 
-fn ensure_regular_non_reparse_file(path: &Path) -> Result<()> {
+pub(crate) fn ensure_regular_non_reparse_file(path: &Path) -> Result<()> {
     let meta = fs::symlink_metadata(path)
         .with_context(|| format!("找不到内核文件: {}", path.display()))?;
     if meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
@@ -6556,7 +6560,7 @@ fn format_mihomo_validation_failure(exit_code: Option<i32>) -> anyhow::Error {
     )
 }
 
-async fn validate_yaml_with_binary(
+pub(crate) async fn validate_yaml_with_binary(
     binary_path: &Path,
     home_dir: &Path,
     candidate_path: &Path,
@@ -9836,6 +9840,7 @@ pub struct MihomoManager {
     #[cfg(test)]
     profile_yaml_hash_recompute_count: AtomicU64,
     bundled_alias_sync_cache: Mutex<Option<BundledAliasSyncCache>>,
+    bundled_version_cache: Mutex<Option<(PathBuf, u64, Option<SystemTime>, String)>>,
     #[cfg(test)]
     bundled_alias_hash_recompute_count: AtomicU64,
     applied_dns_config: RwLock<Option<(MihomoDnsConfig, bool)>>,
@@ -10105,6 +10110,7 @@ impl MihomoManager {
             #[cfg(test)]
             profile_yaml_hash_recompute_count: AtomicU64::new(0),
             bundled_alias_sync_cache: Mutex::new(None),
+            bundled_version_cache: Mutex::new(None),
             #[cfg(test)]
             bundled_alias_hash_recompute_count: AtomicU64::new(0),
             applied_dns_config: RwLock::new(None),
@@ -10233,6 +10239,88 @@ impl MihomoManager {
         let cfg = self.config.read().unwrap().clone();
         let fp = self.current_profile_fingerprint(&cfg);
         *self.last_applied_profile_fingerprint.write().unwrap() = fp;
+    }
+
+    pub fn effective_builtin_mihomo_source_path(&self) -> Option<PathBuf> {
+        crate::mihomo_updater::load_valid_managed_core(&self.home_dir)
+            .map(|(path, _)| path)
+            .or_else(default_bundled_mihomo_path)
+    }
+
+    pub fn cached_bundled_version(&self) -> Option<String> {
+        let bundled = default_bundled_mihomo_path()?;
+        let (len, mtime) = Self::file_len_and_mtime(&bundled).ok()?;
+        let guard = self.bundled_version_cache.lock().unwrap();
+        let (cached_path, cached_len, cached_mtime, cached_ver) = guard.as_ref()?;
+        if *cached_path == bundled && *cached_len == len && *cached_mtime == mtime {
+            Some(cached_ver.clone())
+        } else {
+            None
+        }
+    }
+
+    pub async fn probe_bundled_version(&self) -> Option<String> {
+        let bundled = default_bundled_mihomo_path()?;
+        if !bundled.is_file() {
+            *self.bundled_version_cache.lock().unwrap() = None;
+            return None;
+        }
+        let (len, mtime) = Self::file_len_and_mtime(&bundled).ok()?;
+        {
+            let guard = self.bundled_version_cache.lock().unwrap();
+            if let Some((cached_path, cached_len, cached_mtime, cached_ver)) = guard.as_ref() {
+                if *cached_path == bundled && *cached_len == len && *cached_mtime == mtime {
+                    return Some(cached_ver.clone());
+                }
+            }
+        }
+        let banner = verify_mihomo_binary_version(&bundled).await.ok()?;
+        let ver = crate::mihomo_updater::parse_mihomo_version_token(&banner).unwrap_or(banner);
+        *self.bundled_version_cache.lock().unwrap() =
+            Some((bundled, len, mtime, ver.clone()));
+        Some(ver)
+    }
+
+    pub fn reconcile_managed_core_with_bundled_version(
+        home_dir: &Path,
+        bundled_version: Option<&str>,
+    ) -> bool {
+        let Some((_, manifest)) = crate::mihomo_updater::load_valid_managed_core(home_dir) else {
+            return false;
+        };
+        if manifest.channel != MihomoCoreChannel::Stable {
+            return false;
+        }
+        let Some(bundled_raw) = bundled_version else {
+            return false;
+        };
+        let (Some(bundled_sv), Some(managed_sv)) = (
+            crate::mihomo_updater::parse_mihomo_semver(bundled_raw),
+            crate::mihomo_updater::parse_mihomo_semver(&manifest.version),
+        ) else {
+            return false;
+        };
+        if bundled_sv >= managed_sv {
+            let bin_path = crate::mihomo_updater::managed_core_binary_path(home_dir);
+            let manifest_path = crate::mihomo_updater::managed_core_manifest_path(home_dir);
+            let _ = fs::remove_file(&bin_path);
+            let _ = fs::remove_file(&manifest_path);
+            info!(
+                "Bundled mihomo ({}) supersedes managed Stable mihomo ({}); cleared managed overlay",
+                bundled_raw, manifest.version
+            );
+            return true;
+        }
+        false
+    }
+
+    pub async fn reconcile_managed_core_on_startup(&self) {
+        let bundled_ver = self.probe_bundled_version().await;
+        let _life = self.lifecycle_lock.lock().await;
+        if Self::reconcile_managed_core_with_bundled_version(&self.home_dir, bundled_ver.as_deref())
+        {
+            self.invalidate_bundled_alias_sync_cache();
+        }
     }
 
     pub fn staged_custom_binary_path(&self) -> PathBuf {
@@ -10706,7 +10794,7 @@ impl MihomoManager {
         self.sync_bundled_alias_with_source(
             &cfg,
             None,
-            default_bundled_mihomo_path().as_deref(),
+            self.effective_builtin_mihomo_source_path().as_deref(),
             BundledAliasSyncOptions {
                 allow_stop_running: false,
                 cleanup_stale: true,
@@ -12551,7 +12639,7 @@ impl MihomoManager {
                 .sync_bundled_alias_with_source(
                     &cfg,
                     None,
-                    default_bundled_mihomo_path().as_deref(),
+                    self.effective_builtin_mihomo_source_path().as_deref(),
                     BundledAliasSyncOptions {
                         allow_stop_running: false,
                         cleanup_stale: false,
@@ -12932,7 +13020,7 @@ impl MihomoManager {
             self.sync_bundled_alias_with_source(
                 &cfg,
                 None,
-                default_bundled_mihomo_path().as_deref(),
+                self.effective_builtin_mihomo_source_path().as_deref(),
                 BundledAliasSyncOptions {
                     allow_stop_running: true,
                     cleanup_stale: false,
@@ -13226,7 +13314,7 @@ impl MihomoManager {
         relay_port: Option<u16>,
         pre_start_hook: Option<PreStartBinaryHook<'_>>,
     ) -> Result<(MihomoConfig, MihomoConfig)> {
-        let bundled = default_bundled_mihomo_path();
+        let bundled = self.effective_builtin_mihomo_source_path();
         self.set_bundled_binary_name_with_bundled_source(
             bundled_binary_name,
             block_ipv6_on_proxy,
@@ -13318,7 +13406,7 @@ impl MihomoManager {
         pre_start_hook: Option<PreStartBinaryHook<'_>>,
         preserve_existing_bundled_binary_name: bool,
     ) -> Result<(MihomoConfig, MihomoConfig)> {
-        let bundled = default_bundled_mihomo_path();
+        let bundled = self.effective_builtin_mihomo_source_path();
         self.save_config_for_engine_with_bundled_source_and_options(
             incoming,
             block_ipv6_on_proxy,
@@ -13415,7 +13503,7 @@ impl MihomoManager {
             caller_elevated,
             skip_binary_management,
             relay_port,
-            default_bundled_mihomo_path().as_deref(),
+            self.effective_builtin_mihomo_source_path().as_deref(),
             pre_start_hook,
         )
         .await
@@ -14113,7 +14201,7 @@ impl MihomoManager {
         } else {
             self.resolve_validation_binary_path_with_source(
                 cfg,
-                default_bundled_mihomo_path().as_deref(),
+                self.effective_builtin_mihomo_source_path().as_deref(),
             )?
         };
         if let Some(bin) = validation_bin {
@@ -17161,6 +17249,372 @@ impl MihomoManager {
         Ok(self.list_geo_assets())
     }
 
+    pub async fn apply_staged_managed_core<F>(
+        &self,
+        staged_exe: &Path,
+        manifest: crate::mihomo_updater::ManagedCoreManifest,
+        block_ipv6_on_proxy: bool,
+        mut pre_start_hook: Option<PreStartBinaryHook<'_>>,
+        mut on_phase: F,
+    ) -> Result<MihomoManagedCoreInfo>
+    where
+        F: FnMut(MihomoCoreUpdatePhase),
+    {
+        let cleanup_staged = || {
+            let _ = fs::remove_file(staged_exe);
+        };
+
+        ensure_regular_non_reparse_file(staged_exe).inspect_err(|_| cleanup_staged())?;
+        validate_path_no_reparse_ancestors(staged_exe).inspect_err(|_| cleanup_staged())?;
+
+        // Step 1: Preflight configuration check while existing core keeps serving traffic.
+        on_phase(MihomoCoreUpdatePhase::TestingConfig);
+        let cfg_snapshot = self.config.read().unwrap().clone();
+        let runtime_yaml = self.runtime_yaml_path();
+        if runtime_yaml.is_file() {
+            let yaml_text = fs::read_to_string(&runtime_yaml).map_err(|e| {
+                cleanup_staged();
+                anyhow!("读取当前 runtime.yaml 失败，已保留原内核: {e}")
+            })?;
+            let candidate_path = self.home_dir.join(format!(
+                "managed-core-preflight.{}.yaml",
+                Uuid::new_v4().simple()
+            ));
+            let res = validate_yaml_with_binary(
+                staged_exe,
+                &self.home_dir,
+                &candidate_path,
+                &yaml_text,
+            )
+            .await;
+            let _ = fs::remove_file(&candidate_path);
+            if let Err(e) = res {
+                cleanup_staged();
+                bail!("新内核未能通过当前运行配置校验（原内核已保留，网络未中断）: {e}");
+            }
+        } else {
+            let (active_profile, has_profile) = self
+                .read_effective_profile_yaml()
+                .ok()
+                .unwrap_or((None, false));
+            if let Err(e) = self
+                .validate_candidate_runtime_yaml_opt_with_explicit_binary(
+                    &cfg_snapshot,
+                    active_profile.as_deref(),
+                    has_profile,
+                    block_ipv6_on_proxy,
+                    Some(staged_exe),
+                )
+                .await
+            {
+                cleanup_staged();
+                bail!("新内核未能通过当前配置校验（原内核已保留，网络未中断）: {e}");
+            }
+        }
+
+        // Step 2: Atomic overlay swap under lifecycle_lock.
+        on_phase(MihomoCoreUpdatePhase::Swapping);
+        let _life = self.lifecycle_lock.lock().await;
+        let core_dir = crate::mihomo_updater::managed_core_dir(&self.home_dir);
+        validate_path_no_reparse_ancestors(&self.home_dir).inspect_err(|_| cleanup_staged())?;
+        fs::create_dir_all(&core_dir)
+            .with_context(|| format!("创建托管内核目录失败: {}", core_dir.display()))
+            .inspect_err(|_| cleanup_staged())?;
+        validate_path_no_reparse_ancestors(&core_dir).inspect_err(|_| cleanup_staged())?;
+        harden_program_data_dir(&core_dir);
+
+        let managed_exe = crate::mihomo_updater::managed_core_binary_path(&self.home_dir);
+        let managed_manifest = crate::mihomo_updater::managed_core_manifest_path(&self.home_dir);
+        let bak_tag = Uuid::new_v4().simple().to_string();
+        let bak_exe = core_dir.join(format!("mihomo-managed.bak.{bak_tag}.exe"));
+        let bak_manifest = core_dir.join(format!("core-manifest.bak.{bak_tag}.json"));
+
+        let had_prev_exe = managed_exe.is_file();
+        let had_prev_manifest = managed_manifest.is_file();
+        if had_prev_exe {
+            if let Err(e) = fs::copy(&managed_exe, &bak_exe) {
+                let _ = fs::remove_file(&bak_exe);
+                cleanup_staged();
+                bail!("备份现有托管内核失败，已中止更新: {e}");
+            }
+            harden_program_data_path(&bak_exe);
+        }
+        if had_prev_manifest {
+            if let Err(e) = fs::copy(&managed_manifest, &bak_manifest) {
+                let _ = fs::remove_file(&bak_exe);
+                let _ = fs::remove_file(&bak_manifest);
+                cleanup_staged();
+                bail!("备份现有托管内核清单失败，已中止更新: {e}");
+            }
+            harden_program_data_path(&bak_manifest);
+        }
+
+        let cfg = self.config.read().unwrap().clone();
+        let has_custom = cfg
+            .custom_binary_path
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        let was_running = self.is_sidecar_running_locked().await;
+        if !has_custom && was_running {
+            self.stop_locked().await;
+        }
+
+        let install_res: Result<()> = (|| {
+            if fs::symlink_metadata(&managed_exe).is_ok() {
+                ensure_regular_non_reparse_file(&managed_exe)?;
+            }
+            replace_file_atomic_win(staged_exe, &managed_exe).with_context(|| {
+                format!(
+                    "替换托管内核文件失败 ({} -> {})",
+                    staged_exe.display(),
+                    managed_exe.display()
+                )
+            })?;
+            harden_program_data_path(&managed_exe);
+            crate::mihomo_updater::save_managed_core_manifest(&self.home_dir, &manifest)?;
+            Ok(())
+        })();
+
+        let restore_backups = || {
+            if had_prev_exe && bak_exe.is_file() {
+                let _ = replace_file_atomic_win(&bak_exe, &managed_exe);
+                harden_program_data_path(&managed_exe);
+            } else {
+                let _ = fs::remove_file(&managed_exe);
+            }
+            if had_prev_manifest && bak_manifest.is_file() {
+                let _ = replace_file_atomic_win(&bak_manifest, &managed_manifest);
+                harden_program_data_path(&managed_manifest);
+            } else {
+                let _ = fs::remove_file(&managed_manifest);
+            }
+            let _ = fs::remove_file(&bak_exe);
+            let _ = fs::remove_file(&bak_manifest);
+        };
+
+        if let Err(install_err) = install_res {
+            cleanup_staged();
+            restore_backups();
+            self.invalidate_bundled_alias_sync_cache();
+            if !has_custom && cfg.enabled && was_running {
+                let _ = self.start_locked(block_ipv6_on_proxy).await;
+            }
+            return Err(install_err);
+        }
+
+        self.invalidate_bundled_alias_sync_cache();
+
+        // Step 3: Sync alias (if enabled), update WFP exemption, and restart sidecar.
+        on_phase(MihomoCoreUpdatePhase::Restarting);
+        let apply_res: Result<()> = async {
+            if !has_custom && cfg.bundled_binary_name.is_some() {
+                self.sync_bundled_alias_with_source(
+                    &cfg,
+                    None,
+                    Some(&managed_exe),
+                    BundledAliasSyncOptions {
+                        allow_stop_running: true,
+                        cleanup_stale: false,
+                        force_full_verify: true,
+                    },
+                )
+                .await?;
+            }
+            if let Some(hook) = pre_start_hook.as_mut() {
+                let next_exe = self.verified_wfp_exempt_binary_path_for_config(&cfg);
+                hook(next_exe).await?;
+            }
+            if !has_custom && cfg.enabled && was_running {
+                self.start_locked(block_ipv6_on_proxy).await?;
+            }
+            Ok(())
+        }
+        .await;
+
+        if let Err(apply_err) = apply_res {
+            warn!(
+                "Applying newly updated managed mihomo core failed ({}); rolling back to previous core",
+                apply_err
+            );
+            if !has_custom && self.is_sidecar_running_locked().await {
+                self.stop_locked().await;
+            }
+            restore_backups();
+            self.invalidate_bundled_alias_sync_cache();
+            if !has_custom && cfg.bundled_binary_name.is_some() {
+                let _ = self
+                    .sync_bundled_alias_with_source(
+                        &cfg,
+                        None,
+                        self.effective_builtin_mihomo_source_path().as_deref(),
+                        BundledAliasSyncOptions {
+                            allow_stop_running: true,
+                            cleanup_stale: false,
+                            force_full_verify: true,
+                        },
+                    )
+                    .await;
+            }
+            if let Some(hook) = pre_start_hook.as_mut() {
+                let restored_exe = self.verified_wfp_exempt_binary_path_for_config(&cfg);
+                let _ = hook(restored_exe).await;
+            }
+            if !has_custom && cfg.enabled && was_running {
+                let _ = self.start_locked(block_ipv6_on_proxy).await;
+            }
+            bail!("新内核启动或应用失败，已自动回滚到原内核: {apply_err}");
+        }
+
+        let _ = fs::remove_file(&bak_exe);
+        let _ = fs::remove_file(&bak_manifest);
+        Ok(manifest.to_info())
+    }
+
+    pub async fn reset_managed_core(
+        &self,
+        block_ipv6_on_proxy: bool,
+        mut pre_start_hook: Option<PreStartBinaryHook<'_>>,
+    ) -> Result<()> {
+        let bundled_exe = default_bundled_mihomo_path()
+            .ok_or_else(|| anyhow!("无法定位随软件内置的 mihomo.exe 路径"))?;
+        ensure_regular_non_reparse_file(&bundled_exe).map_err(|e| {
+            anyhow!(
+                "随软件内置的 mihomo.exe 缺失或不可用，无法恢复内置内核（请先使用修复内核功能）: {e}"
+            )
+        })?;
+        validate_path_no_reparse_ancestors(&bundled_exe)?;
+
+        let _life = self.lifecycle_lock.lock().await;
+        let managed_exe = crate::mihomo_updater::managed_core_binary_path(&self.home_dir);
+        let managed_manifest = crate::mihomo_updater::managed_core_manifest_path(&self.home_dir);
+        let had_exe = fs::symlink_metadata(&managed_exe).is_ok();
+        let had_manifest = fs::symlink_metadata(&managed_manifest).is_ok();
+        if !had_exe && !had_manifest {
+            return Ok(());
+        }
+
+        let core_dir = crate::mihomo_updater::managed_core_dir(&self.home_dir);
+        let bak_tag = Uuid::new_v4().simple().to_string();
+        let bak_exe = core_dir.join(format!("mihomo-managed.reset-bak.{bak_tag}.exe"));
+        let bak_manifest = core_dir.join(format!("core-manifest.reset-bak.{bak_tag}.json"));
+        if had_exe {
+            fs::copy(&managed_exe, &bak_exe).with_context(|| "备份托管内核失败")?;
+            harden_program_data_path(&bak_exe);
+        }
+        if had_manifest {
+            fs::copy(&managed_manifest, &bak_manifest).with_context(|| "备份托管内核清单失败")?;
+            harden_program_data_path(&bak_manifest);
+        }
+
+        let cfg = self.config.read().unwrap().clone();
+        let has_custom = cfg
+            .custom_binary_path
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        let was_running = self.is_sidecar_running_locked().await;
+        if !has_custom && was_running {
+            self.stop_locked().await;
+        }
+
+        let remove_res: Result<()> = (|| {
+            match fs::remove_file(&managed_exe) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(anyhow!("移除托管内核文件失败: {e}")),
+            }
+            match fs::remove_file(&managed_manifest) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(anyhow!("移除托管内核清单失败: {e}")),
+            }
+            Ok(())
+        })();
+
+        let restore_backups = || {
+            if had_exe && bak_exe.is_file() {
+                let _ = replace_file_atomic_win(&bak_exe, &managed_exe);
+                harden_program_data_path(&managed_exe);
+            }
+            if had_manifest && bak_manifest.is_file() {
+                let _ = replace_file_atomic_win(&bak_manifest, &managed_manifest);
+                harden_program_data_path(&managed_manifest);
+            }
+            let _ = fs::remove_file(&bak_exe);
+            let _ = fs::remove_file(&bak_manifest);
+        };
+
+        if let Err(err) = remove_res {
+            restore_backups();
+            if !has_custom && cfg.enabled && was_running {
+                let _ = self.start_locked(block_ipv6_on_proxy).await;
+            }
+            return Err(err);
+        }
+
+        self.invalidate_bundled_alias_sync_cache();
+
+        let apply_res: Result<()> = async {
+            if !has_custom && cfg.bundled_binary_name.is_some() {
+                self.sync_bundled_alias_with_source(
+                    &cfg,
+                    None,
+                    Some(&bundled_exe),
+                    BundledAliasSyncOptions {
+                        allow_stop_running: true,
+                        cleanup_stale: false,
+                        force_full_verify: true,
+                    },
+                )
+                .await?;
+            }
+            if let Some(hook) = pre_start_hook.as_mut() {
+                let next_exe = self.verified_wfp_exempt_binary_path_for_config(&cfg);
+                hook(next_exe).await?;
+            }
+            if !has_custom && cfg.enabled && was_running {
+                self.start_locked(block_ipv6_on_proxy).await?;
+            }
+            Ok(())
+        }
+        .await;
+
+        if let Err(apply_err) = apply_res {
+            if !has_custom && self.is_sidecar_running_locked().await {
+                self.stop_locked().await;
+            }
+            restore_backups();
+            self.invalidate_bundled_alias_sync_cache();
+            if !has_custom && cfg.bundled_binary_name.is_some() {
+                let _ = self
+                    .sync_bundled_alias_with_source(
+                        &cfg,
+                        None,
+                        self.effective_builtin_mihomo_source_path().as_deref(),
+                        BundledAliasSyncOptions {
+                            allow_stop_running: true,
+                            cleanup_stale: false,
+                            force_full_verify: true,
+                        },
+                    )
+                    .await;
+            }
+            if let Some(hook) = pre_start_hook.as_mut() {
+                let restored_exe = self.verified_wfp_exempt_binary_path_for_config(&cfg);
+                let _ = hook(restored_exe).await;
+            }
+            if !has_custom && cfg.enabled && was_running {
+                let _ = self.start_locked(block_ipv6_on_proxy).await;
+            }
+            bail!("恢复随软件内置内核失败，已自动保留原托管内核: {apply_err}");
+        }
+
+        let _ = fs::remove_file(&bak_exe);
+        let _ = fs::remove_file(&bak_manifest);
+        Ok(())
+    }
+
     pub async fn probe_health(&self) -> ProxyHealthStatus {
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -17428,6 +17882,16 @@ impl MihomoManager {
             .map(str::trim)
             .is_some_and(|s| !s.is_empty());
         let bundled_binary_exists = default_bundled_mihomo_path().is_some_and(|p| p.is_file());
+        let managed_core =
+            crate::mihomo_updater::load_valid_managed_core(&self.home_dir).map(|(_, m)| m.to_info());
+        let core_source = if has_custom_binary {
+            MihomoCoreSource::Custom
+        } else if managed_core.is_some() {
+            MihomoCoreSource::Managed
+        } else {
+            MihomoCoreSource::Bundled
+        };
+        let bundled_version = self.cached_bundled_version();
         let binary_exists = if has_custom_binary {
             resolved_bin.as_ref().is_some_and(|p| p.is_file())
         } else if let Some(alias_name) =
@@ -17437,6 +17901,7 @@ impl MihomoManager {
         {
             (resolved_bin.as_ref().is_some_and(|p| p.is_file())
                 && is_managed_bundled_alias(&self.home_dir, &alias_name))
+                || managed_core.is_some()
                 || bundled_binary_exists
         } else {
             resolved_bin.as_ref().is_some_and(|p| p.is_file())
@@ -17513,6 +17978,9 @@ impl MihomoManager {
             direct_blocked_rules,
             system_updater_target_stale,
             has_custom_binary,
+            core_source,
+            managed_core,
+            bundled_version,
             telemetry: self.published_telemetry.read().unwrap().clone(),
             config: cfg,
         }
@@ -45505,6 +45973,132 @@ proxies:
         };
         assert!(mgr.ensure_proxy_provider_update_allowed_for_system_updater(false).is_err());
         assert!(mgr.ensure_rule_provider_update_allowed_for_system_updater(false).is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_binary_path_prioritizes_custom_then_managed_then_bundled() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-managed-resolve-{}",
+            Uuid::new_v4().simple()
+        ));
+        let home_dir = dir.join("mihomo");
+        fs::create_dir_all(&home_dir).unwrap();
+
+        let custom_exe = dir.join("my-custom.exe");
+        fs::write(&custom_exe, b"custom").unwrap();
+
+        // 1. Neither custom nor managed -> falls back to default_bundled_mihomo_path()
+        let cfg_default = MihomoConfig::default();
+        assert_eq!(
+            resolve_binary_path_with_home(&cfg_default, &home_dir).unwrap(),
+            default_bundled_mihomo_path().unwrap()
+        );
+
+        // 2. Valid managed core takes precedence over bundled
+        let managed_exe = crate::mihomo_updater::managed_core_binary_path(&home_dir);
+        fs::create_dir_all(managed_exe.parent().unwrap()).unwrap();
+        fs::write(&managed_exe, b"managed").unwrap();
+        let manifest = crate::mihomo_updater::ManagedCoreManifest {
+            schema_version: 1,
+            version: "v1.19.35".to_string(),
+            channel: MihomoCoreChannel::Stable,
+            asset_name: "mihomo-windows-amd64-compatible-v1.19.35.zip".to_string(),
+            sha256: "a".repeat(64),
+            updated_at_ms: 123456,
+        };
+        crate::mihomo_updater::save_managed_core_manifest(&home_dir, &manifest).unwrap();
+        assert_eq!(
+            resolve_binary_path_with_home(&cfg_default, &home_dir).unwrap(),
+            managed_exe
+        );
+
+        // 3. Alias name resolves to bin/<alias> over direct managed path
+        let mut cfg_alias = cfg_default.clone();
+        cfg_alias.bundled_binary_name = Some("custom-alias.exe".to_string());
+        assert_eq!(
+            resolve_binary_path_with_home(&cfg_alias, &home_dir).unwrap(),
+            home_dir.join("bin").join("custom-alias.exe")
+        );
+
+        // 4. Custom binary takes precedence over both alias and managed core
+        let mut cfg_custom = cfg_alias.clone();
+        cfg_custom.custom_binary_path = Some(custom_exe.to_string_lossy().into_owned());
+        assert_eq!(
+            resolve_binary_path_with_home(&cfg_custom, &home_dir).unwrap(),
+            custom_exe
+        );
+
+        // 5. Corrupt manifest falls back safely to bundled path
+        fs::write(
+            crate::mihomo_updater::managed_core_manifest_path(&home_dir),
+            b"{bad json",
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_binary_path_with_home(&cfg_default, &home_dir).unwrap(),
+            default_bundled_mihomo_path().unwrap()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reconcile_managed_core_supersedes_older_or_equal_stable_and_preserves_newer_or_alpha() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-managed-reconcile-{}",
+            Uuid::new_v4().simple()
+        ));
+        let home_dir = dir.join("mihomo");
+        let core_dir = crate::mihomo_updater::managed_core_dir(&home_dir);
+        fs::create_dir_all(&core_dir).unwrap();
+
+        let write_managed = |version: &str, channel: MihomoCoreChannel| {
+            let bin = crate::mihomo_updater::managed_core_binary_path(&home_dir);
+            fs::write(&bin, b"exe").unwrap();
+            crate::mihomo_updater::save_managed_core_manifest(
+                &home_dir,
+                &crate::mihomo_updater::ManagedCoreManifest {
+                    schema_version: 1,
+                    version: version.to_string(),
+                    channel,
+                    asset_name: "mihomo.zip".to_string(),
+                    sha256: "b".repeat(64),
+                    updated_at_ms: 1,
+                },
+            )
+            .unwrap();
+        };
+
+        // Newer managed Stable is preserved
+        write_managed("v1.19.36", MihomoCoreChannel::Stable);
+        assert!(!MihomoManager::reconcile_managed_core_with_bundled_version(
+            &home_dir,
+            Some("v1.19.34")
+        ));
+        assert!(crate::mihomo_updater::load_valid_managed_core(&home_dir).is_some());
+
+        // Equal or older managed Stable is superseded and removed
+        assert!(MihomoManager::reconcile_managed_core_with_bundled_version(
+            &home_dir,
+            Some("v1.19.36")
+        ));
+        assert!(crate::mihomo_updater::load_valid_managed_core(&home_dir).is_none());
+
+        write_managed("v1.19.34", MihomoCoreChannel::Stable);
+        assert!(MihomoManager::reconcile_managed_core_with_bundled_version(
+            &home_dir,
+            Some("v1.19.38")
+        ));
+        assert!(crate::mihomo_updater::load_valid_managed_core(&home_dir).is_none());
+
+        // Alpha managed core is always preserved even if bundled has higher SemVer
+        write_managed("alpha-1a2b3c4d", MihomoCoreChannel::Alpha);
+        assert!(!MihomoManager::reconcile_managed_core_with_bundled_version(
+            &home_dir,
+            Some("v1.20.0")
+        ));
+        assert!(crate::mihomo_updater::load_valid_managed_core(&home_dir).is_some());
 
         let _ = fs::remove_dir_all(&dir);
     }

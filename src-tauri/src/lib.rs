@@ -15,9 +15,10 @@ use antlane_common::{
     custom_proxy_mihomo_name, AiServiceProbeResult, AppConfig, AppRule, BackupEnvelopeInfo,
     BackupImportResult, BackupPreview, BackupUiPrefs, ConnectionEvent, DirectBypassConfig,
     EngineStatus, ExitIpInfo, GeoAssetInfo, IpcRequest, IpcResponse, MatchMode, MihomoConfig,
-    MihomoLogLevel, MihomoMode, MihomoProfile, MihomoProxiesSnapshot, MihomoProxyProviderInfo,
-    MihomoRuleItem, MihomoRuleProviderInfo, MinimalEngineStatus, ProxyHealthStatus,
-    ProxyServerConfig, RoutingTemplate,
+    MihomoCoreChannel, MihomoCoreUpdateCheckResult, MihomoCoreUpdateProgress, MihomoLogLevel,
+    MihomoMode, MihomoProfile, MihomoProxiesSnapshot, MihomoProxyProviderInfo, MihomoRuleItem,
+    MihomoRuleProviderInfo, MinimalEngineStatus, ProxyHealthStatus, ProxyServerConfig,
+    RoutingTemplate,
     RoutingTemplateDetail, RuleAction, RuleDeleteResult, RuleSaveResult, RunningProcessInfo,
     SubscriptionRoutingSummary, SystemUpdaterProxyConfig, TrafficBucketWindow,
     TrafficStatsSnapshot, UserMihomoConfigPatch, WslProxyConfig, BUILTIN_MIHOMO_PROXY_ID,
@@ -1385,6 +1386,79 @@ async fn update_geo_asset(name: String, use_proxy: bool) -> Result<Vec<GeoAssetI
 }
 
 #[tauri::command]
+async fn check_mihomo_core_update(
+    channel: MihomoCoreChannel,
+    use_proxy: bool,
+) -> Result<MihomoCoreUpdateCheckResult, String> {
+    match ipc_client::request_with_timeout(
+        IpcRequest::CheckMihomoCoreUpdate { channel, use_proxy },
+        std::time::Duration::from_secs(30),
+    )
+    .await
+    .map_err(map_err)?
+    {
+        IpcResponse::MihomoCoreUpdateChecked { result } => Ok(*result),
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected IPC response".into()),
+    }
+}
+
+#[tauri::command]
+async fn get_mihomo_core_update_progress() -> Result<MihomoCoreUpdateProgress, String> {
+    match ipc_client::request(IpcRequest::GetMihomoCoreUpdateProgress)
+        .await
+        .map_err(map_err)?
+    {
+        IpcResponse::MihomoCoreUpdateProgress { progress } => Ok(*progress),
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected IPC response".into()),
+    }
+}
+
+#[tauri::command]
+async fn start_mihomo_core_update(
+    channel: MihomoCoreChannel,
+    use_proxy: bool,
+    expected_tag: Option<String>,
+) -> Result<MihomoCoreUpdateProgress, String> {
+    match ipc_client::request(IpcRequest::StartMihomoCoreUpdate {
+        channel,
+        use_proxy,
+        expected_tag,
+    })
+    .await
+    .map_err(map_err)?
+    {
+        IpcResponse::MihomoCoreUpdateProgress { progress } => {
+            app_log::info(&format!(
+                "Started Mihomo core update (channel={channel:?}, use_proxy={use_proxy})"
+            ));
+            Ok(*progress)
+        }
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected IPC response".into()),
+    }
+}
+
+#[tauri::command]
+async fn reset_mihomo_managed_core() -> Result<(), String> {
+    match ipc_client::request_with_timeout(
+        IpcRequest::ResetMihomoManagedCore,
+        std::time::Duration::from_secs(45),
+    )
+    .await
+    .map_err(map_err)?
+    {
+        IpcResponse::Ok => {
+            app_log::info("Reset Mihomo core back to bundled binary");
+            Ok(())
+        }
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected IPC response".into()),
+    }
+}
+
+#[tauri::command]
 fn open_external_url(url: String) -> Result<(), String> {
     let trimmed = url.trim();
     if trimmed.is_empty()
@@ -2258,6 +2332,10 @@ pub fn run() {
             update_mihomo_rule_provider,
             list_geo_assets,
             update_geo_asset,
+            check_mihomo_core_update,
+            get_mihomo_core_update_progress,
+            start_mihomo_core_update,
+            reset_mihomo_managed_core,
             open_external_url,
             get_exe_icon,
             get_package_icon,
