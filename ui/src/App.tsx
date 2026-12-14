@@ -1838,8 +1838,10 @@ export default function App() {
       updateProvider: (name, scope) =>
         api.updateMihomoProxyProvider(name, scope),
       onStateChange: setProxyProviderQueueState,
-      onSelfGenerationAdvanced: (nextGen) =>
-        promoteSelfProviderListGenerationRef.current(nextGen),
+      onSelfGenerationAdvanced: (nextGen, advancedScope) => {
+        promoteSelfProviderListGenerationRef.current(nextGen);
+        ruleProviderQueueRef.current?.adoptSiblingGeneration(advancedScope);
+      },
       refreshScopeOnError: () => probeLatestProviderScopeRef.current(),
       onSettled: async () => {
         invalidateExitIpCacheRef.current();
@@ -1859,8 +1861,10 @@ export default function App() {
       updateProvider: (name, scope) =>
         api.updateMihomoRuleProvider(name, scope),
       onStateChange: setRuleProviderQueueState,
-      onSelfGenerationAdvanced: (nextGen) =>
-        promoteSelfProviderListGenerationRef.current(nextGen),
+      onSelfGenerationAdvanced: (nextGen, advancedScope) => {
+        promoteSelfProviderListGenerationRef.current(nextGen);
+        proxyProviderQueueRef.current?.adoptSiblingGeneration(advancedScope);
+      },
       refreshScopeOnError: () => probeLatestProviderScopeRef.current(),
       onSettled: async () => {
         await refreshStatusRef.current(true);

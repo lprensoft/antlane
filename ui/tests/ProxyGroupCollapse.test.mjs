@@ -1350,4 +1350,120 @@ describe("providerHelpers & createProviderUpdateQueue", () => {
       null,
     );
   });
+
+  it("synchronizes sibling queue generations after self-advancement before status polling catches up", async () => {
+    const baseScope = {
+      serviceStartedAtMs: 1000,
+      profileId: "prof-A",
+      templateId: null,
+      profileUpdatedAtMs: 100,
+    };
+    const proxyCalls = [];
+    const ruleCalls = [];
+
+    let ruleQueue;
+    const proxyQueue = createProviderUpdateQueue({
+      initialScope: { ...baseScope, generation: 1, running: true },
+      updateProvider: async (name, scope) => {
+        proxyCalls.push({ name, gen: scope.expectedRuntimeConfigGeneration });
+        return 2;
+      },
+      onStateChange: () => {},
+      onSelfGenerationAdvanced: (_nextGen, advancedScope) => {
+        ruleQueue.adoptSiblingGeneration(advancedScope);
+      },
+    });
+    ruleQueue = createProviderUpdateQueue({
+      initialScope: { ...baseScope, generation: 1, running: true },
+      updateProvider: async (name, scope) => {
+        ruleCalls.push({ name, gen: scope.expectedRuntimeConfigGeneration });
+        return scope.expectedRuntimeConfigGeneration ?? 2;
+      },
+      onStateChange: () => {},
+      onSelfGenerationAdvanced: (_nextGen, advancedScope) => {
+        proxyQueue.adoptSiblingGeneration(advancedScope);
+      },
+    });
+
+    // Proxy queue advances runtime generation 1 -> 2 before status poll updates
+    await proxyQueue.runSingle("p1");
+    assert.deepEqual(proxyCalls, [{ name: "p1", gen: 1 }]);
+
+    // Even if status polling / render still sees generation 1, ruleQueue uses adopted generation 2
+    ruleQueue.syncScope({ ...baseScope, generation: 1, running: true });
+    await ruleQueue.runAll(["r1", "r2"]);
+    assert.deepEqual(ruleCalls, [
+      { name: "r1", gen: 2 },
+      { name: "r2", gen: 2 },
+    ]);
+
+    // Subsequent silent service restart resets ruleQueue generation back to 1
+    ruleQueue.syncScope({
+      ...baseScope,
+      serviceStartedAtMs: 2000,
+      generation: 1,
+      running: true,
+    });
+    await ruleQueue.runSingle("r1");
+    assert.deepEqual(ruleCalls, [
+      { name: "r1", gen: 2 },
+      { name: "r2", gen: 2 },
+      { name: "r1", gen: 1 },
+    ]);
+  });
+
+  it("keeps concurrent sibling batch running cleanly when sibling queue advances generation mid-flight", async () => {
+    const baseScope = {
+      serviceStartedAtMs: 1000,
+      profileId: "prof-A",
+      templateId: null,
+      profileUpdatedAtMs: 100,
+    };
+    const ruleCalls = [];
+    let releaseR1;
+    const r1Gate = new Promise((r) => {
+      releaseR1 = r;
+    });
+
+    let proxyQueue;
+    const ruleQueue = createProviderUpdateQueue({
+      initialScope: { ...baseScope, generation: 1, running: true },
+      updateProvider: async (name, scope) => {
+        ruleCalls.push({ name, gen: scope.expectedRuntimeConfigGeneration });
+        if (name === "r1") {
+          await r1Gate;
+          return 1;
+        }
+        return scope.expectedRuntimeConfigGeneration ?? 2;
+      },
+      onStateChange: () => {},
+      onSelfGenerationAdvanced: (_nextGen, advancedScope) => {
+        proxyQueue.adoptSiblingGeneration(advancedScope);
+      },
+    });
+    proxyQueue = createProviderUpdateQueue({
+      initialScope: { ...baseScope, generation: 1, running: true },
+      updateProvider: async () => 2,
+      onStateChange: () => {},
+      onSelfGenerationAdvanced: (_nextGen, advancedScope) => {
+        ruleQueue.adoptSiblingGeneration(advancedScope);
+      },
+    });
+
+    const ruleBatchPromise = ruleQueue.runAll(["r1", "r2"]);
+    assert.deepEqual(ruleCalls, [{ name: "r1", gen: 1 }]);
+
+    // While r1 is still in flight, proxyQueue advances generation 1 -> 2 and poll reports 2
+    await proxyQueue.runSingle("p1");
+    ruleQueue.syncScope({ ...baseScope, generation: 2, running: true });
+
+    releaseR1();
+    await ruleBatchPromise;
+
+    // r2 must NOT be aborted and must use generation 2
+    assert.deepEqual(ruleCalls, [
+      { name: "r1", gen: 1 },
+      { name: "r2", gen: 2 },
+    ]);
+  });
 });

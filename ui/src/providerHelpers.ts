@@ -95,6 +95,7 @@ export const EMPTY_PROVIDER_QUEUE_SNAPSHOT: ProviderQueueSnapshot = {
 
 export interface ProviderUpdateQueue {
   syncScope: (nextScope: ProviderUpdateScope) => void;
+  adoptSiblingGeneration: (nextScope: ProviderUpdateScope) => void;
   runSingle: (name: string) => Promise<void>;
   runAll: (names: string[]) => Promise<void>;
   getSnapshot: () => ProviderQueueSnapshot;
@@ -195,7 +196,10 @@ export function createProviderUpdateQueue(deps: {
     scope: ProviderUpdateScopeParams,
   ) => Promise<number | void>;
   onStateChange: (snapshot: ProviderQueueSnapshot) => void;
-  onSelfGenerationAdvanced?: (nextGen: number) => void;
+  onSelfGenerationAdvanced?: (
+    nextGen: number,
+    advancedScope: ProviderUpdateScope,
+  ) => void;
   refreshScopeOnError?: () => Promise<ProviderUpdateScope | null>;
   onSettled?: (
     succeededCount: number,
@@ -256,9 +260,39 @@ export function createProviderUpdateQueue(deps: {
       Number.isFinite(nextGen) &&
       (trackedScope.generation === null || nextGen >= trackedScope.generation)
     ) {
+      const advanced =
+        trackedScope.generation === null || nextGen > trackedScope.generation;
       trackedScope = { ...trackedScope, generation: nextGen };
       selfAdvancedGeneration = nextGen;
-      deps.onSelfGenerationAdvanced?.(nextGen);
+      if (advanced) {
+        deps.onSelfGenerationAdvanced?.(nextGen, { ...trackedScope });
+      }
+    }
+  };
+
+  const adoptSiblingGeneration = (nextScope: ProviderUpdateScope) => {
+    if (!isBaseScopeMatched(nextScope, trackedScope)) {
+      return;
+    }
+    if (
+      nextScope.generation === null ||
+      !Number.isFinite(nextScope.generation)
+    ) {
+      return;
+    }
+    if (
+      trackedScope.generation !== null &&
+      nextScope.generation <= trackedScope.generation
+    ) {
+      return;
+    }
+    trackedScope = { ...trackedScope, generation: nextScope.generation };
+    selfAdvancedGeneration = nextScope.generation;
+    if (
+      pendingObservedGeneration !== null &&
+      pendingObservedGeneration <= nextScope.generation
+    ) {
+      pendingObservedGeneration = null;
     }
   };
 
@@ -483,6 +517,7 @@ export function createProviderUpdateQueue(deps: {
 
   return {
     syncScope,
+    adoptSiblingGeneration,
     runSingle,
     runAll,
     getSnapshot: buildSnapshot,
