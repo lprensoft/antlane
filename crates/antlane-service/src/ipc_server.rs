@@ -763,6 +763,66 @@ impl RequestHandler for AntlaneEngine {
                         message: e.to_string(),
                     },
                 },
+                IpcRequest::GetMihomoProxyProviders => {
+                    match self.get_mihomo_proxy_providers().await {
+                        Ok(items) => IpcResponse::MihomoProxyProviders { items },
+                        Err(e) => IpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
+                IpcRequest::UpdateMihomoProxyProvider {
+                    name,
+                    expected_profile_id,
+                    expected_runtime_config_generation,
+                } => {
+                    match self
+                        .update_mihomo_proxy_provider_for_caller(
+                            &name,
+                            client_elevated,
+                            expected_profile_id,
+                            expected_runtime_config_generation,
+                        )
+                        .await
+                    {
+                        Ok(runtime_config_generation) => IpcResponse::MihomoProviderUpdated {
+                            runtime_config_generation,
+                        },
+                        Err(e) => IpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
+                IpcRequest::GetMihomoRuleProviders => {
+                    match self.get_mihomo_rule_providers().await {
+                        Ok(items) => IpcResponse::MihomoRuleProviders { items },
+                        Err(e) => IpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
+                IpcRequest::UpdateMihomoRuleProvider {
+                    name,
+                    expected_profile_id,
+                    expected_runtime_config_generation,
+                } => {
+                    match self
+                        .update_mihomo_rule_provider_for_caller(
+                            &name,
+                            client_elevated,
+                            expected_profile_id,
+                            expected_runtime_config_generation,
+                        )
+                        .await
+                    {
+                        Ok(runtime_config_generation) => IpcResponse::MihomoProviderUpdated {
+                            runtime_config_generation,
+                        },
+                        Err(e) => IpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
                 IpcRequest::ListGeoAssets => IpcResponse::GeoAssets {
                     assets: self.list_geo_assets(),
                 },

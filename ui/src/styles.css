@@ -4757,6 +4757,22 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
   min-width: 118px;
 }
 
+.providers-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+}
+
+.providers-toolbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
 .proxy-groups-stack {
   display: flex;
   flex-direction: column;
@@ -4784,6 +4800,10 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
 
 .proxy-group-header:hover {
   background: var(--card-hover);
+}
+
+.proxy-group-header.is-search-locked {
+  cursor: default;
 }
 
 .proxy-group-title-left {

@@ -33,6 +33,7 @@ import {
   FileIcon,
   GlobeIcon,
   InfoIcon,
+  LayersIcon,
   MonitorIcon,
   MoonIcon,
   PowerIcon,
@@ -268,6 +269,8 @@ interface SettingsPageProps {
   onUninstallService: () => Promise<void>;
   onToggleAutostart: () => Promise<void>;
   onSetLightweightMode: (enabled: boolean) => Promise<void>;
+  proxyGroupsDefaultCollapsed: boolean;
+  onSetProxyGroupsDefaultCollapsed: (next: boolean) => void;
   onCheckForUpdates: (includePre: boolean, silent: boolean) => Promise<void>;
   onOpenUpdateModal: () => void;
   onToggleAutoCheckUpdate: (next: boolean) => void;
@@ -323,6 +326,8 @@ export function SettingsPage({
   onUninstallService,
   onToggleAutostart,
   onSetLightweightMode,
+  proxyGroupsDefaultCollapsed,
+  onSetProxyGroupsDefaultCollapsed,
   onCheckForUpdates,
   onOpenUpdateModal,
   onToggleAutoCheckUpdate,
@@ -770,6 +775,7 @@ export function SettingsPage({
           auto_check_update: autoCheckUpdate,
           include_prerelease: includePrerelease,
           lightweight_mode: lightweightMode,
+          proxy_groups_default_collapsed: proxyGroupsDefaultCollapsed,
         },
         defaultName: buildBackupFilename(encrypted),
       });
@@ -1079,6 +1085,19 @@ export function SettingsPage({
                 { value: "en", label: "English" },
                 { value: "ru", label: "Русский" },
               ]}
+            />
+          }
+        />
+        <SettingRow
+          icon={<LayersIcon />}
+          iconTone={proxyGroupsDefaultCollapsed ? "accent" : "neutral"}
+          title={t("settings.proxyGroupsDefaultCollapsedTitle")}
+          description={t("settings.proxyGroupsDefaultCollapsedDesc")}
+          control={
+            <ToggleSwitch
+              checked={proxyGroupsDefaultCollapsed}
+              onChange={onSetProxyGroupsDefaultCollapsed}
+              ariaLabel={t("settings.proxyGroupsDefaultCollapsedAria")}
             />
           }
         />

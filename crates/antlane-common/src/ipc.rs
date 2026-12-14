@@ -222,6 +222,44 @@ pub struct MihomoRuleItem {
     pub proxy: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct MihomoProviderSubscriptionInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expire: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct MihomoProxyProviderInfo {
+    pub name: String,
+    pub vehicle_type: String,
+    #[serde(default)]
+    pub proxy_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_info: Option<MihomoProviderSubscriptionInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct MihomoRuleProviderInfo {
+    pub name: String,
+    pub vehicle_type: String,
+    #[serde(default)]
+    pub behavior: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
+    #[serde(default)]
+    pub rule_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DirectBlockReason {
@@ -713,6 +751,8 @@ pub struct BackupUiPrefs {
     pub include_prerelease: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lightweight_mode: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_groups_default_collapsed: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -974,6 +1014,22 @@ pub enum IpcRequest {
         activate: bool,
     },
     GetMihomoRules,
+    GetMihomoProxyProviders,
+    UpdateMihomoProxyProvider {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_profile_id: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_runtime_config_generation: Option<u64>,
+    },
+    GetMihomoRuleProviders,
+    UpdateMihomoRuleProvider {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_profile_id: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_runtime_config_generation: Option<u64>,
+    },
     ListGeoAssets,
     UpdateGeoAsset {
         name: String,
@@ -1054,6 +1110,10 @@ impl IpcRequest {
             | Self::CheckAiExitProbes
             | Self::ReloadMihomo
             | Self::GetMihomoRules
+            | Self::GetMihomoProxyProviders
+            | Self::UpdateMihomoProxyProvider { .. }
+            | Self::GetMihomoRuleProviders
+            | Self::UpdateMihomoRuleProvider { .. }
             | Self::ListGeoAssets
             | Self::UpdateGeoAsset { .. }
             | Self::FlushDnsCache
@@ -1145,6 +1205,9 @@ pub enum IpcResponse {
     },
     MihomoProxies { data: Box<MihomoProxiesSnapshot> },
     MihomoRules { rules: Vec<MihomoRuleItem> },
+    MihomoProxyProviders { items: Vec<MihomoProxyProviderInfo> },
+    MihomoRuleProviders { items: Vec<MihomoRuleProviderInfo> },
+    MihomoProviderUpdated { runtime_config_generation: u64 },
     GeoAssets { assets: Vec<GeoAssetInfo> },
     MihomoDelayResult {
         name: String,
@@ -1341,6 +1404,18 @@ mod tests {
             IpcRequest::CheckAiExitProbes,
             IpcRequest::ReloadMihomo,
             IpcRequest::GetMihomoRules,
+            IpcRequest::GetMihomoProxyProviders,
+            IpcRequest::UpdateMihomoProxyProvider {
+                name: "sub1".to_string(),
+                expected_profile_id: None,
+                expected_runtime_config_generation: None,
+            },
+            IpcRequest::GetMihomoRuleProviders,
+            IpcRequest::UpdateMihomoRuleProvider {
+                name: "direct".to_string(),
+                expected_profile_id: None,
+                expected_runtime_config_generation: None,
+            },
             IpcRequest::ListGeoAssets,
             IpcRequest::UpdateGeoAsset {
                 name: "geoip.dat".to_string(),

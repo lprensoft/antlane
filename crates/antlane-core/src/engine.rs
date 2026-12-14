@@ -31,7 +31,8 @@ use antlane_common::{
     AppRule, BackupEnvelopeInfo, BackupImportResult, BackupPreview, BackupUiPrefs, BackupWarning,
     ConnectionEvent, DiagnosticsSnapshot, DirectBypassConfig, DnsProxyScope, EngineStatus,
     ExitIpInfo, GeoAssetInfo, MatchMode, MihomoConfig, MihomoDnsConfig, MihomoMode, MihomoProfile,
-    MihomoProxiesSnapshot, MihomoRuleItem, MinimalEngineStatus, ProxyHealthStatus, ProxyProtocol,
+    MihomoProxiesSnapshot, MihomoProxyProviderInfo, MihomoRuleItem, MihomoRuleProviderInfo,
+    MinimalEngineStatus, ProxyHealthStatus, ProxyProtocol,
     ProxyServerConfig, RoutingTemplate, RoutingTemplateDetail, RuleAction, RuleDeleteResult,
     RuleDirectBlockInfo, RuleSaveResult,
     RunSessionPolicy, RunningProcessInfo, SubscriptionRoutingSummary, SystemUpdaterProxyConfig,
@@ -4989,6 +4990,87 @@ impl AntlaneEngine {
 
     pub async fn get_mihomo_rules(&self) -> Result<Vec<MihomoRuleItem>> {
         self.mihomo.get_rules().await
+    }
+
+    pub async fn get_mihomo_proxy_providers(&self) -> Result<Vec<MihomoProxyProviderInfo>> {
+        self.mihomo.get_proxy_providers().await
+    }
+
+    pub async fn update_mihomo_proxy_provider_for_caller(
+        &self,
+        name: &str,
+        caller_elevated: bool,
+        expected_profile_id: Option<Uuid>,
+        expected_runtime_config_generation: Option<u64>,
+    ) -> Result<u64> {
+        self.ensure_config_writable()?;
+        let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
+        let prev_gen = self.mihomo.runtime_config_generation();
+        let prev_dns = self.mihomo.runtime_dns_strategy();
+        let outcome = match self
+            .mihomo
+            .update_proxy_provider_for_caller(
+                name,
+                caller_elevated,
+                block_ipv6,
+                expected_profile_id,
+                expected_runtime_config_generation,
+            )
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                self.sync_mihomo_runtime_to_state().await;
+                self.state.clear_caches();
+                if self.mihomo.runtime_config_generation() != prev_gen
+                    || self.mihomo.runtime_dns_strategy() != prev_dns
+                {
+                    if let Err(flush_err) = flush_windows_dns_cache() {
+                        warn!(
+                            "Auto DNS cache flush failed after errored proxy-provider update changed DNS state: {}",
+                            flush_err
+                        );
+                    }
+                }
+                return Err(e);
+            }
+        };
+        self.sync_mihomo_runtime_to_state().await;
+        self.state.clear_caches();
+        if outcome.direct_blocks_changed {
+            let _ = self.sync_wfp_state().await;
+        }
+        if outcome.realigned || outcome.dns_changed {
+            if let Err(e) = flush_windows_dns_cache() {
+                warn!(
+                    "Auto DNS cache flush failed after proxy-provider update changed DNS strategy: {}",
+                    e
+                );
+            }
+        }
+        Ok(outcome.runtime_config_generation)
+    }
+
+    pub async fn get_mihomo_rule_providers(&self) -> Result<Vec<MihomoRuleProviderInfo>> {
+        self.mihomo.get_rule_providers().await
+    }
+
+    pub async fn update_mihomo_rule_provider_for_caller(
+        &self,
+        name: &str,
+        caller_elevated: bool,
+        expected_profile_id: Option<Uuid>,
+        expected_runtime_config_generation: Option<u64>,
+    ) -> Result<u64> {
+        self.ensure_config_writable()?;
+        self.mihomo
+            .update_rule_provider_for_caller(
+                name,
+                caller_elevated,
+                expected_profile_id,
+                expected_runtime_config_generation,
+            )
+            .await
     }
 
     pub fn list_geo_assets(&self) -> Vec<GeoAssetInfo> {

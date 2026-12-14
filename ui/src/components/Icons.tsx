@@ -456,3 +456,21 @@ export function EyeOffIcon(props: IconProps) {
     </IconBase>
   );
 }
+
+export function ChevronsDownUpIcon(props: IconProps) {
+  return (
+    <IconBase {...props}>
+      <path d="M7 20l5-5 5 5" />
+      <path d="M7 4l5 5 5-5" />
+    </IconBase>
+  );
+}
+
+export function ChevronsUpDownIcon(props: IconProps) {
+  return (
+    <IconBase {...props}>
+      <path d="M7 15l5 5 5-5" />
+      <path d="M7 9l5-5 5 5" />
+    </IconBase>
+  );
+}
