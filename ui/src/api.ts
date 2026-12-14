@@ -82,6 +82,8 @@ export const api = {
   pickExecutable: () => invoke<string | null>("pick_executable"),
   pickRuleTargetFile: () =>
     invoke<ResolvedRuleTarget | null>("pick_rule_target_file"),
+  resolveRuleTargetFile: (rawPath: string) =>
+    invoke<ResolvedRuleTarget>("resolve_rule_target_file", { rawPath }),
   inspectRuleTargetPath: (rawPath: string) =>
     invoke<ResolvedRuleTarget | null>("inspect_rule_target_path", { rawPath }),
   pickDirectory: () => invoke<string | null>("pick_directory"),

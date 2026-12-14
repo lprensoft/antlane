@@ -167,12 +167,20 @@ function stripOuterQuotesIfLocalFilePath(raw: string): string | null {
   return inner;
 }
 
-function looksInspectableLocalFilePath(raw: string): boolean {
-  const inner = stripOuterQuotesIfLocalFilePath(raw) ?? raw.trim();
-  if (!/^(?:\\\\\?\\|\\\\\.\\)?[a-z]:[/\\]/i.test(inner)) {
+function looksInspectableRuleTargetPath(raw: string): boolean {
+  const inner = (stripOuterQuotesIfLocalFilePath(raw) ?? raw.trim()).replace(/\//g, "\\");
+  if (!/^(?:\\\\\?\\|\\\\\.\\)?[a-z]:\\/i.test(inner)) {
     return false;
   }
-  return /\.(?:exe|lnk|msix|msixbundle|appx|appxbundle)$/i.test(inner);
+  return (
+    /\.(?:exe|lnk|msix|msixbundle|appx|appxbundle)$/i.test(inner) ||
+    inner.toLowerCase().includes("\\windowsapps\\")
+  );
+}
+
+function needsStrictFileResolution(raw: string): boolean {
+  const inner = stripOuterQuotesIfLocalFilePath(raw) ?? raw.trim();
+  return /\.(?:lnk|msix|msixbundle|appx|appxbundle)$/i.test(inner);
 }
 
 interface RulesPageProps {
@@ -273,9 +281,19 @@ export function RulesPage({
   const [processPickerError, setProcessPickerError] = useState<string | null>(null);
   const [processesLoaded, setProcessesLoaded] = useState(false);
   const [processSearch, setProcessSearch] = useState("");
-  const [inspectedTargetSuggestion, setInspectedTargetSuggestion] =
-    useState<ResolvedRuleTarget | null>(null);
+  const [inspectedTargetState, setInspectedTargetState] = useState<{
+    sourcePattern: string;
+    sourceMatchMode: MatchMode;
+    target: ResolvedRuleTarget;
+  } | null>(null);
   const [resolvedFileNotice, setResolvedFileNotice] = useState<string | null>(null);
+
+  const inspectedTargetSuggestion =
+    inspectedTargetState &&
+    inspectedTargetState.sourcePattern === pattern &&
+    inspectedTargetState.sourceMatchMode === matchMode
+      ? inspectedTargetState.target
+      : null;
 
   const rules = status?.config.rules ?? [];
   const proxies = status?.config.proxies ?? [];
@@ -569,40 +587,50 @@ export function RulesPage({
     setBypassTailscale(false);
     setBypassLanDirect(false);
     inspectPathReqSeqRef.current += 1;
-    setInspectedTargetSuggestion(null);
+    setInspectedTargetState(null);
     setResolvedFileNotice(null);
     closeAppPicker();
   };
 
   useEffect(() => {
     const seq = ++inspectPathReqSeqRef.current;
+    setInspectedTargetState(null);
     if (
       !ruleEditorOpen ||
       (matchMode !== "executable_path" && matchMode !== "directory_prefix") ||
-      !looksInspectableLocalFilePath(pattern)
+      !looksInspectableRuleTargetPath(pattern)
     ) {
-      setInspectedTargetSuggestion(null);
       return;
     }
 
+    const expectedPattern = pattern;
+    const expectedMatchMode = matchMode;
     const timer = window.setTimeout(() => {
       void (async () => {
         try {
-          const res = await api.inspectRuleTargetPath(pattern);
+          const res = await api.inspectRuleTargetPath(expectedPattern);
           if (seq !== inspectPathReqSeqRef.current) return;
           if (!res) {
-            setInspectedTargetSuggestion(null);
+            setInspectedTargetState(null);
             return;
           }
           const nextMode: MatchMode =
             res.kind === "package_family" ? "package_family" : "executable_path";
           const changed =
-            nextMode !== matchMode ||
-            res.pattern.trim().toLowerCase() !== pattern.trim().toLowerCase();
-          setInspectedTargetSuggestion(changed ? res : null);
+            nextMode !== expectedMatchMode ||
+            res.pattern.trim().toLowerCase() !== expectedPattern.trim().toLowerCase();
+          setInspectedTargetState(
+            changed
+              ? {
+                  sourcePattern: expectedPattern,
+                  sourceMatchMode: expectedMatchMode,
+                  target: res,
+                }
+              : null,
+          );
         } catch {
           if (seq === inspectPathReqSeqRef.current) {
-            setInspectedTargetSuggestion(null);
+            setInspectedTargetState(null);
           }
         }
       })();
@@ -880,7 +908,7 @@ export function RulesPage({
       resolved.kind === "package_family" ? "package_family" : "executable_path";
     setMatchMode(nextMode);
     setPattern(resolved.pattern);
-    setInspectedTargetSuggestion(null);
+    setInspectedTargetState(null);
     setResolvedFileNotice(formatResolvedSourceNotice(resolved));
     if (resolved.suggested_name) {
       maybeAutofillRuleName(resolved.suggested_name);
@@ -904,7 +932,7 @@ export function RulesPage({
     if (dir) {
       setMatchMode("directory_prefix");
       setPattern(dir);
-      setInspectedTargetSuggestion(null);
+      setInspectedTargetState(null);
       setResolvedFileNotice(null);
       if (!ruleName) {
         setRuleName(dir.split(/[/\\]/).filter(Boolean).pop() || "AppDir");
@@ -923,6 +951,7 @@ export function RulesPage({
     if (!replacesAll) return;
     e.preventDefault();
     setPattern(unquoted);
+    setInspectedTargetState(null);
     setResolvedFileNotice(null);
   };
 
@@ -1028,7 +1057,7 @@ export function RulesPage({
     } else {
       return;
     }
-    setInspectedTargetSuggestion(null);
+    setInspectedTargetState(null);
     setResolvedFileNotice(null);
     maybeAutofillRuleName(app.display_name);
     closeAppPicker();
@@ -1043,7 +1072,7 @@ export function RulesPage({
       setMatchMode("executable_path");
       setPattern(proc.exe_path);
     }
-    setInspectedTargetSuggestion(null);
+    setInspectedTargetState(null);
     setResolvedFileNotice(null);
     maybeAutofillRuleName(proc.name.replace(/\.exe$/i, ""));
     closeAppPicker();
@@ -1109,12 +1138,66 @@ export function RulesPage({
     const finalBypassLanDirect =
       actionType === "proxy" ? bypassLanDirect : false;
 
+    let effectiveMatchMode = matchMode;
+    let effectivePattern = pattern.trim();
+    let effectiveName = ruleName.trim();
+
+    if (
+      (effectiveMatchMode === "executable_path" || effectiveMatchMode === "directory_prefix") &&
+      needsStrictFileResolution(effectivePattern)
+    ) {
+      try {
+        const resolved = await api.resolveRuleTargetFile(effectivePattern);
+        effectiveMatchMode =
+          resolved.kind === "package_family" ? "package_family" : "executable_path";
+        effectivePattern = resolved.pattern;
+        if (!effectiveName && resolved.suggested_name) {
+          effectiveName = resolved.suggested_name;
+        }
+        setMatchMode(effectiveMatchMode);
+        setPattern(effectivePattern);
+        setInspectedTargetState(null);
+        setResolvedFileNotice(formatResolvedSourceNotice(resolved));
+      } catch (err) {
+        onError(String(err));
+        return;
+      }
+    } else if (
+      effectiveMatchMode === "executable_path" &&
+      looksInspectableRuleTargetPath(effectivePattern)
+    ) {
+      const unquoted = stripOuterQuotesIfLocalFilePath(effectivePattern);
+      if (unquoted) {
+        effectivePattern = unquoted;
+        setPattern(unquoted);
+      }
+      try {
+        const inspected = await api.inspectRuleTargetPath(effectivePattern);
+        if (
+          inspected &&
+          (inspected.source === "app_exec_alias" || inspected.source === "executable")
+        ) {
+          effectiveMatchMode =
+            inspected.kind === "package_family" ? "package_family" : "executable_path";
+          effectivePattern = inspected.pattern;
+          if (!effectiveName && inspected.suggested_name) {
+            effectiveName = inspected.suggested_name;
+          }
+          setMatchMode(effectiveMatchMode);
+          setPattern(effectivePattern);
+          setInspectedTargetState(null);
+        }
+      } catch {
+        // Non-fatal fallback: let backend save_rule perform standard validation
+      }
+    }
+
     const rule: AppRule = {
       id: ruleId,
-      name: ruleName.trim() || pattern.trim(),
+      name: effectiveName || effectivePattern,
       enabled: editingRule ? ruleEnabled : true,
-      match_mode: matchMode,
-      pattern: pattern.trim(),
+      match_mode: effectiveMatchMode,
+      pattern: effectivePattern,
       include_children: includeChildren,
       kill_switch: finalKillSwitch,
       action,
@@ -1310,6 +1393,7 @@ export function RulesPage({
                 value={matchMode}
                 onChange={(next) => {
                   setMatchMode(next);
+                  setInspectedTargetState(null);
                   setResolvedFileNotice(null);
                 }}
                 options={[
@@ -1334,6 +1418,7 @@ export function RulesPage({
                   value={pattern}
                   onChange={(e) => {
                     setPattern(e.target.value);
+                    setInspectedTargetState(null);
                     setResolvedFileNotice(null);
                   }}
                   onPaste={handleTargetInputPaste}

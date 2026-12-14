@@ -1,27 +1,33 @@
 use crate::app_picker::{
     attr_ci, ends_with_ascii_ci, extract_pfn_from_aumid, has_parent_traversal,
-    is_drive_absolute_path, is_unc_path, is_usable_display_name, pwstr_to_string_and_free,
-    run_with_sta_com, strip_local_verbatim_prefix, PKEY_APPUSERMODEL_ID,
-    PKEY_APPUSERMODEL_PACKAGE_FAMILY_NAME, PKEY_LINK_TARGET_PARSING_PATH,
+    is_drive_absolute_path, is_unc_path, is_usable_display_name, package_name_prefix_from_pfn,
+    pwstr_to_string_and_free, run_with_sta_com, strip_local_verbatim_prefix,
+    PKEY_APPUSERMODEL_ID, PKEY_APPUSERMODEL_PACKAGE_FAMILY_NAME, PKEY_LINK_TARGET_PARSING_PATH,
 };
 use crate::process_picker::{
     collect_registered_windowsapps_root_prefixes,
-    extract_registered_package_family_from_path_with_roots,
+    extract_registered_package_family_from_path_with_roots, is_protected_exe_lexical,
+    normalize_exe_key,
 };
-use antlane_common::is_valid_package_family_name;
+use antlane_common::{extract_package_family_from_folder_name, is_valid_package_family_name};
 use quick_xml::escape::resolve_xml_entity;
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::Reader;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use std::ffi::c_void;
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
-use windows::core::{Interface, PCWSTR};
+use windows::core::{Interface, HRESULT, PCWSTR};
+use windows::Win32::Foundation::{ERROR_CANCELLED, HWND};
 use windows::Win32::System::Com::{
     CoCreateInstance, IBindCtx, IPersistFile, CLSCTX_INPROC_SERVER, STGM_READ,
 };
+use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
-    IShellItem2, IShellLinkW, SHCreateItemFromParsingName, ShellLink, SLGP_RAWPATH,
+    FileOpenDialog, IFileOpenDialog, IShellItem2, IShellLinkW, SHCreateItemFromParsingName,
+    ShellLink, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_NODEREFERENCELINKS, SIGDN_FILESYSPATH,
+    SLGP_RAWPATH,
 };
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
@@ -722,15 +728,90 @@ fn expand_windows_env_vars(raw: &str) -> String {
     String::from_utf16_lossy(&out[..len])
 }
 
-enum ShortcutInspection {
-    PackageFamily(String),
-    TargetPath(String),
-    None,
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct RawShortcutMetadata {
+    pfn_prop: Option<String>,
+    aumid_prop: Option<String>,
+    target_path: Option<String>,
+    arguments: Option<String>,
 }
 
-fn inspect_shortcut_via_com(clean_lnk_path: &str) -> ShortcutInspection {
+fn to_wide_z(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+pub fn pick_rule_target_file_dialog(parent_hwnd: Option<isize>) -> Result<Option<String>, String> {
+    run_with_sta_com(move || {
+        let dialog: IFileOpenDialog =
+            match unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER) } {
+                Ok(d) => d,
+                Err(e) => return Some(Err(format!("无法打开文件选择对话框: {e}"))),
+            };
+
+        if let Ok(opts) = unsafe { dialog.GetOptions() } {
+            let _ = unsafe {
+                dialog.SetOptions(
+                    opts | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_NODEREFERENCELINKS,
+                )
+            };
+        }
+
+        let name1 = to_wide_z("Supported App / Package / Shortcut");
+        let spec1 = to_wide_z("*.exe;*.lnk;*.msix;*.msixbundle;*.appx;*.appxbundle");
+        let name2 = to_wide_z("Windows Executable");
+        let spec2 = to_wide_z("*.exe");
+        let name3 = to_wide_z("Windows Shortcut");
+        let spec3 = to_wide_z("*.lnk");
+        let name4 = to_wide_z("MSIX / APPX Package");
+        let spec4 = to_wide_z("*.msix;*.msixbundle;*.appx;*.appxbundle");
+
+        let filters = [
+            COMDLG_FILTERSPEC {
+                pszName: PCWSTR(name1.as_ptr()),
+                pszSpec: PCWSTR(spec1.as_ptr()),
+            },
+            COMDLG_FILTERSPEC {
+                pszName: PCWSTR(name2.as_ptr()),
+                pszSpec: PCWSTR(spec2.as_ptr()),
+            },
+            COMDLG_FILTERSPEC {
+                pszName: PCWSTR(name3.as_ptr()),
+                pszSpec: PCWSTR(spec3.as_ptr()),
+            },
+            COMDLG_FILTERSPEC {
+                pszName: PCWSTR(name4.as_ptr()),
+                pszSpec: PCWSTR(spec4.as_ptr()),
+            },
+        ];
+        let _ = unsafe { dialog.SetFileTypes(&filters) };
+        let _ = unsafe { dialog.SetFileTypeIndex(1) };
+
+        let hwnd = parent_hwnd
+            .filter(|&h| h != 0)
+            .map(|h| HWND(h as *mut c_void));
+
+        match unsafe { dialog.Show(hwnd) } {
+            Ok(()) => {}
+            Err(e) if e.code() == HRESULT::from_win32(ERROR_CANCELLED.0) => return Some(Ok(None)),
+            Err(e) => return Some(Err(format!("文件选择对话框显示失败: {e}"))),
+        }
+
+        let item = match unsafe { dialog.GetResult() } {
+            Ok(i) => i,
+            Err(e) => return Some(Err(format!("读取所选文件失败: {e}"))),
+        };
+        let path = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH) }
+            .ok()
+            .and_then(pwstr_to_string_and_free);
+        Some(Ok(path))
+    })
+    .unwrap_or_else(|| Err("无法初始化文件选择对话框 COM 环境。".into()))
+}
+
+fn inspect_shortcut_via_com(clean_lnk_path: &str) -> RawShortcutMetadata {
     let path_owned = clean_lnk_path.to_string();
     run_with_sta_com(move || {
+        let mut meta = RawShortcutMetadata::default();
         let wide: Vec<u16> = path_owned
             .encode_utf16()
             .chain(std::iter::once(0))
@@ -742,64 +823,206 @@ fn inspect_shortcut_via_com(clean_lnk_path: &str) -> ShortcutInspection {
                 None,
             )
         } {
-            if let Some(pfn) = unsafe { item2.GetString(&PKEY_APPUSERMODEL_PACKAGE_FAMILY_NAME) }
+            meta.pfn_prop = unsafe { item2.GetString(&PKEY_APPUSERMODEL_PACKAGE_FAMILY_NAME) }
                 .ok()
-                .and_then(pwstr_to_string_and_free)
-                .map(|s| s.to_ascii_lowercase())
-                .filter(|s| is_valid_package_family_name(s))
-            {
-                return Some(ShortcutInspection::PackageFamily(pfn));
-            }
-            if let Some(pfn) = unsafe { item2.GetString(&PKEY_APPUSERMODEL_ID) }
+                .and_then(pwstr_to_string_and_free);
+            meta.aumid_prop = unsafe { item2.GetString(&PKEY_APPUSERMODEL_ID) }
                 .ok()
-                .and_then(pwstr_to_string_and_free)
-                .and_then(|a| extract_pfn_from_aumid(&a))
-            {
-                return Some(ShortcutInspection::PackageFamily(pfn));
-            }
-            if let Some(target) = unsafe { item2.GetString(&PKEY_LINK_TARGET_PARSING_PATH) }
+                .and_then(pwstr_to_string_and_free);
+            meta.target_path = unsafe { item2.GetString(&PKEY_LINK_TARGET_PARSING_PATH) }
                 .ok()
-                .and_then(pwstr_to_string_and_free)
-            {
-                return Some(ShortcutInspection::TargetPath(target));
+                .and_then(pwstr_to_string_and_free);
+        }
+
+        if let Ok(link) =
+            unsafe { CoCreateInstance::<_, IShellLinkW>(&ShellLink, None, CLSCTX_INPROC_SERVER) }
+        {
+            if let Ok(persist) = link.cast::<IPersistFile>() {
+                if unsafe { persist.Load(PCWSTR(wide.as_ptr()), STGM_READ) }.is_ok() {
+                    let mut args_buf = [0u16; 2048];
+                    if unsafe { link.GetArguments(&mut args_buf) }.is_ok() {
+                        let len = args_buf
+                            .iter()
+                            .position(|&c| c == 0)
+                            .unwrap_or(args_buf.len());
+                        let args = String::from_utf16_lossy(&args_buf[..len])
+                            .trim()
+                            .to_string();
+                        if !args.is_empty() {
+                            meta.arguments = Some(args);
+                        }
+                    }
+
+                    if meta.target_path.is_none() {
+                        let mut path_buf = [0u16; 1024];
+                        if unsafe { link.GetPath(&mut path_buf, std::ptr::null_mut(), 0) }.is_ok() {
+                            let len = path_buf
+                                .iter()
+                                .position(|&c| c == 0)
+                                .unwrap_or(path_buf.len());
+                            let target = String::from_utf16_lossy(&path_buf[..len])
+                                .trim()
+                                .to_string();
+                            if !target.is_empty() {
+                                meta.target_path = Some(target);
+                            }
+                        }
+                    }
+
+                    if meta.target_path.is_none() {
+                        let mut raw_buf = [0u16; 1024];
+                        if unsafe {
+                            link.GetPath(&mut raw_buf, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32)
+                        }
+                        .is_ok()
+                        {
+                            let len = raw_buf
+                                .iter()
+                                .position(|&c| c == 0)
+                                .unwrap_or(raw_buf.len());
+                            let raw_target = String::from_utf16_lossy(&raw_buf[..len])
+                                .trim()
+                                .to_string();
+                            if !raw_target.is_empty() {
+                                meta.target_path = Some(expand_windows_env_vars(&raw_target));
+                            }
+                        }
+                    }
+                }
             }
         }
 
-        let link: IShellLinkW =
-            unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER) }.ok()?;
-        let persist: IPersistFile = link.cast().ok()?;
-        if unsafe { persist.Load(PCWSTR(wide.as_ptr()), STGM_READ) }.is_err() {
-            return Some(ShortcutInspection::None);
-        }
-
-        let mut path_buf = [0u16; 1024];
-        if unsafe { link.GetPath(&mut path_buf, std::ptr::null_mut(), 0) }.is_ok() {
-            let len = path_buf
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(path_buf.len());
-            let target = String::from_utf16_lossy(&path_buf[..len]).trim().to_string();
-            if !target.is_empty() {
-                return Some(ShortcutInspection::TargetPath(target));
-            }
-        }
-
-        let mut raw_buf = [0u16; 1024];
-        if unsafe { link.GetPath(&mut raw_buf, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32) }.is_ok() {
-            let len = raw_buf
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(raw_buf.len());
-            let raw_target = String::from_utf16_lossy(&raw_buf[..len]).trim().to_string();
-            if !raw_target.is_empty() {
-                let expanded = expand_windows_env_vars(&raw_target);
-                return Some(ShortcutInspection::TargetPath(expanded));
-            }
-        }
-
-        Some(ShortcutInspection::None)
+        Some(meta)
     })
-    .unwrap_or(ShortcutInspection::None)
+    .unwrap_or_default()
+}
+
+fn extract_pfn_from_shell_appsfolder_args(args: &str) -> Option<String> {
+    let lower = args.to_ascii_lowercase();
+    let needle = "shell:appsfolder\\";
+    let mut offset = 0usize;
+    while let Some(rel) = lower[offset..].find(needle) {
+        let token_start = offset + rel + needle.len();
+        let rest = &args[token_start..];
+        let token_end = rest
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ','))
+            .unwrap_or(rest.len());
+        let aumid = rest[..token_end].trim();
+        if let Some(pfn) = extract_pfn_from_aumid(aumid) {
+            return Some(pfn);
+        }
+        offset = token_start;
+    }
+    None
+}
+
+fn is_disallowed_generic_launcher(exe_path: &str, has_args: bool) -> bool {
+    if is_protected_exe_lexical(exe_path) {
+        return true;
+    }
+    let norm = normalize_exe_key(exe_path);
+    let Some(file_name) = norm.rsplit('\\').next() else {
+        return false;
+    };
+    if matches!(
+        file_name,
+        "explorer.exe"
+            | "rundll32.exe"
+            | "msiexec.exe"
+            | "mshta.exe"
+            | "wscript.exe"
+            | "cscript.exe"
+    ) {
+        return true;
+    }
+    has_args && matches!(file_name, "cmd.exe" | "powershell.exe" | "pwsh.exe")
+}
+
+fn classify_shortcut_metadata(
+    meta: &RawShortcutMetadata,
+    suggested_name: Option<String>,
+    wa_roots: &[String],
+    read_app_exec_alias: impl Fn(&str) -> Option<String>,
+    exe_exists: impl Fn(&str) -> bool,
+) -> Result<ResolvedRuleTarget, String> {
+    if let Some(pfn) = meta
+        .pfn_prop
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| is_valid_package_family_name(s))
+    {
+        return Ok(ResolvedRuleTarget {
+            kind: ResolvedRuleTargetKind::PackageFamily,
+            pattern: pfn,
+            suggested_name,
+            source: ResolvedRuleSource::Shortcut,
+        });
+    }
+
+    if let Some(pfn) = meta.aumid_prop.as_deref().and_then(extract_pfn_from_aumid) {
+        return Ok(ResolvedRuleTarget {
+            kind: ResolvedRuleTargetKind::PackageFamily,
+            pattern: pfn,
+            suggested_name,
+            source: ResolvedRuleSource::Shortcut,
+        });
+    }
+
+    if let Some(pfn) = meta
+        .arguments
+        .as_deref()
+        .and_then(extract_pfn_from_shell_appsfolder_args)
+    {
+        return Ok(ResolvedRuleTarget {
+            kind: ResolvedRuleTargetKind::PackageFamily,
+            pattern: pfn,
+            suggested_name,
+            source: ResolvedRuleSource::Shortcut,
+        });
+    }
+
+    let Some(raw_target) = meta.target_path.as_deref() else {
+        return Err("未能从该快捷方式解析出有效的 .exe 或 MSIX 目标。".into());
+    };
+
+    let (clean_target, _) = clean_local_file_path(raw_target)
+        .map_err(|_| "快捷方式目标不是有效的本地可执行文件或 MSIX 应用。".to_string())?;
+    if let Some(pfn) = read_app_exec_alias(&clean_target) {
+        return Ok(ResolvedRuleTarget {
+            kind: ResolvedRuleTargetKind::PackageFamily,
+            pattern: pfn,
+            suggested_name: suggested_name.or_else(|| file_stem_name(&clean_target)),
+            source: ResolvedRuleSource::Shortcut,
+        });
+    }
+    if let Some(pfn) = extract_registered_package_family_from_path_with_roots(&clean_target, wa_roots)
+    {
+        return Ok(ResolvedRuleTarget {
+            kind: ResolvedRuleTargetKind::PackageFamily,
+            pattern: pfn,
+            suggested_name: suggested_name.or_else(|| file_stem_name(&clean_target)),
+            source: ResolvedRuleSource::Shortcut,
+        });
+    }
+    let has_args = meta
+        .arguments
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    if is_disallowed_generic_launcher(&clean_target, has_args) {
+        return Err(
+            "该快捷方式通过系统启动器或命令行脚本间接启动，未能识别真实目标应用；请改用「选应用 / 进程」或直接指定目标 .exe / PackageFamily。".into(),
+        );
+    }
+    let is_exe = file_extension_lower(&clean_target).as_deref() == Some("exe");
+    if is_exe && exe_exists(&clean_target) {
+        return Ok(ResolvedRuleTarget {
+            kind: ResolvedRuleTargetKind::ExecutablePath,
+            pattern: clean_target.clone(),
+            suggested_name: suggested_name.or_else(|| file_stem_name(&clean_target)),
+            source: ResolvedRuleSource::Shortcut,
+        });
+    }
+    Err("快捷方式目标不是有效的本地 .exe 或 MSIX 应用。".into())
 }
 
 fn resolve_shortcut_file(clean_lnk_path: &str) -> Result<ResolvedRuleTarget, String> {
@@ -807,51 +1030,15 @@ fn resolve_shortcut_file(clean_lnk_path: &str) -> Result<ResolvedRuleTarget, Str
         return Err("快捷方式文件不存在或无法读取。".into());
     }
     let suggested_name = file_stem_name(clean_lnk_path);
-
-    match inspect_shortcut_via_com(clean_lnk_path) {
-        ShortcutInspection::PackageFamily(pfn) => Ok(ResolvedRuleTarget {
-            kind: ResolvedRuleTargetKind::PackageFamily,
-            pattern: pfn,
-            suggested_name,
-            source: ResolvedRuleSource::Shortcut,
-        }),
-        ShortcutInspection::TargetPath(raw_target) => {
-            let (clean_target, _) = clean_local_file_path(&raw_target)
-                .map_err(|_| "快捷方式目标不是有效的本地可执行文件或 MSIX 应用。".to_string())?;
-            if let Some(pfn) = read_app_exec_link_pfn(&clean_target) {
-                return Ok(ResolvedRuleTarget {
-                    kind: ResolvedRuleTargetKind::PackageFamily,
-                    pattern: pfn,
-                    suggested_name: suggested_name.or_else(|| file_stem_name(&clean_target)),
-                    source: ResolvedRuleSource::Shortcut,
-                });
-            }
-            let wa_roots = collect_registered_windowsapps_root_prefixes();
-            if let Some(pfn) =
-                extract_registered_package_family_from_path_with_roots(&clean_target, &wa_roots)
-            {
-                return Ok(ResolvedRuleTarget {
-                    kind: ResolvedRuleTargetKind::PackageFamily,
-                    pattern: pfn,
-                    suggested_name: suggested_name.or_else(|| file_stem_name(&clean_target)),
-                    source: ResolvedRuleSource::Shortcut,
-                });
-            }
-            let is_exe = file_extension_lower(&clean_target).as_deref() == Some("exe");
-            let exists_non_dir =
-                std::fs::symlink_metadata(&clean_target).is_ok_and(|m| !m.is_dir());
-            if is_exe && exists_non_dir {
-                return Ok(ResolvedRuleTarget {
-                    kind: ResolvedRuleTargetKind::ExecutablePath,
-                    pattern: clean_target.clone(),
-                    suggested_name: suggested_name.or_else(|| file_stem_name(&clean_target)),
-                    source: ResolvedRuleSource::Shortcut,
-                });
-            }
-            Err("快捷方式目标不是有效的本地 .exe 或 MSIX 应用。".into())
-        }
-        ShortcutInspection::None => Err("未能从该快捷方式解析出有效的 .exe 或 MSIX 目标。".into()),
-    }
+    let meta = inspect_shortcut_via_com(clean_lnk_path);
+    let wa_roots = collect_registered_windowsapps_root_prefixes();
+    classify_shortcut_metadata(
+        &meta,
+        suggested_name,
+        &wa_roots,
+        read_app_exec_link_pfn,
+        |p| std::fs::symlink_metadata(p).is_ok_and(|m| !m.is_dir()),
+    )
 }
 
 fn resolve_exe_target(
@@ -904,13 +1091,33 @@ pub fn resolve_rule_target_file(raw_path: &str) -> Result<ResolvedRuleTarget, St
     }
 }
 
-pub fn inspect_pasted_rule_target(raw_input: &str) -> Option<ResolvedRuleTarget> {
+fn extract_registered_package_family_from_path_or_dir(
+    path: &str,
+    root_prefixes: &[String],
+) -> Option<String> {
+    let norm = normalize_exe_key(path);
+    for prefix in root_prefixes {
+        if let Some(rest) = norm.strip_prefix(prefix) {
+            let folder = rest.split('\\').next().unwrap_or("");
+            if !folder.is_empty() {
+                if let Some(pfn) = extract_package_family_from_folder_name(folder) {
+                    return Some(pfn);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn inspect_pasted_rule_target_with_roots(
+    raw_input: &str,
+    wa_roots: &[String],
+) -> Option<ResolvedRuleTarget> {
     let (clean_path, had_quotes) = clean_local_file_path(raw_input).ok()?;
-    let ext = file_extension_lower(&clean_path)?;
+    let ext = file_extension_lower(&clean_path).unwrap_or_default();
     match ext.as_str() {
         "exe" => {
-            let wa_roots = collect_registered_windowsapps_root_prefixes();
-            let resolved = resolve_exe_target(&clean_path, &wa_roots).ok()?;
+            let resolved = resolve_exe_target(&clean_path, wa_roots).ok()?;
             match resolved.source {
                 ResolvedRuleSource::AppExecAlias | ResolvedRuleSource::WindowsAppsExe => {
                     Some(resolved)
@@ -923,8 +1130,20 @@ pub fn inspect_pasted_rule_target(raw_input: &str) -> Option<ResolvedRuleTarget>
         "msix" | "msixbundle" | "appx" | "appxbundle" => {
             resolve_msix_package_file(&clean_path, &ext).ok()
         }
-        _ => None,
+        _ => extract_registered_package_family_from_path_or_dir(&clean_path, wa_roots).map(|pfn| {
+            ResolvedRuleTarget {
+                kind: ResolvedRuleTargetKind::PackageFamily,
+                suggested_name: Some(package_name_prefix_from_pfn(&pfn)),
+                pattern: pfn,
+                source: ResolvedRuleSource::WindowsAppsExe,
+            }
+        }),
     }
+}
+
+pub fn inspect_pasted_rule_target(raw_input: &str) -> Option<ResolvedRuleTarget> {
+    let wa_roots = collect_registered_windowsapps_root_prefixes();
+    inspect_pasted_rule_target_with_roots(raw_input, &wa_roots)
 }
 
 #[cfg(test)]
@@ -1182,5 +1401,122 @@ mod tests {
         assert_eq!(resolved.pattern, exe_path.to_str().unwrap());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shortcut_explorer_shell_appsfolder_args_resolves_to_msix_and_generic_launchers_are_rejected()
+    {
+        let wa_roots = vec![r"c:\program files\windowsapps\".to_string()];
+
+        // 1. explorer.exe shell:AppsFolder\<PFN>!<AppId>
+        let msix_args_meta = RawShortcutMetadata {
+            target_path: Some(r"C:\Windows\explorer.exe".into()),
+            arguments: Some(
+                r"shell:AppsFolder\Microsoft.WindowsNotepad_8wekyb3d8bbwe!App".into(),
+            ),
+            ..Default::default()
+        };
+        let resolved_notepad = classify_shortcut_metadata(
+            &msix_args_meta,
+            Some("记事本".into()),
+            &wa_roots,
+            |_| None,
+            |_| true,
+        )
+        .expect("explorer shell:AppsFolder shortcut should resolve to MSIX");
+        assert_eq!(resolved_notepad.kind, ResolvedRuleTargetKind::PackageFamily);
+        assert_eq!(
+            resolved_notepad.pattern,
+            "microsoft.windowsnotepad_8wekyb3d8bbwe"
+        );
+        assert_eq!(resolved_notepad.suggested_name.as_deref(), Some("记事本"));
+
+        // 2. Quoted shell:AppsFolder argument with prefix flag
+        let quoted_args_meta = RawShortcutMetadata {
+            target_path: Some(r"C:\Windows\explorer.exe".into()),
+            arguments: Some(
+                r#"/e,"shell:AppsFolder\OpenAI.Codex_2p2nqsd0c76g0!Codex""#.into(),
+            ),
+            ..Default::default()
+        };
+        let resolved_quoted = classify_shortcut_metadata(
+            &quoted_args_meta,
+            None,
+            &wa_roots,
+            |_| None,
+            |_| true,
+        )
+        .expect("quoted shell:AppsFolder shortcut should resolve to MSIX");
+        assert_eq!(resolved_quoted.pattern, "openai.codex_2p2nqsd0c76g0");
+
+        // 3. explorer.exe without shell:AppsFolder must be rejected
+        let plain_explorer = RawShortcutMetadata {
+            target_path: Some(r"C:\Windows\explorer.exe".into()),
+            arguments: Some(r"C:\Users\alice\Desktop".into()),
+            ..Default::default()
+        };
+        assert!(classify_shortcut_metadata(&plain_explorer, None, &wa_roots, |_| None, |_| true).is_err());
+
+        // 4. Generic launchers & shell scripts with arguments must be rejected
+        let rundll = RawShortcutMetadata {
+            target_path: Some(r"C:\Windows\System32\rundll32.exe".into()),
+            arguments: Some("shell32.dll,Control_RunDLL".into()),
+            ..Default::default()
+        };
+        assert!(classify_shortcut_metadata(&rundll, None, &wa_roots, |_| None, |_| true).is_err());
+
+        let cmd_with_args = RawShortcutMetadata {
+            target_path: Some(r"C:\Windows\System32\cmd.exe".into()),
+            arguments: Some(r#"/k "C:\Program Files\VS\VsDevCmd.bat""#.into()),
+            ..Default::default()
+        };
+        assert!(classify_shortcut_metadata(&cmd_with_args, None, &wa_roots, |_| None, |_| true).is_err());
+
+        // 5. Direct desktop app shortcut succeeds
+        let cursor_lnk = RawShortcutMetadata {
+            target_path: Some(r"D:\Apps\Cursor\Cursor.exe".into()),
+            ..Default::default()
+        };
+        let resolved_cursor = classify_shortcut_metadata(
+            &cursor_lnk,
+            Some("Cursor".into()),
+            &wa_roots,
+            |_| None,
+            |_| true,
+        )
+        .expect("direct desktop shortcut should resolve");
+        assert_eq!(resolved_cursor.kind, ResolvedRuleTargetKind::ExecutablePath);
+        assert_eq!(resolved_cursor.pattern, r"D:\Apps\Cursor\Cursor.exe");
+    }
+
+    #[test]
+    fn inspect_registered_windowsapps_directory_resolves_msix_and_rejects_unregistered() {
+        let wa_roots = vec![r"c:\program files\windowsapps\".to_string()];
+
+        let sub_dir = inspect_pasted_rule_target_with_roots(
+            r"C:\Program Files\WindowsApps\Example_1.2.3.0_x64__8wekyb3d8bbwe\app",
+            &wa_roots,
+        )
+        .expect("registered WindowsApps subdir should resolve to MSIX");
+        assert_eq!(sub_dir.kind, ResolvedRuleTargetKind::PackageFamily);
+        assert_eq!(sub_dir.pattern, "example_8wekyb3d8bbwe");
+        assert_eq!(sub_dir.source, ResolvedRuleSource::WindowsAppsExe);
+
+        let pkg_root = inspect_pasted_rule_target_with_roots(
+            r#""C:\Program Files\WindowsApps\Example_1.2.3.0_x64__8wekyb3d8bbwe\""#,
+            &wa_roots,
+        )
+        .expect("registered WindowsApps package root should resolve to MSIX");
+        assert_eq!(pkg_root.kind, ResolvedRuleTargetKind::PackageFamily);
+        assert_eq!(pkg_root.pattern, "example_8wekyb3d8bbwe");
+
+        // Unregistered WindowsApps root must NOT be inferred as MSIX
+        assert_eq!(
+            inspect_pasted_rule_target_with_roots(
+                r"E:\WindowsApps\Example_1.2.3.0_x64__8wekyb3d8bbwe\app",
+                &wa_roots,
+            ),
+            None
+        );
     }
 }

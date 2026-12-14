@@ -200,7 +200,7 @@ pub(crate) fn extract_pfn_from_aumid(raw: &str) -> Option<String> {
     }
 }
 
-fn package_name_prefix_from_pfn(pfn: &str) -> String {
+pub(crate) fn package_name_prefix_from_pfn(pfn: &str) -> String {
     pfn.rsplit_once('_')
         .map(|(prefix, _)| prefix.to_string())
         .filter(|s| !s.is_empty())

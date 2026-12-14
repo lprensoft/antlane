@@ -6240,6 +6240,18 @@ pub(crate) fn validate_rule_target(
                     norm_pattern
                 ));
             }
+            let lower_target = norm_pattern.trim().to_ascii_lowercase();
+            if lower_target.ends_with(".lnk")
+                || lower_target.ends_with(".msix")
+                || lower_target.ends_with(".msixbundle")
+                || lower_target.ends_with(".appx")
+                || lower_target.ends_with(".appxbundle")
+            {
+                return Err(anyhow!(
+                    "不能直接将快捷方式或安装包 '{}' 作为可执行文件路径规则，请先解析为实际 .exe 路径或改用 package_family 模式",
+                    norm_pattern
+                ));
+            }
         }
         MatchMode::DirectoryPrefix => {
             if crate::wfp::is_unsafe_scan_dir(target_path)
@@ -7707,6 +7719,9 @@ mod tests {
         assert!(validate_rule_target(MatchMode::ExecutablePath, "foo.exe", None).is_err());
         assert!(validate_rule_target(MatchMode::ExecutablePath, "c:foo.exe", None).is_err());
         assert!(validate_rule_target(MatchMode::ExecutablePath, r"c:\apps\..\antlane.exe", None).is_err());
+        assert!(validate_rule_target(MatchMode::ExecutablePath, r"C:\B.msix", None).is_err());
+        assert!(validate_rule_target(MatchMode::ExecutablePath, r"C:\A.msixbundle", None).is_err());
+        assert!(validate_rule_target(MatchMode::ExecutablePath, r"C:\App.lnk", None).is_err());
         assert!(validate_rule_target(MatchMode::ExecutablePath, r"d:\apps\cursor\cursor.exe", None).is_ok());
         assert!(validate_rule_target(MatchMode::DirectoryPrefix, "c:\\windows\\system32\\", None).is_err());
         assert!(validate_rule_target(MatchMode::DirectoryPrefix, "d:\\", None).is_err());
