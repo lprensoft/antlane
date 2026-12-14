@@ -3,10 +3,7 @@ use crate::process_picker::{
     extract_registered_package_family_from_path_with_roots, is_protected_exe_lexical,
     normalize_exe_key, read_reg_sz_value,
 };
-use antlane_common::{
-    extract_package_family_from_folder_name, extract_package_family_from_windowsapps_path,
-    is_valid_package_family_name,
-};
+use antlane_common::{extract_package_family_from_folder_name, is_valid_package_family_name};
 use quick_xml::escape::resolve_xml_entity;
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::{Reader, XmlVersion};
@@ -67,6 +64,7 @@ pub struct InstalledAppInfo {
     pub exe_path: Option<String>,
     pub aumid: Option<String>,
     pub is_hidden_entry: bool,
+    pub aliases: Vec<String>,
 }
 
 struct ComGuard;
@@ -147,7 +145,11 @@ fn is_unc_path(path: &str) -> bool {
         return true;
     }
     if trimmed.starts_with(r"\\") {
-        if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case(r"\\?\UNC\") {
+        if trimmed
+            .as_bytes()
+            .get(..8)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(br"\\?\UNC\"))
+        {
             return true;
         }
         return !trimmed.starts_with(r"\\?\");
@@ -225,16 +227,12 @@ fn classify_apps_folder_entry(
         .or_else(|| clean_aumid.and_then(extract_pfn_from_aumid))
         .or_else(|| clean_parsing.and_then(extract_pfn_from_aumid))
         .or_else(|| {
-            clean_link.and_then(|p| {
-                extract_registered_package_family_from_path_with_roots(p, wa_roots)
-                    .or_else(|| extract_package_family_from_windowsapps_path(p))
-            })
+            clean_link
+                .and_then(|p| extract_registered_package_family_from_path_with_roots(p, wa_roots))
         })
         .or_else(|| {
-            clean_parsing.and_then(|p| {
-                extract_registered_package_family_from_path_with_roots(p, wa_roots)
-                    .or_else(|| extract_package_family_from_windowsapps_path(p))
-            })
+            clean_parsing
+                .and_then(|p| extract_registered_package_family_from_path_with_roots(p, wa_roots))
         });
 
     if let Some(pfn) = resolved_pfn {
@@ -252,6 +250,7 @@ fn classify_apps_folder_entry(
             exe_path: None,
             aumid: resolved_aumid,
             is_hidden_entry: false,
+            aliases: Vec::new(),
         });
     }
 
@@ -286,6 +285,7 @@ fn classify_apps_folder_entry(
         exe_path: Some(clean_exe),
         aumid: clean_aumid.map(str::to_string),
         is_hidden_entry: false,
+        aliases: Vec::new(),
     })
 }
 
@@ -856,6 +856,7 @@ fn build_fallback_app_info(
         exe_path: None,
         aumid,
         is_hidden_entry: all_hidden,
+        aliases: Vec::new(),
     })
 }
 
@@ -880,26 +881,80 @@ fn enumerate_registry_msix_packages(
     out
 }
 
-pub fn list_installed_apps() -> Vec<InstalledAppInfo> {
-    let wa_roots = collect_registered_windowsapps_root_prefixes();
-    let mut items = enumerate_apps_folder(&wa_roots);
+fn merge_and_dedup_installed_apps(
+    primary: Vec<InstalledAppInfo>,
+    fallback: Vec<InstalledAppInfo>,
+) -> Vec<InstalledAppInfo> {
+    let mut grouped: HashMap<String, Vec<InstalledAppInfo>> = HashMap::new();
+    for item in primary {
+        grouped.entry(item.id.clone()).or_default().push(item);
+    }
 
-    let mut seen_ids = HashSet::with_capacity(items.len());
-    let mut seen_pfns = HashSet::with_capacity(items.len());
-    items.retain(|item| {
-        if let Some(pfn) = item.package_family_name.as_deref() {
-            seen_pfns.insert(pfn.to_ascii_lowercase());
+    let mut out = Vec::with_capacity(grouped.len() + fallback.len());
+    for (_, group) in grouped {
+        let mut iter = group.into_iter();
+        let Some(mut merged) = iter.next() else {
+            continue;
+        };
+
+        let mut names_by_lower: HashMap<String, String> = HashMap::new();
+        let mut record_name = |name: String| {
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            names_by_lower
+                .entry(trimmed.to_lowercase())
+                .or_insert_with(|| trimmed.to_string());
+        };
+        record_name(std::mem::take(&mut merged.display_name));
+        for alias in std::mem::take(&mut merged.aliases) {
+            record_name(alias);
         }
-        seen_ids.insert(item.id.clone())
-    });
 
-    for fallback in enumerate_registry_msix_packages(&seen_pfns, &wa_roots) {
-        if seen_ids.insert(fallback.id.clone()) {
-            items.push(fallback);
+        for item in iter {
+            record_name(item.display_name);
+            for alias in item.aliases {
+                record_name(alias);
+            }
+            if merged.aumid.is_none() {
+                merged.aumid = item.aumid;
+            }
+            if !item.is_hidden_entry {
+                merged.is_hidden_entry = false;
+            }
+        }
+
+        let mut distinct_names: Vec<String> = names_by_lower.into_values().collect();
+        distinct_names.sort_by(|a, b| {
+            a.chars()
+                .count()
+                .cmp(&b.chars().count())
+                .then_with(|| a.to_lowercase().cmp(&b.to_lowercase()))
+                .then_with(|| a.cmp(b))
+        });
+
+        let mut names_iter = distinct_names.into_iter();
+        merged.display_name = names_iter.next().unwrap_or_else(|| merged.id.clone());
+        let mut aliases: Vec<String> = names_iter.collect();
+        aliases.sort_by(|a, b| {
+            a.to_lowercase()
+                .cmp(&b.to_lowercase())
+                .then_with(|| a.cmp(b))
+        });
+        merged.aliases = aliases;
+
+        out.push(merged);
+    }
+
+    let mut seen_ids: HashSet<String> = out.iter().map(|i| i.id.clone()).collect();
+    for fb in fallback {
+        if seen_ids.insert(fb.id.clone()) {
+            out.push(fb);
         }
     }
 
-    items.sort_by(|a, b| {
+    out.sort_by(|a, b| {
         let kind_rank = |k: InstalledAppKind| match k {
             InstalledAppKind::Msix => 0u8,
             InstalledAppKind::Desktop => 1u8,
@@ -911,7 +966,20 @@ pub fn list_installed_apps() -> Vec<InstalledAppInfo> {
             .then_with(|| a.id.cmp(&b.id))
     });
 
-    items
+    out
+}
+
+pub fn list_installed_apps() -> Vec<InstalledAppInfo> {
+    let wa_roots = collect_registered_windowsapps_root_prefixes();
+    let primary = enumerate_apps_folder(&wa_roots);
+    let mut seen_pfns = HashSet::with_capacity(primary.len());
+    for item in &primary {
+        if let Some(pfn) = item.package_family_name.as_deref() {
+            seen_pfns.insert(pfn.to_ascii_lowercase());
+        }
+    }
+    let fallback = enumerate_registry_msix_packages(&seen_pfns, &wa_roots);
+    merge_and_dedup_installed_apps(primary, fallback)
 }
 
 #[cfg(test)]
@@ -1160,6 +1228,150 @@ mod tests {
             build_fallback_app_info(&cand_no_reg, &parse_fallback_manifest_str(ms_res_xml))
                 .expect("fallback name");
         assert_eq!(fallback_info.display_name, "openai.codex");
+    }
+
+    #[test]
+    fn unregistered_windowsapps_path_is_not_classified_as_msix() {
+        let wa_roots = vec![r"c:\program files\windowsapps\".to_string()];
+        let unregistered = classify_apps_folder_entry(
+            Some("Example App"),
+            Some(r"E:\WindowsApps\Example_1.2.3.0_x64__pzs8sxrjxfjjc\app\Example.exe"),
+            None,
+            None,
+            Some(r"E:\WindowsApps\Example_1.2.3.0_x64__pzs8sxrjxfjjc\app\Example.exe"),
+            &wa_roots,
+            |_| true,
+        )
+        .expect("unregistered WindowsApps path should fall back to Desktop exe");
+        assert_eq!(unregistered.kind, InstalledAppKind::Desktop);
+        assert_eq!(unregistered.package_family_name, None);
+        assert_eq!(
+            unregistered.exe_path.as_deref(),
+            Some(r"E:\WindowsApps\Example_1.2.3.0_x64__pzs8sxrjxfjjc\app\Example.exe")
+        );
+    }
+
+    #[test]
+    fn multibyte_chinese_paths_do_not_panic_in_unc_check_or_classification() {
+        assert!(!is_unc_path(r"\\?\C:\应用\demo.exe"));
+        assert!(is_unc_path(r"\\nas\共享\demo.exe"));
+        assert!(is_unc_path(r"\\?\UNC\nas\共享\demo.exe"));
+        assert!(is_unc_path(r"\\?\unc\nas\共享\demo.exe"));
+
+        let wa_roots = vec![r"c:\program files\windowsapps\".to_string()];
+        let local_cn = classify_apps_folder_entry(
+            Some("演示应用"),
+            Some(r"\\?\C:\应用\demo.exe"),
+            None,
+            None,
+            Some(r"\\?\C:\应用\demo.exe"),
+            &wa_roots,
+            |_| true,
+        )
+        .expect("local verbatim Chinese path should be Desktop entry");
+        assert_eq!(local_cn.kind, InstalledAppKind::Desktop);
+        assert_eq!(local_cn.exe_path.as_deref(), Some(r"C:\应用\demo.exe"));
+
+        assert!(classify_apps_folder_entry(
+            Some("共享应用"),
+            Some(r"\\nas\共享\demo.exe"),
+            None,
+            None,
+            Some(r"\\nas\共享\demo.exe"),
+            &wa_roots,
+            |_| true,
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn merge_and_dedup_preserves_aliases_and_picks_deterministic_primary_name() {
+        let primary = vec![
+            InstalledAppInfo {
+                id: r"exe:c:\windows\system32\cmd.exe".into(),
+                display_name: "Developer Command Prompt for VS".into(),
+                kind: InstalledAppKind::Desktop,
+                package_family_name: None,
+                exe_path: Some(r"C:\Windows\System32\cmd.exe".into()),
+                aumid: None,
+                is_hidden_entry: false,
+                aliases: Vec::new(),
+            },
+            InstalledAppInfo {
+                id: r"exe:c:\windows\system32\cmd.exe".into(),
+                display_name: "Node.js command prompt".into(),
+                kind: InstalledAppKind::Desktop,
+                package_family_name: None,
+                exe_path: Some(r"C:\Windows\System32\cmd.exe".into()),
+                aumid: None,
+                is_hidden_entry: false,
+                aliases: Vec::new(),
+            },
+            InstalledAppInfo {
+                id: r"exe:c:\windows\system32\cmd.exe".into(),
+                display_name: "命令提示符".into(),
+                kind: InstalledAppKind::Desktop,
+                package_family_name: None,
+                exe_path: Some(r"C:\Windows\System32\cmd.exe".into()),
+                aumid: None,
+                is_hidden_entry: false,
+                aliases: Vec::new(),
+            },
+            InstalledAppInfo {
+                id: r"exe:c:\windows\system32\cmd.exe".into(),
+                display_name: "命令提示符".into(),
+                kind: InstalledAppKind::Desktop,
+                package_family_name: None,
+                exe_path: Some(r"C:\Windows\System32\cmd.exe".into()),
+                aumid: None,
+                is_hidden_entry: false,
+                aliases: Vec::new(),
+            },
+            InstalledAppInfo {
+                id: "pfn:microsoft.powerautomatedesktop_8wekyb3d8bbwe".into(),
+                display_name: "Power Automate Troubleshooter".into(),
+                kind: InstalledAppKind::Msix,
+                package_family_name: Some("microsoft.powerautomatedesktop_8wekyb3d8bbwe".into()),
+                exe_path: None,
+                aumid: None,
+                is_hidden_entry: false,
+                aliases: Vec::new(),
+            },
+            InstalledAppInfo {
+                id: "pfn:microsoft.powerautomatedesktop_8wekyb3d8bbwe".into(),
+                display_name: "Power Automate".into(),
+                kind: InstalledAppKind::Msix,
+                package_family_name: Some("microsoft.powerautomatedesktop_8wekyb3d8bbwe".into()),
+                exe_path: None,
+                aumid: Some("Microsoft.PowerAutomateDesktop_8wekyb3d8bbwe!App".into()),
+                is_hidden_entry: false,
+                aliases: Vec::new(),
+            },
+        ];
+
+        let merged = merge_and_dedup_installed_apps(primary, Vec::new());
+        assert_eq!(merged.len(), 2);
+
+        let pa = merged
+            .iter()
+            .find(|i| i.kind == InstalledAppKind::Msix)
+            .expect("merged MSIX item");
+        assert_eq!(pa.display_name, "Power Automate");
+        assert_eq!(pa.aliases, vec!["Power Automate Troubleshooter"]);
+        assert_eq!(
+            pa.aumid.as_deref(),
+            Some("Microsoft.PowerAutomateDesktop_8wekyb3d8bbwe!App")
+        );
+
+        let cmd = merged
+            .iter()
+            .find(|i| i.kind == InstalledAppKind::Desktop)
+            .expect("merged Desktop item");
+        assert_eq!(cmd.display_name, "命令提示符");
+        assert_eq!(
+            cmd.aliases,
+            vec!["Developer Command Prompt for VS", "Node.js command prompt"]
+        );
     }
 
     #[test]

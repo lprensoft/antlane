@@ -129,6 +129,22 @@ function parseLanTargetsText(raw: string): string[] {
   return deduped;
 }
 
+function formatPickerAliases(aliases: string[] | undefined, query: string): string | null {
+  if (!aliases || aliases.length === 0) return null;
+  const q = query.trim().toLowerCase();
+  const ordered = q
+    ? [...aliases].sort((a, b) => {
+        const aHit = a.toLowerCase().includes(q) ? 0 : 1;
+        const bHit = b.toLowerCase().includes(q) ? 0 : 1;
+        return aHit - bHit;
+      })
+    : aliases;
+  const maxShown = 3;
+  const head = ordered.slice(0, maxShown).join(" / ");
+  const extra = ordered.length - maxShown;
+  return extra > 0 ? `${head} (+${extra})` : head;
+}
+
 interface RulesPageProps {
   status: EngineStatus | null;
   serviceOffline: boolean;
@@ -498,6 +514,14 @@ export function RulesPage({
     wslGroupRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
   };
 
+  const closeAppPicker = () => {
+    installedReqSeqRef.current += 1;
+    processReqSeqRef.current += 1;
+    setInstalledAppsLoading(false);
+    setProcessPickerLoading(false);
+    setShowProcessPicker(false);
+  };
+
   const resetRuleForm = () => {
     setRuleId(crypto.randomUUID());
     setEditingRule(false);
@@ -516,8 +540,7 @@ export function RulesPage({
     setAllowQuic(false);
     setBypassTailscale(false);
     setBypassLanDirect(false);
-    processReqSeqRef.current += 1;
-    setShowProcessPicker(false);
+    closeAppPicker();
   };
 
   useEffect(() => {
@@ -709,6 +732,7 @@ export function RulesPage({
       if (!q) return true;
       return (
         app.display_name.toLowerCase().includes(q) ||
+        (app.aliases?.some((alias) => alias.toLowerCase().includes(q)) ?? false) ||
         (app.package_family_name?.toLowerCase().includes(q) ?? false) ||
         (app.exe_path?.toLowerCase().includes(q) ?? false) ||
         (app.aumid?.toLowerCase().includes(q) ?? false)
@@ -724,6 +748,7 @@ export function RulesPage({
       if (installedKindFilter === "desktop") return false;
       return (
         app.display_name.toLowerCase().includes(q) ||
+        (app.aliases?.some((alias) => alias.toLowerCase().includes(q)) ?? false) ||
         (app.package_family_name?.toLowerCase().includes(q) ?? false) ||
         (app.aumid?.toLowerCase().includes(q) ?? false)
       );
@@ -765,12 +790,6 @@ export function RulesPage({
         setRuleName(dir.split(/[/\\]/).filter(Boolean).pop() || "AppDir");
       }
     }
-  };
-
-  const closeAppPicker = () => {
-    installedReqSeqRef.current += 1;
-    processReqSeqRef.current += 1;
-    setShowProcessPicker(false);
   };
 
   const refreshInstalledApps = async () => {
@@ -817,6 +836,7 @@ export function RulesPage({
     setShowHiddenMsix(false);
     setInstalledAppsLoaded(false);
     setProcessesLoaded(false);
+    setProcessPickerLoading(false);
     setInstalledAppsError(null);
     setProcessPickerError(null);
     setPickerTab("installed");
@@ -847,7 +867,9 @@ export function RulesPage({
     const curName = ruleName.trim();
     const matchedPrevApp = installedApps.some(
       (a) =>
-        a.display_name.trim().toLowerCase() === curName.toLowerCase() &&
+        (a.display_name.trim().toLowerCase() === curName.toLowerCase() ||
+          (a.aliases?.some((alias) => alias.trim().toLowerCase() === curName.toLowerCase()) ??
+            false)) &&
         ((a.package_family_name &&
           a.package_family_name.toLowerCase() === prevTrimmed.toLowerCase()) ||
           (a.exe_path && a.exe_path.toLowerCase() === prevTrimmed.toLowerCase())),
@@ -2419,6 +2441,10 @@ export function RulesPage({
                     const subtitle = isMsix
                       ? (app.package_family_name ?? "")
                       : (app.exe_path ?? "");
+                    const aliasText = formatPickerAliases(app.aliases, installedSearch);
+                    const isSharedExe = !isMsix && Boolean(aliasText);
+                    const fullAliasTitle =
+                      app.aliases && app.aliases.length > 0 ? app.aliases.join(" / ") : undefined;
                     return (
                       <button
                         key={app.id}
@@ -2439,6 +2465,11 @@ export function RulesPage({
                             <Badge tone={isMsix ? "accent" : "neutral"}>
                               {isMsix ? "MSIX" : t("rules.appPickerDesktopBadge")}
                             </Badge>
+                            {isSharedExe && (
+                              <Badge tone="warn">
+                                {t("rules.appPickerSharedExeBadge")}
+                              </Badge>
+                            )}
                             {app.is_hidden_entry && (
                               <Badge tone="neutral">
                                 {t("rules.appPickerHiddenBadge")}
@@ -2448,6 +2479,16 @@ export function RulesPage({
                           <div className="process-picker-path mono" title={subtitle}>
                             {subtitle}
                           </div>
+                          {aliasText && (
+                            <div
+                              className={`process-picker-aliases ${isSharedExe ? "is-shared-exe" : ""}`}
+                              title={fullAliasTitle}
+                            >
+                              {isSharedExe
+                                ? t("rules.appPickerSharedExeHint", { aliases: aliasText })
+                                : t("rules.appPickerSharedPkgHint", { aliases: aliasText })}
+                            </div>
+                          )}
                         </div>
                       </button>
                     );

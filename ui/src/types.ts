@@ -449,6 +449,7 @@ export interface InstalledAppInfo {
   exe_path?: string | null;
   aumid?: string | null;
   is_hidden_entry: boolean;
+  aliases?: string[];
 }
 
 export interface EngineStatus {
