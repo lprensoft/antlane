@@ -502,11 +502,22 @@ fn normalize_expected_rule_for_legacy_check(rule: &AppRule) -> AppRule {
     normalized
 }
 
+fn is_legacy_save_wfp_apply_error(message: &str) -> bool {
+    message.starts_with("规则已保存，但 WFP 内核网络锁应用失败")
+}
+
+fn is_legacy_delete_wfp_apply_error(message: &str) -> bool {
+    message.starts_with("规则已删除，但 WFP 内核同步失败")
+}
+
 fn reconcile_legacy_save_error(
     requested: &AppRule,
     message: String,
     server_rules: Option<&[AppRule]>,
 ) -> Result<RuleSaveResult, String> {
+    if !is_legacy_save_wfp_apply_error(&message) {
+        return Err(message);
+    }
     let expected = normalize_expected_rule_for_legacy_check(requested);
     if let Some(rules) = server_rules {
         if let Some(persisted) = rules.iter().find(|r| r.id == requested.id) {
@@ -527,6 +538,9 @@ fn reconcile_legacy_delete_error(
     message: String,
     server_rules: Option<&[AppRule]>,
 ) -> Result<RuleDeleteResult, String> {
+    if !is_legacy_delete_wfp_apply_error(&message) {
+        return Err(message);
+    }
     if let Some(rules) = server_rules {
         if !rules.iter().any(|r| r.id == rule_id) {
             return Ok(RuleDeleteResult {
@@ -564,6 +578,9 @@ async fn save_rule(rule: AppRule) -> Result<RuleSaveResult, String> {
                     apply_error: None,
                 }),
                 IpcResponse::Error { message } => {
+                    if !is_legacy_save_wfp_apply_error(&message) {
+                        return Err(message);
+                    }
                     let server_rules = fetch_server_rules_for_legacy_reconcile().await;
                     reconcile_legacy_save_error(&rule, message, server_rules.as_deref())
                 }
@@ -593,6 +610,9 @@ async fn delete_rule(rule_id: Uuid) -> Result<RuleDeleteResult, String> {
                     apply_error: None,
                 }),
                 IpcResponse::Error { message } => {
+                    if !is_legacy_delete_wfp_apply_error(&message) {
+                        return Err(message);
+                    }
                     let server_rules = fetch_server_rules_for_legacy_reconcile().await;
                     reconcile_legacy_delete_error(rule_id, message, server_rules.as_deref())
                 }
@@ -2446,6 +2466,18 @@ mod tests {
             reconcile_legacy_save_error(&req_ks_on, wfp_msg.clone(), None).unwrap_err(),
             wfp_msg
         );
+
+        // 5. Ordinary disk write / config save error stays Err even if in-memory rules already match.
+        let disk_err = "保存配置文件失败: Access is denied".to_string();
+        assert_eq!(
+            reconcile_legacy_save_error(
+                &req_ks_on,
+                disk_err.clone(),
+                Some(&[req_ks_on.clone()]),
+            )
+            .unwrap_err(),
+            disk_err
+        );
     }
 
     #[test]
@@ -2478,7 +2510,7 @@ mod tests {
         // 2. Target rule is still present on server -> Err.
         let still_there = AppRule {
             id: target_id,
-            ..other_rule
+            ..other_rule.clone()
         };
         assert_eq!(
             reconcile_legacy_delete_error(target_id, wfp_msg.clone(), Some(&[still_there]))
@@ -2490,6 +2522,14 @@ mod tests {
         assert_eq!(
             reconcile_legacy_delete_error(target_id, wfp_msg.clone(), None).unwrap_err(),
             wfp_msg
+        );
+
+        // 4. Disk write failure on old service (in-memory rule removed, disk unchanged) stays Err.
+        let disk_err = "保存配置文件失败: Access is denied".to_string();
+        assert_eq!(
+            reconcile_legacy_delete_error(target_id, disk_err.clone(), Some(&[other_rule]))
+                .unwrap_err(),
+            disk_err
         );
     }
 }
