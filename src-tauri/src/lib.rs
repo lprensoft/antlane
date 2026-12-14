@@ -15,8 +15,9 @@ use antlane_common::{
     custom_proxy_mihomo_name, AiServiceProbeResult, AppConfig, AppRule, BackupEnvelopeInfo,
     BackupImportResult, BackupPreview, BackupUiPrefs, ConnectionEvent, DirectBypassConfig,
     EngineStatus, ExitIpInfo, GeoAssetInfo, IpcRequest, IpcResponse, MatchMode, MihomoConfig,
-    MihomoLogLevel, MihomoMode, MihomoProfile, MihomoProxiesSnapshot, MihomoRuleItem,
-    MinimalEngineStatus, ProxyHealthStatus, ProxyServerConfig, RoutingTemplate,
+    MihomoLogLevel, MihomoMode, MihomoProfile, MihomoProxiesSnapshot, MihomoProxyProviderInfo,
+    MihomoRuleItem, MihomoRuleProviderInfo, MinimalEngineStatus, ProxyHealthStatus,
+    ProxyServerConfig, RoutingTemplate,
     RoutingTemplateDetail, RuleAction, RuleDeleteResult, RuleSaveResult, RunningProcessInfo,
     SubscriptionRoutingSummary, SystemUpdaterProxyConfig, TrafficBucketWindow,
     TrafficStatsSnapshot, UserMihomoConfigPatch, WslProxyConfig, BUILTIN_MIHOMO_PROXY_ID,
@@ -1287,6 +1288,54 @@ async fn get_mihomo_rules() -> Result<Vec<MihomoRuleItem>, String> {
 }
 
 #[tauri::command]
+async fn get_mihomo_proxy_providers() -> Result<Vec<MihomoProxyProviderInfo>, String> {
+    match ipc_client::request(IpcRequest::GetMihomoProxyProviders)
+        .await
+        .map_err(map_err)?
+    {
+        IpcResponse::MihomoProxyProviders { items } => Ok(items),
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected IPC response".into()),
+    }
+}
+
+#[tauri::command]
+async fn update_mihomo_proxy_provider(name: String) -> Result<(), String> {
+    match ipc_client::request(IpcRequest::UpdateMihomoProxyProvider { name })
+        .await
+        .map_err(map_err)?
+    {
+        IpcResponse::Ok => Ok(()),
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected IPC response".into()),
+    }
+}
+
+#[tauri::command]
+async fn get_mihomo_rule_providers() -> Result<Vec<MihomoRuleProviderInfo>, String> {
+    match ipc_client::request(IpcRequest::GetMihomoRuleProviders)
+        .await
+        .map_err(map_err)?
+    {
+        IpcResponse::MihomoRuleProviders { items } => Ok(items),
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected IPC response".into()),
+    }
+}
+
+#[tauri::command]
+async fn update_mihomo_rule_provider(name: String) -> Result<(), String> {
+    match ipc_client::request(IpcRequest::UpdateMihomoRuleProvider { name })
+        .await
+        .map_err(map_err)?
+    {
+        IpcResponse::Ok => Ok(()),
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected IPC response".into()),
+    }
+}
+
+#[tauri::command]
 async fn list_geo_assets() -> Result<Vec<GeoAssetInfo>, String> {
     match ipc_client::request(IpcRequest::ListGeoAssets)
         .await
@@ -2181,6 +2230,10 @@ pub fn run() {
             test_mihomo_group_delay,
             import_mihomo_share_links,
             get_mihomo_rules,
+            get_mihomo_proxy_providers,
+            update_mihomo_proxy_provider,
+            get_mihomo_rule_providers,
+            update_mihomo_rule_provider,
             list_geo_assets,
             update_geo_asset,
             open_external_url,

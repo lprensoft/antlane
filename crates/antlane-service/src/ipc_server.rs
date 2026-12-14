@@ -763,6 +763,44 @@ impl RequestHandler for AntlaneEngine {
                         message: e.to_string(),
                     },
                 },
+                IpcRequest::GetMihomoProxyProviders => {
+                    match self.get_mihomo_proxy_providers().await {
+                        Ok(items) => IpcResponse::MihomoProxyProviders { items },
+                        Err(e) => IpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
+                IpcRequest::UpdateMihomoProxyProvider { name } => {
+                    match self
+                        .update_mihomo_proxy_provider_for_caller(&name, client_elevated)
+                        .await
+                    {
+                        Ok(()) => IpcResponse::Ok,
+                        Err(e) => IpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
+                IpcRequest::GetMihomoRuleProviders => {
+                    match self.get_mihomo_rule_providers().await {
+                        Ok(items) => IpcResponse::MihomoRuleProviders { items },
+                        Err(e) => IpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
+                IpcRequest::UpdateMihomoRuleProvider { name } => {
+                    match self
+                        .update_mihomo_rule_provider_for_caller(&name, client_elevated)
+                        .await
+                    {
+                        Ok(()) => IpcResponse::Ok,
+                        Err(e) => IpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
                 IpcRequest::ListGeoAssets => IpcResponse::GeoAssets {
                     assets: self.list_geo_assets(),
                 },

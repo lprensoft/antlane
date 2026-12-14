@@ -1,6 +1,18 @@
-import { useEffect, useMemo, useState } from "react";
+import {
+  useEffect,
+  useMemo,
+  useState,
+  type Dispatch,
+  type SetStateAction,
+} from "react";
 import { api } from "../api";
 import type { TranslationKey } from "../i18n";
+import {
+  areAllGroupsCollapsed,
+  isProxyGroupCollapsed,
+  setAllGroupsCollapsed,
+  toggleSingleGroupCollapse,
+} from "../proxyGroupCollapse";
 import {
   customProxyMihomoName,
   type MihomoConfig,
@@ -13,6 +25,8 @@ import {
 import {
   CheckCircleIcon,
   ChevronDownIcon,
+  ChevronsDownUpIcon,
+  ChevronsUpDownIcon,
   RefreshIcon,
   ZapIcon,
 } from "./Icons";
@@ -32,6 +46,9 @@ interface MihomoProxiesPanelProps {
   loading: boolean;
   serviceOffline: boolean;
   adminUnavailable: boolean;
+  defaultCollapsed: boolean;
+  collapseOverrides: Record<string, boolean>;
+  onChangeCollapseOverrides: Dispatch<SetStateAction<Record<string, boolean>>>;
   t: (key: TranslationKey, params?: Record<string, string | number>) => string;
   onRefreshSnapshot: () => Promise<void>;
   onRefreshStatus: (force?: boolean) => Promise<void>;
@@ -83,6 +100,9 @@ export function MihomoProxiesPanel({
   loading,
   serviceOffline,
   adminUnavailable,
+  defaultCollapsed,
+  collapseOverrides,
+  onChangeCollapseOverrides,
   t,
   onRefreshSnapshot,
   onRefreshStatus,
@@ -93,7 +113,6 @@ export function MihomoProxiesPanel({
 }: MihomoProxiesPanelProps) {
   const [search, setSearch] = useState("");
   const [sortMode, setSortMode] = useState<NodeSortMode>("default");
-  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const [testingGroups, setTestingGroups] = useState<Record<string, boolean>>({});
   const [testingNodes, setTestingNodes] = useState<Record<string, boolean>>({});
   const [localDelays, setLocalDelays] = useState<Record<string, number | null>>({});
@@ -263,6 +282,16 @@ export function MihomoProxiesPanel({
   }
 
   const currentMode = snapshot?.mode ?? mihomoStatus.config.mode;
+  const searchActive = search.trim().length > 0;
+  const visibleGroupNames = useMemo(
+    () => visibleGroups.map((g) => g.name),
+    [visibleGroups],
+  );
+  const allGroupsCollapsed = areAllGroupsCollapsed(
+    visibleGroupNames,
+    defaultCollapsed,
+    collapseOverrides,
+  );
 
   return (
     <>
@@ -303,6 +332,34 @@ export function MihomoProxiesPanel({
 
           <Button
             size="sm"
+            iconOnly
+            disabled={visibleGroups.length === 0 || searchActive}
+            title={
+              allGroupsCollapsed
+                ? t("mihomoProxies.expandAllBtn")
+                : t("mihomoProxies.collapseAllBtn")
+            }
+            aria-label={
+              allGroupsCollapsed
+                ? t("mihomoProxies.expandAllBtn")
+                : t("mihomoProxies.collapseAllBtn")
+            }
+            onClick={() =>
+              onChangeCollapseOverrides((prev) =>
+                setAllGroupsCollapsed(
+                  prev,
+                  visibleGroupNames,
+                  !allGroupsCollapsed,
+                  defaultCollapsed,
+                ),
+              )
+            }
+          >
+            {allGroupsCollapsed ? <ChevronsUpDownIcon /> : <ChevronsDownUpIcon />}
+          </Button>
+
+          <Button
+            size="sm"
             disabled={loading}
             onClick={() => {
               clearCachedDelays();
@@ -329,7 +386,12 @@ export function MihomoProxiesPanel({
       ) : (
         <div className="proxy-groups-stack">
           {visibleGroups.map((group) => {
-            const isCollapsed = Boolean(collapsedGroups[group.name]);
+            const isCollapsed = isProxyGroupCollapsed(
+              group.name,
+              defaultCollapsed,
+              collapseOverrides,
+              search,
+            );
             const isTestingGroup = Boolean(testingGroups[group.name]);
             const selectable = isGroupSelectable(group.group_type);
             const members = sortMembers(group);
@@ -339,10 +401,13 @@ export function MihomoProxiesPanel({
                 <div
                   className="proxy-group-header"
                   onClick={() =>
-                    setCollapsedGroups((prev) => ({
-                      ...prev,
-                      [group.name]: !prev[group.name],
-                    }))
+                    onChangeCollapseOverrides((prev) =>
+                      toggleSingleGroupCollapse(
+                        prev,
+                        group.name,
+                        defaultCollapsed,
+                      ),
+                    )
                   }
                 >
                   <div className="proxy-group-title-left">

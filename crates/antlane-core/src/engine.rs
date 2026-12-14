@@ -31,7 +31,8 @@ use antlane_common::{
     AppRule, BackupEnvelopeInfo, BackupImportResult, BackupPreview, BackupUiPrefs, BackupWarning,
     ConnectionEvent, DiagnosticsSnapshot, DirectBypassConfig, DnsProxyScope, EngineStatus,
     ExitIpInfo, GeoAssetInfo, MatchMode, MihomoConfig, MihomoDnsConfig, MihomoMode, MihomoProfile,
-    MihomoProxiesSnapshot, MihomoRuleItem, MinimalEngineStatus, ProxyHealthStatus, ProxyProtocol,
+    MihomoProxiesSnapshot, MihomoProxyProviderInfo, MihomoRuleItem, MihomoRuleProviderInfo,
+    MinimalEngineStatus, ProxyHealthStatus, ProxyProtocol,
     ProxyServerConfig, RoutingTemplate, RoutingTemplateDetail, RuleAction, RuleDeleteResult,
     RuleDirectBlockInfo, RuleSaveResult,
     RunSessionPolicy, RunningProcessInfo, SubscriptionRoutingSummary, SystemUpdaterProxyConfig,
@@ -4989,6 +4990,40 @@ impl AntlaneEngine {
 
     pub async fn get_mihomo_rules(&self) -> Result<Vec<MihomoRuleItem>> {
         self.mihomo.get_rules().await
+    }
+
+    pub async fn get_mihomo_proxy_providers(&self) -> Result<Vec<MihomoProxyProviderInfo>> {
+        self.mihomo.get_proxy_providers().await
+    }
+
+    pub async fn update_mihomo_proxy_provider_for_caller(
+        &self,
+        name: &str,
+        caller_elevated: bool,
+    ) -> Result<()> {
+        self.ensure_config_writable()?;
+        self.mihomo
+            .update_proxy_provider_for_caller(name, caller_elevated)
+            .await?;
+        self.sync_mihomo_runtime_to_state().await;
+        self.state.clear_caches();
+        Ok(())
+    }
+
+    pub async fn get_mihomo_rule_providers(&self) -> Result<Vec<MihomoRuleProviderInfo>> {
+        self.mihomo.get_rule_providers().await
+    }
+
+    pub async fn update_mihomo_rule_provider_for_caller(
+        &self,
+        name: &str,
+        caller_elevated: bool,
+    ) -> Result<()> {
+        self.ensure_config_writable()?;
+        self.mihomo
+            .update_rule_provider_for_caller(name, caller_elevated)
+            .await?;
+        Ok(())
     }
 
     pub fn list_geo_assets(&self) -> Vec<GeoAssetInfo> {

@@ -38,7 +38,9 @@ import {
   type MihomoMode,
   type MihomoProfile,
   type MihomoProxiesSnapshot,
+  type MihomoProxyProviderInfo,
   type MihomoRuleItem,
+  type MihomoRuleProviderInfo,
   type MinimalEngineStatus,
   type RoutingTemplate,
   type SubscriptionRoutingSummary,
@@ -50,7 +52,20 @@ import {
 
 const UPDATE_PRERELEASE_STORAGE_KEY = "antlane.update_prerelease";
 const UPDATE_AUTO_CHECK_STORAGE_KEY = "antlane.update_auto_check";
+const PROXY_GROUPS_DEFAULT_COLLAPSED_STORAGE_KEY =
+  "antlane.proxy_groups_default_collapsed";
 const EXIT_IP_CACHE_TTL_MS = 180_000;
+
+function readStoredProxyGroupsDefaultCollapsed(): boolean {
+  try {
+    return (
+      localStorage.getItem(PROXY_GROUPS_DEFAULT_COLLAPSED_STORAGE_KEY) === "true"
+    );
+  } catch {
+    // ignore storage access issues
+  }
+  return false;
+}
 
 function readStoredPrereleasePreference(): boolean {
   try {
@@ -128,6 +143,8 @@ export default function App() {
   const mihomoProfilesReqSeqRef = useRef(0);
   const routingTemplatesReqSeqRef = useRef(0);
   const mihomoRulesReqSeqRef = useRef(0);
+  const mihomoProxyProvidersReqSeqRef = useRef(0);
+  const mihomoRuleProvidersReqSeqRef = useRef(0);
   const updateCheckSeqRef = useRef(0);
   const startupUpdateTimerRef = useRef<number | null>(null);
   const updateRunningRef = useRef(false);
@@ -210,6 +227,18 @@ export default function App() {
   const [routingSubTab, setRoutingSubTab] = useState<RoutingSubTab>("active");
   const [mihomoRules, setMihomoRules] = useState<MihomoRuleItem[] | null>(null);
   const [mihomoRulesLoading, setMihomoRulesLoading] = useState(false);
+  const [mihomoProxyProviders, setMihomoProxyProviders] =
+    useState<MihomoProxyProviderInfo[] | null>(null);
+  const [mihomoProxyProvidersLoading, setMihomoProxyProvidersLoading] =
+    useState(false);
+  const [mihomoRuleProviders, setMihomoRuleProviders] =
+    useState<MihomoRuleProviderInfo[] | null>(null);
+  const [mihomoRuleProvidersLoading, setMihomoRuleProvidersLoading] =
+    useState(false);
+  const [proxyGroupsDefaultCollapsed, setProxyGroupsDefaultCollapsed] =
+    useState<boolean>(readStoredProxyGroupsDefaultCollapsed);
+  const [proxyGroupCollapseOverrides, setProxyGroupCollapseOverrides] =
+    useState<Record<string, boolean>>({});
   const [openAddProfileSignal, setOpenAddProfileSignal] = useState(0);
   const [openNewRuleSignal, setOpenNewRuleSignal] = useState(0);
   const settingsFocusSeqRef = useRef(0);
@@ -370,6 +399,62 @@ export default function App() {
     }
   };
 
+  const refreshMihomoProxyProviders = async (silent = false) => {
+    if (serviceOffline || !status?.mihomo?.running) {
+      mihomoProxyProvidersReqSeqRef.current += 1;
+      setMihomoProxyProviders(null);
+      setMihomoProxyProvidersLoading(false);
+      return;
+    }
+    const seq = ++mihomoProxyProvidersReqSeqRef.current;
+    if (!silent) {
+      setMihomoProxyProvidersLoading(true);
+      setErrorMsg(null);
+    }
+    try {
+      const items = await api.getMihomoProxyProviders();
+      if (seq === mihomoProxyProvidersReqSeqRef.current) {
+        setMihomoProxyProviders(items);
+      }
+    } catch (e) {
+      if (seq === mihomoProxyProvidersReqSeqRef.current && !silent) {
+        setErrorMsg(String(e));
+      }
+    } finally {
+      if (seq === mihomoProxyProvidersReqSeqRef.current) {
+        setMihomoProxyProvidersLoading(false);
+      }
+    }
+  };
+
+  const refreshMihomoRuleProviders = async (silent = false) => {
+    if (serviceOffline || !status?.mihomo?.running) {
+      mihomoRuleProvidersReqSeqRef.current += 1;
+      setMihomoRuleProviders(null);
+      setMihomoRuleProvidersLoading(false);
+      return;
+    }
+    const seq = ++mihomoRuleProvidersReqSeqRef.current;
+    if (!silent) {
+      setMihomoRuleProvidersLoading(true);
+      setErrorMsg(null);
+    }
+    try {
+      const items = await api.getMihomoRuleProviders();
+      if (seq === mihomoRuleProvidersReqSeqRef.current) {
+        setMihomoRuleProviders(items);
+      }
+    } catch (e) {
+      if (seq === mihomoRuleProvidersReqSeqRef.current && !silent) {
+        setErrorMsg(String(e));
+      }
+    } finally {
+      if (seq === mihomoRuleProvidersReqSeqRef.current) {
+        setMihomoRuleProvidersLoading(false);
+      }
+    }
+  };
+
   const refreshStatus = async (force = false) => {
     void api
       .getWindowsServiceState()
@@ -523,6 +608,36 @@ export default function App() {
     mihomoCustomRulesKey,
     appRuleBindingsKey,
     backupRestoreSeq,
+  ]);
+
+  useEffect(() => {
+    if (serviceOffline || !status?.mihomo?.running) {
+      mihomoProxyProvidersReqSeqRef.current += 1;
+      mihomoRuleProvidersReqSeqRef.current += 1;
+      setMihomoProxyProviders(null);
+      setMihomoProxyProvidersLoading(false);
+      setMihomoRuleProviders(null);
+      setMihomoRuleProvidersLoading(false);
+      return;
+    }
+    void refreshMihomoProxyProviders(true);
+    void refreshMihomoRuleProviders(true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    serviceOffline,
+    status?.mihomo?.running,
+    status?.mihomo?.active_profile_id,
+    status?.mihomo?.active_profile_updated_at_ms,
+    status?.mihomo?.active_routing_template_id,
+    status?.mihomo?.runtime_config_generation,
+    backupRestoreSeq,
+  ]);
+
+  useEffect(() => {
+    setProxyGroupCollapseOverrides({});
+  }, [
+    status?.mihomo?.active_profile_id,
+    status?.mihomo?.active_routing_template_id,
   ]);
 
   const mihomoModeForExit: MihomoMode = status?.mihomo?.config.mode ?? "rule";
@@ -1140,6 +1255,19 @@ export default function App() {
     };
   }, []);
 
+  const handleSetProxyGroupsDefaultCollapsed = (next: boolean) => {
+    setProxyGroupsDefaultCollapsed(next);
+    setProxyGroupCollapseOverrides({});
+    try {
+      localStorage.setItem(
+        PROXY_GROUPS_DEFAULT_COLLAPSED_STORAGE_KEY,
+        String(next),
+      );
+    } catch {
+      // ignore storage access issues
+    }
+  };
+
   const handleToggleAutoCheckUpdate = (next: boolean) => {
     setAutoCheckUpdate(next);
     try {
@@ -1212,8 +1340,15 @@ export default function App() {
             .catch(() => {});
         }
       }
+      if (typeof prefs.proxy_groups_default_collapsed === "boolean") {
+        handleSetProxyGroupsDefaultCollapsed(
+          prefs.proxy_groups_default_collapsed,
+        );
+      }
     }
     setMihomoRules(null);
+    setMihomoProxyProviders(null);
+    setMihomoRuleProviders(null);
     invalidateExitIpCache();
     await Promise.all([
       refreshStatus(true),
@@ -2039,12 +2174,15 @@ export default function App() {
               mihomoPending={mihomoPending}
               activeRules={mihomoRules ?? []}
               activeRulesLoading={mihomoRulesLoading}
+              ruleProviders={mihomoRuleProviders}
+              ruleProvidersLoading={mihomoRuleProvidersLoading}
               routingTemplates={routingTemplates}
               activeRoutingTemplateId={activeRoutingTemplateId}
               subscriptionRouting={subscriptionRouting}
               locale={locale}
               t={t}
               onRefreshActiveRules={refreshMihomoRules}
+              onRefreshRuleProviders={refreshMihomoRuleProviders}
               onSaveMihomoPatch={saveMihomoConfigPatch}
               onTemplatesChanged={async () => {
                 invalidateExitIpCache();
@@ -2052,6 +2190,8 @@ export default function App() {
                 await Promise.all([
                   refreshMihomoProxies(true),
                   refreshMihomoRules(true),
+                  refreshMihomoProxyProviders(true),
+                  refreshMihomoRuleProviders(true),
                 ]);
               }}
               onGoProfiles={() => setPage("profiles")}
@@ -2068,8 +2208,15 @@ export default function App() {
               onSubTabChange={setProxySubTab}
               mihomoProxiesSnap={mihomoProxiesSnap}
               mihomoProxiesLoading={mihomoProxiesLoading}
+              proxyProviders={mihomoProxyProviders}
+              proxyProvidersLoading={mihomoProxyProvidersLoading}
+              proxyGroupsDefaultCollapsed={proxyGroupsDefaultCollapsed}
+              proxyGroupCollapseOverrides={proxyGroupCollapseOverrides}
+              onChangeProxyGroupCollapseOverrides={setProxyGroupCollapseOverrides}
+              locale={locale}
               t={t}
               onRefreshMihomoProxies={refreshMihomoProxies}
+              onRefreshProxyProviders={refreshMihomoProxyProviders}
               onSaveMihomoPatch={saveMihomoConfigPatch}
               onSetMihomoMode={handleSetMihomoMode}
               onRefreshStatus={refreshStatus}
@@ -2192,6 +2339,10 @@ export default function App() {
               onUninstallService={handleUninstallService}
               onToggleAutostart={handleToggleAutostart}
               onSetLightweightMode={handleSetLightweightMode}
+              proxyGroupsDefaultCollapsed={proxyGroupsDefaultCollapsed}
+              onSetProxyGroupsDefaultCollapsed={
+                handleSetProxyGroupsDefaultCollapsed
+              }
               onCheckForUpdates={runUpdateCheck}
               onOpenUpdateModal={handleOpenUpdateModal}
               onToggleAutoCheckUpdate={handleToggleAutoCheckUpdate}

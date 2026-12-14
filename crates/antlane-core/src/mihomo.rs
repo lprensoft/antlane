@@ -21,8 +21,9 @@ use antlane_common::{
     custom_proxy_mihomo_name, default_dns_default_nameservers, default_dns_fake_ip_filter,
     default_dns_fallback, default_dns_nameservers, parse_custom_proxy_mihomo_name, BackupWarning,
     DirectBlockReason, DnsEnhancedMode, DnsProxyScope, GeoAssetInfo, MihomoConfig, MihomoDnsConfig,
-    MihomoLogLevel, MihomoMode, MihomoProfile, MihomoProxiesSnapshot, MihomoProxyGroup,
-    MihomoProxyNode, MihomoRuleItem, MihomoStatus, MihomoTelemetry, ProfileSourceType,
+    MihomoLogLevel, MihomoMode, MihomoProfile, MihomoProviderSubscriptionInfo,
+    MihomoProxiesSnapshot, MihomoProxyGroup, MihomoProxyNode, MihomoProxyProviderInfo,
+    MihomoRuleItem, MihomoRuleProviderInfo, MihomoStatus, MihomoTelemetry, ProfileSourceType,
     ProxyHealthStatus, ProxyProtocol, ProxyServerConfig, RoutingTemplate, RoutingTemplateDetail,
     RoutingTemplateKind, RuleDirectBlockInfo, SubscriptionRoutingSummary,
     SystemUpdaterProxyConfig, UserMihomoConfigPatch, WslNetworkMode, WslProxyConfig,
@@ -71,6 +72,9 @@ const ROTATE_RETRY_BACKOFF_BYTES: u64 = 64 * 1024;
 const MAX_CONTROLLER_RESP_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CONTROLLER_CONNECTIONS_RESP_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CONTROLLER_RULES_RESP_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CONTROLLER_PROVIDERS_RESP_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CONTROLLER_RULE_PROVIDERS_RESP_BYTES: usize = 8 * 1024 * 1024;
+const CONTROLLER_PROVIDER_UPDATE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_CONTROLLER_RULES_COUNT: usize = 100_000;
 pub const MAX_LOCAL_YAML_BYTES: usize = 6 * 1024 * 1024;
 const MAX_GEO_ASSET_BYTES: u64 = 64 * 1024 * 1024;
@@ -7168,6 +7172,262 @@ fn parse_rules_response(status: u16, body: &[u8]) -> Result<Vec<MihomoRuleItem>>
         }
     }
     Ok(items)
+}
+
+fn normalize_provider_updated_at(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() || trimmed.starts_with("0001-01-01") {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn parse_provider_subscription_info(
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> Option<MihomoProviderSubscriptionInfo> {
+    let upload = obj
+        .get("Upload")
+        .or_else(|| obj.get("upload"))
+        .and_then(|v| v.as_u64());
+    let download = obj
+        .get("Download")
+        .or_else(|| obj.get("download"))
+        .and_then(|v| v.as_u64());
+    let total = obj
+        .get("Total")
+        .or_else(|| obj.get("total"))
+        .and_then(|v| v.as_u64());
+    let expire = obj
+        .get("Expire")
+        .or_else(|| obj.get("expire"))
+        .and_then(|v| v.as_i64());
+    if upload.is_none() && download.is_none() && total.is_none() && expire.is_none() {
+        return None;
+    }
+    Some(MihomoProviderSubscriptionInfo {
+        upload,
+        download,
+        total,
+        expire,
+    })
+}
+
+fn parse_proxy_providers_response(
+    status: u16,
+    body: &[u8],
+) -> Result<Vec<MihomoProxyProviderInfo>> {
+    if !(200..300).contains(&status) {
+        bail!(
+            "mihomo /providers/proxies 返回异常状态 {}: {}",
+            status,
+            sanitize_error_message_urls(String::from_utf8_lossy(body).trim(), None)
+        );
+    }
+    let root: serde_json::Value =
+        serde_json::from_slice(body).context("解析 mihomo /providers/proxies JSON 失败")?;
+    let providers_obj = root
+        .as_object()
+        .and_then(|o| o.get("providers"))
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| anyhow!("mihomo /providers/proxies 响应缺少 providers 对象"))?;
+
+    let mut items = Vec::with_capacity(providers_obj.len());
+    for (key, val) in providers_obj {
+        let Some(obj) = val.as_object() else {
+            continue;
+        };
+        let vehicle_type = obj
+            .get("vehicleType")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Unknown")
+            .to_string();
+        if vehicle_type.eq_ignore_ascii_case("compatible") {
+            continue;
+        }
+        let name = obj
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(key.as_str())
+            .to_string();
+        let proxy_count = obj
+            .get("proxies")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0);
+        let updated_at =
+            normalize_provider_updated_at(obj.get("updatedAt").and_then(|v| v.as_str()));
+        let subscription_info = obj
+            .get("subscriptionInfo")
+            .and_then(|v| v.as_object())
+            .and_then(parse_provider_subscription_info);
+        items.push(MihomoProxyProviderInfo {
+            name,
+            vehicle_type,
+            proxy_count,
+            updated_at,
+            subscription_info,
+        });
+    }
+    items.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    Ok(items)
+}
+
+fn parse_rule_providers_response(status: u16, body: &[u8]) -> Result<Vec<MihomoRuleProviderInfo>> {
+    if !(200..300).contains(&status) {
+        bail!(
+            "mihomo /providers/rules 返回异常状态 {}: {}",
+            status,
+            sanitize_error_message_urls(String::from_utf8_lossy(body).trim(), None)
+        );
+    }
+    let root: serde_json::Value =
+        serde_json::from_slice(body).context("解析 mihomo /providers/rules JSON 失败")?;
+    let providers_obj = root
+        .as_object()
+        .and_then(|o| o.get("providers"))
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| anyhow!("mihomo /providers/rules 响应缺少 providers 对象"))?;
+
+    let mut items = Vec::with_capacity(providers_obj.len());
+    for (key, val) in providers_obj {
+        let Some(obj) = val.as_object() else {
+            continue;
+        };
+        let name = obj
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(key.as_str())
+            .to_string();
+        let vehicle_type = obj
+            .get("vehicleType")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Unknown")
+            .to_string();
+        let behavior = obj
+            .get("behavior")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        let format = obj
+            .get("format")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let rule_count = obj
+            .get("ruleCount")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let updated_at =
+            normalize_provider_updated_at(obj.get("updatedAt").and_then(|v| v.as_str()));
+        items.push(MihomoRuleProviderInfo {
+            name,
+            vehicle_type,
+            behavior,
+            format,
+            rule_count,
+            updated_at,
+        });
+    }
+    items.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    Ok(items)
+}
+
+pub async fn fetch_controller_proxy_providers(
+    port: u16,
+    secret: &str,
+) -> Result<Vec<MihomoProxyProviderInfo>> {
+    let (status, body) = controller_http_request_with_limits(
+        port,
+        secret,
+        "GET",
+        "/providers/proxies",
+        None,
+        Duration::from_secs(10),
+        MAX_CONTROLLER_PROVIDERS_RESP_BYTES,
+    )
+    .await?;
+    parse_proxy_providers_response(status, &body)
+}
+
+pub async fn update_controller_proxy_provider(
+    port: u16,
+    secret: &str,
+    name: &str,
+) -> Result<()> {
+    let path = format!("/providers/proxies/{}", percent_encode_component(name));
+    let (status, body) = controller_http_request_with_timeout(
+        port,
+        secret,
+        "PUT",
+        &path,
+        None,
+        CONTROLLER_PROVIDER_UPDATE_TIMEOUT,
+    )
+    .await?;
+    if !(200..300).contains(&status) {
+        let msg = sanitize_error_message_urls(String::from_utf8_lossy(&body).trim(), None);
+        bail!("更新 proxy-provider「{name}」失败 (HTTP {status}): {msg}");
+    }
+    Ok(())
+}
+
+pub async fn fetch_controller_rule_providers(
+    port: u16,
+    secret: &str,
+) -> Result<Vec<MihomoRuleProviderInfo>> {
+    let (status, body) = controller_http_request_with_limits(
+        port,
+        secret,
+        "GET",
+        "/providers/rules",
+        None,
+        Duration::from_secs(10),
+        MAX_CONTROLLER_RULE_PROVIDERS_RESP_BYTES,
+    )
+    .await?;
+    parse_rule_providers_response(status, &body)
+}
+
+pub async fn update_controller_rule_provider(
+    port: u16,
+    secret: &str,
+    name: &str,
+) -> Result<()> {
+    let path = format!("/providers/rules/{}", percent_encode_component(name));
+    let (status, body) = controller_http_request_with_timeout(
+        port,
+        secret,
+        "PUT",
+        &path,
+        None,
+        CONTROLLER_PROVIDER_UPDATE_TIMEOUT,
+    )
+    .await?;
+    if !(200..300).contains(&status) {
+        let msg = sanitize_error_message_urls(String::from_utf8_lossy(&body).trim(), None);
+        bail!("更新 rule-provider「{name}」失败 (HTTP {status}): {msg}");
+    }
+    Ok(())
 }
 
 async fn read_bounded_line<R: AsyncBufReadExt + Unpin>(
@@ -16475,6 +16735,46 @@ impl MihomoManager {
         fetch_controller_rules(port, &secret).await
     }
 
+    pub async fn get_proxy_providers(&self) -> Result<Vec<MihomoProxyProviderInfo>> {
+        let (port, secret) = self.active_controller()?;
+        fetch_controller_proxy_providers(port, &secret).await
+    }
+
+    pub async fn update_proxy_provider_for_caller(
+        &self,
+        name: &str,
+        caller_elevated: bool,
+    ) -> Result<()> {
+        Self::validate_controller_selector_input("代理集合名称", name)?;
+        self.ensure_proxy_provider_update_allowed_for_system_updater(caller_elevated)?;
+        let (port, secret) = self.active_controller()?;
+        update_controller_proxy_provider(port, &secret, name).await?;
+        self.invalidate_cached_proxies_snapshot();
+        {
+            let target_lower = name.trim().to_ascii_lowercase();
+            let mut cache = self.provider_node_type_cache.write().unwrap();
+            cache.retain(|(_, prov, _), _| prov.trim().to_ascii_lowercase() != target_lower);
+        }
+        Ok(())
+    }
+
+    pub async fn get_rule_providers(&self) -> Result<Vec<MihomoRuleProviderInfo>> {
+        let (port, secret) = self.active_controller()?;
+        fetch_controller_rule_providers(port, &secret).await
+    }
+
+    pub async fn update_rule_provider_for_caller(
+        &self,
+        name: &str,
+        caller_elevated: bool,
+    ) -> Result<()> {
+        Self::validate_controller_selector_input("规则集合名称", name)?;
+        self.ensure_rule_provider_update_allowed_for_system_updater(caller_elevated)?;
+        let (port, secret) = self.active_controller()?;
+        update_controller_rule_provider(port, &secret, name).await?;
+        Ok(())
+    }
+
     pub fn list_geo_assets(&self) -> Vec<GeoAssetInfo> {
         GEO_ASSET_SOURCES
             .iter()
@@ -17328,6 +17628,73 @@ impl MihomoManager {
             );
         }
         Ok(())
+    }
+
+    fn ensure_proxy_provider_update_allowed_for_system_updater(
+        &self,
+        caller_elevated: bool,
+    ) -> Result<()> {
+        if caller_elevated {
+            return Ok(());
+        }
+        let sys_upd = self.system_updater.read().unwrap().clone();
+        if !sys_upd.enabled {
+            return Ok(());
+        }
+        let Some(target) = sys_upd
+            .target_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            bail!(
+                "管理员已启用「系统更新组件代理（按订阅分流规则）」，更新 proxy-provider 可能影响系统更新出站路由，普通用户无法操作，请以管理员身份操作"
+            );
+        };
+
+        if !target.eq_ignore_ascii_case("DIRECT") && parse_custom_proxy_mihomo_name(target).is_none()
+        {
+            bail!(
+                "管理员已将「系统更新组件代理」绑定到订阅节点或策略组 ({target})，更新 proxy-provider 可能影响系统更新出站路由，普通用户无法操作，请以管理员身份操作"
+            );
+        }
+
+        let current_raw = self.read_profile_yaml().ok().flatten();
+        let current_effective =
+            self.current_effective_yaml_for_active_template(current_raw.as_deref())?;
+        if current_effective
+            .as_deref()
+            .is_some_and(|y| Self::yaml_shadows_pinned_system_updater_target(y, target))
+        {
+            bail!(
+                "管理员已将「系统更新组件代理」绑定到 \"{target}\"，当前订阅配置包含同名策略组，普通用户无法更新 proxy-provider，请以管理员身份操作"
+            );
+        }
+        Ok(())
+    }
+
+    fn ensure_rule_provider_update_allowed_for_system_updater(
+        &self,
+        caller_elevated: bool,
+    ) -> Result<()> {
+        if caller_elevated {
+            return Ok(());
+        }
+        let sys_upd = self.system_updater.read().unwrap().clone();
+        if !sys_upd.enabled {
+            return Ok(());
+        }
+        let has_explicit_target = sys_upd
+            .target_override
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        if has_explicit_target {
+            return Ok(());
+        }
+        bail!(
+            "管理员已启用「系统更新组件代理（按订阅分流规则）」，更新 rule-provider 会影响系统更新出站路由，普通用户无法操作，请以管理员身份操作"
+        );
     }
 
     fn ensure_select_proxy_allowed_for_system_updater(
@@ -44266,6 +44633,292 @@ rules:
             mgr.auto_update_cooldowns.lock().unwrap().get(&id).is_none(),
             "failed stale refresh after toggling use_proxy_for_update must not set cooldown"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_proxy_providers_filters_compatible_normalizes_time_and_sorts() {
+        let body = serde_json::json!({
+            "providers": {
+                "default": {
+                    "name": "default",
+                    "type": "Proxy",
+                    "vehicleType": "Compatible",
+                    "proxies": [{ "name": "NodeX" }],
+                    "updatedAt": "0001-01-01T00:00:00Z"
+                },
+                "zeta": {
+                    "name": "ZetaSub",
+                    "type": "Proxy",
+                    "vehicleType": "HTTP",
+                    "proxies": [{ "name": "Z1" }, { "name": "Z2" }],
+                    "updatedAt": "0001-01-01T00:00:00Z",
+                    "subscriptionInfo": {
+                        "upload": 100,
+                        "download": 200,
+                        "total": 1000,
+                        "expire": 1767225600
+                    }
+                },
+                "alpha": {
+                    "name": "AlphaSub",
+                    "type": "Proxy",
+                    "vehicleType": "File",
+                    "proxies": [{ "name": "A1" }],
+                    "updatedAt": "2026-12-14T10:20:30Z",
+                    "subscriptionInfo": {
+                        "Upload": 10,
+                        "Download": 20,
+                        "Total": 300
+                    }
+                }
+            }
+        });
+        let items = parse_proxy_providers_response(200, body.to_string().as_bytes()).unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].name, "AlphaSub");
+        assert_eq!(items[0].vehicle_type, "File");
+        assert_eq!(items[0].proxy_count, 1);
+        assert_eq!(items[0].updated_at.as_deref(), Some("2026-12-14T10:20:30Z"));
+        assert_eq!(
+            items[0].subscription_info,
+            Some(MihomoProviderSubscriptionInfo {
+                upload: Some(10),
+                download: Some(20),
+                total: Some(300),
+                expire: None,
+            })
+        );
+        assert_eq!(items[1].name, "ZetaSub");
+        assert_eq!(items[1].vehicle_type, "HTTP");
+        assert_eq!(items[1].proxy_count, 2);
+        assert_eq!(items[1].updated_at, None);
+        assert_eq!(
+            items[1].subscription_info,
+            Some(MihomoProviderSubscriptionInfo {
+                upload: Some(100),
+                download: Some(200),
+                total: Some(1000),
+                expire: Some(1767225600),
+            })
+        );
+    }
+
+    #[test]
+    fn parse_rule_providers_extracts_fields_and_sorts() {
+        let body = serde_json::json!({
+            "providers": {
+                "reject": {
+                    "name": "reject",
+                    "type": "Rule",
+                    "vehicleType": "HTTP",
+                    "behavior": "domain",
+                    "format": "mrs",
+                    "ruleCount": 54321,
+                    "updatedAt": "2026-12-14T11:00:00Z"
+                },
+                "apple": {
+                    "name": "Apple",
+                    "type": "Rule",
+                    "vehicleType": "Inline",
+                    "behavior": "classical",
+                    "ruleCount": 12,
+                    "updatedAt": "0001-01-01T00:00:00Z"
+                }
+            }
+        });
+        let items = parse_rule_providers_response(200, body.to_string().as_bytes()).unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].name, "Apple");
+        assert_eq!(items[0].vehicle_type, "Inline");
+        assert_eq!(items[0].behavior, "classical");
+        assert_eq!(items[0].format, None);
+        assert_eq!(items[0].rule_count, 12);
+        assert_eq!(items[0].updated_at, None);
+        assert_eq!(items[1].name, "reject");
+        assert_eq!(items[1].vehicle_type, "HTTP");
+        assert_eq!(items[1].behavior, "domain");
+        assert_eq!(items[1].format.as_deref(), Some("mrs"));
+        assert_eq!(items[1].rule_count, 54321);
+        assert_eq!(items[1].updated_at.as_deref(), Some("2026-12-14T11:00:00Z"));
+    }
+
+    #[tokio::test]
+    async fn provider_controller_get_update_and_cache_eviction() {
+        let dir = std::env::temp_dir().join(format!("antlane-provider-ctrl-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let mgr = MihomoManager::new(&dir.join("config.json"), Arc::new(AtomicU32::new(0)));
+        mgr.config.write().unwrap().enabled = true;
+
+        let recorded_requests: Arc<Mutex<Vec<(String, String)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let recorded_ref = Arc::clone(&recorded_requests);
+        let mock = MockControllerServerGuard::spawn(move |mut stream| {
+            let rec = Arc::clone(&recorded_ref);
+            tokio::spawn(async move {
+                let mut req_buf = Vec::new();
+                let mut chunk = [0u8; 2048];
+                loop {
+                    match stream.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => {
+                            req_buf.extend_from_slice(&chunk[..n]);
+                            if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&req_buf);
+                let first_line = req_str.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("").to_string();
+                let path = parts.next().unwrap_or("").to_string();
+                rec.lock().unwrap().push((method.clone(), path.clone()));
+
+                let (status_line, body) = if method == "GET" && path == "/providers/proxies" {
+                    (
+                        "200 OK",
+                        serde_json::json!({
+                            "providers": {
+                                "sub1": {
+                                    "name": "sub1",
+                                    "vehicleType": "HTTP",
+                                    "proxies": [{ "name": "HK-01" }],
+                                    "updatedAt": "2026-12-14T12:00:00Z"
+                                }
+                            }
+                        })
+                        .to_string(),
+                    )
+                } else if method == "GET" && path == "/providers/rules" {
+                    (
+                        "200 OK",
+                        serde_json::json!({
+                            "providers": {
+                                "lan": {
+                                    "name": "lan",
+                                    "vehicleType": "HTTP",
+                                    "behavior": "ipcidr",
+                                    "format": "mrs",
+                                    "ruleCount": 10,
+                                    "updatedAt": "2026-12-14T12:05:00Z"
+                                }
+                            }
+                        })
+                        .to_string(),
+                    )
+                } else if method == "PUT"
+                    && (path == "/providers/proxies/sub1" || path == "/providers/rules/lan")
+                {
+                    ("204 No Content", String::new())
+                } else {
+                    ("404 Not Found", "{}".to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        });
+
+        *mgr.published_controller.write().unwrap() = Some((mock.port, "secret".to_string()));
+        let profile_id = Uuid::new_v4();
+        let snap_epoch_before = mgr.proxies_cache_epoch.load(Ordering::Acquire);
+        mgr.update_cached_proxies_snapshot_if_epoch(
+            snap_epoch_before,
+            MihomoProxiesSnapshot {
+                mode: MihomoMode::Rule,
+                groups: Vec::new(),
+                nodes: HashMap::new(),
+                bindable_nodes: Vec::new(),
+            },
+        );
+        {
+            let mut cache = mgr.provider_node_type_cache.write().unwrap();
+            cache.insert(
+                (Some(profile_id), "sub1".to_string(), "HK-01".to_string()),
+                (Some("Shadowsocks".to_string()), Instant::now()),
+            );
+            cache.insert(
+                (Some(profile_id), "other".to_string(), "US-01".to_string()),
+                (Some("VMess".to_string()), Instant::now()),
+            );
+        }
+
+        let proxy_providers = mgr.get_proxy_providers().await.unwrap();
+        assert_eq!(proxy_providers.len(), 1);
+        assert_eq!(proxy_providers[0].name, "sub1");
+
+        mgr.update_proxy_provider_for_caller("sub1", true).await.unwrap();
+        assert!(!mgr.has_cached_proxies_snapshot());
+        assert_ne!(mgr.proxies_cache_epoch.load(Ordering::Acquire), snap_epoch_before);
+        {
+            let cache = mgr.provider_node_type_cache.read().unwrap();
+            assert!(!cache.contains_key(&(Some(profile_id), "sub1".to_string(), "HK-01".to_string())));
+            assert!(cache.contains_key(&(Some(profile_id), "other".to_string(), "US-01".to_string())));
+        }
+
+        let rule_providers = mgr.get_rule_providers().await.unwrap();
+        assert_eq!(rule_providers.len(), 1);
+        assert_eq!(rule_providers[0].name, "lan");
+        mgr.update_rule_provider_for_caller("lan", true).await.unwrap();
+
+        let reqs = recorded_requests.lock().unwrap().clone();
+        assert!(reqs.contains(&("GET".to_string(), "/providers/proxies".to_string())));
+        assert!(reqs.contains(&("PUT".to_string(), "/providers/proxies/sub1".to_string())));
+        assert!(reqs.contains(&("GET".to_string(), "/providers/rules".to_string())));
+        assert!(reqs.contains(&("PUT".to_string(), "/providers/rules/lan".to_string())));
+
+        drop(mock);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn provider_update_system_updater_privilege_guards() {
+        let dir = std::env::temp_dir().join(format!("antlane-provider-guard-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let mgr = MihomoManager::new(&dir.join("config.json"), Arc::new(AtomicU32::new(0)));
+        mgr.config.write().unwrap().enabled = true;
+
+        // System updater disabled -> standard user allowed
+        assert!(mgr.ensure_proxy_provider_update_allowed_for_system_updater(false).is_ok());
+        assert!(mgr.ensure_rule_provider_update_allowed_for_system_updater(false).is_ok());
+
+        // System updater enabled without explicit target -> standard user denied, admin allowed
+        *mgr.system_updater.write().unwrap() = SystemUpdaterProxyConfig {
+            enabled: true,
+            target_override: None,
+            fallback_proxy_id: None,
+            bypass_microsoft_update: true,
+        };
+        assert!(mgr.ensure_proxy_provider_update_allowed_for_system_updater(false).is_err());
+        assert!(mgr.ensure_rule_provider_update_allowed_for_system_updater(false).is_err());
+        assert!(mgr.ensure_proxy_provider_update_allowed_for_system_updater(true).is_ok());
+        assert!(mgr.ensure_rule_provider_update_allowed_for_system_updater(true).is_ok());
+
+        // System updater pinned to DIRECT -> both allowed for standard user
+        *mgr.system_updater.write().unwrap() = SystemUpdaterProxyConfig {
+            enabled: true,
+            target_override: Some("DIRECT".to_string()),
+            fallback_proxy_id: None,
+            bypass_microsoft_update: true,
+        };
+        assert!(mgr.ensure_proxy_provider_update_allowed_for_system_updater(false).is_ok());
+        assert!(mgr.ensure_rule_provider_update_allowed_for_system_updater(false).is_ok());
+
+        // System updater pinned to subscription group -> proxy-provider denied, rule-provider allowed
+        *mgr.system_updater.write().unwrap() = SystemUpdaterProxyConfig {
+            enabled: true,
+            target_override: Some("Proxy".to_string()),
+            fallback_proxy_id: None,
+            bypass_microsoft_update: true,
+        };
+        assert!(mgr.ensure_proxy_provider_update_allowed_for_system_updater(false).is_err());
+        assert!(mgr.ensure_rule_provider_update_allowed_for_system_updater(false).is_ok());
 
         let _ = fs::remove_dir_all(&dir);
     }

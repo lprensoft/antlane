@@ -211,6 +211,30 @@ export interface MihomoRuleItem {
   proxy: string;
 }
 
+export interface MihomoProviderSubscriptionInfo {
+  upload?: number | null;
+  download?: number | null;
+  total?: number | null;
+  expire?: number | null;
+}
+
+export interface MihomoProxyProviderInfo {
+  name: string;
+  vehicle_type: string;
+  proxy_count: number;
+  updated_at?: string | null;
+  subscription_info?: MihomoProviderSubscriptionInfo | null;
+}
+
+export interface MihomoRuleProviderInfo {
+  name: string;
+  vehicle_type: string;
+  behavior: string;
+  format?: string | null;
+  rule_count: number;
+  updated_at?: string | null;
+}
+
 export type DirectBlockReason =
   | "direct_mode"
   | "target_direct"
@@ -603,6 +627,7 @@ export interface BackupUiPrefs {
   auto_check_update?: boolean | null;
   include_prerelease?: boolean | null;
   lightweight_mode?: boolean | null;
+  proxy_groups_default_collapsed?: boolean | null;
 }
 
 export interface BackupWarning {
