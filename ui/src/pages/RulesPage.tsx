@@ -221,6 +221,8 @@ export function RulesPage({
   const processReqSeqRef = useRef(0);
   const installedReqSeqRef = useRef(0);
   const inspectPathReqSeqRef = useRef(0);
+  const ruleSaveInFlightRef = useRef(false);
+  const ruleFormEpochRef = useRef(0);
   const pendingRuleIdsRef = useRef<Set<string>>(new Set());
   const directBypassGroupRef = useRef<HTMLDivElement | null>(null);
   const wslGroupRef = useRef<HTMLDivElement | null>(null);
@@ -287,6 +289,7 @@ export function RulesPage({
     target: ResolvedRuleTarget;
   } | null>(null);
   const [resolvedFileNotice, setResolvedFileNotice] = useState<string | null>(null);
+  const [ruleSaving, setRuleSaving] = useState(false);
 
   const inspectedTargetSuggestion =
     inspectedTargetState &&
@@ -569,6 +572,7 @@ export function RulesPage({
   };
 
   const resetRuleForm = () => {
+    ruleFormEpochRef.current += 1;
     setRuleId(crypto.randomUUID());
     setEditingRule(false);
     setRuleEnabled(true);
@@ -1100,7 +1104,7 @@ export function RulesPage({
 
   const handleSaveRule = async (e: FormEvent) => {
     e.preventDefault();
-    if (adminUnavailable) return;
+    if (adminUnavailable || ruleSaveInFlightRef.current) return;
     onError(null);
     if (!pattern.trim()) {
       onError(t("rules.errMissingTarget"));
@@ -1138,16 +1142,21 @@ export function RulesPage({
     const finalBypassLanDirect =
       actionType === "proxy" ? bypassLanDirect : false;
 
-    let effectiveMatchMode = matchMode;
-    let effectivePattern = pattern.trim();
-    let effectiveName = ruleName.trim();
+    ruleSaveInFlightRef.current = true;
+    setRuleSaving(true);
+    const saveEpoch = ruleFormEpochRef.current;
 
-    if (
-      (effectiveMatchMode === "executable_path" || effectiveMatchMode === "directory_prefix") &&
-      needsStrictFileResolution(effectivePattern)
-    ) {
-      try {
+    try {
+      let effectiveMatchMode = matchMode;
+      let effectivePattern = pattern.trim();
+      let effectiveName = ruleName.trim();
+
+      if (
+        (effectiveMatchMode === "executable_path" || effectiveMatchMode === "directory_prefix") &&
+        needsStrictFileResolution(effectivePattern)
+      ) {
         const resolved = await api.resolveRuleTargetFile(effectivePattern);
+        if (saveEpoch !== ruleFormEpochRef.current) return;
         effectiveMatchMode =
           resolved.kind === "package_family" ? "package_family" : "executable_path";
         effectivePattern = resolved.pattern;
@@ -1158,67 +1167,74 @@ export function RulesPage({
         setPattern(effectivePattern);
         setInspectedTargetState(null);
         setResolvedFileNotice(formatResolvedSourceNotice(resolved));
-      } catch (err) {
-        onError(String(err));
-        return;
-      }
-    } else if (
-      effectiveMatchMode === "executable_path" &&
-      looksInspectableRuleTargetPath(effectivePattern)
-    ) {
-      const unquoted = stripOuterQuotesIfLocalFilePath(effectivePattern);
-      if (unquoted) {
-        effectivePattern = unquoted;
-        setPattern(unquoted);
-      }
-      try {
-        const inspected = await api.inspectRuleTargetPath(effectivePattern);
-        if (
-          inspected &&
-          (inspected.source === "app_exec_alias" || inspected.source === "executable")
-        ) {
-          effectiveMatchMode =
-            inspected.kind === "package_family" ? "package_family" : "executable_path";
-          effectivePattern = inspected.pattern;
-          if (!effectiveName && inspected.suggested_name) {
-            effectiveName = inspected.suggested_name;
-          }
-          setMatchMode(effectiveMatchMode);
-          setPattern(effectivePattern);
-          setInspectedTargetState(null);
+      } else if (
+        effectiveMatchMode === "executable_path" &&
+        looksInspectableRuleTargetPath(effectivePattern)
+      ) {
+        const unquoted = stripOuterQuotesIfLocalFilePath(effectivePattern);
+        if (unquoted) {
+          effectivePattern = unquoted;
+          setPattern(unquoted);
         }
-      } catch {
-        // Non-fatal fallback: let backend save_rule perform standard validation
+        try {
+          const inspected = await api.inspectRuleTargetPath(effectivePattern);
+          if (saveEpoch !== ruleFormEpochRef.current) return;
+          if (
+            inspected &&
+            (inspected.source === "app_exec_alias" || inspected.source === "executable")
+          ) {
+            effectiveMatchMode =
+              inspected.kind === "package_family" ? "package_family" : "executable_path";
+            effectivePattern = inspected.pattern;
+            if (!effectiveName && inspected.suggested_name) {
+              effectiveName = inspected.suggested_name;
+            }
+            setMatchMode(effectiveMatchMode);
+            setPattern(effectivePattern);
+            setInspectedTargetState(null);
+          }
+        } catch {
+          if (saveEpoch !== ruleFormEpochRef.current) return;
+          // Non-fatal fallback: let backend save_rule perform standard validation
+        }
       }
-    }
 
-    const rule: AppRule = {
-      id: ruleId,
-      name: effectiveName || effectivePattern,
-      enabled: editingRule ? ruleEnabled : true,
-      match_mode: effectiveMatchMode,
-      pattern: effectivePattern,
-      include_children: includeChildren,
-      kill_switch: finalKillSwitch,
-      action,
-      mihomo_target: mihomoTarget,
-      allow_quic: finalAllowQuic,
-      bypass_tailscale: finalBypassTailscale,
-      bypass_lan_direct: finalBypassLanDirect,
-    };
-    try {
+      if (saveEpoch !== ruleFormEpochRef.current) return;
+
+      const rule: AppRule = {
+        id: ruleId,
+        name: effectiveName || effectivePattern,
+        enabled: editingRule ? ruleEnabled : true,
+        match_mode: effectiveMatchMode,
+        pattern: effectivePattern,
+        include_children: includeChildren,
+        kill_switch: finalKillSwitch,
+        action,
+        mihomo_target: mihomoTarget,
+        allow_quic: finalAllowQuic,
+        bypass_tailscale: finalBypassTailscale,
+        bypass_lan_direct: finalBypassLanDirect,
+      };
       await api.saveRule(rule);
+      if (saveEpoch !== ruleFormEpochRef.current) return;
       resetRuleForm();
       setShowRuleForm(false);
       await onRefreshStatus(true);
     } catch (err) {
+      if (saveEpoch !== ruleFormEpochRef.current) return;
       onError(String(err));
       await onRefreshStatus(true);
+    } finally {
+      ruleSaveInFlightRef.current = false;
+      setRuleSaving(false);
     }
   };
 
   const handleEditRule = (rule: AppRule) => {
     if (adminUnavailable) return;
+    ruleFormEpochRef.current += 1;
+    setInspectedTargetState(null);
+    setResolvedFileNotice(null);
     setRuleId(rule.id);
     setEditingRule(true);
     setShowRuleForm(true);
@@ -1428,15 +1444,15 @@ export function RulesPage({
                       : t("rules.targetPlaceholder")
                   }
                 />
-                <Button onClick={() => void handlePickExe()}>
+                <Button disabled={adminUnavailable || ruleSaving} onClick={() => void handlePickExe()}>
                   <FileIcon />
                   <span>{t("rules.pickExe")}</span>
                 </Button>
-                <Button onClick={() => void handlePickDir()}>
+                <Button disabled={adminUnavailable || ruleSaving} onClick={() => void handlePickDir()}>
                   <FolderIcon />
                   <span>{t("rules.pickDir")}</span>
                 </Button>
-                <Button onClick={handleOpenAppPicker}>
+                <Button disabled={adminUnavailable || ruleSaving} onClick={handleOpenAppPicker}>
                   <CpuIcon />
                   <span>{t("rules.pickProcess")}</span>
                 </Button>
@@ -1732,7 +1748,7 @@ export function RulesPage({
           )}
 
           <div className="form-footer">
-            <Button type="submit" variant="primary">
+            <Button type="submit" variant="primary" disabled={adminUnavailable || ruleSaving}>
               {t("rules.saveAndApply")}
             </Button>
           </div>

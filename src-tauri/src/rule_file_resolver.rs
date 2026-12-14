@@ -897,23 +897,39 @@ fn inspect_shortcut_via_com(clean_lnk_path: &str) -> RawShortcutMetadata {
     .unwrap_or_default()
 }
 
-fn extract_pfn_from_shell_appsfolder_args(args: &str) -> Option<String> {
-    let lower = args.to_ascii_lowercase();
-    let needle = "shell:appsfolder\\";
-    let mut offset = 0usize;
-    while let Some(rel) = lower[offset..].find(needle) {
-        let token_start = offset + rel + needle.len();
-        let rest = &args[token_start..];
-        let token_end = rest
-            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ','))
-            .unwrap_or(rest.len());
-        let aumid = rest[..token_end].trim();
-        if let Some(pfn) = extract_pfn_from_aumid(aumid) {
-            return Some(pfn);
-        }
-        offset = token_start;
+fn is_explorer_exe(exe_path: &str) -> bool {
+    normalize_exe_key(exe_path).rsplit('\\').next() == Some("explorer.exe")
+}
+
+fn is_disallowed_shell_pfn(pfn: &str) -> bool {
+    pfn.starts_with("microsoft.powershell_")
+}
+
+fn extract_pfn_from_explorer_appsfolder_args(raw_args: &str) -> Option<String> {
+    let mut trimmed = raw_args.trim();
+    if trimmed.is_empty() {
+        return None;
     }
-    None
+    if trimmed
+        .as_bytes()
+        .get(..3)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"/e,"))
+    {
+        trimmed = trimmed[3..].trim();
+    }
+    let (token, _) = strip_matching_quotes(trimmed);
+    if token.chars().any(char::is_whitespace) {
+        return None;
+    }
+    const PREFIX: &[u8] = br"shell:appsfolder\";
+    if !token
+        .as_bytes()
+        .get(..PREFIX.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(PREFIX))
+    {
+        return None;
+    }
+    extract_pfn_from_aumid(&token[PREFIX.len()..])
 }
 
 fn is_disallowed_generic_launcher(exe_path: &str, has_args: bool) -> bool {
@@ -945,12 +961,46 @@ fn classify_shortcut_metadata(
     read_app_exec_alias: impl Fn(&str) -> Option<String>,
     exe_exists: impl Fn(&str) -> bool,
 ) -> Result<ResolvedRuleTarget, String> {
+    let has_args = meta
+        .arguments
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+
+    let clean_target_res = meta.target_path.as_deref().map(clean_local_file_path);
+
+    if let Some(Ok((ref clean_target, _))) = clean_target_res {
+        if is_explorer_exe(clean_target) {
+            if let Some(pfn) = meta
+                .arguments
+                .as_deref()
+                .and_then(extract_pfn_from_explorer_appsfolder_args)
+            {
+                return Ok(ResolvedRuleTarget {
+                    kind: ResolvedRuleTargetKind::PackageFamily,
+                    pattern: pfn,
+                    suggested_name,
+                    source: ResolvedRuleSource::Shortcut,
+                });
+            }
+        }
+        if is_disallowed_generic_launcher(clean_target, has_args) {
+            return Err(
+                "该快捷方式通过系统启动器或命令行脚本间接启动，未能识别真实目标应用；请改用「选应用 / 进程」或直接指定目标 .exe / PackageFamily。".into(),
+            );
+        }
+    }
+
     if let Some(pfn) = meta
         .pfn_prop
         .as_deref()
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| is_valid_package_family_name(s))
     {
+        if has_args && is_disallowed_shell_pfn(&pfn) {
+            return Err(
+                "该快捷方式通过命令行脚本参数启动 PowerShell，未能识别真实目标应用；请改用「选应用 / 进程」或直接指定目标 .exe / PackageFamily。".into(),
+            );
+        }
         return Ok(ResolvedRuleTarget {
             kind: ResolvedRuleTargetKind::PackageFamily,
             pattern: pfn,
@@ -960,6 +1010,11 @@ fn classify_shortcut_metadata(
     }
 
     if let Some(pfn) = meta.aumid_prop.as_deref().and_then(extract_pfn_from_aumid) {
+        if has_args && is_disallowed_shell_pfn(&pfn) {
+            return Err(
+                "该快捷方式通过命令行脚本参数启动 PowerShell，未能识别真实目标应用；请改用「选应用 / 进程」或直接指定目标 .exe / PackageFamily。".into(),
+            );
+        }
         return Ok(ResolvedRuleTarget {
             kind: ResolvedRuleTargetKind::PackageFamily,
             pattern: pfn,
@@ -968,25 +1023,12 @@ fn classify_shortcut_metadata(
         });
     }
 
-    if let Some(pfn) = meta
-        .arguments
-        .as_deref()
-        .and_then(extract_pfn_from_shell_appsfolder_args)
-    {
-        return Ok(ResolvedRuleTarget {
-            kind: ResolvedRuleTargetKind::PackageFamily,
-            pattern: pfn,
-            suggested_name,
-            source: ResolvedRuleSource::Shortcut,
-        });
-    }
-
-    let Some(raw_target) = meta.target_path.as_deref() else {
+    let Some(target_res) = clean_target_res else {
         return Err("未能从该快捷方式解析出有效的 .exe 或 MSIX 目标。".into());
     };
 
-    let (clean_target, _) = clean_local_file_path(raw_target)
-        .map_err(|_| "快捷方式目标不是有效的本地可执行文件或 MSIX 应用。".to_string())?;
+    let (clean_target, _) =
+        target_res.map_err(|_| "快捷方式目标不是有效的本地可执行文件或 MSIX 应用。".to_string())?;
     if let Some(pfn) = read_app_exec_alias(&clean_target) {
         return Ok(ResolvedRuleTarget {
             kind: ResolvedRuleTargetKind::PackageFamily,
@@ -1003,15 +1045,6 @@ fn classify_shortcut_metadata(
             suggested_name: suggested_name.or_else(|| file_stem_name(&clean_target)),
             source: ResolvedRuleSource::Shortcut,
         });
-    }
-    let has_args = meta
-        .arguments
-        .as_deref()
-        .is_some_and(|s| !s.trim().is_empty());
-    if is_disallowed_generic_launcher(&clean_target, has_args) {
-        return Err(
-            "该快捷方式通过系统启动器或命令行脚本间接启动，未能识别真实目标应用；请改用「选应用 / 进程」或直接指定目标 .exe / PackageFamily。".into(),
-        );
     }
     let is_exe = file_extension_lower(&clean_target).as_deref() == Some("exe");
     if is_exe && exe_exists(&clean_target) {
@@ -1471,6 +1504,98 @@ mod tests {
             ..Default::default()
         };
         assert!(classify_shortcut_metadata(&cmd_with_args, None, &wa_roots, |_| None, |_| true).is_err());
+
+        // cmd.exe echoing shell:AppsFolder must NOT match Notepad
+        let cmd_echo_appsfolder = RawShortcutMetadata {
+            target_path: Some(r"C:\Windows\System32\cmd.exe".into()),
+            arguments: Some(
+                r"/k echo shell:AppsFolder\Microsoft.WindowsNotepad_8wekyb3d8bbwe!App".into(),
+            ),
+            ..Default::default()
+        };
+        assert!(
+            classify_shortcut_metadata(&cmd_echo_appsfolder, None, &wa_roots, |_| None, |_| true)
+                .is_err()
+        );
+
+        // explorer.exe with trailing/echo command must NOT match Notepad
+        let explorer_echo_appsfolder = RawShortcutMetadata {
+            target_path: Some(r"C:\Windows\explorer.exe".into()),
+            arguments: Some(
+                r"echo shell:AppsFolder\Microsoft.WindowsNotepad_8wekyb3d8bbwe!App".into(),
+            ),
+            ..Default::default()
+        };
+        assert!(classify_shortcut_metadata(
+            &explorer_echo_appsfolder,
+            None,
+            &wa_roots,
+            |_| None,
+            |_| true
+        )
+        .is_err());
+
+        // pwsh.exe AppExecLink / WindowsApps / PFN shortcuts WITH script arguments must be rejected
+        let pwsh_alias_with_script = RawShortcutMetadata {
+            target_path: Some(r"C:\Users\alice\AppData\Local\Microsoft\WindowsApps\pwsh.exe".into()),
+            arguments: Some(r"-File C:\Apps\Demo.ps1".into()),
+            ..Default::default()
+        };
+        assert!(classify_shortcut_metadata(
+            &pwsh_alias_with_script,
+            None,
+            &wa_roots,
+            |_| Some("microsoft.powershell_8wekyb3d8bbwe".into()),
+            |_| false,
+        )
+        .is_err());
+
+        let pwsh_wa_with_script = RawShortcutMetadata {
+            target_path: Some(
+                r"C:\Program Files\WindowsApps\Microsoft.PowerShell_7.4.0.0_x64__8wekyb3d8bbwe\pwsh.exe"
+                    .into(),
+            ),
+            arguments: Some(r"-File C:\Apps\Demo.ps1".into()),
+            ..Default::default()
+        };
+        assert!(classify_shortcut_metadata(
+            &pwsh_wa_with_script,
+            None,
+            &wa_roots,
+            |_| None,
+            |_| true,
+        )
+        .is_err());
+
+        let pwsh_pfn_with_script = RawShortcutMetadata {
+            pfn_prop: Some("microsoft.powershell_8wekyb3d8bbwe".into()),
+            arguments: Some(r"-File C:\Apps\Demo.ps1".into()),
+            ..Default::default()
+        };
+        assert!(classify_shortcut_metadata(
+            &pwsh_pfn_with_script,
+            None,
+            &wa_roots,
+            |_| None,
+            |_| true,
+        )
+        .is_err());
+
+        // pwsh.exe AppExecLink shortcut WITHOUT arguments resolves cleanly to PowerShell MSIX
+        let pwsh_alias_plain = RawShortcutMetadata {
+            target_path: Some(r"C:\Users\alice\AppData\Local\Microsoft\WindowsApps\pwsh.exe".into()),
+            ..Default::default()
+        };
+        let resolved_pwsh = classify_shortcut_metadata(
+            &pwsh_alias_plain,
+            Some("PowerShell 7".into()),
+            &wa_roots,
+            |_| Some("microsoft.powershell_8wekyb3d8bbwe".into()),
+            |_| false,
+        )
+        .expect("argument-free pwsh AppExecLink shortcut should resolve");
+        assert_eq!(resolved_pwsh.kind, ResolvedRuleTargetKind::PackageFamily);
+        assert_eq!(resolved_pwsh.pattern, "microsoft.powershell_8wekyb3d8bbwe");
 
         // 5. Direct desktop app shortcut succeeds
         let cursor_lnk = RawShortcutMetadata {
