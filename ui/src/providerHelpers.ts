@@ -1,5 +1,32 @@
 import type { Locale } from "./types";
 
+export interface ProviderUpdateScope {
+  profileId: string | null;
+  templateId: string | null;
+  profileUpdatedAtMs: number | null;
+  generation: number | null;
+  running: boolean;
+}
+
+export interface ProviderUpdateScopeParams {
+  expectedProfileId: string | null;
+  expectedRuntimeConfigGeneration: number | null;
+}
+
+export interface ProviderQueueSnapshot {
+  updatingNames: Record<string, boolean>;
+  updatingAll: boolean;
+  hasAnyUpdating: boolean;
+  errors: Record<string, string>;
+}
+
+export interface ProviderUpdateQueue {
+  syncScope: (nextScope: ProviderUpdateScope) => void;
+  runSingle: (name: string) => Promise<void>;
+  runAll: (names: string[]) => Promise<void>;
+  getSnapshot: () => ProviderQueueSnapshot;
+}
+
 export function isInlineProviderVehicle(vehicleType: string): boolean {
   return vehicleType.trim().toLowerCase() === "inline";
 }
@@ -45,27 +72,232 @@ export async function runBoundedProviderUpdates(
   names: string[],
   updater: (name: string) => Promise<void>,
   concurrency = 3,
+  shouldContinue?: () => boolean,
 ): Promise<{ succeeded: string[]; errors: Record<string, string> }> {
   const succeeded: string[] = [];
   const errors: Record<string, string> = {};
-  if (names.length === 0) {
+  const uniqueNames = Array.from(new Set(names));
+  if (uniqueNames.length === 0) {
     return { succeeded, errors };
   }
   let cursor = 0;
-  const workerCount = Math.min(Math.max(1, concurrency), names.length);
+  const workerCount = Math.min(Math.max(1, concurrency), uniqueNames.length);
   const workers = Array.from({ length: workerCount }, async () => {
     while (true) {
+      if (shouldContinue && !shouldContinue()) break;
       const idx = cursor++;
-      if (idx >= names.length) break;
-      const name = names[idx];
+      if (idx >= uniqueNames.length) break;
+      const name = uniqueNames[idx];
       try {
         await updater(name);
+        if (shouldContinue && !shouldContinue()) break;
         succeeded.push(name);
       } catch (err) {
+        if (shouldContinue && !shouldContinue()) break;
         errors[name] = String(err);
       }
     }
   });
   await Promise.all(workers);
   return { succeeded, errors };
+}
+
+export function createProviderUpdateQueue(deps: {
+  initialScope: ProviderUpdateScope;
+  updateProvider: (
+    name: string,
+    scope: ProviderUpdateScopeParams,
+  ) => Promise<number | void>;
+  onStateChange: (snapshot: ProviderQueueSnapshot) => void;
+  onSettled?: (succeededCount: number) => void | Promise<void>;
+}): ProviderUpdateQueue {
+  let epoch = 0;
+  let trackedScope: ProviderUpdateScope = { ...deps.initialScope };
+  let selfAdvancedGeneration: number | null = null;
+  let batchActive = false;
+  const inFlightNames = new Set<string>();
+  const queuedNames = new Set<string>();
+  let errors: Record<string, string> = {};
+
+  const buildSnapshot = (): ProviderQueueSnapshot => {
+    const updatingNames: Record<string, boolean> = {};
+    for (const name of queuedNames) {
+      updatingNames[name] = true;
+    }
+    for (const name of inFlightNames) {
+      updatingNames[name] = true;
+    }
+    return {
+      updatingNames,
+      updatingAll: batchActive,
+      hasAnyUpdating: batchActive || inFlightNames.size > 0 || queuedNames.size > 0,
+      errors: { ...errors },
+    };
+  };
+
+  const emit = () => {
+    deps.onStateChange(buildSnapshot());
+  };
+
+  const recordSelfGeneration = (nextGen: number | void) => {
+    if (
+      typeof nextGen === "number" &&
+      Number.isFinite(nextGen) &&
+      trackedScope.generation !== null &&
+      nextGen >= trackedScope.generation
+    ) {
+      trackedScope = { ...trackedScope, generation: nextGen };
+      selfAdvancedGeneration = nextGen;
+    }
+  };
+
+  const syncScope = (nextScope: ProviderUpdateScope) => {
+    const baseMatched =
+      nextScope.running === trackedScope.running &&
+      nextScope.profileId === trackedScope.profileId &&
+      nextScope.templateId === trackedScope.templateId &&
+      nextScope.profileUpdatedAtMs === trackedScope.profileUpdatedAtMs;
+
+    if (baseMatched) {
+      if (nextScope.generation === trackedScope.generation) {
+        return;
+      }
+      // Ignore stale status polls carrying an older generation than our own sequential advancement
+      if (
+        selfAdvancedGeneration !== null &&
+        nextScope.generation !== null &&
+        trackedScope.generation !== null &&
+        nextScope.generation < trackedScope.generation
+      ) {
+        return;
+      }
+    }
+
+    epoch += 1;
+    trackedScope = { ...nextScope };
+    selfAdvancedGeneration = null;
+    batchActive = false;
+    inFlightNames.clear();
+    queuedNames.clear();
+    errors = {};
+    emit();
+  };
+
+  const runSingle = async (name: string) => {
+    if (
+      !trackedScope.running ||
+      batchActive ||
+      inFlightNames.size > 0 ||
+      queuedNames.size > 0
+    ) {
+      return;
+    }
+    const callEpoch = epoch;
+    const expectedProfileId = trackedScope.profileId;
+    const expectedRuntimeConfigGeneration = trackedScope.generation;
+
+    inFlightNames.add(name);
+    if (Object.prototype.hasOwnProperty.call(errors, name)) {
+      const nextErrors = { ...errors };
+      delete nextErrors[name];
+      errors = nextErrors;
+    }
+    emit();
+
+    let succeeded = false;
+    try {
+      const nextGen = await deps.updateProvider(name, {
+        expectedProfileId,
+        expectedRuntimeConfigGeneration,
+      });
+      if (epoch !== callEpoch) return;
+      recordSelfGeneration(nextGen);
+      succeeded = true;
+    } catch (err) {
+      if (epoch !== callEpoch) return;
+      errors = { ...errors, [name]: String(err) };
+    } finally {
+      if (epoch === callEpoch) {
+        inFlightNames.delete(name);
+        emit();
+      }
+    }
+
+    if (succeeded && epoch === callEpoch) {
+      await deps.onSettled?.(1);
+    }
+  };
+
+  const runAll = async (names: string[]) => {
+    const uniqueNames = Array.from(new Set(names));
+    if (
+      !trackedScope.running ||
+      batchActive ||
+      inFlightNames.size > 0 ||
+      queuedNames.size > 0 ||
+      uniqueNames.length === 0
+    ) {
+      return;
+    }
+
+    const callEpoch = epoch;
+    batchActive = true;
+    for (const name of uniqueNames) {
+      queuedNames.add(name);
+    }
+    if (Object.keys(errors).length > 0) {
+      const nextErrors = { ...errors };
+      for (const name of uniqueNames) {
+        delete nextErrors[name];
+      }
+      errors = nextErrors;
+    }
+    emit();
+
+    let succeededCount = 0;
+    try {
+      for (const name of uniqueNames) {
+        if (epoch !== callEpoch) break;
+        queuedNames.delete(name);
+        inFlightNames.add(name);
+        emit();
+
+        try {
+          const nextGen = await deps.updateProvider(name, {
+            expectedProfileId: trackedScope.profileId,
+            expectedRuntimeConfigGeneration: trackedScope.generation,
+          });
+          if (epoch !== callEpoch) break;
+          recordSelfGeneration(nextGen);
+          succeededCount += 1;
+        } catch (err) {
+          if (epoch !== callEpoch) break;
+          errors = { ...errors, [name]: String(err) };
+        } finally {
+          if (epoch === callEpoch) {
+            inFlightNames.delete(name);
+            emit();
+          }
+        }
+      }
+    } finally {
+      if (epoch === callEpoch) {
+        batchActive = false;
+        queuedNames.clear();
+        inFlightNames.clear();
+        emit();
+      }
+    }
+
+    if (succeededCount > 0 && epoch === callEpoch) {
+      await deps.onSettled?.(succeededCount);
+    }
+  };
+
+  return {
+    syncScope,
+    runSingle,
+    runAll,
+    getSnapshot: buildSnapshot,
+  };
 }

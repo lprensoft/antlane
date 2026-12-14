@@ -1015,9 +1015,21 @@ pub enum IpcRequest {
     },
     GetMihomoRules,
     GetMihomoProxyProviders,
-    UpdateMihomoProxyProvider { name: String },
+    UpdateMihomoProxyProvider {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_profile_id: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_runtime_config_generation: Option<u64>,
+    },
     GetMihomoRuleProviders,
-    UpdateMihomoRuleProvider { name: String },
+    UpdateMihomoRuleProvider {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_profile_id: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_runtime_config_generation: Option<u64>,
+    },
     ListGeoAssets,
     UpdateGeoAsset {
         name: String,
@@ -1195,6 +1207,7 @@ pub enum IpcResponse {
     MihomoRules { rules: Vec<MihomoRuleItem> },
     MihomoProxyProviders { items: Vec<MihomoProxyProviderInfo> },
     MihomoRuleProviders { items: Vec<MihomoRuleProviderInfo> },
+    MihomoProviderUpdated { runtime_config_generation: u64 },
     GeoAssets { assets: Vec<GeoAssetInfo> },
     MihomoDelayResult {
         name: String,
@@ -1394,10 +1407,14 @@ mod tests {
             IpcRequest::GetMihomoProxyProviders,
             IpcRequest::UpdateMihomoProxyProvider {
                 name: "sub1".to_string(),
+                expected_profile_id: None,
+                expected_runtime_config_generation: None,
             },
             IpcRequest::GetMihomoRuleProviders,
             IpcRequest::UpdateMihomoRuleProvider {
                 name: "direct".to_string(),
+                expected_profile_id: None,
+                expected_runtime_config_generation: None,
             },
             IpcRequest::ListGeoAssets,
             IpcRequest::UpdateGeoAsset {

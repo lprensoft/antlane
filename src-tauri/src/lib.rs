@@ -1300,12 +1300,23 @@ async fn get_mihomo_proxy_providers() -> Result<Vec<MihomoProxyProviderInfo>, St
 }
 
 #[tauri::command]
-async fn update_mihomo_proxy_provider(name: String) -> Result<(), String> {
-    match ipc_client::request(IpcRequest::UpdateMihomoProxyProvider { name })
-        .await
-        .map_err(map_err)?
+async fn update_mihomo_proxy_provider(
+    name: String,
+    expected_profile_id: Option<Uuid>,
+    expected_runtime_config_generation: Option<u64>,
+) -> Result<u64, String> {
+    match ipc_client::request(IpcRequest::UpdateMihomoProxyProvider {
+        name,
+        expected_profile_id,
+        expected_runtime_config_generation,
+    })
+    .await
+    .map_err(map_err)?
     {
-        IpcResponse::Ok => Ok(()),
+        IpcResponse::MihomoProviderUpdated {
+            runtime_config_generation,
+        } => Ok(runtime_config_generation),
+        IpcResponse::Ok => Ok(0),
         IpcResponse::Error { message } => Err(message),
         _ => Err("Unexpected IPC response".into()),
     }
@@ -1324,12 +1335,23 @@ async fn get_mihomo_rule_providers() -> Result<Vec<MihomoRuleProviderInfo>, Stri
 }
 
 #[tauri::command]
-async fn update_mihomo_rule_provider(name: String) -> Result<(), String> {
-    match ipc_client::request(IpcRequest::UpdateMihomoRuleProvider { name })
-        .await
-        .map_err(map_err)?
+async fn update_mihomo_rule_provider(
+    name: String,
+    expected_profile_id: Option<Uuid>,
+    expected_runtime_config_generation: Option<u64>,
+) -> Result<u64, String> {
+    match ipc_client::request(IpcRequest::UpdateMihomoRuleProvider {
+        name,
+        expected_profile_id,
+        expected_runtime_config_generation,
+    })
+    .await
+    .map_err(map_err)?
     {
-        IpcResponse::Ok => Ok(()),
+        IpcResponse::MihomoProviderUpdated {
+            runtime_config_generation,
+        } => Ok(runtime_config_generation),
+        IpcResponse::Ok => Ok(0),
         IpcResponse::Error { message } => Err(message),
         _ => Err("Unexpected IPC response".into()),
     }

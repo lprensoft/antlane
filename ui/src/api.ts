@@ -192,12 +192,34 @@ export const api = {
   getMihomoRules: () => invoke<MihomoRuleItem[]>("get_mihomo_rules"),
   getMihomoProxyProviders: () =>
     invoke<MihomoProxyProviderInfo[]>("get_mihomo_proxy_providers"),
-  updateMihomoProxyProvider: (name: string) =>
-    invoke<void>("update_mihomo_proxy_provider", { name }),
+  updateMihomoProxyProvider: (
+    name: string,
+    scope?: {
+      expectedProfileId?: string | null;
+      expectedRuntimeConfigGeneration?: number | null;
+    },
+  ) =>
+    invoke<number>("update_mihomo_proxy_provider", {
+      name,
+      expectedProfileId: scope?.expectedProfileId ?? null,
+      expectedRuntimeConfigGeneration:
+        scope?.expectedRuntimeConfigGeneration ?? null,
+    }),
   getMihomoRuleProviders: () =>
     invoke<MihomoRuleProviderInfo[]>("get_mihomo_rule_providers"),
-  updateMihomoRuleProvider: (name: string) =>
-    invoke<void>("update_mihomo_rule_provider", { name }),
+  updateMihomoRuleProvider: (
+    name: string,
+    scope?: {
+      expectedProfileId?: string | null;
+      expectedRuntimeConfigGeneration?: number | null;
+    },
+  ) =>
+    invoke<number>("update_mihomo_rule_provider", {
+      name,
+      expectedProfileId: scope?.expectedProfileId ?? null,
+      expectedRuntimeConfigGeneration:
+        scope?.expectedRuntimeConfigGeneration ?? null,
+    }),
   listGeoAssets: () => invoke<GeoAssetInfo[]>("list_geo_assets"),
   updateGeoAsset: (name: string, useProxy: boolean) =>
     invoke<GeoAssetInfo[]>("update_geo_asset", { name, useProxy }),

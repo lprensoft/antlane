@@ -155,6 +155,11 @@ export function MihomoProxiesPanel({
       });
   }, [snapshot, search, customProxyByMihomoName]);
 
+  const visibleGroupNames = useMemo(
+    () => visibleGroups.map((g) => g.name),
+    [visibleGroups],
+  );
+
   const resolveDelay = (name: string): number | null => {
     if (Object.prototype.hasOwnProperty.call(localDelays, name)) {
       return localDelays[name];
@@ -283,10 +288,6 @@ export function MihomoProxiesPanel({
 
   const currentMode = snapshot?.mode ?? mihomoStatus.config.mode;
   const searchActive = search.trim().length > 0;
-  const visibleGroupNames = useMemo(
-    () => visibleGroups.map((g) => g.name),
-    [visibleGroups],
-  );
   const allGroupsCollapsed = areAllGroupsCollapsed(
     visibleGroupNames,
     defaultCollapsed,
@@ -399,16 +400,19 @@ export function MihomoProxiesPanel({
             return (
               <div key={group.name} className="proxy-group-card">
                 <div
-                  className="proxy-group-header"
-                  onClick={() =>
+                  className={`proxy-group-header ${
+                    searchActive ? "is-search-locked" : ""
+                  }`}
+                  onClick={() => {
+                    if (searchActive) return;
                     onChangeCollapseOverrides((prev) =>
                       toggleSingleGroupCollapse(
                         prev,
                         group.name,
                         defaultCollapsed,
                       ),
-                    )
-                  }
+                    );
+                  }}
                 >
                   <div className="proxy-group-title-left">
                     <span

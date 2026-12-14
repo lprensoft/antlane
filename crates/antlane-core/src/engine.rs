@@ -5000,14 +5000,42 @@ impl AntlaneEngine {
         &self,
         name: &str,
         caller_elevated: bool,
-    ) -> Result<()> {
+        expected_profile_id: Option<Uuid>,
+        expected_runtime_config_generation: Option<u64>,
+    ) -> Result<u64> {
         self.ensure_config_writable()?;
-        self.mihomo
-            .update_proxy_provider_for_caller(name, caller_elevated)
-            .await?;
+        let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
+        let outcome = match self
+            .mihomo
+            .update_proxy_provider_for_caller(
+                name,
+                caller_elevated,
+                block_ipv6,
+                expected_profile_id,
+                expected_runtime_config_generation,
+            )
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                self.sync_mihomo_runtime_to_state().await;
+                return Err(e);
+            }
+        };
         self.sync_mihomo_runtime_to_state().await;
         self.state.clear_caches();
-        Ok(())
+        if outcome.direct_blocks_changed {
+            let _ = self.sync_wfp_state().await;
+        }
+        if outcome.realigned || outcome.dns_changed {
+            if let Err(e) = flush_windows_dns_cache() {
+                warn!(
+                    "Auto DNS cache flush failed after proxy-provider update changed DNS strategy: {}",
+                    e
+                );
+            }
+        }
+        Ok(outcome.runtime_config_generation)
     }
 
     pub async fn get_mihomo_rule_providers(&self) -> Result<Vec<MihomoRuleProviderInfo>> {
@@ -5018,12 +5046,18 @@ impl AntlaneEngine {
         &self,
         name: &str,
         caller_elevated: bool,
-    ) -> Result<()> {
+        expected_profile_id: Option<Uuid>,
+        expected_runtime_config_generation: Option<u64>,
+    ) -> Result<u64> {
         self.ensure_config_writable()?;
         self.mihomo
-            .update_rule_provider_for_caller(name, caller_elevated)
-            .await?;
-        Ok(())
+            .update_rule_provider_for_caller(
+                name,
+                caller_elevated,
+                expected_profile_id,
+                expected_runtime_config_generation,
+            )
+            .await
     }
 
     pub fn list_geo_assets(&self) -> Vec<GeoAssetInfo> {

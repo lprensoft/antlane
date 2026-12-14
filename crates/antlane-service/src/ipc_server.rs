@@ -771,12 +771,23 @@ impl RequestHandler for AntlaneEngine {
                         },
                     }
                 }
-                IpcRequest::UpdateMihomoProxyProvider { name } => {
+                IpcRequest::UpdateMihomoProxyProvider {
+                    name,
+                    expected_profile_id,
+                    expected_runtime_config_generation,
+                } => {
                     match self
-                        .update_mihomo_proxy_provider_for_caller(&name, client_elevated)
+                        .update_mihomo_proxy_provider_for_caller(
+                            &name,
+                            client_elevated,
+                            expected_profile_id,
+                            expected_runtime_config_generation,
+                        )
                         .await
                     {
-                        Ok(()) => IpcResponse::Ok,
+                        Ok(runtime_config_generation) => IpcResponse::MihomoProviderUpdated {
+                            runtime_config_generation,
+                        },
                         Err(e) => IpcResponse::Error {
                             message: e.to_string(),
                         },
@@ -790,12 +801,23 @@ impl RequestHandler for AntlaneEngine {
                         },
                     }
                 }
-                IpcRequest::UpdateMihomoRuleProvider { name } => {
+                IpcRequest::UpdateMihomoRuleProvider {
+                    name,
+                    expected_profile_id,
+                    expected_runtime_config_generation,
+                } => {
                     match self
-                        .update_mihomo_rule_provider_for_caller(&name, client_elevated)
+                        .update_mihomo_rule_provider_for_caller(
+                            &name,
+                            client_elevated,
+                            expected_profile_id,
+                            expected_runtime_config_generation,
+                        )
                         .await
                     {
-                        Ok(()) => IpcResponse::Ok,
+                        Ok(runtime_config_generation) => IpcResponse::MihomoProviderUpdated {
+                            runtime_config_generation,
+                        },
                         Err(e) => IpcResponse::Error {
                             message: e.to_string(),
                         },

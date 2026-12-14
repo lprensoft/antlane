@@ -4838,6 +4838,10 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
   background: var(--card-hover);
 }
 
+.proxy-group-header.is-search-locked {
+  cursor: default;
+}
+
 .proxy-group-title-left {
   display: flex;
   align-items: center;

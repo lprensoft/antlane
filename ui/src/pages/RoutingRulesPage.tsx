@@ -2,9 +2,12 @@ import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } fro
 import { api } from "../api";
 import type { TranslationKey } from "../i18n";
 import {
+  createProviderUpdateQueue,
   formatProviderUpdatedAt,
   isInlineProviderVehicle,
-  runBoundedProviderUpdates,
+  type ProviderQueueSnapshot,
+  type ProviderUpdateQueue,
+  type ProviderUpdateScope,
 } from "../providerHelpers";
 import {
   BUILTIN_TEMPLATE_CLASH_FILTER_ID,
@@ -288,14 +291,13 @@ export function RoutingRulesPage({
 
   // Rule providers state
   const [ruleProviderSearch, setRuleProviderSearch] = useState("");
-  const [updatingRuleProviders, setUpdatingRuleProviders] = useState<
-    Record<string, boolean>
-  >({});
-  const [updatingAllRuleProviders, setUpdatingAllRuleProviders] =
-    useState(false);
-  const [ruleProviderErrors, setRuleProviderErrors] = useState<
-    Record<string, string>
-  >({});
+  const [ruleProviderQueueState, setRuleProviderQueueState] =
+    useState<ProviderQueueSnapshot>({
+      updatingNames: {},
+      updatingAll: false,
+      hasAnyUpdating: false,
+      errors: {},
+    });
 
   // Routing templates state
   const [tplBusy, setTplBusy] = useState(false);
@@ -327,6 +329,53 @@ export function RoutingRulesPage({
 
   const mihomoRunning = Boolean(!serviceOffline && status?.mihomo?.running);
   const hasActiveProfile = Boolean(status?.mihomo?.has_profile);
+  const ruleProviderScope = useMemo<ProviderUpdateScope>(
+    () => ({
+      profileId: status?.mihomo?.active_profile_id ?? null,
+      templateId: status?.mihomo?.active_routing_template_id ?? null,
+      profileUpdatedAtMs: status?.mihomo?.active_profile_updated_at_ms ?? null,
+      generation: status?.mihomo?.runtime_config_generation ?? null,
+      running: mihomoRunning,
+    }),
+    [
+      status?.mihomo?.active_profile_id,
+      status?.mihomo?.active_routing_template_id,
+      status?.mihomo?.active_profile_updated_at_ms,
+      status?.mihomo?.runtime_config_generation,
+      mihomoRunning,
+    ],
+  );
+  const ruleProviderCallbacksRef = useRef({
+    onRefreshRuleProviders,
+    onRefreshActiveRules,
+  });
+  ruleProviderCallbacksRef.current = {
+    onRefreshRuleProviders,
+    onRefreshActiveRules,
+  };
+  const ruleProviderQueueRef = useRef<ProviderUpdateQueue | null>(null);
+  if (!ruleProviderQueueRef.current) {
+    ruleProviderQueueRef.current = createProviderUpdateQueue({
+      initialScope: ruleProviderScope,
+      updateProvider: (name, scope) =>
+        api.updateMihomoRuleProvider(name, scope),
+      onStateChange: setRuleProviderQueueState,
+      onSettled: async () => {
+        await Promise.all([
+          ruleProviderCallbacksRef.current.onRefreshRuleProviders(true),
+          ruleProviderCallbacksRef.current.onRefreshActiveRules(true),
+        ]);
+      },
+    });
+  }
+  useEffect(() => {
+    ruleProviderQueueRef.current?.syncScope(ruleProviderScope);
+  }, [ruleProviderScope]);
+
+  const updatingRuleProviders = ruleProviderQueueState.updatingNames;
+  const updatingAllRuleProviders = ruleProviderQueueState.updatingAll;
+  const hasAnyRuleProviderUpdating = ruleProviderQueueState.hasAnyUpdating;
+  const ruleProviderErrors = ruleProviderQueueState.errors;
 
   const filteredRuleProviders = useMemo(() => {
     const items = ruleProviders ?? [];
@@ -350,75 +399,15 @@ export function RoutingRulesPage({
   );
 
   const handleUpdateSingleRuleProvider = async (name: string) => {
-    if (updatingRuleProviders[name] || updatingAllRuleProviders) return;
     onError(null);
-    setUpdatingRuleProviders((prev) => ({ ...prev, [name]: true }));
-    setRuleProviderErrors((prev) => {
-      if (!Object.prototype.hasOwnProperty.call(prev, name)) return prev;
-      const next = { ...prev };
-      delete next[name];
-      return next;
-    });
-    try {
-      await api.updateMihomoRuleProvider(name);
-      await Promise.all([
-        onRefreshRuleProviders(true),
-        onRefreshActiveRules(true),
-      ]);
-    } catch (err) {
-      setRuleProviderErrors((prev) => ({ ...prev, [name]: String(err) }));
-    } finally {
-      setUpdatingRuleProviders((prev) => ({ ...prev, [name]: false }));
-    }
+    ruleProviderQueueRef.current?.syncScope(ruleProviderScope);
+    await ruleProviderQueueRef.current?.runSingle(name);
   };
 
   const handleUpdateAllRuleProviders = async () => {
-    if (
-      updatingAllRuleProviders ||
-      updatableRuleProviderNames.length === 0
-    ) {
-      return;
-    }
     onError(null);
-    setUpdatingAllRuleProviders(true);
-    setUpdatingRuleProviders((prev) => {
-      const next = { ...prev };
-      for (const name of updatableRuleProviderNames) {
-        next[name] = true;
-      }
-      return next;
-    });
-    setRuleProviderErrors((prev) => {
-      const next = { ...prev };
-      for (const name of updatableRuleProviderNames) {
-        delete next[name];
-      }
-      return next;
-    });
-    try {
-      const { succeeded, errors } = await runBoundedProviderUpdates(
-        updatableRuleProviderNames,
-        (name) => api.updateMihomoRuleProvider(name),
-      );
-      if (Object.keys(errors).length > 0) {
-        setRuleProviderErrors((prev) => ({ ...prev, ...errors }));
-      }
-      if (succeeded.length > 0) {
-        await Promise.all([
-          onRefreshRuleProviders(true),
-          onRefreshActiveRules(true),
-        ]);
-      }
-    } finally {
-      setUpdatingRuleProviders((prev) => {
-        const next = { ...prev };
-        for (const name of updatableRuleProviderNames) {
-          next[name] = false;
-        }
-        return next;
-      });
-      setUpdatingAllRuleProviders(false);
-    }
+    ruleProviderQueueRef.current?.syncScope(ruleProviderScope);
+    await ruleProviderQueueRef.current?.runAll(updatableRuleProviderNames);
   };
   const activeProfileName = status?.mihomo?.active_profile_name ?? null;
   const subRoutingState: SubscriptionRoutingState | null = !hasActiveProfile
@@ -1086,7 +1075,7 @@ export function RoutingRulesPage({
               <RefreshIcon className={activeRulesLoading ? "spin" : ""} />
               <span>{t("routing.refreshBtn")}</span>
             </Button>
-          ) : activeSubTab === "templates" ? (
+          ) : activeSubTab === "providers" ? undefined : activeSubTab === "templates" ? (
             <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
               <Button
                 disabled={serviceOffline || tplBusy}
@@ -1423,7 +1412,7 @@ export function RoutingRulesPage({
                 <div className="providers-toolbar-actions">
                   <Button
                     size="sm"
-                    disabled={ruleProvidersLoading || updatingAllRuleProviders}
+                    disabled={ruleProvidersLoading || hasAnyRuleProviderUpdating}
                     onClick={() => void onRefreshRuleProviders(false)}
                   >
                     <RefreshIcon />
@@ -1433,7 +1422,7 @@ export function RoutingRulesPage({
                     variant="primary"
                     size="sm"
                     disabled={
-                      updatingAllRuleProviders ||
+                      hasAnyRuleProviderUpdating ||
                       updatableRuleProviderNames.length === 0
                     }
                     onClick={() => void handleUpdateAllRuleProviders()}
@@ -1524,7 +1513,7 @@ export function RoutingRulesPage({
                               disabled={
                                 isInline ||
                                 isUpdating ||
-                                updatingAllRuleProviders
+                                hasAnyRuleProviderUpdating
                               }
                               title={
                                 isInline
