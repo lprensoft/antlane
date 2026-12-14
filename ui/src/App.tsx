@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { api } from "./api";
 import { AlertIcon, RefreshIcon, ShieldIcon } from "./components/Icons";
@@ -1617,6 +1617,12 @@ export default function App() {
     page === "logs" ||
     page === "connections" ||
     (page === "routing" && routingSubTab === "active");
+
+  useLayoutEffect(() => {
+    if (workspaceRef.current) {
+      workspaceRef.current.scrollTop = 0;
+    }
+  }, [page, isFillHeightPage]);
 
   return (
     <div className="app-layout">
