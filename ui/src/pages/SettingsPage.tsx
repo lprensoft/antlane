@@ -563,8 +563,7 @@ export function SettingsPage({
     renamedCopyWorkingWithoutSource,
     showRepairButton,
   } = computeCoreMissingStates(status);
-  const coreRecoveryPending =
-    !isUsingCustomBinary && Boolean(status?.mihomo?.core_recovery_pending);
+  const coreRecoveryPending = Boolean(status?.mihomo?.core_recovery_pending);
   const coreVersionLabel =
     status?.mihomo?.version?.trim() ||
     managedCore?.version?.trim() ||

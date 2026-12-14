@@ -266,17 +266,35 @@ describe("mihomoCoreUpdateHelpers", () => {
     assert.equal(state.managedCore, null);
     assert.equal(state.canResetManaged, true);
 
-    // Custom binary mode keeps reset/recovery disabled
-    const customStatus = makeEngineStatus({
+    // Custom binary mode still exposes recovery banner + reset when core_recovery_pending is true
+    const customPendingStatus = makeEngineStatus({
       core_source: "custom",
       has_custom_binary: true,
       managed_core: null,
       core_recovery_pending: true,
       config: { enabled: true, custom_binary_path: "C:\\custom\\mihomo.exe" },
     });
-    const customState = resolveModalCurrentCoreState(customStatus, null);
-    assert.equal(customState.coreRecoveryPending, false);
-    assert.equal(customState.canResetManaged, false);
+    const customPendingState = resolveModalCurrentCoreState(
+      customPendingStatus,
+      null,
+    );
+    assert.equal(customPendingState.coreRecoveryPending, true);
+    assert.equal(customPendingState.canResetManaged, true);
+
+    // Custom binary mode keeps reset disabled when no recovery is pending
+    const customCleanStatus = makeEngineStatus({
+      core_source: "custom",
+      has_custom_binary: true,
+      managed_core: null,
+      core_recovery_pending: false,
+      config: { enabled: true, custom_binary_path: "C:\\custom\\mihomo.exe" },
+    });
+    const customCleanState = resolveModalCurrentCoreState(
+      customCleanStatus,
+      null,
+    );
+    assert.equal(customCleanState.coreRecoveryPending, false);
+    assert.equal(customCleanState.canResetManaged, false);
   });
 
   it("caps consecutive poll failures and triggers disconnect at threshold", () => {
