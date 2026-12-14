@@ -2,12 +2,9 @@ import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } fro
 import { api } from "../api";
 import type { TranslationKey } from "../i18n";
 import {
-  createProviderUpdateQueue,
   formatProviderUpdatedAt,
   isInlineProviderVehicle,
   type ProviderQueueSnapshot,
-  type ProviderUpdateQueue,
-  type ProviderUpdateScope,
 } from "../providerHelpers";
 import {
   BUILTIN_TEMPLATE_CLASH_FILTER_ID,
@@ -73,6 +70,7 @@ interface RoutingRulesPageProps {
   activeRulesLoading: boolean;
   ruleProviders: MihomoRuleProviderInfo[] | null;
   ruleProvidersLoading: boolean;
+  ruleProviderQueueState: ProviderQueueSnapshot;
   routingTemplates: RoutingTemplate[];
   activeRoutingTemplateId: string | null;
   subscriptionRouting: SubscriptionRoutingSummary | null;
@@ -80,6 +78,8 @@ interface RoutingRulesPageProps {
   t: (key: TranslationKey, params?: Record<string, string | number>) => string;
   onRefreshActiveRules: (silent?: boolean) => Promise<void>;
   onRefreshRuleProviders: (silent?: boolean) => Promise<void>;
+  onUpdateRuleProvider: (name: string) => Promise<void>;
+  onUpdateAllRuleProviders: () => Promise<void>;
   onSaveMihomoPatch: (patch: Partial<MihomoConfig>) => Promise<boolean>;
   onTemplatesChanged: () => Promise<void>;
   onGoProfiles: () => void;
@@ -265,6 +265,7 @@ export function RoutingRulesPage({
   activeRulesLoading,
   ruleProviders,
   ruleProvidersLoading,
+  ruleProviderQueueState,
   routingTemplates,
   activeRoutingTemplateId,
   subscriptionRouting,
@@ -272,6 +273,8 @@ export function RoutingRulesPage({
   t,
   onRefreshActiveRules,
   onRefreshRuleProviders,
+  onUpdateRuleProvider,
+  onUpdateAllRuleProviders,
   onSaveMihomoPatch,
   onTemplatesChanged,
   onGoProfiles,
@@ -291,13 +294,6 @@ export function RoutingRulesPage({
 
   // Rule providers state
   const [ruleProviderSearch, setRuleProviderSearch] = useState("");
-  const [ruleProviderQueueState, setRuleProviderQueueState] =
-    useState<ProviderQueueSnapshot>({
-      updatingNames: {},
-      updatingAll: false,
-      hasAnyUpdating: false,
-      errors: {},
-    });
 
   // Routing templates state
   const [tplBusy, setTplBusy] = useState(false);
@@ -329,48 +325,6 @@ export function RoutingRulesPage({
 
   const mihomoRunning = Boolean(!serviceOffline && status?.mihomo?.running);
   const hasActiveProfile = Boolean(status?.mihomo?.has_profile);
-  const ruleProviderScope = useMemo<ProviderUpdateScope>(
-    () => ({
-      profileId: status?.mihomo?.active_profile_id ?? null,
-      templateId: status?.mihomo?.active_routing_template_id ?? null,
-      profileUpdatedAtMs: status?.mihomo?.active_profile_updated_at_ms ?? null,
-      generation: status?.mihomo?.runtime_config_generation ?? null,
-      running: mihomoRunning,
-    }),
-    [
-      status?.mihomo?.active_profile_id,
-      status?.mihomo?.active_routing_template_id,
-      status?.mihomo?.active_profile_updated_at_ms,
-      status?.mihomo?.runtime_config_generation,
-      mihomoRunning,
-    ],
-  );
-  const ruleProviderCallbacksRef = useRef({
-    onRefreshRuleProviders,
-    onRefreshActiveRules,
-  });
-  ruleProviderCallbacksRef.current = {
-    onRefreshRuleProviders,
-    onRefreshActiveRules,
-  };
-  const ruleProviderQueueRef = useRef<ProviderUpdateQueue | null>(null);
-  if (!ruleProviderQueueRef.current) {
-    ruleProviderQueueRef.current = createProviderUpdateQueue({
-      initialScope: ruleProviderScope,
-      updateProvider: (name, scope) =>
-        api.updateMihomoRuleProvider(name, scope),
-      onStateChange: setRuleProviderQueueState,
-      onSettled: async () => {
-        await Promise.all([
-          ruleProviderCallbacksRef.current.onRefreshRuleProviders(true),
-          ruleProviderCallbacksRef.current.onRefreshActiveRules(true),
-        ]);
-      },
-    });
-  }
-  useEffect(() => {
-    ruleProviderQueueRef.current?.syncScope(ruleProviderScope);
-  }, [ruleProviderScope]);
 
   const updatingRuleProviders = ruleProviderQueueState.updatingNames;
   const updatingAllRuleProviders = ruleProviderQueueState.updatingAll;
@@ -397,18 +351,6 @@ export function RoutingRulesPage({
         .map((p) => p.name),
     [ruleProviders],
   );
-
-  const handleUpdateSingleRuleProvider = async (name: string) => {
-    onError(null);
-    ruleProviderQueueRef.current?.syncScope(ruleProviderScope);
-    await ruleProviderQueueRef.current?.runSingle(name);
-  };
-
-  const handleUpdateAllRuleProviders = async () => {
-    onError(null);
-    ruleProviderQueueRef.current?.syncScope(ruleProviderScope);
-    await ruleProviderQueueRef.current?.runAll(updatableRuleProviderNames);
-  };
   const activeProfileName = status?.mihomo?.active_profile_name ?? null;
   const subRoutingState: SubscriptionRoutingState | null = !hasActiveProfile
     ? null
@@ -1423,9 +1365,10 @@ export function RoutingRulesPage({
                     size="sm"
                     disabled={
                       hasAnyRuleProviderUpdating ||
+                      ruleProviders === null ||
                       updatableRuleProviderNames.length === 0
                     }
-                    onClick={() => void handleUpdateAllRuleProviders()}
+                    onClick={() => void onUpdateAllRuleProviders()}
                   >
                     <RefreshIcon
                       className={updatingAllRuleProviders ? "spin" : undefined}
@@ -1521,7 +1464,7 @@ export function RoutingRulesPage({
                                   : err ?? t("providers.updateBtn")
                               }
                               onClick={() =>
-                                void handleUpdateSingleRuleProvider(prov.name)
+                                void onUpdateRuleProvider(prov.name)
                               }
                             >
                               <RefreshIcon

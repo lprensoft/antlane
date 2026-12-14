@@ -1,7 +1,5 @@
 import {
-  useEffect,
   useMemo,
-  useRef,
   useState,
   type Dispatch,
   type FormEvent,
@@ -10,14 +8,11 @@ import {
 import { api } from "../api";
 import type { TranslationKey } from "../i18n";
 import {
-  createProviderUpdateQueue,
   formatExpireDate,
   formatProviderUpdatedAt,
   formatTrafficBytes,
   isInlineProviderVehicle,
   type ProviderQueueSnapshot,
-  type ProviderUpdateQueue,
-  type ProviderUpdateScope,
 } from "../providerHelpers";
 import {
   BUILTIN_MIHOMO_PROXY_ID,
@@ -79,6 +74,7 @@ interface ProxiesPageProps {
   mihomoProxiesLoading: boolean;
   proxyProviders: MihomoProxyProviderInfo[] | null;
   proxyProvidersLoading: boolean;
+  proxyProviderQueueState: ProviderQueueSnapshot;
   proxyGroupsDefaultCollapsed: boolean;
   proxyGroupCollapseOverrides: Record<string, boolean>;
   onChangeProxyGroupCollapseOverrides: Dispatch<
@@ -88,6 +84,8 @@ interface ProxiesPageProps {
   t: (key: TranslationKey, params?: Record<string, string | number>) => string;
   onRefreshMihomoProxies: (silent?: boolean) => Promise<void>;
   onRefreshProxyProviders: (silent?: boolean) => Promise<void>;
+  onUpdateProxyProvider: (name: string) => Promise<void>;
+  onUpdateAllProxyProviders: () => Promise<void>;
   onSaveMihomoPatch: (patch: Partial<MihomoConfig>) => Promise<boolean>;
   onSetMihomoMode: (mode: MihomoMode) => Promise<void>;
   onRefreshStatus: (force?: boolean) => Promise<void>;
@@ -107,6 +105,7 @@ export function ProxiesPage({
   mihomoProxiesLoading,
   proxyProviders,
   proxyProvidersLoading,
+  proxyProviderQueueState,
   proxyGroupsDefaultCollapsed,
   proxyGroupCollapseOverrides,
   onChangeProxyGroupCollapseOverrides,
@@ -114,6 +113,8 @@ export function ProxiesPage({
   t,
   onRefreshMihomoProxies,
   onRefreshProxyProviders,
+  onUpdateProxyProvider,
+  onUpdateAllProxyProviders,
   onSaveMihomoPatch,
   onSetMihomoMode,
   onRefreshStatus,
@@ -141,70 +142,15 @@ export function ProxiesPage({
     Record<string, { latencyMs?: number | null; error?: string | null }>
   >({});
   const [providerSearch, setProviderSearch] = useState("");
-  const [providerQueueState, setProviderQueueState] =
-    useState<ProviderQueueSnapshot>({
-      updatingNames: {},
-      updatingAll: false,
-      hasAnyUpdating: false,
-      errors: {},
-    });
 
   const proxies = status?.config.proxies ?? [];
   const proxyEditorOpen = showProxyForm || editingProxy;
   const mihomoRunning = Boolean(!serviceOffline && status?.mihomo?.running);
-  const providerScope = useMemo<ProviderUpdateScope>(
-    () => ({
-      profileId: status?.mihomo?.active_profile_id ?? null,
-      templateId: status?.mihomo?.active_routing_template_id ?? null,
-      profileUpdatedAtMs: status?.mihomo?.active_profile_updated_at_ms ?? null,
-      generation: status?.mihomo?.runtime_config_generation ?? null,
-      running: mihomoRunning,
-    }),
-    [
-      status?.mihomo?.active_profile_id,
-      status?.mihomo?.active_routing_template_id,
-      status?.mihomo?.active_profile_updated_at_ms,
-      status?.mihomo?.runtime_config_generation,
-      mihomoRunning,
-    ],
-  );
-  const proxyCallbacksRef = useRef({
-    onProxyMutated,
-    onRefreshProxyProviders,
-    onRefreshMihomoProxies,
-    onRefreshStatus,
-  });
-  proxyCallbacksRef.current = {
-    onProxyMutated,
-    onRefreshProxyProviders,
-    onRefreshMihomoProxies,
-    onRefreshStatus,
-  };
-  const providerQueueRef = useRef<ProviderUpdateQueue | null>(null);
-  if (!providerQueueRef.current) {
-    providerQueueRef.current = createProviderUpdateQueue({
-      initialScope: providerScope,
-      updateProvider: (name, scope) =>
-        api.updateMihomoProxyProvider(name, scope),
-      onStateChange: setProviderQueueState,
-      onSettled: async () => {
-        proxyCallbacksRef.current.onProxyMutated?.();
-        await Promise.all([
-          proxyCallbacksRef.current.onRefreshProxyProviders(true),
-          proxyCallbacksRef.current.onRefreshMihomoProxies(true),
-          proxyCallbacksRef.current.onRefreshStatus(true),
-        ]);
-      },
-    });
-  }
-  useEffect(() => {
-    providerQueueRef.current?.syncScope(providerScope);
-  }, [providerScope]);
 
-  const updatingProviders = providerQueueState.updatingNames;
-  const updatingAllProviders = providerQueueState.updatingAll;
-  const hasAnyProviderUpdating = providerQueueState.hasAnyUpdating;
-  const providerErrors = providerQueueState.errors;
+  const updatingProviders = proxyProviderQueueState.updatingNames;
+  const updatingAllProviders = proxyProviderQueueState.updatingAll;
+  const hasAnyProviderUpdating = proxyProviderQueueState.hasAnyUpdating;
+  const providerErrors = proxyProviderQueueState.errors;
 
   const filteredProxyProviders = useMemo(() => {
     const items = proxyProviders ?? [];
@@ -223,18 +169,6 @@ export function ProxiesPage({
         .map((p) => p.name),
     [proxyProviders],
   );
-
-  const handleUpdateSingleProxyProvider = async (name: string) => {
-    onError(null);
-    providerQueueRef.current?.syncScope(providerScope);
-    await providerQueueRef.current?.runSingle(name);
-  };
-
-  const handleUpdateAllProxyProviders = async () => {
-    onError(null);
-    providerQueueRef.current?.syncScope(providerScope);
-    await providerQueueRef.current?.runAll(updatableProxyProviderNames);
-  };
   const privilegedBoundProxyIds = useMemo(() => {
     const bound = new Set<string>();
     for (const id of status?.privileged_proxy_ids ?? []) {
@@ -576,9 +510,10 @@ export function ProxiesPage({
                     size="sm"
                     disabled={
                       hasAnyProviderUpdating ||
+                      proxyProviders === null ||
                       updatableProxyProviderNames.length === 0
                     }
-                    onClick={() => void handleUpdateAllProxyProviders()}
+                    onClick={() => void onUpdateAllProxyProviders()}
                   >
                     <RefreshIcon
                       className={updatingAllProviders ? "spin" : undefined}
@@ -679,7 +614,7 @@ export function ProxiesPage({
                                   : err ?? t("providers.updateBtn")
                               }
                               onClick={() =>
-                                void handleUpdateSingleProxyProvider(prov.name)
+                                void onUpdateProxyProvider(prov.name)
                               }
                             >
                               <RefreshIcon

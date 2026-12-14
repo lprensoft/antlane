@@ -10426,6 +10426,14 @@ impl MihomoManager {
         self.ks_strict_epoch.load(Ordering::Acquire)
     }
 
+    pub fn runtime_config_generation(&self) -> u64 {
+        self.runtime_config_generation.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn runtime_dns_strategy(&self) -> Option<DnsOutboundStrategy> {
+        self.last_dns_strategy.read().unwrap().clone()
+    }
+
     pub fn runtime_system_updater_port(&self) -> Option<u16> {
         *self.published_system_updater_port.read().unwrap()
     }
@@ -16786,7 +16794,10 @@ impl MihomoManager {
         let prev_dns_strategy = self.last_dns_strategy.read().unwrap().clone();
         let prev_blocks = self.published_direct_blocked_rules.read().unwrap().clone();
 
-        update_controller_proxy_provider(port, &secret, name).await?;
+        let update_res = update_controller_proxy_provider(port, &secret, name).await;
+        // Always evict cached proxy/node state and attempt runtime alignment even when the
+        // controller request fails or drops mid-response, because Mihomo may have already applied
+        // the provider reload and fallen back a group's selected proxy.
         self.invalidate_cached_proxies_snapshot();
         {
             let target_trimmed = name.trim();
@@ -16828,6 +16839,9 @@ impl MihomoManager {
             }
         };
 
+        let has_ks_rules = !self.kill_switch_rules.read().unwrap().is_empty();
+        let alignment_relevant = cfg.dns.scope != DnsProxyScope::Off || has_ks_rules;
+
         let realigned = if let Some((
             binary_path,
             internal_socks_port,
@@ -16866,12 +16880,18 @@ impl MihomoManager {
             )
             .await
         } else {
-            let has_ks_rules = !self.kill_switch_rules.read().unwrap().is_empty();
-            if cfg.dns.scope != DnsProxyScope::Off || has_ks_rules {
+            if alignment_relevant {
                 self.dns_alignment_pending.store(true, Ordering::Release);
             }
             false
         };
+
+        if let Err(err) = update_res {
+            if alignment_relevant {
+                self.dns_alignment_pending.store(true, Ordering::Release);
+            }
+            return Err(err);
+        }
 
         let current_dns_strategy = self.last_dns_strategy.read().unwrap().clone();
         let current_blocks = self.published_direct_blocked_rules.read().unwrap().clone();
@@ -45079,8 +45099,9 @@ rules:
         let _ = fs::remove_dir_all(&dir);
     }
 
-    #[tokio::test]
-    async fn provider_update_realigns_dns_and_kill_switch_on_node_removal() {
+    async fn setup_real_mihomo_provider_alignment_harness(
+        tag: &str,
+    ) -> Option<(PathBuf, Arc<MihomoManager>, PathBuf, Uuid, Uuid)> {
         let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("..")
             .join("..")
@@ -45093,12 +45114,12 @@ rules:
             if in_ci {
                 panic!("Expected bundled runtime/mihomo/x64/mihomo.exe in CI");
             }
-            return;
+            return None;
         }
 
         let tcp_probe = match tokio::net::TcpListener::bind("127.0.0.1:0").await {
             Ok(l) => l,
-            Err(e) if !in_ci && e.kind() == std::io::ErrorKind::PermissionDenied => return,
+            Err(e) if !in_ci && e.kind() == std::io::ErrorKind::PermissionDenied => return None,
             Err(e) => panic!("TCP probe bind failed: {e}"),
         };
         let probe_port = tcp_probe.local_addr().unwrap().port();
@@ -45111,13 +45132,13 @@ rules:
             }
             Err(e) if !in_ci && e.kind() == std::io::ErrorKind::PermissionDenied => {
                 accept_task.abort();
-                return;
+                return None;
             }
             Err(e) => panic!("TCP probe connect failed: {e}"),
         }
         accept_task.abort();
 
-        let dir = std::env::temp_dir().join(format!("antlane-real-prov-align-{}", Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("antlane-real-prov-{tag}-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let cfg_path = dir.join("config.json");
         let manager = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
@@ -45206,6 +45227,17 @@ proxies:
             "Kill Switch rule must not be blocked while LocalTest is selected"
         );
 
+        Some((dir, manager, prov_file, profile_id, ks_rule_id))
+    }
+
+    #[tokio::test]
+    async fn provider_update_realigns_dns_and_kill_switch_on_node_removal() {
+        let Some((dir, manager, prov_file, profile_id, ks_rule_id)) =
+            setup_real_mihomo_provider_alignment_harness("align").await
+        else {
+            return;
+        };
+
         let gen_before = manager.runtime_config_generation.load(Ordering::Acquire);
 
         // Remove LocalTest from provider file so Mihomo falls back Proxy -> DIRECT on update
@@ -45255,6 +45287,180 @@ proxies:
 
         manager.stop().await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn provider_update_dropped_response_realigns_dns_and_kill_switch() {
+        let Some((dir, manager, prov_file, profile_id, ks_rule_id)) =
+            setup_real_mihomo_provider_alignment_harness("drop-eof").await
+        else {
+            return;
+        };
+
+        let (real_port, secret) = manager.active_controller().unwrap();
+        let gen_before = manager.runtime_config_generation.load(Ordering::Acquire);
+        manager.dns_alignment_pending.store(false, Ordering::Release);
+
+        // Proxy the controller PUT request to real Mihomo, wait for Mihomo's 204 response,
+        // and then drop the client connection with 0 bytes so the caller receives an error.
+        let drop_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let drop_port = drop_listener.local_addr().unwrap().port();
+        let proxy_task = tokio::spawn(async move {
+            if let Ok((mut client, _)) = drop_listener.accept().await {
+                let mut req_buf = Vec::new();
+                let mut chunk = [0u8; 2048];
+                while let Ok(n) = client.read(&mut chunk).await {
+                    if n == 0 {
+                        break;
+                    }
+                    req_buf.extend_from_slice(&chunk[..n]);
+                    if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                if let Ok(mut upstream) = TcpStream::connect(("127.0.0.1", real_port)).await {
+                    let _ = upstream.write_all(&req_buf).await;
+                    let mut resp_buf = [0u8; 256];
+                    let _ = upstream.read(&mut resp_buf).await;
+                }
+                drop(client);
+            }
+        });
+        *manager.published_controller.write().unwrap() = Some((drop_port, secret));
+
+        let updated_provider_yaml = r#"
+proxies:
+  - name: "BackupNode"
+    type: socks5
+    server: 198.51.100.20
+    port: 1080
+"#;
+        std::fs::write(&prov_file, updated_provider_yaml).unwrap();
+
+        let err = manager
+            .update_proxy_provider_for_caller("sub1", true, true, Some(profile_id), Some(gen_before))
+            .await
+            .expect_err("0-byte dropped controller response must still surface error to caller");
+        let _ = proxy_task.await;
+        assert!(!err.to_string().is_empty());
+        assert_eq!(
+            manager
+                .group_selections
+                .read()
+                .unwrap()
+                .selected
+                .get("Proxy")
+                .map(String::as_str),
+            Some("DIRECT"),
+            "Even after response drop, live runtime alignment must update Proxy selection to DIRECT"
+        );
+        assert_eq!(
+            *manager.last_dns_strategy.read().unwrap(),
+            Some(DnsOutboundStrategy::DirectOnly),
+            "Even after response drop, DNS strategy must realign to DirectOnly"
+        );
+        assert!(
+            manager
+                .published_direct_blocked_rules
+                .read()
+                .unwrap()
+                .iter()
+                .any(|b| b.rule_id == ks_rule_id),
+            "Even after response drop, Kill Switch block state must immediately realign"
+        );
+        assert!(
+            manager.dns_alignment_pending.load(Ordering::Acquire),
+            "dns_alignment_pending must stay set for watchdog verification after errored update"
+        );
+
+        manager.stop().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn provider_update_error_invalidates_caches_and_marks_alignment_pending() {
+        let dir = std::env::temp_dir().join(format!("antlane-prov-err-cache-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let mgr = MihomoManager::new(&dir.join("config.json"), Arc::new(AtomicU32::new(0)));
+        let profile_id = Uuid::new_v4();
+        {
+            let mut cfg = mgr.config.write().unwrap();
+            cfg.enabled = true;
+            cfg.active_profile_id = Some(profile_id);
+            cfg.dns.scope = DnsProxyScope::ControlledApps;
+        }
+        mgr.dns_alignment_pending.store(false, Ordering::Release);
+
+        let mock = MockControllerServerGuard::spawn(|stream| {
+            tokio::spawn(async move {
+                drop(stream);
+            });
+        });
+        *mgr.published_controller.write().unwrap() = Some((mock.port, "secret".to_string()));
+
+        let snap_epoch_before = mgr.proxies_cache_epoch.load(Ordering::Acquire);
+        mgr.update_cached_proxies_snapshot_if_epoch(
+            snap_epoch_before,
+            MihomoProxiesSnapshot {
+                mode: MihomoMode::Rule,
+                groups: Vec::new(),
+                nodes: HashMap::new(),
+                bindable_nodes: Vec::new(),
+            },
+        );
+        {
+            let mut cache = mgr.provider_node_type_cache.write().unwrap();
+            cache.insert(
+                (Some(profile_id), "sub1".to_string(), "HK-01".to_string()),
+                (Some("Shadowsocks".to_string()), Instant::now()),
+            );
+            cache.insert(
+                (Some(profile_id), "other".to_string(), "US-01".to_string()),
+                (Some("VMess".to_string()), Instant::now()),
+            );
+        }
+        {
+            let mut live = mgr.group_selections.write().unwrap();
+            live.provider_node_types.insert(
+                "sub1".to_string(),
+                HashMap::from([("HK-01".to_string(), Some("Shadowsocks".to_string()))]),
+            );
+            live.provider_node_types.insert(
+                "other".to_string(),
+                HashMap::from([("US-01".to_string(), Some("VMess".to_string()))]),
+            );
+        }
+
+        let err = mgr
+            .update_proxy_provider_for_caller("sub1", true, true, Some(profile_id), Some(0))
+            .await
+            .expect_err("dropped mock controller socket must return an error");
+        assert!(!err.to_string().is_empty());
+        assert!(!mgr.has_cached_proxies_snapshot());
+        assert_ne!(mgr.proxies_cache_epoch.load(Ordering::Acquire), snap_epoch_before);
+        {
+            let cache = mgr.provider_node_type_cache.read().unwrap();
+            assert!(!cache.contains_key(&(Some(profile_id), "sub1".to_string(), "HK-01".to_string())));
+            assert!(cache.contains_key(&(Some(profile_id), "other".to_string(), "US-01".to_string())));
+        }
+        {
+            let live = mgr.group_selections.read().unwrap();
+            assert!(!live.provider_node_types.contains_key("sub1"));
+            assert_eq!(
+                live.provider_node_types
+                    .get("other")
+                    .and_then(|m| m.get("US-01"))
+                    .and_then(|v| v.as_deref()),
+                Some("VMess")
+            );
+        }
+        assert!(
+            mgr.dns_alignment_pending.load(Ordering::Acquire),
+            "errored proxy-provider update must mark dns_alignment_pending for watchdog recovery"
+        );
+
+        drop(mock);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

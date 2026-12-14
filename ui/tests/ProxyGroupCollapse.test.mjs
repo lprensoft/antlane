@@ -23,6 +23,7 @@ let setAllGroupsCollapsed;
 let isInlineProviderVehicle;
 let runBoundedProviderUpdates;
 let createProviderUpdateQueue;
+let EMPTY_PROVIDER_QUEUE_SNAPSHOT;
 let outSpyFile;
 
 function createHookOrderHarness() {
@@ -113,6 +114,21 @@ function findElement(node, predicate) {
   return null;
 }
 
+function collectElements(node, predicate, acc = []) {
+  if (!node || typeof node !== "object") return acc;
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      collectElements(item, predicate, acc);
+    }
+    return acc;
+  }
+  if (predicate(node)) acc.push(node);
+  if (node.props && node.props.children !== undefined) {
+    collectElements(node.props.children, predicate, acc);
+  }
+  return acc;
+}
+
 before(async () => {
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "antlane-proxy-collapse-"));
   const outFile = path.join(tmpDir, "bundle.cjs");
@@ -134,6 +150,7 @@ before(async () => {
           isInlineProviderVehicle,
           runBoundedProviderUpdates,
           createProviderUpdateQueue,
+          EMPTY_PROVIDER_QUEUE_SNAPSHOT,
         } from "./src/providerHelpers.ts";
       `,
       resolveDir: uiRoot,
@@ -165,6 +182,7 @@ before(async () => {
     stdin: {
       contents: `
         export { MihomoProxiesPanel } from "./src/components/MihomoProxiesPanel.tsx";
+        export { ProxiesPage } from "./src/pages/ProxiesPage.tsx";
       `,
       resolveDir: uiRoot,
       loader: "ts",
@@ -230,6 +248,7 @@ before(async () => {
   isInlineProviderVehicle = mod.isInlineProviderVehicle;
   runBoundedProviderUpdates = mod.runBoundedProviderUpdates;
   createProviderUpdateQueue = mod.createProviderUpdateQueue;
+  EMPTY_PROVIDER_QUEUE_SNAPSHOT = mod.EMPTY_PROVIDER_QUEUE_SNAPSHOT;
 });
 
 after(() => {
@@ -453,6 +472,7 @@ describe("providerHelpers & createProviderUpdateQueue", () => {
     let latestState;
     const queue = createProviderUpdateQueue({
       initialScope: {
+        serviceStartedAtMs: 1000,
         profileId: "prof-A",
         templateId: null,
         profileUpdatedAtMs: 100,
@@ -500,6 +520,7 @@ describe("providerHelpers & createProviderUpdateQueue", () => {
 
     const queue = createProviderUpdateQueue({
       initialScope: {
+        serviceStartedAtMs: 1000,
         profileId: "prof-A",
         templateId: null,
         profileUpdatedAtMs: 100,
@@ -528,6 +549,7 @@ describe("providerHelpers & createProviderUpdateQueue", () => {
 
     // Switch to Profile B while p1 is still in flight
     queue.syncScope({
+      serviceStartedAtMs: 1000,
       profileId: "prof-B",
       templateId: null,
       profileUpdatedAtMs: 200,
@@ -554,6 +576,7 @@ describe("providerHelpers & createProviderUpdateQueue", () => {
     let queue;
     queue = createProviderUpdateQueue({
       initialScope: {
+        serviceStartedAtMs: 1000,
         profileId: "prof-A",
         templateId: null,
         profileUpdatedAtMs: 100,
@@ -566,6 +589,7 @@ describe("providerHelpers & createProviderUpdateQueue", () => {
         // Simulate a stale status poll arriving with generation 1 after item 1 bumps to 2
         if (name === "p1") {
           queue.syncScope({
+            serviceStartedAtMs: 1000,
             profileId: "prof-A",
             templateId: null,
             profileUpdatedAtMs: 100,
@@ -587,5 +611,340 @@ describe("providerHelpers & createProviderUpdateQueue", () => {
       { name: "p2", gen: 2 },
     ]);
     assert.equal(settledCount, 2);
+  });
+
+  it("continues sequential batch when early status poll observes our own new generation before response arrives", async () => {
+    const calls = [];
+    let settledCount = 0;
+    let releaseP1;
+    const p1Gate = new Promise((r) => {
+      releaseP1 = r;
+    });
+
+    const queue = createProviderUpdateQueue({
+      initialScope: {
+        serviceStartedAtMs: 1000,
+        profileId: "prof-A",
+        templateId: null,
+        profileUpdatedAtMs: 100,
+        generation: 1,
+        running: true,
+      },
+      updateProvider: async (name, scope) => {
+        calls.push({ name, gen: scope.expectedRuntimeConfigGeneration });
+        if (name === "p1") {
+          await p1Gate;
+          return 2;
+        }
+        return 2;
+      },
+      onStateChange: () => {},
+      onSettled: (count) => {
+        settledCount += count;
+      },
+    });
+
+    const batchPromise = queue.runAll(["p1", "p2"]);
+    assert.equal(calls.length, 1);
+
+    // Status poll arrives with generation 2 while p1 is still waiting for its HTTP response
+    queue.syncScope({
+      serviceStartedAtMs: 1000,
+      profileId: "prof-A",
+      templateId: null,
+      profileUpdatedAtMs: 100,
+      generation: 2,
+      running: true,
+    });
+
+    releaseP1();
+    await batchPromise;
+
+    assert.deepEqual(calls, [
+      { name: "p1", gen: 1 },
+      { name: "p2", gen: 2 },
+    ]);
+    assert.equal(settledCount, 2);
+  });
+
+  it("aborts batch when in-flight poll advances past update response or during errored step", async () => {
+    // Subcase A: Poll sees generation 3 while p1 only returned generation 2 -> abort p2, adopt 3
+    const callsA = [];
+    let releaseA;
+    const gateA = new Promise((r) => {
+      releaseA = r;
+    });
+    const queueA = createProviderUpdateQueue({
+      initialScope: {
+        serviceStartedAtMs: 1000,
+        profileId: "prof-A",
+        templateId: null,
+        profileUpdatedAtMs: 100,
+        generation: 1,
+        running: true,
+      },
+      updateProvider: async (name, scope) => {
+        callsA.push({ name, gen: scope.expectedRuntimeConfigGeneration });
+        if (name === "p1" && callsA.length === 1) {
+          await gateA;
+          return 2;
+        }
+        return scope.expectedRuntimeConfigGeneration ?? 3;
+      },
+      onStateChange: () => {},
+    });
+
+    const batchA = queueA.runAll(["p1", "p2"]);
+    queueA.syncScope({
+      serviceStartedAtMs: 1000,
+      profileId: "prof-A",
+      templateId: null,
+      profileUpdatedAtMs: 100,
+      generation: 3,
+      running: true,
+    });
+    releaseA();
+    await batchA;
+    await queueA.runSingle("p2");
+
+    assert.deepEqual(callsA, [
+      { name: "p1", gen: 1 },
+      { name: "p2", gen: 3 },
+    ]);
+
+    // Subcase B: p1 rejects (e.g. response dropped after Mihomo reload bumped generation 1 -> 2)
+    const callsB = [];
+    let latestStateB;
+    let releaseB;
+    const gateB = new Promise((r) => {
+      releaseB = r;
+    });
+    const queueB = createProviderUpdateQueue({
+      initialScope: {
+        serviceStartedAtMs: 1000,
+        profileId: "prof-A",
+        templateId: null,
+        profileUpdatedAtMs: 100,
+        generation: 1,
+        running: true,
+      },
+      updateProvider: async (name, scope) => {
+        callsB.push({ name, gen: scope.expectedRuntimeConfigGeneration });
+        if (callsB.length === 1) {
+          await gateB;
+          throw new Error("0-byte EOF");
+        }
+        return 2;
+      },
+      onStateChange: (s) => {
+        latestStateB = s;
+      },
+    });
+
+    const batchB = queueB.runAll(["p1", "p2"]);
+    queueB.syncScope({
+      serviceStartedAtMs: 1000,
+      profileId: "prof-A",
+      templateId: null,
+      profileUpdatedAtMs: 100,
+      generation: 2,
+      running: true,
+    });
+    releaseB();
+    await batchB;
+
+    assert.match(latestStateB.errors.p1, /0-byte EOF/);
+    await queueB.runSingle("p1");
+    assert.deepEqual(callsB, [
+      { name: "p1", gen: 1 },
+      { name: "p1", gen: 2 },
+    ]);
+  });
+
+  it("resets queue state and selfAdvancedGeneration across silent service restarts", async () => {
+    const calls = [];
+    const queue = createProviderUpdateQueue({
+      initialScope: {
+        serviceStartedAtMs: 1000,
+        profileId: "prof-A",
+        templateId: null,
+        profileUpdatedAtMs: 100,
+        generation: 10,
+        running: true,
+      },
+      updateProvider: async (name, scope) => {
+        calls.push({ name, gen: scope.expectedRuntimeConfigGeneration });
+        if (scope.expectedRuntimeConfigGeneration === 10) {
+          return 12;
+        }
+        return scope.expectedRuntimeConfigGeneration ?? 1;
+      },
+      onStateChange: () => {},
+    });
+
+    await queue.runSingle("p1");
+
+    // Silent service restart between polls: serviceStartedAtMs changes and generation resets to 1
+    queue.syncScope({
+      serviceStartedAtMs: 2000,
+      profileId: "prof-A",
+      templateId: null,
+      profileUpdatedAtMs: 100,
+      generation: 1,
+      running: true,
+    });
+
+    await queue.runSingle("p1");
+    assert.deepEqual(calls, [
+      { name: "p1", gen: 10 },
+      { name: "p1", gen: 1 },
+    ]);
+  });
+
+  it("preserves updating lock across ProxiesPage unmount/remount and disables actions when list is stale/null", async () => {
+    const spyMod = require(outSpyFile);
+    const SpyProxiesPage = spyMod.ProxiesPage;
+    const calls = [];
+    let releaseP1;
+    const p1Gate = new Promise((r) => {
+      releaseP1 = r;
+    });
+    let queueState = { ...EMPTY_PROVIDER_QUEUE_SNAPSHOT };
+    const queue = createProviderUpdateQueue({
+      initialScope: {
+        serviceStartedAtMs: 1000,
+        profileId: "prof-A",
+        templateId: null,
+        profileUpdatedAtMs: 100,
+        generation: 1,
+        running: true,
+      },
+      updateProvider: async (name, scope) => {
+        calls.push({ name, gen: scope.expectedRuntimeConfigGeneration });
+        await p1Gate;
+        return 2;
+      },
+      onStateChange: (next) => {
+        queueState = next;
+      },
+    });
+
+    const providers = [
+      {
+        name: "p1",
+        vehicle_type: "HTTP",
+        proxy_count: 5,
+        updated_at: "2026-12-14T12:00:00Z",
+        subscription_info: null,
+      },
+    ];
+    const mkProps = (list, state) => ({
+      status: {
+        started_at_ms: 1000,
+        config: { proxies: [] },
+        mihomo: {
+          running: true,
+          enabled: true,
+          has_profile: true,
+          active_profile_id: "prof-A",
+          active_routing_template_id: null,
+          active_profile_updated_at_ms: 100,
+          runtime_config_generation: 1,
+          config: { enabled: true, mode: "rule" },
+        },
+      },
+      serviceOffline: false,
+      adminUnavailable: false,
+      proxySubTab: "providers",
+      onSubTabChange: () => {},
+      mihomoProxiesSnap: null,
+      mihomoProxiesLoading: false,
+      proxyProviders: list,
+      proxyProvidersLoading: false,
+      proxyProviderQueueState: state,
+      proxyGroupsDefaultCollapsed: false,
+      proxyGroupCollapseOverrides: {},
+      onChangeProxyGroupCollapseOverrides: () => {},
+      locale: "zh-CN",
+      t: (key) => key,
+      onRefreshMihomoProxies: async () => {},
+      onRefreshProxyProviders: async () => {},
+      onUpdateProxyProvider: async (name) => {
+        await queue.runSingle(name);
+      },
+      onUpdateAllProxyProviders: async () => {
+        await queue.runAll(
+          list ? list.filter((p) => !isInlineProviderVehicle(p.vehicle_type)).map((p) => p.name) : [],
+        );
+      },
+      onSaveMihomoPatch: async () => true,
+      onSetMihomoMode: async () => {},
+      onRefreshStatus: async () => {},
+      onGoProfiles: () => {},
+      onScrollTop: () => {},
+      onError: () => {},
+    });
+
+    const h1 = createHookOrderHarness();
+    globalThis.__ANTLANE_HOOK_SPY__ = h1.hooks;
+    const tree1 = h1.render(() => SpyProxiesPage(mkProps(providers, queueState)));
+    const p1Row = findElement(
+      tree1,
+      (el) => el.key === "p1",
+    );
+    assert.ok(p1Row, "provider p1 SettingRow must render");
+    const rowUpdateBtn1 = findElement(
+      p1Row.props.control,
+      (el) => typeof el.props?.onClick === "function",
+    );
+    assert.ok(rowUpdateBtn1, "row Update button must exist");
+    assert.equal(rowUpdateBtn1.props.disabled, false);
+
+    // Start p1 on first mount
+    const p1Promise = rowUpdateBtn1.props.onClick();
+    assert.equal(queueState.hasAnyUpdating, true);
+
+    // Simulate navigating away and back (new ProxiesPage mount receives lifted queueState)
+    const h2 = createHookOrderHarness();
+    globalThis.__ANTLANE_HOOK_SPY__ = h2.hooks;
+    const tree2 = h2.render(() => SpyProxiesPage(mkProps(providers, queueState)));
+    const buttons2 = collectElements(
+      tree2,
+      (el) => typeof el.props?.onClick === "function" && "disabled" in el.props,
+    );
+    const updateAllBtn2 = buttons2.find((b) =>
+      JSON.stringify(b.props.children).includes("providers.updateAllBtn") ||
+      JSON.stringify(b.props.children).includes("providers.updatingBtn"),
+    );
+    assert.ok(updateAllBtn2, "Update All button must exist after remount");
+    assert.equal(updateAllBtn2.props.disabled, true, "Update All must stay disabled across remount");
+    const p1Row2 = findElement(tree2, (el) => el.key === "p1");
+    const rowUpdateBtn2 = findElement(
+      p1Row2.props.control,
+      (el) => typeof el.props?.onClick === "function",
+    );
+    assert.equal(rowUpdateBtn2.props.disabled, true, "row Update must stay disabled across remount");
+
+    // Attempted call through queue remains blocked -> still only 1 request
+    await queue.runAll(["p1"]);
+    await queue.runSingle("p1");
+    releaseP1();
+    await p1Promise;
+    assert.deepEqual(calls, [{ name: "p1", gen: 1 }]);
+
+    // When proxyProviders is null (stale profile transition), Update All is disabled and no rows render
+    const h3 = createHookOrderHarness();
+    globalThis.__ANTLANE_HOOK_SPY__ = h3.hooks;
+    const staleTree = h3.render(() => SpyProxiesPage(mkProps(null, queueState)));
+    assert.equal(findElement(staleTree, (el) => el.key === "p1"), null);
+    const staleButtons = collectElements(
+      staleTree,
+      (el) => typeof el.props?.onClick === "function" && "disabled" in el.props,
+    );
+    const staleUpdateAll = staleButtons.find((b) =>
+      JSON.stringify(b.props.children).includes("providers.updateAllBtn"),
+    );
+    assert.ok(staleUpdateAll, "Update All button should render in disabled state when list is null");
+    assert.equal(staleUpdateAll.props.disabled, true);
   });
 });

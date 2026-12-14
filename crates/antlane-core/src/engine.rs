@@ -5005,6 +5005,8 @@ impl AntlaneEngine {
     ) -> Result<u64> {
         self.ensure_config_writable()?;
         let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
+        let prev_gen = self.mihomo.runtime_config_generation();
+        let prev_dns = self.mihomo.runtime_dns_strategy();
         let outcome = match self
             .mihomo
             .update_proxy_provider_for_caller(
@@ -5019,6 +5021,17 @@ impl AntlaneEngine {
             Ok(outcome) => outcome,
             Err(e) => {
                 self.sync_mihomo_runtime_to_state().await;
+                self.state.clear_caches();
+                if self.mihomo.runtime_config_generation() != prev_gen
+                    || self.mihomo.runtime_dns_strategy() != prev_dns
+                {
+                    if let Err(flush_err) = flush_windows_dns_cache() {
+                        warn!(
+                            "Auto DNS cache flush failed after errored proxy-provider update changed DNS state: {}",
+                            flush_err
+                        );
+                    }
+                }
                 return Err(e);
             }
         };

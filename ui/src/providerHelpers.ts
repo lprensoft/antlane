@@ -1,6 +1,7 @@
 import type { Locale } from "./types";
 
 export interface ProviderUpdateScope {
+  serviceStartedAtMs: number | null;
   profileId: string | null;
   templateId: string | null;
   profileUpdatedAtMs: number | null;
@@ -19,6 +20,13 @@ export interface ProviderQueueSnapshot {
   hasAnyUpdating: boolean;
   errors: Record<string, string>;
 }
+
+export const EMPTY_PROVIDER_QUEUE_SNAPSHOT: ProviderQueueSnapshot = {
+  updatingNames: {},
+  updatingAll: false,
+  hasAnyUpdating: false,
+  errors: {},
+};
 
 export interface ProviderUpdateQueue {
   syncScope: (nextScope: ProviderUpdateScope) => void;
@@ -114,6 +122,7 @@ export function createProviderUpdateQueue(deps: {
   let epoch = 0;
   let trackedScope: ProviderUpdateScope = { ...deps.initialScope };
   let selfAdvancedGeneration: number | null = null;
+  let pendingObservedGeneration: number | null = null;
   let batchActive = false;
   const inFlightNames = new Set<string>();
   const queuedNames = new Set<string>();
@@ -139,6 +148,20 @@ export function createProviderUpdateQueue(deps: {
     deps.onStateChange(buildSnapshot());
   };
 
+  const resetForScope = (nextScope: ProviderUpdateScope, keepErrors = false) => {
+    epoch += 1;
+    trackedScope = { ...nextScope };
+    selfAdvancedGeneration = null;
+    pendingObservedGeneration = null;
+    batchActive = false;
+    inFlightNames.clear();
+    queuedNames.clear();
+    if (!keepErrors) {
+      errors = {};
+    }
+    emit();
+  };
+
   const recordSelfGeneration = (nextGen: number | void) => {
     if (
       typeof nextGen === "number" &&
@@ -151,9 +174,32 @@ export function createProviderUpdateQueue(deps: {
     }
   };
 
+  const reconcilePendingGeneration = (
+    confirmedGen: number | void,
+    keepErrorsOnDrift = false,
+  ): boolean => {
+    if (pendingObservedGeneration === null) {
+      return false;
+    }
+    const observed = pendingObservedGeneration;
+    pendingObservedGeneration = null;
+    if (
+      typeof confirmedGen === "number" &&
+      Number.isFinite(confirmedGen) &&
+      observed <= confirmedGen
+    ) {
+      return false;
+    }
+    // Generation advanced externally (beyond what our own in-flight request reported),
+    // so reset queue state and adopt the newer observed generation.
+    resetForScope({ ...trackedScope, generation: observed }, keepErrorsOnDrift);
+    return true;
+  };
+
   const syncScope = (nextScope: ProviderUpdateScope) => {
     const baseMatched =
       nextScope.running === trackedScope.running &&
+      nextScope.serviceStartedAtMs === trackedScope.serviceStartedAtMs &&
       nextScope.profileId === trackedScope.profileId &&
       nextScope.templateId === trackedScope.templateId &&
       nextScope.profileUpdatedAtMs === trackedScope.profileUpdatedAtMs;
@@ -171,16 +217,24 @@ export function createProviderUpdateQueue(deps: {
       ) {
         return;
       }
+      // Defer higher generation polls while an update request is in flight: status polling can
+      // observe our own runtime reload before the update HTTP response returns.
+      if (
+        inFlightNames.size > 0 &&
+        nextScope.generation !== null &&
+        (trackedScope.generation === null || nextScope.generation > trackedScope.generation)
+      ) {
+        if (
+          pendingObservedGeneration === null ||
+          nextScope.generation > pendingObservedGeneration
+        ) {
+          pendingObservedGeneration = nextScope.generation;
+        }
+        return;
+      }
     }
 
-    epoch += 1;
-    trackedScope = { ...nextScope };
-    selfAdvancedGeneration = null;
-    batchActive = false;
-    inFlightNames.clear();
-    queuedNames.clear();
-    errors = {};
-    emit();
+    resetForScope(nextScope);
   };
 
   const runSingle = async (name: string) => {
@@ -197,6 +251,7 @@ export function createProviderUpdateQueue(deps: {
     const expectedRuntimeConfigGeneration = trackedScope.generation;
 
     inFlightNames.add(name);
+    pendingObservedGeneration = null;
     if (Object.prototype.hasOwnProperty.call(errors, name)) {
       const nextErrors = { ...errors };
       delete nextErrors[name];
@@ -212,10 +267,14 @@ export function createProviderUpdateQueue(deps: {
       });
       if (epoch !== callEpoch) return;
       recordSelfGeneration(nextGen);
+      inFlightNames.delete(name);
+      if (reconcilePendingGeneration(nextGen)) return;
       succeeded = true;
     } catch (err) {
       if (epoch !== callEpoch) return;
       errors = { ...errors, [name]: String(err) };
+      inFlightNames.delete(name);
+      if (reconcilePendingGeneration(undefined, true)) return;
     } finally {
       if (epoch === callEpoch) {
         inFlightNames.delete(name);
@@ -260,6 +319,7 @@ export function createProviderUpdateQueue(deps: {
         if (epoch !== callEpoch) break;
         queuedNames.delete(name);
         inFlightNames.add(name);
+        pendingObservedGeneration = null;
         emit();
 
         try {
@@ -269,10 +329,17 @@ export function createProviderUpdateQueue(deps: {
           });
           if (epoch !== callEpoch) break;
           recordSelfGeneration(nextGen);
+          inFlightNames.delete(name);
+          if (reconcilePendingGeneration(nextGen)) {
+            succeededCount += 1;
+            break;
+          }
           succeededCount += 1;
         } catch (err) {
           if (epoch !== callEpoch) break;
           errors = { ...errors, [name]: String(err) };
+          inFlightNames.delete(name);
+          if (reconcilePendingGeneration(undefined, true)) break;
         } finally {
           if (epoch === callEpoch) {
             inFlightNames.delete(name);
@@ -285,6 +352,7 @@ export function createProviderUpdateQueue(deps: {
         batchActive = false;
         queuedNames.clear();
         inFlightNames.clear();
+        pendingObservedGeneration = null;
         emit();
       }
     }

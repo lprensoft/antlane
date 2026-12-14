@@ -13,6 +13,14 @@ import { ProxiesPage, type ProxySubTab } from "./pages/ProxiesPage";
 import { RoutingRulesPage, type RoutingSubTab } from "./pages/RoutingRulesPage";
 import { RulesPage } from "./pages/RulesPage";
 import {
+  createProviderUpdateQueue,
+  EMPTY_PROVIDER_QUEUE_SNAPSHOT,
+  isInlineProviderVehicle,
+  type ProviderQueueSnapshot,
+  type ProviderUpdateQueue,
+  type ProviderUpdateScope,
+} from "./providerHelpers";
+import {
   createRuleMutationCoordinator,
   type RuleMutationCoordinator,
 } from "./ruleMutationCoordinator";
@@ -229,10 +237,12 @@ export default function App() {
   const [mihomoRulesLoading, setMihomoRulesLoading] = useState(false);
   const [mihomoProxyProviders, setMihomoProxyProviders] =
     useState<MihomoProxyProviderInfo[] | null>(null);
+  const [mihomoProxyProvidersToken, setMihomoProxyProvidersToken] = useState("");
   const [mihomoProxyProvidersLoading, setMihomoProxyProvidersLoading] =
     useState(false);
   const [mihomoRuleProviders, setMihomoRuleProviders] =
     useState<MihomoRuleProviderInfo[] | null>(null);
+  const [mihomoRuleProvidersToken, setMihomoRuleProvidersToken] = useState("");
   const [mihomoRuleProvidersLoading, setMihomoRuleProvidersLoading] =
     useState(false);
   const [proxyGroupsDefaultCollapsed, setProxyGroupsDefaultCollapsed] =
@@ -399,10 +409,34 @@ export default function App() {
     }
   };
 
+  const currentProviderListToken =
+    !userUnavailable && status?.mihomo?.running
+      ? `${status.started_at_ms ?? 0}:${status.mihomo.active_profile_id ?? ""}:${status.mihomo.active_profile_updated_at_ms ?? 0}:${status.mihomo.active_routing_template_id ?? ""}:${backupRestoreSeq}`
+      : "";
+  const currentProviderListTokenRef = useRef(currentProviderListToken);
+  currentProviderListTokenRef.current = currentProviderListToken;
+
+  const effectiveProxyProviders =
+    currentProviderListToken !== "" &&
+    mihomoProxyProvidersToken === currentProviderListToken
+      ? mihomoProxyProviders
+      : null;
+  const effectiveRuleProviders =
+    currentProviderListToken !== "" &&
+    mihomoRuleProvidersToken === currentProviderListToken
+      ? mihomoRuleProviders
+      : null;
+  const effectiveProxyProvidersRef = useRef(effectiveProxyProviders);
+  effectiveProxyProvidersRef.current = effectiveProxyProviders;
+  const effectiveRuleProvidersRef = useRef(effectiveRuleProviders);
+  effectiveRuleProvidersRef.current = effectiveRuleProviders;
+
   const refreshMihomoProxyProviders = async (silent = false) => {
-    if (serviceOffline || !status?.mihomo?.running) {
+    const targetToken = currentProviderListTokenRef.current;
+    if (!targetToken) {
       mihomoProxyProvidersReqSeqRef.current += 1;
       setMihomoProxyProviders(null);
+      setMihomoProxyProvidersToken("");
       setMihomoProxyProvidersLoading(false);
       return;
     }
@@ -413,11 +447,19 @@ export default function App() {
     }
     try {
       const items = await api.getMihomoProxyProviders();
-      if (seq === mihomoProxyProvidersReqSeqRef.current) {
+      if (
+        seq === mihomoProxyProvidersReqSeqRef.current &&
+        targetToken === currentProviderListTokenRef.current
+      ) {
         setMihomoProxyProviders(items);
+        setMihomoProxyProvidersToken(targetToken);
       }
     } catch (e) {
-      if (seq === mihomoProxyProvidersReqSeqRef.current && !silent) {
+      if (
+        seq === mihomoProxyProvidersReqSeqRef.current &&
+        targetToken === currentProviderListTokenRef.current &&
+        !silent
+      ) {
         setErrorMsg(String(e));
       }
     } finally {
@@ -428,9 +470,11 @@ export default function App() {
   };
 
   const refreshMihomoRuleProviders = async (silent = false) => {
-    if (serviceOffline || !status?.mihomo?.running) {
+    const targetToken = currentProviderListTokenRef.current;
+    if (!targetToken) {
       mihomoRuleProvidersReqSeqRef.current += 1;
       setMihomoRuleProviders(null);
+      setMihomoRuleProvidersToken("");
       setMihomoRuleProvidersLoading(false);
       return;
     }
@@ -441,11 +485,19 @@ export default function App() {
     }
     try {
       const items = await api.getMihomoRuleProviders();
-      if (seq === mihomoRuleProvidersReqSeqRef.current) {
+      if (
+        seq === mihomoRuleProvidersReqSeqRef.current &&
+        targetToken === currentProviderListTokenRef.current
+      ) {
         setMihomoRuleProviders(items);
+        setMihomoRuleProvidersToken(targetToken);
       }
     } catch (e) {
-      if (seq === mihomoRuleProvidersReqSeqRef.current && !silent) {
+      if (
+        seq === mihomoRuleProvidersReqSeqRef.current &&
+        targetToken === currentProviderListTokenRef.current &&
+        !silent
+      ) {
         setErrorMsg(String(e));
       }
     } finally {
@@ -611,26 +663,35 @@ export default function App() {
   ]);
 
   useEffect(() => {
-    if (serviceOffline || !status?.mihomo?.running) {
+    if (!currentProviderListToken) {
       mihomoProxyProvidersReqSeqRef.current += 1;
       mihomoRuleProvidersReqSeqRef.current += 1;
       setMihomoProxyProviders(null);
+      setMihomoProxyProvidersToken("");
       setMihomoProxyProvidersLoading(false);
       setMihomoRuleProviders(null);
+      setMihomoRuleProvidersToken("");
       setMihomoRuleProvidersLoading(false);
       return;
+    }
+    setMihomoProxyProviders((prev) =>
+      mihomoProxyProvidersToken === currentProviderListToken ? prev : null,
+    );
+    if (mihomoProxyProvidersToken !== currentProviderListToken) {
+      setMihomoProxyProvidersToken("");
+    }
+    setMihomoRuleProviders((prev) =>
+      mihomoRuleProvidersToken === currentProviderListToken ? prev : null,
+    );
+    if (mihomoRuleProvidersToken !== currentProviderListToken) {
+      setMihomoRuleProvidersToken("");
     }
     void refreshMihomoProxyProviders(true);
     void refreshMihomoRuleProviders(true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
-    serviceOffline,
-    status?.mihomo?.running,
-    status?.mihomo?.active_profile_id,
-    status?.mihomo?.active_profile_updated_at_ms,
-    status?.mihomo?.active_routing_template_id,
+    currentProviderListToken,
     status?.mihomo?.runtime_config_generation,
-    backupRestoreSeq,
   ]);
 
   useEffect(() => {
@@ -1348,7 +1409,9 @@ export default function App() {
     }
     setMihomoRules(null);
     setMihomoProxyProviders(null);
+    setMihomoProxyProvidersToken("");
     setMihomoRuleProviders(null);
+    setMihomoRuleProvidersToken("");
     invalidateExitIpCache();
     await Promise.all([
       refreshStatus(true),
@@ -1625,6 +1688,123 @@ export default function App() {
       },
     });
   }
+
+  const providerUpdateScope: ProviderUpdateScope = {
+    serviceStartedAtMs: status?.started_at_ms ?? null,
+    profileId: status?.mihomo?.active_profile_id ?? null,
+    templateId: status?.mihomo?.active_routing_template_id ?? null,
+    profileUpdatedAtMs: status?.mihomo?.active_profile_updated_at_ms ?? null,
+    generation: status?.mihomo?.runtime_config_generation ?? null,
+    running: Boolean(!userUnavailable && status?.mihomo?.running),
+  };
+  const providerUpdateScopeRef = useRef(providerUpdateScope);
+  providerUpdateScopeRef.current = providerUpdateScope;
+
+  const refreshMihomoProxyProvidersRef = useRef(refreshMihomoProxyProviders);
+  refreshMihomoProxyProvidersRef.current = refreshMihomoProxyProviders;
+  const refreshMihomoRuleProvidersRef = useRef(refreshMihomoRuleProviders);
+  refreshMihomoRuleProvidersRef.current = refreshMihomoRuleProviders;
+  const refreshMihomoProxiesRef = useRef(refreshMihomoProxies);
+  refreshMihomoProxiesRef.current = refreshMihomoProxies;
+  const refreshMihomoRulesRef = useRef(refreshMihomoRules);
+  refreshMihomoRulesRef.current = refreshMihomoRules;
+  const invalidateExitIpCacheRef = useRef(invalidateExitIpCache);
+  invalidateExitIpCacheRef.current = invalidateExitIpCache;
+
+  const [proxyProviderQueueState, setProxyProviderQueueState] =
+    useState<ProviderQueueSnapshot>(EMPTY_PROVIDER_QUEUE_SNAPSHOT);
+  const [ruleProviderQueueState, setRuleProviderQueueState] =
+    useState<ProviderQueueSnapshot>(EMPTY_PROVIDER_QUEUE_SNAPSHOT);
+
+  const proxyProviderQueueRef = useRef<ProviderUpdateQueue | null>(null);
+  if (!proxyProviderQueueRef.current) {
+    proxyProviderQueueRef.current = createProviderUpdateQueue({
+      initialScope: providerUpdateScope,
+      updateProvider: (name, scope) =>
+        api.updateMihomoProxyProvider(name, scope),
+      onStateChange: setProxyProviderQueueState,
+      onSettled: async () => {
+        invalidateExitIpCacheRef.current();
+        await Promise.all([
+          refreshMihomoProxyProvidersRef.current(true),
+          refreshMihomoProxiesRef.current(true),
+          refreshStatusRef.current(true),
+        ]);
+      },
+    });
+  }
+
+  const ruleProviderQueueRef = useRef<ProviderUpdateQueue | null>(null);
+  if (!ruleProviderQueueRef.current) {
+    ruleProviderQueueRef.current = createProviderUpdateQueue({
+      initialScope: providerUpdateScope,
+      updateProvider: (name, scope) =>
+        api.updateMihomoRuleProvider(name, scope),
+      onStateChange: setRuleProviderQueueState,
+      onSettled: async () => {
+        await Promise.all([
+          refreshMihomoRuleProvidersRef.current(true),
+          refreshMihomoRulesRef.current(true),
+          refreshStatusRef.current(true),
+        ]);
+      },
+    });
+  }
+
+  useEffect(() => {
+    proxyProviderQueueRef.current?.syncScope(providerUpdateScope);
+    ruleProviderQueueRef.current?.syncScope(providerUpdateScope);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    providerUpdateScope.serviceStartedAtMs,
+    providerUpdateScope.profileId,
+    providerUpdateScope.templateId,
+    providerUpdateScope.profileUpdatedAtMs,
+    providerUpdateScope.generation,
+    providerUpdateScope.running,
+  ]);
+
+  const handleUpdateProxyProvider = async (name: string) => {
+    const items = effectiveProxyProvidersRef.current;
+    const target = items?.find((p) => p.name === name);
+    if (!target || isInlineProviderVehicle(target.vehicle_type)) return;
+    setErrorMsg(null);
+    proxyProviderQueueRef.current?.syncScope(providerUpdateScopeRef.current);
+    await proxyProviderQueueRef.current?.runSingle(name);
+  };
+
+  const handleUpdateAllProxyProviders = async () => {
+    const items = effectiveProxyProvidersRef.current;
+    if (!items) return;
+    const names = items
+      .filter((p) => !isInlineProviderVehicle(p.vehicle_type))
+      .map((p) => p.name);
+    if (names.length === 0) return;
+    setErrorMsg(null);
+    proxyProviderQueueRef.current?.syncScope(providerUpdateScopeRef.current);
+    await proxyProviderQueueRef.current?.runAll(names);
+  };
+
+  const handleUpdateRuleProvider = async (name: string) => {
+    const items = effectiveRuleProvidersRef.current;
+    const target = items?.find((p) => p.name === name);
+    if (!target || isInlineProviderVehicle(target.vehicle_type)) return;
+    setErrorMsg(null);
+    ruleProviderQueueRef.current?.syncScope(providerUpdateScopeRef.current);
+    await ruleProviderQueueRef.current?.runSingle(name);
+  };
+
+  const handleUpdateAllRuleProviders = async () => {
+    const items = effectiveRuleProvidersRef.current;
+    if (!items) return;
+    const names = items
+      .filter((p) => !isInlineProviderVehicle(p.vehicle_type))
+      .map((p) => p.name);
+    if (names.length === 0) return;
+    setErrorMsg(null);
+    ruleProviderQueueRef.current?.syncScope(providerUpdateScopeRef.current);
+    await ruleProviderQueueRef.current?.runAll(names);
+  };
 
   const handleRetryWfpSync = async () => {
     if (wfpSyncPending) return;
@@ -2174,8 +2354,9 @@ export default function App() {
               mihomoPending={mihomoPending}
               activeRules={mihomoRules ?? []}
               activeRulesLoading={mihomoRulesLoading}
-              ruleProviders={mihomoRuleProviders}
+              ruleProviders={effectiveRuleProviders}
               ruleProvidersLoading={mihomoRuleProvidersLoading}
+              ruleProviderQueueState={ruleProviderQueueState}
               routingTemplates={routingTemplates}
               activeRoutingTemplateId={activeRoutingTemplateId}
               subscriptionRouting={subscriptionRouting}
@@ -2183,6 +2364,8 @@ export default function App() {
               t={t}
               onRefreshActiveRules={refreshMihomoRules}
               onRefreshRuleProviders={refreshMihomoRuleProviders}
+              onUpdateRuleProvider={handleUpdateRuleProvider}
+              onUpdateAllRuleProviders={handleUpdateAllRuleProviders}
               onSaveMihomoPatch={saveMihomoConfigPatch}
               onTemplatesChanged={async () => {
                 invalidateExitIpCache();
@@ -2208,8 +2391,9 @@ export default function App() {
               onSubTabChange={setProxySubTab}
               mihomoProxiesSnap={mihomoProxiesSnap}
               mihomoProxiesLoading={mihomoProxiesLoading}
-              proxyProviders={mihomoProxyProviders}
+              proxyProviders={effectiveProxyProviders}
               proxyProvidersLoading={mihomoProxyProvidersLoading}
+              proxyProviderQueueState={proxyProviderQueueState}
               proxyGroupsDefaultCollapsed={proxyGroupsDefaultCollapsed}
               proxyGroupCollapseOverrides={proxyGroupCollapseOverrides}
               onChangeProxyGroupCollapseOverrides={setProxyGroupCollapseOverrides}
@@ -2217,6 +2401,8 @@ export default function App() {
               t={t}
               onRefreshMihomoProxies={refreshMihomoProxies}
               onRefreshProxyProviders={refreshMihomoProxyProviders}
+              onUpdateProxyProvider={handleUpdateProxyProvider}
+              onUpdateAllProxyProviders={handleUpdateAllProxyProviders}
               onSaveMihomoPatch={saveMihomoConfigPatch}
               onSetMihomoMode={handleSetMihomoMode}
               onRefreshStatus={refreshStatus}
