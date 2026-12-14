@@ -338,6 +338,7 @@ export function MihomoCoreUpdateModal({
   const {
     isUsingCustomBinary,
     managedCore,
+    coreRecoveryPending,
     currentSource,
     currentVersion,
     bundledVersion,
@@ -447,6 +448,16 @@ export function MihomoCoreUpdateModal({
           />
         )}
 
+        {coreRecoveryPending && (
+          <Banner
+            compact
+            tone="warn"
+            icon={<AlertIcon />}
+            title={t("mihomoCore.recoveryPendingTitle")}
+            description={t("mihomoCore.recoveryPendingDesc")}
+          />
+        )}
+
         <div className="mihomo-core-status-card">
           <div className="mihomo-core-status-main">
             <div className="mihomo-core-status-badges">
@@ -500,6 +511,7 @@ export function MihomoCoreUpdateModal({
                 </Button>
               )}
               <Button
+                variant={coreRecoveryPending ? "primary" : "default"}
                 size="sm"
                 disabled={busy || controlUnavailable || bundledBinaryMissing}
                 onClick={() => void handleResetToBundled()}

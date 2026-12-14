@@ -253,6 +253,32 @@ describe("mihomoCoreUpdateHelpers", () => {
     assert.equal(fallbackState.canResetManaged, true);
   });
 
+  it("exposes reset action when core_recovery_pending is true even if managed_core is null", () => {
+    const recoveryPendingStatus = makeEngineStatus({
+      core_source: "bundled",
+      managed_core: null,
+      core_recovery_pending: true,
+      version: null,
+      running: false,
+    });
+    const state = resolveModalCurrentCoreState(recoveryPendingStatus, null);
+    assert.equal(state.coreRecoveryPending, true);
+    assert.equal(state.managedCore, null);
+    assert.equal(state.canResetManaged, true);
+
+    // Custom binary mode keeps reset/recovery disabled
+    const customStatus = makeEngineStatus({
+      core_source: "custom",
+      has_custom_binary: true,
+      managed_core: null,
+      core_recovery_pending: true,
+      config: { enabled: true, custom_binary_path: "C:\\custom\\mihomo.exe" },
+    });
+    const customState = resolveModalCurrentCoreState(customStatus, null);
+    assert.equal(customState.coreRecoveryPending, false);
+    assert.equal(customState.canResetManaged, false);
+  });
+
   it("caps consecutive poll failures and triggers disconnect at threshold", () => {
     assert.equal(MAX_CONSECUTIVE_POLL_ERRORS, 10);
     let count = 0;
@@ -274,6 +300,9 @@ describe("mihomoCoreUpdateHelpers", () => {
       "mihomoCore.reconnectPollBtn",
       "mihomoCore.resetNeedsBundledRepairHint",
       "mihomoCore.managedWorkingWithoutBundledHint",
+      "mihomoCore.recoveryPendingTitle",
+      "mihomoCore.recoveryPendingDesc",
+      "mihomoCore.recoveryPendingSettingsHint",
       "mihomoCore.phaseVerifying",
       "mihomoCore.sourceManagedStable",
       "mihomoCore.sourceManagedAlpha",

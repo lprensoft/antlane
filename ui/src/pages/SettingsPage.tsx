@@ -563,6 +563,8 @@ export function SettingsPage({
     renamedCopyWorkingWithoutSource,
     showRepairButton,
   } = computeCoreMissingStates(status);
+  const coreRecoveryPending =
+    !isUsingCustomBinary && Boolean(status?.mihomo?.core_recovery_pending);
   const coreVersionLabel =
     status?.mihomo?.version?.trim() ||
     managedCore?.version?.trim() ||
@@ -1565,7 +1567,11 @@ export function SettingsPage({
         />
         <SettingRow
           icon={<CpuIcon />}
-          iconTone={activeCoreMissing || bundledSourceMissing ? "warn" : "info"}
+          iconTone={
+            activeCoreMissing || bundledSourceMissing || coreRecoveryPending
+              ? "warn"
+              : "info"
+          }
           title={
             <>
               <span>{t("settings.mihomoBinaryTitle")}</span>
@@ -1633,6 +1639,11 @@ export function SettingsPage({
                     : renamedCopyWorkingWithoutSource
                       ? t("settings.mihomoBundledSourceMissingHint")
                       : t("settings.mihomoMissingUpgradeHint")}
+                </div>
+              )}
+              {coreRecoveryPending && (
+                <div className="setting-hint-warn">
+                  {t("mihomoCore.recoveryPendingSettingsHint")}
                 </div>
               )}
             </>

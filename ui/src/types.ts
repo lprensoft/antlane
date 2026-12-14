@@ -339,6 +339,7 @@ export interface MihomoStatus {
   core_source?: MihomoCoreSource;
   managed_core?: MihomoManagedCoreInfo | null;
   bundled_version?: string | null;
+  core_recovery_pending?: boolean;
   telemetry?: MihomoTelemetry;
   config: MihomoConfig;
 }

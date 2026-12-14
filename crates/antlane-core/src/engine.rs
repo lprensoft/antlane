@@ -1794,6 +1794,7 @@ impl AntlaneEngine {
                 core_source: mihomo.core_source,
                 managed_core: mihomo.managed_core,
                 bundled_version: mihomo.bundled_version,
+                core_recovery_pending: mihomo.core_recovery_pending,
                 log_level: mihomo.config.log_level,
             },
         }

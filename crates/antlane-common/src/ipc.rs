@@ -424,6 +424,8 @@ pub struct MihomoStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bundled_version: Option<String>,
     #[serde(default)]
+    pub core_recovery_pending: bool,
+    #[serde(default)]
     pub telemetry: MihomoTelemetry,
     pub config: MihomoConfig,
 }
@@ -626,6 +628,8 @@ pub struct UserMihomoStatus {
     pub managed_core: Option<MihomoManagedCoreInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bundled_version: Option<String>,
+    #[serde(default)]
+    pub core_recovery_pending: bool,
     pub log_level: MihomoLogLevel,
 }
 
@@ -802,6 +806,7 @@ impl EngineStatus {
                 core_source: mihomo.core_source,
                 managed_core: mihomo.managed_core,
                 bundled_version: mihomo.bundled_version,
+                core_recovery_pending: mihomo.core_recovery_pending,
                 telemetry: mihomo.telemetry,
                 config: MihomoConfig {
                     enabled: mihomo.enabled,
@@ -1725,6 +1730,7 @@ mod tests {
         }"#;
         let parsed_user: UserMihomoStatus = serde_json::from_str(legacy_user_json).unwrap();
         assert_eq!(parsed_user.bundled_binary_exists, None);
+        assert!(!parsed_user.core_recovery_pending);
 
         let full_status = EngineStatus::from_user_status(UserEngineStatus {
             mihomo: parsed_user,
@@ -1732,17 +1738,20 @@ mod tests {
         });
         assert!(full_status.mihomo.binary_exists);
         assert_eq!(full_status.mihomo.bundled_binary_exists, None);
+        assert!(!full_status.mihomo.core_recovery_pending);
 
         for expected in [Some(true), Some(false)] {
             let mapped = EngineStatus::from_user_status(UserEngineStatus {
                 mihomo: UserMihomoStatus {
                     binary_exists: true,
                     bundled_binary_exists: expected,
+                    core_recovery_pending: expected == Some(true),
                     ..Default::default()
                 },
                 ..Default::default()
             });
             assert_eq!(mapped.mihomo.bundled_binary_exists, expected);
+            assert_eq!(mapped.mihomo.core_recovery_pending, expected == Some(true));
         }
 
         let legacy_admin_json = r#"{
@@ -1765,6 +1774,7 @@ mod tests {
         let parsed_admin: MihomoStatus = serde_json::from_str(legacy_admin_json).unwrap();
         assert!(parsed_admin.binary_exists);
         assert_eq!(parsed_admin.bundled_binary_exists, None);
+        assert!(!parsed_admin.core_recovery_pending);
     }
 
     #[test]

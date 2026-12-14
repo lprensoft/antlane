@@ -139,6 +139,7 @@ export function computeCoreMissingStates(
 export interface ModalCurrentCoreState {
   isUsingCustomBinary: boolean;
   managedCore: MihomoManagedCoreInfo | null;
+  coreRecoveryPending: boolean;
   currentSource: MihomoCoreSource;
   currentVersion: string | null;
   bundledVersion: string | null;
@@ -159,6 +160,8 @@ export function resolveModalCurrentCoreState(
   const isUsingCustomBinary = Boolean(
     mihomoStatus?.config.custom_binary_path || mihomoStatus?.has_custom_binary,
   );
+  const coreRecoveryPending =
+    !isUsingCustomBinary && Boolean(mihomoStatus?.core_recovery_pending);
   const managedCore = mihomoStatus
     ? isUsingCustomBinary
       ? null
@@ -186,11 +189,13 @@ export function resolveModalCurrentCoreState(
   const aliasName = !isUsingCustomBinary
     ? mihomoStatus?.config.bundled_binary_name?.trim() || null
     : null;
-  const canResetManaged = Boolean(managedCore) && !isUsingCustomBinary;
+  const canResetManaged =
+    (Boolean(managedCore) || coreRecoveryPending) && !isUsingCustomBinary;
 
   return {
     isUsingCustomBinary,
     managedCore,
+    coreRecoveryPending,
     currentSource,
     currentVersion,
     bundledVersion,
