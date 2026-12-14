@@ -293,6 +293,7 @@ export function RulesPage({
 
   const ruleNameRef = useRef(ruleName);
   ruleNameRef.current = ruleName;
+  const ruleNameManuallyEditedRef = useRef(false);
   const patternRef = useRef(pattern);
   patternRef.current = pattern;
   const installedAppsRef = useRef(installedApps);
@@ -583,6 +584,7 @@ export function RulesPage({
     setRuleId(crypto.randomUUID());
     setEditingRule(false);
     setRuleEnabled(true);
+    ruleNameManuallyEditedRef.current = false;
     setRuleName("");
     setMatchMode("executable_path");
     setPattern("");
@@ -1026,7 +1028,7 @@ export function RulesPage({
         setShowTargetMenu(false);
         setInspectedTargetState(null);
         setResolvedFileNotice(null);
-        if (!ruleNameRef.current.trim()) {
+        if (!ruleNameManuallyEditedRef.current && !ruleNameRef.current.trim()) {
           setRuleName(dir.split(/[/\\]/).filter(Boolean).pop() || "AppDir");
         }
       }
@@ -1130,6 +1132,7 @@ export function RulesPage({
         currentRuleName: ruleNameRef.current,
         previousPattern: patternRef.current,
         installedApps: installedAppsRef.current,
+        manuallyEdited: ruleNameManuallyEditedRef.current,
       })
     ) {
       setRuleName(nextName);
@@ -1302,6 +1305,7 @@ export function RulesPage({
     setEditingRule(true);
     setShowRuleForm(true);
     setRuleEnabled(rule.enabled);
+    ruleNameManuallyEditedRef.current = false;
     setRuleName(rule.name);
     setMatchMode(rule.match_mode);
     setPattern(rule.pattern);
@@ -1723,7 +1727,7 @@ export function RulesPage({
                         disabled={formDisabled}
                         value={ruleName}
                         onChange={(e) => {
-                          targetPickTracker.invalidate();
+                          ruleNameManuallyEditedRef.current = true;
                           setRuleName(e.target.value);
                         }}
                         placeholder={t("rules.namePlaceholder")}

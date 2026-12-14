@@ -165,7 +165,11 @@ export function shouldAutofillRuleName(params: {
   currentRuleName: string;
   previousPattern: string;
   installedApps: readonly AutofillRuleNameAppEntry[];
+  manuallyEdited?: boolean;
 }): boolean {
+  if (params.manuallyEdited) {
+    return false;
+  }
   const curName = params.currentRuleName.trim();
   if (!curName) {
     return true;

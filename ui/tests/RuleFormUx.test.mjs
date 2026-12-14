@@ -268,14 +268,14 @@ describe("createTargetPickTracker", () => {
     assert.deepEqual(pickingEvents, [true, false]);
   });
 
-  it("invalidates in-flight picks on manual edit, suggestion apply, or epoch change without clobbering newer picks", () => {
+  it("invalidates in-flight picks on target changes (matchMode/pattern edit, suggestion apply, app/process pick) or epoch change without clobbering newer picks", () => {
     const pickingEvents = [];
     const tracker = createTargetPickTracker((p) => pickingEvents.push(p));
 
     const staleToken = tracker.begin(1);
     assert.ok(staleToken);
 
-    // User manually edits ruleName or clicks smart suggestion while file dialog/parse is in flight.
+    // User changes matchMode, edits target pattern, picks from app list, or clicks smart suggestion.
     tracker.invalidate();
     assert.equal(tracker.isPicking(), false);
     assert.equal(tracker.isCurrent(staleToken, 1), false);
@@ -298,6 +298,44 @@ describe("createTargetPickTracker", () => {
     assert.equal(tracker.isPicking(), false);
     assert.deepEqual(pickingEvents, [true, false, true, false]);
   });
+
+  it("keeps target pick active and Save locked when user manually edits rule name while pick B is resolving", () => {
+    const tracker = createTargetPickTracker();
+    const epoch = 1;
+    let currentPattern = "C:\\Apps\\AppA.exe";
+    let currentRuleName = "AppA";
+    let ruleNameManuallyEdited = false;
+
+    // 1. User initiates target pick for package B; Save must remain disabled while B parses.
+    const tokenB = tracker.begin(epoch);
+    assert.ok(tokenB);
+    assert.equal(tracker.isPicking(), true);
+
+    // 2. User manually edits rule name to "Custom B" (does NOT invalidate target pick).
+    ruleNameManuallyEdited = true;
+    currentRuleName = "Custom B";
+    assert.equal(tracker.isPicking(), true);
+    assert.equal(tracker.isCurrent(tokenB, epoch), true);
+
+    // 3. Package B finishes resolving: target becomes B, custom name "Custom B" is preserved, Save unlocks.
+    assert.equal(tracker.isCurrent(tokenB, epoch), true);
+    if (
+      shouldAutofillRuleName({
+        currentRuleName,
+        previousPattern: currentPattern,
+        installedApps: [],
+        manuallyEdited: ruleNameManuallyEdited,
+      })
+    ) {
+      currentRuleName = "PackageB";
+    }
+    currentPattern = "packageb_pzs8sxrjxfjjc";
+    tracker.finish(tokenB);
+
+    assert.equal(tracker.isPicking(), false);
+    assert.equal(currentPattern, "packageb_pzs8sxrjxfjjc");
+    assert.equal(currentRuleName, "Custom B");
+  });
 });
 
 describe("shouldAutofillRuleName", () => {
@@ -316,12 +354,13 @@ describe("shouldAutofillRuleName", () => {
     },
   ];
 
-  it("autofills when currentRuleName is empty or matches previous auto-derived/installed app name", () => {
+  it("autofills when currentRuleName is empty or matches previous auto-derived/installed app name and manuallyEdited is false", () => {
     assert.equal(
       shouldAutofillRuleName({
         currentRuleName: "   ",
         previousPattern: "C:\\Old\\Old.exe",
         installedApps,
+        manuallyEdited: false,
       }),
       true,
     );
@@ -330,6 +369,7 @@ describe("shouldAutofillRuleName", () => {
         currentRuleName: "Old",
         previousPattern: "C:\\Old\\Old.exe",
         installedApps,
+        manuallyEdited: false,
       }),
       true,
     );
@@ -338,6 +378,7 @@ describe("shouldAutofillRuleName", () => {
         currentRuleName: "claude",
         previousPattern: "claude_pzs8sxrjxfjjc",
         installedApps,
+        manuallyEdited: false,
       }),
       true,
     );
@@ -346,12 +387,13 @@ describe("shouldAutofillRuleName", () => {
         currentRuleName: "Claude Desktop",
         previousPattern: "claude_pzs8sxrjxfjjc",
         installedApps,
+        manuallyEdited: false,
       }),
       true,
     );
   });
 
-  it("preserves custom user-entered rule name when an async pick resolves", () => {
+  it("preserves manual rule name edits (including cleared text or names matching previous target) when manuallyEdited is true", () => {
     assert.equal(
       shouldAutofillRuleName({
         currentRuleName: "My Custom AI Rule",
@@ -362,9 +404,28 @@ describe("shouldAutofillRuleName", () => {
     );
     assert.equal(
       shouldAutofillRuleName({
-        currentRuleName: "My Custom AI Rule",
-        previousPattern: "",
+        currentRuleName: "",
+        previousPattern: "C:\\Old\\Old.exe",
         installedApps,
+        manuallyEdited: true,
+      }),
+      false,
+    );
+    assert.equal(
+      shouldAutofillRuleName({
+        currentRuleName: "Old",
+        previousPattern: "C:\\Old\\Old.exe",
+        installedApps,
+        manuallyEdited: true,
+      }),
+      false,
+    );
+    assert.equal(
+      shouldAutofillRuleName({
+        currentRuleName: "Claude Desktop",
+        previousPattern: "claude_pzs8sxrjxfjjc",
+        installedApps,
+        manuallyEdited: true,
       }),
       false,
     );
