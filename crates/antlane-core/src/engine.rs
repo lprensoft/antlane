@@ -247,6 +247,13 @@ struct MihomoPolicyResyncState {
     next_retry_at: Option<std::time::Instant>,
 }
 
+enum WfpSyncBackend {
+    Live,
+    Mock {
+        next_error: RwLock<Option<String>>,
+    },
+}
+
 pub struct AntlaneEngine {
     config_path: PathBuf,
     state: Arc<SharedInterceptorState>,
@@ -261,6 +268,7 @@ pub struct AntlaneEngine {
     config_error: RwLock<Option<String>>,
     interceptor: AsyncMutex<Option<WinDivertInterceptor>>,
     wfp: AsyncMutex<Option<WfpManager>>,
+    wfp_sync_backend: WfpSyncBackend,
     wfp_active: Arc<std::sync::atomic::AtomicBool>,
     persistent_rules: Arc<std::sync::atomic::AtomicUsize>,
     wfp_error: RwLock<Option<String>>,
@@ -665,6 +673,7 @@ impl AntlaneEngine {
             config_error: RwLock::new(config_error),
             interceptor: AsyncMutex::new(interceptor_opt),
             wfp: AsyncMutex::new(wfp_opt),
+            wfp_sync_backend: WfpSyncBackend::Live,
             wfp_active: Arc::new(std::sync::atomic::AtomicBool::new(wfp_active)),
             persistent_rules: Arc::new(std::sync::atomic::AtomicUsize::new(persistent_count)),
             wfp_error: RwLock::new(initial_wfp_error),
@@ -777,6 +786,9 @@ impl AntlaneEngine {
             config_error: RwLock::new(initial_config_error),
             interceptor: AsyncMutex::new(None),
             wfp: AsyncMutex::new(None),
+            wfp_sync_backend: WfpSyncBackend::Mock {
+                next_error: RwLock::new(None),
+            },
             wfp_active: Arc::new(AtomicBool::new(false)),
             persistent_rules: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wfp_error: RwLock::new(None),
@@ -1241,7 +1253,17 @@ impl AntlaneEngine {
         pid > 4 && self.state.process_tree.resolve_pid(pid).is_some()
     }
 
+    #[doc(hidden)]
+    pub fn set_mock_wfp_sync_error_for_test(&self, err: Option<String>) {
+        if let WfpSyncBackend::Mock { ref next_error } = self.wfp_sync_backend {
+            *next_error.write().unwrap() = err;
+        }
+    }
+
     fn refresh_wfp_state_from_bfe(&self, target_executables: &[String]) {
+        if matches!(self.wfp_sync_backend, WfpSyncBackend::Mock { .. }) {
+            return;
+        }
         if let Ok(filters) = WfpManager::list_active_filters() {
             let persistent_count = filters
                 .iter()
@@ -1394,6 +1416,15 @@ impl AntlaneEngine {
     fn sync_wfp_state_locked(&self, wfp_guard: &mut Option<WfpManager>, relay_port: u16) -> Result<()> {
         if self.config_error.read().unwrap().is_some() {
             return Err(anyhow!("配置文件加载失败，已跳过 WFP 同步以保留现有内核规则"));
+        }
+
+        if let WfpSyncBackend::Mock { ref next_error } = self.wfp_sync_backend {
+            if let Some(msg) = next_error.read().unwrap().clone() {
+                *self.wfp_error.write().unwrap() = Some(msg.clone());
+                return Err(anyhow!(msg));
+            }
+            *self.wfp_error.write().unwrap() = None;
+            return Ok(());
         }
 
         let cfg = self.state.config.read().unwrap().clone();
@@ -4105,6 +4136,24 @@ impl AntlaneEngine {
         self.state.process_tree.update_rules(&rules_snapshot);
         self.state.clear_caches();
         *wfp_guard = None;
+
+        if let WfpSyncBackend::Mock { ref next_error } = self.wfp_sync_backend {
+            if let Some(msg) = next_error.read().unwrap().clone() {
+                *self.wfp_error.write().unwrap() = Some(msg.clone());
+                return Err(anyhow!(msg));
+            }
+            self.persistent_rules.store(0, Ordering::Relaxed);
+            self.wfp_active.store(false, Ordering::Relaxed);
+            self.wfp_filters.write().unwrap().clear();
+            *self.wfp_error.write().unwrap() = None;
+            if let Err(e) = write_wfp_audit_manifest(&self.config_path, &[], &[]) {
+                warn!("Failed writing WFP audit manifest: {}", e);
+            }
+            if let Some(e) = save_err {
+                return Err(anyhow!("WFP 规则已全部清除，但保存配置文件失败: {e}"));
+            }
+            return Ok(());
+        }
 
         match WfpManager::unlock_all_persistent() {
             Ok(_) => {
@@ -7706,6 +7755,9 @@ mod tests {
             config_error: RwLock::new(None),
             interceptor: AsyncMutex::new(None),
             wfp: AsyncMutex::new(None),
+            wfp_sync_backend: WfpSyncBackend::Mock {
+                next_error: RwLock::new(None),
+            },
             wfp_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             persistent_rules: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wfp_error: RwLock::new(None),
@@ -9167,6 +9219,9 @@ mod tests {
             config_error: RwLock::new(None),
             interceptor: AsyncMutex::new(None),
             wfp: AsyncMutex::new(None),
+            wfp_sync_backend: WfpSyncBackend::Mock {
+                next_error: RwLock::new(None),
+            },
             wfp_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             persistent_rules: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wfp_error: RwLock::new(None),
@@ -9269,7 +9324,8 @@ mod tests {
         assert!(engine.save_rule_with_result(invalid_rule).await.is_err());
         assert!(engine.state.config.read().unwrap().rules.is_empty());
 
-        // Valid rule persists and returns normalized RuleSaveResult even when WFP cannot sync in unit tests.
+        // Case 1: Mock WFP sync succeeds -> persisted = true, apply_error = None.
+        engine.set_mock_wfp_sync_error_for_test(None);
         let rule_id = Uuid::new_v4();
         let valid_rule = AppRule {
             id: rule_id,
@@ -9287,31 +9343,71 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
         };
-        let save_res = engine
-            .save_rule_with_result(valid_rule)
+        let save_ok = engine
+            .save_rule_with_result(valid_rule.clone())
             .await
-            .expect("valid rule save_rule_with_result should succeed even if WFP apply fails");
-        assert!(save_res.persisted);
-        assert_eq!(save_res.rule.id, rule_id);
-        assert_eq!(save_res.rule.pattern, "demoapp.exe");
-        assert_eq!(save_res.rule.name, "demoapp.exe");
-        assert_eq!(save_res.rule.mihomo_target, None);
-        if let Some(ref err) = save_res.apply_error {
-            assert!(err.contains("WFP"), "unexpected apply_error: {err}");
-        }
+            .expect("save_rule_with_result should succeed with mock WFP");
+        assert!(save_ok.persisted);
+        assert!(save_ok.apply_error.is_none());
+        assert_eq!(save_ok.rule.id, rule_id);
+        assert_eq!(save_ok.rule.pattern, "demoapp.exe");
+        assert_eq!(save_ok.rule.name, "demoapp.exe");
+        assert_eq!(save_ok.rule.mihomo_target, None);
         assert_eq!(engine.state.config.read().unwrap().rules.len(), 1);
 
-        // Deleting that rule returns persisted RuleDeleteResult and removes it from config.
-        let del_res = engine
+        let del_ok = engine
             .delete_rule_with_result(rule_id)
             .await
-            .expect("delete_rule_with_result should succeed even if WFP sync fails");
-        assert!(del_res.persisted);
-        assert_eq!(del_res.rule_id, rule_id);
-        if let Some(ref err) = del_res.apply_error {
-            assert!(err.contains("WFP"), "unexpected apply_error: {err}");
-        }
+            .expect("delete_rule_with_result should succeed with mock WFP");
+        assert!(del_ok.persisted);
+        assert!(del_ok.apply_error.is_none());
+        assert_eq!(del_ok.rule_id, rule_id);
         assert!(engine.state.config.read().unwrap().rules.is_empty());
+
+        // Case 2: Mock WFP sync fails -> persisted = true, apply_error = Some(...).
+        engine.set_mock_wfp_sync_error_for_test(Some("simulated bfe failure".into()));
+        let save_partial = engine
+            .save_rule_with_result(valid_rule.clone())
+            .await
+            .expect("save_rule_with_result should preserve persistence on WFP error");
+        assert!(save_partial.persisted);
+        let save_err_msg = save_partial
+            .apply_error
+            .as_deref()
+            .expect("apply_error should be Some when mock WFP fails");
+        assert!(save_err_msg.contains("WFP"), "unexpected apply_error: {save_err_msg}");
+        assert!(
+            save_err_msg.contains("simulated bfe failure"),
+            "unexpected apply_error: {save_err_msg}"
+        );
+        assert_eq!(engine.state.config.read().unwrap().rules.len(), 1);
+
+        let del_partial = engine
+            .delete_rule_with_result(rule_id)
+            .await
+            .expect("delete_rule_with_result should preserve persistence on WFP error");
+        assert!(del_partial.persisted);
+        let del_err_msg = del_partial
+            .apply_error
+            .as_deref()
+            .expect("apply_error should be Some when mock WFP fails");
+        assert!(del_err_msg.contains("WFP"), "unexpected apply_error: {del_err_msg}");
+        assert!(
+            del_err_msg.contains("simulated bfe failure"),
+            "unexpected apply_error: {del_err_msg}"
+        );
+        assert!(engine.state.config.read().unwrap().rules.is_empty());
+
+        // Legacy save_rule still returns Err while having persisted the rule.
+        let legacy_err = engine
+            .save_rule(valid_rule)
+            .await
+            .expect_err("legacy save_rule should surface WFP failure as Err");
+        assert!(
+            legacy_err.to_string().contains("simulated bfe failure"),
+            "unexpected legacy error: {legacy_err}"
+        );
+        assert_eq!(engine.state.config.read().unwrap().rules.len(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -9412,6 +9508,9 @@ mod tests {
             config_error: RwLock::new(None),
             interceptor: AsyncMutex::new(None),
             wfp: AsyncMutex::new(None),
+            wfp_sync_backend: WfpSyncBackend::Mock {
+                next_error: RwLock::new(None),
+            },
             wfp_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             persistent_rules: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wfp_error: RwLock::new(None),
@@ -9645,6 +9744,9 @@ mod tests {
             config_error: RwLock::new(None),
             interceptor: AsyncMutex::new(None),
             wfp: AsyncMutex::new(None),
+            wfp_sync_backend: WfpSyncBackend::Mock {
+                next_error: RwLock::new(None),
+            },
             wfp_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             persistent_rules: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wfp_error: RwLock::new(None),
@@ -9766,6 +9868,9 @@ mod tests {
             config_error: RwLock::new(None),
             interceptor: AsyncMutex::new(None),
             wfp: AsyncMutex::new(None),
+            wfp_sync_backend: WfpSyncBackend::Mock {
+                next_error: RwLock::new(None),
+            },
             wfp_active: Arc::new(AtomicBool::new(false)),
             persistent_rules: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wfp_error: RwLock::new(None),
@@ -9906,6 +10011,9 @@ mod tests {
             config_error: RwLock::new(None),
             interceptor: AsyncMutex::new(None),
             wfp: AsyncMutex::new(None),
+            wfp_sync_backend: WfpSyncBackend::Mock {
+                next_error: RwLock::new(None),
+            },
             wfp_active: Arc::new(AtomicBool::new(false)),
             persistent_rules: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wfp_error: RwLock::new(None),
@@ -10133,6 +10241,9 @@ mod tests {
             config_error: RwLock::new(None),
             interceptor: AsyncMutex::new(None),
             wfp: AsyncMutex::new(None),
+            wfp_sync_backend: WfpSyncBackend::Mock {
+                next_error: RwLock::new(None),
+            },
             wfp_active: Arc::new(AtomicBool::new(true)),
             persistent_rules: Arc::new(std::sync::atomic::AtomicUsize::new(2)),
             wfp_error: RwLock::new(Some(r"WFP failed at C:\Secret\bin.exe".into())),
@@ -10387,6 +10498,9 @@ rules:
             config_error: RwLock::new(None),
             interceptor: AsyncMutex::new(None),
             wfp: AsyncMutex::new(None),
+            wfp_sync_backend: WfpSyncBackend::Mock {
+                next_error: RwLock::new(None),
+            },
             wfp_active: Arc::new(AtomicBool::new(false)),
             persistent_rules: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wfp_error: RwLock::new(None),
@@ -10516,6 +10630,9 @@ rules:
             config_error: RwLock::new(None),
             interceptor: AsyncMutex::new(None),
             wfp: AsyncMutex::new(None),
+            wfp_sync_backend: WfpSyncBackend::Mock {
+                next_error: RwLock::new(None),
+            },
             wfp_active: Arc::new(AtomicBool::new(false)),
             persistent_rules: Arc::new(std::sync::atomic::AtomicUsize::new(1)),
             wfp_error: RwLock::new(None),
@@ -10742,6 +10859,9 @@ rules:
             config_error: RwLock::new(None),
             interceptor: AsyncMutex::new(None),
             wfp: AsyncMutex::new(None),
+            wfp_sync_backend: WfpSyncBackend::Mock {
+                next_error: RwLock::new(None),
+            },
             wfp_active: Arc::new(AtomicBool::new(false)),
             persistent_rules: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wfp_error: RwLock::new(None),

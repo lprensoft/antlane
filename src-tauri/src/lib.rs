@@ -12,14 +12,14 @@ mod ui_prefs;
 mod updater;
 
 use antlane_common::{
-    AiServiceProbeResult, AppRule, BackupEnvelopeInfo, BackupImportResult, BackupPreview,
-    BackupUiPrefs,
-    ConnectionEvent, DirectBypassConfig, EngineStatus, ExitIpInfo, GeoAssetInfo, IpcRequest,
-    IpcResponse, MihomoConfig, MihomoLogLevel, MihomoMode, MihomoProfile, MihomoProxiesSnapshot,
-    MihomoRuleItem, MinimalEngineStatus, ProxyHealthStatus, ProxyServerConfig, RoutingTemplate,
-    RoutingTemplateDetail, RuleDeleteResult, RuleSaveResult, RunningProcessInfo,
-    SubscriptionRoutingSummary, SystemUpdaterProxyConfig,
-    TrafficBucketWindow, TrafficStatsSnapshot, UserMihomoConfigPatch, WslProxyConfig,
+    custom_proxy_mihomo_name, AiServiceProbeResult, AppConfig, AppRule, BackupEnvelopeInfo,
+    BackupImportResult, BackupPreview, BackupUiPrefs, ConnectionEvent, DirectBypassConfig,
+    EngineStatus, ExitIpInfo, GeoAssetInfo, IpcRequest, IpcResponse, MatchMode, MihomoConfig,
+    MihomoLogLevel, MihomoMode, MihomoProfile, MihomoProxiesSnapshot, MihomoRuleItem,
+    MinimalEngineStatus, ProxyHealthStatus, ProxyServerConfig, RoutingTemplate,
+    RoutingTemplateDetail, RuleAction, RuleDeleteResult, RuleSaveResult, RunningProcessInfo,
+    SubscriptionRoutingSummary, SystemUpdaterProxyConfig, TrafficBucketWindow,
+    TrafficStatsSnapshot, UserMihomoConfigPatch, WslProxyConfig, BUILTIN_MIHOMO_PROXY_ID,
 };
 use serde::Serialize;
 use service_bootstrap::{
@@ -457,6 +457,95 @@ fn is_unknown_ipc_variant(message: &str, variant: &str) -> bool {
         || (message.contains("Invalid IPC request") && message.contains(variant))
 }
 
+fn normalize_expected_rule_for_legacy_check(rule: &AppRule) -> AppRule {
+    let mut normalized = rule.clone();
+    normalized.pattern = AppConfig::normalize_pattern(normalized.match_mode, &normalized.pattern);
+    if normalized.name.trim().is_empty() {
+        normalized.name = match normalized.match_mode {
+            MatchMode::ExecutablePath | MatchMode::ProcessName => {
+                std::path::Path::new(&normalized.pattern)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&normalized.pattern)
+                    .to_string()
+            }
+            MatchMode::DirectoryPrefix => normalized.pattern.clone(),
+            MatchMode::PackageFamily => normalized
+                .pattern
+                .rsplit_once('_')
+                .map(|(n, _)| n)
+                .unwrap_or(&normalized.pattern)
+                .to_string(),
+        };
+    }
+    match normalized.action {
+        RuleAction::Proxy { proxy_id } => {
+            if proxy_id != BUILTIN_MIHOMO_PROXY_ID {
+                normalized.action = RuleAction::Proxy {
+                    proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                };
+                normalized.mihomo_target = Some(custom_proxy_mihomo_name(proxy_id));
+            } else {
+                normalized.mihomo_target = normalized
+                    .mihomo_target
+                    .take()
+                    .filter(|s| !s.trim().is_empty());
+            }
+        }
+        RuleAction::Direct | RuleAction::Block => {
+            normalized.mihomo_target = None;
+            normalized.allow_quic = false;
+            normalized.bypass_tailscale = false;
+            normalized.bypass_lan_direct = false;
+        }
+    }
+    normalized
+}
+
+fn reconcile_legacy_save_error(
+    requested: &AppRule,
+    message: String,
+    server_rules: Option<&[AppRule]>,
+) -> Result<RuleSaveResult, String> {
+    let expected = normalize_expected_rule_for_legacy_check(requested);
+    if let Some(rules) = server_rules {
+        if let Some(persisted) = rules.iter().find(|r| r.id == requested.id) {
+            if *persisted == expected {
+                return Ok(RuleSaveResult {
+                    persisted: true,
+                    rule: persisted.clone(),
+                    apply_error: Some(message),
+                });
+            }
+        }
+    }
+    Err(message)
+}
+
+fn reconcile_legacy_delete_error(
+    rule_id: Uuid,
+    message: String,
+    server_rules: Option<&[AppRule]>,
+) -> Result<RuleDeleteResult, String> {
+    if let Some(rules) = server_rules {
+        if !rules.iter().any(|r| r.id == rule_id) {
+            return Ok(RuleDeleteResult {
+                persisted: true,
+                rule_id,
+                apply_error: Some(message),
+            });
+        }
+    }
+    Err(message)
+}
+
+async fn fetch_server_rules_for_legacy_reconcile() -> Option<Vec<AppRule>> {
+    match ipc_client::request(IpcRequest::GetStatus).await.ok()? {
+        IpcResponse::Status { data } => Some(data.config.rules),
+        _ => None,
+    }
+}
+
 #[tauri::command]
 async fn save_rule(rule: AppRule) -> Result<RuleSaveResult, String> {
     match ipc_client::request(IpcRequest::SaveRuleV2 { rule: rule.clone() })
@@ -471,10 +560,13 @@ async fn save_rule(rule: AppRule) -> Result<RuleSaveResult, String> {
             {
                 IpcResponse::Ok => Ok(RuleSaveResult {
                     persisted: true,
-                    rule,
+                    rule: normalize_expected_rule_for_legacy_check(&rule),
                     apply_error: None,
                 }),
-                IpcResponse::Error { message } => Err(message),
+                IpcResponse::Error { message } => {
+                    let server_rules = fetch_server_rules_for_legacy_reconcile().await;
+                    reconcile_legacy_save_error(&rule, message, server_rules.as_deref())
+                }
                 _ => Err("Unexpected IPC response".into()),
             }
         }
@@ -500,7 +592,10 @@ async fn delete_rule(rule_id: Uuid) -> Result<RuleDeleteResult, String> {
                     rule_id,
                     apply_error: None,
                 }),
-                IpcResponse::Error { message } => Err(message),
+                IpcResponse::Error { message } => {
+                    let server_rules = fetch_server_rules_for_legacy_reconcile().await;
+                    reconcile_legacy_delete_error(rule_id, message, server_rules.as_deref())
+                }
                 _ => Err("Unexpected IPC response".into()),
             }
         }
@@ -2112,9 +2207,10 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::{
-        is_allowed_webview_uri, map_check_exit_ip_error, map_proxy_v2_ipc_error,
-        should_fallback_to_legacy_proxy_ipc, ProfilesRefreshFinishedPayload, ProfilesRefreshState,
-        ProxyServerConfig,
+        custom_proxy_mihomo_name, is_allowed_webview_uri, map_check_exit_ip_error,
+        map_proxy_v2_ipc_error, reconcile_legacy_delete_error, reconcile_legacy_save_error,
+        should_fallback_to_legacy_proxy_ipc, AppRule, MatchMode, ProfilesRefreshFinishedPayload,
+        ProfilesRefreshState, ProxyServerConfig, RuleAction, Uuid, BUILTIN_MIHOMO_PROXY_ID,
     };
 
     #[test]
@@ -2238,6 +2334,162 @@ mod tests {
         assert_eq!(
             map_check_exit_ip_error("network timeout".to_string()),
             "network timeout"
+        );
+    }
+
+    #[test]
+    fn legacy_save_error_reconciles_partial_success_only_when_persisted_rule_matches() {
+        let id1 = Uuid::new_v4();
+        let req_ks_on = AppRule {
+            id: id1,
+            name: "KS".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "app.exe".into(),
+            include_children: true,
+            kill_switch: true,
+            action: RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+        };
+        let persisted_same = req_ks_on.clone();
+        let wfp_msg = "规则已保存，但 WFP 内核网络锁应用失败: mock".to_string();
+
+        // 1. Kill Switch 0->1 persisted on server despite legacy error -> partial success.
+        let ok_partial =
+            reconcile_legacy_save_error(&req_ks_on, wfp_msg.clone(), Some(&[persisted_same]))
+                .expect("matching persisted rule should reconcile as partial success");
+        assert!(ok_partial.persisted);
+        assert!(ok_partial.rule.kill_switch);
+        assert_eq!(ok_partial.apply_error.as_deref(), Some(wfp_msg.as_str()));
+
+        // 2. Not persisted (server still has kill_switch = false) -> keep Err.
+        let server_old = AppRule {
+            kill_switch: false,
+            ..req_ks_on.clone()
+        };
+        assert_eq!(
+            reconcile_legacy_save_error(&req_ks_on, wfp_msg.clone(), Some(&[server_old]))
+                .unwrap_err(),
+            wfp_msg
+        );
+
+        // 3. Normalized Direct rule + auto-name + custom proxy mapping matches server normalization.
+        let custom_proxy_id = Uuid::new_v4();
+        let req_custom = AppRule {
+            id: Uuid::new_v4(),
+            name: "".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "  Tool.EXE ".into(),
+            include_children: true,
+            kill_switch: false,
+            action: RuleAction::Proxy {
+                proxy_id: custom_proxy_id,
+            },
+            mihomo_target: None,
+            allow_quic: true,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+        };
+        let persisted_custom = AppRule {
+            name: "tool.exe".into(),
+            pattern: "tool.exe".into(),
+            action: RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+            mihomo_target: Some(custom_proxy_mihomo_name(custom_proxy_id)),
+            ..req_custom.clone()
+        };
+        let custom_partial = reconcile_legacy_save_error(
+            &req_custom,
+            wfp_msg.clone(),
+            Some(&[persisted_custom.clone()]),
+        )
+        .expect("normalized custom proxy rule should match server");
+        assert_eq!(custom_partial.rule, persisted_custom);
+
+        let req_direct = AppRule {
+            id: Uuid::new_v4(),
+            name: "Direct".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "direct.exe".into(),
+            include_children: false,
+            kill_switch: false,
+            action: RuleAction::Direct,
+            mihomo_target: Some("Proxy".into()),
+            allow_quic: true,
+            bypass_tailscale: true,
+            bypass_lan_direct: true,
+        };
+        let persisted_direct = AppRule {
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            ..req_direct.clone()
+        };
+        assert!(reconcile_legacy_save_error(
+            &req_direct,
+            wfp_msg.clone(),
+            Some(&[persisted_direct]),
+        )
+        .is_ok());
+
+        // 4. Status fetch failure -> Err.
+        assert_eq!(
+            reconcile_legacy_save_error(&req_ks_on, wfp_msg.clone(), None).unwrap_err(),
+            wfp_msg
+        );
+    }
+
+    #[test]
+    fn legacy_delete_error_reconciles_partial_success_only_when_rule_absent() {
+        let target_id = Uuid::new_v4();
+        let other_id = Uuid::new_v4();
+        let other_rule = AppRule {
+            id: other_id,
+            name: "Other".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "other.exe".into(),
+            include_children: true,
+            kill_switch: false,
+            action: RuleAction::Block,
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+        };
+        let wfp_msg = "规则已删除，但 WFP 内核同步失败: mock".to_string();
+
+        // 1. Target rule is absent on server -> partial success.
+        let ok_del = reconcile_legacy_delete_error(target_id, wfp_msg.clone(), Some(&[other_rule.clone()]))
+            .expect("absent rule should reconcile delete as partial success");
+        assert!(ok_del.persisted);
+        assert_eq!(ok_del.rule_id, target_id);
+        assert_eq!(ok_del.apply_error.as_deref(), Some(wfp_msg.as_str()));
+
+        // 2. Target rule is still present on server -> Err.
+        let still_there = AppRule {
+            id: target_id,
+            ..other_rule
+        };
+        assert_eq!(
+            reconcile_legacy_delete_error(target_id, wfp_msg.clone(), Some(&[still_there]))
+                .unwrap_err(),
+            wfp_msg
+        );
+
+        // 3. Status fetch failure -> Err.
+        assert_eq!(
+            reconcile_legacy_delete_error(target_id, wfp_msg.clone(), None).unwrap_err(),
+            wfp_msg
         );
     }
 }

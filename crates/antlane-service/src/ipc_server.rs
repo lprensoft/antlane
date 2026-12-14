@@ -2708,6 +2708,45 @@ rules:
             bypass_lan_direct: false,
         };
 
+        // Case 1: Mock WFP sync succeeds -> persisted = true, apply_error = None.
+        engine.set_mock_wfp_sync_error_for_test(None);
+        match engine
+            .handle(
+                IpcRequest::SaveRuleV2 { rule: rule.clone() },
+                std::process::id(),
+                true,
+            )
+            .await
+        {
+            IpcResponse::RuleSaved { result } => {
+                assert!(result.persisted);
+                assert!(result.apply_error.is_none());
+                assert_eq!(result.rule.id, rule_id);
+                assert_eq!(result.rule.pattern, "v2demo.exe");
+            }
+            other => panic!("expected RuleSaved response, got {other:?}"),
+        }
+        assert_eq!(engine.get_status().await.config.rules.len(), 1);
+
+        match engine
+            .handle(
+                IpcRequest::DeleteRuleV2 { rule_id },
+                std::process::id(),
+                true,
+            )
+            .await
+        {
+            IpcResponse::RuleDeleted { result } => {
+                assert!(result.persisted);
+                assert!(result.apply_error.is_none());
+                assert_eq!(result.rule_id, rule_id);
+            }
+            other => panic!("expected RuleDeleted response, got {other:?}"),
+        }
+        assert!(engine.get_status().await.config.rules.is_empty());
+
+        // Case 2: Mock WFP sync fails -> persisted = true and apply_error carries the error.
+        engine.set_mock_wfp_sync_error_for_test(Some("mock wfp denied".into()));
         match engine
             .handle(
                 IpcRequest::SaveRuleV2 { rule },
@@ -2719,10 +2758,15 @@ rules:
             IpcResponse::RuleSaved { result } => {
                 assert!(result.persisted);
                 assert_eq!(result.rule.id, rule_id);
-                assert_eq!(result.rule.pattern, "v2demo.exe");
+                let err = result
+                    .apply_error
+                    .as_deref()
+                    .expect("expected apply_error when mock WFP fails");
+                assert!(err.contains("mock wfp denied"), "unexpected apply_error: {err}");
             }
             other => panic!("expected RuleSaved response, got {other:?}"),
         }
+        assert_eq!(engine.get_status().await.config.rules.len(), 1);
 
         match engine
             .handle(
@@ -2735,10 +2779,14 @@ rules:
             IpcResponse::RuleDeleted { result } => {
                 assert!(result.persisted);
                 assert_eq!(result.rule_id, rule_id);
+                let err = result
+                    .apply_error
+                    .as_deref()
+                    .expect("expected apply_error when mock WFP fails");
+                assert!(err.contains("mock wfp denied"), "unexpected apply_error: {err}");
             }
             other => panic!("expected RuleDeleted response, got {other:?}"),
         }
-
         assert!(engine.get_status().await.config.rules.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
