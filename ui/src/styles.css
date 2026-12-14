@@ -2834,45 +2834,9 @@ tbody tr:hover td {
   border-radius: 5px;
 }
 
-.seg-control.is-surface.theme-segmented {
-  padding: 3px;
-  gap: 2px;
-  border-radius: 999px;
-  background: var(--pane-bg);
-  border-color: var(--border);
-}
-
-.seg-control.is-surface.theme-segmented .seg-btn {
-  width: 34px;
+.seg-control.theme-segmented .seg-btn {
+  width: 36px;
   padding: 0;
-  border-radius: 999px;
-  color: var(--muted);
-}
-
-.seg-control.is-surface.theme-segmented .seg-btn:hover:not(:disabled):not(.active) {
-  color: var(--text);
-  background: var(--nav-hover-bg);
-}
-
-.seg-control.is-surface.theme-segmented .seg-btn.active {
-  background: var(--nav-active-bg);
-  color: var(--text);
-  box-shadow: inset 0 0 0 1px var(--border-strong);
-}
-
-[data-theme="light"] .seg-control.is-surface.theme-segmented {
-  background: var(--icon-badge-bg);
-}
-
-[data-theme="light"] .seg-control.is-surface.theme-segmented .seg-btn:hover:not(:disabled):not(.active) {
-  color: var(--text);
-  background: rgba(15, 23, 19, 0.05);
-}
-
-[data-theme="light"] .seg-control.is-surface.theme-segmented .seg-btn.active {
-  background: var(--card-bg);
-  color: var(--text);
-  box-shadow: 0 1px 2px rgba(15, 23, 19, 0.08), inset 0 0 0 1px var(--border);
 }
 
 /* Custom Rounded Select (CustomSelect) */

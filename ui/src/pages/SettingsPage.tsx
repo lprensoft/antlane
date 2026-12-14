@@ -1036,7 +1036,6 @@ export function SettingsPage({
           control={
             <SegmentedControl<ThemeMode>
               className="theme-segmented"
-              tone="surface"
               role="radiogroup"
               ariaLabel={t("settings.themeAria")}
               value={themeMode}
