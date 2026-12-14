@@ -52,3 +52,49 @@ export function deriveTargetDisplayName(
   }
   return trimmed.split(/[/\\]/).pop()?.replace(/\.exe$/i, "") || trimmed;
 }
+
+/**
+ * Resolves the highlighted option value for CustomSelect, keeping the existing
+ * highlighted option across options array refreshes when it remains available.
+ */
+export function resolveHighlightedValue<
+  T extends string = string,
+  O extends FilterableSelectOption<T> = FilterableSelectOption<T>,
+>(
+  filteredOptions: readonly O[],
+  currentHighlightedValue: T | null,
+  selectedValue: T,
+  forceReset: boolean,
+): T | null {
+  if (
+    !forceReset &&
+    currentHighlightedValue !== null &&
+    filteredOptions.some((o) => o.value === currentHighlightedValue && !o.disabled)
+  ) {
+    return currentHighlightedValue;
+  }
+  const selectedMatch = filteredOptions.find(
+    (o) => o.value === selectedValue && !o.disabled,
+  );
+  if (selectedMatch) {
+    return selectedMatch.value;
+  }
+  const firstEnabled = filteredOptions.find((o) => !o.disabled);
+  return firstEnabled ? firstEnabled.value : null;
+}
+
+/**
+ * Returns true while an IME composition session is active so dropdown shortcuts
+ * (Enter, ArrowUp/Down, Escape) do not commit or close prematurely.
+ */
+export function shouldIgnoreImeKeyEvent(
+  evt: { isComposing?: boolean; key?: string; keyCode?: number },
+  composingFlag = false,
+): boolean {
+  return Boolean(
+    composingFlag ||
+      evt.isComposing ||
+      evt.key === "Process" ||
+      evt.keyCode === 229,
+  );
+}

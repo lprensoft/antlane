@@ -200,6 +200,7 @@ export function RulesPage({
   const processReqSeqRef = useRef(0);
   const installedReqSeqRef = useRef(0);
   const inspectPathReqSeqRef = useRef(0);
+  const targetPickReqSeqRef = useRef(0);
   const ruleFormEpochRef = useRef(0);
   const mountedRef = useRef(true);
   const directBypassGroupRef = useRef<HTMLDivElement | null>(null);
@@ -575,6 +576,7 @@ export function RulesPage({
     setBypassTailscale(false);
     setBypassLanDirect(false);
     inspectPathReqSeqRef.current += 1;
+    targetPickReqSeqRef.current += 1;
     setInspectedTargetState(null);
     setResolvedFileNotice(null);
     setShowManualTargetEditor(false);
@@ -678,6 +680,7 @@ export function RulesPage({
     return () => {
       mountedRef.current = false;
       inspectPathReqSeqRef.current += 1;
+      targetPickReqSeqRef.current += 1;
       if (directBypassHighlightTimerRef.current !== null) {
         window.clearTimeout(directBypassHighlightTimerRef.current);
       }
@@ -953,29 +956,68 @@ export function RulesPage({
   };
 
   const handlePickExe = async () => {
+    if (adminUnavailable || ruleSaving) return;
+    const pickEpoch = ruleFormEpochRef.current;
+    const pickSeq = ++targetPickReqSeqRef.current;
     onError(null);
     try {
       const resolved = await api.pickRuleTargetFile();
+      if (
+        !mountedRef.current ||
+        ruleFormEpochRef.current !== pickEpoch ||
+        targetPickReqSeqRef.current !== pickSeq
+      ) {
+        return;
+      }
       if (resolved) {
         applyResolvedRuleTarget(resolved);
       }
     } catch (err) {
+      if (
+        !mountedRef.current ||
+        ruleFormEpochRef.current !== pickEpoch ||
+        targetPickReqSeqRef.current !== pickSeq
+      ) {
+        return;
+      }
       onError(String(err));
     }
   };
 
   const handlePickDir = async () => {
-    const dir = await api.pickDirectory();
-    if (dir) {
-      setMatchMode("directory_prefix");
-      setPattern(dir);
-      setTargetMissingError(false);
-      setShowTargetMenu(false);
-      setInspectedTargetState(null);
-      setResolvedFileNotice(null);
-      if (!ruleName) {
-        setRuleName(dir.split(/[/\\]/).filter(Boolean).pop() || "AppDir");
+    if (adminUnavailable || ruleSaving) return;
+    const pickEpoch = ruleFormEpochRef.current;
+    const pickSeq = ++targetPickReqSeqRef.current;
+    onError(null);
+    try {
+      const dir = await api.pickDirectory();
+      if (
+        !mountedRef.current ||
+        ruleFormEpochRef.current !== pickEpoch ||
+        targetPickReqSeqRef.current !== pickSeq
+      ) {
+        return;
       }
+      if (dir) {
+        setMatchMode("directory_prefix");
+        setPattern(dir);
+        setTargetMissingError(false);
+        setShowTargetMenu(false);
+        setInspectedTargetState(null);
+        setResolvedFileNotice(null);
+        if (!ruleName) {
+          setRuleName(dir.split(/[/\\]/).filter(Boolean).pop() || "AppDir");
+        }
+      }
+    } catch (err) {
+      if (
+        !mountedRef.current ||
+        ruleFormEpochRef.current !== pickEpoch ||
+        targetPickReqSeqRef.current !== pickSeq
+      ) {
+        return;
+      }
+      onError(String(err));
     }
   };
 
@@ -989,6 +1031,7 @@ export function RulesPage({
       (input.selectionStart === 0 && input.selectionEnd === input.value.length);
     if (!replacesAll) return;
     e.preventDefault();
+    targetPickReqSeqRef.current += 1;
     setPattern(unquoted);
     if (unquoted.trim()) {
       setTargetMissingError(false);
@@ -1099,6 +1142,7 @@ export function RulesPage({
     } else {
       return;
     }
+    targetPickReqSeqRef.current += 1;
     setTargetMissingError(false);
     setShowTargetMenu(false);
     setInspectedTargetState(null);
@@ -1116,6 +1160,7 @@ export function RulesPage({
       setMatchMode("executable_path");
       setPattern(proc.exe_path);
     }
+    targetPickReqSeqRef.current += 1;
     setTargetMissingError(false);
     setShowTargetMenu(false);
     setInspectedTargetState(null);
@@ -1224,9 +1269,6 @@ export function RulesPage({
           resetRuleForm();
           setShowRuleForm(false);
         },
-        onError: (err) => {
-          onError(String(err));
-        },
       });
     } finally {
       if (mountedRef.current) {
@@ -1238,6 +1280,7 @@ export function RulesPage({
   const handleEditRule = (rule: AppRule) => {
     if (adminUnavailable || ruleSaving || ruleCoordinator.isPending(rule.id)) return;
     ruleFormEpochRef.current += 1;
+    targetPickReqSeqRef.current += 1;
     setInspectedTargetState(null);
     setResolvedFileNotice(null);
     setShowManualTargetEditor(false);
@@ -1287,11 +1330,6 @@ export function RulesPage({
           }
         }
       },
-      onError: (err) => {
-        if (mountedRef.current) {
-          onError(String(err));
-        }
-      },
     });
   };
 
@@ -1312,11 +1350,6 @@ export function RulesPage({
         if (mountedRef.current && editingRule && ruleId === id) {
           resetRuleForm();
           setShowRuleForm(false);
-        }
-      },
-      onError: (err) => {
-        if (mountedRef.current) {
-          onError(String(err));
         }
       },
     });
@@ -1689,6 +1722,7 @@ export function RulesPage({
                         disabled={formDisabled}
                         value={matchMode}
                         onChange={(next) => {
+                          targetPickReqSeqRef.current += 1;
                           setMatchMode(next);
                           setInspectedTargetState(null);
                           setResolvedFileNotice(null);
@@ -1715,6 +1749,7 @@ export function RulesPage({
                       disabled={formDisabled}
                       value={pattern}
                       onChange={(e) => {
+                        targetPickReqSeqRef.current += 1;
                         setPattern(e.target.value);
                         if (e.target.value.trim()) {
                           setTargetMissingError(false);

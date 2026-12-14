@@ -15,6 +15,8 @@ const esbuild = require("esbuild");
 let tmpDir;
 let filterSelectOptions;
 let deriveTargetDisplayName;
+let resolveHighlightedValue;
+let shouldIgnoreImeKeyEvent;
 let translate;
 
 before(async () => {
@@ -26,6 +28,8 @@ before(async () => {
         export {
           filterSelectOptions,
           deriveTargetDisplayName,
+          resolveHighlightedValue,
+          shouldIgnoreImeKeyEvent,
         } from "./src/ruleFormHelpers.ts";
         export { translate } from "./src/i18n.ts";
       `,
@@ -56,6 +60,8 @@ before(async () => {
   const mod = require(outFile);
   filterSelectOptions = mod.filterSelectOptions;
   deriveTargetDisplayName = mod.deriveTargetDisplayName;
+  resolveHighlightedValue = mod.resolveHighlightedValue;
+  shouldIgnoreImeKeyEvent = mod.shouldIgnoreImeKeyEvent;
   translate = mod.translate;
 });
 
@@ -168,6 +174,73 @@ describe("deriveTargetDisplayName", () => {
 
   it("returns empty string when pattern is empty", () => {
     assert.equal(deriveTargetDisplayName("", "executable_path", "   "), "");
+  });
+});
+
+describe("resolveHighlightedValue", () => {
+  const baseOptions = [
+    { value: "us-a", label: "US-A" },
+    { value: "us-b", label: "US-B" },
+    { value: "jp-c", label: "JP-C", disabled: true },
+  ];
+
+  it("retains the current highlighted value across new options array references and reordering", () => {
+    const refreshedOptions = baseOptions.map((o) => ({ ...o }));
+    assert.equal(
+      resolveHighlightedValue(refreshedOptions, "us-b", "us-a", false),
+      "us-b",
+    );
+
+    const prependedAndReordered = [
+      { value: "hk-0", label: "HK-0" },
+      { value: "us-a", label: "US-A" },
+      { value: "us-b", label: "US-B" },
+    ];
+    assert.equal(
+      resolveHighlightedValue(prependedAndReordered, "us-b", "us-a", false),
+      "us-b",
+    );
+  });
+
+  it("re-initializes to selectedValue or first enabled option when forced or when highlighted disappears/disables", () => {
+    assert.equal(
+      resolveHighlightedValue(baseOptions, "us-b", "us-a", true),
+      "us-a",
+    );
+
+    const withoutUsB = [
+      { value: "us-a", label: "US-A" },
+      { value: "jp-c", label: "JP-C" },
+    ];
+    assert.equal(
+      resolveHighlightedValue(withoutUsB, "us-b", "jp-c", false),
+      "jp-c",
+    );
+
+    const disabledUsB = [
+      { value: "us-a", label: "US-A" },
+      { value: "us-b", label: "US-B", disabled: true },
+    ];
+    assert.equal(
+      resolveHighlightedValue(disabledUsB, "us-b", "missing", false),
+      "us-a",
+    );
+    assert.equal(resolveHighlightedValue([], "us-b", "us-a", false), null);
+  });
+});
+
+describe("shouldIgnoreImeKeyEvent", () => {
+  it("returns true while IME composition is active", () => {
+    assert.equal(shouldIgnoreImeKeyEvent({ key: "Enter", isComposing: true }), true);
+    assert.equal(shouldIgnoreImeKeyEvent({ key: "Process", isComposing: false }), true);
+    assert.equal(shouldIgnoreImeKeyEvent({ key: "ArrowDown", keyCode: 229 }), true);
+    assert.equal(shouldIgnoreImeKeyEvent({ key: "Enter" }, true), true);
+  });
+
+  it("returns false for normal non-composing navigation and commit keys", () => {
+    for (const key of ["Enter", "ArrowDown", "ArrowUp", "Escape"]) {
+      assert.equal(shouldIgnoreImeKeyEvent({ key, isComposing: false, keyCode: 13 }, false), false);
+    }
   });
 });
 

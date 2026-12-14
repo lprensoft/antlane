@@ -10,9 +10,17 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import { CheckIcon, ChevronDownIcon, SearchIcon, XIcon } from "./Icons";
-import { filterSelectOptions } from "../ruleFormHelpers";
+import {
+  filterSelectOptions,
+  resolveHighlightedValue,
+  shouldIgnoreImeKeyEvent,
+} from "../ruleFormHelpers";
 
-export { filterSelectOptions };
+export {
+  filterSelectOptions,
+  resolveHighlightedValue,
+  shouldIgnoreImeKeyEvent,
+};
 
 interface ToggleSwitchProps {
   checked: boolean;
@@ -147,7 +155,7 @@ export function CustomSelect<T extends string = string>({
   emptySearchText = "",
 }: CustomSelectProps<T>) {
   const [open, setOpen] = useState(false);
-  const [highlightedIdx, setHighlightedIdx] = useState<number>(-1);
+  const [highlightedValue, setHighlightedValue] = useState<T | null>(null);
   const [geometry, setGeometry] = useState<MenuGeometry | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
 
@@ -156,6 +164,8 @@ export function CustomSelect<T extends string = string>({
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const searchQueryRef = useRef("");
   searchQueryRef.current = searchQuery;
+  const prevOpenRef = useRef(false);
+  const isComposingRef = useRef(false);
 
   const selectedIdx = useMemo(
     () => options.findIndex((opt) => opt.value === value),
@@ -166,6 +176,24 @@ export function CustomSelect<T extends string = string>({
   const filteredOptions = useMemo(
     () => (searchable ? filterSelectOptions(options, searchQuery) : options),
     [searchable, options, searchQuery],
+  );
+
+  const effectiveHighlightedValue = useMemo(
+    () =>
+      open
+        ? resolveHighlightedValue(filteredOptions, highlightedValue, value, false)
+        : null,
+    [open, filteredOptions, highlightedValue, value],
+  );
+
+  const highlightedIdx = useMemo(
+    () =>
+      effectiveHighlightedValue !== null
+        ? filteredOptions.findIndex(
+            (o) => o.value === effectiveHighlightedValue && !o.disabled,
+          )
+        : -1,
+    [filteredOptions, effectiveHighlightedValue],
   );
 
   const updateGeometry = useCallback(() => {
@@ -215,26 +243,35 @@ export function CustomSelect<T extends string = string>({
   }, [open, updateGeometry]);
 
   useEffect(() => {
+    const wasOpen = prevOpenRef.current;
+    prevOpenRef.current = open;
     if (!open) {
       setSearchQuery("");
+      setHighlightedValue(null);
+      isComposingRef.current = false;
       return;
+    }
+    if (!wasOpen) {
+      isComposingRef.current = false;
+      setHighlightedValue(
+        resolveHighlightedValue(filteredOptions, null, value, true),
+      );
     }
     if (!searchable) return;
     const rafId = requestAnimationFrame(() => {
       searchInputRef.current?.focus({ preventScroll: true });
     });
     return () => cancelAnimationFrame(rafId);
+    // Only initialize highlight & focus when `open` transitions.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, searchable]);
 
   useEffect(() => {
     if (!open) return;
-    const idx = filteredOptions.findIndex((o) => o.value === value && !o.disabled);
-    if (idx >= 0) {
-      setHighlightedIdx(idx);
-    } else {
-      setHighlightedIdx(filteredOptions.findIndex((o) => !o.disabled));
+    if (effectiveHighlightedValue !== highlightedValue) {
+      setHighlightedValue(effectiveHighlightedValue);
     }
-  }, [open, filteredOptions, value]);
+  }, [open, effectiveHighlightedValue, highlightedValue]);
 
   useEffect(() => {
     if (!open || highlightedIdx < 0) return;
@@ -267,10 +304,14 @@ export function CustomSelect<T extends string = string>({
     };
 
     const handleKeyDown = (e: globalThis.KeyboardEvent) => {
+      if (shouldIgnoreImeKeyEvent(e, isComposingRef.current)) {
+        return;
+      }
       if (e.key === "Escape") {
         e.preventDefault();
         if (searchable && searchQueryRef.current.length > 0) {
           setSearchQuery("");
+          setHighlightedValue(null);
           searchInputRef.current?.focus({ preventScroll: true });
           return;
         }
@@ -309,7 +350,7 @@ export function CustomSelect<T extends string = string>({
     for (let step = 0; step < filteredOptions.length; step += 1) {
       next = (next + delta + filteredOptions.length) % filteredOptions.length;
       if (!filteredOptions[next].disabled) {
-        setHighlightedIdx(next);
+        setHighlightedValue(filteredOptions[next].value);
         return;
       }
     }
@@ -326,6 +367,9 @@ export function CustomSelect<T extends string = string>({
   };
 
   const handleSearchKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (shouldIgnoreImeKeyEvent(e.nativeEvent, isComposingRef.current)) {
+      return;
+    }
     if (e.key === "ArrowDown") {
       e.preventDefault();
       moveHighlight(1);
@@ -381,7 +425,11 @@ export function CustomSelect<T extends string = string>({
             className={`cselect-option ${isSelected ? "is-selected" : ""} ${
               isHighlighted ? "is-highlighted" : ""
             }`}
-            onMouseEnter={() => setHighlightedIdx(idx)}
+            onMouseEnter={() => {
+              if (!opt.disabled) {
+                setHighlightedValue(opt.value);
+              }
+            }}
             onClick={() => commitIndex(idx)}
           >
             <span className="cselect-option-label">{opt.label}</span>
@@ -456,7 +504,16 @@ export function CustomSelect<T extends string = string>({
                   type="text"
                   className="cselect-search-input"
                   value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
+                  onCompositionStart={() => {
+                    isComposingRef.current = true;
+                  }}
+                  onCompositionEnd={() => {
+                    isComposingRef.current = false;
+                  }}
+                  onChange={(e) => {
+                    setSearchQuery(e.target.value);
+                    setHighlightedValue(null);
+                  }}
                   onKeyDown={handleSearchKeyDown}
                   placeholder={searchPlaceholder}
                   aria-label={searchPlaceholder || ariaLabel}
@@ -469,6 +526,7 @@ export function CustomSelect<T extends string = string>({
                     aria-label="Clear search"
                     onClick={() => {
                       setSearchQuery("");
+                      setHighlightedValue(null);
                       searchInputRef.current?.focus({ preventScroll: true });
                     }}
                   >

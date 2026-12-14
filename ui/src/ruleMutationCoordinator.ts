@@ -86,6 +86,7 @@ export interface RuleMutationCoordinatorDeps {
   onOptimisticRulePatch: (updated: AppRule) => void;
   onRuleSavedLocal?: (saved: AppRule) => void;
   onRuleDeletedLocal?: (ruleId: string) => void;
+  onError?: (err: unknown) => void;
   onPendingChange?: (
     ruleId: string,
     pending: boolean,
@@ -129,6 +130,11 @@ export function createRuleMutationCoordinator(
       pendingIds.delete(ruleId);
     }
     deps.onPendingChange?.(ruleId, pending, buildPendingMap());
+  };
+
+  const reportError = (err: unknown, hookOnError?: (err: unknown) => void) => {
+    deps.onError?.(err);
+    hookOnError?.(err);
   };
 
   const saveFormRule = async (
@@ -235,16 +241,14 @@ export function createRuleMutationCoordinator(
       deps.onRuleSavedLocal?.(savedRule);
       if (!params.shouldUpdateUi || params.shouldUpdateUi()) {
         params.onSuccess?.();
-        if (applyError) {
-          params.onError?.(applyError);
-        }
+      }
+      if (applyError) {
+        reportError(applyError, params.onError);
       }
       await deps.onRefreshStatus(true);
       return applyError ? { status: "partial", error: applyError } : { status: "ok" };
     } catch (err) {
-      if (!params.shouldUpdateUi || params.shouldUpdateUi()) {
-        params.onError?.(err);
-      }
+      reportError(err, params.onError);
       if (calledSaveApi) {
         await deps.onRefreshStatus(true);
       }
@@ -276,13 +280,13 @@ export function createRuleMutationCoordinator(
       deps.onRuleSavedLocal?.(savedRule);
       hooks?.onAppliedToForm?.(savedRule, patch);
       if (applyError) {
-        hooks?.onError?.(applyError);
+        reportError(applyError, hooks?.onError);
       }
       await deps.onRefreshStatus(true);
       return applyError ? { status: "partial", error: applyError } : { status: "ok" };
     } catch (err) {
       deps.onOptimisticRulePatch(rule);
-      hooks?.onError?.(err);
+      reportError(err, hooks?.onError);
       await deps.onRefreshStatus(true);
       return { status: "error", error: err };
     } finally {
@@ -308,12 +312,12 @@ export function createRuleMutationCoordinator(
       deps.onRuleDeletedLocal?.(ruleId);
       hooks?.onDeleted?.();
       if (applyError) {
-        hooks?.onError?.(applyError);
+        reportError(applyError, hooks?.onError);
       }
       await deps.onRefreshStatus(true);
       return applyError ? { status: "partial", error: applyError } : { status: "ok" };
     } catch (err) {
-      hooks?.onError?.(err);
+      reportError(err, hooks?.onError);
       await deps.onRefreshStatus(true);
       return { status: "error", error: err };
     } finally {

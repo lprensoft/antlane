@@ -1479,6 +1479,7 @@ export default function App() {
       onOptimisticRulePatch: (updated) => optimisticRulePatchRef.current(updated),
       onRuleSavedLocal: (saved) => localRuleSavedRef.current(saved),
       onRuleDeletedLocal: (ruleId) => localRuleDeletedRef.current(ruleId),
+      onError: (err) => setErrorMsg(String(err)),
       onPendingChange: (ruleId, pending, pendingMap) => {
         if (pending) {
           pendingRuleIdsRef.current.add(ruleId);
