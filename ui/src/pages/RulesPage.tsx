@@ -8,6 +8,7 @@ import {
 } from "react";
 import { api } from "../api";
 import type { TranslationKey } from "../i18n";
+import { deriveTargetDisplayName } from "../ruleFormHelpers";
 import {
   looksInspectableRuleTargetPath,
   needsStrictFileResolution,
@@ -33,8 +34,10 @@ import {
   AlertIcon,
   CheckCircleIcon,
   ChevronDownIcon,
+  ChevronRightIcon,
   CpuIcon,
   DownloadIcon,
+  EditIcon,
   FileIcon,
   FolderIcon,
   InfoIcon,
@@ -205,6 +208,8 @@ export function RulesPage({
   const directBypassHighlightTimerRef = useRef<number | null>(null);
   const wslSavedNoticeTimerRef = useRef<number | null>(null);
   const ignoreStaleDirectBypassKeyRef = useRef<string | null>(null);
+  const targetMenuAnchorRef = useRef<HTMLDivElement | null>(null);
+  const targetPatternInputRef = useRef<HTMLInputElement | null>(null);
 
   const [showRuleForm, setShowRuleForm] = useState(false);
   const [ruleId, setRuleId] = useState<string>(() => crypto.randomUUID());
@@ -263,6 +268,10 @@ export function RulesPage({
     target: ResolvedRuleTarget;
   } | null>(null);
   const [resolvedFileNotice, setResolvedFileNotice] = useState<string | null>(null);
+  const [showManualTargetEditor, setShowManualTargetEditor] = useState(false);
+  const [showTargetMenu, setShowTargetMenu] = useState(false);
+  const [showAdvancedNet, setShowAdvancedNet] = useState(false);
+  const [targetMissingError, setTargetMissingError] = useState(false);
   const [formSubmitting, setFormSubmitting] = useState(false);
   const ruleSaving = formSubmitting || Boolean(pendingRuleOps[ruleId]);
 
@@ -568,8 +577,52 @@ export function RulesPage({
     inspectPathReqSeqRef.current += 1;
     setInspectedTargetState(null);
     setResolvedFileNotice(null);
+    setShowManualTargetEditor(false);
+    setShowTargetMenu(false);
+    setShowAdvancedNet(false);
+    setTargetMissingError(false);
     closeAppPicker();
   };
+
+  const openManualTargetEditor = () => {
+    setShowTargetMenu(false);
+    setShowManualTargetEditor(true);
+    requestAnimationFrame(() => {
+      targetPatternInputRef.current?.focus();
+    });
+  };
+
+  useEffect(() => {
+    if (!ruleEditorOpen || adminUnavailable || ruleSaving) {
+      setShowTargetMenu(false);
+    }
+  }, [ruleEditorOpen, adminUnavailable, ruleSaving]);
+
+  useEffect(() => {
+    if (!showTargetMenu) return;
+
+    const handleMouseDown = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (targetMenuAnchorRef.current && targetMenuAnchorRef.current.contains(target)) {
+        return;
+      }
+      setShowTargetMenu(false);
+    };
+
+    const handleKeyDown = (e: globalThis.KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setShowTargetMenu(false);
+      }
+    };
+
+    document.addEventListener("mousedown", handleMouseDown);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", handleMouseDown);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [showTargetMenu]);
 
   useEffect(() => {
     const seq = ++inspectPathReqSeqRef.current;
@@ -890,6 +943,8 @@ export function RulesPage({
       resolved.kind === "package_family" ? "package_family" : "executable_path";
     setMatchMode(nextMode);
     setPattern(resolved.pattern);
+    setTargetMissingError(false);
+    setShowTargetMenu(false);
     setInspectedTargetState(null);
     setResolvedFileNotice(formatResolvedSourceNotice(resolved));
     if (resolved.suggested_name) {
@@ -914,6 +969,8 @@ export function RulesPage({
     if (dir) {
       setMatchMode("directory_prefix");
       setPattern(dir);
+      setTargetMissingError(false);
+      setShowTargetMenu(false);
       setInspectedTargetState(null);
       setResolvedFileNotice(null);
       if (!ruleName) {
@@ -933,6 +990,9 @@ export function RulesPage({
     if (!replacesAll) return;
     e.preventDefault();
     setPattern(unquoted);
+    if (unquoted.trim()) {
+      setTargetMissingError(false);
+    }
     setInspectedTargetState(null);
     setResolvedFileNotice(null);
   };
@@ -1039,6 +1099,8 @@ export function RulesPage({
     } else {
       return;
     }
+    setTargetMissingError(false);
+    setShowTargetMenu(false);
     setInspectedTargetState(null);
     setResolvedFileNotice(null);
     maybeAutofillRuleName(app.display_name);
@@ -1054,6 +1116,8 @@ export function RulesPage({
       setMatchMode("executable_path");
       setPattern(proc.exe_path);
     }
+    setTargetMissingError(false);
+    setShowTargetMenu(false);
     setInspectedTargetState(null);
     setResolvedFileNotice(null);
     maybeAutofillRuleName(proc.name.replace(/\.exe$/i, ""));
@@ -1085,7 +1149,11 @@ export function RulesPage({
     if (adminUnavailable || ruleSaving || ruleCoordinator.isPending(ruleId)) return;
     onError(null);
     if (!pattern.trim()) {
+      setTargetMissingError(true);
       onError(t("rules.errMissingTarget"));
+      if (showManualTargetEditor) {
+        targetPatternInputRef.current?.focus();
+      }
       return;
     }
     let action: RuleAction;
@@ -1172,6 +1240,10 @@ export function RulesPage({
     ruleFormEpochRef.current += 1;
     setInspectedTargetState(null);
     setResolvedFileNotice(null);
+    setShowManualTargetEditor(false);
+    setShowTargetMenu(false);
+    setShowAdvancedNet(false);
+    setTargetMissingError(false);
     setRuleId(rule.id);
     setEditingRule(true);
     setShowRuleForm(true);
@@ -1301,91 +1373,371 @@ export function RulesPage({
         />
       )}
 
-      {ruleEditorOpen && (
-        <form className="form-card" onSubmit={(e) => void handleSaveRule(e)}>
-          <div className="form-card-header">
-            <h2 className="form-card-title">
-              {editingRule ? t("rules.formEditTitle") : t("rules.formCreateTitle")}
-            </h2>
-            <Button
-              size="sm"
-              disabled={ruleSaving}
+      {ruleEditorOpen && (() => {
+        const trimmedPattern = pattern.trim();
+        const hasTarget = trimmedPattern.length > 0;
+        const formDisabled = adminUnavailable || ruleSaving;
+        const targetDisplayName = deriveTargetDisplayName(ruleName, matchMode, pattern);
+        const previewIconTone =
+          actionType === "proxy" ? "info" : actionType === "block" ? "danger" : "accent";
+
+        const groups = (mihomoProxiesSnap?.groups ?? []).filter(
+          (g) => !g.hidden && g.name !== "GLOBAL",
+        );
+        const bindableNodes = (mihomoProxiesSnap?.bindable_nodes ?? []).filter(
+          (n) => !parseCustomProxyMihomoName(n),
+        );
+        const customTargetNames = proxies.map((p) => customProxyMihomoName(p.id));
+        const knownNames = new Set<string>([
+          ...customTargetNames,
+          ...groups.map((g) => g.name),
+          ...bindableNodes,
+          "GLOBAL",
+          "DIRECT",
+          "REJECT",
+        ]);
+        const hasSavedTarget = ruleMihomoTarget.trim().length > 0;
+        const savedTarget = hasSavedTarget ? ruleMihomoTarget : "";
+        const customSavedId = parseCustomProxyMihomoName(savedTarget);
+        const hasMissingSaved = hasSavedTarget && !knownNames.has(savedTarget);
+        const allowDirectTargetOption =
+          !killSwitch || savedTarget.trim().toUpperCase() === "DIRECT";
+
+        const targetOptions: SelectOption[] = [
+          { value: "", label: t("rules.mihomoTargetAuto") },
+          ...proxies.map((p) => ({
+            value: customProxyMihomoName(p.id),
+            group: t("rules.customProxyOptGroup"),
+            label: `${p.name} (${p.protocol.toUpperCase()} ${p.host}:${p.port})`,
+          })),
+          ...groups.map((g) => ({
+            value: g.name,
+            group: t("rules.mihomoGroupOptGroup"),
+            label: `${g.name} (${g.now || g.group_type})`,
+          })),
+          {
+            value: "GLOBAL",
+            group: t("rules.mihomoGroupOptGroup"),
+            label: "GLOBAL",
+          },
+          ...(allowDirectTargetOption
+            ? [
+                {
+                  value: "DIRECT",
+                  group: t("rules.mihomoGroupOptGroup"),
+                  label: "DIRECT",
+                },
+              ]
+            : []),
+          {
+            value: "REJECT",
+            group: t("rules.mihomoGroupOptGroup"),
+            label: "REJECT",
+          },
+          ...bindableNodes.map((nodeName) => {
+            const node = mihomoProxiesSnap?.nodes[nodeName];
+            const suffix = node
+              ? ` (${node.proxy_type}${
+                  typeof node.delay_ms === "number" && node.delay_ms > 0
+                    ? ` · ${node.delay_ms}ms`
+                    : ""
+                })`
+              : "";
+            return {
+              value: nodeName,
+              group: t("rules.mihomoNodeOptGroup"),
+              label: `${nodeName}${suffix}`,
+            };
+          }),
+          ...(hasMissingSaved
+            ? [
+                {
+                  value: savedTarget,
+                  label: customSavedId
+                    ? t("rules.unknownProxy")
+                    : mihomoProxiesSnap !== null ||
+                        status?.mihomo?.stale_rule_bindings?.includes(ruleId)
+                      ? t("rules.mihomoTargetStaleOpt", {
+                          name: savedTarget,
+                        })
+                      : savedTarget,
+                },
+              ]
+            : []),
+        ];
+
+        const activeAdvNetTags: string[] = [];
+        if (actionType === "proxy") {
+          if (!quicDisabled && allowQuic) activeAdvNetTags.push(t("rules.advNetTagQuic"));
+          if (bypassTailscale) activeAdvNetTags.push(t("rules.advNetTagTailscale"));
+          if (bypassLanDirect) activeAdvNetTags.push(t("rules.advNetTagLan"));
+        }
+
+        const renderTargetDropdownMenu = (alignRight: boolean) => (
+          <div
+            className={`rule-split-menu${alignRight ? " is-align-right" : ""}`}
+            role="menu"
+          >
+            <button
+              type="button"
+              role="menuitem"
+              className="rule-split-menu-item"
+              disabled={formDisabled}
               onClick={() => {
-                resetRuleForm();
-                setShowRuleForm(false);
+                setShowTargetMenu(false);
+                void handlePickExe();
               }}
             >
-              {t("common.cancel")}
-            </Button>
+              <FileIcon width={14} height={14} />
+              <span>{t("rules.pickFromFileMenu")}</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              className="rule-split-menu-item"
+              disabled={formDisabled}
+              onClick={() => {
+                setShowTargetMenu(false);
+                void handlePickDir();
+              }}
+            >
+              <FolderIcon width={14} height={14} />
+              <span>{t("rules.pickFromDirMenu")}</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              className="rule-split-menu-item"
+              disabled={formDisabled}
+              onClick={openManualTargetEditor}
+            >
+              <EditIcon width={14} height={14} />
+              <span>{t("rules.manualTargetMenu")}</span>
+            </button>
           </div>
+        );
 
-          <div className="form-grid">
-            <div className="field">
-              <label>{t("rules.nameLabel")}</label>
-              <input
-                className="input"
-                type="text"
-                value={ruleName}
-                onChange={(e) => setRuleName(e.target.value)}
-                placeholder={t("rules.namePlaceholder")}
-              />
-            </div>
-
-            <div className="field">
-              <label>{t("rules.matchModeLabel")}</label>
-              <CustomSelect<MatchMode>
-                fullWidth
-                value={matchMode}
-                onChange={(next) => {
-                  setMatchMode(next);
-                  setInspectedTargetState(null);
-                  setResolvedFileNotice(null);
+        return (
+          <form
+            className="form-card rule-form-card"
+            onSubmit={(e) => void handleSaveRule(e)}
+          >
+            <div className="form-card-header">
+              <h2 className="form-card-title">
+                {editingRule ? t("rules.formEditTitle") : t("rules.formCreateTitle")}
+              </h2>
+              <Button
+                size="sm"
+                disabled={ruleSaving}
+                onClick={() => {
+                  resetRuleForm();
+                  setShowRuleForm(false);
                 }}
-                options={[
-                  { value: "executable_path", label: t("rules.matchModeExe") },
-                  { value: "directory_prefix", label: t("rules.matchModeDir") },
-                  { value: "process_name", label: t("rules.matchModeProc") },
-                  { value: "package_family", label: t("rules.matchModePkg") },
-                ]}
-              />
+              >
+                {t("common.cancel")}
+              </Button>
             </div>
 
-            <div className="field span-2">
-              <label>
-                {matchMode === "package_family"
-                  ? t("rules.targetLabelPkg")
-                  : t("rules.targetLabel")}
-              </label>
-              <div className="input-row">
-                <input
-                  className="input mono"
-                  type="text"
-                  value={pattern}
-                  onChange={(e) => {
-                    setPattern(e.target.value);
-                    setInspectedTargetState(null);
-                    setResolvedFileNotice(null);
-                  }}
-                  onPaste={handleTargetInputPaste}
-                  placeholder={
-                    matchMode === "package_family"
-                      ? t("rules.targetPlaceholderPkg")
-                      : t("rules.targetPlaceholder")
-                  }
-                />
-                <Button disabled={adminUnavailable || ruleSaving} onClick={() => void handlePickExe()}>
-                  <FileIcon />
-                  <span>{t("rules.pickExe")}</span>
-                </Button>
-                <Button disabled={adminUnavailable || ruleSaving} onClick={() => void handlePickDir()}>
-                  <FolderIcon />
-                  <span>{t("rules.pickDir")}</span>
-                </Button>
-                <Button disabled={adminUnavailable || ruleSaving} onClick={handleOpenAppPicker}>
-                  <CpuIcon />
-                  <span>{t("rules.pickProcess")}</span>
-                </Button>
-              </div>
+            <section className="rule-form-section">
+              <div className="rule-form-section-title">{t("rules.stepTargetTitle")}</div>
+
+              {!hasTarget && !showManualTargetEditor && (
+                <div
+                  className={`rule-target-empty-box${targetMissingError ? " is-error" : ""}`}
+                >
+                  <div
+                    ref={targetMenuAnchorRef}
+                    className="rule-split-wrap is-primary-entry"
+                  >
+                    <button
+                      type="button"
+                      className="btn is-primary rule-split-btn rule-split-main"
+                      disabled={formDisabled}
+                      onClick={() => {
+                        setShowTargetMenu(false);
+                        handleOpenAppPicker();
+                      }}
+                    >
+                      <CpuIcon />
+                      <span>{t("rules.pickAppPrimary")}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="btn is-primary rule-split-btn rule-split-caret"
+                      aria-haspopup="menu"
+                      aria-expanded={showTargetMenu}
+                      aria-label={t("rules.pickMoreMenuAria")}
+                      disabled={formDisabled}
+                      onClick={() => setShowTargetMenu((v) => !v)}
+                    >
+                      <ChevronDownIcon width={14} height={14} />
+                    </button>
+                    {showTargetMenu && renderTargetDropdownMenu(false)}
+                  </div>
+                  <div className="rule-target-empty-hint">{t("rules.targetEmptyHint")}</div>
+                  {targetMissingError && (
+                    <div className="inline-hint danger rule-target-missing-hint">
+                      {t("rules.errMissingTarget")}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {hasTarget && (
+                <div className="rule-target-preview-card">
+                  <RuleAppIcon
+                    matchMode={matchMode}
+                    pattern={pattern}
+                    iconTone={previewIconTone}
+                  />
+                  <div className="rule-target-preview-main">
+                    <div className="rule-target-preview-head">
+                      <span
+                        className="rule-target-preview-name"
+                        title={targetDisplayName}
+                      >
+                        {targetDisplayName}
+                      </span>
+                      <Badge tone="info" className="rule-type-badge">
+                        {t(`mode.${matchMode}`)}
+                      </Badge>
+                    </div>
+                    <div
+                      className="rule-target-preview-pattern mono"
+                      title={trimmedPattern}
+                    >
+                      {trimmedPattern}
+                    </div>
+                  </div>
+                  <div className="rule-target-preview-actions">
+                    <div
+                      ref={targetMenuAnchorRef}
+                      className="rule-split-wrap is-compact"
+                    >
+                      <button
+                        type="button"
+                        className="btn is-sm rule-split-btn rule-split-main"
+                        disabled={formDisabled}
+                        onClick={() => {
+                          setShowTargetMenu(false);
+                          handleOpenAppPicker();
+                        }}
+                      >
+                        <span>{t("rules.changeAppBtn")}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="btn is-sm rule-split-btn rule-split-caret"
+                        aria-haspopup="menu"
+                        aria-expanded={showTargetMenu}
+                        aria-label={t("rules.pickMoreMenuAria")}
+                        disabled={formDisabled}
+                        onClick={() => setShowTargetMenu((v) => !v)}
+                      >
+                        <ChevronDownIcon width={13} height={13} />
+                      </button>
+                      {showTargetMenu && renderTargetDropdownMenu(true)}
+                    </div>
+                    <Button
+                      size="sm"
+                      disabled={formDisabled}
+                      title={t("rules.adjustTargetTitle")}
+                      onClick={() => setShowManualTargetEditor((v) => !v)}
+                    >
+                      {showManualTargetEditor
+                        ? t("rules.collapseAdvancedFields")
+                        : t("rules.adjustTargetBtn")}
+                    </Button>
+                  </div>
+                </div>
+              )}
+
+              {showManualTargetEditor && (
+                <div
+                  className={`rule-target-advanced-panel${
+                    targetMissingError && !hasTarget ? " is-error" : ""
+                  }`}
+                >
+                  <div className="rule-target-advanced-head">
+                    <span className="rule-target-advanced-title">
+                      {t("rules.manualEditorTitle")}
+                    </span>
+                    <Button
+                      size="sm"
+                      disabled={formDisabled}
+                      onClick={() => setShowManualTargetEditor(false)}
+                    >
+                      {t("rules.collapseAdvancedFields")}
+                    </Button>
+                  </div>
+                  <div className="rule-target-advanced-grid">
+                    <div className="field">
+                      <label>{t("rules.nameLabel")}</label>
+                      <input
+                        className="input"
+                        type="text"
+                        disabled={formDisabled}
+                        value={ruleName}
+                        onChange={(e) => setRuleName(e.target.value)}
+                        placeholder={t("rules.namePlaceholder")}
+                      />
+                    </div>
+                    <div className="field">
+                      <label>{t("rules.matchModeLabel")}</label>
+                      <CustomSelect<MatchMode>
+                        fullWidth
+                        disabled={formDisabled}
+                        value={matchMode}
+                        onChange={(next) => {
+                          setMatchMode(next);
+                          setInspectedTargetState(null);
+                          setResolvedFileNotice(null);
+                        }}
+                        options={[
+                          { value: "executable_path", label: t("rules.matchModeExe") },
+                          { value: "directory_prefix", label: t("rules.matchModeDir") },
+                          { value: "process_name", label: t("rules.matchModeProc") },
+                          { value: "package_family", label: t("rules.matchModePkg") },
+                        ]}
+                      />
+                    </div>
+                  </div>
+                  <div className="field">
+                    <label>
+                      {matchMode === "package_family"
+                        ? t("rules.targetLabelPkg")
+                        : t("rules.targetLabel")}
+                    </label>
+                    <input
+                      ref={targetPatternInputRef}
+                      className="input mono"
+                      type="text"
+                      disabled={formDisabled}
+                      value={pattern}
+                      onChange={(e) => {
+                        setPattern(e.target.value);
+                        if (e.target.value.trim()) {
+                          setTargetMissingError(false);
+                        }
+                        setInspectedTargetState(null);
+                        setResolvedFileNotice(null);
+                      }}
+                      onPaste={handleTargetInputPaste}
+                      placeholder={
+                        matchMode === "package_family"
+                          ? t("rules.targetPlaceholderPkg")
+                          : t("rules.targetPlaceholder")
+                      }
+                    />
+                  </div>
+                  {targetMissingError && !hasTarget && (
+                    <div className="inline-hint danger rule-target-missing-hint">
+                      {t("rules.errMissingTarget")}
+                    </div>
+                  )}
+                </div>
+              )}
+
               {inspectedTargetSuggestion ? (
                 <div
                   className="inline-hint"
@@ -1403,6 +1755,7 @@ export function RulesPage({
                   </span>
                   <Button
                     size="sm"
+                    disabled={formDisabled}
                     onClick={() => applyResolvedRuleTarget(inspectedTargetSuggestion)}
                   >
                     {inspectedTargetSuggestion.kind === "package_family"
@@ -1418,126 +1771,57 @@ export function RulesPage({
                   </div>
                 )
               )}
-            </div>
 
-            {wslPatternHint && (
-              <div className="inline-hint warn span-2 wsl-inline-callout">
-                <span className="wsl-inline-callout-text">
-                  <InfoIcon width={14} height={14} />
-                  <span>{t("rules.wslAntiFootgunHint")}</span>
-                </span>
-                <Button size="sm" onClick={handleJumpToWsl}>
-                  {t("rules.wslAntiFootgunBtn")}
-                </Button>
-              </div>
-            )}
+              {wslPatternHint && (
+                <div className="inline-hint warn wsl-inline-callout" style={{ marginTop: 8 }}>
+                  <span className="wsl-inline-callout-text">
+                    <InfoIcon width={14} height={14} />
+                    <span>{t("rules.wslAntiFootgunHint")}</span>
+                  </span>
+                  <Button size="sm" onClick={handleJumpToWsl}>
+                    {t("rules.wslAntiFootgunBtn")}
+                  </Button>
+                </div>
+              )}
+            </section>
 
-            <div className="field">
-              <label>{t("rules.actionLabel")}</label>
-              <CustomSelect<"proxy" | "direct" | "block">
-                fullWidth
+            <section className="rule-form-section">
+              <div className="rule-form-section-title">{t("rules.stepActionTitle")}</div>
+              <SegmentedControl<"proxy" | "block" | "direct">
+                className="rule-action-segmented"
+                role="radiogroup"
+                ariaLabel={t("rules.actionLabel")}
+                disabled={formDisabled}
                 value={actionType}
                 onChange={setActionType}
                 options={[
-                  { value: "proxy", label: t("rules.actionProxyOpt") },
-                  { value: "block", label: t("rules.actionBlockOpt") },
-                  { value: "direct", label: t("rules.actionDirectOpt") },
+                  {
+                    value: "proxy",
+                    label: t("rules.actionProxySeg"),
+                    title: t("rules.actionProxyOpt"),
+                  },
+                  {
+                    value: "block",
+                    label: t("rules.actionBlockSeg"),
+                    title: t("rules.actionBlockOpt"),
+                  },
+                  {
+                    value: "direct",
+                    label: t("rules.actionDirectSeg"),
+                    title: t("rules.actionDirectOpt"),
+                  },
                 ]}
               />
-            </div>
 
-            {actionType === "proxy" && (() => {
-              const groups = (mihomoProxiesSnap?.groups ?? []).filter(
-                (g) => !g.hidden && g.name !== "GLOBAL",
-              );
-              const bindableNodes = (mihomoProxiesSnap?.bindable_nodes ?? []).filter(
-                (n) => !parseCustomProxyMihomoName(n),
-              );
-              const customTargetNames = proxies.map((p) => customProxyMihomoName(p.id));
-              const knownNames = new Set<string>([
-                ...customTargetNames,
-                ...groups.map((g) => g.name),
-                ...bindableNodes,
-                "GLOBAL",
-                "DIRECT",
-                "REJECT",
-              ]);
-              const hasSavedTarget = ruleMihomoTarget.trim().length > 0;
-              const savedTarget = hasSavedTarget ? ruleMihomoTarget : "";
-              const customSavedId = parseCustomProxyMihomoName(savedTarget);
-              const hasMissingSaved =
-                hasSavedTarget && !knownNames.has(savedTarget);
-              const allowDirectTargetOption =
-                !killSwitch || savedTarget.trim().toUpperCase() === "DIRECT";
-
-              const targetOptions: SelectOption[] = [
-                { value: "", label: t("rules.mihomoTargetAuto") },
-                ...proxies.map((p) => ({
-                  value: customProxyMihomoName(p.id),
-                  group: t("rules.customProxyOptGroup"),
-                  label: `${p.name} (${p.protocol.toUpperCase()} ${p.host}:${p.port})`,
-                })),
-                ...groups.map((g) => ({
-                  value: g.name,
-                  group: t("rules.mihomoGroupOptGroup"),
-                  label: `${g.name} (${g.now || g.group_type})`,
-                })),
-                {
-                  value: "GLOBAL",
-                  group: t("rules.mihomoGroupOptGroup"),
-                  label: "GLOBAL",
-                },
-                ...(allowDirectTargetOption
-                  ? [
-                      {
-                        value: "DIRECT",
-                        group: t("rules.mihomoGroupOptGroup"),
-                        label: "DIRECT",
-                      },
-                    ]
-                  : []),
-                {
-                  value: "REJECT",
-                  group: t("rules.mihomoGroupOptGroup"),
-                  label: "REJECT",
-                },
-                ...bindableNodes.map((nodeName) => {
-                  const node = mihomoProxiesSnap?.nodes[nodeName];
-                  const suffix = node
-                    ? ` (${node.proxy_type}${
-                        typeof node.delay_ms === "number" && node.delay_ms > 0
-                          ? ` · ${node.delay_ms}ms`
-                          : ""
-                      })`
-                    : "";
-                  return {
-                    value: nodeName,
-                    group: t("rules.mihomoNodeOptGroup"),
-                    label: `${nodeName}${suffix}`,
-                  };
-                }),
-                ...(hasMissingSaved
-                  ? [
-                      {
-                        value: savedTarget,
-                        label: customSavedId
-                          ? t("rules.unknownProxy")
-                          : mihomoProxiesSnap !== null ||
-                              status?.mihomo?.stale_rule_bindings?.includes(ruleId)
-                            ? t("rules.mihomoTargetStaleOpt", {
-                                name: savedTarget,
-                              })
-                            : savedTarget,
-                      },
-                    ]
-                  : []),
-              ];
-
-              return (
+              {actionType === "proxy" && (
                 <div className="field">
                   <label>{t("rules.proxyTargetLabel")}</label>
                   <CustomSelect
                     fullWidth
+                    searchable
+                    searchPlaceholder={t("rules.proxyTargetSearchPlaceholder")}
+                    emptySearchText={t("rules.proxyTargetSearchEmpty")}
+                    disabled={formDisabled}
                     value={ruleMihomoTarget}
                     onChange={setRuleMihomoTarget}
                     options={targetOptions}
@@ -1556,133 +1840,200 @@ export function RulesPage({
                       </div>
                     )}
                 </div>
-              );
-            })()}
-          </div>
+              )}
+            </section>
 
-          <div className="form-toggles">
-            <SettingRow
-              icon={<CpuIcon />}
-              iconTone="info"
-              title={t("rules.includeChildrenTitle")}
-              description={t("rules.includeChildrenDesc")}
-              control={
-                <ToggleSwitch
-                  checked={includeChildren}
-                  onChange={setIncludeChildren}
-                  ariaLabel={t("rules.includeChildrenAria")}
-                />
-              }
-            />
-            {actionType !== "direct" && (
-              <SettingRow
-                icon={<ShieldIcon />}
-                iconTone="accent"
-                title={t("rules.killSwitchTitle")}
-                description={
-                  actionType === "block"
-                    ? t("rules.killSwitchBlockAlwaysTip")
-                    : t("rules.killSwitchDesc")
-                }
-                control={
-                  <ToggleSwitch
-                    checked={actionType === "block" ? true : killSwitch}
-                    disabled={actionType === "block"}
-                    onChange={setKillSwitch}
-                    ariaLabel={t("rules.killSwitchAria")}
-                  />
-                }
-              />
-            )}
-            {actionType === "proxy" && (
-              <>
-                <SettingRow
-                  icon={<ZapIcon />}
-                  iconTone={quicDisabled ? "neutral" : allowQuic ? "info" : "neutral"}
-                  title={t("rules.allowQuicTitle")}
-                  description={
-                    <>
-                      <div>{t("rules.allowQuicDesc")}</div>
-                      {quicUnsupportedReason === "http" && (
-                        <div className="setting-hint-warn">
-                          {t("rules.allowQuicHttpHint")}
-                        </div>
-                      )}
-                      {quicUnsupportedReason === "udp_disabled" && (
-                        <div className="setting-hint-warn">
-                          {t("rules.allowQuicUdpDisabledHint")}
-                        </div>
-                      )}
-                    </>
-                  }
-                  control={
-                    <ToggleSwitch
-                      checked={quicDisabled ? false : allowQuic}
-                      disabled={quicDisabled}
-                      onChange={setAllowQuic}
-                      ariaLabel={t("rules.allowQuicAria")}
-                    />
-                  }
-                />
-                <SettingRow
-                  icon={<RouteIcon />}
-                  iconTone={bypassTailscale ? "info" : "neutral"}
-                  title={t("rules.bypassTailscaleTitle")}
-                  description={t("rules.bypassTailscaleDesc")}
-                  control={
-                    <ToggleSwitch
-                      checked={bypassTailscale}
-                      onChange={setBypassTailscale}
-                      ariaLabel={t("rules.bypassTailscaleAria")}
-                    />
-                  }
-                />
-                <SettingRow
-                  icon={<ServerIcon />}
-                  iconTone={bypassLanDirect ? "info" : "neutral"}
-                  title={t("rules.bypassLanTitle")}
-                  description={t("rules.bypassLanDesc")}
-                  control={
-                    <ToggleSwitch
-                      checked={bypassLanDirect}
-                      onChange={setBypassLanDirect}
-                      ariaLabel={t("rules.bypassLanAria")}
-                    />
-                  }
-                />
-              </>
-            )}
-          </div>
-
-          {actionType === "proxy" &&
-            bypassLanDirect &&
-            savedLanTargetsCount === 0 && (
-              <div className="inline-hint direct-bypass-inline-hint">
-                <span>
-                  <InfoIcon
-                    width={14}
-                    height={14}
-                    style={{ verticalAlign: "middle", marginRight: 6 }}
-                  />
-                  {t("rules.bypassLanEmptyHint")}
-                </span>
-                <Button size="sm" onClick={handleJumpToDirectBypass}>
-                  {t("rules.bypassLanConfigureBtn")}
-                </Button>
+            <section className="rule-form-section">
+              <div className="rule-form-section-title">
+                {t("rules.stepProtectionTitle")}
               </div>
-            )}
+              <div className="form-toggles">
+                <SettingRow
+                  icon={<CpuIcon />}
+                  iconTone="info"
+                  title={t("rules.includeChildrenTitle")}
+                  description={t("rules.includeChildrenDesc")}
+                  control={
+                    <ToggleSwitch
+                      checked={includeChildren}
+                      disabled={formDisabled}
+                      onChange={setIncludeChildren}
+                      ariaLabel={t("rules.includeChildrenAria")}
+                    />
+                  }
+                />
+                {actionType !== "direct" && (
+                  <SettingRow
+                    icon={<ShieldIcon />}
+                    iconTone="accent"
+                    title={t("rules.killSwitchTitle")}
+                    description={
+                      actionType === "block"
+                        ? t("rules.killSwitchBlockAlwaysTip")
+                        : t("rules.killSwitchDesc")
+                    }
+                    control={
+                      <ToggleSwitch
+                        checked={actionType === "block" ? true : killSwitch}
+                        disabled={formDisabled || actionType === "block"}
+                        onChange={setKillSwitch}
+                        ariaLabel={t("rules.killSwitchAria")}
+                      />
+                    }
+                  />
+                )}
+              </div>
 
-          {actionType !== "direct" && killSwitch && matchMode === "process_name" && (
-            <div className="inline-hint warn">{t("rules.processNameHint")}</div>
-          )}
+              {actionType !== "direct" &&
+                killSwitch &&
+                matchMode === "process_name" && (
+                  <div className="inline-hint warn">{t("rules.processNameHint")}</div>
+                )}
 
-          <div className="form-footer">
-            <Button type="submit" variant="primary" disabled={adminUnavailable || ruleSaving}>
-              {t("rules.saveAndApply")}
-            </Button>
-          </div>
-        </form>
-      )}
+              {actionType === "proxy" && (
+                <>
+                  <div className="rule-adv-net">
+                    <button
+                      type="button"
+                      className="rule-adv-net-toggle"
+                      aria-expanded={showAdvancedNet}
+                      disabled={formDisabled}
+                      onClick={() => setShowAdvancedNet((v) => !v)}
+                    >
+                      <span className="rule-adv-net-left">
+                        <ChevronRightIcon
+                          width={14}
+                          height={14}
+                          className={`rule-adv-net-chevron${
+                            showAdvancedNet ? " is-open" : ""
+                          }`}
+                        />
+                        <span className="rule-adv-net-title">
+                          {t("rules.advNetTitle")}
+                        </span>
+                        <span className="rule-adv-net-sub">
+                          {t("rules.advNetSubtitle")}
+                        </span>
+                      </span>
+                      <span className="rule-adv-net-badges">
+                        <Badge tone={activeAdvNetTags.length > 0 ? "info" : "neutral"}>
+                          {activeAdvNetTags.length > 0
+                            ? t("rules.advNetEnabledSummary", {
+                                items: activeAdvNetTags.join(" · "),
+                              })
+                            : t("rules.advNetDefault")}
+                        </Badge>
+                        {!showAdvancedNet && quicDisabled && (
+                          <Badge
+                            tone="warn"
+                            title={
+                              quicUnsupportedReason === "http"
+                                ? t("rules.allowQuicHttpHint")
+                                : t("rules.allowQuicUdpDisabledHint")
+                            }
+                          >
+                            {t("rules.advNetQuicUnavailableBadge")}
+                          </Badge>
+                        )}
+                        {!showAdvancedNet &&
+                          bypassLanDirect &&
+                          savedLanTargetsCount === 0 && (
+                            <Badge tone="warn">{t("rules.advNetLanEmptyBadge")}</Badge>
+                          )}
+                      </span>
+                    </button>
+
+                    {showAdvancedNet && (
+                      <div className="rule-adv-net-body">
+                        <SettingRow
+                          icon={<ZapIcon />}
+                          iconTone={
+                            quicDisabled ? "neutral" : allowQuic ? "info" : "neutral"
+                          }
+                          title={t("rules.allowQuicTitle")}
+                          description={
+                            <>
+                              <div>{t("rules.allowQuicDesc")}</div>
+                              {quicUnsupportedReason === "http" && (
+                                <div className="setting-hint-warn">
+                                  {t("rules.allowQuicHttpHint")}
+                                </div>
+                              )}
+                              {quicUnsupportedReason === "udp_disabled" && (
+                                <div className="setting-hint-warn">
+                                  {t("rules.allowQuicUdpDisabledHint")}
+                                </div>
+                              )}
+                            </>
+                          }
+                          control={
+                            <ToggleSwitch
+                              checked={quicDisabled ? false : allowQuic}
+                              disabled={formDisabled || quicDisabled}
+                              onChange={setAllowQuic}
+                              ariaLabel={t("rules.allowQuicAria")}
+                            />
+                          }
+                        />
+                        <SettingRow
+                          icon={<RouteIcon />}
+                          iconTone={bypassTailscale ? "info" : "neutral"}
+                          title={t("rules.bypassTailscaleTitle")}
+                          description={t("rules.bypassTailscaleDesc")}
+                          control={
+                            <ToggleSwitch
+                              checked={bypassTailscale}
+                              disabled={formDisabled}
+                              onChange={setBypassTailscale}
+                              ariaLabel={t("rules.bypassTailscaleAria")}
+                            />
+                          }
+                        />
+                        <SettingRow
+                          icon={<ServerIcon />}
+                          iconTone={bypassLanDirect ? "info" : "neutral"}
+                          title={t("rules.bypassLanTitle")}
+                          description={t("rules.bypassLanDesc")}
+                          control={
+                            <ToggleSwitch
+                              checked={bypassLanDirect}
+                              disabled={formDisabled}
+                              onChange={setBypassLanDirect}
+                              ariaLabel={t("rules.bypassLanAria")}
+                            />
+                          }
+                        />
+                      </div>
+                    )}
+                  </div>
+
+                  {bypassLanDirect && savedLanTargetsCount === 0 && (
+                    <div className="inline-hint direct-bypass-inline-hint">
+                      <span>
+                        <InfoIcon
+                          width={14}
+                          height={14}
+                          style={{ verticalAlign: "middle", marginRight: 6 }}
+                        />
+                        {t("rules.bypassLanEmptyHint")}
+                      </span>
+                      <Button size="sm" onClick={handleJumpToDirectBypass}>
+                        {t("rules.bypassLanConfigureBtn")}
+                      </Button>
+                    </div>
+                  )}
+                </>
+              )}
+            </section>
+
+            <div className="form-footer">
+              <Button type="submit" variant="primary" disabled={formDisabled}>
+                {t("rules.saveAndApply")}
+              </Button>
+            </div>
+          </form>
+        );
+      })()}
 
       <SettingGroup
         title={t("rules.listTitle", {

@@ -9,7 +9,10 @@ import {
   type ReactNode,
 } from "react";
 import { createPortal } from "react-dom";
-import { CheckIcon, ChevronDownIcon } from "./Icons";
+import { CheckIcon, ChevronDownIcon, SearchIcon, XIcon } from "./Icons";
+import { filterSelectOptions } from "../ruleFormHelpers";
+
+export { filterSelectOptions };
 
 interface ToggleSwitchProps {
   checked: boolean;
@@ -115,6 +118,9 @@ interface CustomSelectProps<T extends string = string> {
   size?: "default" | "sm";
   fullWidth?: boolean;
   placeholder?: string;
+  searchable?: boolean;
+  searchPlaceholder?: string;
+  emptySearchText?: string;
 }
 
 interface MenuGeometry {
@@ -136,19 +142,31 @@ export function CustomSelect<T extends string = string>({
   size = "default",
   fullWidth = false,
   placeholder = "",
+  searchable = false,
+  searchPlaceholder = "",
+  emptySearchText = "",
 }: CustomSelectProps<T>) {
   const [open, setOpen] = useState(false);
   const [highlightedIdx, setHighlightedIdx] = useState<number>(-1);
   const [geometry, setGeometry] = useState<MenuGeometry | null>(null);
+  const [searchQuery, setSearchQuery] = useState("");
 
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const searchQueryRef = useRef("");
+  searchQueryRef.current = searchQuery;
 
   const selectedIdx = useMemo(
     () => options.findIndex((opt) => opt.value === value),
     [options, value],
   );
   const selectedOption = selectedIdx >= 0 ? options[selectedIdx] : undefined;
+
+  const filteredOptions = useMemo(
+    () => (searchable ? filterSelectOptions(options, searchQuery) : options),
+    [searchable, options, searchQuery],
+  );
 
   const updateGeometry = useCallback(() => {
     const trigger = triggerRef.current;
@@ -157,11 +175,15 @@ export function CustomSelect<T extends string = string>({
     const viewportW = window.innerWidth;
     const viewportH = window.innerHeight;
     const gap = 6;
-    const maxAllowed = 260;
+    const maxAllowed = searchable ? 320 : 260;
+    const searchBarHeight = searchable ? 44 : 0;
 
     const spaceBelow = Math.max(0, viewportH - rect.bottom - gap - 8);
     const spaceAbove = Math.max(0, rect.top - gap - 8);
-    const estimatedHeight = Math.min(maxAllowed, Math.max(48, options.length * 34 + 16));
+    const estimatedHeight = Math.min(
+      maxAllowed,
+      Math.max(48 + searchBarHeight, options.length * 34 + 16 + searchBarHeight),
+    );
     const openUpward = spaceBelow < estimatedHeight && spaceAbove > spaceBelow;
 
     const minWidth = Math.max(rect.width, 120);
@@ -182,10 +204,10 @@ export function CustomSelect<T extends string = string>({
         left: clampedLeft,
         minWidth,
         maxWidth,
-        maxHeight: Math.min(maxAllowed, Math.max(120, spaceBelow)),
+        maxHeight: Math.min(maxAllowed, Math.max(searchable ? 160 : 120, spaceBelow)),
       });
     }
-  }, [options.length]);
+  }, [options.length, searchable]);
 
   useLayoutEffect(() => {
     if (!open) return;
@@ -193,13 +215,36 @@ export function CustomSelect<T extends string = string>({
   }, [open, updateGeometry]);
 
   useEffect(() => {
-    if (!open) return;
-    if (selectedIdx >= 0) {
-      setHighlightedIdx(selectedIdx);
-    } else {
-      setHighlightedIdx(options.findIndex((o) => !o.disabled));
+    if (!open) {
+      setSearchQuery("");
+      return;
     }
-  }, [open, options, selectedIdx]);
+    if (!searchable) return;
+    const rafId = requestAnimationFrame(() => {
+      searchInputRef.current?.focus({ preventScroll: true });
+    });
+    return () => cancelAnimationFrame(rafId);
+  }, [open, searchable]);
+
+  useEffect(() => {
+    if (!open) return;
+    const idx = filteredOptions.findIndex((o) => o.value === value && !o.disabled);
+    if (idx >= 0) {
+      setHighlightedIdx(idx);
+    } else {
+      setHighlightedIdx(filteredOptions.findIndex((o) => !o.disabled));
+    }
+  }, [open, filteredOptions, value]);
+
+  useEffect(() => {
+    if (!open || highlightedIdx < 0) return;
+    const menuEl = menuRef.current;
+    if (!menuEl) return;
+    const targetEl = menuEl.querySelector<HTMLElement>(
+      `[data-cselect-idx="${highlightedIdx}"]`,
+    );
+    targetEl?.scrollIntoView({ block: "nearest" });
+  }, [open, highlightedIdx]);
 
   useEffect(() => {
     if (disabled && open) {
@@ -224,6 +269,11 @@ export function CustomSelect<T extends string = string>({
     const handleKeyDown = (e: globalThis.KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
+        if (searchable && searchQueryRef.current.length > 0) {
+          setSearchQuery("");
+          searchInputRef.current?.focus({ preventScroll: true });
+          return;
+        }
         setOpen(false);
         triggerRef.current?.focus();
       }
@@ -251,14 +301,14 @@ export function CustomSelect<T extends string = string>({
       window.removeEventListener("scroll", handleScroll, true);
       window.removeEventListener("resize", handleResize);
     };
-  }, [open]);
+  }, [open, searchable]);
 
   const moveHighlight = (delta: number) => {
-    if (options.length === 0) return;
+    if (filteredOptions.length === 0) return;
     let next = highlightedIdx;
-    for (let step = 0; step < options.length; step += 1) {
-      next = (next + delta + options.length) % options.length;
-      if (!options[next].disabled) {
+    for (let step = 0; step < filteredOptions.length; step += 1) {
+      next = (next + delta + filteredOptions.length) % filteredOptions.length;
+      if (!filteredOptions[next].disabled) {
         setHighlightedIdx(next);
         return;
       }
@@ -266,13 +316,28 @@ export function CustomSelect<T extends string = string>({
   };
 
   const commitIndex = (idx: number) => {
-    const opt = options[idx];
+    const opt = filteredOptions[idx];
     if (!opt || opt.disabled) return;
     setOpen(false);
     if (opt.value !== value) {
       onChange(opt.value);
     }
     triggerRef.current?.focus();
+  };
+
+  const handleSearchKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      moveHighlight(1);
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      moveHighlight(-1);
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      if (highlightedIdx >= 0 && highlightedIdx < filteredOptions.length) {
+        commitIndex(highlightedIdx);
+      }
+    }
   };
 
   const handleTriggerKeyDown = (e: KeyboardEvent<HTMLButtonElement>) => {
@@ -288,13 +353,47 @@ export function CustomSelect<T extends string = string>({
       e.preventDefault();
       if (!open) {
         setOpen(true);
-      } else if (highlightedIdx >= 0) {
+      } else if (highlightedIdx >= 0 && highlightedIdx < filteredOptions.length) {
         commitIndex(highlightedIdx);
       } else {
         setOpen(false);
       }
     }
   };
+
+  const renderOptionNodes = (list: SelectOption<T>[]) =>
+    list.map((opt, idx) => {
+      const prevGroup = idx > 0 ? list[idx - 1].group : undefined;
+      const showGroup = Boolean(opt.group && opt.group !== prevGroup);
+      const isSelected = opt.value === value;
+      const isHighlighted = idx === highlightedIdx;
+      return (
+        <div key={`${opt.group ?? ""}:${opt.value}:${idx}`}>
+          {showGroup && (
+            <div className="cselect-group-label">{opt.group}</div>
+          )}
+          <button
+            type="button"
+            role="option"
+            data-cselect-idx={idx}
+            aria-selected={isSelected}
+            disabled={opt.disabled}
+            className={`cselect-option ${isSelected ? "is-selected" : ""} ${
+              isHighlighted ? "is-highlighted" : ""
+            }`}
+            onMouseEnter={() => setHighlightedIdx(idx)}
+            onClick={() => commitIndex(idx)}
+          >
+            <span className="cselect-option-label">{opt.label}</span>
+            {isSelected && (
+              <span className="cselect-option-check">
+                <CheckIcon width={14} height={14} />
+              </span>
+            )}
+          </button>
+        </div>
+      );
+    });
 
   const triggerClasses = [
     "cselect-trigger",
@@ -335,52 +434,80 @@ export function CustomSelect<T extends string = string>({
       {open &&
         geometry &&
         createPortal(
-          <div
-            ref={menuRef}
-            role="listbox"
-            aria-label={ariaLabel}
-            className="cselect-menu"
-            style={{
-              top: geometry.top,
-              bottom: geometry.bottom,
-              left: geometry.left,
-              minWidth: geometry.minWidth,
-              maxWidth: geometry.maxWidth,
-              maxHeight: geometry.maxHeight,
-            }}
-          >
-            {options.map((opt, idx) => {
-              const prevGroup = idx > 0 ? options[idx - 1].group : undefined;
-              const showGroup = Boolean(opt.group && opt.group !== prevGroup);
-              const isSelected = opt.value === value;
-              const isHighlighted = idx === highlightedIdx;
-              return (
-                <div key={`${opt.group ?? ""}:${opt.value}:${idx}`}>
-                  {showGroup && (
-                    <div className="cselect-group-label">{opt.group}</div>
-                  )}
+          searchable ? (
+            <div
+              ref={menuRef}
+              className="cselect-menu is-searchable"
+              style={{
+                top: geometry.top,
+                bottom: geometry.bottom,
+                left: geometry.left,
+                minWidth: geometry.minWidth,
+                maxWidth: geometry.maxWidth,
+                maxHeight: geometry.maxHeight,
+              }}
+            >
+              <div className="cselect-search-wrap">
+                <span className="cselect-search-icon">
+                  <SearchIcon width={13} height={13} />
+                </span>
+                <input
+                  ref={searchInputRef}
+                  type="text"
+                  className="cselect-search-input"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  onKeyDown={handleSearchKeyDown}
+                  placeholder={searchPlaceholder}
+                  aria-label={searchPlaceholder || ariaLabel}
+                />
+                {searchQuery.length > 0 && (
                   <button
                     type="button"
-                    role="option"
-                    aria-selected={isSelected}
-                    disabled={opt.disabled}
-                    className={`cselect-option ${isSelected ? "is-selected" : ""} ${
-                      isHighlighted ? "is-highlighted" : ""
-                    }`}
-                    onMouseEnter={() => setHighlightedIdx(idx)}
-                    onClick={() => commitIndex(idx)}
+                    className="cselect-search-clear"
+                    tabIndex={-1}
+                    aria-label="Clear search"
+                    onClick={() => {
+                      setSearchQuery("");
+                      searchInputRef.current?.focus({ preventScroll: true });
+                    }}
                   >
-                    <span className="cselect-option-label">{opt.label}</span>
-                    {isSelected && (
-                      <span className="cselect-option-check">
-                        <CheckIcon width={14} height={14} />
-                      </span>
-                    )}
+                    <XIcon width={12} height={12} />
                   </button>
-                </div>
-              );
-            })}
-          </div>,
+                )}
+              </div>
+              <div
+                role="listbox"
+                aria-label={ariaLabel}
+                className="cselect-options-list"
+              >
+                {filteredOptions.length === 0 ? (
+                  <div className="cselect-empty">
+                    {emptySearchText || "No matches"}
+                  </div>
+                ) : (
+                  renderOptionNodes(filteredOptions)
+                )}
+              </div>
+            </div>
+          ) : (
+            <div
+              ref={menuRef}
+              role="listbox"
+              aria-label={ariaLabel}
+              className="cselect-menu"
+              style={{
+                top: geometry.top,
+                bottom: geometry.bottom,
+                left: geometry.left,
+                minWidth: geometry.minWidth,
+                maxWidth: geometry.maxWidth,
+                maxHeight: geometry.maxHeight,
+              }}
+            >
+              {renderOptionNodes(options)}
+            </div>
+          ),
           document.body,
         )}
     </>

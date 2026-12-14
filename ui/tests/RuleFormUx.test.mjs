@@ -1,0 +1,233 @@
+import { after, before, describe, it } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const uiRoot = path.resolve(__dirname, "..");
+const require = createRequire(path.join(uiRoot, "package.json"));
+const esbuild = require("esbuild");
+
+let tmpDir;
+let filterSelectOptions;
+let deriveTargetDisplayName;
+let translate;
+
+before(async () => {
+  tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "antlane-rule-form-ux-"));
+  const outFile = path.join(tmpDir, "bundle.cjs");
+  await esbuild.build({
+    stdin: {
+      contents: `
+        export {
+          filterSelectOptions,
+          deriveTargetDisplayName,
+        } from "./src/ruleFormHelpers.ts";
+        export { translate } from "./src/i18n.ts";
+      `,
+      resolveDir: uiRoot,
+      loader: "ts",
+    },
+    bundle: true,
+    format: "cjs",
+    platform: "node",
+    outfile: outFile,
+    plugins: [
+      {
+        name: "stub-tauri-api",
+        setup(build) {
+          build.onResolve({ filter: /^\.\/api$/ }, () => ({
+            path: "stub-api",
+            namespace: "stub-api",
+          }));
+          build.onLoad({ filter: /.*/, namespace: "stub-api" }, () => ({
+            contents: "export const api = { setAppLocale: async () => {} };",
+            loader: "js",
+          }));
+        },
+      },
+    ],
+  });
+
+  const mod = require(outFile);
+  filterSelectOptions = mod.filterSelectOptions;
+  deriveTargetDisplayName = mod.deriveTargetDisplayName;
+  translate = mod.translate;
+});
+
+after(() => {
+  if (tmpDir) {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+describe("filterSelectOptions", () => {
+  const sampleOptions = [
+    { value: "", label: "自动（跟随当前主路由）" },
+    {
+      value: "antlane-custom-1",
+      group: "独立代理服务器",
+      label: "Local Socks (SOCKS5 127.0.0.1:1080)",
+    },
+    { value: "Proxy", group: "策略组与内置分流", label: "Proxy (HK-01)" },
+    { value: "Auto", group: "策略组与内置分流", label: "Auto (url-test)" },
+    { value: "GLOBAL", group: "策略组与内置分流", label: "GLOBAL" },
+    { value: "DIRECT", group: "策略组与内置分流", label: "DIRECT" },
+    { value: "REJECT", group: "策略组与内置分流", label: "REJECT" },
+    {
+      value: "JP-Tokyo-01",
+      group: "订阅节点",
+      label: "JP-Tokyo-01 (vless · 42ms)",
+    },
+    {
+      value: "US-West-02",
+      group: "订阅节点",
+      label: "US-West-02 (trojan · 148ms)",
+    },
+  ];
+
+  it("returns all options in original order when query is empty or whitespace", () => {
+    assert.deepEqual(filterSelectOptions(sampleOptions, ""), sampleOptions);
+    assert.deepEqual(filterSelectOptions(sampleOptions, "   "), sampleOptions);
+  });
+
+  it("matches case-insensitively on label, value, and group while preserving order", () => {
+    const byNode = filterSelectOptions(sampleOptions, "tokyo");
+    assert.deepEqual(
+      byNode.map((o) => o.value),
+      ["JP-Tokyo-01"],
+    );
+
+    const byGroup = filterSelectOptions(sampleOptions, "策略组");
+    assert.deepEqual(
+      byGroup.map((o) => o.value),
+      ["Proxy", "Auto", "GLOBAL", "DIRECT", "REJECT"],
+    );
+
+    const byValue = filterSelectOptions(sampleOptions, "antlane-custom");
+    assert.deepEqual(
+      byValue.map((o) => o.value),
+      ["antlane-custom-1"],
+    );
+  });
+
+  it("keeps GLOBAL, DIRECT, and REJECT at the end of matching policy groups", () => {
+    const matched = filterSelectOptions(sampleOptions, "内置分流");
+    assert.deepEqual(matched.slice(-3).map((o) => o.value), [
+      "GLOBAL",
+      "DIRECT",
+      "REJECT",
+    ]);
+  });
+
+  it("returns an empty list when no options match", () => {
+    assert.deepEqual(filterSelectOptions(sampleOptions, "nonexistent-node"), []);
+  });
+});
+
+describe("deriveTargetDisplayName", () => {
+  it("prefers explicit ruleName when non-empty", () => {
+    assert.equal(
+      deriveTargetDisplayName("  Claude Desktop  ", "package_family", "claude_pzs8sxrjxfjjc"),
+      "Claude Desktop",
+    );
+  });
+
+  it("strips trailing 13-char publisher id for package_family", () => {
+    assert.equal(
+      deriveTargetDisplayName("", "package_family", "claude_pzs8sxrjxfjjc"),
+      "claude",
+    );
+    assert.equal(
+      deriveTargetDisplayName("", "package_family", "Microsoft.WindowsTerminal_8wekyb3d8bbwe"),
+      "Microsoft.WindowsTerminal",
+    );
+  });
+
+  it("extracts executable base name without .exe for executable_path and process_name", () => {
+    assert.equal(
+      deriveTargetDisplayName("", "executable_path", "C:\\Program Files\\Cursor\\Cursor.exe"),
+      "Cursor",
+    );
+    assert.equal(
+      deriveTargetDisplayName("", "process_name", "curl.exe"),
+      "curl",
+    );
+  });
+
+  it("extracts final directory segment for directory_prefix", () => {
+    assert.equal(
+      deriveTargetDisplayName("", "directory_prefix", "D:\\Apps\\JetBrains\\"),
+      "JetBrains",
+    );
+  });
+
+  it("returns empty string when pattern is empty", () => {
+    assert.equal(deriveTargetDisplayName("", "executable_path", "   "), "");
+  });
+});
+
+describe("rule form i18n keys across all 4 locales", () => {
+  const locales = ["zh-CN", "zh-TW", "en", "ru"];
+  const newKeys = [
+    "rules.stepTargetTitle",
+    "rules.stepActionTitle",
+    "rules.stepProtectionTitle",
+    "rules.pickAppPrimary",
+    "rules.pickMoreMenuAria",
+    "rules.pickFromFileMenu",
+    "rules.pickFromDirMenu",
+    "rules.manualTargetMenu",
+    "rules.targetEmptyHint",
+    "rules.changeAppBtn",
+    "rules.adjustTargetBtn",
+    "rules.adjustTargetTitle",
+    "rules.collapseAdvancedFields",
+    "rules.manualEditorTitle",
+    "rules.actionProxySeg",
+    "rules.actionBlockSeg",
+    "rules.actionDirectSeg",
+    "rules.proxyTargetSearchPlaceholder",
+    "rules.proxyTargetSearchEmpty",
+    "rules.advNetTitle",
+    "rules.advNetSubtitle",
+    "rules.advNetDefault",
+    "rules.advNetEnabledSummary",
+    "rules.advNetTagQuic",
+    "rules.advNetTagTailscale",
+    "rules.advNetTagLan",
+    "rules.advNetQuicUnavailableBadge",
+    "rules.advNetLanEmptyBadge",
+  ];
+
+  it("provides non-empty translations for every new key in all 4 locales", () => {
+    for (const locale of locales) {
+      for (const key of newKeys) {
+        const value = translate(locale, key, { items: "QUIC" });
+        assert.equal(typeof value, "string", `${locale}:${key} must be a string`);
+        assert.ok(value.trim().length > 0, `${locale}:${key} must be non-empty`);
+      }
+    }
+  });
+
+  it("removes stale button wording from rules.processNameHint in all 4 locales", () => {
+    const staleTerms = {
+      "zh-CN": "选程序",
+      "zh-TW": "選擇程式",
+      en: "Browse .exe",
+      ru: "Выбрать .exe",
+    };
+    for (const locale of locales) {
+      const hint = translate(locale, "rules.processNameHint");
+      assert.equal(
+        hint.includes(staleTerms[locale]),
+        false,
+        `${locale} processNameHint should not contain stale term ${staleTerms[locale]}`,
+      );
+    }
+  });
+});
