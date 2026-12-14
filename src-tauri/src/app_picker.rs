@@ -1,0 +1,1200 @@
+use crate::process_picker::{
+    collect_registered_windowsapps_root_prefixes,
+    extract_registered_package_family_from_path_with_roots, is_protected_exe_lexical,
+    normalize_exe_key, read_reg_sz_value,
+};
+use antlane_common::{
+    extract_package_family_from_folder_name, extract_package_family_from_windowsapps_path,
+    is_valid_package_family_name,
+};
+use quick_xml::escape::resolve_xml_entity;
+use quick_xml::events::{BytesStart, Event};
+use quick_xml::{Reader, XmlVersion};
+use serde::Serialize;
+use std::collections::{HashMap, HashSet};
+use std::ffi::c_void;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+use windows::core::{Interface, GUID, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{PROPERTYKEY, RPC_E_CHANGED_MODE, S_FALSE, S_OK};
+use windows::Win32::System::Com::{
+    CoInitializeEx, CoTaskMemFree, CoUninitialize, IBindCtx, COINIT_APARTMENTTHREADED,
+};
+use windows::Win32::UI::Shell::{
+    BHID_EnumItems, IEnumShellItems, IShellItem, IShellItem2, SHCreateItemFromParsingName,
+    SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING,
+};
+use windows_sys::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
+use windows_sys::Win32::System::Registry::{
+    RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
+    KEY_READ,
+};
+
+const MAX_MANIFEST_BYTES: u64 = 512 * 1024;
+const MAX_REGISTRY_SUBKEYS: u32 = 2048;
+
+// System.AppUserModel.ID: {9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3}, pid 5
+const PKEY_APPUSERMODEL_ID: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3),
+    pid: 5,
+};
+
+// System.AppUserModel.PackageFamilyName: {9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3}, pid 17
+const PKEY_APPUSERMODEL_PACKAGE_FAMILY_NAME: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3),
+    pid: 17,
+};
+
+// System.Link.TargetParsingPath: {B9B4B3FC-2B51-4A42-B5D8-324146AFCF25}, pid 2
+const PKEY_LINK_TARGET_PARSING_PATH: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0xb9b4b3fc_2b51_4a42_b5d8_324146afcf25),
+    pid: 2,
+};
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum InstalledAppKind {
+    Msix,
+    Desktop,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct InstalledAppInfo {
+    pub id: String,
+    pub display_name: String,
+    pub kind: InstalledAppKind,
+    pub package_family_name: Option<String>,
+    pub exe_path: Option<String>,
+    pub aumid: Option<String>,
+    pub is_hidden_entry: bool,
+}
+
+struct ComGuard;
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        unsafe {
+            CoUninitialize();
+        }
+    }
+}
+
+struct PwstrGuard(PWSTR);
+
+impl Drop for PwstrGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                CoTaskMemFree(Some(self.0 .0 as *const c_void));
+            }
+        }
+    }
+}
+
+struct RegKeyGuard(HKEY);
+
+impl Drop for RegKeyGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                RegCloseKey(self.0);
+            }
+        }
+    }
+}
+
+fn pwstr_to_string_and_free(pwstr: PWSTR) -> Option<String> {
+    if pwstr.is_null() {
+        return None;
+    }
+    let _guard = PwstrGuard(pwstr);
+    let s = unsafe { pwstr.to_string() }.ok()?;
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn run_with_sta_com<T: Send + 'static>(
+    f: impl FnOnce() -> Option<T> + Send + 'static,
+) -> Option<T> {
+    let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    if hr == S_OK || hr == S_FALSE {
+        let _guard = ComGuard;
+        return f();
+    }
+    if hr == RPC_E_CHANGED_MODE {
+        return std::thread::spawn(move || {
+            let hr2 = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+            if hr2 != S_OK && hr2 != S_FALSE {
+                return None;
+            }
+            let _guard = ComGuard;
+            f()
+        })
+        .join()
+        .ok()
+        .flatten();
+    }
+    None
+}
+
+fn is_unc_path(path: &str) -> bool {
+    let trimmed = path.trim();
+    if trimmed.starts_with("//") {
+        return true;
+    }
+    if trimmed.starts_with(r"\\") {
+        if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case(r"\\?\UNC\") {
+            return true;
+        }
+        return !trimmed.starts_with(r"\\?\");
+    }
+    false
+}
+
+fn strip_local_verbatim_prefix(path: &str) -> &str {
+    let trimmed = path.trim();
+    trimmed
+        .strip_prefix(r"\\?\")
+        .or_else(|| trimmed.strip_prefix(r"\\.\"))
+        .unwrap_or(trimmed)
+}
+
+fn is_drive_absolute_path(path: &str) -> bool {
+    let clean = strip_local_verbatim_prefix(path);
+    let b = clean.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/')
+}
+
+fn has_parent_traversal(path: &str) -> bool {
+    path.replace('/', "\\").split('\\').any(|seg| seg == "..")
+}
+
+fn is_obvious_uninstaller_exe(path: &str) -> bool {
+    let norm = normalize_exe_key(path);
+    let Some(file_name) = norm.rsplit('\\').next() else {
+        return false;
+    };
+    file_name == "msiexec.exe"
+        || file_name.starts_with("unins")
+        || file_name.starts_with("uninstall")
+}
+
+fn extract_pfn_from_aumid(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let (left, right) = trimmed.split_once('!')?;
+    if right.trim().is_empty() {
+        return None;
+    }
+    let candidate = left.trim().to_ascii_lowercase();
+    if is_valid_package_family_name(&candidate) {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+fn package_name_prefix_from_pfn(pfn: &str) -> String {
+    pfn.rsplit_once('_')
+        .map(|(prefix, _)| prefix.to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| pfn.to_string())
+}
+
+fn classify_apps_folder_entry(
+    display_name: Option<&str>,
+    parsing_name: Option<&str>,
+    aumid: Option<&str>,
+    pfn_prop: Option<&str>,
+    link_target: Option<&str>,
+    wa_roots: &[String],
+    exe_exists: impl Fn(&str) -> bool,
+) -> Option<InstalledAppInfo> {
+    let clean_display = display_name.map(str::trim).filter(|s| !s.is_empty());
+    let clean_parsing = parsing_name.map(str::trim).filter(|s| !s.is_empty());
+    let clean_aumid = aumid.map(str::trim).filter(|s| !s.is_empty());
+    let clean_pfn = pfn_prop.map(str::trim).filter(|s| !s.is_empty());
+    let clean_link = link_target.map(str::trim).filter(|s| !s.is_empty());
+
+    let resolved_pfn = clean_pfn
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|s| is_valid_package_family_name(s))
+        .or_else(|| clean_aumid.and_then(extract_pfn_from_aumid))
+        .or_else(|| clean_parsing.and_then(extract_pfn_from_aumid))
+        .or_else(|| {
+            clean_link.and_then(|p| {
+                extract_registered_package_family_from_path_with_roots(p, wa_roots)
+                    .or_else(|| extract_package_family_from_windowsapps_path(p))
+            })
+        })
+        .or_else(|| {
+            clean_parsing.and_then(|p| {
+                extract_registered_package_family_from_path_with_roots(p, wa_roots)
+                    .or_else(|| extract_package_family_from_windowsapps_path(p))
+            })
+        });
+
+    if let Some(pfn) = resolved_pfn {
+        let resolved_aumid = clean_aumid
+            .map(str::to_string)
+            .or_else(|| clean_parsing.filter(|p| p.contains('!')).map(str::to_string));
+        let label = clean_display
+            .map(str::to_string)
+            .unwrap_or_else(|| package_name_prefix_from_pfn(&pfn));
+        return Some(InstalledAppInfo {
+            id: format!("pfn:{pfn}"),
+            display_name: label,
+            kind: InstalledAppKind::Msix,
+            package_family_name: Some(pfn),
+            exe_path: None,
+            aumid: resolved_aumid,
+            is_hidden_entry: false,
+        });
+    }
+
+    let exe_candidate = clean_link.or_else(|| clean_parsing.filter(|p| is_drive_absolute_path(p)))?;
+    if is_unc_path(exe_candidate) || has_parent_traversal(exe_candidate) {
+        return None;
+    }
+    let clean_exe = strip_local_verbatim_prefix(exe_candidate).replace('/', "\\");
+    if !is_drive_absolute_path(&clean_exe)
+        || !clean_exe.to_ascii_lowercase().ends_with(".exe")
+        || is_protected_exe_lexical(&clean_exe)
+        || is_obvious_uninstaller_exe(&clean_exe)
+        || !exe_exists(&clean_exe)
+    {
+        return None;
+    }
+
+    let label = clean_display.map(str::to_string).unwrap_or_else(|| {
+        Path::new(&clean_exe)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&clean_exe)
+            .to_string()
+    });
+
+    Some(InstalledAppInfo {
+        id: format!("exe:{}", normalize_exe_key(&clean_exe)),
+        display_name: label,
+        kind: InstalledAppKind::Desktop,
+        package_family_name: None,
+        exe_path: Some(clean_exe),
+        aumid: clean_aumid.map(str::to_string),
+        is_hidden_entry: false,
+    })
+}
+
+fn enumerate_apps_folder(wa_roots: &[String]) -> Vec<InstalledAppInfo> {
+    let roots = wa_roots.to_vec();
+    run_with_sta_com(move || {
+        let wide: Vec<u16> = "shell:AppsFolder"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let folder: IShellItem = unsafe {
+            SHCreateItemFromParsingName::<PCWSTR, Option<&IBindCtx>, IShellItem>(
+                PCWSTR(wide.as_ptr()),
+                None,
+            )
+        }
+        .ok()?;
+        let enum_items: IEnumShellItems =
+            unsafe { folder.BindToHandler(None, &BHID_EnumItems) }.ok()?;
+
+        let mut out = Vec::new();
+        loop {
+            let mut batch: [Option<IShellItem>; 32] = Default::default();
+            let batch_len = batch.len() as u32;
+            let mut fetched: u32 = 0;
+            let res = unsafe { enum_items.Next(&mut batch, Some(&mut fetched)) };
+            if res.is_err() || fetched == 0 {
+                break;
+            }
+            for item_opt in batch.into_iter().take(fetched as usize) {
+                let Some(item) = item_opt else {
+                    continue;
+                };
+                let Ok(item2) = item.cast::<IShellItem2>() else {
+                    continue;
+                };
+
+                let display_name = unsafe { item.GetDisplayName(SIGDN_NORMALDISPLAY) }
+                    .ok()
+                    .and_then(pwstr_to_string_and_free);
+                let parsing_name = unsafe { item.GetDisplayName(SIGDN_PARENTRELATIVEPARSING) }
+                    .ok()
+                    .and_then(pwstr_to_string_and_free);
+                let aumid = unsafe { item2.GetString(&PKEY_APPUSERMODEL_ID) }
+                    .ok()
+                    .and_then(pwstr_to_string_and_free);
+                let pfn_prop = unsafe { item2.GetString(&PKEY_APPUSERMODEL_PACKAGE_FAMILY_NAME) }
+                    .ok()
+                    .and_then(pwstr_to_string_and_free);
+                let link_target = unsafe { item2.GetString(&PKEY_LINK_TARGET_PARSING_PATH) }
+                    .ok()
+                    .and_then(pwstr_to_string_and_free);
+
+                if let Some(info) = classify_apps_folder_entry(
+                    display_name.as_deref(),
+                    parsing_name.as_deref(),
+                    aumid.as_deref(),
+                    pfn_prop.as_deref(),
+                    link_target.as_deref(),
+                    &roots,
+                    |p| Path::new(p).is_file(),
+                ) {
+                    out.push(info);
+                }
+            }
+            if fetched < batch_len {
+                break;
+            }
+        }
+        Some(out)
+    })
+    .unwrap_or_default()
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct FallbackManifestApp {
+    id: Option<String>,
+    display_name: Option<String>,
+    hidden: bool,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct ParsedFallbackManifest {
+    is_framework: bool,
+    is_resource_package: bool,
+    properties_display_name: Option<String>,
+    apps: Vec<FallbackManifestApp>,
+}
+
+fn attr_ci(el: &BytesStart<'_>, attr_name: &str) -> Option<String> {
+    for attr in el.attributes().flatten() {
+        if attr
+            .key
+            .local_name()
+            .as_ref()
+            .eq_ignore_ascii_case(attr_name)
+        {
+            if let Ok(val) = attr.normalized_value(XmlVersion::Implicit1_0) {
+                return Some(val.into_owned());
+            }
+        }
+    }
+    None
+}
+
+fn ends_with_ascii_ci(haystack: &str, suffix_lower: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let sb = suffix_lower.as_bytes();
+    hb.len() >= sb.len() && hb[hb.len() - sb.len()..].eq_ignore_ascii_case(sb)
+}
+
+fn is_usable_display_name(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    !lower.starts_with("ms-resource:") && !trimmed.starts_with("@{")
+}
+
+fn parse_fallback_manifest_str(content: &str) -> ParsedFallbackManifest {
+    let mut reader = Reader::from_str(content);
+    let mut out = ParsedFallbackManifest::default();
+    let mut current_app: Option<FallbackManifestApp> = None;
+    let mut in_properties = false;
+    let mut active_prop_tag: Option<&'static str> = None;
+    let mut text_buf = String::new();
+
+    let handle_start_or_empty = |el: &BytesStart<'_>,
+                                 is_empty: bool,
+                                 out: &mut ParsedFallbackManifest,
+                                 current_app: &mut Option<FallbackManifestApp>,
+                                 in_properties: &mut bool,
+                                 active_prop_tag: &mut Option<&'static str>,
+                                 text_buf: &mut String| {
+        let qname = el.name();
+        let local = qname.local_name();
+        let local_str: &str = local.as_ref();
+
+        if local_str.eq_ignore_ascii_case("properties") {
+            *in_properties = !is_empty;
+            *active_prop_tag = None;
+            return;
+        }
+        if local_str.eq_ignore_ascii_case("application") {
+            if let Some(prev) = current_app.take() {
+                out.apps.push(prev);
+            }
+            let id = attr_ci(el, "id")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let entry = FallbackManifestApp {
+                id,
+                display_name: None,
+                hidden: false,
+            };
+            if is_empty {
+                out.apps.push(entry);
+            } else {
+                *current_app = Some(entry);
+            }
+            return;
+        }
+        if ends_with_ascii_ci(local_str, "visualelements") {
+            if let Some(entry) = current_app.as_mut() {
+                if entry.display_name.is_none() {
+                    entry.display_name = attr_ci(el, "displayname")
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| is_usable_display_name(s));
+                }
+                if attr_ci(el, "applistentry")
+                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("none"))
+                {
+                    entry.hidden = true;
+                }
+            }
+            return;
+        }
+        if *in_properties && !is_empty {
+            let matched = if local_str.eq_ignore_ascii_case("framework") {
+                Some("framework")
+            } else if local_str.eq_ignore_ascii_case("resourcepackage") {
+                Some("resourcepackage")
+            } else if local_str.eq_ignore_ascii_case("displayname") {
+                Some("displayname")
+            } else {
+                None
+            };
+            if let Some(tag) = matched {
+                text_buf.clear();
+                *active_prop_tag = Some(tag);
+            }
+        }
+    };
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(ref el)) => {
+                handle_start_or_empty(
+                    el,
+                    false,
+                    &mut out,
+                    &mut current_app,
+                    &mut in_properties,
+                    &mut active_prop_tag,
+                    &mut text_buf,
+                );
+            }
+            Ok(Event::Empty(ref el)) => {
+                handle_start_or_empty(
+                    el,
+                    true,
+                    &mut out,
+                    &mut current_app,
+                    &mut in_properties,
+                    &mut active_prop_tag,
+                    &mut text_buf,
+                );
+            }
+            Ok(Event::Text(ref e)) if active_prop_tag.is_some() => {
+                text_buf.push_str(&e.xml10_content());
+            }
+            Ok(Event::CData(ref e)) if active_prop_tag.is_some() => {
+                text_buf.push_str(&e.xml10_content());
+            }
+            Ok(Event::GeneralRef(ref e)) if active_prop_tag.is_some() => {
+                if let Ok(Some(ch)) = e.resolve_char_ref() {
+                    text_buf.push(ch);
+                } else {
+                    let name = e.xml10_content();
+                    if let Some(resolved) = resolve_xml_entity(name.as_ref()) {
+                        text_buf.push_str(resolved);
+                    }
+                }
+            }
+            Ok(Event::End(ref el)) => {
+                let qname = el.name();
+                let local = qname.local_name();
+                let local_str: &str = local.as_ref();
+                if local_str.eq_ignore_ascii_case("properties") {
+                    in_properties = false;
+                    active_prop_tag = None;
+                    text_buf.clear();
+                } else if let Some(tag) = active_prop_tag {
+                    let matches_end = local_str.eq_ignore_ascii_case(tag);
+                    if matches_end {
+                        let val = text_buf.trim();
+                        match tag {
+                            "framework" => {
+                                if val.eq_ignore_ascii_case("true") {
+                                    out.is_framework = true;
+                                }
+                            }
+                            "resourcepackage" => {
+                                if val.eq_ignore_ascii_case("true") {
+                                    out.is_resource_package = true;
+                                }
+                            }
+                            "displayname" => {
+                                if out.properties_display_name.is_none()
+                                    && is_usable_display_name(val)
+                                {
+                                    out.properties_display_name = Some(val.to_string());
+                                }
+                            }
+                            _ => {}
+                        }
+                        active_prop_tag = None;
+                        text_buf.clear();
+                    }
+                } else if local_str.eq_ignore_ascii_case("application") {
+                    if let Some(entry) = current_app.take() {
+                        out.apps.push(entry);
+                    }
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+
+    if let Some(entry) = current_app.take() {
+        out.apps.push(entry);
+    }
+
+    out
+}
+
+fn read_manifest_file_capped(install_dir: &Path) -> Option<String> {
+    let manifest_path = install_dir.join("AppxManifest.xml");
+    let file = std::fs::File::open(manifest_path).ok()?;
+    let mut buf = Vec::new();
+    file.take(MAX_MANIFEST_BYTES + 1)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if (buf.len() as u64) > MAX_MANIFEST_BYTES {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
+fn parse_main_package_version(full_name: &str) -> Option<(u64, u64, u64, u64)> {
+    let parts: Vec<&str> = full_name.trim().split('_').collect();
+    if parts.len() < 5 {
+        return None;
+    }
+    // Skip resource / split packages where ResourceId (second-to-last segment) is non-empty
+    if !parts[parts.len() - 2].is_empty() {
+        return None;
+    }
+    let mut ver_iter = parts[parts.len() - 4]
+        .split('.')
+        .map(|seg| seg.parse::<u64>().unwrap_or(0));
+    Some((
+        ver_iter.next().unwrap_or(0),
+        ver_iter.next().unwrap_or(0),
+        ver_iter.next().unwrap_or(0),
+        ver_iter.next().unwrap_or(0),
+    ))
+}
+
+#[derive(Debug, Clone)]
+struct RegistryPackageCandidate {
+    pfn: String,
+    version: (u64, u64, u64, u64),
+    install_dir: Option<PathBuf>,
+    reg_display_name: Option<String>,
+}
+
+fn open_reg_subkey(root: HKEY, subkey: &str) -> Option<RegKeyGuard> {
+    let wide: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut hkey: HKEY = std::ptr::null_mut();
+    let rc = unsafe { RegOpenKeyExW(root, wide.as_ptr(), 0, KEY_READ, &mut hkey) };
+    if rc == ERROR_SUCCESS && !hkey.is_null() {
+        Some(RegKeyGuard(hkey))
+    } else {
+        None
+    }
+}
+
+fn enum_reg_subkey_names(hkey: HKEY) -> Vec<String> {
+    let mut out = Vec::new();
+    for index in 0u32..MAX_REGISTRY_SUBKEYS {
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        let rc = unsafe {
+            RegEnumKeyExW(
+                hkey,
+                index,
+                buf.as_mut_ptr(),
+                &mut len,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if rc == ERROR_NO_MORE_ITEMS {
+            break;
+        }
+        if rc == ERROR_SUCCESS && len > 0 {
+            let name = String::from_utf16_lossy(&buf[..len as usize])
+                .trim_end_matches('\0')
+                .trim()
+                .to_string();
+            if !name.is_empty() {
+                out.push(name);
+            }
+        }
+    }
+    out
+}
+
+fn manifest_path_to_install_dir(raw: &str) -> Option<PathBuf> {
+    let p = PathBuf::from(raw.trim());
+    if p.file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("AppxManifest.xml"))
+    {
+        p.parent().map(Path::to_path_buf)
+    } else if p.is_dir() {
+        Some(p)
+    } else {
+        None
+    }
+}
+
+fn resolve_install_dir_from_roots(full_name: &str, wa_roots: &[String]) -> Option<PathBuf> {
+    for root in wa_roots {
+        let candidate = Path::new(root.trim_end_matches('\\')).join(full_name);
+        if candidate.is_dir() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn record_registry_candidate(
+    candidates: &mut HashMap<String, RegistryPackageCandidate>,
+    seen_pfns: &HashSet<String>,
+    full_name: String,
+    install_dir: Option<PathBuf>,
+    reg_display_name: Option<String>,
+) {
+    let Some(pfn) = extract_package_family_from_folder_name(&full_name) else {
+        return;
+    };
+    if seen_pfns.contains(&pfn) {
+        return;
+    }
+    let Some(version) = parse_main_package_version(&full_name) else {
+        return;
+    };
+    let clean_reg_name = reg_display_name.filter(|s| is_usable_display_name(s));
+    let next = RegistryPackageCandidate {
+        pfn: pfn.clone(),
+        version,
+        install_dir,
+        reg_display_name: clean_reg_name,
+    };
+
+    match candidates.get_mut(&pfn) {
+        None => {
+            candidates.insert(pfn, next);
+        }
+        Some(existing) => {
+            let replace = next.version > existing.version
+                || (next.version == existing.version
+                    && existing.install_dir.is_none()
+                    && next.install_dir.is_some());
+            if replace {
+                let merged_name = next.reg_display_name.or(existing.reg_display_name.take());
+                let merged_dir = next.install_dir.or(existing.install_dir.take());
+                *existing = RegistryPackageCandidate {
+                    reg_display_name: merged_name,
+                    install_dir: merged_dir,
+                    ..next
+                };
+            } else {
+                if existing.install_dir.is_none() {
+                    existing.install_dir = next.install_dir;
+                }
+                if existing.reg_display_name.is_none() {
+                    existing.reg_display_name = next.reg_display_name;
+                }
+            }
+        }
+    }
+}
+
+fn collect_registry_candidates(
+    seen_pfns: &HashSet<String>,
+    wa_roots: &[String],
+) -> Vec<RegistryPackageCandidate> {
+    let mut candidates: HashMap<String, RegistryPackageCandidate> = HashMap::new();
+
+    // 1. Current user AppModel Repository packages
+    const HKCU_REPO_KEY: &str =
+        r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages";
+    if let Some(repo_key) = open_reg_subkey(HKEY_CURRENT_USER, HKCU_REPO_KEY) {
+        for full_name in enum_reg_subkey_names(repo_key.0) {
+            if let Some(pkg_key) = open_reg_subkey(repo_key.0, &full_name) {
+                let install_dir = read_reg_sz_value(pkg_key.0, "PackageRootFolder")
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_dir());
+                let reg_display = read_reg_sz_value(pkg_key.0, "DisplayName");
+                record_registry_candidate(
+                    &mut candidates,
+                    seen_pfns,
+                    full_name,
+                    install_dir,
+                    reg_display,
+                );
+            }
+        }
+    }
+
+    // 2. Machine-wide AppxAllUserStore\Applications
+    const HKLM_ALL_USER_APPS: &str =
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Appx\AppxAllUserStore\Applications";
+    if let Some(apps_key) = open_reg_subkey(HKEY_LOCAL_MACHINE, HKLM_ALL_USER_APPS) {
+        for full_name in enum_reg_subkey_names(apps_key.0) {
+            if let Some(pkg_key) = open_reg_subkey(apps_key.0, &full_name) {
+                let install_dir = read_reg_sz_value(pkg_key.0, "Path")
+                    .and_then(|p| manifest_path_to_install_dir(&p))
+                    .filter(|p| p.is_dir())
+                    .or_else(|| resolve_install_dir_from_roots(&full_name, wa_roots));
+                record_registry_candidate(
+                    &mut candidates,
+                    seen_pfns,
+                    full_name,
+                    install_dir,
+                    None,
+                );
+            }
+        }
+    }
+
+    // 3. Per-SID entries under AppxAllUserStore\<SID> (helpful under Over-the-Shoulder UAC)
+    const HKLM_ALL_USER_STORE: &str =
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Appx\AppxAllUserStore";
+    if let Some(store_key) = open_reg_subkey(HKEY_LOCAL_MACHINE, HKLM_ALL_USER_STORE) {
+        for sid in enum_reg_subkey_names(store_key.0) {
+            if !sid.starts_with("S-1-5-21-") {
+                continue;
+            }
+            if let Some(sid_key) = open_reg_subkey(store_key.0, &sid) {
+                for full_name in enum_reg_subkey_names(sid_key.0) {
+                    let install_dir = open_reg_subkey(sid_key.0, &full_name)
+                        .and_then(|pkg_key| read_reg_sz_value(pkg_key.0, "Path"))
+                        .and_then(|p| manifest_path_to_install_dir(&p))
+                        .filter(|p| p.is_dir())
+                        .or_else(|| resolve_install_dir_from_roots(&full_name, wa_roots));
+                    record_registry_candidate(
+                        &mut candidates,
+                        seen_pfns,
+                        full_name,
+                        install_dir,
+                        None,
+                    );
+                }
+            }
+        }
+    }
+
+    candidates.into_values().collect()
+}
+
+fn build_fallback_app_info(
+    cand: &RegistryPackageCandidate,
+    manifest: &ParsedFallbackManifest,
+) -> Option<InstalledAppInfo> {
+    if manifest.is_framework || manifest.is_resource_package || manifest.apps.is_empty() {
+        return None;
+    }
+
+    let all_hidden = manifest.apps.iter().all(|a| a.hidden);
+    let primary_app = manifest
+        .apps
+        .iter()
+        .find(|a| !a.hidden)
+        .or_else(|| manifest.apps.first());
+
+    let display_name = manifest
+        .apps
+        .iter()
+        .filter(|a| !a.hidden)
+        .find_map(|a| a.display_name.clone())
+        .or_else(|| {
+            manifest
+                .apps
+                .iter()
+                .find_map(|a| a.display_name.clone())
+        })
+        .or_else(|| manifest.properties_display_name.clone())
+        .or_else(|| cand.reg_display_name.clone())
+        .unwrap_or_else(|| package_name_prefix_from_pfn(&cand.pfn));
+
+    let aumid = primary_app
+        .and_then(|a| a.id.as_deref())
+        .map(|app_id| format!("{}!{app_id}", cand.pfn));
+
+    Some(InstalledAppInfo {
+        id: format!("pfn:{}", cand.pfn),
+        display_name,
+        kind: InstalledAppKind::Msix,
+        package_family_name: Some(cand.pfn.clone()),
+        exe_path: None,
+        aumid,
+        is_hidden_entry: all_hidden,
+    })
+}
+
+fn enumerate_registry_msix_packages(
+    seen_pfns: &HashSet<String>,
+    wa_roots: &[String],
+) -> Vec<InstalledAppInfo> {
+    let candidates = collect_registry_candidates(seen_pfns, wa_roots);
+    let mut out = Vec::with_capacity(candidates.len());
+    for cand in candidates {
+        let Some(install_dir) = cand.install_dir.as_deref() else {
+            continue;
+        };
+        let Some(manifest_xml) = read_manifest_file_capped(install_dir) else {
+            continue;
+        };
+        let parsed = parse_fallback_manifest_str(&manifest_xml);
+        if let Some(info) = build_fallback_app_info(&cand, &parsed) {
+            out.push(info);
+        }
+    }
+    out
+}
+
+pub fn list_installed_apps() -> Vec<InstalledAppInfo> {
+    let wa_roots = collect_registered_windowsapps_root_prefixes();
+    let mut items = enumerate_apps_folder(&wa_roots);
+
+    let mut seen_ids = HashSet::with_capacity(items.len());
+    let mut seen_pfns = HashSet::with_capacity(items.len());
+    items.retain(|item| {
+        if let Some(pfn) = item.package_family_name.as_deref() {
+            seen_pfns.insert(pfn.to_ascii_lowercase());
+        }
+        seen_ids.insert(item.id.clone())
+    });
+
+    for fallback in enumerate_registry_msix_packages(&seen_pfns, &wa_roots) {
+        if seen_ids.insert(fallback.id.clone()) {
+            items.push(fallback);
+        }
+    }
+
+    items.sort_by(|a, b| {
+        let kind_rank = |k: InstalledAppKind| match k {
+            InstalledAppKind::Msix => 0u8,
+            InstalledAppKind::Desktop => 1u8,
+        };
+        a.display_name
+            .to_lowercase()
+            .cmp(&b.display_name.to_lowercase())
+            .then_with(|| kind_rank(a.kind).cmp(&kind_rank(b.kind)))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    items
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_apps_folder_entry_handles_msix_desktop_and_exclusions() {
+        let wa_roots = vec![r"c:\program files\windowsapps\".to_string()];
+
+        // 1. MSIX via PFN property
+        let msix_prop = classify_apps_folder_entry(
+            Some("Claude"),
+            Some("Claude_pzs8sxrjxfjjc!Claude"),
+            Some("Claude_pzs8sxrjxfjjc!Claude"),
+            Some("Claude_pzs8sxrjxfjjc"),
+            None,
+            &wa_roots,
+            |_| true,
+        )
+        .expect("MSIX entry via PFN property");
+        assert_eq!(msix_prop.kind, InstalledAppKind::Msix);
+        assert_eq!(msix_prop.id, "pfn:claude_pzs8sxrjxfjjc");
+        assert_eq!(
+            msix_prop.package_family_name.as_deref(),
+            Some("claude_pzs8sxrjxfjjc")
+        );
+        assert_eq!(msix_prop.exe_path, None);
+        assert_eq!(msix_prop.aumid.as_deref(), Some("Claude_pzs8sxrjxfjjc!Claude"));
+        assert!(!msix_prop.is_hidden_entry);
+
+        // 2. MSIX via AUMID / parsing name `pfn!app_id` without explicit PFN property
+        let msix_aumid = classify_apps_folder_entry(
+            Some("Windows Terminal"),
+            Some("Microsoft.WindowsTerminal_8wekyb3d8bbwe!App"),
+            None,
+            None,
+            None,
+            &wa_roots,
+            |_| true,
+        )
+        .expect("MSIX entry via pfn!app_id");
+        assert_eq!(msix_aumid.kind, InstalledAppKind::Msix);
+        assert_eq!(
+            msix_aumid.package_family_name.as_deref(),
+            Some("microsoft.windowsterminal_8wekyb3d8bbwe")
+        );
+
+        // 3. MSIX via WindowsApps link target
+        let msix_path = classify_apps_folder_entry(
+            Some("Codex"),
+            None,
+            None,
+            None,
+            Some(r"C:\Program Files\WindowsApps\openai.codex_1.0.0.0_x64__2p2nqsd0c76g0\Codex.exe"),
+            &wa_roots,
+            |_| true,
+        )
+        .expect("MSIX entry via WindowsApps path");
+        assert_eq!(msix_path.kind, InstalledAppKind::Msix);
+        assert_eq!(
+            msix_path.package_family_name.as_deref(),
+            Some("openai.codex_2p2nqsd0c76g0")
+        );
+
+        // 4. Win32 desktop app with custom AUMID + link target
+        let desktop_aumid = classify_apps_folder_entry(
+            Some("Cursor"),
+            Some("Cursor.AppUserModelId"),
+            Some("Cursor.AppUserModelId"),
+            None,
+            Some(r"C:\Users\alice\AppData\Local\Programs\cursor\Cursor.exe"),
+            &wa_roots,
+            |p| p.ends_with("Cursor.exe"),
+        )
+        .expect("Desktop entry with custom AUMID");
+        assert_eq!(desktop_aumid.kind, InstalledAppKind::Desktop);
+        assert_eq!(
+            desktop_aumid.id,
+            r"exe:c:\users\alice\appdata\local\programs\cursor\cursor.exe"
+        );
+        assert_eq!(
+            desktop_aumid.exe_path.as_deref(),
+            Some(r"C:\Users\alice\AppData\Local\Programs\cursor\Cursor.exe")
+        );
+        assert_eq!(desktop_aumid.package_family_name, None);
+
+        // 5. Win32 desktop app via parsing path directly
+        let desktop_parsing = classify_apps_folder_entry(
+            Some("Thunder"),
+            Some(r"C:\Program Files (x86)\Thunder\Thunder.exe"),
+            None,
+            None,
+            None,
+            &wa_roots,
+            |_| true,
+        )
+        .expect("Desktop entry via parsing path");
+        assert_eq!(desktop_parsing.kind, InstalledAppKind::Desktop);
+
+        // 6. Exclusions: .html, UNC, uninstallers, antlane.exe, missing exe
+        assert!(classify_apps_folder_entry(
+            Some("Python Manuals"),
+            Some(r"C:\Python315\Doc\html\index.html"),
+            None,
+            None,
+            Some(r"C:\Python315\Doc\html\index.html"),
+            &wa_roots,
+            |_| true,
+        )
+        .is_none());
+
+        assert!(classify_apps_folder_entry(
+            Some("Remote Share"),
+            Some(r"\\fileserver\share\app.exe"),
+            None,
+            None,
+            Some(r"\\fileserver\share\app.exe"),
+            &wa_roots,
+            |_| true,
+        )
+        .is_none());
+
+        assert!(classify_apps_folder_entry(
+            Some("Uninstall App"),
+            Some(r"C:\Program Files\Demo\unins000.exe"),
+            None,
+            None,
+            Some(r"C:\Program Files\Demo\unins000.exe"),
+            &wa_roots,
+            |_| true,
+        )
+        .is_none());
+
+        assert!(classify_apps_folder_entry(
+            Some("Antlane"),
+            Some(r"C:\Program Files\Antlane\antlane.exe"),
+            None,
+            None,
+            Some(r"C:\Program Files\Antlane\antlane.exe"),
+            &wa_roots,
+            |_| true,
+        )
+        .is_none());
+
+        assert!(classify_apps_folder_entry(
+            Some("Ghost App"),
+            Some(r"C:\Missing\app.exe"),
+            None,
+            None,
+            Some(r"C:\Missing\app.exe"),
+            &wa_roots,
+            |_| false,
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn parse_fallback_manifest_handles_visibility_frameworks_and_resources() {
+        let cand = RegistryPackageCandidate {
+            pfn: "openai.codex_2p2nqsd0c76g0".into(),
+            version: (1, 2, 3, 0),
+            install_dir: None,
+            reg_display_name: Some("Codex Reg".into()),
+        };
+
+        // Visible app with usable VisualElements DisplayName
+        let visible_xml = r#"
+        <Package>
+          <Properties>
+            <DisplayName>ms-resource:AppDisplayName</DisplayName>
+          </Properties>
+          <Applications>
+            <Application Id="Codex" Executable="Codex.exe">
+              <uap:VisualElements DisplayName="Codex" />
+            </Application>
+          </Applications>
+        </Package>"#;
+        let visible_parsed = parse_fallback_manifest_str(visible_xml);
+        let visible_info =
+            build_fallback_app_info(&cand, &visible_parsed).expect("visible app should build");
+        assert_eq!(visible_info.display_name, "Codex");
+        assert!(!visible_info.is_hidden_entry);
+        assert_eq!(
+            visible_info.aumid.as_deref(),
+            Some("openai.codex_2p2nqsd0c76g0!Codex")
+        );
+
+        // Hidden AppListEntry="none" app with ms-resource everywhere falls back to reg_display_name
+        let hidden_xml = r#"
+        <Package>
+          <Properties>
+            <DisplayName>@{Pkg?ms-resource://str}</DisplayName>
+          </Properties>
+          <Applications>
+            <Application Id="Helper" Executable="Helper.exe">
+              <uap:VisualElements DisplayName="ms-resource:HelperName" AppListEntry="none" />
+            </Application>
+          </Applications>
+        </Package>"#;
+        let hidden_parsed = parse_fallback_manifest_str(hidden_xml);
+        let hidden_info =
+            build_fallback_app_info(&cand, &hidden_parsed).expect("hidden app should build");
+        assert_eq!(hidden_info.display_name, "Codex Reg");
+        assert!(hidden_info.is_hidden_entry);
+
+        // Framework package must be skipped
+        let fw_xml = r#"
+        <Package>
+          <Properties><Framework>true</Framework></Properties>
+          <Applications><Application Id="App" /></Applications>
+        </Package>"#;
+        assert!(build_fallback_app_info(&cand, &parse_fallback_manifest_str(fw_xml)).is_none());
+
+        // Resource package must be skipped
+        let res_xml = r#"
+        <Package>
+          <Properties><ResourcePackage>true</ResourcePackage></Properties>
+          <Applications><Application Id="App" /></Applications>
+        </Package>"#;
+        assert!(build_fallback_app_info(&cand, &parse_fallback_manifest_str(res_xml)).is_none());
+
+        // Package with no <Application> elements must be skipped
+        let no_app_xml = r#"
+        <Package>
+          <Properties><DisplayName>Codec Pack</DisplayName></Properties>
+          <Applications />
+        </Package>"#;
+        assert!(build_fallback_app_info(&cand, &parse_fallback_manifest_str(no_app_xml)).is_none());
+
+        // Fallback to package name prefix when both manifest & registry display names are ms-resource
+        let cand_no_reg = RegistryPackageCandidate {
+            reg_display_name: None,
+            ..cand
+        };
+        let ms_res_xml = r#"
+        <Package>
+          <Properties><DisplayName>ms-resource:Name</DisplayName></Properties>
+          <Applications>
+            <Application Id="App">
+              <uap:VisualElements DisplayName="ms-resource:AppName" />
+            </Application>
+          </Applications>
+        </Package>"#;
+        let fallback_info =
+            build_fallback_app_info(&cand_no_reg, &parse_fallback_manifest_str(ms_res_xml))
+                .expect("fallback name");
+        assert_eq!(fallback_info.display_name, "openai.codex");
+    }
+
+    #[test]
+    fn list_installed_apps_returns_deduplicated_sorted_entries() {
+        let items = list_installed_apps();
+        let mut seen_ids = HashSet::new();
+        for item in &items {
+            assert!(
+                seen_ids.insert(item.id.clone()),
+                "duplicate installed app id: {}",
+                item.id
+            );
+            assert!(!item.display_name.trim().is_empty());
+            match item.kind {
+                InstalledAppKind::Msix => {
+                    let pfn = item
+                        .package_family_name
+                        .as_deref()
+                        .expect("MSIX item must carry package_family_name");
+                    assert!(
+                        is_valid_package_family_name(pfn),
+                        "invalid package_family_name: {pfn}"
+                    );
+                    assert_eq!(item.exe_path, None);
+                }
+                InstalledAppKind::Desktop => {
+                    let exe = item
+                        .exe_path
+                        .as_deref()
+                        .expect("Desktop item must carry exe_path");
+                    assert!(exe.to_ascii_lowercase().ends_with(".exe"));
+                    assert!(!is_protected_exe_lexical(exe));
+                    assert_eq!(item.package_family_name, None);
+                }
+            }
+        }
+    }
+}

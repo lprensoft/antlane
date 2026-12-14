@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import type { MatchMode } from "../types";
 import type { IconTone } from "./Controls";
@@ -16,7 +16,7 @@ interface AppIconTarget {
   value: string;
 }
 
-const MAX_CACHE_ENTRIES = 256;
+const MAX_CACHE_ENTRIES = 512;
 const NEGATIVE_CACHE_TTL_MS = 60_000;
 const POSITIVE_CACHE_TTL_MS = 5 * 60_000;
 
@@ -119,11 +119,13 @@ interface RuleAppIconProps {
   pattern: string;
   iconTone: IconTone;
   fallbackPackageFamily?: string | null;
+  lazy?: boolean;
 }
 
 function useAppIcon(
   primary: AppIconTarget | null,
   fallback: AppIconTarget | null = null,
+  enabled = true,
 ) {
   const primaryKey = targetCacheKey(primary);
   const fallbackKey = targetCacheKey(fallback);
@@ -157,6 +159,10 @@ function useAppIcon(
       setIconState({ requestKey, url: sync.url });
       return;
     }
+    if (!enabled) {
+      setIconState({ requestKey, url: null });
+      return;
+    }
 
     let active = true;
     setIconState({ requestKey, url: null });
@@ -180,6 +186,7 @@ function useAppIcon(
     primaryValue,
     fallbackKind,
     fallbackValue,
+    enabled,
   ]);
 
   const currentUrl =
@@ -199,7 +206,40 @@ export function RuleAppIcon({
   pattern,
   iconTone,
   fallbackPackageFamily,
+  lazy = false,
 }: RuleAppIconProps) {
+  const wrapperRef = useRef<HTMLDivElement | null>(null);
+  const [inViewport, setInViewport] = useState(!lazy);
+
+  useEffect(() => {
+    if (!lazy) {
+      setInViewport(true);
+      return;
+    }
+    if (inViewport) {
+      return;
+    }
+    if (typeof IntersectionObserver === "undefined") {
+      setInViewport(true);
+      return;
+    }
+    const el = wrapperRef.current;
+    if (!el) {
+      return;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting || entry.intersectionRatio > 0)) {
+          setInViewport(true);
+          observer.disconnect();
+        }
+      },
+      { rootMargin: "160px" },
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [lazy, inViewport]);
+
   const trimmed = pattern.trim();
   const trimmedFallbackPkg = fallbackPackageFamily?.trim() ?? "";
 
@@ -214,11 +254,11 @@ export function RuleAppIcon({
       ? { kind: "package", value: trimmedFallbackPkg }
       : null;
 
-  const { iconUrl, onError } = useAppIcon(primary, fallback);
+  const { iconUrl, onError } = useAppIcon(primary, fallback, !lazy || inViewport);
 
   if (iconUrl) {
     return (
-      <div className="rule-app-icon has-image">
+      <div ref={wrapperRef} className="rule-app-icon has-image">
         <img
           src={iconUrl}
           alt=""
@@ -231,7 +271,7 @@ export function RuleAppIcon({
   }
 
   return (
-    <div className={`row-icon tone-${iconTone}`}>
+    <div ref={wrapperRef} className={`row-icon tone-${iconTone}`}>
       <RulesIcon />
     </div>
   );

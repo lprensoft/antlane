@@ -3106,6 +3106,41 @@ tbody tr:hover td {
   background: var(--pane-bg);
 }
 
+.picker-toolbar {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.picker-hidden-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  color: var(--muted);
+  cursor: pointer;
+  user-select: none;
+  width: fit-content;
+}
+
+.picker-hidden-toggle input {
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.picker-hidden-hint {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1px dashed var(--border-strong);
+  background: var(--pane-bg);
+  font-size: 12px;
+  color: var(--muted);
+}
+
 .modal-search-box {
   max-width: none;
 }

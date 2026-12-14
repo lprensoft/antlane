@@ -439,6 +439,18 @@ export interface RunningProcessInfo {
   package_family_name?: string | null;
 }
 
+export type InstalledAppKind = "msix" | "desktop";
+
+export interface InstalledAppInfo {
+  id: string;
+  display_name: string;
+  kind: InstalledAppKind;
+  package_family_name?: string | null;
+  exe_path?: string | null;
+  aumid?: string | null;
+  is_hidden_entry: boolean;
+}
+
 export interface EngineStatus {
   service_running: boolean;
   engine_enabled: boolean;

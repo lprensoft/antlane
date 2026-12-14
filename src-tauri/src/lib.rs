@@ -1,4 +1,5 @@
 mod app_log;
+mod app_picker;
 mod autostart;
 mod exe_icon;
 mod ipc_client;
@@ -1567,6 +1568,13 @@ async fn get_package_icon(package_family: String) -> Result<Option<String>, Stri
 }
 
 #[tauri::command]
+async fn list_installed_apps() -> Result<Vec<app_picker::InstalledAppInfo>, String> {
+    tokio::task::spawn_blocking(app_picker::list_installed_apps)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
 async fn list_running_processes() -> Result<Vec<RunningProcessInfo>, String> {
     if service_bootstrap::is_current_process_elevated() {
         if let Ok(Ok(IpcResponse::RunningProcesses { items })) = tokio::time::timeout(
@@ -1992,6 +2000,7 @@ pub fn run() {
             open_external_url,
             get_exe_icon,
             get_package_icon,
+            list_installed_apps,
             list_running_processes,
             start_daemon_elevated,
             get_windows_service_state,

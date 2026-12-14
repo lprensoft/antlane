@@ -7,6 +7,7 @@ import {
   parseCustomProxyMihomoName,
   type AppRule,
   type EngineStatus,
+  type InstalledAppInfo,
   type MatchMode,
   type MihomoProxiesSnapshot,
   type ProxyServerConfig,
@@ -42,8 +43,10 @@ import {
   Modal,
   PageHeader,
   SearchInput,
+  SegmentedControl,
   SettingGroup,
   SettingRow,
+  SubTabBar,
   ToggleSwitch,
   type SelectOption,
 } from "../components/ui";
@@ -162,6 +165,7 @@ export function RulesPage({
   onError,
 }: RulesPageProps) {
   const processReqSeqRef = useRef(0);
+  const installedReqSeqRef = useRef(0);
   const pendingRuleIdsRef = useRef<Set<string>>(new Set());
   const directBypassGroupRef = useRef<HTMLDivElement | null>(null);
   const wslGroupRef = useRef<HTMLDivElement | null>(null);
@@ -207,11 +211,20 @@ export function RulesPage({
   const [directBypassSavedNotice, setDirectBypassSavedNotice] = useState<string | null>(null);
   const [directBypassError, setDirectBypassError] = useState<string | null>(null);
 
-  // Process picker modal state
+  // App / Process picker modal state
   const [showProcessPicker, setShowProcessPicker] = useState(false);
+  const [pickerTab, setPickerTab] = useState<"installed" | "processes">("installed");
+  const [installedApps, setInstalledApps] = useState<InstalledAppInfo[]>([]);
+  const [installedAppsLoading, setInstalledAppsLoading] = useState(false);
+  const [installedAppsError, setInstalledAppsError] = useState<string | null>(null);
+  const [installedAppsLoaded, setInstalledAppsLoaded] = useState(false);
+  const [installedSearch, setInstalledSearch] = useState("");
+  const [installedKindFilter, setInstalledKindFilter] = useState<"all" | "msix" | "desktop">("all");
+  const [showHiddenMsix, setShowHiddenMsix] = useState(false);
   const [processList, setProcessList] = useState<RunningProcessInfo[]>([]);
   const [processPickerLoading, setProcessPickerLoading] = useState(false);
   const [processPickerError, setProcessPickerError] = useState<string | null>(null);
+  const [processesLoaded, setProcessesLoaded] = useState(false);
   const [processSearch, setProcessSearch] = useState("");
 
   const rules = status?.config.rules ?? [];
@@ -667,6 +680,56 @@ export function RulesPage({
     }
   };
 
+  const hiddenMsixCount = useMemo(
+    () => installedApps.filter((a) => a.is_hidden_entry).length,
+    [installedApps],
+  );
+
+  const visibleBaseApps = useMemo(
+    () => (showHiddenMsix ? installedApps : installedApps.filter((a) => !a.is_hidden_entry)),
+    [installedApps, showHiddenMsix],
+  );
+
+  const installedCounts = useMemo(() => {
+    let msix = 0;
+    let desktop = 0;
+    for (const app of visibleBaseApps) {
+      if (app.kind === "msix") msix += 1;
+      else desktop += 1;
+    }
+    return { all: visibleBaseApps.length, msix, desktop };
+  }, [visibleBaseApps]);
+
+  const filteredInstalledApps = useMemo(() => {
+    const q = installedSearch.trim().toLowerCase();
+    return visibleBaseApps.filter((app) => {
+      if (installedKindFilter !== "all" && app.kind !== installedKindFilter) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        app.display_name.toLowerCase().includes(q) ||
+        (app.package_family_name?.toLowerCase().includes(q) ?? false) ||
+        (app.exe_path?.toLowerCase().includes(q) ?? false) ||
+        (app.aumid?.toLowerCase().includes(q) ?? false)
+      );
+    });
+  }, [visibleBaseApps, installedKindFilter, installedSearch]);
+
+  const hiddenSearchMatchCount = useMemo(() => {
+    const q = installedSearch.trim().toLowerCase();
+    if (showHiddenMsix || !q) return 0;
+    return installedApps.filter((app) => {
+      if (!app.is_hidden_entry) return false;
+      if (installedKindFilter === "desktop") return false;
+      return (
+        app.display_name.toLowerCase().includes(q) ||
+        (app.package_family_name?.toLowerCase().includes(q) ?? false) ||
+        (app.aumid?.toLowerCase().includes(q) ?? false)
+      );
+    }).length;
+  }, [installedApps, showHiddenMsix, installedSearch, installedKindFilter]);
+
   const filteredProcesses = useMemo(() => {
     const q = processSearch.trim().toLowerCase();
     if (!q) return processList;
@@ -674,6 +737,7 @@ export function RulesPage({
       (p) =>
         p.name.toLowerCase().includes(q) ||
         p.exe_path.toLowerCase().includes(q) ||
+        (p.package_family_name?.toLowerCase().includes(q) ?? false) ||
         (p.pids && p.pids.length > 0
           ? p.pids.some((id) => String(id).includes(q))
           : String(p.pid).includes(q)),
@@ -703,9 +767,29 @@ export function RulesPage({
     }
   };
 
-  const closeProcessPicker = () => {
+  const closeAppPicker = () => {
+    installedReqSeqRef.current += 1;
     processReqSeqRef.current += 1;
     setShowProcessPicker(false);
+  };
+
+  const refreshInstalledApps = async () => {
+    const seq = ++installedReqSeqRef.current;
+    setInstalledAppsLoading(true);
+    setInstalledAppsError(null);
+    try {
+      const items = await api.listInstalledApps();
+      if (seq !== installedReqSeqRef.current) return;
+      setInstalledApps(items);
+      setInstalledAppsLoaded(true);
+    } catch (err) {
+      if (seq !== installedReqSeqRef.current) return;
+      setInstalledAppsError(String(err));
+    } finally {
+      if (seq === installedReqSeqRef.current) {
+        setInstalledAppsLoading(false);
+      }
+    }
   };
 
   const refreshProcessList = async () => {
@@ -716,6 +800,7 @@ export function RulesPage({
       const items = await api.listRunningProcesses();
       if (seq !== processReqSeqRef.current) return;
       setProcessList(items);
+      setProcessesLoaded(true);
     } catch (err) {
       if (seq !== processReqSeqRef.current) return;
       setProcessPickerError(String(err));
@@ -726,19 +811,72 @@ export function RulesPage({
     }
   };
 
-  const handleOpenProcessPicker = () => {
+  const handleOpenAppPicker = () => {
+    setInstalledSearch("");
     setProcessSearch("");
+    setShowHiddenMsix(false);
+    setInstalledAppsLoaded(false);
+    setProcessesLoaded(false);
+    setInstalledAppsError(null);
+    setProcessPickerError(null);
+    setPickerTab("installed");
+    setInstalledKindFilter(matchMode === "package_family" ? "msix" : "all");
     setShowProcessPicker(true);
-    void refreshProcessList();
+    void refreshInstalledApps();
   };
 
-  const handleSelectProcess = (proc: RunningProcessInfo) => {
+  const handleSwitchPickerTab = (nextTab: "installed" | "processes") => {
+    setPickerTab(nextTab);
+    if (nextTab === "processes" && !processesLoaded && !processPickerLoading) {
+      void refreshProcessList();
+    } else if (nextTab === "installed" && !installedAppsLoaded && !installedAppsLoading) {
+      void refreshInstalledApps();
+    }
+  };
+
+  const maybeAutofillRuleName = (nextName: string) => {
+    const prevTrimmed = pattern.trim();
     const prevBase =
-      pattern
-        .trim()
+      prevTrimmed
         .split(/[/\\]/)
         .pop()
         ?.replace(/\.exe$/i, "") ?? "";
+    const prevPkgPrefix = prevTrimmed.includes("_")
+      ? prevTrimmed.split("_").slice(0, -1).join("_")
+      : "";
+    const curName = ruleName.trim();
+    const matchedPrevApp = installedApps.some(
+      (a) =>
+        a.display_name.trim().toLowerCase() === curName.toLowerCase() &&
+        ((a.package_family_name &&
+          a.package_family_name.toLowerCase() === prevTrimmed.toLowerCase()) ||
+          (a.exe_path && a.exe_path.toLowerCase() === prevTrimmed.toLowerCase())),
+    );
+    if (
+      !curName ||
+      matchedPrevApp ||
+      (prevBase && curName.toLowerCase() === prevBase.toLowerCase()) ||
+      (prevPkgPrefix && curName.toLowerCase() === prevPkgPrefix.toLowerCase())
+    ) {
+      setRuleName(nextName);
+    }
+  };
+
+  const handleSelectInstalledApp = (app: InstalledAppInfo) => {
+    if (app.kind === "msix" && app.package_family_name) {
+      setMatchMode("package_family");
+      setPattern(app.package_family_name);
+    } else if (app.exe_path) {
+      setMatchMode("executable_path");
+      setPattern(app.exe_path);
+    } else {
+      return;
+    }
+    maybeAutofillRuleName(app.display_name);
+    closeAppPicker();
+  };
+
+  const handleSelectProcess = (proc: RunningProcessInfo) => {
     const detectedPfn = proc.package_family_name?.trim() || null;
     if (detectedPfn) {
       setMatchMode("package_family");
@@ -747,13 +885,8 @@ export function RulesPage({
       setMatchMode("executable_path");
       setPattern(proc.exe_path);
     }
-    if (
-      !ruleName.trim() ||
-      (prevBase && ruleName.trim().toLowerCase() === prevBase.toLowerCase())
-    ) {
-      setRuleName(proc.name.replace(/\.exe$/i, ""));
-    }
-    closeProcessPicker();
+    maybeAutofillRuleName(proc.name.replace(/\.exe$/i, ""));
+    closeAppPicker();
   };
 
   const handleEnableSystemUpdaterQuick = async () => {
@@ -1051,7 +1184,7 @@ export function RulesPage({
                   <FolderIcon />
                   <span>{t("rules.pickDir")}</span>
                 </Button>
-                <Button onClick={handleOpenProcessPicker}>
+                <Button onClick={handleOpenAppPicker}>
                   <CpuIcon />
                   <span>{t("rules.pickProcess")}</span>
                 </Button>
@@ -2154,92 +2287,248 @@ export function RulesPage({
 
       <Modal
         open={showProcessPicker}
-        onClose={closeProcessPicker}
-        ariaLabel={t("rules.procPickerTitle")}
-        title={t("rules.procPickerTitle")}
-        subtitle={t("rules.procPickerSubtitle")}
+        onClose={closeAppPicker}
+        ariaLabel={t("rules.appPickerTitle")}
+        title={t("rules.appPickerTitle")}
+        subtitle={
+          pickerTab === "installed"
+            ? t("rules.appPickerSubtitleInstalled")
+            : t("rules.procPickerSubtitle")
+        }
         headerActions={
           <>
             <Button
               size="sm"
-              disabled={processPickerLoading}
-              onClick={() => void refreshProcessList()}
+              disabled={
+                pickerTab === "installed" ? installedAppsLoading : processPickerLoading
+              }
+              onClick={() =>
+                void (pickerTab === "installed"
+                  ? refreshInstalledApps()
+                  : refreshProcessList())
+              }
             >
               <RefreshIcon />
               <span>{t("rules.procPickerRefresh")}</span>
             </Button>
-            <Button size="sm" onClick={closeProcessPicker}>
+            <Button size="sm" onClick={closeAppPicker}>
               {t("common.close")}
             </Button>
           </>
         }
       >
-        <div className="modal-toolbar">
+        <div className="modal-toolbar picker-toolbar">
+          <SubTabBar<"installed" | "processes">
+            compact
+            value={pickerTab}
+            onChange={handleSwitchPickerTab}
+            ariaLabel={t("rules.appPickerTitle")}
+            tabs={[
+              { value: "installed", label: t("rules.appPickerTabInstalled") },
+              { value: "processes", label: t("rules.appPickerTabProcesses") },
+            ]}
+            extra={
+              pickerTab === "installed" ? (
+                <SegmentedControl<"all" | "msix" | "desktop">
+                  size="xs"
+                  tone="surface"
+                  value={installedKindFilter}
+                  onChange={setInstalledKindFilter}
+                  options={[
+                    {
+                      value: "all",
+                      label: t("rules.appPickerFilterAll", {
+                        count: installedCounts.all,
+                      }),
+                    },
+                    {
+                      value: "msix",
+                      label: t("rules.appPickerFilterMsix", {
+                        count: installedCounts.msix,
+                      }),
+                    },
+                    {
+                      value: "desktop",
+                      label: t("rules.appPickerFilterDesktop", {
+                        count: installedCounts.desktop,
+                      }),
+                    },
+                  ]}
+                />
+              ) : undefined
+            }
+          />
+
           <SearchInput
             className="modal-search-box"
             autoFocus
-            value={processSearch}
-            onChange={setProcessSearch}
-            placeholder={t("rules.procPickerSearch")}
+            value={pickerTab === "installed" ? installedSearch : processSearch}
+            onChange={pickerTab === "installed" ? setInstalledSearch : setProcessSearch}
+            placeholder={
+              pickerTab === "installed"
+                ? t("rules.appPickerSearch")
+                : t("rules.procPickerSearch")
+            }
           />
-        </div>
 
-        {processPickerError && (
-          <div className="inline-hint warn selectable" style={{ margin: "0 18px 10px" }}>
-            {processPickerError}
-          </div>
-        )}
-
-        <div className="process-picker-list">
-          {processPickerLoading ? (
-            <EmptyState description={t("rules.procPickerLoading")} />
-          ) : filteredProcesses.length === 0 ? (
-            <EmptyState description={t("rules.procPickerEmpty")} />
-          ) : (
-            filteredProcesses.map((proc) => {
-              const trimmedSearch = processSearch.trim();
-              const isNumericSearch = /^\d+$/.test(trimmedSearch);
-              const matchedPid = isNumericSearch
-                ? proc.pids?.find((id) => String(id).includes(trimmedSearch))
-                : undefined;
-              const displayPid = matchedPid ?? proc.pid;
-              return (
-                <button
-                  key={proc.exe_path}
-                  type="button"
-                  className="process-picker-item"
-                  onClick={() => handleSelectProcess(proc)}
-                >
-                  <RuleAppIcon
-                    matchMode="executable_path"
-                    pattern={proc.exe_path}
-                    iconTone="info"
-                    fallbackPackageFamily={proc.package_family_name}
-                  />
-                  <div className="process-picker-main">
-                    <div className="process-picker-head">
-                      <span className="process-picker-name">{proc.name}</span>
-                      <Badge tone="neutral" mono>
-                        PID {displayPid}
-                      </Badge>
-                      {proc.instance_count > 1 && (
-                        <Badge tone="info">
-                          {t("rules.procPickerInstances", { count: proc.instance_count })}
-                        </Badge>
-                      )}
-                      {proc.package_family_name && (
-                        <Badge tone="accent">MSIX</Badge>
-                      )}
-                    </div>
-                    <div className="process-picker-path mono" title={proc.exe_path}>
-                      {proc.exe_path}
-                    </div>
-                  </div>
-                </button>
-              );
-            })
+          {pickerTab === "installed" && hiddenMsixCount > 0 && (
+            <label className="picker-hidden-toggle">
+              <input
+                type="checkbox"
+                checked={showHiddenMsix}
+                onChange={(e) => setShowHiddenMsix(e.target.checked)}
+              />
+              <span>
+                {t("rules.appPickerShowHiddenToggle", { count: hiddenMsixCount })}
+              </span>
+            </label>
           )}
         </div>
+
+        {pickerTab === "installed" ? (
+          <>
+            {installedAppsError && (
+              <div className="inline-hint warn selectable" style={{ margin: "10px 18px 0" }}>
+                {installedAppsError}
+              </div>
+            )}
+
+            <div className="process-picker-list">
+              {installedAppsLoading ? (
+                <EmptyState description={t("rules.appPickerLoading")} />
+              ) : filteredInstalledApps.length === 0 ? (
+                <>
+                  <EmptyState description={t("rules.appPickerEmpty")} />
+                  {hiddenSearchMatchCount > 0 && (
+                    <div className="picker-hidden-hint">
+                      <span>
+                        {t("rules.appPickerHiddenMatchHint", {
+                          count: hiddenSearchMatchCount,
+                        })}
+                      </span>
+                      <Button size="sm" onClick={() => setShowHiddenMsix(true)}>
+                        {t("rules.appPickerShowHiddenBtn")}
+                      </Button>
+                    </div>
+                  )}
+                </>
+              ) : (
+                <>
+                  {filteredInstalledApps.map((app) => {
+                    const isMsix = app.kind === "msix" && Boolean(app.package_family_name);
+                    const subtitle = isMsix
+                      ? (app.package_family_name ?? "")
+                      : (app.exe_path ?? "");
+                    return (
+                      <button
+                        key={app.id}
+                        type="button"
+                        className="process-picker-item"
+                        onClick={() => handleSelectInstalledApp(app)}
+                      >
+                        <RuleAppIcon
+                          lazy
+                          matchMode={isMsix ? "package_family" : "executable_path"}
+                          pattern={subtitle}
+                          iconTone={isMsix ? "accent" : "info"}
+                          fallbackPackageFamily={app.package_family_name}
+                        />
+                        <div className="process-picker-main">
+                          <div className="process-picker-head">
+                            <span className="process-picker-name">{app.display_name}</span>
+                            <Badge tone={isMsix ? "accent" : "neutral"}>
+                              {isMsix ? "MSIX" : t("rules.appPickerDesktopBadge")}
+                            </Badge>
+                            {app.is_hidden_entry && (
+                              <Badge tone="neutral">
+                                {t("rules.appPickerHiddenBadge")}
+                              </Badge>
+                            )}
+                          </div>
+                          <div className="process-picker-path mono" title={subtitle}>
+                            {subtitle}
+                          </div>
+                        </div>
+                      </button>
+                    );
+                  })}
+                  {hiddenSearchMatchCount > 0 && (
+                    <div className="picker-hidden-hint">
+                      <span>
+                        {t("rules.appPickerHiddenMatchHint", {
+                          count: hiddenSearchMatchCount,
+                        })}
+                      </span>
+                      <Button size="sm" onClick={() => setShowHiddenMsix(true)}>
+                        {t("rules.appPickerShowHiddenBtn")}
+                      </Button>
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          </>
+        ) : (
+          <>
+            {processPickerError && (
+              <div className="inline-hint warn selectable" style={{ margin: "10px 18px 0" }}>
+                {processPickerError}
+              </div>
+            )}
+
+            <div className="process-picker-list">
+              {processPickerLoading ? (
+                <EmptyState description={t("rules.procPickerLoading")} />
+              ) : filteredProcesses.length === 0 ? (
+                <EmptyState description={t("rules.procPickerEmpty")} />
+              ) : (
+                filteredProcesses.map((proc) => {
+                  const trimmedSearch = processSearch.trim();
+                  const isNumericSearch = /^\d+$/.test(trimmedSearch);
+                  const matchedPid = isNumericSearch
+                    ? proc.pids?.find((id) => String(id).includes(trimmedSearch))
+                    : undefined;
+                  const displayPid = matchedPid ?? proc.pid;
+                  return (
+                    <button
+                      key={proc.exe_path}
+                      type="button"
+                      className="process-picker-item"
+                      onClick={() => handleSelectProcess(proc)}
+                    >
+                      <RuleAppIcon
+                        lazy
+                        matchMode="executable_path"
+                        pattern={proc.exe_path}
+                        iconTone="info"
+                        fallbackPackageFamily={proc.package_family_name}
+                      />
+                      <div className="process-picker-main">
+                        <div className="process-picker-head">
+                          <span className="process-picker-name">{proc.name}</span>
+                          <Badge tone="neutral" mono>
+                            PID {displayPid}
+                          </Badge>
+                          {proc.instance_count > 1 && (
+                            <Badge tone="info">
+                              {t("rules.procPickerInstances", { count: proc.instance_count })}
+                            </Badge>
+                          )}
+                          {proc.package_family_name && (
+                            <Badge tone="accent">MSIX</Badge>
+                          )}
+                        </div>
+                        <div className="process-picker-path mono" title={proc.exe_path}>
+                          {proc.exe_path}
+                        </div>
+                      </div>
+                    </button>
+                  );
+                })
+              )}
+            </div>
+          </>
+        )}
       </Modal>
     </>
   );

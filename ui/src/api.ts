@@ -13,6 +13,7 @@ import type {
   ExitIpInfo,
   ExtractedRoutingTemplateResult,
   GeoAssetInfo,
+  InstalledAppInfo,
   Locale,
   MihomoConfig,
   MihomoDelayResult,
@@ -185,6 +186,8 @@ export const api = {
   getExeIcon: (path: string) => invoke<string | null>("get_exe_icon", { path }),
   getPackageIcon: (packageFamily: string) =>
     invoke<string | null>("get_package_icon", { packageFamily }),
+  listInstalledApps: () =>
+    invoke<InstalledAppInfo[]>("list_installed_apps"),
   listRunningProcesses: () =>
     invoke<RunningProcessInfo[]>("list_running_processes"),
   startDaemonElevated: () => invoke<void>("start_daemon_elevated"),

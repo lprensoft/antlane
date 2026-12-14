@@ -81,7 +81,7 @@ fn strip_verbatim_prefix(path: &str) -> String {
     }
 }
 
-fn normalize_exe_key(path: &str) -> String {
+pub(crate) fn normalize_exe_key(path: &str) -> String {
     let mut s = strip_verbatim_prefix(path.trim())
         .replace('/', "\\")
         .to_ascii_lowercase();
@@ -108,7 +108,7 @@ fn is_absolute_win_path(path: &str) -> bool {
     false
 }
 
-fn is_protected_exe_lexical(path: &str) -> bool {
+pub(crate) fn is_protected_exe_lexical(path: &str) -> bool {
     let norm = normalize_exe_key(path);
     if let Some(name) = norm.rsplit('\\').next() {
         if PROTECTED_EXE_NAMES.contains(&name) {
@@ -151,7 +151,7 @@ fn is_windows_system_path(path: &str) -> bool {
     false
 }
 
-fn read_reg_sz_value(hkey: HKEY, name: &str) -> Option<String> {
+pub(crate) fn read_reg_sz_value(hkey: HKEY, name: &str) -> Option<String> {
     let name_w: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
     let mut reg_type: REG_VALUE_TYPE = 0;
     let mut data_len: u32 = 0;
@@ -196,7 +196,7 @@ fn read_reg_sz_value(hkey: HKEY, name: &str) -> Option<String> {
     }
 }
 
-fn collect_registered_windowsapps_root_prefixes() -> Vec<String> {
+pub(crate) fn collect_registered_windowsapps_root_prefixes() -> Vec<String> {
     struct KeyGuard(HKEY);
     impl Drop for KeyGuard {
         fn drop(&mut self) {
@@ -298,7 +298,7 @@ fn collect_registered_windowsapps_root_prefixes() -> Vec<String> {
     prefixes
 }
 
-fn extract_registered_package_family_from_path_with_roots(
+pub(crate) fn extract_registered_package_family_from_path_with_roots(
     exe_path: &str,
     root_prefixes: &[String],
 ) -> Option<String> {
