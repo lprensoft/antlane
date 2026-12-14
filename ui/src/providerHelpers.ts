@@ -201,6 +201,7 @@ export function createProviderUpdateQueue(deps: {
     advancedScope: ProviderUpdateScope,
   ) => void;
   refreshScopeOnError?: () => Promise<ProviderUpdateScope | null>;
+  isExternallyBusy?: () => boolean;
   onSettled?: (
     succeededCount: number,
     failedCount?: number,
@@ -389,7 +390,8 @@ export function createProviderUpdateQueue(deps: {
       !trackedScope.running ||
       batchActive ||
       inFlightNames.size > 0 ||
-      queuedNames.size > 0
+      queuedNames.size > 0 ||
+      deps.isExternallyBusy?.()
     ) {
       return;
     }
@@ -445,6 +447,7 @@ export function createProviderUpdateQueue(deps: {
       batchActive ||
       inFlightNames.size > 0 ||
       queuedNames.size > 0 ||
+      deps.isExternallyBusy?.() ||
       uniqueNames.length === 0
     ) {
       return;

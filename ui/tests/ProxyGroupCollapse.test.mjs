@@ -1466,4 +1466,142 @@ describe("providerHelpers & createProviderUpdateQueue", () => {
       { name: "r2", gen: 2 },
     ]);
   });
+
+  it("blocks sibling queue submissions via shared busy lock while the other provider queue is in flight", async () => {
+    const spyMod = require(outSpyFile);
+    const SpyProxiesPage = spyMod.ProxiesPage;
+    const baseScope = {
+      serviceStartedAtMs: 1000,
+      profileId: "prof-A",
+      templateId: null,
+      profileUpdatedAtMs: 100,
+    };
+    const proxyCalls = [];
+    const ruleCalls = [];
+    let releaseP1;
+    const p1Gate = new Promise((r) => {
+      releaseP1 = r;
+    });
+
+    let proxyQueue;
+    let ruleQueue;
+    proxyQueue = createProviderUpdateQueue({
+      initialScope: { ...baseScope, generation: 1, running: true },
+      updateProvider: async (name, scope) => {
+        proxyCalls.push({ name, gen: scope.expectedRuntimeConfigGeneration });
+        await p1Gate;
+        return 2;
+      },
+      isExternallyBusy: () => ruleQueue.getSnapshot().hasAnyUpdating,
+      onSelfGenerationAdvanced: (_nextGen, advancedScope) => {
+        ruleQueue.adoptSiblingGeneration(advancedScope);
+      },
+      onStateChange: () => {},
+    });
+    ruleQueue = createProviderUpdateQueue({
+      initialScope: { ...baseScope, generation: 1, running: true },
+      updateProvider: async (name, scope) => {
+        ruleCalls.push({ name, gen: scope.expectedRuntimeConfigGeneration });
+        return scope.expectedRuntimeConfigGeneration ?? 2;
+      },
+      isExternallyBusy: () => proxyQueue.getSnapshot().hasAnyUpdating,
+      onSelfGenerationAdvanced: (_nextGen, advancedScope) => {
+        proxyQueue.adoptSiblingGeneration(advancedScope);
+      },
+      onStateChange: () => {},
+    });
+
+    const p1Promise = proxyQueue.runSingle("p1");
+    assert.equal(proxyQueue.getSnapshot().hasAnyUpdating, true);
+
+    // While proxyQueue is updating, ruleQueue must refuse single & batch submissions
+    await ruleQueue.runSingle("r1");
+    await ruleQueue.runAll(["r1", "r2"]);
+    assert.deepEqual(ruleCalls, []);
+
+    // Sibling UI with shared hasAnyUpdating = true disables Update All & row buttons without fake spinners
+    const h = createHookOrderHarness();
+    globalThis.__ANTLANE_HOOK_SPY__ = h.hooks;
+    const tree = h.render(() =>
+      SpyProxiesPage({
+        status: {
+          started_at_ms: 1000,
+          config: { proxies: [] },
+          mihomo: {
+            running: true,
+            enabled: true,
+            has_profile: true,
+            active_profile_id: "prof-A",
+            active_routing_template_id: null,
+            active_profile_updated_at_ms: 100,
+            runtime_config_generation: 1,
+            config: { enabled: true, mode: "rule" },
+          },
+        },
+        serviceOffline: false,
+        adminUnavailable: false,
+        proxySubTab: "providers",
+        onSubTabChange: () => {},
+        mihomoProxiesSnap: null,
+        mihomoProxiesLoading: false,
+        proxyProviders: [
+          {
+            name: "p1",
+            vehicle_type: "HTTP",
+            proxy_count: 2,
+            updated_at: "2026-12-14T12:00:00Z",
+            subscription_info: null,
+          },
+        ],
+        proxyProvidersLoading: false,
+        proxyProviderQueueState: {
+          ...EMPTY_PROVIDER_QUEUE_SNAPSHOT,
+          hasAnyUpdating: true,
+        },
+        proxyGroupsDefaultCollapsed: false,
+        proxyGroupCollapseOverrides: {},
+        onChangeProxyGroupCollapseOverrides: () => {},
+        locale: "zh-CN",
+        t: (key) => key,
+        onRefreshMihomoProxies: async () => {},
+        onRefreshProxyProviders: async () => {},
+        onUpdateProxyProvider: async () => {},
+        onUpdateAllProxyProviders: async () => {},
+        onSaveMihomoPatch: async () => true,
+        onSetMihomoMode: async () => {},
+        onRefreshStatus: async () => {},
+        onGoProfiles: () => {},
+        onScrollTop: () => {},
+        onError: () => {},
+      }),
+    );
+    const buttons = collectElements(
+      tree,
+      (el) => typeof el.props?.onClick === "function" && "disabled" in el.props,
+    );
+    const updateAllBtn = buttons.find((b) =>
+      JSON.stringify(b.props.children).includes("providers.updateAllBtn"),
+    );
+    assert.ok(updateAllBtn, "Update All must keep idle label while sibling queue is busy");
+    assert.equal(updateAllBtn.props.disabled, true);
+    const p1Row = findElement(tree, (el) => el.key === "p1");
+    assert.ok(p1Row, "provider p1 SettingRow must render");
+    const rowBtn = findElement(
+      p1Row.props.control,
+      (el) => typeof el.props?.onClick === "function",
+    );
+    assert.ok(rowBtn, "Row button must keep idle label while sibling queue is busy");
+    assert.match(JSON.stringify(rowBtn.props.children), /providers\.updateBtn/);
+    assert.equal(rowBtn.props.disabled, true);
+
+    // Once p1 completes (advancing generation 1 -> 2), ruleQueue runs cleanly with generation 2
+    releaseP1();
+    await p1Promise;
+    await ruleQueue.runAll(["r1", "r2"]);
+    assert.deepEqual(proxyCalls, [{ name: "p1", gen: 1 }]);
+    assert.deepEqual(ruleCalls, [
+      { name: "r1", gen: 2 },
+      { name: "r2", gen: 2 },
+    ]);
+  });
 });

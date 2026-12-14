@@ -255,6 +255,9 @@ export default function App() {
     useState<ProviderQueueSnapshot>(EMPTY_PROVIDER_QUEUE_SNAPSHOT);
   const [ruleProviderQueueState, setRuleProviderQueueState] =
     useState<ProviderQueueSnapshot>(EMPTY_PROVIDER_QUEUE_SNAPSHOT);
+  const anyProviderUpdating =
+    proxyProviderQueueState.hasAnyUpdating ||
+    ruleProviderQueueState.hasAnyUpdating;
   const [proxyGroupsDefaultCollapsed, setProxyGroupsDefaultCollapsed] =
     useState<boolean>(readStoredProxyGroupsDefaultCollapsed);
   const [proxyGroupCollapseOverrides, setProxyGroupCollapseOverrides] =
@@ -439,14 +442,14 @@ export default function App() {
     loadedVersion: mihomoProxyProvidersVersion,
     currentBaseToken: currentProviderListBaseToken,
     currentGeneration: currentProviderListGen,
-    hasAnyUpdating: proxyProviderQueueState.hasAnyUpdating,
+    hasAnyUpdating: anyProviderUpdating,
   });
   const effectiveRuleProviders = resolveEffectiveProviderList({
     items: mihomoRuleProviders,
     loadedVersion: mihomoRuleProvidersVersion,
     currentBaseToken: currentProviderListBaseToken,
     currentGeneration: currentProviderListGen,
-    hasAnyUpdating: ruleProviderQueueState.hasAnyUpdating,
+    hasAnyUpdating: anyProviderUpdating,
   });
   const effectiveProxyProvidersRef = useRef(effectiveProxyProviders);
   effectiveProxyProvidersRef.current = effectiveProxyProviders;
@@ -733,7 +736,7 @@ export default function App() {
     const proxyBaseMismatch =
       mihomoProxyProvidersVersion?.baseToken !== currentProviderListBaseToken;
     const proxyGenMismatch =
-      !proxyProviderQueueState.hasAnyUpdating &&
+      !anyProviderUpdating &&
       !isProviderListVersionMatching(
         mihomoProxyProvidersVersion,
         currentProviderListBaseToken,
@@ -746,7 +749,7 @@ export default function App() {
     const ruleBaseMismatch =
       mihomoRuleProvidersVersion?.baseToken !== currentProviderListBaseToken;
     const ruleGenMismatch =
-      !ruleProviderQueueState.hasAnyUpdating &&
+      !anyProviderUpdating &&
       !isProviderListVersionMatching(
         mihomoRuleProvidersVersion,
         currentProviderListBaseToken,
@@ -1843,6 +1846,8 @@ export default function App() {
         ruleProviderQueueRef.current?.adoptSiblingGeneration(advancedScope);
       },
       refreshScopeOnError: () => probeLatestProviderScopeRef.current(),
+      isExternallyBusy: () =>
+        Boolean(ruleProviderQueueRef.current?.getSnapshot().hasAnyUpdating),
       onSettled: async () => {
         invalidateExitIpCacheRef.current();
         await refreshStatusRef.current(true);
@@ -1866,6 +1871,8 @@ export default function App() {
         proxyProviderQueueRef.current?.adoptSiblingGeneration(advancedScope);
       },
       refreshScopeOnError: () => probeLatestProviderScopeRef.current(),
+      isExternallyBusy: () =>
+        Boolean(proxyProviderQueueRef.current?.getSnapshot().hasAnyUpdating),
       onSettled: async () => {
         await refreshStatusRef.current(true);
         await Promise.all([
@@ -1890,6 +1897,7 @@ export default function App() {
   ]);
 
   const handleUpdateProxyProvider = async (name: string) => {
+    if (ruleProviderQueueRef.current?.getSnapshot().hasAnyUpdating) return;
     const items = effectiveProxyProvidersRef.current;
     const target = items?.find((p) => p.name === name);
     if (!target || isInlineProviderVehicle(target.vehicle_type)) return;
@@ -1899,6 +1907,7 @@ export default function App() {
   };
 
   const handleUpdateAllProxyProviders = async () => {
+    if (ruleProviderQueueRef.current?.getSnapshot().hasAnyUpdating) return;
     const items = effectiveProxyProvidersRef.current;
     if (!items) return;
     const names = items
@@ -1911,6 +1920,7 @@ export default function App() {
   };
 
   const handleUpdateRuleProvider = async (name: string) => {
+    if (proxyProviderQueueRef.current?.getSnapshot().hasAnyUpdating) return;
     const items = effectiveRuleProvidersRef.current;
     const target = items?.find((p) => p.name === name);
     if (!target || isInlineProviderVehicle(target.vehicle_type)) return;
@@ -1920,6 +1930,7 @@ export default function App() {
   };
 
   const handleUpdateAllRuleProviders = async () => {
+    if (proxyProviderQueueRef.current?.getSnapshot().hasAnyUpdating) return;
     const items = effectiveRuleProvidersRef.current;
     if (!items) return;
     const names = items
@@ -2481,7 +2492,10 @@ export default function App() {
               activeRulesLoading={mihomoRulesLoading}
               ruleProviders={effectiveRuleProviders}
               ruleProvidersLoading={mihomoRuleProvidersLoading}
-              ruleProviderQueueState={ruleProviderQueueState}
+              ruleProviderQueueState={{
+                ...ruleProviderQueueState,
+                hasAnyUpdating: anyProviderUpdating,
+              }}
               routingTemplates={routingTemplates}
               activeRoutingTemplateId={activeRoutingTemplateId}
               subscriptionRouting={subscriptionRouting}
@@ -2518,7 +2532,10 @@ export default function App() {
               mihomoProxiesLoading={mihomoProxiesLoading}
               proxyProviders={effectiveProxyProviders}
               proxyProvidersLoading={mihomoProxyProvidersLoading}
-              proxyProviderQueueState={proxyProviderQueueState}
+              proxyProviderQueueState={{
+                ...proxyProviderQueueState,
+                hasAnyUpdating: anyProviderUpdating,
+              }}
               proxyGroupsDefaultCollapsed={proxyGroupsDefaultCollapsed}
               proxyGroupCollapseOverrides={proxyGroupCollapseOverrides}
               onChangeProxyGroupCollapseOverrides={setProxyGroupCollapseOverrides}
