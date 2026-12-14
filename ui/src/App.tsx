@@ -17,6 +17,7 @@ import {
   createProviderUpdateQueue,
   EMPTY_PROVIDER_QUEUE_SNAPSHOT,
   isInlineProviderVehicle,
+  isProviderListVersionMatching,
   resolveEffectiveProviderList,
   type ProviderListVersion,
   type ProviderQueueSnapshot,
@@ -475,9 +476,20 @@ export default function App() {
         targetGen === currentProviderListGenRef.current
       ) {
         setMihomoProxyProviders(items);
-        setMihomoProxyProvidersVersion({
-          baseToken: targetBaseToken,
-          generation: targetGen ?? 0,
+        setMihomoProxyProvidersVersion((prev) => {
+          const nextGen = targetGen ?? 0;
+          if (
+            prev &&
+            prev.baseToken === targetBaseToken &&
+            nextGen >= (prev.minGeneration ?? prev.generation) &&
+            nextGen < prev.generation
+          ) {
+            return prev;
+          }
+          return {
+            baseToken: targetBaseToken,
+            generation: nextGen,
+          };
         });
       }
     } catch (e) {
@@ -519,9 +531,20 @@ export default function App() {
         targetGen === currentProviderListGenRef.current
       ) {
         setMihomoRuleProviders(items);
-        setMihomoRuleProvidersVersion({
-          baseToken: targetBaseToken,
-          generation: targetGen ?? 0,
+        setMihomoRuleProvidersVersion((prev) => {
+          const nextGen = targetGen ?? 0;
+          if (
+            prev &&
+            prev.baseToken === targetBaseToken &&
+            nextGen >= (prev.minGeneration ?? prev.generation) &&
+            nextGen < prev.generation
+          ) {
+            return prev;
+          }
+          return {
+            baseToken: targetBaseToken,
+            generation: nextGen,
+          };
         });
       }
     } catch (e) {
@@ -711,8 +734,11 @@ export default function App() {
       mihomoProxyProvidersVersion?.baseToken !== currentProviderListBaseToken;
     const proxyGenMismatch =
       !proxyProviderQueueState.hasAnyUpdating &&
-      currentProviderListGen !== null &&
-      mihomoProxyProvidersVersion?.generation !== currentProviderListGen;
+      !isProviderListVersionMatching(
+        mihomoProxyProvidersVersion,
+        currentProviderListBaseToken,
+        currentProviderListGen,
+      );
     if (proxyBaseMismatch || proxyGenMismatch) {
       setMihomoProxyProviders(null);
       setMihomoProxyProvidersVersion(null);
@@ -721,8 +747,11 @@ export default function App() {
       mihomoRuleProvidersVersion?.baseToken !== currentProviderListBaseToken;
     const ruleGenMismatch =
       !ruleProviderQueueState.hasAnyUpdating &&
-      currentProviderListGen !== null &&
-      mihomoRuleProvidersVersion?.generation !== currentProviderListGen;
+      !isProviderListVersionMatching(
+        mihomoRuleProvidersVersion,
+        currentProviderListBaseToken,
+        currentProviderListGen,
+      );
     if (ruleBaseMismatch || ruleGenMismatch) {
       setMihomoRuleProviders(null);
       setMihomoRuleProvidersVersion(null);
@@ -1754,12 +1783,20 @@ export default function App() {
     if (!expectedBase) return;
     setMihomoProxyProvidersVersion((prev) =>
       prev && prev.baseToken === expectedBase && nextGen > prev.generation
-        ? { ...prev, generation: nextGen }
+        ? {
+            baseToken: prev.baseToken,
+            generation: nextGen,
+            minGeneration: prev.minGeneration ?? prev.generation,
+          }
         : prev,
     );
     setMihomoRuleProvidersVersion((prev) =>
       prev && prev.baseToken === expectedBase && nextGen > prev.generation
-        ? { ...prev, generation: nextGen }
+        ? {
+            baseToken: prev.baseToken,
+            generation: nextGen,
+            minGeneration: prev.minGeneration ?? prev.generation,
+          }
         : prev,
     );
   };

@@ -12,6 +12,22 @@ export interface ProviderUpdateScope {
 export interface ProviderListVersion {
   baseToken: string;
   generation: number;
+  minGeneration?: number;
+}
+
+export function isProviderListVersionMatching(
+  version: ProviderListVersion | null,
+  baseToken: string,
+  generation: number | null,
+): boolean {
+  if (!version || !baseToken || version.baseToken !== baseToken) {
+    return false;
+  }
+  if (generation === null) {
+    return true;
+  }
+  const minGen = version.minGeneration ?? version.generation;
+  return generation >= minGen && generation <= version.generation;
 }
 
 export function buildProviderListBaseToken(params: {
@@ -38,14 +54,21 @@ export function resolveEffectiveProviderList<T>(params: {
   if (!items || !loadedVersion || !currentBaseToken) return null;
   if (loadedVersion.baseToken !== currentBaseToken) return null;
   if (
-    currentGeneration === null ||
-    loadedVersion.generation === currentGeneration
+    isProviderListVersionMatching(
+      loadedVersion,
+      currentBaseToken,
+      currentGeneration,
+    )
   ) {
     return items;
   }
   // Keep list visible while an update queue is actively running and generation is
   // advancing forward, avoiding mid-batch UI flicker before list refresh finishes.
-  if (hasAnyUpdating && currentGeneration > loadedVersion.generation) {
+  if (
+    hasAnyUpdating &&
+    currentGeneration !== null &&
+    currentGeneration > loadedVersion.generation
+  ) {
     return items;
   }
   return null;
@@ -357,17 +380,18 @@ export function createProviderUpdateQueue(deps: {
         expectedProfileId,
         expectedRuntimeConfigGeneration,
       });
-      if (epoch !== callEpoch) return;
-      recordSelfGeneration(nextGen);
-      succeeded = true;
-      inFlightNames.delete(name);
-      if (reconcilePendingGeneration(nextGen)) return;
+      if (epoch === callEpoch) {
+        recordSelfGeneration(nextGen);
+        succeeded = true;
+        inFlightNames.delete(name);
+        reconcilePendingGeneration(nextGen);
+      }
     } catch (err) {
-      if (epoch !== callEpoch) return;
-      errors = { ...errors, [name]: String(err) };
-      failed = true;
-      const drifted = await reconcileErrorState(callEpoch);
-      if (drifted || epoch !== callEpoch) return;
+      if (epoch === callEpoch) {
+        errors = { ...errors, [name]: String(err) };
+        failed = true;
+        await reconcileErrorState(callEpoch);
+      }
     } finally {
       if (epoch === callEpoch) {
         inFlightNames.delete(name);

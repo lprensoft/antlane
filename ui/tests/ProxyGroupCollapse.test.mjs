@@ -25,6 +25,7 @@ let runBoundedProviderUpdates;
 let createProviderUpdateQueue;
 let EMPTY_PROVIDER_QUEUE_SNAPSHOT;
 let buildProviderListBaseToken;
+let isProviderListVersionMatching;
 let resolveEffectiveProviderList;
 let outSpyFile;
 
@@ -154,6 +155,7 @@ before(async () => {
           createProviderUpdateQueue,
           EMPTY_PROVIDER_QUEUE_SNAPSHOT,
           buildProviderListBaseToken,
+          isProviderListVersionMatching,
           resolveEffectiveProviderList,
         } from "./src/providerHelpers.ts";
       `,
@@ -254,6 +256,7 @@ before(async () => {
   createProviderUpdateQueue = mod.createProviderUpdateQueue;
   EMPTY_PROVIDER_QUEUE_SNAPSHOT = mod.EMPTY_PROVIDER_QUEUE_SNAPSHOT;
   buildProviderListBaseToken = mod.buildProviderListBaseToken;
+  isProviderListVersionMatching = mod.isProviderListVersionMatching;
   resolveEffectiveProviderList = mod.resolveEffectiveProviderList;
 });
 
@@ -1202,5 +1205,149 @@ describe("providerHelpers & createProviderUpdateQueue", () => {
       running: true,
     });
     assert.deepEqual(latestState.errors, {});
+  });
+
+  it("invokes onSettled on failed runSingle even when refreshScopeOnError fails or detects drift on same base scope", async () => {
+    const baseScope = {
+      serviceStartedAtMs: 1000,
+      profileId: "prof-A",
+      templateId: null,
+      profileUpdatedAtMs: 100,
+    };
+
+    // Subcase A: refreshScopeOnError fails (returns null) -> onSettled(0, 1) still runs
+    const settledNullProbe = [];
+    let stateNullProbe;
+    const queueA = createProviderUpdateQueue({
+      initialScope: { ...baseScope, generation: 1, running: true },
+      updateProvider: async () => {
+        throw new Error("0-byte EOF");
+      },
+      refreshScopeOnError: async () => null,
+      onStateChange: (s) => {
+        stateNullProbe = s;
+      },
+      onSettled: (ok, fail) => {
+        settledNullProbe.push({ ok, fail });
+      },
+    });
+    await queueA.runSingle("p1");
+    assert.match(stateNullProbe.errors.p1, /0-byte EOF/);
+    assert.deepEqual(settledNullProbe, [{ ok: 0, fail: 1 }]);
+
+    // Subcase B: refreshScopeOnError reports same-profile generation drift (1 -> 2) -> onSettled(0, 1) runs
+    const settledSameBaseDrift = [];
+    let stateDrift;
+    const queueB = createProviderUpdateQueue({
+      initialScope: { ...baseScope, generation: 1, running: true },
+      updateProvider: async () => {
+        throw new Error("socket closed");
+      },
+      refreshScopeOnError: async () => ({
+        ...baseScope,
+        generation: 2,
+        running: true,
+      }),
+      onStateChange: (s) => {
+        stateDrift = s;
+      },
+      onSettled: (ok, fail) => {
+        settledSameBaseDrift.push({ ok, fail });
+      },
+    });
+    await queueB.runSingle("p1");
+    assert.match(stateDrift.errors.p1, /socket closed/);
+    assert.deepEqual(settledSameBaseDrift, [{ ok: 0, fail: 1 }]);
+
+    // Subcase C: refreshScopeOnError detects base profile switch (prof-A -> prof-B) -> onSettled must stay skipped
+    const settledSwitched = [];
+    const queueC = createProviderUpdateQueue({
+      initialScope: { ...baseScope, generation: 1, running: true },
+      updateProvider: async () => {
+        throw new Error("aborted");
+      },
+      refreshScopeOnError: async () => ({
+        ...baseScope,
+        profileId: "prof-B",
+        generation: 3,
+        running: true,
+      }),
+      onStateChange: () => {},
+      onSettled: (ok, fail) => {
+        settledSwitched.push({ ok, fail });
+      },
+    });
+    await queueC.runSingle("p1");
+    assert.deepEqual(settledSwitched, []);
+  });
+
+  it("keeps self-promoted lists visible while status generation lags behind and still rejects external jumps", () => {
+    const baseToken = buildProviderListBaseToken({
+      running: true,
+      serviceStartedAtMs: 1000,
+      profileId: "prof-A",
+      profileUpdatedAtMs: 100,
+      templateId: "tpl-1",
+      backupRestoreSeq: 0,
+    });
+    const proxyItems = [{ name: "p1", vehicle_type: "HTTP" }];
+    const ruleItems = [{ name: "r1", vehicle_type: "HTTP" }];
+
+    // Self-promotion advances loadedVersion.generation from 1 -> 2 while keeping minGeneration: 1
+    const promotedVersion = {
+      baseToken,
+      generation: 2,
+      minGeneration: 1,
+    };
+
+    assert.equal(isProviderListVersionMatching(promotedVersion, baseToken, 1), true);
+    assert.equal(isProviderListVersionMatching(promotedVersion, baseToken, 2), true);
+    assert.equal(isProviderListVersionMatching(promotedVersion, baseToken, 3), false);
+
+    // While status still reports generation 1, BOTH proxy list (updating) and rule list (idle sibling) stay visible
+    assert.deepEqual(
+      resolveEffectiveProviderList({
+        items: proxyItems,
+        loadedVersion: promotedVersion,
+        currentBaseToken: baseToken,
+        currentGeneration: 1,
+        hasAnyUpdating: true,
+      }),
+      proxyItems,
+    );
+    assert.deepEqual(
+      resolveEffectiveProviderList({
+        items: ruleItems,
+        loadedVersion: promotedVersion,
+        currentBaseToken: baseToken,
+        currentGeneration: 1,
+        hasAnyUpdating: false,
+      }),
+      ruleItems,
+    );
+
+    // Once status catches up to 2, both remain visible
+    assert.deepEqual(
+      resolveEffectiveProviderList({
+        items: proxyItems,
+        loadedVersion: promotedVersion,
+        currentBaseToken: baseToken,
+        currentGeneration: 2,
+        hasAnyUpdating: false,
+      }),
+      proxyItems,
+    );
+
+    // External in-place edit bumps status generation to 3 while idle -> immediately invalidated to null
+    assert.equal(
+      resolveEffectiveProviderList({
+        items: proxyItems,
+        loadedVersion: promotedVersion,
+        currentBaseToken: baseToken,
+        currentGeneration: 3,
+        hasAnyUpdating: false,
+      }),
+      null,
+    );
   });
 });
