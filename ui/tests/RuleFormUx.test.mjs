@@ -17,6 +17,8 @@ let filterSelectOptions;
 let deriveTargetDisplayName;
 let resolveHighlightedValue;
 let shouldIgnoreImeKeyEvent;
+let createTargetPickTracker;
+let shouldAutofillRuleName;
 let translate;
 
 before(async () => {
@@ -30,6 +32,8 @@ before(async () => {
           deriveTargetDisplayName,
           resolveHighlightedValue,
           shouldIgnoreImeKeyEvent,
+          createTargetPickTracker,
+          shouldAutofillRuleName,
         } from "./src/ruleFormHelpers.ts";
         export { translate } from "./src/i18n.ts";
       `,
@@ -62,6 +66,8 @@ before(async () => {
   deriveTargetDisplayName = mod.deriveTargetDisplayName;
   resolveHighlightedValue = mod.resolveHighlightedValue;
   shouldIgnoreImeKeyEvent = mod.shouldIgnoreImeKeyEvent;
+  createTargetPickTracker = mod.createTargetPickTracker;
+  shouldAutofillRuleName = mod.shouldAutofillRuleName;
   translate = mod.translate;
 });
 
@@ -241,6 +247,127 @@ describe("shouldIgnoreImeKeyEvent", () => {
     for (const key of ["Enter", "ArrowDown", "ArrowUp", "Escape"]) {
       assert.equal(shouldIgnoreImeKeyEvent({ key, isComposing: false, keyCode: 13 }, false), false);
     }
+  });
+});
+
+describe("createTargetPickTracker", () => {
+  it("tracks picking lock state across begin/finish and blocks concurrent picks", () => {
+    const pickingEvents = [];
+    const tracker = createTargetPickTracker((p) => pickingEvents.push(p));
+
+    assert.equal(tracker.isPicking(), false);
+    const token1 = tracker.begin(1);
+    assert.ok(token1);
+    assert.equal(tracker.isPicking(), true);
+    assert.equal(tracker.isCurrent(token1, 1), true);
+    assert.equal(tracker.begin(1), null);
+    assert.deepEqual(pickingEvents, [true]);
+
+    tracker.finish(token1);
+    assert.equal(tracker.isPicking(), false);
+    assert.deepEqual(pickingEvents, [true, false]);
+  });
+
+  it("invalidates in-flight picks on manual edit, suggestion apply, or epoch change without clobbering newer picks", () => {
+    const pickingEvents = [];
+    const tracker = createTargetPickTracker((p) => pickingEvents.push(p));
+
+    const staleToken = tracker.begin(1);
+    assert.ok(staleToken);
+
+    // User manually edits ruleName or clicks smart suggestion while file dialog/parse is in flight.
+    tracker.invalidate();
+    assert.equal(tracker.isPicking(), false);
+    assert.equal(tracker.isCurrent(staleToken, 1), false);
+
+    // A new pick begins before the stale one resolves.
+    const newerToken = tracker.begin(1);
+    assert.ok(newerToken);
+    assert.equal(tracker.isPicking(), true);
+    assert.equal(tracker.isCurrent(newerToken, 1), true);
+
+    // Stale pick finishes late: must NOT reset picking or validate stale token.
+    tracker.finish(staleToken);
+    assert.equal(tracker.isPicking(), true);
+    assert.equal(tracker.isCurrent(staleToken, 1), false);
+    assert.equal(tracker.isCurrent(newerToken, 1), true);
+
+    // Form epoch changes (user switched to editing another rule).
+    assert.equal(tracker.isCurrent(newerToken, 2), false);
+    tracker.finish(newerToken);
+    assert.equal(tracker.isPicking(), false);
+    assert.deepEqual(pickingEvents, [true, false, true, false]);
+  });
+});
+
+describe("shouldAutofillRuleName", () => {
+  const installedApps = [
+    {
+      display_name: "Claude",
+      aliases: ["Claude Desktop"],
+      package_family_name: "claude_pzs8sxrjxfjjc",
+      exe_path: null,
+    },
+    {
+      display_name: "Cursor",
+      aliases: [],
+      package_family_name: null,
+      exe_path: "C:\\Apps\\Cursor\\Cursor.exe",
+    },
+  ];
+
+  it("autofills when currentRuleName is empty or matches previous auto-derived/installed app name", () => {
+    assert.equal(
+      shouldAutofillRuleName({
+        currentRuleName: "   ",
+        previousPattern: "C:\\Old\\Old.exe",
+        installedApps,
+      }),
+      true,
+    );
+    assert.equal(
+      shouldAutofillRuleName({
+        currentRuleName: "Old",
+        previousPattern: "C:\\Old\\Old.exe",
+        installedApps,
+      }),
+      true,
+    );
+    assert.equal(
+      shouldAutofillRuleName({
+        currentRuleName: "claude",
+        previousPattern: "claude_pzs8sxrjxfjjc",
+        installedApps,
+      }),
+      true,
+    );
+    assert.equal(
+      shouldAutofillRuleName({
+        currentRuleName: "Claude Desktop",
+        previousPattern: "claude_pzs8sxrjxfjjc",
+        installedApps,
+      }),
+      true,
+    );
+  });
+
+  it("preserves custom user-entered rule name when an async pick resolves", () => {
+    assert.equal(
+      shouldAutofillRuleName({
+        currentRuleName: "My Custom AI Rule",
+        previousPattern: "C:\\Old\\Old.exe",
+        installedApps,
+      }),
+      false,
+    );
+    assert.equal(
+      shouldAutofillRuleName({
+        currentRuleName: "My Custom AI Rule",
+        previousPattern: "",
+        installedApps,
+      }),
+      false,
+    );
   });
 });
 

@@ -8,7 +8,12 @@ import {
 } from "react";
 import { api } from "../api";
 import type { TranslationKey } from "../i18n";
-import { deriveTargetDisplayName } from "../ruleFormHelpers";
+import {
+  createTargetPickTracker,
+  deriveTargetDisplayName,
+  shouldAutofillRuleName,
+  type TargetPickTracker,
+} from "../ruleFormHelpers";
 import {
   looksInspectableRuleTargetPath,
   needsStrictFileResolution,
@@ -200,9 +205,9 @@ export function RulesPage({
   const processReqSeqRef = useRef(0);
   const installedReqSeqRef = useRef(0);
   const inspectPathReqSeqRef = useRef(0);
-  const targetPickReqSeqRef = useRef(0);
   const ruleFormEpochRef = useRef(0);
   const mountedRef = useRef(true);
+  const targetPickTrackerRef = useRef<TargetPickTracker | null>(null);
   const directBypassGroupRef = useRef<HTMLDivElement | null>(null);
   const wslGroupRef = useRef<HTMLDivElement | null>(null);
   const lanTargetsTextareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -273,8 +278,25 @@ export function RulesPage({
   const [showTargetMenu, setShowTargetMenu] = useState(false);
   const [showAdvancedNet, setShowAdvancedNet] = useState(false);
   const [targetMissingError, setTargetMissingError] = useState(false);
+  const [targetPicking, setTargetPicking] = useState(false);
   const [formSubmitting, setFormSubmitting] = useState(false);
   const ruleSaving = formSubmitting || Boolean(pendingRuleOps[ruleId]);
+
+  if (!targetPickTrackerRef.current) {
+    targetPickTrackerRef.current = createTargetPickTracker((picking) => {
+      if (mountedRef.current) {
+        setTargetPicking(picking);
+      }
+    });
+  }
+  const targetPickTracker = targetPickTrackerRef.current;
+
+  const ruleNameRef = useRef(ruleName);
+  ruleNameRef.current = ruleName;
+  const patternRef = useRef(pattern);
+  patternRef.current = pattern;
+  const installedAppsRef = useRef(installedApps);
+  installedAppsRef.current = installedApps;
 
   const inspectedTargetSuggestion =
     inspectedTargetState &&
@@ -576,7 +598,7 @@ export function RulesPage({
     setBypassTailscale(false);
     setBypassLanDirect(false);
     inspectPathReqSeqRef.current += 1;
-    targetPickReqSeqRef.current += 1;
+    targetPickTracker.invalidate();
     setInspectedTargetState(null);
     setResolvedFileNotice(null);
     setShowManualTargetEditor(false);
@@ -680,7 +702,7 @@ export function RulesPage({
     return () => {
       mountedRef.current = false;
       inspectPathReqSeqRef.current += 1;
-      targetPickReqSeqRef.current += 1;
+      targetPickTracker.invalidate();
       if (directBypassHighlightTimerRef.current !== null) {
         window.clearTimeout(directBypassHighlightTimerRef.current);
       }
@@ -957,15 +979,14 @@ export function RulesPage({
 
   const handlePickExe = async () => {
     if (adminUnavailable || ruleSaving) return;
-    const pickEpoch = ruleFormEpochRef.current;
-    const pickSeq = ++targetPickReqSeqRef.current;
+    const token = targetPickTracker.begin(ruleFormEpochRef.current);
+    if (!token) return;
     onError(null);
     try {
       const resolved = await api.pickRuleTargetFile();
       if (
         !mountedRef.current ||
-        ruleFormEpochRef.current !== pickEpoch ||
-        targetPickReqSeqRef.current !== pickSeq
+        !targetPickTracker.isCurrent(token, ruleFormEpochRef.current)
       ) {
         return;
       }
@@ -975,26 +996,26 @@ export function RulesPage({
     } catch (err) {
       if (
         !mountedRef.current ||
-        ruleFormEpochRef.current !== pickEpoch ||
-        targetPickReqSeqRef.current !== pickSeq
+        !targetPickTracker.isCurrent(token, ruleFormEpochRef.current)
       ) {
         return;
       }
       onError(String(err));
+    } finally {
+      targetPickTracker.finish(token);
     }
   };
 
   const handlePickDir = async () => {
     if (adminUnavailable || ruleSaving) return;
-    const pickEpoch = ruleFormEpochRef.current;
-    const pickSeq = ++targetPickReqSeqRef.current;
+    const token = targetPickTracker.begin(ruleFormEpochRef.current);
+    if (!token) return;
     onError(null);
     try {
       const dir = await api.pickDirectory();
       if (
         !mountedRef.current ||
-        ruleFormEpochRef.current !== pickEpoch ||
-        targetPickReqSeqRef.current !== pickSeq
+        !targetPickTracker.isCurrent(token, ruleFormEpochRef.current)
       ) {
         return;
       }
@@ -1005,19 +1026,20 @@ export function RulesPage({
         setShowTargetMenu(false);
         setInspectedTargetState(null);
         setResolvedFileNotice(null);
-        if (!ruleName) {
+        if (!ruleNameRef.current.trim()) {
           setRuleName(dir.split(/[/\\]/).filter(Boolean).pop() || "AppDir");
         }
       }
     } catch (err) {
       if (
         !mountedRef.current ||
-        ruleFormEpochRef.current !== pickEpoch ||
-        targetPickReqSeqRef.current !== pickSeq
+        !targetPickTracker.isCurrent(token, ruleFormEpochRef.current)
       ) {
         return;
       }
       onError(String(err));
+    } finally {
+      targetPickTracker.finish(token);
     }
   };
 
@@ -1031,7 +1053,7 @@ export function RulesPage({
       (input.selectionStart === 0 && input.selectionEnd === input.value.length);
     if (!replacesAll) return;
     e.preventDefault();
-    targetPickReqSeqRef.current += 1;
+    targetPickTracker.invalidate();
     setPattern(unquoted);
     if (unquoted.trim()) {
       setTargetMissingError(false);
@@ -1103,30 +1125,12 @@ export function RulesPage({
   };
 
   const maybeAutofillRuleName = (nextName: string) => {
-    const prevTrimmed = pattern.trim();
-    const prevBase =
-      prevTrimmed
-        .split(/[/\\]/)
-        .pop()
-        ?.replace(/\.exe$/i, "") ?? "";
-    const prevPkgPrefix = prevTrimmed.includes("_")
-      ? prevTrimmed.split("_").slice(0, -1).join("_")
-      : "";
-    const curName = ruleName.trim();
-    const matchedPrevApp = installedApps.some(
-      (a) =>
-        (a.display_name.trim().toLowerCase() === curName.toLowerCase() ||
-          (a.aliases?.some((alias) => alias.trim().toLowerCase() === curName.toLowerCase()) ??
-            false)) &&
-        ((a.package_family_name &&
-          a.package_family_name.toLowerCase() === prevTrimmed.toLowerCase()) ||
-          (a.exe_path && a.exe_path.toLowerCase() === prevTrimmed.toLowerCase())),
-    );
     if (
-      !curName ||
-      matchedPrevApp ||
-      (prevBase && curName.toLowerCase() === prevBase.toLowerCase()) ||
-      (prevPkgPrefix && curName.toLowerCase() === prevPkgPrefix.toLowerCase())
+      shouldAutofillRuleName({
+        currentRuleName: ruleNameRef.current,
+        previousPattern: patternRef.current,
+        installedApps: installedAppsRef.current,
+      })
     ) {
       setRuleName(nextName);
     }
@@ -1142,7 +1146,7 @@ export function RulesPage({
     } else {
       return;
     }
-    targetPickReqSeqRef.current += 1;
+    targetPickTracker.invalidate();
     setTargetMissingError(false);
     setShowTargetMenu(false);
     setInspectedTargetState(null);
@@ -1160,7 +1164,7 @@ export function RulesPage({
       setMatchMode("executable_path");
       setPattern(proc.exe_path);
     }
-    targetPickReqSeqRef.current += 1;
+    targetPickTracker.invalidate();
     setTargetMissingError(false);
     setShowTargetMenu(false);
     setInspectedTargetState(null);
@@ -1191,7 +1195,14 @@ export function RulesPage({
 
   const handleSaveRule = async (e: FormEvent) => {
     e.preventDefault();
-    if (adminUnavailable || ruleSaving || ruleCoordinator.isPending(ruleId)) return;
+    if (
+      adminUnavailable ||
+      ruleSaving ||
+      targetPickTracker.isPicking() ||
+      ruleCoordinator.isPending(ruleId)
+    ) {
+      return;
+    }
     onError(null);
     if (!pattern.trim()) {
       setTargetMissingError(true);
@@ -1280,7 +1291,7 @@ export function RulesPage({
   const handleEditRule = (rule: AppRule) => {
     if (adminUnavailable || ruleSaving || ruleCoordinator.isPending(rule.id)) return;
     ruleFormEpochRef.current += 1;
-    targetPickReqSeqRef.current += 1;
+    targetPickTracker.invalidate();
     setInspectedTargetState(null);
     setResolvedFileNotice(null);
     setShowManualTargetEditor(false);
@@ -1515,7 +1526,7 @@ export function RulesPage({
               type="button"
               role="menuitem"
               className="rule-split-menu-item"
-              disabled={formDisabled}
+              disabled={formDisabled || targetPicking}
               onClick={() => {
                 setShowTargetMenu(false);
                 void handlePickExe();
@@ -1528,7 +1539,7 @@ export function RulesPage({
               type="button"
               role="menuitem"
               className="rule-split-menu-item"
-              disabled={formDisabled}
+              disabled={formDisabled || targetPicking}
               onClick={() => {
                 setShowTargetMenu(false);
                 void handlePickDir();
@@ -1711,7 +1722,10 @@ export function RulesPage({
                         type="text"
                         disabled={formDisabled}
                         value={ruleName}
-                        onChange={(e) => setRuleName(e.target.value)}
+                        onChange={(e) => {
+                          targetPickTracker.invalidate();
+                          setRuleName(e.target.value);
+                        }}
                         placeholder={t("rules.namePlaceholder")}
                       />
                     </div>
@@ -1722,7 +1736,7 @@ export function RulesPage({
                         disabled={formDisabled}
                         value={matchMode}
                         onChange={(next) => {
-                          targetPickReqSeqRef.current += 1;
+                          targetPickTracker.invalidate();
                           setMatchMode(next);
                           setInspectedTargetState(null);
                           setResolvedFileNotice(null);
@@ -1749,7 +1763,7 @@ export function RulesPage({
                       disabled={formDisabled}
                       value={pattern}
                       onChange={(e) => {
-                        targetPickReqSeqRef.current += 1;
+                        targetPickTracker.invalidate();
                         setPattern(e.target.value);
                         if (e.target.value.trim()) {
                           setTargetMissingError(false);
@@ -1791,7 +1805,10 @@ export function RulesPage({
                   <Button
                     size="sm"
                     disabled={formDisabled}
-                    onClick={() => applyResolvedRuleTarget(inspectedTargetSuggestion)}
+                    onClick={() => {
+                      targetPickTracker.invalidate();
+                      applyResolvedRuleTarget(inspectedTargetSuggestion);
+                    }}
                   >
                     {inspectedTargetSuggestion.kind === "package_family"
                       ? t("rules.resolveApplyPkgBtn")
@@ -2062,7 +2079,11 @@ export function RulesPage({
             </section>
 
             <div className="form-footer">
-              <Button type="submit" variant="primary" disabled={formDisabled}>
+              <Button
+                type="submit"
+                variant="primary"
+                disabled={formDisabled || targetPicking}
+              >
                 {t("rules.saveAndApply")}
               </Button>
             </div>

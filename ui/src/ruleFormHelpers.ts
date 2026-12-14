@@ -98,3 +98,101 @@ export function shouldIgnoreImeKeyEvent(
       evt.keyCode === 229,
   );
 }
+
+export interface TargetPickToken {
+  epoch: number;
+  seq: number;
+}
+
+export interface TargetPickTracker {
+  isPicking: () => boolean;
+  begin: (epoch: number) => TargetPickToken | null;
+  isCurrent: (token: TargetPickToken, currentEpoch: number) => boolean;
+  finish: (token: TargetPickToken) => void;
+  invalidate: () => void;
+}
+
+/**
+ * Coordinates async file/directory picking for the rule form so in-flight
+ * resolution locks saving and stale results cannot overwrite newer edits or rules.
+ */
+export function createTargetPickTracker(
+  onPickingChange?: (picking: boolean) => void,
+): TargetPickTracker {
+  let currentSeq = 0;
+  let picking = false;
+
+  const setPicking = (next: boolean) => {
+    if (picking === next) return;
+    picking = next;
+    onPickingChange?.(next);
+  };
+
+  return {
+    isPicking: () => picking,
+    begin: (epoch: number) => {
+      if (picking) return null;
+      currentSeq += 1;
+      setPicking(true);
+      return { epoch, seq: currentSeq };
+    },
+    isCurrent: (token: TargetPickToken, currentEpoch: number) =>
+      token.epoch === currentEpoch && token.seq === currentSeq,
+    finish: (token: TargetPickToken) => {
+      if (token.seq === currentSeq) {
+        setPicking(false);
+      }
+    },
+    invalidate: () => {
+      currentSeq += 1;
+      setPicking(false);
+    },
+  };
+}
+
+export interface AutofillRuleNameAppEntry {
+  display_name: string;
+  aliases?: string[];
+  package_family_name?: string | null;
+  exe_path?: string | null;
+}
+
+/**
+ * Determines whether the rule name should be auto-filled after picking a target,
+ * preserving custom user-entered names while replacing empty or prior auto-derived names.
+ */
+export function shouldAutofillRuleName(params: {
+  currentRuleName: string;
+  previousPattern: string;
+  installedApps: readonly AutofillRuleNameAppEntry[];
+}): boolean {
+  const curName = params.currentRuleName.trim();
+  if (!curName) {
+    return true;
+  }
+  const prevTrimmed = params.previousPattern.trim();
+  const prevBase =
+    prevTrimmed
+      .split(/[/\\]/)
+      .pop()
+      ?.replace(/\.exe$/i, "") ?? "";
+  const prevPkgPrefix = prevTrimmed.includes("_")
+    ? prevTrimmed.split("_").slice(0, -1).join("_")
+    : "";
+  const matchedPrevApp = params.installedApps.some(
+    (a) =>
+      (a.display_name.trim().toLowerCase() === curName.toLowerCase() ||
+        (a.aliases?.some(
+          (alias) => alias.trim().toLowerCase() === curName.toLowerCase(),
+        ) ??
+          false)) &&
+      ((a.package_family_name &&
+        a.package_family_name.toLowerCase() === prevTrimmed.toLowerCase()) ||
+        (a.exe_path && a.exe_path.toLowerCase() === prevTrimmed.toLowerCase())),
+  );
+  return Boolean(
+    matchedPrevApp ||
+      (prevBase && curName.toLowerCase() === prevBase.toLowerCase()) ||
+      (prevPkgPrefix && curName.toLowerCase() === prevPkgPrefix.toLowerCase()),
+  );
+}

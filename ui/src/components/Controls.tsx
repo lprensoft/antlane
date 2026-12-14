@@ -246,6 +246,7 @@ export function CustomSelect<T extends string = string>({
     const wasOpen = prevOpenRef.current;
     prevOpenRef.current = open;
     if (!open) {
+      setGeometry(null);
       setSearchQuery("");
       setHighlightedValue(null);
       isComposingRef.current = false;
@@ -273,15 +274,17 @@ export function CustomSelect<T extends string = string>({
     }
   }, [open, effectiveHighlightedValue, highlightedValue]);
 
+  const menuReady = open && geometry !== null;
+
   useEffect(() => {
-    if (!open || highlightedIdx < 0) return;
+    if (!menuReady || highlightedIdx < 0) return;
     const menuEl = menuRef.current;
     if (!menuEl) return;
     const targetEl = menuEl.querySelector<HTMLElement>(
       `[data-cselect-idx="${highlightedIdx}"]`,
     );
     targetEl?.scrollIntoView({ block: "nearest" });
-  }, [open, highlightedIdx]);
+  }, [menuReady, highlightedIdx]);
 
   useEffect(() => {
     if (disabled && open) {
