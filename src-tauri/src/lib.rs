@@ -17,7 +17,8 @@ use antlane_common::{
     ConnectionEvent, DirectBypassConfig, EngineStatus, ExitIpInfo, GeoAssetInfo, IpcRequest,
     IpcResponse, MihomoConfig, MihomoLogLevel, MihomoMode, MihomoProfile, MihomoProxiesSnapshot,
     MihomoRuleItem, MinimalEngineStatus, ProxyHealthStatus, ProxyServerConfig, RoutingTemplate,
-    RoutingTemplateDetail, RunningProcessInfo, SubscriptionRoutingSummary, SystemUpdaterProxyConfig,
+    RoutingTemplateDetail, RuleDeleteResult, RuleSaveResult, RunningProcessInfo,
+    SubscriptionRoutingSummary, SystemUpdaterProxyConfig,
     TrafficBucketWindow, TrafficStatsSnapshot, UserMihomoConfigPatch, WslProxyConfig,
 };
 use serde::Serialize;
@@ -451,25 +452,58 @@ async fn test_proxy(proxy: ProxyServerConfig) -> Result<ProxyHealthStatus, Strin
     }
 }
 
+fn is_unknown_ipc_variant(message: &str, variant: &str) -> bool {
+    message.contains("unknown variant")
+        || (message.contains("Invalid IPC request") && message.contains(variant))
+}
+
 #[tauri::command]
-async fn save_rule(rule: AppRule) -> Result<(), String> {
-    match ipc_client::request(IpcRequest::SaveRule { rule })
+async fn save_rule(rule: AppRule) -> Result<RuleSaveResult, String> {
+    match ipc_client::request(IpcRequest::SaveRuleV2 { rule: rule.clone() })
         .await
         .map_err(map_err)?
     {
-        IpcResponse::Ok => Ok(()),
+        IpcResponse::RuleSaved { result } => Ok(*result),
+        IpcResponse::Error { message } if is_unknown_ipc_variant(&message, "save_rule_v2") => {
+            match ipc_client::request(IpcRequest::SaveRule { rule: rule.clone() })
+                .await
+                .map_err(map_err)?
+            {
+                IpcResponse::Ok => Ok(RuleSaveResult {
+                    persisted: true,
+                    rule,
+                    apply_error: None,
+                }),
+                IpcResponse::Error { message } => Err(message),
+                _ => Err("Unexpected IPC response".into()),
+            }
+        }
         IpcResponse::Error { message } => Err(message),
         _ => Err("Unexpected IPC response".into()),
     }
 }
 
 #[tauri::command]
-async fn delete_rule(rule_id: Uuid) -> Result<(), String> {
-    match ipc_client::request(IpcRequest::DeleteRule { rule_id })
+async fn delete_rule(rule_id: Uuid) -> Result<RuleDeleteResult, String> {
+    match ipc_client::request(IpcRequest::DeleteRuleV2 { rule_id })
         .await
         .map_err(map_err)?
     {
-        IpcResponse::Ok => Ok(()),
+        IpcResponse::RuleDeleted { result } => Ok(result),
+        IpcResponse::Error { message } if is_unknown_ipc_variant(&message, "delete_rule_v2") => {
+            match ipc_client::request(IpcRequest::DeleteRule { rule_id })
+                .await
+                .map_err(map_err)?
+            {
+                IpcResponse::Ok => Ok(RuleDeleteResult {
+                    persisted: true,
+                    rule_id,
+                    apply_error: None,
+                }),
+                IpcResponse::Error { message } => Err(message),
+                _ => Err("Unexpected IPC response".into()),
+            }
+        }
         IpcResponse::Error { message } => Err(message),
         _ => Err("Unexpected IPC response".into()),
     }

@@ -1,4 +1,10 @@
-import type { AppRule, MatchMode, ResolvedRuleTarget } from "./types";
+import type {
+  AppRule,
+  MatchMode,
+  ResolvedRuleTarget,
+  RuleDeleteResult,
+  RuleSaveResult,
+} from "./types";
 
 export function stripOuterQuotesIfLocalFilePath(raw: string): string | null {
   const trimmed = raw.trim();
@@ -38,8 +44,8 @@ export interface RuleMutationApi {
   inspectRuleTargetPath: (
     rawPath: string,
   ) => Promise<ResolvedRuleTarget | null>;
-  saveRule: (rule: AppRule) => Promise<void>;
-  deleteRule: (ruleId: string) => Promise<void>;
+  saveRule: (rule: AppRule) => Promise<RuleSaveResult | void>;
+  deleteRule: (ruleId: string) => Promise<RuleDeleteResult | void>;
 }
 
 export interface SaveFormRuleParams {
@@ -69,6 +75,7 @@ export interface DeleteRuleHooks {
 
 export type RuleMutationOutcome =
   | { status: "ok" }
+  | { status: "partial"; error: string }
   | { status: "busy" }
   | { status: "aborted" }
   | { status: "error"; error: unknown };
@@ -218,13 +225,22 @@ export function createRuleMutationCoordinator(
         pattern: effectivePattern,
       };
       calledSaveApi = true;
-      await deps.api.saveRule(finalRule);
-      deps.onRuleSavedLocal?.(finalRule);
+      const res = await deps.api.saveRule(finalRule);
+      const savedRule = res?.rule ?? finalRule;
+      const persisted = res ? res.persisted : true;
+      const applyError = res?.apply_error ?? null;
+      if (!persisted) {
+        throw new Error(applyError || "Rule save was not persisted");
+      }
+      deps.onRuleSavedLocal?.(savedRule);
       if (!params.shouldUpdateUi || params.shouldUpdateUi()) {
         params.onSuccess?.();
+        if (applyError) {
+          params.onError?.(applyError);
+        }
       }
       await deps.onRefreshStatus(true);
-      return { status: "ok" };
+      return applyError ? { status: "partial", error: applyError } : { status: "ok" };
     } catch (err) {
       if (!params.shouldUpdateUi || params.shouldUpdateUi()) {
         params.onError?.(err);
@@ -250,10 +266,20 @@ export function createRuleMutationCoordinator(
     try {
       const updated: AppRule = { ...rule, ...patch };
       deps.onOptimisticRulePatch(updated);
-      await deps.api.saveRule(updated);
-      hooks?.onAppliedToForm?.(updated, patch);
+      const res = await deps.api.saveRule(updated);
+      const savedRule = res?.rule ?? updated;
+      const persisted = res ? res.persisted : true;
+      const applyError = res?.apply_error ?? null;
+      if (!persisted) {
+        throw new Error(applyError || "Rule update was not persisted");
+      }
+      deps.onRuleSavedLocal?.(savedRule);
+      hooks?.onAppliedToForm?.(savedRule, patch);
+      if (applyError) {
+        hooks?.onError?.(applyError);
+      }
       await deps.onRefreshStatus(true);
-      return { status: "ok" };
+      return applyError ? { status: "partial", error: applyError } : { status: "ok" };
     } catch (err) {
       deps.onOptimisticRulePatch(rule);
       hooks?.onError?.(err);
@@ -273,11 +299,19 @@ export function createRuleMutationCoordinator(
     }
     setPending(ruleId, true);
     try {
-      await deps.api.deleteRule(ruleId);
+      const res = await deps.api.deleteRule(ruleId);
+      const persisted = res ? res.persisted : true;
+      const applyError = res?.apply_error ?? null;
+      if (!persisted) {
+        throw new Error(applyError || "Rule deletion was not persisted");
+      }
       deps.onRuleDeletedLocal?.(ruleId);
       hooks?.onDeleted?.();
+      if (applyError) {
+        hooks?.onError?.(applyError);
+      }
       await deps.onRefreshStatus(true);
-      return { status: "ok" };
+      return applyError ? { status: "partial", error: applyError } : { status: "ok" };
     } catch (err) {
       hooks?.onError?.(err);
       await deps.onRefreshStatus(true);

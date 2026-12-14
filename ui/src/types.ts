@@ -351,6 +351,18 @@ export interface AppRule {
   bypass_lan_direct?: boolean;
 }
 
+export interface RuleSaveResult {
+  persisted: boolean;
+  rule: AppRule;
+  apply_error?: string | null;
+}
+
+export interface RuleDeleteResult {
+  persisted: boolean;
+  rule_id: string;
+  apply_error?: string | null;
+}
+
 export interface AppConfig {
   engine_enabled: boolean;
   default_proxy_id?: string | null;

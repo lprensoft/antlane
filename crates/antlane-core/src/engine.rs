@@ -32,7 +32,8 @@ use antlane_common::{
     ConnectionEvent, DiagnosticsSnapshot, DirectBypassConfig, DnsProxyScope, EngineStatus,
     ExitIpInfo, GeoAssetInfo, MatchMode, MihomoConfig, MihomoDnsConfig, MihomoMode, MihomoProfile,
     MihomoProxiesSnapshot, MihomoRuleItem, MinimalEngineStatus, ProxyHealthStatus, ProxyProtocol,
-    ProxyServerConfig, RoutingTemplate, RoutingTemplateDetail, RuleAction, RuleDirectBlockInfo,
+    ProxyServerConfig, RoutingTemplate, RoutingTemplateDetail, RuleAction, RuleDeleteResult,
+    RuleDirectBlockInfo, RuleSaveResult,
     RunSessionPolicy, RunningProcessInfo, SubscriptionRoutingSummary, SystemUpdaterProxyConfig,
     TrafficBucketWindow, TrafficStatsSnapshot, UserEngineStatus, UserMihomoConfigPatch,
     UserMihomoStatus, UserProxyInfo, WfpFilterRecord, WslProxyConfig, BUILTIN_MIHOMO_PROXY_ID,
@@ -3740,7 +3741,15 @@ impl AntlaneEngine {
         Ok(())
     }
 
-    pub async fn save_rule(&self, mut rule: AppRule) -> Result<()> {
+    pub async fn save_rule(&self, rule: AppRule) -> Result<()> {
+        let res = self.save_rule_with_result(rule).await?;
+        if let Some(msg) = res.apply_error {
+            return Err(anyhow!(msg));
+        }
+        Ok(())
+    }
+
+    pub async fn save_rule_with_result(&self, mut rule: AppRule) -> Result<RuleSaveResult> {
         self.ensure_config_writable()?;
         if rule.id == SYSTEM_UPDATER_RULE_ID || is_run_session_id(rule.id) {
             return Err(anyhow!("规则 ID 为系统保留标识，不能用于普通应用规则"));
@@ -3876,6 +3885,7 @@ impl AntlaneEngine {
             );
         }
 
+        let saved_rule = rule.clone();
         let save_res = {
             let mut cfg = self.state.config.write().unwrap();
             if let Some(existing) = cfg.rules.iter_mut().find(|r| r.id == rule.id) {
@@ -3978,17 +3988,35 @@ impl AntlaneEngine {
                 }
             }
         }
-        wfp_res.map_err(|e| anyhow!("规则已保存，但 WFP 内核网络锁应用失败: {e}"))?;
-        Ok(())
+        let apply_error = wfp_res
+            .err()
+            .map(|e| format!("规则已保存，但 WFP 内核网络锁应用失败: {e}"));
+        Ok(RuleSaveResult {
+            persisted: true,
+            rule: saved_rule,
+            apply_error,
+        })
     }
 
     pub async fn delete_rule(&self, rule_id: Uuid) -> Result<()> {
+        let res = self.delete_rule_with_result(rule_id).await?;
+        if let Some(msg) = res.apply_error {
+            return Err(anyhow!(msg));
+        }
+        Ok(())
+    }
+
+    pub async fn delete_rule_with_result(&self, rule_id: Uuid) -> Result<RuleDeleteResult> {
         self.ensure_config_writable()?;
         let _rule_guard = self.rule_mutation_lock.lock().await;
         let (rules_snapshot, block_ipv6) = {
             let mut cfg = self.state.config.write().unwrap();
+            let prev_rules = cfg.rules.clone();
             cfg.rules.retain(|r| r.id != rule_id);
-            save_config(&self.config_path, &cfg)?;
+            if let Err(e) = save_config(&self.config_path, &cfg) {
+                cfg.rules = prev_rules;
+                return Err(e);
+            }
             (cfg.rules.clone(), cfg.block_ipv6_on_proxy)
         };
         self.state.process_tree.update_rules(&rules_snapshot);
@@ -4045,8 +4073,14 @@ impl AntlaneEngine {
                 self.mark_mihomo_policy_resync_pending(std::time::Instant::now());
             }
         }
-        wfp_res.map_err(|e| anyhow!("规则已删除，但 WFP 内核同步失败: {e}"))?;
-        Ok(())
+        let apply_error = wfp_res
+            .err()
+            .map(|e| format!("规则已删除，但 WFP 内核同步失败: {e}"));
+        Ok(RuleDeleteResult {
+            persisted: true,
+            rule_id,
+            apply_error,
+        })
     }
 
     pub async fn emergency_unlock(&self) -> Result<()> {
@@ -9202,6 +9236,82 @@ mod tests {
         let saved_rules = engine.state.config.read().unwrap().rules.clone();
         assert_eq!(saved_rules.len(), 1);
         assert_eq!(saved_rules[0].mihomo_target.as_deref(), Some("DIRECT"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn save_and_delete_rule_with_result_report_persistence_on_wfp_failure_and_reject_invalid_rules() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-engine-rule-result-{}",
+            Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        save_config(&cfg_path, &AppConfig::default()).unwrap();
+        let engine = AntlaneEngine::new_offline_for_test(cfg_path);
+
+        // Reserved rule IDs are rejected before persistence.
+        let invalid_rule = AppRule {
+            id: SYSTEM_UPDATER_RULE_ID,
+            name: "InvalidReserved".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "demo.exe".into(),
+            include_children: true,
+            kill_switch: false,
+            action: RuleAction::Block,
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+        };
+        assert!(engine.save_rule_with_result(invalid_rule).await.is_err());
+        assert!(engine.state.config.read().unwrap().rules.is_empty());
+
+        // Valid rule persists and returns normalized RuleSaveResult even when WFP cannot sync in unit tests.
+        let rule_id = Uuid::new_v4();
+        let valid_rule = AppRule {
+            id: rule_id,
+            name: "".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "  DemoApp.exe  ".into(),
+            include_children: true,
+            kill_switch: true,
+            action: RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+            mihomo_target: Some("".into()),
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+        };
+        let save_res = engine
+            .save_rule_with_result(valid_rule)
+            .await
+            .expect("valid rule save_rule_with_result should succeed even if WFP apply fails");
+        assert!(save_res.persisted);
+        assert_eq!(save_res.rule.id, rule_id);
+        assert_eq!(save_res.rule.pattern, "demoapp.exe");
+        assert_eq!(save_res.rule.name, "demoapp.exe");
+        assert_eq!(save_res.rule.mihomo_target, None);
+        if let Some(ref err) = save_res.apply_error {
+            assert!(err.contains("WFP"), "unexpected apply_error: {err}");
+        }
+        assert_eq!(engine.state.config.read().unwrap().rules.len(), 1);
+
+        // Deleting that rule returns persisted RuleDeleteResult and removes it from config.
+        let del_res = engine
+            .delete_rule_with_result(rule_id)
+            .await
+            .expect("delete_rule_with_result should succeed even if WFP sync fails");
+        assert!(del_res.persisted);
+        assert_eq!(del_res.rule_id, rule_id);
+        if let Some(ref err) = del_res.apply_error {
+            assert!(err.contains("WFP"), "unexpected apply_error: {err}");
+        }
+        assert!(engine.state.config.read().unwrap().rules.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

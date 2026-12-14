@@ -289,12 +289,28 @@ impl RequestHandler for AntlaneEngine {
                         message: e.to_string(),
                     },
                 },
+                IpcRequest::SaveRuleV2 { rule } => match self.save_rule_with_result(rule).await {
+                    Ok(result) => IpcResponse::RuleSaved {
+                        result: Box::new(result),
+                    },
+                    Err(e) => IpcResponse::Error {
+                        message: e.to_string(),
+                    },
+                },
                 IpcRequest::DeleteRule { rule_id } => match self.delete_rule(rule_id).await {
                     Ok(()) => IpcResponse::Ok,
                     Err(e) => IpcResponse::Error {
                         message: e.to_string(),
                     },
                 },
+                IpcRequest::DeleteRuleV2 { rule_id } => {
+                    match self.delete_rule_with_result(rule_id).await {
+                        Ok(result) => IpcResponse::RuleDeleted { result },
+                        Err(e) => IpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
                 IpcRequest::SaveSystemUpdaterConfig { config } => {
                     match self.save_system_updater_config(config).await {
                         Ok(()) => IpcResponse::Ok,
@@ -1718,6 +1734,25 @@ mod tests {
             IpcRequest::DeleteRule {
                 rule_id: uuid::Uuid::new_v4(),
             },
+            IpcRequest::DeleteRuleV2 {
+                rule_id: uuid::Uuid::new_v4(),
+            },
+            IpcRequest::SaveRuleV2 {
+                rule: antlane_common::AppRule {
+                    id: uuid::Uuid::new_v4(),
+                    name: "unpriv".into(),
+                    enabled: true,
+                    match_mode: antlane_common::MatchMode::ProcessName,
+                    pattern: "unpriv.exe".into(),
+                    include_children: false,
+                    kill_switch: true,
+                    action: antlane_common::RuleAction::Block,
+                    mihomo_target: None,
+                    allow_quic: false,
+                    bypass_tailscale: false,
+                    bypass_lan_direct: false,
+                },
+            },
             IpcRequest::SaveDirectBypassConfig {
                 config: antlane_common::DirectBypassConfig::default(),
             },
@@ -2160,7 +2195,26 @@ mod tests {
                     bypass_lan_direct: false,
                 },
             },
+            IpcRequest::SaveRuleV2 {
+                rule: antlane_common::AppRule {
+                    id: uuid::Uuid::new_v4(),
+                    name: "r2".into(),
+                    enabled: true,
+                    match_mode: antlane_common::MatchMode::ProcessName,
+                    pattern: "b.exe".into(),
+                    include_children: false,
+                    kill_switch: true,
+                    action: antlane_common::RuleAction::Block,
+                    mihomo_target: None,
+                    allow_quic: false,
+                    bypass_tailscale: false,
+                    bypass_lan_direct: false,
+                },
+            },
             IpcRequest::DeleteRule {
+                rule_id: uuid::Uuid::new_v4(),
+            },
+            IpcRequest::DeleteRuleV2 {
                 rule_id: uuid::Uuid::new_v4(),
             },
             IpcRequest::SaveDirectBypassConfig {
@@ -2625,6 +2679,67 @@ rules:
 
         let _ = controlled_child.kill();
         let _ = controlled_child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn save_rule_v2_and_delete_rule_v2_return_structured_persistence_results() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-ipc-rule-v2-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let engine = AntlaneEngine::new_offline_for_test(cfg_path);
+
+        let rule_id = uuid::Uuid::new_v4();
+        let rule = antlane_common::AppRule {
+            id: rule_id,
+            name: "V2Rule".into(),
+            enabled: true,
+            match_mode: antlane_common::MatchMode::ProcessName,
+            pattern: "  V2Demo.exe ".into(),
+            include_children: true,
+            kill_switch: true,
+            action: antlane_common::RuleAction::Block,
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+        };
+
+        match engine
+            .handle(
+                IpcRequest::SaveRuleV2 { rule },
+                std::process::id(),
+                true,
+            )
+            .await
+        {
+            IpcResponse::RuleSaved { result } => {
+                assert!(result.persisted);
+                assert_eq!(result.rule.id, rule_id);
+                assert_eq!(result.rule.pattern, "v2demo.exe");
+            }
+            other => panic!("expected RuleSaved response, got {other:?}"),
+        }
+
+        match engine
+            .handle(
+                IpcRequest::DeleteRuleV2 { rule_id },
+                std::process::id(),
+                true,
+            )
+            .await
+        {
+            IpcResponse::RuleDeleted { result } => {
+                assert!(result.persisted);
+                assert_eq!(result.rule_id, rule_id);
+            }
+            other => panic!("expected RuleDeleted response, got {other:?}"),
+        }
+
+        assert!(engine.get_status().await.config.rules.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

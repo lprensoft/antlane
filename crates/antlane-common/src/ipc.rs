@@ -881,7 +881,9 @@ pub enum IpcRequest {
     TestProxy { proxy: ProxyServerConfig },
     TestProxyV2 { proxy: ProxyServerConfig },
     SaveRule { rule: AppRule },
+    SaveRuleV2 { rule: AppRule },
     DeleteRule { rule_id: Uuid },
+    DeleteRuleV2 { rule_id: Uuid },
     SaveSystemUpdaterConfig { config: SystemUpdaterProxyConfig },
     SaveWslProxyConfig { config: WslProxyConfig },
     RefreshWslStatus,
@@ -1075,7 +1077,9 @@ impl IpcRequest {
             Self::GetStatus
             | Self::SaveMihomoConfig { .. }
             | Self::SaveRule { .. }
+            | Self::SaveRuleV2 { .. }
             | Self::DeleteRule { .. }
+            | Self::DeleteRuleV2 { .. }
             | Self::SetEngineEnabled { .. }
             | Self::Shutdown
             | Self::EmergencyUnlock
@@ -1188,7 +1192,25 @@ pub enum IpcResponse {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         warning: Option<String>,
     },
+    RuleSaved { result: Box<RuleSaveResult> },
+    RuleDeleted { result: RuleDeleteResult },
     Error { message: String },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuleSaveResult {
+    pub persisted: bool,
+    pub rule: AppRule,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apply_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuleDeleteResult {
+    pub persisted: bool,
+    pub rule_id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apply_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1368,8 +1390,12 @@ mod tests {
                 config: MihomoConfig::default(),
                 apply_bundled_binary_name: false,
             },
-            IpcRequest::SaveRule { rule: dummy_rule },
+            IpcRequest::SaveRule {
+                rule: dummy_rule.clone(),
+            },
+            IpcRequest::SaveRuleV2 { rule: dummy_rule },
             IpcRequest::DeleteRule { rule_id: dummy_id },
+            IpcRequest::DeleteRuleV2 { rule_id: dummy_id },
             IpcRequest::SetEngineEnabled { enabled: true },
             IpcRequest::Shutdown,
             IpcRequest::EmergencyUnlock,

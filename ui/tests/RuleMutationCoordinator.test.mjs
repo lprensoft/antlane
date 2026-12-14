@@ -440,12 +440,21 @@ describe("createRuleMutationCoordinator concurrency & lifecycle", () => {
     assert.ok(saveIdx >= 0 && formIdx > saveIdx);
   });
 
-  it("local rule state syncs immediately on deleteRule and saveFormRule even when concurrent rule updates supersede status refresh", async () => {
-    const ruleA = makeRule({ id: "rule-a", name: "A" });
-    const ruleB = makeRule({ id: "rule-b", name: "B", enabled: true });
-    let backendRules = [ruleA, ruleB];
-    let localRules = [ruleA, ruleB];
-    let statusSeq = 0;
+  it("treats persisted rules with WFP apply_error as partial success without rolling back persisted state", async () => {
+    const rule1 = makeRule({ id: "r1", enabled: true, kill_switch: false });
+    let localRules = [rule1];
+    const events = [];
+    const formState = {
+      open: true,
+      editingRule: true,
+      ruleId: "r1",
+      enabled: false, // unsaved form edit on unrelated field
+      kill_switch: false,
+    };
+
+    const wfpSaveErr = "规则已保存，但 WFP 内核网络锁应用失败: mock wfp";
+    const wfpDelErr = "规则已删除，但 WFP 内核同步失败: mock wfp";
+    const refreshDel = deferred();
 
     const coord = createRuleMutationCoordinator({
       api: {
@@ -454,25 +463,142 @@ describe("createRuleMutationCoordinator concurrency & lifecycle", () => {
         },
         inspectRuleTargetPath: async () => null,
         saveRule: async (rule) => {
-          await new Promise((r) => setTimeout(r, 15));
-          const exists = backendRules.some((r) => r.id === rule.id);
-          backendRules = exists
-            ? backendRules.map((r) => (r.id === rule.id ? rule : r))
-            : [...backendRules, rule];
+          if (rule.id === "r2") {
+            const normalized = { ...rule, pattern: "normalized.exe", name: "normalized.exe" };
+            return { persisted: true, rule: normalized, apply_error: wfpSaveErr };
+          }
+          return { persisted: true, rule, apply_error: wfpSaveErr };
         },
         deleteRule: async (ruleId) => {
-          await new Promise((r) => setTimeout(r, 5));
-          backendRules = backendRules.filter((r) => r.id !== ruleId);
+          return { persisted: true, rule_id: ruleId, apply_error: wfpDelErr };
         },
       },
       onRefreshStatus: async () => {
-        const reqSeq = ++statusSeq;
-        await new Promise((r) => setTimeout(r, 25));
-        const snapshot = [...backendRules];
-        if (reqSeq !== statusSeq) {
-          return;
+        if (events.includes("deleteLocal")) {
+          await refreshDel.promise;
         }
-        localRules = snapshot;
+      },
+      onOptimisticRulePatch: (updated) => {
+        localRules = localRules.map((item) => (item.id === updated.id ? updated : item));
+      },
+      onRuleSavedLocal: (saved) => {
+        events.push(`savedLocal:${saved.id}`);
+        const exists = localRules.some((item) => item.id === saved.id);
+        localRules = exists
+          ? localRules.map((item) => (item.id === saved.id ? saved : item))
+          : [...localRules, saved];
+      },
+      onRuleDeletedLocal: (ruleId) => {
+        events.push("deleteLocal");
+        events.push(`deletedLocal:${ruleId}`);
+        localRules = localRules.filter((item) => item.id !== ruleId);
+      },
+    });
+
+    // 1. Realtime Kill Switch toggle succeeds in config but fails WFP apply.
+    const rtOutcome = await coord.updateRuleRealtime(
+      rule1,
+      { kill_switch: true },
+      {
+        onAppliedToForm: (updated, patch) => {
+          if ("enabled" in patch && patch.enabled !== undefined) {
+            formState.enabled = updated.enabled;
+          }
+          if ("kill_switch" in patch && patch.kill_switch !== undefined) {
+            formState.kill_switch = updated.kill_switch;
+          }
+        },
+        onError: (err) => {
+          events.push(`rtError:${String(err)}`);
+        },
+      },
+    );
+    assert.deepEqual(rtOutcome, { status: "partial", error: wfpSaveErr });
+    assert.equal(localRules.find((r) => r.id === "r1")?.kill_switch, true);
+    assert.equal(formState.kill_switch, true);
+    assert.equal(formState.enabled, false);
+    assert.ok(events.includes(`rtError:${wfpSaveErr}`));
+
+    // 2. Form save succeeds in config (and normalizes rule) while WFP fails: closes form and keeps warning.
+    const r2Input = makeRule({ id: "r2", pattern: "  Raw.exe ", name: "" });
+    const formOutcome = await coord.saveFormRule({
+      rule: r2Input,
+      customRuleName: "",
+      onSuccess: () => {
+        events.push("formSuccess");
+        formState.open = false;
+      },
+      onError: (err) => {
+        events.push(`formError:${String(err)}`);
+      },
+    });
+    assert.deepEqual(formOutcome, { status: "partial", error: wfpSaveErr });
+    assert.equal(localRules.find((r) => r.id === "r2")?.pattern, "normalized.exe");
+    assert.equal(formState.open, false);
+    const formSuccessIdx = events.indexOf("formSuccess");
+    const formErrorIdx = events.indexOf(`formError:${wfpSaveErr}`);
+    assert.ok(formSuccessIdx >= 0 && formErrorIdx > formSuccessIdx);
+
+    // 3. Delete succeeds in config while WFP fails: removes locally before refresh, closes form, and warns.
+    const delPromise = coord.deleteRule("r1", {
+      onDeleted: () => {
+        events.push("delClosedForm");
+        formState.editingRule = false;
+      },
+      onError: (err) => {
+        events.push(`delError:${String(err)}`);
+      },
+    });
+    await new Promise((r) => setImmediate(r));
+    assert.equal(localRules.some((r) => r.id === "r1"), false);
+    assert.equal(formState.editingRule, false);
+    assert.ok(events.includes(`delError:${wfpDelErr}`));
+    refreshDel.resolve();
+
+    const delOutcome = await delPromise;
+    assert.deepEqual(delOutcome, { status: "partial", error: wfpDelErr });
+  });
+
+  it("deleteRule syncs local removal before refresh and keeps deletion across superseded refresh", async () => {
+    const ruleA = makeRule({ id: "rule-a", name: "A" });
+    const ruleB = makeRule({ id: "rule-b", name: "B", enabled: true });
+    let backendRules = [ruleA, ruleB];
+    let localRules = [ruleA, ruleB];
+    let statusSeq = 0;
+
+    const deleteApiGate = deferred();
+    const refreshA = deferred();
+    const refreshB = deferred();
+    let refreshCount = 0;
+
+    const coord = createRuleMutationCoordinator({
+      api: {
+        resolveRuleTargetFile: async () => {
+          throw new Error("not expected");
+        },
+        inspectRuleTargetPath: async () => null,
+        saveRule: async (rule) => {
+          backendRules = backendRules.map((r) => (r.id === rule.id ? rule : r));
+          return { persisted: true, rule, apply_error: null };
+        },
+        deleteRule: async (ruleId) => {
+          await deleteApiGate.promise;
+          backendRules = backendRules.filter((r) => r.id !== ruleId);
+          return { persisted: true, rule_id: ruleId, apply_error: null };
+        },
+      },
+      onRefreshStatus: async () => {
+        const idx = ++refreshCount;
+        const reqSeq = ++statusSeq;
+        if (idx === 1) {
+          const staleSnapshot = await refreshA.promise;
+          if (reqSeq !== statusSeq) return;
+          localRules = staleSnapshot;
+        } else {
+          const nextSnapshot = await refreshB.promise;
+          if (reqSeq !== statusSeq) return;
+          localRules = nextSnapshot;
+        }
       },
       onOptimisticRulePatch: (updated) => {
         statusSeq += 1;
@@ -480,10 +606,7 @@ describe("createRuleMutationCoordinator concurrency & lifecycle", () => {
       },
       onRuleSavedLocal: (saved) => {
         statusSeq += 1;
-        const exists = localRules.some((item) => item.id === saved.id);
-        localRules = exists
-          ? localRules.map((item) => (item.id === saved.id ? saved : item))
-          : [...localRules, saved];
+        localRules = localRules.map((item) => (item.id === saved.id ? saved : item));
       },
       onRuleDeletedLocal: (ruleId) => {
         statusSeq += 1;
@@ -491,28 +614,154 @@ describe("createRuleMutationCoordinator concurrency & lifecycle", () => {
       },
     });
 
-    const deletePromise = coord.deleteRule("rule-a");
-    await new Promise((r) => setTimeout(r, 12));
-    // Trigger rule-b update which invalidates rule-a's in-flight refreshStatus call.
-    const updateBPromise = coord.updateRuleRealtime(ruleB, { enabled: false });
+    const delPromise = coord.deleteRule("rule-a");
+    deleteApiGate.resolve();
+    await new Promise((r) => setImmediate(r));
 
-    const [delRes, updRes] = await Promise.all([deletePromise, updateBPromise]);
-    assert.equal(delRes.status, "ok");
-    assert.equal(updRes.status, "ok");
+    // Before refreshA completes, rule-a must already be gone from local state.
+    assert.equal(refreshCount, 1);
+    assert.equal(localRules.some((r) => r.id === "rule-a"), false);
+
+    // Concurrent rule-b update supersedes refreshA (statusSeq increments).
+    const updPromise = coord.updateRuleRealtime(ruleB, { enabled: false });
+    await new Promise((r) => setImmediate(r));
+
+    // Stale refreshA resolves with snapshot containing rule-a while refreshB is still pending.
+    refreshA.resolve([ruleA, ruleB]);
+    const delOutcome = await delPromise;
+    assert.equal(delOutcome.status, "ok");
+    assert.equal(coord.isPending("rule-a"), false);
+    // Still absent after rule-a lock releases and before refreshB completes.
+    assert.equal(localRules.some((r) => r.id === "rule-a"), false);
+
+    refreshB.resolve(backendRules);
+    const updOutcome = await updPromise;
+    assert.equal(updOutcome.status, "ok");
     assert.equal(localRules.some((r) => r.id === "rule-a"), false);
     assert.equal(localRules.find((r) => r.id === "rule-b")?.enabled, false);
+  });
 
-    // Also verify saveFormRule syncs newly created rule immediately via onRuleSavedLocal.
-    const newRuleOutcome = await coord.saveFormRule({
-      rule: makeRule({
-        id: "rule-c",
-        name: "Rule C",
-        pattern: "C:\\Apps\\c.exe",
-      }),
+  it("updateRuleRealtime syncs persisted rule locally even when stale concurrent refreshes interleave and supersede its refresh", async () => {
+    const ruleA = makeRule({ id: "rule-a", name: "A", kill_switch: false });
+    const ruleB = makeRule({ id: "rule-b", name: "B", enabled: true });
+    let backendRules = [ruleA, ruleB];
+    let localRules = [ruleA, ruleB];
+    let statusSeq = 0;
+
+    const saveAGate = deferred();
+    const refreshA = deferred();
+    const refreshB = deferred();
+    let refreshCount = 0;
+
+    const coord = createRuleMutationCoordinator({
+      api: {
+        resolveRuleTargetFile: async () => {
+          throw new Error("not expected");
+        },
+        inspectRuleTargetPath: async () => null,
+        saveRule: async (rule) => {
+          if (rule.id === "rule-a") {
+            await saveAGate.promise;
+          }
+          backendRules = backendRules.map((r) => (r.id === rule.id ? rule : r));
+          return { persisted: true, rule, apply_error: null };
+        },
+        deleteRule: async (ruleId) => ({ persisted: true, rule_id: ruleId, apply_error: null }),
+      },
+      onRefreshStatus: async () => {
+        const idx = ++refreshCount;
+        const reqSeq = ++statusSeq;
+        if (idx === 1) {
+          await refreshA.promise;
+          if (reqSeq !== statusSeq) return;
+          localRules = [...backendRules];
+        } else {
+          await refreshB.promise;
+          if (reqSeq !== statusSeq) return;
+          localRules = [...backendRules];
+        }
+      },
+      onOptimisticRulePatch: (updated) => {
+        statusSeq += 1;
+        localRules = localRules.map((item) => (item.id === updated.id ? updated : item));
+      },
+      onRuleSavedLocal: (saved) => {
+        statusSeq += 1;
+        localRules = localRules.map((item) => (item.id === saved.id ? saved : item));
+      },
+    });
+
+    const rtAPromise = coord.updateRuleRealtime(ruleA, { kill_switch: true });
+    await new Promise((r) => setImmediate(r));
+
+    // Simulate an in-flight refresh from another rule completing while saveA is still pending and clobbering local ruleA with stale kill_switch=false.
+    localRules = [ruleA, { ...ruleB, enabled: false }];
+
+    saveAGate.resolve();
+    await new Promise((r) => setImmediate(r));
+    assert.equal(refreshCount, 1);
+
+    // Concurrent rule-b update supersedes refreshA (statusSeq increments).
+    const rtBPromise = coord.updateRuleRealtime(ruleB, { enabled: false });
+    await new Promise((r) => setImmediate(r));
+
+    // refreshA resolves while refreshB is still pending (dropped due to statusSeq mismatch).
+    refreshA.resolve();
+    const resA = await rtAPromise;
+    assert.equal(resA.status, "ok");
+    assert.equal(coord.isPending("rule-a"), false);
+    assert.equal(localRules.find((r) => r.id === "rule-a")?.kill_switch, true);
+
+    refreshB.resolve();
+    const resB = await rtBPromise;
+    assert.equal(resB.status, "ok");
+    assert.equal(localRules.find((r) => r.id === "rule-a")?.kill_switch, true);
+  });
+
+  it("saveFormRule syncs persisted rule locally before status refresh resolves", async () => {
+    const ruleA = makeRule({ id: "rule-a", name: "A" });
+    let localRules = [ruleA];
+    const saveCGate = deferred();
+    const refreshC = deferred();
+    let refreshStarted = false;
+
+    const coord = createRuleMutationCoordinator({
+      api: {
+        resolveRuleTargetFile: async () => {
+          throw new Error("not expected");
+        },
+        inspectRuleTargetPath: async () => null,
+        saveRule: async (rule) => {
+          await saveCGate.promise;
+          return { persisted: true, rule, apply_error: null };
+        },
+        deleteRule: async (ruleId) => ({ persisted: true, rule_id: ruleId, apply_error: null }),
+      },
+      onRefreshStatus: async () => {
+        refreshStarted = true;
+        await refreshC.promise;
+      },
+      onOptimisticRulePatch: () => {},
+      onRuleSavedLocal: (saved) => {
+        const exists = localRules.some((item) => item.id === saved.id);
+        localRules = exists
+          ? localRules.map((item) => (item.id === saved.id ? saved : item))
+          : [...localRules, saved];
+      },
+    });
+
+    const savePromise = coord.saveFormRule({
+      rule: makeRule({ id: "rule-c", name: "Rule C", pattern: "C:\\Apps\\c.exe" }),
       customRuleName: "Rule C",
     });
-    assert.equal(newRuleOutcome.status, "ok");
+
+    saveCGate.resolve();
+    await new Promise((r) => setImmediate(r));
+    assert.equal(refreshStarted, true);
     assert.equal(localRules.some((r) => r.id === "rule-c"), true);
-    assert.equal(backendRules.some((r) => r.id === "rule-c"), true);
+
+    refreshC.resolve();
+    const outcome = await savePromise;
+    assert.equal(outcome.status, "ok");
   });
 });
