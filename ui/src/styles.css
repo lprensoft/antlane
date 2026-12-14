@@ -24,6 +24,7 @@
   --card-hover: #222724;
   --input-bg: #202522;
   --icon-badge-bg: #252a27;
+  --nav-count-bg: var(--icon-badge-bg);
   --nav-active-bg: #2e3430;
   --nav-hover-bg: #242926;
   --border: #2a302c;
@@ -65,6 +66,7 @@
   --card-hover: #f3f6f4;
   --input-bg: #ffffff;
   --icon-badge-bg: #eef2ef;
+  --nav-count-bg: rgba(15, 23, 19, 0.065);
   --nav-active-bg: #e1e7e3;
   --nav-hover-bg: #e8ece9;
   --border: #dde3df;
@@ -351,7 +353,7 @@ textarea,
   font-weight: 600;
   padding: 1px 7px;
   border-radius: 6px;
-  background: var(--icon-badge-bg);
+  background: var(--nav-count-bg);
   color: var(--muted);
 }
 
