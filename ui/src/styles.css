@@ -357,6 +357,10 @@ textarea,
   color: var(--muted);
 }
 
+[data-theme="light"] .nav-count {
+  color: var(--text-secondary);
+}
+
 .nav-item.active .nav-count {
   background: var(--pane-bg);
   color: var(--text-secondary);
