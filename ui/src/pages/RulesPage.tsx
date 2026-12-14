@@ -9,6 +9,12 @@ import {
 import { api } from "../api";
 import type { TranslationKey } from "../i18n";
 import {
+  looksInspectableRuleTargetPath,
+  needsStrictFileResolution,
+  stripOuterQuotesIfLocalFilePath,
+  type RuleMutationCoordinator,
+} from "../ruleMutationCoordinator";
+import {
   BUILTIN_MIHOMO_PROXY_ID,
   customProxyMihomoName,
   parseCustomProxyMihomoName,
@@ -153,36 +159,6 @@ function formatPickerAliases(aliases: string[] | undefined, query: string): stri
   return extra > 0 ? `${head} (+${extra})` : head;
 }
 
-function stripOuterQuotesIfLocalFilePath(raw: string): string | null {
-  const trimmed = raw.trim();
-  if (trimmed.length < 2) return null;
-  const quoted =
-    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
-    (trimmed.startsWith("'") && trimmed.endsWith("'"));
-  if (!quoted) return null;
-  const inner = trimmed.slice(1, -1).trim();
-  if (!/^(?:\\\\\?\\|\\\\\.\\)?[a-z]:[/\\]/i.test(inner)) {
-    return null;
-  }
-  return inner;
-}
-
-function looksInspectableRuleTargetPath(raw: string): boolean {
-  const inner = (stripOuterQuotesIfLocalFilePath(raw) ?? raw.trim()).replace(/\//g, "\\");
-  if (!/^(?:\\\\\?\\|\\\\\.\\)?[a-z]:\\/i.test(inner)) {
-    return false;
-  }
-  return (
-    /\.(?:exe|lnk|msix|msixbundle|appx|appxbundle)$/i.test(inner) ||
-    inner.toLowerCase().includes("\\windowsapps\\")
-  );
-}
-
-function needsStrictFileResolution(raw: string): boolean {
-  const inner = stripOuterQuotesIfLocalFilePath(raw) ?? raw.trim();
-  return /\.(?:lnk|msix|msixbundle|appx|appxbundle)$/i.test(inner);
-}
-
 interface RulesPageProps {
   status: EngineStatus | null;
   serviceOffline: boolean;
@@ -195,8 +171,8 @@ interface RulesPageProps {
   onConsumeOpenNewRule: () => void;
   t: (key: TranslationKey, params?: Record<string, string | number>) => string;
   onRefreshStatus: (force?: boolean) => Promise<void>;
-  onOptimisticRulePatch: (rule: AppRule) => void;
-  onRuleOpPendingChange: (ruleId: string, pending: boolean) => void;
+  ruleCoordinator: RuleMutationCoordinator;
+  pendingRuleOps: Record<string, boolean>;
   onScrollTop: () => void;
   onError: (msg: string | null) => void;
 }
@@ -213,17 +189,16 @@ export function RulesPage({
   onConsumeOpenNewRule,
   t,
   onRefreshStatus,
-  onOptimisticRulePatch,
-  onRuleOpPendingChange,
+  ruleCoordinator,
+  pendingRuleOps,
   onScrollTop,
   onError,
 }: RulesPageProps) {
   const processReqSeqRef = useRef(0);
   const installedReqSeqRef = useRef(0);
   const inspectPathReqSeqRef = useRef(0);
-  const ruleSaveInFlightRef = useRef(false);
   const ruleFormEpochRef = useRef(0);
-  const pendingRuleIdsRef = useRef<Set<string>>(new Set());
+  const mountedRef = useRef(true);
   const directBypassGroupRef = useRef<HTMLDivElement | null>(null);
   const wslGroupRef = useRef<HTMLDivElement | null>(null);
   const lanTargetsTextareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -245,7 +220,6 @@ export function RulesPage({
   const [allowQuic, setAllowQuic] = useState(false);
   const [bypassTailscale, setBypassTailscale] = useState(false);
   const [bypassLanDirect, setBypassLanDirect] = useState(false);
-  const [pendingRuleOps, setPendingRuleOps] = useState<Record<string, boolean>>({});
   const [sysUpdaterQuickPending, setSysUpdaterQuickPending] = useState(false);
   const [wslConfigOpen, setWslConfigOpen] = useState(false);
   const [wslSaving, setWslSaving] = useState(false);
@@ -289,7 +263,8 @@ export function RulesPage({
     target: ResolvedRuleTarget;
   } | null>(null);
   const [resolvedFileNotice, setResolvedFileNotice] = useState<string | null>(null);
-  const [ruleSaving, setRuleSaving] = useState(false);
+  const [formSubmitting, setFormSubmitting] = useState(false);
+  const ruleSaving = formSubmitting || Boolean(pendingRuleOps[ruleId]);
 
   const inspectedTargetSuggestion =
     inspectedTargetState &&
@@ -646,7 +621,10 @@ export function RulesPage({
   }, [ruleEditorOpen, matchMode, pattern]);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
+      inspectPathReqSeqRef.current += 1;
       if (directBypassHighlightTimerRef.current !== null) {
         window.clearTimeout(directBypassHighlightTimerRef.current);
       }
@@ -698,7 +676,7 @@ export function RulesPage({
 
   useEffect(() => {
     if (openNewRuleSignal > 0) {
-      if (!adminUnavailable) {
+      if (!adminUnavailable && !ruleSaving) {
         resetRuleForm();
         setShowRuleForm(true);
         onScrollTop();
@@ -706,7 +684,7 @@ export function RulesPage({
       onConsumeOpenNewRule();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [openNewRuleSignal, adminUnavailable]);
+  }, [openNewRuleSignal, adminUnavailable, ruleSaving]);
 
   const proxiesMap = useMemo(() => {
     const map = new Map<string, ProxyServerConfig>();
@@ -1104,7 +1082,7 @@ export function RulesPage({
 
   const handleSaveRule = async (e: FormEvent) => {
     e.preventDefault();
-    if (adminUnavailable || ruleSaveInFlightRef.current) return;
+    if (adminUnavailable || ruleSaving || ruleCoordinator.isPending(ruleId)) return;
     onError(null);
     if (!pattern.trim()) {
       onError(t("rules.errMissingTarget"));
@@ -1142,96 +1120,55 @@ export function RulesPage({
     const finalBypassLanDirect =
       actionType === "proxy" ? bypassLanDirect : false;
 
-    ruleSaveInFlightRef.current = true;
-    setRuleSaving(true);
     const saveEpoch = ruleFormEpochRef.current;
+    const draftRule: AppRule = {
+      id: ruleId,
+      name: ruleName.trim() || pattern.trim(),
+      enabled: editingRule ? ruleEnabled : true,
+      match_mode: matchMode,
+      pattern: pattern.trim(),
+      include_children: includeChildren,
+      kill_switch: finalKillSwitch,
+      action,
+      mihomo_target: mihomoTarget,
+      allow_quic: finalAllowQuic,
+      bypass_tailscale: finalBypassTailscale,
+      bypass_lan_direct: finalBypassLanDirect,
+    };
 
+    setFormSubmitting(true);
     try {
-      let effectiveMatchMode = matchMode;
-      let effectivePattern = pattern.trim();
-      let effectiveName = ruleName.trim();
-
-      if (
-        (effectiveMatchMode === "executable_path" || effectiveMatchMode === "directory_prefix") &&
-        needsStrictFileResolution(effectivePattern)
-      ) {
-        const resolved = await api.resolveRuleTargetFile(effectivePattern);
-        if (saveEpoch !== ruleFormEpochRef.current) return;
-        effectiveMatchMode =
-          resolved.kind === "package_family" ? "package_family" : "executable_path";
-        effectivePattern = resolved.pattern;
-        if (!effectiveName && resolved.suggested_name) {
-          effectiveName = resolved.suggested_name;
-        }
-        setMatchMode(effectiveMatchMode);
-        setPattern(effectivePattern);
-        setInspectedTargetState(null);
-        setResolvedFileNotice(formatResolvedSourceNotice(resolved));
-      } else if (
-        effectiveMatchMode === "executable_path" &&
-        looksInspectableRuleTargetPath(effectivePattern)
-      ) {
-        const unquoted = stripOuterQuotesIfLocalFilePath(effectivePattern);
-        if (unquoted) {
-          effectivePattern = unquoted;
-          setPattern(unquoted);
-        }
-        try {
-          const inspected = await api.inspectRuleTargetPath(effectivePattern);
-          if (saveEpoch !== ruleFormEpochRef.current) return;
-          if (
-            inspected &&
-            (inspected.source === "app_exec_alias" || inspected.source === "executable")
-          ) {
-            effectiveMatchMode =
-              inspected.kind === "package_family" ? "package_family" : "executable_path";
-            effectivePattern = inspected.pattern;
-            if (!effectiveName && inspected.suggested_name) {
-              effectiveName = inspected.suggested_name;
-            }
-            setMatchMode(effectiveMatchMode);
-            setPattern(effectivePattern);
-            setInspectedTargetState(null);
+      await ruleCoordinator.saveFormRule({
+        rule: draftRule,
+        customRuleName: ruleName,
+        shouldCommit: () => mountedRef.current,
+        shouldUpdateUi: () =>
+          mountedRef.current && ruleFormEpochRef.current === saveEpoch,
+        onResolved: ({ matchMode: nextMode, pattern: nextPattern, resolved }) => {
+          setMatchMode(nextMode);
+          setPattern(nextPattern);
+          setInspectedTargetState(null);
+          if (resolved) {
+            setResolvedFileNotice(formatResolvedSourceNotice(resolved));
           }
-        } catch {
-          if (saveEpoch !== ruleFormEpochRef.current) return;
-          // Non-fatal fallback: let backend save_rule perform standard validation
-        }
-      }
-
-      if (saveEpoch !== ruleFormEpochRef.current) return;
-
-      const rule: AppRule = {
-        id: ruleId,
-        name: effectiveName || effectivePattern,
-        enabled: editingRule ? ruleEnabled : true,
-        match_mode: effectiveMatchMode,
-        pattern: effectivePattern,
-        include_children: includeChildren,
-        kill_switch: finalKillSwitch,
-        action,
-        mihomo_target: mihomoTarget,
-        allow_quic: finalAllowQuic,
-        bypass_tailscale: finalBypassTailscale,
-        bypass_lan_direct: finalBypassLanDirect,
-      };
-      await api.saveRule(rule);
-      if (saveEpoch !== ruleFormEpochRef.current) return;
-      resetRuleForm();
-      setShowRuleForm(false);
-      await onRefreshStatus(true);
-    } catch (err) {
-      if (saveEpoch !== ruleFormEpochRef.current) return;
-      onError(String(err));
-      await onRefreshStatus(true);
+        },
+        onSuccess: () => {
+          resetRuleForm();
+          setShowRuleForm(false);
+        },
+        onError: (err) => {
+          onError(String(err));
+        },
+      });
     } finally {
-      ruleSaveInFlightRef.current = false;
-      setRuleSaving(false);
+      if (mountedRef.current) {
+        setFormSubmitting(false);
+      }
     }
   };
 
   const handleEditRule = (rule: AppRule) => {
-    if (adminUnavailable) return;
+    if (adminUnavailable || ruleSaving || ruleCoordinator.isPending(rule.id)) return;
     ruleFormEpochRef.current += 1;
     setInspectedTargetState(null);
     setResolvedFileNotice(null);
@@ -1264,62 +1201,49 @@ export function RulesPage({
     onScrollTop();
   };
 
-  const updateRuleRealtime = async (rule: AppRule, patch: Partial<AppRule>) => {
-    if (adminUnavailable || pendingRuleIdsRef.current.has(rule.id)) return;
-    pendingRuleIdsRef.current.add(rule.id);
-    onRuleOpPendingChange(rule.id, true);
+  const updateRuleRealtime = (rule: AppRule, patch: Partial<AppRule>) => {
+    if (adminUnavailable || ruleCoordinator.isPending(rule.id)) return;
     onError(null);
-    setPendingRuleOps((prev) => ({ ...prev, [rule.id]: true }));
-    const updated: AppRule = { ...rule, ...patch };
-    onOptimisticRulePatch(updated);
-    if (editingRule && ruleId === rule.id) {
-      setRuleEnabled(updated.enabled);
-      setKillSwitch(updated.kill_switch);
-    }
-    try {
-      await api.saveRule(updated);
-      pendingRuleIdsRef.current.delete(rule.id);
-      onRuleOpPendingChange(rule.id, false);
-      await onRefreshStatus(true);
-    } catch (err) {
-      onError(String(err));
-      pendingRuleIdsRef.current.delete(rule.id);
-      onRuleOpPendingChange(rule.id, false);
-      await onRefreshStatus(true);
-    } finally {
-      pendingRuleIdsRef.current.delete(rule.id);
-      onRuleOpPendingChange(rule.id, false);
-      setPendingRuleOps((prev) => {
-        const next = { ...prev };
-        delete next[rule.id];
-        return next;
-      });
-    }
+    void ruleCoordinator.updateRuleRealtime(rule, patch, {
+      onAppliedToForm: (updated) => {
+        if (mountedRef.current && editingRule && ruleId === rule.id) {
+          setRuleEnabled(updated.enabled);
+          setKillSwitch(updated.kill_switch);
+        }
+      },
+      onError: (err) => {
+        if (mountedRef.current) {
+          onError(String(err));
+        }
+      },
+    });
   };
 
   const handleToggleRule = (rule: AppRule) => {
-    void updateRuleRealtime(rule, { enabled: !rule.enabled });
+    updateRuleRealtime(rule, { enabled: !rule.enabled });
   };
 
   const handleToggleKillSwitch = (rule: AppRule) => {
     if (rule.action.type !== "proxy") return;
-    void updateRuleRealtime(rule, { kill_switch: !rule.kill_switch });
+    updateRuleRealtime(rule, { kill_switch: !rule.kill_switch });
   };
 
   const handleDeleteRule = async (id: string) => {
-    if (adminUnavailable) return;
+    if (adminUnavailable || ruleCoordinator.isPending(id)) return;
     onError(null);
-    try {
-      await api.deleteRule(id);
-      if (editingRule && ruleId === id) {
-        resetRuleForm();
-        setShowRuleForm(false);
-      }
-      await onRefreshStatus(true);
-    } catch (err) {
-      onError(String(err));
-      await onRefreshStatus(true);
-    }
+    await ruleCoordinator.deleteRule(id, {
+      onDeleted: () => {
+        if (mountedRef.current && editingRule && ruleId === id) {
+          resetRuleForm();
+          setShowRuleForm(false);
+        }
+      },
+      onError: (err) => {
+        if (mountedRef.current) {
+          onError(String(err));
+        }
+      },
+    });
   };
 
   return (
@@ -1329,7 +1253,7 @@ export function RulesPage({
         actions={
           <Button
             variant="primary"
-            disabled={adminUnavailable}
+            disabled={adminUnavailable || ruleSaving}
             onClick={() => {
               if (ruleEditorOpen && !editingRule) {
                 setShowRuleForm(false);
@@ -1381,6 +1305,7 @@ export function RulesPage({
             </h2>
             <Button
               size="sm"
+              disabled={ruleSaving}
               onClick={() => {
                 resetRuleForm();
                 setShowRuleForm(false);
@@ -2096,7 +2021,7 @@ export function RulesPage({
                           <button
                             type="button"
                             className="rule-icon-btn"
-                            disabled={adminUnavailable}
+                            disabled={adminUnavailable || isPending || ruleSaving}
                             title={t("rules.editTitle")}
                             aria-label={t("rules.editTitle")}
                             onClick={() => handleEditRule(r)}
@@ -2106,7 +2031,7 @@ export function RulesPage({
                           <button
                             type="button"
                             className="rule-icon-btn is-danger"
-                            disabled={adminUnavailable || isPending}
+                            disabled={adminUnavailable || isPending || ruleSaving}
                             title={t("rules.deleteTitle")}
                             aria-label={t("rules.deleteTitle")}
                             onClick={() => void handleDeleteRule(r.id)}

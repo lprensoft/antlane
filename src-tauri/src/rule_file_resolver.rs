@@ -1535,6 +1535,24 @@ mod tests {
         )
         .is_err());
 
+        // explorer.exe with extra comma-separated arguments after Application ID must be rejected
+        let explorer_extra_suffix = RawShortcutMetadata {
+            target_path: Some(r"C:\Windows\explorer.exe".into()),
+            arguments: Some(
+                r"shell:AppsFolder\Microsoft.WindowsNotepad_8wekyb3d8bbwe!App,/select,C:\Windows"
+                    .into(),
+            ),
+            ..Default::default()
+        };
+        assert!(classify_shortcut_metadata(
+            &explorer_extra_suffix,
+            None,
+            &wa_roots,
+            |_| None,
+            |_| true
+        )
+        .is_err());
+
         // pwsh.exe AppExecLink / WindowsApps / PFN shortcuts WITH script arguments must be rejected
         let pwsh_alias_with_script = RawShortcutMetadata {
             target_path: Some(r"C:\Users\alice\AppData\Local\Microsoft\WindowsApps\pwsh.exe".into()),

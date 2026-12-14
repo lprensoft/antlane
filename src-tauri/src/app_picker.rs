@@ -186,10 +186,18 @@ fn is_obvious_uninstaller_exe(path: &str) -> bool {
         || file_name.starts_with("uninstall")
 }
 
+fn is_valid_application_id(app_id: &str) -> bool {
+    !app_id.is_empty()
+        && app_id.len() <= 64
+        && app_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
 pub(crate) fn extract_pfn_from_aumid(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     let (left, right) = trimmed.split_once('!')?;
-    if right.trim().is_empty() {
+    if !is_valid_application_id(right.trim()) {
         return None;
     }
     let candidate = left.trim().to_ascii_lowercase();

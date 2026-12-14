@@ -13,6 +13,10 @@ import { ProxiesPage, type ProxySubTab } from "./pages/ProxiesPage";
 import { RoutingRulesPage, type RoutingSubTab } from "./pages/RoutingRulesPage";
 import { RulesPage } from "./pages/RulesPage";
 import {
+  createRuleMutationCoordinator,
+  type RuleMutationCoordinator,
+} from "./ruleMutationCoordinator";
+import {
   SettingsPage,
   type SettingsFocusRequest,
 } from "./pages/SettingsPage";
@@ -145,6 +149,7 @@ export default function App() {
   const [events, setEvents] = useState<ConnectionEvent[]>([]);
   const [recordingLogs, setRecordingLogs] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [pendingRuleOps, setPendingRuleOps] = useState<Record<string, boolean>>({});
   const [lastUpdateError, setLastUpdateError] = useState<string | null>(null);
   const [appVersion, setAppVersion] = useState<string>("");
   const [autostartEnabled, setAutostartEnabled] = useState(false);
@@ -1424,13 +1429,25 @@ export default function App() {
     );
   };
 
-  const handleRuleOpPendingChange = (ruleId: string, pending: boolean) => {
-    if (pending) {
-      pendingRuleIdsRef.current.add(ruleId);
-    } else {
-      pendingRuleIdsRef.current.delete(ruleId);
-    }
-  };
+  const optimisticRulePatchRef = useRef(handleOptimisticRulePatch);
+  optimisticRulePatchRef.current = handleOptimisticRulePatch;
+
+  const ruleCoordinatorRef = useRef<RuleMutationCoordinator | null>(null);
+  if (!ruleCoordinatorRef.current) {
+    ruleCoordinatorRef.current = createRuleMutationCoordinator({
+      api,
+      onRefreshStatus: (force) => refreshStatusRef.current(force),
+      onOptimisticRulePatch: (updated) => optimisticRulePatchRef.current(updated),
+      onPendingChange: (ruleId, pending, pendingMap) => {
+        if (pending) {
+          pendingRuleIdsRef.current.add(ruleId);
+        } else {
+          pendingRuleIdsRef.current.delete(ruleId);
+        }
+        setPendingRuleOps(pendingMap);
+      },
+    });
+  }
 
   const handleRetryWfpSync = async () => {
     if (wfpSyncPending) return;
@@ -1964,8 +1981,8 @@ export default function App() {
               onConsumeOpenNewRule={() => setOpenNewRuleSignal(0)}
               t={t}
               onRefreshStatus={refreshStatus}
-              onOptimisticRulePatch={handleOptimisticRulePatch}
-              onRuleOpPendingChange={handleRuleOpPendingChange}
+              ruleCoordinator={ruleCoordinatorRef.current}
+              pendingRuleOps={pendingRuleOps}
               onScrollTop={scrollWorkspaceTop}
               onError={setErrorMsg}
             />
