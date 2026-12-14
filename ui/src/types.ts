@@ -448,6 +448,7 @@ export interface InstalledAppInfo {
   package_family_name?: string | null;
   exe_path?: string | null;
   aumid?: string | null;
+  aumids?: string[];
   is_hidden_entry: boolean;
   aliases?: string[];
 }

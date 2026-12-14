@@ -735,7 +735,8 @@ export function RulesPage({
         (app.aliases?.some((alias) => alias.toLowerCase().includes(q)) ?? false) ||
         (app.package_family_name?.toLowerCase().includes(q) ?? false) ||
         (app.exe_path?.toLowerCase().includes(q) ?? false) ||
-        (app.aumid?.toLowerCase().includes(q) ?? false)
+        (app.aumid?.toLowerCase().includes(q) ?? false) ||
+        (app.aumids?.some((id) => id.toLowerCase().includes(q)) ?? false)
       );
     });
   }, [visibleBaseApps, installedKindFilter, installedSearch]);
@@ -750,7 +751,8 @@ export function RulesPage({
         app.display_name.toLowerCase().includes(q) ||
         (app.aliases?.some((alias) => alias.toLowerCase().includes(q)) ?? false) ||
         (app.package_family_name?.toLowerCase().includes(q) ?? false) ||
-        (app.aumid?.toLowerCase().includes(q) ?? false)
+        (app.aumid?.toLowerCase().includes(q) ?? false) ||
+        (app.aumids?.some((id) => id.toLowerCase().includes(q)) ?? false)
       );
     }).length;
   }, [installedApps, showHiddenMsix, installedSearch, installedKindFilter]);

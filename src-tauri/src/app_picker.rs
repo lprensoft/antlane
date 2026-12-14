@@ -63,6 +63,7 @@ pub struct InstalledAppInfo {
     pub package_family_name: Option<String>,
     pub exe_path: Option<String>,
     pub aumid: Option<String>,
+    pub aumids: Vec<String>,
     pub is_hidden_entry: bool,
     pub aliases: Vec<String>,
 }
@@ -239,6 +240,7 @@ fn classify_apps_folder_entry(
         let resolved_aumid = clean_aumid
             .map(str::to_string)
             .or_else(|| clean_parsing.filter(|p| p.contains('!')).map(str::to_string));
+        let aumids = resolved_aumid.iter().cloned().collect();
         let label = clean_display
             .map(str::to_string)
             .unwrap_or_else(|| package_name_prefix_from_pfn(&pfn));
@@ -249,6 +251,7 @@ fn classify_apps_folder_entry(
             package_family_name: Some(pfn),
             exe_path: None,
             aumid: resolved_aumid,
+            aumids,
             is_hidden_entry: false,
             aliases: Vec::new(),
         });
@@ -277,13 +280,16 @@ fn classify_apps_folder_entry(
             .to_string()
     });
 
+    let aumid = clean_aumid.map(str::to_string);
+    let aumids = aumid.iter().cloned().collect();
     Some(InstalledAppInfo {
         id: format!("exe:{}", normalize_exe_key(&clean_exe)),
         display_name: label,
         kind: InstalledAppKind::Desktop,
         package_family_name: None,
         exe_path: Some(clean_exe),
-        aumid: clean_aumid.map(str::to_string),
+        aumid,
+        aumids,
         is_hidden_entry: false,
         aliases: Vec::new(),
     })
@@ -823,30 +829,72 @@ fn build_fallback_app_info(
     }
 
     let all_hidden = manifest.apps.iter().all(|a| a.hidden);
-    let primary_app = manifest
-        .apps
-        .iter()
-        .find(|a| !a.hidden)
-        .or_else(|| manifest.apps.first());
+    let relevant_apps: Vec<&FallbackManifestApp> = if all_hidden {
+        manifest.apps.iter().collect()
+    } else {
+        manifest.apps.iter().filter(|a| !a.hidden).collect()
+    };
 
-    let display_name = manifest
-        .apps
-        .iter()
-        .filter(|a| !a.hidden)
-        .find_map(|a| a.display_name.clone())
-        .or_else(|| {
-            manifest
-                .apps
-                .iter()
-                .find_map(|a| a.display_name.clone())
-        })
-        .or_else(|| manifest.properties_display_name.clone())
-        .or_else(|| cand.reg_display_name.clone())
-        .unwrap_or_else(|| package_name_prefix_from_pfn(&cand.pfn));
+    let mut names_by_lower: HashMap<String, String> = HashMap::new();
+    for app in &relevant_apps {
+        if let Some(name) = app.display_name.as_deref() {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() {
+                names_by_lower
+                    .entry(trimmed.to_lowercase())
+                    .or_insert_with(|| trimmed.to_string());
+            }
+        }
+    }
 
-    let aumid = primary_app
-        .and_then(|a| a.id.as_deref())
-        .map(|app_id| format!("{}!{app_id}", cand.pfn));
+    let (display_name, aliases) = if !names_by_lower.is_empty() {
+        let mut distinct: Vec<String> = names_by_lower.into_values().collect();
+        distinct.sort_by(|a, b| {
+            a.chars()
+                .count()
+                .cmp(&b.chars().count())
+                .then_with(|| a.to_lowercase().cmp(&b.to_lowercase()))
+                .then_with(|| a.cmp(b))
+        });
+        let mut iter = distinct.into_iter();
+        let primary = iter
+            .next()
+            .unwrap_or_else(|| package_name_prefix_from_pfn(&cand.pfn));
+        let mut rest: Vec<String> = iter.collect();
+        rest.sort_by(|a, b| {
+            a.to_lowercase()
+                .cmp(&b.to_lowercase())
+                .then_with(|| a.cmp(b))
+        });
+        (primary, rest)
+    } else {
+        let primary = manifest
+            .properties_display_name
+            .clone()
+            .or_else(|| cand.reg_display_name.clone())
+            .unwrap_or_else(|| package_name_prefix_from_pfn(&cand.pfn));
+        (primary, Vec::new())
+    };
+
+    let mut aumids_by_lower: HashMap<String, String> = HashMap::new();
+    for app in &relevant_apps {
+        if let Some(app_id) = app.id.as_deref() {
+            let trimmed_id = app_id.trim();
+            if !trimmed_id.is_empty() {
+                let full_aumid = format!("{}!{trimmed_id}", cand.pfn);
+                aumids_by_lower
+                    .entry(full_aumid.to_lowercase())
+                    .or_insert(full_aumid);
+            }
+        }
+    }
+    let mut aumids: Vec<String> = aumids_by_lower.into_values().collect();
+    aumids.sort_by(|a, b| {
+        a.to_lowercase()
+            .cmp(&b.to_lowercase())
+            .then_with(|| a.cmp(b))
+    });
+    let aumid = aumids.first().cloned();
 
     Some(InstalledAppInfo {
         id: format!("pfn:{}", cand.pfn),
@@ -855,8 +903,9 @@ fn build_fallback_app_info(
         package_family_name: Some(cand.pfn.clone()),
         exe_path: None,
         aumid,
+        aumids,
         is_hidden_entry: all_hidden,
-        aliases: Vec::new(),
+        aliases,
     })
 }
 
@@ -912,13 +961,32 @@ fn merge_and_dedup_installed_apps(
             record_name(alias);
         }
 
+        let mut aumids_by_lower: HashMap<String, String> = HashMap::new();
+        let mut record_aumid = |raw: Option<String>| {
+            let Some(val) = raw else {
+                return;
+            };
+            let trimmed = val.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            aumids_by_lower
+                .entry(trimmed.to_lowercase())
+                .or_insert_with(|| trimmed.to_string());
+        };
+        record_aumid(std::mem::take(&mut merged.aumid));
+        for a in std::mem::take(&mut merged.aumids) {
+            record_aumid(Some(a));
+        }
+
         for item in iter {
             record_name(item.display_name);
             for alias in item.aliases {
                 record_name(alias);
             }
-            if merged.aumid.is_none() {
-                merged.aumid = item.aumid;
+            record_aumid(item.aumid);
+            for a in item.aumids {
+                record_aumid(Some(a));
             }
             if !item.is_hidden_entry {
                 merged.is_hidden_entry = false;
@@ -943,6 +1011,15 @@ fn merge_and_dedup_installed_apps(
                 .then_with(|| a.cmp(b))
         });
         merged.aliases = aliases;
+
+        let mut aumids: Vec<String> = aumids_by_lower.into_values().collect();
+        aumids.sort_by(|a, b| {
+            a.to_lowercase()
+                .cmp(&b.to_lowercase())
+                .then_with(|| a.cmp(b))
+        });
+        merged.aumid = aumids.first().cloned();
+        merged.aumids = aumids;
 
         out.push(merged);
     }
@@ -1213,7 +1290,7 @@ mod tests {
         // Fallback to package name prefix when both manifest & registry display names are ms-resource
         let cand_no_reg = RegistryPackageCandidate {
             reg_display_name: None,
-            ..cand
+            ..cand.clone()
         };
         let ms_res_xml = r#"
         <Package>
@@ -1228,6 +1305,40 @@ mod tests {
             build_fallback_app_info(&cand_no_reg, &parse_fallback_manifest_str(ms_res_xml))
                 .expect("fallback name");
         assert_eq!(fallback_info.display_name, "openai.codex");
+
+        // Multi-entry manifest preserves other visible entry names as aliases and all visible AUMIDs
+        let multi_xml = r#"
+        <Package>
+          <Properties><DisplayName>Suite</DisplayName></Properties>
+          <Applications>
+            <Application Id="Viewer">
+              <uap:VisualElements DisplayName="Viewer" />
+            </Application>
+            <Application Id="Editor">
+              <uap:VisualElements DisplayName="Editor" />
+            </Application>
+            <Application Id="Helper">
+              <uap:VisualElements DisplayName="Helper" AppListEntry="none" />
+            </Application>
+          </Applications>
+        </Package>"#;
+        let multi_info =
+            build_fallback_app_info(&cand, &parse_fallback_manifest_str(multi_xml))
+                .expect("multi-entry manifest should build");
+        assert_eq!(multi_info.display_name, "Editor");
+        assert_eq!(multi_info.aliases, vec!["Viewer"]);
+        assert!(!multi_info.is_hidden_entry);
+        assert_eq!(
+            multi_info.aumids,
+            vec![
+                "openai.codex_2p2nqsd0c76g0!Editor",
+                "openai.codex_2p2nqsd0c76g0!Viewer",
+            ]
+        );
+        assert_eq!(
+            multi_info.aumid.as_deref(),
+            Some("openai.codex_2p2nqsd0c76g0!Editor")
+        );
     }
 
     #[test]
@@ -1293,7 +1404,8 @@ mod tests {
                 kind: InstalledAppKind::Desktop,
                 package_family_name: None,
                 exe_path: Some(r"C:\Windows\System32\cmd.exe".into()),
-                aumid: None,
+                aumid: Some("Microsoft.VS.DevCmd".into()),
+                aumids: vec!["Microsoft.VS.DevCmd".into()],
                 is_hidden_entry: false,
                 aliases: Vec::new(),
             },
@@ -1303,7 +1415,8 @@ mod tests {
                 kind: InstalledAppKind::Desktop,
                 package_family_name: None,
                 exe_path: Some(r"C:\Windows\System32\cmd.exe".into()),
-                aumid: None,
+                aumid: Some("Node.CmdPrompt".into()),
+                aumids: vec!["Node.CmdPrompt".into()],
                 is_hidden_entry: false,
                 aliases: Vec::new(),
             },
@@ -1313,7 +1426,8 @@ mod tests {
                 kind: InstalledAppKind::Desktop,
                 package_family_name: None,
                 exe_path: Some(r"C:\Windows\System32\cmd.exe".into()),
-                aumid: None,
+                aumid: Some("Microsoft.Windows.Cmd".into()),
+                aumids: vec!["Microsoft.Windows.Cmd".into()],
                 is_hidden_entry: false,
                 aliases: Vec::new(),
             },
@@ -1323,7 +1437,8 @@ mod tests {
                 kind: InstalledAppKind::Desktop,
                 package_family_name: None,
                 exe_path: Some(r"C:\Windows\System32\cmd.exe".into()),
-                aumid: None,
+                aumid: Some("microsoft.windows.cmd".into()),
+                aumids: Vec::new(),
                 is_hidden_entry: false,
                 aliases: Vec::new(),
             },
@@ -1333,7 +1448,8 @@ mod tests {
                 kind: InstalledAppKind::Msix,
                 package_family_name: Some("microsoft.powerautomatedesktop_8wekyb3d8bbwe".into()),
                 exe_path: None,
-                aumid: None,
+                aumid: Some("Microsoft.PowerAutomateDesktop_8wekyb3d8bbwe!Troubleshooter".into()),
+                aumids: vec!["Microsoft.PowerAutomateDesktop_8wekyb3d8bbwe!Troubleshooter".into()],
                 is_hidden_entry: false,
                 aliases: Vec::new(),
             },
@@ -1344,6 +1460,7 @@ mod tests {
                 package_family_name: Some("microsoft.powerautomatedesktop_8wekyb3d8bbwe".into()),
                 exe_path: None,
                 aumid: Some("Microsoft.PowerAutomateDesktop_8wekyb3d8bbwe!App".into()),
+                aumids: vec!["Microsoft.PowerAutomateDesktop_8wekyb3d8bbwe!App".into()],
                 is_hidden_entry: false,
                 aliases: Vec::new(),
             },
@@ -1362,6 +1479,13 @@ mod tests {
             pa.aumid.as_deref(),
             Some("Microsoft.PowerAutomateDesktop_8wekyb3d8bbwe!App")
         );
+        assert_eq!(
+            pa.aumids,
+            vec![
+                "Microsoft.PowerAutomateDesktop_8wekyb3d8bbwe!App",
+                "Microsoft.PowerAutomateDesktop_8wekyb3d8bbwe!Troubleshooter",
+            ]
+        );
 
         let cmd = merged
             .iter()
@@ -1371,6 +1495,14 @@ mod tests {
         assert_eq!(
             cmd.aliases,
             vec!["Developer Command Prompt for VS", "Node.js command prompt"]
+        );
+        assert_eq!(
+            cmd.aumids,
+            vec![
+                "Microsoft.VS.DevCmd",
+                "Microsoft.Windows.Cmd",
+                "Node.CmdPrompt",
+            ]
         );
     }
 
