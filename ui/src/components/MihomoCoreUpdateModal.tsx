@@ -6,6 +6,7 @@ import {
   buildCoreUpdateTarget,
   canSubmitCoreUpdate,
   getActiveCheckResult,
+  resolveModalCurrentCoreState,
 } from "../mihomoCoreUpdateHelpers";
 import type {
   EngineStatus,
@@ -141,6 +142,7 @@ export function MihomoCoreUpdateModal({
     async (targetChannel: MihomoCoreChannel, proxyFlag: boolean) => {
       const seq = ++checkSeqRef.current;
       setChecking(true);
+      setCheckResult(null);
       setCheckError(null);
       try {
         const res = await api.checkMihomoCoreUpdate(targetChannel, proxyFlag);
@@ -148,6 +150,7 @@ export function MihomoCoreUpdateModal({
         setCheckResult(res);
       } catch (e) {
         if (!openRef.current || seq !== checkSeqRef.current) return;
+        setCheckResult(null);
         setCheckError(String(e));
       } finally {
         if (seq === checkSeqRef.current) {
@@ -208,6 +211,7 @@ export function MihomoCoreUpdateModal({
       if (prevActiveRef.current && !next.active) {
         prevActiveRef.current = false;
         if (next.phase === "done") {
+          setCheckResult(null);
           await onRefreshStatus(true);
           setDoneNotice(
             t("mihomoCore.updateSuccess", {
@@ -287,6 +291,7 @@ export function MihomoCoreUpdateModal({
       prevActiveRef.current = started.active;
       if (!started.active) {
         if (started.phase === "done") {
+          setCheckResult(null);
           await onRefreshStatus(true);
           setDoneNotice(
             t("mihomoCore.updateSuccess", {
@@ -312,6 +317,7 @@ export function MihomoCoreUpdateModal({
     setResetPending(true);
     try {
       await api.resetMihomoManagedCore();
+      setCheckResult(null);
       await onRefreshStatus(true);
       setDoneNotice(t("mihomoCore.resetSuccess"));
       void runCheck(channel, useProxy);
@@ -329,33 +335,16 @@ export function MihomoCoreUpdateModal({
     void syncPollOnce();
   };
 
-  const mihomoStatus = status?.mihomo;
-  const isUsingCustomBinary = Boolean(
-    mihomoStatus?.config.custom_binary_path || mihomoStatus?.has_custom_binary,
-  );
-  const managedCore =
-    activeCheckResult?.managed_core ?? mihomoStatus?.managed_core ?? null;
-  const currentSource: MihomoCoreSource = isUsingCustomBinary
-    ? "custom"
-    : managedCore
-      ? "managed"
-      : (activeCheckResult?.current_source ??
-        mihomoStatus?.core_source ??
-        "bundled");
-  const currentVersion =
-    activeCheckResult?.current_version ??
-    mihomoStatus?.version ??
-    managedCore?.version ??
-    mihomoStatus?.bundled_version ??
-    null;
-  const bundledVersion =
-    activeCheckResult?.bundled_version ?? mihomoStatus?.bundled_version ?? null;
-  const bundledBinaryMissing = mihomoStatus?.bundled_binary_exists === false;
-  const aliasName = !isUsingCustomBinary
-    ? mihomoStatus?.config.bundled_binary_name?.trim() || null
-    : null;
-
-  const canResetManaged = Boolean(managedCore) && !isUsingCustomBinary;
+  const {
+    isUsingCustomBinary,
+    managedCore,
+    currentSource,
+    currentVersion,
+    bundledVersion,
+    bundledBinaryMissing,
+    aliasName,
+    canResetManaged,
+  } = resolveModalCurrentCoreState(status, activeCheckResult);
   const isStandardMode = controlUnavailable && isElevated === false;
   const canSubmit = canSubmitCoreUpdate({
     activeResult: activeCheckResult,
@@ -628,7 +617,9 @@ export function MihomoCoreUpdateModal({
               <div className="update-release-header">
                 <div className="update-release-badges">
                   <Badge tone="neutral" mono>
-                    {activeCheckResult.current_version || t("common.unknown")}
+                    {currentVersion ||
+                      activeCheckResult.current_version ||
+                      t("common.unknown")}
                   </Badge>
                   <span className="mihomo-core-version-arrow">→</span>
                   <Badge

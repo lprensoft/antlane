@@ -20,6 +20,7 @@ let buildCoreUpdateTarget;
 let canSubmitCoreUpdate;
 let advancePollFailureCount;
 let computeCoreMissingStates;
+let resolveModalCurrentCoreState;
 let translate;
 
 before(async () => {
@@ -36,6 +37,7 @@ before(async () => {
           canSubmitCoreUpdate,
           advancePollFailureCount,
           computeCoreMissingStates,
+          resolveModalCurrentCoreState,
         } from "./src/mihomoCoreUpdateHelpers.ts";
         export { translate } from "./src/i18n.ts";
       `,
@@ -71,6 +73,7 @@ before(async () => {
   canSubmitCoreUpdate = mod.canSubmitCoreUpdate;
   advancePollFailureCount = mod.advancePollFailureCount;
   computeCoreMissingStates = mod.computeCoreMissingStates;
+  resolveModalCurrentCoreState = mod.resolveModalCurrentCoreState;
   translate = mod.translate;
 });
 
@@ -211,6 +214,43 @@ describe("mihomoCoreUpdateHelpers", () => {
     const customStates = computeCoreMissingStates(customStatus);
     assert.equal(customStates.isUsingCustomBinary, true);
     assert.equal(customStates.showRepairButton, false);
+  });
+
+  it("prefers live status over stale check result after resetting to bundled", () => {
+    const liveBundledStatus = makeEngineStatus({
+      core_source: "bundled",
+      managed_core: null,
+      version: "v1.19.34",
+      bundled_version: "v1.19.34",
+    });
+    const staleManagedCheckResult = makeCheckResult({
+      current_source: "managed",
+      current_version: "v1.19.35",
+      managed_core: {
+        version: "v1.19.35",
+        channel: "stable",
+        asset_name: "mihomo-windows-amd64-compatible-v1.19.35.zip",
+        sha256: VALID_SHA.toLowerCase(),
+        updated_at_ms: 1700000000000,
+      },
+    });
+    const state = resolveModalCurrentCoreState(
+      liveBundledStatus,
+      staleManagedCheckResult,
+    );
+    assert.equal(state.currentSource, "bundled");
+    assert.equal(state.currentVersion, "v1.19.34");
+    assert.equal(state.managedCore, null);
+    assert.equal(state.canResetManaged, false);
+
+    // Without live daemon status, fall back to check result metadata
+    const fallbackState = resolveModalCurrentCoreState(
+      null,
+      staleManagedCheckResult,
+    );
+    assert.equal(fallbackState.currentSource, "managed");
+    assert.equal(fallbackState.currentVersion, "v1.19.35");
+    assert.equal(fallbackState.canResetManaged, true);
   });
 
   it("caps consecutive poll failures and triggers disconnect at threshold", () => {

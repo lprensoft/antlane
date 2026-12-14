@@ -135,3 +135,67 @@ export function computeCoreMissingStates(
     showRepairButton: activeCoreMissing || bundledSourceMissing,
   };
 }
+
+export interface ModalCurrentCoreState {
+  isUsingCustomBinary: boolean;
+  managedCore: MihomoManagedCoreInfo | null;
+  currentSource: MihomoCoreSource;
+  currentVersion: string | null;
+  bundledVersion: string | null;
+  bundledBinaryMissing: boolean;
+  aliasName: string | null;
+  canResetManaged: boolean;
+}
+
+/**
+ * Computes current core display state, strictly preferring live `status.mihomo`
+ * over cached `activeCheckResult` whenever live daemon status is available.
+ */
+export function resolveModalCurrentCoreState(
+  status: EngineStatus | null,
+  activeCheckResult: MihomoCoreUpdateCheckResult | null,
+): ModalCurrentCoreState {
+  const mihomoStatus = status?.mihomo;
+  const isUsingCustomBinary = Boolean(
+    mihomoStatus?.config.custom_binary_path || mihomoStatus?.has_custom_binary,
+  );
+  const managedCore = mihomoStatus
+    ? isUsingCustomBinary
+      ? null
+      : (mihomoStatus.managed_core ?? null)
+    : (activeCheckResult?.managed_core ?? null);
+  const currentSource: MihomoCoreSource = isUsingCustomBinary
+    ? "custom"
+    : managedCore
+      ? "managed"
+      : mihomoStatus
+        ? (mihomoStatus.core_source ?? "bundled")
+        : (activeCheckResult?.current_source ?? "bundled");
+  const bundledVersion =
+    mihomoStatus?.bundled_version ?? activeCheckResult?.bundled_version ?? null;
+  const currentVersion = mihomoStatus
+    ? (mihomoStatus.version ??
+      managedCore?.version ??
+      (currentSource === "bundled" ? bundledVersion : null) ??
+      (activeCheckResult?.current_source === currentSource
+        ? activeCheckResult.current_version
+        : null) ??
+      null)
+    : (activeCheckResult?.current_version ?? null);
+  const bundledBinaryMissing = mihomoStatus?.bundled_binary_exists === false;
+  const aliasName = !isUsingCustomBinary
+    ? mihomoStatus?.config.bundled_binary_name?.trim() || null
+    : null;
+  const canResetManaged = Boolean(managedCore) && !isUsingCustomBinary;
+
+  return {
+    isUsingCustomBinary,
+    managedCore,
+    currentSource,
+    currentVersion,
+    bundledVersion,
+    bundledBinaryMissing,
+    aliasName,
+    canResetManaged,
+  };
+}

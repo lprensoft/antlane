@@ -28,6 +28,18 @@ const MAX_CHECKSUM_FILE_BYTES: usize = 1024 * 1024;
 pub const MANAGED_CORE_DIR_NAME: &str = "core";
 pub const MANAGED_CORE_BINARY_NAME: &str = "mihomo-managed.exe";
 pub const MANAGED_CORE_MANIFEST_NAME: &str = "core-manifest.json";
+pub const MANAGED_CORE_TX_PENDING_NAME: &str = "core-tx-pending.json";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManagedCorePendingTx {
+    pub schema_version: u32,
+    pub op: String,
+    pub bak_exe: Option<String>,
+    pub bak_manifest: Option<String>,
+    pub bak_alias: Option<String>,
+    pub alias_name: Option<String>,
+    pub created_at_ms: u64,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManagedCoreManifest {
@@ -112,6 +124,23 @@ pub fn managed_core_manifest_path(home_dir: &Path) -> PathBuf {
     managed_core_dir(home_dir).join(MANAGED_CORE_MANIFEST_NAME)
 }
 
+pub fn managed_core_tx_pending_path(home_dir: &Path) -> PathBuf {
+    managed_core_dir(home_dir).join(MANAGED_CORE_TX_PENDING_NAME)
+}
+
+pub fn has_pending_managed_core_tx(home_dir: &Path) -> bool {
+    fs::symlink_metadata(managed_core_tx_pending_path(home_dir)).is_ok()
+}
+
+fn is_safe_single_filename(name: &str) -> bool {
+    let trimmed = name.trim();
+    !trimmed.is_empty()
+        && trimmed == name
+        && trimmed != "."
+        && trimmed != ".."
+        && !trimmed.contains(['/', '\\', ':', '\0'])
+}
+
 fn is_valid_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -180,7 +209,7 @@ fn verify_managed_core_integrity(
         }
     }
 
-    let verified_ok = match sha256_file_hex(bin_path) {
+    match sha256_file_hex(bin_path) {
         Ok(actual) => {
             let matches = actual.eq_ignore_ascii_case(&expected_lower);
             if !matches {
@@ -191,30 +220,31 @@ fn verify_managed_core_integrity(
                     actual
                 );
             }
+            if let Ok(mut guard) = managed_core_verify_cache().lock() {
+                guard.insert(
+                    bin_path.to_path_buf(),
+                    CachedManagedCoreVerification {
+                        len,
+                        modified,
+                        expected_sha256: expected_lower,
+                        verified_ok: matches,
+                    },
+                );
+            }
             matches
         }
         Err(e) => {
             warn!(
-                "Failed computing SHA-256 for managed core {}: {}",
+                "Failed computing SHA-256 for managed core {} (transient I/O error not cached): {}",
                 bin_path.display(),
                 e
             );
+            if let Ok(mut guard) = managed_core_verify_cache().lock() {
+                guard.remove(bin_path);
+            }
             false
         }
-    };
-
-    if let Ok(mut guard) = managed_core_verify_cache().lock() {
-        guard.insert(
-            bin_path.to_path_buf(),
-            CachedManagedCoreVerification {
-                len,
-                modified,
-                expected_sha256: expected_lower,
-                verified_ok,
-            },
-        );
     }
-    verified_ok
 }
 
 /// Loads and validates `core-manifest.json` from `<home_dir>\core`.
@@ -301,6 +331,107 @@ pub fn save_managed_core_manifest(home_dir: &Path, manifest: &ManagedCoreManifes
     }
     harden_program_data_path(&manifest_path);
     Ok(())
+}
+
+/// Atomically persists `core-tx-pending.json` before mutating managed core files.
+pub fn save_pending_managed_core_tx(home_dir: &Path, tx: &ManagedCorePendingTx) -> Result<()> {
+    for fname in [
+        tx.bak_exe.as_deref(),
+        tx.bak_manifest.as_deref(),
+        tx.bak_alias.as_deref(),
+        tx.alias_name.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !is_safe_single_filename(fname) {
+            bail!("非法的托管内核事务文件名: {fname}");
+        }
+    }
+    let core_dir = managed_core_dir(home_dir);
+    validate_path_no_reparse_ancestors(home_dir)?;
+    fs::create_dir_all(&core_dir)
+        .with_context(|| format!("创建托管内核目录失败: {}", core_dir.display()))?;
+    validate_path_no_reparse_ancestors(&core_dir)?;
+    harden_program_data_dir(&core_dir);
+
+    let pending_path = managed_core_tx_pending_path(home_dir);
+    if fs::symlink_metadata(&pending_path).is_ok() {
+        ensure_regular_non_reparse_file(&pending_path)?;
+    }
+    let tmp_path = core_dir.join(format!("core-tx-pending.{}.json.tmp", Uuid::new_v4().simple()));
+    let json = serde_json::to_string_pretty(tx).context("序列化托管内核事务标记失败")?;
+    fs::write(&tmp_path, json).with_context(|| {
+        format!("写入托管内核事务标记临时文件失败: {}", tmp_path.display())
+    })?;
+    harden_program_data_path(&tmp_path);
+    if let Err(e) = replace_file_atomic_win(&tmp_path, &pending_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(anyhow!(
+            "原子写入托管内核事务标记 {} 失败: {e}",
+            pending_path.display()
+        ));
+    }
+    harden_program_data_path(&pending_path);
+    Ok(())
+}
+
+/// Loads `core-tx-pending.json` if present, propagating read/parse/security errors.
+pub fn load_pending_managed_core_tx(home_dir: &Path) -> Result<Option<ManagedCorePendingTx>> {
+    let pending_path = managed_core_tx_pending_path(home_dir);
+    match fs::symlink_metadata(&pending_path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(anyhow!(
+                "检查托管内核未完成事务标记失败 ({}): {e}",
+                pending_path.display()
+            ))
+        }
+    }
+    let core_dir = managed_core_dir(home_dir);
+    validate_path_no_reparse_ancestors(&core_dir)?;
+    ensure_regular_non_reparse_file(&pending_path)?;
+    let text = fs::read_to_string(&pending_path).with_context(|| {
+        format!("读取托管内核未完成事务标记失败: {}", pending_path.display())
+    })?;
+    let tx: ManagedCorePendingTx = serde_json::from_str(&text).with_context(|| {
+        format!("解析托管内核未完成事务标记失败: {}", pending_path.display())
+    })?;
+    if tx.schema_version != 1 {
+        bail!(
+            "不支持的托管内核未完成事务标记版本 ({}): {}",
+            tx.schema_version,
+            pending_path.display()
+        );
+    }
+    for fname in [
+        tx.bak_exe.as_deref(),
+        tx.bak_manifest.as_deref(),
+        tx.bak_alias.as_deref(),
+        tx.alias_name.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !is_safe_single_filename(fname) {
+            bail!("托管内核事务标记包含非法文件名: {fname}");
+        }
+    }
+    Ok(Some(tx))
+}
+
+/// Removes `core-tx-pending.json` if present.
+pub fn clear_pending_managed_core_tx(home_dir: &Path) -> Result<()> {
+    let pending_path = managed_core_tx_pending_path(home_dir);
+    match fs::remove_file(&pending_path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(anyhow!(
+            "清理托管内核事务标记失败 ({}): {e}",
+            pending_path.display()
+        )),
+    }
 }
 
 /// Validates that a URL belongs strictly to official MetaCubeX/mihomo GitHub release origins.
@@ -593,7 +724,9 @@ pub fn compute_has_update(
                 curr_norm != latest_norm
             }
         }
-        MihomoCoreChannel::Alpha => curr_norm != latest_norm,
+        MihomoCoreChannel::Alpha => {
+            !verified_version_matches_target(MihomoCoreChannel::Alpha, &curr_norm, &latest_norm)
+        }
     }
 }
 
@@ -1194,6 +1327,22 @@ mod tests {
             Some("alpha-9f8e7d6c"),
             "alpha-9f8e7d6c"
         ));
+        // Long/short commit hex hashes for the same Alpha build must not report spurious update
+        assert!(!compute_has_update(
+            MihomoCoreChannel::Alpha,
+            Some("alpha-123456789abc"),
+            "alpha-12345678"
+        ));
+        assert!(!compute_has_update(
+            MihomoCoreChannel::Alpha,
+            Some("alpha-12345678"),
+            "alpha-123456789abc"
+        ));
+        assert!(compute_has_update(
+            MihomoCoreChannel::Alpha,
+            Some("alpha-123456"),
+            "alpha-12345678"
+        ));
     }
 
     #[test]
@@ -1545,5 +1694,43 @@ mod tests {
         )
         .await;
         assert!(res_bad.is_err());
+    }
+
+    #[test]
+    fn verify_managed_core_integrity_does_not_cache_transient_io_errors() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = TestDir::new("antlane-mihomo-transient-lock");
+        let home_dir = dir.path().join("mihomo");
+        let core_dir = managed_core_dir(&home_dir);
+        fs::create_dir_all(&core_dir).unwrap();
+
+        let bin_path = managed_core_binary_path(&home_dir);
+        fs::write(&bin_path, b"genuine-managed-core-for-lock-test").unwrap();
+        let actual_sha = sha256_file_hex(&bin_path).unwrap();
+        let manifest = ManagedCoreManifest {
+            schema_version: 1,
+            version: "v1.19.35".to_string(),
+            channel: MihomoCoreChannel::Stable,
+            asset_name: "mihomo-windows-amd64-compatible-v1.19.35.zip".to_string(),
+            sha256: actual_sha,
+            updated_at_ms: 1000,
+        };
+        save_managed_core_manifest(&home_dir, &manifest).unwrap();
+        invalidate_managed_core_verification_cache(&home_dir);
+
+        // Lock binary exclusively so sha256_file_hex hits transient sharing violation
+        let exclusive_lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&bin_path)
+            .unwrap();
+        assert!(load_valid_managed_core(&home_dir).is_none());
+
+        // Release lock: cached lookup MUST recover immediately without sticking at `false`
+        drop(exclusive_lock);
+        assert!(load_valid_managed_core(&home_dir).is_some());
+        assert!(load_verified_managed_core_strict(&home_dir).is_some());
     }
 }

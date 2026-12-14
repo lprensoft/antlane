@@ -9853,6 +9853,7 @@ pub struct MihomoManager {
     proxies_cache_epoch: AtomicU64,
     runtime_config_generation: AtomicU64,
     profile_restore_epoch: AtomicU64,
+    managed_core_rollback_pending: AtomicBool,
     #[cfg(test)]
     fail_next_reload_error: Mutex<Option<String>>,
     #[cfg(test)]
@@ -9997,6 +9998,45 @@ impl ManagedCoreTxBackups {
         let _ = fs::remove_file(&self.bak_manifest);
         let _ = fs::remove_file(&self.bak_alias);
     }
+
+    fn to_pending_tx(
+        &self,
+        op: &str,
+        cfg: &MihomoConfig,
+        has_custom: bool,
+    ) -> Result<crate::mihomo_updater::ManagedCorePendingTx> {
+        let filename_str = |p: &Path| {
+            p.file_name()
+                .and_then(|s| s.to_str())
+                .map(str::to_string)
+        };
+        let alias_name = if !has_custom {
+            normalize_bundled_binary_name(cfg.bundled_binary_name.as_deref())?
+        } else {
+            None
+        };
+        Ok(crate::mihomo_updater::ManagedCorePendingTx {
+            schema_version: 1,
+            op: op.to_string(),
+            bak_exe: if self.had_prev_exe {
+                filename_str(&self.bak_exe)
+            } else {
+                None
+            },
+            bak_manifest: if self.had_prev_manifest {
+                filename_str(&self.bak_manifest)
+            } else {
+                None
+            },
+            bak_alias: if self.had_prev_alias {
+                filename_str(&self.bak_alias)
+            } else {
+                None
+            },
+            alias_name,
+            created_at_ms: crate::mihomo_profiles::now_unix_ms(),
+        })
+    }
 }
 
 #[derive(Debug, Default)]
@@ -10138,7 +10178,16 @@ impl MihomoManager {
                 (RoutingTemplateRegistry::default(), Some(msg))
             }
         };
-        let initial_last_error = registry_error.clone().or_else(|| tpl_registry_error.clone());
+        let pending_core_rollback = crate::mihomo_updater::has_pending_managed_core_tx(&home_dir);
+        let initial_last_error = registry_error
+            .clone()
+            .or_else(|| tpl_registry_error.clone())
+            .or_else(|| {
+                pending_core_rollback.then(|| {
+                    "检测到未完成的 Mihomo 内核更新回滚记录，将在恢复前阻止自动启动未确认内核"
+                        .to_string()
+                })
+            });
         let mihomo_log_path = home_dir.join("mihomo.log");
         let mgr = Arc::new(Self {
             config_file_path: cfg_file,
@@ -10216,6 +10265,7 @@ impl MihomoManager {
             proxies_cache_epoch: AtomicU64::new(0),
             runtime_config_generation: AtomicU64::new(0),
             profile_restore_epoch: AtomicU64::new(0),
+            managed_core_rollback_pending: AtomicBool::new(pending_core_rollback),
             #[cfg(test)]
             fail_next_reload_error: Mutex::new(None),
             #[cfg(test)]
@@ -10416,9 +10466,93 @@ impl MihomoManager {
         false
     }
 
+    async fn recover_pending_managed_core_tx_locked(&self) -> Result<bool> {
+        let Some(tx) = crate::mihomo_updater::load_pending_managed_core_tx(&self.home_dir)? else {
+            self.managed_core_rollback_pending.store(false, Ordering::Release);
+            return Ok(false);
+        };
+
+        if self.is_sidecar_running_locked().await {
+            self.stop_locked().await;
+        }
+
+        let core_dir = crate::mihomo_updater::managed_core_dir(&self.home_dir);
+        let managed_exe = crate::mihomo_updater::managed_core_binary_path(&self.home_dir);
+        let managed_manifest = crate::mihomo_updater::managed_core_manifest_path(&self.home_dir);
+        let mut errors = Vec::new();
+        let mut bak_paths = Vec::new();
+
+        if let Some(ref bak_name) = tx.bak_exe {
+            let bak_path = core_dir.join(bak_name);
+            if let Err(e) = restore_file_from_backup(&bak_path, &managed_exe) {
+                errors.push(format!("恢复托管内核文件失败: {e}"));
+            } else {
+                bak_paths.push(bak_path);
+            }
+        } else if let Err(e) = remove_file_if_present(&managed_exe) {
+            errors.push(format!("清理未确认托管内核文件失败: {e}"));
+        }
+
+        if let Some(ref bak_name) = tx.bak_manifest {
+            let bak_path = core_dir.join(bak_name);
+            if let Err(e) = restore_file_from_backup(&bak_path, &managed_manifest) {
+                errors.push(format!("恢复托管内核清单失败: {e}"));
+            } else {
+                bak_paths.push(bak_path);
+            }
+        } else if let Err(e) = remove_file_if_present(&managed_manifest) {
+            errors.push(format!("清理未确认托管内核清单失败: {e}"));
+        }
+
+        if let Some(ref alias_name) = tx.alias_name {
+            let alias_dest = self.bundled_alias_binary_path(alias_name);
+            if let Some(ref bak_name) = tx.bak_alias {
+                let bak_path = core_dir.join(bak_name);
+                if let Err(e) = restore_file_from_backup(&bak_path, &alias_dest) {
+                    errors.push(format!("恢复改名内核副本失败: {e}"));
+                } else {
+                    bak_paths.push(bak_path);
+                }
+            } else if let Err(e) = remove_file_if_present(&alias_dest) {
+                errors.push(format!("清理未确认改名内核副本失败: {e}"));
+            }
+        }
+
+        crate::mihomo_updater::invalidate_managed_core_verification_cache(&self.home_dir);
+        self.invalidate_bundled_alias_sync_cache();
+
+        if !errors.is_empty() {
+            let msg = format!(
+                "恢复未完成的 Mihomo 内核事务失败（已保留备份与未完成标记）：{}",
+                errors.join("；")
+            );
+            self.managed_core_rollback_pending.store(true, Ordering::Release);
+            *self.last_error.write().unwrap() = Some(msg.clone());
+            bail!(msg);
+        }
+
+        crate::mihomo_updater::clear_pending_managed_core_tx(&self.home_dir)?;
+        for bak in bak_paths {
+            let _ = fs::remove_file(bak);
+        }
+        self.managed_core_rollback_pending.store(false, Ordering::Release);
+        {
+            let mut err_guard = self.last_error.write().unwrap();
+            if err_guard.as_deref().is_some_and(|s| s.contains("回滚") || s.contains("事务")) {
+                *err_guard = None;
+            }
+        }
+        info!("Recovered pending managed mihomo core transaction ({})", tx.op);
+        Ok(true)
+    }
+
     pub async fn reconcile_managed_core_on_startup(&self) {
-        let bundled_ver = self.probe_bundled_version().await;
         let _life = self.lifecycle_lock.lock().await;
+        if let Err(e) = self.recover_pending_managed_core_tx_locked().await {
+            warn!("Failed recovering pending managed core transaction on startup: {}", e);
+            return;
+        }
+        let bundled_ver = self.probe_bundled_version().await;
         if Self::reconcile_managed_core_with_bundled_version(&self.home_dir, bundled_ver.as_deref())
         {
             self.invalidate_bundled_alias_sync_cache();
@@ -10877,6 +11011,12 @@ impl MihomoManager {
 
     pub async fn sync_bundled_alias_on_startup(&self) -> Result<bool> {
         let _life = self.lifecycle_lock.lock().await;
+        if self.managed_core_rollback_pending.load(Ordering::Acquire) {
+            warn!(
+                "Skipping bundled alias startup sync/cleanup because a pending managed core rollback could not be recovered yet"
+            );
+            return Ok(false);
+        }
         if self.config_load_failed.load(Ordering::Acquire) {
             warn!(
                 "Skipping bundled alias startup sync/cleanup because {} failed to load or is missing while managed alias records exist; preserving existing managed copies",
@@ -12729,6 +12869,11 @@ impl MihomoManager {
         }
 
         self.prepare_home_dir_and_geoip();
+        if self.managed_core_rollback_pending.load(Ordering::Acquire) {
+            let msg = "存在未完成的 Mihomo 内核更新回滚记录，已阻止启动未确认内核；请重启服务或重新执行恢复内置版".to_string();
+            *self.last_error.write().unwrap() = Some(msg.clone());
+            bail!(msg);
+        }
         let cfg = self.config.read().unwrap().clone();
         let has_custom = cfg
             .custom_binary_path
@@ -17441,9 +17586,16 @@ impl MihomoManager {
             }
         }
 
-        // Step 2: Atomic overlay swap under lifecycle_lock.
+        // Step 2: Recover any prior pending rollback, prepare backups + pending marker, then swap under lifecycle_lock.
         on_phase(MihomoCoreUpdatePhase::Swapping);
         let _life = self.lifecycle_lock.lock().await;
+        let recovered_pending = match self.recover_pending_managed_core_tx_locked().await {
+            Ok(v) => v,
+            Err(e) => {
+                cleanup_staged();
+                return Err(e);
+            }
+        };
         let cfg = self.config.read().unwrap().clone();
         let has_custom = cfg
             .custom_binary_path
@@ -17457,8 +17609,24 @@ impl MihomoManager {
                 return Err(e);
             }
         };
+        let pending_tx = match backups.to_pending_tx("apply", &cfg, has_custom) {
+            Ok(tx) => tx,
+            Err(e) => {
+                backups.cleanup();
+                cleanup_staged();
+                return Err(e);
+            }
+        };
+        if let Err(e) =
+            crate::mihomo_updater::save_pending_managed_core_tx(&self.home_dir, &pending_tx)
+        {
+            backups.cleanup();
+            cleanup_staged();
+            return Err(e);
+        }
 
         let was_running = self.is_sidecar_running_locked().await;
+        let should_start_after = was_running || recovered_pending;
         if !has_custom && was_running {
             self.stop_locked().await;
         }
@@ -17489,22 +17657,39 @@ impl MihomoManager {
                     &backups,
                     &cfg,
                     has_custom,
-                    was_running,
+                    should_start_after,
                     block_ipv6_on_proxy,
                     bundled_fallback,
                     &mut pre_start_hook,
                 )
                 .await;
-            return Err(format_managed_core_tx_failure(
+            let err = format_managed_core_tx_failure(
                 "安装新托管内核文件失败",
                 &install_err,
                 &report,
-            ));
+            );
+            if !report.is_fully_recovered() {
+                *self.last_error.write().unwrap() = Some(err.to_string());
+            }
+            return Err(err);
         }
 
-        // Step 3: Sync alias (if enabled), update WFP exemption, and restart sidecar.
+        // Step 3: Verify integrity on disk, sync alias, update WFP exemption, restart sidecar,
+        // and confirm the newly installed managed core actually took effect before committing.
         on_phase(MihomoCoreUpdatePhase::Restarting);
         let apply_res: Result<()> = async {
+            let Some((verified_bin, verified_manifest)) =
+                crate::mihomo_updater::load_verified_managed_core_strict(&self.home_dir)
+            else {
+                bail!("新安装的托管内核完整性校验失败或当前无法读取");
+            };
+            if verified_bin != backups.managed_exe
+                || !verified_manifest.sha256.eq_ignore_ascii_case(&manifest.sha256)
+                || verified_manifest.version != manifest.version
+            {
+                bail!("新安装的托管内核与预期清单不一致");
+            }
+
             if !has_custom && cfg.bundled_binary_name.is_some() {
                 self.sync_bundled_alias_with_source(
                     &cfg,
@@ -17522,8 +17707,56 @@ impl MihomoManager {
                 let next_exe = self.verified_wfp_exempt_binary_path_for_config(&cfg);
                 hook(next_exe).await?;
             }
-            if !has_custom && cfg.enabled && was_running {
+            if !has_custom && cfg.enabled && should_start_after {
                 self.start_locked(block_ipv6_on_proxy).await?;
+            }
+
+            // Re-verify post-start before deleting backups / committing transaction.
+            let Some((commit_bin, commit_manifest)) =
+                crate::mihomo_updater::load_verified_managed_core_strict(&self.home_dir)
+            else {
+                bail!("提交更新前校验新托管内核失败或文件当前不可读取");
+            };
+            if commit_bin != backups.managed_exe
+                || !commit_manifest.sha256.eq_ignore_ascii_case(&manifest.sha256)
+                || commit_manifest.version != manifest.version
+            {
+                bail!("提交更新前发现托管内核文件与预期清单不一致");
+            }
+            if !has_custom {
+                let expected_active_bin = if let Some(ref alias_dest) = backups.alias_dest {
+                    let alias_sha = crate::mihomo_updater::sha256_file_hex(alias_dest)
+                        .with_context(|| {
+                            format!("提交更新前读取改名副本 {} 失败", alias_dest.display())
+                        })?;
+                    if !alias_sha.eq_ignore_ascii_case(&manifest.sha256) {
+                        bail!("提交更新前发现改名内核副本摘要与新内核不一致");
+                    }
+                    alias_dest.clone()
+                } else {
+                    backups.managed_exe.clone()
+                };
+                let resolved_active = self.resolve_binary_path_for_config(&cfg)?;
+                if resolved_active != expected_active_bin {
+                    bail!(
+                        "新托管内核未能生效（当前解析为 {}，预期为 {}）",
+                        resolved_active.display(),
+                        expected_active_bin.display()
+                    );
+                }
+                if cfg.enabled && should_start_after {
+                    let mut rt_guard = self.runtime.lock().await;
+                    let active_matches = rt_guard.as_mut().is_some_and(|rt| {
+                        rt.binary_path == expected_active_bin
+                            && matches!(rt.child.try_wait(), Ok(None))
+                    });
+                    if !active_matches {
+                        bail!(
+                            "新托管内核未成功作为活动进程运行（预期路径 {}）",
+                            expected_active_bin.display()
+                        );
+                    }
+                }
             }
             Ok(())
         }
@@ -17539,19 +17772,27 @@ impl MihomoManager {
                     &backups,
                     &cfg,
                     has_custom,
-                    was_running,
+                    should_start_after,
                     block_ipv6_on_proxy,
                     bundled_fallback,
                     &mut pre_start_hook,
                 )
                 .await;
-            return Err(format_managed_core_tx_failure(
+            let err = format_managed_core_tx_failure(
                 "新内核启动或应用失败",
                 &apply_err,
                 &report,
-            ));
+            );
+            if !report.is_fully_recovered() {
+                *self.last_error.write().unwrap() = Some(err.to_string());
+            }
+            return Err(err);
         }
 
+        if let Err(e) = crate::mihomo_updater::clear_pending_managed_core_tx(&self.home_dir) {
+            warn!("Failed clearing pending managed core tx marker after apply: {}", e);
+        }
+        self.managed_core_rollback_pending.store(false, Ordering::Release);
         backups.cleanup();
         Ok(manifest.to_info())
     }
@@ -17587,23 +17828,58 @@ impl MihomoManager {
         validate_path_no_reparse_ancestors(&bundled_exe)?;
 
         let _life = self.lifecycle_lock.lock().await;
+        let recovered_pending = self.recover_pending_managed_core_tx_locked().await?;
         let managed_exe = crate::mihomo_updater::managed_core_binary_path(&self.home_dir);
         let managed_manifest = crate::mihomo_updater::managed_core_manifest_path(&self.home_dir);
-        if fs::symlink_metadata(&managed_exe).is_err()
-            && fs::symlink_metadata(&managed_manifest).is_err()
-        {
-            return Ok(());
-        }
-
         let cfg = self.config.read().unwrap().clone();
         let has_custom = cfg
             .custom_binary_path
             .as_deref()
             .map(str::trim)
             .is_some_and(|s| !s.is_empty());
+        if fs::symlink_metadata(&managed_exe).is_err()
+            && fs::symlink_metadata(&managed_manifest).is_err()
+        {
+            if recovered_pending && !has_custom && cfg.enabled && !self.is_sidecar_running_locked().await {
+                if cfg.bundled_binary_name.is_some() {
+                    self.sync_bundled_alias_with_source(
+                        &cfg,
+                        None,
+                        Some(&bundled_exe),
+                        BundledAliasSyncOptions {
+                            allow_stop_running: true,
+                            cleanup_stale: false,
+                            force_full_verify: true,
+                        },
+                    )
+                    .await?;
+                }
+                if let Some(hook) = pre_start_hook.as_mut() {
+                    let next_exe = self.verified_wfp_exempt_binary_path_for_config(&cfg);
+                    hook(next_exe).await?;
+                }
+                self.start_locked(block_ipv6_on_proxy).await?;
+            }
+            return Ok(());
+        }
+
         let backups = self.prepare_managed_core_tx_backups(&cfg, has_custom, "reset-bak")?;
+        let pending_tx = match backups.to_pending_tx("reset", &cfg, has_custom) {
+            Ok(tx) => tx,
+            Err(e) => {
+                backups.cleanup();
+                return Err(e);
+            }
+        };
+        if let Err(e) =
+            crate::mihomo_updater::save_pending_managed_core_tx(&self.home_dir, &pending_tx)
+        {
+            backups.cleanup();
+            return Err(e);
+        }
 
         let was_running = self.is_sidecar_running_locked().await;
+        let should_start_after = was_running || recovered_pending;
         if !has_custom && was_running {
             self.stop_locked().await;
         }
@@ -17625,17 +17901,21 @@ impl MihomoManager {
                     &backups,
                     &cfg,
                     has_custom,
-                    was_running,
+                    should_start_after,
                     block_ipv6_on_proxy,
                     Some(&bundled_exe),
                     &mut pre_start_hook,
                 )
                 .await;
-            return Err(format_managed_core_tx_failure(
+            let final_err = format_managed_core_tx_failure(
                 "移除托管内核文件失败",
                 &err,
                 &report,
-            ));
+            );
+            if !report.is_fully_recovered() {
+                *self.last_error.write().unwrap() = Some(final_err.to_string());
+            }
+            return Err(final_err);
         }
 
         let apply_res: Result<()> = async {
@@ -17656,8 +17936,31 @@ impl MihomoManager {
                 let next_exe = self.verified_wfp_exempt_binary_path_for_config(&cfg);
                 hook(next_exe).await?;
             }
-            if !has_custom && cfg.enabled && was_running {
+            if !has_custom && cfg.enabled && should_start_after {
                 self.start_locked(block_ipv6_on_proxy).await?;
+            }
+            if fs::symlink_metadata(&backups.managed_exe).is_ok()
+                || fs::symlink_metadata(&backups.managed_manifest).is_ok()
+            {
+                bail!("恢复内置内核后仍检测到残留托管内核文件");
+            }
+            if !has_custom && cfg.enabled && should_start_after {
+                let expected_active_bin = if let Some(ref alias_dest) = backups.alias_dest {
+                    alias_dest.clone()
+                } else {
+                    bundled_exe.clone()
+                };
+                let mut rt_guard = self.runtime.lock().await;
+                let active_matches = rt_guard.as_mut().is_some_and(|rt| {
+                    rt.binary_path == expected_active_bin
+                        && matches!(rt.child.try_wait(), Ok(None))
+                });
+                if !active_matches {
+                    bail!(
+                        "恢复内置内核后活动进程未运行在预期内置路径 ({})",
+                        expected_active_bin.display()
+                    );
+                }
             }
             Ok(())
         }
@@ -17669,19 +17972,27 @@ impl MihomoManager {
                     &backups,
                     &cfg,
                     has_custom,
-                    was_running,
+                    should_start_after,
                     block_ipv6_on_proxy,
                     Some(&bundled_exe),
                     &mut pre_start_hook,
                 )
                 .await;
-            return Err(format_managed_core_tx_failure(
+            let final_err = format_managed_core_tx_failure(
                 "恢复随软件内置内核失败",
                 &apply_err,
                 &report,
-            ));
+            );
+            if !report.is_fully_recovered() {
+                *self.last_error.write().unwrap() = Some(final_err.to_string());
+            }
+            return Err(final_err);
         }
 
+        if let Err(e) = crate::mihomo_updater::clear_pending_managed_core_tx(&self.home_dir) {
+            warn!("Failed clearing pending managed core tx marker after reset: {}", e);
+        }
+        self.managed_core_rollback_pending.store(false, Ordering::Release);
         backups.cleanup();
         Ok(())
     }
@@ -17848,7 +18159,17 @@ impl MihomoManager {
         }
 
         if report.is_fully_recovered() {
+            if let Err(e) = crate::mihomo_updater::clear_pending_managed_core_tx(&self.home_dir) {
+                warn!("Failed clearing pending managed core tx marker on rollback: {}", e);
+            }
             backups.cleanup();
+            self.managed_core_rollback_pending.store(false, Ordering::Release);
+        } else {
+            self.managed_core_rollback_pending.store(true, Ordering::Release);
+            warn!(
+                "Managed core rollback incomplete (file_errors={:?}, wfp_error={:?}, restart_error={:?}); retaining pending tx marker and blocking watchdog auto-start",
+                report.file_errors, report.wfp_error, report.restart_error
+            );
         }
         report
     }
@@ -17942,6 +18263,11 @@ impl MihomoManager {
                 self.stop_locked().await;
                 return true;
             }
+            return false;
+        }
+        if self.managed_core_rollback_pending.load(Ordering::Acquire)
+            || crate::mihomo_updater::has_pending_managed_core_tx(&self.home_dir)
+        {
             return false;
         }
 
@@ -46801,6 +47127,286 @@ proxies:
         assert!(leftover_reset_baks.is_empty());
 
         mgr.stop().await;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn apply_staged_managed_core_fails_and_rolls_back_when_new_managed_core_unreadable_instead_of_bundled_fallback() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let real_bundled = repo_bundled_mihomo_path();
+        assert!(real_bundled.is_file());
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-managed-unreadable-commit-{}-{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+
+        let prev_manifest = seed_valid_managed_core_from_binary(
+            &mgr.home_dir,
+            &real_bundled,
+            "v1.19.1",
+            MihomoCoreChannel::Stable,
+        );
+        {
+            let mut guard = mgr.config.write().unwrap();
+            guard.enabled = true;
+            save_mihomo_config_file(&mgr.config_file_path, &guard).unwrap();
+        }
+        mgr.start(false).await.unwrap();
+        assert_eq!(mgr.status().await.core_source, MihomoCoreSource::Managed);
+
+        // Case A (running, enabled=true): another process exclusively locks mihomo-managed.exe
+        // right before start_locked; commit verification must reject fallback and retain pending tx
+        // until the external lock releases and recovery runs.
+        let staged_exe = dir.join("staged-v1.19.9.exe");
+        fs::copy(&real_bundled, &staged_exe).unwrap();
+        let staged_sha = crate::mihomo_updater::sha256_file_hex(&staged_exe).unwrap();
+        let next_manifest = crate::mihomo_updater::ManagedCoreManifest {
+            schema_version: 1,
+            version: "v1.19.9".to_string(),
+            channel: MihomoCoreChannel::Stable,
+            asset_name: "mihomo-windows-amd64-compatible-v1.19.9.zip".to_string(),
+            sha256: staged_sha.clone(),
+            updated_at_ms: 1_700_000_000_500,
+        };
+
+        let managed_bin_path = crate::mihomo_updater::managed_core_binary_path(&mgr.home_dir);
+        let held_lock: Arc<Mutex<Option<fs::File>>> = Arc::new(Mutex::new(None));
+        let lock_for_hook = Arc::clone(&held_lock);
+        let bin_for_hook = managed_bin_path.clone();
+        let hook_running: PreStartBinaryHook<'static> = Box::new(move |_exe| {
+            let lock_slot = Arc::clone(&lock_for_hook);
+            let bin_p = bin_for_hook.clone();
+            Box::pin(async move {
+                let mut guard = lock_slot.lock().unwrap();
+                if guard.is_none() {
+                    let file = fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .share_mode(0)
+                        .open(&bin_p)
+                        .unwrap();
+                    *guard = Some(file);
+                }
+                Ok(())
+            })
+        });
+
+        let err_running = mgr
+            .apply_staged_managed_core_with_bundled_source(
+                &staged_exe,
+                next_manifest.clone(),
+                false,
+                Some(&real_bundled),
+                Some(hook_running),
+                |_| {},
+            )
+            .await
+            .unwrap_err();
+        let msg_running = err_running.to_string();
+        assert!(
+            msg_running.contains("新内核启动或应用失败"),
+            "expected apply failure when managed core is unreadable: {msg_running}"
+        );
+        assert!(crate::mihomo_updater::has_pending_managed_core_tx(&mgr.home_dir));
+
+        // Release external lock and trigger recovery -> v1.19.1 is cleanly restored and verified.
+        *held_lock.lock().unwrap() = None;
+        mgr.reconcile_managed_core_on_startup().await;
+        assert!(!crate::mihomo_updater::has_pending_managed_core_tx(&mgr.home_dir));
+        let (_, restored_a) =
+            crate::mihomo_updater::load_valid_managed_core(&mgr.home_dir).unwrap();
+        assert_eq!(restored_a.version, prev_manifest.version);
+
+        // Case B (stopped / disabled): even when start_locked does not run, pre-commit strict check
+        // must catch integrity failure (fallback to Bundled) and roll back immediately to v1.19.1.
+        mgr.stop().await;
+        {
+            let mut guard = mgr.config.write().unwrap();
+            guard.enabled = false;
+            save_mihomo_config_file(&mgr.config_file_path, &guard).unwrap();
+        }
+        let staged_exe_2 = dir.join("staged-v1.19.10.exe");
+        fs::copy(&real_bundled, &staged_exe_2).unwrap();
+        let corrupt_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let corrupt_calls_for_hook = Arc::clone(&corrupt_calls);
+        let bin_for_corrupt = managed_bin_path.clone();
+        let hook_disabled: PreStartBinaryHook<'static> = Box::new(move |_exe| {
+            let calls = Arc::clone(&corrupt_calls_for_hook);
+            let bin_p = bin_for_corrupt.clone();
+            Box::pin(async move {
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    fs::write(&bin_p, b"corrupted-after-hook").unwrap();
+                }
+                Ok(())
+            })
+        });
+
+        let err_disabled = mgr
+            .apply_staged_managed_core_with_bundled_source(
+                &staged_exe_2,
+                next_manifest,
+                false,
+                Some(&real_bundled),
+                Some(hook_disabled),
+                |_| {},
+            )
+            .await
+            .unwrap_err();
+        let msg_disabled = err_disabled.to_string();
+        assert!(
+            msg_disabled.contains("已自动回滚并恢复原内核运行"),
+            "expected fail-closed rollback even when sidecar is disabled: {msg_disabled}"
+        );
+        let (_, restored_b) =
+            crate::mihomo_updater::load_verified_managed_core_strict(&mgr.home_dir).unwrap();
+        assert_eq!(restored_b.version, prev_manifest.version);
+        assert!(!crate::mihomo_updater::has_pending_managed_core_tx(&mgr.home_dir));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn watchdog_blocks_unconfirmed_managed_core_after_rollback_failure_and_startup_recovers_pending_tx() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let real_bundled = repo_bundled_mihomo_path();
+        assert!(real_bundled.is_file());
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-managed-watchdog-block-{}-{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let mgr1 = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+
+        // Start from a Bundled alias (core_source = Bundled, no managed overlay) so the initial state
+        // uses repo's real mihomo.exe cleanly inside cargo test without needing target/debug/deps/mihomo.exe.
+        let mut cfg = mgr1.config.read().unwrap().clone();
+        cfg.enabled = true;
+        cfg.bundled_binary_name = Some("prev-bundled-alias.exe".to_string());
+        let existing = mgr1.config.read().unwrap().clone();
+        mgr1.save_config_locked_inner_with_bundled_source(
+            cfg,
+            existing,
+            false,
+            true,
+            false,
+            None,
+            Some(&real_bundled),
+            None,
+        )
+        .await
+        .unwrap();
+        let alias_path = mgr1.bundled_alias_binary_path("prev-bundled-alias.exe");
+        assert!(alias_path.is_file());
+        let orig_alias_sha = crate::mihomo_updater::sha256_file_hex(&alias_path).unwrap();
+        assert!(mgr1.status().await.running);
+        assert_eq!(mgr1.status().await.core_source, MihomoCoreSource::Bundled);
+
+        let staged_exe = dir.join("staged-v1.19.10.exe");
+        fs::copy(&real_bundled, &staged_exe).unwrap();
+        let staged_sha = crate::mihomo_updater::sha256_file_hex(&staged_exe).unwrap();
+        let next_manifest = crate::mihomo_updater::ManagedCoreManifest {
+            schema_version: 1,
+            version: "v1.19.10".to_string(),
+            channel: MihomoCoreChannel::Stable,
+            asset_name: "mihomo-windows-amd64-compatible-v1.19.10.zip".to_string(),
+            sha256: staged_sha,
+            updated_at_ms: 1_700_000_000_600,
+        };
+
+        let managed_bin = crate::mihomo_updater::managed_core_binary_path(&mgr1.home_dir);
+        let managed_manifest = crate::mihomo_updater::managed_core_manifest_path(&mgr1.home_dir);
+        let locks: Arc<Mutex<Option<(fs::File, fs::File)>>> = Arc::new(Mutex::new(None));
+        let locks_for_hook = Arc::clone(&locks);
+        let bin_for_hook = managed_bin.clone();
+        let manifest_for_hook = managed_manifest.clone();
+        let hook: PreStartBinaryHook<'static> = Box::new(move |_exe| {
+            let lock_slot = Arc::clone(&locks_for_hook);
+            let bin_p = bin_for_hook.clone();
+            let man_p = manifest_for_hook.clone();
+            Box::pin(async move {
+                let mut guard = lock_slot.lock().unwrap();
+                if guard.is_none() {
+                    let f1 = fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .share_mode(0)
+                        .open(&bin_p)
+                        .unwrap();
+                    let f2 = fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .share_mode(0)
+                        .open(&man_p)
+                        .unwrap();
+                    *guard = Some((f1, f2));
+                }
+                bail!("injected apply failure while files are locked");
+            })
+        });
+
+        let err = mgr1
+            .apply_staged_managed_core_with_bundled_source(
+                &staged_exe,
+                next_manifest,
+                false,
+                None,
+                Some(hook),
+                |_| {},
+            )
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("自动回滚未完全成功"),
+            "expected incomplete rollback error, got: {msg}"
+        );
+        assert!(mgr1.managed_core_rollback_pending.load(Ordering::Acquire));
+        assert!(crate::mihomo_updater::has_pending_managed_core_tx(&mgr1.home_dir));
+        assert!(!mgr1.status().await.running);
+
+        // Release locks: previously, watchdog would now boot the failed managed core!
+        *locks.lock().unwrap() = None;
+        assert!(!mgr1.reconcile_watchdog(false).await);
+        assert!(!mgr1.status().await.running);
+        assert!(mgr1.start(false).await.is_err());
+        assert!(!mgr1.status().await.running);
+
+        // Simulate service restart: new MihomoManager sees pending tx marker and blocks watchdog
+        // until startup recovery restores the pre-tx state.
+        drop(mgr1);
+        let mgr2 = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+        assert!(mgr2.managed_core_rollback_pending.load(Ordering::Acquire));
+        assert!(!mgr2.reconcile_watchdog(false).await);
+        assert!(!mgr2.status().await.running);
+
+        mgr2.reconcile_managed_core_on_startup().await;
+        assert!(!mgr2.managed_core_rollback_pending.load(Ordering::Acquire));
+        assert!(!crate::mihomo_updater::has_pending_managed_core_tx(&mgr2.home_dir));
+        assert!(!managed_bin.exists());
+        assert!(!managed_manifest.exists());
+        assert_eq!(
+            crate::mihomo_updater::sha256_file_hex(&alias_path).unwrap(),
+            orig_alias_sha
+        );
+
+        assert!(mgr2.reconcile_watchdog(false).await);
+        let st2 = mgr2.status().await;
+        assert!(st2.running);
+        assert_eq!(st2.core_source, MihomoCoreSource::Bundled);
+
+        mgr2.stop().await;
         let _ = fs::remove_dir_all(&dir);
     }
 }
