@@ -1205,10 +1205,14 @@ export function RulesPage({
     if (adminUnavailable || ruleCoordinator.isPending(rule.id)) return;
     onError(null);
     void ruleCoordinator.updateRuleRealtime(rule, patch, {
-      onAppliedToForm: (updated) => {
+      onAppliedToForm: (updated, appliedPatch) => {
         if (mountedRef.current && editingRule && ruleId === rule.id) {
-          setRuleEnabled(updated.enabled);
-          setKillSwitch(updated.kill_switch);
+          if ("enabled" in appliedPatch && appliedPatch.enabled !== undefined) {
+            setRuleEnabled(updated.enabled);
+          }
+          if ("kill_switch" in appliedPatch && appliedPatch.kill_switch !== undefined) {
+            setKillSwitch(updated.kill_switch);
+          }
         }
       },
       onError: (err) => {

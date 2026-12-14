@@ -58,7 +58,7 @@ export interface SaveFormRuleParams {
 }
 
 export interface RealtimeRulePatchHooks {
-  onAppliedToForm?: (updated: AppRule) => void;
+  onAppliedToForm?: (updated: AppRule, patch: Partial<AppRule>) => void;
   onError?: (err: unknown) => void;
 }
 
@@ -77,6 +77,8 @@ export interface RuleMutationCoordinatorDeps {
   api: RuleMutationApi;
   onRefreshStatus: (force?: boolean) => Promise<void>;
   onOptimisticRulePatch: (updated: AppRule) => void;
+  onRuleSavedLocal?: (saved: AppRule) => void;
+  onRuleDeletedLocal?: (ruleId: string) => void;
   onPendingChange?: (
     ruleId: string,
     pending: boolean,
@@ -217,6 +219,7 @@ export function createRuleMutationCoordinator(
       };
       calledSaveApi = true;
       await deps.api.saveRule(finalRule);
+      deps.onRuleSavedLocal?.(finalRule);
       if (!params.shouldUpdateUi || params.shouldUpdateUi()) {
         params.onSuccess?.();
       }
@@ -247,11 +250,12 @@ export function createRuleMutationCoordinator(
     try {
       const updated: AppRule = { ...rule, ...patch };
       deps.onOptimisticRulePatch(updated);
-      hooks?.onAppliedToForm?.(updated);
       await deps.api.saveRule(updated);
+      hooks?.onAppliedToForm?.(updated, patch);
       await deps.onRefreshStatus(true);
       return { status: "ok" };
     } catch (err) {
+      deps.onOptimisticRulePatch(rule);
       hooks?.onError?.(err);
       await deps.onRefreshStatus(true);
       return { status: "error", error: err };
@@ -270,6 +274,7 @@ export function createRuleMutationCoordinator(
     setPending(ruleId, true);
     try {
       await deps.api.deleteRule(ruleId);
+      deps.onRuleDeletedLocal?.(ruleId);
       hooks?.onDeleted?.();
       await deps.onRefreshStatus(true);
       return { status: "ok" };

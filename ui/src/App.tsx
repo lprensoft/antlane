@@ -1432,12 +1432,53 @@ export default function App() {
   const optimisticRulePatchRef = useRef(handleOptimisticRulePatch);
   optimisticRulePatchRef.current = handleOptimisticRulePatch;
 
+  const handleLocalRuleSaved = (saved: AppRule) => {
+    statusReqSeqRef.current += 1;
+    setStatus((prev) => {
+      if (!prev) return prev;
+      const exists = prev.config.rules.some((item) => item.id === saved.id);
+      const nextRules = exists
+        ? prev.config.rules.map((item) => (item.id === saved.id ? saved : item))
+        : [...prev.config.rules, saved];
+      return {
+        ...prev,
+        config: {
+          ...prev.config,
+          rules: nextRules,
+        },
+      };
+    });
+  };
+
+  const localRuleSavedRef = useRef(handleLocalRuleSaved);
+  localRuleSavedRef.current = handleLocalRuleSaved;
+
+  const handleLocalRuleDeleted = (ruleId: string) => {
+    statusReqSeqRef.current += 1;
+    setStatus((prev) =>
+      prev
+        ? {
+            ...prev,
+            config: {
+              ...prev.config,
+              rules: prev.config.rules.filter((item) => item.id !== ruleId),
+            },
+          }
+        : prev,
+    );
+  };
+
+  const localRuleDeletedRef = useRef(handleLocalRuleDeleted);
+  localRuleDeletedRef.current = handleLocalRuleDeleted;
+
   const ruleCoordinatorRef = useRef<RuleMutationCoordinator | null>(null);
   if (!ruleCoordinatorRef.current) {
     ruleCoordinatorRef.current = createRuleMutationCoordinator({
       api,
       onRefreshStatus: (force) => refreshStatusRef.current(force),
       onOptimisticRulePatch: (updated) => optimisticRulePatchRef.current(updated),
+      onRuleSavedLocal: (saved) => localRuleSavedRef.current(saved),
+      onRuleDeletedLocal: (ruleId) => localRuleDeletedRef.current(ruleId),
       onPendingChange: (ruleId, pending, pendingMap) => {
         if (pending) {
           pendingRuleIdsRef.current.add(ruleId);
