@@ -453,6 +453,22 @@ export interface InstalledAppInfo {
   aliases?: string[];
 }
 
+export type ResolvedRuleTargetKind = "executable_path" | "package_family";
+
+export type ResolvedRuleSource =
+  | "executable"
+  | "windows_apps_exe"
+  | "app_exec_alias"
+  | "shortcut"
+  | "msix_package_file";
+
+export interface ResolvedRuleTarget {
+  kind: ResolvedRuleTargetKind;
+  pattern: string;
+  suggested_name?: string | null;
+  source: ResolvedRuleSource;
+}
+
 export interface EngineStatus {
   service_running: boolean;
   engine_enabled: boolean;

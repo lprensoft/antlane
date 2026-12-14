@@ -4,6 +4,7 @@ mod autostart;
 mod exe_icon;
 mod ipc_client;
 mod process_picker;
+mod rule_file_resolver;
 mod service_bootstrap;
 mod single_instance;
 mod tray;
@@ -537,6 +538,40 @@ fn pick_executable() -> Option<String> {
         .add_filter("Windows Executable", &["exe"])
         .pick_file()
         .map(|p| p.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+async fn pick_rule_target_file() -> Result<Option<rule_file_resolver::ResolvedRuleTarget>, String> {
+    tokio::task::spawn_blocking(|| {
+        let picked = rfd::FileDialog::new()
+            .add_filter(
+                "Supported App / Package / Shortcut",
+                &["exe", "lnk", "msix", "msixbundle", "appx", "appxbundle"],
+            )
+            .add_filter("Windows Executable", &["exe"])
+            .add_filter("Windows Shortcut", &["lnk"])
+            .add_filter(
+                "MSIX / APPX Package",
+                &["msix", "msixbundle", "appx", "appxbundle"],
+            )
+            .pick_file();
+        let Some(path) = picked else {
+            return Ok(None);
+        };
+        let raw = path.to_string_lossy().into_owned();
+        rule_file_resolver::resolve_rule_target_file(&raw).map(Some)
+    })
+    .await
+    .map_err(map_err)?
+}
+
+#[tauri::command]
+async fn inspect_rule_target_path(
+    raw_path: String,
+) -> Result<Option<rule_file_resolver::ResolvedRuleTarget>, String> {
+    tokio::task::spawn_blocking(move || rule_file_resolver::inspect_pasted_rule_target(&raw_path))
+        .await
+        .map_err(map_err)
 }
 
 #[tauri::command]
@@ -1952,6 +1987,8 @@ pub fn run() {
             sync_wfp,
             reload_windivert,
             pick_executable,
+            pick_rule_target_file,
+            inspect_rule_target_path,
             pick_directory,
             save_mihomo_config,
             save_user_mihomo_config,

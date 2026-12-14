@@ -28,6 +28,7 @@ import type {
   PickedYamlFile,
   ProxyHealthStatus,
   ProxyServerConfig,
+  ResolvedRuleTarget,
   ResolvedTheme,
   RoutingTemplateDetail,
   RoutingTemplatesResult,
@@ -79,6 +80,10 @@ export const api = {
   syncWfp: () => invoke<void>("sync_wfp"),
   reloadWinDivert: () => invoke<void>("reload_windivert"),
   pickExecutable: () => invoke<string | null>("pick_executable"),
+  pickRuleTargetFile: () =>
+    invoke<ResolvedRuleTarget | null>("pick_rule_target_file"),
+  inspectRuleTargetPath: (rawPath: string) =>
+    invoke<ResolvedRuleTarget | null>("inspect_rule_target_path", { rawPath }),
   pickDirectory: () => invoke<string | null>("pick_directory"),
   saveMihomoConfig: (config: MihomoConfig, applyBundledBinaryName = false) =>
     invoke<void>("save_mihomo_config", { config, applyBundledBinaryName }),

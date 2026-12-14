@@ -1,4 +1,11 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ClipboardEvent,
+  type FormEvent,
+} from "react";
 import { api } from "../api";
 import type { TranslationKey } from "../i18n";
 import {
@@ -11,6 +18,7 @@ import {
   type MatchMode,
   type MihomoProxiesSnapshot,
   type ProxyServerConfig,
+  type ResolvedRuleTarget,
   type RuleAction,
   type RunningProcessInfo,
   type WslProxyConfig,
@@ -145,6 +153,28 @@ function formatPickerAliases(aliases: string[] | undefined, query: string): stri
   return extra > 0 ? `${head} (+${extra})` : head;
 }
 
+function stripOuterQuotesIfLocalFilePath(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (trimmed.length < 2) return null;
+  const quoted =
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'"));
+  if (!quoted) return null;
+  const inner = trimmed.slice(1, -1).trim();
+  if (!/^(?:\\\\\?\\|\\\\\.\\)?[a-z]:[/\\]/i.test(inner)) {
+    return null;
+  }
+  return inner;
+}
+
+function looksInspectableLocalFilePath(raw: string): boolean {
+  const inner = stripOuterQuotesIfLocalFilePath(raw) ?? raw.trim();
+  if (!/^(?:\\\\\?\\|\\\\\.\\)?[a-z]:[/\\]/i.test(inner)) {
+    return false;
+  }
+  return /\.(?:exe|lnk|msix|msixbundle|appx|appxbundle)$/i.test(inner);
+}
+
 interface RulesPageProps {
   status: EngineStatus | null;
   serviceOffline: boolean;
@@ -182,6 +212,7 @@ export function RulesPage({
 }: RulesPageProps) {
   const processReqSeqRef = useRef(0);
   const installedReqSeqRef = useRef(0);
+  const inspectPathReqSeqRef = useRef(0);
   const pendingRuleIdsRef = useRef<Set<string>>(new Set());
   const directBypassGroupRef = useRef<HTMLDivElement | null>(null);
   const wslGroupRef = useRef<HTMLDivElement | null>(null);
@@ -242,6 +273,9 @@ export function RulesPage({
   const [processPickerError, setProcessPickerError] = useState<string | null>(null);
   const [processesLoaded, setProcessesLoaded] = useState(false);
   const [processSearch, setProcessSearch] = useState("");
+  const [inspectedTargetSuggestion, setInspectedTargetSuggestion] =
+    useState<ResolvedRuleTarget | null>(null);
+  const [resolvedFileNotice, setResolvedFileNotice] = useState<string | null>(null);
 
   const rules = status?.config.rules ?? [];
   const proxies = status?.config.proxies ?? [];
@@ -257,12 +291,6 @@ export function RulesPage({
       ),
     [rules],
   );
-  const detectedPatternPackageFamily = useMemo(() => {
-    if (matchMode !== "executable_path" && matchMode !== "directory_prefix") {
-      return null;
-    }
-    return extractPackageFamilyFromPath(pattern);
-  }, [matchMode, pattern]);
 
   const defaultWslConfig: WslProxyConfig = {
     enabled: false,
@@ -540,8 +568,50 @@ export function RulesPage({
     setAllowQuic(false);
     setBypassTailscale(false);
     setBypassLanDirect(false);
+    inspectPathReqSeqRef.current += 1;
+    setInspectedTargetSuggestion(null);
+    setResolvedFileNotice(null);
     closeAppPicker();
   };
+
+  useEffect(() => {
+    const seq = ++inspectPathReqSeqRef.current;
+    if (
+      !ruleEditorOpen ||
+      (matchMode !== "executable_path" && matchMode !== "directory_prefix") ||
+      !looksInspectableLocalFilePath(pattern)
+    ) {
+      setInspectedTargetSuggestion(null);
+      return;
+    }
+
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        try {
+          const res = await api.inspectRuleTargetPath(pattern);
+          if (seq !== inspectPathReqSeqRef.current) return;
+          if (!res) {
+            setInspectedTargetSuggestion(null);
+            return;
+          }
+          const nextMode: MatchMode =
+            res.kind === "package_family" ? "package_family" : "executable_path";
+          const changed =
+            nextMode !== matchMode ||
+            res.pattern.trim().toLowerCase() !== pattern.trim().toLowerCase();
+          setInspectedTargetSuggestion(changed ? res : null);
+        } catch {
+          if (seq === inspectPathReqSeqRef.current) {
+            setInspectedTargetSuggestion(null);
+          }
+        }
+      })();
+    }, 180);
+
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [ruleEditorOpen, matchMode, pattern]);
 
   useEffect(() => {
     return () => {
@@ -771,15 +841,61 @@ export function RulesPage({
     );
   }, [processList, processSearch]);
 
+  const formatResolvedSourceNotice = (resolved: ResolvedRuleTarget): string | null => {
+    switch (resolved.source) {
+      case "msix_package_file":
+        return t("rules.resolvedNoticeMsixFile", { family: resolved.pattern });
+      case "app_exec_alias":
+        return t("rules.resolvedNoticeAlias", { family: resolved.pattern });
+      case "windows_apps_exe":
+        return t("rules.resolvedNoticeWindowsApps", { family: resolved.pattern });
+      case "shortcut":
+        return resolved.kind === "package_family"
+          ? t("rules.resolvedNoticeShortcutPkg", { family: resolved.pattern })
+          : t("rules.resolvedNoticeShortcutExe", { path: resolved.pattern });
+      default:
+        return null;
+    }
+  };
+
+  const formatResolveSuggestionText = (resolved: ResolvedRuleTarget): string => {
+    switch (resolved.source) {
+      case "msix_package_file":
+        return t("rules.resolveHintMsixFile", { family: resolved.pattern });
+      case "app_exec_alias":
+        return t("rules.resolveHintAlias", { family: resolved.pattern });
+      case "shortcut":
+        return resolved.kind === "package_family"
+          ? t("rules.resolveHintShortcutPkg", { family: resolved.pattern })
+          : t("rules.resolveHintShortcutExe", { path: resolved.pattern });
+      case "windows_apps_exe":
+        return t("rules.msixDetectedHint", { family: resolved.pattern });
+      default:
+        return t("rules.resolveHintQuoted");
+    }
+  };
+
+  const applyResolvedRuleTarget = (resolved: ResolvedRuleTarget) => {
+    const nextMode: MatchMode =
+      resolved.kind === "package_family" ? "package_family" : "executable_path";
+    setMatchMode(nextMode);
+    setPattern(resolved.pattern);
+    setInspectedTargetSuggestion(null);
+    setResolvedFileNotice(formatResolvedSourceNotice(resolved));
+    if (resolved.suggested_name) {
+      maybeAutofillRuleName(resolved.suggested_name);
+    }
+  };
+
   const handlePickExe = async () => {
-    const path = await api.pickExecutable();
-    if (path) {
-      setMatchMode("executable_path");
-      setPattern(path);
-      if (!ruleName) {
-        const file = path.split(/[/\\]/).pop() || "";
-        setRuleName(file.replace(/\.exe$/i, ""));
+    onError(null);
+    try {
+      const resolved = await api.pickRuleTargetFile();
+      if (resolved) {
+        applyResolvedRuleTarget(resolved);
       }
+    } catch (err) {
+      onError(String(err));
     }
   };
 
@@ -788,10 +904,26 @@ export function RulesPage({
     if (dir) {
       setMatchMode("directory_prefix");
       setPattern(dir);
+      setInspectedTargetSuggestion(null);
+      setResolvedFileNotice(null);
       if (!ruleName) {
         setRuleName(dir.split(/[/\\]/).filter(Boolean).pop() || "AppDir");
       }
     }
+  };
+
+  const handleTargetInputPaste = (e: ClipboardEvent<HTMLInputElement>) => {
+    const pasted = e.clipboardData.getData("text");
+    const unquoted = stripOuterQuotesIfLocalFilePath(pasted);
+    if (!unquoted) return;
+    const input = e.currentTarget;
+    const replacesAll =
+      input.value.trim() === "" ||
+      (input.selectionStart === 0 && input.selectionEnd === input.value.length);
+    if (!replacesAll) return;
+    e.preventDefault();
+    setPattern(unquoted);
+    setResolvedFileNotice(null);
   };
 
   const refreshInstalledApps = async () => {
@@ -896,6 +1028,8 @@ export function RulesPage({
     } else {
       return;
     }
+    setInspectedTargetSuggestion(null);
+    setResolvedFileNotice(null);
     maybeAutofillRuleName(app.display_name);
     closeAppPicker();
   };
@@ -909,6 +1043,8 @@ export function RulesPage({
       setMatchMode("executable_path");
       setPattern(proc.exe_path);
     }
+    setInspectedTargetSuggestion(null);
+    setResolvedFileNotice(null);
     maybeAutofillRuleName(proc.name.replace(/\.exe$/i, ""));
     closeAppPicker();
   };
@@ -1172,7 +1308,10 @@ export function RulesPage({
               <CustomSelect<MatchMode>
                 fullWidth
                 value={matchMode}
-                onChange={setMatchMode}
+                onChange={(next) => {
+                  setMatchMode(next);
+                  setResolvedFileNotice(null);
+                }}
                 options={[
                   { value: "executable_path", label: t("rules.matchModeExe") },
                   { value: "directory_prefix", label: t("rules.matchModeDir") },
@@ -1193,7 +1332,11 @@ export function RulesPage({
                   className="input mono"
                   type="text"
                   value={pattern}
-                  onChange={(e) => setPattern(e.target.value)}
+                  onChange={(e) => {
+                    setPattern(e.target.value);
+                    setResolvedFileNotice(null);
+                  }}
+                  onPaste={handleTargetInputPaste}
                   placeholder={
                     matchMode === "package_family"
                       ? t("rules.targetPlaceholderPkg")
@@ -1213,7 +1356,7 @@ export function RulesPage({
                   <span>{t("rules.pickProcess")}</span>
                 </Button>
               </div>
-              {detectedPatternPackageFamily && (
+              {inspectedTargetSuggestion ? (
                 <div
                   className="inline-hint"
                   style={{
@@ -1226,20 +1369,24 @@ export function RulesPage({
                 >
                   <span>
                     <AlertIcon style={{ verticalAlign: "middle", marginRight: 6 }} />
-                    {t("rules.msixDetectedHint", {
-                      family: detectedPatternPackageFamily,
-                    })}
+                    {formatResolveSuggestionText(inspectedTargetSuggestion)}
                   </span>
                   <Button
                     size="sm"
-                    onClick={() => {
-                      setMatchMode("package_family");
-                      setPattern(detectedPatternPackageFamily);
-                    }}
+                    onClick={() => applyResolvedRuleTarget(inspectedTargetSuggestion)}
                   >
-                    {t("rules.msixSwitchBtn")}
+                    {inspectedTargetSuggestion.kind === "package_family"
+                      ? t("rules.resolveApplyPkgBtn")
+                      : t("rules.resolveApplyTargetBtn")}
                   </Button>
                 </div>
+              ) : (
+                resolvedFileNotice && (
+                  <div className="inline-hint" style={{ marginTop: 8 }}>
+                    <CheckCircleIcon style={{ verticalAlign: "middle", marginRight: 6 }} />
+                    <span>{resolvedFileNotice}</span>
+                  </div>
+                )
               )}
             </div>
 

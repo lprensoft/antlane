@@ -31,19 +31,19 @@ const MAX_MANIFEST_BYTES: u64 = 512 * 1024;
 const MAX_REGISTRY_SUBKEYS: u32 = 2048;
 
 // System.AppUserModel.ID: {9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3}, pid 5
-const PKEY_APPUSERMODEL_ID: PROPERTYKEY = PROPERTYKEY {
+pub(crate) const PKEY_APPUSERMODEL_ID: PROPERTYKEY = PROPERTYKEY {
     fmtid: GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3),
     pid: 5,
 };
 
 // System.AppUserModel.PackageFamilyName: {9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3}, pid 17
-const PKEY_APPUSERMODEL_PACKAGE_FAMILY_NAME: PROPERTYKEY = PROPERTYKEY {
+pub(crate) const PKEY_APPUSERMODEL_PACKAGE_FAMILY_NAME: PROPERTYKEY = PROPERTYKEY {
     fmtid: GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3),
     pid: 17,
 };
 
 // System.Link.TargetParsingPath: {B9B4B3FC-2B51-4A42-B5D8-324146AFCF25}, pid 2
-const PKEY_LINK_TARGET_PARSING_PATH: PROPERTYKEY = PROPERTYKEY {
+pub(crate) const PKEY_LINK_TARGET_PARSING_PATH: PROPERTYKEY = PROPERTYKEY {
     fmtid: GUID::from_u128(0xb9b4b3fc_2b51_4a42_b5d8_324146afcf25),
     pid: 2,
 };
@@ -102,7 +102,7 @@ impl Drop for RegKeyGuard {
     }
 }
 
-fn pwstr_to_string_and_free(pwstr: PWSTR) -> Option<String> {
+pub(crate) fn pwstr_to_string_and_free(pwstr: PWSTR) -> Option<String> {
     if pwstr.is_null() {
         return None;
     }
@@ -116,7 +116,7 @@ fn pwstr_to_string_and_free(pwstr: PWSTR) -> Option<String> {
     }
 }
 
-fn run_with_sta_com<T: Send + 'static>(
+pub(crate) fn run_with_sta_com<T: Send + 'static>(
     f: impl FnOnce() -> Option<T> + Send + 'static,
 ) -> Option<T> {
     let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
@@ -140,7 +140,7 @@ fn run_with_sta_com<T: Send + 'static>(
     None
 }
 
-fn is_unc_path(path: &str) -> bool {
+pub(crate) fn is_unc_path(path: &str) -> bool {
     let trimmed = path.trim();
     if trimmed.starts_with("//") {
         return true;
@@ -158,7 +158,7 @@ fn is_unc_path(path: &str) -> bool {
     false
 }
 
-fn strip_local_verbatim_prefix(path: &str) -> &str {
+pub(crate) fn strip_local_verbatim_prefix(path: &str) -> &str {
     let trimmed = path.trim();
     trimmed
         .strip_prefix(r"\\?\")
@@ -166,13 +166,13 @@ fn strip_local_verbatim_prefix(path: &str) -> &str {
         .unwrap_or(trimmed)
 }
 
-fn is_drive_absolute_path(path: &str) -> bool {
+pub(crate) fn is_drive_absolute_path(path: &str) -> bool {
     let clean = strip_local_verbatim_prefix(path);
     let b = clean.as_bytes();
     b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/')
 }
 
-fn has_parent_traversal(path: &str) -> bool {
+pub(crate) fn has_parent_traversal(path: &str) -> bool {
     path.replace('/', "\\").split('\\').any(|seg| seg == "..")
 }
 
@@ -186,7 +186,7 @@ fn is_obvious_uninstaller_exe(path: &str) -> bool {
         || file_name.starts_with("uninstall")
 }
 
-fn extract_pfn_from_aumid(raw: &str) -> Option<String> {
+pub(crate) fn extract_pfn_from_aumid(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     let (left, right) = trimmed.split_once('!')?;
     if right.trim().is_empty() {
@@ -381,7 +381,7 @@ struct ParsedFallbackManifest {
     apps: Vec<FallbackManifestApp>,
 }
 
-fn attr_ci(el: &BytesStart<'_>, attr_name: &str) -> Option<String> {
+pub(crate) fn attr_ci(el: &BytesStart<'_>, attr_name: &str) -> Option<String> {
     for attr in el.attributes().flatten() {
         if attr
             .key
@@ -397,13 +397,13 @@ fn attr_ci(el: &BytesStart<'_>, attr_name: &str) -> Option<String> {
     None
 }
 
-fn ends_with_ascii_ci(haystack: &str, suffix_lower: &str) -> bool {
+pub(crate) fn ends_with_ascii_ci(haystack: &str, suffix_lower: &str) -> bool {
     let hb = haystack.as_bytes();
     let sb = suffix_lower.as_bytes();
     hb.len() >= sb.len() && hb[hb.len() - sb.len()..].eq_ignore_ascii_case(sb)
 }
 
-fn is_usable_display_name(raw: &str) -> bool {
+pub(crate) fn is_usable_display_name(raw: &str) -> bool {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return false;
