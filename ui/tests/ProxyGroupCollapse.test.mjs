@@ -24,6 +24,8 @@ let isInlineProviderVehicle;
 let runBoundedProviderUpdates;
 let createProviderUpdateQueue;
 let EMPTY_PROVIDER_QUEUE_SNAPSHOT;
+let buildProviderListBaseToken;
+let resolveEffectiveProviderList;
 let outSpyFile;
 
 function createHookOrderHarness() {
@@ -151,6 +153,8 @@ before(async () => {
           runBoundedProviderUpdates,
           createProviderUpdateQueue,
           EMPTY_PROVIDER_QUEUE_SNAPSHOT,
+          buildProviderListBaseToken,
+          resolveEffectiveProviderList,
         } from "./src/providerHelpers.ts";
       `,
       resolveDir: uiRoot,
@@ -249,6 +253,8 @@ before(async () => {
   runBoundedProviderUpdates = mod.runBoundedProviderUpdates;
   createProviderUpdateQueue = mod.createProviderUpdateQueue;
   EMPTY_PROVIDER_QUEUE_SNAPSHOT = mod.EMPTY_PROVIDER_QUEUE_SNAPSHOT;
+  buildProviderListBaseToken = mod.buildProviderListBaseToken;
+  resolveEffectiveProviderList = mod.resolveEffectiveProviderList;
 });
 
 after(() => {
@@ -946,5 +952,255 @@ describe("providerHelpers & createProviderUpdateQueue", () => {
     );
     assert.ok(staleUpdateAll, "Update All button should render in disabled state when list is null");
     assert.equal(staleUpdateAll.props.disabled, true);
+  });
+
+  it("invalidates stale provider lists after in-place template edits while keeping active queue updates visible", () => {
+    const baseToken = buildProviderListBaseToken({
+      running: true,
+      serviceStartedAtMs: 1000,
+      profileId: "prof-A",
+      profileUpdatedAtMs: 100,
+      templateId: "tpl-1",
+      backupRestoreSeq: 0,
+    });
+    const oldItems = [{ name: "OldRule", vehicle_type: "HTTP" }];
+
+    // Idle with matching generation -> list is usable
+    assert.deepEqual(
+      resolveEffectiveProviderList({
+        items: oldItems,
+        loadedVersion: { baseToken, generation: 1 },
+        currentBaseToken: baseToken,
+        currentGeneration: 1,
+        hasAnyUpdating: false,
+      }),
+      oldItems,
+    );
+
+    // Idle after in-place template edit (templateId & profileUpdatedAtMs unchanged, generation 1 -> 2, refresh failed)
+    assert.equal(
+      resolveEffectiveProviderList({
+        items: oldItems,
+        loadedVersion: { baseToken, generation: 1 },
+        currentBaseToken: baseToken,
+        currentGeneration: 2,
+        hasAnyUpdating: false,
+      }),
+      null,
+      "old provider list must be invalidated when generation changes externally in-place",
+    );
+
+    // During an active update batch where self-update bumped generation 1 -> 2, keep list visible
+    assert.deepEqual(
+      resolveEffectiveProviderList({
+        items: oldItems,
+        loadedVersion: { baseToken, generation: 1 },
+        currentBaseToken: baseToken,
+        currentGeneration: 2,
+        hasAnyUpdating: true,
+      }),
+      oldItems,
+    );
+
+    // Once self-update promotes loadedVersion.generation to 2, list stays valid after queue settles
+    assert.deepEqual(
+      resolveEffectiveProviderList({
+        items: oldItems,
+        loadedVersion: { baseToken, generation: 2 },
+        currentBaseToken: baseToken,
+        currentGeneration: 2,
+        hasAnyUpdating: false,
+      }),
+      oldItems,
+    );
+  });
+
+  it("probes latest scope on error before late status poll arrives, aborts stale batch, and preserves errors", async () => {
+    const calls = [];
+    const settled = [];
+    let latestState;
+    const baseScope = {
+      serviceStartedAtMs: 1000,
+      profileId: "prof-A",
+      templateId: null,
+      profileUpdatedAtMs: 100,
+    };
+
+    const queue = createProviderUpdateQueue({
+      initialScope: { ...baseScope, generation: 1, running: true },
+      updateProvider: async (name, scope) => {
+        calls.push({ name, gen: scope.expectedRuntimeConfigGeneration });
+        if (calls.length === 1) {
+          throw new Error("0-byte EOF");
+        }
+        return scope.expectedRuntimeConfigGeneration ?? 2;
+      },
+      refreshScopeOnError: async () => ({
+        ...baseScope,
+        generation: 2,
+        running: true,
+      }),
+      onStateChange: (s) => {
+        latestState = s;
+      },
+      onSettled: (ok, fail) => {
+        settled.push({ ok, fail });
+      },
+    });
+
+    await queue.runAll(["p1", "p2", "p3"]);
+
+    // p2 and p3 must NOT run with stale generation 1
+    assert.deepEqual(calls, [{ name: "p1", gen: 1 }]);
+    assert.match(latestState.errors.p1, /0-byte EOF/);
+    assert.deepEqual(settled, [{ ok: 0, fail: 1 }]);
+
+    // Delayed status poll arrives later with generation 2 -> must preserve p1 error
+    queue.syncScope({ ...baseScope, generation: 2, running: true });
+    assert.match(latestState.errors.p1, /0-byte EOF/);
+
+    // Subsequent retry uses confirmed generation 2
+    await queue.runSingle("p1");
+    assert.deepEqual(calls, [
+      { name: "p1", gen: 1 },
+      { name: "p1", gen: 2 },
+    ]);
+  });
+
+  it("runs onSettled and continues batch when error probe confirms generation is unchanged", async () => {
+    const baseScope = {
+      serviceStartedAtMs: 1000,
+      profileId: "prof-A",
+      templateId: null,
+      profileUpdatedAtMs: 100,
+      generation: 1,
+      running: true,
+    };
+
+    // Subcase A: runSingle fails with generation unchanged (1 -> 1) -> onSettled(0, 1) still executes
+    const singleSettled = [];
+    let singleState;
+    const singleQueue = createProviderUpdateQueue({
+      initialScope: baseScope,
+      updateProvider: async () => {
+        throw new Error("network reset");
+      },
+      refreshScopeOnError: async () => ({ ...baseScope }),
+      onStateChange: (s) => {
+        singleState = s;
+      },
+      onSettled: (ok, fail) => {
+        singleSettled.push({ ok, fail });
+      },
+    });
+    await singleQueue.runSingle("p1");
+    assert.match(singleState.errors.p1, /network reset/);
+    assert.deepEqual(singleSettled, [{ ok: 0, fail: 1 }]);
+
+    // Subcase B: runAll(["p1", "p2"]) fails p1 with generation unchanged -> continues to p2 & preserves error
+    const batchCalls = [];
+    const batchSettled = [];
+    let batchState;
+    const batchQueue = createProviderUpdateQueue({
+      initialScope: baseScope,
+      updateProvider: async (name, scope) => {
+        batchCalls.push({ name, gen: scope.expectedRuntimeConfigGeneration });
+        if (name === "p1") {
+          throw new Error("p1 timeout");
+        }
+        return 1;
+      },
+      refreshScopeOnError: async () => ({ ...baseScope }),
+      onStateChange: (s) => {
+        batchState = s;
+      },
+      onSettled: (ok, fail) => {
+        batchSettled.push({ ok, fail });
+      },
+    });
+    await batchQueue.runAll(["p1", "p2"]);
+    assert.deepEqual(batchCalls, [
+      { name: "p1", gen: 1 },
+      { name: "p2", gen: 1 },
+    ]);
+    assert.match(batchState.errors.p1, /p1 timeout/);
+    assert.deepEqual(batchSettled, [{ ok: 1, fail: 1 }]);
+  });
+
+  it("stops batch safely while preserving errors when refreshScopeOnError itself fails", async () => {
+    const calls = [];
+    const settled = [];
+    let latestState;
+    const queue = createProviderUpdateQueue({
+      initialScope: {
+        serviceStartedAtMs: 1000,
+        profileId: "prof-A",
+        templateId: null,
+        profileUpdatedAtMs: 100,
+        generation: 1,
+        running: true,
+      },
+      updateProvider: async (name) => {
+        calls.push(name);
+        throw new Error("controller unreachable");
+      },
+      refreshScopeOnError: async () => null,
+      onStateChange: (s) => {
+        latestState = s;
+      },
+      onSettled: (ok, fail) => {
+        settled.push({ ok, fail });
+      },
+    });
+
+    await queue.runAll(["p1", "p2"]);
+    assert.deepEqual(calls, ["p1"]);
+    assert.match(latestState.errors.p1, /controller unreachable/);
+    assert.deepEqual(settled, [{ ok: 0, fail: 1 }]);
+  });
+
+  it("preserves provider errors on same-scope generation advance and clears them on profile switch", async () => {
+    let latestState;
+    const queue = createProviderUpdateQueue({
+      initialScope: {
+        serviceStartedAtMs: 1000,
+        profileId: "prof-A",
+        templateId: null,
+        profileUpdatedAtMs: 100,
+        generation: 1,
+        running: true,
+      },
+      updateProvider: async () => {
+        throw new Error("bad gateway");
+      },
+      onStateChange: (s) => {
+        latestState = s;
+      },
+    });
+
+    await queue.runSingle("p1");
+    assert.match(latestState.errors.p1, /bad gateway/);
+
+    // Delayed same-profile/same-template generation bump must keep error badge
+    queue.syncScope({
+      serviceStartedAtMs: 1000,
+      profileId: "prof-A",
+      templateId: null,
+      profileUpdatedAtMs: 100,
+      generation: 2,
+      running: true,
+    });
+    assert.match(latestState.errors.p1, /bad gateway/);
+
+    // Switching profile must clear errors
+    queue.syncScope({
+      serviceStartedAtMs: 1000,
+      profileId: "prof-B",
+      templateId: null,
+      profileUpdatedAtMs: 200,
+      generation: 3,
+      running: true,
+    });
+    assert.deepEqual(latestState.errors, {});
   });
 });
