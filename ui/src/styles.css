@@ -16,6 +16,8 @@
   --control-height-sm: 30px;
   --control-radius-md: 8px;
   --control-radius-sm: 7px;
+  --scrollbar-size: 7px;
+  --workspace-max-width: 1200px;
   --shell-bg: #1b1e1c;
   --pane-bg: #151816;
   --card-bg: #1b1f1c;
@@ -148,8 +150,8 @@ textarea,
 
 /* Custom thin scrollbars */
 ::-webkit-scrollbar {
-  width: 7px;
-  height: 7px;
+  width: var(--scrollbar-size);
+  height: var(--scrollbar-size);
 }
 
 ::-webkit-scrollbar-track {
@@ -519,22 +521,22 @@ textarea,
   background: var(--pane-bg);
   border-left: 1px solid var(--border);
   overflow-y: auto;
+  scrollbar-gutter: stable;
 }
 
 .workspace.is-locked-scroll {
   overflow-y: hidden;
+  scrollbar-gutter: auto;
+  padding-right: var(--scrollbar-size);
   display: flex;
   flex-direction: column;
 }
 
 .workspace-inner {
-  max-width: 920px;
+  width: 100%;
+  max-width: var(--workspace-max-width);
   margin: 0 auto;
   padding: 22px 32px 42px;
-}
-
-.workspace-inner.is-wide {
-  max-width: 1080px;
 }
 
 .workspace-inner.is-dashboard {
@@ -546,7 +548,6 @@ textarea,
 }
 
 .workspace-inner.is-fill-height {
-  width: 100%;
   flex: 1;
   min-height: 0;
   display: flex;
@@ -3578,6 +3579,20 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
 
   .form-grid .span-2 {
     grid-column: span 1;
+  }
+}
+
+@media (min-width: 1280px) {
+  .conn-log-app {
+    max-width: 260px;
+  }
+
+  .conn-rule-pill {
+    max-width: 160px;
+  }
+
+  .proxy-group-now {
+    max-width: 320px;
   }
 }
 

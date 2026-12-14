@@ -1655,15 +1655,7 @@ export default function App() {
         ref={workspaceRef}
       >
         <div
-          className={`workspace-inner ${
-            page === "connections" ||
-            page === "traffic" ||
-            page === "rules" ||
-            page === "routing" ||
-            page === "logs"
-              ? "is-wide"
-              : ""
-          } ${page === "dashboard" ? "is-dashboard" : ""} ${
+          className={`workspace-inner ${page === "dashboard" ? "is-dashboard" : ""} ${
             isFillHeightPage ? "is-fill-height" : ""
           }`}
         >
