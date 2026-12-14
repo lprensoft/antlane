@@ -1034,14 +1034,32 @@ export function SettingsPage({
           title={t("settings.themeTitle")}
           description={t("settings.themeDesc")}
           control={
-            <CustomSelect<ThemeMode>
+            <SegmentedControl<ThemeMode>
+              className="theme-segmented"
+              tone="surface"
+              role="radiogroup"
               ariaLabel={t("settings.themeAria")}
               value={themeMode}
               onChange={setThemeMode}
               options={[
-                { value: "system", label: t("theme.systemDefault") },
-                { value: "light", label: t("theme.lightMode") },
-                { value: "dark", label: t("theme.darkMode") },
+                {
+                  value: "system",
+                  label: <MonitorIcon width={15} height={15} />,
+                  title: t("theme.systemDefault"),
+                  ariaLabel: t("theme.systemDefault"),
+                },
+                {
+                  value: "light",
+                  label: <SunIcon width={15} height={15} />,
+                  title: t("theme.lightMode"),
+                  ariaLabel: t("theme.lightMode"),
+                },
+                {
+                  value: "dark",
+                  label: <MoonIcon width={15} height={15} />,
+                  title: t("theme.darkMode"),
+                  ariaLabel: t("theme.darkMode"),
+                },
               ]}
             />
           }

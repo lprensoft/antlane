@@ -4,6 +4,7 @@ export interface SegmentedOption<T extends string = string> {
   value: T;
   label: ReactNode;
   title?: string;
+  ariaLabel?: string;
   disabled?: boolean;
 }
 
@@ -49,7 +50,9 @@ export function SegmentedControl<T extends string = string>({
           <button
             key={opt.value}
             type="button"
+            role={role === "radiogroup" ? "radio" : undefined}
             className={`seg-btn ${isActive ? "active" : ""}`}
+            aria-label={opt.ariaLabel}
             aria-pressed={role === "group" ? isActive : undefined}
             aria-checked={role === "radiogroup" ? isActive : undefined}
             disabled={optDisabled}
