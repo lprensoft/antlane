@@ -4,14 +4,17 @@ use crate::mihomo::{
     verify_mihomo_binary_version,
 };
 use crate::mihomo_profiles::{format_reqwest_error_sanitized, now_unix_ms};
-use antlane_common::{MihomoCoreChannel, MihomoManagedCoreInfo};
+use antlane_common::{MihomoCoreChannel, MihomoCoreUpdateTarget, MihomoManagedCoreInfo};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, SystemTime};
+use tracing::warn;
 use uuid::Uuid;
 
 const MIHOMO_RELEASES_API_URL: &str =
@@ -20,6 +23,7 @@ const MIHOMO_ALPHA_RELEASE_API_URL: &str =
     "https://api.github.com/repos/MetaCubeX/mihomo/releases/tags/Prerelease-Alpha";
 const MAX_MIHOMO_ZIP_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_MIHOMO_EXE_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_CHECKSUM_FILE_BYTES: usize = 1024 * 1024;
 
 pub const MANAGED_CORE_DIR_NAME: &str = "core";
 pub const MANAGED_CORE_BINARY_NAME: &str = "mihomo-managed.exe";
@@ -112,6 +116,107 @@ fn is_valid_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+#[derive(Debug, Clone)]
+struct CachedManagedCoreVerification {
+    len: u64,
+    modified: Option<SystemTime>,
+    expected_sha256: String,
+    verified_ok: bool,
+}
+
+static MANAGED_CORE_VERIFY_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedManagedCoreVerification>>> =
+    OnceLock::new();
+
+fn managed_core_verify_cache() -> &'static Mutex<HashMap<PathBuf, CachedManagedCoreVerification>> {
+    MANAGED_CORE_VERIFY_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn invalidate_managed_core_verification_cache(home_dir: &Path) {
+    let bin_path = managed_core_binary_path(home_dir);
+    if let Ok(mut guard) = managed_core_verify_cache().lock() {
+        guard.remove(&bin_path);
+    }
+}
+
+pub fn sha256_file_hex(path: &Path) -> Result<String> {
+    let mut file =
+        File::open(path).with_context(|| format!("打开文件计算 SHA-256 失败: {}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .with_context(|| format!("读取文件计算 SHA-256 失败: {}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(bytes_to_hex(&hasher.finalize()))
+}
+
+fn verify_managed_core_integrity(
+    bin_path: &Path,
+    manifest: &ManagedCoreManifest,
+    use_cache: bool,
+) -> bool {
+    let Ok(meta) = fs::symlink_metadata(bin_path) else {
+        return false;
+    };
+    let len = meta.len();
+    let modified = meta.modified().ok();
+    let expected_lower = manifest.sha256.trim().to_ascii_lowercase();
+
+    if use_cache {
+        if let Ok(guard) = managed_core_verify_cache().lock() {
+            if let Some(cached) = guard.get(bin_path) {
+                if cached.len == len
+                    && cached.modified == modified
+                    && cached.expected_sha256 == expected_lower
+                {
+                    return cached.verified_ok;
+                }
+            }
+        }
+    }
+
+    let verified_ok = match sha256_file_hex(bin_path) {
+        Ok(actual) => {
+            let matches = actual.eq_ignore_ascii_case(&expected_lower);
+            if !matches {
+                warn!(
+                    "Managed core SHA-256 mismatch for {} (manifest={}, actual={})",
+                    bin_path.display(),
+                    expected_lower,
+                    actual
+                );
+            }
+            matches
+        }
+        Err(e) => {
+            warn!(
+                "Failed computing SHA-256 for managed core {}: {}",
+                bin_path.display(),
+                e
+            );
+            false
+        }
+    };
+
+    if let Ok(mut guard) = managed_core_verify_cache().lock() {
+        guard.insert(
+            bin_path.to_path_buf(),
+            CachedManagedCoreVerification {
+                len,
+                modified,
+                expected_sha256: expected_lower,
+                verified_ok,
+            },
+        );
+    }
+    verified_ok
+}
+
 /// Loads and validates `core-manifest.json` from `<home_dir>\core`.
 pub fn load_managed_core_manifest(home_dir: &Path) -> Option<ManagedCoreManifest> {
     let core_dir = managed_core_dir(home_dir);
@@ -135,7 +240,8 @@ pub fn load_managed_core_manifest(home_dir: &Path) -> Option<ManagedCoreManifest
 }
 
 /// Loads the managed core binary path and manifest only when both exist as regular
-/// non-reparse files under clean ancestor directories and the manifest is valid.
+/// non-reparse files under clean ancestor directories, the manifest is valid, and
+/// the binary matches the manifest's SHA-256 digest (using metadata-keyed cache).
 pub fn load_valid_managed_core(home_dir: &Path) -> Option<(PathBuf, ManagedCoreManifest)> {
     let manifest = load_managed_core_manifest(home_dir)?;
     let bin_path = managed_core_binary_path(home_dir);
@@ -143,6 +249,25 @@ pub fn load_valid_managed_core(home_dir: &Path) -> Option<(PathBuf, ManagedCoreM
         return None;
     }
     if ensure_regular_non_reparse_file(&bin_path).is_err() {
+        return None;
+    }
+    if !verify_managed_core_integrity(&bin_path, &manifest, true) {
+        return None;
+    }
+    Some((bin_path, manifest))
+}
+
+/// Strictly verifies managed core integrity directly from disk without trusting the metadata cache.
+pub fn load_verified_managed_core_strict(home_dir: &Path) -> Option<(PathBuf, ManagedCoreManifest)> {
+    let manifest = load_managed_core_manifest(home_dir)?;
+    let bin_path = managed_core_binary_path(home_dir);
+    if validate_path_no_reparse_ancestors(&bin_path).is_err() {
+        return None;
+    }
+    if ensure_regular_non_reparse_file(&bin_path).is_err() {
+        return None;
+    }
+    if !verify_managed_core_integrity(&bin_path, &manifest, false) {
         return None;
     }
     Some((bin_path, manifest))
@@ -237,33 +362,33 @@ fn build_github_http_client(proxy_url: Option<&str>, timeout: Duration) -> Resul
     builder.build().context("创建 Mihomo 内核更新 HTTP 客户端失败")
 }
 
-/// Selects the safest Windows x64 `.zip` asset (`compatible` preferred over `v1`/`v2`/`v3`).
+/// Selects the safest Windows x64 `.zip` asset (`compatible` preferred over `v1`/generic),
+/// matching architecture and variant strictly by prefix rather than substring search across hashes.
 pub fn select_windows_x64_asset(assets: &[GitHubAsset]) -> Option<&GitHubAsset> {
+    let is_version_suffix = |s: &str| {
+        s.starts_with("alpha-")
+            || s.split('-').next().is_some_and(|head| {
+                head.starts_with('v')
+                    && head.as_bytes().get(1).is_some_and(u8::is_ascii_digit)
+                    && head.contains('.')
+            })
+    };
     let mut best: Option<(u8, &GitHubAsset)> = None;
     for asset in assets {
         let lower = asset.name.trim().to_ascii_lowercase();
-        if !lower.ends_with(".zip")
-            || !lower.contains("mihomo-windows-amd64")
-            || lower.contains("arm64")
-            || lower.contains("386")
-            || lower.contains("armv7")
-            || lower.contains(".sha256")
-            || lower.contains(".sig")
-        {
+        let Some(stem) = lower.strip_suffix(".zip") else {
             continue;
-        }
-        let has_go_variant = lower.contains("-go1") || lower.contains("-cgo");
-        let tier = if lower.contains("mihomo-windows-amd64-compatible-") && !has_go_variant {
+        };
+        let Some(rest) = stem.strip_prefix("mihomo-windows-amd64-") else {
+            continue;
+        };
+        let tier = if rest.strip_prefix("compatible-").is_some_and(is_version_suffix) {
             0
-        } else if lower.contains("mihomo-windows-amd64-compatible-") {
+        } else if rest.starts_with("compatible-go1") {
             1
-        } else if lower.contains("mihomo-windows-amd64-v1-") && !has_go_variant {
+        } else if rest.strip_prefix("v1-").is_some_and(is_version_suffix) {
             2
-        } else if lower.starts_with("mihomo-windows-amd64-")
-            && !lower.contains("-v2")
-            && !lower.contains("-v3")
-            && !has_go_variant
-        {
+        } else if is_version_suffix(rest) {
             3
         } else {
             continue;
@@ -274,6 +399,86 @@ pub fn select_windows_x64_asset(assets: &[GitHubAsset]) -> Option<&GitHubAsset> 
         }
     }
     best.map(|(_, asset)| asset)
+}
+
+/// Finds an official companion checksum asset (`<asset>.sha256*` or `sha256sums*`) in the release.
+/// Returns `(asset, is_asset_specific)`.
+pub fn find_checksum_asset_for<'a>(
+    assets: &'a [GitHubAsset],
+    target_asset_name: &str,
+) -> Option<(&'a GitHubAsset, bool)> {
+    let target_lower = target_asset_name.trim().to_ascii_lowercase();
+    let exact_names = [
+        format!("{target_lower}.sha256"),
+        format!("{target_lower}.sha256sum"),
+    ];
+    for asset in assets {
+        let lower = asset.name.trim().to_ascii_lowercase();
+        if exact_names.iter().any(|n| n == &lower)
+            && asset.size <= MAX_CHECKSUM_FILE_BYTES as u64
+            && is_allowed_mihomo_github_url(&asset.browser_download_url)
+        {
+            return Some((asset, true));
+        }
+    }
+    const SUMMARY_NAMES: &[&str] = &[
+        "sha256sums",
+        "sha256sums.txt",
+        "sha256sum.txt",
+        "checksums.txt",
+        "checksum.txt",
+    ];
+    for asset in assets {
+        let lower = asset.name.trim().to_ascii_lowercase();
+        if SUMMARY_NAMES.contains(&lower.as_str())
+            && asset.size <= MAX_CHECKSUM_FILE_BYTES as u64
+            && is_allowed_mihomo_github_url(&asset.browser_download_url)
+        {
+            return Some((asset, false));
+        }
+    }
+    None
+}
+
+/// Extracts the SHA-256 hex digest for `target_asset_name` from an official checksum file body.
+pub fn parse_sha256_from_checksum_text(
+    text: &str,
+    target_asset_name: &str,
+    allow_bare_single_hash: bool,
+) -> Option<String> {
+    let target_lower = target_asset_name.trim().to_ascii_lowercase();
+    let mut non_empty_lines = Vec::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        non_empty_lines.push(line);
+        let mut parts = line.split_whitespace();
+        let Some(hash_tok) = parts.next() else {
+            continue;
+        };
+        if !is_valid_sha256_hex(hash_tok) {
+            continue;
+        }
+        if let Some(file_tok) = parts.next() {
+            let cleaned_file = file_tok
+                .trim_start_matches('*')
+                .trim_start_matches("./")
+                .trim_start_matches(".\\")
+                .to_ascii_lowercase();
+            if cleaned_file == target_lower {
+                return Some(hash_tok.to_ascii_lowercase());
+            }
+        }
+    }
+    if allow_bare_single_hash && non_empty_lines.len() == 1 {
+        let only = non_empty_lines[0];
+        if is_valid_sha256_hex(only) {
+            return Some(only.to_ascii_lowercase());
+        }
+    }
+    None
 }
 
 /// Parses GitHub API's optional `assets[].digest` (`"sha256:<64-hex>"`).
@@ -483,7 +688,27 @@ pub async fn check_mihomo_release(
     }
 
     let latest_version = resolve_release_version(channel, &rel, &asset.name);
-    let asset_sha256 = parse_asset_sha256(&asset);
+    let mut asset_sha256 = parse_asset_sha256(&asset);
+    if asset_sha256.is_none() {
+        if let Some((sum_asset, is_specific)) = find_checksum_asset_for(&rel.assets, &asset.name) {
+            if let Ok(sum_resp) = client
+                .get(&sum_asset.browser_download_url)
+                .header(reqwest::header::USER_AGENT, "Antlane-Mihomo-Updater/1.0")
+                .send()
+                .await
+            {
+                if sum_resp.status().is_success() {
+                    if let Ok(bytes) = sum_resp.bytes().await {
+                        if bytes.len() <= MAX_CHECKSUM_FILE_BYTES {
+                            let text = String::from_utf8_lossy(&bytes);
+                            asset_sha256 =
+                                parse_sha256_from_checksum_text(&text, &asset.name, is_specific);
+                        }
+                    }
+                }
+            }
+        }
+    }
     let html_url = if is_allowed_mihomo_github_url(&rel.html_url) {
         rel.html_url
     } else {
@@ -572,18 +797,106 @@ pub(crate) fn extract_single_exe_from_zip(zip_path: &Path, dest_exe: &Path) -> R
     Ok(bytes_to_hex(&hasher.finalize()))
 }
 
-pub async fn download_and_stage_mihomo_binary<F>(
+pub fn validate_release_matches_target(
+    release: &FetchedMihomoRelease,
+    expected: &MihomoCoreUpdateTarget,
+) -> Result<()> {
+    let exp_tag = expected.tag.trim();
+    if !exp_tag.is_empty() && release.latest_tag != exp_tag {
+        bail!(
+            "远端发布标签已变化（期望 {exp_tag}，当前为 {}），请刷新版本后再试",
+            release.latest_tag
+        );
+    }
+    let exp_ver = normalize_mihomo_version_label(&expected.version);
+    let got_ver = normalize_mihomo_version_label(&release.latest_version);
+    if exp_ver.is_empty() || got_ver != exp_ver {
+        bail!(
+            "远端版本已变化（期望 {}，当前为 {}），请刷新版本后再试",
+            expected.version,
+            release.latest_version
+        );
+    }
+    if release.asset_name != expected.asset_name {
+        bail!(
+            "远端安装包已变化（期望 {}，当前为 {}），请刷新版本后再试",
+            expected.asset_name,
+            release.asset_name
+        );
+    }
+    let Some(got_sha) = release
+        .asset_sha256
+        .as_deref()
+        .filter(|h| is_valid_sha256_hex(h))
+    else {
+        bail!("远端发布缺少可信的 SHA-256 摘要，已拒绝安装");
+    };
+    if !got_sha.eq_ignore_ascii_case(expected.sha256.trim()) {
+        bail!("远端安装包 SHA-256 摘要已变化，请刷新版本后再试");
+    }
+    Ok(())
+}
+
+pub fn verified_version_matches_target(
+    channel: MihomoCoreChannel,
+    verified: &str,
+    expected: &str,
+) -> bool {
+    let v_norm = normalize_mihomo_version_label(verified);
+    let e_norm = normalize_mihomo_version_label(expected);
+    if v_norm.is_empty() || e_norm.is_empty() {
+        return false;
+    }
+    match channel {
+        MihomoCoreChannel::Stable => {
+            if let (Some(v_sv), Some(e_sv)) =
+                (parse_mihomo_semver(&v_norm), parse_mihomo_semver(&e_norm))
+            {
+                v_sv == e_sv
+            } else {
+                v_norm == e_norm
+            }
+        }
+        MihomoCoreChannel::Alpha => {
+            if v_norm == e_norm {
+                return true;
+            }
+            if let (Some(v_hex), Some(e_hex)) = (
+                v_norm.strip_prefix("alpha-"),
+                e_norm.strip_prefix("alpha-"),
+            ) {
+                let valid_hex = |s: &str| s.len() >= 7 && s.bytes().all(|b| b.is_ascii_hexdigit());
+                if valid_hex(v_hex) && valid_hex(e_hex) {
+                    return v_hex.starts_with(e_hex) || e_hex.starts_with(v_hex);
+                }
+            }
+            false
+        }
+    }
+}
+
+pub async fn download_and_stage_mihomo_binary<F, V>(
     home_dir: &Path,
     release: &FetchedMihomoRelease,
     proxy_url: Option<&str>,
     mut on_download_progress: F,
+    on_verifying: V,
 ) -> Result<StagedMihomoCore>
 where
     F: FnMut(u64, Option<u64>),
+    V: FnOnce(),
 {
     if !is_allowed_mihomo_github_url(&release.asset_url) {
         bail!("下载链接不在允许的 GitHub 域名范围内");
     }
+    let expected_zip_sha256 = release
+        .asset_sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|h| is_valid_sha256_hex(h))
+        .ok_or_else(|| {
+            anyhow!("远端发布未提供可信的 SHA-256 校验摘要，为确保安全已拒绝安装")
+        })?;
 
     let core_dir = managed_core_dir(home_dir);
     validate_path_no_reparse_ancestors(home_dir)?;
@@ -662,15 +975,15 @@ where
         }
     };
 
-    if let Some(expected) = release.asset_sha256.as_deref() {
-        if !actual_zip_sha256.eq_ignore_ascii_case(expected) {
-            cleanup_tmps(&zip_tmp_path, &exe_tmp_path);
-            bail!(
-                "Mihomo 压缩包 SHA-256 校验失败（期望 {}，实际 {}）",
-                expected,
-                actual_zip_sha256
-            );
-        }
+    on_verifying();
+
+    if !actual_zip_sha256.eq_ignore_ascii_case(expected_zip_sha256) {
+        cleanup_tmps(&zip_tmp_path, &exe_tmp_path);
+        bail!(
+            "Mihomo 压缩包 SHA-256 校验失败（期望 {}，实际 {}）",
+            expected_zip_sha256,
+            actual_zip_sha256
+        );
     }
 
     let zip_for_extract = zip_tmp_path.clone();
@@ -699,8 +1012,18 @@ where
         }
     };
 
-    let verified_version = parse_mihomo_version_token(&banner)
-        .unwrap_or_else(|| normalize_mihomo_version_label(&release.latest_version));
+    let Some(verified_version) = parse_mihomo_version_token(&banner) else {
+        let _ = fs::remove_file(&exe_tmp_path);
+        bail!("无法从新内核 -v 输出中解析有效版本号，已拒绝安装");
+    };
+    if !verified_version_matches_target(release.channel, &verified_version, &release.latest_version) {
+        let _ = fs::remove_file(&exe_tmp_path);
+        bail!(
+            "新内核实际版本 ({}) 与目标版本 ({}) 不一致，已拒绝安装",
+            verified_version,
+            release.latest_version
+        );
+    }
 
     Ok(StagedMihomoCore {
         staged_exe_path: exe_tmp_path,
@@ -930,5 +1253,297 @@ mod tests {
             zw.finish().unwrap();
         }
         assert!(extract_single_exe_from_zip(&slip_zip, &dir.path().join("out3.exe")).is_err());
+    }
+
+    fn make_github_asset(name: &str, url: &str, size: u64, digest: Option<&str>) -> GitHubAsset {
+        GitHubAsset {
+            name: name.to_string(),
+            size,
+            browser_download_url: url.to_string(),
+            digest: digest.map(|s| s.to_string()),
+        }
+    }
+
+    #[test]
+    fn select_windows_x64_asset_ignores_arch_tokens_inside_alpha_hash() {
+        let assets = vec![
+            make_github_asset(
+                "mihomo-windows-386-alpha-11111111.zip",
+                "https://github.com/MetaCubeX/mihomo/releases/download/Prerelease-Alpha/mihomo-windows-386-alpha-11111111.zip",
+                1024,
+                None,
+            ),
+            make_github_asset(
+                "mihomo-windows-arm64-alpha-11111111.zip",
+                "https://github.com/MetaCubeX/mihomo/releases/download/Prerelease-Alpha/mihomo-windows-arm64-alpha-11111111.zip",
+                1024,
+                None,
+            ),
+            make_github_asset(
+                "mihomo-windows-amd64-v2-alpha-22222222.zip",
+                "https://github.com/MetaCubeX/mihomo/releases/download/Prerelease-Alpha/mihomo-windows-amd64-v2-alpha-22222222.zip",
+                1024,
+                None,
+            ),
+            make_github_asset(
+                "mihomo-windows-amd64-v3-alpha-33333333.zip",
+                "https://github.com/MetaCubeX/mihomo/releases/download/Prerelease-Alpha/mihomo-windows-amd64-v3-alpha-33333333.zip",
+                1024,
+                None,
+            ),
+            make_github_asset(
+                "mihomo-windows-amd64-compatible-alpha-ab386v3.zip",
+                "https://github.com/MetaCubeX/mihomo/releases/download/Prerelease-Alpha/mihomo-windows-amd64-compatible-alpha-ab386v3.zip",
+                1024,
+                None,
+            ),
+        ];
+        let picked = select_windows_x64_asset(&assets).unwrap();
+        assert_eq!(picked.name, "mihomo-windows-amd64-compatible-alpha-ab386v3.zip");
+
+        let arm64_hash_assets = vec![
+            make_github_asset(
+                "mihomo-windows-arm64-v1.19.35.zip",
+                "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.35/mihomo-windows-arm64-v1.19.35.zip",
+                1024,
+                None,
+            ),
+            make_github_asset(
+                "mihomo-windows-amd64-compatible-alpha-arm64ef.zip",
+                "https://github.com/MetaCubeX/mihomo/releases/download/Prerelease-Alpha/mihomo-windows-amd64-compatible-alpha-arm64ef.zip",
+                1024,
+                None,
+            ),
+        ];
+        let picked_arm64_hash = select_windows_x64_asset(&arm64_hash_assets).unwrap();
+        assert_eq!(
+            picked_arm64_hash.name,
+            "mihomo-windows-amd64-compatible-alpha-arm64ef.zip"
+        );
+
+        let unsupported_only = vec![
+            make_github_asset(
+                "mihomo-windows-386-v1.19.35.zip",
+                "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.35/mihomo-windows-386-v1.19.35.zip",
+                1024,
+                None,
+            ),
+            make_github_asset(
+                "mihomo-windows-amd64-v3-v1.19.35.zip",
+                "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.35/mihomo-windows-amd64-v3-v1.19.35.zip",
+                1024,
+                None,
+            ),
+        ];
+        assert!(select_windows_x64_asset(&unsupported_only).is_none());
+    }
+
+    #[test]
+    fn checksum_asset_discovery_and_parsing_enforces_strict_matching() {
+        let target = "mihomo-windows-amd64-compatible-v1.19.35.zip";
+        let good_sha = "a".repeat(64);
+        let other_sha = "b".repeat(64);
+
+        let assets_with_specific = vec![
+            make_github_asset(
+                "sha256sums.txt",
+                "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.35/sha256sums.txt",
+                256,
+                None,
+            ),
+            make_github_asset(
+                "mihomo-windows-amd64-compatible-v1.19.35.zip.sha256",
+                "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.35/mihomo-windows-amd64-compatible-v1.19.35.zip.sha256",
+                128,
+                None,
+            ),
+        ];
+        let (specific, is_specific) = find_checksum_asset_for(&assets_with_specific, target).unwrap();
+        assert!(is_specific);
+        assert!(specific.name.ends_with(".sha256"));
+
+        let assets_summary_only = vec![
+            make_github_asset(
+                "sha256sums.txt",
+                "https://evil.example.com/sha256sums.txt",
+                256,
+                None,
+            ),
+            make_github_asset(
+                "sha256sums.txt",
+                "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.35/sha256sums.txt",
+                (MAX_CHECKSUM_FILE_BYTES as u64) + 1,
+                None,
+            ),
+            make_github_asset(
+                "checksums.txt",
+                "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.35/checksums.txt",
+                512,
+                None,
+            ),
+        ];
+        let (summary, is_specific_sum) =
+            find_checksum_asset_for(&assets_summary_only, target).unwrap();
+        assert!(!is_specific_sum);
+        assert_eq!(summary.name, "checksums.txt");
+
+        let body = format!(
+            "# comment\n{other_sha}  other.zip\n{good_sha} *./{target}\n"
+        );
+        assert_eq!(
+            parse_sha256_from_checksum_text(&body, target, false).as_deref(),
+            Some(good_sha.as_str())
+        );
+        assert_eq!(
+            parse_sha256_from_checksum_text(&format!("{good_sha}  other.zip\n"), target, false),
+            None
+        );
+        assert_eq!(
+            parse_sha256_from_checksum_text(&good_sha, target, true).as_deref(),
+            Some(good_sha.as_str())
+        );
+        assert_eq!(
+            parse_sha256_from_checksum_text(&good_sha, target, false),
+            None
+        );
+        assert_eq!(
+            parse_sha256_from_checksum_text("not-a-hash", target, true),
+            None
+        );
+    }
+
+    #[test]
+    fn release_target_pinning_and_verified_version_matching() {
+        let sha_a = "a".repeat(64);
+        let sha_b = "b".repeat(64);
+        let release = FetchedMihomoRelease {
+            channel: MihomoCoreChannel::Alpha,
+            latest_version: "alpha-12345678".to_string(),
+            latest_tag: "Prerelease-Alpha".to_string(),
+            published_at: None,
+            release_notes: String::new(),
+            html_url: "https://github.com/MetaCubeX/mihomo/releases/tag/Prerelease-Alpha".to_string(),
+            asset_name: "mihomo-windows-amd64-compatible-alpha-12345678.zip".to_string(),
+            asset_url: "https://github.com/MetaCubeX/mihomo/releases/download/Prerelease-Alpha/mihomo-windows-amd64-compatible-alpha-12345678.zip".to_string(),
+            asset_size: 1234,
+            asset_sha256: Some(sha_a.clone()),
+        };
+
+        let matching_target = MihomoCoreUpdateTarget {
+            tag: "Prerelease-Alpha".to_string(),
+            version: "alpha-12345678".to_string(),
+            asset_name: "mihomo-windows-amd64-compatible-alpha-12345678.zip".to_string(),
+            sha256: sha_a.to_ascii_uppercase(),
+        };
+        assert!(validate_release_matches_target(&release, &matching_target).is_ok());
+
+        // Same tag ("Prerelease-Alpha"), different Alpha build hash/asset/sha256 -> reject
+        let mut moved_release = release.clone();
+        moved_release.asset_sha256 = Some(sha_b);
+        assert!(validate_release_matches_target(&moved_release, &matching_target).is_err());
+
+        let mut moved_ver = release.clone();
+        moved_ver.latest_version = "alpha-deadbeef".to_string();
+        assert!(validate_release_matches_target(&moved_ver, &matching_target).is_err());
+
+        let mut missing_sha = release.clone();
+        missing_sha.asset_sha256 = None;
+        assert!(validate_release_matches_target(&missing_sha, &matching_target).is_err());
+
+        assert!(verified_version_matches_target(
+            MihomoCoreChannel::Stable,
+            "v1.19.35",
+            "1.19.35"
+        ));
+        assert!(!verified_version_matches_target(
+            MihomoCoreChannel::Stable,
+            "v1.19.36",
+            "v1.19.35"
+        ));
+        assert!(verified_version_matches_target(
+            MihomoCoreChannel::Alpha,
+            "alpha-123456789abc",
+            "alpha-12345678"
+        ));
+        assert!(!verified_version_matches_target(
+            MihomoCoreChannel::Alpha,
+            "alpha-123456",
+            "alpha-12345678"
+        ));
+        assert!(!verified_version_matches_target(
+            MihomoCoreChannel::Alpha,
+            "alpha-deadbeef",
+            "alpha-12345678"
+        ));
+    }
+
+    #[test]
+    fn managed_core_loaders_verify_sha256_against_disk_and_reject_tampering() {
+        let dir = TestDir::new("antlane-mihomo-hash-verify");
+        let home_dir = dir.path().join("mihomo");
+        let core_dir = managed_core_dir(&home_dir);
+        fs::create_dir_all(&core_dir).unwrap();
+
+        let bin_path = managed_core_binary_path(&home_dir);
+        fs::write(&bin_path, b"genuine-mihomo-binary-payload-01").unwrap();
+        let actual_sha = sha256_file_hex(&bin_path).unwrap();
+
+        let manifest = ManagedCoreManifest {
+            schema_version: 1,
+            version: "v1.19.35".to_string(),
+            channel: MihomoCoreChannel::Stable,
+            asset_name: "mihomo-windows-amd64-compatible-v1.19.35.zip".to_string(),
+            sha256: actual_sha,
+            updated_at_ms: 1000,
+        };
+        save_managed_core_manifest(&home_dir, &manifest).unwrap();
+        invalidate_managed_core_verification_cache(&home_dir);
+
+        assert!(load_valid_managed_core(&home_dir).is_some());
+        assert!(load_verified_managed_core_strict(&home_dir).is_some());
+
+        // Tamper binary bytes without changing manifest
+        fs::write(&bin_path, b"tampered-mihomo-binary-payload-X").unwrap();
+        invalidate_managed_core_verification_cache(&home_dir);
+        assert!(load_valid_managed_core(&home_dir).is_none());
+        assert!(load_verified_managed_core_strict(&home_dir).is_none());
+    }
+
+    #[tokio::test]
+    async fn download_and_stage_fails_closed_when_digest_missing_or_invalid() {
+        let dir = TestDir::new("antlane-mihomo-missing-digest");
+        let mut release = FetchedMihomoRelease {
+            channel: MihomoCoreChannel::Stable,
+            latest_version: "v1.19.35".to_string(),
+            latest_tag: "v1.19.35".to_string(),
+            published_at: None,
+            release_notes: String::new(),
+            html_url: "https://github.com/MetaCubeX/mihomo/releases/tag/v1.19.35".to_string(),
+            asset_name: "mihomo-windows-amd64-compatible-v1.19.35.zip".to_string(),
+            asset_url: "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.35/mihomo-windows-amd64-compatible-v1.19.35.zip".to_string(),
+            asset_size: 1024,
+            asset_sha256: None,
+        };
+
+        let res_none = download_and_stage_mihomo_binary(
+            dir.path(),
+            &release,
+            None,
+            |_, _| {},
+            || {},
+        )
+        .await;
+        assert!(res_none.is_err());
+
+        release.asset_sha256 = Some("not-a-valid-sha256".to_string());
+        let res_bad = download_and_stage_mihomo_binary(
+            dir.path(),
+            &release,
+            None,
+            |_, _| {},
+            || {},
+        )
+        .await;
+        assert!(res_bad.is_err());
     }
 }

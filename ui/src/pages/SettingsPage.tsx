@@ -25,6 +25,7 @@ import {
   type WindowsServiceState,
 } from "../types";
 import { MihomoCoreUpdateModal } from "../components/MihomoCoreUpdateModal";
+import { computeCoreMissingStates } from "../mihomoCoreUpdateHelpers";
 import {
   AlertIcon,
   CheckCircleIcon,
@@ -551,35 +552,22 @@ export function SettingsPage({
     }
   };
 
-  const isUsingCustomBinary = Boolean(
-    status?.mihomo?.config.custom_binary_path || status?.mihomo?.has_custom_binary,
-  );
-  const managedCore = !isUsingCustomBinary
-    ? (status?.mihomo?.managed_core ?? null)
-    : null;
-  const coreSource = isUsingCustomBinary
-    ? "custom"
-    : managedCore
-      ? "managed"
-      : (status?.mihomo?.core_source ?? "bundled");
+  const {
+    isUsingCustomBinary,
+    managedCore,
+    coreSource,
+    renamedBundledName,
+    activeCoreMissing,
+    bundledSourceMissing,
+    managedWorkingWithoutBundledSource,
+    renamedCopyWorkingWithoutSource,
+    showRepairButton,
+  } = computeCoreMissingStates(status);
   const coreVersionLabel =
     status?.mihomo?.version?.trim() ||
     managedCore?.version?.trim() ||
     (!isUsingCustomBinary ? status?.mihomo?.bundled_version?.trim() : null) ||
     null;
-  const renamedBundledName = !isUsingCustomBinary
-    ? (status?.mihomo?.config.bundled_binary_name?.trim() || null)
-    : null;
-  const bundledCoreMissing =
-    Boolean(status?.mihomo) &&
-    !isUsingCustomBinary &&
-    (!status?.mihomo?.binary_exists ||
-      (coreSource === "bundled" &&
-        status?.mihomo?.bundled_binary_exists === false));
-  const renamedCopyWorkingWithoutSource =
-    Boolean(status?.mihomo?.binary_exists) &&
-    status?.mihomo?.bundled_binary_exists === false &&
-    Boolean(renamedBundledName);
   const supportsBundledRename =
     typeof status?.mihomo?.bundled_binary_exists === "boolean" ||
     Boolean(renamedBundledName);
@@ -1577,7 +1565,7 @@ export function SettingsPage({
         />
         <SettingRow
           icon={<CpuIcon />}
-          iconTone={bundledCoreMissing ? "warn" : "info"}
+          iconTone={activeCoreMissing || bundledSourceMissing ? "warn" : "info"}
           title={
             <>
               <span>{t("settings.mihomoBinaryTitle")}</span>
@@ -1638,20 +1626,22 @@ export function SettingsPage({
                           path: status?.mihomo?.binary_path ?? "-",
                         })}
               </span>
-              {bundledCoreMissing && (
+              {(activeCoreMissing || bundledSourceMissing) && (
                 <div className="setting-hint-warn">
-                  {renamedCopyWorkingWithoutSource
-                    ? t("settings.mihomoBundledSourceMissingHint")
-                    : t("settings.mihomoMissingUpgradeHint")}
+                  {managedWorkingWithoutBundledSource
+                    ? t("mihomoCore.managedWorkingWithoutBundledHint")
+                    : renamedCopyWorkingWithoutSource
+                      ? t("settings.mihomoBundledSourceMissingHint")
+                      : t("settings.mihomoMissingUpgradeHint")}
                 </div>
               )}
             </>
           }
           control={
             <>
-              {bundledCoreMissing && (
+              {showRepairButton && (
                 <Button
-                  variant="primary"
+                  variant={activeCoreMissing ? "primary" : "default"}
                   size="sm"
                   disabled={controlUnavailable || mihomoPending || updateRunning}
                   onClick={() => void handleRepairBundledMihomo()}
@@ -2946,8 +2936,11 @@ export function SettingsPage({
         controlUnavailable={controlUnavailable}
         isElevated={isElevated}
         relaunchingAdmin={relaunchingAdmin}
+        mihomoPending={mihomoPending}
+        updateRunning={updateRunning}
         onRelaunchAsAdmin={onRelaunchAsAdmin}
         onRefreshStatus={onRefreshStatus}
+        onRepairBundledMihomo={handleRepairBundledMihomo}
         t={t}
       />
     </>

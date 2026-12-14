@@ -210,6 +210,13 @@ export interface MihomoManagedCoreInfo {
   updated_at_ms: number;
 }
 
+export interface MihomoCoreUpdateTarget {
+  tag: string;
+  version: string;
+  asset_name: string;
+  sha256: string;
+}
+
 export interface MihomoCoreUpdateCheckResult {
   channel: MihomoCoreChannel;
   current_version?: string | null;

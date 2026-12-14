@@ -19,6 +19,7 @@ import type {
   MihomoCoreChannel,
   MihomoCoreUpdateCheckResult,
   MihomoCoreUpdateProgress,
+  MihomoCoreUpdateTarget,
   MihomoDelayResult,
   MihomoLogLevel,
   MihomoMode,
@@ -236,12 +237,12 @@ export const api = {
   startMihomoCoreUpdate: (
     channel: MihomoCoreChannel,
     useProxy: boolean,
-    expectedTag?: string | null,
+    expectedTarget?: MihomoCoreUpdateTarget | null,
   ) =>
     invoke<MihomoCoreUpdateProgress>("start_mihomo_core_update", {
       channel,
       useProxy,
-      expectedTag: expectedTag ?? null,
+      expectedTarget: expectedTarget ?? null,
     }),
   resetMihomoManagedCore: () => invoke<void>("reset_mihomo_managed_core"),
   openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),

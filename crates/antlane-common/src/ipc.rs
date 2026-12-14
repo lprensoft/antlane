@@ -232,6 +232,14 @@ pub struct MihomoManagedCoreInfo {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MihomoCoreUpdateTarget {
+    pub tag: String,
+    pub version: String,
+    pub asset_name: String,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MihomoCoreUpdateCheckResult {
     pub channel: MihomoCoreChannel,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1148,7 +1156,7 @@ pub enum IpcRequest {
         channel: MihomoCoreChannel,
         use_proxy: bool,
         #[serde(default)]
-        expected_tag: Option<String>,
+        expected_target: Option<MihomoCoreUpdateTarget>,
     },
     ResetMihomoManagedCore,
     ExportBackup {

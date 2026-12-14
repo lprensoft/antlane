@@ -110,11 +110,11 @@ impl RequestHandler for ServiceIpcHandler {
                 IpcRequest::StartMihomoCoreUpdate {
                     channel,
                     use_proxy,
-                    expected_tag,
+                    expected_target,
                 } => match self.engine.start_mihomo_core_update(
                     channel,
                     use_proxy,
-                    expected_tag,
+                    expected_target,
                 ) {
                     Ok(progress) => IpcResponse::MihomoCoreUpdateProgress {
                         progress: Box::new(progress),
@@ -2293,7 +2293,7 @@ mod tests {
             IpcRequest::StartMihomoCoreUpdate {
                 channel: antlane_common::MihomoCoreChannel::Stable,
                 use_proxy: true,
-                expected_tag: None,
+                expected_target: None,
             },
             IpcRequest::ResetMihomoManagedCore,
             IpcRequest::SaveRule {

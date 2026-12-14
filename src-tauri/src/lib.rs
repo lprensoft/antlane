@@ -15,7 +15,8 @@ use antlane_common::{
     custom_proxy_mihomo_name, AiServiceProbeResult, AppConfig, AppRule, BackupEnvelopeInfo,
     BackupImportResult, BackupPreview, BackupUiPrefs, ConnectionEvent, DirectBypassConfig,
     EngineStatus, ExitIpInfo, GeoAssetInfo, IpcRequest, IpcResponse, MatchMode, MihomoConfig,
-    MihomoCoreChannel, MihomoCoreUpdateCheckResult, MihomoCoreUpdateProgress, MihomoLogLevel,
+    MihomoCoreChannel, MihomoCoreUpdateCheckResult, MihomoCoreUpdateProgress,
+    MihomoCoreUpdateTarget, MihomoLogLevel,
     MihomoMode, MihomoProfile, MihomoProxiesSnapshot, MihomoProxyProviderInfo, MihomoRuleItem,
     MihomoRuleProviderInfo, MinimalEngineStatus, ProxyHealthStatus, ProxyServerConfig,
     RoutingTemplate,
@@ -1419,12 +1420,12 @@ async fn get_mihomo_core_update_progress() -> Result<MihomoCoreUpdateProgress, S
 async fn start_mihomo_core_update(
     channel: MihomoCoreChannel,
     use_proxy: bool,
-    expected_tag: Option<String>,
+    expected_target: Option<MihomoCoreUpdateTarget>,
 ) -> Result<MihomoCoreUpdateProgress, String> {
     match ipc_client::request(IpcRequest::StartMihomoCoreUpdate {
         channel,
         use_proxy,
-        expected_tag,
+        expected_target,
     })
     .await
     .map_err(map_err)?

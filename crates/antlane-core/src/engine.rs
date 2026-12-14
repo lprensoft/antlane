@@ -31,7 +31,8 @@ use antlane_common::{
     AppRule, BackupEnvelopeInfo, BackupImportResult, BackupPreview, BackupUiPrefs, BackupWarning,
     ConnectionEvent, DiagnosticsSnapshot, DirectBypassConfig, DnsProxyScope, EngineStatus,
     ExitIpInfo, GeoAssetInfo, MatchMode, MihomoConfig, MihomoCoreChannel, MihomoCoreSource,
-    MihomoCoreUpdateCheckResult, MihomoCoreUpdatePhase, MihomoCoreUpdateProgress, MihomoDnsConfig,
+    MihomoCoreUpdateCheckResult, MihomoCoreUpdatePhase, MihomoCoreUpdateProgress,
+    MihomoCoreUpdateTarget, MihomoDnsConfig,
     MihomoMode, MihomoProfile, MihomoProxiesSnapshot, MihomoProxyProviderInfo, MihomoRuleItem,
     MihomoRuleProviderInfo, MinimalEngineStatus, ProxyHealthStatus, ProxyProtocol,
     ProxyServerConfig, RoutingTemplate, RoutingTemplateDetail, RuleAction, RuleDeleteResult,
@@ -5173,7 +5174,7 @@ impl AntlaneEngine {
         self: &Arc<Self>,
         channel: MihomoCoreChannel,
         use_proxy: bool,
-        expected_tag: Option<String>,
+        expected_target: Option<MihomoCoreUpdateTarget>,
     ) -> Result<MihomoCoreUpdateProgress> {
         self.ensure_config_writable()?;
         if self
@@ -5237,12 +5238,10 @@ impl AntlaneEngine {
                     }
                 };
 
-            if let Some(exp) = expected_tag
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                if release.latest_tag != exp {
+            if let Some(target) = expected_target.as_ref() {
+                if let Err(e) =
+                    crate::mihomo_updater::validate_release_matches_target(&release, target)
+                {
                     eng.set_mihomo_core_update_progress(MihomoCoreUpdateProgress {
                         active: false,
                         phase: MihomoCoreUpdatePhase::Failed,
@@ -5252,10 +5251,7 @@ impl AntlaneEngine {
                         total_bytes: None,
                         percent: None,
                         message: None,
-                        error: Some(format!(
-                            "远端发布标签已变化（期望 {exp}，当前为 {}），请刷新版本后再试",
-                            release.latest_tag
-                        )),
+                        error: Some(e.to_string()),
                         updated_at_ms: now_unix_ms(),
                     });
                     return;
@@ -5264,7 +5260,10 @@ impl AntlaneEngine {
 
             let target_version = release.latest_version.clone();
             let eng_dl = Arc::clone(&eng);
+            let eng_verify = Arc::clone(&eng);
             let target_ver_dl = target_version.clone();
+            let target_ver_verify = target_version.clone();
+            let verify_total = (release.asset_size > 0).then_some(release.asset_size);
             let staged = match crate::mihomo_updater::download_and_stage_mihomo_binary(
                 eng.mihomo.home_dir(),
                 &release,
@@ -5290,6 +5289,20 @@ impl AntlaneEngine {
                         updated_at_ms: now_unix_ms(),
                     });
                 },
+                move || {
+                    eng_verify.set_mihomo_core_update_progress(MihomoCoreUpdateProgress {
+                        active: true,
+                        phase: MihomoCoreUpdatePhase::Verifying,
+                        channel: Some(channel),
+                        target_version: Some(target_ver_verify),
+                        downloaded_bytes: release.asset_size,
+                        total_bytes: verify_total,
+                        percent: Some(100),
+                        message: Some("正在校验 SHA-256 与内核版本...".to_string()),
+                        error: None,
+                        updated_at_ms: now_unix_ms(),
+                    });
+                },
             )
             .await
             {
@@ -5310,19 +5323,6 @@ impl AntlaneEngine {
                     return;
                 }
             };
-
-            eng.set_mihomo_core_update_progress(MihomoCoreUpdateProgress {
-                active: true,
-                phase: MihomoCoreUpdatePhase::Verifying,
-                channel: Some(channel),
-                target_version: Some(staged.manifest.version.clone()),
-                downloaded_bytes: release.asset_size,
-                total_bytes: (release.asset_size > 0).then_some(release.asset_size),
-                percent: Some(100),
-                message: Some("内核文件已通过 SHA-256 与版本校验".to_string()),
-                error: None,
-                updated_at_ms: now_unix_ms(),
-            });
 
             let block_ipv6 = eng.state.config.read().unwrap().block_ipv6_on_proxy;
             let wfp_lock = &eng.wfp;

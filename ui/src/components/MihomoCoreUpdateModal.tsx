@@ -1,6 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import type { TranslationKey } from "../i18n";
+import {
+  advancePollFailureCount,
+  buildCoreUpdateTarget,
+  canSubmitCoreUpdate,
+  getActiveCheckResult,
+} from "../mihomoCoreUpdateHelpers";
 import type {
   EngineStatus,
   Locale,
@@ -87,8 +93,11 @@ interface MihomoCoreUpdateModalProps {
   controlUnavailable: boolean;
   isElevated: boolean | null;
   relaunchingAdmin: boolean;
+  mihomoPending?: boolean;
+  updateRunning?: boolean;
   onRelaunchAsAdmin: () => void;
   onRefreshStatus: (force?: boolean) => Promise<void>;
+  onRepairBundledMihomo?: () => Promise<void>;
   t: (key: TranslationKey, params?: Record<string, string | number>) => string;
 }
 
@@ -100,8 +109,11 @@ export function MihomoCoreUpdateModal({
   controlUnavailable,
   isElevated,
   relaunchingAdmin,
+  mihomoPending = false,
+  updateRunning = false,
   onRelaunchAsAdmin,
   onRefreshStatus,
+  onRepairBundledMihomo,
   t,
 }: MihomoCoreUpdateModalProps) {
   const [channel, setChannel] = useState<MihomoCoreChannel>("stable");
@@ -115,11 +127,13 @@ export function MihomoCoreUpdateModal({
   );
   const [startPending, setStartPending] = useState(false);
   const [resetPending, setResetPending] = useState(false);
+  const [pollDisconnected, setPollDisconnected] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [doneNotice, setDoneNotice] = useState<string | null>(null);
 
   const checkSeqRef = useRef(0);
   const prevActiveRef = useRef(false);
+  const consecutivePollErrorsRef = useRef(0);
   const openRef = useRef(open);
   openRef.current = open;
 
@@ -147,13 +161,19 @@ export function MihomoCoreUpdateModal({
   useEffect(() => {
     if (!open) {
       prevActiveRef.current = false;
+      consecutivePollErrorsRef.current = 0;
+      setPollDisconnected(false);
       return;
     }
     const initialChannel: MihomoCoreChannel =
       status?.mihomo?.managed_core?.channel ?? "stable";
     setChannel(initialChannel);
+    setCheckResult(null);
+    setCheckError(null);
     setActionError(null);
     setDoneNotice(null);
+    setPollDisconnected(false);
+    consecutivePollErrorsRef.current = 0;
     void (async () => {
       try {
         const currentProg = await api.getMihomoCoreUpdateProgress();
@@ -174,57 +194,72 @@ export function MihomoCoreUpdateModal({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
+  const activeCheckResult = getActiveCheckResult(checkResult, channel);
   const updateActive = Boolean(progress?.active) || startPending;
   const busy = updateActive || resetPending;
 
-  useEffect(() => {
-    if (!open || !progress?.active) return;
-    let cancelled = false;
-    const poll = async () => {
-      try {
-        const next = await api.getMihomoCoreUpdateProgress();
-        if (cancelled || !openRef.current) return;
-        setProgress(next);
-        if (prevActiveRef.current && !next.active) {
-          prevActiveRef.current = false;
-          if (next.phase === "done") {
-            await onRefreshStatus(true);
-            setDoneNotice(
-              t("mihomoCore.updateSuccess", {
-                version: next.target_version ?? checkResult?.latest_version ?? "",
-              }),
-            );
-            void runCheck(channel, useProxy);
-          } else if (next.phase === "failed") {
-            setActionError(next.error ?? t("mihomoCore.updateFailedGeneric"));
-            await onRefreshStatus(true);
-          }
+  const syncPollOnce = useCallback(async () => {
+    try {
+      const next = await api.getMihomoCoreUpdateProgress();
+      if (!openRef.current) return;
+      consecutivePollErrorsRef.current = 0;
+      setPollDisconnected(false);
+      setProgress(next);
+      if (prevActiveRef.current && !next.active) {
+        prevActiveRef.current = false;
+        if (next.phase === "done") {
+          await onRefreshStatus(true);
+          setDoneNotice(
+            t("mihomoCore.updateSuccess", {
+              version:
+                next.target_version ?? activeCheckResult?.latest_version ?? "",
+            }),
+          );
+          void runCheck(channel, useProxy);
+        } else if (next.phase === "failed") {
+          setActionError(next.error ?? t("mihomoCore.updateFailedGeneric"));
+          await onRefreshStatus(true);
         }
-      } catch {
-        // Keep polling on transient error
       }
-    };
+    } catch {
+      if (!openRef.current) return;
+      const { nextCount, disconnected } = advancePollFailureCount(
+        consecutivePollErrorsRef.current,
+      );
+      consecutivePollErrorsRef.current = nextCount;
+      if (disconnected) {
+        setPollDisconnected(true);
+        setActionError(t("mihomoCore.pollDisconnectedError"));
+      }
+    }
+  }, [
+    activeCheckResult?.latest_version,
+    channel,
+    onRefreshStatus,
+    runCheck,
+    t,
+    useProxy,
+  ]);
+
+  useEffect(() => {
+    if (!open || !progress?.active || pollDisconnected) return;
+    let cancelled = false;
     const timer = window.setInterval(() => {
-      void poll();
+      if (!cancelled) {
+        void syncPollOnce();
+      }
     }, 300);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [
-    open,
-    progress?.active,
-    channel,
-    useProxy,
-    checkResult?.latest_version,
-    onRefreshStatus,
-    runCheck,
-    t,
-  ]);
+  }, [open, progress?.active, pollDisconnected, syncPollOnce]);
 
   const handleChannelChange = (nextChannel: MihomoCoreChannel) => {
     if (busy || nextChannel === channel) return;
     setChannel(nextChannel);
+    setCheckResult(null);
+    setCheckError(null);
     setDoneNotice(null);
     setActionError(null);
     void runCheck(nextChannel, useProxy);
@@ -232,14 +267,21 @@ export function MihomoCoreUpdateModal({
 
   const handleStartUpdate = async () => {
     if (busy || controlUnavailable) return;
+    const pinnedTarget = buildCoreUpdateTarget(activeCheckResult);
+    if (!pinnedTarget) {
+      setActionError(t("mihomoCore.missingDigestError"));
+      return;
+    }
     setActionError(null);
     setDoneNotice(null);
+    setPollDisconnected(false);
+    consecutivePollErrorsRef.current = 0;
     setStartPending(true);
     try {
       const started = await api.startMihomoCoreUpdate(
         channel,
         useProxy,
-        checkResult?.latest_tag ?? null,
+        pinnedTarget,
       );
       setProgress(started);
       prevActiveRef.current = started.active;
@@ -248,7 +290,7 @@ export function MihomoCoreUpdateModal({
           await onRefreshStatus(true);
           setDoneNotice(
             t("mihomoCore.updateSuccess", {
-              version: started.target_version ?? checkResult?.latest_version ?? "",
+              version: started.target_version ?? pinnedTarget.version,
             }),
           );
           void runCheck(channel, useProxy);
@@ -280,31 +322,50 @@ export function MihomoCoreUpdateModal({
     }
   };
 
+  const handleReconnectPoll = () => {
+    consecutivePollErrorsRef.current = 0;
+    setPollDisconnected(false);
+    setActionError(null);
+    void syncPollOnce();
+  };
+
   const mihomoStatus = status?.mihomo;
   const isUsingCustomBinary = Boolean(
     mihomoStatus?.config.custom_binary_path || mihomoStatus?.has_custom_binary,
   );
   const managedCore =
-    checkResult?.managed_core ?? mihomoStatus?.managed_core ?? null;
+    activeCheckResult?.managed_core ?? mihomoStatus?.managed_core ?? null;
   const currentSource: MihomoCoreSource = isUsingCustomBinary
     ? "custom"
     : managedCore
       ? "managed"
-      : (checkResult?.current_source ?? mihomoStatus?.core_source ?? "bundled");
+      : (activeCheckResult?.current_source ??
+        mihomoStatus?.core_source ??
+        "bundled");
   const currentVersion =
-    checkResult?.current_version ??
+    activeCheckResult?.current_version ??
     mihomoStatus?.version ??
     managedCore?.version ??
     mihomoStatus?.bundled_version ??
     null;
   const bundledVersion =
-    checkResult?.bundled_version ?? mihomoStatus?.bundled_version ?? null;
+    activeCheckResult?.bundled_version ?? mihomoStatus?.bundled_version ?? null;
+  const bundledBinaryMissing = mihomoStatus?.bundled_binary_exists === false;
   const aliasName = !isUsingCustomBinary
     ? mihomoStatus?.config.bundled_binary_name?.trim() || null
     : null;
 
   const canResetManaged = Boolean(managedCore) && !isUsingCustomBinary;
   const isStandardMode = controlUnavailable && isElevated === false;
+  const canSubmit = canSubmitCoreUpdate({
+    activeResult: activeCheckResult,
+    busy,
+    controlUnavailable,
+    checking,
+  });
+  const missingDigest = Boolean(
+    activeCheckResult && !buildCoreUpdateTarget(activeCheckResult),
+  );
   const showProgressBox = Boolean(
     progress &&
       (progress.active ||
@@ -317,7 +378,7 @@ export function MihomoCoreUpdateModal({
     ? t("mihomoCore.updatingBtn")
     : actionError
       ? t("update.retryBtn")
-      : checkResult && !checkResult.has_update
+      : activeCheckResult && !activeCheckResult.has_update
         ? t("mihomoCore.reinstallBtn")
         : t("mihomoCore.updateNowBtn");
 
@@ -325,7 +386,7 @@ export function MihomoCoreUpdateModal({
     <Modal
       open={open}
       onClose={onClose}
-      preventClose={busy}
+      preventClose={busy && !pollDisconnected}
       cardClassName="mihomo-core-modal-card"
       ariaLabel={t("mihomoCore.modalTitle")}
       headerLead={
@@ -336,7 +397,11 @@ export function MihomoCoreUpdateModal({
       title={t("mihomoCore.modalTitle")}
       subtitle={t("mihomoCore.modalSubtitle")}
       headerActions={
-        <Button size="sm" disabled={busy} onClick={onClose}>
+        <Button
+          size="sm"
+          disabled={busy && !pollDisconnected}
+          onClick={onClose}
+        >
           {t("common.close")}
         </Button>
       }
@@ -361,12 +426,18 @@ export function MihomoCoreUpdateModal({
             )}
           </div>
           <div className="modal-footer-actions">
-            <Button disabled={busy} onClick={onClose}>
+            {pollDisconnected && (
+              <Button size="sm" onClick={handleReconnectPoll}>
+                <RefreshIcon />
+                <span>{t("mihomoCore.reconnectPollBtn")}</span>
+              </Button>
+            )}
+            <Button disabled={busy && !pollDisconnected} onClick={onClose}>
               {t("common.close")}
             </Button>
             <Button
               variant="primary"
-              disabled={busy || controlUnavailable || checking || !checkResult}
+              disabled={!canSubmit}
               onClick={() => void handleStartUpdate()}
             >
               <DownloadIcon />
@@ -426,23 +497,44 @@ export function MihomoCoreUpdateModal({
             </div>
           </div>
           {canResetManaged && (
-            <Button
-              size="sm"
-              disabled={busy || controlUnavailable}
-              onClick={() => void handleResetToBundled()}
-            >
-              <span>
-                {resetPending
-                  ? t("mihomoCore.resettingBtn")
-                  : bundledVersion
-                    ? t("mihomoCore.resetBundledWithVerBtn", {
-                        version: bundledVersion,
-                      })
-                    : t("mihomoCore.resetBundledBtn")}
-              </span>
-            </Button>
+            <div className="mihomo-core-control-right">
+              {bundledBinaryMissing && onRepairBundledMihomo && (
+                <Button
+                  size="sm"
+                  disabled={
+                    busy || controlUnavailable || mihomoPending || updateRunning
+                  }
+                  onClick={() => void onRepairBundledMihomo()}
+                >
+                  <DownloadIcon />
+                  <span>{t("settings.mihomoRepairBtn")}</span>
+                </Button>
+              )}
+              <Button
+                size="sm"
+                disabled={busy || controlUnavailable || bundledBinaryMissing}
+                onClick={() => void handleResetToBundled()}
+              >
+                <span>
+                  {resetPending
+                    ? t("mihomoCore.resettingBtn")
+                    : bundledVersion
+                      ? t("mihomoCore.resetBundledWithVerBtn", {
+                          version: bundledVersion,
+                        })
+                      : t("mihomoCore.resetBundledBtn")}
+                </span>
+              </Button>
+            </div>
           )}
         </div>
+
+        {canResetManaged && bundledBinaryMissing && (
+          <div className="hint-line setting-hint-warn">
+            <AlertIcon width={14} height={14} />
+            <span>{t("mihomoCore.resetNeedsBundledRepairHint")}</span>
+          </div>
+        )}
 
         <div className="mihomo-core-controls">
           <div className="mihomo-core-control-row">
@@ -496,6 +588,8 @@ export function MihomoCoreUpdateModal({
               disabled={busy || checking}
               onChange={(next) => {
                 setUseProxy(next);
+                setCheckResult(null);
+                setCheckError(null);
                 void runCheck(channel, next);
               }}
               ariaLabel={t("mihomoCore.useProxyLabel")}
@@ -510,6 +604,12 @@ export function MihomoCoreUpdateModal({
           </div>
         )}
 
+        {missingDigest && (
+          <div className="inline-hint danger selectable">
+            {t("mihomoCore.missingDigestError")}
+          </div>
+        )}
+
         {checkError && (
           <div className="inline-hint danger selectable">{checkError}</div>
         )}
@@ -519,53 +619,59 @@ export function MihomoCoreUpdateModal({
         )}
 
         <div className="mihomo-core-release-box">
-          {checking && !checkResult ? (
+          {checking && !activeCheckResult ? (
             <div className="mihomo-core-loading muted">
               {t("mihomoCore.checkingReleaseText")}
             </div>
-          ) : checkResult ? (
+          ) : activeCheckResult ? (
             <div className="update-release-card">
               <div className="update-release-header">
                 <div className="update-release-badges">
                   <Badge tone="neutral" mono>
-                    {checkResult.current_version || t("common.unknown")}
+                    {activeCheckResult.current_version || t("common.unknown")}
                   </Badge>
                   <span className="mihomo-core-version-arrow">→</span>
                   <Badge
-                    tone={checkResult.has_update ? "accent" : "info"}
+                    tone={activeCheckResult.has_update ? "accent" : "info"}
                     mono
                   >
-                    {checkResult.latest_version}
+                    {activeCheckResult.latest_version}
                   </Badge>
-                  <Badge tone={checkResult.has_update ? "accent" : "neutral"}>
-                    {checkResult.has_update
+                  <Badge
+                    tone={activeCheckResult.has_update ? "accent" : "neutral"}
+                  >
+                    {activeCheckResult.has_update
                       ? t("mihomoCore.updateAvailableBadge")
                       : t("mihomoCore.upToDateBadge")}
                   </Badge>
                 </div>
                 <div className="mihomo-core-release-meta mono">
-                  {checkResult.published_at && (
-                    <span>{checkResult.published_at.slice(0, 10)}</span>
+                  {activeCheckResult.published_at && (
+                    <span>{activeCheckResult.published_at.slice(0, 10)}</span>
                   )}
-                  {checkResult.asset_size > 0 && (
-                    <span>{formatBytesMb(checkResult.asset_size)}</span>
+                  {activeCheckResult.asset_size > 0 && (
+                    <span>{formatBytesMb(activeCheckResult.asset_size)}</span>
                   )}
                   <button
                     type="button"
                     className="link-btn"
-                    title={checkResult.html_url}
-                    onClick={() => void api.openExternalUrl(checkResult.html_url)}
+                    title={activeCheckResult.html_url}
+                    onClick={() =>
+                      void api.openExternalUrl(activeCheckResult.html_url)
+                    }
                   >
                     <ExternalLinkIcon width={13} height={13} />
                   </button>
                 </div>
               </div>
               <div className="mihomo-core-asset-line mono">
-                {checkResult.asset_name}
+                {activeCheckResult.asset_name}
               </div>
               <div className="mihomo-core-notes-scroll selectable">
-                {checkResult.release_notes.trim() ? (
-                  <ChangelogMarkdown markdown={checkResult.release_notes} />
+                {activeCheckResult.release_notes.trim() ? (
+                  <ChangelogMarkdown
+                    markdown={activeCheckResult.release_notes}
+                  />
                 ) : (
                   <div className="hint-line muted">
                     <InfoIcon width={14} height={14} />
