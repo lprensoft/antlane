@@ -3,7 +3,7 @@
 - **所属分支**：`feat/presets-automation`
 - **基线版本**：`main`（`36cf3d6` / `v0.9.0-beta.1`）
 - **涉及范围**：`antlane-common`、`antlane-core`、`antlane-service`、`antlane-cli`、`src-tauri`、`ui`
-- **文档状态**：已按四轮设计审查意见最终定稿，可直接进入阶段 1 编码实施
+- **文档状态**：已通过五轮设计审查并补齐全部实施细节约束，可直接进入阶段 1 编码实施
 
 ---
 
@@ -216,6 +216,14 @@ pub struct ConfigPreset {
     #[serde(default)]
     pub updated_at_ms: u64,
 }
+```
+
+> **延迟鉴权临时状态失效边界**：`pending_selection_caller_elevated` 与 `pending_unverified_groups` 属于特定切换操作产生的临时授权状态，必须严格遵守以下 5 条生命周期规则：
+> 1. **重新切换覆盖**：再次切换到该方案或切换至其他方案时，新操作上下文直接覆盖旧授权上下文；
+> 2. **验证完成清除**：待处理选点全部完成重鉴权并应用（或被拒绝清理）后，立即将 `pending_selection_caller_elevated = None` 且清空 `pending_unverified_groups`；
+> 3. **复制与导入剥离**：执行 `DuplicatePreset` 复制方案、或导入（v3）备份恢复 `presets` 时，强制清除所有方案的 `pending_selection_caller_elevated` 与 `pending_unverified_groups`，严禁把未完成的管理员临时操作状态复制到新方案或带入新环境；
+> 4. **方案/订阅变更作废**：目标方案的规则、订阅、分流模板或节点选点被后续编辑修改后，旧的延迟恢复任务自动作废，不得继续沿用旧上下文应用；
+> 5. **缺失上下文保守降级**：若 `pending_unverified_groups` 非空但 `pending_selection_caller_elevated == None`，一律按**非提权（`false`，普通用户）**权限执行保护校验。
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PresetRegistry {
@@ -248,8 +256,8 @@ pub struct PresetRegistry {
   | **类 C：删除资源或混合全局+方案字段修改** | `DeleteMihomoProfile`、`DeleteRoutingTemplate`、`SaveMihomoConfig`、`SaveUserMihomoConfig` | **可恢复跨文件顺序**：删除订阅/模板时，先提交权威源 `presets.json`（切至回退订阅或 `None`）及注册表索引，确认成功后再删除底层 `<id>.yaml`（即使 YAML 删除失败也仅产生孤立文件，不破坏权威源引用）；**混合修改全局字段与方案字段时**（如 `SaveUserMihomoConfig` 同时改 `mode` 与 `mixed_port`），先写入全局投影（`mihomo.json`）并做必要回滚，再提交 `presets.json`，任一步失败时通过结构化结果明确告知用户各字段持久化状态并提示重试未落盘的全局字段（不依赖重启恢复全局字段）。 |
 
 - **编辑期间自动切换冲突保护（乐观并发控制）**：
-  - 为防止用户在 A 方案打开规则/方案编辑器期间，Wi-Fi 自动化或托盘将当前方案切走为 B，导致保存时误写进 B 方案：
-  - **强制携带范围**：新版前端（`ui/`）在所有面向当前激活方案内容的编辑请求中**必须携带** `expected_preset_id` 与 `expected_revision`（`SaveRule*`、`DeleteRule*`、`SetDefaultAppPolicy`、`SavePreset`、`SaveMihomoConfig`、`SaveUserMihomoConfig`；IPC 字段类型为 `Option<...>` 仅用于向后兼容旧版 CLI/外部客户端）；
+  - 为防止用户在 A 方案打开规则、方案、代理节点（如 `MihomoProxiesPanel.tsx`）、订阅管理或分流模板页面期间，Wi-Fi 自动化或托盘将当前方案切走为 B，导致提交时误修改 B 方案：
+  - **强制携带范围**：新版前端（`ui/`）在所有面向当前激活方案内容的写请求中**必须携带** `expected_preset_id` 与 `expected_revision`——涵盖 `SaveRule*`、`DeleteRule*`、`SetDefaultAppPolicy`、`SavePreset`、`SaveMihomoConfig`、`SaveUserMihomoConfig`，以及直接修改当前激活方案状态的 **`SelectMihomoProxy`、`SetMihomoMode`、`ActivateMihomoProfile`、`ApplyRoutingTemplate`**（IPC 字段类型为 `Option<...>` 仅用于向后兼容旧版 CLI/外部客户端）；
   - **显式目标 UUID 例外**：`SwitchPreset { preset_id }`、`DuplicatePreset { source_preset_id, name }` 与 `DeletePreset { preset_id }` 显式按目标方案 UUID 执行，允许基于最新状态直接生效，无需绑定旧激活修订号；
   - 服务端在持锁校验阶段发现 `expected_preset_id != active_preset_id` 或 `expected_revision != registry.revision` 时，拒绝提交并返回结构化冲突错误（`PRESET_CHANGED_CONFLICT`，含当前激活方案名），由前端提示用户刷新页面后再确认操作。
 - **紧急解锁持久化标记生命周期、备份恢复衔接、WFP 会话释放与卸载解耦**：
@@ -283,7 +291,7 @@ pub struct PresetRegistry {
 2. **备份与恢复（`crates/antlane-core/src/backup.rs`）**：
    - 将 `CURRENT_BACKUP_SCHEMA_VERSION` 从 `2` 升级为 `3`；
    - `BackupPayload` 新增可选字段 `presets: Option<PresetRegistry>` 与 `automation: Option<AutomationConfig>`；
-   - **加密备份（`includes_secrets = true`）**：完整包含 `presets`、`automation`（含 `wifi_rules`）、`profiles`（含 YAML）与 `routing_templates`；导入时执行全量引用校验并事务化恢复。
+   - **加密备份（`includes_secrets = true`）**：完整包含 `presets`、`automation`（含 `wifi_rules`）、`profiles`（含 YAML）与 `routing_templates`；导入时执行全量引用校验并事务化恢复，同时强制剥离所有方案中的 `pending_selection_caller_elevated` / `pending_unverified_groups` 临时状态。
    - **脱敏备份（`includes_secrets = false`）与跨机导入兼容**：
      - 脱敏导出**不包含**订阅 YAML 与自定义模板，同时**脱敏省略 `automation.wifi_rules`（避免暴露 Wi-Fi SSID 位置隐私）并置 `automation.enabled = false`**，在导出/预览信息中明确返回 `BackupWarning`；
      - 脱敏备份跨机导入时保留本机既有订阅与模板资源：**不因本机缺少备份中方案引用的 `profile_id` / `template_id` 而硬拦截导入**，而是将其降级为 `BackupWarning` 并在方案列表标为「订阅缺失」（待用户重新绑定订阅后才允许切换）；当前激活方案在原引用缺失时沿用本机现有激活订阅，确保跨机恢复可用性。
@@ -391,7 +399,8 @@ Completed           ← 所有投影与运行态已对齐，清除 pending_prese
 - **Mihomo 未启用/关闭态及动态 Provider 延迟选点重鉴权**：
   - 当 `mihomo.enabled == false`（内置内核主动关闭）时：允许正常切换方案，**跳过所有 Controller API 选点与 `DELETE /connections`**（不调用 `active_controller()`，不报错），仅提交权威源、全部磁盘/内存投影、`state.clear_caches()` 与 `sync_wfp`；同时在方案中**持久化待应用选点状态及调用者授权上下文**（`pending_selection_caller_elevated = Some(caller_elevated)` 及 `pending_unverified_groups`）；
   - 当切换时部分动态 `proxy-providers` 暂时为空（等待后台延迟加载）时：同样在 `pending_selection_caller_elevated` / `pending_unverified_groups` 中保留该授权上下文；
-  - 待后续用户启用 Mihomo 且 Controller 就绪，或动态 Provider 加载完成准备应用待执行选点时：**必须按保存的 `pending_selection_caller_elevated` 基于目标方案有效 YAML 与目标运行态重新执行 `ensure_select_proxy_allowed_for_system_updater_with_live` 鉴权**；若重鉴权不通过或无法确认受保护出口安全，拒绝应用该选点、保持系统更新保护状态并记录错误告警提示管理员处理；
+  - 待后续用户启用 Mihomo 且 Controller 就绪，或动态 Provider 加载完成准备应用待执行选点时：**必须按保存的 `pending_selection_caller_elevated`（若缺失则保守按 `false` 非提权处理）基于目标方案有效 YAML 与目标运行态重新执行基于 `SelectionAuthDecision` 的鉴权**；若重鉴权不通过或无法确认受保护出口安全，拒绝应用该选点、保持系统更新保护状态并记录错误告警提示管理员处理；
+  - **严格遵守 §4.1 失效边界**：重新切换方案时覆盖旧上下文；验证完成或处理后立即清空；若方案自身或目标订阅已被修改则自动作废旧延迟任务不得再执行；
   - 仅当 `mihomo.enabled == true`（内核应当运行）却无法连接 Controller 时，才按运行态应用失败处理（提交前滚回，提交后返回 `apply_error` 并保留日志）。
 
 #### 4. 两阶段动态鉴权切换步骤总览
@@ -421,12 +430,23 @@ Completed           ← 所有投影与运行态已对齐，清除 pending_prese
 | `ListPresets` | 无 | **允许（`true`）** | 只读查询：返回 `PresetRegistrySnapshot`（`active_preset_id`、`revision`、方案摘要、引用有效性、`allow_standard_user_switch`） |
 | `SwitchPreset` | `{ preset_id: Uuid }` | **允许（`true`，服务端两阶段/延迟重鉴权）** | **显式 UUID 例外（无需并发令牌）**；`is_pid_controlled` 拒绝；普通用户必须满足 `allow_standard_user_switch == true` 且通过静态+动态/延迟选点鉴权 |
 | `SavePreset` | `{ preset: ConfigPresetInput, clone_from_id: Option<Uuid>, expected_preset_id: Option<Uuid>, expected_revision: Option<u64> }` | **拒绝（`false`）** | 仅管理员：新建 / 编辑方案（**新版前端必传并发令牌**） |
-| `DuplicatePreset` | `{ source_preset_id: Uuid, name: String }` | **拒绝（`false`）** | 仅管理员：**显式 UUID 例外（无需并发令牌）**，完整复制指定源方案 |
+| `DuplicatePreset` | `{ source_preset_id: Uuid, name: String }` | **拒绝（`false`）** | 仅管理员：**显式 UUID 例外（无需并发令牌）**，完整复制指定源方案（强制剥离 `pending_selection_caller_elevated` / `pending_unverified_groups`） |
 | `DeletePreset` | `{ preset_id: Uuid }` | **拒绝（`false`）** | 仅管理员：**显式 UUID 例外（无需并发令牌）**，禁止删除 `Default`、当前激活方案及仍被自动化引用的方案 |
 | `SetDefaultAppPolicy` | `{ policy: DefaultAppPolicy, expected_preset_id: Option<Uuid>, expected_revision: Option<u64> }` | **拒绝（`false`）** | 仅管理员：修改当前激活方案默认应用策略（**新版前端必传并发令牌**） |
+| `SelectMihomoProxy` / `SetMihomoMode` / `ActivateMihomoProfile` / `ApplyRoutingTemplate`（既有 IPC 扩展） | 各自原参数 + `{ expected_preset_id: Option<Uuid>, expected_revision: Option<u64> }` | **按原有策略（`true`，受系统保护限制）** | 直接修改当前激活方案的节点、模式、订阅或模板（**新版前端如 `MihomoProxiesPanel.tsx` 等必传并发令牌**） |
 | `GetAutomationStatus` | 无 | **允许（`true`）** | 只读查询：返回 `AutomationStatusSnapshot`（含配置、当前 Wi-Fi 状态与 SSID、最近触发记录） |
 | `SaveAutomationConfig` | `{ config: AutomationConfig }` | **拒绝（`false`）** | 仅管理员：保存总开关、回退策略与 Wi-Fi 规则 |
 | `RefreshWifiStatus` | 无 | **允许（`true`）** | 只读探测：立即探测当前 Wi-Fi 接口状态与 SSID |
+
+- **显式鉴权返回枚举（替代 `Result<bool>` 防误用）**：
+  - 抽取基于目标 YAML 的策略组鉴权辅助函数（对应 `mihomo.rs:17372` `ensure_select_proxy_allowed_for_system_updater_with_live` 原 `Result<bool>` 返回 Provider 依赖语义）时，使用显式枚举防止批量选点或延迟恢复时误用布尔值：
+    ```rust
+    pub(crate) enum SelectionAuthDecision {
+        Allowed,
+        RequiresLiveProviderCheck,
+    }
+    ```
+  - 当返回 `SelectionAuthDecision::RequiresLiveProviderCheck` 时，必须采集运行态实时 Provider 成员列表并完成二次复检后方可视为鉴权通过；若 Provider 尚未就绪则纳入 `pending_unverified_groups` 延迟校验。
 
 - **普通用户模式切换两阶段与延迟重鉴权安全校验链（`SwitchPreset` on `USER_PIPE`）**：
   - **第一阶段（运行态准备前，基于目标方案静态有效配置）**：
@@ -435,12 +455,12 @@ Completed           ← 所有投影与运行态已对齐，清除 pending_prese
     3. 复用 `ensure_profile_change_allowed_for_system_updater`（校验订阅变更，如 `mihomo.rs:17260`）；
     4. 复用 `ensure_template_change_allowed_for_system_updater`（校验分流模板变更，如 `mihomo.rs:17111`）；
     5. 复用 `ensure_mode_change_allowed_for_system_updater`（校验模式变更，如 `mihomo.rs:17273`）；
-    6. 基于**目标方案有效 YAML**（目标订阅 + 目标分流模板合并结果，而不误读旧方案 `read_effective_profile_yaml`）调用 `ensure_select_proxy_allowed_for_system_updater_with_live` 校验静态可知的全部策略组选点变化（包含静态/GLOBAL 默认还原）；
+    6. 基于**目标方案有效 YAML**（目标订阅 + 目标分流模板合并结果，而不误读旧方案 `read_effective_profile_yaml`）执行策略组选点鉴权，返回 `SelectionAuthDecision` 校验静态可知的全部策略组选点变化（包含静态/GLOBAL 默认还原）；
     7. 复用 WSL 保护相关校验（若目标变更影响受保护的 WSL/系统更新通道配置则拒绝）。
   - **第二阶段（运行态准备后、权威源提交前，针对动态解析选点）**：
-    8. 对跨订阅切换或动态 `proxy-providers` 加载后新解析出的全部策略组选点变化，再次基于目标方案有效 YAML 与目标运行态依赖执行 `ensure_select_proxy_allowed_for_system_updater_with_live`（`mihomo.rs:17372`）；任一动态选点触发保护拒绝时立即回滚旧运行态并终止，**严禁在鉴权完成前提交或发布目标出口**。
+    8. 对跨订阅切换或动态 `proxy-providers` 加载后新解析出的全部策略组选点变化（或第一阶段返回 `RequiresLiveProviderCheck` 的分组），再次基于目标方案有效 YAML 与目标运行态依赖执行实时 Provider 鉴权（`mihomo.rs:17342` / `17372`）；任一动态选点触发保护拒绝时立即回滚旧运行态并终止，**严禁在鉴权完成前提交或发布目标出口**。
   - **延迟重鉴权（内核关闭态切入或 Provider 暂空延迟加载）**：
-    9. 若切换时 Mihomo 处于关闭态或部分 Provider 暂未就绪，持久化保留 `pending_selection_caller_elevated` 与 `pending_unverified_groups`；待内核启动或 Provider 就绪准备应用选点时，按保存的授权上下文执行相同重鉴权，失败则拒绝应用该选点、维持保护状态并提示管理员处理。
+    9. 若切换时 Mihomo 处于关闭态或部分 Provider 暂未就绪，持久化保留 `pending_selection_caller_elevated` 与 `pending_unverified_groups`；待内核启动或 Provider 就绪准备应用选点时，按保存的授权上下文（缺失时保守按 `false` 处理）执行相同重鉴权并清除临时状态，失败则拒绝应用该选点、维持保护状态并提示管理员处理。
   - `PresetsPage` 普通用户视图仅在 `allow_standard_user_switch == true` 时启用「启用」按钮，未授权方案标示「需管理员授权/权限」。
 - `EngineStatus` 与 `UserEngineStatus` 均新增字段：
   - `active_preset_id: Uuid`、`active_preset_name: String`、`presets_revision: u64`
@@ -684,13 +704,13 @@ pub struct AutomationRuntimeStatus {
 
 ## 七、分阶段实施路线图与回归验收清单
 
-> **前置门禁**：设计规格已按四轮审查意见最终定稿（§3.4、§4.1–§4.6、§5.2–§5.3）；可直接进入阶段 1 编码实施。
+> **前置门禁**：设计规格已通过五轮设计审查并补齐实施细节约束（§3.4、§4.1–§4.6、§5.2–§5.3）；可直接进入阶段 1 编码实施。
 
 ### 阶段 1：后端基石（`antlane-common`、`antlane-core`、`antlane-service`、`antlane-cli`）
 
-1. 在 `antlane-common` 定义 `DefaultAppPolicy`、`GroupSelectionsState`、`ConfigPreset`（含 `allow_standard_user_switch` 默认 `false`、`pending_selection_caller_elevated` 与 `pending_unverified_groups`）、`PresetRegistry`（含 `revision`）、`AutomationConfig`、`WlanProbeState`、`PresetSwitchResult`（含 `committed` 与 `apply_error`）及相关常量、IPC 请求/响应与权限矩阵。
+1. 在 `antlane-common` 定义 `DefaultAppPolicy`、`GroupSelectionsState`、`ConfigPreset`（含 `allow_standard_user_switch` 默认 `false`、`pending_selection_caller_elevated` 与 `pending_unverified_groups` 及其失效规则）、`PresetRegistry`（含 `revision`）、`AutomationConfig`、`WlanProbeState`、`PresetSwitchResult`（含 `committed` 与 `apply_error`）及相关常量、IPC 请求/响应（含为 `SelectMihomoProxy` / `SetMihomoMode` / `ActivateMihomoProfile` / `ApplyRoutingTemplate` 扩展并发令牌）与权限矩阵。
 2. 在 `antlane-core/src/process_tree.rs` 与 `interceptor.rs` 实现 `is_windows_system_process`（缓存至 `ProcessRecord`）、`DefaultAppPolicy` 三条路径（TCP/UDP/IPv6 + 三级分级降级 + §3.4 交互矩阵 + 流量统计归类 + 事件限流）。
-3. 在 `antlane-core` 新增 `presets.rs`（`presets.json` 作为唯一权威源、基于 `(active_preset_id, revision)` 提交事实判定的 6 阶段事务状态机与未决恢复互斥守卫、老版本迁移至 `Default` 及 `LegacyMigratedPendingCapture`、三类普通编辑差异化提交协议、乐观并发令牌校验、`pending_emergency_unlock.marker` 持久化解锁释放动态 WFP 会话并衔接 `pending-backup-import.json` / `pending-backup-import-mihomo.json` 一致性恢复且与卸载解耦、6 项热切换条件含 `!applied_profile_drifted`、Mihomo 关闭态切换与延迟选点重鉴权、4 级策略组与 `GLOBAL` 确定性还原、`collect_custom_proxy_references` 统一引用解析）并升级 `backup.rs` 至 `schema_version = 3`。
+3. 在 `antlane-core` 新增 `presets.rs`（`presets.json` 作为唯一权威源、基于 `(active_preset_id, revision)` 提交事实判定的 6 阶段事务状态机与未决恢复互斥守卫、老版本迁移至 `Default` 及 `LegacyMigratedPendingCapture`、三类普通编辑差异化提交协议、乐观并发令牌校验、`pending_emergency_unlock.marker` 持久化解锁释放动态 WFP 会话并衔接 `pending-backup-import.json` / `pending-backup-import-mihomo.json` 一致性恢复且与卸载解耦、6 项热切换条件含 `!applied_profile_drifted`、Mihomo 关闭态切换与基于 `SelectionAuthDecision` 显式枚举的延迟选点重鉴权及失效清理、4 级策略组与 `GLOBAL` 确定性还原、`collect_custom_proxy_references` 统一引用解析）并升级 `backup.rs` 至 `schema_version = 3`。
 4. 在 `antlane-service` 接入 IPC 处理、服务端 `PresetSwitchSource` 判定及静态+动态/延迟重鉴权（基于目标方案有效 YAML 校验订阅/模板/模式/策略组选点/WSL），并在 `antlane-cli` 实现 `antlane preset list / use`。
 
 ### 阶段 2：Wi-Fi 自动化引擎
@@ -700,7 +720,7 @@ pub struct AutomationRuntimeStatus {
 
 ### 阶段 3：前端 UI 与系统托盘
 
-1. 升级 `ui/src/types.ts`、`ui/src/api.ts`、`ui/src/i18n.ts`（4 国语言全覆盖，包含术语统一、乐观并发冲突提示及必传并发令牌）。
+1. 升级 `ui/src/types.ts`、`ui/src/api.ts`、`ui/src/i18n.ts`（4 国语言全覆盖，包含术语统一、乐观并发冲突提示及为方案编辑器、`MihomoProxiesPanel.tsx` 等全部激活方案编辑点必传并发令牌）。
 2. 改造 `Sidebar.tsx`（6 项 3–4 字统一，自动化无圆点）与 `DashboardPage.tsx`（顶栏状态与开关、按需 `Banner`、首行对称双卡、术语统一）。
 3. 实现 `PresetsPage.tsx`（含默认代理全局 IPv6 提示、`allow_standard_user_switch` 默认关闭开关与普通用户权限区分）与 `AutomationPage.tsx`（100% 复用全局组件库与 CSS 变量，兼容浅/深双主题）。
 4. 改造 `src-tauri/src/tray.rs` 增加「配置方案」右键勾选子菜单（对齐普通用户授权显示）并更新 Tooltip 与事件同步。
