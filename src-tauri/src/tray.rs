@@ -10,20 +10,24 @@ use crate::ui_prefs::{
 };
 use antlane_common::{
     custom_proxy_mihomo_name, EngineStatus, IpcRequest, IpcResponse, MihomoMode,
-    MihomoProxiesSnapshot, MihomoProxyGroup, MinimalEngineStatus,
+    MihomoProxiesSnapshot, MihomoProxyGroup, MinimalEngineStatus, MinimalPresetItem,
+    PresetRegistrySnapshot, DEFAULT_PRESET_ID,
 };
+use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
+use tauri::menu::{CheckMenuItem, IsMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{
     AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, Position, Size, WebviewUrl,
     WebviewWindowBuilder, Window, WindowEvent, Wry,
 };
+use uuid::Uuid;
 
 const TRAY_ID: &str = "antlane-tray";
+const PRESET_MENU_ID_PREFIX: &str = "preset:";
 const CF_UNICODETEXT: u32 = 13;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,6 +122,48 @@ impl AppLocale {
             Self::ZhTw => "代理引擎",
             Self::En => "Proxy Engine",
             Self::Ru => "Движок прокси",
+        }
+    }
+
+    fn presets_menu_label(self) -> &'static str {
+        match self {
+            Self::ZhCn => "配置方案",
+            Self::ZhTw => "組態方案",
+            Self::En => "Presets",
+            Self::Ru => "Пресеты",
+        }
+    }
+
+    fn preset_admin_required_suffix(self) -> &'static str {
+        match self {
+            Self::ZhCn => "需管理员权限",
+            Self::ZhTw => "需系統管理員權限",
+            Self::En => "Admin required",
+            Self::Ru => "Нужны права адм.",
+        }
+    }
+
+    fn preset_item_label(self, name: &str, allowed: bool) -> String {
+        let trimmed = name.trim();
+        let base = if trimmed.is_empty() {
+            "Default"
+        } else {
+            trimmed
+        };
+        let clipped = truncate_chars(base, 32);
+        if allowed {
+            clipped
+        } else {
+            format!("{clipped} ({})", self.preset_admin_required_suffix())
+        }
+    }
+
+    fn preset_switch_error_fallback(self) -> &'static str {
+        match self {
+            Self::ZhCn => "切换配置方案失败，已保持当前方案",
+            Self::ZhTw => "切換組態方案失敗，已保留目前方案",
+            Self::En => "Failed to switch preset; kept current preset",
+            Self::Ru => "Не удалось переключить пресет; оставлен текущий",
         }
     }
 
@@ -253,6 +299,9 @@ pub struct TrayRuntimeState {
     pub active_profile_name: Option<String>,
     pub active_node_name: Option<String>,
     pub custom_proxy_names: HashMap<String, String>,
+    pub active_preset_id: Uuid,
+    pub active_preset_name: String,
+    pub presets: Vec<MinimalPresetItem>,
 }
 
 impl Default for TrayRuntimeState {
@@ -269,7 +318,131 @@ impl Default for TrayRuntimeState {
             active_profile_name: None,
             active_node_name: None,
             custom_proxy_names: HashMap::new(),
+            active_preset_id: DEFAULT_PRESET_ID,
+            active_preset_name: "Default".to_string(),
+            presets: Vec::new(),
         }
+    }
+}
+
+impl TrayRuntimeState {
+    fn apply_engine_status(&mut self, locale: AppLocale, status: &EngineStatus) {
+        let next_profile = status
+            .mihomo
+            .active_profile_name
+            .clone()
+            .filter(|s| !s.trim().is_empty());
+        let next_mode = status.mihomo.config.mode;
+        let next_running = status.mihomo.running;
+        let effective_mixed_port = status
+            .mihomo
+            .mixed_port
+            .unwrap_or(status.mihomo.config.mixed_port);
+
+        if !next_running || next_profile.is_none() {
+            self.active_node_name = None;
+        } else if next_mode == MihomoMode::Direct {
+            self.active_node_name = Some(locale.mode_direct_label().to_string());
+        } else if !self.mihomo_running
+            || self.mihomo_mode != next_mode
+            || self.active_profile_name != next_profile
+        {
+            self.active_node_name = None;
+        }
+
+        self.is_elevated = service_bootstrap::is_current_process_elevated();
+        self.service_online = true;
+        self.engine_enabled = status.engine_enabled;
+        self.mihomo_enabled = status.mihomo.config.enabled;
+        self.mihomo_running = next_running;
+        self.mihomo_mode = next_mode;
+        self.mixed_port_enabled = status.mihomo.config.mixed_port_enabled;
+        self.mixed_port = if effective_mixed_port > 0 {
+            effective_mixed_port
+        } else {
+            7897
+        };
+        self.active_profile_name = next_profile;
+        self.custom_proxy_names = status
+            .config
+            .proxies
+            .iter()
+            .map(|p| (custom_proxy_mihomo_name(p.id), p.name.clone()))
+            .collect();
+        self.active_preset_id = status.active_preset_id;
+        self.active_preset_name = status.active_preset_name.clone();
+        if let Some(existing) = self
+            .presets
+            .iter_mut()
+            .find(|p| p.id == status.active_preset_id)
+        {
+            existing.name = status.active_preset_name.clone();
+        }
+    }
+
+    fn apply_minimal_status(&mut self, status: &MinimalEngineStatus) {
+        let effective_mixed_port = status.mixed_port.unwrap_or(7897);
+        self.is_elevated = service_bootstrap::is_current_process_elevated();
+        self.service_online = status.service_running;
+        self.engine_enabled = status.engine_enabled;
+        self.mihomo_enabled = status.mihomo_enabled;
+        self.mihomo_running = status.mihomo_running;
+        self.mihomo_mode = status.mihomo_mode;
+        self.mixed_port_enabled = status.mixed_port_enabled;
+        self.mixed_port = if effective_mixed_port > 0 {
+            effective_mixed_port
+        } else {
+            7897
+        };
+        self.active_profile_name = None;
+        self.active_node_name = None;
+        self.custom_proxy_names.clear();
+        self.active_preset_id = status.active_preset_id;
+        self.active_preset_name = status.active_preset_name.clone();
+        self.presets = status.presets.clone();
+    }
+
+    fn apply_presets_from_minimal(&mut self, status: &MinimalEngineStatus) {
+        self.active_preset_id = status.active_preset_id;
+        self.active_preset_name = status.active_preset_name.clone();
+        self.presets = status.presets.clone();
+    }
+
+    fn apply_preset_registry(&mut self, snapshot: &PresetRegistrySnapshot) {
+        self.active_preset_id = snapshot.active_preset_id;
+        self.active_preset_name = snapshot
+            .presets
+            .iter()
+            .find(|p| p.id == snapshot.active_preset_id)
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| "Default".to_string());
+        self.presets = snapshot
+            .presets
+            .iter()
+            .map(|p| MinimalPresetItem {
+                id: p.id,
+                name: p.name.clone(),
+                allow_standard_user_switch: p.allow_standard_user_switch,
+            })
+            .collect();
+    }
+
+    fn apply_preset_switch_committed(&mut self, active_preset_id: Uuid) {
+        self.active_preset_id = active_preset_id;
+        if let Some(found) = self.presets.iter().find(|p| p.id == active_preset_id) {
+            self.active_preset_name = found.name.clone();
+        }
+    }
+
+    fn mark_offline(&mut self) {
+        self.is_elevated = service_bootstrap::is_current_process_elevated();
+        self.service_online = false;
+        self.mihomo_running = false;
+        self.active_profile_name = None;
+        self.active_node_name = None;
+        self.active_preset_id = DEFAULT_PRESET_ID;
+        self.active_preset_name = "Default".to_string();
+        self.presets.clear();
     }
 }
 
@@ -804,6 +977,42 @@ pub fn set_lightweight_mode(app: &AppHandle, enabled: bool) -> Result<bool, Stri
     Ok(next)
 }
 
+fn preset_menu_item_id(preset_id: Uuid) -> String {
+    format!("{PRESET_MENU_ID_PREFIX}{preset_id}")
+}
+
+fn parse_preset_menu_item_id(menu_id: &str) -> Option<Uuid> {
+    let raw = menu_id.strip_prefix(PRESET_MENU_ID_PREFIX)?;
+    Uuid::parse_str(raw).ok()
+}
+
+fn is_preset_item_enabled(is_elevated: bool, item: &MinimalPresetItem) -> bool {
+    is_elevated || item.allow_standard_user_switch
+}
+
+fn effective_preset_items(state: &TrayRuntimeState) -> Vec<MinimalPresetItem> {
+    if !state.presets.is_empty() {
+        return state.presets.clone();
+    }
+    let name = if state.active_preset_name.trim().is_empty() {
+        "Default".to_string()
+    } else {
+        state.active_preset_name.clone()
+    };
+    vec![MinimalPresetItem {
+        id: state.active_preset_id,
+        name,
+        allow_standard_user_switch: false,
+    }]
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct TrayActionErrorPayload {
+    action: &'static str,
+    preset_id: Option<Uuid>,
+    message: String,
+}
+
 fn build_tray_menu(
     app: &AppHandle,
     locale: AppLocale,
@@ -871,6 +1080,33 @@ fn build_tray_menu(
         locale.mode_menu_label(),
         state.mihomo_enabled,
         &[&mode_rule, &mode_global, &mode_direct],
+    )?;
+
+    let preset_items_data = effective_preset_items(state);
+    let mut preset_check_items = Vec::with_capacity(preset_items_data.len());
+    for item in &preset_items_data {
+        let allowed = is_preset_item_enabled(state.is_elevated, item);
+        let checked = item.id == state.active_preset_id;
+        let label = locale.preset_item_label(&item.name, allowed);
+        preset_check_items.push(CheckMenuItem::with_id(
+            app,
+            preset_menu_item_id(item.id),
+            label,
+            allowed,
+            checked,
+            None::<&str>,
+        )?);
+    }
+    let preset_refs: Vec<&dyn IsMenuItem<Wry>> = preset_check_items
+        .iter()
+        .map(|item| item as &dyn IsMenuItem<Wry>)
+        .collect();
+    let presets_submenu = Submenu::with_id_and_items(
+        app,
+        "presets_menu",
+        locale.presets_menu_label(),
+        true,
+        &preset_refs,
     )?;
 
     let toggle_mixed_item = CheckMenuItem::with_id(
@@ -951,6 +1187,7 @@ fn build_tray_menu(
             &[
                 &show_item,
                 &sep1,
+                &presets_submenu,
                 &mode_submenu,
                 &toggle_mixed_item,
                 &copy_mixed_item,
@@ -987,6 +1224,7 @@ fn build_tray_menu(
             &show_item,
             &sep1,
             &engine_item,
+            &presets_submenu,
             &mode_submenu,
             &toggle_mixed_item,
             &copy_mixed_item,
@@ -1063,17 +1301,42 @@ fn format_tray_tooltip(
         (AppLocale::Ru, false) => "Пауза",
     };
 
-    let mut parts = vec![engine_text.to_string()];
+    let preset_name = state.active_preset_name.trim();
+    let preset_label = if preset_name.is_empty() {
+        "Default".to_string()
+    } else {
+        truncate_chars(preset_name, 24)
+    };
+    let summary = if state.mihomo_enabled {
+        format!(
+            "{engine_text} ({preset_label} · {})",
+            locale.mode_tooltip_label(state.mihomo_mode)
+        )
+    } else {
+        format!("{engine_text} ({preset_label})")
+    };
+
+    let mut parts = vec![summary];
     if !state.is_elevated {
         parts.push(locale.standard_mode_tooltip_suffix().to_string());
-    }
-    if state.mihomo_enabled {
-        parts.push(locale.mode_tooltip_label(state.mihomo_mode).to_string());
     }
     if state.mihomo_running && state.mixed_port_enabled && state.mixed_port > 0 {
         parts.push(format!("Mixed :{}", state.mixed_port));
     }
     format!("Antlane — {}", parts.join(" · "))
+}
+
+fn rebuild_tray_menu_and_tooltip(app: &AppHandle) {
+    let lifecycle = app.state::<AppLifecycleState>();
+    let locale = lifecycle.locale();
+    let state = lifecycle.runtime_snapshot();
+    let startup = app.state::<ServiceBootstrapState>().snapshot();
+    if let Some(tray) = app.tray_by_id(TRAY_ID) {
+        if let Ok(menu) = build_tray_menu(app, locale, &state) {
+            let _ = tray.set_menu(Some(menu));
+        }
+        let _ = tray.set_tooltip(Some(format_tray_tooltip(locale, Some(&startup), &state)));
+    }
 }
 
 fn apply_runtime_update(
@@ -1105,48 +1368,7 @@ fn apply_runtime_update(
 
 pub fn sync_from_engine_status(app: &AppHandle, status: &EngineStatus) {
     apply_runtime_update(app, |locale, state| {
-        let next_profile = status
-            .mihomo
-            .active_profile_name
-            .clone()
-            .filter(|s| !s.trim().is_empty());
-        let next_mode = status.mihomo.config.mode;
-        let next_running = status.mihomo.running;
-        let effective_mixed_port = status
-            .mihomo
-            .mixed_port
-            .unwrap_or(status.mihomo.config.mixed_port);
-
-        if !next_running || next_profile.is_none() {
-            state.active_node_name = None;
-        } else if next_mode == MihomoMode::Direct {
-            state.active_node_name = Some(locale.mode_direct_label().to_string());
-        } else if !state.mihomo_running
-            || state.mihomo_mode != next_mode
-            || state.active_profile_name != next_profile
-        {
-            state.active_node_name = None;
-        }
-
-        state.is_elevated = service_bootstrap::is_current_process_elevated();
-        state.service_online = true;
-        state.engine_enabled = status.engine_enabled;
-        state.mihomo_enabled = status.mihomo.config.enabled;
-        state.mihomo_running = next_running;
-        state.mihomo_mode = next_mode;
-        state.mixed_port_enabled = status.mihomo.config.mixed_port_enabled;
-        state.mixed_port = if effective_mixed_port > 0 {
-            effective_mixed_port
-        } else {
-            7897
-        };
-        state.active_profile_name = next_profile;
-        state.custom_proxy_names = status
-            .config
-            .proxies
-            .iter()
-            .map(|p| (custom_proxy_mihomo_name(p.id), p.name.clone()))
-            .collect();
+        state.apply_engine_status(locale, status);
     });
 }
 
@@ -1180,32 +1402,25 @@ pub fn sync_from_proxies_snapshot(app: &AppHandle, snap: &MihomoProxiesSnapshot)
 
 pub fn sync_from_minimal_status(app: &AppHandle, status: &MinimalEngineStatus) {
     apply_runtime_update(app, |_, state| {
-        let effective_mixed_port = status.mixed_port.unwrap_or(7897);
-        state.is_elevated = service_bootstrap::is_current_process_elevated();
-        state.service_online = status.service_running;
-        state.engine_enabled = status.engine_enabled;
-        state.mihomo_enabled = status.mihomo_enabled;
-        state.mihomo_running = status.mihomo_running;
-        state.mihomo_mode = status.mihomo_mode;
-        state.mixed_port_enabled = status.mixed_port_enabled;
-        state.mixed_port = if effective_mixed_port > 0 {
-            effective_mixed_port
-        } else {
-            7897
-        };
-        state.active_profile_name = None;
-        state.active_node_name = None;
-        state.custom_proxy_names.clear();
+        state.apply_minimal_status(status);
+    });
+}
+
+pub fn sync_presets_from_minimal(app: &AppHandle, status: &MinimalEngineStatus) {
+    apply_runtime_update(app, |_, state| {
+        state.apply_presets_from_minimal(status);
+    });
+}
+
+pub fn sync_from_preset_registry(app: &AppHandle, snapshot: &PresetRegistrySnapshot) {
+    apply_runtime_update(app, |_, state| {
+        state.apply_preset_registry(snapshot);
     });
 }
 
 pub fn mark_service_offline(app: &AppHandle) {
     apply_runtime_update(app, |_, state| {
-        state.is_elevated = service_bootstrap::is_current_process_elevated();
-        state.service_online = false;
-        state.mihomo_running = false;
-        state.active_profile_name = None;
-        state.active_node_name = None;
+        state.mark_offline();
     });
 }
 
@@ -1213,6 +1428,9 @@ pub async fn refresh_from_ipc(app: AppHandle) {
     match ipc_client::get_status_for_current_privilege().await {
         Ok(data) => {
             sync_from_engine_status(&app, &data);
+            if let Ok(minimal) = ipc_client::get_minimal_status().await {
+                sync_presets_from_minimal(&app, &minimal);
+            }
             if data.mihomo.running {
                 if let Ok(IpcResponse::MihomoProxies { data: snap }) =
                     ipc_client::request(IpcRequest::GetMihomoProxies).await
@@ -1366,6 +1584,7 @@ where
 
         if let Err(err) = op(handle.clone()).await {
             app_log::warn(&format!("Tray action '{action_name}' failed: {err}"));
+            rebuild_tray_menu_and_tooltip(&handle);
         }
         refresh_from_ipc(handle.clone()).await;
         let _ = handle.emit("tray-state-changed", ());
@@ -1438,6 +1657,69 @@ pub fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                     }
                 });
             }
+            id if parse_preset_menu_item_id(id).is_some() => {
+                if let Some(preset_id) = parse_preset_menu_item_id(id) {
+                    spawn_guarded_tray_action(app, "switch_preset", move |handle| async move {
+                        let locale = handle.state::<AppLifecycleState>().locale();
+                        match ipc_client::switch_preset(preset_id).await {
+                            Ok(res) if res.committed => {
+                                app_log::info(&format!(
+                                    "Preset switched to {} from tray menu",
+                                    res.active_preset_id
+                                ));
+                                apply_runtime_update(&handle, |_, state| {
+                                    state.apply_preset_switch_committed(res.active_preset_id);
+                                });
+                                if let Some(err_msg) = res.apply_error {
+                                    app_log::warn(&format!(
+                                        "Tray preset switch applied with error: {err_msg}"
+                                    ));
+                                    let _ = handle.emit(
+                                        "tray-action-error",
+                                        TrayActionErrorPayload {
+                                            action: "switch_preset",
+                                            preset_id: Some(preset_id),
+                                            message: err_msg,
+                                        },
+                                    );
+                                }
+                                Ok(())
+                            }
+                            Ok(res) => {
+                                let err_msg = res
+                                    .apply_error
+                                    .or_else(|| {
+                                        (!res.warnings.is_empty()).then(|| res.warnings.join("; "))
+                                    })
+                                    .unwrap_or_else(|| {
+                                        locale.preset_switch_error_fallback().to_string()
+                                    });
+                                let _ = handle.emit(
+                                    "tray-action-error",
+                                    TrayActionErrorPayload {
+                                        action: "switch_preset",
+                                        preset_id: Some(preset_id),
+                                        message: err_msg.clone(),
+                                    },
+                                );
+                                Err(err_msg)
+                            }
+                            Err(err) => {
+                                let err_msg = err.to_string();
+                                let _ = handle.emit(
+                                    "tray-action-error",
+                                    TrayActionErrorPayload {
+                                        action: "switch_preset",
+                                        preset_id: Some(preset_id),
+                                        message: err_msg.clone(),
+                                    },
+                                );
+                                Err(err_msg)
+                            }
+                        }
+                    });
+                }
+            }
             id @ ("mode_rule" | "mode_global" | "mode_direct") => {
                 let mode = match id {
                     "mode_global" => MihomoMode::Global,
@@ -1445,7 +1727,13 @@ pub fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                     _ => MihomoMode::Rule,
                 };
                 spawn_guarded_tray_action(app, "set_mihomo_mode", move |_handle| async move {
-                    match ipc_client::request(IpcRequest::SetMihomoMode { mode }).await {
+                    match ipc_client::request(IpcRequest::SetMihomoMode {
+                        mode,
+                        expected_preset_id: None,
+                        expected_revision: None,
+                    })
+                    .await
+                    {
                         Ok(IpcResponse::Ok) => {
                             app_log::info(&format!("Built-in core mode set to {:?} from tray", mode));
                             Ok(())
@@ -1466,7 +1754,13 @@ pub fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                         mixed_port_enabled: Some(next_enabled),
                         ..Default::default()
                     };
-                    match ipc_client::request(IpcRequest::SaveUserMihomoConfig { patch }).await {
+                    match ipc_client::request(IpcRequest::SaveUserMihomoConfig {
+                        patch,
+                        expected_preset_id: None,
+                        expected_revision: None,
+                    })
+                    .await
+                    {
                         Ok(IpcResponse::Ok) => {
                             app_log::info(&format!(
                                 "Mixed port {} from tray menu",
@@ -1862,10 +2156,21 @@ mod tests {
             active_profile_name: Some("Airport".into()),
             active_node_name: Some("HK-01".into()),
             custom_proxy_names: HashMap::new(),
+            active_preset_id: DEFAULT_PRESET_ID,
+            active_preset_name: "Default".to_string(),
+            presets: vec![],
         };
         assert_eq!(
             format_tray_tooltip(AppLocale::ZhCn, None, &state),
-            "Antlane — 运行中 · 规则模式 · Mixed :7897"
+            "Antlane — 运行中 (Default · 规则模式) · Mixed :7897"
+        );
+        assert_eq!(
+            format_tray_tooltip(AppLocale::ZhTw, None, &state),
+            "Antlane — 運作中 (Default · 規則模式) · Mixed :7897"
+        );
+        assert_eq!(
+            format_tray_tooltip(AppLocale::En, None, &state),
+            "Antlane — Running (Default · Rule) · Mixed :7897"
         );
         let ro_state = TrayRuntimeState {
             is_elevated: false,
@@ -1873,7 +2178,7 @@ mod tests {
         };
         assert_eq!(
             format_tray_tooltip(AppLocale::ZhCn, None, &ro_state),
-            "Antlane — 运行中 · 普通用户 · 规则模式 · Mixed :7897"
+            "Antlane — 运行中 (Default · 规则模式) · 普通用户 · Mixed :7897"
         );
         assert_eq!(
             AppLocale::ZhCn.current_route_label(
@@ -1884,11 +2189,11 @@ mod tests {
         );
         assert_eq!(
             format_tray_tooltip(AppLocale::Ru, None, &state),
-            "Antlane — Работает · По правилам · Mixed :7897"
+            "Antlane — Работает (Default · По правилам) · Mixed :7897"
         );
         assert_eq!(
             format_tray_tooltip(AppLocale::Ru, None, &ro_state),
-            "Antlane — Работает · Обычный режим · По правилам · Mixed :7897"
+            "Antlane — Работает (Default · По правилам) · Обычный режим · Mixed :7897"
         );
         assert_eq!(
             AppLocale::Ru.current_route_label(
@@ -1897,6 +2202,161 @@ mod tests {
             ),
             "Активно: Airport · HK-01"
         );
+    }
+
+    #[test]
+    fn preset_menu_localization_and_standard_user_authorization_work() {
+        assert_eq!(AppLocale::ZhCn.presets_menu_label(), "配置方案");
+        assert_eq!(AppLocale::ZhTw.presets_menu_label(), "組態方案");
+        assert_eq!(AppLocale::En.presets_menu_label(), "Presets");
+        assert_eq!(AppLocale::Ru.presets_menu_label(), "Пресеты");
+
+        let id = Uuid::new_v4();
+        let menu_id = preset_menu_item_id(id);
+        assert_eq!(parse_preset_menu_item_id(&menu_id), Some(id));
+        assert_eq!(parse_preset_menu_item_id("mode_rule"), None);
+        assert_eq!(parse_preset_menu_item_id("preset:not-a-uuid"), None);
+
+        let allowed_item = MinimalPresetItem {
+            id,
+            name: "Work".to_string(),
+            allow_standard_user_switch: true,
+        };
+        let admin_only_item = MinimalPresetItem {
+            id: DEFAULT_PRESET_ID,
+            name: "Default".to_string(),
+            allow_standard_user_switch: false,
+        };
+        assert!(is_preset_item_enabled(true, &allowed_item));
+        assert!(is_preset_item_enabled(true, &admin_only_item));
+        assert!(is_preset_item_enabled(false, &allowed_item));
+        assert!(!is_preset_item_enabled(false, &admin_only_item));
+
+        assert_eq!(AppLocale::En.preset_item_label("Work", true), "Work");
+        assert_eq!(
+            AppLocale::ZhCn.preset_item_label("Default", false),
+            "Default (需管理员权限)"
+        );
+        assert_eq!(
+            AppLocale::ZhTw.preset_item_label("Default", false),
+            "Default (需系統管理員權限)"
+        );
+        assert_eq!(
+            AppLocale::En.preset_item_label("Default", false),
+            "Default (Admin required)"
+        );
+        assert_eq!(
+            AppLocale::Ru.preset_item_label("Default", false),
+            "Default (Нужны права адм.)"
+        );
+
+        let fallback_state = TrayRuntimeState {
+            active_preset_id: DEFAULT_PRESET_ID,
+            active_preset_name: "CustomFallback".to_string(),
+            presets: vec![],
+            ..Default::default()
+        };
+        let fallback_items = effective_preset_items(&fallback_state);
+        assert_eq!(fallback_items.len(), 1);
+        assert_eq!(fallback_items[0].id, DEFAULT_PRESET_ID);
+        assert_eq!(fallback_items[0].name, "CustomFallback");
+        assert!(!fallback_items[0].allow_standard_user_switch);
+
+        let work_tooltip_state = TrayRuntimeState {
+            service_online: true,
+            engine_enabled: true,
+            mihomo_enabled: false,
+            active_preset_id: id,
+            active_preset_name: "Work".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            format_tray_tooltip(AppLocale::En, None, &work_tooltip_state),
+            "Antlane — Running (Work) · Standard"
+        );
+    }
+
+    #[test]
+    fn tray_runtime_state_preserves_presets_across_sync_and_updates_on_commit() {
+        let work_id = Uuid::new_v4();
+        let mut state = TrayRuntimeState::default();
+        let minimal = MinimalEngineStatus {
+            service_running: true,
+            engine_enabled: true,
+            mihomo_enabled: true,
+            mihomo_running: true,
+            mihomo_mode: MihomoMode::Rule,
+            mixed_port_enabled: true,
+            mixed_port: Some(7897),
+            active_preset_id: DEFAULT_PRESET_ID,
+            active_preset_name: "Default".to_string(),
+            presets: vec![
+                MinimalPresetItem {
+                    id: DEFAULT_PRESET_ID,
+                    name: "Default".to_string(),
+                    allow_standard_user_switch: false,
+                },
+                MinimalPresetItem {
+                    id: work_id,
+                    name: "Work".to_string(),
+                    allow_standard_user_switch: true,
+                },
+            ],
+            ..Default::default()
+        };
+        state.apply_minimal_status(&minimal);
+        assert_eq!(state.active_preset_id, DEFAULT_PRESET_ID);
+        assert_eq!(state.active_preset_name, "Default");
+        assert_eq!(state.presets.len(), 2);
+
+        state.apply_preset_switch_committed(work_id);
+        assert_eq!(state.active_preset_id, work_id);
+        assert_eq!(state.active_preset_name, "Work");
+
+        let engine_status = EngineStatus {
+            service_running: true,
+            engine_enabled: true,
+            windivert_loaded: true,
+            windivert_error: None,
+            config_error: None,
+            wfp_active: false,
+            persistent_kill_switch_rules: 0,
+            wfp_error: None,
+            wfp_filters: vec![],
+            upstream_health: HashMap::new(),
+            active_tracked_pids: 0,
+            rules_count: None,
+            enabled_rules_count: None,
+            kill_switch_rules_count: None,
+            total_connections: None,
+            total_proxied: None,
+            total_blocked: None,
+            privileged_proxy_ids: vec![],
+            user_scoped: false,
+            detected_default_gateways: vec![],
+            config: Default::default(),
+            diagnostics: None,
+            started_at_ms: 0,
+            mihomo: Default::default(),
+            wsl_status: Default::default(),
+            active_preset_id: work_id,
+            active_preset_name: "Work Renamed".to_string(),
+            presets_revision: 2,
+            active_default_policy: Default::default(),
+            presets_count: 2,
+            automation: Default::default(),
+        };
+        state.apply_engine_status(AppLocale::En, &engine_status);
+        assert_eq!(state.active_preset_id, work_id);
+        assert_eq!(state.active_preset_name, "Work Renamed");
+        assert_eq!(state.presets.len(), 2);
+        assert_eq!(state.presets[1].name, "Work Renamed");
+
+        state.mark_offline();
+        assert!(!state.service_online);
+        assert_eq!(state.active_preset_id, DEFAULT_PRESET_ID);
+        assert_eq!(state.active_preset_name, "Default");
+        assert!(state.presets.is_empty());
     }
 
     #[test]
