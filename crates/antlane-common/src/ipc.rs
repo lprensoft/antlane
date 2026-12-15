@@ -205,6 +205,103 @@ pub struct MihomoTelemetry {
     pub memory_bytes: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MihomoCoreChannel {
+    #[default]
+    Stable,
+    Alpha,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MihomoCoreSource {
+    #[default]
+    Bundled,
+    Managed,
+    Custom,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MihomoManagedCoreInfo {
+    pub version: String,
+    pub channel: MihomoCoreChannel,
+    pub asset_name: String,
+    pub sha256: String,
+    pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MihomoCoreUpdateTarget {
+    pub tag: String,
+    pub version: String,
+    pub asset_name: String,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MihomoCoreUpdateCheckResult {
+    pub channel: MihomoCoreChannel,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_version: Option<String>,
+    #[serde(default)]
+    pub current_source: MihomoCoreSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundled_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_core: Option<MihomoManagedCoreInfo>,
+    pub latest_version: String,
+    pub latest_tag: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_at: Option<String>,
+    #[serde(default)]
+    pub release_notes: String,
+    pub html_url: String,
+    pub asset_name: String,
+    pub asset_size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_sha256: Option<String>,
+    pub has_update: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MihomoCoreUpdatePhase {
+    #[default]
+    Idle,
+    Checking,
+    Downloading,
+    Verifying,
+    TestingConfig,
+    Swapping,
+    Restarting,
+    Done,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct MihomoCoreUpdateProgress {
+    pub active: bool,
+    #[serde(default)]
+    pub phase: MihomoCoreUpdatePhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<MihomoCoreChannel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_version: Option<String>,
+    #[serde(default)]
+    pub downloaded_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub percent: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub updated_at_ms: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GeoAssetInfo {
     pub name: String,
@@ -320,6 +417,14 @@ pub struct MihomoStatus {
     pub system_updater_target_stale: bool,
     #[serde(default)]
     pub has_custom_binary: bool,
+    #[serde(default)]
+    pub core_source: MihomoCoreSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_core: Option<MihomoManagedCoreInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundled_version: Option<String>,
+    #[serde(default)]
+    pub core_recovery_pending: bool,
     #[serde(default)]
     pub telemetry: MihomoTelemetry,
     pub config: MihomoConfig,
@@ -517,6 +622,14 @@ pub struct UserMihomoStatus {
     pub has_custom_binary: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bundled_binary_name: Option<String>,
+    #[serde(default)]
+    pub core_source: MihomoCoreSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_core: Option<MihomoManagedCoreInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundled_version: Option<String>,
+    #[serde(default)]
+    pub core_recovery_pending: bool,
     pub log_level: MihomoLogLevel,
 }
 
@@ -690,6 +803,10 @@ impl EngineStatus {
                 direct_blocked_rules: Vec::new(),
                 system_updater_target_stale: false,
                 has_custom_binary: mihomo.has_custom_binary,
+                core_source: mihomo.core_source,
+                managed_core: mihomo.managed_core,
+                bundled_version: mihomo.bundled_version,
+                core_recovery_pending: mihomo.core_recovery_pending,
                 telemetry: mihomo.telemetry,
                 config: MihomoConfig {
                     enabled: mihomo.enabled,
@@ -1035,6 +1152,18 @@ pub enum IpcRequest {
         name: String,
         use_proxy: bool,
     },
+    CheckMihomoCoreUpdate {
+        channel: MihomoCoreChannel,
+        use_proxy: bool,
+    },
+    GetMihomoCoreUpdateProgress,
+    StartMihomoCoreUpdate {
+        channel: MihomoCoreChannel,
+        use_proxy: bool,
+        #[serde(default)]
+        expected_target: Option<MihomoCoreUpdateTarget>,
+    },
+    ResetMihomoManagedCore,
     ExportBackup {
         encrypted: bool,
         passphrase: Option<String>,
@@ -1116,6 +1245,8 @@ impl IpcRequest {
             | Self::UpdateMihomoRuleProvider { .. }
             | Self::ListGeoAssets
             | Self::UpdateGeoAsset { .. }
+            | Self::CheckMihomoCoreUpdate { .. }
+            | Self::GetMihomoCoreUpdateProgress
             | Self::FlushDnsCache
             // Custom standalone proxies (engine additionally guards rule-bound updates/deletes)
             | Self::SaveProxy { .. }
@@ -1152,6 +1283,8 @@ impl IpcRequest {
             | Self::SaveDirectBypassConfig { .. }
             | Self::SetMihomoLogLevel { .. }
             | Self::SetMihomoBundledBinaryName { .. }
+            | Self::StartMihomoCoreUpdate { .. }
+            | Self::ResetMihomoManagedCore
             | Self::ClearEvents
             | Self::ClearTrafficStats
             | Self::GetServiceLogs { .. }
@@ -1209,6 +1342,12 @@ pub enum IpcResponse {
     MihomoRuleProviders { items: Vec<MihomoRuleProviderInfo> },
     MihomoProviderUpdated { runtime_config_generation: u64 },
     GeoAssets { assets: Vec<GeoAssetInfo> },
+    MihomoCoreUpdateChecked {
+        result: Box<MihomoCoreUpdateCheckResult>,
+    },
+    MihomoCoreUpdateProgress {
+        progress: Box<MihomoCoreUpdateProgress>,
+    },
     MihomoDelayResult {
         name: String,
         delay_ms: Option<u64>,
@@ -1591,6 +1730,7 @@ mod tests {
         }"#;
         let parsed_user: UserMihomoStatus = serde_json::from_str(legacy_user_json).unwrap();
         assert_eq!(parsed_user.bundled_binary_exists, None);
+        assert!(!parsed_user.core_recovery_pending);
 
         let full_status = EngineStatus::from_user_status(UserEngineStatus {
             mihomo: parsed_user,
@@ -1598,17 +1738,20 @@ mod tests {
         });
         assert!(full_status.mihomo.binary_exists);
         assert_eq!(full_status.mihomo.bundled_binary_exists, None);
+        assert!(!full_status.mihomo.core_recovery_pending);
 
         for expected in [Some(true), Some(false)] {
             let mapped = EngineStatus::from_user_status(UserEngineStatus {
                 mihomo: UserMihomoStatus {
                     binary_exists: true,
                     bundled_binary_exists: expected,
+                    core_recovery_pending: expected == Some(true),
                     ..Default::default()
                 },
                 ..Default::default()
             });
             assert_eq!(mapped.mihomo.bundled_binary_exists, expected);
+            assert_eq!(mapped.mihomo.core_recovery_pending, expected == Some(true));
         }
 
         let legacy_admin_json = r#"{
@@ -1631,6 +1774,7 @@ mod tests {
         let parsed_admin: MihomoStatus = serde_json::from_str(legacy_admin_json).unwrap();
         assert!(parsed_admin.binary_exists);
         assert_eq!(parsed_admin.bundled_binary_exists, None);
+        assert!(!parsed_admin.core_recovery_pending);
     }
 
     #[test]

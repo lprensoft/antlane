@@ -24,6 +24,8 @@ import {
   type UpdateCheckResult,
   type WindowsServiceState,
 } from "../types";
+import { MihomoCoreUpdateModal } from "../components/MihomoCoreUpdateModal";
+import { computeCoreMissingStates } from "../mihomoCoreUpdateHelpers";
 import {
   AlertIcon,
   CheckCircleIcon,
@@ -390,6 +392,7 @@ export function SettingsPage({
   const [importModalError, setImportModalError] = useState<string | null>(null);
 
   const [showRenameModal, setShowRenameModal] = useState(false);
+  const [showCoreUpdateModal, setShowCoreUpdateModal] = useState(false);
   const [renameInput, setRenameInput] = useState("");
   const [renamePending, setRenamePending] = useState(false);
   const [renameModalError, setRenameModalError] = useState<string | null>(null);
@@ -549,21 +552,23 @@ export function SettingsPage({
     }
   };
 
-  const isUsingCustomBinary = Boolean(
-    status?.mihomo?.config.custom_binary_path || status?.mihomo?.has_custom_binary,
-  );
-  const renamedBundledName = !isUsingCustomBinary
-    ? (status?.mihomo?.config.bundled_binary_name?.trim() || null)
-    : null;
-  const bundledCoreMissing =
-    Boolean(status?.mihomo) &&
-    !isUsingCustomBinary &&
-    (!status?.mihomo?.binary_exists ||
-      status?.mihomo?.bundled_binary_exists === false);
-  const renamedCopyWorkingWithoutSource =
-    Boolean(status?.mihomo?.binary_exists) &&
-    status?.mihomo?.bundled_binary_exists === false &&
-    Boolean(renamedBundledName);
+  const {
+    isUsingCustomBinary,
+    managedCore,
+    coreSource,
+    renamedBundledName,
+    activeCoreMissing,
+    bundledSourceMissing,
+    managedWorkingWithoutBundledSource,
+    renamedCopyWorkingWithoutSource,
+    showRepairButton,
+  } = computeCoreMissingStates(status);
+  const coreRecoveryPending = Boolean(status?.mihomo?.core_recovery_pending);
+  const coreVersionLabel =
+    status?.mihomo?.version?.trim() ||
+    managedCore?.version?.trim() ||
+    (!isUsingCustomBinary ? status?.mihomo?.bundled_version?.trim() : null) ||
+    null;
   const supportsBundledRename =
     typeof status?.mihomo?.bundled_binary_exists === "boolean" ||
     Boolean(renamedBundledName);
@@ -1561,10 +1566,42 @@ export function SettingsPage({
         />
         <SettingRow
           icon={<CpuIcon />}
-          iconTone={bundledCoreMissing ? "warn" : "info"}
+          iconTone={
+            activeCoreMissing || bundledSourceMissing || coreRecoveryPending
+              ? "warn"
+              : "info"
+          }
           title={
             <>
               <span>{t("settings.mihomoBinaryTitle")}</span>
+              {coreVersionLabel && (
+                <Badge tone="info" mono>
+                  {coreVersionLabel}
+                </Badge>
+              )}
+              {status?.mihomo && (
+                <Badge
+                  tone={
+                    coreSource === "custom"
+                      ? "accent"
+                      : coreSource === "managed"
+                        ? managedCore?.channel === "alpha"
+                          ? "warn"
+                          : "info"
+                        : "neutral"
+                  }
+                >
+                  {t(
+                    coreSource === "custom"
+                      ? "mihomoCore.sourceCustom"
+                      : coreSource === "managed"
+                        ? managedCore?.channel === "alpha"
+                          ? "mihomoCore.sourceManagedAlpha"
+                          : "mihomoCore.sourceManagedStable"
+                        : "mihomoCore.sourceBundled",
+                  )}
+                </Badge>
+              )}
               {renamedBundledName && (
                 <Badge tone="accent" mono>
                   {renamedBundledName}
@@ -1594,20 +1631,27 @@ export function SettingsPage({
                           path: status?.mihomo?.binary_path ?? "-",
                         })}
               </span>
-              {bundledCoreMissing && (
+              {(activeCoreMissing || bundledSourceMissing) && (
                 <div className="setting-hint-warn">
-                  {renamedCopyWorkingWithoutSource
-                    ? t("settings.mihomoBundledSourceMissingHint")
-                    : t("settings.mihomoMissingUpgradeHint")}
+                  {managedWorkingWithoutBundledSource
+                    ? t("mihomoCore.managedWorkingWithoutBundledHint")
+                    : renamedCopyWorkingWithoutSource
+                      ? t("settings.mihomoBundledSourceMissingHint")
+                      : t("settings.mihomoMissingUpgradeHint")}
+                </div>
+              )}
+              {coreRecoveryPending && (
+                <div className="setting-hint-warn">
+                  {t("mihomoCore.recoveryPendingSettingsHint")}
                 </div>
               )}
             </>
           }
           control={
             <>
-              {bundledCoreMissing && (
+              {showRepairButton && (
                 <Button
-                  variant="primary"
+                  variant={activeCoreMissing ? "primary" : "default"}
                   size="sm"
                   disabled={controlUnavailable || mihomoPending || updateRunning}
                   onClick={() => void handleRepairBundledMihomo()}
@@ -1616,6 +1660,14 @@ export function SettingsPage({
                   <span>{t("settings.mihomoRepairBtn")}</span>
                 </Button>
               )}
+              <Button
+                size="sm"
+                disabled={userUnavailable || !status || mihomoPending}
+                onClick={() => setShowCoreUpdateModal(true)}
+              >
+                <DownloadIcon />
+                <span>{t("mihomoCore.openModalBtn")}</span>
+              </Button>
               {!isUsingCustomBinary && supportsBundledRename && (
                 <Button
                   size="sm"
@@ -2885,6 +2937,22 @@ export function SettingsPage({
           {t("settings.mihomoRenameCallout")}
         </div>
       </Modal>
+
+      <MihomoCoreUpdateModal
+        open={showCoreUpdateModal}
+        onClose={() => setShowCoreUpdateModal(false)}
+        status={status}
+        locale={locale}
+        controlUnavailable={controlUnavailable}
+        isElevated={isElevated}
+        relaunchingAdmin={relaunchingAdmin}
+        mihomoPending={mihomoPending}
+        updateRunning={updateRunning}
+        onRelaunchAsAdmin={onRelaunchAsAdmin}
+        onRefreshStatus={onRefreshStatus}
+        onRepairBundledMihomo={handleRepairBundledMihomo}
+        t={t}
+      />
     </>
   );
 }

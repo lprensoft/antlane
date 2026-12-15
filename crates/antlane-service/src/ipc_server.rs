@@ -107,6 +107,22 @@ impl RequestHandler for ServiceIpcHandler {
                     crate::log_store::clear_service_logs();
                     IpcResponse::Ok
                 }
+                IpcRequest::StartMihomoCoreUpdate {
+                    channel,
+                    use_proxy,
+                    expected_target,
+                } => match self.engine.start_mihomo_core_update(
+                    channel,
+                    use_proxy,
+                    expected_target,
+                ) {
+                    Ok(progress) => IpcResponse::MihomoCoreUpdateProgress {
+                        progress: Box::new(progress),
+                    },
+                    Err(e) => IpcResponse::Error {
+                        message: e.to_string(),
+                    },
+                },
                 other => self.engine.handle(other, client_pid, client_elevated).await,
             }
         })
@@ -829,6 +845,32 @@ impl RequestHandler for AntlaneEngine {
                 IpcRequest::UpdateGeoAsset { name, use_proxy } => {
                     match self.update_geo_asset(&name, use_proxy).await {
                         Ok(assets) => IpcResponse::GeoAssets { assets },
+                        Err(e) => IpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
+                IpcRequest::CheckMihomoCoreUpdate { channel, use_proxy } => {
+                    match self.check_mihomo_core_update(channel, use_proxy).await {
+                        Ok(result) => IpcResponse::MihomoCoreUpdateChecked {
+                            result: Box::new(result),
+                        },
+                        Err(e) => IpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
+                IpcRequest::GetMihomoCoreUpdateProgress => {
+                    IpcResponse::MihomoCoreUpdateProgress {
+                        progress: Box::new(self.get_mihomo_core_update_progress()),
+                    }
+                }
+                IpcRequest::StartMihomoCoreUpdate { .. } => IpcResponse::Error {
+                    message: "该操作仅允许通过 Antlane 服务控制通道调用".into(),
+                },
+                IpcRequest::ResetMihomoManagedCore => {
+                    match self.reset_mihomo_managed_core().await {
+                        Ok(()) => IpcResponse::Ok,
                         Err(e) => IpcResponse::Error {
                             message: e.to_string(),
                         },
@@ -2131,6 +2173,9 @@ mod tests {
                     IpcRequest::GetTrafficStats { .. } => IpcResponse::TrafficStats {
                         data: Box::default(),
                     },
+                    IpcRequest::GetMihomoCoreUpdateProgress => IpcResponse::MihomoCoreUpdateProgress {
+                        progress: Box::default(),
+                    },
                     _ => IpcResponse::Ok,
                 }
             })
@@ -2229,6 +2274,12 @@ mod tests {
                 .unwrap(),
             IpcResponse::TrafficStats { .. }
         ));
+        assert!(matches!(
+            send_single_ipc_request(&pipe, &IpcRequest::GetMihomoCoreUpdateProgress)
+                .await
+                .unwrap(),
+            IpcResponse::MihomoCoreUpdateProgress { .. }
+        ));
 
         for admin_req in [
             IpcRequest::GetStatus,
@@ -2239,6 +2290,12 @@ mod tests {
             IpcRequest::SetMihomoBundledBinaryName {
                 bundled_binary_name: Some("abc.exe".into()),
             },
+            IpcRequest::StartMihomoCoreUpdate {
+                channel: antlane_common::MihomoCoreChannel::Stable,
+                use_proxy: true,
+                expected_target: None,
+            },
+            IpcRequest::ResetMihomoManagedCore,
             IpcRequest::SaveRule {
                 rule: antlane_common::AppRule {
                     id: uuid::Uuid::new_v4(),
