@@ -14477,7 +14477,24 @@ impl MihomoManager {
             }
         }
 
+        let new_has_custom = new_cfg
+            .custom_binary_path
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+
         let commit_res: Result<()> = async {
+            let requires_live_reload = new_cfg.enabled
+                && !config_changes_only_interceptor_dns_flags(&existing_cfg, &new_cfg);
+            if !new_has_custom
+                && self.is_core_recovery_pending()
+                && requires_live_reload
+                && self.is_sidecar_running_locked().await
+            {
+                bail!(
+                    "存在未完成的 Mihomo 内核恢复事务且当前内核仍在运行，无法在未完成恢复前重载运行时配置；请先完成恢复内置内核或先停用内置代理后再修改"
+                );
+            }
             if let Some(ref alias_bin) = pre_commit_alias_validation_target {
                 let (active_profile, has_profile) = self.read_effective_profile_yaml().map_err(|e| {
                     anyhow!(
@@ -14570,11 +14587,6 @@ impl MihomoManager {
             }
         }
 
-        let new_has_custom = new_cfg
-            .custom_binary_path
-            .as_deref()
-            .map(str::trim)
-            .is_some_and(|s| !s.is_empty());
         if new_cfg.enabled && !new_has_custom && self.is_core_recovery_pending() {
             info!(
                 "Saved mihomo configuration while built-in core recovery is pending; skipping runtime reload/sync until core recovery completes"
@@ -14961,6 +14973,11 @@ impl MihomoManager {
                 }
                 Err(e) => Err(e),
             };
+        }
+        if self.is_core_recovery_pending() {
+            bail!(
+                "存在未完成的 Mihomo 内核恢复事务，已禁止使用未确认的托管内核或改名副本执行配置预检；请先完成恢复内置内核或修复内置内核后再重试"
+            );
         }
         let primary = self.resolve_binary_path_for_config(cfg)?;
         let alias_name = normalize_bundled_binary_name(cfg.bundled_binary_name.as_deref())?;
@@ -49639,6 +49656,210 @@ proxies:
             None
         );
         assert!(!mgr.is_bundled_binary_available_for_path(Some(&corrupt_bundled)));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn save_user_config_patch_rejects_live_reload_changes_while_recovery_pending_and_running()
+    {
+        let real_bundled = repo_bundled_mihomo_path();
+        assert!(real_bundled.is_file());
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-save-patch-running-pending-{}-{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+
+        let mixed_port = allocate_loopback_port().unwrap();
+        let mut cfg = mgr.config.read().unwrap().clone();
+        cfg.enabled = true;
+        cfg.mixed_port_enabled = true;
+        cfg.mixed_port = mixed_port;
+        cfg.bundled_binary_name = Some("live-alias.exe".to_string());
+        let existing = mgr.config.read().unwrap().clone();
+        mgr.save_config_locked_inner_with_bundled_source(
+            cfg,
+            existing,
+            false,
+            true,
+            false,
+            None,
+            Some(&real_bundled),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let mut connected = false;
+        for _ in 0..40 {
+            if std::net::TcpStream::connect(("127.0.0.1", mixed_port)).is_ok() {
+                connected = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(connected, "expected live mihomo mixed_port {mixed_port} to listen");
+
+        // Simulate marker cleanup failure leaving core running while recovery is pending
+        let pending_tx = crate::mihomo_updater::ManagedCorePendingTx {
+            schema_version: 1,
+            op: "force_reset".to_string(),
+            bak_exe: None,
+            bak_manifest: None,
+            bak_alias: None,
+            alias_name: None,
+            created_at_ms: 1_700_000_000_950,
+        };
+        crate::mihomo_updater::save_pending_managed_core_tx(&mgr.home_dir, &pending_tx).unwrap();
+        mgr.set_managed_core_tx_state(ManagedCoreTxState::RecoveryPending);
+
+        let err = mgr
+            .save_user_config_patch(
+                antlane_common::ipc::UserMihomoConfigPatch {
+                    mixed_port_enabled: Some(false),
+                    ..Default::default()
+                },
+                false,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("仍在运行"),
+            "unexpected error when rejecting live reload while pending recovery: {err}"
+        );
+        assert!(
+            mgr.config.read().unwrap().mixed_port_enabled,
+            "mixed_port_enabled MUST stay true when live reload cannot apply"
+        );
+        assert!(
+            std::net::TcpStream::connect(("127.0.0.1", mixed_port)).is_ok(),
+            "live listener MUST remain reachable consistent with persisted config"
+        );
+
+        // Disabling Mihomo completely is still allowed and stops the running listener
+        let existing_running = mgr.config.read().unwrap().clone();
+        let mut disabled_cfg = existing_running.clone();
+        disabled_cfg.enabled = false;
+        mgr.save_config_locked_inner_with_bundled_source(
+            disabled_cfg,
+            existing_running,
+            false,
+            true,
+            false,
+            None,
+            Some(&real_bundled),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(!mgr.status().await.running);
+        assert!(
+            std::net::TcpStream::connect(("127.0.0.1", mixed_port)).is_err(),
+            "mixed_port listener MUST stop after disabling Mihomo"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn save_user_config_patch_custom_rules_during_pending_recovery_does_not_execute_unconfirmed_alias(
+    ) {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let real_bundled = repo_bundled_mihomo_path();
+        assert!(real_bundled.is_file());
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-custom-rules-pending-recovery-{}-{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+
+        let mut cfg = mgr.config.read().unwrap().clone();
+        cfg.enabled = true;
+        cfg.bundled_binary_name = Some("valid-alias.exe".to_string());
+        let existing = mgr.config.read().unwrap().clone();
+        mgr.save_config_locked_inner_with_bundled_source(
+            cfg,
+            existing,
+            false,
+            true,
+            false,
+            None,
+            Some(&real_bundled),
+            None,
+        )
+        .await
+        .unwrap();
+        mgr.stop().await;
+
+        let alias_path = mgr.bundled_alias_binary_path("valid-alias.exe");
+        let pending_tx = crate::mihomo_updater::ManagedCorePendingTx {
+            schema_version: 1,
+            op: "force_reset".to_string(),
+            bak_exe: None,
+            bak_manifest: None,
+            bak_alias: None,
+            alias_name: Some("valid-alias.exe".to_string()),
+            created_at_ms: 1_700_000_000_980,
+        };
+        crate::mihomo_updater::save_pending_managed_core_tx(&mgr.home_dir, &pending_tx).unwrap();
+        mgr.set_managed_core_tx_state(ManagedCoreTxState::RecoveryPending);
+
+        // Even under an exclusive Windows file lock on the alias, failure must come from recovery guard (not OS error 32)
+        let lock_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&alias_path)
+            .unwrap();
+        let err_locked = mgr
+            .save_user_config_patch(
+                antlane_common::ipc::UserMihomoConfigPatch {
+                    custom_rules: Some(vec!["DOMAIN,example.com,DIRECT".to_string()]),
+                    ..Default::default()
+                },
+                false,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err_locked.to_string().contains("恢复事务"),
+            "expected recovery guard error while alias is locked, got: {err_locked}"
+        );
+        assert!(mgr.config.read().unwrap().custom_rules.is_empty());
+        drop(lock_file);
+
+        // With lock released, unconfirmed alias MUST still never be executed for -t preflight
+        let err_unlocked = mgr
+            .save_user_config_patch(
+                antlane_common::ipc::UserMihomoConfigPatch {
+                    custom_rules: Some(vec!["DOMAIN,example.com,DIRECT".to_string()]),
+                    ..Default::default()
+                },
+                false,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err_unlocked.to_string().contains("恢复事务"),
+            "expected recovery guard error after unlocking alias, got: {err_unlocked}"
+        );
+        assert!(mgr.config.read().unwrap().custom_rules.is_empty());
+        assert!(crate::mihomo_updater::has_pending_managed_core_tx(&mgr.home_dir));
 
         let _ = fs::remove_dir_all(&dir);
     }
