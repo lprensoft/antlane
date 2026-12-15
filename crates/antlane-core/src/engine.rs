@@ -536,7 +536,6 @@ fn startup_reconcile_config_and_presets(
                             }
                         }
                         JournalCommitFact::CommittedRollForward => {
-                            committed_roll_forward = true;
                             let mut proj_errs = Vec::new();
                             if let Some(active) =
                                 reg.presets.iter().find(|p| p.id == reg.active_preset_id)
@@ -563,6 +562,7 @@ fn startup_reconcile_config_and_presets(
                                 error!("{msg}");
                                 *config_error = Some(msg);
                             } else if defer_committed_journal_removal {
+                                committed_roll_forward = true;
                                 presets_opt = Some(reg);
                             } else if let Err(e) = remove_preset_switch_journal(config_path) {
                                 let msg = format_pending_recovery_required(&format!(
@@ -1115,7 +1115,8 @@ impl AntlaneEngine {
         });
 
         engine.sync_dns_state();
-        if committed_roll_forward {
+        let has_startup_config_error = engine.config_error.read().unwrap().is_some();
+        if committed_roll_forward && !config_load_failed && !has_startup_config_error {
             let mut rf_errs: Vec<String> = Vec::new();
             if let Some(wfp_err) = engine.wfp_error.read().unwrap().as_ref() {
                 rf_errs.push(format!("WFP 同步失败: {wfp_err}"));
@@ -5705,6 +5706,7 @@ impl AntlaneEngine {
         caller_elevated: bool,
     ) -> Result<MihomoProfile> {
         self.ensure_config_writable()?;
+        self.ensure_no_pending_switch_journal()?;
         let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
         let fallback_proxy = self.resolve_subscription_proxy_url();
         let res = self
@@ -18729,6 +18731,34 @@ rules:
             antlane_common::ipc::is_pending_recovery_required(&restart_err),
             "unexpected restart_err: {restart_err}"
         );
+        // Also verify defer_committed_journal_removal=true keeps committed_roll_forward=false when save_config fails
+        {
+            let mut tmp_cfg = stale_disk_cfg.clone();
+            let mut tmp_err: Option<String> = None;
+            let tmp_mihomo = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+            let res_deferred = startup_reconcile_config_and_presets(
+                &cfg_path,
+                &mut tmp_cfg,
+                &mut tmp_err,
+                false,
+                &tmp_mihomo,
+                true,
+            );
+            assert!(!res_deferred.committed_roll_forward);
+            assert!(
+                tmp_err
+                    .as_deref()
+                    .is_some_and(antlane_common::ipc::is_pending_recovery_required)
+            );
+        }
+        // Verify refresh_mihomo_profile_for_caller also rejects pending switch journal with PENDING_RECOVERY_REQUIRED
+        let refresh_err = eng_restart
+            .refresh_mihomo_profile_for_caller(p1, true)
+            .await
+            .unwrap_err();
+        assert!(antlane_common::ipc::is_pending_recovery_required(
+            &refresh_err.to_string()
+        ));
 
         let mut rw_perms = std::fs::metadata(&cfg_path).unwrap().permissions();
         rw_perms.set_readonly(false);
