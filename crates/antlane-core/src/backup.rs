@@ -1035,6 +1035,7 @@ fn scan_unknown_fields(payload: &Value) -> Vec<String> {
                     "auto_check_update",
                     "include_prerelease",
                     "lightweight_mode",
+                    "proxy_groups_default_collapsed",
                 ],
                 &mut out,
             );
@@ -2149,6 +2150,7 @@ mod tests {
             auto_check_update: Some(true),
             include_prerelease: Some(false),
             lightweight_mode: Some(false),
+            proxy_groups_default_collapsed: Some(false),
         };
 
         (app, mihomo, (reg, yamls), ui_prefs)

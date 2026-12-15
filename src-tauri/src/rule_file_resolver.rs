@@ -897,15 +897,15 @@ fn inspect_shortcut_via_com(clean_lnk_path: &str) -> RawShortcutMetadata {
     .unwrap_or_default()
 }
 
-fn is_explorer_exe(exe_path: &str) -> bool {
+pub(crate) fn is_explorer_exe(exe_path: &str) -> bool {
     normalize_exe_key(exe_path).rsplit('\\').next() == Some("explorer.exe")
 }
 
-fn is_disallowed_shell_pfn(pfn: &str) -> bool {
+pub(crate) fn is_disallowed_shell_pfn(pfn: &str) -> bool {
     pfn.starts_with("microsoft.powershell_")
 }
 
-fn extract_pfn_from_explorer_appsfolder_args(raw_args: &str) -> Option<String> {
+pub(crate) fn extract_pfn_from_explorer_appsfolder_args(raw_args: &str) -> Option<String> {
     let mut trimmed = raw_args.trim();
     if trimmed.is_empty() {
         return None;
@@ -932,7 +932,7 @@ fn extract_pfn_from_explorer_appsfolder_args(raw_args: &str) -> Option<String> {
     extract_pfn_from_aumid(&token[PREFIX.len()..])
 }
 
-fn is_disallowed_generic_launcher(exe_path: &str, has_args: bool) -> bool {
+pub(crate) fn is_disallowed_generic_launcher(exe_path: &str, has_args: bool) -> bool {
     if is_protected_exe_lexical(exe_path) {
         return true;
     }

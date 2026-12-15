@@ -7,6 +7,62 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 > **Format Convention / 格式约定**：严格遵循 Keep a Changelog 1.1.0 规范与项目约定（见 `AGENTS.md`）。每个版本章节（`## [version] - YYYY-MM-DD`）均采用「中文在上（`### 中文说明`）、英文在下（`### English`）」的独立分栏排版，避免行内中英混编；版本内仅按顺序使用标准分类 `新增 / 变更 / 弃用 / 移除 / 修复 / 安全`（对应 `Added / Changed / Deprecated / Removed / Fixed / Security`），且禁止使用 `## [` 级标题，以便 GitHub Release 工作流自动提取完整双语发布说明。
 
+## [0.9.0] - 2026-12-15
+
+### 中文说明
+
+> 特别感谢 [@wansyu](https://github.com/wansyu) 通过 [#4](https://github.com/lprensoft/antlane/pull/4) 贡献了 `antlane run` 命令行透明代理启动器及多项核心安全加固。
+
+#### 新增
+
+- **命令行透明代理启动器（`antlane run`）**：普通用户与管理员均可通过 `antlane run` 为单次命令及其衍生子进程树指定策略组、代理节点或独立代理服务器，无需更改系统代理或添加永久应用规则，并在「流量统计」中单独归类为「命令行启动」。支持严格边界参数解析、批处理脚本安全校验、后台运行（`-d`）、严格防泄漏模式（`--strict` / `--fail-closed`）、等待整棵子进程树退出（`--wait-children`）与脱敏预览（`--dry-run` 默认隐藏命令参数，仅在传入 `--show-args` 时明文显示）；四语 NSIS 安装程序支持将 `antlane.com` 目录加入系统 `PATH`，旧版应用内升级后缺失该文件时亦可在「设置」中一键校验补全或直接使用 `antlane.exe run`（主体由 [@wansyu](https://github.com/wansyu) 在 [#4](https://github.com/lprensoft/antlane/pull/4) 贡献）。
+- **已安装应用选择器与快捷方式 / MSIX / 执行别名自动解析**：在「应用规则」新增与编辑流程中提供「选择已安装应用」弹窗，直接枚举本机已安装的 MSIX 商店应用与传统桌面应用并展示应用图标；浏览本地文件时支持自动解析 `.lnk` 快捷方式（拦截非直接目标的 Shell 启动器）、`.msix` / `.msixbundle` 安装包以及 `AppExecLink` 应用执行别名，自动切换匹配模式并预填规则名称。
+- **手动更新代理集合与规则集合**：在「代理节点」新增「代理集合」（`proxy-providers`）子页签、在「分流规则」新增「规则集合」（`rule-providers`）子页签，支持搜索过滤、查看节点/规则数量、更新时间与订阅流量配额，以及单项或一键批量刷新非内联外部集合。更新状态在应用级跨页面持久保持并按系统更新通道权限校验；代理集合更新完成后（含响应异常中断场景）会自动重新对齐内置内核策略组、透明 DNS 策略与 Kill Switch 阻断状态，并串行化代理与规则两类集合更新，防止跨订阅或配置切换后的过期提交。
+- **代理策略组折叠控制与默认行为设置**：在「代理节点」工具栏新增一键「全部折叠 / 全部展开」按钮，支持点击策略组标题独立折叠或展开并按配置记住当前会话的手动状态；搜索节点时自动展开全部匹配分组（且搜索期间锁定单组点击以免误改折叠状态）；在「设置 → 常规与外观」新增「策略组默认折叠」开关（默认展开，随配置备份导入导出同步）。
+
+#### 变更
+
+- **应用规则编辑表单交互重构**：重新设计「应用规则」新建与编辑表单布局，将目标来源拆分为「已安装应用」「运行中进程」「浏览文件/目录」清晰入口，新增支持关键词搜索与键盘导航的代理/策略组选择器，并优化规则名称自动填充与手动编辑锁定逻辑。
+- **设置页主题分段控件与工作区布局统一**：将「设置 → 常规与外观」的主题切换重构为带图标与完整键盘导航（`radiogroup`）的分段控件；统一各页面工作区最大宽度（`1200px`）、顶部留白、标题对齐与滚动条占位，并在切换侧边栏页面时自动复位顶部滚动位置。
+
+#### 修复
+
+- **规则持久化状态与 WFP 同步错误分离**：修复保存、实时开关或删除应用规则时未区分「配置已落盘」与「WFP 规则同步异常」导致前端状态误回滚或失同步的问题；统一跨页面的规则变更并发锁，确保保存与删除后立即同步本地列表并在 WFP 异常时准确提示。
+- **应用内更新弹窗更新日志渲染**：完善更新弹窗对引用块、嵌套列表、混合列表、转义字符及白名单链接的 Markdown 解析与线性时间渲染，避免长文本回溯卡顿或排版错乱。
+- **浅色主题对比度与界面文案修正**：提升浅色模式下侧边栏导航计数徽章的背景与文字对比度；修正简繁中文界面中 WSL 代理环境变量提示的方位描述（「以下命令」改为「上方命令」），并移除直连放行模式文案中残留的内部方案前缀。
+
+#### 安全
+
+- **命令行严格会话防泄漏加固**：`antlane run --strict`（`--fail-closed`）独立强制阻断 IPv6 直连泄漏，收紧 IPv6 TCP 归属校验并将活动命令行会话纳入 IPv4 TCP 与 IPv6 未知 PID 防护；当主进程或衍生子进程命中不兼容的持久化规则（如 `DIRECT`）时拒绝启动或阻断连接，并绑定服务持有的 `KILL_ON_JOB_CLOSE` 内核作业——关闭引擎或备份还原停用引擎前先确认终止严格进程树（未确认时中止关闭以保持防护），服务关闭时在统一截止时间内校验整棵进程树退出并消除会话注册与关闭之间的并发竞态（由 [@wansyu](https://github.com/wansyu) 在 [#4](https://github.com/lprensoft/antlane/pull/4) 等提交中持续加固）。
+
+---
+
+### English
+
+> Special thanks to [@wansyu](https://github.com/wansyu) for contributing the `antlane run` transparent proxy CLI launcher and core security hardening in [#4](https://github.com/lprensoft/antlane/pull/4).
+
+#### Added
+
+- **Transparent Proxy CLI Launcher (`antlane run`)**: Standard users and administrators can launch any command and its child process tree through a chosen proxy group, node, or standalone proxy without modifying the system proxy or adding persistent App Rules, with dedicated **CLI Run** attribution in **Traffic Statistics**. Supports strict option boundary parsing, batch-argument safety checks, detached runs (`-d`), fail-closed strict mode (`--strict` / `--fail-closed`), full child-tree waits (`--wait-children`), and redacted dry-run previews (`--dry-run` hides command arguments unless `--show-args` is passed). The four-language NSIS installer can add `antlane.com` to the system `PATH`, and users upgrading from legacy in-app updaters can verify and restore it in **Settings** or invoke `antlane.exe run` directly (originally in [#4](https://github.com/lprensoft/antlane/pull/4) by [@wansyu](https://github.com/wansyu)).
+- **Installed App Picker & Shortcut / MSIX / AppExecLink Resolver**: Added an **Installed Apps** picker to **App Rules** that enumerates installed MSIX and classic desktop applications with app icons; browsing local files now automatically resolves `.lnk` shortcuts (guarding non-target shell launchers), `.msix` / `.msixbundle` packages, and `AppExecLink` aliases into the appropriate match mode and suggested rule name.
+- **Manual Proxy-Provider & Rule-Provider Updates**: Added a **Proxy Providers** sub-tab under **Proxies** and a **Rule Providers** sub-tab under **Routing Rules** to search, inspect node/rule counts, timestamps, and subscription quotas, and trigger single or batch updates for external providers. Update queues persist across page navigation, enforce system-updater privilege rules, realign built-in core proxy groups, transparent DNS strategy, and Kill Switch enforcement after proxy-provider updates (including dropped-response recovery), and serialize proxy and rule provider updates with profile/generation guards against stale submissions.
+- **Proxy Group Collapse Controls & Default Preference**: Added toolbar **Collapse All / Expand All** controls and per-group header toggles in **Proxies** with session-persistent overrides and automatic expand-on-search (locking header clicks during active search); added a **Collapse Proxy Groups by Default** preference under **Settings → General & Appearance** (defaults to expanded and syncs with configuration backups).
+
+#### Changed
+
+- **Redesigned App Rule Form UX**: Streamlined the **App Rules** creation and editing form with split target pickers (**Installed Apps**, **Running Processes**, **Browse File/Folder**), a searchable keyboard-accessible proxy/group selector, and safer rule-name autofill and manual-edit locking.
+- **Settings Theme Segmented Control & Unified Workspace Layout**: Replaced the theme dropdown under **Settings → General & Appearance** with an icon segmented control supporting roving-tabindex `radiogroup` keyboard navigation; unified workspace max-width (`1200px`), top spacing, title alignment, and scrollbar gutter stability, and reset workspace scroll position when switching pages.
+
+#### Fixed
+
+- **Separated Rule Persistence from WFP Apply Errors**: Fixed an issue where saving, toggling, or deleting App Rules conflated persisted config mutations with WFP sync errors, causing stale UI state or unintended rollbacks; unified cross-page rule mutation locking so local state reflects persisted changes immediately while surfacing any WFP apply warnings accurately.
+- **In-App Update Dialog Changelog Rendering**: Improved Markdown parsing and rendering in the update dialog for blockquotes, nested and mixed lists, escaped characters, and allowlisted links with linear-time performance.
+- **Light-Theme Contrast & UI Copy Fixes**: Improved sidebar navigation count badge contrast in Light theme, corrected the directional hint wording for WSL proxy environment variables in Simplified and Traditional Chinese UI, and removed internal plan prefixes from direct-bypass mode copy.
+
+#### Security
+
+- **Hardened Strict CLI Anti-Leak Guarantees**: `antlane run --strict` (`--fail-closed`) independently blocks IPv6 direct leaks, tightens IPv6 TCP socket attribution, extends IPv4 TCP and IPv6 unresolved-PID guards to active CLI sessions, rejects launch or blocks connections when root or child processes match incompatible persistent rules (such as `DIRECT`), serializes session registration against engine disable and shutdown, and binds a service-owned `KILL_ON_JOB_CLOSE` Job Object so engine disable and backup restore abort unless strict process termination is confirmed and service shutdown verifies full process-tree exit within a shared deadline (hardened across [#4](https://github.com/lprensoft/antlane/pull/4) by [@wansyu](https://github.com/wansyu) and follow-up fixes).
+
 ## [0.9.0-beta.1] - 2026-12-13
 
 ### 中文说明

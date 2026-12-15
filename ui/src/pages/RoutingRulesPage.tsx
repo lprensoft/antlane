@@ -2,6 +2,11 @@ import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } fro
 import { api } from "../api";
 import type { TranslationKey } from "../i18n";
 import {
+  formatProviderUpdatedAt,
+  isInlineProviderVehicle,
+  type ProviderQueueSnapshot,
+} from "../providerHelpers";
+import {
   BUILTIN_TEMPLATE_CLASH_FILTER_ID,
   BUILTIN_TEMPLATE_CLASH_MINIMAL_ID,
   customProxyMihomoName,
@@ -11,6 +16,7 @@ import {
   type MihomoConfig,
   type MihomoProxiesSnapshot,
   type MihomoRuleItem,
+  type MihomoRuleProviderInfo,
   type RoutingTemplate,
   type SubscriptionRoutingState,
   type SubscriptionRoutingSummary,
@@ -44,12 +50,13 @@ import {
   PageHeader,
   SearchInput,
   SettingGroup,
+  SettingRow,
   SubTabBar,
   ToggleSwitch,
   type SelectOption,
 } from "../components/ui";
 
-export type RoutingSubTab = "active" | "templates" | "custom";
+export type RoutingSubTab = "active" | "providers" | "templates" | "custom";
 
 interface RoutingRulesPageProps {
   activeSubTab: RoutingSubTab;
@@ -61,12 +68,18 @@ interface RoutingRulesPageProps {
   mihomoPending: boolean;
   activeRules: MihomoRuleItem[];
   activeRulesLoading: boolean;
+  ruleProviders: MihomoRuleProviderInfo[] | null;
+  ruleProvidersLoading: boolean;
+  ruleProviderQueueState: ProviderQueueSnapshot;
   routingTemplates: RoutingTemplate[];
   activeRoutingTemplateId: string | null;
   subscriptionRouting: SubscriptionRoutingSummary | null;
   locale: Locale;
   t: (key: TranslationKey, params?: Record<string, string | number>) => string;
   onRefreshActiveRules: (silent?: boolean) => Promise<void>;
+  onRefreshRuleProviders: (silent?: boolean) => Promise<void>;
+  onUpdateRuleProvider: (name: string) => Promise<void>;
+  onUpdateAllRuleProviders: () => Promise<void>;
   onSaveMihomoPatch: (patch: Partial<MihomoConfig>) => Promise<boolean>;
   onTemplatesChanged: () => Promise<void>;
   onGoProfiles: () => void;
@@ -250,12 +263,18 @@ export function RoutingRulesPage({
   mihomoPending,
   activeRules,
   activeRulesLoading,
+  ruleProviders,
+  ruleProvidersLoading,
+  ruleProviderQueueState,
   routingTemplates,
   activeRoutingTemplateId,
   subscriptionRouting,
   locale,
   t,
   onRefreshActiveRules,
+  onRefreshRuleProviders,
+  onUpdateRuleProvider,
+  onUpdateAllRuleProviders,
   onSaveMihomoPatch,
   onTemplatesChanged,
   onGoProfiles,
@@ -272,6 +291,9 @@ export function RoutingRulesPage({
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportHeight, setViewportHeight] = useState(420);
+
+  // Rule providers state
+  const [ruleProviderSearch, setRuleProviderSearch] = useState("");
 
   // Routing templates state
   const [tplBusy, setTplBusy] = useState(false);
@@ -303,6 +325,32 @@ export function RoutingRulesPage({
 
   const mihomoRunning = Boolean(!serviceOffline && status?.mihomo?.running);
   const hasActiveProfile = Boolean(status?.mihomo?.has_profile);
+
+  const updatingRuleProviders = ruleProviderQueueState.updatingNames;
+  const updatingAllRuleProviders = ruleProviderQueueState.updatingAll;
+  const hasAnyRuleProviderUpdating = ruleProviderQueueState.hasAnyUpdating;
+  const ruleProviderErrors = ruleProviderQueueState.errors;
+
+  const filteredRuleProviders = useMemo(() => {
+    const items = ruleProviders ?? [];
+    const q = ruleProviderSearch.trim().toLowerCase();
+    if (!q) return items;
+    return items.filter(
+      (item) =>
+        item.name.toLowerCase().includes(q) ||
+        item.behavior.toLowerCase().includes(q) ||
+        item.vehicle_type.toLowerCase().includes(q) ||
+        (item.format ?? "").toLowerCase().includes(q),
+    );
+  }, [ruleProviders, ruleProviderSearch]);
+
+  const updatableRuleProviderNames = useMemo(
+    () =>
+      (ruleProviders ?? [])
+        .filter((p) => !isInlineProviderVehicle(p.vehicle_type))
+        .map((p) => p.name),
+    [ruleProviders],
+  );
   const activeProfileName = status?.mihomo?.active_profile_name ?? null;
   const subRoutingState: SubscriptionRoutingState | null = !hasActiveProfile
     ? null
@@ -969,7 +1017,7 @@ export function RoutingRulesPage({
               <RefreshIcon className={activeRulesLoading ? "spin" : ""} />
               <span>{t("routing.refreshBtn")}</span>
             </Button>
-          ) : activeSubTab === "templates" ? (
+          ) : activeSubTab === "providers" ? undefined : activeSubTab === "templates" ? (
             <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
               <Button
                 disabled={serviceOffline || tplBusy}
@@ -1021,6 +1069,13 @@ export function RoutingRulesPage({
             label: mihomoRunning
               ? t("routing.tabActive", { count: activeRules.length })
               : t("routing.tabActiveEmpty"),
+          },
+          {
+            value: "providers",
+            label:
+              mihomoRunning && ruleProviders !== null
+                ? t("routing.tabProviders", { count: ruleProviders.length })
+                : t("routing.tabProvidersEmpty"),
           },
           {
             value: "templates",
@@ -1251,6 +1306,183 @@ export function RoutingRulesPage({
                   )}
                 </div>
               </div>
+            </>
+          )}
+        </>
+      )}
+
+      {activeSubTab === "providers" && (
+        <>
+          {serviceOffline || !mihomoRunning ? (
+            <EmptyState
+              card
+              icon={<RouteIcon width={28} height={28} />}
+              title={t("routing.coreDisabledTitle")}
+              description={t("providers.ruleCoreDisabledDesc")}
+              actions={
+                <>
+                  {!serviceOffline && !status?.mihomo?.enabled && (
+                    <Button
+                      variant="primary"
+                      disabled={adminUnavailable || mihomoPending}
+                      title={
+                        adminUnavailable
+                          ? t("mihomoProxies.enableCoreAdminTip")
+                          : undefined
+                      }
+                      onClick={() => void onSaveMihomoPatch({ enabled: true })}
+                    >
+                      {t("routing.enableCoreBtn")}
+                    </Button>
+                  )}
+                  <Button onClick={onGoProfiles}>
+                    {t("routing.goProfilesBtn")}
+                  </Button>
+                </>
+              }
+            />
+          ) : (
+            <>
+              <div className="providers-toolbar">
+                <SearchInput
+                  size="sm"
+                  className="mihomo-search-box"
+                  value={ruleProviderSearch}
+                  onChange={setRuleProviderSearch}
+                  placeholder={t("providers.ruleSearchPlaceholder")}
+                />
+                <div className="providers-toolbar-actions">
+                  <Button
+                    size="sm"
+                    disabled={ruleProvidersLoading || hasAnyRuleProviderUpdating}
+                    onClick={() => void onRefreshRuleProviders(false)}
+                  >
+                    <RefreshIcon />
+                    <span>{t("providers.refreshListBtn")}</span>
+                  </Button>
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    disabled={
+                      hasAnyRuleProviderUpdating ||
+                      ruleProviders === null ||
+                      updatableRuleProviderNames.length === 0
+                    }
+                    onClick={() => void onUpdateAllRuleProviders()}
+                  >
+                    <RefreshIcon
+                      className={updatingAllRuleProviders ? "spin" : undefined}
+                    />
+                    <span>
+                      {updatingAllRuleProviders
+                        ? t("providers.updatingBtn")
+                        : t("providers.updateAllBtn")}
+                    </span>
+                  </Button>
+                </div>
+              </div>
+
+              <SettingGroup
+                title={t("providers.ruleListTitle", {
+                  count: filteredRuleProviders.length,
+                })}
+              >
+                {(ruleProviders?.length ?? 0) === 0 ? (
+                  <EmptyState
+                    icon={<RouteIcon width={28} height={28} />}
+                    title={t("providers.ruleEmptyTitle")}
+                    description={t("providers.ruleEmptyDesc")}
+                  />
+                ) : filteredRuleProviders.length === 0 ? (
+                  <EmptyState
+                    title={t("providers.noSearchMatchTitle")}
+                    description={t("providers.noSearchMatchDesc")}
+                  />
+                ) : (
+                  filteredRuleProviders.map((prov) => {
+                    const isInline = isInlineProviderVehicle(prov.vehicle_type);
+                    const isUpdating = Boolean(updatingRuleProviders[prov.name]);
+                    const err = ruleProviderErrors[prov.name];
+                    const updatedStr = formatProviderUpdatedAt(
+                      prov.updated_at,
+                      locale,
+                      t("providers.neverUpdated"),
+                    );
+                    return (
+                      <SettingRow
+                        key={prov.name}
+                        icon={<RouteIcon />}
+                        iconTone={err ? "danger" : "accent"}
+                        title={
+                          <>
+                            <span>{prov.name}</span>
+                            <Badge tone="neutral" mono>
+                              {prov.vehicle_type}
+                            </Badge>
+                            {prov.behavior && (
+                              <Badge tone="info" mono>
+                                {prov.behavior}
+                              </Badge>
+                            )}
+                            {prov.format && (
+                              <Badge tone="neutral" mono>
+                                {prov.format.toUpperCase()}
+                              </Badge>
+                            )}
+                            <Badge tone="info">
+                              {t("providers.ruleCountBadge", {
+                                count: prov.rule_count,
+                              })}
+                            </Badge>
+                          </>
+                        }
+                        description={
+                          <span className="mono">
+                            {t("providers.updatedAt", { time: updatedStr })}
+                          </span>
+                        }
+                        control={
+                          <>
+                            {err && (
+                              <span
+                                className="badge err selectable"
+                                title={err}
+                              >
+                                {t("providers.updateFailedBadge")}
+                              </span>
+                            )}
+                            <Button
+                              size="sm"
+                              disabled={
+                                isInline ||
+                                isUpdating ||
+                                hasAnyRuleProviderUpdating
+                              }
+                              title={
+                                isInline
+                                  ? t("providers.inlineNotUpdatableTip")
+                                  : err ?? t("providers.updateBtn")
+                              }
+                              onClick={() =>
+                                void onUpdateRuleProvider(prov.name)
+                              }
+                            >
+                              <RefreshIcon
+                                className={isUpdating ? "spin" : undefined}
+                              />
+                              <span>
+                                {isUpdating
+                                  ? t("providers.updatingBtn")
+                                  : t("providers.updateBtn")}
+                              </span>
+                            </Button>
+                          </>
+                        }
+                      />
+                    );
+                  })
+                )}
+              </SettingGroup>
             </>
           )}
         </>

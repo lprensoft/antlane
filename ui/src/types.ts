@@ -198,6 +198,66 @@ export interface MihomoTelemetry {
   memory_bytes: number;
 }
 
+export type MihomoCoreChannel = "stable" | "alpha";
+
+export type MihomoCoreSource = "bundled" | "managed" | "custom";
+
+export interface MihomoManagedCoreInfo {
+  version: string;
+  channel: MihomoCoreChannel;
+  asset_name: string;
+  sha256: string;
+  updated_at_ms: number;
+}
+
+export interface MihomoCoreUpdateTarget {
+  tag: string;
+  version: string;
+  asset_name: string;
+  sha256: string;
+}
+
+export interface MihomoCoreUpdateCheckResult {
+  channel: MihomoCoreChannel;
+  current_version?: string | null;
+  current_source: MihomoCoreSource;
+  bundled_version?: string | null;
+  managed_core?: MihomoManagedCoreInfo | null;
+  latest_version: string;
+  latest_tag: string;
+  published_at?: string | null;
+  release_notes: string;
+  html_url: string;
+  asset_name: string;
+  asset_size: number;
+  asset_sha256?: string | null;
+  has_update: boolean;
+}
+
+export type MihomoCoreUpdatePhase =
+  | "idle"
+  | "checking"
+  | "downloading"
+  | "verifying"
+  | "testing_config"
+  | "swapping"
+  | "restarting"
+  | "done"
+  | "failed";
+
+export interface MihomoCoreUpdateProgress {
+  active: boolean;
+  phase: MihomoCoreUpdatePhase;
+  channel?: MihomoCoreChannel | null;
+  target_version?: string | null;
+  downloaded_bytes: number;
+  total_bytes?: number | null;
+  percent?: number | null;
+  message?: string | null;
+  error?: string | null;
+  updated_at_ms: number;
+}
+
 export interface GeoAssetInfo {
   name: string;
   exists: boolean;
@@ -209,6 +269,30 @@ export interface MihomoRuleItem {
   type: string;
   payload: string;
   proxy: string;
+}
+
+export interface MihomoProviderSubscriptionInfo {
+  upload?: number | null;
+  download?: number | null;
+  total?: number | null;
+  expire?: number | null;
+}
+
+export interface MihomoProxyProviderInfo {
+  name: string;
+  vehicle_type: string;
+  proxy_count: number;
+  updated_at?: string | null;
+  subscription_info?: MihomoProviderSubscriptionInfo | null;
+}
+
+export interface MihomoRuleProviderInfo {
+  name: string;
+  vehicle_type: string;
+  behavior: string;
+  format?: string | null;
+  rule_count: number;
+  updated_at?: string | null;
 }
 
 export type DirectBlockReason =
@@ -252,6 +336,10 @@ export interface MihomoStatus {
   direct_blocked_rules?: RuleDirectBlockInfo[];
   system_updater_target_stale?: boolean;
   has_custom_binary?: boolean;
+  core_source?: MihomoCoreSource;
+  managed_core?: MihomoManagedCoreInfo | null;
+  bundled_version?: string | null;
+  core_recovery_pending?: boolean;
   telemetry?: MihomoTelemetry;
   config: MihomoConfig;
 }
@@ -603,6 +691,7 @@ export interface BackupUiPrefs {
   auto_check_update?: boolean | null;
   include_prerelease?: boolean | null;
   lightweight_mode?: boolean | null;
+  proxy_groups_default_collapsed?: boolean | null;
 }
 
 export interface BackupWarning {

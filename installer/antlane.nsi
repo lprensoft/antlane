@@ -200,6 +200,8 @@ LangString STR_SEC_DESKTOP_NAME ${LANG_RUSSIAN} "Создать ярлык на 
 LangString STR_SEC_DESKTOP_DESC ${LANG_RUSSIAN} "Размещает ярлык Antlane на рабочем столе."
 LangString STR_SEC_AUTOSTART_NAME ${LANG_RUSSIAN} "Запускать при старте Windows"
 LangString STR_SEC_AUTOSTART_DESC ${LANG_RUSSIAN} "Автоматически запускать Antlane в системном трее при входе в систему (служба AntlaneService уже запускается вместе с Windows)."
+LangString STR_SEC_PATH_NAME ${LANG_RUSSIAN} "Добавить Antlane в системную переменную PATH"
+LangString STR_SEC_PATH_DESC ${LANG_RUSSIAN} "Добавляет папку установки Antlane в системную переменную PATH, чтобы можно было запускать 'antlane run <команда>' из любого терминала."
 LangString STR_FINISH_LAUNCH ${LANG_RUSSIAN} "Запустить Antlane сейчас"
 LangString STR_ERR_X64_ONLY ${LANG_RUSSIAN} "Antlane требуется 64-разрядная версия Windows x64 (AMD64). 32-разрядные системы и Windows ARM64 не поддерживаются."
 LangString STR_INSTALL_SERVICE_WARN ${LANG_RUSSIAN} "Файлы Antlane установлены, но не удалось зарегистрировать или запустить службу AntlaneService (возможно, действие заблокировано антивирусом).$\r$\n$\r$\nВы можете открыть Antlane и повторить установку службы Windows в разделе «Настройки»."

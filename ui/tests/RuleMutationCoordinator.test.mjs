@@ -764,4 +764,127 @@ describe("createRuleMutationCoordinator concurrency & lifecycle", () => {
     const outcome = await savePromise;
     assert.equal(outcome.status, "ok");
   });
+
+  it("reports saveFormRule errors and apply_error globally even when shouldUpdateUi becomes false after page navigation", async () => {
+    const globalErrors = [];
+    const paramErrors = [];
+    const successCalls = [];
+    let isMounted = true;
+    const errGate = deferred();
+    const partialGate = deferred();
+
+    const coord = createRuleMutationCoordinator({
+      api: {
+        resolveRuleTargetFile: async () => {
+          throw new Error("not expected");
+        },
+        inspectRuleTargetPath: async () => null,
+        saveRule: async (rule) => {
+          if (rule.id === "rule-err") {
+            await errGate.promise;
+            throw new Error("IPC save failed after navigation");
+          }
+          await partialGate.promise;
+          return {
+            persisted: true,
+            rule,
+            apply_error: "WFP apply failed after navigation",
+          };
+        },
+        deleteRule: async (ruleId) => ({ persisted: true, rule_id: ruleId, apply_error: null }),
+      },
+      onRefreshStatus: async () => {},
+      onOptimisticRulePatch: () => {},
+      onError: (err) => globalErrors.push(String(err)),
+    });
+
+    const errPromise = coord.saveFormRule({
+      rule: makeRule({ id: "rule-err" }),
+      customRuleName: "Err",
+      shouldCommit: () => true,
+      shouldUpdateUi: () => isMounted,
+      onSuccess: () => successCalls.push("err-success"),
+      onError: (err) => paramErrors.push(String(err)),
+    });
+
+    const partialPromise = coord.saveFormRule({
+      rule: makeRule({ id: "rule-partial" }),
+      customRuleName: "Partial",
+      shouldCommit: () => true,
+      shouldUpdateUi: () => isMounted,
+      onSuccess: () => successCalls.push("partial-success"),
+      onError: (err) => paramErrors.push(String(err)),
+    });
+
+    // Simulate user navigating away from RulesPage while IPC calls are in flight.
+    isMounted = false;
+    errGate.resolve();
+    partialGate.resolve();
+
+    const [errOutcome, partialOutcome] = await Promise.all([errPromise, partialPromise]);
+    assert.equal(errOutcome.status, "error");
+    assert.equal(partialOutcome.status, "partial");
+    assert.deepEqual(successCalls, []);
+    assert.deepEqual(globalErrors, [
+      "Error: IPC save failed after navigation",
+      "WFP apply failed after navigation",
+    ]);
+    assert.deepEqual(paramErrors, [
+      "Error: IPC save failed after navigation",
+      "WFP apply failed after navigation",
+    ]);
+  });
+
+  it("reports updateRuleRealtime and deleteRule errors and apply_error to deps.onError without component hooks", async () => {
+    const globalErrors = [];
+    const coord = createRuleMutationCoordinator({
+      api: {
+        resolveRuleTargetFile: async () => {
+          throw new Error("not expected");
+        },
+        inspectRuleTargetPath: async () => null,
+        saveRule: async (rule) => {
+          if (rule.id === "rt-fail") {
+            throw new Error("realtime save failed");
+          }
+          return {
+            persisted: true,
+            rule,
+            apply_error: "realtime wfp partial error",
+          };
+        },
+        deleteRule: async (ruleId) => {
+          if (ruleId === "del-fail") {
+            throw new Error("delete failed");
+          }
+          return {
+            persisted: true,
+            rule_id: ruleId,
+            apply_error: "delete wfp partial error",
+          };
+        },
+      },
+      onRefreshStatus: async () => {},
+      onOptimisticRulePatch: () => {},
+      onError: (err) => globalErrors.push(String(err)),
+    });
+
+    const rtFail = await coord.updateRuleRealtime(makeRule({ id: "rt-fail" }), { enabled: false });
+    const rtPartial = await coord.updateRuleRealtime(makeRule({ id: "rt-partial" }), {
+      kill_switch: true,
+    });
+    const delFail = await coord.deleteRule("del-fail");
+    const delPartial = await coord.deleteRule("del-partial");
+
+    assert.equal(rtFail.status, "error");
+    assert.equal(rtPartial.status, "partial");
+    assert.equal(delFail.status, "error");
+    assert.equal(delPartial.status, "partial");
+    assert.deepEqual(globalErrors, [
+      "Error: realtime save failed",
+      "realtime wfp partial error",
+      "Error: delete failed",
+      "delete wfp partial error",
+    ]);
+  });
 });

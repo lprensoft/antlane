@@ -16,13 +16,19 @@ import type {
   InstalledAppInfo,
   Locale,
   MihomoConfig,
+  MihomoCoreChannel,
+  MihomoCoreUpdateCheckResult,
+  MihomoCoreUpdateProgress,
+  MihomoCoreUpdateTarget,
   MihomoDelayResult,
   MihomoLogLevel,
   MihomoMode,
   MihomoProfile,
   MihomoProfilesResult,
   MihomoProxiesSnapshot,
+  MihomoProxyProviderInfo,
   MihomoRuleItem,
+  MihomoRuleProviderInfo,
   MinimalEngineStatus,
   PickedBackupFile,
   PickedYamlFile,
@@ -188,9 +194,57 @@ export const api = {
     activate: boolean;
   }) => invoke<MihomoProfile>("import_mihomo_share_links", params),
   getMihomoRules: () => invoke<MihomoRuleItem[]>("get_mihomo_rules"),
+  getMihomoProxyProviders: () =>
+    invoke<MihomoProxyProviderInfo[]>("get_mihomo_proxy_providers"),
+  updateMihomoProxyProvider: (
+    name: string,
+    scope?: {
+      expectedProfileId?: string | null;
+      expectedRuntimeConfigGeneration?: number | null;
+    },
+  ) =>
+    invoke<number>("update_mihomo_proxy_provider", {
+      name,
+      expectedProfileId: scope?.expectedProfileId ?? null,
+      expectedRuntimeConfigGeneration:
+        scope?.expectedRuntimeConfigGeneration ?? null,
+    }),
+  getMihomoRuleProviders: () =>
+    invoke<MihomoRuleProviderInfo[]>("get_mihomo_rule_providers"),
+  updateMihomoRuleProvider: (
+    name: string,
+    scope?: {
+      expectedProfileId?: string | null;
+      expectedRuntimeConfigGeneration?: number | null;
+    },
+  ) =>
+    invoke<number>("update_mihomo_rule_provider", {
+      name,
+      expectedProfileId: scope?.expectedProfileId ?? null,
+      expectedRuntimeConfigGeneration:
+        scope?.expectedRuntimeConfigGeneration ?? null,
+    }),
   listGeoAssets: () => invoke<GeoAssetInfo[]>("list_geo_assets"),
   updateGeoAsset: (name: string, useProxy: boolean) =>
     invoke<GeoAssetInfo[]>("update_geo_asset", { name, useProxy }),
+  checkMihomoCoreUpdate: (channel: MihomoCoreChannel, useProxy: boolean) =>
+    invoke<MihomoCoreUpdateCheckResult>("check_mihomo_core_update", {
+      channel,
+      useProxy,
+    }),
+  getMihomoCoreUpdateProgress: () =>
+    invoke<MihomoCoreUpdateProgress>("get_mihomo_core_update_progress"),
+  startMihomoCoreUpdate: (
+    channel: MihomoCoreChannel,
+    useProxy: boolean,
+    expectedTarget?: MihomoCoreUpdateTarget | null,
+  ) =>
+    invoke<MihomoCoreUpdateProgress>("start_mihomo_core_update", {
+      channel,
+      useProxy,
+      expectedTarget: expectedTarget ?? null,
+    }),
+  resetMihomoManagedCore: () => invoke<void>("reset_mihomo_managed_core"),
   openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
   getExeIcon: (path: string) => invoke<string | null>("get_exe_icon", { path }),
   getPackageIcon: (packageFamily: string) =>

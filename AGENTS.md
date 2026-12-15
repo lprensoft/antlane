@@ -51,6 +51,7 @@ Strictly use only the 6 canonical Keep a Changelog 1.1.0 categories in this orde
 
 - Write for end users and operators (observable behavior, security impact, configuration or upgrade notes) rather than pasting raw `git log` commit subjects.
 - Omit changes that do not affect the end-user software itself (e.g., GitHub Actions/CI workflows, README text or screenshot updates, repository meta-files, or internal conventions/tooling).
+- Do not list fixes for features newly introduced within the same release cycle under `Fixed` (`修复`). Only bugs that existed in a previously released version belong under `Fixed` (`修复`); fixes made to a new feature before it ships in a release should be folded into that feature's `Added` (`新增`) or `Changed` (`变更`) entry (or omitted if they are purely internal polish).
 - Do not retroactively rewrite already-published release sections unless correcting a factual error.
 
 ### 6. Template

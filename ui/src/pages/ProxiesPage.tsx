@@ -1,14 +1,29 @@
-import { useMemo, useState, type FormEvent } from "react";
+import {
+  useMemo,
+  useState,
+  type Dispatch,
+  type FormEvent,
+  type SetStateAction,
+} from "react";
 import { api } from "../api";
 import type { TranslationKey } from "../i18n";
+import {
+  formatExpireDate,
+  formatProviderUpdatedAt,
+  formatTrafficBytes,
+  isInlineProviderVehicle,
+  type ProviderQueueSnapshot,
+} from "../providerHelpers";
 import {
   BUILTIN_MIHOMO_PROXY_ID,
   customProxyMihomoName,
   parseCustomProxyMihomoName,
   type EngineStatus,
+  type Locale,
   type MihomoConfig,
   type MihomoMode,
   type MihomoProxiesSnapshot,
+  type MihomoProxyProviderInfo,
   type ProxyHealthStatus,
   type ProxyProtocol,
   type ProxyServerConfig,
@@ -17,7 +32,9 @@ import {
   AlertIcon,
   EditIcon,
   InfoIcon,
+  LayersIcon,
   PlusIcon,
+  RefreshIcon,
   ServerIcon,
   TrashIcon,
   ZapIcon,
@@ -30,13 +47,14 @@ import {
   CustomSelect,
   EmptyState,
   PageHeader,
+  SearchInput,
   SettingGroup,
   SettingRow,
   SubTabBar,
   ToggleSwitch,
 } from "../components/ui";
 
-export type ProxySubTab = "mihomo" | "external";
+export type ProxySubTab = "mihomo" | "providers" | "external";
 
 function isLoopbackHost(host: string): boolean {
   const cleaned = host.trim().replace(/^\[|\]$/g, "").toLowerCase();
@@ -54,8 +72,20 @@ interface ProxiesPageProps {
   onSubTabChange: (tab: ProxySubTab) => void;
   mihomoProxiesSnap: MihomoProxiesSnapshot | null;
   mihomoProxiesLoading: boolean;
+  proxyProviders: MihomoProxyProviderInfo[] | null;
+  proxyProvidersLoading: boolean;
+  proxyProviderQueueState: ProviderQueueSnapshot;
+  proxyGroupsDefaultCollapsed: boolean;
+  proxyGroupCollapseOverrides: Record<string, boolean>;
+  onChangeProxyGroupCollapseOverrides: Dispatch<
+    SetStateAction<Record<string, boolean>>
+  >;
+  locale: Locale;
   t: (key: TranslationKey, params?: Record<string, string | number>) => string;
   onRefreshMihomoProxies: (silent?: boolean) => Promise<void>;
+  onRefreshProxyProviders: (silent?: boolean) => Promise<void>;
+  onUpdateProxyProvider: (name: string) => Promise<void>;
+  onUpdateAllProxyProviders: () => Promise<void>;
   onSaveMihomoPatch: (patch: Partial<MihomoConfig>) => Promise<boolean>;
   onSetMihomoMode: (mode: MihomoMode) => Promise<void>;
   onRefreshStatus: (force?: boolean) => Promise<void>;
@@ -73,8 +103,18 @@ export function ProxiesPage({
   onSubTabChange,
   mihomoProxiesSnap,
   mihomoProxiesLoading,
+  proxyProviders,
+  proxyProvidersLoading,
+  proxyProviderQueueState,
+  proxyGroupsDefaultCollapsed,
+  proxyGroupCollapseOverrides,
+  onChangeProxyGroupCollapseOverrides,
+  locale,
   t,
   onRefreshMihomoProxies,
+  onRefreshProxyProviders,
+  onUpdateProxyProvider,
+  onUpdateAllProxyProviders,
   onSaveMihomoPatch,
   onSetMihomoMode,
   onRefreshStatus,
@@ -101,10 +141,34 @@ export function ProxiesPage({
   const [rowTestResults, setRowTestResults] = useState<
     Record<string, { latencyMs?: number | null; error?: string | null }>
   >({});
+  const [providerSearch, setProviderSearch] = useState("");
 
   const proxies = status?.config.proxies ?? [];
   const proxyEditorOpen = showProxyForm || editingProxy;
   const mihomoRunning = Boolean(!serviceOffline && status?.mihomo?.running);
+
+  const updatingProviders = proxyProviderQueueState.updatingNames;
+  const updatingAllProviders = proxyProviderQueueState.updatingAll;
+  const hasAnyProviderUpdating = proxyProviderQueueState.hasAnyUpdating;
+  const providerErrors = proxyProviderQueueState.errors;
+
+  const filteredProxyProviders = useMemo(() => {
+    const items = proxyProviders ?? [];
+    const q = providerSearch.trim().toLowerCase();
+    if (!q) return items;
+    return items.filter(
+      (item) =>
+        item.name.toLowerCase().includes(q) ||
+        item.vehicle_type.toLowerCase().includes(q),
+    );
+  }, [proxyProviders, providerSearch]);
+  const updatableProxyProviderNames = useMemo(
+    () =>
+      (proxyProviders ?? [])
+        .filter((p) => !isInlineProviderVehicle(p.vehicle_type))
+        .map((p) => p.name),
+    [proxyProviders],
+  );
   const privilegedBoundProxyIds = useMemo(() => {
     const bound = new Set<string>();
     for (const id of status?.privileged_proxy_ids ?? []) {
@@ -357,6 +421,13 @@ export function ProxiesPage({
         tabs={[
           { value: "mihomo", label: t("proxies.tabMihomo") },
           {
+            value: "providers",
+            label:
+              mihomoRunning && proxyProviders !== null
+                ? t("proxies.tabProviders", { count: proxyProviders.length })
+                : t("proxies.tabProvidersEmpty"),
+          },
+          {
             value: "external",
             label: t("proxies.tabExternal", { count: proxies.length }),
           },
@@ -371,6 +442,9 @@ export function ProxiesPage({
           loading={mihomoProxiesLoading}
           serviceOffline={serviceOffline}
           adminUnavailable={adminUnavailable}
+          defaultCollapsed={proxyGroupsDefaultCollapsed}
+          collapseOverrides={proxyGroupCollapseOverrides}
+          onChangeCollapseOverrides={onChangeProxyGroupCollapseOverrides}
           t={t}
           onRefreshSnapshot={() => onRefreshMihomoProxies(false)}
           onRefreshStatus={onRefreshStatus}
@@ -381,6 +455,187 @@ export function ProxiesPage({
           onGoProfiles={onGoProfiles}
           onError={onError}
         />
+      )}
+
+      {proxySubTab === "providers" && (
+        <>
+          {serviceOffline || !mihomoRunning ? (
+            <EmptyState
+              card
+              title={t("mihomoProxies.disabledTitle")}
+              description={t("providers.proxyCoreDisabledDesc")}
+              actions={
+                <>
+                  {!serviceOffline && !status?.mihomo?.enabled && (
+                    <Button
+                      variant="primary"
+                      disabled={adminUnavailable}
+                      title={
+                        adminUnavailable
+                          ? t("mihomoProxies.enableCoreAdminTip")
+                          : undefined
+                      }
+                      onClick={() => void onSaveMihomoPatch({ enabled: true })}
+                    >
+                      {t("mihomoProxies.enableCoreBtn")}
+                    </Button>
+                  )}
+                  <Button onClick={onGoProfiles}>
+                    {t("mihomoProxies.goProfilesBtn")}
+                  </Button>
+                </>
+              }
+            />
+          ) : (
+            <>
+              <div className="providers-toolbar">
+                <SearchInput
+                  size="sm"
+                  className="mihomo-search-box"
+                  value={providerSearch}
+                  onChange={setProviderSearch}
+                  placeholder={t("providers.proxySearchPlaceholder")}
+                />
+                <div className="providers-toolbar-actions">
+                  <Button
+                    size="sm"
+                    disabled={proxyProvidersLoading || hasAnyProviderUpdating}
+                    onClick={() => void onRefreshProxyProviders(false)}
+                  >
+                    <RefreshIcon />
+                    <span>{t("providers.refreshListBtn")}</span>
+                  </Button>
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    disabled={
+                      hasAnyProviderUpdating ||
+                      proxyProviders === null ||
+                      updatableProxyProviderNames.length === 0
+                    }
+                    onClick={() => void onUpdateAllProxyProviders()}
+                  >
+                    <RefreshIcon
+                      className={updatingAllProviders ? "spin" : undefined}
+                    />
+                    <span>
+                      {updatingAllProviders
+                        ? t("providers.updatingBtn")
+                        : t("providers.updateAllBtn")}
+                    </span>
+                  </Button>
+                </div>
+              </div>
+
+              <SettingGroup
+                title={t("providers.proxyListTitle", {
+                  count: filteredProxyProviders.length,
+                })}
+              >
+                {(proxyProviders?.length ?? 0) === 0 ? (
+                  <EmptyState
+                    icon={<LayersIcon width={28} height={28} />}
+                    title={t("providers.proxyEmptyTitle")}
+                    description={t("providers.proxyEmptyDesc")}
+                  />
+                ) : filteredProxyProviders.length === 0 ? (
+                  <EmptyState
+                    title={t("providers.noSearchMatchTitle")}
+                    description={t("providers.noSearchMatchDesc")}
+                  />
+                ) : (
+                  filteredProxyProviders.map((prov) => {
+                    const isInline = isInlineProviderVehicle(prov.vehicle_type);
+                    const isUpdating = Boolean(updatingProviders[prov.name]);
+                    const err = providerErrors[prov.name];
+                    const updatedStr = formatProviderUpdatedAt(
+                      prov.updated_at,
+                      locale,
+                      t("providers.neverUpdated"),
+                    );
+                    const subInfo = prov.subscription_info;
+                    const usedBytes =
+                      (subInfo?.upload ?? 0) + (subInfo?.download ?? 0);
+                    const totalBytes = subInfo?.total ?? null;
+                    const expireSecs = subInfo?.expire ?? null;
+
+                    return (
+                      <SettingRow
+                        key={prov.name}
+                        icon={<LayersIcon />}
+                        iconTone={err ? "danger" : "accent"}
+                        title={
+                          <>
+                            <span>{prov.name}</span>
+                            <Badge tone="neutral" mono>
+                              {prov.vehicle_type}
+                            </Badge>
+                            <Badge tone="info">
+                              {t("mihomoProxies.nodeCount", {
+                                count: prov.proxy_count,
+                              })}
+                            </Badge>
+                          </>
+                        }
+                        description={
+                          <span className="mono">
+                            {t("providers.updatedAt", { time: updatedStr })}
+                            {totalBytes && totalBytes > 0
+                              ? ` · ${t("profiles.quotaUsed", {
+                                  used: formatTrafficBytes(usedBytes),
+                                  total: formatTrafficBytes(totalBytes),
+                                })}`
+                              : ""}
+                            {expireSecs && expireSecs > 0
+                              ? ` · ${t("profiles.expireLabel", {
+                                  date: formatExpireDate(expireSecs, locale),
+                                })}`
+                              : ""}
+                          </span>
+                        }
+                        control={
+                          <>
+                            {err && (
+                              <span
+                                className="badge err selectable"
+                                title={err}
+                              >
+                                {t("providers.updateFailedBadge")}
+                              </span>
+                            )}
+                            <Button
+                              size="sm"
+                              disabled={
+                                isInline || isUpdating || hasAnyProviderUpdating
+                              }
+                              title={
+                                isInline
+                                  ? t("providers.inlineNotUpdatableTip")
+                                  : err ?? t("providers.updateBtn")
+                              }
+                              onClick={() =>
+                                void onUpdateProxyProvider(prov.name)
+                              }
+                            >
+                              <RefreshIcon
+                                className={isUpdating ? "spin" : undefined}
+                              />
+                              <span>
+                                {isUpdating
+                                  ? t("providers.updatingBtn")
+                                  : t("providers.updateBtn")}
+                              </span>
+                            </Button>
+                          </>
+                        }
+                      />
+                    );
+                  })
+                )}
+              </SettingGroup>
+            </>
+          )}
+        </>
       )}
 
       {proxySubTab === "external" && (

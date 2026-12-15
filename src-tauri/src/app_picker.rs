@@ -3,6 +3,10 @@ use crate::process_picker::{
     extract_registered_package_family_from_path_with_roots, is_protected_exe_lexical,
     normalize_exe_key, read_reg_sz_value,
 };
+use crate::rule_file_resolver::{
+    extract_pfn_from_explorer_appsfolder_args, is_disallowed_generic_launcher,
+    is_disallowed_shell_pfn, is_explorer_exe,
+};
 use antlane_common::{extract_package_family_from_folder_name, is_valid_package_family_name};
 use quick_xml::escape::resolve_xml_entity;
 use quick_xml::events::{BytesStart, Event};
@@ -46,6 +50,12 @@ pub(crate) const PKEY_APPUSERMODEL_PACKAGE_FAMILY_NAME: PROPERTYKEY = PROPERTYKE
 pub(crate) const PKEY_LINK_TARGET_PARSING_PATH: PROPERTYKEY = PROPERTYKEY {
     fmtid: GUID::from_u128(0xb9b4b3fc_2b51_4a42_b5d8_324146afcf25),
     pid: 2,
+};
+
+// System.Link.Arguments: {436F2667-14E2-4FEB-B30A-146C53B5B674}, pid 100
+pub(crate) const PKEY_LINK_ARGUMENTS: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0x436f2667_14e2_4feb_b30a_146c53b5b674),
+    pid: 100,
 };
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
@@ -221,6 +231,7 @@ fn classify_apps_folder_entry(
     aumid: Option<&str>,
     pfn_prop: Option<&str>,
     link_target: Option<&str>,
+    link_arguments: Option<&str>,
     wa_roots: &[String],
     exe_exists: impl Fn(&str) -> bool,
 ) -> Option<InstalledAppInfo> {
@@ -229,8 +240,10 @@ fn classify_apps_folder_entry(
     let clean_aumid = aumid.map(str::trim).filter(|s| !s.is_empty());
     let clean_pfn = pfn_prop.map(str::trim).filter(|s| !s.is_empty());
     let clean_link = link_target.map(str::trim).filter(|s| !s.is_empty());
+    let clean_args = link_arguments.map(str::trim).filter(|s| !s.is_empty());
+    let has_args = clean_args.is_some();
 
-    let resolved_pfn = clean_pfn
+    let resolved_pfn_base = clean_pfn
         .map(|s| s.to_ascii_lowercase())
         .filter(|s| is_valid_package_family_name(s))
         .or_else(|| clean_aumid.and_then(extract_pfn_from_aumid))
@@ -244,7 +257,27 @@ fn classify_apps_folder_entry(
                 .and_then(|p| extract_registered_package_family_from_path_with_roots(p, wa_roots))
         });
 
+    let explorer_appsfolder_pfn = if resolved_pfn_base.is_none() {
+        clean_link
+            .or_else(|| clean_parsing.filter(|p| is_drive_absolute_path(p)))
+            .filter(|p| {
+                !is_unc_path(p)
+                    && !has_parent_traversal(p)
+                    && is_explorer_exe(&strip_local_verbatim_prefix(p).replace('/', "\\"))
+            })
+            .and_then(|_| clean_args.and_then(extract_pfn_from_explorer_appsfolder_args))
+    } else {
+        None
+    };
+
+    let resolved_via_explorer_appsfolder =
+        resolved_pfn_base.is_none() && explorer_appsfolder_pfn.is_some();
+    let resolved_pfn = resolved_pfn_base.or(explorer_appsfolder_pfn);
+
     if let Some(pfn) = resolved_pfn {
+        if has_args && !resolved_via_explorer_appsfolder && is_disallowed_shell_pfn(&pfn) {
+            return None;
+        }
         let resolved_aumid = clean_aumid
             .map(str::to_string)
             .or_else(|| clean_parsing.filter(|p| p.contains('!')).map(str::to_string));
@@ -274,6 +307,7 @@ fn classify_apps_folder_entry(
         || !clean_exe.to_ascii_lowercase().ends_with(".exe")
         || is_protected_exe_lexical(&clean_exe)
         || is_obvious_uninstaller_exe(&clean_exe)
+        || is_disallowed_generic_launcher(&clean_exe, has_args)
         || !exe_exists(&clean_exe)
     {
         return None;
@@ -352,6 +386,9 @@ fn enumerate_apps_folder(wa_roots: &[String]) -> Vec<InstalledAppInfo> {
                 let link_target = unsafe { item2.GetString(&PKEY_LINK_TARGET_PARSING_PATH) }
                     .ok()
                     .and_then(pwstr_to_string_and_free);
+                let link_arguments = unsafe { item2.GetString(&PKEY_LINK_ARGUMENTS) }
+                    .ok()
+                    .and_then(pwstr_to_string_and_free);
 
                 if let Some(info) = classify_apps_folder_entry(
                     display_name.as_deref(),
@@ -359,6 +396,7 @@ fn enumerate_apps_folder(wa_roots: &[String]) -> Vec<InstalledAppInfo> {
                     aumid.as_deref(),
                     pfn_prop.as_deref(),
                     link_target.as_deref(),
+                    link_arguments.as_deref(),
                     &roots,
                     |p| Path::new(p).is_file(),
                 ) {
@@ -1082,6 +1120,7 @@ mod tests {
             Some("Claude_pzs8sxrjxfjjc!Claude"),
             Some("Claude_pzs8sxrjxfjjc"),
             None,
+            None,
             &wa_roots,
             |_| true,
         )
@@ -1103,6 +1142,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             &wa_roots,
             |_| true,
         )
@@ -1120,6 +1160,7 @@ mod tests {
             None,
             None,
             Some(r"C:\Program Files\WindowsApps\openai.codex_1.0.0.0_x64__2p2nqsd0c76g0\Codex.exe"),
+            None,
             &wa_roots,
             |_| true,
         )
@@ -1137,6 +1178,7 @@ mod tests {
             Some("Cursor.AppUserModelId"),
             None,
             Some(r"C:\Users\alice\AppData\Local\Programs\cursor\Cursor.exe"),
+            None,
             &wa_roots,
             |p| p.ends_with("Cursor.exe"),
         )
@@ -1159,6 +1201,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             &wa_roots,
             |_| true,
         )
@@ -1172,6 +1215,7 @@ mod tests {
             None,
             None,
             Some(r"C:\Python315\Doc\html\index.html"),
+            None,
             &wa_roots,
             |_| true,
         )
@@ -1183,6 +1227,7 @@ mod tests {
             None,
             None,
             Some(r"\\fileserver\share\app.exe"),
+            None,
             &wa_roots,
             |_| true,
         )
@@ -1194,6 +1239,7 @@ mod tests {
             None,
             None,
             Some(r"C:\Program Files\Demo\unins000.exe"),
+            None,
             &wa_roots,
             |_| true,
         )
@@ -1205,6 +1251,7 @@ mod tests {
             None,
             None,
             Some(r"C:\Program Files\Antlane\antlane.exe"),
+            None,
             &wa_roots,
             |_| true,
         )
@@ -1216,10 +1263,167 @@ mod tests {
             None,
             None,
             Some(r"C:\Missing\app.exe"),
+            None,
             &wa_roots,
             |_| false,
         )
         .is_none());
+    }
+
+    #[test]
+    fn classify_apps_folder_entry_excludes_generic_launchers_with_arguments() {
+        let wa_roots = vec![r"c:\program files\windowsapps\".to_string()];
+
+        // cmd.exe with arguments (e.g. Developer Command Prompt / Anaconda Prompt) must be excluded.
+        assert!(classify_apps_folder_entry(
+            Some("Developer Command Prompt for VS"),
+            Some(r"C:\Windows\System32\cmd.exe"),
+            None,
+            None,
+            Some(r"C:\Windows\System32\cmd.exe"),
+            Some(r#"/k "C:\Program Files\VS\Common7\Tools\VsDevCmd.bat""#),
+            &wa_roots,
+            |_| true,
+        )
+        .is_none());
+
+        // Bare cmd.exe without arguments remains selectable.
+        let bare_cmd = classify_apps_folder_entry(
+            Some("Command Prompt"),
+            Some(r"C:\Windows\System32\cmd.exe"),
+            None,
+            None,
+            Some(r"C:\Windows\System32\cmd.exe"),
+            None,
+            &wa_roots,
+            |_| true,
+        )
+        .expect("bare cmd.exe without args should be allowed");
+        assert_eq!(bare_cmd.kind, InstalledAppKind::Desktop);
+
+        // powershell.exe / pwsh.exe with arguments must be excluded, bare allowed.
+        assert!(classify_apps_folder_entry(
+            Some("Developer PowerShell for VS"),
+            Some(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"),
+            None,
+            None,
+            Some(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"),
+            Some(r#"-NoExit -Command "& { Import-Module dev.dll }""#),
+            &wa_roots,
+            |_| true,
+        )
+        .is_none());
+        assert!(classify_apps_folder_entry(
+            Some("PowerShell Script"),
+            Some(r"C:\Program Files\PowerShell\7\pwsh.exe"),
+            None,
+            None,
+            Some(r"C:\Program Files\PowerShell\7\pwsh.exe"),
+            Some("-File C:\\demo.ps1"),
+            &wa_roots,
+            |_| true,
+        )
+        .is_none());
+        assert!(classify_apps_folder_entry(
+            Some("Windows PowerShell"),
+            Some(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"),
+            None,
+            None,
+            Some(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"),
+            None,
+            &wa_roots,
+            |_| true,
+        )
+        .is_some());
+
+        // explorer.exe is excluded whether bare or with non-AppsFolder args,
+        // unless its argument targets `shell:AppsFolder\<pfn>!<app_id>`.
+        assert!(classify_apps_folder_entry(
+            Some("File Explorer"),
+            Some(r"C:\Windows\explorer.exe"),
+            None,
+            None,
+            Some(r"C:\Windows\explorer.exe"),
+            None,
+            &wa_roots,
+            |_| true,
+        )
+        .is_none());
+        assert!(classify_apps_folder_entry(
+            Some("Open Downloads"),
+            Some(r"C:\Windows\explorer.exe"),
+            None,
+            None,
+            Some(r"C:\Windows\explorer.exe"),
+            Some(r"/root,C:\Users\alice\Downloads"),
+            &wa_roots,
+            |_| true,
+        )
+        .is_none());
+        let explorer_msix = classify_apps_folder_entry(
+            Some("Claude"),
+            Some(r"C:\Windows\explorer.exe"),
+            None,
+            None,
+            Some(r"C:\Windows\explorer.exe"),
+            Some(r"shell:AppsFolder\Claude_pzs8sxrjxfjjc!Claude"),
+            &wa_roots,
+            |_| true,
+        )
+        .expect("explorer.exe shell:AppsFolder launcher should resolve to MSIX PFN");
+        assert_eq!(explorer_msix.kind, InstalledAppKind::Msix);
+        assert_eq!(
+            explorer_msix.package_family_name.as_deref(),
+            Some("claude_pzs8sxrjxfjjc")
+        );
+
+        // Other generic system launchers are excluded unconditionally.
+        for (name, path) in [
+            ("RunDLL", r"C:\Windows\System32\rundll32.exe"),
+            ("MSI Installer", r"C:\Windows\System32\msiexec.exe"),
+            ("HTA Host", r"C:\Windows\System32\mshta.exe"),
+            ("WScript", r"C:\Windows\System32\wscript.exe"),
+            ("CScript", r"C:\Windows\System32\cscript.exe"),
+        ] {
+            assert!(
+                classify_apps_folder_entry(
+                    Some(name),
+                    Some(path),
+                    None,
+                    None,
+                    Some(path),
+                    Some("arg1"),
+                    &wa_roots,
+                    |_| true,
+                )
+                .is_none(),
+                "{name} must be excluded"
+            );
+        }
+
+        // PowerShell MSIX with script args must be excluded; without args allowed.
+        assert!(classify_apps_folder_entry(
+            Some("PS Script Wrapper"),
+            Some("Microsoft.PowerShell_8wekyb3d8bbwe!App"),
+            Some("Microsoft.PowerShell_8wekyb3d8bbwe!App"),
+            Some("Microsoft.PowerShell_8wekyb3d8bbwe"),
+            None,
+            Some("-File script.ps1"),
+            &wa_roots,
+            |_| true,
+        )
+        .is_none());
+        assert!(classify_apps_folder_entry(
+            Some("PowerShell 7"),
+            Some("Microsoft.PowerShell_8wekyb3d8bbwe!App"),
+            Some("Microsoft.PowerShell_8wekyb3d8bbwe!App"),
+            Some("Microsoft.PowerShell_8wekyb3d8bbwe"),
+            None,
+            None,
+            &wa_roots,
+            |_| true,
+        )
+        .is_some());
     }
 
     #[test]
@@ -1358,6 +1562,7 @@ mod tests {
             None,
             None,
             Some(r"E:\WindowsApps\Example_1.2.3.0_x64__pzs8sxrjxfjjc\app\Example.exe"),
+            None,
             &wa_roots,
             |_| true,
         )
@@ -1384,6 +1589,7 @@ mod tests {
             None,
             None,
             Some(r"\\?\C:\应用\demo.exe"),
+            None,
             &wa_roots,
             |_| true,
         )
@@ -1397,6 +1603,7 @@ mod tests {
             None,
             None,
             Some(r"\\nas\共享\demo.exe"),
+            None,
             &wa_roots,
             |_| true,
         )
