@@ -3,7 +3,7 @@
 - **所属分支**：`feat/presets-automation`
 - **基线版本**：`main`（`36cf3d6` / `v0.9.0-beta.1`）
 - **涉及范围**：`antlane-common`、`antlane-core`、`antlane-service`、`antlane-cli`、`src-tauri`、`ui`
-- **文档状态**：已按二次设计审查意见修订定稿，作为后续分阶段实施与验收的唯一基准
+- **文档状态**：已按三轮设计审查意见最终定稿，可直接进入阶段 1 编码实施
 
 ---
 
@@ -45,8 +45,8 @@
 | **同订阅切不同出口节点** | **三态快照 + 4 级还原 + 严格保护评估** | 区分 `Snapshot` / `FreshBlank` / `LegacyMigratedPendingCapture`（无损保留老版本首次离线迁移的 `cache.db` 选点）；还原覆盖静态组、动态 Provider 与内置 `GLOBAL`；切换时强制清理存量连接。 |
 | **默认策略的系统保护** | **基于系统目录与身份自动判定（仅管控非系统应用）** | 通过 `%SystemRoot%\`、Windows Defender 目录、`PID <= 4`、自身/内置内核进程及无法读取路径的 PPL 系统进程自动豁免直连，零进程名白名单维护成本；页面明确告知用户；Store/MSIX（`WindowsApps`）等用户应用正常受控；显式 `AppRule` 始终优先。 |
 | **默认策略=`Proxy` 异常降级** | **按故障域三级分类处理** | 内核不可用/`probe_health` 失败时 **Fail-Open 回退直连**；指定 `mihomo_target` 监听器缺失时降级内置自动分流并告警；远端节点故障交由 Mihomo 内部策略组处理（已配置 Kill Switch 的显式规则仍严格断网保护）。 |
-| **老版本迁移与事务恢复** | **唯一权威源 + 6 阶段事务日志 + 备份 Schema v3** | `presets.json` 为方案域唯一权威源；切换遵循 6 阶段事务状态机（`Committed` 为唯一提交点，提交前失败回滚，提交后失败前滚修复并在 `Completed` 清除日志）；普通编辑采用「权威源先写、投影可恢复」协议；紧急解锁优先于未完成事务且与服务卸载解耦；`backup.rs` 升至 v3。 |
-| **权限边界** | **编辑与自动化限管理员；方案切换需管理员显式授权** | `allow_standard_user_switch` 默认 `false`（含迁移 `Default` 与新建方案），管理员显式开启后才允许普通用户切换；`SwitchPreset` 校验覆盖订阅、分流模板、模式、全量策略组选点（含隐式默认还原）及 WSL 保护；独立代理全方案引用解析复用统一 helper（同时覆盖旧 `proxy_id` 与规范化 `mihomo_target`）；`is_pid_controlled` 仍严格拒绝。 |
+| **老版本迁移与事务恢复** | **唯一权威源 + 提交事实判定 + 三类编辑协议 + 备份 v3** | `presets.json` 为方案域唯一权威源；切换事务以权威源 `(active_preset_id, revision)` 判定提交事实并阻止并发覆盖未决恢复；普通编辑分为「纯方案字段 / 新增并激活 / 删除或混合修改」三类提交协议；紧急解锁按「写入持久化标记→清理 WFP→全量写盘→清标记」执行并与服务卸载解耦；`backup.rs` 升至 v3。 |
+| **权限边界** | **编辑与自动化限管理员；方案切换需管理员显式授权** | `allow_standard_user_switch` 默认 `false`（含迁移 `Default` 与新建方案），管理员显式开启后才允许普通用户切换；`SwitchPreset` 采用「静态配置预检 + 动态 Provider 选点二次鉴权」两阶段校验（覆盖订阅、模板、模式、全量策略组选点及 WSL 保护）；独立代理全方案引用解析复用统一 helper；`is_pid_controlled` 仍严格拒绝。 |
 | **快捷切换入口** | **主界面 + 系统托盘右键 + CLI** | 主界面配置方案页与仪表盘首行卡片；系统托盘右键「配置方案」勾选子菜单（仅列出允许当前权限切换的方案或按权限拦截）；`antlane preset list` / `antlane preset use`。 |
 | **自动化范围** | **仅服务态 Wi-Fi SSID 事件监听** | `antlane-service` 内通过 Windows Native Wi-Fi API 事件监听（1.5s 防抖 + 多网卡集合匹配 + 边沿触发 + 手动覆盖优先），区分断开与查询不可用状态；紧急解锁同步关闭自动化并全方案降级；托盘关闭时依然生效。 |
 | **UI 与样式规范** | **100% 复用全局组件库与 CSS 变量** | 严格基于 `ui/src/components/ui/index.ts` 与 `ui/src/styles.css` 现有 Token 实现，完整兼容浅/深双主题与 `zh-CN` / `zh-TW` / `en` / `ru` 四国语言。 |
@@ -229,24 +229,34 @@ pub struct PresetRegistry {
 - **唯一权威数据源与物化投影**：
   - **`%ProgramData%\Antlane\presets.json` 为配置方案域的唯一权威数据源**；
   - `%ProgramData%\Antlane\config.json`（`AppConfig` 生效态）、`%ProgramData%\Antlane\mihomo.json`（`MihomoConfig` 生效态）、`profiles.json.active_profile_id` 与 `routing_templates.json.active_template_id` 均为当前激活方案的**物化投影**；
-  - **启动校准顺序**：服务启动时先检查并执行紧急解锁清理标记（如有）或未决切换事务恢复（见 §4.5），再以 `presets.json` 中当前激活方案为权威基准校准各投影文件，**不再**沿用旧版启动时由 `profiles.json` 反推覆盖激活订阅的逻辑（修复原 `mihomo.rs:9721` 与权威源的潜在冲突）。
-- **统一配置提交层——权威源优先提交协议（`commit_active_preset_mutation_locked`）**：
-  - 为防止普通编辑出现“`config.json` 写入成功但 `presets.json` 写入失败，导致重启按 `presets.json` 校准时丢失已保存规则”的双写分裂，所有普通配置编辑统一走**权威源优先提交协议**：
-    1. 持 `rule_mutation_lock`（涉及 Mihomo 状态时同时持 `mihomo.lock_lifecycle()`）并完成入参及乐观并发校验；
-    2. **先原子更新并持久化权威源 `presets.json`（递增 `revision`）**——若此步失败，立即中止并返回错误，不污染运行态与投影文件；
-    3. 权威源提交成功后，再同步写入投影文件（`config.json` / `mihomo.json` / `profiles.json` / `routing_templates.json`）并更新内存运行态与 WFP；
-    4. 若步骤 3 投影写入或运行时 apply 失败，服务启动时（或下次同步时）将自动以权威源 `presets.json` 重新修复投影，接口返回结构化状态（如 `persisted: true, apply_error: Some(...)`），确保用户已确认提交的规则、模式或节点选择绝不因中途崩溃而静默丢失；
-  - 覆盖全部变更入口：`SaveRule` / `SaveRuleV2` / `DeleteRule` / `DeleteRuleV2`、`SetDefaultAppPolicy`、`ActivateMihomoProfile`、`AddRemoteMihomoProfile(activate=true)`、`ImportMihomoLocalYaml`、`ImportMihomoShareLinks`、`DeleteMihomoProfile`、`ApplyRoutingTemplate`、`SetMihomoMode`、`SaveMihomoConfig`、`SaveUserMihomoConfig`、`SelectMihomoProxy` 以及紧急解锁。
+  - **启动校准顺序**：服务启动时按以下严格优先级恢复：
+  1. 最高优先级检查 `pending_emergency_unlock.marker`（如有则续跑紧急解锁全量清理并作废冲突日志）；
+  2. 检查残留 `pending_preset_switch.journal.json`（按权威源 `presets.json` 的 `(active_preset_id, revision)` 判定提交事实并回滚/前滚，见 §4.5）；
+  3. 再以 `presets.json` 中当前激活方案为权威基准校准各投影文件与内存注册表（`config.json`、`mihomo.json`、`profiles.json`、`routing_templates.json`、`MihomoProfileRegistry`、`RoutingTemplateRegistry`），**不再**沿用旧版启动时由 `profiles.json` 反推覆盖激活订阅的逻辑（修复原 `mihomo.rs:9721` 与权威源的潜在冲突）。
+- **统一配置提交层——三类差异化提交协议**：
+  因为新增订阅/模板涉及外部 YAML 实体与索引（`presets.json` 仅存 UUID），不能统一套用“先写 `presets.json`”从而避免悬空 UUID，所有普通编辑按操作类型分为三类提交协议（均在 `rule_mutation_lock` / `mihomo.lock_lifecycle()` 串行锁与乐观并发校验下执行）：
+
+  | 操作类型 | 涵盖入口 | 确定性提交协议 |
+  |---|---|---|
+  | **类 A：纯方案字段修改** | `SaveRule*`、`DeleteRule*`、`SetDefaultAppPolicy`、`SetMihomoMode`、`SelectMihomoProxy`、`SavePreset` 元信息、`ActivateMihomoProfile`（已有订阅）、`ApplyRoutingTemplate`（已有模板） | **权威源优先**：先原子写 `presets.json`（`revision + 1`）；若此步失败直接中止。权威源提交成功后，再写投影文件（`config.json` / `mihomo.json` / `profiles.json` / `routing_templates.json`）并更新运行态/WFP；若投影或运行态失败返回 `persisted: true, apply_error: Some(...)`，重启按 `presets.json` 自动修复投影。 |
+  | **类 B：新增资源实体并激活（含隐式首订阅激活）** | `AddRemoteMihomoProfile`（含 `activate=true` 及 `reg.active_profile_id.is_none()` 时 `activate=false` 的隐式首次激活，`mihomo.rs:15205`）、`ImportMihomoLocalYaml`、`ImportMihomoShareLinks`、保存并应用新分流模板 | **资源实体优先**：先持久化完整资源实体（`<id>.yaml` 与注册表元信息，保持旧激活 ID 不变）→ 再提交权威源 `presets.json` 指向新 UUID（`revision + 1`）→ 再更新投影激活 ID 并重载 Mihomo；若 `presets.json` 写入失败，立即回滚清理刚写入的未引用资源实体，确保权威源绝不指向不存在的订阅/模板。 |
+  | **类 C：删除资源或混合全局+方案字段修改** | `DeleteMihomoProfile`、`DeleteRoutingTemplate`、`SaveMihomoConfig`、`SaveUserMihomoConfig` | **可恢复跨文件顺序**：删除订阅/模板时，先提交权威源 `presets.json`（切至回退订阅或 `None`）及注册表索引，确认成功后再删除底层 `<id>.yaml`（即使 YAML 删除失败也仅产生孤立文件，不破坏权威源引用）；混合修改全局与方案字段时，优先提交权威源方案字段并同步全局与投影文件，若存在跨文件失败通过重启校准对齐。 |
+
 - **编辑期间自动切换冲突保护（乐观并发控制）**：
   - 为防止用户在 A 方案打开规则/方案编辑器期间，Wi-Fi 自动化或托盘将当前方案切走为 B，导致保存时误写进 B 方案：
   - **新版前端（`ui/`）在所有方案域写请求中必须携带** `expected_preset_id` 与 `expected_revision`（IPC 字段类型为 `Option<...>` 仅用于向后兼容旧版 CLI/外部客户端）；
   - 服务端在持锁校验阶段发现 `expected_preset_id != active_preset_id` 或 `expected_revision != registry.revision` 时，拒绝提交并返回结构化冲突错误（`PRESET_CHANGED_CONFLICT`，含当前激活方案名），由前端提示用户刷新页面后再确认操作。
-- **紧急解锁优先级、全方案一致性与卸载解耦**：
-  - **紧急解锁优先于所有未完成的配置恢复事务**：无论在线 `AntlaneEngine::emergency_unlock` 还是离线 `antlane-service unlock-all` / `disable_all_kill_switches_in_config`，均执行以下确定性语义：
-    1. **优先清除/作废未完成事务日志**：删除或作废残留的 `pending_preset_switch.journal.json`（以及若与持久化解锁冲突的残留状态），防止服务重启时按旧事务日志把刚解除的网络锁恢复回来；
-    2. **先确保清理全部 WFP 持久与动态过滤规则**（即使后续配置文件写盘失败，BFE 阻断也已解除）；
-    3. **原子解锁全量方案与自动化**：遍历 `presets.json` 中**全部配置方案**及当前物化 `config.json`，关闭全部规则的 `kill_switch`、禁用全部 `RuleAction::Block` 规则、将所有 `DefaultAppPolicy::Block` 降级为 `DefaultAppPolicy::Direct`（递增 `revision`），并将 `automation.json` 中的 `automation.enabled` 强制置为 `false`（防止重启或 Wi-Fi 重连后自动化激活带锁方案）；若上述任一配置文件写盘失败，明确向上报错提示人工介入；
-    4. 清理运行态缓存、同步 `ProcessTreeTracker` 并清空 WFP 审计清单。
+- **紧急解锁持久化标记生命周期、全方案一致性与卸载解耦**：
+  - **持久化标记 `%ProgramData%\Antlane\pending_emergency_unlock.marker`**（原子写入 + ACL 加固）与标准执行顺序：
+    ```text
+    1. 原子写入 pending_emergency_unlock.marker（持久化解锁意图）
+    2. 作废/清除冲突未决日志：pending_preset_switch.journal.json 与 pending_backup_import.journal.json
+    3. 立即执行 WfpManager::unlock_all_persistent()（最先解除 BFE 网络阻断）
+    4. 原子更新全部方案（presets.json：关闭全部 kill_switch、禁用全部 RuleAction::Block、将 DefaultAppPolicy::Block 降级为 Direct，并递增 revision）、物化 config.json，以及强制置 automation.json 中 automation.enabled = false
+    5. 验证持久化并刷新运行态 ProcessTreeTracker / 内存缓存 / WFP 审计清单
+    6. 全部成功后清除 pending_emergency_unlock.marker
+    ```
+  - **崩溃与写盘失败恢复**：若步骤 2–5 发生异常或写盘失败，**保留 `pending_emergency_unlock.marker`** 并向上返回明确错误；下次服务启动（无论是否曾执行离线 `unlock-all`）在最高优先级检测到该标记后自动续跑步骤 2–6，彻底杜绝按旧日志恢复网络锁。
   - **服务卸载与紧急解锁解耦**：`uninstall_windows_service`（`crates/antlane-service/src/main.rs:1851`）在卸载服务时**仅执行 WFP 过滤规则清理与停止服务（不修改用户保存的 `presets.json` / `automation.json` 规则策略）**，避免重装或升级卸载服务时永久破坏用户原有的多方案与自动化配置。
 
 ### 4.3 老版本自动迁移与备份升级
@@ -297,27 +307,54 @@ pub struct PresetRegistry {
 
 切换全程严格按 **`rule_mutation_lock` → `mihomo.lock_lifecycle()` → `wfp.lock()`** 顺序持锁执行，防止并发订阅刷新、规则修改或启停撕裂状态。
 
-#### 1. 跨文件切换 6 阶段事务状态机（`pending_preset_switch.journal.json`）
+#### 1. 跨文件切换 6 阶段事务状态机与提交事实判定（`pending_preset_switch.journal.json`）
+
+为彻底消除“`presets.json` 已替换成功但 `journal.stage` 尚未更新为 `Committed` 时崩溃”的判定窗口，事务日志**必须持久化提交基线与目标版本号**：
+
+```rust
+pub struct PresetSwitchJournal {
+    pub from_id: Uuid,
+    pub to_id: Uuid,
+    pub from_revision: u64,
+    pub to_revision: u64,
+    pub stage: PresetSwitchStage, // Prepared -> RuntimePrepared -> Committed -> ProjectionsApplied -> WfpSynchronized -> Completed
+    pub pre_switch_snapshot: PresetSwitchRollbackSnapshot,
+}
+```
+
+6 阶段状态流转：
 
 ```text
-Prepared            ← 锁就绪，通过引用/权限校验，已捕获变更前全量快照（from_id / to_id / 原运行态）
+Prepared            ← 锁就绪，通过静态校验与第一阶段鉴权，写入事务日志（含 from/to id 与 revision）
    ↓
-RuntimePrepared     ← Mihomo 预检/配置生成/策略组预期状态就绪（提交前阶段，出错完整回滚）
+RuntimePrepared     ← Mihomo 重载或批量热切换完成、动态选点二次鉴权通过并回读校验（内核未启用时跳过 Controller）
    ↓
-Committed           ← 【唯一不可逆提交点】原子替换权威源 presets.json（active_preset_id = to_id, revision + 1）
+Committed           ← 【唯一不可逆提交点】原子替换权威源 presets.json（active_preset_id = to_id, revision = to_revision）
    ↓
-ProjectionsApplied  ← 同步更新 config.json / mihomo.json / profiles.json / state.config / ProcessTreeTracker
+ProjectionsApplied  ← 同步更新磁盘与内存全部投影：
+                      磁盘：config.json / mihomo.json / profiles.json / routing_templates.json
+                      内存：state.config / ProcessTreeTracker / MihomoProfileRegistry / RoutingTemplateRegistry
    ↓
-WfpSynchronized     ← 强制断旧连（clear_caches + DELETE /connections）并完成 sync_wfp
+WfpSynchronized     ← 强制断旧连（state.clear_caches() + 内核启用时 DELETE /connections）并完成 sync_wfp
    ↓
 Completed           ← 所有投影与运行态已对齐，清除 pending_preset_switch.journal.json
 ```
 
-- **提交前失败（`Prepared` / `RuntimePrepared`）**：执行完整回滚（恢复旧 Mihomo 运行态、缓存与预置状态），清除事务日志，返回 `Err`（旧方案继续生效）；
-- **提交后失败（`Committed` / `ProjectionsApplied` / `WfpSynchronized`，包含写投影文件失败、`DELETE /connections` 失败或 `sync_wfp` 失败）**：**严禁回滚 `presets.json`，且绝不提前删除事务日志**；尝试有界前滚修复，将未完成错误写入引擎状态告警，保留事务日志供下次服务启动时自动前滚补齐投影与 WFP 后再清除，并返回结构化结果 `PresetSwitchResult { committed: true, active_preset_id, apply_error: Some(...), warnings }`，避免客户端误以为旧方案仍在生效；
-- **启动恢复**：服务启动优先检查紧急解锁标记；无解锁冲突且存在残留 `pending_preset_switch.journal.json` 时，状态 `< Committed` 则回滚清理，状态 `>= Committed` 则前滚补齐投影、`mihomo` 与 WFP 后再删除日志（并在日志清除后再执行自动化初始评估）。
+- **以权威源 `(active_preset_id, revision)` 作为唯一提交事实判定（`stage` 仅记录恢复进度）**：
 
-#### 2. 完整 6 项热切换条件（对齐 `mihomo.rs:7329`、`11799`、`16065`、`16085`、`16290`）
+  | 启动/恢复时权威源 `presets.json` 状态 | 提交事实结论 | 恢复动作 |
+  |---|---|---|
+  | `(from_id, from_revision)` | **未提交** | 回滚预备阶段运行态 / Mihomo / WFP，并清除日志 |
+  | `(to_id, to_revision)` | **已提交** | 前滚补齐全部磁盘与内存投影、运行态、断旧连与 WFP，完成后清除日志 |
+  | 与上述两者均不一致 | **状态异常** | 进入恢复异常保护状态（设置 `config_error` 并保留现场），禁止盲目覆盖 |
+
+- **未完成事务互斥守卫**：若系统存在残留的 `pending_preset_switch.journal.json`（前滚恢复尚未到达 `Completed`），后续任何新的 `SwitchPreset` 或冲突方案写入必须先尝试完成前滚恢复；若仍无法完成则直接拒绝并返回 `PENDING_RECOVERY_REQUIRED`，绝不允许新切换覆盖尚未恢复完的事务日志。
+- **提交前 vs 提交后失败返回**：
+  - 提交前失败（`presets.json` 仍为 `from_id + from_revision`）：完整回滚并清除日志，返回 `Err`（旧方案继续生效）；
+  - 提交后失败（`presets.json` 已为 `to_id + to_revision`，包括写投影失败、`DELETE /connections` 失败或 `sync_wfp` 失败）：**严禁回滚 `presets.json` 且不提前删除事务日志**；尝试有界前滚修复，将未完成错误写入引擎状态告警，保留事务日志供下次启动自动续跑前滚，并返回结构化结果 `PresetSwitchResult { committed: true, active_preset_id, apply_error: Some(...), warnings }`，避免客户端误以为旧方案仍在生效。
+- **启动恢复顺序**：服务启动先处理 `pending_emergency_unlock.marker`（如有），再按上表处理残留 `pending_preset_switch.journal.json`，全部完成后再执行自动化初始评估。
+
+#### 2. 完整 6 项热切换条件（对齐 `mihomo.rs:7329`、`9960`、`11799`、`16065`、`16085`、`16290`）
 
 仅当以下 **6 项条件全部同时满足**时，才允许仅通过 Controller API 轻量热切换，否则合并为一次完整的 Mihomo 重载：
 
@@ -326,33 +363,40 @@ Completed           ← 所有投影与运行态已对齐，清除 pending_prese
 - `c)` `mihomo_mode` 未变化且 `!alignment_pending`，或 `can_fast_patch_mode_switch(...) == true`；
 - `d)` 按目标完整策略组快照（`projected_live`）计算出的 **DNS 出站策略**未变化；
 - `e)` 按目标完整策略组快照计算出的 **严格防泄漏配置签名（`strict_yaml_signature`）**未变化；
-- `f)` 当前生效订阅 YAML 文件内容不存在运行态漂移（与已加载的 `cached_profile_yaml_hash` 一致）。
+- `f)` 直接复用 `!self.applied_profile_drifted(&cfg)`（`mihomo.rs:9960`，底层由 `current_profile_fingerprint` 统一比对激活订阅 ID、订阅 YAML 摘要、独立代理配置、激活分流模板 ID 与模板内容摘要，避免两套漂移判定标准）。
 
 > 批量切换策略组复用 `select_proxy_for_caller` 中的严格保护评估逻辑（`apply_batch_group_selections_locked`），先基于目标选点批量计算 `projected_live`、`strict_transition_loosens_protection` 与 `strict_reload_first`，在确保不产生切换窗口期防泄漏降级的前提下执行切换，避免简单循环调用 Controller PUT。
 
-#### 3. 4 级确定性策略组还原优先级（覆盖静态组、动态 Provider 与内置 `GLOBAL`）
+#### 3. 4 级确定性策略组还原优先级与 Mihomo 关闭态处理
 
 切换进入内置 Mihomo 运行态时，针对**每一个**运行时 `Selector` 策略组确定性还原选点（消除 `store-selected: true` / `cache.db` 跨方案残留）：
 
 - **特例（`GroupSelectionsState::LegacyMigratedPendingCapture`）**：老版本离线升级后首次启动/恢复运行态时，保留并回读捕获既有 `cache.db` 选中节点写入 `group_selections`，并转为 `Snapshot`，实现老用户无损迁移；
 - **常规（`Snapshot` / `FreshBlank`）按以下 4 级优先级还原**：
   1. **已保存且有效选点**：目标方案 `group_selections` 中记录的节点且仍存在于当前运行态 `group.all`；
-  2. **YAML 静态默认首项**：对静态声明 `proxies` 的策略组取有效 YAML 中的默认首项（内置 `GLOBAL` 遵循 `mihomo.rs:5064` 既有规则）；
+  2. **YAML 静态默认首项（含 `GLOBAL` 明确规则）**：
+     - 对普通静态声明 `proxies` 的策略组取有效 YAML 中的默认首项；
+     - 对内置 **`GLOBAL` 策略组**（`mihomo.rs:5064` 仅负责未确认出口时的严格防直连阻断，不提供选点）：主动选取 `GLOBAL.all` 中**首个非内建虚拟项（排除 `DIRECT`、`REJECT`、`REJECT-DROP`、`PASS`、`COMPATIBLE`）的有效策略组或代理节点**；仅当订阅中完全没有任何可用代理节点与策略组时才允许回退 `DIRECT`（记录非阻塞告警，Kill Switch 规则继续由 `mihomo.rs:5064` 保持 fail-closed）；
   3. **动态 Provider 运行态首项**：对通过 `proxy-providers` / `use` 动态填充且无静态 YAML 首项的策略组，取运行态有序 `group.all` 中的首个有效成员；
   4. **无可用成员处理**：若运行态 `group.all` 为空（如远端 Provider 尚未加载完成），执行短时有界等待并重查；仍为空时记录非阻塞 `warnings`（若存在强依赖该组的 Kill Switch 规则且无有效出口，则按既有防直连机制标记 `mihomo_direct_blocked_rules`）。
 - 还原完成后**回读校验**全部 `Selector` 策略组实际 `now` 值与预期一致，并刷新 `mihomo_direct_blocked_rules`。
+- **Mihomo 未启用/关闭时切换方案**：
+  - 当 `mihomo.enabled == false`（内置内核主动关闭）时：允许正常切换方案，**跳过所有 Controller API 选点与 `DELETE /connections`**（不调用 `active_controller()`，不报错），仅提交权威源、全部磁盘/内存投影、`state.clear_caches()` 与 `sync_wfp`；同时保留目标方案的 `group_selections` / `group_selections_state` 待应用状态，待后续用户启用 Mihomo 并就绪后自动完成选点还原；
+  - 仅当 `mihomo.enabled == true`（内核应当运行）却无法连接 Controller 时，才按运行态应用失败处理（提交前滚回，提交后返回 `apply_error` 并保留日志）。
 
-#### 4. 切换步骤总览
+#### 4. 两阶段动态鉴权切换步骤总览
 
 ```text
-1. 依次加锁：rule_mutation_lock → mihomo.lock_lifecycle() → wfp.lock()（按需），捕获全量快照
-2. 执行 4.4 引用完整性校验（含 collect_custom_proxy_references）与 4.6 权限校验
-3. 写入事务日志（stage = Prepared）并计算 6 项热切换条件与 4 级目标策略组选点
-4. 施加防泄漏预保护，按需重载 Mihomo 或执行批量严格热切换并回读校验节点选点（stage = RuntimePrepared）
-5. 原子提交唯一权威源 presets.json（stage = Committed）
-6. 写入投影文件 config.json / mihomo.json / profiles.json 与更新 ProcessTreeTracker（stage = ProjectionsApplied）
-7. 强制执行 state.clear_caches() + Controller DELETE /connections + sync_wfp（stage = WfpSynchronized）
-8. 清除事务日志（stage = Completed），返回 PresetSwitchResult { committed: true, active_preset_id, apply_error: None, warnings }
+1. 依次加锁：rule_mutation_lock → mihomo.lock_lifecycle() → wfp.lock()（按需），校验无未决冲突恢复日志并捕获全量快照
+2. 校验调用者身份（!is_pid_controlled）、方案授权（allow_standard_user_switch）及资源引用完整性（collect_custom_proxy_references / 订阅 / YAML / 模板）
+3. 计算目标有效配置、6 项热切换条件（含 !applied_profile_drifted）与可静态确定的预期选点差异（含静态/GLOBAL 默认还原）
+4. 执行第一阶段完整变更鉴权（订阅 / 分流模板 / 模式 / 静态可知的全部变更策略组选点 / WSL）
+5. 写入事务日志（from_id / to_id / from_revision / to_revision, stage = Prepared），施加防泄漏预保护并准备目标运行态（内核未启用时跳过 Controller）
+6. 动态选点二次鉴权与校验（仅内核启用时）：对跨订阅或动态 proxy-providers 加载后新解析出的选点变化，在提交前再次执行 ensure_select_proxy_allowed_for_system_updater_live；普通用户鉴权失败立即回滚至旧运行态并中止（严禁发布未鉴权出口）；通过后回读校验实际选点（stage = RuntimePrepared）
+7. 原子提交唯一权威源 presets.json（active_preset_id = to_id, revision = to_revision；唯一不可逆提交点）
+8. 同步全部磁盘与内存投影：config.json / mihomo.json / profiles.json / routing_templates.json 及 state.config / ProcessTreeTracker / MihomoProfileRegistry / RoutingTemplateRegistry（stage = ProjectionsApplied）
+9. 强制断旧连（state.clear_caches() + 内核启用时 DELETE /connections）并完成 sync_wfp（stage = WfpSynchronized）
+10. 清除事务日志（stage = Completed），返回 PresetSwitchResult { committed: true, active_preset_id, apply_error: None, warnings }
 ```
 
 ### 4.6 IPC 协议与 CLI 接口
@@ -365,7 +409,7 @@ Completed           ← 所有投影与运行态已对齐，清除 pending_prese
 | `IpcRequest` | 参数 / 说明 | `is_standard_user_allowed()` | 权限与校验备注 |
 |---|---|---|---|
 | `ListPresets` | 无 | **允许（`true`）** | 返回 `PresetRegistrySnapshot`（`active_preset_id`、`revision`、方案摘要、引用有效性、`allow_standard_user_switch`） |
-| `SwitchPreset` | `{ preset_id: Uuid }` | **允许（`true`，服务端全链路二次鉴权）** | `is_pid_controlled` 拒绝；普通用户管道必须满足 `allow_standard_user_switch == true` 且通过完整变更鉴权链 |
+| `SwitchPreset` | `{ preset_id: Uuid }` | **允许（`true`，服务端两阶段鉴权）** | `is_pid_controlled` 拒绝；普通用户管道必须满足 `allow_standard_user_switch == true` 且通过静态+动态两阶段变更鉴权链 |
 | `SavePreset` | `{ preset: ConfigPresetInput, clone_from_id: Option<Uuid>, expected_preset_id: Option<Uuid>, expected_revision: Option<u64> }` | **拒绝（`false`）** | 仅管理员：新建 / 编辑名称、默认策略、关联订阅/模板、`allow_standard_user_switch`（新版前端必传并发令牌） |
 | `DuplicatePreset` | `{ source_preset_id: Uuid, name: String }` | **拒绝（`false`）** | 仅管理员：完整复制已有方案 |
 | `DeletePreset` | `{ preset_id: Uuid }` | **拒绝（`false`）** | 仅管理员：禁止删除 `Default`、当前激活方案及仍被自动化规则引用的方案 |
@@ -374,15 +418,18 @@ Completed           ← 所有投影与运行态已对齐，清除 pending_prese
 | `SaveAutomationConfig` | `{ config: AutomationConfig }` | **拒绝（`false`）** | 仅管理员：保存总开关、回退策略与 Wi-Fi 规则 |
 | `RefreshWifiStatus` | 无 | **允许（`true`）** | 立即探测当前 Wi-Fi 接口状态与 SSID |
 
-- **普通用户模式切换完整安全校验链（`SwitchPreset` on `USER_PIPE`）**：
-  1. 拦截 `is_pid_controlled(client_pid)`；
-  2. 校验目标方案 `target.allow_standard_user_switch == true`（否则拒绝并提示需要管理员权限或授权）；
-  3. 复用 `ensure_profile_change_allowed_for_system_updater`（校验订阅变更，如 `mihomo.rs:17260`）；
-  4. 复用 `ensure_template_change_allowed_for_system_updater`（校验分流模板变更，如 `mihomo.rs:17111`）；
-  5. 复用 `ensure_mode_change_allowed_for_system_updater`（校验模式变更，如 `mihomo.rs:17273`）；
-  6. 复用 `ensure_select_proxy_allowed_for_system_updater_live`（校验目标方案实际产生选点变化的**全部策略组**——包含 §4.5 中未记录策略组自动恢复默认首项引起的隐式选点变化，如 `mihomo.rs:17342`）；
-  7. 复用 WSL 保护相关校验（若目标变更影响受保护的 WSL/系统更新通道配置则拒绝）；
-  8. `PresetsPage` 普通用户视图仅在 `allow_standard_user_switch == true` 时启用「启用」按钮，未授权方案标示「需管理员授权/权限」。
+- **普通用户模式切换两阶段完整安全校验链（`SwitchPreset` on `USER_PIPE`）**：
+  - **第一阶段（运行态准备前，基于静态可预期变更）**：
+    1. 拦截 `is_pid_controlled(client_pid)`；
+    2. 校验目标方案 `target.allow_standard_user_switch == true`（否则拒绝并提示需要管理员权限或授权）；
+    3. 复用 `ensure_profile_change_allowed_for_system_updater`（校验订阅变更，如 `mihomo.rs:17260`）；
+    4. 复用 `ensure_template_change_allowed_for_system_updater`（校验分流模板变更，如 `mihomo.rs:17111`）；
+    5. 复用 `ensure_mode_change_allowed_for_system_updater`（校验模式变更，如 `mihomo.rs:17273`）；
+    6. 复用 `ensure_select_proxy_allowed_for_system_updater_live` 校验静态可知的全部策略组选点变化（包含静态/GLOBAL 默认还原）；
+    7. 复用 WSL 保护相关校验（若目标变更影响受保护的 WSL/系统更新通道配置则拒绝）。
+  - **第二阶段（运行态准备后、权威源提交前，针对动态解析选点）**：
+    8. 对跨订阅切换或动态 `proxy-providers` 加载后新解析出的全部策略组选点变化，再次执行 `ensure_select_proxy_allowed_for_system_updater_live`（`mihomo.rs:17342`）；任一动态选点触发保护拒绝时立即回滚旧运行态并终止，**严禁在鉴权完成前提交或发布目标出口**。
+  - `PresetsPage` 普通用户视图仅在 `allow_standard_user_switch == true` 时启用「启用」按钮，未授权方案标示「需管理员授权/权限」。
 - `EngineStatus` 与 `UserEngineStatus` 均新增字段：
   - `active_preset_id: Uuid`、`active_preset_name: String`、`presets_revision: u64`
   - `active_default_policy: DefaultAppPolicy`
@@ -625,14 +672,14 @@ pub struct AutomationRuntimeStatus {
 
 ## 七、分阶段实施路线图与回归验收清单
 
-> **前置门禁**：设计规格已按二次审查意见修订定稿（§3.4、§4.1–§4.6、§5.2–§5.3）；代码实施严格按以下阶段推进，不得跳过权威源优先提交与 6 阶段事务状态机设计。
+> **前置门禁**：设计规格已按三轮审查意见最终定稿（§3.4、§4.1–§4.6、§5.2–§5.3）；可进入阶段 1 编码实施，严格遵循权威源提交事实判定、三类普通编辑提交协议与两阶段鉴权流程。
 
 ### 阶段 1：后端基石（`antlane-common`、`antlane-core`、`antlane-service`、`antlane-cli`）
 
 1. 在 `antlane-common` 定义 `DefaultAppPolicy`、`GroupSelectionsState`、`ConfigPreset`（含 `allow_standard_user_switch` 默认 `false`）、`PresetRegistry`（含 `revision`）、`AutomationConfig`、`WlanProbeState`、`PresetSwitchResult`（含 `committed` 与 `apply_error`）及相关常量、IPC 请求/响应与权限矩阵。
 2. 在 `antlane-core/src/process_tree.rs` 与 `interceptor.rs` 实现 `is_windows_system_process`（缓存至 `ProcessRecord`）、`DefaultAppPolicy` 三条路径（TCP/UDP/IPv6 + 三级分级降级 + §3.4 交互矩阵 + 流量统计归类 + 事件限流）。
-3. 在 `antlane-core` 新增 `presets.rs`（`presets.json` 作为唯一权威源、6 阶段跨文件切换事务状态机 `pending_preset_switch.journal.json` 与启动崩溃恢复、老版本迁移至 `Default` 及 `LegacyMigratedPendingCapture`、权威源优先统一提交层 `commit_active_preset_mutation_locked`、乐观并发令牌校验、紧急解锁优先于未完成事务且与卸载解耦、6 项热切换条件与 `apply_batch_group_selections_locked`、4 级确定性策略组还原、`collect_custom_proxy_references` 统一引用解析）并升级 `backup.rs` 至 `schema_version = 3`。
-4. 在 `antlane-service` 接入 IPC 处理、服务端 `PresetSwitchSource` 判定及全链路普通用户鉴权（订阅/模板/模式/策略组选点/WSL），并在 `antlane-cli` 实现 `antlane preset list / use`。
+3. 在 `antlane-core` 新增 `presets.rs`（`presets.json` 作为唯一权威源、基于 `(active_preset_id, revision)` 提交事实判定的 6 阶段事务状态机与未决恢复互斥守卫、老版本迁移至 `Default` 及 `LegacyMigratedPendingCapture`、三类普通编辑差异化提交协议、乐观并发令牌校验、`pending_emergency_unlock.marker` 持久化解锁优先恢复且与卸载解耦、6 项热切换条件含 `!applied_profile_drifted`、Mihomo 关闭态切换支持、4 级策略组与 `GLOBAL` 确定性还原、`collect_custom_proxy_references` 统一引用解析）并升级 `backup.rs` 至 `schema_version = 3`。
+4. 在 `antlane-service` 接入 IPC 处理、服务端 `PresetSwitchSource` 判定及静态+动态两阶段普通用户鉴权（订阅/模板/模式/策略组选点/WSL），并在 `antlane-cli` 实现 `antlane preset list / use`。
 
 ### 阶段 2：Wi-Fi 自动化引擎
 
@@ -648,12 +695,13 @@ pub struct AutomationRuntimeStatus {
 
 ### 核心回归验收清单（必测）
 
-- [ ] **普通用户切换与管理员权限边界**：`Default` 及新建方案默认不允许普通用户切换；普通用户切换未授权方案、仅分流模板或受保护策略组（含隐式默认还原）选点不同的方案、或涉及系统更新/WSL 保护的方案均被拒绝；显式授权后切换成功；受控子进程（`is_pid_controlled`）调用 `SwitchPreset` 被拒绝。
+- [ ] **普通用户两阶段鉴权与管理员权限边界**：`Default` 及新建方案默认不允许普通用户切换；普通用户切换未授权方案、仅分流模板或静态/动态 Provider 加载后产生额外受保护选点变化的方案、或涉及系统更新/WSL 保护的方案均被拒绝并正确回滚；显式授权后切换成功；受控子进程（`is_pid_controlled`）调用 `SwitchPreset` 被拒绝。
 - [ ] **规范化独立代理全方案引用校验**：同时覆盖旧 `proxy_id`、规范化 `mihomo_target = antlane-custom-<hex>` 与 `DefaultAppPolicy::Proxy` 引用，正确阻止普通用户修改、阻止管理员跨方案删除以及阻止引用缺失方案切换。
-- [ ] **同订阅不同策略与节点签名方案互切**：同一订阅下，不同 Kill Switch / QUIC 方案互切，或同订阅同模式仅节点变化导致 DNS 策略/严格保护签名变化时，正确触发完整 Mihomo 重载与 WFP 同步而不误走热切换。
-- [ ] **不完整节点选择、动态 Provider 与 `GLOBAL` 防串用**：在「工作（AI→US, 默认→JP）」与「娱乐（默认→HK）」间反复切换、新建空白方案、`proxy-providers`/`use` 动态组及内置 `GLOBAL` 切入时，按 4 级优先级确定性还原，不残留上一方案选点，且旧长连接被强制关闭。
-- [ ] **6 阶段事务崩溃恢复与普通编辑原子性**：模拟切换在 `Committed` 之前（回滚）及 `Committed` 之后 / `WfpSynchronized` 之前（前滚补齐）服务异常退出；模拟普通规则保存 `presets.json` 成功但 `config.json` 失败后重启修复，验证权威源不丢失。
-- [ ] **紧急解锁优先与卸载解耦**：存在未完成切换事务日志时执行离线 `unlock-all` 或在线 `emergency_unlock`，重启服务与重连 Wi-Fi 后所有方案保持解锁且自动化关闭；验证 `uninstall-service` 不永久改写用户保存的方案与自动化配置。
+- [ ] **同订阅不同策略、节点签名与模板内容漂移互切**：同一订阅下，不同 Kill Switch / QUIC 方案互切、仅节点变化导致 DNS 策略/严格保护签名变化、或同订阅同模板 ID 但模板内容已修改时，`applied_profile_drifted` 正确命中并触发完整 Mihomo 重载而非误走热切换。
+- [ ] **不完整节点选择、动态 Provider 与 `GLOBAL` 防串用及内核关闭切换**：在「工作（AI→US, 默认→JP）」与「娱乐（默认→HK）」间反复切换、新建空白方案、`proxy-providers`/`use` 动态组及内置 `GLOBAL` 切入时，按 4 级优先级确定性还原，不残留上一方案选点，且旧长连接被强制关闭；Mihomo 关闭时切换方案成功不报错，随后启动内核自动还原选点。
+- [ ] **基于权威源提交事实的崩溃恢复与互斥守卫**：模拟 `presets.json` 已原子替换为 `(to_id, to_revision)` 但 `journal.stage` 尚未更新至 `Committed` 时崩溃，重启准确前滚；模拟上一次前滚恢复未完成时发起第二次切换，正确先完成恢复或拒绝而不覆盖待恢复日志。
+- [ ] **三类普通编辑提交失败恢复**：模拟纯方案字段写 `presets.json` 成功但投影失败；模拟导入/添加新订阅并激活（含首订阅隐式激活）过程中 YAML / `profiles.json` / `presets.json` 分别写盘失败，验证绝无悬空 UUID 或规则丢失。
+- [ ] **紧急解锁持久化标记与卸载解耦**：存在未完成切换事务日志时执行紧急解锁并在清除 WFP 后、配置落盘前异常退出，重启优先依据 `pending_emergency_unlock.marker` 续跑解锁，所有方案保持解锁且自动化关闭；验证 `uninstall-service` 不永久改写用户保存的方案与自动化配置。
 - [ ] **编辑规则期间自动化切换冲突拦截**：打开规则/方案编辑弹窗后由自动化或托盘切换方案，携带过期 `expected_preset_id` / `expected_revision` 提交被服务端拒绝（`PRESET_CHANGED_CONFLICT`），不误写入错误方案。
 - [ ] **Wi-Fi 状态机异常边界**：`ERROR_ACCESS_DENIED` 位置权限异常与无网卡返回 `Unavailable` 不误触发 `SwitchToDefault`；多无线网卡同时连接按规则序命中；已连 Wi-Fi 时开启/编辑规则即时重评估；快速断连防抖；首次切换失败记录错误且不死循环重试。
 - [ ] **v3 脱敏备份跨机导入与 v1/v2 老版本无损迁移**：v3 脱敏备份不含 YAML 与 Wi-Fi SSID 规则，跨机导入本机缺对应订阅时降级告警而不硬失败；老版本离线迁移保留并捕获 `cache.db` 选点（`LegacyMigratedPendingCapture`）且迁入 `Default` 方案。
