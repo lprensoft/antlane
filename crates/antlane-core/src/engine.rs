@@ -7,8 +7,8 @@ use crate::mihomo::{
     is_loopback_host_str, is_valid_rule_target_input, resolve_system_updater_fallback_proxy_id,
     restore_mihomo_pre_import_disk_snapshot, KillSwitchRulePolicy, MihomoBackupRestoreError,
     MihomoConnectionsSnapshot, MihomoManager, MihomoPreImportDiskSnapshot,
-    PresetMihomoSwitchOutcome, PresetMihomoSwitchPlan, RuleTargetBinding, SelectProxyOutcome,
-    SystemUpdaterRuntimeRoute,
+    PresetMihomoSwitchOutcome, PresetMihomoSwitchPlan, PresetRuntimeSwitchError,
+    RuleTargetBinding, SelectProxyOutcome, SystemUpdaterRuntimeRoute,
 };
 pub use crate::mihomo::validate_standard_user_mihomo_config_change;
 use crate::mihomo_profiles::now_unix_ms;
@@ -377,6 +377,7 @@ struct StartupPresetsReconcileResult {
     automation_summary: AutomationRuntimeSummary,
     resuming_emergency_unlock: bool,
     committed_roll_forward: bool,
+    emergency_unlock_persist_ok: bool,
 }
 
 fn startup_reconcile_config_and_presets(
@@ -385,28 +386,47 @@ fn startup_reconcile_config_and_presets(
     config_error: &mut Option<String>,
     has_dpapi_decrypt_failure: bool,
     mihomo: &MihomoManager,
+    defer_committed_journal_removal: bool,
 ) -> StartupPresetsReconcileResult {
     let resuming_emergency_unlock = has_emergency_unlock_marker(config_path);
     let can_persist = |cfg_err: &Option<String>| {
         should_persist_startup_migration(cfg_err.is_some(), has_dpapi_decrypt_failure)
     };
     let mut committed_roll_forward = false;
+    let mut emergency_unlock_persist_ok = !resuming_emergency_unlock || config_error.is_none();
     let mut presets_opt: Option<PresetRegistry> = None;
 
     if resuming_emergency_unlock {
-        let _ = remove_preset_switch_journal(config_path);
+        let mut emerg_errs: Vec<String> = Vec::new();
+        if let Err(e) = remove_preset_switch_journal(config_path) {
+            emergency_unlock_persist_ok = false;
+            emerg_errs.push(format!("清理预设切换恢复日志失败: {e}"));
+        }
         if config_error.is_none() {
             let mut app_changed = unlock_app_config_for_emergency(config);
             if presets_path(config_path).exists() {
                 match load_presets_registry(&presets_path(config_path)) {
                     Ok(Some(mut reg)) => {
                         let presets_changed = unlock_all_presets_in_registry(&mut reg);
-                        if presets_changed > 0 && can_persist(config_error) {
-                            if let Err(e) = save_presets_registry(&presets_path(config_path), &reg) {
-                                warn!("Failed persisting unlocked presets on startup emergency resume: {}", e);
+                        if presets_changed > 0 {
+                            if can_persist(config_error) {
+                                if let Err(e) =
+                                    save_presets_registry(&presets_path(config_path), &reg)
+                                {
+                                    emergency_unlock_persist_ok = false;
+                                    emerg_errs.push(format!("保存解锁后的 presets.json 失败: {e}"));
+                                }
+                            } else {
+                                emergency_unlock_persist_ok = false;
+                                emerg_errs.push(
+                                    "存在 DPAPI 解密失败，跳过保存 unlocked presets.json"
+                                        .to_string(),
+                                );
                             }
                         }
-                        if let Some(active) = reg.presets.iter().find(|p| p.id == reg.active_preset_id) {
+                        if let Some(active) =
+                            reg.presets.iter().find(|p| p.id == reg.active_preset_id)
+                        {
                             let mut materialized = config.clone();
                             materialize_app_config_from_preset(&mut materialized, active);
                             if materialized != *config {
@@ -418,18 +438,38 @@ fn startup_reconcile_config_and_presets(
                     }
                     Ok(None) => {}
                     Err(e) => {
-                        warn!("Failed loading presets.json during startup emergency unlock resume: {}", e);
+                        emergency_unlock_persist_ok = false;
+                        emerg_errs.push(format!("读取 presets.json 失败: {e}"));
                     }
                 }
             }
-            if app_changed > 0 && can_persist(config_error) {
-                if let Err(e) = save_config(config_path, config) {
-                    warn!("Failed persisting unlocked config.json on startup emergency resume: {}", e);
+            if app_changed > 0 {
+                if can_persist(config_error) {
+                    if let Err(e) = save_config(config_path, config) {
+                        emergency_unlock_persist_ok = false;
+                        emerg_errs.push(format!("保存解锁后的 config.json 失败: {e}"));
+                    }
+                } else {
+                    emergency_unlock_persist_ok = false;
+                    emerg_errs.push(
+                        "存在 DPAPI 解密失败，跳过保存 unlocked config.json".to_string(),
+                    );
                 }
             }
             if let Err(e) = disable_automation_enabled_on_disk(config_path) {
-                warn!("Failed disabling automation.enabled during startup emergency resume: {}", e);
+                emergency_unlock_persist_ok = false;
+                emerg_errs.push(format!("停用 automation.json 失败: {e}"));
             }
+            if !emerg_errs.is_empty() {
+                let msg = format!(
+                    "启动恢复紧急解锁状态失败（已保留紧急解锁标记）: {}",
+                    emerg_errs.join("；")
+                );
+                warn!("{msg}");
+                *config_error = Some(msg);
+            }
+        } else {
+            emergency_unlock_persist_ok = false;
         }
     } else if config_error.is_none() {
         let journal_path = pending_preset_switch_journal_path(config_path);
@@ -460,20 +500,32 @@ fn startup_reconcile_config_and_presets(
                     }
                     Ok(Some(reg)) => match determine_journal_commit_fact(&journal, &reg) {
                         JournalCommitFact::UncommittedRollback => {
-                            if let Some(active) = reg.presets.iter().find(|p| p.id == reg.active_preset_id) {
+                            let mut proj_errs = Vec::new();
+                            if let Some(active) =
+                                reg.presets.iter().find(|p| p.id == reg.active_preset_id)
+                            {
                                 let mut materialized = config.clone();
                                 materialize_app_config_from_preset(&mut materialized, active);
                                 if materialized != *config {
                                     *config = materialized;
                                     if can_persist(config_error) {
-                                        let _ = save_config(config_path, config);
+                                        if let Err(e) = save_config(config_path, config) {
+                                            proj_errs.push(format!("保存 config.json 失败: {e}"));
+                                        }
                                     }
                                 }
                                 if let Err(e) = mihomo.reconcile_from_preset_on_startup(active) {
-                                    warn!("Failed rolling back mihomo projections during switch journal recovery: {}", e);
+                                    proj_errs.push(format!("恢复 Mihomo 投影失败: {e}"));
                                 }
                             }
-                            if let Err(e) = remove_preset_switch_journal(config_path) {
+                            if !proj_errs.is_empty() {
+                                let msg = format_pending_recovery_required(&format!(
+                                    "启动回滚未提交预设切换投影失败（已保留恢复日志）: {}",
+                                    proj_errs.join("；")
+                                ));
+                                error!("{msg}");
+                                *config_error = Some(msg);
+                            } else if let Err(e) = remove_preset_switch_journal(config_path) {
                                 let msg = format_pending_recovery_required(&format!(
                                     "已回滚未提交的预设切换，但清理恢复日志失败: {e}"
                                 ));
@@ -485,22 +537,34 @@ fn startup_reconcile_config_and_presets(
                         }
                         JournalCommitFact::CommittedRollForward => {
                             committed_roll_forward = true;
-                            if let Some(active) = reg.presets.iter().find(|p| p.id == reg.active_preset_id) {
+                            let mut proj_errs = Vec::new();
+                            if let Some(active) =
+                                reg.presets.iter().find(|p| p.id == reg.active_preset_id)
+                            {
                                 let mut materialized = config.clone();
                                 materialize_app_config_from_preset(&mut materialized, active);
                                 if materialized != *config {
                                     *config = materialized;
                                     if can_persist(config_error) {
                                         if let Err(e) = save_config(config_path, config) {
-                                            warn!("Failed materializing committed preset config on startup recovery: {}", e);
+                                            proj_errs.push(format!("保存 config.json 失败: {e}"));
                                         }
                                     }
                                 }
                                 if let Err(e) = mihomo.reconcile_from_preset_on_startup(active) {
-                                    warn!("Failed rolling forward mihomo projections during switch journal recovery: {}", e);
+                                    proj_errs.push(format!("前滚 Mihomo 投影失败: {e}"));
                                 }
                             }
-                            if let Err(e) = remove_preset_switch_journal(config_path) {
+                            if !proj_errs.is_empty() {
+                                let msg = format_pending_recovery_required(&format!(
+                                    "启动前滚已提交预设切换投影失败（已保留恢复日志）: {}",
+                                    proj_errs.join("；")
+                                ));
+                                error!("{msg}");
+                                *config_error = Some(msg);
+                            } else if defer_committed_journal_removal {
+                                presets_opt = Some(reg);
+                            } else if let Err(e) = remove_preset_switch_journal(config_path) {
                                 let msg = format_pending_recovery_required(&format!(
                                     "已向前完成预设切换，但清理恢复日志失败: {e}"
                                 ));
@@ -524,7 +588,7 @@ fn startup_reconcile_config_and_presets(
     }
 
     let presets = if config_error.is_none() {
-        let reg = match presets_opt {
+        let mut reg = match presets_opt {
             Some(r) => r,
             None => load_or_migrate_presets(
                 config_path,
@@ -542,6 +606,15 @@ fn startup_reconcile_config_and_presets(
             }),
         };
         if config_error.is_none() {
+            let mut preset_rules_sanitized = 0usize;
+            for p in &mut reg.presets {
+                preset_rules_sanitized += sanitize_reserved_rule_ids_in_rules(&mut p.rules);
+            }
+            if preset_rules_sanitized > 0 && can_persist(config_error) {
+                if let Err(e) = save_presets_registry(&presets_path(config_path), &reg) {
+                    warn!("Failed persisting sanitized preset rule IDs on startup: {}", e);
+                }
+            }
             if let Some(active) = reg.presets.iter().find(|p| p.id == reg.active_preset_id) {
                 let mut materialized = config.clone();
                 materialize_app_config_from_preset(&mut materialized, active);
@@ -578,6 +651,7 @@ fn startup_reconcile_config_and_presets(
         automation_summary,
         resuming_emergency_unlock,
         committed_roll_forward,
+        emergency_unlock_persist_ok,
     }
 }
 
@@ -649,10 +723,12 @@ impl AntlaneEngine {
             &mut config_error,
             has_dpapi_decrypt_failure,
             &mihomo,
+            true,
         );
         let config_load_failed = config_error.is_some();
         let resuming_emergency_unlock = startup_presets.resuming_emergency_unlock;
         let committed_roll_forward = startup_presets.committed_roll_forward;
+        let emergency_unlock_persist_ok = startup_presets.emergency_unlock_persist_ok;
 
         mihomo.reconcile_managed_core_on_startup().await;
         let startup_alias_ok = match mihomo.sync_bundled_alias_on_startup().await {
@@ -782,9 +858,12 @@ impl AntlaneEngine {
             warn!("Pending emergency unlock marker detected on startup; unlocking persistent WFP rules without reinstalling locks.");
             match WfpManager::unlock_all_persistent() {
                 Ok(_) => {
-                    if !config_load_failed {
+                    if !config_load_failed && emergency_unlock_persist_ok {
                         if let Err(e) = remove_emergency_unlock_marker(&config_path) {
                             warn!("Failed clearing startup emergency unlock marker: {}", e);
+                            config_error = Some(format!(
+                                "紧急解锁已完成，但清理标记文件失败（已保留标记并暂停写入）: {e}"
+                            ));
                         }
                     }
                 }
@@ -919,29 +998,7 @@ impl AntlaneEngine {
             initial_wsl_env.resolved_mode,
         );
         if resuming_emergency_unlock {
-            warn!("Pending emergency unlock marker detected on startup; unlocking persistent WFP rules without reinstalling locks.");
-            match WfpManager::unlock_all_persistent() {
-                Ok(_) => {
-                    if !config_load_failed {
-                        if let Err(e) = remove_emergency_unlock_marker(&config_path) {
-                            warn!("Failed clearing startup emergency unlock marker: {}", e);
-                        }
-                    }
-                }
-                Err(e) => {
-                    let err_msg = e.to_string();
-                    warn!("Startup emergency WFP unlock failed: {}", err_msg);
-                    initial_wfp_error = Some(err_msg);
-                }
-            }
-            if let Ok(existing) = WfpManager::list_active_filters() {
-                persistent_count = existing
-                    .iter()
-                    .filter(|f| f.persistent || f.boottime)
-                    .count();
-                wfp_active = !existing.is_empty();
-                initial_wfp_filters = existing;
-            }
+            // Startup emergency WFP unlock was already executed above; do not start sidecar locks.
         } else if config_load_failed {
             if mihomo.config().enabled {
                 warn!("Config load failed; skipping built-in mihomo auto-start until configuration is recovered.");
@@ -1059,8 +1116,32 @@ impl AntlaneEngine {
 
         engine.sync_dns_state();
         if committed_roll_forward {
-            let _ = engine.mihomo.close_all_controller_connections().await;
+            let mut rf_errs: Vec<String> = Vec::new();
+            if let Some(wfp_err) = engine.wfp_error.read().unwrap().as_ref() {
+                rf_errs.push(format!("WFP 同步失败: {wfp_err}"));
+            }
+            if engine.mihomo.config().enabled {
+                if let Err(e) = engine.mihomo.close_all_controller_connections().await {
+                    rf_errs.push(format!("关闭存量 Mihomo 连接失败: {e}"));
+                }
+            }
             engine.state.clear_caches();
+            if rf_errs.is_empty() {
+                if let Err(e) = remove_preset_switch_journal(&engine.config_path) {
+                    let msg = format_pending_recovery_required(&format!(
+                        "启动前滚预设切换完成，但清理恢复日志失败: {e}"
+                    ));
+                    error!("{msg}");
+                    *engine.config_error.write().unwrap() = Some(msg);
+                }
+            } else {
+                let msg = format_pending_recovery_required(&format!(
+                    "启动前滚预设切换未全部完成（已保留恢复日志）: {}",
+                    rf_errs.join("；")
+                ));
+                error!("{msg}");
+                *engine.config_error.write().unwrap() = Some(msg);
+            }
         }
         engine.reconcile_pending_preset_selections_if_needed().await;
         engine.spawn_background_workers();
@@ -1093,8 +1174,12 @@ impl AntlaneEngine {
             &mut initial_config_error,
             has_dpapi_decrypt_failure,
             &mihomo,
+            false,
         );
-        if startup_presets.resuming_emergency_unlock && initial_config_error.is_none() {
+        if startup_presets.resuming_emergency_unlock
+            && initial_config_error.is_none()
+            && startup_presets.emergency_unlock_persist_ok
+        {
             let _ = remove_emergency_unlock_marker(&config_path);
         }
         mihomo.set_initial_custom_proxies(config.proxies.clone());
@@ -1952,13 +2037,6 @@ impl AntlaneEngine {
     }
 
     pub async fn get_status(&self) -> EngineStatus {
-        let cfg = self.state.config.read().unwrap().clone();
-        let engine_enabled = cfg.engine_enabled;
-        let redacted_cfg = redact_config_passwords(cfg);
-        let health = self.state.health.read().unwrap().clone();
-        let wfp_filters = self.wfp_filters.read().unwrap().clone();
-        let config_error = self.config_error.read().unwrap().clone();
-        let wfp_error = self.wfp_error.read().unwrap().clone();
         let relay_port = self
             .interceptor
             .lock()
@@ -1967,11 +2045,52 @@ impl AntlaneEngine {
             .map(|i| i.relay_port())
             .unwrap_or(0);
 
+        let rev_before_mihomo = self.presets.read().unwrap().revision;
         let mut mihomo = self.mihomo.status().await;
+        if self.presets.read().unwrap().revision != rev_before_mihomo {
+            mihomo = self.mihomo.status().await;
+        }
         mihomo.stale_rule_bindings.retain(|id| !is_run_session_id(*id));
         mihomo
             .direct_blocked_rules
             .retain(|item| !is_run_session_id(item.rule_id));
+
+        let (
+            cfg,
+            active_preset_id,
+            active_preset_name,
+            presets_revision,
+            active_default_policy,
+            presets_count,
+            automation,
+        ) = {
+            let reg = self.presets.read().unwrap();
+            let cfg = self.state.config.read().unwrap().clone();
+            let active = reg.presets.iter().find(|p| p.id == reg.active_preset_id);
+            let name = active
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| "Default".to_string());
+            let policy = active
+                .map(|p| p.default_app_policy.clone())
+                .unwrap_or_else(|| cfg.default_app_policy.clone());
+            let automation = self.automation_summary.read().unwrap().clone();
+            (
+                cfg,
+                reg.active_preset_id,
+                name,
+                reg.revision,
+                policy,
+                reg.presets.len(),
+                automation,
+            )
+        };
+
+        let engine_enabled = cfg.engine_enabled;
+        let redacted_cfg = redact_config_passwords(cfg);
+        let health = self.state.health.read().unwrap().clone();
+        let wfp_filters = self.wfp_filters.read().unwrap().clone();
+        let config_error = self.config_error.read().unwrap().clone();
+        let wfp_error = self.wfp_error.read().unwrap().clone();
         let rules_count = Some(redacted_cfg.rules.len());
         let enabled_rules_count = Some(redacted_cfg.rules.iter().filter(|r| r.enabled).count());
         let kill_switch_rules_count = Some(
@@ -1992,14 +2111,6 @@ impl AntlaneEngine {
         let detected_default_gateways =
             crate::gateway::format_ipv4_gateways(&self.state.current_default_gateways());
         let wsl_status = self.state.wsl.status.read().unwrap().clone();
-        let (
-            active_preset_id,
-            active_preset_name,
-            presets_revision,
-            active_default_policy,
-            presets_count,
-        ) = self.current_preset_status_fields(&redacted_cfg.default_app_policy);
-        let automation = self.automation_summary.read().unwrap().clone();
 
         EngineStatus {
             service_running: true,
@@ -2046,37 +2157,60 @@ impl AntlaneEngine {
     }
 
     pub async fn get_user_status(&self) -> UserEngineStatus {
+        let rev_before_mihomo = self.presets.read().unwrap().revision;
+        let mut mihomo = self.mihomo.status().await;
+        if self.presets.read().unwrap().revision != rev_before_mihomo {
+            mihomo = self.mihomo.status().await;
+        }
+
         let (
-            engine_enabled,
-            block_ipv6_on_proxy,
-            system_updater_enabled,
-            rules_count,
-            enabled_rules_count,
-            kill_switch_rules_count,
-            default_proxy_id,
-            privileged_ids,
-            raw_proxies,
+            cfg_snapshot,
+            active_preset_id,
+            active_preset_name,
+            presets_revision,
+            active_default_policy,
+            presets_count,
+            automation,
         ) = {
-            let cfg = self.state.config.read().unwrap();
-            let priv_ids = self.collect_effective_privileged_proxy_ids(&cfg);
-            let enabled_cnt = cfg.rules.iter().filter(|r| r.enabled).count();
-            let ks_cnt = cfg
-                .rules
-                .iter()
-                .filter(|r| r.enabled && r.kill_switch)
-                .count();
+            let reg = self.presets.read().unwrap();
+            let cfg = self.state.config.read().unwrap().clone();
+            let active = reg.presets.iter().find(|p| p.id == reg.active_preset_id);
+            let name = active
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| "Default".to_string());
+            let policy = active
+                .map(|p| p.default_app_policy.clone())
+                .unwrap_or_else(|| cfg.default_app_policy.clone());
+            let automation = self.automation_summary.read().unwrap().clone();
             (
-                cfg.engine_enabled,
-                cfg.block_ipv6_on_proxy,
-                cfg.system_updater.enabled,
-                cfg.rules.len(),
-                enabled_cnt,
-                ks_cnt,
-                cfg.default_proxy_id,
-                priv_ids,
-                cfg.proxies.clone(),
+                cfg,
+                reg.active_preset_id,
+                name,
+                reg.revision,
+                policy,
+                reg.presets.len(),
+                automation,
             )
         };
+
+        let privileged_ids = self.collect_effective_privileged_proxy_ids(&cfg_snapshot);
+        let engine_enabled = cfg_snapshot.engine_enabled;
+        let block_ipv6_on_proxy = cfg_snapshot.block_ipv6_on_proxy;
+        let system_updater_enabled = cfg_snapshot.system_updater.enabled;
+        let rules_count = cfg_snapshot.rules.len();
+        let enabled_rules_count = cfg_snapshot.rules.iter().filter(|r| r.enabled).count();
+        let kill_switch_rules_count = cfg_snapshot
+            .rules
+            .iter()
+            .filter(|r| r.enabled && r.kill_switch)
+            .count();
+        let default_proxy_id = cfg_snapshot.default_proxy_id;
+        let wsl_proxy_enabled = cfg_snapshot.wsl_proxy.enabled;
+        let wsl_proxy_mode = cfg_snapshot.wsl_proxy.mode;
+        let wsl_proxy_port = cfg_snapshot.wsl_proxy.port;
+        let wsl_proxy_port_enabled = cfg_snapshot.wsl_proxy.port_enabled;
+        let wsl_proxy_bypass_lan = cfg_snapshot.wsl_proxy.bypass_lan;
+        let raw_proxies = cfg_snapshot.proxies;
 
         let proxies: Vec<UserProxyInfo> = raw_proxies
             .into_iter()
@@ -2122,33 +2256,7 @@ impl AntlaneEngine {
 
         let config_error = self.config_error.read().unwrap().clone();
         let has_wfp_error = self.wfp_error.read().unwrap().is_some();
-        let mihomo = self.mihomo.status().await;
-        let (
-            wsl_proxy_enabled,
-            wsl_proxy_mode,
-            wsl_proxy_port,
-            wsl_proxy_port_enabled,
-            wsl_proxy_bypass_lan,
-        ) = {
-            let cfg = self.state.config.read().unwrap();
-            (
-                cfg.wsl_proxy.enabled,
-                cfg.wsl_proxy.mode,
-                cfg.wsl_proxy.port,
-                cfg.wsl_proxy.port_enabled,
-                cfg.wsl_proxy.bypass_lan,
-            )
-        };
         let wsl_status = self.state.wsl.status.read().unwrap().clone();
-        let fallback_policy = self.state.config.read().unwrap().default_app_policy.clone();
-        let (
-            active_preset_id,
-            active_preset_name,
-            presets_revision,
-            active_default_policy,
-            presets_count,
-        ) = self.current_preset_status_fields(&fallback_policy);
-        let automation = self.automation_summary.read().unwrap().clone();
 
         UserEngineStatus {
             service_running: true,
@@ -2545,7 +2653,7 @@ impl AntlaneEngine {
         FTerm: FnMut(&SharedInterceptorState, &str) -> Result<usize>,
     {
         let _rule_guard = self.rule_mutation_lock.lock().await;
-        self.ensure_config_writable()?;
+        self.ensure_mutation_preconditions_locked()?;
         if enabled
             && !self.is_windivert_loaded()
             && self.windivert_error.read().unwrap().is_some()
@@ -2622,7 +2730,7 @@ impl AntlaneEngine {
 
     pub async fn set_block_ipv6_on_proxy(&self, enabled: bool) -> Result<()> {
         let _rule_guard = self.rule_mutation_lock.lock().await;
-        self.ensure_config_writable()?;
+        self.ensure_mutation_preconditions_locked()?;
         {
             let mut cfg = self.state.config.write().unwrap();
             let mut next_cfg = cfg.clone();
@@ -2642,8 +2750,8 @@ impl AntlaneEngine {
     }
 
     pub async fn save_system_updater_config(&self, mut next: SystemUpdaterProxyConfig) -> Result<()> {
-        self.ensure_config_writable()?;
         let _rule_guard = self.rule_mutation_lock.lock().await;
+        self.ensure_mutation_preconditions_locked()?;
         next.target_override = next
             .target_override
             .take()
@@ -2725,8 +2833,8 @@ impl AntlaneEngine {
     }
 
     pub async fn save_wsl_proxy_config(&self, mut next: WslProxyConfig) -> Result<()> {
-        self.ensure_config_writable()?;
         let _rule_guard = self.rule_mutation_lock.lock().await;
+        self.ensure_mutation_preconditions_locked()?;
         next.mode = antlane_common::config::WslProxyMode::Port;
         next.port_enabled = true;
         next.target_override = next
@@ -3080,8 +3188,8 @@ impl AntlaneEngine {
                 "拒绝访问：修改局域网直连白名单及 Kill Switch 直连策略需要管理员权限，请以管理员身份重启 Antlane"
             ));
         }
-        self.ensure_config_writable()?;
         let _rule_guard = self.rule_mutation_lock.lock().await;
+        self.ensure_mutation_preconditions_locked()?;
         let (normalized_cfg, compiled_targets) =
             normalize_and_validate_direct_bypass_config(&config).map_err(|e| anyhow!(e))?;
 
@@ -3172,6 +3280,7 @@ impl AntlaneEngine {
         self.validate_custom_proxy_loopback_conflict(&proxy.host, proxy.port, relay_port)?;
 
         let _rule_guard = self.rule_mutation_lock.lock().await;
+        self.ensure_mutation_preconditions_locked()?;
         let (prev_proxies, next_proxies, block_ipv6) = {
             let cfg = self.state.config.read().unwrap();
             let existing_match = cfg.proxies.iter().any(|p| p.id == proxy.id);
@@ -3338,6 +3447,7 @@ impl AntlaneEngine {
         }
         self.ensure_config_writable()?;
         let _rule_guard = self.rule_mutation_lock.lock().await;
+        self.ensure_mutation_preconditions_locked()?;
         let target_name = custom_proxy_mihomo_name(proxy_id);
         let (
             prev_proxies,
@@ -4318,10 +4428,11 @@ impl AntlaneEngine {
     ) -> Result<RuleSaveResult> {
         self.ensure_config_writable()?;
         self.ensure_no_pending_switch_journal()?;
-        if rule.id == SYSTEM_UPDATER_RULE_ID || is_run_session_id(rule.id) {
+        if is_reserved_rule_id(rule.id) {
             return Err(anyhow!("规则 ID 为系统保留标识，不能用于普通应用规则"));
         }
         let _rule_guard = self.rule_mutation_lock.lock().await;
+        self.ensure_mutation_preconditions_locked()?;
         rule.pattern = AppConfig::normalize_pattern(rule.match_mode, &rule.pattern);
         if rule.pattern.is_empty() {
             return Err(anyhow!("规则目标路径或进程名不能为空"));
@@ -4465,8 +4576,8 @@ impl AntlaneEngine {
         }
 
         let saved_rule = rule.clone();
-        // Class A: write presets.json authority FIRST, then config.json projection (roll back on failure).
-        let prev_presets = match self.commit_active_preset_edit_class_a(
+        // Class A: write presets.json authority FIRST; once committed, never roll back presets.json.
+        let _prev_presets = match self.commit_active_preset_edit_class_a(
             expected_preset_id,
             expected_revision,
             |preset| {
@@ -4475,6 +4586,7 @@ impl AntlaneEngine {
                 } else {
                     preset.rules.push(saved_rule.clone());
                 }
+                clear_pending_selection_auth(preset);
                 Ok(())
             },
         ) {
@@ -4501,7 +4613,8 @@ impl AntlaneEngine {
             }
         };
 
-        let save_res = {
+        let mut apply_errors: Vec<String> = Vec::new();
+        let rules_snapshot = {
             let mut cfg = self.state.config.write().unwrap();
             if let Some(existing) = cfg.rules.iter_mut().find(|r| r.id == rule.id) {
                 *existing = rule;
@@ -4509,54 +4622,16 @@ impl AntlaneEngine {
                 cfg.rules.push(rule);
             }
             if let Err(e) = save_config(&self.config_path, &cfg) {
-                cfg.rules = prev_rules;
-                Err(e)
-            } else {
-                Ok(cfg.rules.clone())
+                apply_errors.push(format!("写入 config.json 投影失败: {e}"));
             }
-        };
-        let rules_snapshot = match save_res {
-            Ok(snapshot) => snapshot,
-            Err(e) => {
-                self.rollback_presets_registry_snapshot(prev_presets);
-                if activates_policy {
-                    let rb_reloaded = self
-                        .mihomo
-                        .set_rule_policies(
-                            prev_bindings,
-                            prev_ks_rules,
-                            prev_non_ks_quic,
-                            block_ipv6,
-                        )
-                        .await
-                        .unwrap_or(false);
-                    if pre_reloaded || rb_reloaded {
-                        self.sync_mihomo_runtime_to_state().await;
-                    } else {
-                        apply_mihomo_runtime_snapshot_to_state(
-                            &self.state,
-                            self.mihomo.runtime_proxy(),
-                            self.mihomo.runtime_target_ports(),
-                            self.mihomo.runtime_quic_rules_port(),
-                            self.mihomo.runtime_ks_rules_port(),
-                            self.mihomo.runtime_ks_quic_rules_port(),
-                            self.mihomo.runtime_ks_target_ports(),
-                            self.mihomo.runtime_direct_blocked_rules(),
-                            self.mihomo.runtime_ks_strict_epoch(),
-                            self.mihomo.runtime_system_updater_port(),
-                            self.mihomo.runtime_system_updater_route(),
-                            self.mihomo.runtime_wsl_port(),
-                            self.mihomo.runtime_wsl_route(),
-                        );
-                    }
-                }
-                return Err(e);
-            }
+            cfg.rules.clone()
         };
 
         self.state.process_tree.update_rules(&rules_snapshot);
         self.state.clear_caches();
-        let wfp_res = self.sync_wfp_state().await;
+        if let Err(e) = self.sync_wfp_state().await {
+            apply_errors.push(format!("WFP 内核网络锁应用失败: {e}"));
+        }
         if pre_reloaded {
             self.sync_mihomo_runtime_to_state().await;
             self.clear_mihomo_policy_resync_pending();
@@ -4595,18 +4670,23 @@ impl AntlaneEngine {
                         self.mihomo.runtime_wsl_route(),
                     );
                     if blocked_changed {
-                        let _ = self.sync_wfp_state().await;
+                        if let Err(e) = self.sync_wfp_state().await {
+                            apply_errors.push(format!("WFP 内核网络锁同步失败: {e}"));
+                        }
                     }
                 }
                 Err(e) => {
                     warn!("Failed updating mihomo rule policies after rule save: {}", e);
                     self.mark_mihomo_policy_resync_pending(std::time::Instant::now());
+                    apply_errors.push(format!("Mihomo 策略同步失败: {e}"));
                 }
             }
         }
-        let apply_error = wfp_res
-            .err()
-            .map(|e| format!("规则已保存，但 WFP 内核网络锁应用失败: {e}"));
+        let apply_error = if apply_errors.is_empty() {
+            None
+        } else {
+            Some(format!("规则已保存，但{}", apply_errors.join("；")))
+        };
         Ok(RuleSaveResult {
             persisted: true,
             rule: saved_rule,
@@ -4636,22 +4716,22 @@ impl AntlaneEngine {
         self.ensure_config_writable()?;
         self.ensure_no_pending_switch_journal()?;
         let _rule_guard = self.rule_mutation_lock.lock().await;
-        let prev_presets = self.commit_active_preset_edit_class_a(
+        self.ensure_mutation_preconditions_locked()?;
+        let _prev_presets = self.commit_active_preset_edit_class_a(
             expected_preset_id,
             expected_revision,
             |preset| {
                 preset.rules.retain(|r| r.id != rule_id);
+                clear_pending_selection_auth(preset);
                 Ok(())
             },
         )?;
+        let mut apply_errors: Vec<String> = Vec::new();
         let (rules_snapshot, default_policy, block_ipv6) = {
             let mut cfg = self.state.config.write().unwrap();
-            let prev_rules = cfg.rules.clone();
             cfg.rules.retain(|r| r.id != rule_id);
             if let Err(e) = save_config(&self.config_path, &cfg) {
-                cfg.rules = prev_rules;
-                self.rollback_presets_registry_snapshot(prev_presets);
-                return Err(e);
+                apply_errors.push(format!("写入 config.json 投影失败: {e}"));
             }
             (
                 cfg.rules.clone(),
@@ -4661,7 +4741,9 @@ impl AntlaneEngine {
         };
         self.state.process_tree.update_rules(&rules_snapshot);
         self.state.clear_caches();
-        let wfp_res = self.sync_wfp_state().await;
+        if let Err(e) = self.sync_wfp_state().await {
+            apply_errors.push(format!("WFP 内核同步失败: {e}"));
+        }
         let effective_rules = self.effective_mihomo_rules(&rules_snapshot);
         match self
             .mihomo
@@ -4702,7 +4784,9 @@ impl AntlaneEngine {
                     self.mihomo.runtime_wsl_route(),
                 );
                 if blocked_changed {
-                    let _ = self.sync_wfp_state().await;
+                    if let Err(e) = self.sync_wfp_state().await {
+                        apply_errors.push(format!("WFP 内核同步失败: {e}"));
+                    }
                 }
             }
             Err(e) => {
@@ -4711,11 +4795,14 @@ impl AntlaneEngine {
                     e
                 );
                 self.mark_mihomo_policy_resync_pending(std::time::Instant::now());
+                apply_errors.push(format!("Mihomo 策略同步失败: {e}"));
             }
         }
-        let apply_error = wfp_res
-            .err()
-            .map(|e| format!("规则已删除，但 WFP 内核同步失败: {e}"));
+        let apply_error = if apply_errors.is_empty() {
+            None
+        } else {
+            Some(format!("规则已删除，但{}", apply_errors.join("；")))
+        };
         Ok(RuleDeleteResult {
             persisted: true,
             rule_id,
@@ -4919,44 +5006,142 @@ impl AntlaneEngine {
         }
     }
 
+    pub fn emergency_unlock_offline(
+        config_path: Option<PathBuf>,
+    ) -> Result<crate::wfp::WfpCleanupReport> {
+        Self::emergency_unlock_offline_with_wfp(config_path, WfpManager::unlock_all_persistent)
+    }
+
+    pub(crate) fn emergency_unlock_offline_with_wfp<F>(
+        config_path: Option<PathBuf>,
+        wfp_unlock: F,
+    ) -> Result<crate::wfp::WfpCleanupReport>
+    where
+        F: FnOnce() -> Result<crate::wfp::WfpCleanupReport>,
+    {
+        let path = config_path.unwrap_or_else(Self::default_config_path);
+        write_emergency_unlock_marker(&path)?;
+
+        let mut errs: Vec<String> = Vec::new();
+        let wfp_report = match wfp_unlock() {
+            Ok(report) => Some(report),
+            Err(e) => {
+                errs.push(format!("释放 WFP 锁失败: {e}"));
+                None
+            }
+        };
+
+        if let Err(e) = remove_preset_switch_journal(&path) {
+            errs.push(format!("清理预设切换恢复日志失败: {e}"));
+        }
+
+        let mut config_load_failed = false;
+        if pending_backup_import_journal_path(&path).exists()
+            || pending_backup_import_mihomo_snapshot_path(&path).exists()
+        {
+            if let ConfigLoadState::Failed(err) = load_config_state_with_recovery(&path) {
+                config_load_failed = true;
+                errs.push(format!("恢复未完成的备份导入失败: {err}"));
+            }
+        }
+
+        let mut active_preset_opt: Option<ConfigPreset> = None;
+        let p_path = presets_path(&path);
+        if p_path.exists() {
+            match load_presets_registry(&p_path) {
+                Ok(Some(mut reg)) => {
+                    let unlocked = unlock_all_presets_in_registry(&mut reg);
+                    if unlocked > 0 {
+                        if let Err(e) = save_presets_registry(&p_path, &reg) {
+                            errs.push(format!("更新 presets.json 解锁状态失败: {e}"));
+                        }
+                    }
+                    active_preset_opt = reg
+                        .presets
+                        .iter()
+                        .find(|p| p.id == reg.active_preset_id)
+                        .cloned();
+                }
+                Ok(None) => {}
+                Err(e) => errs.push(format!("读取 presets.json 失败: {e}")),
+            }
+        }
+
+        if !config_load_failed && path.exists() {
+            match std::fs::read_to_string(&path) {
+                Ok(text) => match serde_json::from_str::<AppConfig>(&text) {
+                    Ok(mut cfg) => {
+                        let mut changed = 0usize;
+                        if let Some(ref active) = active_preset_opt {
+                            let mut materialized = cfg.clone();
+                            materialize_app_config_from_preset(&mut materialized, active);
+                            if materialized != cfg {
+                                cfg = materialized;
+                                changed += 1;
+                            }
+                        }
+                        changed += unlock_app_config_for_emergency(&mut cfg);
+                        if changed > 0 {
+                            if let Err(e) = save_config(&path, &cfg) {
+                                errs.push(format!("保存 config.json 失败: {e}"));
+                            }
+                        }
+                    }
+                    Err(e) => errs.push(format!("解析 config.json 失败: {e}")),
+                },
+                Err(e) => errs.push(format!("读取 config.json 失败: {e}")),
+            }
+        }
+
+        if let Err(e) = disable_automation_enabled_on_disk(&path) {
+            errs.push(format!("停用 automation.json 失败: {e}"));
+        }
+
+        if errs.is_empty() {
+            if let Err(e) = remove_emergency_unlock_marker(&path) {
+                return Err(anyhow!(
+                    "紧急解锁已完成，但清理标记文件失败（已保留标记）: {e}"
+                ));
+            }
+            Ok(wfp_report.unwrap_or_default())
+        } else {
+            Err(anyhow!("{}", errs.join("；")))
+        }
+    }
+
     pub fn disable_all_kill_switches_in_config(config_path: Option<PathBuf>) -> Result<usize> {
         let path = config_path.unwrap_or_else(Self::default_config_path);
         let mut changed = 0usize;
+        let mut active_preset_opt: Option<ConfigPreset> = None;
         if presets_path(&path).exists() {
             let p_path = presets_path(&path);
-            if let Ok(Some(mut reg)) = load_presets_registry(&p_path) {
+            if let Some(mut reg) = load_presets_registry(&p_path)? {
                 let unlocked = unlock_all_presets_in_registry(&mut reg);
                 if unlocked > 0 {
                     save_presets_registry(&p_path, &reg)?;
                     changed += unlocked;
                 }
+                active_preset_opt = reg
+                    .presets
+                    .iter()
+                    .find(|p| p.id == reg.active_preset_id)
+                    .cloned();
             }
         }
-        if automation_config_path(&path).exists() {
-            let _ = disable_automation_enabled_on_disk(&path);
-        }
+        disable_automation_enabled_on_disk(&path)?;
         if path.exists() {
             let text = std::fs::read_to_string(&path)?;
             let mut cfg: AppConfig = serde_json::from_str(&text)?;
             let mut app_changed = 0usize;
-            for rule in &mut cfg.rules {
-                let mut rule_changed = false;
-                if rule.kill_switch {
-                    rule.kill_switch = false;
-                    rule_changed = true;
-                }
-                if matches!(rule.action, RuleAction::Block) && rule.enabled {
-                    rule.enabled = false;
-                    rule_changed = true;
-                }
-                if rule_changed {
+            if let Some(ref active) = active_preset_opt {
+                let mut materialized = cfg.clone();
+                materialize_app_config_from_preset(&mut materialized, active);
+                if materialized != cfg {
+                    cfg = materialized;
                     app_changed += 1;
                 }
             }
-            if matches!(cfg.default_app_policy, DefaultAppPolicy::Block) {
-                cfg.default_app_policy = DefaultAppPolicy::Direct;
-                app_changed += 1;
-            }
+            app_changed += unlock_app_config_for_emergency(&mut cfg);
             if app_changed > 0 {
                 save_config(&path, &cfg)?;
                 changed += app_changed;
@@ -5072,6 +5257,7 @@ impl AntlaneEngine {
         self.ensure_config_writable()?;
         self.ensure_no_pending_switch_journal()?;
         let _rule_guard = self.rule_mutation_lock.lock().await;
+        self.ensure_mutation_preconditions_locked()?;
         self.check_preset_expected(expected_preset_id, expected_revision)?;
         let relay_port = self
             .interceptor
@@ -5143,6 +5329,9 @@ impl AntlaneEngine {
                 return Err(e);
             }
         };
+        if prev_cfg.mode != next_cfg.mode || prev_cfg.custom_rules != next_cfg.custom_rules {
+            self.invalidate_pending_selection_auth_on_active_preset();
+        }
         self.sync_mihomo_runtime_to_state().await;
         let next_dns_port = self.mihomo.runtime_dns_port();
         let next_applied_dns = self.mihomo.applied_dns_state();
@@ -5181,6 +5370,7 @@ impl AntlaneEngine {
         self.ensure_config_writable()?;
         self.ensure_no_pending_switch_journal()?;
         let _rule_guard = self.rule_mutation_lock.lock().await;
+        self.ensure_mutation_preconditions_locked()?;
         self.check_preset_expected(expected_preset_id, expected_revision)?;
         let mut projected = self.mihomo.config();
         if let Some(enabled) = patch.mixed_port_enabled {
@@ -5215,6 +5405,9 @@ impl AntlaneEngine {
                 Some(mode_commit),
             )
             .await?;
+        if prev_cfg.mode != next_cfg.mode || prev_cfg.custom_rules != next_cfg.custom_rules {
+            self.invalidate_pending_selection_auth_on_active_preset();
+        }
         self.sync_mihomo_runtime_to_state().await;
         if prev_cfg.mode != next_cfg.mode {
             self.state.clear_caches();
@@ -5245,12 +5438,34 @@ impl AntlaneEngine {
         yaml_content: String,
         caller_elevated: bool,
     ) -> Result<MihomoProfile> {
+        self.import_mihomo_local_yaml_for_caller_expected(
+            name,
+            yaml_content,
+            caller_elevated,
+            None,
+            None,
+        )
+        .await
+    }
+
+    pub async fn import_mihomo_local_yaml_for_caller_expected(
+        &self,
+        name: String,
+        yaml_content: String,
+        caller_elevated: bool,
+        expected_preset_id: Option<Uuid>,
+        expected_revision: Option<u64>,
+    ) -> Result<MihomoProfile> {
         self.ensure_config_writable()?;
         self.ensure_no_pending_switch_journal()?;
         let _rule_guard = self.rule_mutation_lock.lock().await;
+        self.ensure_mutation_preconditions_locked()?;
+        self.check_preset_expected(expected_preset_id, expected_revision)?;
         let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
         let commit: Box<dyn FnOnce(Uuid, String) -> Result<()> + Send + '_> =
-            Box::new(move |id, _name| self.commit_active_preset_profile_ref(None, None, id));
+            Box::new(move |id, _name| {
+                self.commit_active_preset_profile_ref(expected_preset_id, expected_revision, id)
+            });
         let res = self
             .mihomo
             .import_local_yaml_for_caller_with_preset_commit(
@@ -5360,8 +5575,40 @@ impl AntlaneEngine {
         activate: bool,
         caller_elevated: bool,
     ) -> Result<MihomoProfile> {
+        self.add_remote_mihomo_profile_for_caller_expected(
+            name,
+            url,
+            user_agent,
+            update_interval_minutes,
+            use_proxy_for_update,
+            activate,
+            caller_elevated,
+            None,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn add_remote_mihomo_profile_for_caller_expected(
+        &self,
+        name: Option<String>,
+        url: String,
+        user_agent: Option<String>,
+        update_interval_minutes: u32,
+        use_proxy_for_update: bool,
+        activate: bool,
+        caller_elevated: bool,
+        expected_preset_id: Option<Uuid>,
+        expected_revision: Option<u64>,
+    ) -> Result<MihomoProfile> {
         self.ensure_config_writable()?;
         self.ensure_no_pending_switch_journal()?;
+        let (target_preset_id, target_revision) = {
+            let reg = self.presets.read().unwrap();
+            check_optimistic_concurrency(&reg, expected_preset_id, expected_revision)?;
+            (reg.active_preset_id, reg.revision)
+        };
         let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
         let fallback_proxy = if use_proxy_for_update {
             self.resolve_subscription_proxy_url()
@@ -5369,7 +5616,14 @@ impl AntlaneEngine {
             None
         };
         let commit: Box<dyn FnOnce(Uuid, String) -> Result<()> + Send + '_> =
-            Box::new(move |id, _name| self.commit_active_preset_profile_ref(None, None, id));
+            Box::new(move |id, _name| {
+                self.ensure_mutation_preconditions_locked()?;
+                self.commit_active_preset_profile_ref(
+                    Some(target_preset_id),
+                    Some(target_revision),
+                    id,
+                )
+            });
         let res = self
             .mihomo
             .add_remote_profile_for_caller_with_preset_commit(
@@ -5386,6 +5640,9 @@ impl AntlaneEngine {
             )
             .await;
         self.sync_mihomo_runtime_to_state().await;
+        if res.is_ok() {
+            self.refresh_wsl_after_mihomo_change().await;
+        }
         res
     }
 
@@ -5422,7 +5679,9 @@ impl AntlaneEngine {
         caller_elevated: bool,
     ) -> Result<()> {
         self.ensure_config_writable()?;
+        self.ensure_no_pending_switch_journal()?;
         let _rule_guard = self.rule_mutation_lock.lock().await;
+        self.ensure_mutation_preconditions_locked()?;
         self.mihomo
             .update_profile_meta_for_caller(
                 id,
@@ -5454,6 +5713,9 @@ impl AntlaneEngine {
             .await;
         self.sync_mihomo_runtime_to_state().await;
         if res.is_ok() {
+            let _rule_guard = self.rule_mutation_lock.lock().await;
+            self.invalidate_pending_selection_auth_for_profile(id);
+            drop(_rule_guard);
             self.refresh_wsl_after_mihomo_change().await;
         }
         res
@@ -5482,6 +5744,7 @@ impl AntlaneEngine {
         self.ensure_config_writable()?;
         self.ensure_no_pending_switch_journal()?;
         let _rule_guard = self.rule_mutation_lock.lock().await;
+        self.ensure_mutation_preconditions_locked()?;
         self.check_preset_expected(expected_preset_id, expected_revision)?;
         let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
         let commit: Box<dyn FnOnce(Uuid, String) -> Result<()> + Send + '_> =
@@ -5516,6 +5779,7 @@ impl AntlaneEngine {
         self.ensure_config_writable()?;
         self.ensure_no_pending_switch_journal()?;
         let _rule_guard = self.rule_mutation_lock.lock().await;
+        self.ensure_mutation_preconditions_locked()?;
         let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
         let commit: Box<dyn FnOnce(Uuid, bool, Option<Uuid>) -> Result<()> + Send + '_> =
             Box::new(move |pid, was_active, next_active_id| {
@@ -5600,6 +5864,7 @@ impl AntlaneEngine {
         self.ensure_config_writable()?;
         self.ensure_no_pending_switch_journal()?;
         let _rule_guard = self.rule_mutation_lock.lock().await;
+        self.ensure_mutation_preconditions_locked()?;
         let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
         let commit: Box<dyn FnOnce(Option<Uuid>, Option<String>) -> Result<()> + Send + '_> =
             Box::new(move |tid, _tname| self.commit_active_preset_template_ref(None, None, tid));
@@ -5616,6 +5881,9 @@ impl AntlaneEngine {
                 Some(commit),
             )
             .await?;
+        if id.is_some() {
+            self.invalidate_pending_selection_auth_for_template(tpl.id);
+        }
         if reloaded {
             self.finalize_routing_template_reload().await;
         }
@@ -5638,7 +5906,9 @@ impl AntlaneEngine {
         caller_elevated: bool,
     ) -> Result<(RoutingTemplate, Vec<String>)> {
         self.ensure_config_writable()?;
+        self.ensure_no_pending_switch_journal()?;
         let _rule_guard = self.rule_mutation_lock.lock().await;
+        self.ensure_mutation_preconditions_locked()?;
         let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
         self.mihomo
             .duplicate_routing_template_for_caller(source_id, name, block_ipv6, caller_elevated)
@@ -5668,6 +5938,7 @@ impl AntlaneEngine {
         self.ensure_config_writable()?;
         self.ensure_no_pending_switch_journal()?;
         let _rule_guard = self.rule_mutation_lock.lock().await;
+        self.ensure_mutation_preconditions_locked()?;
         self.check_preset_expected(expected_preset_id, expected_revision)?;
         let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
         let commit: Box<dyn FnOnce(Option<Uuid>, Option<String>) -> Result<()> + Send + '_> =
@@ -5701,6 +5972,7 @@ impl AntlaneEngine {
         self.ensure_config_writable()?;
         self.ensure_no_pending_switch_journal()?;
         let _rule_guard = self.rule_mutation_lock.lock().await;
+        self.ensure_mutation_preconditions_locked()?;
         let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
         let commit: Box<dyn FnOnce(Uuid, bool) -> Result<()> + Send + '_> =
             Box::new(move |tid, was_active| {
@@ -5765,6 +6037,7 @@ impl AntlaneEngine {
         self.ensure_config_writable()?;
         self.ensure_no_pending_switch_journal()?;
         let _rule_guard = self.rule_mutation_lock.lock().await;
+        self.ensure_mutation_preconditions_locked()?;
         self.check_preset_expected(expected_preset_id, expected_revision)?;
         self.mihomo
             .check_mode_change_allowed_for_caller(mode, caller_elevated)?;
@@ -5838,6 +6111,7 @@ impl AntlaneEngine {
         self.ensure_config_writable()?;
         self.ensure_no_pending_switch_journal()?;
         let _rule_guard = self.rule_mutation_lock.lock().await;
+        self.ensure_mutation_preconditions_locked()?;
         self.check_preset_expected(expected_preset_id, expected_revision)?;
         self.mihomo
             .check_select_proxy_allowed_for_caller(group, caller_elevated)?;
@@ -5932,12 +6206,36 @@ impl AntlaneEngine {
         activate: bool,
         caller_elevated: bool,
     ) -> Result<MihomoProfile> {
+        self.import_mihomo_share_links_for_caller_expected(
+            name,
+            links_text,
+            activate,
+            caller_elevated,
+            None,
+            None,
+        )
+        .await
+    }
+
+    pub async fn import_mihomo_share_links_for_caller_expected(
+        &self,
+        name: String,
+        links_text: String,
+        activate: bool,
+        caller_elevated: bool,
+        expected_preset_id: Option<Uuid>,
+        expected_revision: Option<u64>,
+    ) -> Result<MihomoProfile> {
         self.ensure_config_writable()?;
         self.ensure_no_pending_switch_journal()?;
         let _rule_guard = self.rule_mutation_lock.lock().await;
+        self.ensure_mutation_preconditions_locked()?;
+        self.check_preset_expected(expected_preset_id, expected_revision)?;
         let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
         let commit: Box<dyn FnOnce(Uuid, String) -> Result<()> + Send + '_> =
-            Box::new(move |id, _name| self.commit_active_preset_profile_ref(None, None, id));
+            Box::new(move |id, _name| {
+                self.commit_active_preset_profile_ref(expected_preset_id, expected_revision, id)
+            });
         let res = self
             .mihomo
             .import_share_links_for_caller_with_preset_commit(
@@ -5950,6 +6248,9 @@ impl AntlaneEngine {
             )
             .await;
         self.sync_mihomo_runtime_to_state().await;
+        if res.is_ok() {
+            self.refresh_wsl_after_mihomo_change().await;
+        }
         res
     }
 
@@ -6394,25 +6695,84 @@ impl AntlaneEngine {
         res
     }
 
-    fn current_preset_status_fields(
-        &self,
-        fallback_policy: &DefaultAppPolicy,
-    ) -> (Uuid, String, u64, DefaultAppPolicy, usize) {
-        let reg = self.presets.read().unwrap();
-        let active = reg.presets.iter().find(|p| p.id == reg.active_preset_id);
-        let name = active
-            .map(|p| p.name.clone())
-            .unwrap_or_else(|| "Default".to_string());
-        let policy = active
-            .map(|p| p.default_app_policy.clone())
-            .unwrap_or_else(|| fallback_policy.clone());
-        (
-            reg.active_preset_id,
-            name,
-            reg.revision,
-            policy,
-            reg.presets.len(),
-        )
+    fn ensure_mutation_preconditions_locked(&self) -> Result<()> {
+        self.ensure_no_pending_switch_journal()?;
+        self.ensure_config_writable()?;
+        Ok(())
+    }
+
+    fn invalidate_pending_selection_auth_on_active_preset(&self) {
+        let mut reg_guard = self.presets.write().unwrap();
+        let active_id = reg_guard.active_preset_id;
+        let mut next = reg_guard.clone();
+        let mut modified = false;
+        if let Some(preset) = next.presets.iter_mut().find(|p| p.id == active_id) {
+            if preset.pending_selection_caller_elevated.is_some()
+                || !preset.pending_unverified_groups.is_empty()
+            {
+                clear_pending_selection_auth(preset);
+                preset.updated_at_ms = now_unix_ms();
+                modified = true;
+            }
+        }
+        if modified {
+            next.revision = next.revision.saturating_add(1);
+            if let Err(e) = save_presets_registry(&presets_path(&self.config_path), &next) {
+                warn!("Failed persisting invalidated active preset selection auth: {}", e);
+            } else {
+                *reg_guard = next;
+            }
+        }
+    }
+
+    fn invalidate_pending_selection_auth_for_profile(&self, profile_id: Uuid) {
+        let mut reg_guard = self.presets.write().unwrap();
+        let mut next = reg_guard.clone();
+        let now_ms = now_unix_ms();
+        let mut modified = false;
+        for preset in &mut next.presets {
+            if preset.active_profile_id == Some(profile_id)
+                && (preset.pending_selection_caller_elevated.is_some()
+                    || !preset.pending_unverified_groups.is_empty())
+            {
+                clear_pending_selection_auth(preset);
+                preset.updated_at_ms = now_ms;
+                modified = true;
+            }
+        }
+        if modified {
+            next.revision = next.revision.saturating_add(1);
+            if let Err(e) = save_presets_registry(&presets_path(&self.config_path), &next) {
+                warn!("Failed persisting invalidated profile preset selection auth: {}", e);
+            } else {
+                *reg_guard = next;
+            }
+        }
+    }
+
+    fn invalidate_pending_selection_auth_for_template(&self, template_id: Uuid) {
+        let mut reg_guard = self.presets.write().unwrap();
+        let mut next = reg_guard.clone();
+        let now_ms = now_unix_ms();
+        let mut modified = false;
+        for preset in &mut next.presets {
+            if preset.active_routing_template_id == Some(template_id)
+                && (preset.pending_selection_caller_elevated.is_some()
+                    || !preset.pending_unverified_groups.is_empty())
+            {
+                clear_pending_selection_auth(preset);
+                preset.updated_at_ms = now_ms;
+                modified = true;
+            }
+        }
+        if modified {
+            next.revision = next.revision.saturating_add(1);
+            if let Err(e) = save_presets_registry(&presets_path(&self.config_path), &next) {
+                warn!("Failed persisting invalidated template preset selection auth: {}", e);
+            } else {
+                *reg_guard = next;
+            }
+        }
     }
 
     pub fn is_rule_mutation_locked_or_recovery_pending(&self) -> bool {
@@ -6443,13 +6803,6 @@ impl AntlaneEngine {
         check_optimistic_concurrency(&reg, expected_preset_id, expected_revision)
     }
 
-    fn rollback_presets_registry_snapshot(&self, prev: PresetRegistry) {
-        if let Err(e) = save_presets_registry(&presets_path(&self.config_path), &prev) {
-            warn!("Failed rolling back presets.json snapshot: {}", e);
-        }
-        *self.presets.write().unwrap() = prev;
-    }
-
     fn commit_active_preset_edit_class_a<F>(
         &self,
         expected_preset_id: Option<Uuid>,
@@ -6459,7 +6812,8 @@ impl AntlaneEngine {
     where
         F: FnOnce(&mut ConfigPreset) -> Result<()>,
     {
-        let prev = self.presets.read().unwrap().clone();
+        let mut guard = self.presets.write().unwrap();
+        let prev = guard.clone();
         let mut next = prev.clone();
         check_optimistic_concurrency(&next, expected_preset_id, expected_revision)?;
         let active_id = next.active_preset_id;
@@ -6472,7 +6826,7 @@ impl AntlaneEngine {
         preset.updated_at_ms = now_unix_ms();
         next.revision = next.revision.saturating_add(1);
         save_presets_registry(&presets_path(&self.config_path), &next)?;
-        *self.presets.write().unwrap() = next;
+        *guard = next;
         Ok(prev)
     }
 
@@ -6576,10 +6930,7 @@ impl AntlaneEngine {
                     .group_selections
                     .insert(group.to_string(), proxy.to_string());
                 preset.group_selections_state = GroupSelectionsState::Snapshot;
-                preset.pending_unverified_groups.retain(|g| g != group);
-                if preset.pending_unverified_groups.is_empty() {
-                    preset.pending_selection_caller_elevated = None;
-                }
+                clear_pending_selection_auth(preset);
                 Ok(())
             },
         )
@@ -6821,7 +7172,11 @@ impl AntlaneEngine {
     ) -> Result<PresetSaveResult> {
         self.ensure_config_writable()?;
         self.ensure_no_pending_switch_journal()?;
+        if input.id.is_some_and(is_reserved_rule_id) {
+            return Err(anyhow!("预设 ID 为系统保留标识，不能用于配置方案"));
+        }
         let _rule_guard = self.rule_mutation_lock.lock().await;
+        self.ensure_mutation_preconditions_locked()?;
         self.check_preset_expected(expected_preset_id, expected_revision)?;
 
         let (proxies, block_ipv6) = {
@@ -6867,9 +7222,8 @@ impl AntlaneEngine {
                 existing.group_selections.clear();
                 existing.group_selections_state = GroupSelectionsState::FreshBlank;
             }
-            if profile_or_tpl_changed || mode_changed {
-                clear_pending_selection_auth(existing);
-            }
+            sanitize_reserved_rule_ids_in_rules(&mut existing.rules);
+            clear_pending_selection_auth(existing);
             existing.updated_at_ms = now_ms;
             saved_id = edit_id;
             touched_active = edit_id == next.active_preset_id;
@@ -6884,12 +7238,13 @@ impl AntlaneEngine {
             let clean_name = Self::validate_preset_name_unique(&next.presets, &input.name, None)?;
             let new_id = Uuid::new_v4();
             let new_preset = if let Some(src_id) = clone_from_id {
-                let src = next
+                let mut src = next
                     .presets
                     .iter()
                     .find(|p| p.id == src_id)
                     .ok_or_else(|| anyhow!("找不到用于复制的源预设 ({src_id})"))?
                     .clone();
+                sanitize_reserved_rule_ids_in_rules(&mut src.rules);
                 let same_yaml_combo = src.active_profile_id == input.active_profile_id
                     && src.active_routing_template_id == input.active_routing_template_id;
                 let (group_selections, group_selections_state) = if same_yaml_combo {
@@ -6968,6 +7323,7 @@ impl AntlaneEngine {
         self.ensure_config_writable()?;
         self.ensure_no_pending_switch_journal()?;
         let _rule_guard = self.rule_mutation_lock.lock().await;
+        self.ensure_mutation_preconditions_locked()?;
         let prev = self.presets.read().unwrap().clone();
         if prev.presets.len() >= MAX_PRESETS {
             return Err(anyhow!(
@@ -7012,6 +7368,7 @@ impl AntlaneEngine {
         self.ensure_config_writable()?;
         self.ensure_no_pending_switch_journal()?;
         let _rule_guard = self.rule_mutation_lock.lock().await;
+        self.ensure_mutation_preconditions_locked()?;
         let prev = self.presets.read().unwrap().clone();
         if prev.active_preset_id == preset_id {
             return Err(anyhow!("不能删除当前正在激活的预设，请先切换到其他预设"));
@@ -7048,38 +7405,37 @@ impl AntlaneEngine {
         self.ensure_config_writable()?;
         self.ensure_no_pending_switch_journal()?;
         let _rule_guard = self.rule_mutation_lock.lock().await;
+        self.ensure_mutation_preconditions_locked()?;
 
-        let (proxies, prev_policy, rules_snapshot, block_ipv6) = {
+        let (proxies, rules_snapshot, block_ipv6) = {
             let cfg = self.state.config.read().unwrap();
             (
                 cfg.proxies.clone(),
-                cfg.default_app_policy.clone(),
                 cfg.rules.clone(),
                 cfg.block_ipv6_on_proxy,
             )
         };
         self.validate_default_app_policy_input(&mut policy, &proxies)?;
 
-        let prev_presets = self.commit_active_preset_edit_class_a(
+        let _prev_presets = self.commit_active_preset_edit_class_a(
             expected_preset_id,
             expected_revision,
             |preset| {
                 preset.default_app_policy = policy.clone();
+                clear_pending_selection_auth(preset);
                 Ok(())
             },
         )?;
 
+        let mut errors = Vec::new();
         {
             let mut cfg = self.state.config.write().unwrap();
             cfg.default_app_policy = policy.clone();
             if let Err(e) = save_config(&self.config_path, &cfg) {
-                cfg.default_app_policy = prev_policy;
-                self.rollback_presets_registry_snapshot(prev_presets);
-                return Err(e);
+                errors.push(format!("写入 config.json 投影失败: {e}"));
             }
         }
         self.state.clear_caches();
-        let mut errors = Vec::new();
         if let Err(e) = self.sync_wfp_state().await {
             errors.push(format!("WFP 同步失败: {e}"));
         }
@@ -7220,6 +7576,7 @@ impl AntlaneEngine {
         self.ensure_no_pending_switch_journal()?;
 
         let _rule_guard = self.rule_mutation_lock.lock().await;
+        self.ensure_mutation_preconditions_locked()?;
         let mihomo_life = self.mihomo.lock_lifecycle().await;
 
         let prev_reg = self.presets.read().unwrap().clone();
@@ -7349,7 +7706,8 @@ impl AntlaneEngine {
             to_revision: next_revision,
             stage: PresetSwitchStage::Prepared,
             pre_switch_snapshot: PresetSwitchRollbackSnapshot {
-                prev_app_config: prev_app_cfg.clone(),
+                prev_default_app_policy: prev_app_cfg.default_app_policy.clone(),
+                prev_rules: prev_app_cfg.rules.clone(),
                 prev_mihomo_config: mihomo_cfg_snapshot.clone(),
                 prev_active_profile_id: rb.prev_active_profile_id,
                 prev_active_template_id: rb.prev_active_template_id,
@@ -7403,7 +7761,17 @@ impl AntlaneEngine {
         {
             Ok(outcome) => outcome,
             Err(e) => {
-                let _ = remove_preset_switch_journal(&self.config_path);
+                let rollback_incomplete = e
+                    .downcast_ref::<PresetRuntimeSwitchError>()
+                    .is_some_and(|err| err.rollback_incomplete);
+                if rollback_incomplete {
+                    let msg = format_pending_recovery_required(&format!(
+                        "预设切换运行态失败且回滚未完成（已保留恢复日志）: {e}"
+                    ));
+                    *self.config_error.write().unwrap() = Some(msg);
+                } else {
+                    let _ = remove_preset_switch_journal(&self.config_path);
+                }
                 self.sync_mihomo_runtime_to_state().await;
                 return Err(e);
             }
@@ -7433,11 +7801,18 @@ impl AntlaneEngine {
         next_reg.revision = next_revision;
 
         if let Err(save_err) = save_presets_registry(&presets_path(&self.config_path), &next_reg) {
-            let _ = self
+            let rb_res = self
                 .mihomo
                 .rollback_preset_runtime_locked(&mihomo_life, &rb, prev_app_cfg.block_ipv6_on_proxy)
                 .await;
-            let _ = remove_preset_switch_journal(&self.config_path);
+            if let Err(rb_err) = rb_res {
+                let msg = format_pending_recovery_required(&format!(
+                    "提交 presets.json 失败且运行态回滚未完成（已保留恢复日志）: {save_err}；回滚错误: {rb_err}"
+                ));
+                *self.config_error.write().unwrap() = Some(msg);
+            } else {
+                let _ = remove_preset_switch_journal(&self.config_path);
+            }
             self.sync_mihomo_runtime_to_state().await;
             return Err(save_err);
         }
@@ -7456,7 +7831,9 @@ impl AntlaneEngine {
             *cfg_guard = new_app_cfg.clone();
         }
         self.state.process_tree.update_rules(&new_app_cfg.rules);
+        let mut projections_ok = true;
         if let Err(e) = save_config(&self.config_path, &new_app_cfg) {
+            projections_ok = false;
             post_commit_errors.push(format!("写入 config.json 投影失败: {e}"));
         }
         if let Err(e) = self.mihomo.apply_preset_projection_to_mihomo_locked(
@@ -7470,12 +7847,15 @@ impl AntlaneEngine {
             target_ks_rules,
             target_non_ks_quic,
         ) {
+            projections_ok = false;
             post_commit_errors.push(format!("写入 mihomo 投影失败: {e}"));
         }
 
-        journal.stage = PresetSwitchStage::ProjectionsApplied;
-        if let Err(e) = write_preset_switch_journal(&self.config_path, &journal) {
-            post_commit_errors.push(format!("更新切换日志 Stage=ProjectionsApplied 失败: {e}"));
+        if projections_ok {
+            journal.stage = PresetSwitchStage::ProjectionsApplied;
+            if let Err(e) = write_preset_switch_journal(&self.config_path, &journal) {
+                post_commit_errors.push(format!("更新切换日志 Stage=ProjectionsApplied 失败: {e}"));
+            }
         }
 
         self.state.clear_caches();
@@ -7513,24 +7893,38 @@ impl AntlaneEngine {
                 post_commit_errors.push(format!("同步 WFP 锁定规则失败: {e}"));
             }
         }
-        let _ = self.mihomo.close_all_controller_connections().await;
+        if mihomo_cfg_snapshot.enabled {
+            if let Err(e) = self.mihomo.close_all_controller_connections().await {
+                post_commit_errors.push(format!("关闭存量 Mihomo 连接失败: {e}"));
+            }
+        }
         if mihomo_cfg_snapshot.dns.scope != DnsProxyScope::Off {
             let _ = flush_windows_dns_cache();
         }
         drop(mihomo_life);
         self.refresh_wsl_after_mihomo_change().await;
 
-        journal.stage = PresetSwitchStage::WfpSynchronized;
-        if let Err(e) = write_preset_switch_journal(&self.config_path, &journal) {
-            post_commit_errors.push(format!("更新切换日志 Stage=WfpSynchronized 失败: {e}"));
+        if post_commit_errors.is_empty() {
+            journal.stage = PresetSwitchStage::WfpSynchronized;
+            if let Err(e) = write_preset_switch_journal(&self.config_path, &journal) {
+                post_commit_errors.push(format!("更新切换日志 Stage=WfpSynchronized 失败: {e}"));
+            }
         }
 
-        if let Err(rm_err) = remove_preset_switch_journal(&self.config_path) {
+        if post_commit_errors.is_empty() {
+            if let Err(rm_err) = remove_preset_switch_journal(&self.config_path) {
+                let msg = format_pending_recovery_required(&format!(
+                    "预设切换已提交，但清理恢复日志失败: {rm_err}"
+                ));
+                *self.config_error.write().unwrap() = Some(msg.clone());
+                post_commit_errors.push(msg);
+            }
+        } else {
             let msg = format_pending_recovery_required(&format!(
-                "预设切换已提交，但清理恢复日志失败: {rm_err}"
+                "预设切换已提交，但后续投影或运行态同步未完成（已保留恢复日志）: {}",
+                post_commit_errors.join("；")
             ));
-            *self.config_error.write().unwrap() = Some(msg.clone());
-            post_commit_errors.push(msg);
+            *self.config_error.write().unwrap() = Some(msg);
         }
 
         Ok(PresetSwitchResult {
@@ -7604,6 +7998,7 @@ impl AntlaneEngine {
                     &cfg.wsl_proxy,
                     cfg.default_proxy_id,
                     &cfg.proxies,
+                    cfg.block_ipv6_on_proxy,
                 )
                 .await
             {
@@ -7634,8 +8029,14 @@ impl AntlaneEngine {
         Ok(load_automation_config_if_exists(&self.config_path)?.unwrap_or_default())
     }
 
-    pub fn save_automation_config(&self, mut config: AutomationConfig) -> Result<AutomationConfig> {
+    pub async fn save_automation_config(
+        &self,
+        mut config: AutomationConfig,
+    ) -> Result<AutomationConfig> {
         self.ensure_config_writable()?;
+        self.ensure_no_pending_switch_journal()?;
+        let _rule_guard = self.rule_mutation_lock.lock().await;
+        self.ensure_mutation_preconditions_locked()?;
         let reg = self.presets.read().unwrap().clone();
         let valid_ids: HashSet<Uuid> = reg.presets.iter().map(|p| p.id).collect();
         let mut seen_ids = HashSet::new();
@@ -7859,12 +8260,21 @@ impl AntlaneEngine {
                 }
             };
 
+        let (prev_presets_raw, prev_automation_raw) = if active_journal.has_v3_preset_baseline {
+            (
+                decode_journal_prev_presets_raw(&active_journal, &journal_path)?,
+                decode_journal_prev_automation_raw(&active_journal, &journal_path)?,
+            )
+        } else {
+            (
+                read_pre_import_config_bytes(&presets_path(&self.config_path))?,
+                read_pre_import_config_bytes(&automation_config_path(&self.config_path))?,
+            )
+        };
         let prev_presets_snapshot = self.presets.read().unwrap().clone();
         let prev_auto_snapshot = load_automation_config_if_exists(&self.config_path)
             .ok()
             .flatten();
-        let prev_presets_raw = std::fs::read(presets_path(&self.config_path)).ok();
-        let prev_automation_raw = std::fs::read(automation_config_path(&self.config_path)).ok();
 
         let rollback_backup_path = if had_config_error {
             None
@@ -8037,28 +8447,138 @@ impl AntlaneEngine {
             }
         };
 
-        if let Err(preset_save_err) = save_presets_registry(&presets_path(&self.config_path), &prepared.presets) {
-            let _ = restore_raw_config_file_atomic(
-                &presets_path(&self.config_path),
-                prev_presets_raw.as_deref(),
-            );
-            return Err(anyhow!(
-                "写入导入预设配置 (presets.json) 失败: {preset_save_err}"
-            ));
-        }
-        if let Err(auto_save_err) = save_automation_config_file(&self.config_path, &prepared.automation)
+        let post_mihomo_err = if let Err(preset_save_err) =
+            save_presets_registry(&presets_path(&self.config_path), &prepared.presets)
         {
-            let _ = restore_raw_config_file_atomic(
+            Some(anyhow!(
+                "写入导入预设配置 (presets.json) 失败: {preset_save_err}"
+            ))
+        } else if let Err(auto_save_err) =
+            save_automation_config_file(&self.config_path, &prepared.automation)
+        {
+            Some(anyhow!(
+                "写入导入 Wi-Fi 自动化配置 (automation.json) 失败: {auto_save_err}"
+            ))
+        } else {
+            None
+        };
+        if let Some(post_err) = post_mihomo_err {
+            let presets_restore_res = restore_raw_config_file_atomic(
                 &presets_path(&self.config_path),
                 prev_presets_raw.as_deref(),
             );
-            let _ = restore_raw_config_file_atomic(
+            let auto_restore_res = restore_raw_config_file_atomic(
                 &automation_config_path(&self.config_path),
                 prev_automation_raw.as_deref(),
             );
-            return Err(anyhow!(
-                "写入导入 Wi-Fi 自动化配置 (automation.json) 失败: {auto_save_err}"
-            ));
+            let prev_effective_rules = self.effective_mihomo_rules(&prev_app_config.rules);
+            let prev_bindings = extract_mihomo_rule_bindings_with_default(
+                &prev_effective_rules,
+                &prev_app_config.default_app_policy,
+            );
+            let prev_ks_rules = extract_mihomo_kill_switch_rules(&prev_effective_rules);
+            let prev_non_ks_allow_quic_auto = has_non_ks_allow_quic_auto_with_default(
+                &prev_effective_rules,
+                &prev_app_config.default_app_policy,
+            );
+            let mihomo_rollback_res = match active_journal.mihomo_snapshot_sha256.as_deref() {
+                Some(expected_sha) => {
+                    match read_and_verify_pending_mihomo_snapshot(
+                        &mihomo_snapshot_path,
+                        expected_sha,
+                    ) {
+                        Ok(snap) => {
+                            self.mihomo
+                                .rollback_from_pre_import_snapshot_locked(
+                                    &mihomo_life_guard,
+                                    &self.config_path,
+                                    &snap,
+                                    prev_app_config.proxies.clone(),
+                                    prev_bindings,
+                                    prev_ks_rules,
+                                    prev_non_ks_allow_quic_auto,
+                                    prev_app_config.system_updater.clone(),
+                                    prev_app_config.default_proxy_id,
+                                    prev_app_config.wsl_proxy.clone(),
+                                    prev_app_config.block_ipv6_on_proxy,
+                                )
+                                .await
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                None => Err(anyhow!("恢复日志缺少导入前 Mihomo 磁盘快照，无法自动回滚")),
+            };
+            self.sync_mihomo_runtime_to_state().await;
+
+            let mihomo_rollback_incomplete =
+                active_journal.mihomo_rollback_incomplete || mihomo_rollback_res.is_err();
+            let mut combined_err = post_err;
+            if let Err(ref m_err) = mihomo_rollback_res {
+                combined_err = anyhow!("{combined_err}；回滚内置 Mihomo 失败: {m_err}");
+            }
+            if let Err(ref p_err) = presets_restore_res {
+                combined_err = anyhow!("{combined_err}；恢复 presets.json 失败: {p_err}");
+            }
+            if let Err(ref a_err) = auto_restore_res {
+                combined_err = anyhow!("{combined_err}；恢复 automation.json 失败: {a_err}");
+            }
+
+            let prefer_raw_restore = had_config_error
+                || !created_new_journal
+                || prefer_raw_from_prior_journal
+                || baseline_raw.is_none();
+            let (mut rollback_err, main_rollback_ok) =
+                rollback_main_config_after_backup_failure_with_status(
+                    &self.config_error,
+                    had_config_error,
+                    prefer_raw_restore,
+                    &prev_app_config,
+                    baseline_raw.as_deref(),
+                    combined_err,
+                    |cfg| save_config(&self.config_path, cfg),
+                    |raw| restore_raw_config_file_atomic(&self.config_path, raw),
+                );
+            if main_rollback_ok
+                && !mihomo_rollback_incomplete
+                && presets_restore_res.is_ok()
+                && auto_restore_res.is_ok()
+            {
+                if let Err(rm_err) = remove_pending_backup_import_journal(&journal_path) {
+                    let rm_msg = format!(
+                        "写入预设/自动化配置失败且已全部回滚，但清理恢复日志 ({}) 失败；已暂停后续写入以防下次启动误触发旧基线恢复，请检查文件锁定/权限: {rm_err}",
+                        journal_path.display()
+                    );
+                    error!("{}", rm_msg);
+                    *self.config_error.write().unwrap() = Some(rm_msg.clone());
+                    rollback_err = anyhow!("{rollback_err}；{rm_msg}");
+                } else {
+                    let _ = remove_pending_mihomo_snapshot(&mihomo_snapshot_path);
+                }
+            } else {
+                active_journal.mihomo_rollback_incomplete = mihomo_rollback_incomplete;
+                active_journal.detail = Some(rollback_err.to_string());
+                if (mihomo_rollback_incomplete
+                    || presets_restore_res.is_err()
+                    || auto_restore_res.is_err())
+                    && self.config_error.read().unwrap().is_none()
+                {
+                    *self.config_error.write().unwrap() = Some(format!(
+                        "备份导入写入预设或自动化配置失败且回滚未完成，磁盘与内存状态可能不一致（已保留恢复日志并暂停后续配置写入，请检查文件锁定/权限后重新导入有效备份）: {rollback_err}"
+                    ));
+                }
+                if let Err(j_err) =
+                    write_pending_backup_import_journal(&journal_path, &active_journal)
+                {
+                    let j_msg = format!(
+                        "更新恢复日志 ({}) 状态失败（原导入前基线仍保留）: {j_err}",
+                        journal_path.display()
+                    );
+                    error!("{}", j_msg);
+                    rollback_err = anyhow!("{rollback_err}；{j_msg}");
+                }
+            }
+            return Err(rollback_err);
         }
         *self.presets.write().unwrap() = prepared.presets;
         {
@@ -8130,6 +8650,11 @@ impl AntlaneEngine {
                 prev_config_raw_b64: None,
                 mihomo_snapshot_sha256: None,
                 mihomo_rollback_incomplete: false,
+                has_v3_preset_baseline: false,
+                prev_presets_present: false,
+                prev_presets_raw_b64: None,
+                prev_automation_present: false,
+                prev_automation_raw_b64: None,
                 detail: Some(format!("清理恢复日志失败: {rm_err}")),
             };
             if write_pending_backup_import_journal(&journal_path, &committed_marker).is_ok() {
@@ -9134,6 +9659,16 @@ struct PendingBackupImportJournal {
     mihomo_snapshot_sha256: Option<String>,
     #[serde(default)]
     mihomo_rollback_incomplete: bool,
+    #[serde(default)]
+    has_v3_preset_baseline: bool,
+    #[serde(default)]
+    prev_presets_present: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prev_presets_raw_b64: Option<String>,
+    #[serde(default)]
+    prev_automation_present: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prev_automation_raw_b64: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     detail: Option<String>,
 }
@@ -9249,29 +9784,90 @@ fn read_pending_backup_import_journal(path: &Path) -> Result<Option<PendingBacku
             path.display()
         ));
     }
+    if journal.stage != BackupImportJournalStage::CommittedPendingCleanup
+        && journal.has_v3_preset_baseline
+    {
+        if journal.prev_presets_present && journal.prev_presets_raw_b64.is_none() {
+            return Err(anyhow!(
+                "备份导入恢复日志 ({}) 缺少备份前预设配置 (presets.json) 原始内容",
+                path.display()
+            ));
+        }
+        if journal.prev_automation_present && journal.prev_automation_raw_b64.is_none() {
+            return Err(anyhow!(
+                "备份导入恢复日志 ({}) 缺少备份前自动化配置 (automation.json) 原始内容",
+                path.display()
+            ));
+        }
+    }
     Ok(Some(journal))
+}
+
+fn encode_journal_optional_raw(raw: Option<&[u8]>) -> (bool, Option<String>) {
+    match raw {
+        Some(bytes) => (true, Some(base64_encode(bytes))),
+        None => (false, None),
+    }
+}
+
+fn decode_journal_optional_raw(
+    present: bool,
+    b64: Option<&str>,
+    label: &str,
+    journal_path: &Path,
+) -> Result<Option<Vec<u8>>> {
+    if !present {
+        return Ok(None);
+    }
+    let Some(b64) = b64 else {
+        return Err(anyhow!(
+            "备份导入恢复日志 ({}) 缺少{label}数据",
+            journal_path.display()
+        ));
+    };
+    let bytes = base64_decode(b64).ok_or_else(|| {
+        anyhow!(
+            "备份导入恢复日志 ({}) 中的{label}编码损坏，无法安全解码",
+            journal_path.display()
+        )
+    })?;
+    Ok(Some(bytes))
 }
 
 fn decode_journal_prev_config_raw(
     journal: &PendingBackupImportJournal,
     journal_path: &Path,
 ) -> Result<Option<Vec<u8>>> {
-    if !journal.prev_config_present {
-        return Ok(None);
-    }
-    let Some(b64) = journal.prev_config_raw_b64.as_deref() else {
-        return Err(anyhow!(
-            "备份导入恢复日志 ({}) 缺少备份前主配置数据",
-            journal_path.display()
-        ));
-    };
-    let bytes = base64_decode(b64).ok_or_else(|| {
-        anyhow!(
-            "备份导入恢复日志 ({}) 中的备份前主配置编码损坏，无法安全解码",
-            journal_path.display()
-        )
-    })?;
-    Ok(Some(bytes))
+    decode_journal_optional_raw(
+        journal.prev_config_present,
+        journal.prev_config_raw_b64.as_deref(),
+        "备份前主配置",
+        journal_path,
+    )
+}
+
+fn decode_journal_prev_presets_raw(
+    journal: &PendingBackupImportJournal,
+    journal_path: &Path,
+) -> Result<Option<Vec<u8>>> {
+    decode_journal_optional_raw(
+        journal.prev_presets_present,
+        journal.prev_presets_raw_b64.as_deref(),
+        "备份前预设配置 (presets.json)",
+        journal_path,
+    )
+}
+
+fn decode_journal_prev_automation_raw(
+    journal: &PendingBackupImportJournal,
+    journal_path: &Path,
+) -> Result<Option<Vec<u8>>> {
+    decode_journal_optional_raw(
+        journal.prev_automation_present,
+        journal.prev_automation_raw_b64.as_deref(),
+        "备份前自动化配置 (automation.json)",
+        journal_path,
+    )
 }
 
 fn remove_pending_backup_import_journal(path: &Path) -> Result<()> {
@@ -9310,6 +9906,15 @@ fn prepare_backup_import_journal_and_snapshot(
 
     if let Some(prev_journal) = reusable_journal {
         let decoded_raw = decode_journal_prev_config_raw(&prev_journal, journal_path)?;
+        let (decoded_prev_presets_raw, decoded_prev_automation_raw) =
+            if prev_journal.has_v3_preset_baseline {
+                (
+                    decode_journal_prev_presets_raw(&prev_journal, journal_path)?,
+                    decode_journal_prev_automation_raw(&prev_journal, journal_path)?,
+                )
+            } else {
+                (None, None)
+            };
         match prev_journal.mihomo_snapshot_sha256.as_deref() {
             Some(expected_sha) => {
                 let prev_snapshot = read_and_verify_pending_mihomo_snapshot(
@@ -9338,6 +9943,26 @@ fn prepare_backup_import_journal_and_snapshot(
                         )
                     },
                 )?;
+                if prev_journal.has_v3_preset_baseline {
+                    restore_raw_config_file_atomic(
+                        &presets_path(config_path),
+                        decoded_prev_presets_raw.as_deref(),
+                    )
+                    .map_err(|e| {
+                        anyhow!(
+                            "检测到旧恢复日志快照范围小于本次备份导入，尝试先恢复旧 presets.json 基线失败，已中止操作以保留原恢复快照: {e}"
+                        )
+                    })?;
+                    restore_raw_config_file_atomic(
+                        &automation_config_path(config_path),
+                        decoded_prev_automation_raw.as_deref(),
+                    )
+                    .map_err(|e| {
+                        anyhow!(
+                            "检测到旧恢复日志快照范围小于本次备份导入，尝试先恢复旧 automation.json 基线失败，已中止操作以保留原恢复快照: {e}"
+                        )
+                    })?;
+                }
                 restore_mihomo_pre_import_disk_snapshot(config_path, &prev_snapshot).map_err(
                     |e| {
                         anyhow!(
@@ -9351,6 +9976,26 @@ fn prepare_backup_import_journal_and_snapshot(
                 // while the old journal still references its previous SHA-256.
                 let full_snapshot =
                     capture_mihomo_pre_import_disk_snapshot(config_path, true, true, true)?;
+                let (
+                    prev_presets_present,
+                    prev_presets_raw_b64,
+                    prev_automation_present,
+                    prev_automation_raw_b64,
+                ) = if prev_journal.has_v3_preset_baseline {
+                    (
+                        prev_journal.prev_presets_present,
+                        prev_journal.prev_presets_raw_b64,
+                        prev_journal.prev_automation_present,
+                        prev_journal.prev_automation_raw_b64,
+                    )
+                } else {
+                    let presets_raw = read_pre_import_config_bytes(&presets_path(config_path))?;
+                    let auto_raw =
+                        read_pre_import_config_bytes(&automation_config_path(config_path))?;
+                    let (pp, pb) = encode_journal_optional_raw(presets_raw.as_deref());
+                    let (ap, ab) = encode_journal_optional_raw(auto_raw.as_deref());
+                    (pp, pb, ap, ab)
+                };
                 remove_pending_backup_import_journal(journal_path).map_err(|e| {
                     anyhow!(
                         "旧窄范围恢复事务已回滚至基线，但清理旧恢复日志 ({}) 失败，无法安全扩展快照范围: {e}",
@@ -9366,10 +10011,8 @@ fn prepare_backup_import_journal_and_snapshot(
                             )
                         },
                     )?;
-                let (prev_config_present, prev_config_raw_b64) = match decoded_raw.as_deref() {
-                    Some(bytes) => (true, Some(base64_encode(bytes))),
-                    None => (false, None),
-                };
+                let (prev_config_present, prev_config_raw_b64) =
+                    encode_journal_optional_raw(decoded_raw.as_deref());
                 let widened_journal = PendingBackupImportJournal {
                     schema_version: 1,
                     created_at_ms: now_unix_ms(),
@@ -9378,6 +10021,11 @@ fn prepare_backup_import_journal_and_snapshot(
                     prev_config_raw_b64,
                     mihomo_snapshot_sha256: Some(full_snapshot_sha256),
                     mihomo_rollback_incomplete: prev_journal.mihomo_rollback_incomplete,
+                    has_v3_preset_baseline: true,
+                    prev_presets_present,
+                    prev_presets_raw_b64,
+                    prev_automation_present,
+                    prev_automation_raw_b64,
                     detail: prev_journal.detail,
                 };
                 if let Err(e) = write_pending_backup_import_journal(journal_path, &widened_journal)
@@ -9401,9 +10049,19 @@ fn prepare_backup_import_journal_and_snapshot(
                     ));
                 }
                 // StagingMainConfig without Mihomo snapshot: Mihomo was not mutated yet.
-                // Recover config.json to baseline and retire the old journal before creating
-                // a fresh full-baseline snapshot.
+                // Recover config.json (and presets/automation if present in journal) to baseline
+                // and retire the old journal before creating a fresh full-baseline snapshot.
                 restore_raw_config_file_atomic(config_path, decoded_raw.as_deref())?;
+                if prev_journal.has_v3_preset_baseline {
+                    restore_raw_config_file_atomic(
+                        &presets_path(config_path),
+                        decoded_prev_presets_raw.as_deref(),
+                    )?;
+                    restore_raw_config_file_atomic(
+                        &automation_config_path(config_path),
+                        decoded_prev_automation_raw.as_deref(),
+                    )?;
+                }
                 remove_pending_backup_import_journal(journal_path)?;
                 let _ = remove_pending_mihomo_snapshot(mihomo_snapshot_path);
             }
@@ -9411,6 +10069,8 @@ fn prepare_backup_import_journal_and_snapshot(
     }
 
     let disk_raw = read_pre_import_config_bytes(config_path)?;
+    let presets_raw = read_pre_import_config_bytes(&presets_path(config_path))?;
+    let automation_raw = read_pre_import_config_bytes(&automation_config_path(config_path))?;
     // Always capture the full Mihomo baseline (mihomo.json + profiles + routing templates) on
     // initial import so any future retry with a wider backup is already covered without widening.
     let mihomo_snapshot = capture_mihomo_pre_import_disk_snapshot(config_path, true, true, true)?;
@@ -9421,10 +10081,12 @@ fn prepare_backup_import_journal_and_snapshot(
                 mihomo_snapshot_path.display()
             )
         })?;
-    let (prev_config_present, prev_config_raw_b64) = match disk_raw.as_deref() {
-        Some(bytes) => (true, Some(base64_encode(bytes))),
-        None => (false, None),
-    };
+    let (prev_config_present, prev_config_raw_b64) =
+        encode_journal_optional_raw(disk_raw.as_deref());
+    let (prev_presets_present, prev_presets_raw_b64) =
+        encode_journal_optional_raw(presets_raw.as_deref());
+    let (prev_automation_present, prev_automation_raw_b64) =
+        encode_journal_optional_raw(automation_raw.as_deref());
     let journal = PendingBackupImportJournal {
         schema_version: 1,
         created_at_ms: now_unix_ms(),
@@ -9433,6 +10095,11 @@ fn prepare_backup_import_journal_and_snapshot(
         prev_config_raw_b64,
         mihomo_snapshot_sha256: Some(mihomo_snapshot_sha256),
         mihomo_rollback_incomplete: false,
+        has_v3_preset_baseline: true,
+        prev_presets_present,
+        prev_presets_raw_b64,
+        prev_automation_present,
+        prev_automation_raw_b64,
         detail: None,
     };
     if let Err(e) = write_pending_backup_import_journal(journal_path, &journal) {
@@ -9487,8 +10154,46 @@ fn load_config_state_with_recovery(path: &Path) -> ConfigLoadState {
             ));
         }
     };
+    let (prev_presets_raw, prev_automation_raw) = if journal.has_v3_preset_baseline {
+        let p = match decode_journal_prev_presets_raw(&journal, &journal_path) {
+            Ok(raw) => raw,
+            Err(err) => {
+                return ConfigLoadState::Failed(format!(
+                    "检测到备份导入恢复日志 ({}) 预设基线数据损坏，已拒绝加载可能未提交的 {} 并暂停后续写入；请核查后重新导入有效备份: {}",
+                    journal_path.display(),
+                    path.display(),
+                    err
+                ));
+            }
+        };
+        let a = match decode_journal_prev_automation_raw(&journal, &journal_path) {
+            Ok(raw) => raw,
+            Err(err) => {
+                return ConfigLoadState::Failed(format!(
+                    "检测到备份导入恢复日志 ({}) 自动化基线数据损坏，已拒绝加载可能未提交的 {} 并暂停后续写入；请核查后重新导入有效备份: {}",
+                    journal_path.display(),
+                    path.display(),
+                    err
+                ));
+            }
+        };
+        (p, a)
+    } else {
+        (None, None)
+    };
 
     let restore_res = restore_raw_config_file_atomic(path, prev_raw.as_deref());
+    let (presets_restore_res, auto_restore_res) = if journal.has_v3_preset_baseline {
+        (
+            restore_raw_config_file_atomic(&presets_path(path), prev_presets_raw.as_deref()),
+            restore_raw_config_file_atomic(
+                &automation_config_path(path),
+                prev_automation_raw.as_deref(),
+            ),
+        )
+    } else {
+        (Ok(()), Ok(()))
+    };
     let needs_mihomo_recovery = journal.mihomo_rollback_incomplete
         || journal.stage == BackupImportJournalStage::MutatingMihomo;
 
@@ -9510,23 +10215,38 @@ fn load_config_state_with_recovery(path: &Path) -> ConfigLoadState {
             .filter(|s| !s.trim().is_empty())
             .map(|s| format!("（原失败详情: {s}）"))
             .unwrap_or_default();
+        let extra_v3_err = || -> String {
+            let mut parts = Vec::new();
+            if let Err(ref p_err) = presets_restore_res {
+                parts.push(format!("presets.json={p_err}"));
+            }
+            if let Err(ref a_err) = auto_restore_res {
+                parts.push(format!("automation.json={a_err}"));
+            }
+            if parts.is_empty() {
+                String::new()
+            } else {
+                format!("；预设/自动化配置恢复失败: {}", parts.join("；"))
+            }
+        };
 
         if journal.mihomo_rollback_incomplete {
+            let v3_suffix = extra_v3_err();
             return match (&restore_res, &mihomo_restore_res) {
                 (Ok(()), Ok(())) => ConfigLoadState::Failed(format!(
-                    "检测到上次备份导入在回滚内置 Mihomo 内核配置时未完成；启动时已将主配置 ({}) 与 Mihomo 快照优先恢复至导入前同一版本，但仍保持恢复写暂停限制，请确认配置状态无误后重新导入有效备份{detail_suffix}",
+                    "检测到上次备份导入在回滚内置 Mihomo 内核配置时未完成；启动时已将主配置 ({}) 与 Mihomo 快照优先恢复至导入前同一版本，但仍保持恢复写暂停限制，请确认配置状态无误后重新导入有效备份{v3_suffix}{detail_suffix}",
                     path.display()
                 )),
                 (Ok(()), Err(m_err)) => ConfigLoadState::Failed(format!(
-                    "检测到上次备份导入在回滚内置 Mihomo 内核配置时未完成，磁盘与内核运行状态可能不一致；已恢复主配置 ({}) 至导入前基线，但自动恢复 Mihomo 快照失败（仍暂停后续配置写入，请检查文件锁定/权限后重新导入有效备份）: {m_err}{detail_suffix}",
+                    "检测到上次备份导入在回滚内置 Mihomo 内核配置时未完成，磁盘与内核运行状态可能不一致；已恢复主配置 ({}) 至导入前基线，但自动恢复 Mihomo 快照失败（仍暂停后续配置写入，请检查文件锁定/权限后重新导入有效备份）: {m_err}{v3_suffix}{detail_suffix}",
                     path.display()
                 )),
                 (Err(restore_err), Ok(())) => ConfigLoadState::Failed(format!(
-                    "检测到上次备份导入回滚失败且内置 Mihomo 回滚未完成；启动自动恢复 Mihomo 快照成功，但恢复主配置 ({}) 失败（已拒绝加载未提交配置并暂停后续写入，请检查文件锁定/权限后重新导入有效备份）: {restore_err}{detail_suffix}",
+                    "检测到上次备份导入回滚失败且内置 Mihomo 回滚未完成；启动自动恢复 Mihomo 快照成功，但恢复主配置 ({}) 失败（已拒绝加载未提交配置并暂停后续写入，请检查文件锁定/权限后重新导入有效备份）: {restore_err}{v3_suffix}{detail_suffix}",
                     path.display()
                 )),
                 (Err(restore_err), Err(m_err)) => ConfigLoadState::Failed(format!(
-                    "检测到上次备份导入回滚失败且内置 Mihomo 回滚未完成；启动自动恢复主配置 ({}) 与 Mihomo 快照均失败（已拒绝加载未提交配置并暂停后续写入，请检查文件锁定/权限后重新导入有效备份）: 主配置={restore_err}；Mihomo={m_err}{detail_suffix}",
+                    "检测到上次备份导入回滚失败且内置 Mihomo 回滚未完成；启动自动恢复主配置 ({}) 与 Mihomo 快照均失败（已拒绝加载未提交配置并暂停后续写入，请检查文件锁定/权限后重新导入有效备份）: 主配置={restore_err}；Mihomo={m_err}{v3_suffix}{detail_suffix}",
                     path.display()
                 )),
             };
@@ -9537,15 +10257,25 @@ fn load_config_state_with_recovery(path: &Path) -> ConfigLoadState {
                 Ok(()) => "（Mihomo 快照已恢复至导入前基线）".to_string(),
                 Err(m_err) => format!("；且恢复 Mihomo 快照失败: {m_err}"),
             };
+            let v3_suffix = extra_v3_err();
             return ConfigLoadState::Failed(format!(
-                "检测到导入中途中断的备份恢复日志，启动自动恢复主配置 ({}) 失败（已拒绝加载未提交配置并暂停后续写入，请检查文件锁定/权限后重新导入有效备份）: {restore_err}{m_suffix}",
+                "检测到导入中途中断的备份恢复日志，启动自动恢复主配置 ({}) 失败（已拒绝加载未提交配置并暂停后续写入，请检查文件锁定/权限后重新导入有效备份）: {restore_err}{m_suffix}{v3_suffix}",
                 path.display()
             ));
         }
 
         if let Err(m_err) = mihomo_restore_res {
+            let v3_suffix = extra_v3_err();
             return ConfigLoadState::Failed(format!(
-                "检测到导入中途中断的备份恢复日志，已恢复主配置 ({}) 至导入前基线，但恢复同版本 Mihomo 快照失败（已拒绝解除写暂停限制，请检查文件锁定/权限后重新导入有效备份）: {m_err}",
+                "检测到导入中途中断的备份恢复日志，已恢复主配置 ({}) 至导入前基线，但恢复同版本 Mihomo 快照失败（已拒绝解除写暂停限制，请检查文件锁定/权限后重新导入有效备份）: {m_err}{v3_suffix}",
+                path.display()
+            ));
+        }
+
+        let v3_suffix = extra_v3_err();
+        if !v3_suffix.is_empty() {
+            return ConfigLoadState::Failed(format!(
+                "检测到导入中途中断的备份恢复日志，已恢复主配置 ({}) 与 Mihomo 快照，但恢复 presets.json / automation.json 基线失败（已拒绝解除写暂停限制，请检查文件锁定/权限后重新导入有效备份）{v3_suffix}",
                 path.display()
             ));
         }
@@ -9572,6 +10302,18 @@ fn load_config_state_with_recovery(path: &Path) -> ConfigLoadState {
             "检测到未完成或回滚失败的备份导入，启动自动恢复主配置 ({}) 失败（已拒绝加载可能未提交的配置并暂停后续写入，请检查文件锁定/权限后重新导入有效备份）: {}",
             path.display(),
             restore_err
+        ));
+    }
+    if let Err(p_err) = presets_restore_res {
+        return ConfigLoadState::Failed(format!(
+            "检测到未完成的备份导入，已恢复主配置 ({})，但恢复 presets.json 基线失败（已拒绝解除写暂停限制，请检查文件锁定/权限后重新导入有效备份）: {p_err}",
+            path.display()
+        ));
+    }
+    if let Err(a_err) = auto_restore_res {
+        return ConfigLoadState::Failed(format!(
+            "检测到未完成的备份导入，已恢复主配置 ({})，但恢复 automation.json 基线失败（已拒绝解除写暂停限制，请检查文件锁定/权限后重新导入有效备份）: {a_err}",
+            path.display()
         ));
     }
 
@@ -9825,21 +10567,21 @@ pub(crate) fn normalize_and_validate_custom_proxy(
     Ok(proxy)
 }
 
-pub(crate) fn sanitize_reserved_rule_ids(cfg: &mut AppConfig) -> usize {
-    let mut used_ids: HashSet<Uuid> = cfg
-        .rules
+pub(crate) fn is_reserved_rule_id(id: Uuid) -> bool {
+    id == DEFAULT_POLICY_RULE_ID || id == SYSTEM_UPDATER_RULE_ID || is_run_session_id(id)
+}
+
+pub(crate) fn sanitize_reserved_rule_ids_in_rules(rules: &mut [AppRule]) -> usize {
+    let mut used_ids: HashSet<Uuid> = rules
         .iter()
         .map(|r| r.id)
-        .filter(|id| *id != SYSTEM_UPDATER_RULE_ID && !is_run_session_id(*id))
+        .filter(|id| !is_reserved_rule_id(*id))
         .collect();
     let mut sanitized = 0usize;
-    for rule in &mut cfg.rules {
-        if rule.id == SYSTEM_UPDATER_RULE_ID || is_run_session_id(rule.id) {
+    for rule in rules.iter_mut() {
+        if is_reserved_rule_id(rule.id) {
             let mut replacement = Uuid::new_v4();
-            while replacement == SYSTEM_UPDATER_RULE_ID
-                || is_run_session_id(replacement)
-                || !used_ids.insert(replacement)
-            {
+            while is_reserved_rule_id(replacement) || !used_ids.insert(replacement) {
                 replacement = Uuid::new_v4();
             }
             warn!(
@@ -9851,6 +10593,10 @@ pub(crate) fn sanitize_reserved_rule_ids(cfg: &mut AppConfig) -> usize {
         }
     }
     sanitized
+}
+
+pub(crate) fn sanitize_reserved_rule_ids(cfg: &mut AppConfig) -> usize {
+    sanitize_reserved_rule_ids_in_rules(&mut cfg.rules)
 }
 
 pub(crate) fn migrate_legacy_external_proxy_rules(cfg: &mut AppConfig) -> (usize, usize) {
@@ -13858,6 +14604,11 @@ rules:
             prev_config_raw_b64: Some(base64_encode(&old_bytes)),
             mihomo_snapshot_sha256: None,
             mihomo_rollback_incomplete: false,
+            has_v3_preset_baseline: false,
+            prev_presets_present: false,
+            prev_presets_raw_b64: None,
+            prev_automation_present: false,
+            prev_automation_raw_b64: None,
             detail: Some("rollback denied".to_string()),
         };
         write_pending_backup_import_journal(&blocked_journal_path, &journal).unwrap();
@@ -13889,6 +14640,11 @@ rules:
             prev_config_raw_b64: Some(base64_encode(&old_bytes)),
             mihomo_snapshot_sha256: None,
             mihomo_rollback_incomplete: true,
+            has_v3_preset_baseline: false,
+            prev_presets_present: false,
+            prev_presets_raw_b64: None,
+            prev_automation_present: false,
+            prev_automation_raw_b64: None,
             detail: Some("自动回滚恢复失败: mihomo locked".to_string()),
         };
         write_pending_backup_import_journal(&mihomo_journal_path, &mihomo_journal).unwrap();
@@ -13985,6 +14741,11 @@ rules:
             prev_config_raw_b64: Some(base64_encode(&old_bytes)),
             mihomo_snapshot_sha256: None,
             mihomo_rollback_incomplete: false,
+            has_v3_preset_baseline: false,
+            prev_presets_present: false,
+            prev_presets_raw_b64: None,
+            prev_automation_present: false,
+            prev_automation_raw_b64: None,
             detail: None,
         };
         write_pending_backup_import_journal(&clean_journal_path, &clean_journal).unwrap();
@@ -14044,6 +14805,11 @@ rules:
             prev_config_raw_b64: Some(base64_encode(&old_bytes)),
             mihomo_snapshot_sha256: Some(snap_sha.clone()),
             mihomo_rollback_incomplete: false,
+            has_v3_preset_baseline: false,
+            prev_presets_present: false,
+            prev_presets_raw_b64: None,
+            prev_automation_present: false,
+            prev_automation_raw_b64: None,
             detail: None,
         };
         write_pending_backup_import_journal(&crash_journal_path, &crash_journal).unwrap();
@@ -14133,6 +14899,11 @@ rules:
             prev_config_raw_b64: None,
             mihomo_snapshot_sha256: None,
             mihomo_rollback_incomplete: false,
+            has_v3_preset_baseline: false,
+            prev_presets_present: false,
+            prev_presets_raw_b64: None,
+            prev_automation_present: false,
+            prev_automation_raw_b64: None,
             detail: Some("transient lock".into()),
         };
         write_pending_backup_import_journal(&committed_journal_path, &committed_journal).unwrap();
@@ -14164,6 +14935,11 @@ rules:
             prev_config_raw_b64: None,
             mihomo_snapshot_sha256: None,
             mihomo_rollback_incomplete: false,
+            has_v3_preset_baseline: false,
+            prev_presets_present: false,
+            prev_presets_raw_b64: None,
+            prev_automation_present: false,
+            prev_automation_raw_b64: None,
             detail: None,
         };
         write_pending_backup_import_journal(&absent_journal_path, &absent_journal).unwrap();
@@ -14650,6 +15426,11 @@ rules:
             prev_config_raw_b64: Some(base64_encode(&v0_cfg_bytes)),
             mihomo_snapshot_sha256: Some(narrow_sha),
             mihomo_rollback_incomplete: false,
+            has_v3_preset_baseline: false,
+            prev_presets_present: false,
+            prev_presets_raw_b64: None,
+            prev_automation_present: false,
+            prev_automation_raw_b64: None,
             detail: None,
         };
         write_pending_backup_import_journal(&journal_path, &narrow_journal).unwrap();
@@ -16819,12 +17600,16 @@ rules:
                     target_preset_id: work_id,
                 }],
             })
+            .await
             .unwrap();
         let err = engine.delete_preset(work_id).await.unwrap_err();
         assert!(err.to_string().contains("Wi-Fi 自动化规则"));
 
         // Removing automation ref allows deleting non-active Work preset
-        engine.save_automation_config(AutomationConfig::default()).unwrap();
+        engine
+            .save_automation_config(AutomationConfig::default())
+            .await
+            .unwrap();
         engine.delete_preset(work_id).await.unwrap();
 
         // DefaultAppPolicy::Proxy bindings & allow_quic auto helper check
@@ -17064,7 +17849,8 @@ rules:
             to_revision: res.revision + 1,
             stage: PresetSwitchStage::RuntimePrepared,
             pre_switch_snapshot: PresetSwitchRollbackSnapshot {
-                prev_app_config: AppConfig::default(),
+                prev_default_app_policy: DefaultAppPolicy::Direct,
+                prev_rules: Vec::new(),
                 prev_mihomo_config: MihomoConfig::default(),
                 prev_active_profile_id: None,
                 prev_active_template_id: None,
@@ -17149,7 +17935,8 @@ rules:
             to_revision: 3,
             stage: PresetSwitchStage::RuntimePrepared,
             pre_switch_snapshot: PresetSwitchRollbackSnapshot {
-                prev_app_config: AppConfig::default(),
+                prev_default_app_policy: DefaultAppPolicy::Direct,
+                prev_rules: Vec::new(),
                 prev_mihomo_config: MihomoConfig::default(),
                 prev_active_profile_id: Some(p1),
                 prev_active_template_id: None,
@@ -17313,6 +18100,7 @@ rules:
                     target_preset_id: second_id,
                 }],
             })
+            .await
             .unwrap();
         engine.wfp_active.store(true, Ordering::SeqCst);
         engine.persistent_rules.store(2, Ordering::SeqCst);
@@ -17370,6 +18158,11 @@ rules:
             prev_config_raw_b64: Some(base64_encode(&backup_bytes)),
             mihomo_snapshot_sha256: None,
             mihomo_rollback_incomplete: false,
+            has_v3_preset_baseline: false,
+            prev_presets_present: false,
+            prev_presets_raw_b64: None,
+            prev_automation_present: false,
+            prev_automation_raw_b64: None,
             detail: None,
         };
         write_pending_backup_import_journal(
@@ -17382,6 +18175,7 @@ rules:
                 enabled: true,
                 ..AutomationConfig::default()
             })
+            .await
             .unwrap();
         write_emergency_unlock_marker(&cfg_path).unwrap();
 
@@ -17743,6 +18537,1105 @@ rules:
 
         std::fs::remove_dir_all(&p_path).unwrap();
         std::fs::write(&p_path, orig_presets_bytes).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn switch_preset_journal_excludes_proxy_passwords_and_preserves_journal_on_post_commit_failure() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_switch_post_commit_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+
+        // Configure custom proxy with sensitive password and a DPAPI-prefixed password
+        let mut init_cfg = AppConfig::default();
+        init_cfg.proxies.push(antlane_common::ProxyServerConfig {
+            id: Uuid::new_v4(),
+            name: "SecretProxy".into(),
+            protocol: antlane_common::ProxyProtocol::Socks5,
+            host: "198.51.100.10".into(),
+            port: 1080,
+            username: Some("alice".into()),
+            password: Some("super-secret-proxy-password-999".into()),
+            udp_enabled: true,
+            probe_target: None,
+            tls: false,
+            tls_server_name: None,
+        });
+        init_cfg.proxies.push(antlane_common::ProxyServerConfig {
+            id: Uuid::new_v4(),
+            name: "DpapiProxy".into(),
+            protocol: antlane_common::ProxyProtocol::Http,
+            host: "198.51.100.11".into(),
+            port: 8080,
+            username: Some("bob".into()),
+            password: Some("dpapi:deadbeef-encrypted-secret".into()),
+            udp_enabled: true,
+            probe_target: None,
+            tls: false,
+            tls_server_name: None,
+        });
+        std::fs::write(&cfg_path, serde_json::to_vec_pretty(&init_cfg).unwrap()).unwrap();
+
+        let p1 = Uuid::new_v4();
+        let sample_yaml = "proxies:\n  - name: NodeA\n    type: ss\n    server: 198.51.100.1\n    port: 443\nproxy-groups:\n  - name: Proxy\n    type: select\n    proxies:\n      - NodeA\n      - DIRECT\nrules:\n  - MATCH,Proxy\n";
+        write_test_profile(&dir, p1, "Sub1", sample_yaml);
+
+        let engine = AntlaneEngine::new_offline_for_test(cfg_path.clone());
+        let saved_work = engine
+            .save_preset(
+                ConfigPresetInput {
+                    id: None,
+                    name: "Work".into(),
+                    default_app_policy: DefaultAppPolicy::Direct,
+                    active_profile_id: Some(p1),
+                    active_routing_template_id: None,
+                    mihomo_mode: MihomoMode::Rule,
+                    allow_standard_user_switch: true,
+                },
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let work_id = saved_work.preset.id;
+        engine
+            .save_preset(
+                ConfigPresetInput {
+                    id: Some(DEFAULT_PRESET_ID),
+                    name: "Default".into(),
+                    default_app_policy: DefaultAppPolicy::Direct,
+                    active_profile_id: Some(p1),
+                    active_routing_template_id: None,
+                    mihomo_mode: MihomoMode::Rule,
+                    allow_standard_user_switch: true,
+                },
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        // Attach running mock Mihomo whose DELETE /connections returns 500
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    if first_line.starts_with("DELETE /connections") {
+                        let _ = s
+                            .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    } else if first_line.starts_with("GET /proxies") {
+                        let body = r#"{"proxies":{"Proxy":{"name":"Proxy","type":"Selector","now":"NodeA","all":["NodeA","DIRECT"]}}}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    } else {
+                        let _ = s
+                            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    }
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+        engine
+            .mihomo
+            .attach_mock_runtime_for_test(&cfg_path, port, p1)
+            .await;
+
+        // Concurrent queued switch waiting on rule_mutation_lock (P2 #3) while first switch fails post-commit
+        let eng_queued = Arc::new(engine);
+        let lock_guard = eng_queued.rule_mutation_lock.lock().await;
+        let eng_1 = Arc::clone(&eng_queued);
+        let jh1 = tokio::spawn(async move {
+            eng_1
+                .switch_preset_for_caller(work_id, true, None)
+                .await
+        });
+        let eng_2 = Arc::clone(&eng_queued);
+        let jh2 = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            eng_2
+                .switch_preset_for_caller(DEFAULT_PRESET_ID, true, None)
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        drop(lock_guard);
+
+        let res1 = jh1.await.unwrap().expect("post-commit failure must return Ok(committed=true)");
+        assert!(res1.committed);
+        assert_eq!(res1.active_preset_id, work_id);
+        assert!(res1.apply_error.is_some());
+
+        // Journal MUST remain on disk AND contain NO plaintext/DPAPI proxy passwords!
+        let journal_path = pending_preset_switch_journal_path(&cfg_path);
+        assert!(journal_path.is_file(), "journal must survive post-commit failure");
+        let journal_raw = std::fs::read_to_string(&journal_path).unwrap();
+        assert!(!journal_raw.contains("super-secret-proxy-password-999"));
+        assert!(!journal_raw.contains("dpapi:deadbeef-encrypted-secret"));
+        assert!(!journal_raw.contains("prev_app_config"));
+        let journal = read_preset_switch_journal(&cfg_path).unwrap().unwrap();
+        assert_eq!(journal.stage, PresetSwitchStage::ProjectionsApplied);
+
+        // config_error has PENDING_RECOVERY_REQUIRED and queued/subsequent switch is blocked!
+        let cfg_err = eng_queued.config_error.read().unwrap().clone().unwrap();
+        assert!(antlane_common::ipc::is_pending_recovery_required(&cfg_err));
+
+        let err2 = jh2.await.unwrap().unwrap_err();
+        assert!(
+            antlane_common::ipc::is_pending_recovery_required(&err2.to_string()),
+            "queued switch waiting on rule_mutation_lock must see PENDING_RECOVERY_REQUIRED: {err2}"
+        );
+
+        let err3 = eng_queued
+            .switch_preset_for_caller(DEFAULT_PRESET_ID, true, None)
+            .await
+            .unwrap_err();
+        assert!(antlane_common::ipc::is_pending_recovery_required(&err3.to_string()));
+
+        // Startup CommittedRollForward projection failure (save_config blocked by read-only config.json)
+        // preserves journal & sets PENDING_RECOVERY_REQUIRED!
+        let orig_cfg_bytes = std::fs::read(&cfg_path).unwrap();
+        let mut stale_disk_cfg: AppConfig = serde_json::from_slice(&orig_cfg_bytes).unwrap();
+        stale_disk_cfg.default_app_policy = DefaultAppPolicy::Block;
+        save_config(&cfg_path, &stale_disk_cfg).unwrap();
+        let mut ro_perms = std::fs::metadata(&cfg_path).unwrap().permissions();
+        ro_perms.set_readonly(true);
+        std::fs::set_permissions(&cfg_path, ro_perms).unwrap();
+
+        let eng_restart = AntlaneEngine::new_offline_for_test(cfg_path.clone());
+        assert!(journal_path.is_file(), "journal must remain when startup roll-forward fails");
+        let restart_err = eng_restart.config_error.read().unwrap().clone().unwrap();
+        assert!(
+            antlane_common::ipc::is_pending_recovery_required(&restart_err),
+            "unexpected restart_err: {restart_err}"
+        );
+
+        let mut rw_perms = std::fs::metadata(&cfg_path).unwrap().permissions();
+        rw_perms.set_readonly(false);
+        std::fs::set_permissions(&cfg_path, rw_perms).unwrap();
+        std::fs::write(&cfg_path, orig_cfg_bytes).unwrap();
+        eng_queued.mihomo.detach_mock_runtime_for_test().await;
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn switch_preset_incomplete_runtime_rollback_keeps_journal_and_blocks_next_switch() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_switch_rb_incomplete_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+
+        let p1 = Uuid::new_v4();
+        let yaml = "proxies:\n  - name: NodeA\n    type: ss\n    server: 198.51.100.1\n    port: 443\n  - name: NodeB\n    type: ss\n    server: 198.51.100.2\n    port: 443\nproxy-groups:\n  - name: Proxy\n    type: select\n    proxies:\n      - NodeA\n      - NodeB\nrules:\n  - MATCH,Proxy\n";
+        write_test_profile(&dir, p1, "Sub1", yaml);
+
+        let engine = AntlaneEngine::new_offline_for_test(cfg_path.clone());
+        engine
+            .save_preset(
+                ConfigPresetInput {
+                    id: Some(DEFAULT_PRESET_ID),
+                    name: "Default".into(),
+                    default_app_policy: DefaultAppPolicy::Direct,
+                    active_profile_id: Some(p1),
+                    active_routing_template_id: None,
+                    mihomo_mode: MihomoMode::Rule,
+                    allow_standard_user_switch: true,
+                },
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let work = engine
+            .save_preset(
+                ConfigPresetInput {
+                    id: None,
+                    name: "Work".into(),
+                    default_app_policy: DefaultAppPolicy::Direct,
+                    active_profile_id: Some(p1),
+                    active_routing_template_id: None,
+                    mihomo_mode: MihomoMode::Rule,
+                    allow_standard_user_switch: true,
+                },
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let work_id = work.preset.id;
+        {
+            let mut reg = engine.presets.write().unwrap();
+            let def = reg.presets.iter_mut().find(|p| p.id == DEFAULT_PRESET_ID).unwrap();
+            def.group_selections = HashMap::from([("Proxy".to_string(), "NodeA".to_string())]);
+            def.group_selections_state = GroupSelectionsState::Snapshot;
+            let wp = reg.presets.iter_mut().find(|p| p.id == work_id).unwrap();
+            wp.group_selections = HashMap::from([("Proxy".to_string(), "NodeB".to_string())]);
+            wp.group_selections_state = GroupSelectionsState::Snapshot;
+            save_presets_registry(&presets_path(&cfg_path), &reg).unwrap();
+        }
+
+        // Mock controller: initial GET succeeds; PUT #0 (NodeB) succeeds; GET #1 fails 500; PUT #1 (rollback) fails 500!
+        let gets = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let puts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reqs = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let gets_s = Arc::clone(&gets);
+        let puts_s = Arc::clone(&puts);
+        let reqs_s = Arc::clone(&reqs);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let gs = Arc::clone(&gets_s);
+                let ps = Arc::clone(&puts_s);
+                let rs = Arc::clone(&reqs_s);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("").to_string();
+                    rs.lock().unwrap().push(first_line.clone());
+                    if first_line.starts_with("PUT /proxies/") {
+                        if ps.fetch_add(1, Ordering::SeqCst) >= 1 {
+                            let _ = s
+                                .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                .await;
+                        } else {
+                            let _ = s
+                                .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                .await;
+                        }
+                    } else if first_line.starts_with("GET /proxies") {
+                        if gs.fetch_add(1, Ordering::SeqCst) >= 1 {
+                            let _ = s
+                                .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                .await;
+                        } else {
+                            let body = r#"{"proxies":{"Proxy":{"name":"Proxy","type":"Selector","now":"NodeA","all":["NodeA","NodeB"]}}}"#;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = s.write_all(resp.as_bytes()).await;
+                        }
+                    } else {
+                        let _ = s
+                            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    }
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+
+        engine
+            .mihomo
+            .attach_mock_runtime_for_test(&cfg_path, port, p1)
+            .await;
+
+        let err = engine
+            .switch_preset_for_caller(work_id, true, None)
+            .await
+            .unwrap_err();
+        assert!(!err.to_string().is_empty());
+        assert!(
+            pending_preset_switch_journal_path(&cfg_path).is_file(),
+            "incomplete runtime rollback must keep journal on disk (err={err}, gets={}, puts={}, reqs={:?})",
+            gets.load(Ordering::SeqCst),
+            puts.load(Ordering::SeqCst),
+            *reqs.lock().unwrap()
+        );
+        let cfg_err = engine.config_error.read().unwrap().clone().unwrap();
+        assert!(antlane_common::ipc::is_pending_recovery_required(&cfg_err));
+
+        let blocked = engine
+            .switch_preset_for_caller(work_id, true, None)
+            .await
+            .unwrap_err();
+        assert!(antlane_common::ipc::is_pending_recovery_required(&blocked.to_string()));
+
+        engine.mihomo.detach_mock_runtime_for_test().await;
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn backup_v3_crash_recovery_and_post_mihomo_rollback_on_presets_or_automation_failure() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_v3_backup_crash_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+
+        // Build baseline V0 state with custom proxy + mihomo profile + two presets + automation enabled=true
+        save_config(&cfg_path, &AppConfig::default()).unwrap();
+        let v0_prof_id = Uuid::new_v4();
+        write_test_profile(&dir, v0_prof_id, "BaselineProf", "proxies: []\nrules:\n  - MATCH,DIRECT\n");
+        let eng0 = AntlaneEngine::new_offline_for_test(cfg_path.clone());
+        let work_id = eng0
+            .save_preset(
+                ConfigPresetInput {
+                    id: None,
+                    name: "BaselineWork".into(),
+                    default_app_policy: DefaultAppPolicy::Direct,
+                    active_profile_id: Some(v0_prof_id),
+                    active_routing_template_id: None,
+                    mihomo_mode: MihomoMode::Rule,
+                    allow_standard_user_switch: true,
+                },
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+            .preset
+            .id;
+        eng0.save_automation_config(AutomationConfig {
+            enabled: true,
+            fallback: antlane_common::AutomationFallback::KeepCurrent,
+            wifi_rules: vec![antlane_common::WifiAutomationRule {
+                id: Uuid::new_v4(),
+                enabled: true,
+                ssid: "BaseWiFi".into(),
+                target_preset_id: work_id,
+            }],
+        })
+        .await
+        .unwrap();
+        let v0_cfg_bytes = std::fs::read(&cfg_path).unwrap();
+        let v0_presets_bytes = std::fs::read(presets_path(&cfg_path)).unwrap();
+        let v0_auto_bytes = std::fs::read(automation_config_path(&cfg_path)).unwrap();
+
+        // Prepare a V3 backup JSON from a separate directory containing different state
+        let src_dir = dir.join("backup-src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let src_cfg_path = src_dir.join("config.json");
+        let v2_prof_id = Uuid::new_v4();
+        write_test_profile(&src_dir, v2_prof_id, "ImportedProf", "proxies: []\nrules:\n  - MATCH,REJECT\n");
+        let src_eng = AntlaneEngine::new_offline_for_test(src_cfg_path.clone());
+        src_eng
+            .save_preset(
+                ConfigPresetInput {
+                    id: Some(DEFAULT_PRESET_ID),
+                    name: "Default".into(),
+                    default_app_policy: DefaultAppPolicy::Block,
+                    active_profile_id: Some(v2_prof_id),
+                    active_routing_template_id: None,
+                    mihomo_mode: MihomoMode::Global,
+                    allow_standard_user_switch: false,
+                },
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        src_eng
+            .save_automation_config(AutomationConfig {
+                enabled: false,
+                ..AutomationConfig::default()
+            })
+            .await
+            .unwrap();
+        let v3_backup_json = src_eng
+            .export_backup(false, None, None, true)
+            .await
+            .unwrap();
+
+        // 1) Crash mid-MutatingMihomo AFTER presets.json was overwritten (before automation.json):
+        //    Startup recovery must restore config.json, Mihomo, presets.json, AND automation.json to V0!
+        let journal_path = pending_backup_import_journal_path(&cfg_path);
+        let snap_path = pending_backup_import_mihomo_snapshot_path(&cfg_path);
+        let (_, mut active_j, _, _) =
+            prepare_backup_import_journal_and_snapshot(&cfg_path, &journal_path, &snap_path, true, true)
+                .unwrap();
+        assert!(active_j.has_v3_preset_baseline);
+        active_j.stage = BackupImportJournalStage::MutatingMihomo;
+        write_pending_backup_import_journal(&journal_path, &active_j).unwrap();
+
+        // Mutate config.json, mihomo.json, presets.json, and delete automation.json as if crashed mid-import
+        let mut dirty_cfg = AppConfig::default();
+        dirty_cfg.default_proxy_id = Some(Uuid::new_v4());
+        save_config(&cfg_path, &dirty_cfg).unwrap();
+        std::fs::write(presets_path(&cfg_path), b"{\"corrupt\": true}").unwrap();
+        let _ = std::fs::remove_file(automation_config_path(&cfg_path));
+        std::fs::write(
+            crate::mihomo::mihomo_config_path(&cfg_path),
+            serde_json::to_vec(&MihomoConfig {
+                mode: MihomoMode::Direct,
+                ..MihomoConfig::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let eng_recovered = AntlaneEngine::new_offline_for_test(cfg_path.clone());
+        assert!(eng_recovered.config_error.read().unwrap().is_none());
+        assert!(!journal_path.exists());
+        assert_eq!(std::fs::read(&cfg_path).unwrap(), v0_cfg_bytes);
+        assert_eq!(std::fs::read(presets_path(&cfg_path)).unwrap(), v0_presets_bytes);
+        assert_eq!(
+            std::fs::read(automation_config_path(&cfg_path)).unwrap(),
+            v0_auto_bytes
+        );
+
+        // 2) Live import_backup failure at save_automation_config_file (block automation.json with a directory)
+        //    must roll back presets.json, config.json, AND Mihomo disk + runtime to exact V0 baseline!
+        let auto_path = automation_config_path(&cfg_path);
+        std::fs::remove_file(&auto_path).unwrap();
+        std::fs::create_dir_all(&auto_path).unwrap();
+
+        let import_err = eng_recovered
+            .import_backup(v3_backup_json, None)
+            .await
+            .expect_err("import_backup must fail when automation.json write fails");
+        assert!(import_err.to_string().contains("automation.json"));
+        // Even though config_error may note incomplete auto_restore (because dir couldn't be replaced by None/file),
+        // presets.json, config.json, AND Mihomo disk + runtime must have rolled back to V0!
+        let restored_reg = load_presets_registry(&presets_path(&cfg_path)).unwrap().unwrap();
+        assert_eq!(restored_reg.presets.len(), 2);
+        assert!(restored_reg.presets.iter().any(|p| p.id == work_id));
+        assert_eq!(eng_recovered.mihomo.config().mode, MihomoMode::Rule);
+        let (profs_after_rb, _) = eng_recovered.list_mihomo_profiles();
+        assert_eq!(profs_after_rb.len(), 1);
+        assert_eq!(profs_after_rb[0].id, v0_prof_id);
+
+        std::fs::remove_dir_all(&auto_path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn emergency_unlock_offline_marker_lifecycle_preserves_dpapi_and_keeps_marker_on_failure() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_emerg_offline_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+
+        let mut cfg = AppConfig::default();
+        cfg.proxies.push(antlane_common::ProxyServerConfig {
+            id: Uuid::new_v4(),
+            name: "DpapiOnly".into(),
+            protocol: antlane_common::ProxyProtocol::Socks5,
+            host: "198.51.100.5".into(),
+            port: 1080,
+            username: Some("u".into()),
+            password: Some("dpapi:offline-encrypted-blob".into()),
+            udp_enabled: true,
+            probe_target: None,
+            tls: false,
+            tls_server_name: None,
+        });
+        save_config(&cfg_path, &cfg).unwrap();
+
+        let eng = AntlaneEngine::new_offline_for_test(cfg_path.clone());
+        eng.save_automation_config(AutomationConfig {
+            enabled: true,
+            ..AutomationConfig::default()
+        })
+        .await
+        .unwrap();
+        {
+            let mut reg = eng.presets.write().unwrap();
+            reg.presets[0].default_app_policy = DefaultAppPolicy::Block;
+            save_presets_registry(&presets_path(&cfg_path), &reg).unwrap();
+        }
+        let j = PresetSwitchJournal {
+            schema_version: 1,
+            from_id: DEFAULT_PRESET_ID,
+            to_id: Uuid::new_v4(),
+            from_revision: 1,
+            to_revision: 2,
+            stage: PresetSwitchStage::Prepared,
+            pre_switch_snapshot: PresetSwitchRollbackSnapshot {
+                prev_default_app_policy: DefaultAppPolicy::Block,
+                prev_rules: Vec::new(),
+                prev_mihomo_config: MihomoConfig::default(),
+                prev_active_profile_id: None,
+                prev_active_template_id: None,
+                prev_group_selections: HashMap::new(),
+                prev_group_selections_state: GroupSelectionsState::FreshBlank,
+            },
+        };
+        write_preset_switch_journal(&cfg_path, &j).unwrap();
+
+        // 1) Failure in WFP unlock keeps emergency marker on disk
+        let wfp_err = AntlaneEngine::emergency_unlock_offline_with_wfp(Some(cfg_path.clone()), || {
+            Err(anyhow!("mock offline WFP error"))
+        })
+        .unwrap_err();
+        assert!(wfp_err.to_string().contains("WFP"));
+        assert!(has_emergency_unlock_marker(&cfg_path));
+
+        // 2) Succeeding offline emergency unlock clears marker, removes switch journal, unlocks presets/config/automation, AND preserves DPAPI blob!
+        let report = AntlaneEngine::emergency_unlock_offline_with_wfp(Some(cfg_path.clone()), || {
+            Ok(crate::wfp::WfpCleanupReport::default())
+        })
+        .unwrap();
+        let _ = report;
+        assert!(!has_emergency_unlock_marker(&cfg_path));
+        assert!(!pending_preset_switch_journal_path(&cfg_path).exists());
+        assert!(!load_automation_config_if_exists(&cfg_path).unwrap().unwrap().enabled);
+        let raw_cfg: AppConfig =
+            serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(raw_cfg.default_app_policy, DefaultAppPolicy::Direct);
+        assert_eq!(
+            raw_cfg.proxies[0].password.as_deref(),
+            Some("dpapi:offline-encrypted-blob")
+        );
+
+        // 3) Startup resume when automation.json is blocked keeps emergency marker and sets config_error
+        let auto_path = automation_config_path(&cfg_path);
+        std::fs::remove_file(&auto_path).unwrap();
+        std::fs::create_dir_all(&auto_path).unwrap();
+        write_emergency_unlock_marker(&cfg_path).unwrap();
+        let resumed = AntlaneEngine::new_offline_for_test(cfg_path.clone());
+        assert!(
+            has_emergency_unlock_marker(&cfg_path),
+            "startup resume failure must preserve emergency unlock marker"
+        );
+        assert!(resumed.config_error.read().unwrap().is_some());
+
+        std::fs::remove_dir_all(&auto_path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn deferred_selection_auth_invalidated_on_all_preset_and_resource_mutations() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_def_auth_inv_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let engine = AntlaneEngine::new_offline_for_test(cfg_path.clone());
+
+        let sample_yaml = "proxies:\n  - name: NodeA\n    type: ss\n    server: 198.51.100.1\n    port: 443\nproxy-groups:\n  - name: Proxy\n    type: select\n    proxies:\n      - NodeA\n      - DIRECT\nrules:\n  - MATCH,Proxy\n";
+        let prof = engine
+            .import_mihomo_local_yaml("LocalSub.yaml".into(), sample_yaml.into())
+            .await
+            .unwrap();
+        let (tpl, _) = engine
+            .save_routing_template_for_caller(
+                None,
+                "Tpl1".into(),
+                String::new(),
+                "proxy-groups:\n  - name: Proxy\n    type: select\n    proxies:\n      - NodeA\nrules:\n  - MATCH,Proxy\n".into(),
+                true,
+                true,
+            )
+            .await
+            .unwrap();
+
+        let seed_pending = |eng: &AntlaneEngine| {
+            let mut reg = eng.presets.write().unwrap();
+            let aid = reg.active_preset_id;
+            let p = reg.presets.iter_mut().find(|p| p.id == aid).unwrap();
+            p.pending_selection_caller_elevated = Some(true);
+            p.pending_unverified_groups = vec!["Proxy".to_string(), "Other".to_string()];
+            save_presets_registry(&presets_path(&cfg_path), &reg).unwrap();
+        };
+        let assert_cleared = |eng: &AntlaneEngine, msg: &str| {
+            let reg = eng.presets.read().unwrap();
+            let aid = reg.active_preset_id;
+            let p = reg.presets.iter().find(|p| p.id == aid).unwrap();
+            assert_eq!(p.pending_selection_caller_elevated, None, "{msg}");
+            assert!(p.pending_unverified_groups.is_empty(), "{msg}");
+        };
+
+        // 1) save_rule_with_result_expected
+        seed_pending(&engine);
+        let rule_id = Uuid::new_v4();
+        let mut r = AppRule {
+            id: rule_id,
+            name: "r1".into(),
+            enabled: false,
+            match_mode: MatchMode::ProcessName,
+            pattern: "foo.exe".into(),
+            include_children: false,
+            kill_switch: false,
+            action: RuleAction::Direct,
+            mihomo_target: None,
+            allow_quic: true,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+        };
+        engine
+            .save_rule_with_result_expected(r.clone(), None, None)
+            .await
+            .unwrap();
+        assert_cleared(&engine, "save_rule clears deferred auth");
+
+        // 2) delete_rule_with_result_expected
+        seed_pending(&engine);
+        engine
+            .delete_rule_with_result_expected(rule_id, None, None)
+            .await
+            .unwrap();
+        assert_cleared(&engine, "delete_rule clears deferred auth");
+
+        // 3) set_default_app_policy
+        seed_pending(&engine);
+        engine
+            .set_default_app_policy(DefaultAppPolicy::Direct, None, None)
+            .await
+            .unwrap();
+        assert_cleared(&engine, "set_default_app_policy clears deferred auth");
+
+        // 4) commit_active_preset_selection (even single-group manual edit clears ALL pending)
+        seed_pending(&engine);
+        engine
+            .commit_active_preset_selection(None, None, "Proxy", "NodeA", &HashMap::new())
+            .unwrap();
+        assert_cleared(&engine, "single-group selection edit clears all pending auth");
+
+        // 5) save_preset edit of existing active preset
+        seed_pending(&engine);
+        engine
+            .save_preset(
+                ConfigPresetInput {
+                    id: Some(DEFAULT_PRESET_ID),
+                    name: "DefaultEdited".into(),
+                    default_app_policy: DefaultAppPolicy::Direct,
+                    active_profile_id: Some(prof.id),
+                    active_routing_template_id: Some(tpl.id),
+                    mihomo_mode: MihomoMode::Rule,
+                    allow_standard_user_switch: false,
+                },
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_cleared(&engine, "save_preset edit clears deferred auth");
+
+        // 6) mutate_mihomo_config_expected (custom_rules changed)
+        seed_pending(&engine);
+        engine
+            .mutate_mihomo_config_expected(
+                MihomoConfigMutation::Full {
+                    config: MihomoConfig {
+                        custom_rules: vec!["DOMAIN,example.com,DIRECT".into()],
+                        ..engine.mihomo.config()
+                    },
+                    apply_bundled_binary_name: false,
+                },
+                true,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_cleared(&engine, "custom_rules change clears deferred auth");
+
+        // 7) save_user_mihomo_config_expected (mode changed)
+        seed_pending(&engine);
+        engine
+            .save_user_mihomo_config_expected(
+                antlane_common::UserMihomoConfigPatch {
+                    mode: Some(MihomoMode::Direct),
+                    ..Default::default()
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_cleared(&engine, "user mode patch clears deferred auth");
+
+        // 8) save_routing_template_for_caller editing existing template
+        seed_pending(&engine);
+        engine
+            .save_routing_template_for_caller(
+                Some(tpl.id),
+                "Tpl1".into(),
+                String::new(),
+                "proxy-groups:\n  - name: Proxy\n    type: select\n    proxies:\n      - DIRECT\nrules:\n  - MATCH,Proxy\n".into(),
+                false,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_cleared(&engine, "editing existing template clears deferred auth");
+
+        // 9) refresh_mihomo_profile_for_caller on a remote profile
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let body_yaml = "proxies:\n  - name: NodeB\n    type: ss\n    server: 198.51.100.2\n    port: 443\nproxy-groups:\n  - name: Proxy\n    type: select\n    proxies:\n      - NodeB\nrules:\n  - MATCH,Proxy\n";
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let body = body_yaml;
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = s.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/yaml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+        let remote_prof = engine
+            .add_remote_mihomo_profile_for_caller(
+                Some("RemoteSub".into()),
+                format!("http://127.0.0.1:{port}/sub.yaml"),
+                None,
+                0,
+                false,
+                true,
+                true,
+            )
+            .await
+            .unwrap();
+        seed_pending(&engine);
+        engine
+            .refresh_mihomo_profile_for_caller(remote_prof.id, true)
+            .await
+            .unwrap();
+        assert_cleared(&engine, "refreshing profile clears deferred auth");
+
+        // Also test reserved rule ID rejection (DEFAULT_POLICY_RULE_ID) in save_rule & save_preset (P2 #4)
+        r.id = DEFAULT_POLICY_RULE_ID;
+        assert!(
+            engine
+                .save_rule_with_result_expected(r, None, None)
+                .await
+                .is_err()
+        );
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn status_snapshot_consistency_and_remote_profile_import_concurrency_conflict_rollback() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_status_remote_conc_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let engine = Arc::new(AntlaneEngine::new_offline_for_test(cfg_path.clone()));
+
+        let base_prof = engine
+            .import_mihomo_local_yaml(
+                "Base.yaml".into(),
+                "proxies: []\nrules:\n  - MATCH,DIRECT\n".into(),
+            )
+            .await
+            .unwrap();
+        let work_id = engine
+            .save_preset(
+                ConfigPresetInput {
+                    id: None,
+                    name: "Work".into(),
+                    default_app_policy: DefaultAppPolicy::Block,
+                    active_profile_id: Some(base_prof.id),
+                    active_routing_template_id: None,
+                    mihomo_mode: MihomoMode::Global,
+                    allow_standard_user_switch: true,
+                },
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+            .preset
+            .id;
+
+        // 1) Status snapshot consistency
+        let st = engine.get_status().await;
+        let ust = engine.get_user_status().await;
+        assert_eq!(st.active_preset_id, ust.active_preset_id);
+        assert_eq!(st.presets_revision, ust.presets_revision);
+        assert_eq!(st.config.rules.len(), ust.rules_count);
+
+        // 2) Concurrent remote profile download paused across switch_preset -> PRESET_CHANGED_CONFLICT + clean disk/profiles rollback!
+        let rev_before = engine.list_presets().revision;
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let started_s = Arc::clone(&started);
+        let release_s = Arc::clone(&release);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            if let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf).await;
+                started_s.notify_one();
+                release_s.notified().await;
+                let body = "proxies:\n  - name: NodeZ\n    type: ss\n    server: 198.51.100.99\n    port: 443\nrules:\n  - MATCH,DIRECT\n";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/yaml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+                let _ = s.shutdown().await;
+            }
+        });
+
+        let eng_imp = Arc::clone(&engine);
+        let imp_handle = tokio::spawn(async move {
+            eng_imp
+                .add_remote_mihomo_profile_for_caller_expected(
+                    Some("ShouldConflict".into()),
+                    format!("http://127.0.0.1:{port}/sub.yaml"),
+                    None,
+                    0,
+                    false,
+                    true,
+                    true,
+                    Some(DEFAULT_PRESET_ID),
+                    Some(rev_before),
+                )
+                .await
+        });
+
+        started.notified().await;
+        let sw_res = engine
+            .switch_preset_for_caller(work_id, true, Some(rev_before))
+            .await
+            .unwrap();
+        assert!(sw_res.committed);
+        release.notify_one();
+
+        let imp_err = imp_handle.await.unwrap().unwrap_err();
+        assert!(
+            antlane_common::ipc::is_preset_changed_conflict(&imp_err.to_string()),
+            "concurrent remote import must fail with PRESET_CHANGED_CONFLICT: {imp_err}"
+        );
+        let (profs, active_p) = engine.list_mihomo_profiles();
+        assert_eq!(profs.len(), 1);
+        assert_eq!(profs[0].id, base_prof.id);
+        assert_eq!(active_p, Some(base_prof.id));
+        let profile_files: Vec<_> = std::fs::read_dir(dir.join("mihomo").join("profiles"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(profile_files, vec![format!("{}.yaml", base_prof.id)]);
+
+        // Also check stale optimistic concurrency on local YAML & share-links imports
+        let local_conflict = engine
+            .import_mihomo_local_yaml_for_caller_expected(
+                "StaleLocal.yaml".into(),
+                "proxies: []\nrules:\n  - MATCH,DIRECT\n".into(),
+                true,
+                Some(DEFAULT_PRESET_ID),
+                Some(rev_before),
+            )
+            .await
+            .unwrap_err();
+        assert!(antlane_common::ipc::is_preset_changed_conflict(
+            &local_conflict.to_string()
+        ));
+        let share_conflict = engine
+            .import_mihomo_share_links_for_caller_expected(
+                "StaleShare".into(),
+                "ss://YWVzLTEyOC1nY206cGFzc0AxOTguNTEuMTAwLjE6NDQz#Node1".into(),
+                true,
+                true,
+                Some(DEFAULT_PRESET_ID),
+                Some(rev_before),
+            )
+            .await
+            .unwrap_err();
+        assert!(antlane_common::ipc::is_preset_changed_conflict(
+            &share_conflict.to_string()
+        ));
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn class_a_projection_failure_keeps_presets_and_p2_guards_hold() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_p2_guards_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let engine = Arc::new(AntlaneEngine::new_offline_for_test(cfg_path.clone()));
+
+        let work_id = engine
+            .save_preset(
+                ConfigPresetInput {
+                    id: None,
+                    name: "Work".into(),
+                    default_app_policy: DefaultAppPolicy::Direct,
+                    active_profile_id: None,
+                    active_routing_template_id: None,
+                    mihomo_mode: MihomoMode::Rule,
+                    allow_standard_user_switch: true,
+                },
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+            .preset
+            .id;
+
+        // P2 #1: Class A edits keep presets.json committed when config.json write fails and return persisted=true + apply_error=Some(...)
+        save_config(&cfg_path, &AppConfig::default()).unwrap();
+        let orig_cfg_bytes = std::fs::read(&cfg_path).unwrap();
+        std::fs::remove_file(&cfg_path).unwrap();
+        std::fs::create_dir_all(&cfg_path).unwrap();
+
+        let rule_id = Uuid::new_v4();
+        let save_rule_res = engine
+            .save_rule_with_result_expected(
+                AppRule {
+                    id: rule_id,
+                    name: "KeepOnProjErr".into(),
+                    enabled: true,
+                    match_mode: MatchMode::ProcessName,
+                    pattern: "app.exe".into(),
+                    include_children: false,
+                    kill_switch: false,
+                    action: RuleAction::Direct,
+                    mihomo_target: None,
+                    allow_quic: true,
+                    bypass_tailscale: false,
+                    bypass_lan_direct: false,
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(save_rule_res.persisted);
+        assert!(save_rule_res.apply_error.is_some());
+        assert_eq!(
+            engine.presets.read().unwrap().presets[0].rules.len(),
+            1
+        );
+
+        let policy_res = engine
+            .set_default_app_policy(DefaultAppPolicy::Block, None, None)
+            .await
+            .unwrap();
+        assert!(policy_res.persisted);
+        assert!(policy_res.apply_error.is_some());
+
+        let del_rule_res = engine
+            .delete_rule_with_result_expected(rule_id, None, None)
+            .await
+            .unwrap();
+        assert!(del_rule_res.persisted);
+        assert!(del_rule_res.apply_error.is_some());
+        assert!(engine.presets.read().unwrap().presets[0].rules.is_empty());
+
+        std::fs::remove_dir_all(&cfg_path).unwrap();
+        std::fs::write(&cfg_path, orig_cfg_bytes).unwrap();
+
+        // P2 #4: DEFAULT_POLICY_RULE_ID sanitized by sanitize_reserved_rule_ids
+        let mut dirty_cfg = AppConfig::default();
+        dirty_cfg.rules.push(AppRule {
+            id: DEFAULT_POLICY_RULE_ID,
+            name: "BadReserved".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "bad.exe".into(),
+            include_children: false,
+            kill_switch: false,
+            action: RuleAction::Direct,
+            mihomo_target: None,
+            allow_quic: true,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+        });
+        assert_eq!(sanitize_reserved_rule_ids(&mut dirty_cfg), 1);
+        assert_ne!(dirty_cfg.rules[0].id, DEFAULT_POLICY_RULE_ID);
+
+        // P2 #5: save_automation_config serialized against delete_preset under rule_mutation_lock
+        let guard = engine.rule_mutation_lock.lock().await;
+        let eng_a = Arc::clone(&engine);
+        let jh_auto = tokio::spawn(async move {
+            eng_a
+                .save_automation_config(AutomationConfig {
+                    enabled: true,
+                    fallback: antlane_common::AutomationFallback::KeepCurrent,
+                    wifi_rules: vec![antlane_common::WifiAutomationRule {
+                        id: Uuid::new_v4(),
+                        enabled: true,
+                        ssid: "LockNet".into(),
+                        target_preset_id: work_id,
+                    }],
+                })
+                .await
+        });
+        let eng_d = Arc::clone(&engine);
+        let jh_del = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            eng_d.delete_preset(work_id).await
+        });
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        drop(guard);
+
+        jh_auto.await.unwrap().unwrap();
+        let del_err = jh_del.await.unwrap().unwrap_err();
+        assert!(
+            del_err.to_string().contains("Wi-Fi 自动化规则"),
+            "delete_preset must serialize after save_automation_config and see new rule: {del_err}"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

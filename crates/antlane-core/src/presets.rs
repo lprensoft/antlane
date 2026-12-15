@@ -2,9 +2,10 @@ use crate::engine::{harden_program_data_dir, harden_program_data_path};
 use crate::mihomo::resolve_system_updater_fallback_proxy_id;
 use crate::mihomo_profiles::now_unix_ms;
 use antlane_common::{
-    format_preset_changed_conflict, parse_custom_proxy_mihomo_name, AppConfig, AutomationConfig,
-    ConfigPreset, DefaultAppPolicy, GroupSelectionsState, MihomoConfig, PresetRegistry, RuleAction,
-    BUILTIN_MIHOMO_PROXY_ID, DEFAULT_PRESET_ID, MAX_PRESETS, MAX_PRESET_NAME_CHARS,
+    format_preset_changed_conflict, parse_custom_proxy_mihomo_name, AppConfig, AppRule,
+    AutomationConfig, ConfigPreset, DefaultAppPolicy, GroupSelectionsState, MihomoConfig,
+    PresetRegistry, RuleAction, BUILTIN_MIHOMO_PROXY_ID, DEFAULT_PRESET_ID, MAX_PRESETS,
+    MAX_PRESET_NAME_CHARS,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -17,6 +18,7 @@ pub const PRESETS_FILE_NAME: &str = "presets.json";
 pub const PRESET_SWITCH_JOURNAL_FILE_NAME: &str = "pending_preset_switch.journal.json";
 pub const EMERGENCY_UNLOCK_MARKER_FILE_NAME: &str = "pending_emergency_unlock.marker";
 pub const AUTOMATION_CONFIG_FILE_NAME: &str = "automation.json";
+pub const PENDING_FULL_SELECTOR_RESTORE_MARKER: &str = "*";
 
 pub fn presets_path(config_path: &Path) -> PathBuf {
     config_path.with_file_name(PRESETS_FILE_NAME)
@@ -642,7 +644,10 @@ pub enum PresetSwitchStage {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PresetSwitchRollbackSnapshot {
-    pub prev_app_config: AppConfig,
+    #[serde(default)]
+    pub prev_default_app_policy: DefaultAppPolicy,
+    #[serde(default)]
+    pub prev_rules: Vec<AppRule>,
     pub prev_mihomo_config: MihomoConfig,
     pub prev_active_profile_id: Option<Uuid>,
     pub prev_active_template_id: Option<Uuid>,
@@ -905,7 +910,8 @@ mod tests {
             to_revision: 4,
             stage: PresetSwitchStage::Prepared, // even if crash happened before stage updated!
             pre_switch_snapshot: PresetSwitchRollbackSnapshot {
-                prev_app_config: AppConfig::default(),
+                prev_default_app_policy: DefaultAppPolicy::Direct,
+                prev_rules: Vec::new(),
                 prev_mihomo_config: MihomoConfig::default(),
                 prev_active_profile_id: None,
                 prev_active_template_id: None,
@@ -949,6 +955,37 @@ mod tests {
         assert_eq!(
             determine_journal_commit_fact(&journal, &reg),
             JournalCommitFact::CorruptOrDiverged
+        );
+    }
+
+    #[test]
+    fn preset_switch_journal_contains_no_app_config_or_proxy_credentials() {
+        let journal = PresetSwitchJournal {
+            schema_version: 1,
+            from_id: DEFAULT_PRESET_ID,
+            to_id: Uuid::new_v4(),
+            from_revision: 1,
+            to_revision: 2,
+            stage: PresetSwitchStage::Prepared,
+            pre_switch_snapshot: PresetSwitchRollbackSnapshot {
+                prev_default_app_policy: DefaultAppPolicy::Direct,
+                prev_rules: Vec::new(),
+                prev_mihomo_config: MihomoConfig::default(),
+                prev_active_profile_id: None,
+                prev_active_template_id: None,
+                prev_group_selections: HashMap::new(),
+                prev_group_selections_state: GroupSelectionsState::Snapshot,
+            },
+        };
+        let json = serde_json::to_string_pretty(&journal).unwrap();
+        assert!(!json.contains("prev_app_config"));
+        assert!(!json.contains("proxies"));
+        assert!(!json.contains("password"));
+        let decoded: PresetSwitchJournal = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.from_id, journal.from_id);
+        assert_eq!(
+            decoded.pre_switch_snapshot.prev_default_app_policy,
+            DefaultAppPolicy::Direct
         );
     }
 }

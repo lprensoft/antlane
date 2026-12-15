@@ -1356,7 +1356,14 @@ pub enum IpcRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_revision: Option<u64>,
     },
-    ImportMihomoLocalYaml { name: String, yaml_content: String },
+    ImportMihomoLocalYaml {
+        name: String,
+        yaml_content: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_preset_id: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_revision: Option<u64>,
+    },
     ReloadMihomo,
     GetMihomoLogs { limit: usize },
     ClearMihomoLogs,
@@ -1374,6 +1381,10 @@ pub enum IpcRequest {
         update_interval_minutes: u32,
         use_proxy_for_update: bool,
         activate: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_preset_id: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_revision: Option<u64>,
     },
     UpdateMihomoProfileMeta {
         id: Uuid,
@@ -1452,6 +1463,10 @@ pub enum IpcRequest {
         name: String,
         links_text: String,
         activate: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_preset_id: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_revision: Option<u64>,
     },
     GetMihomoRules,
     GetMihomoProxyProviders,
@@ -1856,6 +1871,8 @@ mod tests {
                 update_interval_minutes: 60,
                 use_proxy_for_update: false,
                 activate: true,
+                expected_preset_id: None,
+                expected_revision: None,
             },
             IpcRequest::UpdateMihomoProfileMeta {
                 id: dummy_id,
@@ -1875,11 +1892,15 @@ mod tests {
             IpcRequest::ImportMihomoLocalYaml {
                 name: "a.yaml".to_string(),
                 yaml_content: "proxies: []".to_string(),
+                expected_preset_id: None,
+                expected_revision: None,
             },
             IpcRequest::ImportMihomoShareLinks {
                 name: "links".to_string(),
                 links_text: String::new(),
                 activate: true,
+                expected_preset_id: None,
+                expected_revision: None,
             },
             IpcRequest::ListRoutingTemplates,
             IpcRequest::GetRoutingTemplate { id: None },
@@ -2412,6 +2433,9 @@ mod tests {
             r#"{"cmd":"set_mihomo_mode","mode":"rule"}"#.to_string(),
             format!(r#"{{"cmd":"activate_mihomo_profile","id":"{id}"}}"#),
             format!(r#"{{"cmd":"apply_routing_template","id":"{id}"}}"#),
+            r#"{"cmd":"add_remote_mihomo_profile","name":null,"url":"https://example.com/sub","user_agent":null,"update_interval_minutes":60,"use_proxy_for_update":false,"activate":true}"#.to_string(),
+            r#"{"cmd":"import_mihomo_local_yaml","name":"a.yaml","yaml_content":"proxies: []"}"#.to_string(),
+            r#"{"cmd":"import_mihomo_share_links","name":"links","links_text":"ss://abc","activate":true}"#.to_string(),
         ];
 
         for json in &payloads {
@@ -2464,6 +2488,21 @@ mod tests {
                     ..
                 }
                 | IpcRequest::ApplyRoutingTemplate {
+                    expected_preset_id,
+                    expected_revision,
+                    ..
+                }
+                | IpcRequest::AddRemoteMihomoProfile {
+                    expected_preset_id,
+                    expected_revision,
+                    ..
+                }
+                | IpcRequest::ImportMihomoLocalYaml {
+                    expected_preset_id,
+                    expected_revision,
+                    ..
+                }
+                | IpcRequest::ImportMihomoShareLinks {
                     expected_preset_id,
                     expected_revision,
                     ..
