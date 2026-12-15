@@ -316,6 +316,22 @@ describe("api.ts preset/automation wrappers and concurrency tokens", () => {
     await mod.api.setMihomoMode("rule", token);
     await mod.api.activateMihomoProfile("prof-1", token);
     await mod.api.applyRoutingTemplate("tpl-1", token);
+    await mod.api.addRemoteMihomoProfile({
+      name: "RemoteSub",
+      url: "https://example.com/sub",
+      userAgent: "clash.meta/v1.19.34",
+      updateIntervalMinutes: 720,
+      useProxyForUpdate: false,
+      activate: true,
+      ...token,
+    });
+    await mod.api.pickAndImportMihomoYaml(token);
+    await mod.api.importMihomoShareLinks({
+      name: "ShareSub",
+      linksText: "ss://YWVzLTEyOC1nY206cGFzcw@1.2.3.4:8388#Node1",
+      activate: true,
+      ...token,
+    });
 
     const byCmd = Object.fromEntries(invokeCalls.map((c) => [c.cmd, c.args]));
     assert.ok("list_presets" in byCmd);
@@ -343,9 +359,37 @@ describe("api.ts preset/automation wrappers and concurrency tokens", () => {
       "set_mihomo_mode",
       "activate_mihomo_profile",
       "apply_routing_template",
+      "add_remote_mihomo_profile",
+      "pick_and_import_mihomo_yaml",
+      "import_mihomo_share_links",
     ]) {
       assert.equal(byCmd[cmd].expectedPresetId, "preset-1", `${cmd} missing expectedPresetId`);
       assert.equal(byCmd[cmd].expectedRevision, 7, `${cmd} missing expectedRevision`);
+    }
+
+    invokeCalls.length = 0;
+    await mod.api.addRemoteMihomoProfile({
+      name: null,
+      url: "https://example.com/sub",
+      userAgent: null,
+      updateIntervalMinutes: 60,
+      useProxyForUpdate: false,
+      activate: false,
+    });
+    await mod.api.pickAndImportMihomoYaml();
+    await mod.api.importMihomoShareLinks({
+      name: "ShareSub2",
+      linksText: "ss://YWVzLTEyOC1nY206cGFzcw@1.2.3.4:8388#Node1",
+      activate: false,
+    });
+    const noTokenByCmd = Object.fromEntries(invokeCalls.map((c) => [c.cmd, c.args]));
+    for (const cmd of [
+      "add_remote_mihomo_profile",
+      "pick_and_import_mihomo_yaml",
+      "import_mihomo_share_links",
+    ]) {
+      assert.equal(noTokenByCmd[cmd].expectedPresetId, null, `${cmd} expected null expectedPresetId`);
+      assert.equal(noTokenByCmd[cmd].expectedRevision, null, `${cmd} expected null expectedRevision`);
     }
   });
 });

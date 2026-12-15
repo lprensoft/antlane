@@ -895,7 +895,10 @@ async fn pick_regular_yaml_file(
 }
 
 #[tauri::command]
-async fn pick_and_import_mihomo_yaml() -> Result<Option<MihomoProfile>, String> {
+async fn pick_and_import_mihomo_yaml(
+    expected_preset_id: Option<Uuid>,
+    expected_revision: Option<u64>,
+) -> Result<Option<MihomoProfile>, String> {
     const MAX_YAML_BYTES: u64 = 6 * 1024 * 1024;
     let Some((name, yaml_content)) =
         pick_regular_yaml_file("Import Clash YAML", MAX_YAML_BYTES, "profile.yaml").await?
@@ -903,14 +906,15 @@ async fn pick_and_import_mihomo_yaml() -> Result<Option<MihomoProfile>, String> 
         return Ok(None);
     };
 
-    match ipc_client::request(IpcRequest::ImportMihomoLocalYaml { name, yaml_content })
-        .await
-        .map_err(map_err)?
-    {
-        IpcResponse::MihomoProfileSaved { profile } => Ok(Some(*profile)),
-        IpcResponse::Error { message } => Err(message),
-        _ => Err("Unexpected IPC response".into()),
-    }
+    ipc_client::import_mihomo_local_yaml(
+        name,
+        yaml_content,
+        expected_preset_id,
+        expected_revision,
+    )
+    .await
+    .map(Some)
+    .map_err(map_err)
 }
 
 #[tauri::command]
@@ -944,6 +948,7 @@ async fn list_mihomo_profiles() -> Result<MihomoProfilesResult, String> {
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn add_remote_mihomo_profile(
     name: Option<String>,
     url: String,
@@ -951,22 +956,21 @@ async fn add_remote_mihomo_profile(
     update_interval_minutes: u32,
     use_proxy_for_update: bool,
     activate: bool,
+    expected_preset_id: Option<Uuid>,
+    expected_revision: Option<u64>,
 ) -> Result<MihomoProfile, String> {
-    match ipc_client::request(IpcRequest::AddRemoteMihomoProfile {
+    ipc_client::add_remote_mihomo_profile(
         name,
         url,
         user_agent,
         update_interval_minutes,
         use_proxy_for_update,
         activate,
-    })
+        expected_preset_id,
+        expected_revision,
+    )
     .await
-    .map_err(map_err)?
-    {
-        IpcResponse::MihomoProfileSaved { profile } => Ok(*profile),
-        IpcResponse::Error { message } => Err(message),
-        _ => Err("Unexpected IPC response".into()),
-    }
+    .map_err(map_err)
 }
 
 #[tauri::command]
@@ -1333,19 +1337,18 @@ async fn import_mihomo_share_links(
     name: String,
     links_text: String,
     activate: bool,
+    expected_preset_id: Option<Uuid>,
+    expected_revision: Option<u64>,
 ) -> Result<MihomoProfile, String> {
-    match ipc_client::request(IpcRequest::ImportMihomoShareLinks {
+    ipc_client::import_mihomo_share_links(
         name,
         links_text,
         activate,
-    })
+        expected_preset_id,
+        expected_revision,
+    )
     .await
-    .map_err(map_err)?
-    {
-        IpcResponse::MihomoProfileSaved { profile } => Ok(*profile),
-        IpcResponse::Error { message } => Err(message),
-        _ => Err("Unexpected IPC response".into()),
-    }
+    .map_err(map_err)
 }
 
 #[tauri::command]
