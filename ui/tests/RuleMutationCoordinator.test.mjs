@@ -887,4 +887,53 @@ describe("createRuleMutationCoordinator concurrency & lifecycle", () => {
       "delete wfp partial error",
     ]);
   });
+
+  it("threads expectedPresetId and expectedRevision tokens into saveRule and deleteRule", async () => {
+    const tokens = [];
+    const coord = createRuleMutationCoordinator({
+      api: {
+        resolveRuleTargetFile: async () => {
+          throw new Error("not expected");
+        },
+        inspectRuleTargetPath: async () => null,
+        saveRule: async (rule, token) => {
+          tokens.push({ op: "save", id: rule.id, token });
+          return { persisted: true, rule, apply_error: null };
+        },
+        deleteRule: async (ruleId, token) => {
+          tokens.push({ op: "delete", id: ruleId, token });
+          return { persisted: true, rule_id: ruleId, apply_error: null };
+        },
+      },
+      getPresetToken: () => ({ expectedPresetId: "preset-live", expectedRevision: 9 }),
+      onRefreshStatus: async () => {},
+      onOptimisticRulePatch: () => {},
+    });
+
+    await coord.saveFormRule({
+      rule: makeRule({ id: "r-form" }),
+      customRuleName: "Form Rule",
+      presetToken: { expectedPresetId: "preset-open", expectedRevision: 4 },
+    });
+    await coord.updateRuleRealtime(makeRule({ id: "r-rt" }), { enabled: false });
+    await coord.deleteRule("r-del");
+
+    assert.deepEqual(tokens, [
+      {
+        op: "save",
+        id: "r-form",
+        token: { expectedPresetId: "preset-open", expectedRevision: 4 },
+      },
+      {
+        op: "save",
+        id: "r-rt",
+        token: { expectedPresetId: "preset-live", expectedRevision: 9 },
+      },
+      {
+        op: "delete",
+        id: "r-del",
+        token: { expectedPresetId: "preset-live", expectedRevision: 9 },
+      },
+    ]);
+  });
 });

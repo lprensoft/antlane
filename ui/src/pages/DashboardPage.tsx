@@ -1,10 +1,13 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type { TranslationKey } from "../i18n";
 import type { SettingsFocusTarget } from "./SettingsPage";
+import { isWifiPermissionRequired } from "../presetConflict";
 import {
   BUILTIN_MIHOMO_PROXY_ID,
   parseCustomProxyMihomoName,
   type AiServiceProbeResult,
+  type AutomationRuntimeSummary,
+  type DefaultAppPolicy,
   type EngineStatus,
   type ExitIpInfo,
   type ExitIpNetworkType,
@@ -19,7 +22,6 @@ import {
 import {
   ActivityIcon,
   AlertCircleIcon,
-  CheckCircleIcon,
   CheckIcon,
   CopyIcon,
   EyeIcon,
@@ -33,11 +35,14 @@ import {
   RulesIcon,
   ServerIcon,
   ShieldIcon,
+  SlidersIcon,
   StopIcon,
+  WifiIcon,
   XIcon,
 } from "../components/Icons";
 import {
   Badge,
+  Banner,
   Button,
   PageHeader,
   SegmentedControl,
@@ -58,6 +63,8 @@ interface DashboardPageProps {
   proxiesSnapshot: MihomoProxiesSnapshot | null;
   trafficHistory: TrafficPoint[];
   mihomoPending: boolean;
+  automationPending?: boolean;
+  automationSummary?: AutomationRuntimeSummary | null;
   locale: Locale;
   exitIpInfo: ExitIpInfo | null;
   exitIpLoading: boolean;
@@ -68,10 +75,11 @@ interface DashboardPageProps {
   t: (key: TranslationKey, params?: Record<string, string | number>) => string;
   onToggleEngine: () => void;
   onStartDaemon: () => void;
+  onToggleAutomation?: (enabled: boolean) => void;
   onSaveMihomoPatch: (patch: Partial<MihomoConfig>) => void;
   onSetMihomoMode: (mode: MihomoMode) => void;
   onNavigate: (
-    page: "proxies" | "rules" | "profiles" | "settings",
+    page: "proxies" | "rules" | "profiles" | "presets" | "automation" | "settings",
     opts?: {
       openNewRule?: boolean;
       openAddSub?: boolean;
@@ -494,6 +502,8 @@ export function DashboardPage({
   proxiesSnapshot,
   trafficHistory,
   mihomoPending,
+  automationPending = false,
+  automationSummary,
   locale,
   exitIpInfo,
   exitIpLoading,
@@ -504,6 +514,7 @@ export function DashboardPage({
   t,
   onToggleEngine,
   onStartDaemon,
+  onToggleAutomation,
   onSaveMihomoPatch,
   onSetMihomoMode,
   onNavigate,
@@ -592,11 +603,62 @@ export function DashboardPage({
   const driverDegraded = Boolean(
     !serviceOffline && engineEnabled && status && !status.windivert_loaded,
   );
+  const isAbnormalState = serviceOffline || !engineEnabled || driverDegraded;
   const heroTone = serviceOffline
     ? "err"
     : !engineEnabled || driverDegraded
       ? "warn"
       : "ok";
+  const statusPillLabel = serviceOffline
+    ? t("dash.statusOfflinePill")
+    : driverDegraded
+      ? t("dash.statusDriverDegradedPill")
+      : engineEnabled
+        ? t("dash.statusActivePill")
+        : t("dash.statusPausedPill");
+  const statusDotClass =
+    heroTone === "ok" ? "ok" : heroTone === "warn" ? "warn" : "err";
+
+  const activePresetName = status?.active_preset_name?.trim() || "Default";
+  const activeDefaultPolicy: DefaultAppPolicy =
+    status?.active_default_policy ??
+    status?.config.default_app_policy ?? { type: "direct" };
+  const defaultPolicyBadge =
+    activeDefaultPolicy.type === "proxy"
+      ? { tone: "info" as const, label: t("dash.defaultPolicyProxyBadge") }
+      : activeDefaultPolicy.type === "block"
+        ? { tone: "danger" as const, label: t("dash.defaultPolicyBlockBadge") }
+        : { tone: "accent" as const, label: t("dash.defaultPolicyDirectBadge") };
+
+  const effectiveAutomation = automationSummary ?? status?.automation ?? null;
+  const automationEnabled = Boolean(effectiveAutomation?.enabled);
+  const automationWifiStatusText = (() => {
+    if (!effectiveAutomation || !automationEnabled) {
+      return t("dash.automationStateOff");
+    }
+    const wlan = effectiveAutomation.wlan_state;
+    if (wlan?.type === "connected") {
+      return wlan.ssids.length > 0
+        ? wlan.ssids.join(", ")
+        : t("dash.automationStateDisconnected");
+    }
+    if (wlan?.type === "disconnected") {
+      return t("dash.automationStateDisconnected");
+    }
+    if (wlan?.type === "unavailable") {
+      return isWifiPermissionRequired(wlan.reason)
+        ? t("dash.automationStatePermRequired")
+        : t("dash.automationStateUnavailable");
+    }
+    if ((effectiveAutomation.current_ssids?.length ?? 0) > 0) {
+      return effectiveAutomation.current_ssids.join(", ");
+    }
+    return t("dash.automationStateDisconnected");
+  })();
+  const automationWifiWarn = Boolean(
+    automationEnabled &&
+      effectiveAutomation?.wlan_state?.type === "unavailable",
+  );
   const mixedSuffix =
     !serviceOffline && mihomo?.running && mixedEnabled
       ? t("dash.heroMixedSuffix", { port: mihomo.mixed_port ?? mixedPort })
@@ -669,50 +731,138 @@ export function DashboardPage({
 
   return (
     <>
-      <PageHeader title={t("dash.title")} />
-
-      {/* Hero Status Banner */}
-      <section className={`dash-hero is-${heroTone}`}>
-        <div className="dash-hero-left">
-          <div className={`dash-hero-icon is-${heroTone}`}>
+      <PageHeader
+        title={t("dash.title")}
+        actions={
+          <div className="dash-header-controls">
+            <span className={`dash-status-pill is-${heroTone}`}>
+              <span className={`status-dot ${statusDotClass}`} />
+              <span>{statusPillLabel}</span>
+            </span>
             {serviceOffline ? (
-              <PowerIcon width={22} height={22} />
-            ) : engineEnabled && !driverDegraded ? (
-              <CheckCircleIcon width={22} height={22} />
+              <Button
+                variant="primary"
+                size="sm"
+                disabled={isStartingService}
+                onClick={onStartDaemon}
+              >
+                {isStartingService ? t("banner.startingBtn") : t("dash.startBtn")}
+              </Button>
             ) : (
-              <AlertCircleIcon width={22} height={22} />
+              <Button
+                variant={engineEnabled ? "warn" : "primary"}
+                size="sm"
+                disabled={adminUnavailable}
+                title={adminUnavailable ? t("dash.engineToggleAdminTip") : undefined}
+                onClick={onToggleEngine}
+              >
+                {engineEnabled ? <StopIcon /> : <PlayIcon />}
+                <span>{engineEnabled ? t("dash.stopBtn") : t("dash.startBtn")}</span>
+              </Button>
             )}
           </div>
-          <div className="dash-hero-copy">
-            <div className="dash-hero-title">{heroTitle}</div>
-            <div className="dash-hero-desc">{heroDesc}</div>
+        }
+      />
+
+      {isAbnormalState && (
+        <Banner
+          tone={serviceOffline ? "danger" : "warn"}
+          compact
+          icon={serviceOffline ? <PowerIcon /> : <AlertCircleIcon />}
+          title={heroTitle}
+          description={heroDesc}
+        />
+      )}
+
+      {/* Top Row (Presets + Automation) + Row 1 + Row 2 (2 Columns) */}
+      <section className="dash-bento-grid">
+        {/* Top Left: Active Config Preset */}
+        <div
+          className="dash-card dash-card-kv is-clickable"
+          role="button"
+          tabIndex={0}
+          onClick={() => onNavigate("presets")}
+          onKeyDown={(e) => {
+            if (e.target !== e.currentTarget) return;
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              onNavigate("presets");
+            }
+          }}
+        >
+          <div className="dash-card-head">
+            <div className="dash-card-title-wrap">
+              <span className="dash-tile-icon is-blue">
+                <SlidersIcon width={16} height={16} />
+              </span>
+              <span className="dash-card-title">{t("dash.presetsCardTitle")}</span>
+            </div>
+          </div>
+
+          <div className="dash-pill-row">
+            <span className="dash-profile-name" title={activePresetName}>
+              {activePresetName}
+            </span>
+            <Badge tone={defaultPolicyBadge.tone}>{defaultPolicyBadge.label}</Badge>
           </div>
         </div>
-        <div className="dash-hero-actions">
-          {serviceOffline ? (
-            <Button
-              variant="primary"
-              disabled={isStartingService}
-              onClick={onStartDaemon}
-            >
-              {isStartingService ? t("banner.startingBtn") : t("dash.startBtn")}
-            </Button>
-          ) : (
-            <Button
-              variant={engineEnabled ? "warn" : "primary"}
-              disabled={adminUnavailable}
-              title={adminUnavailable ? t("dash.engineToggleAdminTip") : undefined}
-              onClick={onToggleEngine}
-            >
-              {engineEnabled ? <StopIcon /> : <PlayIcon />}
-              <span>{engineEnabled ? t("dash.stopBtn") : t("dash.startBtn")}</span>
-            </Button>
-          )}
-        </div>
-      </section>
 
-      {/* Row 1 + Row 2 (2 Columns) */}
-      <section className="dash-bento-grid">
+        {/* Top Right: Wi-Fi Automation */}
+        <div
+          className="dash-card dash-card-kv is-clickable"
+          role="button"
+          tabIndex={0}
+          onClick={() => onNavigate("automation")}
+          onKeyDown={(e) => {
+            if (e.target !== e.currentTarget) return;
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              onNavigate("automation");
+            }
+          }}
+        >
+          <div className="dash-card-head">
+            <div className="dash-card-title-wrap">
+              <span className="dash-tile-icon is-teal">
+                <WifiIcon width={16} height={16} />
+              </span>
+              <span className="dash-card-title">{t("dash.automationCardTitle")}</span>
+            </div>
+            <div
+              onClick={(e) => e.stopPropagation()}
+              onKeyDown={(e) => e.stopPropagation()}
+            >
+              <ToggleSwitch
+                size="sm"
+                checked={automationEnabled}
+                disabled={
+                  serviceOffline ||
+                  adminUnavailable ||
+                  automationPending ||
+                  !onToggleAutomation
+                }
+                onChange={(next) => onToggleAutomation?.(next)}
+                ariaLabel={t("dash.automationToggleAria")}
+                title={
+                  adminUnavailable ? t("automation.adminOnlyBannerTitle") : undefined
+                }
+              />
+            </div>
+          </div>
+
+          <div className="dash-pill-row">
+            <span className="dash-pill-label">{t("dash.automationWifiLabel")}</span>
+            <span
+              className={`dash-profile-name ${automationWifiWarn ? "is-warn-text" : ""} ${
+                !automationEnabled ? "is-muted-text" : ""
+              }`}
+              title={automationWifiStatusText}
+            >
+              {automationWifiStatusText}
+            </span>
+          </div>
+        </div>
+
         {/* Card 1: Routing & Mixed Port */}
         <div className="dash-card dash-card-kv">
           <div className="dash-card-head">

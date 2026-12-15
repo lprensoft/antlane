@@ -3,6 +3,7 @@ import { api } from "../api";
 import type { TranslationKey } from "../i18n";
 import {
   TRAFFIC_APP_RULES_SUMMARY_KEY,
+  TRAFFIC_DEFAULT_POLICY_KEY,
   TRAFFIC_MIXED_PORT_KEY,
   TRAFFIC_RUN_SESSION_KEY,
   TRAFFIC_SYSTEM_UPDATER_KEY,
@@ -440,6 +441,9 @@ export function TrafficStatsPage({
       }
       if (rule.rule_key === TRAFFIC_RUN_SESSION_KEY) {
         return t("traffic.cliRunLabel");
+      }
+      if (rule.rule_key === TRAFFIC_DEFAULT_POLICY_KEY) {
+        return t("traffic.defaultPolicyLabel");
       }
       return rule.rule_name;
     },

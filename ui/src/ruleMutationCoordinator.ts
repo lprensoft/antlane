@@ -1,6 +1,7 @@
 import type {
   AppRule,
   MatchMode,
+  PresetConcurrencyToken,
   ResolvedRuleTarget,
   RuleDeleteResult,
   RuleSaveResult,
@@ -44,13 +45,20 @@ export interface RuleMutationApi {
   inspectRuleTargetPath: (
     rawPath: string,
   ) => Promise<ResolvedRuleTarget | null>;
-  saveRule: (rule: AppRule) => Promise<RuleSaveResult | void>;
-  deleteRule: (ruleId: string) => Promise<RuleDeleteResult | void>;
+  saveRule: (
+    rule: AppRule,
+    token?: PresetConcurrencyToken,
+  ) => Promise<RuleSaveResult | void>;
+  deleteRule: (
+    ruleId: string,
+    token?: PresetConcurrencyToken,
+  ) => Promise<RuleDeleteResult | void>;
 }
 
 export interface SaveFormRuleParams {
   rule: AppRule;
   customRuleName: string;
+  presetToken?: PresetConcurrencyToken;
   shouldCommit?: () => boolean;
   shouldUpdateUi?: () => boolean;
   onResolved?: (next: {
@@ -82,6 +90,7 @@ export type RuleMutationOutcome =
 
 export interface RuleMutationCoordinatorDeps {
   api: RuleMutationApi;
+  getPresetToken?: () => PresetConcurrencyToken | undefined;
   onRefreshStatus: (force?: boolean) => Promise<void>;
   onOptimisticRulePatch: (updated: AppRule) => void;
   onRuleSavedLocal?: (saved: AppRule) => void;
@@ -146,6 +155,7 @@ export function createRuleMutationCoordinator(
     }
     setPending(id, true);
     let calledSaveApi = false;
+    const token = params.presetToken ?? deps.getPresetToken?.();
 
     try {
       let effectiveMatchMode = params.rule.match_mode;
@@ -231,7 +241,7 @@ export function createRuleMutationCoordinator(
         pattern: effectivePattern,
       };
       calledSaveApi = true;
-      const res = await deps.api.saveRule(finalRule);
+      const res = await deps.api.saveRule(finalRule, token);
       const savedRule = res?.rule ?? finalRule;
       const persisted = res ? res.persisted : true;
       const applyError = res?.apply_error ?? null;
@@ -267,10 +277,11 @@ export function createRuleMutationCoordinator(
       return { status: "busy" };
     }
     setPending(rule.id, true);
+    const token = deps.getPresetToken?.();
     try {
       const updated: AppRule = { ...rule, ...patch };
       deps.onOptimisticRulePatch(updated);
-      const res = await deps.api.saveRule(updated);
+      const res = await deps.api.saveRule(updated, token);
       const savedRule = res?.rule ?? updated;
       const persisted = res ? res.persisted : true;
       const applyError = res?.apply_error ?? null;
@@ -302,8 +313,9 @@ export function createRuleMutationCoordinator(
       return { status: "busy" };
     }
     setPending(ruleId, true);
+    const token = deps.getPresetToken?.();
     try {
-      const res = await deps.api.deleteRule(ruleId);
+      const res = await deps.api.deleteRule(ruleId, token);
       const persisted = res ? res.persisted : true;
       const applyError = res?.apply_error ?? null;
       if (!persisted) {

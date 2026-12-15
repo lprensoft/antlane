@@ -1,0 +1,589 @@
+import { after, before, describe, it } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const uiRoot = path.resolve(__dirname, "..");
+const require = createRequire(path.join(uiRoot, "package.json"));
+const esbuild = require("esbuild");
+
+let tmpDir;
+let React;
+let renderToStaticMarkup;
+let mod;
+let invokeCalls = [];
+
+before(async () => {
+  tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "antlane-presets-ui-test-"));
+  const outFile = path.join(tmpDir, "bundle.cjs");
+
+  const mockTauriPlugin = {
+    name: "mock-tauri-core",
+    setup(build) {
+      build.onResolve({ filter: /^@tauri-apps\/api\/core$/ }, () => ({
+        path: "mock-tauri-core",
+        namespace: "mock-tauri",
+      }));
+      build.onLoad({ filter: /.*/, namespace: "mock-tauri" }, () => ({
+        contents: `
+          export function invoke(cmd, args) {
+            globalThis.__antlaneInvokeCalls.push({ cmd, args });
+            return Promise.resolve(null);
+          }
+        `,
+        loader: "js",
+      }));
+    },
+  };
+
+  globalThis.__antlaneInvokeCalls = invokeCalls;
+
+  await esbuild.build({
+    stdin: {
+      contents: `
+        export * as React from "react";
+        export { renderToStaticMarkup } from "react-dom/server";
+        export { api } from "./src/api.ts";
+        export { translate } from "./src/i18n.ts";
+        export {
+          isPresetChangedConflict,
+          isPendingRecoveryRequired,
+          isWifiPermissionRequired,
+          extractConflictPresetName,
+          formatPresetConflictError,
+          getStatusPresetToken,
+        } from "./src/presetConflict.ts";
+        export { Sidebar } from "./src/components/Sidebar.tsx";
+        export { DashboardPage } from "./src/pages/DashboardPage.tsx";
+        export { PresetsPage } from "./src/pages/PresetsPage.tsx";
+        export { AutomationPage } from "./src/pages/AutomationPage.tsx";
+        export { DEFAULT_PRESET_ID } from "./src/types.ts";
+      `,
+      resolveDir: uiRoot,
+      loader: "ts",
+    },
+    bundle: true,
+    format: "cjs",
+    platform: "node",
+    jsx: "automatic",
+    plugins: [mockTauriPlugin],
+    outfile: outFile,
+  });
+
+  mod = require(outFile);
+  React = mod.React;
+  renderToStaticMarkup = mod.renderToStaticMarkup;
+});
+
+after(() => {
+  if (tmpDir) {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+function makeStatus(overrides = {}) {
+  return {
+    service_running: true,
+    engine_enabled: true,
+    windivert_loaded: true,
+    windivert_error: null,
+    config_error: null,
+    wfp_active: true,
+    persistent_kill_switch_rules: 2,
+    wfp_error: null,
+    upstream_health: {},
+    active_tracked_pids: 3,
+    rules_count: 5,
+    enabled_rules_count: 5,
+    total_connections: 100,
+    total_proxied: 80,
+    total_blocked: 0,
+    started_at_ms: Date.now() - 600_000,
+    active_preset_id: mod.DEFAULT_PRESET_ID,
+    active_preset_name: "Default",
+    presets_revision: 4,
+    active_default_policy: { type: "direct" },
+    presets_count: 2,
+    automation: {
+      enabled: false,
+      wlan_state: null,
+      current_ssids: [],
+      last_triggered_rule: null,
+      last_error: null,
+    },
+    config: {
+      engine_enabled: true,
+      default_proxy_id: null,
+      default_app_policy: { type: "direct" },
+      proxies: [],
+      rules: [],
+      block_ipv6_on_proxy: true,
+      scan_app_dir_for_kill_switch: true,
+    },
+    mihomo: {
+      enabled: true,
+      running: true,
+      binary_exists: true,
+      has_profile: true,
+      active_profile_id: "prof-1",
+      active_profile_name: "MainSub",
+      profiles_count: 1,
+      config: {
+        enabled: true,
+        mode: "rule",
+        mixed_port_enabled: true,
+        mixed_port: 7897,
+        mixed_default_policy: "rule",
+        delay_test_url: "https://www.gstatic.com/generate_204",
+        delay_test_timeout_ms: 5000,
+      },
+    },
+    ...overrides,
+  };
+}
+
+function makePreset(overrides = {}) {
+  return {
+    id: mod.DEFAULT_PRESET_ID,
+    name: "Default",
+    is_builtin: true,
+    is_active: true,
+    default_app_policy: { type: "direct" },
+    rules_count: 2,
+    enabled_rules_count: 2,
+    active_profile_id: "prof-1",
+    active_profile_name: "MainSub",
+    active_routing_template_id: null,
+    active_routing_template_name: null,
+    mihomo_mode: "rule",
+    group_selections_count: 3,
+    group_selections_state: "snapshot",
+    allow_standard_user_switch: false,
+    profile_valid: true,
+    template_valid: true,
+    proxies_valid: true,
+    reference_errors: [],
+    created_at_ms: 0,
+    updated_at_ms: 0,
+    ...overrides,
+  };
+}
+
+describe("presetConflict helpers", () => {
+  it("detects IPC error codes and extracts preset conflict names", () => {
+    const msg =
+      'PRESET_CHANGED_CONFLICT: 当前激活方案已变更为「Work」(id=123, revision=5)，请刷新页面后重试';
+    assert.equal(mod.isPresetChangedConflict(msg), true);
+    assert.equal(mod.isPresetChangedConflict("other error"), false);
+    assert.equal(mod.extractConflictPresetName(msg), "Work");
+    assert.equal(
+      mod.isPendingRecoveryRequired("PENDING_RECOVERY_REQUIRED: busy"),
+      true,
+    );
+    assert.equal(
+      mod.isWifiPermissionRequired("wifi_permission_required: access denied"),
+      true,
+    );
+
+    const status = makeStatus({
+      active_preset_id: "preset-abc",
+      presets_revision: 12,
+    });
+    assert.deepEqual(mod.getStatusPresetToken(status), {
+      expectedPresetId: "preset-abc",
+      expectedRevision: 12,
+    });
+    assert.equal(mod.getStatusPresetToken(null), undefined);
+
+    for (const locale of ["zh-CN", "zh-TW", "en", "ru"]) {
+      const t = (k, p) => mod.translate(locale, k, p);
+      const formatted = mod.formatPresetConflictError(msg, t);
+      assert.ok(formatted.includes("Work"), `missing preset name for ${locale}`);
+      assert.ok(!formatted.includes("PRESET_CHANGED_CONFLICT"));
+    }
+  });
+});
+
+describe("i18n terminology and new keys across all 4 locales", () => {
+  const newKeys = [
+    "sidebar.navPresets",
+    "sidebar.navAutomation",
+    "presetConflict.bannerWithName",
+    "presetConflict.bannerGeneric",
+    "presetConflict.refreshBtn",
+    "dash.statusActivePill",
+    "dash.statusPausedPill",
+    "dash.statusDriverDegradedPill",
+    "dash.statusOfflinePill",
+    "dash.presetsCardTitle",
+    "dash.automationCardTitle",
+    "dash.automationStateOff",
+    "dash.automationStateDisconnected",
+    "dash.automationStatePermRequired",
+    "dash.defaultPolicyDirectBadge",
+    "dash.defaultPolicyProxyBadge",
+    "dash.defaultPolicyBlockBadge",
+    "presets.title",
+    "presets.newBtn",
+    "presets.badgeMissingProfile",
+    "presets.ipv6WarnHint",
+    "presets.systemExemptionHint",
+    "presets.allowStandardDesc",
+    "automation.title",
+    "automation.addRuleBtn",
+    "automation.permRequiredHint",
+    "automation.fallbackKeep",
+    "automation.fallbackDefault",
+    "traffic.defaultPolicyLabel",
+  ];
+
+  it("provides non-empty translations for all new keys in zh-CN, zh-TW, en, ru", () => {
+    for (const locale of ["zh-CN", "zh-TW", "en", "ru"]) {
+      for (const key of newKeys) {
+        const val = mod.translate(locale, key, {
+          name: "Work",
+          count: 1,
+          ssid: "Office-5G",
+          reason: "test",
+          mode: "Rule",
+          time: "12:00",
+          warnings: "w",
+          error: "e",
+        });
+        assert.equal(
+          typeof val === "string" && val.trim().length > 0,
+          true,
+          `Missing translation for ${locale}:${key}`,
+        );
+      }
+    }
+  });
+
+  it("unifies subscription terminology in zh-CN, zh-TW, en, ru", () => {
+    assert.equal(mod.translate("zh-CN", "sidebar.navProfiles"), "订阅管理");
+    assert.equal(mod.translate("zh-CN", "dash.activeProfileLabel"), "当前订阅");
+    assert.equal(mod.translate("zh-CN", "dash.metricProfiles"), "订阅");
+
+    assert.equal(mod.translate("zh-TW", "sidebar.navProfiles"), "訂閱管理");
+    assert.equal(mod.translate("zh-TW", "dash.activeProfileLabel"), "目前訂閱");
+    assert.equal(mod.translate("zh-TW", "dash.metricProfiles"), "訂閱");
+
+    assert.equal(mod.translate("en", "sidebar.navProfiles"), "Subscriptions");
+    assert.equal(mod.translate("en", "dash.activeProfileLabel"), "Subscription");
+    assert.equal(mod.translate("en", "dash.metricProfiles"), "Subscriptions");
+  });
+});
+
+describe("api.ts preset/automation wrappers and concurrency tokens", () => {
+  it("invokes all new Tauri commands and threads expectedPresetId/expectedRevision", async () => {
+    invokeCalls.length = 0;
+    const token = { expectedPresetId: "preset-1", expectedRevision: 7 };
+
+    await mod.api.listPresets();
+    await mod.api.switchPreset("preset-2");
+    await mod.api.savePreset({
+      preset: {
+        id: null,
+        name: "Work",
+        default_app_policy: { type: "direct" },
+        mihomo_mode: "rule",
+        allow_standard_user_switch: false,
+      },
+      cloneFromId: "preset-1",
+      ...token,
+    });
+    await mod.api.duplicatePreset("preset-1", "Copy");
+    await mod.api.deletePreset("preset-2");
+    await mod.api.setDefaultAppPolicy({ type: "block" }, token);
+    await mod.api.getAutomationStatus();
+    await mod.api.saveAutomationConfig({
+      enabled: true,
+      fallback: "switch_to_default",
+      wifi_rules: [],
+    });
+    await mod.api.refreshWifiStatus();
+
+    await mod.api.saveRule({ id: "r1" }, token);
+    await mod.api.deleteRule("r1", token);
+    await mod.api.saveMihomoConfig({ enabled: true }, false, token);
+    await mod.api.saveUserMihomoConfig({ mode: "global" }, token);
+    await mod.api.selectMihomoProxy("Proxy", "HK", token);
+    await mod.api.setMihomoMode("rule", token);
+    await mod.api.activateMihomoProfile("prof-1", token);
+    await mod.api.applyRoutingTemplate("tpl-1", token);
+
+    const byCmd = Object.fromEntries(invokeCalls.map((c) => [c.cmd, c.args]));
+    assert.ok("list_presets" in byCmd);
+    assert.deepEqual(byCmd.switch_preset, { presetId: "preset-2" });
+    assert.equal(byCmd.save_preset.cloneFromId, "preset-1");
+    assert.equal(byCmd.save_preset.expectedPresetId, "preset-1");
+    assert.equal(byCmd.save_preset.expectedRevision, 7);
+    assert.deepEqual(byCmd.duplicate_preset, {
+      sourcePresetId: "preset-1",
+      name: "Copy",
+    });
+    assert.deepEqual(byCmd.delete_preset, { presetId: "preset-2" });
+    assert.equal(byCmd.set_default_app_policy.expectedPresetId, "preset-1");
+    assert.equal(byCmd.set_default_app_policy.expectedRevision, 7);
+    assert.ok("get_automation_status" in byCmd);
+    assert.equal(byCmd.save_automation_config.config.enabled, true);
+    assert.ok("refresh_wifi_status" in byCmd);
+
+    for (const cmd of [
+      "save_rule",
+      "delete_rule",
+      "save_mihomo_config",
+      "save_user_mihomo_config",
+      "select_mihomo_proxy",
+      "set_mihomo_mode",
+      "activate_mihomo_profile",
+      "apply_routing_template",
+    ]) {
+      assert.equal(byCmd[cmd].expectedPresetId, "preset-1", `${cmd} missing expectedPresetId`);
+      assert.equal(byCmd[cmd].expectedRevision, 7, `${cmd} missing expectedRevision`);
+    }
+  });
+});
+
+describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", () => {
+  const t = (k, p) => mod.translate("zh-CN", k, p);
+
+  it("Sidebar renders 6 items under Config with presets badge and clean automation item", () => {
+    const html = renderToStaticMarkup(
+      React.createElement(mod.Sidebar, {
+        page: "presets",
+        onSelectPage: () => {},
+        appVersion: "0.9.0",
+        status: makeStatus(),
+        isElevated: true,
+        serviceOffline: false,
+        isStartingService: false,
+        proxiesCount: 10,
+        rulesCount: 5,
+        routingRulesCount: 100,
+        customRulesCount: 0,
+        profilesCount: 2,
+        presetsCount: 4,
+        mihomoProxiesSnap: null,
+        hasUpdate: false,
+        relaunchingAdmin: false,
+        relaunchingStandard: false,
+        onRelaunchAsAdmin: () => {},
+        onRelaunchAsStandardUser: () => {},
+        t,
+      }),
+    );
+
+    assert.ok(html.includes("订阅管理"));
+    assert.ok(html.includes("配置方案"));
+    assert.ok(html.includes(">4<"));
+    assert.ok(html.includes("自动化"));
+    assert.ok(!html.includes("订阅配置"));
+    // Automation button must have no .nav-count or .nav-update-dot inside it
+    const autoBtnMatch =
+      /<button[^>]*>(?:(?!<\/button>)[\s\S])*?自动化(?:(?!<\/button>)[\s\S])*?<\/button>/.exec(
+        html,
+      );
+    assert.ok(autoBtnMatch);
+    assert.ok(!autoBtnMatch[0].includes("nav-count"));
+    assert.ok(!autoBtnMatch[0].includes("nav-update-dot"));
+  });
+
+  it("DashboardPage renders status pill in PageHeader, no banner when normal, and symmetrical top-row cards", () => {
+    const normalHtml = renderToStaticMarkup(
+      React.createElement(mod.DashboardPage, {
+        status: makeStatus({
+          active_preset_name: "Work",
+          active_default_policy: { type: "proxy", mihomo_target: null, allow_quic: false },
+          automation: {
+            enabled: true,
+            wlan_state: { type: "connected", ssids: ["Office-5G"] },
+            current_ssids: ["Office-5G"],
+          },
+        }),
+        serviceOffline: false,
+        adminUnavailable: false,
+        isStartingService: false,
+        profiles: [],
+        proxiesSnapshot: null,
+        trafficHistory: [],
+        mihomoPending: false,
+        locale: "zh-CN",
+        exitIpInfo: null,
+        exitIpLoading: false,
+        exitIpError: null,
+        aiExitProbes: null,
+        aiProbesLoading: false,
+        onRefreshExitIp: () => {},
+        t,
+        onToggleEngine: () => {},
+        onStartDaemon: () => {},
+        onToggleAutomation: () => {},
+        onSaveMihomoPatch: () => {},
+        onSetMihomoMode: () => {},
+        onNavigate: () => {},
+      }),
+    );
+
+    assert.ok(normalHtml.includes("dash-status-pill is-ok"));
+    assert.ok(normalHtml.includes("代理已启用"));
+    assert.ok(!normalHtml.includes("dash-hero"));
+    assert.ok(!normalHtml.includes('class="banner'));
+    assert.ok(normalHtml.includes("Work"));
+    assert.ok(normalHtml.includes("默认: 代理"));
+    assert.ok(normalHtml.includes("Office-5G"));
+    assert.ok(normalHtml.includes("当前订阅"));
+
+    const pausedHtml = renderToStaticMarkup(
+      React.createElement(mod.DashboardPage, {
+        status: makeStatus({
+          config: {
+            engine_enabled: false,
+            default_proxy_id: null,
+            proxies: [],
+            rules: [],
+            block_ipv6_on_proxy: true,
+            scan_app_dir_for_kill_switch: true,
+          },
+        }),
+        serviceOffline: false,
+        adminUnavailable: false,
+        isStartingService: false,
+        profiles: [],
+        proxiesSnapshot: null,
+        trafficHistory: [],
+        mihomoPending: false,
+        locale: "zh-CN",
+        exitIpInfo: null,
+        exitIpLoading: false,
+        exitIpError: null,
+        aiExitProbes: null,
+        aiProbesLoading: false,
+        onRefreshExitIp: () => {},
+        t,
+        onToggleEngine: () => {},
+        onStartDaemon: () => {},
+        onToggleAutomation: () => {},
+        onSaveMihomoPatch: () => {},
+        onSetMihomoMode: () => {},
+        onNavigate: () => {},
+      }),
+    );
+
+    assert.ok(pausedHtml.includes("dash-status-pill is-warn"));
+    assert.ok(pausedHtml.includes('class="banner'));
+    assert.ok(pausedHtml.includes("代理已暂停"));
+  });
+
+  it("PresetsPage renders missing-subscription blocker and enforces standard-user switch authorization", () => {
+    const snapshot = {
+      active_preset_id: mod.DEFAULT_PRESET_ID,
+      revision: 3,
+      presets: [
+        makePreset({ id: mod.DEFAULT_PRESET_ID, name: "Default", is_builtin: true, is_active: true }),
+        makePreset({
+          id: "preset-work",
+          name: "Work",
+          is_builtin: false,
+          is_active: false,
+          allow_standard_user_switch: true,
+          default_app_policy: { type: "proxy", mihomo_target: "US", allow_quic: false },
+        }),
+        makePreset({
+          id: "preset-locked",
+          name: "StrictLock",
+          is_builtin: false,
+          is_active: false,
+          allow_standard_user_switch: false,
+          profile_valid: false,
+          default_app_policy: { type: "block" },
+        }),
+      ],
+    };
+
+    const stdHtml = renderToStaticMarkup(
+      React.createElement(mod.PresetsPage, {
+        status: makeStatus(),
+        snapshot,
+        automationConfig: null,
+        profiles: [],
+        routingTemplates: [],
+        mihomoProxiesSnap: null,
+        serviceOffline: false,
+        adminUnavailable: true,
+        isElevated: false,
+        relaunchingAdmin: false,
+        onRelaunchAsAdmin: () => {},
+        t,
+        onRefreshAll: async () => {},
+        onError: () => {},
+      }),
+    );
+
+    assert.ok(stdHtml.includes("普通用户模式权限说明"));
+    assert.ok(stdHtml.includes("订阅缺失"));
+    assert.ok(stdHtml.includes("默认: 代理"));
+    assert.ok(stdHtml.includes("默认: 阻止"));
+    // Work has allow_standard_user_switch=true and valid refs -> 启用 button should NOT be disabled
+    const workActivateMatch = /Work[\s\S]*?<button[^>]*>启用<\/button>/.exec(stdHtml);
+    assert.ok(workActivateMatch);
+    assert.ok(!workActivateMatch[0].includes("disabled"));
+  });
+
+  it("AutomationPage renders Wi-Fi permission guidance, connected badge, and missing preset badge", () => {
+    const html = renderToStaticMarkup(
+      React.createElement(mod.AutomationPage, {
+        snapshot: {
+          config: {
+            enabled: true,
+            fallback: "switch_to_default",
+            wifi_rules: [
+              {
+                id: "wr-1",
+                enabled: true,
+                ssid: "Office-5G",
+                target_preset_id: mod.DEFAULT_PRESET_ID,
+              },
+              {
+                id: "wr-2",
+                enabled: true,
+                ssid: "Home-WiFi",
+                target_preset_id: "missing-preset",
+              },
+            ],
+          },
+          runtime: {
+            wlan_supported: true,
+            wlan_state: { type: "unavailable", reason: "wifi_permission_required" },
+            current_ssids: ["Office-5G"],
+            current_ssid: "Office-5G",
+            last_error: null,
+          },
+        },
+        presets: [makePreset()],
+        locale: "zh-CN",
+        serviceOffline: false,
+        adminUnavailable: false,
+        isElevated: true,
+        relaunchingAdmin: false,
+        onRelaunchAsAdmin: () => {},
+        t,
+        onRefreshAutomation: async () => {},
+        onSnapshotUpdated: () => {},
+        onRefreshStatus: async () => {},
+        onError: () => {},
+      }),
+    );
+
+    assert.ok(html.includes("ERROR_ACCESS_DENIED"));
+    assert.ok(html.includes("Office-5G"));
+    assert.ok(html.includes("已连接"));
+    assert.ok(html.includes("方案缺失"));
+    assert.ok(html.includes("切回 Default"));
+  });
+});

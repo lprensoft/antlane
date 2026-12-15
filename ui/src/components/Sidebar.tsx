@@ -17,7 +17,9 @@ import {
   ServerIcon,
   SettingsIcon,
   ShieldIcon,
+  SlidersIcon,
   TerminalIcon,
+  WifiIcon,
 } from "./Icons";
 
 export type NavPage =
@@ -26,6 +28,8 @@ export type NavPage =
   | "rules"
   | "routing"
   | "profiles"
+  | "presets"
+  | "automation"
   | "connections"
   | "traffic"
   | "logs"
@@ -50,6 +54,7 @@ interface SidebarProps {
   routingRulesCount: number | null;
   customRulesCount: number;
   profilesCount: number;
+  presetsCount: number;
   mihomoProxiesSnap: MihomoProxiesSnapshot | null;
   hasUpdate: boolean;
   relaunchingAdmin: boolean;
@@ -73,6 +78,7 @@ export function Sidebar({
   routingRulesCount,
   customRulesCount,
   profilesCount,
+  presetsCount,
   mihomoProxiesSnap,
   hasUpdate,
   relaunchingAdmin,
@@ -218,6 +224,27 @@ export function Sidebar({
               </span>
               <span className="nav-item-label">{t("sidebar.navProfiles")}</span>
               <span className="nav-count">{profilesCount}</span>
+            </button>
+            <button
+              type="button"
+              className={`nav-item ${page === "presets" ? "active" : ""}`}
+              onClick={() => onSelectPage("presets")}
+            >
+              <span className="nav-item-icon">
+                <SlidersIcon />
+              </span>
+              <span className="nav-item-label">{t("sidebar.navPresets")}</span>
+              <span className="nav-count">{presetsCount}</span>
+            </button>
+            <button
+              type="button"
+              className={`nav-item ${page === "automation" ? "active" : ""}`}
+              onClick={() => onSelectPage("automation")}
+            >
+              <span className="nav-item-icon">
+                <WifiIcon />
+              </span>
+              <span className="nav-item-label">{t("sidebar.navAutomation")}</span>
             </button>
           </div>
         </div>

@@ -14,6 +14,7 @@ import {
   isInlineProviderVehicle,
   type ProviderQueueSnapshot,
 } from "../providerHelpers";
+import { getStatusPresetToken } from "../presetConflict";
 import {
   BUILTIN_MIHOMO_PROXY_ID,
   customProxyMihomoName,
@@ -186,6 +187,14 @@ export function ProxiesPage({
         bound.add(mihomoCustomId.toLowerCase());
       }
     }
+    const defaultPolicy =
+      status?.active_default_policy ?? status?.config.default_app_policy;
+    if (defaultPolicy?.type === "proxy" && defaultPolicy.mihomo_target) {
+      const dpCustomId = parseCustomProxyMihomoName(defaultPolicy.mihomo_target);
+      if (dpCustomId) {
+        bound.add(dpCustomId.toLowerCase());
+      }
+    }
     const upd = status?.config.system_updater;
     if (upd?.fallback_proxy_id) {
       bound.add(upd.fallback_proxy_id.toLowerCase());
@@ -223,6 +232,8 @@ export function ProxiesPage({
   }, [
     status?.privileged_proxy_ids,
     status?.config.rules,
+    status?.active_default_policy,
+    status?.config.default_app_policy,
     status?.config.system_updater,
     status?.config.default_proxy_id,
     proxies,
@@ -437,6 +448,7 @@ export function ProxiesPage({
       {proxySubTab === "mihomo" && (
         <MihomoProxiesPanel
           mihomoStatus={status?.mihomo}
+          presetToken={getStatusPresetToken(status)}
           snapshot={mihomoProxiesSnap}
           customProxies={proxies}
           loading={mihomoProxiesLoading}

@@ -21,6 +21,11 @@ import {
   type RuleMutationCoordinator,
 } from "../ruleMutationCoordinator";
 import {
+  formatPresetConflictError,
+  getStatusPresetToken,
+  isPresetChangedConflict,
+} from "../presetConflict";
+import {
   BUILTIN_MIHOMO_PROXY_ID,
   customProxyMihomoName,
   parseCustomProxyMihomoName,
@@ -29,6 +34,7 @@ import {
   type InstalledAppInfo,
   type MatchMode,
   type MihomoProxiesSnapshot,
+  type PresetConcurrencyToken,
   type ProxyServerConfig,
   type ResolvedRuleTarget,
   type RuleAction,
@@ -216,6 +222,7 @@ export function RulesPage({
   const ignoreStaleDirectBypassKeyRef = useRef<string | null>(null);
   const targetMenuAnchorRef = useRef<HTMLDivElement | null>(null);
   const targetPatternInputRef = useRef<HTMLInputElement | null>(null);
+  const formPresetTokenRef = useRef<PresetConcurrencyToken | undefined>(undefined);
 
   const [showRuleForm, setShowRuleForm] = useState(false);
   const [ruleId, setRuleId] = useState<string>(() => crypto.randomUUID());
@@ -581,6 +588,7 @@ export function RulesPage({
 
   const resetRuleForm = () => {
     ruleFormEpochRef.current += 1;
+    formPresetTokenRef.current = getStatusPresetToken(status);
     setRuleId(crypto.randomUUID());
     setEditingRule(false);
     setRuleEnabled(true);
@@ -1265,9 +1273,10 @@ export function RulesPage({
 
     setFormSubmitting(true);
     try {
-      await ruleCoordinator.saveFormRule({
+      const outcome = await ruleCoordinator.saveFormRule({
         rule: draftRule,
         customRuleName: ruleName,
+        presetToken: formPresetTokenRef.current ?? getStatusPresetToken(status),
         shouldCommit: () => mountedRef.current,
         shouldUpdateUi: () =>
           mountedRef.current && ruleFormEpochRef.current === saveEpoch,
@@ -1283,7 +1292,15 @@ export function RulesPage({
           resetRuleForm();
           setShowRuleForm(false);
         },
+        onError: (err) => {
+          if (isPresetChangedConflict(err)) {
+            onError(formatPresetConflictError(err, t));
+          }
+        },
       });
+      if (outcome.status === "error" && isPresetChangedConflict(outcome.error)) {
+        await onRefreshStatus(true);
+      }
     } finally {
       if (mountedRef.current) {
         setFormSubmitting(false);
@@ -1294,6 +1311,7 @@ export function RulesPage({
   const handleEditRule = (rule: AppRule) => {
     if (adminUnavailable || ruleSaving || ruleCoordinator.isPending(rule.id)) return;
     ruleFormEpochRef.current += 1;
+    formPresetTokenRef.current = getStatusPresetToken(status);
     targetPickTracker.invalidate();
     setInspectedTargetState(null);
     setResolvedFileNotice(null);
