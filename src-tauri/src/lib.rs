@@ -12,14 +12,14 @@ mod ui_prefs;
 mod updater;
 
 use antlane_common::{
-    custom_proxy_mihomo_name, AiServiceProbeResult, AppConfig, AppRule, BackupEnvelopeInfo,
-    BackupImportResult, BackupPreview, BackupUiPrefs, ConnectionEvent, DirectBypassConfig,
-    EngineStatus, ExitIpInfo, GeoAssetInfo, IpcRequest, IpcResponse, MatchMode, MihomoConfig,
-    MihomoCoreChannel, MihomoCoreUpdateCheckResult, MihomoCoreUpdateProgress,
-    MihomoCoreUpdateTarget, MihomoLogLevel,
+    custom_proxy_mihomo_name, AiServiceProbeResult, AppConfig, AppRule, AutomationConfig,
+    AutomationStatusSnapshot, BackupEnvelopeInfo, BackupImportResult, BackupPreview, BackupUiPrefs,
+    ConfigPresetInput, ConnectionEvent, DefaultAppPolicy, DirectBypassConfig, EngineStatus,
+    ExitIpInfo, GeoAssetInfo, IpcRequest, IpcResponse, MatchMode, MihomoConfig, MihomoCoreChannel,
+    MihomoCoreUpdateCheckResult, MihomoCoreUpdateProgress, MihomoCoreUpdateTarget, MihomoLogLevel,
     MihomoMode, MihomoProfile, MihomoProxiesSnapshot, MihomoProxyProviderInfo, MihomoRuleItem,
-    MihomoRuleProviderInfo, MinimalEngineStatus, ProxyHealthStatus, ProxyServerConfig,
-    RoutingTemplate,
+    MihomoRuleProviderInfo, MinimalEngineStatus, PresetRegistrySnapshot, PresetSaveResult,
+    PresetSwitchResult, ProxyHealthStatus, ProxyServerConfig, RoutingTemplate,
     RoutingTemplateDetail, RuleAction, RuleDeleteResult, RuleSaveResult, RunningProcessInfo,
     SubscriptionRoutingSummary, SystemUpdaterProxyConfig, TrafficBucketWindow,
     TrafficStatsSnapshot, UserMihomoConfigPatch, WslProxyConfig, BUILTIN_MIHOMO_PROXY_ID,
@@ -564,16 +564,28 @@ async fn fetch_server_rules_for_legacy_reconcile() -> Option<Vec<AppRule>> {
 }
 
 #[tauri::command]
-async fn save_rule(rule: AppRule) -> Result<RuleSaveResult, String> {
-    match ipc_client::request(IpcRequest::SaveRuleV2 { rule: rule.clone() })
-        .await
-        .map_err(map_err)?
+async fn save_rule(
+    rule: AppRule,
+    expected_preset_id: Option<Uuid>,
+    expected_revision: Option<u64>,
+) -> Result<RuleSaveResult, String> {
+    match ipc_client::request(IpcRequest::SaveRuleV2 {
+        rule: rule.clone(),
+        expected_preset_id,
+        expected_revision,
+    })
+    .await
+    .map_err(map_err)?
     {
         IpcResponse::RuleSaved { result } => Ok(*result),
         IpcResponse::Error { message } if is_unknown_ipc_variant(&message, "save_rule_v2") => {
-            match ipc_client::request(IpcRequest::SaveRule { rule: rule.clone() })
-                .await
-                .map_err(map_err)?
+            match ipc_client::request(IpcRequest::SaveRule {
+                rule: rule.clone(),
+                expected_preset_id,
+                expected_revision,
+            })
+            .await
+            .map_err(map_err)?
             {
                 IpcResponse::Ok => Ok(RuleSaveResult {
                     persisted: true,
@@ -596,16 +608,28 @@ async fn save_rule(rule: AppRule) -> Result<RuleSaveResult, String> {
 }
 
 #[tauri::command]
-async fn delete_rule(rule_id: Uuid) -> Result<RuleDeleteResult, String> {
-    match ipc_client::request(IpcRequest::DeleteRuleV2 { rule_id })
-        .await
-        .map_err(map_err)?
+async fn delete_rule(
+    rule_id: Uuid,
+    expected_preset_id: Option<Uuid>,
+    expected_revision: Option<u64>,
+) -> Result<RuleDeleteResult, String> {
+    match ipc_client::request(IpcRequest::DeleteRuleV2 {
+        rule_id,
+        expected_preset_id,
+        expected_revision,
+    })
+    .await
+    .map_err(map_err)?
     {
         IpcResponse::RuleDeleted { result } => Ok(result),
         IpcResponse::Error { message } if is_unknown_ipc_variant(&message, "delete_rule_v2") => {
-            match ipc_client::request(IpcRequest::DeleteRule { rule_id })
-                .await
-                .map_err(map_err)?
+            match ipc_client::request(IpcRequest::DeleteRule {
+                rule_id,
+                expected_preset_id,
+                expected_revision,
+            })
+            .await
+            .map_err(map_err)?
             {
                 IpcResponse::Ok => Ok(RuleDeleteResult {
                     persisted: true,
@@ -736,13 +760,17 @@ fn pick_directory() -> Option<String> {
 async fn save_mihomo_config(
     config: MihomoConfig,
     apply_bundled_binary_name: Option<bool>,
+    expected_preset_id: Option<Uuid>,
+    expected_revision: Option<u64>,
 ) -> Result<(), String> {
     match ipc_client::request(IpcRequest::SaveMihomoConfig {
         config,
         apply_bundled_binary_name: apply_bundled_binary_name.unwrap_or(false),
+        expected_preset_id,
+        expected_revision,
     })
-        .await
-        .map_err(map_err)?
+    .await
+    .map_err(map_err)?
     {
         IpcResponse::Ok => Ok(()),
         IpcResponse::Error { message } => Err(message),
@@ -751,10 +779,18 @@ async fn save_mihomo_config(
 }
 
 #[tauri::command]
-async fn save_user_mihomo_config(patch: UserMihomoConfigPatch) -> Result<(), String> {
-    match ipc_client::request(IpcRequest::SaveUserMihomoConfig { patch })
-        .await
-        .map_err(map_err)?
+async fn save_user_mihomo_config(
+    patch: UserMihomoConfigPatch,
+    expected_preset_id: Option<Uuid>,
+    expected_revision: Option<u64>,
+) -> Result<(), String> {
+    match ipc_client::request(IpcRequest::SaveUserMihomoConfig {
+        patch,
+        expected_preset_id,
+        expected_revision,
+    })
+    .await
+    .map_err(map_err)?
     {
         IpcResponse::Ok => Ok(()),
         IpcResponse::Error { message } => Err(message),
@@ -1034,10 +1070,18 @@ async fn refresh_all_mihomo_profiles(
 }
 
 #[tauri::command]
-async fn activate_mihomo_profile(id: Uuid) -> Result<(), String> {
-    match ipc_client::request(IpcRequest::ActivateMihomoProfile { id })
-        .await
-        .map_err(map_err)?
+async fn activate_mihomo_profile(
+    id: Uuid,
+    expected_preset_id: Option<Uuid>,
+    expected_revision: Option<u64>,
+) -> Result<(), String> {
+    match ipc_client::request(IpcRequest::ActivateMihomoProfile {
+        id,
+        expected_preset_id,
+        expected_revision,
+    })
+    .await
+    .map_err(map_err)?
     {
         IpcResponse::Ok => Ok(()),
         IpcResponse::Error { message } => Err(message),
@@ -1161,8 +1205,17 @@ async fn duplicate_routing_template(
 }
 
 #[tauri::command]
-async fn apply_routing_template(id: Option<Uuid>) -> Result<(), String> {
-    request_ok(IpcRequest::ApplyRoutingTemplate { id }).await
+async fn apply_routing_template(
+    id: Option<Uuid>,
+    expected_preset_id: Option<Uuid>,
+    expected_revision: Option<u64>,
+) -> Result<(), String> {
+    request_ok(IpcRequest::ApplyRoutingTemplate {
+        id,
+        expected_preset_id,
+        expected_revision,
+    })
+    .await
 }
 
 #[tauri::command]
@@ -1171,10 +1224,18 @@ async fn delete_routing_template(id: Uuid) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn set_mihomo_mode(mode: MihomoMode) -> Result<(), String> {
-    match ipc_client::request(IpcRequest::SetMihomoMode { mode })
-        .await
-        .map_err(map_err)?
+async fn set_mihomo_mode(
+    mode: MihomoMode,
+    expected_preset_id: Option<Uuid>,
+    expected_revision: Option<u64>,
+) -> Result<(), String> {
+    match ipc_client::request(IpcRequest::SetMihomoMode {
+        mode,
+        expected_preset_id,
+        expected_revision,
+    })
+    .await
+    .map_err(map_err)?
     {
         IpcResponse::Ok => Ok(()),
         IpcResponse::Error { message } => Err(message),
@@ -1198,10 +1259,20 @@ async fn get_mihomo_proxies(app: tauri::AppHandle) -> Result<MihomoProxiesSnapsh
 }
 
 #[tauri::command]
-async fn select_mihomo_proxy(group: String, proxy: String) -> Result<(), String> {
-    match ipc_client::request(IpcRequest::SelectMihomoProxy { group, proxy })
-        .await
-        .map_err(map_err)?
+async fn select_mihomo_proxy(
+    group: String,
+    proxy: String,
+    expected_preset_id: Option<Uuid>,
+    expected_revision: Option<u64>,
+) -> Result<(), String> {
+    match ipc_client::request(IpcRequest::SelectMihomoProxy {
+        group,
+        proxy,
+        expected_preset_id,
+        expected_revision,
+    })
+    .await
+    .map_err(map_err)?
     {
         IpcResponse::Ok => Ok(()),
         IpcResponse::Error { message } => Err(message),
@@ -2052,6 +2123,127 @@ fn take_last_update_error() -> Option<String> {
     updater::take_last_update_error()
 }
 
+#[tauri::command]
+async fn list_presets(app: tauri::AppHandle) -> Result<PresetRegistrySnapshot, String> {
+    let snapshot = ipc_client::list_presets().await.map_err(map_err)?;
+    tray::sync_from_preset_registry(&app, &snapshot);
+    Ok(snapshot)
+}
+
+#[tauri::command]
+async fn switch_preset(
+    app: tauri::AppHandle,
+    preset_id: Uuid,
+) -> Result<PresetSwitchResult, String> {
+    let result = ipc_client::switch_preset(preset_id).await.map_err(map_err)?;
+    if result.committed {
+        let handle = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tray::refresh_from_ipc(handle).await;
+        });
+    }
+    Ok(result)
+}
+
+#[tauri::command]
+async fn save_preset(
+    app: tauri::AppHandle,
+    preset: ConfigPresetInput,
+    clone_from_id: Option<Uuid>,
+    expected_preset_id: Option<Uuid>,
+    expected_revision: Option<u64>,
+) -> Result<PresetSaveResult, String> {
+    let result = ipc_client::save_preset(
+        preset,
+        clone_from_id,
+        expected_preset_id,
+        expected_revision,
+    )
+    .await
+    .map_err(map_err)?;
+    if result.persisted {
+        let handle = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tray::refresh_from_ipc(handle).await;
+        });
+    }
+    Ok(result)
+}
+
+#[tauri::command]
+async fn duplicate_preset(
+    app: tauri::AppHandle,
+    source_preset_id: Uuid,
+    name: String,
+) -> Result<PresetSaveResult, String> {
+    let result = ipc_client::duplicate_preset(source_preset_id, name)
+        .await
+        .map_err(map_err)?;
+    if result.persisted {
+        let handle = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tray::refresh_from_ipc(handle).await;
+        });
+    }
+    Ok(result)
+}
+
+#[tauri::command]
+async fn delete_preset(
+    app: tauri::AppHandle,
+    preset_id: Uuid,
+) -> Result<ipc_client::PresetDeleteResult, String> {
+    let result = ipc_client::delete_preset(preset_id)
+        .await
+        .map_err(map_err)?;
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tray::refresh_from_ipc(handle).await;
+    });
+    Ok(result)
+}
+
+#[tauri::command]
+async fn set_default_app_policy(
+    policy: DefaultAppPolicy,
+    expected_preset_id: Option<Uuid>,
+    expected_revision: Option<u64>,
+) -> Result<PresetSaveResult, String> {
+    ipc_client::set_default_app_policy(policy, expected_preset_id, expected_revision)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn get_automation_status() -> Result<AutomationStatusSnapshot, String> {
+    ipc_client::get_automation_status().await.map_err(map_err)
+}
+
+#[tauri::command]
+async fn save_automation_config(
+    app: tauri::AppHandle,
+    config: AutomationConfig,
+) -> Result<AutomationStatusSnapshot, String> {
+    let snapshot = ipc_client::save_automation_config(config)
+        .await
+        .map_err(map_err)?;
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tray::refresh_from_ipc(handle).await;
+    });
+    Ok(snapshot)
+}
+
+#[tauri::command]
+async fn refresh_wifi_status(app: tauri::AppHandle) -> Result<AutomationStatusSnapshot, String> {
+    let snapshot = ipc_client::refresh_wifi_status().await.map_err(map_err)?;
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tray::refresh_from_ipc(handle).await;
+    });
+    Ok(snapshot)
+}
+
 fn sanitize_webview_env() {
     #[cfg(all(target_os = "windows", not(debug_assertions)))]
     {
@@ -2361,6 +2553,15 @@ pub fn run() {
             get_cli_entrypoint_status,
             repair_cli_launcher,
             take_last_update_error,
+            list_presets,
+            switch_preset,
+            save_preset,
+            duplicate_preset,
+            delete_preset,
+            set_default_app_policy,
+            get_automation_status,
+            save_automation_config,
+            refresh_wifi_status,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");

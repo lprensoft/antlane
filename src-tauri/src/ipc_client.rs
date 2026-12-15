@@ -1,12 +1,16 @@
 use antlane_common::{
-    EngineStatus, IpcRequest, IpcResponse, MinimalEngineStatus, StatusIpcRequest, StatusIpcResponse,
-    CONTROL_PIPE_NAME, STATUS_PIPE_NAME, USER_PIPE_NAME,
+    AutomationConfig, AutomationStatusSnapshot, ConfigPresetInput, DefaultAppPolicy, EngineStatus,
+    IpcRequest, IpcResponse, MinimalEngineStatus, PresetRegistrySnapshot, PresetSaveResult,
+    PresetSwitchResult, StatusIpcRequest, StatusIpcResponse, CONTROL_PIPE_NAME, STATUS_PIPE_NAME,
+    USER_PIPE_NAME,
 };
 use anyhow::{anyhow, bail, Result};
+use serde::Serialize;
 use std::os::windows::io::{AsRawHandle, RawHandle};
 use std::time::Duration;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::windows::named_pipe::NamedPipeClient;
+use uuid::Uuid;
 use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_OVERLAPPED, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
@@ -214,4 +218,132 @@ pub async fn get_minimal_status() -> Result<MinimalEngineStatus> {
 pub async fn ping() -> bool {
     let res = request_status_with_timeout(StatusIpcRequest::Ping, Duration::from_millis(1500)).await;
     matches!(res, Ok(StatusIpcResponse::Pong))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PresetDeleteResult {
+    pub preset_id: Uuid,
+    pub revision: u64,
+}
+
+pub async fn list_presets() -> Result<PresetRegistrySnapshot> {
+    match request(IpcRequest::ListPresets).await? {
+        IpcResponse::Presets { data } => Ok(*data),
+        IpcResponse::Error { message } => Err(anyhow!(message)),
+        _ => Err(anyhow!("Unexpected IPC response")),
+    }
+}
+
+pub async fn switch_preset(preset_id: Uuid) -> Result<PresetSwitchResult> {
+    match request(IpcRequest::SwitchPreset { preset_id }).await? {
+        IpcResponse::PresetSwitched { result } => Ok(result),
+        IpcResponse::Error { message } => Err(anyhow!(message)),
+        _ => Err(anyhow!("Unexpected IPC response")),
+    }
+}
+
+pub async fn save_preset(
+    preset: ConfigPresetInput,
+    clone_from_id: Option<Uuid>,
+    expected_preset_id: Option<Uuid>,
+    expected_revision: Option<u64>,
+) -> Result<PresetSaveResult> {
+    match request(IpcRequest::SavePreset {
+        preset,
+        clone_from_id,
+        expected_preset_id,
+        expected_revision,
+    })
+    .await?
+    {
+        IpcResponse::PresetSaved { result } => Ok(*result),
+        IpcResponse::Error { message } => Err(anyhow!(message)),
+        _ => Err(anyhow!("Unexpected IPC response")),
+    }
+}
+
+pub async fn duplicate_preset(source_preset_id: Uuid, name: String) -> Result<PresetSaveResult> {
+    match request(IpcRequest::DuplicatePreset {
+        source_preset_id,
+        name,
+    })
+    .await?
+    {
+        IpcResponse::PresetSaved { result } => Ok(*result),
+        IpcResponse::Error { message } => Err(anyhow!(message)),
+        _ => Err(anyhow!("Unexpected IPC response")),
+    }
+}
+
+pub async fn delete_preset(preset_id: Uuid) -> Result<PresetDeleteResult> {
+    match request(IpcRequest::DeletePreset { preset_id }).await? {
+        IpcResponse::PresetDeleted {
+            preset_id,
+            revision,
+        } => Ok(PresetDeleteResult {
+            preset_id,
+            revision,
+        }),
+        IpcResponse::Error { message } => Err(anyhow!(message)),
+        _ => Err(anyhow!("Unexpected IPC response")),
+    }
+}
+
+pub async fn set_default_app_policy(
+    policy: DefaultAppPolicy,
+    expected_preset_id: Option<Uuid>,
+    expected_revision: Option<u64>,
+) -> Result<PresetSaveResult> {
+    match request(IpcRequest::SetDefaultAppPolicy {
+        policy,
+        expected_preset_id,
+        expected_revision,
+    })
+    .await?
+    {
+        IpcResponse::PresetSaved { result } => Ok(*result),
+        IpcResponse::Error { message } => Err(anyhow!(message)),
+        _ => Err(anyhow!("Unexpected IPC response")),
+    }
+}
+
+pub async fn get_automation_status() -> Result<AutomationStatusSnapshot> {
+    match request(IpcRequest::GetAutomationStatus).await? {
+        IpcResponse::AutomationStatus { data } => Ok(*data),
+        IpcResponse::Error { message } => Err(anyhow!(message)),
+        _ => Err(anyhow!("Unexpected IPC response")),
+    }
+}
+
+pub async fn save_automation_config(config: AutomationConfig) -> Result<AutomationStatusSnapshot> {
+    match request(IpcRequest::SaveAutomationConfig { config }).await? {
+        IpcResponse::AutomationStatus { data } => Ok(*data),
+        IpcResponse::Error { message } => Err(anyhow!(message)),
+        _ => Err(anyhow!("Unexpected IPC response")),
+    }
+}
+
+pub async fn refresh_wifi_status() -> Result<AutomationStatusSnapshot> {
+    match request(IpcRequest::RefreshWifiStatus).await? {
+        IpcResponse::AutomationStatus { data } => Ok(*data),
+        IpcResponse::Error { message } => Err(anyhow!(message)),
+        _ => Err(anyhow!("Unexpected IPC response")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preset_delete_result_serializes_with_expected_field_names() {
+        let id = Uuid::nil();
+        let val = serde_json::to_value(PresetDeleteResult {
+            preset_id: id,
+            revision: 4,
+        })
+        .unwrap();
+        assert_eq!(val["preset_id"], "00000000-0000-0000-0000-000000000000");
+        assert_eq!(val["revision"], 4);
+    }
 }

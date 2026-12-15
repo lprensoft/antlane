@@ -2082,6 +2082,12 @@ mod tests {
             started_at_ms: 0,
             mihomo: Default::default(),
             wsl_status: Default::default(),
+            active_preset_id: antlane_common::DEFAULT_PRESET_ID,
+            active_preset_name: "Default".to_string(),
+            presets_revision: 1,
+            active_default_policy: Default::default(),
+            presets_count: 1,
+            automation: Default::default(),
         };
 
         // 1. Stopped mihomo -> only custom server
