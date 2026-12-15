@@ -17456,4 +17456,293 @@ rules:
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn switch_preset_for_caller_enforces_static_auth_on_protected_profile_template_and_mode() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_switch_static_auth_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+
+        let p1 = Uuid::new_v4();
+        let p2 = Uuid::new_v4();
+        let sample_yaml = "proxies:\n  - name: NodeA\n    type: ss\n    server: 198.51.100.1\n    port: 443\nproxy-groups:\n  - name: Proxy\n    type: select\n    proxies:\n      - NodeA\n";
+        write_test_profile(&dir, p1, "Sub1", sample_yaml);
+        write_test_profile(&dir, p2, "Sub2", sample_yaml);
+
+        let mut init_cfg = AppConfig::default();
+        init_cfg.system_updater.enabled = true;
+        init_cfg.system_updater.target_override = None;
+        save_config(&cfg_path, &init_cfg).unwrap();
+
+        let engine = AntlaneEngine::new_offline_for_test(cfg_path.clone());
+        let (tpl, _) = engine
+            .save_routing_template(
+                None,
+                "Tpl1".into(),
+                "".into(),
+                "proxy-groups:\n  - name: TplGrp\n    type: select\n    proxies:\n      - DIRECT\nrules:\n  - MATCH,TplGrp\n".into(),
+                false,
+            )
+            .await
+            .unwrap();
+
+        // Mark Default preset as allow_standard_user_switch = true so only static auth gates it.
+        engine
+            .save_preset(
+                ConfigPresetInput {
+                    id: Some(DEFAULT_PRESET_ID),
+                    name: "Default".into(),
+                    default_app_policy: DefaultAppPolicy::Direct,
+                    active_profile_id: Some(p1),
+                    active_routing_template_id: None,
+                    mihomo_mode: MihomoMode::Rule,
+                    allow_standard_user_switch: true,
+                },
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let profile_change_id = engine
+            .save_preset(
+                ConfigPresetInput {
+                    id: None,
+                    name: "ProfileChange".into(),
+                    default_app_policy: DefaultAppPolicy::Direct,
+                    active_profile_id: Some(p2),
+                    active_routing_template_id: None,
+                    mihomo_mode: MihomoMode::Rule,
+                    allow_standard_user_switch: true,
+                },
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+            .preset
+            .id;
+
+        let template_change_id = engine
+            .save_preset(
+                ConfigPresetInput {
+                    id: None,
+                    name: "TemplateChange".into(),
+                    default_app_policy: DefaultAppPolicy::Direct,
+                    active_profile_id: Some(p1),
+                    active_routing_template_id: Some(tpl.id),
+                    mihomo_mode: MihomoMode::Rule,
+                    allow_standard_user_switch: true,
+                },
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+            .preset
+            .id;
+
+        let mode_change_id = engine
+            .save_preset(
+                ConfigPresetInput {
+                    id: None,
+                    name: "ModeChange".into(),
+                    default_app_policy: DefaultAppPolicy::Direct,
+                    active_profile_id: Some(p1),
+                    active_routing_template_id: None,
+                    mihomo_mode: MihomoMode::Global,
+                    allow_standard_user_switch: true,
+                },
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+            .preset
+            .id;
+
+        let policy_only_id = engine
+            .save_preset(
+                ConfigPresetInput {
+                    id: None,
+                    name: "PolicyOnly".into(),
+                    default_app_policy: DefaultAppPolicy::Block,
+                    active_profile_id: Some(p1),
+                    active_routing_template_id: None,
+                    mihomo_mode: MihomoMode::Rule,
+                    allow_standard_user_switch: true,
+                },
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+            .preset
+            .id;
+
+        // 1. Protected by system_updater (follow-subscription): standard user must be denied
+        // for profile, template, and mode changes even with allow_standard_user_switch = true.
+        assert!(engine
+            .switch_preset_for_caller(profile_change_id, false, None)
+            .await
+            .is_err());
+        assert!(engine
+            .switch_preset_for_caller(template_change_id, false, None)
+            .await
+            .is_err());
+        assert!(engine
+            .switch_preset_for_caller(mode_change_id, false, None)
+            .await
+            .is_err());
+        assert_eq!(engine.list_presets().active_preset_id, DEFAULT_PRESET_ID);
+
+        // 2. Disable system_updater, enable wsl_proxy (follow-subscription): standard user must
+        // still be denied for profile, template, and mode changes.
+        engine
+            .mihomo
+            .set_initial_system_updater(Default::default(), None);
+        {
+            let mut cfg = engine.state.config.write().unwrap();
+            cfg.system_updater.enabled = false;
+            cfg.wsl_proxy.enabled = true;
+            cfg.wsl_proxy.target_override = None;
+            save_config(&cfg_path, &cfg).unwrap();
+        }
+        assert!(engine
+            .switch_preset_for_caller(profile_change_id, false, None)
+            .await
+            .is_err());
+        assert!(engine
+            .switch_preset_for_caller(template_change_id, false, None)
+            .await
+            .is_err());
+        assert!(engine
+            .switch_preset_for_caller(mode_change_id, false, None)
+            .await
+            .is_err());
+
+        // 3. Preset that keeps profile/template/mode unchanged succeeds for standard user.
+        let ok_res = engine
+            .switch_preset_for_caller(policy_only_id, false, None)
+            .await
+            .expect("non-protected policy-only preset switch should succeed for standard user");
+        assert!(ok_res.committed);
+        assert_eq!(engine.list_presets().active_preset_id, policy_only_id);
+
+        // 4. Elevated caller can switch protected mode change preset.
+        let admin_res = engine
+            .switch_preset_for_caller(mode_change_id, true, None)
+            .await
+            .expect("elevated caller should bypass standard-user restriction");
+        assert!(admin_res.committed);
+        assert_eq!(engine.list_presets().active_preset_id, mode_change_id);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn class_a_projection_failure_and_class_b_profile_add_rollback() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_class_ab_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+
+        let p1 = Uuid::new_v4();
+        let sample_yaml = "proxies:\n  - name: NodeA\n    type: ss\n    server: 198.51.100.1\n    port: 443\nproxy-groups:\n  - name: Proxy\n    type: select\n    proxies:\n      - NodeA\n";
+        write_test_profile(&dir, p1, "Sub1", sample_yaml);
+
+        save_config(&cfg_path, &AppConfig::default()).unwrap();
+        let engine = AntlaneEngine::new_offline_for_test(cfg_path.clone());
+
+        // Class A: edit active preset (mode & default policy) while config.json projection write
+        // fails (replaced by directory) -> must keep presets.json updated and return
+        // persisted: true, apply_error: Some(...).
+        let orig_cfg_bytes = std::fs::read(&cfg_path).unwrap();
+        std::fs::remove_file(&cfg_path).unwrap();
+        std::fs::create_dir_all(&cfg_path).unwrap();
+
+        let class_a_res = engine
+            .save_preset(
+                ConfigPresetInput {
+                    id: Some(DEFAULT_PRESET_ID),
+                    name: "Default".into(),
+                    default_app_policy: DefaultAppPolicy::Block,
+                    active_profile_id: Some(p1),
+                    active_routing_template_id: None,
+                    mihomo_mode: MihomoMode::Global,
+                    allow_standard_user_switch: false,
+                },
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("Class A save_preset must succeed authority commit despite projection error");
+        assert!(class_a_res.persisted);
+        assert!(
+            class_a_res.apply_error.is_some(),
+            "projection write failure must surface apply_error"
+        );
+        let disk_reg_after_a = load_presets_registry(&presets_path(&cfg_path))
+            .unwrap()
+            .unwrap();
+        let disk_def_after_a = disk_reg_after_a
+            .presets
+            .iter()
+            .find(|p| p.id == DEFAULT_PRESET_ID)
+            .unwrap();
+        assert_eq!(disk_def_after_a.default_app_policy, DefaultAppPolicy::Block);
+        assert_eq!(disk_def_after_a.mihomo_mode, MihomoMode::Global);
+
+        // Restore config.json and verify startup reconciliation repairs projections from presets.json.
+        std::fs::remove_dir_all(&cfg_path).unwrap();
+        std::fs::write(&cfg_path, orig_cfg_bytes).unwrap();
+        let engine_reconciled = AntlaneEngine::new_offline_for_test(cfg_path.clone());
+        assert_eq!(
+            engine_reconciled.state.config.read().unwrap().default_app_policy,
+            DefaultAppPolicy::Block
+        );
+        assert_eq!(engine_reconciled.mihomo.config().mode, MihomoMode::Global);
+
+        // Class B: import_mihomo_local_yaml while presets.json write fails (replaced by directory)
+        // must roll back profiles.json and delete the newly written <id>.yaml file.
+        let p_path = presets_path(&cfg_path);
+        let orig_presets_bytes = std::fs::read(&p_path).unwrap();
+        std::fs::remove_file(&p_path).unwrap();
+        std::fs::create_dir_all(&p_path).unwrap();
+
+        let import_err = engine_reconciled
+            .import_mihomo_local_yaml("ShouldRollback.yaml".into(), sample_yaml.into())
+            .await
+            .expect_err("Class B import must fail when presets.json write fails");
+        assert!(!import_err.to_string().is_empty());
+
+        let (profiles_after_b, active_after_b) = engine_reconciled.list_mihomo_profiles();
+        assert_eq!(profiles_after_b.len(), 1);
+        assert_eq!(profiles_after_b[0].id, p1);
+        assert_eq!(active_after_b, Some(p1));
+        let profile_files: Vec<_> = std::fs::read_dir(dir.join("mihomo").join("profiles"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(profile_files, vec![format!("{p1}.yaml")]);
+
+        std::fs::remove_dir_all(&p_path).unwrap();
+        std::fs::write(&p_path, orig_presets_bytes).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

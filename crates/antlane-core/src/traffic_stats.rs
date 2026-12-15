@@ -2636,9 +2636,32 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
         });
+        let proxies_snap = MihomoProxiesSnapshot {
+            mode: MihomoMode::Rule,
+            groups: vec![MihomoProxyGroup {
+                name: "Proxy".to_string(),
+                group_type: "Selector".to_string(),
+                now: "SG-01".to_string(),
+                all: vec!["SG-01".to_string()],
+                udp: true,
+                hidden: false,
+                icon: None,
+            }],
+            nodes: HashMap::from([(
+                "SG-01".to_string(),
+                MihomoProxyNode {
+                    name: "SG-01".to_string(),
+                    proxy_type: "Shadowsocks".to_string(),
+                    udp: true,
+                    delay_ms: None,
+                    now: None,
+                },
+            )]),
+            bindable_nodes: vec![],
+        };
         collector.update_routing_context(
             MihomoMode::Rule,
-            None,
+            Some(Arc::new(proxies_snap)),
             Arc::new(Vec::new()),
         );
 
@@ -2650,7 +2673,7 @@ mod tests {
             r"c:\users\alice\default-app.exe".to_string(),
             "default-app.exe".to_string(),
             r"C:\Users\alice\default-app.exe".to_string(),
-            None,
+            Some("Proxy".to_string()),
             false,
         );
         guard.add_up(150);
@@ -2665,7 +2688,7 @@ mod tests {
             r"c:\users\alice\explicit.exe".to_string(),
             "explicit.exe".to_string(),
             r"C:\Users\alice\explicit.exe".to_string(),
-            None,
+            Some("Proxy".to_string()),
             false,
         );
         explicit_guard.add_up(100);

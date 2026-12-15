@@ -52532,4 +52532,360 @@ proxy-groups:
         srv.abort();
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn preset_hot_switch_requires_reload_on_dns_strict_sig_and_template_drift() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_mihomo_hotswitch_drift_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+
+        let yaml = r#"
+proxies:
+  - name: NodeA
+    type: ss
+    server: 198.51.100.1
+    port: 443
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies:
+      - NodeA
+      - DIRECT
+rules:
+  - MATCH,Proxy
+"#;
+        let pid = Uuid::new_v4();
+        write_profile_yaml(&mgr.home_dir, pid, yaml).unwrap();
+        {
+            let mut reg = mgr.profiles.write().unwrap();
+            reg.profiles.push(MihomoProfile {
+                id: pid,
+                name: "SubA".to_string(),
+                source_type: ProfileSourceType::Local,
+                url: None,
+                user_agent: None,
+                update_interval_minutes: 0,
+                use_proxy_for_update: false,
+                updated_at_ms: 1,
+                subscription_info: None,
+                home_page: None,
+                last_error: None,
+            });
+            reg.active_profile_id = Some(pid);
+        }
+
+        let put_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let selected_node = Arc::new(std::sync::Mutex::new("NodeA".to_string()));
+        let put_srv = Arc::clone(&put_count);
+        let sel_srv = Arc::clone(&selected_node);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let put_c = Arc::clone(&put_srv);
+                let sel_c = Arc::clone(&sel_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    if first_line.starts_with("PUT /proxies/") {
+                        put_c.fetch_add(1, Ordering::SeqCst);
+                        if let Some(idx) = req.find("\r\n\r\n") {
+                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&req[idx + 4..]) {
+                                if let Some(name) = v.get("name").and_then(|n| n.as_str()) {
+                                    *sel_c.lock().unwrap() = name.to_string();
+                                }
+                            }
+                        }
+                        let _ = s
+                            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    } else if first_line.starts_with("PATCH /configs") {
+                        let _ = s
+                            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    } else if first_line.starts_with("GET /proxies") {
+                        let cur = sel_c.lock().unwrap().clone();
+                        let body = format!(
+                            r#"{{"proxies":{{"Proxy":{{"name":"Proxy","type":"Selector","now":"{cur}","all":["NodeA","DIRECT"]}}}}}}"#
+                        );
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    } else {
+                        let _ = s
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                            .await;
+                    }
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+
+        let make_dummy_runtime = |cfg_path: &Path| -> MihomoRuntime {
+            let dummy_child = tokio::process::Command::new("cmd")
+                .args(["/c", "ping -n 30 127.0.0.1 >nul"])
+                .spawn()
+                .unwrap();
+            let dummy_pid = dummy_child.id().unwrap_or(9999);
+            MihomoRuntime {
+                child: dummy_child,
+                _job: OwnedMihomoJob(std::ptr::null_mut()),
+                pid: dummy_pid,
+                binary_path: cfg_path.to_path_buf(),
+                controller_port: port,
+                controller_secret: String::new(),
+                internal_socks_port: 0,
+                internal_socks_pass: String::new(),
+                internal_dns_port: None,
+                mixed_port: None,
+                target_ports: HashMap::new(),
+                quic_rules_port: None,
+                ks_rules_port: None,
+                ks_quic_rules_port: None,
+                ks_target_ports: HashMap::new(),
+                system_updater_port: None,
+            }
+        };
+
+        *mgr.runtime.lock().await = Some(make_dummy_runtime(&cfg_path));
+        *mgr.published_controller.write().unwrap() = Some((port, String::new()));
+
+        let mut mcfg = mgr.config.read().unwrap().clone();
+        mcfg.enabled = true;
+        mcfg.mode = MihomoMode::Rule;
+        mcfg.dns.scope = DnsProxyScope::SystemTransparent;
+        mcfg.active_profile_id = Some(pid);
+        mcfg.custom_binary_path = Some(dir.join("missing-mihomo.exe").to_string_lossy().into_owned());
+        *mgr.config.write().unwrap() = mcfg.clone();
+        mgr.mark_current_profile_applied_for_test();
+        *mgr.last_applied_mode.write().unwrap() = Some(MihomoMode::Rule);
+
+        // Case 1: DNS outbound policy drifts (Proxy -> NodeA gives PinnedProxy("Proxy"),
+        // switching Proxy -> DIRECT projects DirectOnly) -> hot-switch evaluator returns Ok(None)
+        // and switch_preset_runtime_locked bypasses hot-switch without PUT /proxies.
+        let live_node_a = LiveProxySelections::from_selected(HashMap::from([(
+            "Proxy".to_string(),
+            "NodeA".to_string(),
+        )]));
+        let (dns_node_a, _) = mgr
+            .evaluate_preset_switch_dns_and_strict(
+                &mcfg,
+                Some(yaml),
+                true,
+                &[],
+                &[],
+                false,
+                &[],
+                &WslProxyConfig::default(),
+                None,
+                &live_node_a,
+            )
+            .unwrap();
+        assert_eq!(dns_node_a, Some(DnsOutboundStrategy::PinnedProxy("Proxy".to_string())));
+        *mgr.last_dns_strategy.write().unwrap() = dns_node_a;
+
+        let mut dns_drift_plan = PresetMihomoSwitchPlan {
+            target_profile_id: Some(pid),
+            target_profile_name: Some("SubA".to_string()),
+            target_template_id: None,
+            target_template_name: None,
+            target_mode: MihomoMode::Rule,
+            target_group_selections: HashMap::from([("Proxy".to_string(), "DIRECT".to_string())]),
+            target_group_selections_state: GroupSelectionsState::Snapshot,
+            target_rule_bindings: Vec::new(),
+            target_ks_rules: Vec::new(),
+            target_non_ks_allow_quic_auto: false,
+            block_ipv6_on_proxy: false,
+            caller_elevated: true,
+            target_effective_yaml: Some(yaml.to_string()),
+            has_target_profile: true,
+            wsl_proxy: WslProxyConfig::default(),
+            default_proxy_id: None,
+            custom_proxies: Vec::new(),
+        };
+        let mut rb = mgr.capture_preset_rollback_state();
+        let hot_eval_dns = mgr
+            .try_apply_batch_group_selections_hot_locked(port, "", &mcfg, &dns_drift_plan, &mut rb)
+            .await
+            .unwrap();
+        assert!(
+            hot_eval_dns.is_none(),
+            "DNS outbound strategy drift must require reload (Ok(None))"
+        );
+        assert_eq!(put_count.load(Ordering::SeqCst), 0);
+
+        let life = mgr.lock_lifecycle().await;
+        assert!(mgr
+            .switch_preset_runtime_locked(&life, &dns_drift_plan, &mut rb)
+            .await
+            .is_err());
+        assert_eq!(
+            put_count.load(Ordering::SeqCst),
+            0,
+            "DNS drift must bypass hot-switch and enter reload path"
+        );
+
+        // Case 2: Strict YAML signature drifts (dns.scope = Off, non-empty ks_rules targeting
+        // Proxy; Proxy -> NodeA vs Proxy -> DIRECT changes strict_yaml_signature) -> Ok(None).
+        if let Some(mut old_rt) = mgr.runtime.lock().await.take() {
+            let _ = old_rt.child.kill().await;
+        }
+        *mgr.runtime.lock().await = Some(make_dummy_runtime(&cfg_path));
+        *mgr.published_controller.write().unwrap() = Some((port, String::new()));
+
+        mcfg.dns.scope = DnsProxyScope::Off;
+        *mgr.config.write().unwrap() = mcfg.clone();
+        *mgr.last_dns_strategy.write().unwrap() = None;
+        let ks_rule = KillSwitchRulePolicy {
+            rule_id: Uuid::new_v4(),
+            target: Some("Proxy".to_string()),
+            allow_quic: false,
+        };
+        let (_, strict_node_a) = mgr
+            .evaluate_preset_switch_dns_and_strict(
+                &mcfg,
+                Some(yaml),
+                true,
+                &[],
+                std::slice::from_ref(&ks_rule),
+                false,
+                &[],
+                &WslProxyConfig::default(),
+                None,
+                &live_node_a,
+            )
+            .unwrap();
+        let sig_node_a = strict_node_a.unwrap().strict_yaml_signature;
+        *mgr.last_strict_yaml_signature.write().unwrap() = Some(sig_node_a);
+        *mgr.kill_switch_rules.write().unwrap() = vec![ks_rule.clone()];
+        *mgr.group_selections.write().unwrap() = live_node_a.clone();
+
+        dns_drift_plan.target_ks_rules = vec![ks_rule];
+        let mut rb_strict = mgr.capture_preset_rollback_state();
+        let hot_eval_strict = mgr
+            .try_apply_batch_group_selections_hot_locked(
+                port,
+                "",
+                &mcfg,
+                &dns_drift_plan,
+                &mut rb_strict,
+            )
+            .await
+            .unwrap();
+        assert!(
+            hot_eval_strict.is_none(),
+            "strict YAML signature drift must require reload (Ok(None))"
+        );
+        assert_eq!(put_count.load(Ordering::SeqCst), 0);
+
+        assert!(mgr
+            .switch_preset_runtime_locked(&life, &dns_drift_plan, &mut rb_strict)
+            .await
+            .is_err());
+        assert_eq!(
+            put_count.load(Ordering::SeqCst),
+            0,
+            "strict YAML signature drift must bypass hot-switch and enter reload path"
+        );
+
+        // Case 3: Routing template content drift on disk -> applied_profile_drifted(&mcfg)
+        // becomes true and switch_preset_runtime_locked enters reload path instead of hot-switch.
+        if let Some(mut old_rt) = mgr.runtime.lock().await.take() {
+            let _ = old_rt.child.kill().await;
+        }
+        *mgr.runtime.lock().await = Some(make_dummy_runtime(&cfg_path));
+        *mgr.published_controller.write().unwrap() = Some((port, String::new()));
+
+        let tid = Uuid::new_v4();
+        let tpl_yaml = "proxy-groups:\n  - name: Proxy\n    type: select\n    proxies:\n      - NodeA\n      - DIRECT\nrules:\n  - MATCH,Proxy\n";
+        write_template_yaml(&mgr.home_dir, tid, tpl_yaml).unwrap();
+        {
+            let mut tpl_reg = mgr.routing_templates.write().unwrap();
+            tpl_reg.templates.push(RoutingTemplate {
+                id: tid,
+                name: "TplA".to_string(),
+                description: String::new(),
+                kind: RoutingTemplateKind::Custom,
+                updated_at_ms: 1,
+                group_count: 1,
+                rule_provider_count: 0,
+                rule_count: 1,
+                has_sniffer: false,
+            });
+            tpl_reg.active_template_id = Some(tid);
+        }
+        mcfg.active_routing_template_id = Some(tid);
+        *mgr.config.write().unwrap() = mcfg.clone();
+        *mgr.kill_switch_rules.write().unwrap() = Vec::new();
+        *mgr.last_strict_yaml_signature.write().unwrap() = None;
+        mgr.mark_current_profile_applied_for_test();
+        assert!(!mgr.applied_profile_drifted(&mcfg));
+
+        let tpl_plan = PresetMihomoSwitchPlan {
+            target_profile_id: Some(pid),
+            target_profile_name: Some("SubA".to_string()),
+            target_template_id: Some(tid),
+            target_template_name: Some("TplA".to_string()),
+            target_mode: MihomoMode::Rule,
+            target_group_selections: HashMap::from([("Proxy".to_string(), "NodeA".to_string())]),
+            target_group_selections_state: GroupSelectionsState::Snapshot,
+            target_rule_bindings: Vec::new(),
+            target_ks_rules: Vec::new(),
+            target_non_ks_allow_quic_auto: false,
+            block_ipv6_on_proxy: false,
+            caller_elevated: true,
+            target_effective_yaml: Some(tpl_yaml.to_string()),
+            has_target_profile: true,
+            wsl_proxy: WslProxyConfig::default(),
+            default_proxy_id: None,
+            custom_proxies: Vec::new(),
+        };
+        let mut rb_tpl_ok = mgr.capture_preset_rollback_state();
+        let ok_outcome = mgr
+            .switch_preset_runtime_locked(&life, &tpl_plan, &mut rb_tpl_ok)
+            .await
+            .unwrap();
+        assert!(ok_outcome.hot_switched);
+
+        // Mutate routing template YAML content on disk -> applied_profile_drifted becomes true.
+        write_template_yaml(
+            &mgr.home_dir,
+            tid,
+            &format!("{tpl_yaml}\n# template drifted\n"),
+        )
+        .unwrap();
+        assert!(mgr.applied_profile_drifted(&mcfg));
+
+        let puts_before_tpl_drift = put_count.load(Ordering::SeqCst);
+        let mut rb_tpl_drift = mgr.capture_preset_rollback_state();
+        assert!(mgr
+            .switch_preset_runtime_locked(&life, &tpl_plan, &mut rb_tpl_drift)
+            .await
+            .is_err());
+        assert_eq!(
+            put_count.load(Ordering::SeqCst),
+            puts_before_tpl_drift,
+            "routing template drift must bypass hot-switch and enter reload path"
+        );
+
+        drop(life);
+        if let Some(mut rt) = mgr.runtime.lock().await.take() {
+            let _ = rt.child.kill().await;
+        }
+        srv.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
