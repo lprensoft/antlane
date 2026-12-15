@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use uuid::Uuid;
 
 pub const BUILTIN_MIHOMO_PROXY_ID: Uuid =
@@ -6,6 +7,15 @@ pub const BUILTIN_MIHOMO_PROXY_ID: Uuid =
 
 pub const SYSTEM_UPDATER_RULE_ID: Uuid =
     Uuid::from_u128(0x0000_0000_0000_4000_8000_7379_7375_7064);
+
+pub const DEFAULT_POLICY_RULE_ID: Uuid =
+    Uuid::from_u128(0x0000_0000_0000_4000_8000_6465_6670_6f6c);
+
+pub const DEFAULT_PRESET_ID: Uuid =
+    Uuid::from_u128(0x0000_0000_0000_4000_8000_6465_6670_7273);
+
+pub const MAX_PRESETS: usize = 32;
+pub const MAX_PRESET_NAME_CHARS: usize = 80;
 
 const RUN_SESSION_UUID_PREFIX: u128 = 0x616e_7472_756e_4000_8000_0000_0000_0000;
 const RUN_SESSION_UUID_MASK: u128 = 0xffff_ffff_ffff_f000_c000_0000_0000_0000;
@@ -31,6 +41,7 @@ pub const TRAFFIC_SYSTEM_UPDATER_KEY: &str = "__system_updater__";
 pub const TRAFFIC_WSL_PROXY_KEY: &str = "__wsl_proxy__";
 pub const TRAFFIC_APP_RULES_SUMMARY_KEY: &str = "__app_rules_summary__";
 pub const TRAFFIC_RUN_SESSION_KEY: &str = "__cli_run__";
+pub const TRAFFIC_DEFAULT_POLICY_KEY: &str = "__default_policy__";
 
 pub const KS_RULES_LISTENER_NAME: &str = "antlane-ks-rules";
 pub const KS_SUBRULE_NAME: &str = "antlane-ks-subrules";
@@ -611,12 +622,149 @@ pub struct AppRule {
     pub bypass_lan_direct: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum DefaultAppPolicy {
+    #[default]
+    Direct,
+    Proxy {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mihomo_target: Option<String>,
+        #[serde(default)]
+        allow_quic: bool,
+    },
+    Block,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupSelectionsState {
+    #[default]
+    FreshBlank,
+    LegacyMigratedPendingCapture,
+    Snapshot,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigPreset {
+    pub id: Uuid,
+    pub name: String,
+    #[serde(default)]
+    pub default_app_policy: DefaultAppPolicy,
+    #[serde(default)]
+    pub rules: Vec<AppRule>,
+    #[serde(default)]
+    pub active_profile_id: Option<Uuid>,
+    #[serde(default)]
+    pub active_routing_template_id: Option<Uuid>,
+    #[serde(default)]
+    pub mihomo_mode: MihomoMode,
+    #[serde(default)]
+    pub group_selections: HashMap<String, String>,
+    #[serde(default)]
+    pub group_selections_state: GroupSelectionsState,
+    #[serde(default)]
+    pub allow_standard_user_switch: bool,
+    #[serde(default)]
+    pub pending_selection_caller_elevated: Option<bool>,
+    #[serde(default)]
+    pub pending_unverified_groups: Vec<String>,
+    #[serde(default)]
+    pub created_at_ms: u64,
+    #[serde(default)]
+    pub updated_at_ms: u64,
+}
+
+fn default_revision_one() -> u64 {
+    1
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresetRegistry {
+    pub active_preset_id: Uuid,
+    #[serde(default = "default_revision_one")]
+    pub revision: u64,
+    #[serde(default)]
+    pub presets: Vec<ConfigPreset>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AutomationFallback {
+    #[default]
+    KeepCurrent,
+    SwitchToDefault,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WifiAutomationRule {
+    pub id: Uuid,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub ssid: String,
+    pub target_preset_id: Uuid,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct AutomationConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub fallback: AutomationFallback,
+    #[serde(default)]
+    pub wifi_rules: Vec<WifiAutomationRule>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WlanProbeState {
+    Connected { ssids: Vec<String> },
+    Disconnected,
+    Unavailable { reason: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct AutomationRuntimeStatus {
+    #[serde(default)]
+    pub wlan_supported: bool,
+    #[serde(default)]
+    pub wlan_state: Option<WlanProbeState>,
+    #[serde(default)]
+    pub current_ssids: Vec<String>,
+    #[serde(default)]
+    pub current_ssid: Option<String>,
+    #[serde(default)]
+    pub last_matched_rule_id: Option<Uuid>,
+    #[serde(default)]
+    pub last_switched_preset_id: Option<Uuid>,
+    #[serde(default)]
+    pub last_switch_at_ms: Option<u64>,
+    #[serde(default)]
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct AutomationRuntimeSummary {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wlan_state: Option<WlanProbeState>,
+    #[serde(default)]
+    pub current_ssids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_triggered_rule: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default = "default_true")]
     pub engine_enabled: bool,
     #[serde(default)]
     pub default_proxy_id: Option<Uuid>,
+    #[serde(default)]
+    pub default_app_policy: DefaultAppPolicy,
     #[serde(default)]
     pub proxies: Vec<ProxyServerConfig>,
     #[serde(default)]
@@ -638,6 +786,7 @@ impl Default for AppConfig {
         Self {
             engine_enabled: true,
             default_proxy_id: None,
+            default_app_policy: DefaultAppPolicy::default(),
             proxies: Vec::new(),
             rules: Vec::new(),
             block_ipv6_on_proxy: true,
@@ -1005,10 +1154,146 @@ mod tests {
         assert!(!is_run_session_id(Uuid::nil()));
         assert!(!is_run_session_id(BUILTIN_MIHOMO_PROXY_ID));
         assert!(!is_run_session_id(SYSTEM_UPDATER_RULE_ID));
+        assert!(!is_run_session_id(DEFAULT_POLICY_RULE_ID));
+        assert!(!is_run_session_id(DEFAULT_PRESET_ID));
         assert!(!is_run_session_id(BUILTIN_TEMPLATE_CLASH_FILTER_ID));
         assert!(!is_run_session_id(BUILTIN_TEMPLATE_CLASH_MINIMAL_ID));
         for _ in 0..32 {
             assert!(!is_run_session_id(Uuid::new_v4()));
         }
+    }
+
+    #[test]
+    fn legacy_app_config_defaults_default_app_policy_to_direct_and_round_trips() {
+        let legacy: AppConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.default_app_policy, DefaultAppPolicy::Direct);
+
+        let proxy_minimal: DefaultAppPolicy =
+            serde_json::from_str(r#"{"type":"proxy"}"#).unwrap();
+        assert_eq!(
+            proxy_minimal,
+            DefaultAppPolicy::Proxy {
+                mihomo_target: None,
+                allow_quic: false,
+            }
+        );
+
+        let mut cfg = AppConfig::default();
+        cfg.default_app_policy = DefaultAppPolicy::Proxy {
+            mihomo_target: Some("HK Auto".to_string()),
+            allow_quic: true,
+        };
+        let encoded = serde_json::to_string(&cfg).unwrap();
+        let decoded: AppConfig = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.default_app_policy, cfg.default_app_policy);
+
+        let block_json = serde_json::to_string(&DefaultAppPolicy::Block).unwrap();
+        assert_eq!(block_json, r#"{"type":"block"}"#);
+        let decoded_block: DefaultAppPolicy = serde_json::from_str(&block_json).unwrap();
+        assert_eq!(decoded_block, DefaultAppPolicy::Block);
+    }
+
+    #[test]
+    fn config_preset_and_registry_defaults_and_round_trips() {
+        let legacy_preset_json = format!(
+            r#"{{
+                "id": "{DEFAULT_PRESET_ID}",
+                "name": "Default"
+            }}"#
+        );
+        let preset: ConfigPreset = serde_json::from_str(&legacy_preset_json).unwrap();
+        assert_eq!(preset.id, DEFAULT_PRESET_ID);
+        assert_eq!(preset.name, "Default");
+        assert_eq!(preset.default_app_policy, DefaultAppPolicy::Direct);
+        assert!(preset.rules.is_empty());
+        assert_eq!(preset.active_profile_id, None);
+        assert_eq!(preset.active_routing_template_id, None);
+        assert_eq!(preset.mihomo_mode, MihomoMode::Rule);
+        assert!(preset.group_selections.is_empty());
+        assert_eq!(preset.group_selections_state, GroupSelectionsState::FreshBlank);
+        assert!(!preset.allow_standard_user_switch);
+        assert_eq!(preset.pending_selection_caller_elevated, None);
+        assert!(preset.pending_unverified_groups.is_empty());
+        assert_eq!(preset.created_at_ms, 0);
+        assert_eq!(preset.updated_at_ms, 0);
+
+        let legacy_registry_json = format!(
+            r#"{{
+                "active_preset_id": "{DEFAULT_PRESET_ID}",
+                "presets": [{legacy_preset_json}]
+            }}"#
+        );
+        let registry: PresetRegistry = serde_json::from_str(&legacy_registry_json).unwrap();
+        assert_eq!(registry.active_preset_id, DEFAULT_PRESET_ID);
+        assert_eq!(registry.revision, 1);
+        assert_eq!(registry.presets.len(), 1);
+        assert!(!registry.presets[0].allow_standard_user_switch);
+
+        let mut custom = preset;
+        custom.default_app_policy = DefaultAppPolicy::Block;
+        custom.group_selections.insert("Proxy".into(), "JP-01".into());
+        custom.group_selections_state = GroupSelectionsState::Snapshot;
+        custom.allow_standard_user_switch = true;
+        custom.pending_selection_caller_elevated = Some(false);
+        custom.pending_unverified_groups = vec!["AI".into()];
+        let full_registry = PresetRegistry {
+            active_preset_id: custom.id,
+            revision: 7,
+            presets: vec![custom],
+        };
+        let encoded = serde_json::to_string(&full_registry).unwrap();
+        let decoded: PresetRegistry = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, full_registry);
+    }
+
+    #[test]
+    fn automation_config_and_runtime_types_default_and_round_trip() {
+        let cfg: AutomationConfig = serde_json::from_str("{}").unwrap();
+        assert!(!cfg.enabled);
+        assert_eq!(cfg.fallback, AutomationFallback::KeepCurrent);
+        assert!(cfg.wifi_rules.is_empty());
+
+        let rule_id = Uuid::new_v4();
+        let rule_json = format!(
+            r#"{{
+                "id": "{rule_id}",
+                "ssid": "Office-5G",
+                "target_preset_id": "{DEFAULT_PRESET_ID}"
+            }}"#
+        );
+        let rule: WifiAutomationRule = serde_json::from_str(&rule_json).unwrap();
+        assert!(rule.enabled);
+        assert_eq!(rule.ssid, "Office-5G");
+        assert_eq!(rule.target_preset_id, DEFAULT_PRESET_ID);
+
+        let full_cfg = AutomationConfig {
+            enabled: true,
+            fallback: AutomationFallback::SwitchToDefault,
+            wifi_rules: vec![rule],
+        };
+        let encoded = serde_json::to_string(&full_cfg).unwrap();
+        let decoded: AutomationConfig = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, full_cfg);
+
+        for state in [
+            WlanProbeState::Connected {
+                ssids: vec!["Office-5G".into()],
+            },
+            WlanProbeState::Disconnected,
+            WlanProbeState::Unavailable {
+                reason: "wifi_permission_required".into(),
+            },
+        ] {
+            let s_json = serde_json::to_string(&state).unwrap();
+            let s_dec: WlanProbeState = serde_json::from_str(&s_json).unwrap();
+            assert_eq!(s_dec, state);
+        }
+
+        let summary: AutomationRuntimeSummary = serde_json::from_str("{}").unwrap();
+        assert!(!summary.enabled);
+        assert_eq!(summary.wlan_state, None);
+        assert!(summary.current_ssids.is_empty());
+        assert_eq!(summary.last_triggered_rule, None);
+        assert_eq!(summary.last_error, None);
     }
 }

@@ -1,8 +1,10 @@
 use crate::config::{
-    AppConfig, AppRule, DirectBypassConfig, DnsEnhancedMode, DnsProxyScope, MihomoConfig,
-    MihomoDnsConfig, MihomoLogLevel, MihomoMode, MihomoProfile, MixedDefaultPolicy, ProxyProtocol,
-    ProxyServerConfig, RoutingTemplate, RoutingTemplateDetail, SubscriptionRoutingSummary,
-    SystemUpdaterProxyConfig, WslProxyConfig, WslProxyMode, PASSWORD_MASK,
+    AppConfig, AppRule, AutomationConfig, AutomationRuntimeStatus, AutomationRuntimeSummary,
+    DefaultAppPolicy, DirectBypassConfig, DnsEnhancedMode, DnsProxyScope, GroupSelectionsState,
+    MihomoConfig, MihomoDnsConfig, MihomoLogLevel, MihomoMode, MihomoProfile, MixedDefaultPolicy,
+    ProxyProtocol, ProxyServerConfig, RoutingTemplate, RoutingTemplateDetail,
+    SubscriptionRoutingSummary, SystemUpdaterProxyConfig, WslProxyConfig, WslProxyMode,
+    DEFAULT_PRESET_ID, PASSWORD_MASK,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -12,8 +14,67 @@ pub const CONTROL_PIPE_NAME: &str = r"\\.\pipe\AntlaneControl";
 pub const STATUS_PIPE_NAME: &str = r"\\.\pipe\AntlaneStatus";
 pub const USER_PIPE_NAME: &str = r"\\.\pipe\AntlaneUser";
 
+pub const PRESET_CHANGED_CONFLICT: &str = "PRESET_CHANGED_CONFLICT";
+pub const PENDING_RECOVERY_REQUIRED: &str = "PENDING_RECOVERY_REQUIRED";
+pub const WIFI_PERMISSION_REQUIRED: &str = "wifi_permission_required";
+
+pub fn format_preset_changed_conflict(
+    active_preset_name: &str,
+    active_preset_id: Uuid,
+    revision: u64,
+) -> String {
+    format!(
+        "{PRESET_CHANGED_CONFLICT}: 当前激活方案已变更为「{active_preset_name}」(id={active_preset_id}, revision={revision})，请刷新页面后重试"
+    )
+}
+
+pub fn is_preset_changed_conflict(message: &str) -> bool {
+    message.contains(PRESET_CHANGED_CONFLICT)
+}
+
+pub fn format_pending_recovery_required(detail: &str) -> String {
+    let trimmed = detail.trim();
+    if trimmed.is_empty() {
+        PENDING_RECOVERY_REQUIRED.to_string()
+    } else {
+        format!("{PENDING_RECOVERY_REQUIRED}: {trimmed}")
+    }
+}
+
+pub fn is_pending_recovery_required(message: &str) -> bool {
+    message.contains(PENDING_RECOVERY_REQUIRED)
+}
+
+pub fn is_wifi_permission_required(reason: &str) -> bool {
+    reason.contains(WIFI_PERMISSION_REQUIRED)
+}
+
+pub fn extract_ipc_error_code(message: &str) -> Option<&'static str> {
+    if is_preset_changed_conflict(message) {
+        Some(PRESET_CHANGED_CONFLICT)
+    } else if is_pending_recovery_required(message) {
+        Some(PENDING_RECOVERY_REQUIRED)
+    } else if is_wifi_permission_required(message) {
+        Some(WIFI_PERMISSION_REQUIRED)
+    } else {
+        None
+    }
+}
+
 fn default_true() -> bool {
     true
+}
+
+fn default_preset_id() -> Uuid {
+    DEFAULT_PRESET_ID
+}
+
+fn default_preset_name() -> String {
+    "Default".to_string()
+}
+
+fn default_revision_one() -> u64 {
+    1
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -527,6 +588,18 @@ pub struct EngineStatus {
     pub mihomo: MihomoStatus,
     #[serde(default)]
     pub wsl_status: WslRuntimeStatus,
+    #[serde(default = "default_preset_id")]
+    pub active_preset_id: Uuid,
+    #[serde(default = "default_preset_name")]
+    pub active_preset_name: String,
+    #[serde(default = "default_revision_one")]
+    pub presets_revision: u64,
+    #[serde(default)]
+    pub active_default_policy: DefaultAppPolicy,
+    #[serde(default)]
+    pub presets_count: usize,
+    #[serde(default)]
+    pub automation: AutomationRuntimeSummary,
 }
 
 /// Standard-user partial patch for built-in Mihomo runtime preferences.
@@ -637,7 +710,7 @@ pub struct UserMihomoStatus {
 /// Omits all `AppRule` entries/paths, proxy usernames/passwords, `WfpFilterRecord`s,
 /// and raw `DiagnosticsSnapshot` internals (`relay_port`, `nat_entries`, `udp_flows`, `active_jobs`),
 /// while exposing non-sensitive aggregate counts for dashboard/overview counters.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserEngineStatus {
     pub service_running: bool,
     pub engine_enabled: bool,
@@ -687,6 +760,59 @@ pub struct UserEngineStatus {
     pub wsl_proxy_bypass_lan: bool,
     #[serde(default)]
     pub wsl_status: WslRuntimeStatus,
+    #[serde(default = "default_preset_id")]
+    pub active_preset_id: Uuid,
+    #[serde(default = "default_preset_name")]
+    pub active_preset_name: String,
+    #[serde(default = "default_revision_one")]
+    pub presets_revision: u64,
+    #[serde(default)]
+    pub active_default_policy: DefaultAppPolicy,
+    #[serde(default)]
+    pub presets_count: usize,
+    #[serde(default)]
+    pub automation: AutomationRuntimeSummary,
+}
+
+impl Default for UserEngineStatus {
+    fn default() -> Self {
+        Self {
+            service_running: false,
+            engine_enabled: false,
+            windivert_loaded: false,
+            windivert_error: None,
+            config_error: None,
+            wfp_active: false,
+            persistent_kill_switch_rules: 0,
+            has_wfp_error: false,
+            block_ipv6_on_proxy: false,
+            system_updater_enabled: false,
+            rules_count: 0,
+            enabled_rules_count: 0,
+            kill_switch_rules_count: 0,
+            active_tracked_pids: 0,
+            total_connections: 0,
+            total_proxied: 0,
+            total_blocked: 0,
+            default_proxy_id: None,
+            proxies: Vec::new(),
+            upstream_health: HashMap::new(),
+            started_at_ms: 0,
+            mihomo: UserMihomoStatus::default(),
+            wsl_proxy_enabled: false,
+            wsl_proxy_mode: WslProxyMode::default(),
+            wsl_proxy_port: 0,
+            wsl_proxy_port_enabled: false,
+            wsl_proxy_bypass_lan: true,
+            wsl_status: WslRuntimeStatus::default(),
+            active_preset_id: default_preset_id(),
+            active_preset_name: default_preset_name(),
+            presets_revision: default_revision_one(),
+            active_default_policy: DefaultAppPolicy::default(),
+            presets_count: 0,
+            automation: AutomationRuntimeSummary::default(),
+        }
+    }
 }
 
 impl EngineStatus {
@@ -752,6 +878,7 @@ impl EngineStatus {
             config: AppConfig {
                 engine_enabled: u.engine_enabled,
                 default_proxy_id: u.default_proxy_id,
+                default_app_policy: u.active_default_policy.clone(),
                 proxies,
                 rules: Vec::new(),
                 block_ipv6_on_proxy: u.block_ipv6_on_proxy,
@@ -777,6 +904,12 @@ impl EngineStatus {
             diagnostics: None,
             started_at_ms: u.started_at_ms,
             wsl_status: u.wsl_status,
+            active_preset_id: u.active_preset_id,
+            active_preset_name: u.active_preset_name,
+            presets_revision: u.presets_revision,
+            active_default_policy: u.active_default_policy,
+            presets_count: u.presets_count,
+            automation: u.automation,
             mihomo: MihomoStatus {
                 enabled: mihomo.enabled,
                 running: mihomo.running,
@@ -842,6 +975,14 @@ impl EngineStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MinimalPresetItem {
+    pub id: Uuid,
+    pub name: String,
+    #[serde(default)]
+    pub allow_standard_user_switch: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MinimalEngineStatus {
     pub service_running: bool,
     pub engine_enabled: bool,
@@ -854,6 +995,131 @@ pub struct MinimalEngineStatus {
     pub mixed_port_enabled: bool,
     pub mixed_port: Option<u16>,
     pub started_at_ms: u64,
+    #[serde(default = "default_preset_id")]
+    pub active_preset_id: Uuid,
+    #[serde(default = "default_preset_name")]
+    pub active_preset_name: String,
+    #[serde(default)]
+    pub presets: Vec<MinimalPresetItem>,
+}
+
+impl Default for MinimalEngineStatus {
+    fn default() -> Self {
+        Self {
+            service_running: false,
+            engine_enabled: false,
+            windivert_loaded: false,
+            wfp_active: false,
+            persistent_kill_switch_rules: 0,
+            mihomo_enabled: false,
+            mihomo_running: false,
+            mihomo_mode: MihomoMode::default(),
+            mixed_port_enabled: false,
+            mixed_port: None,
+            started_at_ms: 0,
+            active_preset_id: default_preset_id(),
+            active_preset_name: default_preset_name(),
+            presets: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ConfigPresetInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<Uuid>,
+    pub name: String,
+    #[serde(default)]
+    pub default_app_policy: DefaultAppPolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_profile_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_routing_template_id: Option<Uuid>,
+    #[serde(default)]
+    pub mihomo_mode: MihomoMode,
+    #[serde(default)]
+    pub allow_standard_user_switch: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresetSummary {
+    pub id: Uuid,
+    pub name: String,
+    #[serde(default)]
+    pub is_builtin: bool,
+    #[serde(default)]
+    pub is_active: bool,
+    #[serde(default)]
+    pub default_app_policy: DefaultAppPolicy,
+    #[serde(default)]
+    pub rules_count: usize,
+    #[serde(default)]
+    pub enabled_rules_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_profile_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_profile_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_routing_template_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_routing_template_name: Option<String>,
+    #[serde(default)]
+    pub mihomo_mode: MihomoMode,
+    #[serde(default)]
+    pub group_selections_count: usize,
+    #[serde(default)]
+    pub group_selections_state: GroupSelectionsState,
+    #[serde(default)]
+    pub allow_standard_user_switch: bool,
+    #[serde(default = "default_true")]
+    pub profile_valid: bool,
+    #[serde(default = "default_true")]
+    pub template_valid: bool,
+    #[serde(default = "default_true")]
+    pub proxies_valid: bool,
+    #[serde(default)]
+    pub reference_errors: Vec<String>,
+    #[serde(default)]
+    pub created_at_ms: u64,
+    #[serde(default)]
+    pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresetRegistrySnapshot {
+    pub active_preset_id: Uuid,
+    #[serde(default = "default_revision_one")]
+    pub revision: u64,
+    #[serde(default)]
+    pub presets: Vec<PresetSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresetSwitchResult {
+    pub committed: bool,
+    pub active_preset_id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apply_error: Option<String>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresetSaveResult {
+    pub persisted: bool,
+    pub preset: PresetSummary,
+    #[serde(default = "default_revision_one")]
+    pub revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apply_error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct AutomationStatusSnapshot {
+    #[serde(default)]
+    pub config: AutomationConfig,
+    #[serde(default)]
+    pub runtime: AutomationRuntimeStatus,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -1037,10 +1303,34 @@ pub enum IpcRequest {
     DeleteProxy { proxy_id: Uuid },
     TestProxy { proxy: ProxyServerConfig },
     TestProxyV2 { proxy: ProxyServerConfig },
-    SaveRule { rule: AppRule },
-    SaveRuleV2 { rule: AppRule },
-    DeleteRule { rule_id: Uuid },
-    DeleteRuleV2 { rule_id: Uuid },
+    SaveRule {
+        rule: AppRule,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_preset_id: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_revision: Option<u64>,
+    },
+    SaveRuleV2 {
+        rule: AppRule,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_preset_id: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_revision: Option<u64>,
+    },
+    DeleteRule {
+        rule_id: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_preset_id: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_revision: Option<u64>,
+    },
+    DeleteRuleV2 {
+        rule_id: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_preset_id: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_revision: Option<u64>,
+    },
     SaveSystemUpdaterConfig { config: SystemUpdaterProxyConfig },
     SaveWslProxyConfig { config: WslProxyConfig },
     RefreshWslStatus,
@@ -1054,8 +1344,18 @@ pub enum IpcRequest {
         config: MihomoConfig,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         apply_bundled_binary_name: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_preset_id: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_revision: Option<u64>,
     },
-    SaveUserMihomoConfig { patch: UserMihomoConfigPatch },
+    SaveUserMihomoConfig {
+        patch: UserMihomoConfigPatch,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_preset_id: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_revision: Option<u64>,
+    },
     ImportMihomoLocalYaml { name: String, yaml_content: String },
     ReloadMihomo,
     GetMihomoLogs { limit: usize },
@@ -1084,7 +1384,13 @@ pub enum IpcRequest {
         use_proxy_for_update: bool,
     },
     RefreshMihomoProfile { id: Uuid },
-    ActivateMihomoProfile { id: Uuid },
+    ActivateMihomoProfile {
+        id: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_preset_id: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_revision: Option<u64>,
+    },
     DeleteMihomoProfile { id: Uuid },
     ListRoutingTemplates,
     GetRoutingTemplate {
@@ -1106,13 +1412,30 @@ pub enum IpcRequest {
     },
     ApplyRoutingTemplate {
         id: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_preset_id: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_revision: Option<u64>,
     },
     DeleteRoutingTemplate {
         id: Uuid,
     },
-    SetMihomoMode { mode: MihomoMode },
+    SetMihomoMode {
+        mode: MihomoMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_preset_id: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_revision: Option<u64>,
+    },
     GetMihomoProxies,
-    SelectMihomoProxy { group: String, proxy: String },
+    SelectMihomoProxy {
+        group: String,
+        proxy: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_preset_id: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_revision: Option<u64>,
+    },
     TestMihomoProxyDelay {
         proxy: String,
         url: Option<String>,
@@ -1199,6 +1522,38 @@ pub enum IpcRequest {
     ValidateRunPolicy {
         policy: RunSessionPolicy,
     },
+    ListPresets,
+    SwitchPreset {
+        preset_id: Uuid,
+    },
+    SavePreset {
+        preset: ConfigPresetInput,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        clone_from_id: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_preset_id: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_revision: Option<u64>,
+    },
+    DuplicatePreset {
+        source_preset_id: Uuid,
+        name: String,
+    },
+    DeletePreset {
+        preset_id: Uuid,
+    },
+    SetDefaultAppPolicy {
+        policy: DefaultAppPolicy,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_preset_id: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_revision: Option<u64>,
+    },
+    GetAutomationStatus,
+    SaveAutomationConfig {
+        config: AutomationConfig,
+    },
+    RefreshWifiStatus,
     Shutdown,
     Ping,
 }
@@ -1262,10 +1617,20 @@ impl IpcRequest {
             // Ephemeral CLI run sessions (scoped to caller PID tree & user SID; never mutates persistent rules/WFP)
             | Self::RegisterRunSession { .. }
             | Self::UnregisterRunSession { .. }
-            | Self::ValidateRunPolicy { .. } => true,
+            | Self::ValidateRunPolicy { .. }
+            // Config presets & Wi-Fi automation (SwitchPreset performs two-stage/deferred authorization server-side)
+            | Self::ListPresets
+            | Self::SwitchPreset { .. }
+            | Self::GetAutomationStatus
+            | Self::RefreshWifiStatus => true,
 
-            // Admin-only: Full Machine Status, App Rules, WFP/Kill Switch, Engine/Core Control, Privacy/Logs/Backups
+            // Admin-only: Full Machine Status, App Rules, Presets/Automation mutations, WFP/Kill Switch, Engine/Core Control, Privacy/Logs/Backups
             Self::GetStatus
+            | Self::SavePreset { .. }
+            | Self::DuplicatePreset { .. }
+            | Self::DeletePreset { .. }
+            | Self::SetDefaultAppPolicy { .. }
+            | Self::SaveAutomationConfig { .. }
             | Self::SaveMihomoConfig { .. }
             | Self::SaveRule { .. }
             | Self::SaveRuleV2 { .. }
@@ -1396,6 +1761,15 @@ pub enum IpcResponse {
     },
     RuleSaved { result: Box<RuleSaveResult> },
     RuleDeleted { result: RuleDeleteResult },
+    Presets { data: Box<PresetRegistrySnapshot> },
+    PresetSwitched { result: PresetSwitchResult },
+    PresetSaved { result: Box<PresetSaveResult> },
+    PresetDeleted {
+        preset_id: Uuid,
+        #[serde(default = "default_revision_one")]
+        revision: u64,
+    },
+    AutomationStatus { data: Box<AutomationStatusSnapshot> },
     Error { message: String },
 }
 
@@ -1492,7 +1866,11 @@ mod tests {
                 use_proxy_for_update: false,
             },
             IpcRequest::RefreshMihomoProfile { id: dummy_id },
-            IpcRequest::ActivateMihomoProfile { id: dummy_id },
+            IpcRequest::ActivateMihomoProfile {
+                id: dummy_id,
+                expected_preset_id: None,
+                expected_revision: None,
+            },
             IpcRequest::DeleteMihomoProfile { id: dummy_id },
             IpcRequest::ImportMihomoLocalYaml {
                 name: "a.yaml".to_string(),
@@ -1519,15 +1897,23 @@ mod tests {
                 source_id: None,
                 name: None,
             },
-            IpcRequest::ApplyRoutingTemplate { id: Some(dummy_id) },
+            IpcRequest::ApplyRoutingTemplate {
+                id: Some(dummy_id),
+                expected_preset_id: None,
+                expected_revision: None,
+            },
             IpcRequest::DeleteRoutingTemplate { id: dummy_id },
             IpcRequest::GetMihomoProxies,
             IpcRequest::SelectMihomoProxy {
                 group: "Proxy".to_string(),
                 proxy: "Node1".to_string(),
+                expected_preset_id: None,
+                expected_revision: None,
             },
             IpcRequest::SetMihomoMode {
                 mode: MihomoMode::Rule,
+                expected_preset_id: None,
+                expected_revision: None,
             },
             IpcRequest::TestMihomoProxyDelay {
                 proxy: "Node1".to_string(),
@@ -1574,6 +1960,8 @@ mod tests {
             IpcRequest::TestProxyV2 { proxy: dummy_proxy },
             IpcRequest::SaveUserMihomoConfig {
                 patch: UserMihomoConfigPatch::default(),
+                expected_preset_id: None,
+                expected_revision: None,
             },
             IpcRequest::GetRecentEvents {
                 since_id: 0,
@@ -1592,6 +1980,12 @@ mod tests {
             IpcRequest::ValidateRunPolicy {
                 policy: RunSessionPolicy::default(),
             },
+            IpcRequest::ListPresets,
+            IpcRequest::SwitchPreset {
+                preset_id: dummy_id,
+            },
+            IpcRequest::GetAutomationStatus,
+            IpcRequest::RefreshWifiStatus,
         ];
 
         for req in &allowed {
@@ -1600,16 +1994,57 @@ mod tests {
 
         let admin_only = [
             IpcRequest::GetStatus,
+            IpcRequest::SavePreset {
+                preset: ConfigPresetInput {
+                    id: None,
+                    name: "Work".to_string(),
+                    ..Default::default()
+                },
+                clone_from_id: None,
+                expected_preset_id: None,
+                expected_revision: None,
+            },
+            IpcRequest::DuplicatePreset {
+                source_preset_id: dummy_id,
+                name: "Work Copy".to_string(),
+            },
+            IpcRequest::DeletePreset {
+                preset_id: dummy_id,
+            },
+            IpcRequest::SetDefaultAppPolicy {
+                policy: DefaultAppPolicy::Block,
+                expected_preset_id: None,
+                expected_revision: None,
+            },
+            IpcRequest::SaveAutomationConfig {
+                config: AutomationConfig::default(),
+            },
             IpcRequest::SaveMihomoConfig {
                 config: MihomoConfig::default(),
                 apply_bundled_binary_name: false,
+                expected_preset_id: None,
+                expected_revision: None,
             },
             IpcRequest::SaveRule {
                 rule: dummy_rule.clone(),
+                expected_preset_id: None,
+                expected_revision: None,
             },
-            IpcRequest::SaveRuleV2 { rule: dummy_rule },
-            IpcRequest::DeleteRule { rule_id: dummy_id },
-            IpcRequest::DeleteRuleV2 { rule_id: dummy_id },
+            IpcRequest::SaveRuleV2 {
+                rule: dummy_rule,
+                expected_preset_id: None,
+                expected_revision: None,
+            },
+            IpcRequest::DeleteRule {
+                rule_id: dummy_id,
+                expected_preset_id: None,
+                expected_revision: None,
+            },
+            IpcRequest::DeleteRuleV2 {
+                rule_id: dummy_id,
+                expected_preset_id: None,
+                expected_revision: None,
+            },
             IpcRequest::SetEngineEnabled { enabled: true },
             IpcRequest::Shutdown,
             IpcRequest::EmergencyUnlock,
@@ -1791,10 +2226,14 @@ mod tests {
             IpcRequest::SaveMihomoConfig {
                 config,
                 apply_bundled_binary_name,
+                expected_preset_id,
+                expected_revision,
             } => {
                 assert!(config.enabled);
                 assert_eq!(config.log_level, MihomoLogLevel::Debug);
                 assert_eq!(config.bundled_binary_name, None);
+                assert_eq!(expected_preset_id, None);
+                assert_eq!(expected_revision, None);
                 assert!(
                     !apply_bundled_binary_name,
                     "legacy SaveMihomoConfig without apply_bundled_binary_name must preserve server alias"
@@ -1806,6 +2245,8 @@ mod tests {
         let explicit_reset = IpcRequest::SaveMihomoConfig {
             config: MihomoConfig::default(),
             apply_bundled_binary_name: true,
+            expected_preset_id: None,
+            expected_revision: None,
         };
         let encoded = serde_json::to_string(&explicit_reset).unwrap();
         let decoded: IpcRequest = serde_json::from_str(&encoded).unwrap();
@@ -1814,6 +2255,8 @@ mod tests {
             IpcRequest::SaveMihomoConfig {
                 config,
                 apply_bundled_binary_name: true,
+                expected_preset_id: None,
+                expected_revision: None,
             } if config.bundled_binary_name.is_none()
         ));
     }
@@ -1949,5 +2392,237 @@ mod tests {
                 ..
             } if t == "Japan" && w == "note"
         ));
+    }
+
+    #[test]
+    fn legacy_active_preset_mutation_ipc_requests_deserialize_without_concurrency_tokens() {
+        let id = Uuid::new_v4();
+        let payloads = [
+            format!(
+                r#"{{"cmd":"save_rule","rule":{{"id":"{id}","name":"r","match_mode":"process_name","pattern":"a.exe","action":{{"type":"direct"}}}}}}"#
+            ),
+            format!(
+                r#"{{"cmd":"save_rule_v2","rule":{{"id":"{id}","name":"r","match_mode":"process_name","pattern":"a.exe","action":{{"type":"block"}}}}}}"#
+            ),
+            format!(r#"{{"cmd":"delete_rule","rule_id":"{id}"}}"#),
+            format!(r#"{{"cmd":"delete_rule_v2","rule_id":"{id}"}}"#),
+            r#"{"cmd":"save_mihomo_config","config":{}}"#.to_string(),
+            r#"{"cmd":"save_user_mihomo_config","patch":{"mode":"global"}}"#.to_string(),
+            r#"{"cmd":"select_mihomo_proxy","group":"Proxy","proxy":"US-01"}"#.to_string(),
+            r#"{"cmd":"set_mihomo_mode","mode":"rule"}"#.to_string(),
+            format!(r#"{{"cmd":"activate_mihomo_profile","id":"{id}"}}"#),
+            format!(r#"{{"cmd":"apply_routing_template","id":"{id}"}}"#),
+        ];
+
+        for json in &payloads {
+            let req: IpcRequest = serde_json::from_str(json)
+                .unwrap_or_else(|e| panic!("failed to parse legacy payload {json}: {e}"));
+            match req {
+                IpcRequest::SaveRule {
+                    expected_preset_id,
+                    expected_revision,
+                    ..
+                }
+                | IpcRequest::SaveRuleV2 {
+                    expected_preset_id,
+                    expected_revision,
+                    ..
+                }
+                | IpcRequest::DeleteRule {
+                    expected_preset_id,
+                    expected_revision,
+                    ..
+                }
+                | IpcRequest::DeleteRuleV2 {
+                    expected_preset_id,
+                    expected_revision,
+                    ..
+                }
+                | IpcRequest::SaveMihomoConfig {
+                    expected_preset_id,
+                    expected_revision,
+                    ..
+                }
+                | IpcRequest::SaveUserMihomoConfig {
+                    expected_preset_id,
+                    expected_revision,
+                    ..
+                }
+                | IpcRequest::SelectMihomoProxy {
+                    expected_preset_id,
+                    expected_revision,
+                    ..
+                }
+                | IpcRequest::SetMihomoMode {
+                    expected_preset_id,
+                    expected_revision,
+                    ..
+                }
+                | IpcRequest::ActivateMihomoProfile {
+                    expected_preset_id,
+                    expected_revision,
+                    ..
+                }
+                | IpcRequest::ApplyRoutingTemplate {
+                    expected_preset_id,
+                    expected_revision,
+                    ..
+                } => {
+                    assert_eq!(expected_preset_id, None);
+                    assert_eq!(expected_revision, None);
+                }
+                other => panic!("unexpected variant: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn preset_and_automation_ipc_types_round_trip_and_legacy_statuses_default() {
+        let preset_id = Uuid::new_v4();
+        let save_req = IpcRequest::SavePreset {
+            preset: ConfigPresetInput {
+                id: Some(preset_id),
+                name: "Work".to_string(),
+                default_app_policy: DefaultAppPolicy::Proxy {
+                    mihomo_target: Some("US".to_string()),
+                    allow_quic: false,
+                },
+                active_profile_id: Some(Uuid::new_v4()),
+                active_routing_template_id: None,
+                mihomo_mode: MihomoMode::Rule,
+                allow_standard_user_switch: true,
+            },
+            clone_from_id: None,
+            expected_preset_id: Some(DEFAULT_PRESET_ID),
+            expected_revision: Some(3),
+        };
+        let encoded = serde_json::to_string(&save_req).unwrap();
+        let decoded: IpcRequest = serde_json::from_str(&encoded).unwrap();
+        assert!(matches!(
+            decoded,
+            IpcRequest::SavePreset {
+                expected_preset_id: Some(id),
+                expected_revision: Some(3),
+                ..
+            } if id == DEFAULT_PRESET_ID
+        ));
+
+        let switch_json = format!(r#"{{"cmd":"switch_preset","preset_id":"{preset_id}"}}"#);
+        let switch_req: IpcRequest = serde_json::from_str(&switch_json).unwrap();
+        assert!(switch_req.is_standard_user_allowed());
+        assert!(matches!(
+            switch_req,
+            IpcRequest::SwitchPreset { preset_id: id } if id == preset_id
+        ));
+
+        let legacy_minimal_json = r#"{
+            "service_running": true,
+            "engine_enabled": true,
+            "windivert_loaded": true,
+            "wfp_active": false,
+            "persistent_kill_switch_rules": 0,
+            "mihomo_enabled": true,
+            "mihomo_running": true,
+            "mihomo_mode": "rule",
+            "mixed_port_enabled": false,
+            "mixed_port": 7897,
+            "started_at_ms": 123
+        }"#;
+        let minimal: MinimalEngineStatus = serde_json::from_str(legacy_minimal_json).unwrap();
+        assert_eq!(minimal.active_preset_id, DEFAULT_PRESET_ID);
+        assert_eq!(minimal.active_preset_name, "Default");
+        assert!(minimal.presets.is_empty());
+
+        let legacy_user: UserEngineStatus = serde_json::from_str(
+            r#"{"service_running":true,"engine_enabled":true,"windivert_loaded":true,"wfp_active":false,"persistent_kill_switch_rules":0,"block_ipv6_on_proxy":true,"system_updater_enabled":false,"rules_count":0}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_user.active_preset_id, DEFAULT_PRESET_ID);
+        assert_eq!(legacy_user.active_preset_name, "Default");
+        assert_eq!(legacy_user.presets_revision, 1);
+        assert_eq!(legacy_user.active_default_policy, DefaultAppPolicy::Direct);
+        assert_eq!(legacy_user.presets_count, 0);
+        assert!(!legacy_user.automation.enabled);
+
+        let mut custom_user = UserEngineStatus::default();
+        custom_user.active_preset_id = preset_id;
+        custom_user.active_preset_name = "Work".to_string();
+        custom_user.presets_revision = 5;
+        custom_user.active_default_policy = DefaultAppPolicy::Block;
+        custom_user.presets_count = 2;
+        custom_user.automation = AutomationRuntimeSummary {
+            enabled: true,
+            wlan_state: Some(crate::config::WlanProbeState::Connected {
+                ssids: vec!["Office-5G".into()],
+            }),
+            current_ssids: vec!["Office-5G".into()],
+            last_triggered_rule: Some("Office-5G".into()),
+            last_error: None,
+        };
+        let mapped = EngineStatus::from_user_status(custom_user);
+        assert_eq!(mapped.active_preset_id, preset_id);
+        assert_eq!(mapped.active_preset_name, "Work");
+        assert_eq!(mapped.presets_revision, 5);
+        assert_eq!(mapped.active_default_policy, DefaultAppPolicy::Block);
+        assert_eq!(mapped.config.default_app_policy, DefaultAppPolicy::Block);
+        assert_eq!(mapped.presets_count, 2);
+        assert!(mapped.automation.enabled);
+        assert_eq!(mapped.automation.current_ssids, vec!["Office-5G"]);
+
+        let legacy_engine_json = serde_json::to_string(&mapped).unwrap();
+        let roundtrip_engine: EngineStatus = serde_json::from_str(&legacy_engine_json).unwrap();
+        assert_eq!(roundtrip_engine.active_preset_id, preset_id);
+        assert_eq!(roundtrip_engine.presets_revision, 5);
+
+        // Verify EngineStatus deserialization when new fields are absent (legacy payload)
+        let mut engine_val: serde_json::Value = serde_json::from_str(&legacy_engine_json).unwrap();
+        let obj = engine_val.as_object_mut().unwrap();
+        for key in [
+            "active_preset_id",
+            "active_preset_name",
+            "presets_revision",
+            "active_default_policy",
+            "presets_count",
+            "automation",
+        ] {
+            obj.remove(key);
+        }
+        let legacy_engine: EngineStatus = serde_json::from_value(engine_val).unwrap();
+        assert_eq!(legacy_engine.active_preset_id, DEFAULT_PRESET_ID);
+        assert_eq!(legacy_engine.active_preset_name, "Default");
+        assert_eq!(legacy_engine.presets_revision, 1);
+        assert_eq!(legacy_engine.active_default_policy, DefaultAppPolicy::Direct);
+        assert_eq!(legacy_engine.presets_count, 0);
+        assert_eq!(legacy_engine.automation, AutomationRuntimeSummary::default());
+    }
+
+    #[test]
+    fn error_code_constants_and_helpers_detect_and_format_codes() {
+        let preset_id = Uuid::new_v4();
+        let conflict_msg = format_preset_changed_conflict("Work", preset_id, 4);
+        assert!(conflict_msg.contains(PRESET_CHANGED_CONFLICT));
+        assert!(conflict_msg.contains("Work"));
+        assert!(is_preset_changed_conflict(&conflict_msg));
+        assert_eq!(
+            extract_ipc_error_code(&conflict_msg),
+            Some(PRESET_CHANGED_CONFLICT)
+        );
+
+        let recovery_msg = format_pending_recovery_required("journal incomplete");
+        assert!(is_pending_recovery_required(&recovery_msg));
+        assert_eq!(
+            extract_ipc_error_code(&recovery_msg),
+            Some(PENDING_RECOVERY_REQUIRED)
+        );
+
+        assert!(is_wifi_permission_required(WIFI_PERMISSION_REQUIRED));
+        assert!(is_wifi_permission_required(
+            "wifi_permission_required: ERROR_ACCESS_DENIED"
+        ));
+        assert_eq!(
+            extract_ipc_error_code(WIFI_PERMISSION_REQUIRED),
+            Some(WIFI_PERMISSION_REQUIRED)
+        );
+        assert_eq!(extract_ipc_error_code("unrelated error"), None);
     }
 }
