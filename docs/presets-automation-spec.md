@@ -216,14 +216,6 @@ pub struct ConfigPreset {
     #[serde(default)]
     pub updated_at_ms: u64,
 }
-```
-
-> **延迟鉴权临时状态失效边界**：`pending_selection_caller_elevated` 与 `pending_unverified_groups` 属于特定切换操作产生的临时授权状态，必须严格遵守以下 5 条生命周期规则：
-> 1. **重新切换覆盖**：再次切换到该方案或切换至其他方案时，新操作上下文直接覆盖旧授权上下文；
-> 2. **验证完成清除**：待处理选点全部完成重鉴权并应用（或被拒绝清理）后，立即将 `pending_selection_caller_elevated = None` 且清空 `pending_unverified_groups`；
-> 3. **复制与导入剥离**：执行 `DuplicatePreset` 复制方案、或导入（v3）备份恢复 `presets` 时，强制清除所有方案的 `pending_selection_caller_elevated` 与 `pending_unverified_groups`，严禁把未完成的管理员临时操作状态复制到新方案或带入新环境；
-> 4. **方案/订阅变更作废**：目标方案的规则、订阅、分流模板或节点选点被后续编辑修改后，旧的延迟恢复任务自动作废，不得继续沿用旧上下文应用；
-> 5. **缺失上下文保守降级**：若 `pending_unverified_groups` 非空但 `pending_selection_caller_elevated == None`，一律按**非提权（`false`，普通用户）**权限执行保护校验。
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PresetRegistry {
@@ -234,6 +226,13 @@ pub struct PresetRegistry {
     pub presets: Vec<ConfigPreset>,
 }
 ```
+
+> **延迟鉴权临时状态失效边界**：`pending_selection_caller_elevated` 与 `pending_unverified_groups` 属于特定切换操作产生的临时授权状态，必须严格遵守以下 5 条生命周期规则：
+> 1. **重新切换覆盖**：再次切换到该方案或切换至其他方案时，新操作上下文直接覆盖旧授权上下文；
+> 2. **验证完成清除**：待处理选点全部完成重鉴权并应用（或被拒绝清理）后，立即将 `pending_selection_caller_elevated = None` 且清空 `pending_unverified_groups`；
+> 3. **复制与导入剥离**：执行 `DuplicatePreset` / `SavePreset(clone_from_id)` 复制方案时，**仅清除新创建副本**的 `pending_selection_caller_elevated` 与 `pending_unverified_groups`（原有方案的待处理任务保持不变）；执行（v3）备份导入恢复 `presets` 时，清除**所有导入方案**的上述临时授权状态，严禁把未完成的管理员临时操作状态带入新副本或新环境；
+> 4. **方案/订阅变更作废**：目标方案的规则、订阅、分流模板或节点选点被后续编辑修改后，旧的延迟恢复任务自动作废，不得继续沿用旧上下文应用；
+> 5. **缺失上下文保守降级**：若 `pending_unverified_groups` 非空但 `pending_selection_caller_elevated == None`，一律按**非提权（`false`，普通用户）**权限执行保护校验。
 
 > **授权语义明确说明**：所有方案（包含首次升级迁移的 `Default` 与新建方案）`allow_standard_user_switch` **默认均为 `false`**。只有当管理员为某方案显式开启 `allow_standard_user_switch = true` 时，才明确授权普通用户切入该方案的**完整规则集与网络策略**（包含解禁或放宽其他方案中设置的 Kill Switch / Block 规则）；若某高敏方案或全局网络锁不允许被普通用户切出，管理员不应授权低限制目标方案的普通用户切换权。同时普通用户切换仍受系统更新通道（含订阅、模板、模式与策略组选点）及 WSL 等既有系统保护约束（见 §4.6）。
 
