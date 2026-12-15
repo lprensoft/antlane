@@ -1,7 +1,12 @@
+use crate::automation_coordinator::AutomationCoordinator;
 use antlane_common::{
     IpcRequest, IpcResponse, StatusIpcRequest, StatusIpcResponse, CONTROL_PIPE_NAME,
     STATUS_PIPE_NAME, USER_PIPE_NAME,
 };
+use antlane_core::automation::{
+    normalize_and_validate_automation_config, AutomationStateMachine,
+};
+use antlane_core::wifi_watcher::probe_wlan_state;
 use antlane_core::AntlaneEngine;
 use anyhow::{anyhow, Result};
 use std::ffi::c_void;
@@ -66,10 +71,33 @@ pub trait RequestHandler: Send + Sync + 'static {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = IpcResponse> + Send + 'a>>;
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PresetSwitchSource {
+    ControlPipeAdmin,
+    UserPipeStandard,
+    #[allow(dead_code)]
+    Automation,
+}
+
+impl PresetSwitchSource {
+    fn from_caller(client_elevated: bool) -> Self {
+        if client_elevated {
+            Self::ControlPipeAdmin
+        } else {
+            Self::UserPipeStandard
+        }
+    }
+
+    fn caller_elevated(self) -> bool {
+        matches!(self, Self::ControlPipeAdmin | Self::Automation)
+    }
+}
+
 pub struct ServiceIpcHandler {
     pub engine: Arc<AntlaneEngine>,
     pub shutdown_tx: tokio::sync::watch::Sender<bool>,
     pub require_elevation: bool,
+    pub automation: Arc<AutomationCoordinator>,
 }
 
 impl RequestHandler for ServiceIpcHandler {
@@ -123,6 +151,80 @@ impl RequestHandler for ServiceIpcHandler {
                         message: e.to_string(),
                     },
                 },
+                IpcRequest::SwitchPreset { preset_id } => {
+                    let source = PresetSwitchSource::from_caller(client_elevated);
+                    match self
+                        .engine
+                        .switch_preset_for_caller(preset_id, source.caller_elevated(), None)
+                        .await
+                    {
+                        Ok(result) => {
+                            if result.committed {
+                                self.automation
+                                    .notify_manual_preset_switch(result.active_preset_id)
+                                    .await;
+                            }
+                            IpcResponse::PresetSwitched { result }
+                        }
+                        Err(e) => IpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
+                IpcRequest::GetAutomationStatus => IpcResponse::AutomationStatus {
+                    data: Box::new(self.automation.get_status().await),
+                },
+                IpcRequest::SaveAutomationConfig { config } => {
+                    if !client_elevated {
+                        warn!(
+                            "Blocked non-elevated SaveAutomationConfig IPC request from PID {}",
+                            client_pid
+                        );
+                        return IpcResponse::Error {
+                            message: "拒绝访问：修改 Wi-Fi 自动化配置需要管理员权限，请以管理员身份重启 Antlane"
+                                .into(),
+                        };
+                    }
+                    match self.automation.save_config(config).await {
+                        Ok(snapshot) => IpcResponse::AutomationStatus {
+                            data: Box::new(snapshot),
+                        },
+                        Err(e) => IpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
+                IpcRequest::RefreshWifiStatus => IpcResponse::AutomationStatus {
+                    data: Box::new(self.automation.refresh_wifi_status().await),
+                },
+                IpcRequest::EmergencyUnlock => {
+                    let resp = self
+                        .engine
+                        .handle(IpcRequest::EmergencyUnlock, client_pid, client_elevated)
+                        .await;
+                    self.automation.sync_after_emergency_unlock().await;
+                    resp
+                }
+                IpcRequest::ImportBackup {
+                    json_content,
+                    passphrase,
+                } => {
+                    let resp = self
+                        .engine
+                        .handle(
+                            IpcRequest::ImportBackup {
+                                json_content,
+                                passphrase,
+                            },
+                            client_pid,
+                            client_elevated,
+                        )
+                        .await;
+                    if matches!(resp, IpcResponse::BackupImported { .. }) {
+                        self.automation.sync_after_backup_import().await;
+                    }
+                    resp
+                }
                 other => self.engine.handle(other, client_pid, client_elevated).await,
             }
         })
@@ -192,6 +294,7 @@ fn authorize_standard_user_request(
 
 pub struct ServiceUserIpcHandler {
     pub engine: Arc<AntlaneEngine>,
+    pub automation: Arc<AutomationCoordinator>,
 }
 
 impl RequestHandler for ServiceUserIpcHandler {
@@ -210,7 +313,35 @@ impl RequestHandler for ServiceUserIpcHandler {
                 return resp;
             }
             // Never elevate requests originating on the standard-user pipe.
-            self.engine.handle(req, client_pid, false).await
+            let source = PresetSwitchSource::UserPipeStandard;
+            match req {
+                IpcRequest::SwitchPreset { preset_id } => {
+                    match self
+                        .engine
+                        .switch_preset_for_caller(preset_id, source.caller_elevated(), None)
+                        .await
+                    {
+                        Ok(result) => {
+                            if result.committed {
+                                self.automation
+                                    .notify_manual_preset_switch(result.active_preset_id)
+                                    .await;
+                            }
+                            IpcResponse::PresetSwitched { result }
+                        }
+                        Err(e) => IpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
+                IpcRequest::GetAutomationStatus => IpcResponse::AutomationStatus {
+                    data: Box::new(self.automation.get_status().await),
+                },
+                IpcRequest::RefreshWifiStatus => IpcResponse::AutomationStatus {
+                    data: Box::new(self.automation.refresh_wifi_status().await),
+                },
+                other => self.engine.handle(other, client_pid, false).await,
+            }
         })
     }
 }
@@ -299,13 +430,33 @@ impl RequestHandler for AntlaneEngine {
                         },
                     }
                 }
-                IpcRequest::SaveRule { rule } => match self.save_rule(rule).await {
-                    Ok(()) => IpcResponse::Ok,
+                IpcRequest::SaveRule {
+                    rule,
+                    expected_preset_id,
+                    expected_revision,
+                } => match self
+                    .save_rule_with_result_expected(rule, expected_preset_id, expected_revision)
+                    .await
+                {
+                    Ok(res) => {
+                        if let Some(msg) = res.apply_error {
+                            IpcResponse::Error { message: msg }
+                        } else {
+                            IpcResponse::Ok
+                        }
+                    }
                     Err(e) => IpcResponse::Error {
                         message: e.to_string(),
                     },
                 },
-                IpcRequest::SaveRuleV2 { rule } => match self.save_rule_with_result(rule).await {
+                IpcRequest::SaveRuleV2 {
+                    rule,
+                    expected_preset_id,
+                    expected_revision,
+                } => match self
+                    .save_rule_with_result_expected(rule, expected_preset_id, expected_revision)
+                    .await
+                {
                     Ok(result) => IpcResponse::RuleSaved {
                         result: Box::new(result),
                     },
@@ -313,20 +464,46 @@ impl RequestHandler for AntlaneEngine {
                         message: e.to_string(),
                     },
                 },
-                IpcRequest::DeleteRule { rule_id } => match self.delete_rule(rule_id).await {
-                    Ok(()) => IpcResponse::Ok,
+                IpcRequest::DeleteRule {
+                    rule_id,
+                    expected_preset_id,
+                    expected_revision,
+                } => match self
+                    .delete_rule_with_result_expected(
+                        rule_id,
+                        expected_preset_id,
+                        expected_revision,
+                    )
+                    .await
+                {
+                    Ok(res) => {
+                        if let Some(msg) = res.apply_error {
+                            IpcResponse::Error { message: msg }
+                        } else {
+                            IpcResponse::Ok
+                        }
+                    }
                     Err(e) => IpcResponse::Error {
                         message: e.to_string(),
                     },
                 },
-                IpcRequest::DeleteRuleV2 { rule_id } => {
-                    match self.delete_rule_with_result(rule_id).await {
-                        Ok(result) => IpcResponse::RuleDeleted { result },
-                        Err(e) => IpcResponse::Error {
-                            message: e.to_string(),
-                        },
-                    }
-                }
+                IpcRequest::DeleteRuleV2 {
+                    rule_id,
+                    expected_preset_id,
+                    expected_revision,
+                } => match self
+                    .delete_rule_with_result_expected(
+                        rule_id,
+                        expected_preset_id,
+                        expected_revision,
+                    )
+                    .await
+                {
+                    Ok(result) => IpcResponse::RuleDeleted { result },
+                    Err(e) => IpcResponse::Error {
+                        message: e.to_string(),
+                    },
+                },
                 IpcRequest::SaveSystemUpdaterConfig { config } => {
                     match self.save_system_updater_config(config).await {
                         Ok(()) => IpcResponse::Ok,
@@ -421,12 +598,16 @@ impl RequestHandler for AntlaneEngine {
                 IpcRequest::SaveMihomoConfig {
                     config,
                     apply_bundled_binary_name,
+                    expected_preset_id,
+                    expected_revision,
                 } => {
                     match self
-                        .save_mihomo_config_with_options(
+                        .save_mihomo_config_with_options_expected(
                             config,
                             client_elevated,
                             apply_bundled_binary_name,
+                            expected_preset_id,
+                            expected_revision,
                         )
                         .await
                     {
@@ -436,8 +617,19 @@ impl RequestHandler for AntlaneEngine {
                         },
                     }
                 }
-                IpcRequest::SaveUserMihomoConfig { patch } => {
-                    match self.save_user_mihomo_config(patch).await {
+                IpcRequest::SaveUserMihomoConfig {
+                    patch,
+                    expected_preset_id,
+                    expected_revision,
+                } => {
+                    match self
+                        .save_user_mihomo_config_expected(
+                            patch,
+                            expected_preset_id,
+                            expected_revision,
+                        )
+                        .await
+                    {
                         Ok(()) => IpcResponse::Ok,
                         Err(e) => IpcResponse::Error {
                             message: e.to_string(),
@@ -565,9 +757,18 @@ impl RequestHandler for AntlaneEngine {
                         },
                     }
                 }
-                IpcRequest::ActivateMihomoProfile { id } => {
+                IpcRequest::ActivateMihomoProfile {
+                    id,
+                    expected_preset_id,
+                    expected_revision,
+                } => {
                     match self
-                        .activate_mihomo_profile_for_caller(id, client_elevated)
+                        .activate_mihomo_profile_for_caller_expected(
+                            id,
+                            client_elevated,
+                            expected_preset_id,
+                            expected_revision,
+                        )
                         .await
                     {
                         Ok(()) => IpcResponse::Ok,
@@ -658,9 +859,18 @@ impl RequestHandler for AntlaneEngine {
                         },
                     }
                 }
-                IpcRequest::ApplyRoutingTemplate { id } => {
+                IpcRequest::ApplyRoutingTemplate {
+                    id,
+                    expected_preset_id,
+                    expected_revision,
+                } => {
                     match self
-                        .apply_routing_template_for_caller(id, client_elevated)
+                        .apply_routing_template_for_caller_expected(
+                            id,
+                            client_elevated,
+                            expected_preset_id,
+                            expected_revision,
+                        )
                         .await
                     {
                         Ok(()) => IpcResponse::Ok,
@@ -680,8 +890,20 @@ impl RequestHandler for AntlaneEngine {
                         },
                     }
                 }
-                IpcRequest::SetMihomoMode { mode } => {
-                    match self.set_mihomo_mode_for_caller(mode, client_elevated).await {
+                IpcRequest::SetMihomoMode {
+                    mode,
+                    expected_preset_id,
+                    expected_revision,
+                } => {
+                    match self
+                        .set_mihomo_mode_for_caller_expected(
+                            mode,
+                            client_elevated,
+                            expected_preset_id,
+                            expected_revision,
+                        )
+                        .await
+                    {
                         Ok(()) => IpcResponse::Ok,
                         Err(e) => IpcResponse::Error {
                             message: e.to_string(),
@@ -696,9 +918,20 @@ impl RequestHandler for AntlaneEngine {
                         message: e.to_string(),
                     },
                 },
-                IpcRequest::SelectMihomoProxy { group, proxy } => {
+                IpcRequest::SelectMihomoProxy {
+                    group,
+                    proxy,
+                    expected_preset_id,
+                    expected_revision,
+                } => {
                     match self
-                        .select_mihomo_proxy_for_caller(&group, &proxy, client_elevated)
+                        .select_mihomo_proxy_for_caller_expected(
+                            &group,
+                            &proxy,
+                            client_elevated,
+                            expected_preset_id,
+                            expected_revision,
+                        )
                         .await
                     {
                         Ok(()) => IpcResponse::Ok,
@@ -998,6 +1231,241 @@ impl RequestHandler for AntlaneEngine {
                         Err(e) => IpcResponse::Error {
                             message: e.to_string(),
                         },
+                    }
+                }
+                IpcRequest::ListPresets => IpcResponse::Presets {
+                    data: Box::new(self.list_presets()),
+                },
+                IpcRequest::SwitchPreset { preset_id } => {
+                    let source = PresetSwitchSource::from_caller(client_elevated);
+                    match self
+                        .switch_preset_for_caller(preset_id, source.caller_elevated(), None)
+                        .await
+                    {
+                        Ok(result) => IpcResponse::PresetSwitched { result },
+                        Err(e) => IpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
+                IpcRequest::SavePreset {
+                    preset,
+                    clone_from_id,
+                    expected_preset_id,
+                    expected_revision,
+                } => {
+                    if !client_elevated {
+                        warn!(
+                            "Blocked non-elevated SavePreset IPC request from PID {}",
+                            client_pid
+                        );
+                        return IpcResponse::Error {
+                            message: "拒绝访问：创建或修改配置方案需要管理员权限，请以管理员身份重启 Antlane"
+                                .into(),
+                        };
+                    }
+                    match self
+                        .save_preset(preset, clone_from_id, expected_preset_id, expected_revision)
+                        .await
+                    {
+                        Ok(result) => IpcResponse::PresetSaved {
+                            result: Box::new(result),
+                        },
+                        Err(e) => IpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
+                IpcRequest::DuplicatePreset {
+                    source_preset_id,
+                    name,
+                } => {
+                    if !client_elevated {
+                        warn!(
+                            "Blocked non-elevated DuplicatePreset IPC request from PID {}",
+                            client_pid
+                        );
+                        return IpcResponse::Error {
+                            message: "拒绝访问：复制配置方案需要管理员权限，请以管理员身份重启 Antlane"
+                                .into(),
+                        };
+                    }
+                    match self.duplicate_preset(source_preset_id, name).await {
+                        Ok(result) => IpcResponse::PresetSaved {
+                            result: Box::new(result),
+                        },
+                        Err(e) => IpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
+                IpcRequest::DeletePreset { preset_id } => {
+                    if !client_elevated {
+                        warn!(
+                            "Blocked non-elevated DeletePreset IPC request from PID {}",
+                            client_pid
+                        );
+                        return IpcResponse::Error {
+                            message: "拒绝访问：删除配置方案需要管理员权限，请以管理员身份重启 Antlane"
+                                .into(),
+                        };
+                    }
+                    match self.delete_preset(preset_id).await {
+                        Ok(revision) => IpcResponse::PresetDeleted {
+                            preset_id,
+                            revision,
+                        },
+                        Err(e) => IpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
+                IpcRequest::SetDefaultAppPolicy {
+                    policy,
+                    expected_preset_id,
+                    expected_revision,
+                } => {
+                    if !client_elevated {
+                        warn!(
+                            "Blocked non-elevated SetDefaultAppPolicy IPC request from PID {}",
+                            client_pid
+                        );
+                        return IpcResponse::Error {
+                            message: "拒绝访问：修改默认应用策略需要管理员权限，请以管理员身份重启 Antlane"
+                                .into(),
+                        };
+                    }
+                    match self
+                        .set_default_app_policy(policy, expected_preset_id, expected_revision)
+                        .await
+                    {
+                        Ok(result) => IpcResponse::PresetSaved {
+                            result: Box::new(result),
+                        },
+                        Err(e) => IpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
+                IpcRequest::GetAutomationStatus => {
+                    let config = self.load_automation_config().unwrap_or_default();
+                    let mut sm = AutomationStateMachine::new();
+                    let outcome = tokio::task::spawn_blocking(probe_wlan_state)
+                        .await
+                        .ok();
+                    if let Some(ref o) = outcome {
+                        let active_id = self.list_presets().active_preset_id;
+                        let _ = sm.evaluate_outcome(&config, active_id, o);
+                    }
+                    let mut snapshot = sm.status_snapshot(&config);
+                    let summary = self.get_automation_runtime_summary();
+                    if summary.last_error.is_some() && snapshot.runtime.last_error.is_none() {
+                        snapshot.runtime.last_error = summary.last_error;
+                    }
+                    IpcResponse::AutomationStatus {
+                        data: Box::new(snapshot),
+                    }
+                }
+                IpcRequest::SaveAutomationConfig { config } => {
+                    if !client_elevated {
+                        warn!(
+                            "Blocked non-elevated SaveAutomationConfig IPC request from PID {}",
+                            client_pid
+                        );
+                        return IpcResponse::Error {
+                            message: "拒绝访问：修改 Wi-Fi 自动化配置需要管理员权限，请以管理员身份重启 Antlane"
+                                .into(),
+                        };
+                    }
+                    let normalized = match normalize_and_validate_automation_config(config) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            return IpcResponse::Error {
+                                message: e.to_string(),
+                            };
+                        }
+                    };
+                    match self.save_automation_config(normalized) {
+                        Ok(saved) => {
+                            let mut sm = AutomationStateMachine::new();
+                            if let Ok(outcome) =
+                                tokio::task::spawn_blocking(probe_wlan_state).await
+                            {
+                                let active_id = self.list_presets().active_preset_id;
+                                let decision = sm.evaluate_outcome(&saved, active_id, &outcome);
+                                match decision {
+                                    antlane_core::automation::AutomationDecision::SwitchPreset {
+                                        preset_id,
+                                        ..
+                                    }
+                                    | antlane_core::automation::AutomationDecision::FallbackToDefault {
+                                        preset_id,
+                                    } => {
+                                        match self.switch_preset_from_automation(preset_id).await {
+                                            Ok(res) => {
+                                                let now_ms = std::time::SystemTime::now()
+                                                    .duration_since(std::time::UNIX_EPOCH)
+                                                    .unwrap_or_default()
+                                                    .as_millis()
+                                                    as u64;
+                                                sm.record_switch_success(&decision, &saved, now_ms);
+                                                if let Some(err) = res.apply_error {
+                                                    sm.record_switch_failure(&decision, err);
+                                                }
+                                            }
+                                            Err(e) => {
+                                                sm.record_switch_failure(&decision, e.to_string());
+                                            }
+                                        }
+                                    }
+                                    antlane_core::automation::AutomationDecision::Noop => {}
+                                }
+                            }
+                            self.update_automation_runtime_summary(sm.runtime_summary(&saved));
+                            IpcResponse::AutomationStatus {
+                                data: Box::new(sm.status_snapshot(&saved)),
+                            }
+                        }
+                        Err(e) => IpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
+                IpcRequest::RefreshWifiStatus => {
+                    let config = self.load_automation_config().unwrap_or_default();
+                    let mut sm = AutomationStateMachine::new();
+                    if let Ok(outcome) = tokio::task::spawn_blocking(probe_wlan_state).await {
+                        let active_id = self.list_presets().active_preset_id;
+                        let decision = sm.refresh_evaluate_outcome(&config, active_id, &outcome);
+                        match decision {
+                            antlane_core::automation::AutomationDecision::SwitchPreset {
+                                preset_id,
+                                ..
+                            }
+                            | antlane_core::automation::AutomationDecision::FallbackToDefault {
+                                preset_id,
+                            } => match self.switch_preset_from_automation(preset_id).await {
+                                Ok(res) => {
+                                    let now_ms = std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .unwrap_or_default()
+                                        .as_millis()
+                                        as u64;
+                                    sm.record_switch_success(&decision, &config, now_ms);
+                                    if let Some(err) = res.apply_error {
+                                        sm.record_switch_failure(&decision, err);
+                                    }
+                                }
+                                Err(e) => {
+                                    sm.record_switch_failure(&decision, e.to_string());
+                                }
+                            },
+                            antlane_core::automation::AutomationDecision::Noop => {}
+                        }
+                    }
+                    self.update_automation_runtime_summary(sm.runtime_summary(&config));
+                    IpcResponse::AutomationStatus {
+                        data: Box::new(sm.status_snapshot(&config)),
                     }
                 }
             }
@@ -1797,6 +2265,7 @@ mod tests {
                             mixed_port_enabled: false,
                             mixed_port: Some(7897),
                             started_at_ms: 12345,
+                            ..Default::default()
                         },
                     },
                 }
@@ -1835,9 +2304,13 @@ mod tests {
             IpcRequest::SetEngineEnabled { enabled: false },
             IpcRequest::DeleteRule {
                 rule_id: uuid::Uuid::new_v4(),
+                expected_preset_id: None,
+                expected_revision: None,
             },
             IpcRequest::DeleteRuleV2 {
                 rule_id: uuid::Uuid::new_v4(),
+                expected_preset_id: None,
+                expected_revision: None,
             },
             IpcRequest::SaveRuleV2 {
                 rule: antlane_common::AppRule {
@@ -1854,6 +2327,8 @@ mod tests {
                     bypass_tailscale: false,
                     bypass_lan_direct: false,
                 },
+                expected_preset_id: None,
+                expected_revision: None,
             },
             IpcRequest::SaveDirectBypassConfig {
                 config: antlane_common::DirectBypassConfig::default(),
@@ -2158,6 +2633,7 @@ mod tests {
                             wsl_proxy_port_enabled: true,
                             wsl_proxy_bypass_lan: true,
                             wsl_status: Default::default(),
+                            ..Default::default()
                         }),
                     },
                     IpcRequest::ListMihomoProfiles => IpcResponse::MihomoProfiles {
@@ -2219,7 +2695,9 @@ mod tests {
                     patch: antlane_common::UserMihomoConfigPatch {
                         mode: Some(antlane_common::MihomoMode::Global),
                         ..Default::default()
-                    }
+                    },
+                    expected_preset_id: None,
+                    expected_revision: None,
                 }
             )
             .await
@@ -2239,9 +2717,16 @@ mod tests {
             IpcResponse::RoutingTemplates { .. }
         ));
         assert!(matches!(
-            send_single_ipc_request(&pipe, &IpcRequest::ApplyRoutingTemplate { id: None })
-                .await
-                .unwrap(),
+            send_single_ipc_request(
+                &pipe,
+                &IpcRequest::ApplyRoutingTemplate {
+                    id: None,
+                    expected_preset_id: None,
+                    expected_revision: None,
+                }
+            )
+            .await
+            .unwrap(),
             IpcResponse::Ok
         ));
         assert!(matches!(
@@ -2250,6 +2735,8 @@ mod tests {
                 &IpcRequest::SelectMihomoProxy {
                     group: "Proxy".into(),
                     proxy: "NodeA".into(),
+                    expected_preset_id: None,
+                    expected_revision: None,
                 }
             )
             .await
@@ -2286,6 +2773,8 @@ mod tests {
             IpcRequest::SaveMihomoConfig {
                 config: antlane_common::MihomoConfig::default(),
                 apply_bundled_binary_name: false,
+                expected_preset_id: None,
+                expected_revision: None,
             },
             IpcRequest::SetMihomoBundledBinaryName {
                 bundled_binary_name: Some("abc.exe".into()),
@@ -2311,6 +2800,8 @@ mod tests {
                     bypass_tailscale: false,
                     bypass_lan_direct: false,
                 },
+                expected_preset_id: None,
+                expected_revision: None,
             },
             IpcRequest::SaveRuleV2 {
                 rule: antlane_common::AppRule {
@@ -2327,12 +2818,18 @@ mod tests {
                     bypass_tailscale: false,
                     bypass_lan_direct: false,
                 },
+                expected_preset_id: None,
+                expected_revision: None,
             },
             IpcRequest::DeleteRule {
                 rule_id: uuid::Uuid::new_v4(),
+                expected_preset_id: None,
+                expected_revision: None,
             },
             IpcRequest::DeleteRuleV2 {
                 rule_id: uuid::Uuid::new_v4(),
+                expected_preset_id: None,
+                expected_revision: None,
             },
             IpcRequest::SaveDirectBypassConfig {
                 config: antlane_common::DirectBypassConfig::default(),
@@ -2478,13 +2975,16 @@ rules:
             .unwrap();
 
         let (shutdown_tx, _) = tokio::sync::watch::channel(false);
+        let automation = Arc::new(AutomationCoordinator::new(Arc::clone(&engine)));
         let user_handler = ServiceUserIpcHandler {
             engine: Arc::clone(&engine),
+            automation: Arc::clone(&automation),
         };
         let admin_handler = ServiceIpcHandler {
             engine: Arc::clone(&engine),
             shutdown_tx,
             require_elevation: true,
+            automation,
         };
         let pid = std::process::id();
 
@@ -2495,6 +2995,8 @@ rules:
                     IpcRequest::SelectMihomoProxy {
                         group: grp.into(),
                         proxy: "DIRECT".into(),
+                        expected_preset_id: None,
+                        expected_revision: None,
                     },
                     pid,
                     true, // ServiceUserIpcHandler must ignore claimed elevation and enforce false
@@ -2514,6 +3016,8 @@ rules:
                 IpcRequest::SelectMihomoProxy {
                     group: "DailyGroup".into(),
                     proxy: "US-01".into(),
+                    expected_preset_id: None,
+                    expected_revision: None,
                 },
                 pid,
                 false,
@@ -2534,12 +3038,16 @@ rules:
         for req in [
             IpcRequest::SetMihomoMode {
                 mode: antlane_common::MihomoMode::Direct,
+                expected_preset_id: None,
+                expected_revision: None,
             },
             IpcRequest::SaveUserMihomoConfig {
                 patch: antlane_common::UserMihomoConfigPatch {
                     mode: Some(antlane_common::MihomoMode::Global),
                     ..Default::default()
                 },
+                expected_preset_id: None,
+                expected_revision: None,
             },
         ] {
             match user_handler.handle(req, pid, false).await {
@@ -2555,6 +3063,8 @@ rules:
             .handle(
                 IpcRequest::SetMihomoMode {
                     mode: antlane_common::MihomoMode::Global,
+                    expected_preset_id: None,
+                    expected_revision: None,
                 },
                 pid,
                 true,
@@ -2579,6 +3089,8 @@ rules:
                         custom_rules: Some(vec!["DOMAIN-SUFFIX,evil.example,REJECT".into()]),
                         ..Default::default()
                     },
+                    expected_preset_id: None,
+                    expected_revision: None,
                 },
                 pid,
                 false,
@@ -2605,13 +3117,16 @@ rules:
         let engine = AntlaneEngine::new_offline_for_test(cfg_path.clone());
 
         let (shutdown_tx, _) = tokio::sync::watch::channel(false);
+        let automation = Arc::new(AutomationCoordinator::new(Arc::clone(&engine)));
         let user_handler = ServiceUserIpcHandler {
             engine: Arc::clone(&engine),
+            automation: Arc::clone(&automation),
         };
         let admin_handler = ServiceIpcHandler {
             engine: Arc::clone(&engine),
             shutdown_tx,
             require_elevation: true,
+            automation,
         };
         let pid = std::process::id();
         let cfg = antlane_common::DirectBypassConfig {
@@ -2687,8 +3202,10 @@ rules:
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let engine = AntlaneEngine::new_offline_for_test(dir.join("config.json"));
+        let automation = Arc::new(AutomationCoordinator::new(Arc::clone(&engine)));
         let user_handler = ServiceUserIpcHandler {
             engine: engine.clone(),
+            automation,
         };
 
         // 1. ValidateRunPolicy is permitted on standard-user pipe (reaches engine readiness check).
@@ -2785,6 +3302,9 @@ rules:
                 policy: antlane_common::RunSessionPolicy::default(),
                 detached: false,
             },
+            IpcRequest::SwitchPreset {
+                preset_id: antlane_common::DEFAULT_PRESET_ID,
+            },
         ] {
             match user_handler.handle(req, controlled_pid, false).await {
                 IpcResponse::Error { message } => {
@@ -2829,7 +3349,11 @@ rules:
         engine.set_mock_wfp_sync_error_for_test(None);
         match engine
             .handle(
-                IpcRequest::SaveRuleV2 { rule: rule.clone() },
+                IpcRequest::SaveRuleV2 {
+                    rule: rule.clone(),
+                    expected_preset_id: None,
+                    expected_revision: None,
+                },
                 std::process::id(),
                 true,
             )
@@ -2847,7 +3371,11 @@ rules:
 
         match engine
             .handle(
-                IpcRequest::DeleteRuleV2 { rule_id },
+                IpcRequest::DeleteRuleV2 {
+                    rule_id,
+                    expected_preset_id: None,
+                    expected_revision: None,
+                },
                 std::process::id(),
                 true,
             )
@@ -2866,7 +3394,11 @@ rules:
         engine.set_mock_wfp_sync_error_for_test(Some("mock wfp denied".into()));
         match engine
             .handle(
-                IpcRequest::SaveRuleV2 { rule },
+                IpcRequest::SaveRuleV2 {
+                    rule,
+                    expected_preset_id: None,
+                    expected_revision: None,
+                },
                 std::process::id(),
                 true,
             )
@@ -2887,7 +3419,11 @@ rules:
 
         match engine
             .handle(
-                IpcRequest::DeleteRuleV2 { rule_id },
+                IpcRequest::DeleteRuleV2 {
+                    rule_id,
+                    expected_preset_id: None,
+                    expected_revision: None,
+                },
                 std::process::id(),
                 true,
             )
@@ -2905,6 +3441,262 @@ rules:
             other => panic!("expected RuleDeleted response, got {other:?}"),
         }
         assert!(engine.get_status().await.config.rules.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn preset_and_automation_ipc_enforces_permissions_concurrency_and_manual_override() {
+        use antlane_common::{
+            AutomationConfig, AutomationFallback, ConfigPresetInput, DefaultAppPolicy,
+            WifiAutomationRule, WlanProbeState, DEFAULT_PRESET_ID, PRESET_CHANGED_CONFLICT,
+        };
+        use antlane_core::wifi_watcher::WlanProbeOutcome;
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-ipc-presets-auto-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = AntlaneEngine::new_offline_for_test(dir.join("config.json"));
+        engine.set_mock_wfp_sync_error_for_test(None);
+
+        let shared_ssid = Arc::new(std::sync::Mutex::new(WlanProbeOutcome {
+            wlan_supported: true,
+            state: WlanProbeState::Connected {
+                ssids: vec!["Office-5G".into()],
+            },
+        }));
+        let probe_reader = Arc::clone(&shared_ssid);
+        let automation = Arc::new(AutomationCoordinator::new_with_probe(
+            Arc::clone(&engine),
+            Arc::new(move || probe_reader.lock().unwrap().clone()),
+        ));
+
+        let (shutdown_tx, _) = tokio::sync::watch::channel(false);
+        let user_handler = ServiceUserIpcHandler {
+            engine: Arc::clone(&engine),
+            automation: Arc::clone(&automation),
+        };
+        let admin_handler = ServiceIpcHandler {
+            engine: Arc::clone(&engine),
+            shutdown_tx,
+            require_elevation: true,
+            automation: Arc::clone(&automation),
+        };
+        let pid = std::process::id();
+
+        // 1. Standard user cannot mutate presets or automation config (even if claimed elevated).
+        for admin_only_req in [
+            IpcRequest::SavePreset {
+                preset: ConfigPresetInput {
+                    id: None,
+                    name: "Unauthorized".into(),
+                    ..Default::default()
+                },
+                clone_from_id: None,
+                expected_preset_id: None,
+                expected_revision: None,
+            },
+            IpcRequest::DuplicatePreset {
+                source_preset_id: DEFAULT_PRESET_ID,
+                name: "Copy".into(),
+            },
+            IpcRequest::DeletePreset {
+                preset_id: uuid::Uuid::new_v4(),
+            },
+            IpcRequest::SetDefaultAppPolicy {
+                policy: DefaultAppPolicy::Block,
+                expected_preset_id: None,
+                expected_revision: None,
+            },
+            IpcRequest::SaveAutomationConfig {
+                config: AutomationConfig::default(),
+            },
+        ] {
+            match user_handler.handle(admin_only_req, pid, true).await {
+                IpcResponse::Error { message } => {
+                    assert!(message.contains("管理员权限"), "unexpected msg: {message}");
+                }
+                other => panic!("expected admin rejection on user pipe, got {other:?}"),
+            }
+        }
+
+        // 2. Admin creates an unauthorized preset (allow_standard_user_switch = false) and an authorized preset (true).
+        let unauth_id = match admin_handler
+            .handle(
+                IpcRequest::SavePreset {
+                    preset: ConfigPresetInput {
+                        id: None,
+                        name: "AdminOnly".into(),
+                        allow_standard_user_switch: false,
+                        ..Default::default()
+                    },
+                    clone_from_id: None,
+                    expected_preset_id: None,
+                    expected_revision: None,
+                },
+                pid,
+                true,
+            )
+            .await
+        {
+            IpcResponse::PresetSaved { result } => result.preset.id,
+            other => panic!("expected PresetSaved, got {other:?}"),
+        };
+
+        let auth_id = match admin_handler
+            .handle(
+                IpcRequest::SavePreset {
+                    preset: ConfigPresetInput {
+                        id: None,
+                        name: "UserAllowed".into(),
+                        allow_standard_user_switch: true,
+                        default_app_policy: DefaultAppPolicy::Direct,
+                        ..Default::default()
+                    },
+                    clone_from_id: None,
+                    expected_preset_id: None,
+                    expected_revision: None,
+                },
+                pid,
+                true,
+            )
+            .await
+        {
+            IpcResponse::PresetSaved { result } => result.preset.id,
+            other => panic!("expected PresetSaved, got {other:?}"),
+        };
+
+        // 3. Standard user cannot SwitchPreset to AdminOnly, even if caller passes client_elevated=true to user_handler.
+        match user_handler
+            .handle(
+                IpcRequest::SwitchPreset {
+                    preset_id: unauth_id,
+                },
+                pid,
+                true,
+            )
+            .await
+        {
+            IpcResponse::Error { message } => {
+                assert!(message.contains("未授权普通用户切换"), "got: {message}");
+            }
+            other => panic!("expected standard-user switch denial, got {other:?}"),
+        }
+
+        // 4. Standard user CAN SwitchPreset to UserAllowed; committed switch notifies manual override.
+        match user_handler
+            .handle(IpcRequest::SwitchPreset { preset_id: auth_id }, pid, false)
+            .await
+        {
+            IpcResponse::PresetSwitched { result } => {
+                assert!(result.committed);
+                assert_eq!(result.active_preset_id, auth_id);
+                assert!(result.apply_error.is_none());
+            }
+            other => panic!("expected PresetSwitched, got {other:?}"),
+        }
+        assert!(automation.is_manual_override_active().await);
+
+        // 5. Status endpoints populate active preset and minimal preset summary fields.
+        let full_status = engine.get_status().await;
+        assert_eq!(full_status.active_preset_id, auth_id);
+        assert_eq!(full_status.active_preset_name, "UserAllowed");
+        assert_eq!(full_status.presets_count, 3);
+        let user_status = engine.get_user_status().await;
+        assert_eq!(user_status.active_preset_id, auth_id);
+        let minimal_status = engine.get_minimal_status().await;
+        assert_eq!(minimal_status.active_preset_id, auth_id);
+        assert_eq!(minimal_status.presets.len(), 3);
+
+        // 6. Optimistic concurrency conflict is enforced through IPC server handlers.
+        match admin_handler
+            .handle(
+                IpcRequest::SetDefaultAppPolicy {
+                    policy: DefaultAppPolicy::Block,
+                    expected_preset_id: Some(DEFAULT_PRESET_ID),
+                    expected_revision: Some(1),
+                },
+                pid,
+                true,
+            )
+            .await
+        {
+            IpcResponse::Error { message } => {
+                assert!(
+                    message.contains(PRESET_CHANGED_CONFLICT),
+                    "expected PRESET_CHANGED_CONFLICT, got: {message}"
+                );
+            }
+            other => panic!("expected conflict error, got {other:?}"),
+        }
+
+        // 7. SaveAutomationConfig enables automation, clears manual override on enable,
+        //    and immediately evaluates against current WLAN state (Office-5G -> AdminOnly).
+        let rule_id = uuid::Uuid::new_v4();
+        let auto_cfg = AutomationConfig {
+            enabled: true,
+            fallback: AutomationFallback::SwitchToDefault,
+            wifi_rules: vec![WifiAutomationRule {
+                id: rule_id,
+                enabled: true,
+                ssid: "Office-5G".into(),
+                target_preset_id: unauth_id,
+            }],
+        };
+        match admin_handler
+            .handle(IpcRequest::SaveAutomationConfig { config: auto_cfg }, pid, true)
+            .await
+        {
+            IpcResponse::AutomationStatus { data } => {
+                assert!(data.config.enabled);
+                assert_eq!(data.runtime.last_matched_rule_id, Some(rule_id));
+                assert_eq!(data.runtime.last_switched_preset_id, Some(unauth_id));
+                assert_eq!(data.runtime.current_ssids, vec!["Office-5G"]);
+                assert!(data.runtime.last_error.is_none());
+            }
+            other => panic!("expected AutomationStatus, got {other:?}"),
+        }
+        assert!(!automation.is_manual_override_active().await);
+        assert_eq!(engine.get_status().await.active_preset_id, unauth_id);
+        assert!(engine.get_user_status().await.automation.enabled);
+
+        // 8. Manual switch while on Office-5G sets manual_override_active; RefreshWifiStatus respects it.
+        match user_handler
+            .handle(IpcRequest::SwitchPreset { preset_id: auth_id }, pid, false)
+            .await
+        {
+            IpcResponse::PresetSwitched { result } => assert!(result.committed),
+            other => panic!("expected PresetSwitched, got {other:?}"),
+        }
+        assert!(automation.is_manual_override_active().await);
+        match user_handler
+            .handle(IpcRequest::RefreshWifiStatus, pid, false)
+            .await
+        {
+            IpcResponse::AutomationStatus { data } => {
+                assert_eq!(data.runtime.current_ssids, vec!["Office-5G"]);
+            }
+            other => panic!("expected AutomationStatus, got {other:?}"),
+        }
+        assert_eq!(engine.get_status().await.active_preset_id, auth_id);
+
+        // 9. SSID edge (Disconnected) clears manual override and triggers FallbackToDefault.
+        *shared_ssid.lock().unwrap() = WlanProbeOutcome {
+            wlan_supported: true,
+            state: WlanProbeState::Disconnected,
+        };
+        let snap_after_disc = automation.evaluate_current_wlan().await;
+        assert!(!automation.is_manual_override_active().await);
+        assert_eq!(
+            snap_after_disc.runtime.last_switched_preset_id,
+            Some(DEFAULT_PRESET_ID)
+        );
+        assert_eq!(
+            engine.get_status().await.active_preset_id,
+            DEFAULT_PRESET_ID
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
