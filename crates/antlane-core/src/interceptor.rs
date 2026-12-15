@@ -23,10 +23,11 @@ use crate::windivert_ffi::{
 };
 use antlane_common::{
     custom_proxy_mihomo_name, is_run_session_id, is_tailscale_ipv4, is_tailscale_ipv6,
-    parse_custom_proxy_mihomo_name, AppConfig, AppRule, ConnectionEvent, DnsEnhancedMode,
-    DnsProxyScope, MatchMode, ParsedLanTarget, ProxyHealthStatus, ProxyProtocol, ProxyServerConfig,
-    RuleAction, WslRuntimeStatus, BUILTIN_MIHOMO_PROXY_ID, SYSTEM_UPDATER_LISTENER_NAME,
-    SYSTEM_UPDATER_RULE_ID, TRAFFIC_RUN_SESSION_KEY, TRAFFIC_SYSTEM_UPDATER_KEY,
+    parse_custom_proxy_mihomo_name, AppConfig, AppRule, ConnectionEvent, DefaultAppPolicy,
+    DnsEnhancedMode, DnsProxyScope, MatchMode, ParsedLanTarget, ProxyHealthStatus, ProxyProtocol,
+    ProxyServerConfig, RuleAction, WslRuntimeStatus, BUILTIN_MIHOMO_PROXY_ID,
+    DEFAULT_POLICY_RULE_ID, SYSTEM_UPDATER_LISTENER_NAME, SYSTEM_UPDATER_RULE_ID,
+    TRAFFIC_DEFAULT_POLICY_KEY, TRAFFIC_RUN_SESSION_KEY, TRAFFIC_SYSTEM_UPDATER_KEY,
     TRAFFIC_WSL_PROXY_KEY,
 };
 use anyhow::{anyhow, Result};
@@ -54,6 +55,7 @@ use windows_sys::Win32::NetworkManagement::IpHelper::{
 use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 
 pub const DEFAULT_RELAY_PORT: u16 = 19081;
+pub const DEFAULT_POLICY_RULE_NAME: &str = "默认策略";
 pub const SOCKET_LAYER_FILTER: &str = "!loopback and (tcp or udp)";
 pub const FLOW_LAYER_FILTER: &str = "outbound and !loopback and udp";
 pub const NETWORK_LAYER_FILTER: &str =
@@ -523,7 +525,8 @@ fn classify_unresolved_ipv4_tcp_packet(
             .rules
             .iter()
             .any(|r| r.enabled && matches!(r.action, RuleAction::Proxy { .. }))
-        || cfg.system_updater.enabled;
+        || cfg.system_updater.enabled
+        || !matches!(cfg.default_app_policy, DefaultAppPolicy::Direct);
     if !has_protective_rules {
         return UnresolvedTcpAction::PassThrough;
     }
@@ -559,7 +562,24 @@ fn handle_unresolved_ipv4_tcp_resolution_action(
         run_protection,
     );
     let (rule_name, reason) = match action {
-        UnresolvedTcpAction::PassThrough => return UnresolvedTcpAction::PassThrough,
+        UnresolvedTcpAction::PassThrough => {
+            if matches!(cfg.default_app_policy, DefaultAppPolicy::Block)
+                && resolution == TcpPidResolution::NotFound
+            {
+                state.emit_default_policy_event_rate_limited(
+                    0,
+                    "system".to_string(),
+                    String::new(),
+                    "TCP",
+                    dst_ip.to_string(),
+                    dst_port,
+                    "UNKNOWN_PID_BYPASS",
+                    Some(DEFAULT_POLICY_RULE_NAME.to_string()),
+                    Some("Outbound IPv4 TCP with unresolved PID passed through under default Block policy".into()),
+                );
+            }
+            return UnresolvedTcpAction::PassThrough;
+        }
         UnresolvedTcpAction::DropDnsFailClosed => (
             "System DNS",
             "IPv4 TCP DNS blocked: strict fail-closed on unresolved socket PID",
@@ -1894,6 +1914,69 @@ impl SharedInterceptorState {
         None
     }
 
+    pub(crate) fn resolve_proxy_for_default_policy(
+        &self,
+        mihomo_target: Option<&str>,
+        allow_quic: bool,
+    ) -> DefaultProxyResolution {
+        let is_healthy = self
+            .health
+            .read()
+            .unwrap()
+            .get(&BUILTIN_MIHOMO_PROXY_ID)
+            .map(|h| h.healthy)
+            .unwrap_or(false);
+        if !is_healthy {
+            return DefaultProxyResolution::FailOpenDirect {
+                reason: "Built-in Mihomo core unhealthy; fail-open direct".to_string(),
+            };
+        }
+        let Some(mut base_proxy) = self.mihomo_proxy.read().unwrap().clone() else {
+            return DefaultProxyResolution::FailOpenDirect {
+                reason: "Built-in Mihomo default listener unavailable; fail-open direct"
+                    .to_string(),
+            };
+        };
+        if base_proxy.port == 0 {
+            return DefaultProxyResolution::FailOpenDirect {
+                reason: "Built-in Mihomo default listener port unready; fail-open direct"
+                    .to_string(),
+            };
+        }
+
+        if let Some(target) = mihomo_target.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(&port) = self.mihomo_target_ports.read().unwrap().get(target) {
+                if port > 0 {
+                    base_proxy.port = port;
+                    return DefaultProxyResolution::Ready {
+                        proxy: base_proxy,
+                        target_fallback_warning: None,
+                    };
+                }
+            }
+            // Tier 2: explicit mihomo_target listener is missing/stale while core & default
+            // routing listener are healthy -> fall back to builtin default auto-routing listener.
+            return DefaultProxyResolution::Ready {
+                proxy: base_proxy,
+                target_fallback_warning: Some(format!(
+                    "Default policy target '{target}' listener missing; falling back to built-in Mihomo auto routing"
+                )),
+            };
+        }
+
+        if allow_quic {
+            if let Some(port) = *self.mihomo_quic_rules_port.read().unwrap() {
+                if port > 0 {
+                    base_proxy.port = port;
+                }
+            }
+        }
+        DefaultProxyResolution::Ready {
+            proxy: base_proxy,
+            target_fallback_warning: None,
+        }
+    }
+
     pub fn system_updater_fingerprint(
         cfg: &AppConfig,
         runtime_route: Option<SystemUpdaterRuntimeRoute>,
@@ -2105,6 +2188,7 @@ impl SharedInterceptorState {
         self.dns_inflight.clear();
         self.dns_log_last.clear();
         self.direct_bypass_log_last.clear();
+        self.ipv6_log_last.clear();
         self.policy_tx.send_modify(|v| *v = v.wrapping_add(1));
     }
 
@@ -2193,6 +2277,46 @@ impl SharedInterceptorState {
             "DIRECT_BYPASS",
             rule_name,
             reason,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn emit_default_policy_event_rate_limited(
+        &self,
+        pid: u32,
+        process_name: String,
+        process_path: String,
+        protocol: &str,
+        dst_ip: String,
+        dst_port: u16,
+        decision: &str,
+        rule_name: Option<String>,
+        error: Option<String>,
+    ) {
+        let key = (pid, format!("__default_policy__:{decision}"));
+        let now = Instant::now();
+        if let Some(last) = self.direct_bypass_log_last.get(&key) {
+            if now.duration_since(*last) < Duration::from_secs(2) {
+                return;
+            }
+        }
+        if self.direct_bypass_log_last.len() >= 4096 {
+            self.direct_bypass_log_last
+                .retain(|_, ts| now.duration_since(*ts) < Duration::from_secs(30));
+        }
+        self.direct_bypass_log_last.insert(key, now);
+        self.emit_event(
+            pid,
+            process_name,
+            process_path,
+            None,
+            protocol,
+            dst_ip,
+            dst_port,
+            None,
+            decision,
+            rule_name,
+            error,
         );
     }
 
@@ -3382,6 +3506,171 @@ fn run_network_loop(
     }
 }
 
+#[derive(Debug, Clone)]
+pub(crate) enum DefaultProxyResolution {
+    Ready {
+        proxy: ProxyServerConfig,
+        target_fallback_warning: Option<String>,
+    },
+    FailOpenDirect {
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct EffectiveDnsPolicy {
+    action: Option<RuleAction>,
+    kill_switch: bool,
+    rule_direct_blocked: bool,
+    is_default_policy: bool,
+}
+
+fn evaluate_effective_dns_policy(
+    state: &SharedInterceptorState,
+    cfg: &AppConfig,
+    pid: u32,
+    resolved_opt: Option<&ResolvedProcess>,
+) -> EffectiveDnsPolicy {
+    if let Some(r) = resolved_opt {
+        return EffectiveDnsPolicy {
+            action: Some(r.rule.action.clone()),
+            kill_switch: r.rule.kill_switch,
+            rule_direct_blocked: r.rule.kill_switch
+                && state.direct_block_reason(r.rule.id).is_some(),
+            is_default_policy: false,
+        };
+    }
+    if state.process_tree.is_windows_system_process(pid) {
+        return EffectiveDnsPolicy {
+            action: None,
+            kill_switch: false,
+            rule_direct_blocked: false,
+            is_default_policy: false,
+        };
+    }
+    match &cfg.default_app_policy {
+        DefaultAppPolicy::Direct => EffectiveDnsPolicy {
+            action: None,
+            kill_switch: false,
+            rule_direct_blocked: false,
+            is_default_policy: false,
+        },
+        DefaultAppPolicy::Block => EffectiveDnsPolicy {
+            action: Some(RuleAction::Block),
+            kill_switch: false,
+            rule_direct_blocked: false,
+            is_default_policy: true,
+        },
+        DefaultAppPolicy::Proxy { .. } => EffectiveDnsPolicy {
+            action: Some(RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            }),
+            kill_switch: false,
+            rule_direct_blocked: false,
+            is_default_policy: true,
+        },
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum UnmatchedTcpDecision {
+    BypassAllow,
+    DefaultBlock,
+    DefaultProxyFailOpen {
+        reason: String,
+    },
+    DefaultProxyResetStaleDirect,
+    DefaultProxyRelay {
+        proxy: ProxyServerConfig,
+        mihomo_target: Option<String>,
+        target_fallback_warning: Option<String>,
+    },
+}
+
+fn evaluate_unmatched_ipv4_tcp_decision(
+    state: &SharedInterceptorState,
+    cfg: &AppConfig,
+    pid: u32,
+    dst_ip: Ipv4Addr,
+    dst_port: u16,
+    is_syn: bool,
+) -> UnmatchedTcpDecision {
+    if state.process_tree.is_windows_system_process(pid) {
+        return UnmatchedTcpDecision::BypassAllow;
+    }
+    if !matches!(dst_port, 53 | 853) && is_non_global_ipv4(dst_ip) {
+        return UnmatchedTcpDecision::BypassAllow;
+    }
+    match &cfg.default_app_policy {
+        DefaultAppPolicy::Direct => UnmatchedTcpDecision::BypassAllow,
+        DefaultAppPolicy::Block => UnmatchedTcpDecision::DefaultBlock,
+        DefaultAppPolicy::Proxy {
+            mihomo_target,
+            allow_quic,
+        } => match state.resolve_proxy_for_default_policy(mihomo_target.as_deref(), *allow_quic) {
+            DefaultProxyResolution::FailOpenDirect { reason } => {
+                UnmatchedTcpDecision::DefaultProxyFailOpen { reason }
+            }
+            DefaultProxyResolution::Ready {
+                proxy,
+                target_fallback_warning,
+            } => {
+                if state.is_proxy_endpoint(&proxy, dst_ip, dst_port) {
+                    UnmatchedTcpDecision::BypassAllow
+                } else if !is_syn {
+                    UnmatchedTcpDecision::DefaultProxyResetStaleDirect
+                } else {
+                    UnmatchedTcpDecision::DefaultProxyRelay {
+                        proxy,
+                        mihomo_target: mihomo_target.clone(),
+                        target_fallback_warning,
+                    }
+                }
+            }
+        },
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum UnmatchedIpv6Decision {
+    AllowDirect,
+    DefaultBlock,
+    ProxyIpv6Block,
+}
+
+fn evaluate_unmatched_ipv6_decision(
+    state: &SharedInterceptorState,
+    cfg: &AppConfig,
+    pid: u32,
+    dst_ip: Ipv6Addr,
+    dst_port: u16,
+) -> UnmatchedIpv6Decision {
+    if state.process_tree.is_windows_system_process(pid) {
+        return UnmatchedIpv6Decision::AllowDirect;
+    }
+    if !matches!(dst_port, 53 | 853) && is_non_global_ipv6(dst_ip) {
+        return UnmatchedIpv6Decision::AllowDirect;
+    }
+    match &cfg.default_app_policy {
+        DefaultAppPolicy::Direct => UnmatchedIpv6Decision::AllowDirect,
+        DefaultAppPolicy::Block => UnmatchedIpv6Decision::DefaultBlock,
+        DefaultAppPolicy::Proxy { .. } => {
+            let healthy = state
+                .health
+                .read()
+                .unwrap()
+                .get(&BUILTIN_MIHOMO_PROXY_ID)
+                .map(|h| h.healthy)
+                .unwrap_or(false);
+            if healthy && cfg.block_ipv6_on_proxy {
+                UnmatchedIpv6Decision::ProxyIpv6Block
+            } else {
+                UnmatchedIpv6Decision::AllowDirect
+            }
+        }
+    }
+}
+
 /// Returns `true` if the packet was already handled (dropped or reflected+reinjected),
 /// or `false` if the caller should pass it through untouched.
 fn is_non_global_ipv4(ip: Ipv4Addr) -> bool {
@@ -3549,18 +3838,14 @@ fn handle_ipv4_tcp_packet(
 
     // Block DoT (TCP/853) when DNS proxy + block_dot_853 are active (with Fail-Closed on unhealthy core)
     if dst_port == 853 {
-        let action_opt = resolved_opt.as_ref().map(|r| &r.rule.action);
-        let kill_switch = resolved_opt
-            .as_ref()
-            .map(|r| r.rule.kill_switch)
-            .unwrap_or(false);
-        let rule_direct_blocked = resolved_opt
-            .as_ref()
-            .map(|r| r.rule.kill_switch && state.direct_block_reason(r.rule.id).is_some())
-            .unwrap_or(false);
-        if let Some(decision) =
-            should_block_dot_853(&dns_state, action_opt, kill_switch, rule_direct_blocked)
-        {
+        let eff_dns =
+            evaluate_effective_dns_policy(state, &cfg, pid, resolved_opt.as_ref());
+        if let Some(decision) = should_block_dot_853(
+            &dns_state,
+            eff_dns.action.as_ref(),
+            eff_dns.kill_switch,
+            eff_dns.rule_direct_blocked,
+        ) {
             let (proc_name, proc_path, root_proc, rule_name) = match &resolved_opt {
                 Some(r) => (
                     r.exe_name.clone(),
@@ -3568,6 +3853,15 @@ fn handle_ipv4_tcp_packet(
                     r.root_process_name.clone(),
                     Some(r.rule.name.clone()),
                 ),
+                None if eff_dns.is_default_policy => {
+                    let id = state.process_tree.get_cached_process_identity(pid);
+                    (
+                        id.exe_name,
+                        id.exe_path,
+                        None,
+                        Some(DEFAULT_POLICY_RULE_NAME.to_string()),
+                    )
+                }
                 None => (
                     "system".to_string(),
                     String::new(),
@@ -3601,16 +3895,14 @@ fn handle_ipv4_tcp_packet(
 
     // Transparent TCP/53 DNS proxy interception (SYN) with Fail-Closed Kill Switch enforcement
     if is_syn && dst_port == 53 {
-        let action_opt = resolved_opt.as_ref().map(|r| &r.rule.action);
-        let kill_switch = resolved_opt
-            .as_ref()
-            .map(|r| r.rule.kill_switch)
-            .unwrap_or(false);
-        let rule_direct_blocked = resolved_opt
-            .as_ref()
-            .map(|r| r.rule.kill_switch && state.direct_block_reason(r.rule.id).is_some())
-            .unwrap_or(false);
-        match decide_ipv4_dns_53(&dns_state, action_opt, kill_switch, rule_direct_blocked) {
+        let eff_dns =
+            evaluate_effective_dns_policy(state, &cfg, pid, resolved_opt.as_ref());
+        match decide_ipv4_dns_53(
+            &dns_state,
+            eff_dns.action.as_ref(),
+            eff_dns.kill_switch,
+            eff_dns.rule_direct_blocked,
+        ) {
             DnsPort53Decision::PassThrough => {}
             DnsPort53Decision::BlockKillSwitch => {
                 let (proc_name, proc_path, root_proc, rule_name) = match &resolved_opt {
@@ -3665,6 +3957,19 @@ fn handle_ipv4_tcp_packet(
                         r.exe_path.clone(),
                         r.root_process_name.clone(),
                     ),
+                    None if eff_dns.is_default_policy => {
+                        let id = state.process_tree.get_cached_process_identity(pid);
+                        (
+                            DEFAULT_POLICY_RULE_ID,
+                            DEFAULT_POLICY_RULE_NAME.to_string(),
+                            None,
+                            MatchMode::ProcessName,
+                            String::new(),
+                            id.exe_name,
+                            id.exe_path,
+                            None,
+                        )
+                    }
                     None => (
                         Uuid::nil(),
                         "System DNS".to_string(),
@@ -3702,7 +4007,7 @@ fn handle_ipv4_tcp_packet(
                         root_process_name: root_proc,
                         direct_dns_port: Some(dns_port),
                         is_fake_ip_fallback: false,
-                        kill_switch,
+                        kill_switch: eff_dns.kill_switch,
                         ks_strict_epoch: state.mihomo_ks_strict_epoch.load(Ordering::Acquire),
                         created_at: Instant::now(),
                         relay_attached: Arc::new(AtomicBool::new(false)),
@@ -3728,10 +4033,15 @@ fn handle_ipv4_tcp_packet(
 
     // Fake-IP safety fallback: if an unmatched process (or even a Direct rule hitting a cached Fake-IP)
     // connects to 198.18.0.0/16 while Fake-IP mode is active, route through mihomo instead of blackholing.
+    // DefaultAppPolicy::Block must NOT enter Fake-IP fallback; DefaultAppPolicy::Proxy routes via normal default proxy.
     if is_syn && fake_ip_hit {
         let needs_fallback = match resolved_opt.as_ref().map(|r| &r.rule.action) {
-            None | Some(RuleAction::Direct) => true,
+            Some(RuleAction::Direct) => true,
             Some(RuleAction::Block) | Some(RuleAction::Proxy { .. }) => false,
+            None => {
+                state.process_tree.is_windows_system_process(pid)
+                    || matches!(cfg.default_app_policy, DefaultAppPolicy::Direct)
+            }
         };
         if needs_fallback {
             if let Some(proxy) = state.resolve_proxy(BUILTIN_MIHOMO_PROXY_ID, &cfg) {
@@ -3814,10 +4124,155 @@ fn handle_ipv4_tcp_packet(
     }
 
     let Some(resolved) = resolved_opt else {
-        if !is_syn {
-            state.tcp_bypass.insert(bypass_key, Instant::now());
+        match evaluate_unmatched_ipv4_tcp_decision(state, &cfg, pid, dst_ip, dst_port, is_syn) {
+            UnmatchedTcpDecision::BypassAllow => {
+                if !is_syn {
+                    state.tcp_bypass.insert(bypass_key, Instant::now());
+                }
+                return false;
+            }
+            UnmatchedTcpDecision::DefaultBlock => {
+                let id = state.process_tree.get_cached_process_identity(pid);
+                if is_syn {
+                    state
+                        .counters
+                        .total_connections
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
+                state.emit_default_policy_event_rate_limited(
+                    pid,
+                    id.exe_name,
+                    id.exe_path,
+                    "TCP",
+                    dst_ip.to_string(),
+                    dst_port,
+                    "DEFAULT_BLOCK",
+                    Some(DEFAULT_POLICY_RULE_NAME.to_string()),
+                    Some("Blocked by default application policy".into()),
+                );
+                inject_ipv4_tcp_rst_to_client(pkt_slice, addr, api, handle);
+                return true;
+            }
+            UnmatchedTcpDecision::DefaultProxyFailOpen { reason } => {
+                let id = state.process_tree.get_cached_process_identity(pid);
+                if is_syn {
+                    state
+                        .counters
+                        .total_connections
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                state.tcp_bypass.insert(bypass_key, Instant::now());
+                state.emit_default_policy_event_rate_limited(
+                    pid,
+                    id.exe_name,
+                    id.exe_path,
+                    "TCP",
+                    dst_ip.to_string(),
+                    dst_port,
+                    "DEFAULT_PROXY_FALLBACK",
+                    Some(DEFAULT_POLICY_RULE_NAME.to_string()),
+                    Some(reason),
+                );
+                return false;
+            }
+            UnmatchedTcpDecision::DefaultProxyResetStaleDirect => {
+                let id = state.process_tree.get_cached_process_identity(pid);
+                state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
+                state.emit_default_policy_event_rate_limited(
+                    pid,
+                    id.exe_name,
+                    id.exe_path,
+                    "TCP",
+                    dst_ip.to_string(),
+                    dst_port,
+                    "RESET_STALE_DIRECT",
+                    Some(DEFAULT_POLICY_RULE_NAME.to_string()),
+                    Some("Reset pre-existing direct connection to enforce default proxy policy".into()),
+                );
+                inject_ipv4_tcp_rst_to_client(pkt_slice, addr, api, handle);
+                return true;
+            }
+            UnmatchedTcpDecision::DefaultProxyRelay {
+                proxy,
+                mihomo_target,
+                target_fallback_warning,
+            } => {
+                let id = state.process_tree.get_cached_process_identity(pid);
+                state
+                    .counters
+                    .total_connections
+                    .fetch_add(1, Ordering::Relaxed);
+                if let Some(warn_msg) = target_fallback_warning {
+                    state.emit_default_policy_event_rate_limited(
+                        pid,
+                        id.exe_name.clone(),
+                        id.exe_path.clone(),
+                        "TCP",
+                        dst_ip.to_string(),
+                        dst_port,
+                        "DEFAULT_PROXY_FALLBACK",
+                        Some(DEFAULT_POLICY_RULE_NAME.to_string()),
+                        Some(warn_msg),
+                    );
+                }
+                let upstream_fingerprint =
+                    SharedInterceptorState::custom_proxy_fingerprint_for_target(
+                        mihomo_target.as_deref(),
+                        &cfg,
+                    );
+                let flow_id = state.next_flow_id.fetch_add(1, Ordering::Relaxed) + 1;
+                let orig_net = *addr.network();
+                state.nat_table.insert(
+                    NatKey {
+                        client_ip: src_ip,
+                        client_port: src_port,
+                        orig_dst_ip: dst_ip,
+                    },
+                    NatFlowEntry {
+                        flow_id,
+                        orig_dst_port: dst_port,
+                        if_idx: orig_net.if_idx,
+                        sub_if_idx: orig_net.sub_if_idx,
+                        proxy_id: proxy.id,
+                        rule_id: DEFAULT_POLICY_RULE_ID,
+                        rule_name: DEFAULT_POLICY_RULE_NAME.to_string(),
+                        mihomo_target,
+                        upstream_fingerprint,
+                        rule_match_mode: MatchMode::ProcessName,
+                        rule_pattern: String::new(),
+                        pid,
+                        process_name: id.exe_name,
+                        process_path: id.exe_path,
+                        root_process_name: None,
+                        direct_dns_port: None,
+                        is_fake_ip_fallback: false,
+                        kill_switch: false,
+                        ks_strict_epoch: 0,
+                        created_at: Instant::now(),
+                        relay_attached: Arc::new(AtomicBool::new(false)),
+                    },
+                );
+                state.counters.total_proxied.fetch_add(1, Ordering::Relaxed);
+                return match rewrite_ipv4_tcp_packet(
+                    pkt_slice,
+                    true,
+                    relay_port,
+                    &state.nat_table,
+                ) {
+                    PacketRewriteOutcome::ReflectedToRelay => {
+                        addr.set_outbound(false);
+                        addr.set_impostor(false);
+                        addr.set_ip_checksum(true);
+                        addr.set_tcp_checksum(true);
+                        let _ = api.calc_checksums(pkt_slice, Some(addr), 0);
+                        let _ = handle.send(pkt_slice, addr);
+                        true
+                    }
+                    _ => false,
+                };
+            }
         }
-        return false;
     };
 
     // For pre-existing established connections (non-SYN) belonging to Proxy/Block rules,
@@ -4602,7 +5057,7 @@ fn classify_unresolved_ipv6_packet(
                         && r.kill_switch
                         && cfg.block_ipv6_on_proxy))
         });
-    let has_protective_ipv6 = has_strict_ipv6
+    let has_explicit_protective_ipv6 = has_strict_ipv6
         || cfg.rules.iter().any(|r| {
             r.enabled && matches!(r.action, RuleAction::Proxy { .. }) && r.kill_switch
         })
@@ -4613,6 +5068,10 @@ fn classify_unresolved_ipv6_packet(
                     .iter()
                     .any(|r| r.enabled && matches!(r.action, RuleAction::Proxy { .. }))
                 || cfg.system_updater.enabled));
+    let has_protective_ipv6 = has_explicit_protective_ipv6
+        || matches!(cfg.default_app_policy, DefaultAppPolicy::Block)
+        || (cfg.block_ipv6_on_proxy
+            && matches!(cfg.default_app_policy, DefaultAppPolicy::Proxy { .. }));
     if !has_protective_ipv6 {
         return UnresolvedIpv6Action::PassThrough;
     }
@@ -4622,7 +5081,7 @@ fn classify_unresolved_ipv6_packet(
         Ipv6PidResolution::TableQueryFailed => UnresolvedIpv6Action::DropProtectedTableQueryFailed,
         Ipv6PidResolution::NotFound => {
             if next_hdr == 17 {
-                if has_strict_ipv6 || !flow_layer_active {
+                if has_strict_ipv6 || (!flow_layer_active && has_explicit_protective_ipv6) {
                     UnresolvedIpv6Action::DropStrictNotFound
                 } else {
                     UnresolvedIpv6Action::PassThrough
@@ -4662,7 +5121,24 @@ fn handle_unresolved_ipv6_resolution(
         run_protection,
     );
     let (rule_name, reason) = match action {
-        UnresolvedIpv6Action::PassThrough => return false,
+        UnresolvedIpv6Action::PassThrough => {
+            if matches!(cfg.default_app_policy, DefaultAppPolicy::Block)
+                && resolution == Ipv6PidResolution::NotFound
+            {
+                state.emit_default_policy_event_rate_limited(
+                    0,
+                    "system".to_string(),
+                    String::new(),
+                    proto_label,
+                    dst_ip.to_string(),
+                    dst_port,
+                    "UNKNOWN_PID_BYPASS",
+                    Some(DEFAULT_POLICY_RULE_NAME.to_string()),
+                    Some("Outbound IPv6 with unresolved PID passed through under default Block policy".into()),
+                );
+            }
+            return false;
+        }
         UnresolvedIpv6Action::DropDnsFailClosed => (
             "System DNS",
             "IPv6 DNS blocked: strict fail-closed on unresolved socket PID",
@@ -4717,6 +5193,9 @@ fn handle_outbound_ipv6_packet(
             return cfg.engine_enabled
                 && (run_prot.has_strict
                     || (cfg.block_ipv6_on_proxy && run_prot.has_proxy)
+                    || matches!(cfg.default_app_policy, DefaultAppPolicy::Block)
+                    || (cfg.block_ipv6_on_proxy
+                        && matches!(cfg.default_app_policy, DefaultAppPolicy::Proxy { .. }))
                     || cfg.rules.iter().any(|r| {
                         r.enabled
                             && (matches!(r.action, RuleAction::Block)
@@ -4807,22 +5286,15 @@ fn handle_outbound_ipv6_packet(
     let resolved_opt = state.resolve_pid_with_system_updater(pid, &cfg, tcp_hint);
 
     // Block IPv6 DoT (853) or IPv6 DNS (53) for managed traffic (with Fail-Closed on unhealthy core)
-    if dns_state.scope != DnsProxyScope::Off {
-        let action_opt = resolved_opt.as_ref().map(|r| &r.rule.action);
-        let kill_switch = resolved_opt
-            .as_ref()
-            .map(|r| r.rule.kill_switch)
-            .unwrap_or(false);
-        let rule_direct_blocked = resolved_opt
-            .as_ref()
-            .map(|r| r.rule.kill_switch && state.direct_block_reason(r.rule.id).is_some())
-            .unwrap_or(false);
+    if dns_state.scope != DnsProxyScope::Off && (dst_port == 853 || dst_port == 53) {
+        let eff_dns =
+            evaluate_effective_dns_policy(state, &cfg, pid, resolved_opt.as_ref());
         if dst_port == 853 {
             if let Some(decision) = should_block_dot_853(
                 &dns_state,
-                action_opt,
-                kill_switch,
-                rule_direct_blocked,
+                eff_dns.action.as_ref(),
+                eff_dns.kill_switch,
+                eff_dns.rule_direct_blocked,
             ) {
                 state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
                 if next_hdr == 6 {
@@ -4835,6 +5307,15 @@ fn handle_outbound_ipv6_packet(
                         r.root_process_name.clone(),
                         r.rule.name.clone(),
                     ),
+                    None if eff_dns.is_default_policy => {
+                        let id = state.process_tree.get_cached_process_identity(pid);
+                        (
+                            id.exe_name,
+                            id.exe_path,
+                            None,
+                            DEFAULT_POLICY_RULE_NAME.to_string(),
+                        )
+                    }
                     None => ("system".into(), String::new(), None, "System DNS".into()),
                 };
                 let reason = if decision == "KILL_SWITCH_DROP" {
@@ -4861,9 +5342,9 @@ fn handle_outbound_ipv6_packet(
         if dst_port == 53 {
             if let Some(decision) = should_block_ipv6_dns_53_decision(
                 &dns_state,
-                action_opt,
-                kill_switch,
-                rule_direct_blocked,
+                eff_dns.action.as_ref(),
+                eff_dns.kill_switch,
+                eff_dns.rule_direct_blocked,
             ) {
                 state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
                 if next_hdr == 6 {
@@ -4876,6 +5357,15 @@ fn handle_outbound_ipv6_packet(
                         r.root_process_name.clone(),
                         r.rule.name.clone(),
                     ),
+                    None if eff_dns.is_default_policy => {
+                        let id = state.process_tree.get_cached_process_identity(pid);
+                        (
+                            id.exe_name,
+                            id.exe_path,
+                            None,
+                            DEFAULT_POLICY_RULE_NAME.to_string(),
+                        )
+                    }
                     None => ("system".into(), String::new(), None, "System DNS".into()),
                 };
                 let reason = if decision == "KILL_SWITCH_DROP" {
@@ -4902,7 +5392,51 @@ fn handle_outbound_ipv6_packet(
     }
 
     let Some(resolved) = resolved_opt else {
-        return false;
+        match evaluate_unmatched_ipv6_decision(state, &cfg, pid, dst_ip, dst_port) {
+            UnmatchedIpv6Decision::AllowDirect => return false,
+            UnmatchedIpv6Decision::DefaultBlock => {
+                let id = state.process_tree.get_cached_process_identity(pid);
+                state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
+                if next_hdr == 6 {
+                    inject_ipv6_tcp_rst_to_client(pkt_slice, transport_offset, addr, api, handle);
+                }
+                emit_ipv6_block_event_rate_limited(
+                    state,
+                    pid,
+                    id.exe_name,
+                    id.exe_path,
+                    None,
+                    proto_label,
+                    dst_ip,
+                    dst_port,
+                    "DEFAULT_BLOCK",
+                    DEFAULT_POLICY_RULE_NAME.to_string(),
+                    Some("Blocked by default application policy".into()),
+                );
+                return true;
+            }
+            UnmatchedIpv6Decision::ProxyIpv6Block => {
+                let id = state.process_tree.get_cached_process_identity(pid);
+                state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
+                if next_hdr == 6 {
+                    inject_ipv6_tcp_rst_to_client(pkt_slice, transport_offset, addr, api, handle);
+                }
+                emit_ipv6_block_event_rate_limited(
+                    state,
+                    pid,
+                    id.exe_name,
+                    id.exe_path,
+                    None,
+                    proto_label,
+                    dst_ip,
+                    dst_port,
+                    "IPV6_BLOCK",
+                    DEFAULT_POLICY_RULE_NAME.to_string(),
+                    Some("IPv6 blocked to force IPv4 proxy fallback".into()),
+                );
+                return true;
+            }
+        }
     };
 
     if resolved.rule.id == SYSTEM_UPDATER_RULE_ID && is_non_global_ipv6(dst_ip) {
@@ -5050,13 +5584,15 @@ fn should_drop_unknown_pid_ipv4_udp(
                 && (matches!(r.action, RuleAction::Block)
                     || (matches!(r.action, RuleAction::Proxy { .. }) && r.kill_switch))
         });
-    let has_protective_rules = has_strict_rules
+    let has_explicit_protective_rules = has_strict_rules
         || run_protection.has_proxy
         || cfg
             .rules
             .iter()
             .any(|r| r.enabled && matches!(r.action, RuleAction::Proxy { .. }))
         || cfg.system_updater.enabled;
+    let has_protective_rules =
+        has_explicit_protective_rules || !matches!(cfg.default_app_policy, DefaultAppPolicy::Direct);
     if !has_protective_rules {
         return false;
     }
@@ -5065,7 +5601,9 @@ fn should_drop_unknown_pid_ipv4_udp(
         UdpPidResolution::Ambiguous
         | UdpPidResolution::UnverifiedWildcardV6
         | UdpPidResolution::TableQueryFailed => true,
-        UdpPidResolution::NotFound => has_strict_rules || !flow_layer_active,
+        UdpPidResolution::NotFound => {
+            has_strict_rules || (!flow_layer_active && has_explicit_protective_rules)
+        }
     }
 }
 
@@ -5223,6 +5761,7 @@ fn handle_outbound_ipv4_udp(
     let dst_port = u16::from_be_bytes([packet[ihl + 2], packet[ihl + 3]]);
 
     if dst_ip.is_loopback()
+        || dst_ip.is_unspecified()
         || dst_ip.is_multicast()
         || dst_ip.is_broadcast()
         || dst_port == 67
@@ -5325,6 +5864,21 @@ fn handle_outbound_ipv4_udp(
                 );
                 return true;
             }
+            if matches!(cfg.default_app_policy, DefaultAppPolicy::Block)
+                && other == UdpPidResolution::NotFound
+            {
+                state.emit_default_policy_event_rate_limited(
+                    0,
+                    "system".to_string(),
+                    String::new(),
+                    "UDP",
+                    dst_ip.to_string(),
+                    dst_port,
+                    "UNKNOWN_PID_BYPASS",
+                    Some(DEFAULT_POLICY_RULE_NAME.to_string()),
+                    Some("Outbound IPv4 UDP with unresolved PID passed through under default Block policy".into()),
+                );
+            }
             return false;
         }
     };
@@ -5367,32 +5921,129 @@ fn handle_outbound_ipv4_udp(
                 insert_udp_policy_bounded(state, policy_key, new_policy.clone());
                 new_policy
             }
-            None if fake_ip_hit => {
-                state.udp_policies.remove(&policy_key);
-                UdpBindPolicy {
-                    pid,
-                    process_name: "system".to_string(),
-                    process_path: String::new(),
-                    root_process_name: None,
-                    rule_id: Uuid::nil(),
-                    rule_name: "System Fake-IP".to_string(),
-                    mihomo_target: None,
-                    action: RuleAction::Proxy {
-                        proxy_id: BUILTIN_MIHOMO_PROXY_ID,
-                    },
-                    kill_switch: false,
-                    allow_quic: false,
-                    bypass_tailscale: false,
-                    bypass_lan_direct: false,
-                    event_logged: false,
-                    roots_epoch,
-                    created_at: Instant::now(),
-                    last_active_ms: now_ms,
-                }
-            }
             None => {
-                state.udp_policies.remove(&policy_key);
-                return false;
+                let id = state.process_tree.get_cached_process_identity(pid);
+                let non_global_exempt =
+                    !matches!(dst_port, 53 | 853) && is_non_global_ipv4(dst_ip);
+                if id.is_windows_system_process || non_global_exempt {
+                    if id.is_windows_system_process && fake_ip_hit {
+                        state.udp_policies.remove(&policy_key);
+                        UdpBindPolicy {
+                            pid,
+                            process_name: id.exe_name,
+                            process_path: id.exe_path,
+                            root_process_name: None,
+                            rule_id: Uuid::nil(),
+                            rule_name: "System Fake-IP".to_string(),
+                            mihomo_target: None,
+                            action: RuleAction::Proxy {
+                                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                            },
+                            kill_switch: false,
+                            allow_quic: false,
+                            bypass_tailscale: false,
+                            bypass_lan_direct: false,
+                            event_logged: false,
+                            roots_epoch,
+                            created_at: Instant::now(),
+                            last_active_ms: now_ms,
+                        }
+                    } else {
+                        state.udp_policies.remove(&policy_key);
+                        return false;
+                    }
+                } else {
+                    match &cfg.default_app_policy {
+                        DefaultAppPolicy::Direct => {
+                            if fake_ip_hit {
+                                state.udp_policies.remove(&policy_key);
+                                UdpBindPolicy {
+                                    pid,
+                                    process_name: id.exe_name,
+                                    process_path: id.exe_path,
+                                    root_process_name: None,
+                                    rule_id: Uuid::nil(),
+                                    rule_name: "System Fake-IP".to_string(),
+                                    mihomo_target: None,
+                                    action: RuleAction::Proxy {
+                                        proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                                    },
+                                    kill_switch: false,
+                                    allow_quic: false,
+                                    bypass_tailscale: false,
+                                    bypass_lan_direct: false,
+                                    event_logged: false,
+                                    roots_epoch,
+                                    created_at: Instant::now(),
+                                    last_active_ms: now_ms,
+                                }
+                            } else {
+                                state.udp_policies.remove(&policy_key);
+                                let relay_key = UdpSessionKey {
+                                    client_ip: src_ip,
+                                    client_port: src_port,
+                                    pid,
+                                };
+                                prune_udp_relay_for_direct_packet(
+                                    state,
+                                    &relay_key,
+                                    Uuid::nil(),
+                                    roots_epoch,
+                                );
+                                return false;
+                            }
+                        }
+                        DefaultAppPolicy::Block => {
+                            let new_policy = UdpBindPolicy {
+                                pid,
+                                process_name: id.exe_name,
+                                process_path: id.exe_path,
+                                root_process_name: None,
+                                rule_id: DEFAULT_POLICY_RULE_ID,
+                                rule_name: DEFAULT_POLICY_RULE_NAME.to_string(),
+                                mihomo_target: None,
+                                action: RuleAction::Block,
+                                kill_switch: false,
+                                allow_quic: false,
+                                bypass_tailscale: false,
+                                bypass_lan_direct: false,
+                                event_logged: false,
+                                roots_epoch,
+                                created_at: Instant::now(),
+                                last_active_ms: now_ms,
+                            };
+                            insert_udp_policy_bounded(state, policy_key, new_policy.clone());
+                            new_policy
+                        }
+                        DefaultAppPolicy::Proxy {
+                            mihomo_target,
+                            allow_quic,
+                        } => {
+                            let new_policy = UdpBindPolicy {
+                                pid,
+                                process_name: id.exe_name,
+                                process_path: id.exe_path,
+                                root_process_name: None,
+                                rule_id: DEFAULT_POLICY_RULE_ID,
+                                rule_name: DEFAULT_POLICY_RULE_NAME.to_string(),
+                                mihomo_target: mihomo_target.clone(),
+                                action: RuleAction::Proxy {
+                                    proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                                },
+                                kill_switch: false,
+                                allow_quic: *allow_quic,
+                                bypass_tailscale: false,
+                                bypass_lan_direct: false,
+                                event_logged: false,
+                                roots_epoch,
+                                created_at: Instant::now(),
+                                last_active_ms: now_ms,
+                            };
+                            insert_udp_policy_bounded(state, policy_key, new_policy.clone());
+                            new_policy
+                        }
+                    }
+                }
             }
         }
     };
@@ -5424,6 +6075,14 @@ fn handle_outbound_ipv4_udp(
                 if let Some(mut entry) = state.udp_policies.get_mut(&policy_key) {
                     entry.event_logged = true;
                 }
+                let (decision, reason) = if policy.rule_id == DEFAULT_POLICY_RULE_ID {
+                    (
+                        "DEFAULT_BLOCK",
+                        Some("Blocked by default application policy".to_string()),
+                    )
+                } else {
+                    ("BLOCK", None)
+                };
                 state.emit_event(
                     policy.pid,
                     policy.process_name,
@@ -5433,9 +6092,9 @@ fn handle_outbound_ipv4_udp(
                     dst_ip.to_string(),
                     dst_port,
                     None,
-                    "BLOCK",
+                    decision,
                     Some(policy.rule_name),
-                    None,
+                    reason,
                 );
             }
             true
@@ -5542,17 +6201,60 @@ fn handle_outbound_ipv4_udp(
                 }
                 return true;
             }
-            let proxy_opt = state.resolve_proxy_for_rule(
-                *proxy_id,
-                policy.mihomo_target.as_deref(),
-                policy.rule_id,
-                policy.kill_switch,
-                policy.allow_quic,
-                &cfg,
-            );
-            let Some(proxy) = proxy_opt else {
-                state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
-                return true;
+            let (proxy, default_fallback_warning) = if policy.rule_id == DEFAULT_POLICY_RULE_ID {
+                match state.resolve_proxy_for_default_policy(
+                    policy.mihomo_target.as_deref(),
+                    policy.allow_quic,
+                ) {
+                    DefaultProxyResolution::FailOpenDirect { reason } => {
+                        state.udp_relays.remove(&relay_key);
+                        state.emit_default_policy_event_rate_limited(
+                            policy.pid,
+                            policy.process_name,
+                            policy.process_path,
+                            "UDP",
+                            dst_ip.to_string(),
+                            dst_port,
+                            "DEFAULT_PROXY_FALLBACK",
+                            Some(policy.rule_name),
+                            Some(reason),
+                        );
+                        return false;
+                    }
+                    DefaultProxyResolution::Ready {
+                        proxy,
+                        target_fallback_warning,
+                    } => {
+                        if let Some(ref warn_msg) = target_fallback_warning {
+                            state.emit_default_policy_event_rate_limited(
+                                policy.pid,
+                                policy.process_name.clone(),
+                                policy.process_path.clone(),
+                                "UDP",
+                                dst_ip.to_string(),
+                                dst_port,
+                                "DEFAULT_PROXY_FALLBACK",
+                                Some(policy.rule_name.clone()),
+                                Some(warn_msg.clone()),
+                            );
+                        }
+                        (proxy, target_fallback_warning.is_some())
+                    }
+                }
+            } else {
+                let proxy_opt = state.resolve_proxy_for_rule(
+                    *proxy_id,
+                    policy.mihomo_target.as_deref(),
+                    policy.rule_id,
+                    policy.kill_switch,
+                    policy.allow_quic,
+                    &cfg,
+                );
+                let Some(proxy) = proxy_opt else {
+                    state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
+                    return true;
+                };
+                (proxy, false)
             };
             if !healthy && policy.kill_switch {
                 state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
@@ -5603,7 +6305,8 @@ fn handle_outbound_ipv4_udp(
             }
             if proxy.protocol == ProxyProtocol::Http
                 || !proxy.udp_enabled
-                || custom_target_disallows_udp(policy.mihomo_target.as_deref(), &cfg)
+                || (!default_fallback_warning
+                    && custom_target_disallows_udp(policy.mihomo_target.as_deref(), &cfg))
             {
                 state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
                 if !policy.event_logged {
@@ -5704,11 +6407,12 @@ fn handle_outbound_ipv4_udp(
                 };
                 let (rule_key, rule_name) = traffic_rule_identity(udp_rule_id, &udp_rule_name);
                 let app_key = traffic_app_key(&udp_process_name, &udp_process_path);
-                let traffic_target = if udp_rule_id == SYSTEM_UPDATER_RULE_ID {
-                    None
-                } else {
-                    udp_mihomo_target
-                };
+                let traffic_target =
+                    if udp_rule_id == SYSTEM_UPDATER_RULE_ID || default_fallback_warning {
+                        None
+                    } else {
+                        udp_mihomo_target
+                    };
                 let traffic_guard = state_ref.traffic_stats.register_flow(
                     FlowProto::Udp,
                     relay.local_udp_port(),
@@ -5852,10 +6556,11 @@ fn try_handle_ipv4_udp_dns(
     }
 
     let resolved_opt = state.resolve_pid_with_system_updater(pid, cfg, None);
+    let eff_dns = evaluate_effective_dns_policy(state, cfg, pid, resolved_opt.as_ref());
 
-    if let Some(RuleAction::Block) = resolved_opt.as_ref().map(|r| &r.rule.action) {
+    if let Some(RuleAction::Block) = eff_dns.action.as_ref() {
+        state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
         if let Some(r) = resolved_opt {
-            state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
             state.emit_dns_event_rate_limited(
                 pid,
                 r.exe_name,
@@ -5869,22 +6574,31 @@ fn try_handle_ipv4_udp_dns(
                 Some(r.rule.name),
                 None,
             );
+        } else if eff_dns.is_default_policy {
+            let id = state.process_tree.get_cached_process_identity(pid);
+            state.emit_default_policy_event_rate_limited(
+                pid,
+                id.exe_name,
+                id.exe_path,
+                "UDP",
+                dst_ip.to_string(),
+                dst_port,
+                "DEFAULT_BLOCK",
+                Some(DEFAULT_POLICY_RULE_NAME.to_string()),
+                Some("Blocked by default application policy".into()),
+            );
         }
         return Some(true);
     }
 
-    let action_opt = resolved_opt.as_ref().map(|r| &r.rule.action);
-    let kill_switch = resolved_opt
-        .as_ref()
-        .map(|r| r.rule.kill_switch)
-        .unwrap_or(false);
-    let rule_direct_blocked = resolved_opt
-        .as_ref()
-        .map(|r| r.rule.kill_switch && state.direct_block_reason(r.rule.id).is_some())
-        .unwrap_or(false);
-    let dns_port = match decide_ipv4_dns_53(dns_state, action_opt, kill_switch, rule_direct_blocked) {
+    let dns_port = match decide_ipv4_dns_53(
+        dns_state,
+        eff_dns.action.as_ref(),
+        eff_dns.kill_switch,
+        eff_dns.rule_direct_blocked,
+    ) {
         DnsPort53Decision::PassThrough => {
-            return if matches!(action_opt, Some(RuleAction::Proxy { .. })) {
+            return if matches!(eff_dns.action, Some(RuleAction::Proxy { .. })) {
                 None
             } else {
                 Some(false)
@@ -5933,6 +6647,15 @@ fn try_handle_ipv4_udp_dns(
                 r.root_process_name.clone(),
                 Some(r.rule.name.clone()),
             ),
+            None if eff_dns.is_default_policy => {
+                let id = state.process_tree.get_cached_process_identity(pid);
+                (
+                    id.exe_name,
+                    id.exe_path,
+                    None,
+                    Some(DEFAULT_POLICY_RULE_NAME.to_string()),
+                )
+            }
             None => (
                 "system".to_string(),
                 String::new(),
@@ -6016,6 +6739,15 @@ fn try_handle_ipv4_udp_dns(
             r.root_process_name,
             Some(r.rule.name),
         ),
+        None if eff_dns.is_default_policy => {
+            let id = state.process_tree.get_cached_process_identity(pid);
+            (
+                id.exe_name,
+                id.exe_path,
+                None,
+                Some(DEFAULT_POLICY_RULE_NAME.to_string()),
+            )
+        }
         None => (
             "system".to_string(),
             String::new(),
@@ -6084,16 +6816,13 @@ fn try_handle_ipv4_udp_doq_block(
         return Some(false);
     }
     let resolved_opt = state.resolve_pid_with_system_updater(pid, cfg, None);
-    let action_opt = resolved_opt.as_ref().map(|r| &r.rule.action);
-    let kill_switch = resolved_opt
-        .as_ref()
-        .map(|r| r.rule.kill_switch)
-        .unwrap_or(false);
-    let rule_direct_blocked = resolved_opt
-        .as_ref()
-        .map(|r| r.rule.kill_switch && state.direct_block_reason(r.rule.id).is_some())
-        .unwrap_or(false);
-    let decision = should_block_dot_853(dns_state, action_opt, kill_switch, rule_direct_blocked)?;
+    let eff_dns = evaluate_effective_dns_policy(state, cfg, pid, resolved_opt.as_ref());
+    let decision = should_block_dot_853(
+        dns_state,
+        eff_dns.action.as_ref(),
+        eff_dns.kill_switch,
+        eff_dns.rule_direct_blocked,
+    )?;
     let (proc_name, proc_path, root_proc, rule_name) = match resolved_opt {
         Some(r) => (
             r.exe_name,
@@ -6101,6 +6830,15 @@ fn try_handle_ipv4_udp_doq_block(
             r.root_process_name,
             Some(r.rule.name),
         ),
+        None if eff_dns.is_default_policy => {
+            let id = state.process_tree.get_cached_process_identity(pid);
+            (
+                id.exe_name,
+                id.exe_path,
+                None,
+                Some(DEFAULT_POLICY_RULE_NAME.to_string()),
+            )
+        }
         None => (
             "system".to_string(),
             String::new(),
@@ -6889,6 +7627,11 @@ fn traffic_rule_identity(rule_id: Uuid, rule_name: &str) -> (String, String) {
             TRAFFIC_RUN_SESSION_KEY.to_string(),
             TRAFFIC_RUN_SESSION_KEY.to_string(),
         )
+    } else if rule_id == DEFAULT_POLICY_RULE_ID {
+        (
+            TRAFFIC_DEFAULT_POLICY_KEY.to_string(),
+            TRAFFIC_DEFAULT_POLICY_KEY.to_string(),
+        )
     } else {
         (rule_id.to_string(), rule_name.to_string())
     }
@@ -7453,25 +8196,47 @@ async fn handle_relayed_tcp(
         return Err(anyhow!("Flow blocked by strict Kill Switch policy"));
     }
 
-    let proxy: ProxyServerConfig = {
+    let (proxy, default_fallback_warning): (ProxyServerConfig, bool) = {
         let cfg = state.config.read().unwrap();
-        let allow_quic = !flow.is_fake_ip_fallback
-            && cfg
-                .rules
-                .iter()
-                .find(|r| r.id == flow.rule_id)
-                .map(|r| r.allow_quic)
-                .unwrap_or(false);
-        state
-            .resolve_proxy_for_rule(
-                flow.proxy_id,
-                flow.mihomo_target.as_deref(),
-                flow.rule_id,
-                flow.kill_switch,
-                allow_quic,
-                &cfg,
-            )
-            .ok_or_else(|| anyhow!("Configured proxy {} not found", flow.proxy_id))?
+        if flow.rule_id == DEFAULT_POLICY_RULE_ID && !flow.is_fake_ip_fallback {
+            match &cfg.default_app_policy {
+                DefaultAppPolicy::Proxy {
+                    mihomo_target,
+                    allow_quic,
+                } => match state.resolve_proxy_for_default_policy(
+                    mihomo_target.as_deref(),
+                    *allow_quic,
+                ) {
+                    DefaultProxyResolution::Ready {
+                        proxy,
+                        target_fallback_warning,
+                    } => (proxy, target_fallback_warning.is_some()),
+                    DefaultProxyResolution::FailOpenDirect { reason } => {
+                        return Err(anyhow!("Default policy proxy unavailable: {reason}"));
+                    }
+                },
+                _ => return Err(anyhow!("Default policy is no longer Proxy")),
+            }
+        } else {
+            let allow_quic = !flow.is_fake_ip_fallback
+                && cfg
+                    .rules
+                    .iter()
+                    .find(|r| r.id == flow.rule_id)
+                    .map(|r| r.allow_quic)
+                    .unwrap_or(false);
+            let p = state
+                .resolve_proxy_for_rule(
+                    flow.proxy_id,
+                    flow.mihomo_target.as_deref(),
+                    flow.rule_id,
+                    flow.kill_switch,
+                    allow_quic,
+                    &cfg,
+                )
+                .ok_or_else(|| anyhow!("Configured proxy {} not found", flow.proxy_id))?;
+            (p, false)
+        }
     };
 
     // Read initial bytes (looping if TLS ClientHello is split across TCP segments or records, e.g., MLKEM768)
@@ -7548,11 +8313,12 @@ async fn handle_relayed_tcp(
             let local_port = upstream.local_addr().ok().map(|a| a.port());
             let (rule_key, rule_name) = traffic_rule_identity(flow.rule_id, &flow.rule_name);
             let app_key = traffic_app_key(&flow.process_name, &flow.process_path);
-            let traffic_target = if flow.rule_id == SYSTEM_UPDATER_RULE_ID {
-                None
-            } else {
-                flow.mihomo_target.clone()
-            };
+            let traffic_target =
+                if flow.rule_id == SYSTEM_UPDATER_RULE_ID || default_fallback_warning {
+                    None
+                } else {
+                    flow.mihomo_target.clone()
+                };
             let traffic_guard = state.traffic_stats.register_flow(
                 FlowProto::Tcp,
                 local_port,
@@ -7694,16 +8460,24 @@ fn is_tcp_flow_still_authorized(
         return false;
     }
     if flow.direct_dns_port.is_some() {
-        if !flow.rule_id.is_nil() && state.direct_block_reason(flow.rule_id).is_some() {
+        if !flow.rule_id.is_nil()
+            && flow.rule_id != DEFAULT_POLICY_RULE_ID
+            && state.direct_block_reason(flow.rule_id).is_some()
+        {
             return false;
         }
-        let is_blocked_now = state
-            .process_tree
-            .resolve_pid(flow.pid)
-            .map(|r| matches!(r.rule.action, RuleAction::Block))
-            .unwrap_or(false);
-        if is_blocked_now {
-            return false;
+        if let Some(resolved) = state.process_tree.resolve_pid(flow.pid) {
+            if matches!(resolved.rule.action, RuleAction::Block)
+                || flow.rule_id == DEFAULT_POLICY_RULE_ID
+            {
+                return false;
+            }
+        } else if flow.rule_id == DEFAULT_POLICY_RULE_ID {
+            if !matches!(cfg.default_app_policy, DefaultAppPolicy::Proxy { .. })
+                || state.process_tree.is_windows_system_process(flow.pid)
+            {
+                return false;
+            }
         }
         let dns = state.dns_state.read().unwrap().clone();
         return dns.scope != DnsProxyScope::Off
@@ -7716,7 +8490,10 @@ fn is_tcp_flow_still_authorized(
             .process_tree
             .resolve_pid(flow.pid)
             .map(|r| matches!(r.rule.action, RuleAction::Block))
-            .unwrap_or(false);
+            .unwrap_or_else(|| {
+                matches!(cfg.default_app_policy, DefaultAppPolicy::Block)
+                    && !state.process_tree.is_windows_system_process(flow.pid)
+            });
         if is_blocked_now {
             return false;
         }
@@ -7746,6 +8523,44 @@ fn is_tcp_flow_still_authorized(
                     &cfg,
                     *state.mihomo_system_updater_route.read().unwrap(),
                 );
+    }
+    if flow.rule_id == DEFAULT_POLICY_RULE_ID {
+        if state.process_tree.resolve_pid(flow.pid).is_some() {
+            return false;
+        }
+        if cfg.system_updater.enabled
+            && state
+                .resolve_pid_with_system_updater(flow.pid, &cfg, None)
+                .is_some()
+        {
+            return false;
+        }
+        if state.process_tree.is_windows_system_process(flow.pid) {
+            return false;
+        }
+        if !matches!(flow.orig_dst_port, 53 | 853) && is_non_global_ipv4(orig_dst_ip) {
+            return false;
+        }
+        return match &cfg.default_app_policy {
+            DefaultAppPolicy::Proxy {
+                mihomo_target,
+                allow_quic,
+            } => {
+                mihomo_target.as_deref() == flow.mihomo_target.as_deref()
+                    && SharedInterceptorState::custom_proxy_fingerprint_for_target(
+                        mihomo_target.as_deref(),
+                        &cfg,
+                    ) == flow.upstream_fingerprint
+                    && matches!(
+                        state.resolve_proxy_for_default_policy(
+                            mihomo_target.as_deref(),
+                            *allow_quic,
+                        ),
+                        DefaultProxyResolution::Ready { .. }
+                    )
+            }
+            _ => false,
+        };
     }
     if let Some(resolved) = state.process_tree.resolve_pid(flow.pid) {
         if resolved.rule.id != flow.rule_id {
@@ -13374,5 +14189,596 @@ mod tests {
             lookup_udp_pid_v6_with(local_v6, 5353, |_, _| ERROR_NO_DATA),
             Ipv6PidResolution::NotFound
         );
+    }
+
+    fn seed_test_process(
+        state: &SharedInterceptorState,
+        pid: u32,
+        exe_path: &str,
+        exe_name: &str,
+    ) {
+        state.process_tree.seed_process_for_test(crate::process_tree::ProcessRecord {
+            pid,
+            creation_time: 1000 + pid as u64,
+            parent_pid: 4,
+            exe_path: exe_path.to_string(),
+            exe_name: exe_name.to_string(),
+            package_family_name: None,
+            kernel_package_family: false,
+            matched_rule_id: None,
+            strict_conflict_blocked: false,
+            root_process_name: None,
+            evaluated_epoch: 0,
+            evaluated_roots_epoch: 0,
+            last_seen: Instant::now(),
+            exited: false,
+        });
+    }
+
+    fn make_default_policy_test_state(
+        emitted: Arc<std::sync::Mutex<Vec<ConnectionEvent>>>,
+    ) -> Arc<SharedInterceptorState> {
+        struct CaptureSink(Arc<std::sync::Mutex<Vec<ConnectionEvent>>>);
+        impl EventSink for CaptureSink {
+            fn emit(&self, event: ConnectionEvent) {
+                self.0.lock().unwrap().push(event);
+            }
+        }
+        let (policy_tx, _) = tokio::sync::watch::channel(0u64);
+        Arc::new(SharedInterceptorState {
+            config: RwLock::new(AppConfig::default()),
+            health: RwLock::new(std::collections::HashMap::new()),
+            process_tree: Arc::new(ProcessTreeTracker::new()),
+            service_resolver: Arc::new(ServicePidResolver::new()),
+            nat_table: Arc::new(NatTable::new()),
+            socket_pids: DashMap::new(),
+            udp_flow_pids: DashMap::new(),
+            flow_layer_active: AtomicBool::new(true),
+            tcp_bypass: DashMap::new(),
+            udp_policies: DashMap::new(),
+            udp_relays: DashMap::new(),
+            policy_tx,
+            counters: InterceptorCounters::default(),
+            event_sink: Arc::new(CaptureSink(emitted)),
+            next_event_id: AtomicU64::new(0),
+            next_flow_id: AtomicU64::new(0),
+            self_pid: std::process::id(),
+            mihomo_pid: Arc::new(AtomicU32::new(0)),
+            mihomo_proxy: RwLock::new(None),
+            mihomo_target_ports: RwLock::new(std::collections::HashMap::new()),
+            mihomo_quic_rules_port: RwLock::new(None),
+            mihomo_ks_rules_port: RwLock::new(None),
+            mihomo_ks_quic_rules_port: RwLock::new(None),
+            mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
+            mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
+            mihomo_ks_strict_epoch: AtomicU64::new(0),
+            mihomo_system_updater_port: RwLock::new(None),
+            mihomo_system_updater_route: RwLock::new(None),
+            default_gateways: RwLock::new(None),
+            compiled_lan_targets: RwLock::new(Vec::new()),
+            direct_bypass_log_last: DashMap::new(),
+            ipv6_log_last: DashMap::new(),
+            dns_state: RwLock::new(RuntimeDnsState::default()),
+            dns_inflight: DashMap::new(),
+            next_dns_tx_id: AtomicU16::new(1),
+            dns_log_last: DashMap::new(),
+            dns_forward_tx: RwLock::new(None),
+            traffic_stats: TrafficStatsCollector::new_in_memory(),
+            wsl: WslState::default(),
+        })
+    }
+
+    #[test]
+    fn default_policy_three_tier_proxy_resolution_and_traffic_identity() {
+        assert_eq!(
+            traffic_rule_identity(DEFAULT_POLICY_RULE_ID, DEFAULT_POLICY_RULE_NAME),
+            (
+                TRAFFIC_DEFAULT_POLICY_KEY.to_string(),
+                TRAFFIC_DEFAULT_POLICY_KEY.to_string(),
+            )
+        );
+
+        let emitted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let state = make_default_policy_test_state(emitted);
+
+        // Tier 1: core down / unhealthy -> FailOpenDirect
+        assert!(matches!(
+            state.resolve_proxy_for_default_policy(Some("HK-01"), false),
+            DefaultProxyResolution::FailOpenDirect { .. }
+        ));
+
+        // Healthy core without default listener -> still FailOpenDirect
+        state.health.write().unwrap().insert(
+            BUILTIN_MIHOMO_PROXY_ID,
+            ProxyHealthStatus {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                healthy: true,
+                latency_ms: Some(12),
+                last_error: None,
+                last_checked_ms: 1,
+            },
+        );
+        assert!(matches!(
+            state.resolve_proxy_for_default_policy(None, false),
+            DefaultProxyResolution::FailOpenDirect { .. }
+        ));
+
+        // Base default listener ready + target ports populated
+        *state.mihomo_proxy.write().unwrap() = Some(ProxyServerConfig {
+            id: BUILTIN_MIHOMO_PROXY_ID,
+            name: "Mihomo".into(),
+            protocol: ProxyProtocol::Socks5,
+            host: "127.0.0.1".into(),
+            port: 17890,
+            username: None,
+            password: None,
+            udp_enabled: true,
+            probe_target: None,
+            tls: false,
+            tls_server_name: None,
+        });
+        *state.mihomo_quic_rules_port.write().unwrap() = Some(17895);
+        state
+            .mihomo_target_ports
+            .write()
+            .unwrap()
+            .insert("HK-01".to_string(), 17891);
+
+        // Tier 2: explicit mihomo_target missing/stale while core healthy -> fallback to default listener + warning
+        match state.resolve_proxy_for_default_policy(Some("DeletedNode"), false) {
+            DefaultProxyResolution::Ready {
+                proxy,
+                target_fallback_warning,
+            } => {
+                assert_eq!(proxy.port, 17890);
+                assert!(target_fallback_warning.is_some());
+            }
+            other => panic!("expected Tier 2 Ready fallback, got {other:?}"),
+        }
+
+        // Valid target -> target port, no warning
+        match state.resolve_proxy_for_default_policy(Some("HK-01"), false) {
+            DefaultProxyResolution::Ready {
+                proxy,
+                target_fallback_warning,
+            } => {
+                assert_eq!(proxy.port, 17891);
+                assert!(target_fallback_warning.is_none());
+            }
+            other => panic!("expected Ready target port, got {other:?}"),
+        }
+
+        // Default auto-routing with allow_quic = true uses QUIC rules listener when ready
+        match state.resolve_proxy_for_default_policy(None, true) {
+            DefaultProxyResolution::Ready {
+                proxy,
+                target_fallback_warning,
+            } => {
+                assert_eq!(proxy.port, 17895);
+                assert!(target_fallback_warning.is_none());
+            }
+            other => panic!("expected QUIC auto-routing port, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn default_policy_four_level_priority_and_matrix_cases() {
+        let emitted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let state = make_default_policy_test_state(Arc::clone(&emitted));
+
+        let sys_pid = 910_001;
+        let user_pid = 910_002;
+        let curl_pid = 910_003;
+        seed_test_process(
+            &state,
+            sys_pid,
+            r"C:\Windows\System32\svchost.exe",
+            "svchost.exe",
+        );
+        seed_test_process(
+            &state,
+            user_pid,
+            r"C:\Program Files\WindowsApps\Claude_1.1.799.0_x64__pzs8sxrjxfjjc\app\Claude.exe",
+            "claude.exe",
+        );
+        seed_test_process(
+            &state,
+            curl_pid,
+            r"C:\Windows\System32\curl.exe",
+            "curl.exe",
+        );
+
+        let public_v4 = Ipv4Addr::new(93, 184, 216, 34);
+        let lan_v4 = Ipv4Addr::new(192, 168, 1, 1);
+        let tailscale_v4 = Ipv4Addr::new(100, 64, 0, 1);
+        let fake_v4 = Ipv4Addr::new(198, 18, 0, 42);
+        let public_v6: Ipv6Addr = "2606:4700:4700::1111".parse().unwrap();
+        let ula_v6: Ipv6Addr = "fd7a:115c:a1e0::1".parse().unwrap();
+
+        // 1. Default Block: system process exempt; non-system blocked; LAN/Tailscale exempt on 443 but NOT on 53/853
+        let mut cfg = AppConfig::default();
+        cfg.engine_enabled = true;
+        cfg.default_app_policy = DefaultAppPolicy::Block;
+        assert!(matches!(
+            evaluate_unmatched_ipv4_tcp_decision(&state, &cfg, sys_pid, public_v4, 443, true),
+            UnmatchedTcpDecision::BypassAllow
+        ));
+        assert!(matches!(
+            evaluate_unmatched_ipv4_tcp_decision(&state, &cfg, user_pid, public_v4, 443, true),
+            UnmatchedTcpDecision::DefaultBlock
+        ));
+        assert!(matches!(
+            evaluate_unmatched_ipv4_tcp_decision(&state, &cfg, user_pid, fake_v4, 443, true),
+            UnmatchedTcpDecision::DefaultBlock
+        ));
+        assert!(matches!(
+            evaluate_unmatched_ipv4_tcp_decision(&state, &cfg, user_pid, lan_v4, 443, true),
+            UnmatchedTcpDecision::BypassAllow
+        ));
+        assert!(matches!(
+            evaluate_unmatched_ipv4_tcp_decision(&state, &cfg, user_pid, tailscale_v4, 443, true),
+            UnmatchedTcpDecision::BypassAllow
+        ));
+        // DNS ports 53/853 MUST NOT bypass via LAN exemption under Default Block
+        assert!(matches!(
+            evaluate_unmatched_ipv4_tcp_decision(&state, &cfg, user_pid, lan_v4, 53, true),
+            UnmatchedTcpDecision::DefaultBlock
+        ));
+        assert!(matches!(
+            evaluate_unmatched_ipv4_tcp_decision(&state, &cfg, user_pid, lan_v4, 853, true),
+            UnmatchedTcpDecision::DefaultBlock
+        ));
+
+        // Default Block + SystemTransparent DNS: non-system process must NOT be forwarded via DNS_PROXY
+        let dns_sys_trans = RuntimeDnsState {
+            scope: DnsProxyScope::SystemTransparent,
+            enhanced_mode: DnsEnhancedMode::FakeIp,
+            block_dot_853: true,
+            fail_closed: false,
+            dns_port: Some(15353),
+            mihomo_healthy: true,
+            bootstrap_ips: Vec::new(),
+        };
+        let user_block_dns = evaluate_effective_dns_policy(&state, &cfg, user_pid, None);
+        assert_eq!(user_block_dns.action, Some(RuleAction::Block));
+        assert!(user_block_dns.is_default_policy);
+        assert_eq!(
+            decide_ipv4_dns_53(&dns_sys_trans, user_block_dns.action.as_ref(), false, false),
+            DnsPort53Decision::PassThrough
+        );
+        assert_eq!(
+            should_block_dot_853(&dns_sys_trans, user_block_dns.action.as_ref(), false, false),
+            None
+        );
+        assert_eq!(
+            should_block_ipv6_dns_53_decision(
+                &dns_sys_trans,
+                user_block_dns.action.as_ref(),
+                false,
+                false
+            ),
+            None
+        );
+        // Meanwhile, system process under Default Block + SystemTransparent retains normal system DNS handling
+        let sys_dns = evaluate_effective_dns_policy(&state, &cfg, sys_pid, None);
+        assert_eq!(sys_dns.action, None);
+        assert_eq!(
+            decide_ipv4_dns_53(&dns_sys_trans, sys_dns.action.as_ref(), false, false),
+            DnsPort53Decision::Proxy(15353)
+        );
+
+        // 2. Default Proxy + DnsProxyScope::ControlledApps: non-system process enters DNS proxy & DoT/IPv6 DNS blocking
+        cfg.default_app_policy = DefaultAppPolicy::Proxy {
+            mihomo_target: None,
+            allow_quic: false,
+        };
+        let dns_controlled = RuntimeDnsState {
+            scope: DnsProxyScope::ControlledApps,
+            enhanced_mode: DnsEnhancedMode::RedirHost,
+            block_dot_853: true,
+            fail_closed: false,
+            dns_port: Some(15353),
+            mihomo_healthy: true,
+            bootstrap_ips: Vec::new(),
+        };
+        let user_proxy_dns = evaluate_effective_dns_policy(&state, &cfg, user_pid, None);
+        assert!(matches!(
+            user_proxy_dns.action,
+            Some(RuleAction::Proxy { proxy_id }) if proxy_id == BUILTIN_MIHOMO_PROXY_ID
+        ));
+        assert_eq!(
+            decide_ipv4_dns_53(&dns_controlled, user_proxy_dns.action.as_ref(), false, false),
+            DnsPort53Decision::Proxy(15353)
+        );
+        assert_eq!(
+            should_block_dot_853(&dns_controlled, user_proxy_dns.action.as_ref(), false, false),
+            Some("DOT_BLOCK")
+        );
+        assert_eq!(
+            should_block_ipv6_dns_53_decision(
+                &dns_controlled,
+                user_proxy_dns.action.as_ref(),
+                false,
+                false
+            ),
+            Some("IPV6_BLOCK")
+        );
+        // Core down under Default Proxy -> DNS fails open (non-strict)
+        let mut dns_controlled_down = dns_controlled.clone();
+        dns_controlled_down.mihomo_healthy = false;
+        assert_eq!(
+            decide_ipv4_dns_53(
+                &dns_controlled_down,
+                user_proxy_dns.action.as_ref(),
+                false,
+                false
+            ),
+            DnsPort53Decision::PassThrough
+        );
+        assert_eq!(
+            should_block_dot_853(
+                &dns_controlled_down,
+                user_proxy_dns.action.as_ref(),
+                false,
+                false
+            ),
+            None
+        );
+
+        // 3. Default Proxy + IPv6 (block_ipv6_on_proxy == false vs true, healthy vs unhealthy)
+        cfg.block_ipv6_on_proxy = false;
+        assert_eq!(
+            evaluate_unmatched_ipv6_decision(&state, &cfg, user_pid, public_v6, 443),
+            UnmatchedIpv6Decision::AllowDirect
+        );
+        cfg.block_ipv6_on_proxy = true;
+        // Core unhealthy -> Fail-Open IPv6 direct
+        assert_eq!(
+            evaluate_unmatched_ipv6_decision(&state, &cfg, user_pid, public_v6, 443),
+            UnmatchedIpv6Decision::AllowDirect
+        );
+        // Core healthy -> IPV6_BLOCK for global IPv6, AllowDirect for ULA/non-global IPv6 (non-DNS)
+        state.health.write().unwrap().insert(
+            BUILTIN_MIHOMO_PROXY_ID,
+            ProxyHealthStatus {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                healthy: true,
+                latency_ms: Some(10),
+                last_error: None,
+                last_checked_ms: 1,
+            },
+        );
+        assert_eq!(
+            evaluate_unmatched_ipv6_decision(&state, &cfg, user_pid, public_v6, 443),
+            UnmatchedIpv6Decision::ProxyIpv6Block
+        );
+        assert_eq!(
+            evaluate_unmatched_ipv6_decision(&state, &cfg, user_pid, ula_v6, 443),
+            UnmatchedIpv6Decision::AllowDirect
+        );
+        assert_eq!(
+            evaluate_unmatched_ipv6_decision(&state, &cfg, sys_pid, public_v6, 443),
+            UnmatchedIpv6Decision::AllowDirect
+        );
+        // Default Block always blocks IPv6 for non-system even if block_ipv6_on_proxy == false
+        cfg.default_app_policy = DefaultAppPolicy::Block;
+        cfg.block_ipv6_on_proxy = false;
+        assert_eq!(
+            evaluate_unmatched_ipv6_decision(&state, &cfg, user_pid, public_v6, 443),
+            UnmatchedIpv6Decision::DefaultBlock
+        );
+
+        // 4. Default Block + unknown PID: Ambiguous/TableQueryFailed drop; NotFound passes through with rate-limited log
+        cfg.rules.clear();
+        assert_eq!(
+            handle_unresolved_ipv4_tcp_resolution_action(
+                &state,
+                &cfg,
+                public_v4,
+                443,
+                true,
+                TcpPidResolution::Ambiguous
+            ),
+            UnresolvedTcpAction::DropProtectedAmbiguous
+        );
+        assert_eq!(
+            handle_unresolved_ipv4_tcp_resolution_action(
+                &state,
+                &cfg,
+                public_v4,
+                443,
+                true,
+                TcpPidResolution::TableQueryFailed
+            ),
+            UnresolvedTcpAction::DropProtectedTableQueryFailed
+        );
+        assert_eq!(
+            handle_unresolved_ipv4_tcp_resolution_action(
+                &state,
+                &cfg,
+                public_v4,
+                443,
+                true,
+                TcpPidResolution::NotFound
+            ),
+            UnresolvedTcpAction::PassThrough
+        );
+        assert!(!should_drop_unknown_pid_ipv4_udp(
+            &cfg,
+            &RuntimeDnsState::default(),
+            public_v4,
+            443,
+            false,
+            UdpPidResolution::NotFound,
+            ActiveRunProtection::default(),
+        ));
+        assert!(should_drop_unknown_pid_ipv4_udp(
+            &cfg,
+            &RuntimeDnsState::default(),
+            public_v4,
+            443,
+            true,
+            UdpPidResolution::Ambiguous,
+            ActiveRunProtection::default(),
+        ));
+        assert_eq!(
+            classify_unresolved_ipv6_packet(
+                &cfg,
+                &RuntimeDnsState::default(),
+                6,
+                public_v6,
+                443,
+                true,
+                false,
+                Ipv6PidResolution::NotFound,
+                ActiveRunProtection::default(),
+            ),
+            UnresolvedIpv6Action::PassThrough
+        );
+
+        // 5. antlane run session (Level 1) overrides Default Block (even on system curl.exe)
+        let run_sid = antlane_common::new_run_session_id();
+        state
+            .process_tree
+            .register_run_session(crate::process_tree::EphemeralRunSession {
+                session_id: run_sid,
+                root_pid: curl_pid,
+                root_creation_time: 1000 + curl_pid as u64,
+                root_exe_path: r"C:\Windows\System32\curl.exe".into(),
+                root_exe_name: "curl.exe".into(),
+                rule: AppRule {
+                    id: run_sid,
+                    name: "run: curl.exe".into(),
+                    enabled: true,
+                    match_mode: MatchMode::ExecutablePath,
+                    pattern: r"C:\Windows\System32\curl.exe".into(),
+                    include_children: true,
+                    kill_switch: false,
+                    action: RuleAction::Proxy {
+                        proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                    },
+                    mihomo_target: None,
+                    allow_quic: false,
+                    bypass_tailscale: false,
+                    bypass_lan_direct: false,
+                },
+                owner_client_pid: 1234,
+                owner_client_creation_time: 100,
+                owner_sid: vec![1, 2, 3],
+                detached: false,
+                created_at: Instant::now(),
+            });
+        let curl_live = crate::process_tree::ProcessRecord {
+            pid: curl_pid,
+            creation_time: 1000 + curl_pid as u64,
+            parent_pid: 4,
+            exe_path: r"c:\windows\system32\curl.exe".into(),
+            exe_name: "curl.exe".into(),
+            package_family_name: None,
+            kernel_package_family: false,
+            matched_rule_id: None,
+            strict_conflict_blocked: false,
+            root_process_name: None,
+            evaluated_epoch: 0,
+            evaluated_roots_epoch: 0,
+            last_seen: Instant::now(),
+            exited: false,
+        };
+        let resolved_run = state
+            .process_tree
+            .resolve_record(curl_live)
+            .expect("antlane run session must resolve over system path & default Block");
+        assert_eq!(resolved_run.rule.id, run_sid);
+
+        // 6. Rate-limiting per PID for default policy events resets on clear_caches()
+        emitted.lock().unwrap().clear();
+        state.emit_default_policy_event_rate_limited(
+            user_pid,
+            "claude.exe".into(),
+            r"C:\Program Files\WindowsApps\Claude.exe".into(),
+            "TCP",
+            public_v4.to_string(),
+            443,
+            "DEFAULT_BLOCK",
+            Some(DEFAULT_POLICY_RULE_NAME.into()),
+            None,
+        );
+        state.emit_default_policy_event_rate_limited(
+            user_pid,
+            "claude.exe".into(),
+            r"C:\Program Files\WindowsApps\Claude.exe".into(),
+            "TCP",
+            public_v4.to_string(),
+            8443,
+            "DEFAULT_BLOCK",
+            Some(DEFAULT_POLICY_RULE_NAME.into()),
+            None,
+        );
+        assert_eq!(emitted.lock().unwrap().len(), 1);
+        state.clear_caches();
+        state.emit_default_policy_event_rate_limited(
+            user_pid,
+            "claude.exe".into(),
+            r"C:\Program Files\WindowsApps\Claude.exe".into(),
+            "TCP",
+            public_v4.to_string(),
+            8443,
+            "DEFAULT_BLOCK",
+            Some(DEFAULT_POLICY_RULE_NAME.into()),
+            None,
+        );
+        assert_eq!(emitted.lock().unwrap().len(), 2);
+
+        // 7. is_tcp_flow_still_authorized tracks DefaultAppPolicy::Proxy lifecycle
+        *state.mihomo_proxy.write().unwrap() = Some(ProxyServerConfig {
+            id: BUILTIN_MIHOMO_PROXY_ID,
+            name: "Mihomo".into(),
+            protocol: ProxyProtocol::Socks5,
+            host: "127.0.0.1".into(),
+            port: 17890,
+            username: None,
+            password: None,
+            udp_enabled: true,
+            probe_target: None,
+            tls: false,
+            tls_server_name: None,
+        });
+        {
+            let mut c = state.config.write().unwrap();
+            c.engine_enabled = true;
+            c.default_app_policy = DefaultAppPolicy::Proxy {
+                mihomo_target: None,
+                allow_quic: false,
+            };
+        }
+        let default_flow = NatFlowEntry {
+            flow_id: 42,
+            orig_dst_port: 443,
+            if_idx: 1,
+            sub_if_idx: 0,
+            proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            rule_id: DEFAULT_POLICY_RULE_ID,
+            rule_name: DEFAULT_POLICY_RULE_NAME.into(),
+            mihomo_target: None,
+            upstream_fingerprint: None,
+            rule_match_mode: MatchMode::ProcessName,
+            rule_pattern: String::new(),
+            pid: user_pid,
+            process_name: "claude.exe".into(),
+            process_path: r"C:\Program Files\WindowsApps\Claude.exe".into(),
+            root_process_name: None,
+            direct_dns_port: None,
+            is_fake_ip_fallback: false,
+            kill_switch: false,
+            ks_strict_epoch: 0,
+            created_at: Instant::now(),
+            relay_attached: Arc::new(AtomicBool::new(false)),
+        };
+        assert!(is_tcp_flow_still_authorized(&state, &default_flow, public_v4));
+        // LAN destination is not authorized on default proxy relay
+        assert!(!is_tcp_flow_still_authorized(&state, &default_flow, lan_v4));
+        // Switching to Direct or Block revokes the flow immediately
+        state.config.write().unwrap().default_app_policy = DefaultAppPolicy::Block;
+        assert!(!is_tcp_flow_still_authorized(&state, &default_flow, public_v4));
     }
 }
