@@ -37,6 +37,7 @@ use windows_sys::Win32::System::Registry::{
 use windows_sys::Win32::Security::{
     GetLengthSid, GetTokenInformation, IsValidSid, TokenUser, TOKEN_QUERY, TOKEN_USER,
 };
+use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
 use windows_sys::Win32::System::Threading::{
     GetExitCodeProcess, GetProcessTimes, OpenProcess, OpenProcessToken,
     QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
@@ -517,6 +518,20 @@ pub struct ResolvedProcess {
     pub root_process_name: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessBasicIdentity {
+    pub exe_path: String,
+    pub exe_name: String,
+    pub is_windows_system_process: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WindowsSystemRoots {
+    pub system_root_prefix: String,
+    pub defender_platform_prefix: String,
+    pub defender_program_files_prefixes: Vec<String>,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ActiveRunProtection {
     pub has_proxy: bool,
@@ -558,6 +573,7 @@ struct ActiveRunSessionEntry {
 
 pub struct ProcessTreeTracker {
     records: DashMap<u32, ProcessRecord>,
+    system_process_cache: DashMap<u32, (u64, bool)>,
     tombstones: DashMap<(u32, u64), ProcessRecord>,
     rules: Mutex<RuleSnapshot>,
     run_sessions: Mutex<Vec<ActiveRunSessionEntry>>,
@@ -608,6 +624,7 @@ impl ProcessTreeTracker {
     pub fn new() -> Self {
         let tracker = Self {
             records: DashMap::new(),
+            system_process_cache: DashMap::new(),
             tombstones: DashMap::new(),
             rules: Mutex::new(RuleSnapshot {
                 epoch: 1,
@@ -830,7 +847,7 @@ impl ProcessTreeTracker {
             self.sync_run_protection_counts(&guard);
             self.policy_epoch.fetch_add(1, Ordering::AcqRel);
         }
-        self.records.insert(root_pid, seeded_record);
+        self.insert_record(seeded_record);
     }
 
     fn clear_session_job_tracking(&self, session_id: Uuid) {
@@ -1536,6 +1553,96 @@ impl ProcessTreeTracker {
         (total, per_user)
     }
 
+    fn insert_record(&self, rec: ProcessRecord) {
+        let is_sys = is_windows_system_process_path(&rec.exe_path, &rec.exe_name);
+        self.system_process_cache
+            .insert(rec.pid, (rec.creation_time, is_sys));
+        self.records.insert(rec.pid, rec);
+    }
+
+    fn cached_or_compute_system_flag(&self, rec: &ProcessRecord) -> bool {
+        if let Some(cached) = self.system_process_cache.get(&rec.pid) {
+            if cached.0 == rec.creation_time {
+                return cached.1;
+            }
+        }
+        let is_sys = is_windows_system_process_path(&rec.exe_path, &rec.exe_name);
+        self.system_process_cache
+            .insert(rec.pid, (rec.creation_time, is_sys));
+        is_sys
+    }
+
+    /// Returns whether `pid` is an exempt Windows system/core process using cached `ProcessRecord`
+    /// metadata when available (zero extra disk/API calls on the packet hot path).
+    pub fn is_windows_system_process(&self, pid: u32) -> bool {
+        if pid <= 4 || pid == std::process::id() {
+            return true;
+        }
+        if let Some(rec) = self.records.get(&pid) {
+            return self.cached_or_compute_system_flag(&rec);
+        }
+        let Some(live) = query_live_process(pid) else {
+            // Unreadable / PPL process where a valid executable path cannot be resolved -> exempt.
+            return true;
+        };
+        let is_sys = is_windows_system_process_path(&live.exe_path, &live.exe_name);
+        self.insert_record(live);
+        is_sys
+    }
+
+    /// Returns cached `(exe_path, exe_name, is_windows_system_process)` for `pid` without extra
+    /// disk or Win32 API calls when already tracked in `ProcessTreeTracker`.
+    pub fn get_cached_process_identity(&self, pid: u32) -> ProcessBasicIdentity {
+        if pid <= 4 || pid == std::process::id() {
+            let exe_path = current_self_exe_norm()
+                .filter(|_| pid == std::process::id())
+                .unwrap_or("")
+                .to_string();
+            let exe_name = if pid == std::process::id() {
+                exe_path
+                    .rsplit('\\')
+                    .next()
+                    .unwrap_or("system")
+                    .to_string()
+            } else {
+                "system".to_string()
+            };
+            return ProcessBasicIdentity {
+                exe_path,
+                exe_name,
+                is_windows_system_process: true,
+            };
+        }
+        if let Some(rec) = self.records.get(&pid) {
+            let is_sys = self.cached_or_compute_system_flag(&rec);
+            return ProcessBasicIdentity {
+                exe_path: rec.exe_path.clone(),
+                exe_name: rec.exe_name.clone(),
+                is_windows_system_process: is_sys,
+            };
+        }
+        let Some(live) = query_live_process(pid) else {
+            return ProcessBasicIdentity {
+                exe_path: String::new(),
+                exe_name: "system".to_string(),
+                is_windows_system_process: true,
+            };
+        };
+        let is_sys = is_windows_system_process_path(&live.exe_path, &live.exe_name);
+        let identity = ProcessBasicIdentity {
+            exe_path: live.exe_path.clone(),
+            exe_name: live.exe_name.clone(),
+            is_windows_system_process: is_sys,
+        };
+        self.insert_record(live);
+        identity
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_process_for_test(&self, rec: ProcessRecord) {
+        self.insert_record(rec);
+    }
+
     pub fn get_cached_exe_info(&self, pid: u32) -> Option<(String, String, Option<String>)> {
         self.records.get(&pid).map(|r| {
             let kernel_pfn = if r.kernel_package_family {
@@ -1608,6 +1715,7 @@ impl ProcessTreeTracker {
             .map(|kv| *kv.key())
             .collect();
         for pid in dead_pids {
+            self.system_process_cache.remove(&pid);
             if let Some((_, mut rec)) = self.records.remove(&pid) {
                 rec.exited = true;
                 rec.last_seen = now;
@@ -1665,7 +1773,7 @@ impl ProcessTreeTracker {
                 if info.exe_name.is_empty() {
                     info.exe_name = name_from_snap;
                 }
-                self.records.insert(pid, info);
+                self.insert_record(info);
             }
         }
     }
@@ -1768,7 +1876,7 @@ impl ProcessTreeTracker {
             unmatched.strict_conflict_blocked = false;
             unmatched.evaluated_epoch = epoch;
             unmatched.evaluated_roots_epoch = roots_epoch;
-            self.records.insert(pid, unmatched);
+            self.insert_record(unmatched);
             return None;
         }
         let rule_map: HashMap<Uuid, ActiveRuleEntry> = rules
@@ -2010,7 +2118,7 @@ impl ProcessTreeTracker {
         unmatched.strict_conflict_blocked = false;
         unmatched.evaluated_epoch = epoch;
         unmatched.evaluated_roots_epoch = roots_epoch;
-        self.records.insert(pid, unmatched);
+        self.insert_record(unmatched);
         None
     }
 
@@ -2219,7 +2327,7 @@ impl ProcessTreeTracker {
         rec.evaluated_epoch = epoch;
         rec.evaluated_roots_epoch = roots_epoch;
         rec.last_seen = Instant::now();
-        self.records.insert(rec.pid, rec);
+        self.insert_record(rec);
     }
 
     fn lookup_process_for_parent(&self, ppid: u32, child_creation: u64) -> Option<ProcessRecord> {
@@ -3379,20 +3487,173 @@ pub fn query_live_process(pid: u32) -> Option<ProcessRecord> {
     }
 }
 
-fn is_windows_system_exe(path: &str) -> bool {
-    let norm = crate::wfp::normalize_win_path(Path::new(path));
-    if let Some((_, rest)) = norm.split_once(':') {
-        if rest == "\\windows" || rest.starts_with("\\windows\\") {
-            return true;
+fn normalize_dir_prefix(path: &Path) -> Option<String> {
+    let mut norm = crate::wfp::normalize_win_path(path);
+    while norm.ends_with('\\') {
+        norm.pop();
+    }
+    if norm.is_empty() {
+        None
+    } else {
+        norm.push('\\');
+        Some(norm)
+    }
+}
+
+pub(crate) fn build_windows_system_roots(
+    system_root: &Path,
+    program_data: &Path,
+    program_files_dirs: &[PathBuf],
+) -> WindowsSystemRoots {
+    let system_root_prefix =
+        normalize_dir_prefix(system_root).unwrap_or_else(|| "c:\\windows\\".to_string());
+    let defender_platform_prefix =
+        normalize_dir_prefix(&program_data.join("Microsoft").join("Windows Defender").join("Platform"))
+            .unwrap_or_else(|| {
+                "c:\\programdata\\microsoft\\windows defender\\platform\\".to_string()
+            });
+    let mut defender_program_files_prefixes = Vec::new();
+    for pf in program_files_dirs {
+        if let Some(prefix) = normalize_dir_prefix(&pf.join("Windows Defender")) {
+            if !defender_program_files_prefixes.contains(&prefix) {
+                defender_program_files_prefixes.push(prefix);
+            }
         }
     }
-    if let Some(sr) = std::env::var_os("SystemRoot") {
-        let sr_norm = crate::wfp::normalize_win_path(Path::new(&sr));
-        if !sr_norm.is_empty() && (norm == sr_norm || norm.starts_with(&format!("{sr_norm}\\"))) {
-            return true;
+    if defender_program_files_prefixes.is_empty() {
+        defender_program_files_prefixes.push("c:\\program files\\windows defender\\".to_string());
+    }
+    WindowsSystemRoots {
+        system_root_prefix,
+        defender_platform_prefix,
+        defender_program_files_prefixes,
+    }
+}
+
+fn query_system_windows_directory() -> PathBuf {
+    let mut buf = [0u16; 512];
+    let len = unsafe { GetSystemWindowsDirectoryW(buf.as_mut_ptr(), buf.len() as u32) };
+    if len > 0 && (len as usize) < buf.len() {
+        let s = String::from_utf16_lossy(&buf[..len as usize])
+            .trim_end_matches('\0')
+            .trim()
+            .to_string();
+        if !s.is_empty() {
+            return PathBuf::from(s);
         }
+    } else if len as usize >= buf.len() {
+        let mut heap_buf = vec![0u16; len as usize + 1];
+        let len2 =
+            unsafe { GetSystemWindowsDirectoryW(heap_buf.as_mut_ptr(), heap_buf.len() as u32) };
+        if len2 > 0 && (len2 as usize) < heap_buf.len() {
+            let s = String::from_utf16_lossy(&heap_buf[..len2 as usize])
+                .trim_end_matches('\0')
+                .trim()
+                .to_string();
+            if !s.is_empty() {
+                return PathBuf::from(s);
+            }
+        }
+    }
+    std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+}
+
+fn windows_system_roots() -> &'static WindowsSystemRoots {
+    static ROOTS: std::sync::OnceLock<WindowsSystemRoots> = std::sync::OnceLock::new();
+    ROOTS.get_or_init(|| {
+        let sys_root = query_system_windows_directory();
+        let sys_drive = sys_root
+            .to_str()
+            .and_then(|s| s.split_once(':').map(|(d, _)| format!("{d}:")))
+            .unwrap_or_else(|| "C:".to_string());
+        let program_data = std::env::var_os("ProgramData")
+            .map(PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| PathBuf::from(format!("{sys_drive}\\ProgramData")));
+        let mut pf_dirs = Vec::new();
+        if let Some(pf) = std::env::var_os("ProgramFiles").filter(|s| !s.is_empty()) {
+            pf_dirs.push(PathBuf::from(pf));
+        }
+        if let Some(pf64) = std::env::var_os("ProgramW6432").filter(|s| !s.is_empty()) {
+            pf_dirs.push(PathBuf::from(pf64));
+        }
+        if pf_dirs.is_empty() {
+            pf_dirs.push(PathBuf::from(format!("{sys_drive}\\Program Files")));
+        }
+        build_windows_system_roots(&sys_root, &program_data, &pf_dirs)
+    })
+}
+
+fn current_self_exe_norm() -> Option<&'static str> {
+    static SELF_EXE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    SELF_EXE
+        .get_or_init(|| {
+            std::env::current_exe()
+                .ok()
+                .map(|p| crate::wfp::normalize_win_path(&p))
+                .filter(|s| !s.is_empty())
+        })
+        .as_deref()
+}
+
+pub(crate) fn is_windows_system_process_with_roots(
+    exe_path: &str,
+    exe_name: &str,
+    self_exe_norm: Option<&str>,
+    roots: &WindowsSystemRoots,
+) -> bool {
+    if exe_path.trim().is_empty() {
+        // Unreadable / PPL process where a valid executable path cannot be resolved -> exempt.
+        return true;
+    }
+    let norm = crate::wfp::normalize_win_path(Path::new(exe_path));
+    if norm.is_empty() || !crate::wfp::is_absolute_win_path(Path::new(&norm)) {
+        return true;
+    }
+    let effective_name = if !exe_name.trim().is_empty() {
+        exe_name.trim().to_ascii_lowercase()
+    } else {
+        norm.rsplit('\\').next().unwrap_or("").to_string()
+    };
+    if matches!(
+        effective_name.as_str(),
+        "antlane.exe" | "antlane-service.exe"
+    ) {
+        return true;
+    }
+    if self_exe_norm.is_some_and(|self_norm| self_norm == norm) {
+        return true;
+    }
+    if norm.starts_with(&roots.system_root_prefix) {
+        return true;
+    }
+    if norm.starts_with(&roots.defender_platform_prefix) {
+        return true;
+    }
+    if roots
+        .defender_program_files_prefixes
+        .iter()
+        .any(|prefix| norm.starts_with(prefix))
+    {
+        return true;
     }
     false
+}
+
+pub fn is_windows_system_process_path(exe_path: &str, exe_name: &str) -> bool {
+    is_windows_system_process_with_roots(
+        exe_path,
+        exe_name,
+        current_self_exe_norm(),
+        windows_system_roots(),
+    )
+}
+
+fn is_windows_system_exe(path: &str) -> bool {
+    is_windows_system_process_path(path, "")
 }
 
 fn strip_verbatim_prefix(path: &str) -> String {
@@ -6320,5 +6581,199 @@ mod tests {
         assert_eq!(pruned.len(), 1);
         assert_eq!(pruned[0].session_id, sid);
         assert!(!tracker.has_active_strict_run_sessions());
+    }
+
+    #[test]
+    fn windows_system_process_exemption_and_non_system_boundaries() {
+        let roots = build_windows_system_roots(
+            Path::new(r"D:\WinOS"),
+            Path::new(r"D:\ProgramData"),
+            &[
+                PathBuf::from(r"D:\Program Files"),
+                PathBuf::from(r"D:\Program Files (x86)"),
+            ],
+        );
+
+        // System root subdirectories & built-in components
+        for sys_path in [
+            r"D:\WinOS\System32\svchost.exe",
+            r"\\?\D:\WinOS\System32\lsass.exe",
+            r"d:/winos/syswow64/cmd.exe",
+            r"D:\WinOS\WinSxS\amd64_foo\tiworker.exe",
+            r"D:\WinOS\SystemApps\Microsoft.Windows.Search_cw5n1h2txyewy\SearchHost.exe",
+            r"D:\WinOS\explorer.exe",
+            r"D:\WinOS\System32\RuntimeBroker.exe",
+            r"D:\WinOS\System32\Taskmgr.exe",
+        ] {
+            assert!(
+                is_windows_system_process_with_roots(sys_path, "", None, &roots),
+                "expected system path to be exempt: {sys_path}"
+            );
+        }
+
+        // Windows Defender directories
+        for defender_path in [
+            r"D:\ProgramData\Microsoft\Windows Defender\Platform\4.18.24090.11-0\MsMpEng.exe",
+            r"D:\Program Files\Windows Defender\MpCmdRun.exe",
+        ] {
+            assert!(
+                is_windows_system_process_with_roots(defender_path, "", None, &roots),
+                "expected Defender path to be exempt: {defender_path}"
+            );
+        }
+
+        // Antlane own executables
+        assert!(is_windows_system_process_with_roots(
+            r"E:\Portable\antlane\antlane.exe",
+            "antlane.exe",
+            None,
+            &roots
+        ));
+        assert!(is_windows_system_process_with_roots(
+            r"D:\Program Files\Antlane\antlane-service.exe",
+            "antlane-service.exe",
+            None,
+            &roots
+        ));
+
+        // Self exe path match
+        assert!(is_windows_system_process_with_roots(
+            r"E:\Custom\bin\helper.exe",
+            "helper.exe",
+            Some(r"e:\custom\bin\helper.exe"),
+            &roots
+        ));
+
+        // Unreadable / PPL / empty or non-absolute paths -> exempt
+        assert!(is_windows_system_process_with_roots("", "", None, &roots));
+        assert!(is_windows_system_process_with_roots("   ", "", None, &roots));
+        assert!(is_windows_system_process_with_roots("Registry", "Registry", None, &roots));
+
+        // Non-system boundary: third-party apps, portable apps, WindowsApps (C:\ and multi-volume),
+        // prefix spoofing, and path traversal escaping SystemRoot MUST remain controlled (NOT exempt).
+        for controlled_path in [
+            r"D:\Program Files\Mozilla Firefox\firefox.exe",
+            r"D:\Program Files (x86)\Steam\steam.exe",
+            r"C:\Users\alice\Desktop\portable-curl.exe",
+            r"D:\Program Files\WindowsApps\Claude_1.1.799.0_x64__pzs8sxrjxfjjc\app\Claude.exe",
+            r"E:\WindowsApps\Microsoft.DesktopAppInstaller_1.24.0.0_x64__8wekyb3d8bbwe\winget.exe",
+            r"E:\WpSystem\S-1-5-21-1\WindowsApps\App_1.0.0.0_x64__8wekyb3d8bbwe\app.exe",
+            r"D:\WinOSFake\evil.exe",
+            r"D:\WinOS\..\Users\alice\evil.exe",
+            r"D:\ProgramData\Microsoft\Windows Defender\PlatformFake\evil.exe",
+            r"D:\Program Files\Windows Defender Fake\evil.exe",
+            r"C:\Windows\System32\svchost.exe", // different drive/root when SystemRoot is D:\WinOS
+        ] {
+            assert!(
+                !is_windows_system_process_with_roots(controlled_path, "", None, &roots),
+                "expected user/controlled path NOT to be exempt: {controlled_path}"
+            );
+        }
+
+        // Dynamic system root resolution via GetSystemWindowsDirectoryW
+        let resolved_sys_root = query_system_windows_directory();
+        assert!(!resolved_sys_root.as_os_str().is_empty());
+        let dynamic_svchost = resolved_sys_root.join("System32").join("svchost.exe");
+        assert!(is_windows_system_process_path(
+            &dynamic_svchost.to_string_lossy(),
+            "svchost.exe"
+        ));
+    }
+
+    #[test]
+    fn process_tree_tracker_caches_system_process_status_and_respects_child_inheritance() {
+        let tracker = ProcessTreeTracker::new();
+
+        // PID <= 4 and self PID are always exempt
+        assert!(tracker.is_windows_system_process(0));
+        assert!(tracker.is_windows_system_process(4));
+        assert!(tracker.is_windows_system_process(std::process::id()));
+
+        // Unreadable / nonexistent PID -> exempt (PPL safety)
+        assert!(tracker.is_windows_system_process(888_001));
+
+        // Seed system process and non-system WindowsApps process into ProcessTreeTracker cache
+        let sys_root = query_system_windows_directory();
+        let cmd_path = sys_root.join("System32").join("cmd.exe");
+        let sys_pid = 888_100;
+        tracker.seed_process_for_test(ProcessRecord {
+            pid: sys_pid,
+            creation_time: 100,
+            parent_pid: 4,
+            exe_path: cmd_path.to_string_lossy().to_string(),
+            exe_name: "cmd.exe".to_string(),
+            package_family_name: None,
+            kernel_package_family: false,
+            matched_rule_id: None,
+            strict_conflict_blocked: false,
+            root_process_name: None,
+            evaluated_epoch: 0,
+            evaluated_roots_epoch: 0,
+            last_seen: Instant::now(),
+            exited: false,
+        });
+        assert!(tracker.is_windows_system_process(sys_pid));
+
+        let wa_pid = 888_101;
+        tracker.seed_process_for_test(ProcessRecord {
+            pid: wa_pid,
+            creation_time: 200,
+            parent_pid: sys_pid, // spawned by system cmd.exe, no explicit rule inherited
+            exe_path: r"C:\Program Files\WindowsApps\Claude_1.1.799.0_x64__pzs8sxrjxfjjc\app\Claude.exe".to_string(),
+            exe_name: "claude.exe".to_string(),
+            package_family_name: Some("claude_pzs8sxrjxfjjc".to_string()),
+            kernel_package_family: false,
+            matched_rule_id: None,
+            strict_conflict_blocked: false,
+            root_process_name: None,
+            evaluated_epoch: 0,
+            evaluated_roots_epoch: 0,
+            last_seen: Instant::now(),
+            exited: false,
+        });
+        // Without explicit rule inheritance, child uses its own path -> NOT exempt!
+        assert!(!tracker.is_windows_system_process(wa_pid));
+        let identity = tracker.get_cached_process_identity(wa_pid);
+        assert!(!identity.is_windows_system_process);
+        assert_eq!(identity.exe_name, "claude.exe");
+
+        // When explicit AppRule (include_children: true) matches parent, child resolves explicit rule (Level 1)
+        let rule_id = Uuid::new_v4();
+        tracker.update_rules(&[AppRule {
+            id: rule_id,
+            name: "CmdProxy".to_string(),
+            enabled: true,
+            match_mode: MatchMode::ExecutablePath,
+            pattern: cmd_path.to_string_lossy().to_string(),
+            include_children: true,
+            kill_switch: false,
+            action: antlane_common::RuleAction::Proxy {
+                proxy_id: antlane_common::BUILTIN_MIHOMO_PROXY_ID,
+            },
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+        }]);
+        let child_resolved = tracker
+            .resolve_record(ProcessRecord {
+                pid: 888_102,
+                creation_time: 250,
+                parent_pid: sys_pid,
+                exe_path: r"C:\Program Files\nodejs\node.exe".to_string(),
+                exe_name: "node.exe".to_string(),
+                package_family_name: None,
+                kernel_package_family: false,
+                matched_rule_id: None,
+                strict_conflict_blocked: false,
+                root_process_name: None,
+                evaluated_epoch: 0,
+                evaluated_roots_epoch: 0,
+                last_seen: Instant::now(),
+                exited: false,
+            })
+            .expect("child of explicit AppRule with include_children must resolve");
+        assert_eq!(child_resolved.rule.id, rule_id);
+        assert!(!tracker.is_windows_system_process(888_102));
     }
 }

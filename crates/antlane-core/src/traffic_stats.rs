@@ -3,9 +3,10 @@ use crate::mihomo::MihomoConnectionsSnapshot;
 use antlane_common::{
     parse_custom_proxy_mihomo_name, AppConfig, MihomoMode, MihomoProxiesSnapshot,
     ProxyServerConfig, TrafficAppStat, TrafficBucketPoint, TrafficBucketWindow, TrafficProxyStat,
-    TrafficRuleStat, TrafficStatsSnapshot, KS_AUTO_GROUP_PREFIX, MIXED_PORT_LISTENER_NAME,
-    SYSTEM_UPDATER_LISTENER_NAME, TRAFFIC_APP_RULES_SUMMARY_KEY, TRAFFIC_MIXED_PORT_KEY,
-    TRAFFIC_RUN_SESSION_KEY, TRAFFIC_SYSTEM_UPDATER_KEY, TRAFFIC_WSL_PROXY_KEY,
+    TrafficRuleStat, TrafficStatsSnapshot, DEFAULT_POLICY_RULE_ID, KS_AUTO_GROUP_PREFIX,
+    MIXED_PORT_LISTENER_NAME, SYSTEM_UPDATER_LISTENER_NAME, TRAFFIC_APP_RULES_SUMMARY_KEY,
+    TRAFFIC_DEFAULT_POLICY_KEY, TRAFFIC_MIXED_PORT_KEY, TRAFFIC_RUN_SESSION_KEY,
+    TRAFFIC_SYSTEM_UPDATER_KEY, TRAFFIC_WSL_PROXY_KEY,
 };
 use anyhow::{bail, Result};
 use dashmap::DashMap;
@@ -372,6 +373,16 @@ impl TrafficStatsCollector {
         kill_switch: bool,
     ) -> FlowTrafficGuard {
         let flow_id = self.next_flow_id.fetch_add(1, Ordering::Relaxed);
+        let default_rule_id_str = DEFAULT_POLICY_RULE_ID.to_string();
+        let (rule_key, rule_name) =
+            if rule_key == TRAFFIC_DEFAULT_POLICY_KEY || rule_key == default_rule_id_str {
+                (
+                    TRAFFIC_DEFAULT_POLICY_KEY.to_string(),
+                    TRAFFIC_DEFAULT_POLICY_KEY.to_string(),
+                )
+            } else {
+                (rule_key, rule_name)
+            };
         let flow = Arc::new(ActiveRelayFlow {
             flow_id,
             rule_key,
@@ -917,23 +928,30 @@ impl TrafficStatsCollector {
                     .add_delta(counter.upload_bytes, counter.download_bytes, counter.connections);
             }
 
-            for (rule_key, rule_entry) in &hour.rules {
+            for (raw_rule_key, rule_entry) in &hour.rules {
                 if !rule_entry.total.has_bytes() {
                     continue;
                 }
+                let default_rule_id_str = DEFAULT_POLICY_RULE_ID.to_string();
+                let rule_key = if raw_rule_key == &default_rule_id_str {
+                    TRAFFIC_DEFAULT_POLICY_KEY.to_string()
+                } else {
+                    raw_rule_key.clone()
+                };
                 let resolved_rule_name = if rule_key == TRAFFIC_MIXED_PORT_KEY
                     || rule_key == TRAFFIC_SYSTEM_UPDATER_KEY
                     || rule_key == TRAFFIC_WSL_PROXY_KEY
                     || rule_key == TRAFFIC_RUN_SESSION_KEY
+                    || rule_key == TRAFFIC_DEFAULT_POLICY_KEY
                 {
                     rule_key.clone()
                 } else {
                     live_rule_names
-                        .get(rule_key)
+                        .get(&rule_key)
                         .cloned()
                         .unwrap_or_else(|| rule_entry.rule_name.clone())
                 };
-                let agg_rule = rules_map.entry(rule_key.clone()).or_insert_with(|| AggRule {
+                let agg_rule = rules_map.entry(rule_key).or_insert_with(|| AggRule {
                     rule_name: resolved_rule_name.clone(),
                     counter: TrafficCounter::default(),
                     apps: HashMap::new(),
@@ -1090,6 +1108,7 @@ impl TrafficStatsCollector {
                 || rule.rule_key == TRAFFIC_SYSTEM_UPDATER_KEY
                 || rule.rule_key == TRAFFIC_WSL_PROXY_KEY
                 || rule.rule_key == TRAFFIC_RUN_SESSION_KEY
+                || rule.rule_key == TRAFFIC_DEFAULT_POLICY_KEY
             {
                 scoped_rules.push(TrafficRuleStat {
                     rule_key: rule.rule_key,
@@ -2593,6 +2612,116 @@ mod tests {
         assert!(std_snap.apps.is_empty());
         let json = serde_json::to_string(&std_snap).unwrap();
         assert!(!json.contains("secret-tool.exe"));
+        assert!(!json.contains("alice"));
+    }
+
+    #[test]
+    fn default_policy_traffic_maps_rule_id_to_reserved_key_and_redacts_for_standard_user() {
+        let collector = TrafficStatsCollector::new_in_memory();
+        let explicit_rule_id = Uuid::new_v4();
+        let mut cfg = AppConfig::default();
+        cfg.rules.push(antlane_common::AppRule {
+            id: explicit_rule_id,
+            name: "ExplicitRule".to_string(),
+            enabled: true,
+            match_mode: antlane_common::MatchMode::ProcessName,
+            pattern: "explicit.exe".to_string(),
+            include_children: false,
+            kill_switch: false,
+            action: antlane_common::RuleAction::Proxy {
+                proxy_id: antlane_common::BUILTIN_MIHOMO_PROXY_ID,
+            },
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+        });
+        collector.update_routing_context(
+            MihomoMode::Rule,
+            None,
+            Arc::new(Vec::new()),
+        );
+
+        let guard = collector.register_flow(
+            FlowProto::Tcp,
+            Some(54321),
+            DEFAULT_POLICY_RULE_ID.to_string(),
+            "默认策略".to_string(),
+            r"c:\users\alice\default-app.exe".to_string(),
+            "default-app.exe".to_string(),
+            r"C:\Users\alice\default-app.exe".to_string(),
+            None,
+            false,
+        );
+        guard.add_up(150);
+        guard.add_down(650);
+        drop(guard);
+
+        let explicit_guard = collector.register_flow(
+            FlowProto::Tcp,
+            Some(54322),
+            explicit_rule_id.to_string(),
+            "ExplicitRule".to_string(),
+            r"c:\users\alice\explicit.exe".to_string(),
+            "explicit.exe".to_string(),
+            r"C:\Users\alice\explicit.exe".to_string(),
+            None,
+            false,
+        );
+        explicit_guard.add_up(100);
+        explicit_guard.add_down(300);
+        drop(explicit_guard);
+
+        let h = current_utc_hour_epoch();
+        let windows = vec![TrafficBucketWindow {
+            start_hour_epoch: h,
+            end_hour_epoch: h + 1,
+        }];
+
+        let admin = collector.query_for_caller(&windows, &cfg, true).unwrap();
+        assert_eq!(admin.rules.len(), 2);
+        let default_row = admin
+            .rules
+            .iter()
+            .find(|r| r.rule_key == TRAFFIC_DEFAULT_POLICY_KEY)
+            .expect("missing __default_policy__ row");
+        assert_eq!(default_row.rule_name, TRAFFIC_DEFAULT_POLICY_KEY);
+        assert_eq!(default_row.upload_bytes, 150);
+        assert_eq!(default_row.download_bytes, 650);
+        assert_eq!(default_row.apps.len(), 1);
+        assert_eq!(default_row.apps[0].app_name, "default-app.exe");
+
+        let explicit_row = admin
+            .rules
+            .iter()
+            .find(|r| r.rule_key == explicit_rule_id.to_string())
+            .expect("missing explicit rule row");
+        assert_eq!(explicit_row.upload_bytes, 100);
+        assert_eq!(explicit_row.download_bytes, 300);
+
+        let std_snap = collector.query_for_caller(&windows, &cfg, false).unwrap();
+        assert_eq!(std_snap.rules.len(), 2);
+        let std_default = std_snap
+            .rules
+            .iter()
+            .find(|r| r.rule_key == TRAFFIC_DEFAULT_POLICY_KEY)
+            .expect("standard user should keep __default_policy__ aggregate row");
+        assert_eq!(std_default.upload_bytes, 150);
+        assert_eq!(std_default.download_bytes, 650);
+        assert!(std_default.apps.is_empty());
+
+        let std_summary = std_snap
+            .rules
+            .iter()
+            .find(|r| r.rule_key == TRAFFIC_APP_RULES_SUMMARY_KEY)
+            .expect("explicit rules must remain distinct in __app_rules_summary__");
+        assert_eq!(std_summary.upload_bytes, 100);
+        assert_eq!(std_summary.download_bytes, 300);
+        assert!(std_snap.apps.is_empty());
+
+        let json = serde_json::to_string(&std_snap).unwrap();
+        assert!(!json.contains("default-app.exe"));
+        assert!(!json.contains("explicit.exe"));
         assert!(!json.contains("alice"));
     }
 }
