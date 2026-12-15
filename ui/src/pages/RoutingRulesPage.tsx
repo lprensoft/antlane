@@ -7,6 +7,10 @@ import {
   type ProviderQueueSnapshot,
 } from "../providerHelpers";
 import {
+  formatPresetConflictError,
+  isPresetChangedConflict,
+} from "../presetConflict";
+import {
   BUILTIN_TEMPLATE_CLASH_FILTER_ID,
   BUILTIN_TEMPLATE_CLASH_MINIMAL_ID,
   customProxyMihomoName,
@@ -17,6 +21,7 @@ import {
   type MihomoProxiesSnapshot,
   type MihomoRuleItem,
   type MihomoRuleProviderInfo,
+  type PresetConcurrencyToken,
   type RoutingTemplate,
   type SubscriptionRoutingState,
   type SubscriptionRoutingSummary,
@@ -73,6 +78,7 @@ interface RoutingRulesPageProps {
   ruleProviderQueueState: ProviderQueueSnapshot;
   routingTemplates: RoutingTemplate[];
   activeRoutingTemplateId: string | null;
+  presetToken?: PresetConcurrencyToken;
   subscriptionRouting: SubscriptionRoutingSummary | null;
   locale: Locale;
   t: (key: TranslationKey, params?: Record<string, string | number>) => string;
@@ -80,7 +86,10 @@ interface RoutingRulesPageProps {
   onRefreshRuleProviders: (silent?: boolean) => Promise<void>;
   onUpdateRuleProvider: (name: string) => Promise<void>;
   onUpdateAllRuleProviders: () => Promise<void>;
-  onSaveMihomoPatch: (patch: Partial<MihomoConfig>) => Promise<boolean>;
+  onSaveMihomoPatch: (
+    patch: Partial<MihomoConfig>,
+    tokenOverride?: PresetConcurrencyToken,
+  ) => Promise<boolean>;
   onTemplatesChanged: () => Promise<void>;
   onGoProfiles: () => void;
   onError: (msg: string | null) => void;
@@ -268,6 +277,7 @@ export function RoutingRulesPage({
   ruleProviderQueueState,
   routingTemplates,
   activeRoutingTemplateId,
+  presetToken,
   subscriptionRouting,
   locale,
   t,
@@ -282,6 +292,7 @@ export function RoutingRulesPage({
 }: RoutingRulesPageProps) {
   const copiedTimerRef = useRef<number | null>(null);
   const viewportRef = useRef<HTMLDivElement | null>(null);
+  const customRulesTokenRef = useRef<PresetConcurrencyToken | undefined>(undefined);
 
   // Active rules viewer state
   const [search, setSearch] = useState("");
@@ -735,6 +746,9 @@ export function RoutingRulesPage({
     }
     onError(null);
     setCustomRulesNotice(null);
+    if (!customRulesDirty) {
+      customRulesTokenRef.current = presetToken;
+    }
     setCustomRulesDirty(true);
     setCustomRulesDraft((prev) => [...prev, line]);
     setNewRulePayload("");
@@ -744,6 +758,9 @@ export function RoutingRulesPage({
     const nextIdx = idx + delta;
     if (nextIdx < 0 || nextIdx >= customRulesDraft.length) return;
     setCustomRulesNotice(null);
+    if (!customRulesDirty) {
+      customRulesTokenRef.current = presetToken;
+    }
     setCustomRulesDirty(true);
     setCustomRulesDraft((prev) => {
       const copy = [...prev];
@@ -755,22 +772,30 @@ export function RoutingRulesPage({
 
   const handleRemoveCustomRule = (idx: number) => {
     setCustomRulesNotice(null);
+    if (!customRulesDirty) {
+      customRulesTokenRef.current = presetToken;
+    }
     setCustomRulesDirty(true);
     setCustomRulesDraft((prev) => prev.filter((_, i) => i !== idx));
   };
 
   const handleDiscardCustomRules = () => {
     setCustomRulesNotice(null);
+    customRulesTokenRef.current = undefined;
     setCustomRulesDraft(savedCustomRules);
     setCustomRulesDirty(false);
   };
 
   const handleSaveCustomRules = async () => {
     setCustomRulesNotice(null);
-    const ok = await onSaveMihomoPatch({
-      custom_rules: customRulesDraft,
-    });
+    const ok = await onSaveMihomoPatch(
+      {
+        custom_rules: customRulesDraft,
+      },
+      customRulesTokenRef.current ?? presetToken,
+    );
     if (ok) {
+      customRulesTokenRef.current = undefined;
       setCustomRulesDirty(false);
       setCustomRulesNotice(t("routing.savedNotice"));
       if (mihomoRunning) {
@@ -888,11 +913,16 @@ export function RoutingRulesPage({
     setTplStrippedNotice(null);
     setTplBusy(true);
     try {
-      await api.applyRoutingTemplate(id);
+      await api.applyRoutingTemplate(id, presetToken);
       await onTemplatesChanged();
       setTplNotice(t("routing.tplAppliedNotice", { name: displayName }));
     } catch (err) {
-      onError(String(err));
+      if (isPresetChangedConflict(err)) {
+        onError(formatPresetConflictError(err, t));
+        await onTemplatesChanged();
+      } else {
+        onError(String(err));
+      }
     } finally {
       setTplBusy(false);
     }

@@ -1,6 +1,14 @@
 export const BUILTIN_MIHOMO_PROXY_ID = "00000000-0000-4000-8000-6d69686f6d6f";
+export const DEFAULT_POLICY_RULE_ID = "00000000-0000-4000-8000-646566706f6c";
+export const DEFAULT_PRESET_ID = "00000000-0000-4000-8000-646566707273";
 export const BUILTIN_TEMPLATE_CLASH_FILTER_ID = "00000000-0000-4000-8000-74706c66696c";
 export const BUILTIN_TEMPLATE_CLASH_MINIMAL_ID = "00000000-0000-4000-8000-74706c6d696e";
+export const MAX_PRESETS = 32;
+export const MAX_PRESET_NAME_CHARS = 80;
+
+export const PRESET_CHANGED_CONFLICT = "PRESET_CHANGED_CONFLICT";
+export const PENDING_RECOVERY_REQUIRED = "PENDING_RECOVERY_REQUIRED";
+export const WIFI_PERMISSION_REQUIRED = "wifi_permission_required";
 
 export const CUSTOM_PROXY_MIHOMO_PREFIX = "antlane-custom-";
 
@@ -451,9 +459,155 @@ export interface RuleDeleteResult {
   apply_error?: string | null;
 }
 
+export type DefaultAppPolicy =
+  | { type: "direct" }
+  | {
+      type: "proxy";
+      mihomo_target?: string | null;
+      allow_quic?: boolean;
+    }
+  | { type: "block" };
+
+export type GroupSelectionsState =
+  | "fresh_blank"
+  | "legacy_migrated_pending_capture"
+  | "snapshot";
+
+export interface ConfigPreset {
+  id: string;
+  name: string;
+  default_app_policy: DefaultAppPolicy;
+  rules: AppRule[];
+  active_profile_id?: string | null;
+  active_routing_template_id?: string | null;
+  mihomo_mode: MihomoMode;
+  group_selections: Record<string, string>;
+  group_selections_state: GroupSelectionsState;
+  allow_standard_user_switch: boolean;
+  pending_selection_caller_elevated?: boolean | null;
+  pending_unverified_groups?: string[];
+  created_at_ms: number;
+  updated_at_ms: number;
+}
+
+export interface ConfigPresetInput {
+  id?: string | null;
+  name: string;
+  default_app_policy: DefaultAppPolicy;
+  active_profile_id?: string | null;
+  active_routing_template_id?: string | null;
+  mihomo_mode: MihomoMode;
+  allow_standard_user_switch: boolean;
+}
+
+export interface PresetSummary {
+  id: string;
+  name: string;
+  is_builtin: boolean;
+  is_active: boolean;
+  default_app_policy: DefaultAppPolicy;
+  rules_count: number;
+  enabled_rules_count: number;
+  active_profile_id?: string | null;
+  active_profile_name?: string | null;
+  active_routing_template_id?: string | null;
+  active_routing_template_name?: string | null;
+  mihomo_mode: MihomoMode;
+  group_selections_count: number;
+  group_selections_state: GroupSelectionsState;
+  allow_standard_user_switch: boolean;
+  profile_valid: boolean;
+  template_valid: boolean;
+  proxies_valid: boolean;
+  reference_errors: string[];
+  created_at_ms: number;
+  updated_at_ms: number;
+}
+
+export interface PresetRegistrySnapshot {
+  active_preset_id: string;
+  revision: number;
+  presets: PresetSummary[];
+}
+
+export interface PresetSwitchResult {
+  committed: boolean;
+  active_preset_id: string;
+  apply_error?: string | null;
+  warnings: string[];
+}
+
+export interface PresetSaveResult {
+  persisted: boolean;
+  preset: PresetSummary;
+  revision: number;
+  apply_error?: string | null;
+}
+
+export interface PresetDeleteResult {
+  preset_id: string;
+  revision: number;
+}
+
+export interface MinimalPresetItem {
+  id: string;
+  name: string;
+  allow_standard_user_switch: boolean;
+}
+
+export interface PresetConcurrencyToken {
+  expectedPresetId?: string | null;
+  expectedRevision?: number | null;
+}
+
+export type AutomationFallback = "keep_current" | "switch_to_default";
+
+export interface WifiAutomationRule {
+  id: string;
+  enabled: boolean;
+  ssid: string;
+  target_preset_id: string;
+}
+
+export interface AutomationConfig {
+  enabled: boolean;
+  fallback: AutomationFallback;
+  wifi_rules: WifiAutomationRule[];
+}
+
+export type WlanProbeState =
+  | { type: "connected"; ssids: string[] }
+  | { type: "disconnected" }
+  | { type: "unavailable"; reason: string };
+
+export interface AutomationRuntimeStatus {
+  wlan_supported: boolean;
+  wlan_state?: WlanProbeState | null;
+  current_ssids: string[];
+  current_ssid?: string | null;
+  last_matched_rule_id?: string | null;
+  last_switched_preset_id?: string | null;
+  last_switch_at_ms?: number | null;
+  last_error?: string | null;
+}
+
+export interface AutomationRuntimeSummary {
+  enabled: boolean;
+  wlan_state?: WlanProbeState | null;
+  current_ssids: string[];
+  last_triggered_rule?: string | null;
+  last_error?: string | null;
+}
+
+export interface AutomationStatusSnapshot {
+  config: AutomationConfig;
+  runtime: AutomationRuntimeStatus;
+}
+
 export interface AppConfig {
   engine_enabled: boolean;
   default_proxy_id?: string | null;
+  default_app_policy?: DefaultAppPolicy;
   proxies: ProxyServerConfig[];
   rules: AppRule[];
   block_ipv6_on_proxy: boolean;
@@ -595,6 +749,12 @@ export interface EngineStatus {
   started_at_ms?: number;
   mihomo?: MihomoStatus;
   wsl_status?: WslRuntimeStatus;
+  active_preset_id?: string;
+  active_preset_name?: string;
+  presets_revision?: number;
+  active_default_policy?: DefaultAppPolicy;
+  presets_count?: number;
+  automation?: AutomationRuntimeSummary;
 }
 
 export interface MinimalEngineStatus {
@@ -609,6 +769,9 @@ export interface MinimalEngineStatus {
   mixed_port_enabled: boolean;
   mixed_port?: number | null;
   started_at_ms: number;
+  active_preset_id?: string;
+  active_preset_name?: string;
+  presets?: MinimalPresetItem[];
 }
 
 export type BackendStartupPhase = "checking" | "starting" | "running" | "failed";
@@ -751,6 +914,7 @@ export const TRAFFIC_SYSTEM_UPDATER_KEY = "__system_updater__";
 export const TRAFFIC_WSL_PROXY_KEY = "__wsl_proxy__";
 export const TRAFFIC_APP_RULES_SUMMARY_KEY = "__app_rules_summary__";
 export const TRAFFIC_RUN_SESSION_KEY = "__cli_run__";
+export const TRAFFIC_DEFAULT_POLICY_KEY = "__default_policy__";
 
 export type TrafficRange =
   | "today"

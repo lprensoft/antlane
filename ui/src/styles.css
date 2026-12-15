@@ -6557,3 +6557,117 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
     max-width: 320px;
   }
 }
+
+/* Dashboard Header Status Pill & Top-Row Clickable Cards */
+.dash-header-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.dash-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: var(--control-height-sm);
+  padding: 0 11px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+  border: 1px solid var(--border);
+  background: var(--card-bg);
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.dash-status-pill.is-ok {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+
+.dash-status-pill.is-warn {
+  background: var(--warn-soft);
+  border-color: var(--warn-border);
+  color: var(--warn);
+}
+
+.dash-status-pill.is-err {
+  background: var(--danger-soft);
+  border-color: var(--danger-border);
+  color: var(--danger);
+}
+
+.dash-card.is-clickable {
+  cursor: pointer;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.dash-card.is-clickable:hover {
+  border-color: var(--border-strong);
+  background: var(--card-hover);
+}
+
+.dash-card.is-clickable:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.dash-profile-name.is-warn-text {
+  color: var(--warn);
+}
+
+.dash-profile-name.is-muted-text {
+  color: var(--muted);
+  font-weight: 400;
+}
+
+/* Automation Page Table & Modal Helpers */
+.automation-rules-table {
+  min-width: 520px;
+}
+
+.automation-rules-table th.col-ssid,
+.automation-rules-table td.col-ssid {
+  width: auto;
+  text-align: left;
+}
+
+.automation-rules-table th.col-preset,
+.automation-rules-table td.col-preset {
+  width: 210px;
+  text-align: left;
+}
+
+.automation-rules-table th.col-actions,
+.automation-rules-table td.col-actions {
+  width: 96px;
+}
+
+.automation-ssid-cell {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.automation-ssid-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+  color: var(--text);
+}
+
+.automation-ssid-input-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.automation-ssid-input-row .input {
+  flex: 1 1 200px;
+  min-width: 0;
+}

@@ -14,12 +14,17 @@ import {
   toggleSingleGroupCollapse,
 } from "../proxyGroupCollapse";
 import {
+  formatPresetConflictError,
+  isPresetChangedConflict,
+} from "../presetConflict";
+import {
   customProxyMihomoName,
   type MihomoConfig,
   type MihomoMode,
   type MihomoProxiesSnapshot,
   type MihomoProxyGroup,
   type MihomoStatus,
+  type PresetConcurrencyToken,
   type ProxyServerConfig,
 } from "../types";
 import {
@@ -41,6 +46,7 @@ import {
 
 interface MihomoProxiesPanelProps {
   mihomoStatus?: MihomoStatus;
+  presetToken?: PresetConcurrencyToken;
   snapshot: MihomoProxiesSnapshot | null;
   customProxies?: ProxyServerConfig[];
   loading: boolean;
@@ -95,6 +101,7 @@ function delayToneClass(delayMs: number | null | undefined, timedOut?: boolean):
 
 export function MihomoProxiesPanel({
   mihomoStatus,
+  presetToken,
   snapshot,
   customProxies,
   loading,
@@ -196,10 +203,15 @@ export function MihomoProxiesPanel({
     onError(null);
     setSwitchingKey(`${groupName}::${nodeName}`);
     try {
-      await api.selectMihomoProxy(groupName, nodeName);
+      await api.selectMihomoProxy(groupName, nodeName, presetToken);
       await Promise.all([onRefreshSnapshot(), onRefreshStatus(true)]);
     } catch (err) {
-      onError(String(err));
+      if (isPresetChangedConflict(err)) {
+        onError(formatPresetConflictError(err, t));
+        await Promise.all([onRefreshStatus(true), onRefreshSnapshot()]);
+      } else {
+        onError(String(err));
+      }
     } finally {
       setSwitchingKey(null);
     }

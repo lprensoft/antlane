@@ -2,12 +2,16 @@ import { invoke } from "@tauri-apps/api/core";
 import type {
   AiServiceProbeResult,
   AppRule,
+  AutomationConfig,
+  AutomationStatusSnapshot,
   BackendStartupStatus,
   BackupImportResult,
   BackupPreview,
   BackupUiPrefs,
   CliEntrypointStatus,
+  ConfigPresetInput,
   ConnectionEvent,
+  DefaultAppPolicy,
   DirectBypassConfig,
   EngineStatus,
   ExitIpInfo,
@@ -32,6 +36,11 @@ import type {
   MinimalEngineStatus,
   PickedBackupFile,
   PickedYamlFile,
+  PresetConcurrencyToken,
+  PresetDeleteResult,
+  PresetRegistrySnapshot,
+  PresetSaveResult,
+  PresetSwitchResult,
   ProxyHealthStatus,
   ProxyServerConfig,
   ResolvedRuleTarget,
@@ -51,6 +60,16 @@ import type {
   WindowsServiceState,
   WslProxyConfig,
 } from "./types";
+
+function withPresetToken(token?: PresetConcurrencyToken): {
+  expectedPresetId: string | null;
+  expectedRevision: number | null;
+} {
+  return {
+    expectedPresetId: token?.expectedPresetId ?? null,
+    expectedRevision: token?.expectedRevision ?? null,
+  };
+}
 
 export const api = {
   isGuiElevated: () => invoke<boolean>("is_gui_elevated"),
@@ -82,8 +101,16 @@ export const api = {
   deleteProxy: (proxyId: string) => invoke<void>("delete_proxy", { proxyId }),
   testProxy: (proxy: ProxyServerConfig) =>
     invoke<ProxyHealthStatus>("test_proxy", { proxy }),
-  saveRule: (rule: AppRule) => invoke<RuleSaveResult>("save_rule", { rule }),
-  deleteRule: (ruleId: string) => invoke<RuleDeleteResult>("delete_rule", { ruleId }),
+  saveRule: (rule: AppRule, token?: PresetConcurrencyToken) =>
+    invoke<RuleSaveResult>("save_rule", {
+      rule,
+      ...withPresetToken(token),
+    }),
+  deleteRule: (ruleId: string, token?: PresetConcurrencyToken) =>
+    invoke<RuleDeleteResult>("delete_rule", {
+      ruleId,
+      ...withPresetToken(token),
+    }),
   emergencyUnlock: () => invoke<void>("emergency_unlock"),
   syncWfp: () => invoke<void>("sync_wfp"),
   reloadWinDivert: () => invoke<void>("reload_windivert"),
@@ -95,10 +122,24 @@ export const api = {
   inspectRuleTargetPath: (rawPath: string) =>
     invoke<ResolvedRuleTarget | null>("inspect_rule_target_path", { rawPath }),
   pickDirectory: () => invoke<string | null>("pick_directory"),
-  saveMihomoConfig: (config: MihomoConfig, applyBundledBinaryName = false) =>
-    invoke<void>("save_mihomo_config", { config, applyBundledBinaryName }),
-  saveUserMihomoConfig: (patch: UserMihomoConfigPatch) =>
-    invoke<void>("save_user_mihomo_config", { patch }),
+  saveMihomoConfig: (
+    config: MihomoConfig,
+    applyBundledBinaryName = false,
+    token?: PresetConcurrencyToken,
+  ) =>
+    invoke<void>("save_mihomo_config", {
+      config,
+      applyBundledBinaryName,
+      ...withPresetToken(token),
+    }),
+  saveUserMihomoConfig: (
+    patch: UserMihomoConfigPatch,
+    token?: PresetConcurrencyToken,
+  ) =>
+    invoke<void>("save_user_mihomo_config", {
+      patch,
+      ...withPresetToken(token),
+    }),
   pickAndImportMihomoYaml: () =>
     invoke<MihomoProfile | null>("pick_and_import_mihomo_yaml"),
   pickAndSetCustomMihomoBinary: () =>
@@ -145,8 +186,11 @@ export const api = {
     }>("get_profiles_refresh_state"),
   ackProfilesRefresh: (batchId: number) =>
     invoke<void>("ack_profiles_refresh", { batchId }),
-  activateMihomoProfile: (id: string) =>
-    invoke<void>("activate_mihomo_profile", { id }),
+  activateMihomoProfile: (id: string, token?: PresetConcurrencyToken) =>
+    invoke<void>("activate_mihomo_profile", {
+      id,
+      ...withPresetToken(token),
+    }),
   deleteMihomoProfile: (id: string) =>
     invoke<void>("delete_mihomo_profile", { id }),
   listRoutingTemplates: () =>
@@ -172,18 +216,32 @@ export const api = {
       sourceId: params.sourceId,
       name: params.name ?? null,
     }),
-  applyRoutingTemplate: (id: string | null) =>
-    invoke<void>("apply_routing_template", { id }),
+  applyRoutingTemplate: (id: string | null, token?: PresetConcurrencyToken) =>
+    invoke<void>("apply_routing_template", {
+      id,
+      ...withPresetToken(token),
+    }),
   deleteRoutingTemplate: (id: string) =>
     invoke<void>("delete_routing_template", { id }),
   pickRoutingTemplateYamlFile: () =>
     invoke<PickedYamlFile | null>("pick_routing_template_yaml_file"),
-  setMihomoMode: (mode: MihomoMode) =>
-    invoke<void>("set_mihomo_mode", { mode }),
+  setMihomoMode: (mode: MihomoMode, token?: PresetConcurrencyToken) =>
+    invoke<void>("set_mihomo_mode", {
+      mode,
+      ...withPresetToken(token),
+    }),
   getMihomoProxies: () =>
     invoke<MihomoProxiesSnapshot>("get_mihomo_proxies"),
-  selectMihomoProxy: (group: string, proxy: string) =>
-    invoke<void>("select_mihomo_proxy", { group, proxy }),
+  selectMihomoProxy: (
+    group: string,
+    proxy: string,
+    token?: PresetConcurrencyToken,
+  ) =>
+    invoke<void>("select_mihomo_proxy", {
+      group,
+      proxy,
+      ...withPresetToken(token),
+    }),
   testMihomoProxyDelay: (proxy: string, url?: string | null, timeoutMs?: number | null) =>
     invoke<MihomoDelayResult>("test_mihomo_proxy_delay", { proxy, url: url ?? null, timeoutMs: timeoutMs ?? null }),
   testMihomoGroupDelay: (group: string, url?: string | null, timeoutMs?: number | null) =>
@@ -291,4 +349,37 @@ export const api = {
     invoke<BackupPreview>("preview_config_backup", { jsonContent, passphrase }),
   importConfigBackup: (jsonContent: string, passphrase: string | null) =>
     invoke<BackupImportResult>("import_config_backup", { jsonContent, passphrase }),
+  listPresets: () => invoke<PresetRegistrySnapshot>("list_presets"),
+  switchPreset: (presetId: string) =>
+    invoke<PresetSwitchResult>("switch_preset", { presetId }),
+  savePreset: (params: {
+    preset: ConfigPresetInput;
+    cloneFromId?: string | null;
+    expectedPresetId?: string | null;
+    expectedRevision?: number | null;
+  }) =>
+    invoke<PresetSaveResult>("save_preset", {
+      preset: params.preset,
+      cloneFromId: params.cloneFromId ?? null,
+      expectedPresetId: params.expectedPresetId ?? null,
+      expectedRevision: params.expectedRevision ?? null,
+    }),
+  duplicatePreset: (sourcePresetId: string, name: string) =>
+    invoke<PresetSaveResult>("duplicate_preset", { sourcePresetId, name }),
+  deletePreset: (presetId: string) =>
+    invoke<PresetDeleteResult>("delete_preset", { presetId }),
+  setDefaultAppPolicy: (
+    policy: DefaultAppPolicy,
+    token?: PresetConcurrencyToken,
+  ) =>
+    invoke<PresetSaveResult>("set_default_app_policy", {
+      policy,
+      ...withPresetToken(token),
+    }),
+  getAutomationStatus: () =>
+    invoke<AutomationStatusSnapshot>("get_automation_status"),
+  saveAutomationConfig: (config: AutomationConfig) =>
+    invoke<AutomationStatusSnapshot>("save_automation_config", { config }),
+  refreshWifiStatus: () =>
+    invoke<AutomationStatusSnapshot>("refresh_wifi_status"),
 };

@@ -1,7 +1,11 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { api } from "../api";
 import type { TranslationKey } from "../i18n";
-import type { Locale, MihomoProfile } from "../types";
+import {
+  formatPresetConflictError,
+  isPresetChangedConflict,
+} from "../presetConflict";
+import type { Locale, MihomoProfile, PresetConcurrencyToken } from "../types";
 import {
   CheckCircleIcon,
   ClockIcon,
@@ -27,6 +31,7 @@ import {
 interface ProfilesPageProps {
   profiles: MihomoProfile[];
   activeProfileId: string | null;
+  presetToken?: PresetConcurrencyToken;
   refreshingAll: boolean;
   serviceOffline: boolean;
   locale: Locale;
@@ -78,6 +83,7 @@ function formatExpireDate(expireSecs: number, locale: Locale): string {
 export function ProfilesPage({
   profiles,
   activeProfileId,
+  presetToken,
   refreshingAll,
   serviceOffline,
   locale,
@@ -264,11 +270,16 @@ export function ProfilesPage({
     onError(null);
     setBusyProfileId(id);
     try {
-      await api.activateMihomoProfile(id);
+      await api.activateMihomoProfile(id, presetToken);
       await onRefreshProfiles();
       await onStatusRefresh();
     } catch (err) {
-      onError(String(err));
+      if (isPresetChangedConflict(err)) {
+        onError(formatPresetConflictError(err, t));
+        await Promise.all([onRefreshProfiles(), onStatusRefresh()]);
+      } else {
+        onError(String(err));
+      }
     } finally {
       setBusyProfileId(null);
     }

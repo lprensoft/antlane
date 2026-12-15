@@ -8,10 +8,17 @@ import { UpdateModal } from "./components/UpdateModal";
 import { useI18n } from "./i18n";
 import { ConnectionsPage } from "./pages/ConnectionsPage";
 import { DashboardPage, type TrafficPoint } from "./pages/DashboardPage";
+import { AutomationPage } from "./pages/AutomationPage";
+import { PresetsPage } from "./pages/PresetsPage";
 import { ProfilesPage } from "./pages/ProfilesPage";
 import { ProxiesPage, type ProxySubTab } from "./pages/ProxiesPage";
 import { RoutingRulesPage, type RoutingSubTab } from "./pages/RoutingRulesPage";
 import { RulesPage } from "./pages/RulesPage";
+import {
+  formatPresetConflictError,
+  getStatusPresetToken,
+  isPresetChangedConflict,
+} from "./presetConflict";
 import {
   buildProviderListBaseToken,
   createProviderUpdateQueue,
@@ -39,6 +46,7 @@ import { getWinDivertErrorHintKey } from "./windivertHints";
 import {
   type AiServiceProbeResult,
   type AppRule,
+  type AutomationStatusSnapshot,
   type BackendStartupStatus,
   type BackupImportResult,
   type ConnectionEvent,
@@ -54,6 +62,8 @@ import {
   type MihomoRuleItem,
   type MihomoRuleProviderInfo,
   type MinimalEngineStatus,
+  type PresetConcurrencyToken,
+  type PresetRegistrySnapshot,
   type RoutingTemplate,
   type SubscriptionRoutingSummary,
   type UpdateCheckResult,
@@ -135,7 +145,10 @@ const VALID_TRAY_NAV_PAGES = new Set<NavPage>([
   "dashboard",
   "proxies",
   "rules",
+  "routing",
   "profiles",
+  "presets",
+  "automation",
   "connections",
   "traffic",
   "logs",
@@ -157,6 +170,8 @@ export default function App() {
   const mihomoRulesReqSeqRef = useRef(0);
   const mihomoProxyProvidersReqSeqRef = useRef(0);
   const mihomoRuleProvidersReqSeqRef = useRef(0);
+  const presetsReqSeqRef = useRef(0);
+  const automationReqSeqRef = useRef(0);
   const updateCheckSeqRef = useRef(0);
   const startupUpdateTimerRef = useRef<number | null>(null);
   const updateRunningRef = useRef(false);
@@ -177,7 +192,13 @@ export default function App() {
   const [startupState, setStartupState] = useState<BackendStartupStatus | null>(null);
   const [events, setEvents] = useState<ConnectionEvent[]>([]);
   const [recordingLogs, setRecordingLogs] = useState(true);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [errorMsg, setErrorMsgState] = useState<string | null>(null);
+  const [errorIsConflict, setErrorIsConflict] = useState(false);
+  const [presetsSnapshot, setPresetsSnapshot] =
+    useState<PresetRegistrySnapshot | null>(null);
+  const [automationSnapshot, setAutomationSnapshot] =
+    useState<AutomationStatusSnapshot | null>(null);
+  const [automationPending, setAutomationPending] = useState(false);
   const [pendingRuleOps, setPendingRuleOps] = useState<Record<string, boolean>>({});
   const [lastUpdateError, setLastUpdateError] = useState<string | null>(null);
   const [appVersion, setAppVersion] = useState<string>("");
@@ -289,6 +310,92 @@ export default function App() {
 
   const adminUnavailable = serviceOffline || isElevated !== true;
   const userUnavailable = serviceOffline || !status;
+
+  const statusRef = useRef(status);
+  statusRef.current = status;
+  const presetsSnapshotRef = useRef(presetsSnapshot);
+  presetsSnapshotRef.current = presetsSnapshot;
+
+  const getCurrentPresetToken = useCallback(():
+    | PresetConcurrencyToken
+    | undefined => {
+    const fromStatus = getStatusPresetToken(statusRef.current);
+    if (fromStatus) return fromStatus;
+    const snap = presetsSnapshotRef.current;
+    if (!snap) return undefined;
+    return {
+      expectedPresetId: snap.active_preset_id,
+      expectedRevision: snap.revision,
+    };
+  }, []);
+
+  const refreshPresetsSnapshot = async () => {
+    const seq = ++presetsReqSeqRef.current;
+    try {
+      const snap = await api.listPresets();
+      if (seq === presetsReqSeqRef.current) {
+        setPresetsSnapshot(snap);
+      }
+    } catch {
+      // ignore if service offline or unsupported
+    }
+  };
+
+  const refreshAutomationSnapshot = async () => {
+    const seq = ++automationReqSeqRef.current;
+    try {
+      const snap = await api.getAutomationStatus();
+      if (seq === automationReqSeqRef.current) {
+        setAutomationSnapshot(snap);
+      }
+    } catch {
+      // ignore if service offline or unsupported
+    }
+  };
+
+  const setErrorMsg = useCallback(
+    (next: string | null) => {
+      if (!next) {
+        setErrorIsConflict(false);
+        setErrorMsgState(null);
+        return;
+      }
+      const conflictBannerText = t("presetConflict.bannerGeneric");
+      const conflictPrefix = conflictBannerText.slice(0, 6);
+      const isConflict =
+        isPresetChangedConflict(next) ||
+        next.startsWith(conflictPrefix) ||
+        next.includes("请刷新页面") ||
+        next.includes("請重新整理頁面") ||
+        next.includes("refresh the page") ||
+        next.includes("Обновите страницу");
+      setErrorIsConflict(isConflict);
+      setErrorMsgState(
+        isPresetChangedConflict(next) ? formatPresetConflictError(next, t) : next,
+      );
+    },
+    [t],
+  );
+
+  const handleMutationError = useCallback(
+    (err: unknown) => {
+      if (isPresetChangedConflict(err)) {
+        setErrorIsConflict(true);
+        setErrorMsgState(formatPresetConflictError(err, t));
+        void refreshStatusRef.current(true);
+        void refreshPresetsSnapshot();
+        void refreshMihomoProfilesRef.current();
+        void refreshRoutingTemplatesRef.current();
+      } else {
+        setErrorIsConflict(false);
+        setErrorMsgState(String(err));
+      }
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [t],
+  );
+  const handleMutationErrorRef = useRef(handleMutationError);
+  handleMutationErrorRef.current = handleMutationError;
 
   const scrollWorkspaceTop = () => {
     workspaceRef.current?.scrollTo({ top: 0, behavior: "smooth" });
@@ -668,15 +775,21 @@ export default function App() {
       mihomoProxiesReqSeqRef.current += 1;
       mihomoProfilesReqSeqRef.current += 1;
       routingTemplatesReqSeqRef.current += 1;
+      presetsReqSeqRef.current += 1;
+      automationReqSeqRef.current += 1;
       setMihomoProxiesSnap(null);
       setMihomoProxiesSnapToken(null);
       setMihomoProxiesLoading(false);
       setMihomoProfilesSettled(false);
       setSubscriptionRouting(null);
+      setPresetsSnapshot(null);
+      setAutomationSnapshot(null);
       return;
     }
     void refreshMihomoProfiles();
     void refreshRoutingTemplates();
+    void refreshPresetsSnapshot();
+    void refreshAutomationSnapshot();
     if (status.mihomo?.running) {
       void refreshMihomoProxies(true, currentMihomoSnapToken);
     } else {
@@ -689,6 +802,10 @@ export default function App() {
     Boolean(status),
     serviceOffline,
     page,
+    status?.active_preset_id,
+    status?.presets_revision,
+    status?.presets_count,
+    status?.automation?.enabled,
     status?.mihomo?.running,
     status?.mihomo?.active_profile_id,
     status?.mihomo?.active_profile_updated_at_ms,
@@ -1304,6 +1421,8 @@ export default function App() {
     const statePromise = listen("tray-state-changed", () => {
       if (!active) return;
       void refreshStatusRef.current(true);
+      void refreshPresetsSnapshot();
+      void refreshAutomationSnapshot();
     })
       .then((fn) => {
         if (active) unlisteners.push(fn);
@@ -1486,6 +1605,9 @@ export default function App() {
     await Promise.all([
       refreshStatus(true),
       refreshMihomoProfiles(),
+      refreshRoutingTemplates(),
+      refreshPresetsSnapshot(),
+      refreshAutomationSnapshot(),
       refreshMihomoProxies(true),
     ]);
     setBackupRestoreSeq((prev) => prev + 1);
@@ -1539,10 +1661,14 @@ export default function App() {
       custom_rules: [],
     };
 
-  const saveMihomoConfigPatch = async (patch: Partial<MihomoConfig>): Promise<boolean> => {
+  const saveMihomoConfigPatch = async (
+    patch: Partial<MihomoConfig>,
+    tokenOverride?: PresetConcurrencyToken,
+  ): Promise<boolean> => {
     if (mihomoPending) return false;
     setErrorMsg(null);
     setMihomoPending(true);
+    const token = tokenOverride ?? getCurrentPresetToken();
     try {
       const touchesAdminField =
         "enabled" in patch ||
@@ -1558,6 +1684,7 @@ export default function App() {
             ...patch,
           },
           touchesBundledAlias,
+          token,
         );
       } else {
         const userPatch: UserMihomoConfigPatch = {
@@ -1580,13 +1707,13 @@ export default function App() {
             : {}),
           ...(patch.custom_rules !== undefined ? { custom_rules: patch.custom_rules } : {}),
         };
-        await api.saveUserMihomoConfig(userPatch);
+        await api.saveUserMihomoConfig(userPatch, token);
       }
       invalidateExitIpCache();
-      await refreshStatus(true);
+      await Promise.all([refreshStatus(true), refreshPresetsSnapshot()]);
       return true;
     } catch (e) {
-      setErrorMsg(String(e));
+      handleMutationError(e);
       return false;
     } finally {
       setMihomoPending(false);
@@ -1598,13 +1725,51 @@ export default function App() {
     setErrorMsg(null);
     setMihomoPending(true);
     try {
-      await api.setMihomoMode(mode);
-      await refreshStatus(true);
+      await api.setMihomoMode(mode, getCurrentPresetToken());
+      await Promise.all([refreshStatus(true), refreshPresetsSnapshot()]);
     } catch (e) {
-      setErrorMsg(String(e));
+      handleMutationError(e);
     } finally {
       setMihomoPending(false);
     }
+  };
+
+  const handleToggleAutomation = async (enabled: boolean) => {
+    if (automationPending || serviceOffline || adminUnavailable) return;
+    setErrorMsg(null);
+    setAutomationPending(true);
+    try {
+      const current =
+        automationSnapshot ?? (await api.getAutomationStatus());
+      const updated = await api.saveAutomationConfig({
+        ...current.config,
+        enabled,
+      });
+      setAutomationSnapshot(updated);
+      await refreshStatus(true);
+    } catch (e) {
+      handleMutationError(e);
+      await refreshAutomationSnapshot();
+    } finally {
+      setAutomationPending(false);
+    }
+  };
+
+  const handleRefreshAllPresetDomain = async () => {
+    invalidateExitIpCache();
+    await Promise.all([
+      refreshStatus(true),
+      refreshPresetsSnapshot(),
+      refreshAutomationSnapshot(),
+      refreshMihomoProfiles(),
+      refreshRoutingTemplates(),
+    ]);
+    await Promise.all([
+      refreshMihomoProxies(true),
+      refreshMihomoRules(true),
+      refreshMihomoProxyProviders(true),
+      refreshMihomoRuleProviders(true),
+    ]);
   };
 
   const handleReloadMihomo = async () => {
@@ -1743,11 +1908,12 @@ export default function App() {
   if (!ruleCoordinatorRef.current) {
     ruleCoordinatorRef.current = createRuleMutationCoordinator({
       api,
+      getPresetToken: () => getCurrentPresetToken(),
       onRefreshStatus: (force) => refreshStatusRef.current(force),
       onOptimisticRulePatch: (updated) => optimisticRulePatchRef.current(updated),
       onRuleSavedLocal: (saved) => localRuleSavedRef.current(saved),
       onRuleDeletedLocal: (ruleId) => localRuleDeletedRef.current(ruleId),
-      onError: (err) => setErrorMsg(String(err)),
+      onError: (err) => handleMutationErrorRef.current(err),
       onPendingChange: (ruleId, pending, pendingMap) => {
         if (pending) {
           pendingRuleIdsRef.current.add(ruleId);
@@ -2091,6 +2257,12 @@ export default function App() {
         routingRulesCount={mihomoRules ? mihomoRules.length : null}
         customRulesCount={status?.mihomo?.config.custom_rules?.length ?? 0}
         profilesCount={mihomoProfiles.length}
+        presetsCount={
+          status?.presets_count ??
+          presetsSnapshot?.presets.length ??
+          minimalStatus?.presets?.length ??
+          1
+        }
         mihomoProxiesSnap={mihomoProxiesSnap}
         hasUpdate={Boolean(updateInfo?.has_update)}
         relaunchingAdmin={relaunchingAdmin}
@@ -2334,14 +2506,29 @@ export default function App() {
 
           {errorMsg && (
             <Banner
-              tone="danger"
+              tone={errorIsConflict ? "warn" : "danger"}
               icon={<AlertIcon />}
               title={t("banner.errorTitle")}
               description={<span className="mono">{errorMsg}</span>}
               actions={
-                <Button size="sm" onClick={() => setErrorMsg(null)}>
-                  {t("common.close")}
-                </Button>
+                <>
+                  {errorIsConflict && (
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      onClick={() => {
+                        setErrorMsg(null);
+                        void handleRefreshAllPresetDomain();
+                      }}
+                    >
+                      <RefreshIcon />
+                      <span>{t("presetConflict.refreshBtn")}</span>
+                    </Button>
+                  )}
+                  <Button size="sm" onClick={() => setErrorMsg(null)}>
+                    {t("common.close")}
+                  </Button>
+                </>
               }
             />
           )}
@@ -2428,6 +2615,19 @@ export default function App() {
                 proxiesSnapshot={mihomoProxiesSnap}
                 trafficHistory={trafficHistory}
                 mihomoPending={mihomoPending}
+                automationPending={automationPending}
+                automationSummary={
+                  automationSnapshot
+                    ? {
+                        enabled: automationSnapshot.config.enabled,
+                        wlan_state:
+                          automationSnapshot.runtime.wlan_state ?? null,
+                        current_ssids: automationSnapshot.runtime.current_ssids,
+                        last_error:
+                          automationSnapshot.runtime.last_error ?? null,
+                      }
+                    : (status?.automation ?? null)
+                }
                 locale={locale}
                 exitIpInfo={exitIpInfo}
                 exitIpLoading={exitIpLoading || waitingMihomoSnap}
@@ -2438,7 +2638,10 @@ export default function App() {
                 t={t}
                 onToggleEngine={() => void handleToggleEngine()}
                 onStartDaemon={() => void handleStartDaemon()}
-                onSaveMihomoPatch={(patch) => void saveMihomoConfigPatch(patch)}
+                onToggleAutomation={(next) => void handleToggleAutomation(next)}
+                onSaveMihomoPatch={(patch) =>
+                  void saveMihomoConfigPatch(patch)
+                }
                 onSetMihomoMode={(mode) => void handleSetMihomoMode(mode)}
                 onNavigate={(targetPage, opts) => {
                   setPage(targetPage);
@@ -2498,6 +2701,7 @@ export default function App() {
               }}
               routingTemplates={routingTemplates}
               activeRoutingTemplateId={activeRoutingTemplateId}
+              presetToken={getCurrentPresetToken()}
               subscriptionRouting={subscriptionRouting}
               locale={locale}
               t={t}
@@ -2559,6 +2763,7 @@ export default function App() {
             <ProfilesPage
               profiles={mihomoProfiles}
               activeProfileId={activeProfileId ?? status?.mihomo?.active_profile_id ?? null}
+              presetToken={getCurrentPresetToken()}
               refreshingAll={refreshingAllProfiles}
               serviceOffline={userUnavailable}
               locale={locale}
@@ -2567,6 +2772,43 @@ export default function App() {
               t={t}
               onRefreshProfiles={refreshMihomoProfiles}
               onStatusRefresh={() => refreshStatus(true)}
+              onError={setErrorMsg}
+            />
+          )}
+
+          {page === "presets" && (
+            <PresetsPage
+              status={status}
+              snapshot={presetsSnapshot}
+              automationConfig={automationSnapshot?.config ?? null}
+              profiles={mihomoProfiles}
+              routingTemplates={routingTemplates}
+              mihomoProxiesSnap={mihomoProxiesSnap}
+              serviceOffline={userUnavailable}
+              adminUnavailable={adminUnavailable}
+              isElevated={isElevated}
+              relaunchingAdmin={relaunchingAdmin}
+              onRelaunchAsAdmin={() => void handleRelaunchAsAdmin()}
+              t={t}
+              onRefreshAll={handleRefreshAllPresetDomain}
+              onError={setErrorMsg}
+            />
+          )}
+
+          {page === "automation" && (
+            <AutomationPage
+              snapshot={automationSnapshot}
+              presets={presetsSnapshot?.presets ?? []}
+              locale={locale}
+              serviceOffline={userUnavailable}
+              adminUnavailable={adminUnavailable}
+              isElevated={isElevated}
+              relaunchingAdmin={relaunchingAdmin}
+              onRelaunchAsAdmin={() => void handleRelaunchAsAdmin()}
+              t={t}
+              onRefreshAutomation={refreshAutomationSnapshot}
+              onSnapshotUpdated={setAutomationSnapshot}
+              onRefreshStatus={refreshStatus}
               onError={setErrorMsg}
             />
           )}
