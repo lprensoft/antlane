@@ -23,9 +23,17 @@ pub struct RunOptions {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PresetAction {
+    List,
+    Use { target: String },
+    Help,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TopLevelAction {
     LaunchGui(Vec<OsString>),
     Run(RunOptions),
+    Preset(PresetAction),
     Help { run_subcommand: bool },
     Version,
 }
@@ -55,7 +63,7 @@ pub fn should_dispatch_gui_args_to_cli(args: &[OsString]) -> bool {
     };
     matches!(
         first,
-        "run" | "help" | "version" | "-h" | "--help" | "-V" | "--version"
+        "run" | "preset" | "help" | "version" | "-h" | "--help" | "-V" | "--version"
     )
 }
 
@@ -79,6 +87,7 @@ pub fn parse_top_level(args: &[OsString]) -> Result<TopLevelAction, ParseError> 
                 run_subcommand: true,
             }),
         },
+        "preset" => Ok(TopLevelAction::Preset(parse_preset_args(&args[1..])?)),
         "-h" | "--help" => Ok(TopLevelAction::Help {
             run_subcommand: false,
         }),
@@ -89,8 +98,9 @@ pub fn parse_top_level(args: &[OsString]) -> Result<TopLevelAction, ParseError> 
             Some("run") if args.len() == 2 => Ok(TopLevelAction::Help {
                 run_subcommand: true,
             }),
+            Some("preset") if args.len() == 2 => Ok(TopLevelAction::Preset(PresetAction::Help)),
             Some(other) => Err(ParseError(format!(
-                "未知帮助主题 '{other}'。用法: `antlane --help` 或 `antlane run --help`。"
+                "未知帮助主题 '{other}'。用法: `antlane --help`、`antlane run --help` 或 `antlane preset --help`。"
             ))),
         },
         "version" | "-V" | "--version" => Ok(TopLevelAction::Version),
@@ -413,6 +423,109 @@ pub fn parse_run_args(args: &[OsString]) -> Result<RunParseOutcome, ParseError> 
     }))
 }
 
+pub fn parse_preset_args(args: &[OsString]) -> Result<PresetAction, ParseError> {
+    let Some(first_os) = args.first() else {
+        return Err(ParseError(
+            "缺少 preset 子命令。用法: `antlane preset list` 或 `antlane preset use <名称或UUID>`；运行 `antlane preset --help` 查看用法。"
+                .to_string(),
+        ));
+    };
+    let Some(first) = first_os.to_str() else {
+        return Err(ParseError(
+            "无效的 preset 子命令参数。用法: `antlane preset list` 或 `antlane preset use <名称或UUID>`。"
+                .to_string(),
+        ));
+    };
+
+    match first {
+        "-h" | "--help" => {
+            if args.len() > 1 {
+                return Err(ParseError(
+                    "`antlane preset --help` 不接受额外参数。".to_string(),
+                ));
+            }
+            Ok(PresetAction::Help)
+        }
+        "help" => {
+            if args.len() > 1 {
+                return Err(ParseError(
+                    "`antlane preset help` 不接受额外参数。".to_string(),
+                ));
+            }
+            Ok(PresetAction::Help)
+        }
+        "list" => {
+            if let Some(extra) = args.get(1) {
+                let s = extra.to_string_lossy();
+                if matches!(s.as_ref(), "-h" | "--help") && args.len() == 2 {
+                    return Ok(PresetAction::Help);
+                }
+                return Err(ParseError(format!(
+                    "`antlane preset list` 不接受额外参数 '{s}'。"
+                )));
+            }
+            Ok(PresetAction::List)
+        }
+        "use" => {
+            let rest = &args[1..];
+            if rest.is_empty() {
+                return Err(ParseError(
+                    "缺少要切换的配置方案名称或 UUID。用法: `antlane preset use <名称或UUID>`"
+                        .to_string(),
+                ));
+            }
+            let first_use_os = &rest[0];
+            let Some(first_use) = first_use_os.to_str() else {
+                return Err(ParseError(
+                    "配置方案名称或 UUID 包含无效字符。".to_string(),
+                ));
+            };
+            if matches!(first_use, "-h" | "--help") {
+                if rest.len() > 1 {
+                    return Err(ParseError(
+                        "`antlane preset use --help` 不接受额外参数。".to_string(),
+                    ));
+                }
+                return Ok(PresetAction::Help);
+            }
+            let target_slice = if first_use == "--" {
+                &rest[1..]
+            } else if first_use.starts_with('-') {
+                return Err(ParseError(format!(
+                    "未知选项 '{first_use}'。用法: `antlane preset use <名称或UUID>`"
+                )));
+            } else {
+                rest
+            };
+
+            let Some(target_os) = target_slice.first() else {
+                return Err(ParseError(
+                    "缺少要切换的配置方案名称或 UUID。用法: `antlane preset use <名称或UUID>`"
+                        .to_string(),
+                ));
+            };
+            if let Some(extra) = target_slice.get(1) {
+                return Err(ParseError(format!(
+                    "`antlane preset use` 只接受单个配置方案名称或 UUID，遇到多余参数 '{}'（如果名称包含空格请使用引号包裹）。",
+                    extra.to_string_lossy()
+                )));
+            }
+            let target = target_os
+                .to_str()
+                .ok_or_else(|| ParseError("配置方案名称或 UUID 包含无效字符。".to_string()))?;
+            if target.trim().is_empty() {
+                return Err(ParseError("配置方案名称或 UUID 不能为空。".to_string()));
+            }
+            Ok(PresetAction::Use {
+                target: target.to_string(),
+            })
+        }
+        other => Err(ParseError(format!(
+            "未知 preset 子命令 '{other}'。可用子命令: `list`, `use`；运行 `antlane preset --help` 查看用法。"
+        ))),
+    }
+}
+
 pub fn top_level_help_text() -> String {
     format!(
         "\
@@ -422,7 +535,9 @@ Antlane CLI v{version} — Windows 透明分应用代理命令行启动器
   antlane                            启动 Antlane 桌面端界面
   antlane run [选项] [--] <命令> [命令参数...]
                                      通过 Antlane 代理通道无感运行目标程序及其子进程
-  antlane help [run]                 显示帮助信息
+  antlane preset list                列出所有配置方案及当前激活状态
+  antlane preset use <名称或UUID>     切换当前激活的配置方案
+  antlane help [run|preset]          显示帮助信息
   antlane --version                  显示版本号
 
 参数划分规则:
@@ -434,10 +549,27 @@ Antlane CLI v{version} — Windows 透明分应用代理命令行启动器
   antlane run -t Japan curl -v --proxy http://ignored.local https://example.com
   antlane run --fail-closed --wait-children cmd /c \"git pull && npm install\"
   antlane run -- my-tool.exe --help
+  antlane preset list
+  antlane preset use Default
 
-运行 `antlane run --help` 查看 `antlane run` 完整选项列表。",
+运行 `antlane run --help` 或 `antlane preset --help` 查看对应子命令完整说明。",
         version = env!("CARGO_PKG_VERSION")
     )
+}
+
+pub fn preset_help_text() -> String {
+    "\
+antlane preset — 查询与切换 Antlane 配置方案
+
+用法:
+  antlane preset list                  列出所有配置方案（含激活状态、UUID、默认策略、规则数与引用告警）
+  antlane preset use <NAME_OR_UUID>    按 UUID 或配置方案名称切换当前激活方案
+  antlane preset --help                显示此帮助信息
+
+说明:
+  - 普通用户可通过用户通道列出方案，并在目标方案已开启普通用户切换授权且满足系统保护策略时执行切换；
+  - 若目标方案名称包含空格，请用引号包裹（例如 `antlane preset use \"Work US\"`）；若存在重名冲突，请直接传入方案 UUID。"
+        .to_string()
 }
 
 pub fn run_help_text() -> String {
@@ -692,6 +824,7 @@ mod tests {
         assert!(parse_top_level(&os_vec(&["curl.exe"])).is_err());
 
         assert!(should_dispatch_gui_args_to_cli(&os_vec(&["run", "curl"])));
+        assert!(should_dispatch_gui_args_to_cli(&os_vec(&["preset", "list"])));
         assert!(should_dispatch_gui_args_to_cli(&os_vec(&["--help"])));
         assert!(should_dispatch_gui_args_to_cli(&os_vec(&["--version"])));
         assert!(!should_dispatch_gui_args_to_cli(&[]));
@@ -699,5 +832,67 @@ mod tests {
         assert!(!should_dispatch_gui_args_to_cli(&os_vec(&[
             "--takeover-instance"
         ])));
+    }
+
+    #[test]
+    fn preset_subcommands_parse_list_use_help_and_reject_invalid_args() {
+        assert_eq!(
+            parse_top_level(&os_vec(&["preset", "list"])).unwrap(),
+            TopLevelAction::Preset(PresetAction::List)
+        );
+        assert_eq!(
+            parse_top_level(&os_vec(&["preset", "use", "Work"])).unwrap(),
+            TopLevelAction::Preset(PresetAction::Use {
+                target: "Work".to_string()
+            })
+        );
+        let id = "00000000-0000-4000-8000-646566707273";
+        assert_eq!(
+            parse_top_level(&os_vec(&["preset", "use", id])).unwrap(),
+            TopLevelAction::Preset(PresetAction::Use {
+                target: id.to_string()
+            })
+        );
+        assert_eq!(
+            parse_top_level(&os_vec(&["preset", "use", "--", "-dash-preset"])).unwrap(),
+            TopLevelAction::Preset(PresetAction::Use {
+                target: "-dash-preset".to_string()
+            })
+        );
+        for help_args in [
+            vec!["preset", "--help"],
+            vec!["preset", "-h"],
+            vec!["preset", "help"],
+            vec!["preset", "list", "--help"],
+            vec!["preset", "use", "-h"],
+            vec!["help", "preset"],
+        ] {
+            assert_eq!(
+                parse_top_level(&os_vec(&help_args)).unwrap(),
+                TopLevelAction::Preset(PresetAction::Help),
+                "expected PresetAction::Help for {help_args:?}"
+            );
+        }
+
+        for bad in [
+            vec!["preset"],
+            vec!["preset", "unknown"],
+            vec!["preset", "list", "extra"],
+            vec!["preset", "use"],
+            vec!["preset", "use", "   "],
+            vec!["preset", "use", "--"],
+            vec!["preset", "use", "--unknown", "Work"],
+            vec!["preset", "use", "Work", "Extra"],
+        ] {
+            assert!(
+                parse_top_level(&os_vec(&bad)).is_err(),
+                "expected parse failure for {bad:?}"
+            );
+        }
+
+        assert!(top_level_help_text().contains("antlane preset list"));
+        assert!(top_level_help_text().contains("antlane preset use"));
+        assert!(preset_help_text().contains("antlane preset list"));
+        assert!(preset_help_text().contains("antlane preset use"));
     }
 }

@@ -2,11 +2,18 @@ pub mod args;
 pub mod ipc;
 pub mod spawn;
 
-use antlane_common::{IpcRequest, IpcResponse, MihomoMode, RunSessionPolicy};
-use args::{parse_top_level, run_help_text, top_level_help_text, RunOptions, TopLevelAction};
+use antlane_common::{
+    DefaultAppPolicy, IpcRequest, IpcResponse, MihomoMode, PresetRegistrySnapshot, PresetSummary,
+    RunSessionPolicy,
+};
+use args::{
+    parse_top_level, preset_help_text, run_help_text, top_level_help_text, PresetAction,
+    RunOptions, TopLevelAction,
+};
 use std::ffi::OsString;
 use std::path::Path;
 use std::time::Duration;
+use uuid::Uuid;
 use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
 use windows_sys::Win32::System::Console::{
     AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
@@ -59,6 +66,14 @@ fn dispatch_cli(args: Vec<OsString>, allow_launch_gui: bool) -> i32 {
             0
         }
         Ok(TopLevelAction::Run(opts)) => execute_run(opts),
+        Ok(TopLevelAction::Preset(action)) => match action {
+            PresetAction::Help => {
+                println!("{}", preset_help_text());
+                0
+            }
+            PresetAction::List => execute_preset_list(),
+            PresetAction::Use { target } => execute_preset_use(&target),
+        },
         Err(err) => {
             eprintln!("antlane: {err}");
             2
@@ -397,6 +412,269 @@ pub fn execute_run(opts: RunOptions) -> i32 {
     exit_code
 }
 
+pub fn format_default_app_policy(policy: &DefaultAppPolicy) -> String {
+    match policy {
+        DefaultAppPolicy::Direct => "直连 (direct)".to_string(),
+        DefaultAppPolicy::Block => "阻止 (block)".to_string(),
+        DefaultAppPolicy::Proxy {
+            mihomo_target,
+            allow_quic,
+        } => {
+            let target = mihomo_target.as_deref().unwrap_or("自动分流");
+            if *allow_quic {
+                format!("代理 ({target}, 允许 QUIC)")
+            } else {
+                format!("代理 ({target})")
+            }
+        }
+    }
+}
+
+pub fn format_preset_list(snapshot: &PresetRegistrySnapshot) -> String {
+    if snapshot.presets.is_empty() {
+        return "当前没有配置方案。".to_string();
+    }
+    let active_name = snapshot
+        .presets
+        .iter()
+        .find(|p| p.id == snapshot.active_preset_id || p.is_active)
+        .map(|p| p.name.as_str())
+        .unwrap_or("未知");
+
+    let mut lines = Vec::with_capacity(snapshot.presets.len() + 1);
+    lines.push(format!(
+        "配置方案列表 (当前激活: {}, revision={}, 共 {} 个):",
+        active_name,
+        snapshot.revision,
+        snapshot.presets.len()
+    ));
+
+    for p in &snapshot.presets {
+        let active = p.is_active || p.id == snapshot.active_preset_id;
+        let marker = if active { "*" } else { " " };
+        let builtin_tag = if p.is_builtin { " [内置]" } else { "" };
+        let user_switch = if p.allow_standard_user_switch {
+            "普通用户可切换"
+        } else {
+            "仅管理员"
+        };
+        let policy = format_default_app_policy(&p.default_app_policy);
+        let mode = format_mihomo_mode(p.mihomo_mode);
+
+        let mut warnings = Vec::new();
+        if !p.profile_valid {
+            warnings.push("订阅缺失");
+        }
+        if !p.template_valid {
+            warnings.push("模板缺失");
+        }
+        if !p.proxies_valid {
+            warnings.push("独立代理缺失");
+        }
+        let mut status_suffix = String::new();
+        if !warnings.is_empty() || !p.reference_errors.is_empty() {
+            let mut details = warnings
+                .into_iter()
+                .map(str::to_string)
+                .collect::<Vec<_>>();
+            for err in &p.reference_errors {
+                if !details.iter().any(|d| d == err) {
+                    details.push(err.clone());
+                }
+            }
+            status_suffix = format!(" | 告警: {}", details.join("; "));
+        }
+
+        lines.push(format!(
+            "{marker} {}{} ({}) | 默认策略: {} | 规则: {}/{} 启用 | 模式: {} | {}{}",
+            p.name,
+            builtin_tag,
+            p.id,
+            policy,
+            p.enabled_rules_count,
+            p.rules_count,
+            mode,
+            user_switch,
+            status_suffix
+        ));
+    }
+
+    lines.join("\n")
+}
+
+pub fn resolve_preset_target<'a>(
+    presets: &'a [PresetSummary],
+    query: &str,
+) -> Result<&'a PresetSummary, String> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Err("配置方案名称或 UUID 不能为空。".to_string());
+    }
+
+    if let Ok(target_id) = Uuid::parse_str(trimmed) {
+        if let Some(found) = presets.iter().find(|p| p.id == target_id) {
+            return Ok(found);
+        }
+        return Err(format!(
+            "未找到 ID 为 {target_id} 的配置方案；可运行 `antlane preset list` 查看可用方案。"
+        ));
+    }
+
+    let exact_matches: Vec<&PresetSummary> = presets
+        .iter()
+        .filter(|p| p.name == trimmed || p.name.trim() == trimmed)
+        .collect();
+    if exact_matches.len() == 1 {
+        return Ok(exact_matches[0]);
+    }
+    if exact_matches.len() > 1 {
+        let ids = exact_matches
+            .iter()
+            .map(|p| p.id.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(format!(
+            "存在多个名为「{trimmed}」的配置方案（{ids}），请改用 UUID 切换。"
+        ));
+    }
+
+    let query_lower = trimmed.to_lowercase();
+    let ci_matches: Vec<&PresetSummary> = presets
+        .iter()
+        .filter(|p| p.name.trim().to_lowercase() == query_lower)
+        .collect();
+    if ci_matches.len() == 1 {
+        return Ok(ci_matches[0]);
+    }
+    if ci_matches.len() > 1 {
+        let candidates = ci_matches
+            .iter()
+            .map(|p| format!("{} ({})", p.name, p.id))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(format!(
+            "名称「{trimmed}」不区分大小写匹配到多个配置方案（{candidates}），请使用精确名称或 UUID。"
+        ));
+    }
+
+    Err(format!(
+        "未找到名为「{trimmed}」的配置方案；可运行 `antlane preset list` 查看可用方案。"
+    ))
+}
+
+pub fn handle_preset_switch_response(
+    preset_name: &str,
+    resp: IpcResponse,
+) -> (i32, Vec<String>, Vec<String>) {
+    let mut stdout_lines = Vec::new();
+    let mut stderr_lines = Vec::new();
+    match resp {
+        IpcResponse::PresetSwitched { result } => {
+            for w in &result.warnings {
+                stderr_lines.push(format!("antlane preset: 警告：{w}"));
+            }
+            if let Some(err) = result.apply_error {
+                stderr_lines.push(format!(
+                    "antlane preset: 配置方案「{preset_name}」({}) 已提交切换 (committed={})，但应用失败: {err}",
+                    result.active_preset_id, result.committed
+                ));
+                (1, stdout_lines, stderr_lines)
+            } else if result.committed {
+                stdout_lines.push(format!(
+                    "已切换到配置方案「{preset_name}」({})",
+                    result.active_preset_id
+                ));
+                (0, stdout_lines, stderr_lines)
+            } else {
+                stdout_lines.push(format!(
+                    "当前已处于配置方案「{preset_name}」({})，无需切换",
+                    result.active_preset_id
+                ));
+                (0, stdout_lines, stderr_lines)
+            }
+        }
+        IpcResponse::Error { message } => {
+            stderr_lines.push(format!("antlane preset: 切换失败: {message}"));
+            (1, stdout_lines, stderr_lines)
+        }
+        other => {
+            stderr_lines.push(format!("antlane preset: 服务返回了意外的响应: {other:?}"));
+            (1, stdout_lines, stderr_lines)
+        }
+    }
+}
+
+fn execute_preset_list() -> i32 {
+    match ipc::send_request_with_timeout(&IpcRequest::ListPresets, ipc::DEFAULT_IPC_TIMEOUT) {
+        Ok(IpcResponse::Presets { data }) => {
+            println!("{}", format_preset_list(&data));
+            0
+        }
+        Ok(IpcResponse::Error { message }) => {
+            eprintln!("antlane preset list: {message}");
+            1
+        }
+        Ok(other) => {
+            eprintln!("antlane preset list: 服务返回了意外的响应: {other:?}");
+            1
+        }
+        Err(e) => {
+            eprintln!("antlane preset list: {e}");
+            1
+        }
+    }
+}
+
+fn execute_preset_use(target: &str) -> i32 {
+    let snapshot =
+        match ipc::send_request_with_timeout(&IpcRequest::ListPresets, ipc::DEFAULT_IPC_TIMEOUT) {
+            Ok(IpcResponse::Presets { data }) => data,
+            Ok(IpcResponse::Error { message }) => {
+                eprintln!("antlane preset use: {message}");
+                return 1;
+            }
+            Ok(other) => {
+                eprintln!("antlane preset use: 服务返回了意外的响应: {other:?}");
+                return 1;
+            }
+            Err(e) => {
+                eprintln!("antlane preset use: {e}");
+                return 1;
+            }
+        };
+
+    let matched = match resolve_preset_target(&snapshot.presets, target) {
+        Ok(p) => p,
+        Err(msg) => {
+            eprintln!("antlane preset use: {msg}");
+            return 1;
+        }
+    };
+
+    let switch_timeout = Duration::from_secs(30);
+    let resp = match ipc::send_request_with_timeout(
+        &IpcRequest::SwitchPreset {
+            preset_id: matched.id,
+        },
+        switch_timeout,
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("antlane preset use: {e}");
+            return 1;
+        }
+    };
+
+    let (code, stdout_lines, stderr_lines) = handle_preset_switch_response(&matched.name, resp);
+    for line in stdout_lines {
+        println!("{line}");
+    }
+    for line in stderr_lines {
+        eprintln!("{line}");
+    }
+    code
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -421,5 +699,138 @@ mod tests {
         let explicit = format_args_preview(&sensitive, true);
         assert!(explicit.contains("Authorization: Bearer sk-secret-12345"));
         assert!(explicit.contains("https://user:dbpass@api.example.com/v1?api_key=xyz"));
+    }
+
+    fn make_summary(id: Uuid, name: &str, is_active: bool) -> PresetSummary {
+        PresetSummary {
+            id,
+            name: name.to_string(),
+            is_builtin: id == antlane_common::DEFAULT_PRESET_ID,
+            is_active,
+            default_app_policy: DefaultAppPolicy::Direct,
+            rules_count: 2,
+            enabled_rules_count: 1,
+            active_profile_id: None,
+            active_profile_name: None,
+            active_routing_template_id: None,
+            active_routing_template_name: None,
+            mihomo_mode: MihomoMode::Rule,
+            group_selections_count: 0,
+            group_selections_state: antlane_common::GroupSelectionsState::FreshBlank,
+            allow_standard_user_switch: false,
+            profile_valid: true,
+            template_valid: true,
+            proxies_valid: true,
+            reference_errors: Vec::new(),
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        }
+    }
+
+    #[test]
+    fn resolve_preset_target_supports_uuid_exact_and_case_insensitive_unique_names() {
+        let work_id = Uuid::new_v4();
+        let home_lower_id = Uuid::new_v4();
+        let home_upper_id = Uuid::new_v4();
+        let presets = vec![
+            make_summary(antlane_common::DEFAULT_PRESET_ID, "Default", true),
+            make_summary(work_id, "Work US", false),
+            make_summary(home_lower_id, "home", false),
+            make_summary(home_upper_id, "Home", false),
+        ];
+
+        // UUID match
+        let by_uuid = resolve_preset_target(&presets, &work_id.to_string()).unwrap();
+        assert_eq!(by_uuid.id, work_id);
+
+        // Missing UUID fails
+        assert!(resolve_preset_target(&presets, &Uuid::new_v4().to_string()).is_err());
+
+        // Case-insensitive unique match
+        let ci_unique = resolve_preset_target(&presets, "work us").unwrap();
+        assert_eq!(ci_unique.id, work_id);
+
+        let ci_default = resolve_preset_target(&presets, "DEFAULT").unwrap();
+        assert_eq!(ci_default.id, antlane_common::DEFAULT_PRESET_ID);
+
+        // Exact case-sensitive match breaks ambiguity
+        let exact_lower = resolve_preset_target(&presets, "home").unwrap();
+        assert_eq!(exact_lower.id, home_lower_id);
+        let exact_upper = resolve_preset_target(&presets, "Home").unwrap();
+        assert_eq!(exact_upper.id, home_upper_id);
+
+        // Case-insensitive ambiguity ("HOME") must error and suggest UUID
+        let ambig_err = resolve_preset_target(&presets, "HOME").unwrap_err();
+        assert!(ambig_err.contains("UUID"));
+
+        // Missing / empty errors
+        assert!(resolve_preset_target(&presets, "NonExistent").is_err());
+        assert!(resolve_preset_target(&presets, "   ").is_err());
+    }
+
+    #[test]
+    fn format_preset_list_and_switch_response_include_markers_warnings_and_exit_codes() {
+        let work_id = Uuid::new_v4();
+        let mut default_p = make_summary(antlane_common::DEFAULT_PRESET_ID, "Default", true);
+        default_p.allow_standard_user_switch = true;
+        let mut work_p = make_summary(work_id, "Work", false);
+        work_p.default_app_policy = DefaultAppPolicy::Proxy {
+            mihomo_target: Some("US".into()),
+            allow_quic: true,
+        };
+        work_p.mihomo_mode = MihomoMode::Global;
+        work_p.profile_valid = false;
+        work_p.reference_errors.push("订阅文件缺失".into());
+
+        let snap = PresetRegistrySnapshot {
+            active_preset_id: antlane_common::DEFAULT_PRESET_ID,
+            revision: 7,
+            presets: vec![default_p, work_p],
+        };
+        let formatted = format_preset_list(&snap);
+        assert!(formatted.contains("* Default [内置]"));
+        assert!(formatted.contains("普通用户可切换"));
+        assert!(formatted.contains("代理 (US, 允许 QUIC)"));
+        assert!(formatted.contains("订阅缺失"));
+        assert!(formatted.contains("订阅文件缺失"));
+        assert!(formatted.contains("revision=7"));
+
+        let (code_ok, out_ok, err_ok) = handle_preset_switch_response(
+            "Work",
+            IpcResponse::PresetSwitched {
+                result: antlane_common::PresetSwitchResult {
+                    committed: true,
+                    active_preset_id: work_id,
+                    apply_error: None,
+                    warnings: vec!["节点已回退".into()],
+                },
+            },
+        );
+        assert_eq!(code_ok, 0);
+        assert_eq!(out_ok.len(), 1);
+        assert!(err_ok[0].contains("节点已回退"));
+
+        let (code_apply_err, _out_err, err_lines) = handle_preset_switch_response(
+            "Work",
+            IpcResponse::PresetSwitched {
+                result: antlane_common::PresetSwitchResult {
+                    committed: true,
+                    active_preset_id: work_id,
+                    apply_error: Some("WFP failed".into()),
+                    warnings: vec![],
+                },
+            },
+        );
+        assert_ne!(code_apply_err, 0);
+        assert!(err_lines.iter().any(|l| l.contains("WFP failed")));
+
+        let (code_ipc_err, _, err_ipc) = handle_preset_switch_response(
+            "Work",
+            IpcResponse::Error {
+                message: "denied".into(),
+            },
+        );
+        assert_ne!(code_ipc_err, 0);
+        assert!(err_ipc[0].contains("denied"));
     }
 }

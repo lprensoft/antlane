@@ -1,3 +1,4 @@
+mod automation_coordinator;
 mod ipc_server;
 mod log_store;
 mod service_security;
@@ -7,8 +8,11 @@ mod updater;
 use antlane_common::{
     BackupUiPrefs, IpcRequest, IpcResponse, CONTROL_PIPE_NAME, STATUS_PIPE_NAME, USER_PIPE_NAME,
 };
-use antlane_core::wfp::WfpManager;
+use antlane_core::automation::{wait_debounced_wlan_batch, WLAN_EVENT_DEBOUNCE};
+use antlane_core::wfp::{WfpCleanupReport, WfpManager};
+use antlane_core::wifi_watcher::WifiWatcher;
 use antlane_core::AntlaneEngine;
+use automation_coordinator::AutomationCoordinator;
 use anyhow::{anyhow, bail, Result};
 use ipc_server::{
     create_pipe_server, create_status_pipe_server, create_user_pipe_server, read_bounded_line,
@@ -280,6 +284,8 @@ fn run_set_mihomo_binary(args: &[String]) -> Result<()> {
                 &IpcRequest::SaveMihomoConfig {
                     config: cfg,
                     apply_bundled_binary_name: false,
+                    expected_preset_id: None,
+                    expected_revision: None,
                 },
             )
             .await?
@@ -780,6 +786,58 @@ fn run_unlock_all() -> Result<()> {
     Ok(())
 }
 
+fn spawn_automation_worker(
+    automation: std::sync::Arc<AutomationCoordinator>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        // Note: This runs strictly AFTER `AntlaneEngine::start` has completed startup recovery
+        // (`pending_emergency_unlock.marker`, `pending_preset_switch.journal.json`, and presets reconciliation).
+        let watcher_started = WifiWatcher::start();
+        let (watcher, mut wlan_rx) = match watcher_started {
+            Ok(pair) => pair,
+            Err(e) => {
+                warn!("Wi-Fi watcher unavailable (degrading gracefully): {}", e);
+                let _ = automation.evaluate_current_wlan().await;
+                loop {
+                    if *shutdown_rx.borrow() || shutdown_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+                return;
+            }
+        };
+
+        let _ = automation.evaluate_current_wlan().await;
+
+        loop {
+            tokio::select! {
+                biased;
+                res = shutdown_rx.changed() => {
+                    if res.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                batch = wait_debounced_wlan_batch(&mut wlan_rx, WLAN_EVENT_DEBOUNCE) => {
+                    match batch {
+                        Some(_count) => {
+                            if *shutdown_rx.borrow() {
+                                break;
+                            }
+                            let _ = automation.evaluate_current_wlan().await;
+                        }
+                        None => {
+                            warn!("Wi-Fi watcher notification channel closed");
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        drop(watcher);
+    })
+}
+
 fn run_daemon_blocking() -> Result<()> {
     let _instance_guard = single_instance::ServiceInstanceGuard::try_acquire()?;
     let rt = tokio::runtime::Runtime::new()?;
@@ -790,19 +848,23 @@ fn run_daemon_blocking() -> Result<()> {
         let first_user_pipe =
             create_user_pipe_server(USER_PIPE_NAME, Some(USER_PIPE_SDDL), true)?;
         let engine = AntlaneEngine::start(None).await?;
+        let automation = std::sync::Arc::new(AutomationCoordinator::new(engine.clone()));
         let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
 
         let handler = std::sync::Arc::new(ServiceIpcHandler {
             engine: engine.clone(),
             shutdown_tx: shutdown_tx.clone(),
             require_elevation: true,
+            automation: automation.clone(),
         });
         let status_handler = std::sync::Arc::new(ServiceStatusIpcHandler {
             engine: engine.clone(),
         });
         let user_handler = std::sync::Arc::new(ServiceUserIpcHandler {
             engine: engine.clone(),
+            automation: automation.clone(),
         });
+        let automation_task = spawn_automation_worker(automation, shutdown_rx.clone());
         let ipc_shutdown = shutdown_rx.clone();
         let ipc_err_tx = shutdown_tx.clone();
         let ipc_task = tokio::spawn(async move {
@@ -859,6 +921,7 @@ fn run_daemon_blocking() -> Result<()> {
         }
         info!("Shutting down Antlane daemon...");
         let _ = shutdown_tx.send(true);
+        automation_task.abort();
         engine.shutdown().await;
         ipc_task.abort();
         status_ipc_task.abort();
@@ -926,17 +989,21 @@ fn run_windows_service() -> Result<()> {
         let first_user_pipe =
             create_user_pipe_server(USER_PIPE_NAME, Some(USER_PIPE_SDDL), true)?;
         let engine = AntlaneEngine::start(None).await?;
+        let automation = std::sync::Arc::new(AutomationCoordinator::new(engine.clone()));
         let handler = std::sync::Arc::new(ServiceIpcHandler {
             engine: engine.clone(),
             shutdown_tx: ipc_shutdown_tx.clone(),
             require_elevation: true,
+            automation: automation.clone(),
         });
         let status_handler = std::sync::Arc::new(ServiceStatusIpcHandler {
             engine: engine.clone(),
         });
         let user_handler = std::sync::Arc::new(ServiceUserIpcHandler {
             engine: engine.clone(),
+            automation: automation.clone(),
         });
+        let automation_task = spawn_automation_worker(automation, shutdown_rx.clone());
         let ipc_shutdown = shutdown_rx.clone();
         let ipc_err_tx = ipc_shutdown_tx.clone();
         let ipc_task = tokio::spawn(async move {
@@ -1015,6 +1082,7 @@ fn run_windows_service() -> Result<()> {
             process_id: None,
         })?;
 
+        automation_task.abort();
         engine.shutdown().await;
         ipc_task.abort();
         status_ipc_task.abort();
@@ -1848,10 +1916,22 @@ fn start_windows_service() -> Result<()> {
     Err(anyhow!("Timed out waiting for service '{SERVICE_NAME}' to start."))
 }
 
-fn uninstall_windows_service() -> Result<()> {
-    // Best-effort clear via IPC before stopping so any active dynamic session releases cleanly.
-    let _ = try_ipc_emergency_unlock();
+fn cleanup_wfp_only_for_uninstall_with<FUnlock, FAudit>(
+    unlock_fn: FUnlock,
+    audit_fn: FAudit,
+) -> Result<WfpCleanupReport>
+where
+    FUnlock: FnOnce() -> Result<WfpCleanupReport>,
+    FAudit: FnOnce(bool),
+{
+    let unlock_res = unlock_fn();
+    audit_fn(unlock_res.is_ok());
+    unlock_res
+}
 
+fn uninstall_windows_service() -> Result<()> {
+    // Decoupled from EmergencyUnlock (§4.2): stopping the service/daemon drops the dynamic
+    // WFP session cleanly without mutating user-saved `presets.json`, `config.json`, or `automation.json`.
     let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
     match manager.open_service(
         SERVICE_NAME,
@@ -1892,14 +1972,11 @@ fn uninstall_windows_service() -> Result<()> {
         }
     }
 
-    // Default behavior on uninstall: remove all Antlane & legacy AgentWall persistent WFP rules.
-    let unlock_res = WfpManager::unlock_all_persistent();
-    if let Err(e) = AntlaneEngine::disable_all_kill_switches_in_config(None) {
-        warn!("Failed disabling kill switches in config.json during uninstall: {}", e);
-    }
-    sync_audit_after_unlock(unlock_res.is_ok());
-
-    let report = unlock_res?;
+    // Only clean WFP filter rules and audit manifest on uninstall; preserve user presets & automation config.
+    let report = cleanup_wfp_only_for_uninstall_with(
+        WfpManager::unlock_all_persistent,
+        sync_audit_after_unlock,
+    )?;
     println!(
         "Cleaned up {} Antlane + {} legacy AgentWall WFP filters (verified 0 remaining).",
         report.deleted_filters, report.deleted_legacy_filters
@@ -2465,5 +2542,52 @@ mod tests {
         assert_eq!(multi_state.reg_type, REG_EXPAND_SZ);
         let encoded = encode_owned_entries(&multi_state.owned_entries);
         assert_eq!(decode_owned_entries(&encoded), multi_state.owned_entries);
+    }
+
+    #[test]
+    fn uninstall_cleanup_preserves_user_presets_and_automation_configs() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-uninstall-decouple-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let cfg_path = dir.join("config.json");
+        let presets_path = dir.join("presets.json");
+        let auto_path = dir.join("automation.json");
+
+        let cfg_raw = r#"{"engine_enabled":true,"default_app_policy":{"type":"block"},"rules":[{"id":"11111111-1111-4111-8111-111111111111","name":"ks","enabled":true,"match_mode":"process_name","pattern":"app.exe","kill_switch":true,"action":{"type":"block"}}]}"#;
+        let presets_raw = r#"{"active_preset_id":"00000000-0000-4000-8000-646566707273","revision":3,"presets":[{"id":"00000000-0000-4000-8000-646566707273","name":"Default","default_app_policy":{"type":"block"},"rules":[{"id":"11111111-1111-4111-8111-111111111111","name":"ks","enabled":true,"match_mode":"process_name","pattern":"app.exe","kill_switch":true,"action":{"type":"block"}}]}]}"#;
+        let auto_raw = r#"{"enabled":true,"fallback":"switch_to_default","wifi_rules":[{"id":"22222222-2222-4222-8222-222222222222","enabled":true,"ssid":"Office-5G","target_preset_id":"00000000-0000-4000-8000-646566707273"}]}"#;
+
+        std::fs::write(&cfg_path, cfg_raw).unwrap();
+        std::fs::write(&presets_path, presets_raw).unwrap();
+        std::fs::write(&auto_path, auto_raw).unwrap();
+
+        let mut audit_called_with = None;
+        let report = cleanup_wfp_only_for_uninstall_with(
+            || {
+                Ok(WfpCleanupReport {
+                    deleted_filters: 4,
+                    deleted_legacy_filters: 1,
+                    ..Default::default()
+                })
+            },
+            |ok| {
+                audit_called_with = Some(ok);
+            },
+        )
+        .unwrap();
+
+        assert_eq!(report.deleted_filters, 4);
+        assert_eq!(report.deleted_legacy_filters, 1);
+        assert_eq!(audit_called_with, Some(true));
+
+        // User-saved presets.json, config.json, and automation.json MUST remain untouched.
+        assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), cfg_raw);
+        assert_eq!(std::fs::read_to_string(&presets_path).unwrap(), presets_raw);
+        assert_eq!(std::fs::read_to_string(&auto_path).unwrap(), auto_raw);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
