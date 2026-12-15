@@ -173,7 +173,7 @@ impl AutomationCoordinator {
         let normalized = normalize_and_validate_automation_config(config)?;
         let outcome = self.probe_now().await;
         let mut state = self.state.lock().await;
-        let saved = self.engine.save_automation_config(normalized)?;
+        let saved = self.engine.save_automation_config(normalized).await?;
         let old_config = std::mem::replace(&mut state.config, saved);
         state.last_probe = Some(outcome.clone());
         let active_preset_id = self.engine.list_presets().active_preset_id;

@@ -636,9 +636,20 @@ impl RequestHandler for AntlaneEngine {
                         },
                     }
                 }
-                IpcRequest::ImportMihomoLocalYaml { name, yaml_content } => {
+                IpcRequest::ImportMihomoLocalYaml {
+                    name,
+                    yaml_content,
+                    expected_preset_id,
+                    expected_revision,
+                } => {
                     match self
-                        .import_mihomo_local_yaml_for_caller(name, yaml_content, client_elevated)
+                        .import_mihomo_local_yaml_for_caller_expected(
+                            name,
+                            yaml_content,
+                            client_elevated,
+                            expected_preset_id,
+                            expected_revision,
+                        )
                         .await
                     {
                         Ok(profile) => IpcResponse::MihomoProfileSaved {
@@ -701,8 +712,10 @@ impl RequestHandler for AntlaneEngine {
                     update_interval_minutes,
                     use_proxy_for_update,
                     activate,
+                    expected_preset_id,
+                    expected_revision,
                 } => match self
-                    .add_remote_mihomo_profile_for_caller(
+                    .add_remote_mihomo_profile_for_caller_expected(
                         name,
                         url,
                         user_agent,
@@ -710,6 +723,8 @@ impl RequestHandler for AntlaneEngine {
                         use_proxy_for_update,
                         activate,
                         client_elevated,
+                        expected_preset_id,
+                        expected_revision,
                     )
                     .await
                 {
@@ -990,12 +1005,16 @@ impl RequestHandler for AntlaneEngine {
                     name,
                     links_text,
                     activate,
+                    expected_preset_id,
+                    expected_revision,
                 } => match self
-                    .import_mihomo_share_links_for_caller(
+                    .import_mihomo_share_links_for_caller_expected(
                         name,
                         links_text,
                         activate,
                         client_elevated,
+                        expected_preset_id,
+                        expected_revision,
                     )
                     .await
                 {
@@ -1385,7 +1404,7 @@ impl RequestHandler for AntlaneEngine {
                             };
                         }
                     };
-                    match self.save_automation_config(normalized) {
+                    match self.save_automation_config(normalized).await {
                         Ok(saved) => {
                             let mut sm = AutomationStateMachine::new();
                             if let Ok(outcome) =
@@ -2129,6 +2148,8 @@ mod tests {
             &IpcRequest::ImportMihomoLocalYaml {
                 name: "large.yaml".into(),
                 yaml_content: large_yaml,
+                expected_preset_id: None,
+                expected_revision: None,
             },
         )
         .await
@@ -3696,6 +3717,185 @@ rules:
             engine.get_status().await.active_preset_id,
             DEFAULT_PRESET_ID
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn mihomo_profile_imports_forward_preset_concurrency_tokens() {
+        use antlane_common::{is_preset_changed_conflict, ConfigPresetInput, DEFAULT_PRESET_ID};
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-ipc-mihomo-concurrency-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = AntlaneEngine::new_offline_for_test(dir.join("config.json"));
+        engine.set_mock_wfp_sync_error_for_test(None);
+
+        let automation = Arc::new(AutomationCoordinator::new(Arc::clone(&engine)));
+        let (shutdown_tx, _) = tokio::sync::watch::channel(false);
+        let admin_handler = ServiceIpcHandler {
+            engine: Arc::clone(&engine),
+            shutdown_tx,
+            require_elevation: true,
+            automation,
+        };
+        let pid = std::process::id();
+
+        let rev_before = engine.list_presets().revision;
+        let work_id = match admin_handler
+            .handle(
+                IpcRequest::SavePreset {
+                    preset: ConfigPresetInput {
+                        id: None,
+                        name: "Work".into(),
+                        ..Default::default()
+                    },
+                    clone_from_id: None,
+                    expected_preset_id: None,
+                    expected_revision: None,
+                },
+                pid,
+                true,
+            )
+            .await
+        {
+            IpcResponse::PresetSaved { result } => result.preset.id,
+            other => panic!("expected PresetSaved, got {other:?}"),
+        };
+        match admin_handler
+            .handle(IpcRequest::SwitchPreset { preset_id: work_id }, pid, true)
+            .await
+        {
+            IpcResponse::PresetSwitched { result } => assert!(result.committed),
+            other => panic!("expected PresetSwitched, got {other:?}"),
+        }
+        let rev_work = engine.list_presets().revision;
+        assert_ne!(rev_work, rev_before);
+
+        // 1. Stale preset/revision is rejected with PRESET_CHANGED_CONFLICT for all 3 import variants.
+        for req in [
+            IpcRequest::ImportMihomoLocalYaml {
+                name: "stale-local.yaml".into(),
+                yaml_content: "proxies: []\nrules:\n  - MATCH,DIRECT\n".into(),
+                expected_preset_id: Some(DEFAULT_PRESET_ID),
+                expected_revision: Some(rev_before),
+            },
+            IpcRequest::ImportMihomoShareLinks {
+                name: "stale-links".into(),
+                links_text: "ss://YWVzLTEyOC1nY206cGFzc0AxOTguNTEuMTAwLjE6NDQz#Node1".into(),
+                activate: true,
+                expected_preset_id: Some(work_id),
+                expected_revision: Some(rev_before),
+            },
+            IpcRequest::AddRemoteMihomoProfile {
+                name: Some("stale-remote".into()),
+                url: "http://127.0.0.1:1/sub.yaml".into(),
+                user_agent: None,
+                update_interval_minutes: 0,
+                use_proxy_for_update: false,
+                activate: true,
+                expected_preset_id: Some(DEFAULT_PRESET_ID),
+                expected_revision: Some(rev_work),
+            },
+        ] {
+            match admin_handler.handle(req, pid, true).await {
+                IpcResponse::Error { message } => assert!(
+                    is_preset_changed_conflict(&message),
+                    "expected PRESET_CHANGED_CONFLICT, got: {message}"
+                ),
+                other => panic!("expected PRESET_CHANGED_CONFLICT error, got {other:?}"),
+            }
+        }
+
+        // 2. Matching concurrency token allows ImportMihomoLocalYaml and advances revision.
+        match admin_handler
+            .handle(
+                IpcRequest::ImportMihomoLocalYaml {
+                    name: "ok-local.yaml".into(),
+                    yaml_content: "proxies: []\nrules:\n  - MATCH,DIRECT\n".into(),
+                    expected_preset_id: Some(work_id),
+                    expected_revision: Some(rev_work),
+                },
+                pid,
+                true,
+            )
+            .await
+        {
+            IpcResponse::MihomoProfileSaved { .. } => {}
+            other => panic!("expected MihomoProfileSaved, got {other:?}"),
+        }
+        let rev_after_local = engine.list_presets().revision;
+        assert!(rev_after_local > rev_work);
+
+        // 3. Reusing old rev_work for ImportMihomoShareLinks now conflicts, while rev_after_local succeeds.
+        match admin_handler
+            .handle(
+                IpcRequest::ImportMihomoShareLinks {
+                    name: "stale-after-local".into(),
+                    links_text: "ss://YWVzLTEyOC1nY206cGFzc0AxOTguNTEuMTAwLjE6NDQz#Node1".into(),
+                    activate: true,
+                    expected_preset_id: Some(work_id),
+                    expected_revision: Some(rev_work),
+                },
+                pid,
+                true,
+            )
+            .await
+        {
+            IpcResponse::Error { message } => assert!(
+                is_preset_changed_conflict(&message),
+                "expected PRESET_CHANGED_CONFLICT, got: {message}"
+            ),
+            other => panic!("expected PRESET_CHANGED_CONFLICT error, got {other:?}"),
+        }
+        match admin_handler
+            .handle(
+                IpcRequest::ImportMihomoShareLinks {
+                    name: "ok-links".into(),
+                    links_text: "ss://YWVzLTEyOC1nY206cGFzc0AxOTguNTEuMTAwLjE6NDQz#Node1".into(),
+                    activate: true,
+                    expected_preset_id: Some(work_id),
+                    expected_revision: Some(rev_after_local),
+                },
+                pid,
+                true,
+            )
+            .await
+        {
+            IpcResponse::MihomoProfileSaved { .. } => {}
+            other => panic!("expected MihomoProfileSaved, got {other:?}"),
+        }
+        let rev_after_share = engine.list_presets().revision;
+        assert!(rev_after_share > rev_after_local);
+
+        // 4. AddRemoteMihomoProfile with matching token passes optimistic concurrency check
+        //    (fails on local HTTP fetch/connection, NOT PRESET_CHANGED_CONFLICT).
+        match admin_handler
+            .handle(
+                IpcRequest::AddRemoteMihomoProfile {
+                    name: Some("ok-token-remote".into()),
+                    url: "http://127.0.0.1:1/sub.yaml".into(),
+                    user_agent: None,
+                    update_interval_minutes: 0,
+                    use_proxy_for_update: false,
+                    activate: true,
+                    expected_preset_id: Some(work_id),
+                    expected_revision: Some(rev_after_share),
+                },
+                pid,
+                true,
+            )
+            .await
+        {
+            IpcResponse::Error { message } => assert!(
+                !is_preset_changed_conflict(&message),
+                "matching token must pass concurrency check, got conflict: {message}"
+            ),
+            IpcResponse::MihomoProfileSaved { .. } => {}
+            other => panic!("unexpected response: {other:?}"),
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

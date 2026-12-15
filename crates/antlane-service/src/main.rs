@@ -746,9 +746,20 @@ fn run_manage_path(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn run_unlock_all() -> Result<()> {
-    if try_ipc_emergency_unlock() {
-        match WfpManager::list_active_filters() {
+fn run_unlock_all_with<FTryIpc, FListFilters, FOfflineUnlock, FAudit>(
+    try_ipc_fn: FTryIpc,
+    list_filters_fn: FListFilters,
+    offline_unlock_fn: FOfflineUnlock,
+    audit_fn: FAudit,
+) -> Result<()>
+where
+    FTryIpc: FnOnce() -> bool,
+    FListFilters: FnOnce() -> Result<Vec<antlane_common::WfpFilterRecord>>,
+    FOfflineUnlock: FnOnce() -> Result<WfpCleanupReport>,
+    FAudit: FnOnce(bool),
+{
+    if try_ipc_fn() {
+        match list_filters_fn() {
             Ok(rem) if rem.is_empty() => {
                 println!(
                     "Unlocked via running service. Verified 0 Antlane/AgentWall WFP filters remaining."
@@ -757,7 +768,7 @@ fn run_unlock_all() -> Result<()> {
             }
             Ok(rem) => {
                 warn!(
-                    "Service EmergencyUnlock reported success, but {} WFP filters remain; running direct cleanup.",
+                    "Service EmergencyUnlock reported success, but {} WFP filters remain; running offline emergency unlock.",
                     rem.len()
                 );
             }
@@ -772,11 +783,8 @@ fn run_unlock_all() -> Result<()> {
         }
     }
 
-    let unlock_res = WfpManager::unlock_all_persistent();
-    if let Err(e) = AntlaneEngine::disable_all_kill_switches_in_config(None) {
-        warn!("Failed disabling kill switches in config.json: {}", e);
-    }
-    sync_audit_after_unlock(unlock_res.is_ok());
+    let unlock_res = offline_unlock_fn();
+    audit_fn(unlock_res.is_ok());
 
     let report = unlock_res?;
     println!(
@@ -784,6 +792,15 @@ fn run_unlock_all() -> Result<()> {
         report.deleted_filters, report.deleted_legacy_filters
     );
     Ok(())
+}
+
+fn run_unlock_all() -> Result<()> {
+    run_unlock_all_with(
+        try_ipc_emergency_unlock,
+        WfpManager::list_active_filters,
+        || AntlaneEngine::emergency_unlock_offline(None),
+        sync_audit_after_unlock,
+    )
 }
 
 fn spawn_automation_worker(
@@ -2587,6 +2604,168 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), cfg_raw);
         assert_eq!(std::fs::read_to_string(&presets_path).unwrap(), presets_raw);
         assert_eq!(std::fs::read_to_string(&auto_path).unwrap(), auto_raw);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_unlock_all_with_uses_offline_fallback_and_propagates_errors() {
+        // 1. IPC succeeds and BFE confirms 0 remaining filters -> offline unlock is skipped.
+        let mut offline_called = false;
+        let mut audit_called = None;
+        run_unlock_all_with(
+            || true,
+            || Ok(Vec::new()),
+            || {
+                offline_called = true;
+                Ok(WfpCleanupReport::default())
+            },
+            |ok| audit_called = Some(ok),
+        )
+        .unwrap();
+        assert!(!offline_called);
+        assert_eq!(audit_called, None);
+
+        // 2. IPC unavailable -> delegates to offline unlock and records audit success.
+        let mut offline_called = false;
+        let mut audit_called = None;
+        run_unlock_all_with(
+            || false,
+            || panic!("list_filters must not be called when IPC fails"),
+            || {
+                offline_called = true;
+                Ok(WfpCleanupReport {
+                    deleted_filters: 3,
+                    deleted_legacy_filters: 2,
+                    ..Default::default()
+                })
+            },
+            |ok| audit_called = Some(ok),
+        )
+        .unwrap();
+        assert!(offline_called);
+        assert_eq!(audit_called, Some(true));
+
+        // 3. IPC succeeds but filters remain -> falls back to offline unlock.
+        let mut offline_called = false;
+        let mut audit_called = None;
+        run_unlock_all_with(
+            || true,
+            || {
+                Ok(vec![antlane_common::WfpFilterRecord {
+                    filter_id: 42,
+                    name: "Leftover".into(),
+                    layer: "ALE".into(),
+                    action: "BLOCK".into(),
+                    persistent: true,
+                    boottime: false,
+                    dynamic: false,
+                    weight: None,
+                    legacy: false,
+                }])
+            },
+            || {
+                offline_called = true;
+                Ok(WfpCleanupReport {
+                    deleted_filters: 1,
+                    ..Default::default()
+                })
+            },
+            |ok| audit_called = Some(ok),
+        )
+        .unwrap();
+        assert!(offline_called);
+        assert_eq!(audit_called, Some(true));
+
+        // 4. Offline unlock error propagates strictly and records audit failure.
+        let mut audit_called = None;
+        let err = run_unlock_all_with(
+            || false,
+            || Ok(Vec::new()),
+            || Err(anyhow!("offline unlock persistence failure")),
+            |ok| audit_called = Some(ok),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("offline unlock persistence failure"));
+        assert_eq!(audit_called, Some(false));
+    }
+
+    #[test]
+    fn emergency_unlock_offline_keeps_marker_and_propagates_presets_and_automation_errors() {
+        use antlane_core::presets::{
+            automation_config_path, has_emergency_unlock_marker, load_automation_config_if_exists,
+            load_presets_registry, presets_path, remove_emergency_unlock_marker,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-svc-offline-unlock-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let presets_file = presets_path(&cfg_path);
+        let auto_file = automation_config_path(&cfg_path);
+
+        let cfg_raw = r#"{"engine_enabled":true,"default_app_policy":{"type":"block"},"rules":[{"id":"11111111-1111-4111-8111-111111111111","name":"ks","enabled":true,"match_mode":"process_name","pattern":"app.exe","kill_switch":true,"action":{"type":"block"}}]}"#;
+        let presets_raw = r#"{"active_preset_id":"00000000-0000-4000-8000-646566707273","revision":3,"presets":[{"id":"00000000-0000-4000-8000-646566707273","name":"Default","default_app_policy":{"type":"block"},"rules":[{"id":"11111111-1111-4111-8111-111111111111","name":"ks","enabled":true,"match_mode":"process_name","pattern":"app.exe","kill_switch":true,"action":{"type":"block"}}]}]}"#;
+        let auto_raw = r#"{"enabled":true,"fallback":"switch_to_default","wifi_rules":[]}"#;
+
+        std::fs::write(&cfg_path, cfg_raw).unwrap();
+        std::fs::write(&presets_file, presets_raw).unwrap();
+
+        // 1. Automation persistence failure (automation.json is a directory) -> error propagated & marker kept.
+        std::fs::create_dir_all(&auto_file).unwrap();
+        let auto_err = AntlaneEngine::emergency_unlock_offline(Some(cfg_path.clone())).unwrap_err();
+        assert!(
+            auto_err.to_string().contains("automation.json"),
+            "expected automation.json error, got: {auto_err}"
+        );
+        assert!(
+            has_emergency_unlock_marker(&cfg_path),
+            "emergency unlock marker must stay on disk when automation.json persistence fails"
+        );
+        std::fs::remove_dir_all(&auto_file).unwrap();
+
+        // 2. Presets persistence/read failure (corrupted presets.json) -> error propagated & marker kept.
+        remove_emergency_unlock_marker(&cfg_path).unwrap();
+        std::fs::write(&auto_file, auto_raw).unwrap();
+        std::fs::write(&presets_file, "{corrupted-presets-json").unwrap();
+        let presets_err =
+            AntlaneEngine::emergency_unlock_offline(Some(cfg_path.clone())).unwrap_err();
+        assert!(
+            presets_err.to_string().contains("presets.json"),
+            "expected presets.json error, got: {presets_err}"
+        );
+        assert!(
+            has_emergency_unlock_marker(&cfg_path),
+            "emergency unlock marker must stay on disk when presets.json fails"
+        );
+        assert!(
+            !load_automation_config_if_exists(&cfg_path)
+                .unwrap()
+                .unwrap()
+                .enabled,
+            "automation.json should still be disabled on disk"
+        );
+
+        // 3. Valid presets.json & automation.json -> kill switches are disabled on disk;
+        //    marker is cleared if WFP cleanup succeeded or preserved if BFE denied access.
+        remove_emergency_unlock_marker(&cfg_path).unwrap();
+        std::fs::write(&cfg_path, cfg_raw).unwrap();
+        std::fs::write(&presets_file, presets_raw).unwrap();
+        std::fs::write(&auto_file, auto_raw).unwrap();
+        let res = AntlaneEngine::emergency_unlock_offline(Some(cfg_path.clone()));
+        let reg = load_presets_registry(&presets_file).unwrap().unwrap();
+        assert_eq!(
+            reg.presets[0].default_app_policy,
+            antlane_common::DefaultAppPolicy::Direct
+        );
+        assert!(!reg.presets[0].rules[0].kill_switch);
+        assert!(!load_automation_config_if_exists(&cfg_path)
+            .unwrap()
+            .unwrap()
+            .enabled);
+        assert_eq!(has_emergency_unlock_marker(&cfg_path), res.is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
