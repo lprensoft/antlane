@@ -2715,7 +2715,11 @@ mod tests {
 
         // 1. Automation persistence failure (automation.json is a directory) -> error propagated & marker kept.
         std::fs::create_dir_all(&auto_file).unwrap();
-        let auto_err = AntlaneEngine::emergency_unlock_offline(Some(cfg_path.clone())).unwrap_err();
+        let auto_err = AntlaneEngine::emergency_unlock_offline_with_wfp(
+            Some(cfg_path.clone()),
+            || Ok(antlane_core::wfp::WfpCleanupReport::default()),
+        )
+        .unwrap_err();
         assert!(
             auto_err.to_string().contains("automation.json"),
             "expected automation.json error, got: {auto_err}"
@@ -2730,8 +2734,11 @@ mod tests {
         remove_emergency_unlock_marker(&cfg_path).unwrap();
         std::fs::write(&auto_file, auto_raw).unwrap();
         std::fs::write(&presets_file, "{corrupted-presets-json").unwrap();
-        let presets_err =
-            AntlaneEngine::emergency_unlock_offline(Some(cfg_path.clone())).unwrap_err();
+        let presets_err = AntlaneEngine::emergency_unlock_offline_with_wfp(
+            Some(cfg_path.clone()),
+            || Ok(antlane_core::wfp::WfpCleanupReport::default()),
+        )
+        .unwrap_err();
         assert!(
             presets_err.to_string().contains("presets.json"),
             "expected presets.json error, got: {presets_err}"
@@ -2748,13 +2755,24 @@ mod tests {
             "automation.json should still be disabled on disk"
         );
 
-        // 3. Valid presets.json & automation.json -> kill switches are disabled on disk;
-        //    marker is cleared if WFP cleanup succeeded or preserved if BFE denied access.
+        // 3. Mock WFP unlock failure -> error propagated & marker kept on disk, while presets.json & automation.json are still unlocked.
         remove_emergency_unlock_marker(&cfg_path).unwrap();
         std::fs::write(&cfg_path, cfg_raw).unwrap();
         std::fs::write(&presets_file, presets_raw).unwrap();
         std::fs::write(&auto_file, auto_raw).unwrap();
-        let res = AntlaneEngine::emergency_unlock_offline(Some(cfg_path.clone()));
+        let wfp_err = AntlaneEngine::emergency_unlock_offline_with_wfp(
+            Some(cfg_path.clone()),
+            || Err(anyhow::anyhow!("mock wfp unlock failure")),
+        )
+        .unwrap_err();
+        assert!(
+            wfp_err.to_string().contains("mock wfp unlock failure"),
+            "expected mock wfp unlock failure error, got: {wfp_err}"
+        );
+        assert!(
+            has_emergency_unlock_marker(&cfg_path),
+            "emergency unlock marker must stay on disk when WFP unlock fails"
+        );
         let reg = load_presets_registry(&presets_file).unwrap().unwrap();
         assert_eq!(
             reg.presets[0].default_app_policy,
@@ -2765,7 +2783,32 @@ mod tests {
             .unwrap()
             .unwrap()
             .enabled);
-        assert_eq!(has_emergency_unlock_marker(&cfg_path), res.is_err());
+
+        // 4. Valid presets.json & automation.json with mock WFP cleanup success ->
+        //    kill switches are disabled on disk and marker is cleared.
+        remove_emergency_unlock_marker(&cfg_path).unwrap();
+        std::fs::write(&cfg_path, cfg_raw).unwrap();
+        std::fs::write(&presets_file, presets_raw).unwrap();
+        std::fs::write(&auto_file, auto_raw).unwrap();
+        AntlaneEngine::emergency_unlock_offline_with_wfp(
+            Some(cfg_path.clone()),
+            || Ok(antlane_core::wfp::WfpCleanupReport::default()),
+        )
+        .unwrap();
+        let reg = load_presets_registry(&presets_file).unwrap().unwrap();
+        assert_eq!(
+            reg.presets[0].default_app_policy,
+            antlane_common::DefaultAppPolicy::Direct
+        );
+        assert!(!reg.presets[0].rules[0].kill_switch);
+        assert!(!load_automation_config_if_exists(&cfg_path)
+            .unwrap()
+            .unwrap()
+            .enabled);
+        assert!(
+            !has_emergency_unlock_marker(&cfg_path),
+            "emergency unlock marker must be cleared when offline unlock succeeds"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
