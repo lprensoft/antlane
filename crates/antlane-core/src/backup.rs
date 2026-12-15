@@ -1473,7 +1473,7 @@ fn validate_and_normalize_rules(
     let mut seen_rule_ids = HashSet::new();
     let mut validated_rules = Vec::with_capacity(raw_rules.len());
     for mut rule in raw_rules {
-        if rule.id == antlane_common::SYSTEM_UPDATER_RULE_ID {
+        if crate::engine::is_reserved_rule_id(rule.id) {
             bail!("备份包含系统保留的应用规则 ID：{}", rule.id);
         }
         if !seen_rule_ids.insert(rule.id) {
@@ -4243,5 +4243,21 @@ mod tests {
         assert!(!prepared.presets.presets[0].allow_standard_user_switch);
         assert!(!prepared.automation.enabled);
         assert!(prepared.automation.wifi_rules.is_empty());
+    }
+
+    #[test]
+    fn backup_import_rejects_default_policy_reserved_rule_id() {
+        let (mut app, mihomo, snap, prefs) = sample_configs();
+        let mut rule = app.rules[0].clone();
+        rule.id = antlane_common::DEFAULT_POLICY_RULE_ID;
+        app.rules.push(rule);
+        let json = build_backup_json(&app, &mihomo, Some(snap), None, Some(prefs), false, None)
+            .unwrap();
+        let err = prepare_backup_import(&json, None, 19081, &[], None)
+            .expect_err("DEFAULT_POLICY_RULE_ID must be rejected on backup import");
+        assert!(
+            err.to_string().contains("系统保留的应用规则 ID"),
+            "unexpected error: {err}"
+        );
     }
 }

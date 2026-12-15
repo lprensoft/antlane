@@ -372,11 +372,17 @@ fn default_fallback_preset_registry() -> PresetRegistry {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartupJournalRecoveryKind {
+    UncommittedRollback,
+    CommittedRollForward,
+}
+
 struct StartupPresetsReconcileResult {
     presets: PresetRegistry,
     automation_summary: AutomationRuntimeSummary,
     resuming_emergency_unlock: bool,
-    committed_roll_forward: bool,
+    pending_startup_journal_recovery: Option<StartupJournalRecoveryKind>,
     emergency_unlock_persist_ok: bool,
 }
 
@@ -392,7 +398,7 @@ fn startup_reconcile_config_and_presets(
     let can_persist = |cfg_err: &Option<String>| {
         should_persist_startup_migration(cfg_err.is_some(), has_dpapi_decrypt_failure)
     };
-    let mut committed_roll_forward = false;
+    let mut pending_startup_journal_recovery = None;
     let mut emergency_unlock_persist_ok = !resuming_emergency_unlock || config_error.is_none();
     let mut presets_opt: Option<PresetRegistry> = None;
 
@@ -525,6 +531,10 @@ fn startup_reconcile_config_and_presets(
                                 ));
                                 error!("{msg}");
                                 *config_error = Some(msg);
+                            } else if defer_committed_journal_removal {
+                                pending_startup_journal_recovery =
+                                    Some(StartupJournalRecoveryKind::UncommittedRollback);
+                                presets_opt = Some(reg);
                             } else if let Err(e) = remove_preset_switch_journal(config_path) {
                                 let msg = format_pending_recovery_required(&format!(
                                     "已回滚未提交的预设切换，但清理恢复日志失败: {e}"
@@ -562,7 +572,8 @@ fn startup_reconcile_config_and_presets(
                                 error!("{msg}");
                                 *config_error = Some(msg);
                             } else if defer_committed_journal_removal {
-                                committed_roll_forward = true;
+                                pending_startup_journal_recovery =
+                                    Some(StartupJournalRecoveryKind::CommittedRollForward);
                                 presets_opt = Some(reg);
                             } else if let Err(e) = remove_preset_switch_journal(config_path) {
                                 let msg = format_pending_recovery_required(&format!(
@@ -650,7 +661,7 @@ fn startup_reconcile_config_and_presets(
         presets,
         automation_summary,
         resuming_emergency_unlock,
-        committed_roll_forward,
+        pending_startup_journal_recovery,
         emergency_unlock_persist_ok,
     }
 }
@@ -727,7 +738,7 @@ impl AntlaneEngine {
         );
         let config_load_failed = config_error.is_some();
         let resuming_emergency_unlock = startup_presets.resuming_emergency_unlock;
-        let committed_roll_forward = startup_presets.committed_roll_forward;
+        let pending_startup_journal_recovery = startup_presets.pending_startup_journal_recovery;
         let emergency_unlock_persist_ok = startup_presets.emergency_unlock_persist_ok;
 
         mihomo.reconcile_managed_core_on_startup().await;
@@ -1116,32 +1127,9 @@ impl AntlaneEngine {
 
         engine.sync_dns_state();
         let has_startup_config_error = engine.config_error.read().unwrap().is_some();
-        if committed_roll_forward && !config_load_failed && !has_startup_config_error {
-            let mut rf_errs: Vec<String> = Vec::new();
-            if let Some(wfp_err) = engine.wfp_error.read().unwrap().as_ref() {
-                rf_errs.push(format!("WFP 同步失败: {wfp_err}"));
-            }
-            if engine.mihomo.config().enabled {
-                if let Err(e) = engine.mihomo.close_all_controller_connections().await {
-                    rf_errs.push(format!("关闭存量 Mihomo 连接失败: {e}"));
-                }
-            }
-            engine.state.clear_caches();
-            if rf_errs.is_empty() {
-                if let Err(e) = remove_preset_switch_journal(&engine.config_path) {
-                    let msg = format_pending_recovery_required(&format!(
-                        "启动前滚预设切换完成，但清理恢复日志失败: {e}"
-                    ));
-                    error!("{msg}");
-                    *engine.config_error.write().unwrap() = Some(msg);
-                }
-            } else {
-                let msg = format_pending_recovery_required(&format!(
-                    "启动前滚预设切换未全部完成（已保留恢复日志）: {}",
-                    rf_errs.join("；")
-                ));
-                error!("{msg}");
-                *engine.config_error.write().unwrap() = Some(msg);
+        if let Some(recovery_kind) = pending_startup_journal_recovery {
+            if !config_load_failed && !has_startup_config_error {
+                engine.complete_startup_journal_recovery(recovery_kind).await;
             }
         }
         engine.reconcile_pending_preset_selections_if_needed().await;
@@ -1158,6 +1146,20 @@ impl AntlaneEngine {
 
     #[doc(hidden)]
     pub fn new_offline_for_test(config_path: PathBuf) -> Arc<Self> {
+        Self::new_offline_for_test_inner(config_path, false).0
+    }
+
+    #[cfg(test)]
+    fn new_offline_with_deferred_journal_for_test(
+        config_path: PathBuf,
+    ) -> (Arc<Self>, Option<StartupJournalRecoveryKind>) {
+        Self::new_offline_for_test_inner(config_path, true)
+    }
+
+    fn new_offline_for_test_inner(
+        config_path: PathBuf,
+        defer_committed_journal_removal: bool,
+    ) -> (Arc<Self>, Option<StartupJournalRecoveryKind>) {
         let (mut config, mut initial_config_error, has_dpapi_decrypt_failure) =
             match load_config_state_with_recovery(&config_path) {
                 ConfigLoadState::Loaded {
@@ -1175,7 +1177,7 @@ impl AntlaneEngine {
             &mut initial_config_error,
             has_dpapi_decrypt_failure,
             &mihomo,
-            false,
+            defer_committed_journal_removal,
         );
         if startup_presets.resuming_emergency_unlock
             && initial_config_error.is_none()
@@ -1246,7 +1248,7 @@ impl AntlaneEngine {
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         });
 
-        Arc::new(Self {
+        let engine = Arc::new(Self {
             config_path,
             state,
             mihomo,
@@ -1280,7 +1282,8 @@ impl AntlaneEngine {
             emergency_unlock_in_progress: AtomicBool::new(false),
             started_at_ms: 0,
             bg_tasks: Mutex::new(Vec::new()),
-        })
+        });
+        (engine, startup_presets.pending_startup_journal_recovery)
     }
 
     fn spawn_background_workers(self: &Arc<Self>) {
@@ -1402,8 +1405,12 @@ impl AntlaneEngine {
         // 3. Built-in mihomo sidecar watchdog every 2 seconds
         let eng3 = Arc::clone(self);
         tasks.push(tokio::spawn(async move {
+            const PENDING_BACKOFF_SECS: [u64; 5] = [2, 5, 10, 20, 30];
             let mut ticker = tokio::time::interval(Duration::from_secs(2));
             let mut last_pid = eng3.mihomo.runtime_pid();
+            let mut backoff_idx: usize = 0;
+            let mut next_pending_reconcile_at: Option<tokio::time::Instant> = None;
+            let mut last_preset_rev: Option<(Uuid, u64)> = None;
             loop {
                 ticker.tick().await;
                 if eng3.config_error.read().unwrap().is_some() {
@@ -1412,11 +1419,33 @@ impl AntlaneEngine {
                 let block_ipv6 = eng3.state.config.read().unwrap().block_ipv6_on_proxy;
                 let changed = eng3.mihomo.reconcile_watchdog(block_ipv6).await;
                 let cur_pid = eng3.mihomo.runtime_pid();
+                let cur_preset_rev = {
+                    let reg = eng3.presets.read().unwrap();
+                    (reg.active_preset_id, reg.revision)
+                };
+                if last_preset_rev != Some(cur_preset_rev) {
+                    last_preset_rev = Some(cur_preset_rev);
+                    backoff_idx = 0;
+                    next_pending_reconcile_at = None;
+                }
                 if changed || cur_pid != last_pid {
                     let pid_unchanged = cur_pid == last_pid;
                     last_pid = cur_pid;
+                    backoff_idx = 0;
+                    next_pending_reconcile_at = None;
                     eng3.sync_mihomo_runtime_to_state().await;
-                    eng3.reconcile_pending_preset_selections_if_needed().await;
+                    let progressed = eng3.reconcile_pending_preset_selections_inner().await;
+                    if eng3.has_pending_preset_selection_work()
+                        && eng3.mihomo.runtime_controller().is_some()
+                    {
+                        if !progressed {
+                            backoff_idx = (backoff_idx + 1).min(PENDING_BACKOFF_SECS.len() - 1);
+                        }
+                        next_pending_reconcile_at = Some(
+                            tokio::time::Instant::now()
+                                + Duration::from_secs(PENDING_BACKOFF_SECS[backoff_idx]),
+                        );
+                    }
                     eng3.refresh_wsl_after_mihomo_change().await;
                     if changed && pid_unchanged {
                         eng3.state.clear_caches();
@@ -1427,6 +1456,32 @@ impl AntlaneEngine {
                             );
                         }
                     }
+                } else if eng3.has_pending_preset_selection_work()
+                    && eng3.mihomo.runtime_controller().is_some()
+                {
+                    let now = tokio::time::Instant::now();
+                    let due = next_pending_reconcile_at.is_none_or(|t| now >= t);
+                    if due {
+                        let progressed = eng3.reconcile_pending_preset_selections_inner().await;
+                        if eng3.has_pending_preset_selection_work() {
+                            if progressed {
+                                backoff_idx = 0;
+                            } else {
+                                backoff_idx =
+                                    (backoff_idx + 1).min(PENDING_BACKOFF_SECS.len() - 1);
+                            }
+                            next_pending_reconcile_at = Some(
+                                tokio::time::Instant::now()
+                                    + Duration::from_secs(PENDING_BACKOFF_SECS[backoff_idx]),
+                            );
+                        } else {
+                            backoff_idx = 0;
+                            next_pending_reconcile_at = None;
+                        }
+                    }
+                } else {
+                    backoff_idx = 0;
+                    next_pending_reconcile_at = None;
                 }
             }
         }));
@@ -4578,20 +4633,29 @@ impl AntlaneEngine {
 
         let saved_rule = rule.clone();
         // Class A: write presets.json authority FIRST; once committed, never roll back presets.json.
-        let _prev_presets = match self.commit_active_preset_edit_class_a(
-            expected_preset_id,
-            expected_revision,
-            |preset| {
-                if let Some(existing) = preset.rules.iter_mut().find(|r| r.id == saved_rule.id) {
-                    *existing = saved_rule.clone();
-                } else {
-                    preset.rules.push(saved_rule.clone());
-                }
-                clear_pending_selection_auth(preset);
-                Ok(())
-            },
-        ) {
-            Ok(prev) => prev,
+        let mut apply_errors: Vec<String> = Vec::new();
+        let (_prev_presets, next_cfg, save_cfg_err) = match self
+            .commit_active_preset_and_app_config_class_a(
+                expected_preset_id,
+                expected_revision,
+                |preset| {
+                    if let Some(existing) = preset.rules.iter_mut().find(|r| r.id == saved_rule.id) {
+                        *existing = saved_rule.clone();
+                    } else {
+                        preset.rules.push(saved_rule.clone());
+                    }
+                    clear_pending_selection_auth(preset);
+                    Ok(())
+                },
+                |cfg| {
+                    if let Some(existing) = cfg.rules.iter_mut().find(|r| r.id == rule.id) {
+                        *existing = rule;
+                    } else {
+                        cfg.rules.push(rule);
+                    }
+                },
+            ) {
+            Ok(res) => res,
             Err(e) => {
                 if activates_policy {
                     let rb_reloaded = self
@@ -4613,20 +4677,10 @@ impl AntlaneEngine {
                 return Err(e);
             }
         };
-
-        let mut apply_errors: Vec<String> = Vec::new();
-        let rules_snapshot = {
-            let mut cfg = self.state.config.write().unwrap();
-            if let Some(existing) = cfg.rules.iter_mut().find(|r| r.id == rule.id) {
-                *existing = rule;
-            } else {
-                cfg.rules.push(rule);
-            }
-            if let Err(e) = save_config(&self.config_path, &cfg) {
-                apply_errors.push(format!("写入 config.json 投影失败: {e}"));
-            }
-            cfg.rules.clone()
-        };
+        if let Some(e) = save_cfg_err {
+            apply_errors.push(format!("写入 config.json 投影失败: {e}"));
+        }
+        let rules_snapshot = next_cfg.rules;
 
         self.state.process_tree.update_rules(&rules_snapshot);
         self.state.clear_caches();
@@ -4718,28 +4772,28 @@ impl AntlaneEngine {
         self.ensure_no_pending_switch_journal()?;
         let _rule_guard = self.rule_mutation_lock.lock().await;
         self.ensure_mutation_preconditions_locked()?;
-        let _prev_presets = self.commit_active_preset_edit_class_a(
-            expected_preset_id,
-            expected_revision,
-            |preset| {
-                preset.rules.retain(|r| r.id != rule_id);
-                clear_pending_selection_auth(preset);
-                Ok(())
-            },
-        )?;
         let mut apply_errors: Vec<String> = Vec::new();
-        let (rules_snapshot, default_policy, block_ipv6) = {
-            let mut cfg = self.state.config.write().unwrap();
-            cfg.rules.retain(|r| r.id != rule_id);
-            if let Err(e) = save_config(&self.config_path, &cfg) {
-                apply_errors.push(format!("写入 config.json 投影失败: {e}"));
-            }
-            (
-                cfg.rules.clone(),
-                cfg.default_app_policy.clone(),
-                cfg.block_ipv6_on_proxy,
-            )
-        };
+        let (_prev_presets, next_cfg, save_cfg_err) = self
+            .commit_active_preset_and_app_config_class_a(
+                expected_preset_id,
+                expected_revision,
+                |preset| {
+                    preset.rules.retain(|r| r.id != rule_id);
+                    clear_pending_selection_auth(preset);
+                    Ok(())
+                },
+                |cfg| {
+                    cfg.rules.retain(|r| r.id != rule_id);
+                },
+            )?;
+        if let Some(e) = save_cfg_err {
+            apply_errors.push(format!("写入 config.json 投影失败: {e}"));
+        }
+        let (rules_snapshot, default_policy, block_ipv6) = (
+            next_cfg.rules,
+            next_cfg.default_app_policy,
+            next_cfg.block_ipv6_on_proxy,
+        );
         self.state.process_tree.update_rules(&rules_snapshot);
         self.state.clear_caches();
         if let Err(e) = self.sync_wfp_state().await {
@@ -4889,51 +4943,63 @@ impl AntlaneEngine {
         let config_load_failed = self.config_error.read().unwrap().is_some();
         let mut presets_save_err: Option<anyhow::Error> = None;
 
-        if presets_path(&self.config_path).exists() {
+        let next_presets_reg = if presets_path(&self.config_path).exists() {
             match load_presets_registry(&presets_path(&self.config_path)) {
                 Ok(Some(mut disk_reg)) => {
                     let _ = unlock_all_presets_in_registry(&mut disk_reg);
-                    if let Err(e) = save_presets_registry(&presets_path(&self.config_path), &disk_reg) {
+                    if let Err(e) =
+                        save_presets_registry(&presets_path(&self.config_path), &disk_reg)
+                    {
                         presets_save_err = Some(e);
+                        let mut mem_reg = self.presets.read().unwrap().clone();
+                        let _ = unlock_all_presets_in_registry(&mut mem_reg);
+                        mem_reg
                     } else {
-                        *self.presets.write().unwrap() = disk_reg.clone();
+                        disk_reg
                     }
                 }
                 Ok(None) => {
-                    let mut mem_reg = self.presets.write().unwrap();
+                    let mut mem_reg = self.presets.read().unwrap().clone();
                     let _ = unlock_all_presets_in_registry(&mut mem_reg);
                     if !config_load_failed {
-                        if let Err(save_e) = save_presets_registry(&presets_path(&self.config_path), &mem_reg) {
+                        if let Err(save_e) =
+                            save_presets_registry(&presets_path(&self.config_path), &mem_reg)
+                        {
                             presets_save_err = Some(save_e);
                         }
                     }
+                    mem_reg
                 }
                 Err(e) => {
-                    let mut mem_reg = self.presets.write().unwrap();
+                    let mut mem_reg = self.presets.read().unwrap().clone();
                     let _ = unlock_all_presets_in_registry(&mut mem_reg);
                     if !config_load_failed {
-                        if let Err(save_e) = save_presets_registry(&presets_path(&self.config_path), &mem_reg) {
+                        if let Err(save_e) =
+                            save_presets_registry(&presets_path(&self.config_path), &mem_reg)
+                        {
                             presets_save_err = Some(anyhow!("{e}; {save_e}"));
                         }
                     } else {
                         presets_save_err = Some(e);
                     }
+                    mem_reg
                 }
             }
         } else {
-            let mut mem_reg = self.presets.write().unwrap();
+            let mut mem_reg = self.presets.read().unwrap().clone();
             let _ = unlock_all_presets_in_registry(&mut mem_reg);
-        }
+            mem_reg
+        };
 
         let (unlocked_rules_snapshot, unlocked_default_policy, block_ipv6, save_err) = {
-            let active_preset_opt = {
-                let reg = self.presets.read().unwrap();
-                reg.presets
-                    .iter()
-                    .find(|p| p.id == reg.active_preset_id)
-                    .cloned()
-            };
+            let active_preset_opt = next_presets_reg
+                .presets
+                .iter()
+                .find(|p| p.id == next_presets_reg.active_preset_id)
+                .cloned();
+            let mut presets_guard = self.presets.write().unwrap();
             let mut cfg = self.state.config.write().unwrap();
+            *presets_guard = next_presets_reg;
             if let Some(ref active) = active_preset_opt {
                 materialize_app_config_from_preset(&mut cfg, active);
             }
@@ -5013,7 +5079,7 @@ impl AntlaneEngine {
         Self::emergency_unlock_offline_with_wfp(config_path, WfpManager::unlock_all_persistent)
     }
 
-    pub(crate) fn emergency_unlock_offline_with_wfp<F>(
+    pub fn emergency_unlock_offline_with_wfp<F>(
         config_path: Option<PathBuf>,
         wfp_unlock: F,
     ) -> Result<crate::wfp::WfpCleanupReport>
@@ -5330,10 +5396,10 @@ impl AntlaneEngine {
                 return Err(e);
             }
         };
-        if prev_cfg.mode != next_cfg.mode || prev_cfg.custom_rules != next_cfg.custom_rules {
-            self.invalidate_pending_selection_auth_on_active_preset();
-        }
         self.sync_mihomo_runtime_to_state().await;
+        if prev_cfg.mode != next_cfg.mode || prev_cfg.custom_rules != next_cfg.custom_rules {
+            self.invalidate_pending_selection_auth_on_active_preset()?;
+        }
         let next_dns_port = self.mihomo.runtime_dns_port();
         let next_applied_dns = self.mihomo.applied_dns_state();
         let (clear_caches, flush_windows_dns) = should_refresh_dns_caches_after_mihomo_save(
@@ -5406,10 +5472,10 @@ impl AntlaneEngine {
                 Some(mode_commit),
             )
             .await?;
-        if prev_cfg.mode != next_cfg.mode || prev_cfg.custom_rules != next_cfg.custom_rules {
-            self.invalidate_pending_selection_auth_on_active_preset();
-        }
         self.sync_mihomo_runtime_to_state().await;
+        if prev_cfg.mode != next_cfg.mode || prev_cfg.custom_rules != next_cfg.custom_rules {
+            self.invalidate_pending_selection_auth_on_active_preset()?;
+        }
         if prev_cfg.mode != next_cfg.mode {
             self.state.clear_caches();
             if next_cfg.dns.scope != DnsProxyScope::Off {
@@ -5616,6 +5682,24 @@ impl AntlaneEngine {
         } else {
             None
         };
+        let prepared = self
+            .mihomo
+            .fetch_remote_profile_for_add(
+                name,
+                url,
+                user_agent,
+                update_interval_minutes,
+                use_proxy_for_update,
+                activate,
+                fallback_proxy,
+                caller_elevated,
+            )
+            .await?;
+
+        let _rule_guard = self.rule_mutation_lock.lock().await;
+        self.ensure_mutation_preconditions_locked()?;
+        self.check_preset_expected(Some(target_preset_id), Some(target_revision))?;
+        let mihomo_life = self.mihomo.lock_lifecycle().await;
         let commit: Box<dyn FnOnce(Uuid, String) -> Result<()> + Send + '_> =
             Box::new(move |id, _name| {
                 self.ensure_mutation_preconditions_locked()?;
@@ -5627,19 +5711,16 @@ impl AntlaneEngine {
             });
         let res = self
             .mihomo
-            .add_remote_profile_for_caller_with_preset_commit(
-                name,
-                url,
-                user_agent,
-                update_interval_minutes,
-                use_proxy_for_update,
-                activate,
-                fallback_proxy,
+            .commit_fetched_remote_profile_locked(
+                &mihomo_life,
+                prepared,
                 block_ipv6,
                 caller_elevated,
                 Some(commit),
             )
             .await;
+        drop(mihomo_life);
+        drop(_rule_guard);
         self.sync_mihomo_runtime_to_state().await;
         if res.is_ok() {
             self.refresh_wsl_after_mihomo_change().await;
@@ -5709,15 +5790,36 @@ impl AntlaneEngine {
         self.ensure_no_pending_switch_journal()?;
         let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
         let fallback_proxy = self.resolve_subscription_proxy_url();
+        let prepared = self
+            .mihomo
+            .prepare_remote_profile_refresh_for_caller(
+                id,
+                fallback_proxy,
+                block_ipv6,
+                caller_elevated,
+            )
+            .await?;
+        let _rule_guard = self.rule_mutation_lock.lock().await;
+        self.ensure_mutation_preconditions_locked()?;
+        let mihomo_life = self.mihomo.lock_lifecycle().await;
+        self.mihomo
+            .preflight_remote_profile_refresh_commit_locked(
+                &mihomo_life,
+                &prepared,
+                caller_elevated,
+                block_ipv6,
+            )
+            .await?;
+        // Persist deferred auth invalidation to presets.json BEFORE mutating <id>.yaml on disk.
+        self.invalidate_pending_selection_auth_for_profile(id)?;
         let res = self
             .mihomo
-            .refresh_remote_profile_for_caller(id, fallback_proxy, block_ipv6, caller_elevated)
+            .commit_remote_profile_refresh_locked(&mihomo_life, prepared, block_ipv6)
             .await;
+        drop(mihomo_life);
+        drop(_rule_guard);
         self.sync_mihomo_runtime_to_state().await;
         if res.is_ok() {
-            let _rule_guard = self.rule_mutation_lock.lock().await;
-            self.invalidate_pending_selection_auth_for_profile(id);
-            drop(_rule_guard);
             self.refresh_wsl_after_mihomo_change().await;
         }
         res
@@ -5870,9 +5972,13 @@ impl AntlaneEngine {
         let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
         let commit: Box<dyn FnOnce(Option<Uuid>, Option<String>) -> Result<()> + Send + '_> =
             Box::new(move |tid, _tname| self.commit_active_preset_template_ref(None, None, tid));
+        let pre_write_hook: Option<Box<dyn FnOnce(Uuid) -> Result<()> + Send + '_>> = id.map(|_| {
+            Box::new(move |tid| self.invalidate_pending_selection_auth_for_template(tid))
+                as Box<dyn FnOnce(Uuid) -> Result<()> + Send + '_>
+        });
         let (tpl, stripped, reloaded) = self
             .mihomo
-            .save_routing_template_for_caller_with_preset_commit(
+            .save_routing_template_for_caller_with_preset_commit_and_hook(
                 id,
                 name,
                 description,
@@ -5881,11 +5987,9 @@ impl AntlaneEngine {
                 block_ipv6,
                 caller_elevated,
                 Some(commit),
+                pre_write_hook,
             )
             .await?;
-        if id.is_some() {
-            self.invalidate_pending_selection_auth_for_template(tpl.id);
-        }
         if reloaded {
             self.finalize_routing_template_reload().await;
         }
@@ -6703,7 +6807,7 @@ impl AntlaneEngine {
         Ok(())
     }
 
-    fn invalidate_pending_selection_auth_on_active_preset(&self) {
+    fn invalidate_pending_selection_auth_on_active_preset(&self) -> Result<()> {
         let mut reg_guard = self.presets.write().unwrap();
         let active_id = reg_guard.active_preset_id;
         let mut next = reg_guard.clone();
@@ -6719,15 +6823,13 @@ impl AntlaneEngine {
         }
         if modified {
             next.revision = next.revision.saturating_add(1);
-            if let Err(e) = save_presets_registry(&presets_path(&self.config_path), &next) {
-                warn!("Failed persisting invalidated active preset selection auth: {}", e);
-            } else {
-                *reg_guard = next;
-            }
+            save_presets_registry(&presets_path(&self.config_path), &next)?;
+            *reg_guard = next;
         }
+        Ok(())
     }
 
-    fn invalidate_pending_selection_auth_for_profile(&self, profile_id: Uuid) {
+    fn invalidate_pending_selection_auth_for_profile(&self, profile_id: Uuid) -> Result<()> {
         let mut reg_guard = self.presets.write().unwrap();
         let mut next = reg_guard.clone();
         let now_ms = now_unix_ms();
@@ -6744,15 +6846,13 @@ impl AntlaneEngine {
         }
         if modified {
             next.revision = next.revision.saturating_add(1);
-            if let Err(e) = save_presets_registry(&presets_path(&self.config_path), &next) {
-                warn!("Failed persisting invalidated profile preset selection auth: {}", e);
-            } else {
-                *reg_guard = next;
-            }
+            save_presets_registry(&presets_path(&self.config_path), &next)?;
+            *reg_guard = next;
         }
+        Ok(())
     }
 
-    fn invalidate_pending_selection_auth_for_template(&self, template_id: Uuid) {
+    fn invalidate_pending_selection_auth_for_template(&self, template_id: Uuid) -> Result<()> {
         let mut reg_guard = self.presets.write().unwrap();
         let mut next = reg_guard.clone();
         let now_ms = now_unix_ms();
@@ -6769,12 +6869,10 @@ impl AntlaneEngine {
         }
         if modified {
             next.revision = next.revision.saturating_add(1);
-            if let Err(e) = save_presets_registry(&presets_path(&self.config_path), &next) {
-                warn!("Failed persisting invalidated template preset selection auth: {}", e);
-            } else {
-                *reg_guard = next;
-            }
+            save_presets_registry(&presets_path(&self.config_path), &next)?;
+            *reg_guard = next;
         }
+        Ok(())
     }
 
     pub fn is_rule_mutation_locked_or_recovery_pending(&self) -> bool {
@@ -6830,6 +6928,41 @@ impl AntlaneEngine {
         save_presets_registry(&presets_path(&self.config_path), &next)?;
         *guard = next;
         Ok(prev)
+    }
+
+    fn commit_active_preset_and_app_config_class_a<FPreset, FApp>(
+        &self,
+        expected_preset_id: Option<Uuid>,
+        expected_revision: Option<u64>,
+        mutate_preset: FPreset,
+        mutate_app: FApp,
+    ) -> Result<(PresetRegistry, AppConfig, Option<anyhow::Error>)>
+    where
+        FPreset: FnOnce(&mut ConfigPreset) -> Result<()>,
+        FApp: FnOnce(&mut AppConfig),
+    {
+        let mut presets_guard = self.presets.write().unwrap();
+        let mut cfg_guard = self.state.config.write().unwrap();
+        let prev_presets = presets_guard.clone();
+        let mut next_presets = prev_presets.clone();
+        check_optimistic_concurrency(&next_presets, expected_preset_id, expected_revision)?;
+        let active_id = next_presets.active_preset_id;
+        let preset = next_presets
+            .presets
+            .iter_mut()
+            .find(|p| p.id == active_id)
+            .ok_or_else(|| anyhow!("当前激活预设 ({active_id}) 不存在"))?;
+        mutate_preset(preset)?;
+        preset.updated_at_ms = now_unix_ms();
+        next_presets.revision = next_presets.revision.saturating_add(1);
+        save_presets_registry(&presets_path(&self.config_path), &next_presets)?;
+
+        let mut next_cfg = cfg_guard.clone();
+        mutate_app(&mut next_cfg);
+        let save_cfg_err = save_config(&self.config_path, &next_cfg).err();
+        *presets_guard = next_presets;
+        *cfg_guard = next_cfg.clone();
+        Ok((prev_presets, next_cfg, save_cfg_err))
     }
 
     fn commit_active_preset_profile_ref(
@@ -7224,8 +7357,10 @@ impl AntlaneEngine {
                 existing.group_selections.clear();
                 existing.group_selections_state = GroupSelectionsState::FreshBlank;
             }
-            sanitize_reserved_rule_ids_in_rules(&mut existing.rules);
-            clear_pending_selection_auth(existing);
+            let sanitized_rules = sanitize_reserved_rule_ids_in_rules(&mut existing.rules);
+            if profile_or_tpl_changed || mode_changed || policy_changed || sanitized_rules > 0 {
+                clear_pending_selection_auth(existing);
+            }
             existing.updated_at_ms = now_ms;
             saved_id = edit_id;
             touched_active = edit_id == next.active_preset_id;
@@ -7294,25 +7429,47 @@ impl AntlaneEngine {
 
         next.revision = next.revision.saturating_add(1);
         save_presets_registry(&presets_path(&self.config_path), &next)?;
-        *self.presets.write().unwrap() = next.clone();
-
-        let saved_preset = next
+        let saved_preset_initial = next
             .presets
             .iter()
             .find(|p| p.id == saved_id)
             .cloned()
             .unwrap();
+        if touched_active {
+            let mut presets_guard = self.presets.write().unwrap();
+            let mut cfg_guard = self.state.config.write().unwrap();
+            let mut next_app_cfg = cfg_guard.clone();
+            materialize_app_config_from_preset(&mut next_app_cfg, &saved_preset_initial);
+            *presets_guard = next.clone();
+            *cfg_guard = next_app_cfg;
+        } else {
+            *self.presets.write().unwrap() = next.clone();
+        }
+
         let mut apply_error = None;
         if touched_active && need_runtime_realign {
-            if let Err(e) = self.apply_active_preset_after_edit(&saved_preset, block_ipv6).await {
+            if let Err(e) = self
+                .apply_active_preset_after_edit(&saved_preset_initial, block_ipv6)
+                .await
+            {
                 apply_error = Some(format!("预设已保存，但实时应用更改失败: {e}"));
             }
         }
-        let summary = self.build_preset_summary(&saved_preset, touched_active);
+        let (final_preset, final_revision) = {
+            let reg = self.presets.read().unwrap();
+            let p = reg
+                .presets
+                .iter()
+                .find(|p| p.id == saved_id)
+                .cloned()
+                .unwrap_or(saved_preset_initial);
+            (p, reg.revision)
+        };
+        let summary = self.build_preset_summary(&final_preset, touched_active);
         Ok(PresetSaveResult {
             persisted: true,
             preset: summary,
-            revision: next.revision,
+            revision: final_revision,
             apply_error,
         })
     }
@@ -7419,23 +7576,22 @@ impl AntlaneEngine {
         };
         self.validate_default_app_policy_input(&mut policy, &proxies)?;
 
-        let _prev_presets = self.commit_active_preset_edit_class_a(
-            expected_preset_id,
-            expected_revision,
-            |preset| {
-                preset.default_app_policy = policy.clone();
-                clear_pending_selection_auth(preset);
-                Ok(())
-            },
-        )?;
-
         let mut errors = Vec::new();
-        {
-            let mut cfg = self.state.config.write().unwrap();
-            cfg.default_app_policy = policy.clone();
-            if let Err(e) = save_config(&self.config_path, &cfg) {
-                errors.push(format!("写入 config.json 投影失败: {e}"));
-            }
+        let (_prev_presets, _next_cfg, save_cfg_err) = self
+            .commit_active_preset_and_app_config_class_a(
+                expected_preset_id,
+                expected_revision,
+                |preset| {
+                    preset.default_app_policy = policy.clone();
+                    clear_pending_selection_auth(preset);
+                    Ok(())
+                },
+                |cfg| {
+                    cfg.default_app_policy = policy.clone();
+                },
+            )?;
+        if let Some(e) = save_cfg_err {
+            errors.push(format!("写入 config.json 投影失败: {e}"));
         }
         self.state.clear_caches();
         if let Err(e) = self.sync_wfp_state().await {
@@ -7486,10 +7642,18 @@ impl AntlaneEngine {
         preset: &ConfigPreset,
         block_ipv6: bool,
     ) -> Result<()> {
-        let mut next_app_cfg = self.state.config.read().unwrap().clone();
-        materialize_app_config_from_preset(&mut next_app_cfg, preset);
-        save_config(&self.config_path, &next_app_cfg)?;
-        *self.state.config.write().unwrap() = next_app_cfg.clone();
+        let next_app_cfg = {
+            let mut presets_guard = self.presets.write().unwrap();
+            let mut cfg_guard = self.state.config.write().unwrap();
+            let mut next_cfg = cfg_guard.clone();
+            materialize_app_config_from_preset(&mut next_cfg, preset);
+            save_config(&self.config_path, &next_cfg)?;
+            if let Some(p) = presets_guard.presets.iter_mut().find(|p| p.id == preset.id) {
+                *p = preset.clone();
+            }
+            *cfg_guard = next_cfg.clone();
+            next_cfg
+        };
         self.state.process_tree.update_rules(&next_app_cfg.rules);
         self.state.clear_caches();
 
@@ -7534,10 +7698,38 @@ impl AntlaneEngine {
             default_proxy_id: next_app_cfg.default_proxy_id,
             custom_proxies: next_app_cfg.proxies.clone(),
         };
-        let _ = self
+        let outcome = self
             .mihomo
             .switch_preset_runtime_locked(&mihomo_life, &plan, &mut rb)
             .await?;
+        for w in outcome.warnings {
+            warn!("{}", w);
+        }
+        let save_presets_res = {
+            let mut presets_guard = self.presets.write().unwrap();
+            let mut next_reg = presets_guard.clone();
+            if let Some(p) = next_reg.presets.iter_mut().find(|p| p.id == preset.id) {
+                p.group_selections = outcome.resolved_selections;
+                p.group_selections_state = outcome.resolved_selections_state;
+                p.pending_selection_caller_elevated = outcome.pending_selection_caller_elevated;
+                p.pending_unverified_groups = outcome.pending_unverified_groups;
+                p.updated_at_ms = now_unix_ms();
+            }
+            match save_presets_registry(&presets_path(&self.config_path), &next_reg) {
+                Ok(()) => {
+                    *presets_guard = next_reg;
+                    Ok(())
+                }
+                Err(e) => Err(e),
+            }
+        };
+        if let Err(e) = save_presets_res {
+            let _ = self
+                .mihomo
+                .rollback_preset_runtime_locked(&mihomo_life, &rb, block_ipv6)
+                .await;
+            return Err(e);
+        }
         self.mihomo.apply_preset_projection_to_mihomo_locked(
             &mihomo_life,
             preset.active_profile_id,
@@ -7818,7 +8010,14 @@ impl AntlaneEngine {
             self.sync_mihomo_runtime_to_state().await;
             return Err(save_err);
         }
-        *self.presets.write().unwrap() = next_reg;
+        let mut new_app_cfg = prev_app_cfg.clone();
+        materialize_app_config_from_preset(&mut new_app_cfg, &to_preset);
+        {
+            let mut presets_guard = self.presets.write().unwrap();
+            let mut cfg_guard = self.state.config.write().unwrap();
+            *presets_guard = next_reg;
+            *cfg_guard = new_app_cfg.clone();
+        }
 
         journal.stage = PresetSwitchStage::Committed;
         let mut post_commit_errors = Vec::new();
@@ -7826,12 +8025,6 @@ impl AntlaneEngine {
             post_commit_errors.push(format!("更新切换日志 Stage=Committed 失败: {e}"));
         }
 
-        let mut new_app_cfg = prev_app_cfg.clone();
-        materialize_app_config_from_preset(&mut new_app_cfg, &to_preset);
-        {
-            let mut cfg_guard = self.state.config.write().unwrap();
-            *cfg_guard = new_app_cfg.clone();
-        }
         self.state.process_tree.update_rules(&new_app_cfg.rules);
         let mut projections_ok = true;
         if let Err(e) = save_config(&self.config_path, &new_app_cfg) {
@@ -7941,40 +8134,47 @@ impl AntlaneEngine {
         })
     }
 
-    pub async fn reconcile_pending_preset_selections_if_needed(&self) {
+    pub fn has_pending_preset_selection_work(&self) -> bool {
         if self.config_error.read().unwrap().is_some()
             || self.emergency_unlock_in_progress.load(Ordering::Acquire)
             || has_emergency_unlock_marker(&self.config_path)
             || pending_preset_switch_journal_path(&self.config_path).exists()
         {
-            return;
+            return false;
         }
-        let needs_work = {
-            let reg = self.presets.read().unwrap();
-            reg.presets
-                .iter()
-                .find(|p| p.id == reg.active_preset_id)
-                .is_some_and(|p| {
-                    p.group_selections_state == GroupSelectionsState::LegacyMigratedPendingCapture
-                        || !p.pending_unverified_groups.is_empty()
-                        || p.pending_selection_caller_elevated.is_some()
-                })
-        };
-        if !needs_work || self.mihomo.runtime_controller().is_none() {
-            return;
+        let reg = self.presets.read().unwrap();
+        reg.presets
+            .iter()
+            .find(|p| p.id == reg.active_preset_id)
+            .is_some_and(|p| {
+                p.group_selections_state == GroupSelectionsState::LegacyMigratedPendingCapture
+                    || !p.pending_unverified_groups.is_empty()
+                    || p.pending_selection_caller_elevated.is_some()
+            })
+    }
+
+    pub async fn reconcile_pending_preset_selections_if_needed(&self) {
+        let _ = self.reconcile_pending_preset_selections_inner().await;
+    }
+
+    async fn reconcile_pending_preset_selections_inner(&self) -> bool {
+        if !self.has_pending_preset_selection_work()
+            || self.mihomo.runtime_controller().is_none()
+        {
+            return false;
         }
 
         let Ok(_rule_guard) = self.rule_mutation_lock.try_lock() else {
-            return;
+            return false;
         };
         let mihomo_life = self.mihomo.lock_lifecycle().await;
         if self.mihomo.runtime_controller().is_none() {
-            return;
+            return false;
         }
         let mut reg = self.presets.read().unwrap().clone();
         let active_id = reg.active_preset_id;
         let Some(active) = reg.presets.iter_mut().find(|p| p.id == active_id) else {
-            return;
+            return false;
         };
 
         let mut modified = false;
@@ -7992,7 +8192,7 @@ impl AntlaneEngine {
             || active.pending_selection_caller_elevated.is_some()
         {
             let cfg = self.state.config.read().unwrap().clone();
-            if let Ok(warnings) = self
+            if let Ok(outcome) = self
                 .mihomo
                 .verify_and_apply_pending_selections_locked(
                     &mihomo_life,
@@ -8004,19 +8204,23 @@ impl AntlaneEngine {
                 )
                 .await
             {
-                for w in warnings {
+                for w in outcome.warnings {
                     warn!("{}", w);
                 }
-                modified = true;
-                need_sync = true;
+                if outcome.made_progress {
+                    modified = true;
+                    need_sync = true;
+                }
             }
         }
+        let mut persisted_ok = false;
         if modified {
             active.updated_at_ms = now_unix_ms();
             if let Err(e) = save_presets_registry(&presets_path(&self.config_path), &reg) {
                 warn!("Failed persisting reconciled preset selections: {}", e);
             } else {
                 *self.presets.write().unwrap() = reg;
+                persisted_ok = true;
             }
         }
         drop(mihomo_life);
@@ -8024,6 +8228,135 @@ impl AntlaneEngine {
             self.sync_mihomo_runtime_to_state().await;
             self.state.clear_caches();
             let _ = self.sync_wfp_state().await;
+        }
+        persisted_ok || need_sync
+    }
+
+    async fn complete_startup_journal_recovery(&self, _kind: StartupJournalRecoveryKind) {
+        let mut recovery_errs: Vec<String> = Vec::new();
+        if let Some(wfp_err) = self.wfp_error.read().unwrap().as_ref() {
+            recovery_errs.push(format!("WFP 同步失败: {wfp_err}"));
+        }
+
+        if self.mihomo.config().enabled {
+            let (app_cfg, active_preset_opt) = {
+                let reg = self.presets.read().unwrap();
+                let cfg = self.state.config.read().unwrap().clone();
+                let active = reg
+                    .presets
+                    .iter()
+                    .find(|p| p.id == reg.active_preset_id)
+                    .cloned();
+                (cfg, active)
+            };
+            if let Some(mut active_preset) = active_preset_opt {
+                let eff_rules = self.effective_mihomo_rules(&app_cfg.rules);
+                let bindings = extract_mihomo_rule_bindings_with_default(
+                    &eff_rules,
+                    &app_cfg.default_app_policy,
+                );
+                let ks_rules = extract_mihomo_kill_switch_rules(&eff_rules);
+                let non_ks_quic = has_non_ks_allow_quic_auto_with_default(
+                    &eff_rules,
+                    &app_cfg.default_app_policy,
+                );
+                let mihomo_life = self.mihomo.lock_lifecycle().await;
+                match self
+                    .mihomo
+                    .restore_preset_selections_on_startup_locked(
+                        &mihomo_life,
+                        &mut active_preset,
+                        &bindings,
+                        &ks_rules,
+                        non_ks_quic,
+                        &app_cfg.proxies,
+                        &app_cfg.wsl_proxy,
+                        app_cfg.default_proxy_id,
+                        app_cfg.block_ipv6_on_proxy,
+                    )
+                    .await
+                {
+                    Ok(preset_changed) => {
+                        if preset_changed {
+                            let mut reg_guard = self.presets.write().unwrap();
+                            let mut next = reg_guard.clone();
+                            if let Some(p) =
+                                next.presets.iter_mut().find(|p| p.id == active_preset.id)
+                            {
+                                *p = active_preset;
+                                p.updated_at_ms = now_unix_ms();
+                            }
+                            if let Err(e) =
+                                save_presets_registry(&presets_path(&self.config_path), &next)
+                            {
+                                recovery_errs.push(format!("保存恢复后的 presets.json 失败: {e}"));
+                            } else {
+                                *reg_guard = next;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        recovery_errs.push(format!("恢复 Mihomo 策略组选点失败: {e}"));
+                    }
+                }
+                drop(mihomo_life);
+                self.sync_mihomo_runtime_to_state().await;
+                if let Err(e) = self.sync_wfp_state().await {
+                    recovery_errs.push(format!("WFP 同步失败: {e}"));
+                }
+            }
+        } else {
+            let mut reg_guard = self.presets.write().unwrap();
+            let mut next = reg_guard.clone();
+            let active_id = next.active_preset_id;
+            let mut changed = false;
+            if let Some(active) = next.presets.iter_mut().find(|p| p.id == active_id) {
+                if active.group_selections_state
+                    != GroupSelectionsState::LegacyMigratedPendingCapture
+                {
+                    if !active
+                        .pending_unverified_groups
+                        .iter()
+                        .any(|g| g == crate::presets::PENDING_FULL_SELECTOR_RESTORE_MARKER)
+                    {
+                        active.pending_unverified_groups =
+                            vec![crate::presets::PENDING_FULL_SELECTOR_RESTORE_MARKER.to_string()];
+                        changed = true;
+                    }
+                    if active.pending_selection_caller_elevated.is_none() {
+                        active.pending_selection_caller_elevated = Some(false);
+                        changed = true;
+                    }
+                    if changed {
+                        active.updated_at_ms = now_unix_ms();
+                    }
+                }
+            }
+            if changed {
+                if let Err(e) = save_presets_registry(&presets_path(&self.config_path), &next) {
+                    recovery_errs.push(format!("保存待恢复选点标记失败: {e}"));
+                } else {
+                    *reg_guard = next;
+                }
+            }
+        }
+
+        self.state.clear_caches();
+        if recovery_errs.is_empty() {
+            if let Err(e) = remove_preset_switch_journal(&self.config_path) {
+                let msg = format_pending_recovery_required(&format!(
+                    "启动恢复预设切换完成，但清理恢复日志失败: {e}"
+                ));
+                error!("{msg}");
+                *self.config_error.write().unwrap() = Some(msg);
+            }
+        } else {
+            let msg = format_pending_recovery_required(&format!(
+                "启动恢复预设切换未全部完成（已保留恢复日志）: {}",
+                recovery_errs.join("；")
+            ));
+            error!("{msg}");
+            *self.config_error.write().unwrap() = Some(msg);
         }
     }
 
@@ -8582,7 +8915,7 @@ impl AntlaneEngine {
             }
             return Err(rollback_err);
         }
-        *self.presets.write().unwrap() = prepared.presets;
+        let pending_presets = Mutex::new(Some(prepared.presets));
         {
             let mut summary = self.automation_summary.write().unwrap();
             summary.enabled = prepared.automation.enabled;
@@ -8612,10 +8945,11 @@ impl AntlaneEngine {
         let mut warnings = prepared.preview.warnings;
         warnings.extend(mihomo_restore_warnings);
 
-        let wfp_warnings = apply_backup_app_config_in_wfp_critical_section(
+        let wfp_warnings = apply_backup_app_config_in_wfp_critical_section_with_presets(
             &self.wfp,
             &self.state,
             &self.config_error,
+            Some((&self.presets, &pending_presets)),
             prepared.app_config,
             staged_app_config,
             disabling_engine,
@@ -8630,6 +8964,7 @@ impl AntlaneEngine {
             |e| {
                 *self.wfp_error.write().unwrap() = Some(e.to_string());
             },
+            terminate_strict_sessions_before_engine_disable,
         )
         .await;
         warnings.extend(wfp_warnings);
@@ -9125,16 +9460,38 @@ fn terminate_strict_sessions_before_engine_disable(
     Ok(report.terminated_count)
 }
 
+#[cfg(test)]
 fn commit_restored_app_state(
     state: &SharedInterceptorState,
     config_error: &RwLock<Option<String>>,
+    app_config: AppConfig,
+) {
+    commit_restored_app_state_with_presets(state, config_error, None, app_config);
+}
+
+fn commit_restored_app_state_with_presets(
+    state: &SharedInterceptorState,
+    config_error: &RwLock<Option<String>>,
+    presets_commit: Option<(&RwLock<PresetRegistry>, &Mutex<Option<PresetRegistry>>)>,
     app_config: AppConfig,
 ) {
     let rules_snapshot = app_config.rules.clone();
     let block_ipv6 = app_config.block_ipv6_on_proxy;
     let compiled_lan_targets =
         compile_valid_lan_targets(&app_config.direct_bypass.lan_targets);
-    *state.config.write().unwrap() = app_config;
+    if let Some((presets_lock, pending_presets)) = presets_commit {
+        let next_presets = pending_presets.lock().unwrap().take();
+        if let Some(presets_reg) = next_presets {
+            let mut presets_guard = presets_lock.write().unwrap();
+            let mut cfg_guard = state.config.write().unwrap();
+            *presets_guard = presets_reg;
+            *cfg_guard = app_config;
+        } else {
+            *state.config.write().unwrap() = app_config;
+        }
+    } else {
+        *state.config.write().unwrap() = app_config;
+    }
     *config_error.write().unwrap() = None;
     state.update_compiled_lan_targets(compiled_lan_targets);
     state.process_tree.set_block_ipv6_on_proxy(block_ipv6);
@@ -9142,6 +9499,7 @@ fn commit_restored_app_state(
     state.clear_caches();
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn apply_backup_app_config_in_wfp_critical_section<
     W,
@@ -9183,6 +9541,7 @@ where
     .await
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn apply_backup_app_config_in_wfp_critical_section_with<
     W,
@@ -9195,6 +9554,52 @@ async fn apply_backup_app_config_in_wfp_critical_section_with<
     wfp_lock: &AsyncMutex<W>,
     state: &SharedInterceptorState,
     config_error: &RwLock<Option<String>>,
+    target_app_config: AppConfig,
+    staged_keep_enabled_config: AppConfig,
+    disabling_engine: bool,
+    revoke_permits: FRevoke,
+    save_disk: FSave,
+    sync_wfp: FSync,
+    on_revoke_err: FOnRevokeErr,
+    terminate_strict: FTerminate,
+) -> Vec<BackupWarning>
+where
+    FRevoke: FnMut(&mut W) -> Result<()>,
+    FSave: FnMut(&AppConfig) -> Result<()>,
+    FSync: Fn(&mut W) -> Result<()>,
+    FOnRevokeErr: FnMut(&anyhow::Error),
+    FTerminate: FnMut(&SharedInterceptorState, &str) -> Result<usize>,
+{
+    apply_backup_app_config_in_wfp_critical_section_with_presets(
+        wfp_lock,
+        state,
+        config_error,
+        None,
+        target_app_config,
+        staged_keep_enabled_config,
+        disabling_engine,
+        revoke_permits,
+        save_disk,
+        sync_wfp,
+        on_revoke_err,
+        terminate_strict,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn apply_backup_app_config_in_wfp_critical_section_with_presets<
+    W,
+    FRevoke,
+    FSave,
+    FSync,
+    FOnRevokeErr,
+    FTerminate,
+>(
+    wfp_lock: &AsyncMutex<W>,
+    state: &SharedInterceptorState,
+    config_error: &RwLock<Option<String>>,
+    presets_commit: Option<(&RwLock<PresetRegistry>, &Mutex<Option<PresetRegistry>>)>,
     target_app_config: AppConfig,
     staged_keep_enabled_config: AppConfig,
     disabling_engine: bool,
@@ -9228,7 +9633,12 @@ where
             || {
                 terminate_strict(state, "backup restore disabling engine")?;
                 save_disk(&target_app_config)?;
-                commit_restored_app_state(state, config_error, target_app_config.clone());
+                commit_restored_app_state_with_presets(
+                    state,
+                    config_error,
+                    presets_commit,
+                    target_app_config.clone(),
+                );
                 Ok(())
             },
             |wfp_guard| sync_wfp(wfp_guard),
@@ -9243,7 +9653,12 @@ where
 
         if let Err(disable_err) = toggle_res {
             let mut wfp_guard = wfp_lock.lock().await;
-            commit_restored_app_state(state, config_error, staged_keep_enabled_config);
+            commit_restored_app_state_with_presets(
+                state,
+                config_error,
+                presets_commit,
+                staged_keep_enabled_config,
+            );
             if let Err(sync_err) = sync_wfp(&mut wfp_guard) {
                 warn!(
                     "WFP sync failed while keeping engine enabled after backup import: {}",
@@ -9300,7 +9715,12 @@ where
             target_app_config
         };
         let mut wfp_guard = wfp_lock.lock().await;
-        commit_restored_app_state(state, config_error, final_config);
+        commit_restored_app_state_with_presets(
+            state,
+            config_error,
+            presets_commit,
+            final_config,
+        );
         if let Err(e) = sync_wfp(&mut wfp_guard) {
             warn!("WFP sync failed after backup import: {}", e);
             warnings.push(BackupWarning {
@@ -18731,7 +19151,7 @@ rules:
             antlane_common::ipc::is_pending_recovery_required(&restart_err),
             "unexpected restart_err: {restart_err}"
         );
-        // Also verify defer_committed_journal_removal=true keeps committed_roll_forward=false when save_config fails
+        // Also verify defer_committed_journal_removal=true keeps pending_startup_journal_recovery=None when save_config fails
         {
             let mut tmp_cfg = stale_disk_cfg.clone();
             let mut tmp_err: Option<String> = None;
@@ -18744,7 +19164,7 @@ rules:
                 &tmp_mihomo,
                 true,
             );
-            assert!(!res_deferred.committed_roll_forward);
+            assert!(res_deferred.pending_startup_journal_recovery.is_none());
             assert!(
                 tmp_err
                     .as_deref()
@@ -19261,13 +19681,70 @@ rules:
             .unwrap();
         assert_cleared(&engine, "single-group selection edit clears all pending auth");
 
-        // 5) save_preset edit of existing active preset
+        // 5) save_preset metadata-only rename preserves deferred auth, while behavioral edit clears it
         seed_pending(&engine);
         engine
             .save_preset(
                 ConfigPresetInput {
                     id: Some(DEFAULT_PRESET_ID),
                     name: "DefaultEdited".into(),
+                    default_app_policy: DefaultAppPolicy::Direct,
+                    active_profile_id: Some(prof.id),
+                    active_routing_template_id: Some(tpl.id),
+                    mihomo_mode: MihomoMode::Rule,
+                    allow_standard_user_switch: true,
+                },
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        {
+            let reg = engine.presets.read().unwrap();
+            let p = reg.presets.iter().find(|p| p.id == DEFAULT_PRESET_ID).unwrap();
+            assert_eq!(
+                p.pending_selection_caller_elevated,
+                Some(true),
+                "metadata-only rename must preserve deferred auth"
+            );
+            assert_eq!(
+                p.pending_unverified_groups,
+                vec!["Proxy".to_string(), "Other".to_string()]
+            );
+        }
+        engine
+            .save_preset(
+                ConfigPresetInput {
+                    id: Some(DEFAULT_PRESET_ID),
+                    name: "DefaultEdited".into(),
+                    default_app_policy: DefaultAppPolicy::Direct,
+                    active_profile_id: Some(prof.id),
+                    active_routing_template_id: Some(tpl.id),
+                    mihomo_mode: MihomoMode::Global,
+                    allow_standard_user_switch: false,
+                },
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        {
+            let reg = engine.presets.read().unwrap();
+            let p = reg.presets.iter().find(|p| p.id == DEFAULT_PRESET_ID).unwrap();
+            assert_eq!(
+                p.pending_unverified_groups,
+                vec![crate::presets::PENDING_FULL_SELECTOR_RESTORE_MARKER.to_string()],
+                "disabled-core behavioral edit clears stale group list and persists '*' restore marker"
+            );
+        }
+        // Also verify save_preset behavioral edit on a non-active preset clears deferred auth to None
+        let secondary_id = engine
+            .save_preset(
+                ConfigPresetInput {
+                    id: None,
+                    name: "Secondary".into(),
                     default_app_policy: DefaultAppPolicy::Direct,
                     active_profile_id: Some(prof.id),
                     active_routing_template_id: Some(tpl.id),
@@ -19279,8 +19756,39 @@ rules:
                 None,
             )
             .await
+            .unwrap()
+            .preset
+            .id;
+        {
+            let mut reg = engine.presets.write().unwrap();
+            let s = reg.presets.iter_mut().find(|p| p.id == secondary_id).unwrap();
+            s.pending_selection_caller_elevated = Some(true);
+            s.pending_unverified_groups = vec!["Proxy".to_string()];
+            save_presets_registry(&presets_path(&cfg_path), &reg).unwrap();
+        }
+        engine
+            .save_preset(
+                ConfigPresetInput {
+                    id: Some(secondary_id),
+                    name: "Secondary".into(),
+                    default_app_policy: DefaultAppPolicy::Direct,
+                    active_profile_id: Some(prof.id),
+                    active_routing_template_id: Some(tpl.id),
+                    mihomo_mode: MihomoMode::Global,
+                    allow_standard_user_switch: false,
+                },
+                None,
+                None,
+                None,
+            )
+            .await
             .unwrap();
-        assert_cleared(&engine, "save_preset edit clears deferred auth");
+        {
+            let reg = engine.presets.read().unwrap();
+            let s = reg.presets.iter().find(|p| p.id == secondary_id).unwrap();
+            assert_eq!(s.pending_selection_caller_elevated, None);
+            assert!(s.pending_unverified_groups.is_empty());
+        }
 
         // 6) mutate_mihomo_config_expected (custom_rules changed)
         seed_pending(&engine);
@@ -19665,6 +20173,833 @@ rules:
             del_err.to_string().contains("Wi-Fi 自动化规则"),
             "delete_preset must serialize after save_automation_config and see new rule: {del_err}"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn uncommitted_rollback_crash_recovery_restores_controller_selections_and_retains_journal_on_failure() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_uncommitted_rb_restore_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+
+        let p1 = Uuid::new_v4();
+        let yaml = "proxies:\n  - name: NodeA\n    type: ss\n    server: 198.51.100.1\n    port: 443\n  - name: NodeB\n    type: ss\n    server: 198.51.100.2\n    port: 443\nproxy-groups:\n  - name: Proxy\n    type: select\n    proxies:\n      - NodeA\n      - NodeB\nrules:\n  - MATCH,Proxy\n";
+        write_test_profile(&dir, p1, "Sub1", yaml);
+
+        let engine0 = AntlaneEngine::new_offline_for_test(cfg_path.clone());
+        let preset_b_id = engine0
+            .save_preset(
+                ConfigPresetInput {
+                    id: None,
+                    name: "PresetB".into(),
+                    default_app_policy: DefaultAppPolicy::Direct,
+                    active_profile_id: Some(p1),
+                    active_routing_template_id: None,
+                    mihomo_mode: MihomoMode::Rule,
+                    allow_standard_user_switch: true,
+                },
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+            .preset
+            .id;
+
+        // Configure Preset A (Default) with Proxy=NodeB
+        {
+            let mut reg = engine0.presets.write().unwrap();
+            let a = reg.presets.iter_mut().find(|p| p.id == DEFAULT_PRESET_ID).unwrap();
+            a.active_profile_id = Some(p1);
+            a.group_selections = HashMap::from([("Proxy".to_string(), "NodeB".to_string())]);
+            a.group_selections_state = GroupSelectionsState::Snapshot;
+            let b = reg.presets.iter_mut().find(|p| p.id == preset_b_id).unwrap();
+            b.group_selections = HashMap::from([("Proxy".to_string(), "NodeA".to_string())]);
+            b.group_selections_state = GroupSelectionsState::Snapshot;
+            save_presets_registry(&presets_path(&cfg_path), &reg).unwrap();
+        }
+        let reg_snapshot = load_presets_registry(&presets_path(&cfg_path)).unwrap().unwrap();
+        let journal = PresetSwitchJournal {
+            schema_version: 1,
+            from_id: DEFAULT_PRESET_ID,
+            to_id: preset_b_id,
+            from_revision: reg_snapshot.revision,
+            to_revision: reg_snapshot.revision + 1,
+            stage: PresetSwitchStage::RuntimePrepared,
+            pre_switch_snapshot: PresetSwitchRollbackSnapshot {
+                prev_default_app_policy: DefaultAppPolicy::Direct,
+                prev_rules: Vec::new(),
+                prev_mihomo_config: engine0.mihomo.config(),
+                prev_active_profile_id: Some(p1),
+                prev_active_template_id: None,
+                prev_group_selections: HashMap::from([("Proxy".to_string(), "NodeB".to_string())]),
+                prev_group_selections_state: GroupSelectionsState::Snapshot,
+            },
+        };
+        write_preset_switch_journal(&cfg_path, &journal).unwrap();
+        drop(engine0);
+
+        // Startup reconcile with defer_committed_journal_removal=true MUST defer journal removal for UncommittedRollback!
+        let mut cfg_reconcile = AppConfig::default();
+        let mut err_reconcile = None;
+        let tmp_mihomo = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+        let rec = startup_reconcile_config_and_presets(
+            &cfg_path,
+            &mut cfg_reconcile,
+            &mut err_reconcile,
+            false,
+            &tmp_mihomo,
+            true,
+        );
+        assert!(err_reconcile.is_none());
+        assert_eq!(
+            rec.pending_startup_journal_recovery,
+            Some(StartupJournalRecoveryKind::UncommittedRollback)
+        );
+        assert!(
+            pending_preset_switch_journal_path(&cfg_path).is_file(),
+            "journal must remain until Controller selector restoration & read-back complete"
+        );
+
+        // Mock Controller starting on stale Preset B node ("NodeA")
+        let fail_readback = Arc::new(AtomicBool::new(false));
+        let live_now = Arc::new(std::sync::Mutex::new("NodeA".to_string()));
+        let closed_conns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fail_srv = Arc::clone(&fail_readback);
+        let now_srv = Arc::clone(&live_now);
+        let close_srv = Arc::clone(&closed_conns);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let fail = Arc::clone(&fail_srv);
+                let now = Arc::clone(&now_srv);
+                let close_cnt = Arc::clone(&close_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    if first_line.starts_with("PUT /proxies/") {
+                        if let Some(idx) = req.find("\r\n\r\n") {
+                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&req[idx + 4..]) {
+                                if let Some(name) = v.get("name").and_then(|n| n.as_str()) {
+                                    if !fail.load(Ordering::SeqCst) {
+                                        *now.lock().unwrap() = name.to_string();
+                                    }
+                                }
+                            }
+                        }
+                        let _ = s
+                            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    } else if first_line.starts_with("DELETE /connections") {
+                        close_cnt.fetch_add(1, Ordering::SeqCst);
+                        let _ = s
+                            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    } else if first_line.starts_with("GET /proxies") {
+                        let cur = now.lock().unwrap().clone();
+                        let body = format!(
+                            r#"{{"proxies":{{"Proxy":{{"name":"Proxy","type":"Selector","now":"{cur}","all":["NodeA","NodeB"]}}}}}}"#
+                        );
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    } else {
+                        let _ = s
+                            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    }
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+
+        // Case 1: Controller restore/read-back fails -> journal retained & PENDING_RECOVERY_REQUIRED set
+        fail_readback.store(true, Ordering::SeqCst);
+        let (eng_fail, kind1) =
+            AntlaneEngine::new_offline_with_deferred_journal_for_test(cfg_path.clone());
+        assert_eq!(kind1, Some(StartupJournalRecoveryKind::UncommittedRollback));
+        eng_fail
+            .mihomo
+            .attach_mock_runtime_for_test(&cfg_path, port, p1)
+            .await;
+        eng_fail
+            .complete_startup_journal_recovery(kind1.unwrap())
+            .await;
+        assert!(
+            pending_preset_switch_journal_path(&cfg_path).is_file(),
+            "failed Controller restoration must retain journal"
+        );
+        assert!(antlane_common::ipc::is_pending_recovery_required(
+            eng_fail.config_error.read().unwrap().as_deref().unwrap()
+        ));
+        eng_fail.mihomo.detach_mock_runtime_for_test().await;
+
+        // Case 2: Controller restore succeeds -> overrides stale NodeA with Preset A's NodeB, closes conns, removes journal
+        fail_readback.store(false, Ordering::SeqCst);
+        *live_now.lock().unwrap() = "NodeA".to_string();
+        closed_conns.store(0, Ordering::SeqCst);
+        let (eng_ok, kind2) =
+            AntlaneEngine::new_offline_with_deferred_journal_for_test(cfg_path.clone());
+        assert_eq!(kind2, Some(StartupJournalRecoveryKind::UncommittedRollback));
+        eng_ok
+            .mihomo
+            .attach_mock_runtime_for_test(&cfg_path, port, p1)
+            .await;
+        eng_ok
+            .complete_startup_journal_recovery(kind2.unwrap())
+            .await;
+        assert!(eng_ok.config_error.read().unwrap().is_none());
+        assert_eq!(*live_now.lock().unwrap(), "NodeB");
+        assert!(closed_conns.load(Ordering::SeqCst) >= 1);
+        assert!(
+            !pending_preset_switch_journal_path(&cfg_path).exists(),
+            "journal must be removed only after Controller restoration + read-back + close succeed"
+        );
+        eng_ok.mihomo.detach_mock_runtime_for_test().await;
+
+        // Case 3: When !mihomo.config().enabled, UncommittedRollback persists "*" marker on active preset before removing journal
+        write_preset_switch_journal(&cfg_path, &journal).unwrap();
+        let (eng_disabled, kind3) =
+            AntlaneEngine::new_offline_with_deferred_journal_for_test(cfg_path.clone());
+        assert_eq!(kind3, Some(StartupJournalRecoveryKind::UncommittedRollback));
+        {
+            let mut mcfg = eng_disabled.mihomo.config();
+            mcfg.enabled = false;
+            eng_disabled.mihomo.set_test_config(mcfg);
+        }
+        eng_disabled
+            .complete_startup_journal_recovery(kind3.unwrap())
+            .await;
+        assert!(!pending_preset_switch_journal_path(&cfg_path).exists());
+        let reg_after = eng_disabled.presets.read().unwrap();
+        let a_after = reg_after
+            .presets
+            .iter()
+            .find(|p| p.id == DEFAULT_PRESET_ID)
+            .unwrap();
+        assert_eq!(
+            a_after.pending_unverified_groups,
+            vec![crate::presets::PENDING_FULL_SELECTOR_RESTORE_MARKER.to_string()]
+        );
+        assert_eq!(a_after.pending_selection_caller_elevated, Some(false));
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn reconcile_pending_preset_selections_no_progress_does_not_rewrite_presets_or_bump_policy_tx() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_reconcile_noprogress_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+
+        let p1 = Uuid::new_v4();
+        let yaml = "proxies:\n  - name: NodeA\n    type: ss\n    server: 198.51.100.1\n    port: 443\nproxy-providers:\n  MyProv:\n    type: inline\n    payload: []\nproxy-groups:\n  - name: DynGroup\n    type: select\n    use:\n      - MyProv\nrules:\n  - MATCH,DynGroup\n";
+        write_test_profile(&dir, p1, "SubDyn", yaml);
+
+        let engine = AntlaneEngine::new_offline_for_test(cfg_path.clone());
+        {
+            let mut reg = engine.presets.write().unwrap();
+            let a = reg.presets.iter_mut().find(|p| p.id == DEFAULT_PRESET_ID).unwrap();
+            a.active_profile_id = Some(p1);
+            a.group_selections = HashMap::from([("DynGroup".to_string(), "NodeB".to_string())]);
+            a.group_selections_state = GroupSelectionsState::Snapshot;
+            a.pending_unverified_groups = vec!["DynGroup".to_string()];
+            a.pending_selection_caller_elevated = Some(true);
+            save_presets_registry(&presets_path(&cfg_path), &reg).unwrap();
+        }
+        assert!(engine.has_pending_preset_selection_work());
+
+        let populated = Arc::new(AtomicBool::new(false));
+        let dyn_now = Arc::new(std::sync::Mutex::new("NodeA".to_string()));
+        let pop_srv = Arc::clone(&populated);
+        let now_srv = Arc::clone(&dyn_now);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let pop = Arc::clone(&pop_srv);
+                let now = Arc::clone(&now_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    if first_line.starts_with("PUT /proxies/") {
+                        if let Some(idx) = req.find("\r\n\r\n") {
+                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&req[idx + 4..]) {
+                                if let Some(name) = v.get("name").and_then(|n| n.as_str()) {
+                                    *now.lock().unwrap() = name.to_string();
+                                }
+                            }
+                        }
+                        let _ = s
+                            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    } else if first_line.starts_with("GET /proxies") {
+                        let body = if pop.load(Ordering::SeqCst) {
+                            let cur = now.lock().unwrap().clone();
+                            format!(
+                                r#"{{"proxies":{{"DynGroup":{{"name":"DynGroup","type":"Selector","now":"{cur}","all":["NodeA","NodeB"]}}}}}}"#
+                            )
+                        } else {
+                            r#"{"proxies":{"DynGroup":{"name":"DynGroup","type":"Selector","now":"","all":[]}}}"#.to_string()
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    } else {
+                        let _ = s
+                            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    }
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+
+        engine
+            .mihomo
+            .attach_mock_runtime_for_test(&cfg_path, port, p1)
+            .await;
+
+        let p_path = presets_path(&cfg_path);
+        let initial_bytes = std::fs::read(&p_path).unwrap();
+        let initial_mtime = std::fs::metadata(&p_path).unwrap().modified().unwrap();
+        let mut policy_rx = engine.state.policy_tx.subscribe();
+        let initial_policy_seq = *policy_rx.borrow_and_update();
+
+        // Wait briefly so any file rewrite would clearly advance filesystem mtime if it occurred
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        engine.reconcile_pending_preset_selections_if_needed().await;
+
+        assert_eq!(
+            std::fs::read(&p_path).unwrap(),
+            initial_bytes,
+            "no-progress reconcile must not rewrite presets.json"
+        );
+        assert_eq!(
+            std::fs::metadata(&p_path).unwrap().modified().unwrap(),
+            initial_mtime,
+            "no-progress reconcile must not touch presets.json mtime"
+        );
+        assert_eq!(
+            *policy_rx.borrow(),
+            initial_policy_seq,
+            "no-progress reconcile must not bump policy_tx"
+        );
+        assert!(engine.has_pending_preset_selection_work());
+
+        // Now populate DynGroup on mock provider -> reconcile applies NodeB, clears pending list, and persists presets.json
+        populated.store(true, Ordering::SeqCst);
+        engine.reconcile_pending_preset_selections_if_needed().await;
+        assert_eq!(*dyn_now.lock().unwrap(), "NodeB");
+        assert!(!engine.has_pending_preset_selection_work());
+        let disk_reg = load_presets_registry(&p_path).unwrap().unwrap();
+        let disk_active = disk_reg
+            .presets
+            .iter()
+            .find(|p| p.id == DEFAULT_PRESET_ID)
+            .unwrap();
+        assert!(disk_active.pending_unverified_groups.is_empty());
+        assert_eq!(disk_active.pending_selection_caller_elevated, None);
+        assert_eq!(
+            disk_active.group_selections.get("DynGroup").map(String::as_str),
+            Some("NodeB")
+        );
+
+        engine.mihomo.detach_mock_runtime_for_test().await;
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn refresh_profile_and_save_template_invalidate_pending_auth_before_mutating_yaml() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_inval_before_yaml_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let engine = AntlaneEngine::new_offline_for_test(cfg_path.clone());
+
+        let old_yaml = "proxies:\n  - name: OldNode\n    type: ss\n    server: 198.51.100.1\n    port: 443\nproxy-groups:\n  - name: Proxy\n    type: select\n    proxies:\n      - OldNode\nrules:\n  - MATCH,Proxy\n";
+        let new_yaml = "proxies:\n  - name: NewNode\n    type: ss\n    server: 198.51.100.2\n    port: 443\nproxy-groups:\n  - name: Proxy\n    type: select\n    proxies:\n      - NewNode\nrules:\n  - MATCH,Proxy\n";
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let serve_new = Arc::new(AtomicBool::new(false));
+        let serve_flag = Arc::clone(&serve_new);
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let flag = Arc::clone(&serve_flag);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = s.read(&mut buf).await;
+                    let body = if flag.load(Ordering::SeqCst) {
+                        new_yaml
+                    } else {
+                        old_yaml
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/yaml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+
+        let prof = engine
+            .add_remote_mihomo_profile(
+                Some("RemoteSub".into()),
+                format!("http://127.0.0.1:{port}/sub.yaml"),
+                None,
+                0,
+                false,
+                true,
+            )
+            .await
+            .unwrap();
+        let old_tpl_yaml = "proxy-groups:\n  - name: Proxy\n    type: select\n    proxies:\n      - OldNode\nrules:\n  - MATCH,Proxy\n";
+        let new_tpl_yaml = "proxy-groups:\n  - name: Proxy\n    type: select\n    proxies:\n      - DIRECT\nrules:\n  - MATCH,Proxy\n";
+        let (tpl, _) = engine
+            .save_routing_template_for_caller(
+                None,
+                "Tpl".into(),
+                String::new(),
+                old_tpl_yaml.into(),
+                true,
+                true,
+            )
+            .await
+            .unwrap();
+
+        let seed_auth = || {
+            let mut reg = engine.presets.write().unwrap();
+            let p = reg
+                .presets
+                .iter_mut()
+                .find(|p| p.id == DEFAULT_PRESET_ID)
+                .unwrap();
+            p.pending_selection_caller_elevated = Some(true);
+            p.pending_unverified_groups = vec!["Proxy".to_string()];
+            save_presets_registry(&presets_path(&cfg_path), &reg).unwrap();
+        };
+
+        // 1) Make presets.json read-only -> refresh_mihomo_profile_for_caller MUST abort BEFORE mutating <id>.yaml!
+        seed_auth();
+        serve_new.store(true, Ordering::SeqCst);
+        let p_path = presets_path(&cfg_path);
+        let mut ro = std::fs::metadata(&p_path).unwrap().permissions();
+        ro.set_readonly(true);
+        std::fs::set_permissions(&p_path, ro).unwrap();
+
+        engine
+            .refresh_mihomo_profile_for_caller(prof.id, true)
+            .await
+            .expect_err("refresh must abort when presets.json invalidation persistence fails");
+        let prof_yaml_path = dir.join("mihomo").join("profiles").join(format!("{}.yaml", prof.id));
+        assert_eq!(
+            std::fs::read_to_string(&prof_yaml_path).unwrap(),
+            old_yaml,
+            "profile YAML on disk must NOT be mutated when invalidation persistence fails"
+        );
+
+        // Also template save with read-only presets.json MUST abort BEFORE mutating template YAML!
+        engine
+            .save_routing_template_for_caller(
+                Some(tpl.id),
+                "Tpl".into(),
+                String::new(),
+                new_tpl_yaml.into(),
+                false,
+                true,
+            )
+            .await
+            .expect_err("template save must abort when presets.json invalidation persistence fails");
+        let tpl_yaml_path = dir
+            .join("mihomo")
+            .join("routing_templates")
+            .join(format!("{}.yaml", tpl.id));
+        assert!(
+            std::fs::read_to_string(&tpl_yaml_path)
+                .unwrap()
+                .contains("OldNode"),
+            "template YAML on disk must NOT be mutated when invalidation persistence fails"
+        );
+
+        let mut rw = std::fs::metadata(&p_path).unwrap().permissions();
+        rw.set_readonly(false);
+        std::fs::set_permissions(&p_path, rw).unwrap();
+
+        // 2) Writable presets.json + reload failure during refresh -> auth is already cleared on disk & memory!
+        {
+            let mut mcfg = engine.mihomo.config();
+            mcfg.enabled = true;
+            engine.mihomo.set_test_config(mcfg);
+        }
+        engine.mihomo.inject_next_reload_failure("simulated reload failure");
+        let err = engine
+            .refresh_mihomo_profile_for_caller(prof.id, true)
+            .await
+            .expect_err("simulated reload failure must return Err");
+        assert!(err.to_string().contains("simulated reload failure"));
+        assert_eq!(std::fs::read_to_string(&prof_yaml_path).unwrap(), new_yaml);
+        let disk_reg = load_presets_registry(&p_path).unwrap().unwrap();
+        let disk_active = disk_reg
+            .presets
+            .iter()
+            .find(|p| p.id == DEFAULT_PRESET_ID)
+            .unwrap();
+        assert_eq!(disk_active.pending_selection_caller_elevated, None);
+        assert!(disk_active.pending_unverified_groups.is_empty());
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn concurrent_get_status_and_switch_preset_never_observe_torn_snapshot() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_atomic_status_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let engine = AntlaneEngine::new_offline_for_test(cfg_path.clone());
+
+        let rule_a = AppRule {
+            id: Uuid::new_v4(),
+            name: "RuleA".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "a.exe".into(),
+            include_children: false,
+            kill_switch: false,
+            action: RuleAction::Direct,
+            mihomo_target: None,
+            allow_quic: true,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+        };
+        let rule_b = AppRule {
+            id: Uuid::new_v4(),
+            name: "RuleB".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "b.exe".into(),
+            include_children: false,
+            kill_switch: false,
+            action: RuleAction::Block,
+            mihomo_target: None,
+            allow_quic: true,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+        };
+
+        engine
+            .save_rule_with_result_expected(rule_a.clone(), None, None)
+            .await
+            .unwrap();
+        let preset_b_id = engine
+            .save_preset(
+                ConfigPresetInput {
+                    id: None,
+                    name: "PresetB".into(),
+                    default_app_policy: DefaultAppPolicy::Block,
+                    active_profile_id: None,
+                    active_routing_template_id: None,
+                    mihomo_mode: MihomoMode::Direct,
+                    allow_standard_user_switch: true,
+                },
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+            .preset
+            .id;
+        {
+            let mut reg = engine.presets.write().unwrap();
+            let pb = reg.presets.iter_mut().find(|p| p.id == preset_b_id).unwrap();
+            pb.rules = vec![rule_b.clone()];
+            save_presets_registry(&presets_path(&cfg_path), &reg).unwrap();
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_reader = Arc::clone(&stop);
+        let eng_reader = Arc::clone(&engine);
+        let reader_task = tokio::spawn(async move {
+            while !stop_reader.load(Ordering::Relaxed) {
+                let full = eng_reader.get_status().await;
+                if full.active_preset_id == DEFAULT_PRESET_ID {
+                    assert_eq!(full.active_default_policy, DefaultAppPolicy::Direct);
+                    assert_eq!(full.config.default_app_policy, DefaultAppPolicy::Direct);
+                    assert_eq!(full.config.rules.len(), 1);
+                    assert_eq!(full.config.rules[0].id, rule_a.id);
+                } else {
+                    assert_eq!(full.active_preset_id, preset_b_id);
+                    assert_eq!(full.active_default_policy, DefaultAppPolicy::Block);
+                    assert_eq!(full.config.default_app_policy, DefaultAppPolicy::Block);
+                    assert_eq!(full.config.rules.len(), 1);
+                    assert_eq!(full.config.rules[0].id, rule_b.id);
+                }
+
+                let user = eng_reader.get_user_status().await;
+                if user.active_preset_id == DEFAULT_PRESET_ID {
+                    assert_eq!(user.active_default_policy, DefaultAppPolicy::Direct);
+                    assert_eq!(user.rules_count, 1);
+                } else {
+                    assert_eq!(user.active_preset_id, preset_b_id);
+                    assert_eq!(user.active_default_policy, DefaultAppPolicy::Block);
+                    assert_eq!(user.rules_count, 1);
+                }
+            }
+        });
+
+        for _ in 0..20 {
+            engine.switch_preset(preset_b_id).await.unwrap();
+            engine.switch_preset(DEFAULT_PRESET_ID).await.unwrap();
+        }
+        stop.store(true, Ordering::Relaxed);
+        reader_task.await.unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn concurrent_add_remote_mihomo_profile_and_duplicate_preset_serialized_without_lost_updates() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_conc_remote_dup_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let engine = AntlaneEngine::new_offline_for_test(cfg_path.clone());
+
+        let yaml = "proxies:\n  - name: NodeA\n    type: ss\n    server: 198.51.100.1\n    port: 443\nproxy-groups:\n  - name: Proxy\n    type: select\n    proxies:\n      - NodeA\nrules:\n  - MATCH,Proxy\n";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = s.read(&mut buf).await;
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/yaml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{yaml}",
+                        yaml.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+
+        let eng_add = Arc::clone(&engine);
+        let jh_add = tokio::spawn(async move {
+            eng_add
+                .add_remote_mihomo_profile_for_caller_expected(
+                    Some("RemoteConc".into()),
+                    format!("http://127.0.0.1:{port}/sub.yaml"),
+                    None,
+                    0,
+                    false,
+                    true,
+                    true,
+                    None,
+                    None,
+                )
+                .await
+        });
+
+        // Duplicate while remote fetch is in flight -> advances revision!
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        let dup_res = engine
+            .duplicate_preset(DEFAULT_PRESET_ID, "DupPreset".into())
+            .await
+            .unwrap();
+
+        let add_res = jh_add.await.unwrap();
+        // Because duplicate_preset committed while remote fetch was in flight, add_remote's
+        // inside-lock optimistic concurrency check detects revision mismatch cleanly (zero lost updates)!
+        let err = add_res.expect_err("concurrent preset revision bump during remote fetch must be caught inside lock");
+        assert!(
+            err.to_string().contains("变更") || err.to_string().contains("刷新"),
+            "unexpected concurrency error: {err}"
+        );
+        let disk_reg = load_presets_registry(&presets_path(&cfg_path)).unwrap().unwrap();
+        assert_eq!(disk_reg.presets.len(), 2);
+        assert!(disk_reg.presets.iter().any(|p| p.id == dup_res.preset.id));
+
+        // Now run both concurrently without prior revision drift (holding rule_mutation_lock? no, start add then wait for commit)
+        let eng_add2 = Arc::clone(&engine);
+        let jh_add2 = tokio::spawn(async move {
+            eng_add2
+                .add_remote_mihomo_profile_for_caller_expected(
+                    Some("RemoteConc2".into()),
+                    format!("http://127.0.0.1:{port}/sub2.yaml"),
+                    None,
+                    0,
+                    false,
+                    true,
+                    true,
+                    None,
+                    None,
+                )
+                .await
+        });
+        let prof2 = jh_add2.await.unwrap().unwrap();
+        let disk_reg2 = load_presets_registry(&presets_path(&cfg_path)).unwrap().unwrap();
+        assert_eq!(disk_reg2.presets.len(), 2);
+        assert_eq!(
+            disk_reg2
+                .presets
+                .iter()
+                .find(|p| p.id == DEFAULT_PRESET_ID)
+                .unwrap()
+                .active_profile_id,
+            Some(prof2.id)
+        );
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn save_preset_edit_while_mihomo_disabled_persists_pending_restore_marker_and_rename_preserves_it() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_edit_disabled_marker_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+
+        let p1 = Uuid::new_v4();
+        let p2 = Uuid::new_v4();
+        let yaml = "proxies:\n  - name: NodeA\n    type: ss\n    server: 198.51.100.1\n    port: 443\nproxy-groups:\n  - name: Proxy\n    type: select\n    proxies:\n      - NodeA\nrules:\n  - MATCH,Proxy\n";
+        write_test_profile(&dir, p1, "Sub1", yaml);
+        write_test_profile(&dir, p2, "Sub2", yaml);
+
+        let engine = AntlaneEngine::new_offline_for_test(cfg_path.clone());
+        {
+            let mut mcfg = engine.mihomo.config();
+            mcfg.enabled = false;
+            engine.mihomo.set_test_config(mcfg);
+        }
+
+        // P2 #1: Editing active preset profile while Mihomo is disabled persists "*" restore marker!
+        let saved = engine
+            .save_preset(
+                ConfigPresetInput {
+                    id: Some(DEFAULT_PRESET_ID),
+                    name: "Default".into(),
+                    default_app_policy: DefaultAppPolicy::Direct,
+                    active_profile_id: Some(p2),
+                    active_routing_template_id: None,
+                    mihomo_mode: MihomoMode::Rule,
+                    allow_standard_user_switch: false,
+                },
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(saved.apply_error.is_none());
+        let reg_after_edit = load_presets_registry(&presets_path(&cfg_path)).unwrap().unwrap();
+        let p_after_edit = reg_after_edit
+            .presets
+            .iter()
+            .find(|p| p.id == DEFAULT_PRESET_ID)
+            .unwrap();
+        assert_eq!(
+            p_after_edit.pending_unverified_groups,
+            vec![crate::presets::PENDING_FULL_SELECTOR_RESTORE_MARKER.to_string()]
+        );
+        assert_eq!(p_after_edit.pending_selection_caller_elevated, Some(true));
+
+        // P2 #2: Metadata-only rename + allow_standard_user_switch toggle preserves "*" marker!
+        engine
+            .save_preset(
+                ConfigPresetInput {
+                    id: Some(DEFAULT_PRESET_ID),
+                    name: "DefaultRenamed".into(),
+                    default_app_policy: DefaultAppPolicy::Direct,
+                    active_profile_id: Some(p2),
+                    active_routing_template_id: None,
+                    mihomo_mode: MihomoMode::Rule,
+                    allow_standard_user_switch: true,
+                },
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let reg_after_rename = load_presets_registry(&presets_path(&cfg_path)).unwrap().unwrap();
+        let p_after_rename = reg_after_rename
+            .presets
+            .iter()
+            .find(|p| p.id == DEFAULT_PRESET_ID)
+            .unwrap();
+        assert_eq!(p_after_rename.name, "DefaultRenamed");
+        assert!(p_after_rename.allow_standard_user_switch);
+        assert_eq!(
+            p_after_rename.pending_unverified_groups,
+            vec![crate::presets::PENDING_FULL_SELECTOR_RESTORE_MARKER.to_string()]
+        );
+        assert_eq!(p_after_rename.pending_selection_caller_elevated, Some(true));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
