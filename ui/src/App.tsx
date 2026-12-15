@@ -1430,6 +1430,28 @@ export default function App() {
       })
       .catch(() => {});
 
+    const actionErrorPromise = listen<
+      | {
+          action?: string;
+          preset_id?: string | null;
+          message?: string;
+        }
+      | string
+    >("tray-action-error", (ev) => {
+      if (!active) return;
+      const raw =
+        typeof ev.payload === "string" ? ev.payload : ev.payload?.message;
+      const msg = raw?.trim();
+      if (msg) {
+        handleMutationErrorRef.current(msg);
+      }
+    })
+      .then((fn) => {
+        if (active) unlisteners.push(fn);
+        else fn();
+      })
+      .catch(() => {});
+
     const refreshStatePromise = listen<boolean>("profiles-refresh-state", (ev) => {
       if (!active) return;
       sawRefreshEvent = true;
@@ -1459,6 +1481,7 @@ export default function App() {
     Promise.all([
       navPromise,
       statePromise,
+      actionErrorPromise,
       refreshStatePromise,
       refreshFinishedPromise,
     ]).finally(() => {

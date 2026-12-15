@@ -2,10 +2,9 @@ use crate::engine::{harden_program_data_dir, harden_program_data_path};
 use crate::mihomo::resolve_system_updater_fallback_proxy_id;
 use crate::mihomo_profiles::now_unix_ms;
 use antlane_common::{
-    format_preset_changed_conflict, parse_custom_proxy_mihomo_name, AppConfig, AppRule,
-    AutomationConfig, ConfigPreset, DefaultAppPolicy, GroupSelectionsState, MihomoConfig,
-    MihomoMode, PresetRegistry, RuleAction, BUILTIN_MIHOMO_PROXY_ID, DEFAULT_PRESET_ID,
-    MAX_PRESETS, MAX_PRESET_NAME_CHARS,
+    format_preset_changed_conflict, parse_custom_proxy_mihomo_name, AppConfig, AutomationConfig,
+    ConfigPreset, DefaultAppPolicy, GroupSelectionsState, MihomoConfig, PresetRegistry, RuleAction,
+    BUILTIN_MIHOMO_PROXY_ID, DEFAULT_PRESET_ID, MAX_PRESETS, MAX_PRESET_NAME_CHARS,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -721,7 +720,9 @@ pub fn remove_preset_switch_journal(config_path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use antlane_common::{custom_proxy_mihomo_name, MatchMode, ProxyProtocol, ProxyServerConfig};
+    use antlane_common::{
+        custom_proxy_mihomo_name, AppRule, MatchMode, MihomoMode, ProxyProtocol, ProxyServerConfig,
+    };
 
     fn dummy_proxy(id: Uuid, name: &str) -> ProxyServerConfig {
         ProxyServerConfig {
