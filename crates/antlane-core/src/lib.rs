@@ -9,6 +9,7 @@ pub mod mihomo_templates;
 pub mod mihomo_updater;
 pub mod mihomo_uri;
 pub mod nat_table;
+pub mod presets;
 pub mod process_tree;
 pub mod proxy_client;
 pub mod service_resolver;

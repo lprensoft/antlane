@@ -15,14 +15,19 @@ use crate::mihomo_templates::{
     sanitize_template_description, sanitize_template_name, RoutingTemplateRegistry,
     MAX_ROUTING_TEMPLATES,
 };
+use crate::presets::{
+    materialize_app_config_from_preset, materialize_mihomo_config_from_preset,
+    strip_pending_selection_auth_in_registry,
+};
 use antlane_common::{
     custom_proxy_mihomo_name, normalize_and_validate_direct_bypass_config,
-    parse_custom_proxy_mihomo_name, AppConfig, AppRule, BackupEnvelopeInfo, BackupPreview,
-    BackupUiPrefs, BackupWarning, DirectBypassConfig, DnsEnhancedMode, DnsProxyScope, MihomoConfig,
-    MihomoLogLevel, MihomoMode, MihomoProfile, MixedDefaultPolicy, ProfileSourceType,
+    parse_custom_proxy_mihomo_name, AppConfig, AppRule, AutomationConfig, AutomationFallback,
+    BackupEnvelopeInfo, BackupPreview, BackupUiPrefs, BackupWarning, ConfigPreset, DefaultAppPolicy,
+    DirectBypassConfig, DnsEnhancedMode, DnsProxyScope, GroupSelectionsState, MihomoConfig,
+    MihomoLogLevel, MihomoMode, MihomoProfile, MixedDefaultPolicy, PresetRegistry, ProfileSourceType,
     ProxyServerConfig, RoutingTemplate, RoutingTemplateKind, RuleAction, SystemUpdaterProxyConfig,
-    BUILTIN_MIHOMO_PROXY_ID, CUSTOM_PROXY_MIHOMO_PREFIX, MIXED_PORT_LISTENER_NAME,
-    SYSTEM_UPDATER_LISTENER_NAME,
+    BUILTIN_MIHOMO_PROXY_ID, CUSTOM_PROXY_MIHOMO_PREFIX, DEFAULT_PRESET_ID, MAX_PRESETS,
+    MAX_PRESET_NAME_CHARS, MIXED_PORT_LISTENER_NAME, SYSTEM_UPDATER_LISTENER_NAME,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
@@ -49,7 +54,7 @@ use windows_sys::Win32::Security::Cryptography::{
 use zeroize::Zeroizing;
 
 pub const BACKUP_FORMAT_ID: &str = "antlane-backup";
-pub const CURRENT_BACKUP_SCHEMA_VERSION: u32 = 2;
+pub const CURRENT_BACKUP_SCHEMA_VERSION: u32 = 3;
 pub const MIN_READER_SCHEMA_VERSION: u32 = 1;
 pub const TLS_PROXY_MIN_READER_SCHEMA_VERSION: u32 = 2;
 pub const BACKUP_PBKDF2_ITERATIONS: u32 = 310_000;
@@ -127,6 +132,10 @@ struct BackupPayload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     routing_templates: Option<BackupRoutingTemplatesPayload>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    presets: Option<PresetRegistry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    automation: Option<AutomationConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     ui_prefs: Option<BackupUiPrefs>,
 }
 
@@ -137,6 +146,8 @@ pub struct PreparedBackupImport {
     pub mihomo_config: MihomoConfig,
     pub profiles: Option<BackupProfilesPayload>,
     pub routing_templates: Option<BackupRoutingTemplatesPayload>,
+    pub presets: PresetRegistry,
+    pub automation: AutomationConfig,
     pub ui_prefs: Option<BackupUiPrefs>,
 }
 
@@ -443,6 +454,32 @@ pub fn build_backup_json(
     encrypted: bool,
     passphrase: Option<&str>,
 ) -> Result<String> {
+    build_backup_json_v3(
+        app_config,
+        mihomo_config,
+        profiles_snapshot,
+        routing_templates_snapshot,
+        None,
+        None,
+        ui_prefs,
+        encrypted,
+        passphrase,
+    )
+}
+
+/// Builds a v3 single-file JSON configuration backup including presets and Wi-Fi automation config.
+#[allow(clippy::too_many_arguments)]
+pub fn build_backup_json_v3(
+    app_config: &AppConfig,
+    mihomo_config: &MihomoConfig,
+    profiles_snapshot: Option<(MihomoProfileRegistry, HashMap<Uuid, String>)>,
+    routing_templates_snapshot: Option<(RoutingTemplateRegistry, HashMap<Uuid, String>)>,
+    presets_snapshot: Option<&PresetRegistry>,
+    automation_snapshot: Option<&AutomationConfig>,
+    ui_prefs: Option<BackupUiPrefs>,
+    encrypted: bool,
+    passphrase: Option<&str>,
+) -> Result<String> {
     let mut clean_app = app_config.clone();
     let mut clean_mihomo = mihomo_config.clone();
     // Never export machine-local custom binary paths or local binary aliases.
@@ -535,11 +572,30 @@ pub fn build_backup_json(
         }
     }
 
+    let clean_presets = presets_snapshot.map(|reg| {
+        let mut clean = reg.clone();
+        strip_pending_selection_auth_in_registry(&mut clean);
+        clean
+    });
+    let clean_automation = automation_snapshot.map(|auto| {
+        if encrypted {
+            auto.clone()
+        } else {
+            AutomationConfig {
+                enabled: false,
+                fallback: auto.fallback,
+                wifi_rules: Vec::new(),
+            }
+        }
+    });
+
     let payload = BackupPayload {
         app_config: clean_app,
         mihomo_config: clean_mihomo,
         profiles: clean_profiles,
         routing_templates: clean_routing_templates,
+        presets: clean_presets,
+        automation: clean_automation,
         ui_prefs,
     };
 
@@ -803,6 +859,8 @@ fn scan_unknown_fields(payload: &Value) -> Vec<String> {
             "mihomo_config",
             "profiles",
             "routing_templates",
+            "presets",
+            "automation",
             "ui_prefs",
         ],
         &mut out,
@@ -815,6 +873,7 @@ fn scan_unknown_fields(payload: &Value) -> Vec<String> {
             &[
                 "engine_enabled",
                 "default_proxy_id",
+                "default_app_policy",
                 "proxies",
                 "rules",
                 "block_ipv6_on_proxy",
@@ -1024,6 +1083,63 @@ fn scan_unknown_fields(payload: &Value) -> Vec<String> {
         }
     }
 
+    if let Some(presets) = payload.get("presets") {
+        if !presets.is_null() {
+            collect_unknown_object_keys(
+                presets,
+                "presets",
+                &["active_preset_id", "revision", "presets"],
+                &mut out,
+            );
+            if let Some(items) = presets.get("presets").and_then(Value::as_array) {
+                for (idx, item) in items.iter().enumerate() {
+                    collect_unknown_object_keys(
+                        item,
+                        &format!("presets.presets[{idx}]"),
+                        &[
+                            "id",
+                            "name",
+                            "default_app_policy",
+                            "rules",
+                            "active_profile_id",
+                            "active_routing_template_id",
+                            "mihomo_mode",
+                            "group_selections",
+                            "group_selections_state",
+                            "allow_standard_user_switch",
+                            "pending_selection_caller_elevated",
+                            "pending_unverified_groups",
+                            "created_at_ms",
+                            "updated_at_ms",
+                        ],
+                        &mut out,
+                    );
+                }
+            }
+        }
+    }
+
+    if let Some(automation) = payload.get("automation") {
+        if !automation.is_null() {
+            collect_unknown_object_keys(
+                automation,
+                "automation",
+                &["enabled", "fallback", "wifi_rules"],
+                &mut out,
+            );
+            if let Some(rules) = automation.get("wifi_rules").and_then(Value::as_array) {
+                for (idx, item) in rules.iter().enumerate() {
+                    collect_unknown_object_keys(
+                        item,
+                        &format!("automation.wifi_rules[{idx}]"),
+                        &["id", "enabled", "ssid", "target_preset_id"],
+                        &mut out,
+                    );
+                }
+            }
+        }
+    }
+
     if let Some(ui_prefs) = payload.get("ui_prefs") {
         if !ui_prefs.is_null() {
             collect_unknown_object_keys(
@@ -1052,6 +1168,8 @@ struct TolerantAppConfigShell {
     #[serde(default)]
     default_proxy_id: Option<Uuid>,
     #[serde(default)]
+    default_app_policy: Value,
+    #[serde(default)]
     proxies: Vec<Value>,
     #[serde(default)]
     rules: Vec<Value>,
@@ -1065,6 +1183,45 @@ struct TolerantAppConfigShell {
     wsl_proxy: Option<Value>,
     #[serde(default)]
     direct_bypass: Option<Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TolerantPresetShell {
+    id: Uuid,
+    name: String,
+    #[serde(default)]
+    default_app_policy: Value,
+    #[serde(default)]
+    rules: Vec<Value>,
+    #[serde(default)]
+    active_profile_id: Option<Uuid>,
+    #[serde(default)]
+    active_routing_template_id: Option<Uuid>,
+    #[serde(default)]
+    mihomo_mode: MihomoMode,
+    #[serde(default)]
+    group_selections: HashMap<String, String>,
+    #[serde(default)]
+    group_selections_state: GroupSelectionsState,
+    #[serde(default)]
+    allow_standard_user_switch: bool,
+    #[serde(default)]
+    created_at_ms: u64,
+    #[serde(default)]
+    updated_at_ms: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct TolerantPresetRegistryShell {
+    active_preset_id: Uuid,
+    #[serde(default = "default_revision_one_fn")]
+    revision: u64,
+    #[serde(default)]
+    presets: Vec<Value>,
+}
+
+fn default_revision_one_fn() -> u64 {
+    1
 }
 
 #[derive(Debug, Deserialize)]
@@ -1165,10 +1322,18 @@ fn parse_tolerant_app_config(
             .context("解析 app_config.wsl_proxy 配置失败")?,
     };
 
+    let default_app_policy = if shell.default_app_policy.is_null() {
+        DefaultAppPolicy::default()
+    } else {
+        serde_json::from_value::<DefaultAppPolicy>(shell.default_app_policy)
+            .context("解析 app_config.default_app_policy 失败")?
+    };
+
     Ok((
         AppConfig {
             engine_enabled: shell.engine_enabled,
             default_proxy_id: shell.default_proxy_id,
+            default_app_policy,
             proxies,
             rules,
             block_ipv6_on_proxy: shell.block_ipv6_on_proxy,
@@ -1179,6 +1344,305 @@ fn parse_tolerant_app_config(
         },
         skipped_proxy_ids,
     ))
+}
+
+fn parse_tolerant_preset_registry(
+    raw: Value,
+    skipped_items: &mut Vec<String>,
+) -> Result<PresetRegistry> {
+    let shell: TolerantPresetRegistryShell =
+        serde_json::from_value(raw).context("解析 presets 索引基础字段失败")?;
+    if shell.presets.is_empty() {
+        bail!("备份中的预设列表不能为空");
+    }
+    if shell.presets.len() > MAX_PRESETS {
+        bail!("预设数量超过上限（{}）", MAX_PRESETS);
+    }
+    let mut presets = Vec::with_capacity(shell.presets.len());
+    for (idx, item) in shell.presets.into_iter().enumerate() {
+        let label = item_label(&item, &format!("preset#{idx}"));
+        let p_shell: TolerantPresetShell = match serde_json::from_value(item) {
+            Ok(p) => p,
+            Err(e) => {
+                skipped_items.push(format!("预设「{label}」({e})"));
+                continue;
+            }
+        };
+        if p_shell.rules.len() > MAX_IMPORT_RULES {
+            bail!(
+                "预设「{}」规则数量超过上限（{}）",
+                p_shell.name,
+                MAX_IMPORT_RULES
+            );
+        }
+        let default_app_policy = if p_shell.default_app_policy.is_null() {
+            DefaultAppPolicy::default()
+        } else {
+            serde_json::from_value::<DefaultAppPolicy>(p_shell.default_app_policy)
+                .with_context(|| format!("解析预设「{}」的默认策略失败", p_shell.name))?
+        };
+        let mut rules = Vec::with_capacity(p_shell.rules.len());
+        for (r_idx, r_item) in p_shell.rules.into_iter().enumerate() {
+            let r_label = item_label(&r_item, &format!("rule#{r_idx}"));
+            match serde_json::from_value::<AppRule>(r_item) {
+                Ok(r) => rules.push(r),
+                Err(e) => {
+                    skipped_items.push(format!("预设「{}」规则「{}」({e})", p_shell.name, r_label));
+                }
+            }
+        }
+        presets.push(ConfigPreset {
+            id: p_shell.id,
+            name: p_shell.name,
+            default_app_policy,
+            rules,
+            active_profile_id: p_shell.active_profile_id,
+            active_routing_template_id: p_shell.active_routing_template_id,
+            mihomo_mode: p_shell.mihomo_mode,
+            group_selections: p_shell.group_selections,
+            group_selections_state: p_shell.group_selections_state,
+            allow_standard_user_switch: p_shell.allow_standard_user_switch,
+            pending_selection_caller_elevated: None,
+            pending_unverified_groups: Vec::new(),
+            created_at_ms: p_shell.created_at_ms,
+            updated_at_ms: p_shell.updated_at_ms,
+        });
+    }
+    if presets.is_empty() {
+        bail!("备份中没有可导入的有效预设");
+    }
+    Ok(PresetRegistry {
+        active_preset_id: shell.active_preset_id,
+        revision: shell.revision.max(1),
+        presets,
+    })
+}
+
+fn validate_and_normalize_default_app_policy(
+    policy: &mut DefaultAppPolicy,
+    valid_proxy_ids: &HashSet<Uuid>,
+    skipped_proxy_ids: &HashSet<Uuid>,
+    warnings: &mut Vec<BackupWarning>,
+    context_label: &str,
+) -> Result<()> {
+    if let DefaultAppPolicy::Proxy {
+        ref mut mihomo_target,
+        ..
+    } = policy
+    {
+        *mihomo_target = mihomo_target
+            .take()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let Some(ref target) = mihomo_target {
+            if !is_valid_rule_target_input(target) {
+                bail!("{context_label}指定的策略组或节点名称包含非法字符");
+            }
+            if target
+                .to_ascii_lowercase()
+                .starts_with(CUSTOM_PROXY_MIHOMO_PREFIX)
+            {
+                let Some(custom_id) = parse_custom_proxy_mihomo_name(target) else {
+                    bail!("{context_label}引用的独立代理标识格式无效");
+                };
+                if !valid_proxy_ids.contains(&custom_id) {
+                    if skipped_proxy_ids.contains(&custom_id) {
+                        *mihomo_target = None;
+                        warnings.push(BackupWarning {
+                            code: "default_policy_target_cleared".to_string(),
+                            message: format!("{context_label}引用的独立代理因版本不兼容被跳过，已重置为由内置策略组决定。"),
+                        });
+                    } else {
+                        bail!("{context_label}引用的独立代理服务器（{custom_id}）不存在于备份中");
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_and_normalize_rules(
+    raw_rules: Vec<AppRule>,
+    valid_proxy_ids: &HashSet<Uuid>,
+    skipped_proxy_ids: &HashSet<Uuid>,
+    active_mihomo_exe: Option<&Path>,
+    skipped_items: &mut Vec<String>,
+    missing_local_paths: &mut Vec<String>,
+) -> Result<Vec<AppRule>> {
+    let mut seen_rule_ids = HashSet::new();
+    let mut validated_rules = Vec::with_capacity(raw_rules.len());
+    for mut rule in raw_rules {
+        if rule.id == antlane_common::SYSTEM_UPDATER_RULE_ID {
+            bail!("备份包含系统保留的应用规则 ID：{}", rule.id);
+        }
+        if !seen_rule_ids.insert(rule.id) {
+            bail!("备份包含重复的应用规则 ID：{}", rule.id);
+        }
+        if rule.name.chars().any(|c| c.is_control()) {
+            bail!("应用规则名称包含非法控制字符");
+        }
+        rule.name = rule.name.trim().to_string();
+        if rule.name.chars().count() > 256 {
+            bail!("应用规则「{}」名称长度超过 256 字符限制", rule.id);
+        }
+        if rule.pattern.chars().any(|c| c.is_control()) {
+            bail!("应用规则匹配路径或进程名包含非法控制字符");
+        }
+        if rule.pattern.len() > 1024 {
+            bail!("应用规则匹配路径或进程名长度超过 1024 字节限制");
+        }
+        rule.pattern = AppConfig::normalize_pattern(rule.match_mode, &rule.pattern);
+        if rule.pattern.is_empty() {
+            bail!("备份中存在路径或进程名为空的规则（ID: {}）", rule.id);
+        }
+        if matches!(rule.match_mode, antlane_common::MatchMode::ProcessName)
+            && (rule.pattern.contains('\\') || rule.pattern.contains('/'))
+        {
+            bail!("进程名规则「{}」不能包含路径分隔符", rule.pattern);
+        }
+        validate_rule_target(rule.match_mode, &rule.pattern, active_mihomo_exe)?;
+        if rule.name.is_empty() {
+            rule.name = match rule.match_mode {
+                antlane_common::MatchMode::ExecutablePath
+                | antlane_common::MatchMode::ProcessName => Path::new(&rule.pattern)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&rule.pattern)
+                    .to_string(),
+                antlane_common::MatchMode::DirectoryPrefix => rule.pattern.clone(),
+                antlane_common::MatchMode::PackageFamily => rule
+                    .pattern
+                    .rsplit_once('_')
+                    .map(|(n, _)| n)
+                    .unwrap_or(&rule.pattern)
+                    .to_string(),
+            };
+        }
+
+        match rule.action {
+            RuleAction::Proxy { proxy_id } => {
+                if proxy_id != BUILTIN_MIHOMO_PROXY_ID {
+                    bail!("规则「{}」引用了无效代理 ID", rule.name);
+                }
+                rule.mihomo_target = rule
+                    .mihomo_target
+                    .take()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                if let Some(ref target) = rule.mihomo_target {
+                    if !is_valid_rule_target_input(target) {
+                        bail!("规则「{}」的策略组或节点名称包含非法字符", rule.name);
+                    }
+                    if target
+                        .to_ascii_lowercase()
+                        .starts_with(CUSTOM_PROXY_MIHOMO_PREFIX)
+                    {
+                        let Some(custom_id) = parse_custom_proxy_mihomo_name(target) else {
+                            bail!("规则「{}」引用的独立代理标识格式无效", rule.name);
+                        };
+                        if !valid_proxy_ids.contains(&custom_id) {
+                            if skipped_proxy_ids.contains(&custom_id) {
+                                skipped_items.push(format!(
+                                    "应用规则「{}」(所引用的独立代理因版本不兼容被跳过)",
+                                    rule.name
+                                ));
+                                continue;
+                            }
+                            bail!(
+                                "规则「{}」引用的独立代理服务器（{}）不存在于备份中",
+                                rule.name,
+                                custom_id
+                            );
+                        }
+                    }
+                }
+            }
+            RuleAction::Direct | RuleAction::Block => {
+                rule.mihomo_target = None;
+                rule.allow_quic = false;
+                rule.bypass_tailscale = false;
+                rule.bypass_lan_direct = false;
+            }
+        }
+
+        if matches!(
+            rule.match_mode,
+            antlane_common::MatchMode::ExecutablePath | antlane_common::MatchMode::DirectoryPrefix
+        ) && !Path::new(&rule.pattern).exists()
+            && !missing_local_paths.contains(&rule.pattern)
+        {
+            missing_local_paths.push(rule.pattern.clone());
+        }
+
+        validated_rules.push(rule);
+    }
+    Ok(validated_rules)
+}
+
+/// Reconciles imported presets against the local machine's existing profile/template registries
+/// after a sanitized cross-machine backup import, degrading missing IDs to non-blocking warnings.
+pub fn reconcile_imported_presets_with_local_registries(
+    presets: &mut PresetRegistry,
+    local_profiles: &MihomoProfileRegistry,
+    local_templates: &RoutingTemplateRegistry,
+    warnings: &mut Vec<BackupWarning>,
+) {
+    let valid_profile_ids: HashSet<Uuid> = local_profiles.profiles.iter().map(|p| p.id).collect();
+    let valid_template_ids: HashSet<Uuid> =
+        local_templates.templates.iter().map(|t| t.id).collect();
+    let active_preset_id = presets.active_preset_id;
+    let mut missing_profiles_count = 0usize;
+    let mut missing_templates_count = 0usize;
+
+    for preset in &mut presets.presets {
+        let is_active = preset.id == active_preset_id;
+        if let Some(pid) = preset.active_profile_id {
+            if !valid_profile_ids.contains(&pid) {
+                missing_profiles_count += 1;
+                preset.active_profile_id = if is_active {
+                    local_profiles.active_profile_id.or_else(|| {
+                        local_profiles.profiles.first().map(|p| p.id)
+                    })
+                } else {
+                    None
+                };
+                preset.group_selections.clear();
+                preset.group_selections_state = GroupSelectionsState::FreshBlank;
+            }
+        }
+        if let Some(tid) = preset.active_routing_template_id {
+            if !is_builtin_template_id(tid) && !valid_template_ids.contains(&tid) {
+                missing_templates_count += 1;
+                preset.active_routing_template_id = if is_active {
+                    local_templates.active_template_id.filter(|id| {
+                        is_builtin_template_id(*id) || valid_template_ids.contains(id)
+                    })
+                } else {
+                    None
+                };
+                preset.group_selections.clear();
+                preset.group_selections_state = GroupSelectionsState::FreshBlank;
+            }
+        }
+    }
+
+    if missing_profiles_count > 0 {
+        warnings.push(BackupWarning {
+            code: "presets_missing_local_profiles".to_string(),
+            message: format!(
+                "有 {missing_profiles_count} 个预设引用的订阅在本机不存在（脱敏备份不包含订阅内容），已自动清理或对齐到本机现有订阅。"
+            ),
+        });
+    }
+    if missing_templates_count > 0 {
+        warnings.push(BackupWarning {
+            code: "presets_missing_local_templates".to_string(),
+            message: format!(
+                "有 {missing_templates_count} 个预设引用的自定义规则模板在本机不存在（脱敏备份不包含自定义模板），已自动清理或对齐到本机现有模板。"
+            ),
+        });
+    }
 }
 
 fn parse_tolerant_profiles(
@@ -1412,6 +1876,8 @@ pub fn prepare_backup_import(
     let routing_templates_raw = payload_obj
         .remove("routing_templates")
         .filter(|v| !v.is_null());
+    let presets_raw = payload_obj.remove("presets").filter(|v| !v.is_null());
+    let automation_raw = payload_obj.remove("automation").filter(|v| !v.is_null());
     let ui_prefs_raw = payload_obj.remove("ui_prefs");
 
     let custom_binary_present = mihomo_raw
@@ -1511,116 +1977,25 @@ pub fn prepare_backup_import(
     app_config.proxies = normalized_proxies;
     let valid_proxy_ids: HashSet<Uuid> = app_config.proxies.iter().map(|p| p.id).collect();
 
-    // 3. Migrate legacy v0.1 direct-proxy rules, then validate every AppRule.
+    // 3. Migrate legacy v0.1 direct-proxy rules, then validate every AppRule and DefaultAppPolicy.
     let _ = migrate_legacy_external_proxy_rules(&mut app_config);
-    let mut seen_rule_ids = HashSet::new();
-    let mut validated_rules = Vec::with_capacity(app_config.rules.len());
-    for mut rule in app_config.rules.drain(..) {
-        if rule.id == antlane_common::SYSTEM_UPDATER_RULE_ID {
-            bail!("备份包含系统保留的应用规则 ID：{}", rule.id);
-        }
-        if !seen_rule_ids.insert(rule.id) {
-            bail!("备份包含重复的应用规则 ID：{}", rule.id);
-        }
-        if rule.name.chars().any(|c| c.is_control()) {
-            bail!("应用规则名称包含非法控制字符");
-        }
-        rule.name = rule.name.trim().to_string();
-        if rule.name.chars().count() > 256 {
-            bail!("应用规则「{}」名称长度超过 256 字符限制", rule.id);
-        }
-        if rule.pattern.chars().any(|c| c.is_control()) {
-            bail!("应用规则匹配路径或进程名包含非法控制字符");
-        }
-        if rule.pattern.len() > 1024 {
-            bail!("应用规则匹配路径或进程名长度超过 1024 字节限制");
-        }
-        rule.pattern = AppConfig::normalize_pattern(rule.match_mode, &rule.pattern);
-        if rule.pattern.is_empty() {
-            bail!("备份中存在路径或进程名为空的规则（ID: {}）", rule.id);
-        }
-        if matches!(rule.match_mode, antlane_common::MatchMode::ProcessName)
-            && (rule.pattern.contains('\\') || rule.pattern.contains('/'))
-        {
-            bail!("进程名规则「{}」不能包含路径分隔符", rule.pattern);
-        }
-        validate_rule_target(rule.match_mode, &rule.pattern, active_mihomo_exe)?;
-        if rule.name.is_empty() {
-            rule.name = match rule.match_mode {
-                antlane_common::MatchMode::ExecutablePath | antlane_common::MatchMode::ProcessName => {
-                    Path::new(&rule.pattern)
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or(&rule.pattern)
-                        .to_string()
-                }
-                antlane_common::MatchMode::DirectoryPrefix => rule.pattern.clone(),
-                antlane_common::MatchMode::PackageFamily => rule
-                    .pattern
-                    .rsplit_once('_')
-                    .map(|(n, _)| n)
-                    .unwrap_or(&rule.pattern)
-                    .to_string(),
-            };
-        }
-
-        match rule.action {
-            RuleAction::Proxy { proxy_id } => {
-                if proxy_id != BUILTIN_MIHOMO_PROXY_ID {
-                    bail!("规则「{}」引用了无效代理 ID", rule.name);
-                }
-                rule.mihomo_target = rule
-                    .mihomo_target
-                    .take()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty());
-                if let Some(ref target) = rule.mihomo_target {
-                    if !is_valid_rule_target_input(target) {
-                        bail!("规则「{}」的策略组或节点名称包含非法字符", rule.name);
-                    }
-                    if target
-                        .to_ascii_lowercase()
-                        .starts_with(CUSTOM_PROXY_MIHOMO_PREFIX)
-                    {
-                        let Some(custom_id) = parse_custom_proxy_mihomo_name(target) else {
-                            bail!("规则「{}」引用的独立代理标识格式无效", rule.name);
-                        };
-                        if !valid_proxy_ids.contains(&custom_id) {
-                            if skipped_proxy_ids.contains(&custom_id) {
-                                skipped_items.push(format!(
-                                    "应用规则「{}」(所引用的独立代理因版本不兼容被跳过)",
-                                    rule.name
-                                ));
-                                continue;
-                            }
-                            bail!(
-                                "规则「{}」引用的独立代理服务器（{}）不存在于备份中",
-                                rule.name,
-                                custom_id
-                            );
-                        }
-                    }
-                }
-            }
-            RuleAction::Direct | RuleAction::Block => {
-                rule.mihomo_target = None;
-                rule.allow_quic = false;
-                rule.bypass_tailscale = false;
-                rule.bypass_lan_direct = false;
-            }
-        }
-
-        if matches!(
-            rule.match_mode,
-            antlane_common::MatchMode::ExecutablePath | antlane_common::MatchMode::DirectoryPrefix
-        ) && !Path::new(&rule.pattern).exists()
-        {
-            missing_local_paths.push(rule.pattern.clone());
-        }
-
-        validated_rules.push(rule);
-    }
-    app_config.rules = validated_rules;
+    let mut raw_rules = Vec::new();
+    std::mem::swap(&mut raw_rules, &mut app_config.rules);
+    app_config.rules = validate_and_normalize_rules(
+        raw_rules,
+        &valid_proxy_ids,
+        &skipped_proxy_ids,
+        active_mihomo_exe,
+        &mut skipped_items,
+        &mut missing_local_paths,
+    )?;
+    validate_and_normalize_default_app_policy(
+        &mut app_config.default_app_policy,
+        &valid_proxy_ids,
+        &skipped_proxy_ids,
+        &mut warnings,
+        "默认策略",
+    )?;
 
     let (normalized_direct_bypass, _) =
         normalize_and_validate_direct_bypass_config(&app_config.direct_bypass)
@@ -1910,6 +2285,188 @@ pub fn prepare_backup_import(
         mihomo_config.active_routing_template_name = reconciled_name;
     }
 
+    // 7. Validate imported presets (or wrap v1/v2 app_config + mihomo_config into "Default" preset).
+    let had_presets_payload = presets_raw.is_some();
+    let mut presets = if let Some(raw_presets) = presets_raw {
+        let mut reg = parse_tolerant_preset_registry(raw_presets, &mut skipped_items)?;
+        let mut seen_preset_ids = HashSet::new();
+        let mut seen_preset_names = HashSet::new();
+        for preset in &mut reg.presets {
+            if !seen_preset_ids.insert(preset.id) {
+                bail!("备份包含重复的预设 ID：{}", preset.id);
+            }
+            if preset.name.chars().any(|c| c.is_control()) {
+                bail!("预设「{}」名称包含非法控制字符", preset.name);
+            }
+            preset.name = preset.name.trim().to_string();
+            if preset.name.is_empty() {
+                bail!("备份中存在名称为空的预设（ID: {}）", preset.id);
+            }
+            if preset.name.chars().count() > MAX_PRESET_NAME_CHARS {
+                bail!(
+                    "预设「{}」名称长度超过 {} 字符限制",
+                    preset.name,
+                    MAX_PRESET_NAME_CHARS
+                );
+            }
+            if !seen_preset_names.insert(preset.name.to_ascii_lowercase()) {
+                bail!("备份包含重复的预设名称：「{}」", preset.name);
+            }
+            let mut preset_rules = Vec::new();
+            std::mem::swap(&mut preset_rules, &mut preset.rules);
+            preset.rules = validate_and_normalize_rules(
+                preset_rules,
+                &valid_proxy_ids,
+                &skipped_proxy_ids,
+                active_mihomo_exe,
+                &mut skipped_items,
+                &mut missing_local_paths,
+            )?;
+            let ctx_label = format!("预设「{}」默认策略", preset.name);
+            validate_and_normalize_default_app_policy(
+                &mut preset.default_app_policy,
+                &valid_proxy_ids,
+                &skipped_proxy_ids,
+                &mut warnings,
+                &ctx_label,
+            )?;
+
+            if let Some(ref prof_payload) = profiles {
+                if let Some(pid) = preset.active_profile_id {
+                    if !prof_payload.items.iter().any(|p| p.id == pid) {
+                        bail!("预设「{}」引用的订阅配置（{}）不存在于备份中", preset.name, pid);
+                    }
+                }
+            }
+            if let Some(ref tpl_payload) = routing_templates {
+                if let Some(tid) = preset.active_routing_template_id {
+                    if !is_builtin_template_id(tid)
+                        && !tpl_payload.items.iter().any(|t| t.id == tid)
+                    {
+                        bail!("预设「{}」引用的规则模板（{}）不存在于备份中", preset.name, tid);
+                    }
+                }
+            }
+        }
+        strip_pending_selection_auth_in_registry(&mut reg);
+
+        if !reg.presets.iter().any(|p| p.id == reg.active_preset_id) {
+            let fallback_id = reg
+                .presets
+                .iter()
+                .find(|p| p.id == DEFAULT_PRESET_ID)
+                .unwrap_or(&reg.presets[0])
+                .id;
+            reg.active_preset_id = fallback_id;
+            warnings.push(BackupWarning {
+                code: "active_preset_reassigned".to_string(),
+                message: "备份中原激活预设不在可导入列表中，已自动切换到首个可用预设。".to_string(),
+            });
+        }
+        if let Some(active_preset) = reg.presets.iter().find(|p| p.id == reg.active_preset_id) {
+            materialize_app_config_from_preset(&mut app_config, active_preset);
+            let prof_name = active_preset.active_profile_id.and_then(|pid| {
+                profiles
+                    .as_ref()
+                    .and_then(|p| p.items.iter().find(|item| item.id == pid))
+                    .map(|item| item.name.clone())
+            });
+            let tpl_name = active_preset.active_routing_template_id.and_then(|tid| {
+                find_builtin_template(tid).map(|(t, _)| t.name).or_else(|| {
+                    routing_templates
+                        .as_ref()
+                        .and_then(|t| t.items.iter().find(|item| item.id == tid))
+                        .map(|item| item.name.clone())
+                })
+            });
+            materialize_mihomo_config_from_preset(
+                &mut mihomo_config,
+                active_preset,
+                prof_name,
+                tpl_name,
+            );
+            if let Some(ref mut prof_payload) = profiles {
+                prof_payload.active_profile_id = active_preset.active_profile_id;
+            }
+            if let Some(ref mut tpl_payload) = routing_templates {
+                tpl_payload.active_template_id = active_preset.active_routing_template_id;
+            }
+        }
+        reg
+    } else {
+        let now_ms = now_unix_ms();
+        PresetRegistry {
+            active_preset_id: DEFAULT_PRESET_ID,
+            revision: 1,
+            presets: vec![ConfigPreset {
+                id: DEFAULT_PRESET_ID,
+                name: "Default".to_string(),
+                default_app_policy: app_config.default_app_policy.clone(),
+                rules: app_config.rules.clone(),
+                active_profile_id: mihomo_config.active_profile_id,
+                active_routing_template_id: mihomo_config.active_routing_template_id,
+                mihomo_mode: mihomo_config.mode,
+                group_selections: HashMap::new(),
+                group_selections_state: GroupSelectionsState::FreshBlank,
+                allow_standard_user_switch: false,
+                pending_selection_caller_elevated: None,
+                pending_unverified_groups: Vec::new(),
+                created_at_ms: now_ms,
+                updated_at_ms: now_ms,
+            }],
+        }
+    };
+    let _ = &mut presets;
+
+    // 8. Validate imported automation config (disabled & sanitized if includes_secrets == false).
+    let automation = if let Some(raw_auto) = automation_raw {
+        let mut auto: AutomationConfig =
+            serde_json::from_value(raw_auto).context("解析 automation 配置失败")?;
+        if !env.includes_secrets {
+            auto.enabled = false;
+            auto.wifi_rules.clear();
+            warnings.push(BackupWarning {
+                code: "automation_sanitized_omitted".to_string(),
+                message: "脱敏备份不包含 Wi-Fi 自动化规则（SSID），已关闭自动切换状态。".to_string(),
+            });
+        } else {
+            let valid_preset_ids: HashSet<Uuid> = presets.presets.iter().map(|p| p.id).collect();
+            let mut seen_rule_ids = HashSet::new();
+            for rule in &mut auto.wifi_rules {
+                if !seen_rule_ids.insert(rule.id) {
+                    bail!("Wi-Fi 自动化规则存在重复 ID：{}", rule.id);
+                }
+                if rule.ssid.chars().any(|c| c.is_control()) {
+                    bail!("Wi-Fi 自动化规则 SSID 包含非法控制字符");
+                }
+                rule.ssid = rule.ssid.trim().to_string();
+                if rule.ssid.is_empty() {
+                    bail!("Wi-Fi 自动化规则存在空 SSID（ID: {}）", rule.id);
+                }
+                if !valid_preset_ids.contains(&rule.target_preset_id) {
+                    bail!(
+                        "Wi-Fi 自动化规则「{}」引用了不存在的预设（{}）",
+                        rule.ssid,
+                        rule.target_preset_id
+                    );
+                }
+            }
+        }
+        auto
+    } else {
+        if !env.includes_secrets && had_presets_payload {
+            warnings.push(BackupWarning {
+                code: "automation_sanitized_omitted".to_string(),
+                message: "脱敏备份不包含 Wi-Fi 自动化规则，已关闭自动切换状态。".to_string(),
+            });
+        }
+        AutomationConfig {
+            enabled: false,
+            fallback: AutomationFallback::default(),
+            wifi_rules: Vec::new(),
+        }
+    };
+
     if !unknown_fields.is_empty() {
         warnings.push(BackupWarning {
             code: "unknown_fields".to_string(),
@@ -1971,6 +2528,8 @@ pub fn prepare_backup_import(
         mihomo_config,
         profiles,
         routing_templates,
+        presets,
+        automation,
         ui_prefs,
     })
 }
@@ -1982,6 +2541,17 @@ pub fn write_pre_import_rollback_snapshot(
     app_config: &AppConfig,
     mihomo_config: &MihomoConfig,
 ) -> Result<PathBuf> {
+    write_pre_import_rollback_snapshot_v3(config_path, app_config, mihomo_config, None, None)
+}
+
+/// Writes a v3 sanitized rollback snapshot prior to importing a backup (omitting secrets & Wi-Fi rules).
+pub fn write_pre_import_rollback_snapshot_v3(
+    config_path: &Path,
+    app_config: &AppConfig,
+    mihomo_config: &MihomoConfig,
+    presets: Option<&PresetRegistry>,
+    automation: Option<&AutomationConfig>,
+) -> Result<PathBuf> {
     let backups_dir = config_path
         .parent()
         .unwrap_or_else(|| Path::new("."))
@@ -1989,7 +2559,17 @@ pub fn write_pre_import_rollback_snapshot(
     fs::create_dir_all(&backups_dir)?;
     harden_program_data_dir(&backups_dir);
 
-    let json = build_backup_json(app_config, mihomo_config, None, None, None, false, None)?;
+    let json = build_backup_json_v3(
+        app_config,
+        mihomo_config,
+        None,
+        None,
+        presets,
+        automation,
+        None,
+        false,
+        None,
+    )?;
     let ts = now_unix_ms();
     let mut target = backups_dir.join(format!("pre-import-{ts}.json"));
     if target.exists() {
@@ -2078,6 +2658,7 @@ mod tests {
         let app = AppConfig {
             engine_enabled: true,
             default_proxy_id: None,
+            default_app_policy: DefaultAppPolicy::default(),
             proxies: vec![ProxyServerConfig {
                 id: proxy_id,
                 name: "Office SOCKS5".to_string(),
@@ -3401,5 +3982,266 @@ mod tests {
             serde_json::json!(["0.0.0.0/0"]);
         let tampered_json = serde_json::to_string(&tampered).unwrap();
         assert!(prepare_backup_import(&tampered_json, None, 19081, &[], None).is_err());
+    }
+
+    #[test]
+    fn v3_encrypted_backup_roundtrips_presets_and_automation_stripping_pending_auth() {
+        let (mut app, mut mihomo, (mut reg, mut yamls), prefs) = sample_configs();
+        let pid_1 = reg.active_profile_id.unwrap();
+        let pid_2 = Uuid::new_v4();
+        let mut p2 = reg.profiles[0].clone();
+        p2.id = pid_2;
+        p2.name = "Work Sub".to_string();
+        reg.profiles.push(p2);
+        yamls.insert(pid_2, yamls[&pid_1].clone());
+
+        let work_id = Uuid::new_v4();
+        let proxy_id = app.proxies[0].id;
+        app.default_app_policy = DefaultAppPolicy::Proxy {
+            mihomo_target: Some(custom_proxy_mihomo_name(proxy_id)),
+            allow_quic: true,
+        };
+        mihomo.mode = MihomoMode::Global;
+
+        let presets = PresetRegistry {
+            active_preset_id: work_id,
+            revision: 7,
+            presets: vec![
+                ConfigPreset {
+                    id: DEFAULT_PRESET_ID,
+                    name: "Default".to_string(),
+                    default_app_policy: DefaultAppPolicy::Direct,
+                    rules: Vec::new(),
+                    active_profile_id: Some(pid_1),
+                    active_routing_template_id: None,
+                    mihomo_mode: MihomoMode::Rule,
+                    group_selections: HashMap::new(),
+                    group_selections_state: GroupSelectionsState::FreshBlank,
+                    allow_standard_user_switch: false,
+                    pending_selection_caller_elevated: Some(true),
+                    pending_unverified_groups: vec!["Proxy".to_string()],
+                    created_at_ms: 100,
+                    updated_at_ms: 200,
+                },
+                ConfigPreset {
+                    id: work_id,
+                    name: "Work".to_string(),
+                    default_app_policy: app.default_app_policy.clone(),
+                    rules: app.rules.clone(),
+                    active_profile_id: Some(pid_2),
+                    active_routing_template_id: None,
+                    mihomo_mode: MihomoMode::Global,
+                    group_selections: HashMap::from([("Proxy".to_string(), "NodeA".to_string())]),
+                    group_selections_state: GroupSelectionsState::Snapshot,
+                    allow_standard_user_switch: true,
+                    pending_selection_caller_elevated: Some(false),
+                    pending_unverified_groups: vec!["Auto".to_string()],
+                    created_at_ms: 150,
+                    updated_at_ms: 250,
+                },
+            ],
+        };
+        let automation = AutomationConfig {
+            enabled: true,
+            fallback: AutomationFallback::SwitchToDefault,
+            wifi_rules: vec![antlane_common::WifiAutomationRule {
+                id: Uuid::new_v4(),
+                enabled: true,
+                ssid: "Office-5G".to_string(),
+                target_preset_id: work_id,
+            }],
+        };
+
+        let json = build_backup_json_v3(
+            &app,
+            &mihomo,
+            Some((reg, yamls)),
+            None,
+            Some(&presets),
+            Some(&automation),
+            Some(prefs),
+            true,
+            Some("v3-secret-pass"),
+        )
+        .unwrap();
+
+        let info = inspect_backup_json(&json).unwrap();
+        assert_eq!(info.schema_version, CURRENT_BACKUP_SCHEMA_VERSION);
+        let prepared =
+            prepare_backup_import(&json, Some("v3-secret-pass"), 19081, &[], None).unwrap();
+        assert_eq!(prepared.presets.active_preset_id, work_id);
+        assert_eq!(prepared.presets.presets.len(), 2);
+        for p in &prepared.presets.presets {
+            assert_eq!(
+                p.pending_selection_caller_elevated, None,
+                "v3 import must strip pending_selection_caller_elevated (§4.1 #3)"
+            );
+            assert!(
+                p.pending_unverified_groups.is_empty(),
+                "v3 import must strip pending_unverified_groups (§4.1 #3)"
+            );
+        }
+        assert!(prepared.automation.enabled);
+        assert_eq!(prepared.automation.wifi_rules.len(), 1);
+        assert_eq!(prepared.automation.wifi_rules[0].ssid, "Office-5G");
+        assert_eq!(prepared.mihomo_config.active_profile_id, Some(pid_2));
+    }
+
+    #[test]
+    fn v3_sanitized_backup_omits_automation_wifi_rules_and_cross_machine_degrades_missing_refs() {
+        let (app, mihomo, snap, prefs) = sample_configs();
+        let remote_pid = snap.0.active_profile_id.unwrap();
+        let remote_tpl = Uuid::new_v4();
+        let work_id = Uuid::new_v4();
+
+        let presets = PresetRegistry {
+            active_preset_id: work_id,
+            revision: 3,
+            presets: vec![
+                ConfigPreset {
+                    id: DEFAULT_PRESET_ID,
+                    name: "Default".to_string(),
+                    default_app_policy: DefaultAppPolicy::Direct,
+                    rules: Vec::new(),
+                    active_profile_id: Some(remote_pid),
+                    active_routing_template_id: Some(remote_tpl),
+                    mihomo_mode: MihomoMode::Rule,
+                    group_selections: HashMap::new(),
+                    group_selections_state: GroupSelectionsState::FreshBlank,
+                    allow_standard_user_switch: false,
+                    pending_selection_caller_elevated: Some(true),
+                    pending_unverified_groups: vec!["SecretPendingGroup".to_string()],
+                    created_at_ms: 10,
+                    updated_at_ms: 20,
+                },
+                ConfigPreset {
+                    id: work_id,
+                    name: "Work".to_string(),
+                    default_app_policy: DefaultAppPolicy::Block,
+                    rules: Vec::new(),
+                    active_profile_id: Some(remote_pid),
+                    active_routing_template_id: Some(remote_tpl),
+                    mihomo_mode: MihomoMode::Global,
+                    group_selections: HashMap::from([("Proxy".to_string(), "HK-01".to_string())]),
+                    group_selections_state: GroupSelectionsState::Snapshot,
+                    allow_standard_user_switch: true,
+                    pending_selection_caller_elevated: None,
+                    pending_unverified_groups: Vec::new(),
+                    created_at_ms: 10,
+                    updated_at_ms: 20,
+                },
+            ],
+        };
+        let automation = AutomationConfig {
+            enabled: true,
+            fallback: AutomationFallback::SwitchToDefault,
+            wifi_rules: vec![antlane_common::WifiAutomationRule {
+                id: Uuid::new_v4(),
+                enabled: true,
+                ssid: "HomeSecretSSID".to_string(),
+                target_preset_id: work_id,
+            }],
+        };
+
+        let json = build_backup_json_v3(
+            &app,
+            &mihomo,
+            Some(snap),
+            None,
+            Some(&presets),
+            Some(&automation),
+            Some(prefs),
+            false,
+            None,
+        )
+        .unwrap();
+        assert!(!json.contains("HomeSecretSSID"));
+        assert!(!json.contains("SecretPendingGroup"));
+
+        let mut prepared = prepare_backup_import(&json, None, 19081, &[], None).unwrap();
+        assert!(prepared
+            .presets
+            .presets
+            .iter()
+            .all(|p| p.pending_selection_caller_elevated.is_none()
+                && p.pending_unverified_groups.is_empty()));
+        assert!(!prepared.automation.enabled);
+        assert!(prepared.automation.wifi_rules.is_empty());
+        assert!(prepared
+            .preview
+            .warnings
+            .iter()
+            .any(|w| w.code == "automation_sanitized_omitted"));
+
+        // Cross-machine import reconciles missing profile/template IDs cleanly against local machine
+        let local_prof_id = Uuid::new_v4();
+        let local_profiles = MihomoProfileRegistry {
+            active_profile_id: Some(local_prof_id),
+            profiles: vec![MihomoProfile {
+                id: local_prof_id,
+                name: "Local Machine Sub".to_string(),
+                source_type: ProfileSourceType::Local,
+                url: None,
+                user_agent: None,
+                update_interval_minutes: 0,
+                use_proxy_for_update: false,
+                updated_at_ms: 100,
+                subscription_info: None,
+                home_page: None,
+                last_error: None,
+            }],
+        };
+        let local_templates = RoutingTemplateRegistry::default();
+        reconcile_imported_presets_with_local_registries(
+            &mut prepared.presets,
+            &local_profiles,
+            &local_templates,
+            &mut prepared.preview.warnings,
+        );
+        let active_p = prepared
+            .presets
+            .presets
+            .iter()
+            .find(|p| p.id == work_id)
+            .unwrap();
+        assert_eq!(active_p.active_profile_id, Some(local_prof_id));
+        assert_eq!(active_p.active_routing_template_id, None);
+        assert_eq!(active_p.group_selections_state, GroupSelectionsState::FreshBlank);
+        assert!(prepared
+            .preview
+            .warnings
+            .iter()
+            .any(|w| w.code == "presets_missing_local_profiles"));
+        assert!(prepared
+            .preview
+            .warnings
+            .iter()
+            .any(|w| w.code == "presets_missing_local_templates"));
+    }
+
+    #[test]
+    fn v2_backup_import_wraps_legacy_configs_into_default_preset_and_disables_automation() {
+        let (app, mihomo, snap, prefs) = sample_configs();
+        let mut json_val: serde_json::Value = serde_json::from_str(
+            &build_backup_json(&app, &mihomo, Some(snap), None, Some(prefs), false, None)
+                .unwrap(),
+        )
+        .unwrap();
+        json_val["schema_version"] = serde_json::json!(2);
+        let prepared = prepare_backup_import(
+            &serde_json::to_string(&json_val).unwrap(),
+            None,
+            19081,
+            &[],
+            None,
+        )
+        .unwrap();
+        assert_eq!(prepared.presets.active_preset_id, DEFAULT_PRESET_ID);
+        assert_eq!(prepared.presets.presets.len(), 1);
+        assert_eq!(prepared.presets.presets[0].id, DEFAULT_PRESET_ID);
+        assert_eq!(prepared.presets.presets[0].name, "Default");
+        assert!(!prepared.presets.presets[0].allow_standard_user_switch);
+        assert!(!prepared.automation.enabled);
+        assert!(prepared.automation.wifi_rules.is_empty());
     }
 }
