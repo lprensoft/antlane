@@ -1,3 +1,4 @@
+pub mod automation;
 pub mod backup;
 pub mod engine;
 pub mod firewall;
@@ -16,6 +17,7 @@ pub mod service_resolver;
 pub mod sniffer;
 pub mod traffic_stats;
 pub mod wfp;
+pub mod wifi_watcher;
 pub mod windivert_ffi;
 pub mod wsl;
 
