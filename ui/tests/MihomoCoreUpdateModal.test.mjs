@@ -266,12 +266,13 @@ describe("mihomoCoreUpdateHelpers", () => {
     assert.equal(state.managedCore, null);
     assert.equal(state.canResetManaged, true);
 
-    // Custom binary mode still exposes recovery banner + reset when core_recovery_pending is true
+    // Custom binary mode still exposes recovery banner + reset AND repair when bundled source is unavailable
     const customPendingStatus = makeEngineStatus({
       core_source: "custom",
       has_custom_binary: true,
       managed_core: null,
       core_recovery_pending: true,
+      bundled_binary_exists: false,
       config: { enabled: true, custom_binary_path: "C:\\custom\\mihomo.exe" },
     });
     const customPendingState = resolveModalCurrentCoreState(
@@ -280,13 +281,36 @@ describe("mihomoCoreUpdateHelpers", () => {
     );
     assert.equal(customPendingState.coreRecoveryPending, true);
     assert.equal(customPendingState.canResetManaged, true);
+    assert.equal(customPendingState.bundledBinaryMissing, true);
+    const customPendingMissingStates = computeCoreMissingStates(customPendingStatus);
+    assert.equal(customPendingMissingStates.bundledSourceMissing, true);
+    assert.equal(customPendingMissingStates.showRepairButton, true);
 
-    // Custom binary mode keeps reset disabled when no recovery is pending
+    // Non-custom recovery pending + corrupt/unavailable bundled binary exposes repair in both helpers
+    const corruptBundledPendingStatus = makeEngineStatus({
+      core_source: "bundled",
+      managed_core: null,
+      core_recovery_pending: true,
+      bundled_binary_exists: false,
+      binary_exists: false,
+      version: null,
+      running: false,
+      config: { enabled: true, custom_binary_path: null, bundled_binary_name: "alias.exe" },
+    });
+    const corruptModalState = resolveModalCurrentCoreState(corruptBundledPendingStatus, null);
+    assert.equal(corruptModalState.canResetManaged, true);
+    assert.equal(corruptModalState.bundledBinaryMissing, true);
+    const corruptMissingStates = computeCoreMissingStates(corruptBundledPendingStatus);
+    assert.equal(corruptMissingStates.bundledSourceMissing, true);
+    assert.equal(corruptMissingStates.showRepairButton, true);
+
+    // Custom binary mode keeps reset & repair disabled when no recovery is pending
     const customCleanStatus = makeEngineStatus({
       core_source: "custom",
       has_custom_binary: true,
       managed_core: null,
       core_recovery_pending: false,
+      bundled_binary_exists: false,
       config: { enabled: true, custom_binary_path: "C:\\custom\\mihomo.exe" },
     });
     const customCleanState = resolveModalCurrentCoreState(
@@ -295,6 +319,7 @@ describe("mihomoCoreUpdateHelpers", () => {
     );
     assert.equal(customCleanState.coreRecoveryPending, false);
     assert.equal(customCleanState.canResetManaged, false);
+    assert.equal(computeCoreMissingStates(customCleanStatus).showRepairButton, false);
   });
 
   it("caps consecutive poll failures and triggers disconnect at threshold", () => {

@@ -9840,7 +9840,7 @@ pub struct MihomoManager {
     #[cfg(test)]
     profile_yaml_hash_recompute_count: AtomicU64,
     bundled_alias_sync_cache: Mutex<Option<BundledAliasSyncCache>>,
-    bundled_version_cache: Mutex<Option<(PathBuf, u64, Option<SystemTime>, String)>>,
+    bundled_version_cache: Mutex<Option<(PathBuf, u64, Option<SystemTime>, Option<String>)>>,
     #[cfg(test)]
     bundled_alias_hash_recompute_count: AtomicU64,
     applied_dns_config: RwLock<Option<(MihomoDnsConfig, bool)>>,
@@ -10457,6 +10457,34 @@ impl MihomoManager {
             .or_else(default_bundled_mihomo_path)
     }
 
+    fn record_bundled_probe_result(&self, bundled: &Path, version: Option<String>) {
+        if let Ok((len, mtime)) = Self::file_len_and_mtime(bundled) {
+            *self.bundled_version_cache.lock().unwrap() =
+                Some((bundled.to_path_buf(), len, mtime, version));
+        } else {
+            *self.bundled_version_cache.lock().unwrap() = None;
+        }
+    }
+
+    pub(crate) fn is_bundled_binary_available_for_path(&self, bundled: Option<&Path>) -> bool {
+        let Some(path) = bundled else {
+            return false;
+        };
+        if !path.is_file() {
+            return false;
+        }
+        let Ok((len, mtime)) = Self::file_len_and_mtime(path) else {
+            return false;
+        };
+        let guard = self.bundled_version_cache.lock().unwrap();
+        if let Some((cached_path, cached_len, cached_mtime, cached_ver)) = guard.as_ref() {
+            if *cached_path == path && *cached_len == len && *cached_mtime == mtime {
+                return cached_ver.is_some();
+            }
+        }
+        true
+    }
+
     pub fn cached_bundled_version(&self) -> Option<String> {
         let bundled = default_bundled_mihomo_path()?;
         self.cached_bundled_version_for_path(&bundled)
@@ -10467,7 +10495,7 @@ impl MihomoManager {
         let guard = self.bundled_version_cache.lock().unwrap();
         let (cached_path, cached_len, cached_mtime, cached_ver) = guard.as_ref()?;
         if *cached_path == bundled && *cached_len == len && *cached_mtime == mtime {
-            Some(cached_ver.clone())
+            cached_ver.clone()
         } else {
             None
         }
@@ -10494,17 +10522,16 @@ impl MihomoManager {
             let guard = self.bundled_version_cache.lock().unwrap();
             if let Some((cached_path, cached_len, cached_mtime, cached_ver)) = guard.as_ref() {
                 if *cached_path == bundled && *cached_len == len && *cached_mtime == mtime {
-                    return Some(cached_ver.clone());
+                    return cached_ver.clone();
                 }
             }
         }
         let Ok(banner) = verify_mihomo_binary_version(bundled).await else {
-            *self.bundled_version_cache.lock().unwrap() = None;
+            self.record_bundled_probe_result(bundled, None);
             return None;
         };
         let ver = crate::mihomo_updater::parse_mihomo_version_token(&banner).unwrap_or(banner);
-        *self.bundled_version_cache.lock().unwrap() =
-            Some((bundled.to_path_buf(), len, mtime, ver.clone()));
+        self.record_bundled_probe_result(bundled, Some(ver.clone()));
         Some(ver)
     }
 
@@ -10720,23 +10747,23 @@ impl MihomoManager {
             anyhow!("随软件内置的 mihomo.exe 缺失或不可用，无法完成强制恢复（请先使用修复内核功能）")
         })?;
         ensure_regular_non_reparse_file(bundled_exe).map_err(|e| {
-            *self.bundled_version_cache.lock().unwrap() = None;
+            self.record_bundled_probe_result(bundled_exe, None);
             anyhow!(
                 "随软件内置的 mihomo.exe 缺失或不可用，无法完成强制恢复（请先使用修复内核功能）: {e}"
             )
         })?;
-        validate_path_no_reparse_ancestors(bundled_exe)?;
+        validate_path_no_reparse_ancestors(bundled_exe).map_err(|e| {
+            self.record_bundled_probe_result(bundled_exe, None);
+            e
+        })?;
         let banner = verify_mihomo_binary_version(bundled_exe).await.map_err(|e| {
-            *self.bundled_version_cache.lock().unwrap() = None;
+            self.record_bundled_probe_result(bundled_exe, None);
             anyhow!(
                 "随软件内置的 mihomo.exe 损坏或无法通过版本校验，无法完成强制恢复（请先使用修复内核功能，已保留原有副本与待恢复状态）: {e}"
             )
         })?;
-        if let Ok((len, mtime)) = Self::file_len_and_mtime(bundled_exe) {
-            let ver = crate::mihomo_updater::parse_mihomo_version_token(&banner).unwrap_or(banner);
-            *self.bundled_version_cache.lock().unwrap() =
-                Some((bundled_exe.to_path_buf(), len, mtime, ver));
-        }
+        let ver = crate::mihomo_updater::parse_mihomo_version_token(&banner).unwrap_or(banner);
+        self.record_bundled_probe_result(bundled_exe, Some(ver));
 
         let managed_exe_norm = crate::wfp::normalize_win_path(&managed_exe);
         let tx_alias_norm_path = tx_alias_norm
@@ -13212,8 +13239,23 @@ impl MihomoManager {
             .map(str::trim)
             .is_some_and(|s| !s.is_empty());
         if !has_custom && self.is_core_recovery_pending() {
-            let msg = "存在未完成的 Mihomo 内核更新回滚记录，已阻止启动未确认内核；请重启服务或重新执行恢复内置版".to_string();
-            *self.last_error.write().unwrap() = Some(msg.clone());
+            const GENERIC_PENDING_MSG: &str =
+                "存在未完成的 Mihomo 内核更新回滚记录，已阻止启动未确认内核；请重启服务或重新执行恢复内置版";
+            let existing_specific = {
+                let err_guard = self.last_error.read().unwrap();
+                err_guard
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != GENERIC_PENDING_MSG)
+                    .map(str::to_string)
+            };
+            let msg = if let Some(specific) = existing_specific {
+                specific
+            } else {
+                let fallback = GENERIC_PENDING_MSG.to_string();
+                *self.last_error.write().unwrap() = Some(fallback.clone());
+                fallback
+            };
             bail!(msg);
         }
         let strict_builtin_src = if !has_custom {
@@ -14227,6 +14269,23 @@ impl MihomoManager {
                     "当前正在使用自定义内核，无法修改或重置内置内核文件名；请先切换回内置内核后再重试"
                 );
             }
+            let existing_has_custom = existing_cfg
+                .custom_binary_path
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+            if self.is_core_recovery_pending() && incoming_custom.is_none() {
+                if existing_has_custom {
+                    bail!(
+                        "存在未完成的 Mihomo 托管/内置内核恢复事务，无法切回内置内核；请先完成恢复内置内核或修复内置内核后再切换"
+                    );
+                }
+                if alias_changed {
+                    bail!(
+                        "存在未完成的 Mihomo 托管/内置内核恢复事务，无法修改或重置内置内核文件名；请先完成恢复内置内核后再重试"
+                    );
+                }
+            }
 
             let staged_norm = crate::wfp::normalize_win_path(&staged_path);
             let existing_norm = existing_cfg
@@ -14301,7 +14360,7 @@ impl MihomoManager {
             binary_switched = alias_changed
                 || remove_staged_after_stop
                 || new_cfg.custom_binary_path != existing_cfg.custom_binary_path;
-            if new_cfg.custom_binary_path.is_none() {
+            if new_cfg.custom_binary_path.is_none() && !self.is_core_recovery_pending() {
                 if let Some(ref alias_name) = new_cfg.bundled_binary_name {
                     let target_path = self.bundled_alias_binary_path(alias_name);
                     let target_existed_before = target_path.exists();
@@ -14329,11 +14388,16 @@ impl MihomoManager {
                     }
                 } else if existing_cfg.bundled_binary_name.is_some() {
                     let bundled_path = ensure_default_bundled_binary_ready_for_reset(bundled_source)?;
-                    verify_mihomo_binary_version(&bundled_path).await.map_err(|e| {
+                    let reset_banner = verify_mihomo_binary_version(&bundled_path).await.map_err(|e| {
+                        self.record_bundled_probe_result(&bundled_path, None);
                         anyhow!(
                             "安装目录中的默认内置内核 mihomo.exe 损坏或无法运行，为避免代理中断已保留当前改名副本，请先修复内置内核: {e}"
                         )
                     })?;
+                    let reset_ver =
+                        crate::mihomo_updater::parse_mihomo_version_token(&reset_banner)
+                            .unwrap_or(reset_banner);
+                    self.record_bundled_probe_result(&bundled_path, Some(reset_ver));
                     let (active_profile, has_profile) = self.read_effective_profile_yaml().map_err(|e| {
                         anyhow!(
                             "读取当前订阅或规则模板失败，为避免代理中断已保留当前改名副本: {e}"
@@ -18129,24 +18193,24 @@ impl MihomoManager {
             .ok_or_else(|| anyhow!("无法定位随软件内置的 mihomo.exe 路径"))?
             .to_path_buf();
         ensure_regular_non_reparse_file(&bundled_exe).map_err(|e| {
-            *self.bundled_version_cache.lock().unwrap() = None;
+            self.record_bundled_probe_result(&bundled_exe, None);
             anyhow!(
                 "随软件内置的 mihomo.exe 缺失或不可用，无法恢复内置内核（请先使用修复内核功能）: {e}"
             )
         })?;
-        validate_path_no_reparse_ancestors(&bundled_exe)?;
+        validate_path_no_reparse_ancestors(&bundled_exe).map_err(|e| {
+            self.record_bundled_probe_result(&bundled_exe, None);
+            e
+        })?;
         let bundled_banner = verify_mihomo_binary_version(&bundled_exe).await.map_err(|e| {
-            *self.bundled_version_cache.lock().unwrap() = None;
+            self.record_bundled_probe_result(&bundled_exe, None);
             anyhow!(
                 "随软件内置的 mihomo.exe 损坏或无法通过版本校验，无法恢复内置内核（请先使用修复内核功能）: {e}"
             )
         })?;
-        if let Ok((len, mtime)) = Self::file_len_and_mtime(&bundled_exe) {
-            let ver = crate::mihomo_updater::parse_mihomo_version_token(&bundled_banner)
-                .unwrap_or(bundled_banner);
-            *self.bundled_version_cache.lock().unwrap() =
-                Some((bundled_exe.to_path_buf(), len, mtime, ver));
-        }
+        let ver = crate::mihomo_updater::parse_mihomo_version_token(&bundled_banner)
+            .unwrap_or(bundled_banner);
+        self.record_bundled_probe_result(&bundled_exe, Some(ver));
 
         let _life = self.lifecycle_lock.lock().await;
         let recovered_pending = match self.recover_pending_managed_core_tx_locked().await {
@@ -19158,7 +19222,9 @@ impl MihomoManager {
             .as_deref()
             .map(str::trim)
             .is_some_and(|s| !s.is_empty());
-        let bundled_binary_exists = default_bundled_mihomo_path().is_some_and(|p| p.is_file());
+        let default_bundled = default_bundled_mihomo_path();
+        let bundled_binary_exists =
+            self.is_bundled_binary_available_for_path(default_bundled.as_deref());
         let managed_core =
             crate::mihomo_updater::load_valid_managed_core(&self.home_dir).map(|(_, m)| m.to_info());
         let core_source = if has_custom_binary {
@@ -19181,6 +19247,10 @@ impl MihomoManager {
                 && is_managed_bundled_alias(&self.home_dir, &alias_name))
                 || managed_core.is_some()
                 || bundled_binary_exists
+        } else if managed_core.is_none()
+            && resolved_bin.as_deref() == default_bundled.as_deref()
+        {
+            bundled_binary_exists
         } else {
             resolved_bin.as_ref().is_some_and(|p| p.is_file())
         };
@@ -49077,8 +49147,26 @@ proxies:
             valid_alias_sha,
             "existing valid alias MUST NOT be overwritten with corrupt 7-byte bundled file"
         );
+        assert!(
+            !mgr2.is_bundled_binary_available_for_path(Some(&corrupt_bundled)),
+            "corrupt 7-byte bundled file must be reported unavailable after failed probe"
+        );
         assert!(!mgr2.reconcile_watchdog(false).await);
-        assert!(!mgr2.status().await.running);
+        assert!(mgr2.start(false).await.is_err());
+        let st_after_retry = mgr2.status().await;
+        assert!(!st_after_retry.running);
+        assert!(
+            st_after_retry
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("修复内核")),
+            "auto-start/watchdog must preserve concrete corrupt-bundled repair guidance in last_error: {:?}",
+            st_after_retry.last_error
+        );
+
+        // Once repaired on disk, availability flips back to true even before re-probing
+        fs::copy(&real_bundled, &corrupt_bundled).unwrap();
+        assert!(mgr2.is_bundled_binary_available_for_path(Some(&corrupt_bundled)));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -49196,6 +49284,127 @@ proxies:
             );
         }
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn save_config_blocks_switching_back_to_builtin_during_pending_recovery_without_disrupting_custom_core(
+    ) {
+        let real_bundled = repo_bundled_mihomo_path();
+        assert!(real_bundled.is_file());
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-save-config-block-builtin-{}-{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let custom_exe = dir.join("my-custom-mihomo.exe");
+        fs::copy(&real_bundled, &custom_exe).unwrap();
+        let corrupt_bundled = dir.join("corrupt-mihomo.exe");
+        fs::write(&corrupt_bundled, b"corrupt").unwrap();
+
+        let cfg_path = dir.join("config.json");
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+
+        // Step 1: Seed valid renamed built-in alias (~61MB)
+        let mut cfg = mgr.config.read().unwrap().clone();
+        cfg.enabled = true;
+        cfg.bundled_binary_name = Some("valid-alias.exe".to_string());
+        let existing = mgr.config.read().unwrap().clone();
+        mgr.save_config_locked_inner_with_bundled_source(
+            cfg,
+            existing,
+            false,
+            true,
+            false,
+            None,
+            Some(&real_bundled),
+            None,
+        )
+        .await
+        .unwrap();
+        mgr.stop().await;
+
+        let alias_path = mgr.bundled_alias_binary_path("valid-alias.exe");
+        let valid_alias_sha = crate::mihomo_updater::sha256_file_hex(&alias_path).unwrap();
+        let valid_alias_len = fs::metadata(&alias_path).unwrap().len();
+        assert!(valid_alias_len > 1_000_000);
+
+        // Step 2: Pending force_reset + switch to custom binary and start it
+        let pending_tx = crate::mihomo_updater::ManagedCorePendingTx {
+            schema_version: 1,
+            op: "force_reset".to_string(),
+            bak_exe: None,
+            bak_manifest: None,
+            bak_alias: None,
+            alias_name: Some("valid-alias.exe".to_string()),
+            created_at_ms: 1_700_000_000_850,
+        };
+        crate::mihomo_updater::save_pending_managed_core_tx(&mgr.home_dir, &pending_tx).unwrap();
+        mgr.set_managed_core_tx_state(ManagedCoreTxState::RecoveryPending);
+
+        let prev_cfg = mgr.config.read().unwrap().clone();
+        let mut custom_cfg = prev_cfg.clone();
+        custom_cfg.custom_binary_path = Some(custom_exe.to_string_lossy().into_owned());
+        mgr.save_config_locked_inner_with_bundled_source(
+            custom_cfg,
+            prev_cfg,
+            false,
+            true,
+            false,
+            None,
+            Some(&corrupt_bundled),
+            None,
+        )
+        .await
+        .unwrap();
+        let st_custom = mgr.status().await;
+        assert!(st_custom.running);
+        assert_eq!(st_custom.core_source, MihomoCoreSource::Custom);
+        let pid_before = st_custom.pid.expect("running custom PID must be present");
+
+        // Step 3: Attempt to switch back to built-in via real save_config path while recovery is pending
+        let existing_custom = mgr.config.read().unwrap().clone();
+        let mut back_to_builtin = existing_custom.clone();
+        back_to_builtin.custom_binary_path = None;
+        back_to_builtin.bundled_binary_name = Some("valid-alias.exe".to_string());
+        let switch_res = mgr
+            .save_config_locked_inner_with_bundled_source(
+                back_to_builtin,
+                existing_custom,
+                false,
+                true,
+                false,
+                None,
+                Some(&corrupt_bundled),
+                None,
+            )
+            .await;
+        assert!(
+            switch_res.is_err(),
+            "switching back to built-in during pending recovery must fail before stopping custom core or syncing alias"
+        );
+
+        // Custom binary keeps exact PID without restart, valid alias is untouched, pending marker stays
+        let st_after = mgr.status().await;
+        assert!(st_after.running);
+        assert_eq!(st_after.core_source, MihomoCoreSource::Custom);
+        assert_eq!(
+            st_after.pid,
+            Some(pid_before),
+            "rejected save_config must NOT restart or stop running custom binary"
+        );
+        assert!(st_after.core_recovery_pending);
+        assert!(crate::mihomo_updater::has_pending_managed_core_tx(&mgr.home_dir));
+        assert_eq!(fs::metadata(&alias_path).unwrap().len(), valid_alias_len);
+        assert_eq!(
+            crate::mihomo_updater::sha256_file_hex(&alias_path).unwrap(),
+            valid_alias_sha
+        );
+
+        mgr.stop().await;
         let _ = fs::remove_dir_all(&dir);
     }
 }

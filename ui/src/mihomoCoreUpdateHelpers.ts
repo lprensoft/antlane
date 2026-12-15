@@ -112,7 +112,9 @@ export function computeCoreMissingStates(
   const activeCoreMissing =
     hasMihomo && !isUsingCustomBinary && !mihomo?.binary_exists;
   const bundledSourceMissing =
-    hasMihomo && !isUsingCustomBinary && mihomo?.bundled_binary_exists === false;
+    hasMihomo &&
+    (!isUsingCustomBinary || Boolean(mihomo?.core_recovery_pending)) &&
+    mihomo?.bundled_binary_exists === false;
   const managedWorkingWithoutBundledSource =
     coreSource === "managed" &&
     Boolean(mihomo?.binary_exists) &&
