@@ -140,8 +140,10 @@ export const api = {
       patch,
       ...withPresetToken(token),
     }),
-  pickAndImportMihomoYaml: () =>
-    invoke<MihomoProfile | null>("pick_and_import_mihomo_yaml"),
+  pickAndImportMihomoYaml: (token?: PresetConcurrencyToken) =>
+    invoke<MihomoProfile | null>("pick_and_import_mihomo_yaml", {
+      ...withPresetToken(token),
+    }),
   pickAndSetCustomMihomoBinary: () =>
     invoke<string | null>("pick_and_set_custom_mihomo_binary"),
   reloadMihomo: () => invoke<void>("reload_mihomo"),
@@ -166,7 +168,19 @@ export const api = {
     updateIntervalMinutes: number;
     useProxyForUpdate: boolean;
     activate: boolean;
-  }) => invoke<MihomoProfile>("add_remote_mihomo_profile", params),
+    expectedPresetId?: string | null;
+    expectedRevision?: number | null;
+  }) =>
+    invoke<MihomoProfile>("add_remote_mihomo_profile", {
+      name: params.name,
+      url: params.url,
+      userAgent: params.userAgent,
+      updateIntervalMinutes: params.updateIntervalMinutes,
+      useProxyForUpdate: params.useProxyForUpdate,
+      activate: params.activate,
+      expectedPresetId: params.expectedPresetId ?? null,
+      expectedRevision: params.expectedRevision ?? null,
+    }),
   updateMihomoProfileMeta: (params: {
     id: string;
     name: string;
@@ -250,7 +264,16 @@ export const api = {
     name: string;
     linksText: string;
     activate: boolean;
-  }) => invoke<MihomoProfile>("import_mihomo_share_links", params),
+    expectedPresetId?: string | null;
+    expectedRevision?: number | null;
+  }) =>
+    invoke<MihomoProfile>("import_mihomo_share_links", {
+      name: params.name,
+      linksText: params.linksText,
+      activate: params.activate,
+      expectedPresetId: params.expectedPresetId ?? null,
+      expectedRevision: params.expectedRevision ?? null,
+    }),
   getMihomoRules: () => invoke<MihomoRuleItem[]>("get_mihomo_rules"),
   getMihomoProxyProviders: () =>
     invoke<MihomoProxyProviderInfo[]>("get_mihomo_proxy_providers"),

@@ -1,8 +1,8 @@
 use antlane_common::{
     AutomationConfig, AutomationStatusSnapshot, ConfigPresetInput, DefaultAppPolicy, EngineStatus,
-    IpcRequest, IpcResponse, MinimalEngineStatus, PresetRegistrySnapshot, PresetSaveResult,
-    PresetSwitchResult, StatusIpcRequest, StatusIpcResponse, CONTROL_PIPE_NAME, STATUS_PIPE_NAME,
-    USER_PIPE_NAME,
+    IpcRequest, IpcResponse, MihomoProfile, MinimalEngineStatus, PresetRegistrySnapshot,
+    PresetSaveResult, PresetSwitchResult, StatusIpcRequest, StatusIpcResponse, CONTROL_PIPE_NAME,
+    STATUS_PIPE_NAME, USER_PIPE_NAME,
 };
 use anyhow::{anyhow, bail, Result};
 use serde::Serialize;
@@ -326,6 +326,77 @@ pub async fn save_automation_config(config: AutomationConfig) -> Result<Automati
 pub async fn refresh_wifi_status() -> Result<AutomationStatusSnapshot> {
     match request(IpcRequest::RefreshWifiStatus).await? {
         IpcResponse::AutomationStatus { data } => Ok(*data),
+        IpcResponse::Error { message } => Err(anyhow!(message)),
+        _ => Err(anyhow!("Unexpected IPC response")),
+    }
+}
+
+pub async fn import_mihomo_local_yaml(
+    name: String,
+    yaml_content: String,
+    expected_preset_id: Option<Uuid>,
+    expected_revision: Option<u64>,
+) -> Result<MihomoProfile> {
+    match request(IpcRequest::ImportMihomoLocalYaml {
+        name,
+        yaml_content,
+        expected_preset_id,
+        expected_revision,
+    })
+    .await?
+    {
+        IpcResponse::MihomoProfileSaved { profile } => Ok(*profile),
+        IpcResponse::Error { message } => Err(anyhow!(message)),
+        _ => Err(anyhow!("Unexpected IPC response")),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn add_remote_mihomo_profile(
+    name: Option<String>,
+    url: String,
+    user_agent: Option<String>,
+    update_interval_minutes: u32,
+    use_proxy_for_update: bool,
+    activate: bool,
+    expected_preset_id: Option<Uuid>,
+    expected_revision: Option<u64>,
+) -> Result<MihomoProfile> {
+    match request(IpcRequest::AddRemoteMihomoProfile {
+        name,
+        url,
+        user_agent,
+        update_interval_minutes,
+        use_proxy_for_update,
+        activate,
+        expected_preset_id,
+        expected_revision,
+    })
+    .await?
+    {
+        IpcResponse::MihomoProfileSaved { profile } => Ok(*profile),
+        IpcResponse::Error { message } => Err(anyhow!(message)),
+        _ => Err(anyhow!("Unexpected IPC response")),
+    }
+}
+
+pub async fn import_mihomo_share_links(
+    name: String,
+    links_text: String,
+    activate: bool,
+    expected_preset_id: Option<Uuid>,
+    expected_revision: Option<u64>,
+) -> Result<MihomoProfile> {
+    match request(IpcRequest::ImportMihomoShareLinks {
+        name,
+        links_text,
+        activate,
+        expected_preset_id,
+        expected_revision,
+    })
+    .await?
+    {
+        IpcResponse::MihomoProfileSaved { profile } => Ok(*profile),
         IpcResponse::Error { message } => Err(anyhow!(message)),
         _ => Err(anyhow!("Unexpected IPC response")),
     }

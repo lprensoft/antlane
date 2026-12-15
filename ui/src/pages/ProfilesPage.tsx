@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { api } from "../api";
 import type { TranslationKey } from "../i18n";
 import {
@@ -113,8 +113,11 @@ export function ProfilesPage({
   const [shareActivateOnImport, setShareActivateOnImport] = useState(true);
   const [shareSubmitting, setShareSubmitting] = useState(false);
   const [shareError, setShareError] = useState<string | null>(null);
+  const addModalTokenRef = useRef<PresetConcurrencyToken | undefined>(undefined);
+  const shareModalTokenRef = useRef<PresetConcurrencyToken | undefined>(undefined);
 
   const openAddModal = () => {
+    addModalTokenRef.current = presetToken;
     setEditingProfile(null);
     setNameInput("");
     setUrlInput("");
@@ -199,6 +202,7 @@ export function ProfilesPage({
     }
 
     setSubmitting(true);
+    const token = addModalTokenRef.current ?? presetToken;
     try {
       await api.addRemoteMihomoProfile({
         name: nameInput.trim() || null,
@@ -207,12 +211,21 @@ export function ProfilesPage({
         updateIntervalMinutes: intervalMinutes,
         useProxyForUpdate,
         activate: activateOnImport,
+        expectedPresetId: token?.expectedPresetId ?? null,
+        expectedRevision: token?.expectedRevision ?? null,
       });
       setModalOpen(false);
       await onRefreshProfiles();
       await onStatusRefresh();
     } catch (err) {
-      setModalError(String(err));
+      if (isPresetChangedConflict(err)) {
+        const msg = formatPresetConflictError(err, t);
+        setModalError(msg);
+        onError(msg);
+        await Promise.all([onRefreshProfiles(), onStatusRefresh()]);
+      } else {
+        setModalError(String(err));
+      }
     } finally {
       setSubmitting(false);
     }
@@ -221,17 +234,23 @@ export function ProfilesPage({
   const handleImportLocal = async () => {
     onError(null);
     try {
-      const saved = await api.pickAndImportMihomoYaml();
+      const saved = await api.pickAndImportMihomoYaml(presetToken);
       if (saved) {
         await onRefreshProfiles();
         await onStatusRefresh();
       }
     } catch (err) {
-      onError(String(err));
+      if (isPresetChangedConflict(err)) {
+        onError(formatPresetConflictError(err, t));
+        await Promise.all([onRefreshProfiles(), onStatusRefresh()]);
+      } else {
+        onError(String(err));
+      }
     }
   };
 
   const openShareModal = () => {
+    shareModalTokenRef.current = presetToken;
     setShareNameInput("");
     setShareLinksInput("");
     setShareActivateOnImport(true);
@@ -249,17 +268,27 @@ export function ProfilesPage({
     }
     setShareSubmitting(true);
     setShareError(null);
+    const token = shareModalTokenRef.current ?? presetToken;
     try {
       await api.importMihomoShareLinks({
         name: shareNameInput.trim(),
         linksText,
         activate: shareActivateOnImport,
+        expectedPresetId: token?.expectedPresetId ?? null,
+        expectedRevision: token?.expectedRevision ?? null,
       });
       setShareModalOpen(false);
       await onRefreshProfiles();
       await onStatusRefresh();
     } catch (err) {
-      setShareError(String(err));
+      if (isPresetChangedConflict(err)) {
+        const msg = formatPresetConflictError(err, t);
+        setShareError(msg);
+        onError(msg);
+        await Promise.all([onRefreshProfiles(), onStatusRefresh()]);
+      } else {
+        setShareError(String(err));
+      }
     } finally {
       setShareSubmitting(false);
     }

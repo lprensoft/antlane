@@ -1,6 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import type { TranslationKey } from "../i18n";
+import {
+  formatPresetConflictError,
+  getStatusPresetToken,
+  isPresetChangedConflict,
+} from "../presetConflict";
 import { getWinDivertErrorHintKey } from "../windivertHints";
 import {
   customProxyMihomoName,
@@ -487,12 +492,19 @@ export function SettingsPage({
     onError(null);
     setMihomoPending(true);
     try {
-      const imported = await api.pickAndImportMihomoYaml();
+      const imported = await api.pickAndImportMihomoYaml(
+        getStatusPresetToken(status),
+      );
       if (imported) {
         await onRefreshStatus(true);
       }
     } catch (e) {
-      onError(String(e));
+      if (isPresetChangedConflict(e)) {
+        onError(formatPresetConflictError(e, t));
+        await onRefreshStatus(true);
+      } else {
+        onError(String(e));
+      }
     } finally {
       setMihomoPending(false);
     }

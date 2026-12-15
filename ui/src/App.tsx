@@ -2794,7 +2794,9 @@ export default function App() {
               onConsumeOpenAdd={() => setOpenAddProfileSignal(0)}
               t={t}
               onRefreshProfiles={refreshMihomoProfiles}
-              onStatusRefresh={() => refreshStatus(true)}
+              onStatusRefresh={async () => {
+                await Promise.all([refreshStatus(true), refreshPresetsSnapshot()]);
+              }}
               onError={setErrorMsg}
             />
           )}
