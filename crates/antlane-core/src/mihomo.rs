@@ -22155,8 +22155,10 @@ impl MihomoManager {
 
         if rb.prev_config.enabled {
             if rb.hot_switched {
-                if let Some((port, secret)) = self.published_controller.read().unwrap().clone() {
-                    if *self.last_applied_mode.read().unwrap() != Some(rb.prev_mode) {
+                let ctrl = self.published_controller.read().unwrap().clone();
+                if let Some((port, secret)) = ctrl {
+                    let last_mode = *self.last_applied_mode.read().unwrap();
+                    if last_mode != Some(rb.prev_mode) {
                         let _ = patch_controller_mode(port, &secret, rb.prev_mode).await;
                         *self.last_applied_mode.write().unwrap() = Some(rb.prev_mode);
                     }
@@ -22171,7 +22173,8 @@ impl MihomoManager {
                 Some(&rb.prev_group_selections),
             )
             .await?;
-            if let Some((port, secret)) = self.published_controller.read().unwrap().clone() {
+            let ctrl = self.published_controller.read().unwrap().clone();
+            if let Some((port, secret)) = ctrl {
                 for (group, sel) in &rb.prev_controller_selections {
                     let _ = select_controller_proxy(port, &secret, group, sel).await;
                 }
