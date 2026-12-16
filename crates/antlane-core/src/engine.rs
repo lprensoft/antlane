@@ -2123,6 +2123,14 @@ impl AntlaneEngine {
             let reg = self.presets.read().unwrap();
             let cfg = self.state.config.read().unwrap().clone();
             let active = reg.presets.iter().find(|p| p.id == reg.active_preset_id);
+            if let Some(p) = active {
+                self.mihomo.project_preset_fields_onto_status(
+                    &mut mihomo,
+                    p.active_profile_id,
+                    p.active_routing_template_id,
+                    p.mihomo_mode,
+                );
+            }
             let name = active
                 .map(|p| p.name.clone())
                 .unwrap_or_else(|| "Default".to_string());
@@ -2231,6 +2239,14 @@ impl AntlaneEngine {
             let reg = self.presets.read().unwrap();
             let cfg = self.state.config.read().unwrap().clone();
             let active = reg.presets.iter().find(|p| p.id == reg.active_preset_id);
+            if let Some(p) = active {
+                self.mihomo.project_preset_fields_onto_status(
+                    &mut mihomo,
+                    p.active_profile_id,
+                    p.active_routing_template_id,
+                    p.mihomo_mode,
+                );
+            }
             let name = active
                 .map(|p| p.name.clone())
                 .unwrap_or_else(|| "Default".to_string());
@@ -7741,11 +7757,21 @@ impl AntlaneEngine {
             ks_rules,
             non_ks_quic,
         )?;
-        let _ = self.mihomo.close_all_controller_connections().await;
+        let mut apply_errs: Vec<String> = Vec::new();
+        if self.mihomo.config().enabled {
+            if let Err(e) = self.mihomo.close_all_controller_connections().await {
+                apply_errs.push(format!("关闭存量 Mihomo 连接失败: {e}"));
+            }
+        }
         drop(mihomo_life);
-        let _ = self.sync_wfp_state().await;
+        if let Err(e) = self.sync_wfp_state().await {
+            apply_errs.push(format!("WFP 同步失败: {e}"));
+        }
         self.sync_mihomo_runtime_to_state().await;
         self.refresh_wsl_after_mihomo_change().await;
+        if !apply_errs.is_empty() {
+            return Err(anyhow!("{}", apply_errs.join("；")));
+        }
         Ok(())
     }
 
@@ -8232,7 +8258,7 @@ impl AntlaneEngine {
         persisted_ok || need_sync
     }
 
-    async fn complete_startup_journal_recovery(&self, _kind: StartupJournalRecoveryKind) {
+    async fn complete_startup_journal_recovery(&self, kind: StartupJournalRecoveryKind) {
         let mut recovery_errs: Vec<String> = Vec::new();
         if let Some(wfp_err) = self.wfp_error.read().unwrap().as_ref() {
             recovery_errs.push(format!("WFP 同步失败: {wfp_err}"));
@@ -8314,6 +8340,8 @@ impl AntlaneEngine {
                 if active.group_selections_state
                     != GroupSelectionsState::LegacyMigratedPendingCapture
                 {
+                    let had_no_prior_pending = active.pending_unverified_groups.is_empty()
+                        && active.pending_selection_caller_elevated.is_none();
                     if !active
                         .pending_unverified_groups
                         .iter()
@@ -8323,8 +8351,10 @@ impl AntlaneEngine {
                             vec![crate::presets::PENDING_FULL_SELECTOR_RESTORE_MARKER.to_string()];
                         changed = true;
                     }
-                    if active.pending_selection_caller_elevated.is_none() {
-                        active.pending_selection_caller_elevated = Some(false);
+                    if kind == StartupJournalRecoveryKind::UncommittedRollback
+                        && had_no_prior_pending
+                    {
+                        active.pending_selection_caller_elevated = Some(true);
                         changed = true;
                     }
                     if changed {
@@ -19063,6 +19093,10 @@ rules:
                         let _ = s
                             .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                             .await;
+                    } else if first_line.starts_with("PUT /configs") {
+                        let _ = s
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                            .await;
                     } else if first_line.starts_with("GET /proxies") {
                         let body = r#"{"proxies":{"Proxy":{"name":"Proxy","type":"Selector","now":"NodeA","all":["NodeA","DIRECT"]}}}"#;
                         let resp = format!(
@@ -19286,6 +19320,10 @@ rules:
                                 .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                                 .await;
                         }
+                    } else if first_line.starts_with("PUT /configs") {
+                        let _ = s
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                            .await;
                     } else if first_line.starts_with("GET /proxies") {
                         if gs.fetch_add(1, Ordering::SeqCst) >= 1 {
                             let _ = s
@@ -20310,6 +20348,10 @@ rules:
                         let _ = s
                             .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                             .await;
+                    } else if first_line.starts_with("PUT /configs") {
+                        let _ = s
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                            .await;
                     } else if first_line.starts_with("GET /proxies") {
                         let cur = now.lock().unwrap().clone();
                         let body = format!(
@@ -20374,7 +20416,8 @@ rules:
         );
         eng_ok.mihomo.detach_mock_runtime_for_test().await;
 
-        // Case 3: When !mihomo.config().enabled, UncommittedRollback persists "*" marker on active preset before removing journal
+        // Case 3: When !mihomo.config().enabled, UncommittedRollback with NO prior pending auth
+        // preserves previously committed authority (Some(true)) alongside "*" marker.
         write_preset_switch_journal(&cfg_path, &journal).unwrap();
         let (eng_disabled, kind3) =
             AntlaneEngine::new_offline_with_deferred_journal_for_test(cfg_path.clone());
@@ -20398,7 +20441,53 @@ rules:
             a_after.pending_unverified_groups,
             vec![crate::presets::PENDING_FULL_SELECTOR_RESTORE_MARKER.to_string()]
         );
-        assert_eq!(a_after.pending_selection_caller_elevated, Some(false));
+        assert_eq!(a_after.pending_selection_caller_elevated, Some(true));
+        drop(reg_after);
+
+        // Case 4: When !mihomo.config().enabled, UncommittedRollback with existing pending_unverified_groups
+        // preserves pending_selection_caller_elevated == None (conservatively treated as false).
+        {
+            let mut reg = eng_disabled.presets.write().unwrap();
+            let a = reg.presets.iter_mut().find(|p| p.id == DEFAULT_PRESET_ID).unwrap();
+            a.pending_unverified_groups = vec!["Proxy".to_string()];
+            a.pending_selection_caller_elevated = None;
+            save_presets_registry(&presets_path(&cfg_path), &reg).unwrap();
+        }
+        write_preset_switch_journal(&cfg_path, &journal).unwrap();
+        eng_disabled
+            .complete_startup_journal_recovery(StartupJournalRecoveryKind::UncommittedRollback)
+            .await;
+        {
+            let reg_p4 = eng_disabled.presets.read().unwrap();
+            let a_p4 = reg_p4.presets.iter().find(|p| p.id == DEFAULT_PRESET_ID).unwrap();
+            assert_eq!(
+                a_p4.pending_unverified_groups,
+                vec![crate::presets::PENDING_FULL_SELECTOR_RESTORE_MARKER.to_string()]
+            );
+            assert_eq!(a_p4.pending_selection_caller_elevated, None);
+        }
+
+        // Case 5: When !mihomo.config().enabled, CommittedRollForward preserves pending_selection_caller_elevated == None
+        {
+            let mut reg = eng_disabled.presets.write().unwrap();
+            let a = reg.presets.iter_mut().find(|p| p.id == DEFAULT_PRESET_ID).unwrap();
+            a.pending_unverified_groups.clear();
+            a.pending_selection_caller_elevated = None;
+            save_presets_registry(&presets_path(&cfg_path), &reg).unwrap();
+        }
+        write_preset_switch_journal(&cfg_path, &journal).unwrap();
+        eng_disabled
+            .complete_startup_journal_recovery(StartupJournalRecoveryKind::CommittedRollForward)
+            .await;
+        {
+            let reg_p5 = eng_disabled.presets.read().unwrap();
+            let a_p5 = reg_p5.presets.iter().find(|p| p.id == DEFAULT_PRESET_ID).unwrap();
+            assert_eq!(
+                a_p5.pending_unverified_groups,
+                vec![crate::presets::PENDING_FULL_SELECTOR_RESTORE_MARKER.to_string()]
+            );
+            assert_eq!(a_p5.pending_selection_caller_elevated, None);
+        }
 
         srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
@@ -20462,6 +20551,10 @@ rules:
                         }
                         let _ = s
                             .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    } else if first_line.starts_with("PUT /configs") {
+                        let _ = s
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
                             .await;
                     } else if first_line.starts_with("GET /proxies") {
                         let body = if pop.load(Ordering::SeqCst) {
@@ -21001,6 +21094,547 @@ rules:
         );
         assert_eq!(p_after_rename.pending_selection_caller_elevated, Some(true));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn pending_selection_persistent_readback_failure_makes_no_progress_skips_close_and_leaves_presets_untouched() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_pending_readback_fail_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+
+        let p1 = Uuid::new_v4();
+        let yaml = "proxies:\n  - name: NodeA\n    type: ss\n    server: 198.51.100.1\n    port: 443\n  - name: NodeB\n    type: ss\n    server: 198.51.100.2\n    port: 443\nproxy-groups:\n  - name: Proxy\n    type: select\n    proxies:\n      - NodeA\n      - NodeB\nrules:\n  - MATCH,Proxy\n";
+        write_test_profile(&dir, p1, "Sub1", yaml);
+
+        let engine = AntlaneEngine::new_offline_for_test(cfg_path.clone());
+        {
+            let mut reg = engine.presets.write().unwrap();
+            let a = reg.presets.iter_mut().find(|p| p.id == DEFAULT_PRESET_ID).unwrap();
+            a.active_profile_id = Some(p1);
+            a.group_selections = HashMap::from([("Proxy".to_string(), "NodeB".to_string())]);
+            a.group_selections_state = GroupSelectionsState::Snapshot;
+            a.pending_unverified_groups = vec!["Proxy".to_string()];
+            a.pending_selection_caller_elevated = Some(true);
+            save_presets_registry(&presets_path(&cfg_path), &reg).unwrap();
+        }
+
+        let put_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let close_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let put_srv = Arc::clone(&put_calls);
+        let close_srv = Arc::clone(&close_calls);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let puts = Arc::clone(&put_srv);
+                let closes = Arc::clone(&close_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    if first_line.starts_with("PUT /proxies/") {
+                        puts.fetch_add(1, Ordering::SeqCst);
+                        let _ = s
+                            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    } else if first_line.starts_with("DELETE /connections") {
+                        closes.fetch_add(1, Ordering::SeqCst);
+                        let _ = s
+                            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    } else if first_line.starts_with("PUT /configs") {
+                        let _ = s
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                            .await;
+                    } else if first_line.starts_with("GET /proxies") {
+                        // Always return stale NodeA on read-back!
+                        let body = r#"{"proxies":{"Proxy":{"name":"Proxy","type":"Selector","now":"NodeA","all":["NodeA","NodeB"]}}}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    } else {
+                        let _ = s
+                            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    }
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+
+        engine.mihomo.attach_mock_runtime_for_test(&cfg_path, port, p1).await;
+
+        let p_path = presets_path(&cfg_path);
+        let initial_bytes = std::fs::read(&p_path).unwrap();
+
+        // Direct call asserts made_progress == false and preset fields untouched
+        let mut preset_clone = engine
+            .presets
+            .read()
+            .unwrap()
+            .presets
+            .iter()
+            .find(|p| p.id == DEFAULT_PRESET_ID)
+            .unwrap()
+            .clone();
+        {
+            let life = engine.mihomo.lock_lifecycle().await;
+            let cfg = engine.state.config.read().unwrap().clone();
+            let outcome = engine
+                .mihomo
+                .verify_and_apply_pending_selections_locked(
+                    &life,
+                    &mut preset_clone,
+                    &cfg.wsl_proxy,
+                    cfg.default_proxy_id,
+                    &cfg.proxies,
+                    cfg.block_ipv6_on_proxy,
+                )
+                .await
+                .unwrap();
+            assert!(!outcome.made_progress, "persistent read-back mismatch must report made_progress == false");
+            assert_eq!(preset_clone.pending_unverified_groups, vec!["Proxy".to_string()]);
+            assert_eq!(preset_clone.group_selections.get("Proxy").map(String::as_str), Some("NodeB"));
+        }
+        assert!(put_calls.load(Ordering::SeqCst) >= 1, "mock must have received 204 PUTs");
+        assert_eq!(close_calls.load(Ordering::SeqCst), 0, "must perform 0 DELETE /connections calls");
+
+        // Engine reconcile also leaves presets.json untouched and performs 0 DELETE /connections calls
+        let progressed = engine.reconcile_pending_preset_selections_inner().await;
+        assert!(!progressed, "reconcile must return false so watchdog backoff advances");
+        assert_eq!(close_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(std::fs::read(&p_path).unwrap(), initial_bytes);
+
+        engine.mihomo.detach_mock_runtime_for_test().await;
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_get_status_during_full_reload_pre_commit_never_observes_torn_mihomo_fields() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_precommit_status_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+
+        let p_a = Uuid::new_v4();
+        let p_b = Uuid::new_v4();
+        let yaml = "proxies:\n  - name: NodeA\n    type: ss\n    server: 198.51.100.1\n    port: 443\nproxy-groups:\n  - name: Proxy\n    type: select\n    proxies:\n      - NodeA\nrules:\n  - MATCH,Proxy\n";
+        write_test_profile(&dir, p_a, "ProfA", yaml);
+        write_test_profile(&dir, p_b, "ProfB", yaml);
+
+        let engine = AntlaneEngine::new_offline_for_test(cfg_path.clone());
+
+        let (tpl_a, _) = engine
+            .save_routing_template_for_caller(
+                None,
+                "TplA".into(),
+                String::new(),
+                "proxy-groups:\n  - name: Proxy\n    type: select\n    proxies:\n      - NodeA\nrules:\n  - MATCH,Proxy\n".into(),
+                true,
+                true,
+            )
+            .await
+            .unwrap();
+        let (tpl_b, _) = engine
+            .save_routing_template_for_caller(
+                None,
+                "TplB".into(),
+                String::new(),
+                "proxy-groups:\n  - name: Proxy\n    type: select\n    proxies:\n      - NodeA\nrules:\n  - MATCH,Proxy\n".into(),
+                true,
+                true,
+            )
+            .await
+            .unwrap();
+
+        let rule_a = AppRule {
+            id: Uuid::new_v4(),
+            name: "RuleA".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "a.exe".into(),
+            include_children: false,
+            kill_switch: false,
+            action: RuleAction::Direct,
+            mihomo_target: None,
+            allow_quic: true,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+        };
+        let rule_b = AppRule {
+            id: Uuid::new_v4(),
+            name: "RuleB".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "b.exe".into(),
+            include_children: false,
+            kill_switch: false,
+            action: RuleAction::Block,
+            mihomo_target: None,
+            allow_quic: true,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+        };
+
+        engine
+            .save_preset(
+                ConfigPresetInput {
+                    id: Some(DEFAULT_PRESET_ID),
+                    name: "Default".into(),
+                    default_app_policy: DefaultAppPolicy::Direct,
+                    active_profile_id: Some(p_a),
+                    active_routing_template_id: Some(tpl_a.id),
+                    mihomo_mode: MihomoMode::Rule,
+                    allow_standard_user_switch: true,
+                },
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        engine
+            .save_rule_with_result_expected(rule_a.clone(), None, None)
+            .await
+            .unwrap();
+
+        let preset_b_id = engine
+            .save_preset(
+                ConfigPresetInput {
+                    id: None,
+                    name: "PresetB".into(),
+                    default_app_policy: DefaultAppPolicy::Block,
+                    active_profile_id: Some(p_b),
+                    active_routing_template_id: Some(tpl_b.id),
+                    mihomo_mode: MihomoMode::Global,
+                    allow_standard_user_switch: true,
+                },
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+            .preset
+            .id;
+        {
+            let mut reg = engine.presets.write().unwrap();
+            let pb = reg.presets.iter_mut().find(|p| p.id == preset_b_id).unwrap();
+            pb.rules = vec![rule_b.clone()];
+            save_presets_registry(&presets_path(&cfg_path), &reg).unwrap();
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_reader = Arc::clone(&stop);
+        let eng_reader = Arc::clone(&engine);
+        let reader_task = tokio::spawn(async move {
+            let mut last_rev = 0u64;
+            while !stop_reader.load(Ordering::Relaxed) {
+                let full = eng_reader.get_status().await;
+                assert!(full.presets_revision >= last_rev);
+                last_rev = full.presets_revision;
+                if full.active_preset_id == DEFAULT_PRESET_ID {
+                    assert_eq!(full.active_default_policy, DefaultAppPolicy::Direct);
+                    assert_eq!(full.config.default_app_policy, DefaultAppPolicy::Direct);
+                    assert_eq!(full.config.rules.len(), 1);
+                    assert_eq!(full.config.rules[0].id, rule_a.id);
+                    assert_eq!(full.mihomo.config.mode, MihomoMode::Rule);
+                    assert_eq!(full.mihomo.config.active_profile_id, Some(p_a));
+                    assert_eq!(full.mihomo.config.active_routing_template_id, Some(tpl_a.id));
+                    assert_eq!(full.mihomo.active_profile_id, Some(p_a));
+                    assert_eq!(full.mihomo.active_profile_name.as_deref(), Some("ProfA"));
+                    assert_eq!(full.mihomo.active_routing_template_id, Some(tpl_a.id));
+                    assert_eq!(full.mihomo.active_routing_template_name.as_deref(), Some("TplA"));
+                } else {
+                    assert_eq!(full.active_preset_id, preset_b_id);
+                    assert_eq!(full.active_default_policy, DefaultAppPolicy::Block);
+                    assert_eq!(full.config.default_app_policy, DefaultAppPolicy::Block);
+                    assert_eq!(full.config.rules.len(), 1);
+                    assert_eq!(full.config.rules[0].id, rule_b.id);
+                    assert_eq!(full.mihomo.config.mode, MihomoMode::Global);
+                    assert_eq!(full.mihomo.config.active_profile_id, Some(p_b));
+                    assert_eq!(full.mihomo.config.active_routing_template_id, Some(tpl_b.id));
+                    assert_eq!(full.mihomo.active_profile_id, Some(p_b));
+                    assert_eq!(full.mihomo.active_profile_name.as_deref(), Some("ProfB"));
+                    assert_eq!(full.mihomo.active_routing_template_id, Some(tpl_b.id));
+                    assert_eq!(full.mihomo.active_routing_template_name.as_deref(), Some("TplB"));
+                }
+
+                let user = eng_reader.get_user_status().await;
+                if user.active_preset_id == DEFAULT_PRESET_ID {
+                    assert_eq!(user.active_default_policy, DefaultAppPolicy::Direct);
+                    assert_eq!(user.rules_count, 1);
+                    assert_eq!(user.mihomo.mode, MihomoMode::Rule);
+                    assert_eq!(user.mihomo.active_profile_id, Some(p_a));
+                    assert_eq!(user.mihomo.active_routing_template_id, Some(tpl_a.id));
+                } else {
+                    assert_eq!(user.active_preset_id, preset_b_id);
+                    assert_eq!(user.active_default_policy, DefaultAppPolicy::Block);
+                    assert_eq!(user.rules_count, 1);
+                    assert_eq!(user.mihomo.mode, MihomoMode::Global);
+                    assert_eq!(user.mihomo.active_profile_id, Some(p_b));
+                    assert_eq!(user.mihomo.active_routing_template_id, Some(tpl_b.id));
+                }
+                tokio::task::yield_now().await;
+            }
+        });
+
+        // Simulate full-reload pre-commit mutation window (mihomo.config mutated BEFORE presets commits)
+        for iter in 0..30 {
+            let target_id = if iter % 2 == 0 {
+                preset_b_id
+            } else {
+                DEFAULT_PRESET_ID
+            };
+            let target_preset = engine
+                .presets
+                .read()
+                .unwrap()
+                .presets
+                .iter()
+                .find(|p| p.id == target_id)
+                .unwrap()
+                .clone();
+            let life = engine.mihomo.lock_lifecycle().await;
+            engine
+                .mihomo
+                .apply_preset_projection_to_mihomo_locked(
+                    &life,
+                    target_preset.active_profile_id,
+                    engine
+                        .mihomo
+                        .profile_name_by_id(target_preset.active_profile_id.unwrap()),
+                    target_preset.active_routing_template_id,
+                    engine
+                        .mihomo
+                        .template_name_by_id(target_preset.active_routing_template_id.unwrap()),
+                    target_preset.mihomo_mode,
+                    Vec::new(),
+                    Vec::new(),
+                    false,
+                )
+                .unwrap();
+            // Deliberately pause in the pre-commit torn window so readers run while mihomo.config is ahead of presets
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            {
+                let mut reg = engine.presets.write().unwrap();
+                let mut cfg = engine.state.config.write().unwrap();
+                reg.active_preset_id = target_id;
+                reg.revision = reg.revision.saturating_add(1);
+                materialize_app_config_from_preset(&mut cfg, &target_preset);
+            }
+            drop(life);
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        reader_task.await.unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn save_preset_active_edit_skips_close_when_mihomo_disabled_and_reports_close_and_wfp_errors() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_edit_apply_errs_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+
+        let p1 = Uuid::new_v4();
+        let yaml = "proxies:\n  - name: NodeA\n    type: ss\n    server: 198.51.100.1\n    port: 443\nproxy-groups:\n  - name: Proxy\n    type: select\n    proxies:\n      - NodeA\nrules:\n  - MATCH,Proxy\n";
+        write_test_profile(&dir, p1, "Sub1", yaml);
+
+        let engine = AntlaneEngine::new_offline_for_test(cfg_path.clone());
+        engine
+            .save_preset(
+                ConfigPresetInput {
+                    id: Some(DEFAULT_PRESET_ID),
+                    name: "Default".into(),
+                    default_app_policy: DefaultAppPolicy::Direct,
+                    active_profile_id: Some(p1),
+                    active_routing_template_id: None,
+                    mihomo_mode: MihomoMode::Rule,
+                    allow_standard_user_switch: true,
+                },
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let close_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fail_close = Arc::new(AtomicBool::new(true));
+        let close_srv = Arc::clone(&close_calls);
+        let fail_srv = Arc::clone(&fail_close);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let closes = Arc::clone(&close_srv);
+                let fail = Arc::clone(&fail_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    if first_line.starts_with("DELETE /connections") {
+                        closes.fetch_add(1, Ordering::SeqCst);
+                        if fail.load(Ordering::SeqCst) {
+                            let _ = s
+                                .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                .await;
+                        } else {
+                            let _ = s
+                                .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                .await;
+                        }
+                    } else if first_line.starts_with("PUT /configs") {
+                        let _ = s
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                            .await;
+                    } else if first_line.starts_with("GET /proxies") {
+                        let body = r#"{"proxies":{"Proxy":{"name":"Proxy","type":"Selector","now":"NodeA","all":["NodeA"]}}}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    } else {
+                        let _ = s
+                            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    }
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+
+        // (a) Mihomo disabled -> editing active preset skips Controller close and returns apply_error: None
+        {
+            let mut mcfg = engine.mihomo.config();
+            mcfg.enabled = false;
+            engine.mihomo.set_test_config(mcfg);
+        }
+        let res_disabled = engine
+            .save_preset(
+                ConfigPresetInput {
+                    id: Some(DEFAULT_PRESET_ID),
+                    name: "Default".into(),
+                    default_app_policy: DefaultAppPolicy::Direct,
+                    active_profile_id: Some(p1),
+                    active_routing_template_id: None,
+                    mihomo_mode: MihomoMode::Global,
+                    allow_standard_user_switch: true,
+                },
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(res_disabled.persisted);
+        assert_eq!(res_disabled.apply_error, None);
+        assert_eq!(close_calls.load(Ordering::SeqCst), 0);
+
+        // (b) Mihomo enabled + DELETE /connections fails -> persisted: true, apply_error: Some(...)
+        let mock_bin = dir.join("mock_mihomo.exe");
+        std::fs::write(&mock_bin, b"dummy").unwrap();
+        engine.mihomo.attach_mock_runtime_for_test(&mock_bin, port, p1).await;
+        engine
+            .mihomo
+            .set_test_custom_binary_path(Some(mock_bin.to_string_lossy().to_string()));
+        engine.mihomo.set_skip_binary_validation_for_test(true);
+        engine.mihomo.mark_current_profile_applied_for_test();
+        let res_close_err = engine
+            .save_preset(
+                ConfigPresetInput {
+                    id: Some(DEFAULT_PRESET_ID),
+                    name: "Default".into(),
+                    default_app_policy: DefaultAppPolicy::Direct,
+                    active_profile_id: Some(p1),
+                    active_routing_template_id: None,
+                    mihomo_mode: MihomoMode::Rule,
+                    allow_standard_user_switch: true,
+                },
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(res_close_err.persisted);
+        let err_msg = res_close_err
+            .apply_error
+            .expect("DELETE /connections failure must be reported in apply_error");
+        assert!(err_msg.contains("关闭存量 Mihomo 连接失败"), "err_msg: {err_msg}");
+        assert!(close_calls.load(Ordering::SeqCst) >= 1);
+        let disk_reg = load_presets_registry(&presets_path(&cfg_path)).unwrap().unwrap();
+        assert_eq!(
+            disk_reg
+                .presets
+                .iter()
+                .find(|p| p.id == DEFAULT_PRESET_ID)
+                .unwrap()
+                .mihomo_mode,
+            MihomoMode::Rule
+        );
+
+        // (c) WFP sync failure is also captured in apply_error while preserving persisted: true
+        fail_close.store(false, Ordering::SeqCst);
+        engine.set_mock_wfp_sync_error_for_test(Some("simulated WFP error".to_string()));
+        let res_wfp_err = engine
+            .save_preset(
+                ConfigPresetInput {
+                    id: Some(DEFAULT_PRESET_ID),
+                    name: "Default".into(),
+                    default_app_policy: DefaultAppPolicy::Direct,
+                    active_profile_id: Some(p1),
+                    active_routing_template_id: None,
+                    mihomo_mode: MihomoMode::Global,
+                    allow_standard_user_switch: true,
+                },
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(res_wfp_err.persisted);
+        let wfp_msg = res_wfp_err
+            .apply_error
+            .expect("WFP sync failure must be reported in apply_error");
+        assert!(wfp_msg.contains("WFP 同步失败"), "wfp_msg: {wfp_msg}");
+
+        engine.mihomo.detach_mock_runtime_for_test().await;
+        srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

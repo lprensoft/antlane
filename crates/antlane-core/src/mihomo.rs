@@ -10535,7 +10535,7 @@ impl MihomoManager {
     }
 
     #[cfg(test)]
-    fn mark_current_profile_applied_for_test(&self) {
+    pub(crate) fn mark_current_profile_applied_for_test(&self) {
         let cfg = self.config.read().unwrap().clone();
         let fp = self.current_profile_fingerprint(&cfg);
         *self.last_applied_profile_fingerprint.write().unwrap() = fp;
@@ -20194,6 +20194,46 @@ impl MihomoManager {
         }
     }
 
+    pub(crate) fn project_preset_fields_onto_status(
+        &self,
+        status: &mut MihomoStatus,
+        active_profile_id: Option<Uuid>,
+        active_routing_template_id: Option<Uuid>,
+        mode: MihomoMode,
+    ) {
+        let (active_profile_name, active_profile_updated_at_ms, has_profile) =
+            if let Some(pid) = active_profile_id {
+                let reg = self.profiles.read().unwrap();
+                let prof = reg.profiles.iter().find(|p| p.id == pid);
+                let name = prof.map(|p| p.name.clone());
+                let updated = prof.map(|p| p.updated_at_ms);
+                let has_file =
+                    crate::mihomo_profiles::profile_file_path(&self.home_dir, pid).is_file();
+                (name, updated, has_file)
+            } else {
+                (None, None, false)
+            };
+        let active_routing_template_name = active_routing_template_id.and_then(|tid| {
+            if let Some((tpl, _)) = find_builtin_template(tid) {
+                return Some(tpl.name);
+            }
+            let tpl_reg = self.routing_templates.read().unwrap();
+            Self::resolve_template_name_from_registry(&tpl_reg, Some(tid))
+        });
+
+        status.active_profile_id = active_profile_id;
+        status.active_profile_name = active_profile_name.clone();
+        status.active_profile_updated_at_ms = active_profile_updated_at_ms;
+        status.has_profile = has_profile;
+        status.active_routing_template_id = active_routing_template_id;
+        status.active_routing_template_name = active_routing_template_name.clone();
+        status.config.mode = mode;
+        status.config.active_profile_id = active_profile_id;
+        status.config.active_profile_name = active_profile_name;
+        status.config.active_routing_template_id = active_routing_template_id;
+        status.config.active_routing_template_name = active_routing_template_name;
+    }
+
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     async fn align_dns_strategy_from_controller_locked(
@@ -22680,7 +22720,33 @@ impl MihomoManager {
                             *self.last_applied_mode.write().unwrap() = Some(rb.prev_mode);
                         }
                     }
-                    for (group, sel) in &rb.prev_controller_selections {
+                    let rollback_targets: HashMap<String, String> = match self
+                        .fetch_controller_proxies_all_groups_with_provider_wait(
+                            port,
+                            &secret,
+                            rb.prev_mode,
+                        )
+                        .await
+                    {
+                        Ok(live_snap) => {
+                            let selector_names: HashSet<&str> = live_snap
+                                .groups
+                                .iter()
+                                .filter(|g| is_user_selector_group(g) && !g.all.is_empty())
+                                .map(|g| g.name.as_str())
+                                .collect();
+                            rb.prev_controller_selections
+                                .iter()
+                                .filter(|(group, _)| selector_names.contains(group.as_str()))
+                                .map(|(k, v)| (k.clone(), v.clone()))
+                                .collect()
+                        }
+                        Err(e) => {
+                            rb_errs.push(format!("回滚前读取 Controller 策略组状态失败: {e}"));
+                            HashMap::new()
+                        }
+                    };
+                    for (group, sel) in &rollback_targets {
                         if let Err(e) = select_controller_proxy(port, &secret, group, sel).await {
                             rb_errs.push(format!("回滚策略组「{group}」选点失败: {e}"));
                         }
@@ -22690,7 +22756,8 @@ impl MihomoManager {
                             port,
                             &secret,
                             rb.prev_mode,
-                            &rb.prev_controller_selections,
+                            &rollback_targets,
+                            None,
                             None,
                         )
                         .await
@@ -22711,7 +22778,33 @@ impl MihomoManager {
             } else {
                 let ctrl = self.published_controller.read().unwrap().clone();
                 if let Some((port, secret)) = ctrl {
-                    for (group, sel) in &rb.prev_controller_selections {
+                    let rollback_targets: HashMap<String, String> = match self
+                        .fetch_controller_proxies_all_groups_with_provider_wait(
+                            port,
+                            &secret,
+                            rb.prev_mode,
+                        )
+                        .await
+                    {
+                        Ok(live_snap) => {
+                            let selector_names: HashSet<&str> = live_snap
+                                .groups
+                                .iter()
+                                .filter(|g| is_user_selector_group(g) && !g.all.is_empty())
+                                .map(|g| g.name.as_str())
+                                .collect();
+                            rb.prev_controller_selections
+                                .iter()
+                                .filter(|(group, _)| selector_names.contains(group.as_str()))
+                                .map(|(k, v)| (k.clone(), v.clone()))
+                                .collect()
+                        }
+                        Err(e) => {
+                            rb_errs.push(format!("重载回滚前读取 Controller 策略组状态失败: {e}"));
+                            HashMap::new()
+                        }
+                    };
+                    for (group, sel) in &rollback_targets {
                         if let Err(e) = select_controller_proxy(port, &secret, group, sel).await {
                             rb_errs.push(format!("重载后回滚策略组「{group}」选点失败: {e}"));
                         }
@@ -22721,7 +22814,8 @@ impl MihomoManager {
                             port,
                             &secret,
                             rb.prev_mode,
-                            &rb.prev_controller_selections,
+                            &rollback_targets,
+                            None,
                             None,
                         )
                         .await
@@ -22964,6 +23058,7 @@ impl MihomoManager {
         secret: &str,
         target_mode: MihomoMode,
         authorized_verify_desired: &HashMap<String, String>,
+        writable_authorized: Option<&HashSet<String>>,
         mut applied_groups: Option<&mut Vec<(String, String)>>,
     ) -> Result<MihomoProxiesSnapshot> {
         let mut verified = fetch_controller_proxies_all_groups(port, secret, target_mode).await?;
@@ -22976,6 +23071,16 @@ impl MihomoManager {
                 bail!("策略组「{}」在运行态回读校验中可用成员为空", group);
             }
             if vg.now != *expected {
+                if let Some(allowed) = writable_authorized {
+                    if !allowed.contains(group) {
+                        bail!(
+                            "策略组「{}」未经实时鉴权授权写入，但在运行态回读校验中发生漂移（期望 '{}'，实际 '{}'）",
+                            group,
+                            expected,
+                            vg.now
+                        );
+                    }
+                }
                 mismatched.push((group.clone(), expected.clone()));
             }
         }
@@ -23085,9 +23190,9 @@ impl MihomoManager {
             && plan.target_group_selections_state != GroupSelectionsState::LegacyMigratedPendingCapture;
 
         if cond_a && cond_b && cond_c && cond_f {
-            if let Some((port, secret)) = ctrl_opt {
+            if let Some((port, ref secret)) = ctrl_opt {
                 if let Some(outcome) = self
-                    .try_apply_batch_group_selections_hot_locked(port, &secret, &cfg, plan, rb)
+                    .try_apply_batch_group_selections_hot_locked(port, secret, &cfg, plan, rb)
                     .await?
                 {
                     rb.hot_switched = true;
@@ -23097,6 +23202,26 @@ impl MihomoManager {
         }
 
         // Full Mihomo reload path
+        if sidecar_running {
+            if let Some((port, secret)) = &ctrl_opt {
+                if let Ok(pre_snap) =
+                    fetch_controller_proxies_all_groups(*port, secret, cfg.mode).await
+                {
+                    if !pre_snap.groups.is_empty() {
+                        let mut live_selector_now = HashMap::new();
+                        for g in &pre_snap.groups {
+                            if is_user_selector_group(g)
+                                && !g.all.is_empty()
+                                && !g.now.is_empty()
+                            {
+                                live_selector_now.insert(g.name.clone(), g.now.clone());
+                            }
+                        }
+                        rb.prev_controller_selections = live_selector_now;
+                    }
+                }
+            }
+        }
         {
             let mut reg = self.profiles.write().unwrap();
             reg.active_profile_id = plan.target_profile_id;
@@ -23266,12 +23391,19 @@ impl MihomoManager {
         }
 
         // Mandatory unfiltered read-back verification of all authorized Selector groups
+        let writable_set: HashSet<String> = changing_groups.iter().cloned().collect();
+        let writable_authorized = if plan.caller_elevated {
+            None
+        } else {
+            Some(&writable_set)
+        };
         let verified_snap = match self
             .verify_and_retry_controller_selections(
                 port,
                 &secret,
                 plan.target_mode,
                 &authorized_verify_desired,
+                writable_authorized,
                 None,
             )
             .await
@@ -23368,15 +23500,13 @@ impl MihomoManager {
             .await?;
         let root_opt = Self::parse_yaml_mapping(plan.target_effective_yaml.as_deref());
 
-        let mut prev_live_now: HashMap<String, String> = HashMap::new();
+        let mut live_selector_now: HashMap<String, String> = HashMap::new();
         for g in &snap.groups {
-            if !g.now.is_empty() {
-                prev_live_now.insert(g.name.clone(), g.now.clone());
-                rb.prev_controller_selections
-                    .entry(g.name.clone())
-                    .or_insert_with(|| g.now.clone());
+            if is_user_selector_group(g) && !g.all.is_empty() && !g.now.is_empty() {
+                live_selector_now.insert(g.name.clone(), g.now.clone());
             }
         }
+        rb.prev_controller_selections = live_selector_now.clone();
 
         let prev_live = self.group_selections.read().unwrap().clone();
         let mut projected_live = prev_live.clone();
@@ -23496,7 +23626,7 @@ impl MihomoManager {
                         cfg.mode,
                         true,
                         &[],
-                        &prev_live_now,
+                        &live_selector_now,
                         &rb.prev_controller_selections,
                     )
                     .await;
@@ -23516,7 +23646,7 @@ impl MihomoManager {
                         cfg.mode,
                         mode_patched,
                         &applied_groups,
-                        &prev_live_now,
+                        &live_selector_now,
                         &rb.prev_controller_selections,
                     )
                     .await;
@@ -23525,12 +23655,20 @@ impl MihomoManager {
         }
 
         // Mandatory unfiltered read-back verification with retry & rollback on failure/mismatch
+        let writable_set: HashSet<String> =
+            changing_groups.iter().map(|(g, _)| g.clone()).collect();
+        let writable_authorized = if plan.caller_elevated {
+            None
+        } else {
+            Some(&writable_set)
+        };
         let verified = match self
             .verify_and_retry_controller_selections(
                 port,
                 secret,
                 plan.target_mode,
                 &authorized_verify_desired,
+                writable_authorized,
                 Some(&mut applied_groups),
             )
             .await
@@ -23544,7 +23682,7 @@ impl MihomoManager {
                         cfg.mode,
                         mode_patched,
                         &applied_groups,
-                        &prev_live_now,
+                        &live_selector_now,
                         &rb.prev_controller_selections,
                     )
                     .await;
@@ -23630,8 +23768,8 @@ impl MihomoManager {
             .iter()
             .any(|g| g == PENDING_FULL_SELECTOR_RESTORE_MARKER);
         let pending_set: HashSet<String> = preset.pending_unverified_groups.iter().cloned().collect();
-        let restrict_pending_auth = preset.pending_selection_caller_elevated == Some(false)
-            && (full_pending || !pending_set.is_empty());
+        let caller_elevated = preset.pending_selection_caller_elevated.unwrap_or(false);
+        let restrict_pending_auth = !caller_elevated && (full_pending || !pending_set.is_empty());
         let live_providers = if restrict_pending_auth {
             fetch_controller_providers_dialer_proxies(port, &secret).await?
         } else {
@@ -23701,6 +23839,7 @@ impl MihomoManager {
                 preset.mihomo_mode,
                 &authorized_verify_desired,
                 None,
+                None,
             )
             .await?;
 
@@ -23747,6 +23886,7 @@ impl MihomoManager {
                             &secret,
                             preset.mihomo_mode,
                             &authorized_verify_desired,
+                            None,
                             None,
                         )
                         .await?;
@@ -23843,6 +23983,8 @@ impl MihomoManager {
         let mut groups_to_apply: Vec<(String, String)> = Vec::new();
         let mut desired_for_verify: HashMap<String, String> = HashMap::new();
         let mut resolved_full_selections: HashMap<String, String> = HashMap::new();
+        let mut staged_non_full_selections: HashMap<String, String> = HashMap::new();
+        let mut removed_non_full_groups: Vec<String> = Vec::new();
 
         if full_restore {
             for g in &snap.groups {
@@ -23910,7 +24052,7 @@ impl MihomoManager {
                                 "延迟选点重鉴权：策略组「{}」目标节点 '{}' 在当前订阅中不存在，已忽略",
                                 group, saved
                             ));
-                            preset.group_selections.remove(&group);
+                            removed_non_full_groups.push(group);
                             continue;
                         }
                         saved
@@ -23947,19 +24089,18 @@ impl MihomoManager {
                             "延迟选点重鉴权拒绝应用策略组「{}」('{}')：{auth_err}",
                             group, desired_sel
                         ));
-                        preset.group_selections.remove(&group);
+                        removed_non_full_groups.push(group);
                         continue;
                     }
                 }
-                preset
-                    .group_selections
-                    .insert(group.clone(), desired_sel.clone());
+                staged_non_full_selections.insert(group.clone(), desired_sel.clone());
                 desired_for_verify.insert(group.clone(), desired_sel.clone());
-                groups_to_apply.push((group, desired_sel));
+                if live_group_opt.is_none_or(|lg| lg.now != desired_sel) {
+                    groups_to_apply.push((group, desired_sel));
+                }
             }
         }
 
-        let mut applied_any = false;
         for (group, target_sel) in &groups_to_apply {
             if let Err(e) = select_controller_proxy(port, &secret, group, target_sel).await {
                 warnings.push(format!(
@@ -23967,11 +24108,14 @@ impl MihomoManager {
                     group, target_sel
                 ));
                 remaining_pending.push(group.clone());
-            } else {
-                applied_any = true;
+                desired_for_verify.remove(group);
+                staged_non_full_selections.remove(group);
+                resolved_full_selections.remove(group);
             }
         }
 
+        let mut verified_applied = false;
+        let mut verify_succeeded = true;
         if !desired_for_verify.is_empty() {
             match self
                 .verify_and_retry_controller_selections(
@@ -23980,10 +24124,12 @@ impl MihomoManager {
                     cfg.mode,
                     &desired_for_verify,
                     None,
+                    None,
                 )
                 .await
             {
                 Ok(verified_snap) => {
+                    verified_applied = true;
                     let mut live_selections = self.group_selections.read().unwrap().clone();
                     for g in &verified_snap.groups {
                         if !is_user_selector_group(g) || g.all.is_empty() {
@@ -24001,6 +24147,7 @@ impl MihomoManager {
                     );
                 }
                 Err(e) => {
+                    verify_succeeded = false;
                     warnings.push(format!("延迟选点回读校验失败: {e}"));
                     for g in desired_for_verify.keys() {
                         remaining_pending.push(g.clone());
@@ -24009,20 +24156,31 @@ impl MihomoManager {
             }
         }
 
+        for g in &removed_non_full_groups {
+            preset.group_selections.remove(g);
+        }
+        if verify_succeeded {
+            if full_restore {
+                preset.group_selections = resolved_full_selections;
+                if remaining_pending.is_empty() {
+                    preset.group_selections_state = GroupSelectionsState::Snapshot;
+                }
+            } else {
+                for (g, sel) in staged_non_full_selections {
+                    preset.group_selections.insert(g, sel);
+                }
+            }
+        } else if full_restore {
+            remaining_pending = vec![PENDING_FULL_SELECTOR_RESTORE_MARKER.to_string()];
+        }
         remaining_pending.sort();
         remaining_pending.dedup();
-        if full_restore {
-            preset.group_selections = resolved_full_selections;
-            if remaining_pending.is_empty() {
-                preset.group_selections_state = GroupSelectionsState::Snapshot;
-            }
-        }
         preset.pending_unverified_groups = remaining_pending;
         if preset.pending_unverified_groups.is_empty() {
             preset.pending_selection_caller_elevated = None;
         }
 
-        if applied_any {
+        if verified_applied {
             let _ = close_all_controller_connections(port, &secret).await;
             let live_selections = self.group_selections.read().unwrap().clone();
             let rule_bindings = self.rule_bindings.read().unwrap().clone();
@@ -24062,7 +24220,7 @@ impl MihomoManager {
                 }
             }
         }
-        let made_progress = applied_any
+        let made_progress = verified_applied
             || preset.group_selections != before_selections
             || preset.group_selections_state != before_state
             || preset.pending_unverified_groups != before_pending
@@ -54304,7 +54462,7 @@ rules:
         *live_now.lock().unwrap() = "NodeA".to_string();
         let desired = HashMap::from([("Proxy".to_string(), "NodeB".to_string())]);
         let vr_err = mgr
-            .verify_and_retry_controller_selections(port, "", MihomoMode::Rule, &desired, None)
+            .verify_and_retry_controller_selections(port, "", MihomoMode::Rule, &desired, None, None)
             .await
             .unwrap_err();
         assert!(vr_err.to_string().contains("回读校验不一致"), "vr_err: {vr_err}");
@@ -55483,6 +55641,676 @@ rules:
         )
         .expect_err("FreshBlank resetting GLOBAL must be rejected for standard user");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn restore_preset_selections_on_startup_missing_elevation_rejects_protected_group_under_system_updater() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_startup_missing_elev_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+
+        let yaml = r#"
+proxies:
+  - name: NodeA
+    type: ss
+    server: 198.51.100.1
+    port: 443
+  - name: NodeB
+    type: ss
+    server: 198.51.100.2
+    port: 443
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies:
+      - NodeA
+      - NodeB
+  - name: Free
+    type: select
+    proxies:
+      - NodeA
+      - NodeB
+rules:
+  - MATCH,Proxy
+"#;
+        let pid = Uuid::new_v4();
+        write_profile_yaml(&mgr.home_dir, pid, yaml).unwrap();
+        {
+            let mut reg = mgr.profiles.write().unwrap();
+            reg.profiles.push(MihomoProfile {
+                id: pid,
+                name: "Sub".to_string(),
+                source_type: ProfileSourceType::Local,
+                url: None,
+                user_agent: None,
+                update_interval_minutes: 0,
+                use_proxy_for_update: false,
+                updated_at_ms: 1,
+                subscription_info: None,
+                home_page: None,
+                last_error: None,
+            });
+            reg.active_profile_id = Some(pid);
+        }
+        mgr.set_initial_system_updater(
+            SystemUpdaterProxyConfig {
+                enabled: true,
+                target_override: Some("Proxy".to_string()),
+                fallback_proxy_id: None,
+                bypass_microsoft_update: false,
+            },
+            None,
+        );
+
+        let proxy_now = Arc::new(std::sync::Mutex::new("NodeA".to_string()));
+        let free_now = Arc::new(std::sync::Mutex::new("NodeA".to_string()));
+        let put_groups = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+
+        let p_srv = Arc::clone(&proxy_now);
+        let f_srv = Arc::clone(&free_now);
+        let puts_srv = Arc::clone(&put_groups);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let p = Arc::clone(&p_srv);
+                let f = Arc::clone(&f_srv);
+                let puts = Arc::clone(&puts_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    if first_line.starts_with("PUT /proxies/") {
+                        let path_part = first_line.split_whitespace().nth(1).unwrap_or("");
+                        let gname = path_part.trim_start_matches("/proxies/").to_string();
+                        puts.lock().unwrap().push(gname.clone());
+                        if let Some(idx) = req.find("\r\n\r\n") {
+                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&req[idx + 4..]) {
+                                if let Some(name) = v.get("name").and_then(|n| n.as_str()) {
+                                    if gname == "Proxy" {
+                                        *p.lock().unwrap() = name.to_string();
+                                    } else if gname == "Free" {
+                                        *f.lock().unwrap() = name.to_string();
+                                    }
+                                }
+                            }
+                        }
+                        let _ = s
+                            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    } else if first_line.starts_with("GET /providers/proxies") {
+                        let body = r#"{"providers":{}}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    } else if first_line.starts_with("GET /proxies") {
+                        let cur_p = p.lock().unwrap().clone();
+                        let cur_f = f.lock().unwrap().clone();
+                        let body = format!(
+                            r#"{{"proxies":{{"Proxy":{{"name":"Proxy","type":"Selector","now":"{cur_p}","all":["NodeA","NodeB"]}},"Free":{{"name":"Free","type":"Selector","now":"{cur_f}","all":["NodeA","NodeB"]}}}}}}"#
+                        );
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    } else {
+                        let _ = s
+                            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    }
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+
+        let mock_bin = dir.join("mock_mihomo.exe");
+        fs::write(&mock_bin, b"dummy").unwrap();
+        mgr.attach_mock_runtime_for_test(&mock_bin, port, pid).await;
+        mgr.set_test_custom_binary_path(Some(mock_bin.to_string_lossy().to_string()));
+        mgr.set_skip_binary_validation_for_test(true);
+
+        let life = mgr.lock_lifecycle().await;
+        for pending in [
+            vec!["Proxy".to_string(), "Free".to_string()],
+            vec![PENDING_FULL_SELECTOR_RESTORE_MARKER.to_string()],
+        ] {
+            *proxy_now.lock().unwrap() = "NodeA".to_string();
+            *free_now.lock().unwrap() = "NodeA".to_string();
+            put_groups.lock().unwrap().clear();
+
+            let mut preset = ConfigPreset {
+                id: Uuid::new_v4(),
+                name: "PendingNone".into(),
+                default_app_policy: antlane_common::DefaultAppPolicy::Direct,
+                rules: Vec::new(),
+                active_profile_id: Some(pid),
+                active_routing_template_id: None,
+                mihomo_mode: MihomoMode::Rule,
+                group_selections: HashMap::from([
+                    ("Proxy".to_string(), "NodeB".to_string()),
+                    ("Free".to_string(), "NodeB".to_string()),
+                ]),
+                group_selections_state: GroupSelectionsState::Snapshot,
+                allow_standard_user_switch: true,
+                pending_selection_caller_elevated: None,
+                pending_unverified_groups: pending.clone(),
+                created_at_ms: 1,
+                updated_at_ms: 1,
+            };
+            let changed = mgr
+                .restore_preset_selections_on_startup_locked(
+                    &life,
+                    &mut preset,
+                    &[],
+                    &[],
+                    false,
+                    &[],
+                    &WslProxyConfig::default(),
+                    None,
+                    false,
+                )
+                .await
+                .unwrap();
+            assert!(changed, "pending={pending:?} must update preset");
+            assert_eq!(
+                *proxy_now.lock().unwrap(),
+                "NodeA",
+                "protected group must not be changed when elevation is None (pending={pending:?})"
+            );
+            assert_eq!(
+                *free_now.lock().unwrap(),
+                "NodeB",
+                "unprotected group must still be restored (pending={pending:?})"
+            );
+            assert!(
+                !put_groups.lock().unwrap().iter().any(|g| g == "Proxy"),
+                "0 PUTs must be sent to protected Proxy (pending={pending:?})"
+            );
+            assert!(
+                !preset.group_selections.contains_key("Proxy"),
+                "rejected protected Proxy selection must be dropped (pending={pending:?})"
+            );
+        }
+
+        drop(life);
+        mgr.detach_mock_runtime_for_test().await;
+        srv.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn hot_switch_and_full_reload_readback_drift_on_non_authorized_protected_group_sends_zero_puts_and_rolls_back() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_readback_unauth_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+
+        let yaml = r#"
+proxies:
+  - name: NodeA
+    type: ss
+    server: 198.51.100.1
+    port: 443
+  - name: NodeB
+    type: ss
+    server: 198.51.100.2
+    port: 443
+proxy-groups:
+  - name: Protected
+    type: select
+    proxies:
+      - NodeA
+      - NodeB
+  - name: Free
+    type: select
+    proxies:
+      - NodeA
+      - NodeB
+rules:
+  - MATCH,Protected
+"#;
+        let pid = Uuid::new_v4();
+        write_profile_yaml(&mgr.home_dir, pid, yaml).unwrap();
+        {
+            let mut reg = mgr.profiles.write().unwrap();
+            reg.profiles.push(MihomoProfile {
+                id: pid,
+                name: "Sub".to_string(),
+                source_type: ProfileSourceType::Local,
+                url: None,
+                user_agent: None,
+                update_interval_minutes: 0,
+                use_proxy_for_update: false,
+                updated_at_ms: 1,
+                subscription_info: None,
+                home_page: None,
+                last_error: None,
+            });
+            reg.active_profile_id = Some(pid);
+        }
+        mgr.set_initial_system_updater(
+            SystemUpdaterProxyConfig {
+                enabled: true,
+                target_override: Some("Protected".to_string()),
+                fallback_proxy_id: None,
+                bypass_microsoft_update: false,
+            },
+            None,
+        );
+
+        let protected_now = Arc::new(std::sync::Mutex::new("NodeA".to_string()));
+        let free_now = Arc::new(std::sync::Mutex::new("NodeA".to_string()));
+        let drift_on_readback = Arc::new(AtomicBool::new(false));
+        let in_rollback_reload = Arc::new(AtomicBool::new(false));
+        let forward_put_groups = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+
+        let prot_srv = Arc::clone(&protected_now);
+        let free_srv = Arc::clone(&free_now);
+        let drift_srv = Arc::clone(&drift_on_readback);
+        let rb_srv = Arc::clone(&in_rollback_reload);
+        let puts_srv = Arc::clone(&forward_put_groups);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let prot = Arc::clone(&prot_srv);
+                let free = Arc::clone(&free_srv);
+                let drift = Arc::clone(&drift_srv);
+                let in_rb = Arc::clone(&rb_srv);
+                let puts = Arc::clone(&puts_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    if first_line.starts_with("PUT /proxies/") {
+                        let path_part = first_line.split_whitespace().nth(1).unwrap_or("");
+                        let gname = path_part.trim_start_matches("/proxies/").to_string();
+                        if !in_rb.load(Ordering::SeqCst) {
+                            puts.lock().unwrap().push(gname.clone());
+                        }
+                        if let Some(idx) = req.find("\r\n\r\n") {
+                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&req[idx + 4..]) {
+                                if let Some(name) = v.get("name").and_then(|n| n.as_str()) {
+                                    if gname == "Free" {
+                                        *free.lock().unwrap() = name.to_string();
+                                        if name == "NodeB" {
+                                            // Simulate Protected drifting right before read-back!
+                                            drift.store(true, Ordering::SeqCst);
+                                            *prot.lock().unwrap() = "NodeB".to_string();
+                                        }
+                                    } else if gname == "Protected" {
+                                        *prot.lock().unwrap() = name.to_string();
+                                    }
+                                }
+                            }
+                        }
+                        let _ = s
+                            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    } else if first_line.starts_with("PUT /configs") {
+                        // Simulate reload clearing drift back to initial NodeA on rollback reload
+                        if drift.swap(false, Ordering::SeqCst) {
+                            in_rb.store(true, Ordering::SeqCst);
+                            *prot.lock().unwrap() = "NodeA".to_string();
+                        }
+                        let _ = s
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                            .await;
+                    } else if first_line.starts_with("GET /providers/proxies") {
+                        let body = r#"{"providers":{}}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    } else if first_line.starts_with("GET /proxies") {
+                        let cur_p = prot.lock().unwrap().clone();
+                        let cur_f = free.lock().unwrap().clone();
+                        let body = format!(
+                            r#"{{"proxies":{{"Protected":{{"name":"Protected","type":"Selector","now":"{cur_p}","all":["NodeA","NodeB"]}},"Free":{{"name":"Free","type":"Selector","now":"{cur_f}","all":["NodeA","NodeB"]}}}}}}"#
+                        );
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    } else {
+                        let _ = s
+                            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    }
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+
+        let mock_bin = dir.join("mock_mihomo.exe");
+        fs::write(&mock_bin, b"dummy").unwrap();
+        mgr.attach_mock_runtime_for_test(&mock_bin, port, pid).await;
+        mgr.set_test_custom_binary_path(Some(mock_bin.to_string_lossy().to_string()));
+        mgr.set_skip_binary_validation_for_test(true);
+
+        let base_plan = PresetMihomoSwitchPlan {
+            target_profile_id: Some(pid),
+            target_profile_name: Some("Sub".to_string()),
+            target_template_id: None,
+            target_template_name: None,
+            target_mode: MihomoMode::Rule,
+            target_group_selections: HashMap::from([
+                ("Protected".to_string(), "NodeA".to_string()),
+                ("Free".to_string(), "NodeB".to_string()),
+            ]),
+            target_group_selections_state: GroupSelectionsState::Snapshot,
+            target_rule_bindings: Vec::new(),
+            target_ks_rules: Vec::new(),
+            target_non_ks_allow_quic_auto: false,
+            block_ipv6_on_proxy: false,
+            caller_elevated: false,
+            target_effective_yaml: Some(yaml.to_string()),
+            has_target_profile: true,
+            wsl_proxy: WslProxyConfig::default(),
+            default_proxy_id: None,
+            custom_proxies: Vec::new(),
+        };
+
+        let life = mgr.lock_lifecycle().await;
+
+        // 1) Hot-switch path
+        *protected_now.lock().unwrap() = "NodeA".to_string();
+        *free_now.lock().unwrap() = "NodeA".to_string();
+        in_rollback_reload.store(false, Ordering::SeqCst);
+        *mgr.group_selections.write().unwrap() =
+            LiveProxySelections::from_selected(HashMap::from([("Free".to_string(), "NodeA".to_string())]));
+        forward_put_groups.lock().unwrap().clear();
+        let mut rb_hot = mgr.capture_preset_rollback_state();
+        let err_hot = mgr
+            .switch_preset_runtime_locked(&life, &base_plan, &mut rb_hot)
+            .await
+            .unwrap_err();
+        assert!(
+            err_hot.to_string().contains("未经实时鉴权授权写入"),
+            "hot-switch error must report unauthorized drift: {err_hot}"
+        );
+        assert!(
+            !forward_put_groups.lock().unwrap().iter().any(|g| g == "Protected"),
+            "hot-switch must send 0 PUTs to Protected: {:?}",
+            *forward_put_groups.lock().unwrap()
+        );
+        assert_eq!(*free_now.lock().unwrap(), "NodeA", "Free must roll back to NodeA");
+
+        // 2) Full-reload path (trigger full reload via changed rule_bindings)
+        *protected_now.lock().unwrap() = "NodeA".to_string();
+        *free_now.lock().unwrap() = "NodeA".to_string();
+        drift_on_readback.store(false, Ordering::SeqCst);
+        in_rollback_reload.store(false, Ordering::SeqCst);
+        *mgr.group_selections.write().unwrap() =
+            LiveProxySelections::from_selected(HashMap::from([("Free".to_string(), "NodeA".to_string())]));
+        forward_put_groups.lock().unwrap().clear();
+        let mut full_plan = base_plan;
+        full_plan.target_rule_bindings = vec![RuleTargetBinding {
+            rule_id: Uuid::new_v4(),
+            target: "Free".to_string(),
+        }];
+        let mut rb_full = mgr.capture_preset_rollback_state();
+        let err_full = mgr
+            .switch_preset_runtime_locked(&life, &full_plan, &mut rb_full)
+            .await
+            .unwrap_err();
+        assert!(
+            err_full.to_string().contains("未经实时鉴权授权写入"),
+            "full-reload error must report unauthorized drift: {err_full}"
+        );
+        assert!(
+            !forward_put_groups.lock().unwrap().iter().any(|g| g == "Protected"),
+            "full-reload must send 0 PUTs to Protected during forward/readback: {:?}",
+            *forward_put_groups.lock().unwrap()
+        );
+        assert_eq!(*free_now.lock().unwrap(), "NodeA", "Free must roll back to NodeA");
+        assert_eq!(*protected_now.lock().unwrap(), "NodeA", "Protected must roll back to NodeA");
+
+        drop(life);
+        mgr.detach_mock_runtime_for_test().await;
+        srv.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn hot_switch_and_full_reload_rollback_uses_live_selector_state_and_skips_non_selector_groups() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_rb_live_sel_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+
+        let yaml = r#"
+proxies:
+  - name: A
+    type: ss
+    server: 198.51.100.1
+    port: 443
+  - name: B
+    type: ss
+    server: 198.51.100.2
+    port: 443
+  - name: C
+    type: ss
+    server: 198.51.100.3
+    port: 443
+  - name: D
+    type: ss
+    server: 198.51.100.4
+    port: 443
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies:
+      - A
+      - B
+      - D
+  - name: Auto
+    type: url-test
+    proxies:
+      - C
+      - D
+rules:
+  - MATCH,Proxy
+"#;
+        let pid = Uuid::new_v4();
+        write_profile_yaml(&mgr.home_dir, pid, yaml).unwrap();
+        {
+            let mut reg = mgr.profiles.write().unwrap();
+            reg.profiles.push(MihomoProfile {
+                id: pid,
+                name: "Sub".to_string(),
+                source_type: ProfileSourceType::Local,
+                url: None,
+                user_agent: None,
+                update_interval_minutes: 0,
+                use_proxy_for_update: false,
+                updated_at_ms: 1,
+                subscription_info: None,
+                home_page: None,
+                last_error: None,
+            });
+            reg.active_profile_id = Some(pid);
+        }
+
+        let proxy_now = Arc::new(std::sync::Mutex::new("B".to_string()));
+        let put_log = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+        let p_srv = Arc::clone(&proxy_now);
+        let log_srv = Arc::clone(&put_log);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let p = Arc::clone(&p_srv);
+                let log = Arc::clone(&log_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    if first_line.starts_with("PUT /proxies/") {
+                        let path_part = first_line.split_whitespace().nth(1).unwrap_or("");
+                        let gname = path_part.trim_start_matches("/proxies/").to_string();
+                        let mut sel_name = String::new();
+                        if let Some(idx) = req.find("\r\n\r\n") {
+                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&req[idx + 4..]) {
+                                if let Some(name) = v.get("name").and_then(|n| n.as_str()) {
+                                    sel_name = name.to_string();
+                                }
+                            }
+                        }
+                        log.lock().unwrap().push((gname.clone(), sel_name.clone()));
+                        if gname == "Proxy" {
+                            *p.lock().unwrap() = sel_name;
+                            let _ = s
+                                .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                .await;
+                        } else {
+                            // Reject PUT on non-Selector group (like real Mihomo)
+                            let _ = s
+                                .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                .await;
+                        }
+                    } else if first_line.starts_with("GET /proxies") {
+                        let cur_p = p.lock().unwrap().clone();
+                        let body = format!(
+                            r#"{{"proxies":{{"Proxy":{{"name":"Proxy","type":"Selector","now":"{cur_p}","all":["A","B","D"]}},"Auto":{{"name":"Auto","type":"URLTest","now":"C","all":["C","D"]}}}}}}"#
+                        );
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    } else {
+                        let _ = s
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                            .await;
+                    }
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+
+        let mock_bin = dir.join("mock_mihomo.exe");
+        fs::write(&mock_bin, b"dummy").unwrap();
+        mgr.attach_mock_runtime_for_test(&mock_bin, port, pid).await;
+        mgr.set_test_custom_binary_path(Some(mock_bin.to_string_lossy().to_string()));
+        mgr.set_skip_binary_validation_for_test(true);
+
+        // Stale cache has Proxy -> A and non-Selector Auto -> C; live Controller has Proxy -> B, Auto -> C
+        *mgr.group_selections.write().unwrap() = LiveProxySelections::from_selected(HashMap::from([
+            ("Proxy".to_string(), "A".to_string()),
+            ("Auto".to_string(), "C".to_string()),
+        ]));
+
+        let plan_hot = PresetMihomoSwitchPlan {
+            target_profile_id: Some(pid),
+            target_profile_name: Some("Sub".to_string()),
+            target_template_id: None,
+            target_template_name: None,
+            target_mode: MihomoMode::Rule,
+            target_group_selections: HashMap::from([("Proxy".to_string(), "D".to_string())]),
+            target_group_selections_state: GroupSelectionsState::Snapshot,
+            target_rule_bindings: Vec::new(),
+            target_ks_rules: Vec::new(),
+            target_non_ks_allow_quic_auto: false,
+            block_ipv6_on_proxy: false,
+            caller_elevated: true,
+            target_effective_yaml: Some(yaml.to_string()),
+            has_target_profile: true,
+            wsl_proxy: WslProxyConfig::default(),
+            default_proxy_id: None,
+            custom_proxies: Vec::new(),
+        };
+
+        let life = mgr.lock_lifecycle().await;
+        let mut rb_hot = mgr.capture_preset_rollback_state();
+        let outcome = mgr
+            .switch_preset_runtime_locked(&life, &plan_hot, &mut rb_hot)
+            .await
+            .unwrap();
+        assert!(outcome.hot_switched);
+        assert_eq!(*proxy_now.lock().unwrap(), "D");
+
+        // Simulate presets.json write failure -> rollback_preset_runtime_locked must restore Proxy to live B (not stale A) and send 0 PUTs to Auto
+        mgr.rollback_preset_runtime_locked(&life, &rb_hot, false)
+            .await
+            .expect("rollback after hot switch must pass read-back verification");
+        assert_eq!(*proxy_now.lock().unwrap(), "B", "rollback must restore live B, not stale A");
+        let logs = put_log.lock().unwrap().clone();
+        assert_eq!(
+            logs,
+            vec![
+                ("Proxy".to_string(), "D".to_string()),
+                ("Proxy".to_string(), "B".to_string()),
+            ],
+            "must send 0 PUTs to Auto and restore Proxy to live B: {logs:?}"
+        );
+
+        // Also verify full-reload rollback path filters non-Selector Auto & uses live B
+        put_log.lock().unwrap().clear();
+        *proxy_now.lock().unwrap() = "B".to_string();
+        *mgr.group_selections.write().unwrap() = LiveProxySelections::from_selected(HashMap::from([
+            ("Proxy".to_string(), "A".to_string()),
+            ("Auto".to_string(), "C".to_string()),
+        ]));
+        let mut plan_full = plan_hot;
+        plan_full.target_rule_bindings = vec![RuleTargetBinding {
+            rule_id: Uuid::new_v4(),
+            target: "Proxy".to_string(),
+        }];
+        let mut rb_full = mgr.capture_preset_rollback_state();
+        let out_full = mgr
+            .switch_preset_runtime_locked(&life, &plan_full, &mut rb_full)
+            .await
+            .unwrap();
+        assert!(!out_full.hot_switched);
+        assert_eq!(*proxy_now.lock().unwrap(), "D");
+        mgr.rollback_preset_runtime_locked(&life, &rb_full, false)
+            .await
+            .expect("rollback after full reload must pass read-back verification");
+        assert_eq!(*proxy_now.lock().unwrap(), "B");
+        assert!(
+            !put_log.lock().unwrap().iter().any(|(g, _)| g == "Auto"),
+            "full-reload rollback must send 0 PUTs to non-Selector Auto: {:?}",
+            *put_log.lock().unwrap()
+        );
+
+        drop(life);
+        mgr.detach_mock_runtime_for_test().await;
+        srv.abort();
         let _ = fs::remove_dir_all(&dir);
     }
 }
