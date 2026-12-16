@@ -22123,6 +22123,87 @@ pub(crate) struct PresetMihomoRollbackState {
     pub hot_switched: bool,
 }
 
+struct PerGroupSelectionVerifyOutcome {
+    snapshot: MihomoProxiesSnapshot,
+    confirmed: HashMap<String, String>,
+    failed: HashMap<String, String>,
+    retried_put_groups: Vec<(String, String)>,
+    unverified_retry_put_groups: HashSet<String>,
+}
+
+enum GroupSelectionVerifyStatus {
+    Confirmed,
+    RetryableMismatch,
+    Failed(String),
+}
+
+fn evaluate_group_selection_against_snapshot(
+    snapshot: &MihomoProxiesSnapshot,
+    group: &str,
+    expected: &str,
+    writable_authorized: Option<&HashSet<String>>,
+    allow_retry: bool,
+    phase_label: &str,
+) -> GroupSelectionVerifyStatus {
+    let Some(vg) = snapshot.groups.iter().find(|g| g.name == group) else {
+        return GroupSelectionVerifyStatus::Failed(format!(
+            "策略组「{}」在{}回读校验中缺失",
+            group, phase_label
+        ));
+    };
+    if vg.all.is_empty() {
+        return GroupSelectionVerifyStatus::Failed(format!(
+            "策略组「{}」在{}回读校验中可用成员为空",
+            group, phase_label
+        ));
+    }
+    if vg.now != expected {
+        if !allow_retry {
+            return GroupSelectionVerifyStatus::Failed(format!(
+                "策略组「{}」选点回读校验不一致（期望 '{}'，实际 '{}'）",
+                group, expected, vg.now
+            ));
+        }
+        if let Some(allowed) = writable_authorized {
+            if !allowed.contains(group) {
+                return GroupSelectionVerifyStatus::Failed(format!(
+                    "策略组「{}」未经实时鉴权授权写入，但在{}回读校验中发生漂移（期望 '{}'，实际 '{}'）",
+                    group, phase_label, expected, vg.now
+                ));
+            }
+        }
+        return GroupSelectionVerifyStatus::RetryableMismatch;
+    }
+    GroupSelectionVerifyStatus::Confirmed
+}
+
+fn requeue_post_reload_failed_groups(
+    preset: &mut ConfigPreset,
+    full_restore: bool,
+    caller_elevated: bool,
+    failed_groups: impl IntoIterator<Item = String>,
+) {
+    if full_restore {
+        preset.pending_unverified_groups = vec![PENDING_FULL_SELECTOR_RESTORE_MARKER.to_string()];
+    } else {
+        for g in failed_groups {
+            if !preset.pending_unverified_groups.iter().any(|x| x == &g) {
+                preset.pending_unverified_groups.push(g);
+            }
+        }
+        if preset.pending_unverified_groups.is_empty() {
+            for g in preset.group_selections.keys() {
+                preset.pending_unverified_groups.push(g.clone());
+            }
+        }
+        preset.pending_unverified_groups.sort();
+        preset.pending_unverified_groups.dedup();
+    }
+    if !preset.pending_unverified_groups.is_empty() {
+        preset.pending_selection_caller_elevated = Some(caller_elevated);
+    }
+}
+
 impl MihomoManager {
     pub(crate) fn has_pending_deferred_post_apply(&self, preset_id: Uuid) -> bool {
         self.pending_deferred_post_apply
@@ -23211,6 +23292,111 @@ impl MihomoManager {
         Ok(verified)
     }
 
+    /// Evaluates each group in `authorized_verify_desired` independently so a persistent mismatch
+    /// or retry failure on one group never blocks confirming and promoting other groups.
+    async fn verify_and_retry_controller_selections_per_group(
+        &self,
+        port: u16,
+        secret: &str,
+        target_mode: MihomoMode,
+        authorized_verify_desired: &HashMap<String, String>,
+        writable_authorized: Option<&HashSet<String>>,
+    ) -> Result<PerGroupSelectionVerifyOutcome> {
+        let mut verified = fetch_controller_proxies_all_groups(port, secret, target_mode).await?;
+        let mut confirmed: HashMap<String, String> = HashMap::new();
+        let mut failed: HashMap<String, String> = HashMap::new();
+        let mut mismatched: Vec<(String, String)> = Vec::new();
+        let mut retried_put_groups: Vec<(String, String)> = Vec::new();
+        let mut unverified_retry_put_groups: HashSet<String> = HashSet::new();
+
+        for (group, expected) in authorized_verify_desired {
+            match evaluate_group_selection_against_snapshot(
+                &verified,
+                group,
+                expected,
+                writable_authorized,
+                true,
+                "运行态",
+            ) {
+                GroupSelectionVerifyStatus::Confirmed => {
+                    confirmed.insert(group.clone(), expected.clone());
+                }
+                GroupSelectionVerifyStatus::RetryableMismatch => {
+                    mismatched.push((group.clone(), expected.clone()));
+                }
+                GroupSelectionVerifyStatus::Failed(reason) => {
+                    failed.insert(group.clone(), reason);
+                }
+            }
+        }
+
+        if !mismatched.is_empty() {
+            let mut succeeded_retries: Vec<(String, String)> = Vec::new();
+            for (group, expected) in mismatched {
+                retried_put_groups.push((group.clone(), expected.clone()));
+                match select_controller_proxy(port, secret, &group, &expected).await {
+                    Ok(()) => {
+                        succeeded_retries.push((group, expected));
+                    }
+                    Err(e) => {
+                        unverified_retry_put_groups.insert(group.clone());
+                        failed.insert(
+                            group.clone(),
+                            format!("策略组「{}」选点重试失败: {e}", group),
+                        );
+                    }
+                }
+            }
+            if !succeeded_retries.is_empty() {
+                match fetch_controller_proxies_all_groups(port, secret, target_mode).await {
+                    Ok(post_snap) => {
+                        verified = post_snap;
+                        let prev_confirmed: Vec<(String, String)> = confirmed.drain().collect();
+                        for (group, expected) in
+                            prev_confirmed.into_iter().chain(succeeded_retries)
+                        {
+                            match evaluate_group_selection_against_snapshot(
+                                &verified,
+                                &group,
+                                &expected,
+                                None,
+                                false,
+                                "重试后",
+                            ) {
+                                GroupSelectionVerifyStatus::Confirmed => {
+                                    confirmed.insert(group, expected);
+                                }
+                                GroupSelectionVerifyStatus::Failed(reason) => {
+                                    failed.insert(group, reason);
+                                }
+                                GroupSelectionVerifyStatus::RetryableMismatch => {
+                                    unreachable!("allow_retry=false never returns RetryableMismatch");
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        for (group, _) in succeeded_retries {
+                            unverified_retry_put_groups.insert(group.clone());
+                            failed.insert(
+                                group.clone(),
+                                format!("策略组「{}」重试后回读校验请求失败: {e}", group),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(PerGroupSelectionVerifyOutcome {
+            snapshot: verified,
+            confirmed,
+            failed,
+            retried_put_groups,
+            unverified_retry_put_groups,
+        })
+    }
+
     /// Checks all 6 hot-switch conditions (§4.5.2) and executes either a controller-only batch switch
     /// or a full Mihomo reload + 4-tier selector restoration + Phase 2 live provider auth.
     pub(crate) async fn switch_preset_runtime_locked(
@@ -24222,6 +24408,7 @@ impl MihomoManager {
             }
         };
 
+        let mut had_unverified_put_err: HashSet<String> = HashSet::new();
         for (group, target_sel) in &groups_to_apply {
             state
                 .unconfirmed_puts
@@ -24230,6 +24417,7 @@ impl MihomoManager {
             match select_controller_proxy(port, &secret, group, target_sel).await {
                 Ok(()) => {}
                 Err(e) => {
+                    had_unverified_put_err.insert(group.clone());
                     warnings.push(format!(
                         "延迟应用策略组「{}」选点 '{}' 失败: {e}",
                         group, target_sel
@@ -24246,57 +24434,81 @@ impl MihomoManager {
             }
         }
 
+        let pre_verify_remaining_pending: HashSet<String> =
+            remaining_pending.iter().cloned().collect();
         let mut verified_applied = false;
         let mut verify_succeeded = true;
         let mut promoted_any = false;
+        let mut verified_snap_opt: Option<MihomoProxiesSnapshot> = None;
+        let mut confirmed_this_round: HashMap<String, String> = HashMap::new();
+        let mut failed_this_round: HashSet<String> = HashSet::new();
         if !desired_for_verify.is_empty() {
-            let mut retried_put_groups: Vec<(String, String)> = Vec::new();
-            let mut retried_put = false;
             match self
-                .verify_and_retry_controller_selections_with_retry_flag(
+                .verify_and_retry_controller_selections_per_group(
                     port,
                     &secret,
                     cfg.mode,
                     &desired_for_verify,
                     (!caller_elevated).then_some(&writable_groups),
-                    Some(&mut retried_put_groups),
-                    Some(&mut retried_put),
                 )
                 .await
             {
-                Ok(verified_snap) => {
-                    verified_applied = true;
-                    for (group, expected) in retried_put_groups {
+                Ok(outcome) => {
+                    for (group, expected) in outcome.retried_put_groups {
                         state.unconfirmed_puts.insert(group, expected);
                     }
+                    for group in outcome.unverified_retry_put_groups {
+                        had_unverified_put_err.insert(group);
+                    }
                     for (group, expected) in state.unconfirmed_puts.clone() {
-                        if let Some(vg) = verified_snap.groups.iter().find(|g| g.name == group) {
-                            if !vg.all.is_empty() && vg.now == expected {
-                                state.unconfirmed_puts.remove(&group);
-                                state.needs_close_connections = true;
-                                state.needs_policy_alignment = true;
-                                promoted_any = true;
-                            } else if vg.now != expected {
+                        if had_unverified_put_err.contains(&group) {
+                            continue;
+                        }
+                        if outcome.confirmed.get(&group) == Some(&expected) {
+                            state.unconfirmed_puts.remove(&group);
+                            state.needs_close_connections = true;
+                            state.needs_policy_alignment = true;
+                            promoted_any = true;
+                        } else if let Some(vg) =
+                            outcome.snapshot.groups.iter().find(|g| g.name == group)
+                        {
+                            if !vg.all.is_empty() && vg.now != expected {
                                 state.unconfirmed_puts.remove(&group);
                             }
                         }
                     }
                     let mut live_selections = self.group_selections.read().unwrap().clone();
-                    sync_live_selections_from_snapshot(&mut live_selections, &verified_snap);
+                    sync_live_selections_from_snapshot(&mut live_selections, &outcome.snapshot);
                     *self.group_selections.write().unwrap() = live_selections;
                     self.update_cached_proxies_snapshot_if_epoch(
                         self.proxies_cache_epoch.load(Ordering::Acquire),
-                        filter_proxies_snapshot_for_ui(verified_snap, cfg.mode),
+                        filter_proxies_snapshot_for_ui(outcome.snapshot.clone(), cfg.mode),
                     );
+                    verified_snap_opt = Some(outcome.snapshot);
+                    confirmed_this_round = outcome.confirmed;
+                    if !outcome.failed.is_empty() {
+                        verify_succeeded = false;
+                        for (group, err_msg) in outcome.failed {
+                            warnings.push(format!("延迟选点回读校验失败: {err_msg}"));
+                            remaining_pending.push(group.clone());
+                            failed_this_round.insert(group.clone());
+                            staged_non_full_selections.remove(&group);
+                            if let Some(orig_sel) = before_selections.get(&group) {
+                                resolved_full_selections.insert(group, orig_sel.clone());
+                            } else {
+                                resolved_full_selections.remove(&group);
+                            }
+                        }
+                    } else if !confirmed_this_round.is_empty() {
+                        verified_applied = true;
+                    }
                 }
                 Err(e) => {
-                    for (group, expected) in retried_put_groups {
-                        state.unconfirmed_puts.insert(group, expected);
-                    }
                     verify_succeeded = false;
                     warnings.push(format!("延迟选点回读校验失败: {e}"));
                     for g in desired_for_verify.keys() {
                         remaining_pending.push(g.clone());
+                        failed_this_round.insert(g.clone());
                     }
                 }
             }
@@ -24305,7 +24517,7 @@ impl MihomoManager {
         for g in &removed_non_full_groups {
             preset.group_selections.remove(g);
         }
-        if verify_succeeded {
+        if verified_snap_opt.is_some() || verify_succeeded {
             if full_restore {
                 preset.group_selections = resolved_full_selections;
                 if remaining_pending.is_empty() {
@@ -24316,7 +24528,8 @@ impl MihomoManager {
                     preset.group_selections.insert(g, sel);
                 }
             }
-        } else if full_restore {
+        }
+        if !verify_succeeded && full_restore {
             remaining_pending = vec![PENDING_FULL_SELECTOR_RESTORE_MARKER.to_string()];
         }
         remaining_pending.sort();
@@ -24371,150 +24584,223 @@ impl MihomoManager {
                     need_reload = dns_changed || strict_changed;
                 }
                 if need_reload {
-                    match self
-                        .reload_locked_with_live_override(
-                            block_ipv6_on_proxy,
-                            Some(&live_selections),
+                    // Build complete pre-reload expected map BEFORE reload_locked_with_live_override
+                    // so post-reload verification covers already-recovered Selector groups as well
+                    // as any group that vanishes during reload.
+                    let pre_reload_snap_res = if let Some(vs) = verified_snap_opt.as_ref() {
+                        Ok(vs.clone())
+                    } else if !before_pending.is_empty() {
+                        Ok(snap.clone())
+                    } else {
+                        self.fetch_controller_proxies_all_groups_with_provider_wait(
+                            port,
+                            &secret,
+                            cfg.mode,
                         )
                         .await
-                    {
-                        Ok(()) => {
-                            let mut post_reload_verify_desired = desired_for_verify.clone();
-                            let mut pre_verify_err: Option<anyhow::Error> = None;
-                            if post_reload_verify_desired.is_empty() {
-                                match self
-                                    .fetch_controller_proxies_all_groups_with_provider_wait(
-                                        port,
-                                        &secret,
-                                        cfg.mode,
-                                    )
-                                    .await
-                                {
-                                    Ok(live_snap) => {
-                                        let pending_after: HashSet<&str> = preset
-                                            .pending_unverified_groups
-                                            .iter()
-                                            .map(String::as_str)
-                                            .collect();
-                                        if !pending_after
-                                            .contains(PENDING_FULL_SELECTOR_RESTORE_MARKER)
-                                        {
-                                            for g in &live_snap.groups {
-                                                if !is_user_selector_group(g)
-                                                    || pending_after.contains(g.name.as_str())
-                                                {
-                                                    continue;
-                                                }
-                                                if let Some(sel) =
-                                                    preset.group_selections.get(&g.name)
-                                                {
-                                                    post_reload_verify_desired
-                                                        .insert(g.name.clone(), sel.clone());
-                                                }
-                                            }
-                                        }
-                                    }
-                                    Err(err) => {
-                                        pre_verify_err = Some(err);
-                                    }
-                                }
-                            }
-                            let mut post_reload_retried_groups: Vec<(String, String)> = Vec::new();
-                            let mut post_reload_retried_put = false;
-                            let verify_res = match pre_verify_err {
-                                Some(err) => Err(err),
-                                None => {
-                                    self.verify_and_retry_controller_selections_with_retry_flag(
-                                        port,
-                                        &secret,
-                                        cfg.mode,
-                                        &post_reload_verify_desired,
-                                        (!caller_elevated).then_some(&writable_groups),
-                                        Some(&mut post_reload_retried_groups),
-                                        Some(&mut post_reload_retried_put),
-                                    )
-                                    .await
+                    };
+                    match pre_reload_snap_res {
+                        Ok(pre_reload_snap) => {
+                            let pending_after: HashSet<&str> = preset
+                                .pending_unverified_groups
+                                .iter()
+                                .map(String::as_str)
+                                .collect();
+                            let has_full_marker_after =
+                                pending_after.contains(PENDING_FULL_SELECTOR_RESTORE_MARKER);
+                            let pre_reload_groups_by_name: HashMap<&str, &MihomoProxyGroup> =
+                                pre_reload_snap
+                                    .groups
+                                    .iter()
+                                    .map(|g| (g.name.as_str(), g))
+                                    .collect();
+                            let is_group_pending_after = |name: &str| -> bool {
+                                if has_full_marker_after {
+                                    failed_this_round.contains(name)
+                                        || pre_verify_remaining_pending.contains(name)
+                                        || !confirmed_this_round.contains_key(name)
+                                } else {
+                                    pending_after.contains(name)
                                 }
                             };
-                            match verify_res {
-                                Ok(post_reload_snap) => {
-                                    for (group, _) in &post_reload_retried_groups {
-                                        state.unconfirmed_puts.remove(group);
-                                    }
-                                    let mut synced_selections =
-                                        self.group_selections.read().unwrap().clone();
-                                    sync_live_selections_from_snapshot(
-                                        &mut synced_selections,
-                                        &post_reload_snap,
-                                    );
-                                    *self.group_selections.write().unwrap() = synced_selections;
-                                    self.update_cached_proxies_snapshot_if_epoch(
-                                        self.proxies_cache_epoch.load(Ordering::Acquire),
-                                        filter_proxies_snapshot_for_ui(
-                                            post_reload_snap,
-                                            cfg.mode,
-                                        ),
-                                    );
-                                    if post_reload_retried_put {
-                                        match close_all_controller_connections(port, &secret).await
-                                        {
-                                            Ok(()) => {
-                                                state.needs_close_connections = false;
-                                            }
-                                            Err(e) => {
-                                                state.needs_close_connections = true;
-                                                post_apply_failed = true;
-                                                warnings.push(format!(
-                                                    "延迟选点策略重载后清理旧代理连接失败: {e}"
-                                                ));
-                                            }
-                                        }
-                                    }
-                                    state.needs_policy_alignment = false;
-                                    post_apply_executed = true;
+                            let mut pre_reload_expected: HashMap<String, String> = HashMap::new();
+                            for g in &pre_reload_snap.groups {
+                                if !is_user_selector_group(g)
+                                    || g.all.is_empty()
+                                    || is_group_pending_after(&g.name)
+                                {
+                                    continue;
                                 }
-                                Err(verify_err) => {
-                                    for (group, expected) in post_reload_retried_groups {
-                                        state.unconfirmed_puts.insert(group, expected);
+                                let expected_sel = confirmed_this_round
+                                    .get(&g.name)
+                                    .cloned()
+                                    .or_else(|| {
+                                        preset
+                                            .group_selections
+                                            .get(&g.name)
+                                            .filter(|sel| g.all.iter().any(|m| m == *sel))
+                                            .cloned()
+                                    })
+                                    .or_else(|| (!g.now.is_empty()).then(|| g.now.clone()));
+                                if let Some(sel) = expected_sel {
+                                    pre_reload_expected.insert(g.name.clone(), sel);
+                                }
+                            }
+                            for (group_name, saved_sel) in &preset.group_selections {
+                                if saved_sel.is_empty()
+                                    || pre_reload_expected.contains_key(group_name)
+                                    || is_group_pending_after(group_name)
+                                {
+                                    continue;
+                                }
+                                if let Some(pre_g) =
+                                    pre_reload_groups_by_name.get(group_name.as_str())
+                                {
+                                    if !is_user_selector_group(pre_g) {
+                                        continue;
                                     }
-                                    warnings.push(format!(
-                                        "延迟选点策略重载后回读校验失败: {verify_err}"
-                                    ));
-                                    post_apply_failed = true;
-                                    if full_restore {
-                                        preset.pending_unverified_groups = vec![
-                                            PENDING_FULL_SELECTOR_RESTORE_MARKER.to_string(),
-                                        ];
-                                    } else {
-                                        for g in post_reload_verify_desired.keys() {
-                                            if !preset
-                                                .pending_unverified_groups
-                                                .iter()
-                                                .any(|x| x == g)
+                                }
+                                pre_reload_expected.insert(group_name.clone(), saved_sel.clone());
+                            }
+
+                            match self
+                                .reload_locked_with_live_override(
+                                    block_ipv6_on_proxy,
+                                    Some(&live_selections),
+                                )
+                                .await
+                            {
+                                Ok(()) => {
+                                    match self
+                                        .verify_and_retry_controller_selections_per_group(
+                                            port,
+                                            &secret,
+                                            cfg.mode,
+                                            &pre_reload_expected,
+                                            (!caller_elevated).then_some(&writable_groups),
+                                        )
+                                        .await
+                                    {
+                                        Ok(post_outcome) => {
+                                            let post_errored_puts: HashSet<String> =
+                                                post_outcome.unverified_retry_put_groups;
+                                            for (group, expected) in &post_outcome.retried_put_groups
                                             {
-                                                preset.pending_unverified_groups.push(g.clone());
+                                                state
+                                                    .unconfirmed_puts
+                                                    .insert(group.clone(), expected.clone());
+                                            }
+                                            let mut post_confirmed_any_retry = false;
+                                            for (group, expected) in state.unconfirmed_puts.clone()
+                                            {
+                                                if post_errored_puts.contains(&group) {
+                                                    continue;
+                                                }
+                                                if post_outcome.confirmed.get(&group)
+                                                    == Some(&expected)
+                                                {
+                                                    state.unconfirmed_puts.remove(&group);
+                                                    if post_outcome
+                                                        .retried_put_groups
+                                                        .iter()
+                                                        .any(|(g, _)| g == &group)
+                                                    {
+                                                        post_confirmed_any_retry = true;
+                                                    }
+                                                } else if let Some(vg) = post_outcome
+                                                    .snapshot
+                                                    .groups
+                                                    .iter()
+                                                    .find(|g| g.name == group)
+                                                {
+                                                    if !vg.all.is_empty() && vg.now != expected {
+                                                        state.unconfirmed_puts.remove(&group);
+                                                    }
+                                                }
+                                            }
+                                            let mut synced_selections =
+                                                self.group_selections.read().unwrap().clone();
+                                            sync_live_selections_from_snapshot(
+                                                &mut synced_selections,
+                                                &post_outcome.snapshot,
+                                            );
+                                            *self.group_selections.write().unwrap() =
+                                                synced_selections;
+                                            self.update_cached_proxies_snapshot_if_epoch(
+                                                self.proxies_cache_epoch.load(Ordering::Acquire),
+                                                filter_proxies_snapshot_for_ui(
+                                                    post_outcome.snapshot,
+                                                    cfg.mode,
+                                                ),
+                                            );
+                                            if post_confirmed_any_retry {
+                                                match close_all_controller_connections(
+                                                    port, &secret,
+                                                )
+                                                .await
+                                                {
+                                                    Ok(()) => {
+                                                        state.needs_close_connections = false;
+                                                        post_apply_executed = true;
+                                                    }
+                                                    Err(e) => {
+                                                        state.needs_close_connections = true;
+                                                        post_apply_failed = true;
+                                                        warnings.push(format!(
+                                                            "延迟选点策略重载后清理旧代理连接失败: {e}"
+                                                        ));
+                                                    }
+                                                }
+                                            }
+                                            if post_outcome.failed.is_empty() {
+                                                state.needs_policy_alignment = false;
+                                                post_apply_executed = true;
+                                            } else {
+                                                post_apply_failed = true;
+                                                let details: Vec<String> = post_outcome
+                                                    .failed
+                                                    .values()
+                                                    .cloned()
+                                                    .collect();
+                                                warnings.push(format!(
+                                                    "延迟选点策略重载后回读校验失败: {}",
+                                                    details.join("; ")
+                                                ));
+                                                requeue_post_reload_failed_groups(
+                                                    preset,
+                                                    full_restore,
+                                                    caller_elevated,
+                                                    post_outcome.failed.into_keys(),
+                                                );
                                             }
                                         }
-                                        if post_reload_verify_desired.is_empty()
-                                            && preset.pending_unverified_groups.is_empty()
-                                        {
-                                            for g in preset.group_selections.keys() {
-                                                preset.pending_unverified_groups.push(g.clone());
-                                            }
+                                        Err(verify_err) => {
+                                            warnings.push(format!(
+                                                "延迟选点策略重载后回读校验失败: {verify_err}"
+                                            ));
+                                            post_apply_failed = true;
+                                            requeue_post_reload_failed_groups(
+                                                preset,
+                                                full_restore,
+                                                caller_elevated,
+                                                pre_reload_expected.into_keys(),
+                                            );
                                         }
-                                        preset.pending_unverified_groups.sort();
-                                        preset.pending_unverified_groups.dedup();
                                     }
-                                    if !preset.pending_unverified_groups.is_empty() {
-                                        preset.pending_selection_caller_elevated =
-                                            Some(caller_elevated);
-                                    }
+                                }
+                                Err(e) => {
+                                    post_apply_failed = true;
+                                    warnings.push(format!(
+                                        "延迟选点生效后重载策略配置失败: {e}"
+                                    ));
                                 }
                             }
                         }
                         Err(e) => {
                             post_apply_failed = true;
-                            warnings.push(format!("延迟选点生效后重载策略配置失败: {e}"));
+                            warnings.push(format!(
+                                "延迟选点策略重载前读取运行态策略组快照失败: {e}"
+                            ));
                         }
                     }
                 } else {
@@ -24530,7 +24816,7 @@ impl MihomoManager {
         } else {
             *self.pending_deferred_post_apply.write().unwrap() = Some(state);
         }
-        let made_progress = verified_applied
+        let made_progress = (verified_applied && !post_apply_failed)
             || preset.group_selections != before_selections
             || preset.group_selections_state != before_state
             || preset.pending_unverified_groups != before_pending
@@ -58161,6 +58447,713 @@ rules:
         assert_eq!(close_calls.load(Ordering::SeqCst), 1);
         assert!(!mgr.has_pending_deferred_post_apply(preset_id));
         assert!(preset_retry.pending_unverified_groups.is_empty());
+
+        drop(life);
+        mgr.detach_mock_runtime_for_test().await;
+        srv.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn deferred_selection_single_group_stale_204_does_not_block_other_group_close_connections()
+    {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_deferred_stale_204_per_group_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+
+        let yaml = r#"
+proxies:
+  - name: NodeA
+    type: ss
+    server: 198.51.100.1
+    port: 443
+  - name: NodeB
+    type: ss
+    server: 198.51.100.2
+    port: 443
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies:
+      - NodeA
+      - NodeB
+  - name: Media
+    type: select
+    proxies:
+      - NodeA
+      - NodeB
+rules:
+  - MATCH,Proxy
+"#;
+        let pid = Uuid::new_v4();
+        write_profile_yaml(&mgr.home_dir, pid, yaml).unwrap();
+        {
+            let mut reg = mgr.profiles.write().unwrap();
+            reg.profiles.push(MihomoProfile {
+                id: pid,
+                name: "Sub".to_string(),
+                source_type: ProfileSourceType::Local,
+                url: None,
+                user_agent: None,
+                update_interval_minutes: 0,
+                use_proxy_for_update: false,
+                updated_at_ms: 1,
+                subscription_info: None,
+                home_page: None,
+                last_error: None,
+            });
+            reg.active_profile_id = Some(pid);
+        }
+
+        let proxy_now = Arc::new(std::sync::Mutex::new("NodeA".to_string()));
+        let media_now = Arc::new(std::sync::Mutex::new("NodeA".to_string()));
+        let close_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let media_put_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let p_srv = Arc::clone(&proxy_now);
+        let m_srv = Arc::clone(&media_now);
+        let close_srv = Arc::clone(&close_calls);
+        let m_put_srv = Arc::clone(&media_put_calls);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let p = Arc::clone(&p_srv);
+                let m = Arc::clone(&m_srv);
+                let closes = Arc::clone(&close_srv);
+                let m_puts = Arc::clone(&m_put_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    if first_line.starts_with("PUT /proxies/") {
+                        let path_part = first_line.split_whitespace().nth(1).unwrap_or("");
+                        let gname = path_part.trim_start_matches("/proxies/");
+                        if gname == "Proxy" {
+                            if let Some(idx) = req.find("\r\n\r\n") {
+                                if let Ok(v) =
+                                    serde_json::from_str::<serde_json::Value>(&req[idx + 4..])
+                                {
+                                    if let Some(name) = v.get("name").and_then(|n| n.as_str()) {
+                                        *p.lock().unwrap() = name.to_string();
+                                    }
+                                }
+                            }
+                        } else if gname == "Media" {
+                            // Fault injection: return 204 No Content without mutating `now` (stays NodeA).
+                            m_puts.fetch_add(1, Ordering::SeqCst);
+                        }
+                        let _ = s
+                            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    } else if first_line.starts_with("DELETE /connections") {
+                        closes.fetch_add(1, Ordering::SeqCst);
+                        let _ = s
+                            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    } else if first_line.starts_with("GET /proxies") {
+                        let cur_p = p.lock().unwrap().clone();
+                        let cur_m = m.lock().unwrap().clone();
+                        let body = format!(
+                            r#"{{"proxies":{{"Proxy":{{"name":"Proxy","type":"Selector","now":"{cur_p}","all":["NodeA","NodeB"]}},"Media":{{"name":"Media","type":"Selector","now":"{cur_m}","all":["NodeA","NodeB"]}}}}}}"#
+                        );
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    } else if first_line.starts_with("GET /providers/proxies") {
+                        let body = r#"{"providers":{}}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    } else {
+                        let _ = s
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                            .await;
+                    }
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+
+        let mock_bin = dir.join("mock_mihomo.exe");
+        fs::write(&mock_bin, b"dummy").unwrap();
+        mgr.attach_mock_runtime_for_test(&mock_bin, port, pid).await;
+        mgr.set_test_custom_binary_path(Some(mock_bin.to_string_lossy().to_string()));
+        mgr.set_skip_binary_validation_for_test(true);
+
+        let mut preset = ConfigPreset {
+            id: Uuid::new_v4(),
+            name: "Stale204".into(),
+            default_app_policy: antlane_common::DefaultAppPolicy::Direct,
+            rules: Vec::new(),
+            active_profile_id: Some(pid),
+            active_routing_template_id: None,
+            mihomo_mode: MihomoMode::Rule,
+            group_selections: HashMap::from([
+                ("Proxy".to_string(), "NodeB".to_string()),
+                ("Media".to_string(), "NodeB".to_string()),
+            ]),
+            group_selections_state: GroupSelectionsState::Snapshot,
+            allow_standard_user_switch: true,
+            pending_selection_caller_elevated: Some(true),
+            pending_unverified_groups: vec!["Media".to_string(), "Proxy".to_string()],
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+
+        let life = mgr.lock_lifecycle().await;
+
+        // Round 1: Proxy switches to NodeB, Media PUT returns 204 with stale now=NodeA.
+        // Proxy must be confirmed, moved out of pending, and trigger DELETE /connections once.
+        let out1 = mgr
+            .verify_and_apply_pending_selections_locked(
+                &life,
+                &mut preset,
+                &WslProxyConfig::default(),
+                None,
+                &[],
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(out1.made_progress);
+        assert!(out1.controller_mutated);
+        assert!(!out1.post_apply_failed);
+        assert_eq!(*proxy_now.lock().unwrap(), "NodeB");
+        assert_eq!(*media_now.lock().unwrap(), "NodeA");
+        assert_eq!(close_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(preset.pending_unverified_groups, vec!["Media".to_string()]);
+        assert_eq!(mgr.pending_deferred_post_apply_for_test(), None);
+        assert!(media_put_calls.load(Ordering::SeqCst) >= 1);
+
+        // Round 2: Media still returns 204 + stale now=NodeA -> 0 additional disconnects.
+        let out2 = mgr
+            .verify_and_apply_pending_selections_locked(
+                &life,
+                &mut preset,
+                &WslProxyConfig::default(),
+                None,
+                &[],
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(!out2.made_progress);
+        assert!(!out2.controller_mutated);
+        assert!(!out2.post_apply_failed);
+        assert_eq!(close_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(preset.pending_unverified_groups, vec!["Media".to_string()]);
+        assert_eq!(mgr.pending_deferred_post_apply_for_test(), None);
+
+        drop(life);
+        mgr.detach_mock_runtime_for_test().await;
+        srv.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn deferred_selection_post_reload_catches_already_recovered_group_drift() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_deferred_post_reload_media_drift_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+
+        let yaml = r#"
+proxies:
+  - name: NodeA
+    type: ss
+    server: 198.51.100.1
+    port: 443
+  - name: NodeB
+    type: ss
+    server: 198.51.100.2
+    port: 443
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies:
+      - NodeA
+      - NodeB
+  - name: Media
+    type: select
+    proxies:
+      - NodeA
+      - NodeB
+rules:
+  - MATCH,Proxy
+"#;
+        let pid = Uuid::new_v4();
+        write_profile_yaml(&mgr.home_dir, pid, yaml).unwrap();
+        {
+            let mut reg = mgr.profiles.write().unwrap();
+            reg.profiles.push(MihomoProfile {
+                id: pid,
+                name: "Sub".to_string(),
+                source_type: ProfileSourceType::Local,
+                url: None,
+                user_agent: None,
+                update_interval_minutes: 0,
+                use_proxy_for_update: false,
+                updated_at_ms: 1,
+                subscription_info: None,
+                home_page: None,
+                last_error: None,
+            });
+            reg.active_profile_id = Some(pid);
+        }
+
+        let proxy_now = Arc::new(std::sync::Mutex::new("NodeA".to_string()));
+        let media_now = Arc::new(std::sync::Mutex::new("NodeB".to_string()));
+        let close_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reload_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fail_media_put = Arc::new(AtomicBool::new(false));
+        let put_groups = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+
+        let p_srv = Arc::clone(&proxy_now);
+        let m_srv = Arc::clone(&media_now);
+        let close_srv = Arc::clone(&close_calls);
+        let reload_srv = Arc::clone(&reload_calls);
+        let fail_m_srv = Arc::clone(&fail_media_put);
+        let put_g_srv = Arc::clone(&put_groups);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let p = Arc::clone(&p_srv);
+                let m = Arc::clone(&m_srv);
+                let closes = Arc::clone(&close_srv);
+                let reloads = Arc::clone(&reload_srv);
+                let fail_m = Arc::clone(&fail_m_srv);
+                let put_g = Arc::clone(&put_g_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    if first_line.starts_with("PUT /proxies/") {
+                        let path_part = first_line.split_whitespace().nth(1).unwrap_or("");
+                        let gname = path_part.trim_start_matches("/proxies/").to_string();
+                        put_g.lock().unwrap().push(gname.clone());
+                        if gname == "Media" && fail_m.load(Ordering::SeqCst) {
+                            let _ = s
+                                .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                .await;
+                        } else {
+                            if let Some(idx) = req.find("\r\n\r\n") {
+                                if let Ok(v) =
+                                    serde_json::from_str::<serde_json::Value>(&req[idx + 4..])
+                                {
+                                    if let Some(name) = v.get("name").and_then(|n| n.as_str()) {
+                                        if gname == "Proxy" {
+                                            *p.lock().unwrap() = name.to_string();
+                                        } else if gname == "Media" {
+                                            *m.lock().unwrap() = name.to_string();
+                                        }
+                                    }
+                                }
+                            }
+                            let _ = s
+                                .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                .await;
+                        }
+                    } else if first_line.starts_with("DELETE /connections") {
+                        closes.fetch_add(1, Ordering::SeqCst);
+                        let _ = s
+                            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    } else if first_line.starts_with("PUT /configs") {
+                        reloads.fetch_add(1, Ordering::SeqCst);
+                        // Simulate reload drifting already-recovered Media back to NodeA.
+                        *m.lock().unwrap() = "NodeA".to_string();
+                        let _ = s
+                            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    } else if first_line.starts_with("GET /proxies") {
+                        let cur_p = p.lock().unwrap().clone();
+                        let cur_m = m.lock().unwrap().clone();
+                        let body = format!(
+                            r#"{{"proxies":{{"Proxy":{{"name":"Proxy","type":"Selector","now":"{cur_p}","all":["NodeA","NodeB"]}},"Media":{{"name":"Media","type":"Selector","now":"{cur_m}","all":["NodeA","NodeB"]}}}}}}"#
+                        );
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    } else if first_line.starts_with("GET /providers/proxies") {
+                        let body = r#"{"providers":{}}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    } else {
+                        let _ = s
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                            .await;
+                    }
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+
+        let mock_bin = dir.join("mock_mihomo.exe");
+        fs::write(&mock_bin, b"dummy").unwrap();
+        mgr.attach_mock_runtime_for_test(&mock_bin, port, pid).await;
+        mgr.set_test_custom_binary_path(Some(mock_bin.to_string_lossy().to_string()));
+        mgr.set_skip_binary_validation_for_test(true);
+        {
+            let mut mcfg = mgr.config();
+            mcfg.dns.scope = DnsProxyScope::SystemTransparent;
+            mgr.set_test_config(mcfg);
+        }
+
+        let preset_id = Uuid::new_v4();
+        let make_preset = |elevated: bool| ConfigPreset {
+            id: preset_id,
+            name: "MediaDrift".into(),
+            default_app_policy: antlane_common::DefaultAppPolicy::Direct,
+            rules: Vec::new(),
+            active_profile_id: Some(pid),
+            active_routing_template_id: None,
+            mihomo_mode: MihomoMode::Rule,
+            group_selections: HashMap::from([
+                ("Proxy".to_string(), "NodeB".to_string()),
+                ("Media".to_string(), "NodeB".to_string()),
+            ]),
+            group_selections_state: GroupSelectionsState::Snapshot,
+            allow_standard_user_switch: true,
+            pending_selection_caller_elevated: Some(elevated),
+            pending_unverified_groups: vec!["Proxy".to_string()],
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+
+        let life = mgr.lock_lifecycle().await;
+
+        // (A1) Authorized (elevated): Media drift during reload is caught and restored to NodeB.
+        mgr.clear_last_dns_strategy_for_test();
+        mgr.set_dns_alignment_pending_for_test(true);
+        let mut preset_auth_ok = make_preset(true);
+        let out_auth_ok = mgr
+            .verify_and_apply_pending_selections_locked(
+                &life,
+                &mut preset_auth_ok,
+                &WslProxyConfig::default(),
+                None,
+                &[],
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(!out_auth_ok.post_apply_failed);
+        assert!(out_auth_ok.made_progress);
+        assert_eq!(reload_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(*proxy_now.lock().unwrap(), "NodeB");
+        assert_eq!(*media_now.lock().unwrap(), "NodeB");
+        assert!(put_groups.lock().unwrap().iter().any(|g| g == "Media"));
+        assert_eq!(close_calls.load(Ordering::SeqCst), 2);
+        assert!(preset_auth_ok.pending_unverified_groups.is_empty());
+        assert_eq!(mgr.pending_deferred_post_apply_for_test(), None);
+
+        // (A2) Authorized (elevated) where post-reload retry PUT on Media fails 500:
+        // Media must be kept pending and recovery must NOT be marked clean/done.
+        *proxy_now.lock().unwrap() = "NodeA".to_string();
+        *media_now.lock().unwrap() = "NodeB".to_string();
+        fail_media_put.store(true, Ordering::SeqCst);
+        put_groups.lock().unwrap().clear();
+        mgr.clear_last_dns_strategy_for_test();
+        mgr.set_dns_alignment_pending_for_test(true);
+        let mut preset_auth_fail = make_preset(true);
+        let out_auth_fail = mgr
+            .verify_and_apply_pending_selections_locked(
+                &life,
+                &mut preset_auth_fail,
+                &WslProxyConfig::default(),
+                None,
+                &[],
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(out_auth_fail.post_apply_failed);
+        assert_eq!(preset_auth_fail.pending_unverified_groups, vec!["Media".to_string()]);
+        assert_eq!(preset_auth_fail.pending_selection_caller_elevated, Some(true));
+        assert!(mgr
+            .pending_deferred_post_apply_for_test()
+            .is_some_and(|s| s.needs_policy_alignment));
+
+        // (B) Non-elevated guard: only Proxy was authorized/pending; Media drifts during reload ->
+        // post-reload verify catches drift, sends 0 PUTs to Media, keeps Media pending, and fails post-apply.
+        *proxy_now.lock().unwrap() = "NodeA".to_string();
+        *media_now.lock().unwrap() = "NodeB".to_string();
+        fail_media_put.store(false, Ordering::SeqCst);
+        put_groups.lock().unwrap().clear();
+        mgr.clear_pending_deferred_post_apply();
+        mgr.clear_last_dns_strategy_for_test();
+        mgr.set_dns_alignment_pending_for_test(true);
+        let mut preset_non_elev = make_preset(false);
+        let out_non_elev = mgr
+            .verify_and_apply_pending_selections_locked(
+                &life,
+                &mut preset_non_elev,
+                &WslProxyConfig::default(),
+                None,
+                &[],
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(out_non_elev.post_apply_failed);
+        assert!(
+            !put_groups.lock().unwrap().iter().any(|g| g == "Media"),
+            "non-elevated post-reload verify must not send unauthorized PUT to Media"
+        );
+        assert_eq!(*media_now.lock().unwrap(), "NodeA");
+        assert_eq!(preset_non_elev.pending_unverified_groups, vec!["Media".to_string()]);
+        assert_eq!(preset_non_elev.pending_selection_caller_elevated, Some(false));
+        assert!(mgr
+            .pending_deferred_post_apply_for_test()
+            .is_some_and(|s| s.needs_policy_alignment));
+
+        drop(life);
+        mgr.detach_mock_runtime_for_test().await;
+        srv.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn deferred_selection_post_reload_vanished_group_stays_pending_for_retry() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_deferred_post_reload_vanished_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+
+        let yaml = r#"
+proxies:
+  - name: NodeA
+    type: ss
+    server: 198.51.100.1
+    port: 443
+  - name: NodeB
+    type: ss
+    server: 198.51.100.2
+    port: 443
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies:
+      - NodeA
+      - NodeB
+rules:
+  - MATCH,Proxy
+"#;
+        let pid = Uuid::new_v4();
+        write_profile_yaml(&mgr.home_dir, pid, yaml).unwrap();
+        {
+            let mut reg = mgr.profiles.write().unwrap();
+            reg.profiles.push(MihomoProfile {
+                id: pid,
+                name: "Sub".to_string(),
+                source_type: ProfileSourceType::Local,
+                url: None,
+                user_agent: None,
+                update_interval_minutes: 0,
+                use_proxy_for_update: false,
+                updated_at_ms: 1,
+                subscription_info: None,
+                home_page: None,
+                last_error: None,
+            });
+            reg.active_profile_id = Some(pid);
+        }
+
+        let omit_proxy = Arc::new(AtomicBool::new(false));
+        let reload_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let omit_srv = Arc::clone(&omit_proxy);
+        let reload_srv = Arc::clone(&reload_calls);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let omit = Arc::clone(&omit_srv);
+                let reloads = Arc::clone(&reload_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    if first_line.starts_with("PUT /configs") {
+                        reloads.fetch_add(1, Ordering::SeqCst);
+                        // Fault injection: Proxy vanishes from Controller /proxies after reload.
+                        omit.store(true, Ordering::SeqCst);
+                        let _ = s
+                            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    } else if first_line.starts_with("GET /proxies") {
+                        let body = if omit.load(Ordering::SeqCst) {
+                            r#"{"proxies":{}}"#.to_string()
+                        } else {
+                            r#"{"proxies":{"Proxy":{"name":"Proxy","type":"Selector","now":"NodeB","all":["NodeA","NodeB"]}}}"#.to_string()
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    } else if first_line.starts_with("GET /providers/proxies") {
+                        let body = r#"{"providers":{}}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    } else {
+                        let _ = s
+                            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    }
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+
+        let mock_bin = dir.join("mock_mihomo.exe");
+        fs::write(&mock_bin, b"dummy").unwrap();
+        mgr.attach_mock_runtime_for_test(&mock_bin, port, pid).await;
+        mgr.set_test_custom_binary_path(Some(mock_bin.to_string_lossy().to_string()));
+        mgr.set_skip_binary_validation_for_test(true);
+        {
+            let mut mcfg = mgr.config();
+            mcfg.dns.scope = DnsProxyScope::SystemTransparent;
+            mgr.set_test_config(mcfg);
+        }
+        mgr.set_dns_alignment_pending_for_test(true);
+
+        let preset_id = Uuid::new_v4();
+        *mgr.pending_deferred_post_apply.write().unwrap() = Some(DeferredPostApplyState {
+            preset_id,
+            unconfirmed_puts: HashMap::new(),
+            needs_close_connections: false,
+            needs_policy_alignment: true,
+        });
+
+        let mut preset = ConfigPreset {
+            id: preset_id,
+            name: "VanishedPostReload".into(),
+            default_app_policy: antlane_common::DefaultAppPolicy::Direct,
+            rules: Vec::new(),
+            active_profile_id: Some(pid),
+            active_routing_template_id: None,
+            mihomo_mode: MihomoMode::Rule,
+            group_selections: HashMap::from([("Proxy".to_string(), "NodeB".to_string())]),
+            group_selections_state: GroupSelectionsState::Snapshot,
+            allow_standard_user_switch: true,
+            pending_selection_caller_elevated: None,
+            pending_unverified_groups: Vec::new(),
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+
+        let life = mgr.lock_lifecycle().await;
+
+        // Round 1: Policy alignment reload runs; post-reload GET /proxies omits Proxy ->
+        // must fail post-apply and re-queue Proxy as pending rather than marking complete.
+        let out1 = mgr
+            .verify_and_apply_pending_selections_locked(
+                &life,
+                &mut preset,
+                &WslProxyConfig::default(),
+                None,
+                &[],
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(out1.post_apply_failed);
+        assert!(out1.made_progress);
+        assert_eq!(reload_calls.load(Ordering::SeqCst), 1);
+        assert!(
+            out1.warnings
+                .iter()
+                .any(|w| w.contains("延迟选点策略重载后回读校验失败")),
+            "expected post-reload verification failure warning, got: {:?}",
+            out1.warnings
+        );
+        assert_eq!(preset.pending_unverified_groups, vec!["Proxy".to_string()]);
+        assert_eq!(preset.pending_selection_caller_elevated, Some(false));
+        assert!(mgr
+            .pending_deferred_post_apply_for_test()
+            .is_some_and(|s| s.needs_policy_alignment));
+
+        // Round 2: Proxy still omitted from Controller -> primary pass fails on missing Proxy,
+        // stays pending for retry, and does not reset backoff (`made_progress == false`).
+        let out2 = mgr
+            .verify_and_apply_pending_selections_locked(
+                &life,
+                &mut preset,
+                &WslProxyConfig::default(),
+                None,
+                &[],
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(!out2.made_progress);
+        assert!(!out2.controller_mutated);
+        assert_eq!(preset.pending_unverified_groups, vec!["Proxy".to_string()]);
+        assert!(
+            out2.warnings.iter().any(|w| w.contains("Proxy")),
+            "expected missing Proxy warning on Round 2, got: {:?}",
+            out2.warnings
+        );
+
+        // Round 3: Proxy reappears on Controller with NodeB -> clears pending and completes cleanly.
+        omit_proxy.store(false, Ordering::SeqCst);
+        let out3 = mgr
+            .verify_and_apply_pending_selections_locked(
+                &life,
+                &mut preset,
+                &WslProxyConfig::default(),
+                None,
+                &[],
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(out3.made_progress);
+        assert!(!out3.post_apply_failed);
+        assert!(preset.pending_unverified_groups.is_empty());
+        assert_eq!(mgr.pending_deferred_post_apply_for_test(), None);
 
         drop(life);
         mgr.detach_mock_runtime_for_test().await;
