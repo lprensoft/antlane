@@ -9923,7 +9923,7 @@ pub struct MihomoManager {
     system_updater: RwLock<SystemUpdaterProxyConfig>,
     default_proxy_id: RwLock<Option<Uuid>>,
     group_selections: RwLock<LiveProxySelections>,
-    pending_deferred_post_apply_preset: RwLock<Option<Uuid>>,
+    pending_deferred_post_apply: RwLock<Option<DeferredPostApplyState>>,
     provider_node_type_cache: RwLock<HashMap<(Option<Uuid>, String, String), (Option<String>, Instant)>>,
     last_dns_strategy: RwLock<Option<DnsOutboundStrategy>>,
     last_applied_mode: RwLock<Option<MihomoMode>>,
@@ -10395,7 +10395,7 @@ impl MihomoManager {
             system_updater: RwLock::new(SystemUpdaterProxyConfig::default()),
             default_proxy_id: RwLock::new(None),
             group_selections: RwLock::new(LiveProxySelections::default()),
-            pending_deferred_post_apply_preset: RwLock::new(None),
+            pending_deferred_post_apply: RwLock::new(None),
             provider_node_type_cache: RwLock::new(HashMap::new()),
             last_dns_strategy: RwLock::new(None),
             last_applied_mode: RwLock::new(None),
@@ -11342,6 +11342,12 @@ impl MihomoManager {
     #[cfg(test)]
     pub(crate) fn inject_next_reload_failure(&self, msg: impl Into<String>) {
         *self.fail_next_reload_error.lock().unwrap() = Some(msg.into());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_dns_alignment_pending_for_test(&self, pending: bool) {
+        self.dns_alignment_pending
+            .store(pending, Ordering::Release);
     }
 
     #[cfg(test)]
@@ -22061,11 +22067,19 @@ pub(crate) struct PresetMihomoSwitchOutcome {
     pub hot_switched: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DeferredPostApplyState {
+    pub preset_id: Uuid,
+    pub needs_close_connections: bool,
+    pub needs_policy_alignment: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PendingSelectionReconcileOutcome {
     pub warnings: Vec<String>,
     pub made_progress: bool,
     pub controller_mutated: bool,
+    pub post_apply_failed: bool,
 }
 
 pub(crate) struct PreparedRemoteProfileAdd {
@@ -22099,10 +22113,26 @@ pub(crate) struct PresetMihomoRollbackState {
     pub prev_group_selections: LiveProxySelections,
     pub prev_mode: MihomoMode,
     pub prev_controller_selections: HashMap<String, String>,
+    pub prev_pending_deferred_post_apply: Option<DeferredPostApplyState>,
     pub hot_switched: bool,
 }
 
 impl MihomoManager {
+    pub(crate) fn has_pending_deferred_post_apply(&self, preset_id: Uuid) -> bool {
+        self.pending_deferred_post_apply
+            .read()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|s| {
+                s.preset_id == preset_id
+                    && (s.needs_close_connections || s.needs_policy_alignment)
+            })
+    }
+
+    pub(crate) fn clear_pending_deferred_post_apply(&self) {
+        *self.pending_deferred_post_apply.write().unwrap() = None;
+    }
+
     pub(crate) fn snapshot_local_registries(
         &self,
     ) -> (MihomoProfileRegistry, RoutingTemplateRegistry) {
@@ -22637,6 +22667,7 @@ impl MihomoManager {
         let prev_non_ks_allow_quic_auto = *self.non_ks_allow_quic_auto.read().unwrap();
         let prev_group_selections = self.group_selections.read().unwrap().clone();
         let prev_controller_selections = prev_group_selections.selected.clone();
+        let prev_pending_deferred_post_apply = self.pending_deferred_post_apply.read().unwrap().clone();
         PresetMihomoRollbackState {
             prev_mode: prev_config.mode,
             prev_config,
@@ -22647,6 +22678,7 @@ impl MihomoManager {
             prev_non_ks_allow_quic_auto,
             prev_group_selections,
             prev_controller_selections,
+            prev_pending_deferred_post_apply,
             hot_switched: false,
         }
     }
@@ -22726,6 +22758,8 @@ impl MihomoManager {
         *self.kill_switch_rules.write().unwrap() = rb.prev_kill_switch_rules.clone();
         *self.non_ks_allow_quic_auto.write().unwrap() = rb.prev_non_ks_allow_quic_auto;
         *self.group_selections.write().unwrap() = rb.prev_group_selections.clone();
+        *self.pending_deferred_post_apply.write().unwrap() =
+            rb.prev_pending_deferred_post_apply.clone();
 
         if rb.prev_config.enabled {
             if rb.hot_switched {
@@ -23140,10 +23174,10 @@ impl MihomoManager {
                         applied.push((group.clone(), expected.clone()));
                     }
                 }
-                select_controller_proxy(port, secret, group, expected).await?;
                 if let Some(flag) = retried_put_out.as_deref_mut() {
                     *flag = true;
                 }
+                select_controller_proxy(port, secret, group, expected).await?;
             }
             verified = fetch_controller_proxies_all_groups(port, secret, target_mode).await?;
             for (group, expected) in authorized_verify_desired {
@@ -23176,7 +23210,6 @@ impl MihomoManager {
     ) -> Result<PresetMihomoSwitchOutcome> {
         let cfg = self.config.read().unwrap().clone();
         if !cfg.enabled {
-            *self.pending_deferred_post_apply_preset.write().unwrap() = None;
             if plan.target_group_selections_state
                 == GroupSelectionsState::LegacyMigratedPendingCapture
             {
@@ -23249,7 +23282,6 @@ impl MihomoManager {
                     .await?
                 {
                     rb.hot_switched = true;
-                    *self.pending_deferred_post_apply_preset.write().unwrap() = None;
                     return Ok(outcome);
                 }
             }
@@ -23362,7 +23394,6 @@ impl MihomoManager {
                     captured.insert(g.name.clone(), g.now.clone());
                 }
             }
-            *self.pending_deferred_post_apply_preset.write().unwrap() = None;
             return Ok(PresetMihomoSwitchOutcome {
                 resolved_selections: captured,
                 resolved_selections_state: GroupSelectionsState::Snapshot,
@@ -23552,7 +23583,6 @@ impl MihomoManager {
         } else {
             Some(plan.caller_elevated)
         };
-        *self.pending_deferred_post_apply_preset.write().unwrap() = None;
         Ok(PresetMihomoSwitchOutcome {
             resolved_selections: persisted_selections,
             resolved_selections_state: GroupSelectionsState::Snapshot,
@@ -23822,7 +23852,7 @@ impl MihomoManager {
         let (port, secret) = self.active_controller()?;
         if preset.group_selections_state == GroupSelectionsState::LegacyMigratedPendingCapture {
             close_all_controller_connections(port, &secret).await?;
-            *self.pending_deferred_post_apply_preset.write().unwrap() = None;
+            self.clear_pending_deferred_post_apply();
             return Ok(false);
         }
 
@@ -23997,7 +24027,7 @@ impl MihomoManager {
         preset.group_selections_state = GroupSelectionsState::Snapshot;
         preset.pending_unverified_groups = empty_provider_groups;
         preset.pending_selection_caller_elevated = next_pending_elevated;
-        *self.pending_deferred_post_apply_preset.write().unwrap() = None;
+        self.clear_pending_deferred_post_apply();
         Ok(preset_changed)
     }
 
@@ -24014,6 +24044,7 @@ impl MihomoManager {
     ) -> Result<PendingSelectionReconcileOutcome> {
         if preset.pending_unverified_groups.is_empty()
             && preset.pending_selection_caller_elevated.is_none()
+            && !self.has_pending_deferred_post_apply(preset.id)
         {
             return Ok(PendingSelectionReconcileOutcome::default());
         }
@@ -24031,14 +24062,17 @@ impl MihomoManager {
 
         let caller_elevated = preset.pending_selection_caller_elevated.unwrap_or(false);
         let (effective_yaml, has_profile) = self.read_effective_profile_yaml()?;
-        let live_providers = if caller_elevated {
+        let live_providers = if caller_elevated || preset.pending_unverified_groups.is_empty() {
             HashMap::new()
         } else {
             fetch_controller_providers_dialer_proxies(port, &secret).await?
         };
-        let snap = self
-            .fetch_controller_proxies_all_groups_with_provider_wait(port, &secret, cfg.mode)
-            .await?;
+        let snap = if preset.pending_unverified_groups.is_empty() {
+            MihomoProxiesSnapshot::default()
+        } else {
+            self.fetch_controller_proxies_all_groups_with_provider_wait(port, &secret, cfg.mode)
+                .await?
+        };
 
         let root_opt = Self::parse_yaml_mapping(effective_yaml.as_deref());
         let full_restore = preset
@@ -24165,13 +24199,19 @@ impl MihomoManager {
         }
 
         let mut controller_mutated = false;
+        let mut any_put_failed = false;
         for (group, target_sel) in &groups_to_apply {
+            *self.pending_deferred_post_apply.write().unwrap() = Some(DeferredPostApplyState {
+                preset_id: preset.id,
+                needs_close_connections: true,
+                needs_policy_alignment: true,
+            });
             match select_controller_proxy(port, &secret, group, target_sel).await {
                 Ok(()) => {
                     controller_mutated = true;
-                    *self.pending_deferred_post_apply_preset.write().unwrap() = Some(preset.id);
                 }
                 Err(e) => {
+                    any_put_failed = true;
                     warnings.push(format!(
                         "延迟应用策略组「{}」选点 '{}' 失败: {e}",
                         group, target_sel
@@ -24208,7 +24248,12 @@ impl MihomoManager {
                     verified_applied = true;
                     if retried_put {
                         controller_mutated = true;
-                        *self.pending_deferred_post_apply_preset.write().unwrap() = Some(preset.id);
+                        *self.pending_deferred_post_apply.write().unwrap() =
+                            Some(DeferredPostApplyState {
+                                preset_id: preset.id,
+                                needs_close_connections: true,
+                                needs_policy_alignment: true,
+                            });
                     }
                     let mut live_selections = self.group_selections.read().unwrap().clone();
                     sync_live_selections_from_snapshot(&mut live_selections, &verified_snap);
@@ -24221,7 +24266,12 @@ impl MihomoManager {
                 Err(e) => {
                     if retried_put {
                         controller_mutated = true;
-                        *self.pending_deferred_post_apply_preset.write().unwrap() = Some(preset.id);
+                        *self.pending_deferred_post_apply.write().unwrap() =
+                            Some(DeferredPostApplyState {
+                                preset_id: preset.id,
+                                needs_close_connections: true,
+                                needs_policy_alignment: true,
+                            });
                     }
                     verify_succeeded = false;
                     warnings.push(format!("延迟选点回读校验失败: {e}"));
@@ -24256,59 +24306,107 @@ impl MihomoManager {
             preset.pending_selection_caller_elevated = None;
         }
 
-        let needs_post_apply = controller_mutated
-            || *self.pending_deferred_post_apply_preset.read().unwrap() == Some(preset.id);
-        if verified_applied && needs_post_apply {
-            let _ = close_all_controller_connections(port, &secret).await;
-            let live_selections = self.group_selections.read().unwrap().clone();
-            let rule_bindings = self.rule_bindings.read().unwrap().clone();
-            let ks_rules = self.kill_switch_rules.read().unwrap().clone();
-            let non_ks_allow_quic_auto = *self.non_ks_allow_quic_auto.read().unwrap();
-            if let Some((next_dns, next_strict)) = self.evaluate_preset_switch_dns_and_strict(
-                &cfg,
-                effective_yaml.as_deref(),
-                has_profile,
-                &rule_bindings,
-                &ks_rules,
-                non_ks_allow_quic_auto,
-                custom_proxies,
-                wsl_proxy,
-                default_proxy_id,
-                &live_selections,
-            ) {
-                let cur_dns = self.last_dns_strategy.read().unwrap().clone();
-                let cur_strict = *self.last_strict_yaml_signature.read().unwrap();
-                let dns_changed = cfg.dns.scope != DnsProxyScope::Off
-                    && (cur_dns.is_some() || self.dns_alignment_pending.load(Ordering::Acquire))
-                    && next_dns != cur_dns;
-                let strict_changed = !ks_rules.is_empty()
-                    && next_strict
-                        .as_ref()
-                        .is_some_and(|e| Some(e.strict_yaml_signature) != cur_strict);
-                if dns_changed || strict_changed {
-                    if let Err(e) = self
+        let needs_post_apply =
+            controller_mutated || self.has_pending_deferred_post_apply(preset.id);
+        let ready_for_post_apply = verified_applied
+            || (desired_for_verify.is_empty()
+                && verify_succeeded
+                && !any_put_failed
+                && self.has_pending_deferred_post_apply(preset.id));
+        let mut post_apply_executed = false;
+        let mut post_apply_failed = false;
+        if ready_for_post_apply && needs_post_apply {
+            let mut state = {
+                let guard = self.pending_deferred_post_apply.read().unwrap();
+                match guard.as_ref() {
+                    Some(existing) if existing.preset_id == preset.id => existing.clone(),
+                    _ => DeferredPostApplyState {
+                        preset_id: preset.id,
+                        needs_close_connections: true,
+                        needs_policy_alignment: true,
+                    },
+                }
+            };
+            if state.needs_close_connections {
+                match close_all_controller_connections(port, &secret).await {
+                    Ok(()) => {
+                        state.needs_close_connections = false;
+                        post_apply_executed = true;
+                    }
+                    Err(e) => {
+                        post_apply_failed = true;
+                        warnings.push(format!("延迟选点生效后清理旧代理连接失败: {e}"));
+                    }
+                }
+            }
+            if state.needs_policy_alignment {
+                let live_selections = self.group_selections.read().unwrap().clone();
+                let rule_bindings = self.rule_bindings.read().unwrap().clone();
+                let ks_rules = self.kill_switch_rules.read().unwrap().clone();
+                let non_ks_allow_quic_auto = *self.non_ks_allow_quic_auto.read().unwrap();
+                let mut need_reload = false;
+                if let Some((next_dns, next_strict)) = self.evaluate_preset_switch_dns_and_strict(
+                    &cfg,
+                    effective_yaml.as_deref(),
+                    has_profile,
+                    &rule_bindings,
+                    &ks_rules,
+                    non_ks_allow_quic_auto,
+                    custom_proxies,
+                    wsl_proxy,
+                    default_proxy_id,
+                    &live_selections,
+                ) {
+                    let cur_dns = self.last_dns_strategy.read().unwrap().clone();
+                    let cur_strict = *self.last_strict_yaml_signature.read().unwrap();
+                    let dns_changed = cfg.dns.scope != DnsProxyScope::Off
+                        && (cur_dns.is_some() || self.dns_alignment_pending.load(Ordering::Acquire))
+                        && next_dns != cur_dns;
+                    let strict_changed = !ks_rules.is_empty()
+                        && next_strict
+                            .as_ref()
+                            .is_some_and(|e| Some(e.strict_yaml_signature) != cur_strict);
+                    need_reload = dns_changed || strict_changed;
+                }
+                if need_reload {
+                    match self
                         .reload_locked_with_live_override(
                             block_ipv6_on_proxy,
                             Some(&live_selections),
                         )
                         .await
                     {
-                        warnings.push(format!("延迟选点生效后重载策略配置失败: {e}"));
+                        Ok(()) => {
+                            state.needs_policy_alignment = false;
+                            post_apply_executed = true;
+                        }
+                        Err(e) => {
+                            post_apply_failed = true;
+                            warnings.push(format!("延迟选点生效后重载策略配置失败: {e}"));
+                        }
                     }
+                } else {
+                    state.needs_policy_alignment = false;
                 }
             }
-            *self.pending_deferred_post_apply_preset.write().unwrap() = None;
+            if !state.needs_close_connections && !state.needs_policy_alignment {
+                self.clear_pending_deferred_post_apply();
+            } else {
+                *self.pending_deferred_post_apply.write().unwrap() = Some(state);
+            }
         }
         let made_progress = verified_applied
             || preset.group_selections != before_selections
             || preset.group_selections_state != before_state
             || preset.pending_unverified_groups != before_pending
             || preset.pending_selection_caller_elevated != before_elevated;
-        let effective_controller_mutated = verified_applied && needs_post_apply;
+        let effective_controller_mutated =
+            (verified_applied && needs_post_apply) || post_apply_executed;
         Ok(PendingSelectionReconcileOutcome {
             warnings,
             made_progress,
             controller_mutated: effective_controller_mutated,
+            post_apply_failed,
         })
     }
 }
@@ -57065,8 +57163,12 @@ rules:
         assert_eq!(close_calls.load(Ordering::SeqCst), 0, "Round 1 must perform 0 DELETE /connections");
         assert_eq!(*proxy_now.lock().unwrap(), "NodeB");
         assert_eq!(
-            *mgr.pending_deferred_post_apply_preset.read().unwrap(),
-            Some(preset_id),
+            *mgr.pending_deferred_post_apply.read().unwrap(),
+            Some(DeferredPostApplyState {
+                preset_id,
+                needs_close_connections: true,
+                needs_policy_alignment: true,
+            }),
             "pending post-apply marker must be preserved after Round 1 PUT + read-back failure"
         );
         assert_eq!(preset.pending_unverified_groups, vec!["Proxy".to_string()]);
@@ -57086,13 +57188,19 @@ rules:
             .unwrap();
         assert!(out2.made_progress);
         assert!(out2.controller_mutated, "Round 2 verification must emit controller_mutated == true");
+        assert!(!out2.post_apply_failed);
         assert_eq!(put_calls.load(Ordering::SeqCst), 1, "Round 2 must perform 0 additional PUTs");
         assert_eq!(close_calls.load(Ordering::SeqCst), 1, "Round 2 must close connections exactly once");
-        assert_eq!(*mgr.pending_deferred_post_apply_preset.read().unwrap(), None);
+        assert_eq!(*mgr.pending_deferred_post_apply.read().unwrap(), None);
         assert!(preset.pending_unverified_groups.is_empty());
 
-        // Also verify switch_preset_runtime_locked clears stale pending_deferred_post_apply_preset
-        *mgr.pending_deferred_post_apply_preset.write().unwrap() = Some(Uuid::new_v4());
+        // Verify switch_preset_runtime_locked preserves pending_deferred_post_apply until presets.json commits
+        let stale_state = DeferredPostApplyState {
+            preset_id: Uuid::new_v4(),
+            needs_close_connections: true,
+            needs_policy_alignment: true,
+        };
+        *mgr.pending_deferred_post_apply.write().unwrap() = Some(stale_state.clone());
         let mut rb = mgr.capture_preset_rollback_state();
         let plan = PresetMihomoSwitchPlan {
             target_profile_id: Some(pid),
@@ -57117,7 +57225,21 @@ rules:
             .switch_preset_runtime_locked(&life, &plan, &mut rb)
             .await
             .unwrap();
-        assert_eq!(*mgr.pending_deferred_post_apply_preset.read().unwrap(), None);
+        assert_eq!(
+            *mgr.pending_deferred_post_apply.read().unwrap(),
+            Some(stale_state.clone()),
+            "switch_preset_runtime_locked must not clear pending_deferred_post_apply before presets.json commit"
+        );
+        mgr.rollback_preset_runtime_locked(&life, &rb, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            *mgr.pending_deferred_post_apply.read().unwrap(),
+            Some(stale_state),
+            "rollback_preset_runtime_locked must restore prev_pending_deferred_post_apply"
+        );
+        mgr.clear_pending_deferred_post_apply();
+        assert_eq!(*mgr.pending_deferred_post_apply.read().unwrap(), None);
 
         drop(life);
         mgr.detach_mock_runtime_for_test().await;
@@ -57634,6 +57756,257 @@ rules:
         }
         assert_eq!(mgr.profiles.read().unwrap().active_profile_id, Some(pid_a));
         assert_eq!(mgr.routing_templates.read().unwrap().active_template_id, Some(tid_a));
+
+        drop(life);
+        mgr.detach_mock_runtime_for_test().await;
+        srv.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn deferred_selection_put_and_retry_put_drop_response_preserve_post_apply_and_recover() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_deferred_put_drop_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+
+        let yaml = r#"
+proxies:
+  - name: NodeA
+    type: ss
+    server: 198.51.100.1
+    port: 443
+  - name: NodeB
+    type: ss
+    server: 198.51.100.2
+    port: 443
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies:
+      - NodeA
+      - NodeB
+rules:
+  - MATCH,Proxy
+"#;
+        let pid = Uuid::new_v4();
+        write_profile_yaml(&mgr.home_dir, pid, yaml).unwrap();
+        {
+            let mut reg = mgr.profiles.write().unwrap();
+            reg.profiles.push(MihomoProfile {
+                id: pid,
+                name: "Sub".to_string(),
+                source_type: ProfileSourceType::Local,
+                url: None,
+                user_agent: None,
+                update_interval_minutes: 0,
+                use_proxy_for_update: false,
+                updated_at_ms: 1,
+                subscription_info: None,
+                home_page: None,
+                last_error: None,
+            });
+            reg.active_profile_id = Some(pid);
+        }
+
+        let proxy_now = Arc::new(std::sync::Mutex::new("NodeA".to_string()));
+        let put_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let close_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let get_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let drop_put_response = Arc::new(AtomicBool::new(true));
+        let stale_second_get = Arc::new(AtomicBool::new(false));
+
+        let p_srv = Arc::clone(&proxy_now);
+        let put_srv = Arc::clone(&put_calls);
+        let close_srv = Arc::clone(&close_calls);
+        let get_srv = Arc::clone(&get_calls);
+        let drop_srv = Arc::clone(&drop_put_response);
+        let stale_srv = Arc::clone(&stale_second_get);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let p = Arc::clone(&p_srv);
+                let puts = Arc::clone(&put_srv);
+                let closes = Arc::clone(&close_srv);
+                let gets = Arc::clone(&get_srv);
+                let drop_put = Arc::clone(&drop_srv);
+                let stale_get = Arc::clone(&stale_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    if first_line.starts_with("PUT /proxies/") {
+                        puts.fetch_add(1, Ordering::SeqCst);
+                        if let Some(idx) = req.find("\r\n\r\n") {
+                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&req[idx + 4..]) {
+                                if let Some(name) = v.get("name").and_then(|n| n.as_str()) {
+                                    *p.lock().unwrap() = name.to_string();
+                                }
+                            }
+                        }
+                        if drop_put.load(Ordering::SeqCst) {
+                            // Mutated controller state to NodeB, now drop TCP connection without HTTP response.
+                            drop(s);
+                            return;
+                        }
+                        let _ = s
+                            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    } else if first_line.starts_with("DELETE /connections") {
+                        closes.fetch_add(1, Ordering::SeqCst);
+                        let _ = s
+                            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    } else if first_line.starts_with("GET /proxies") {
+                        let g_idx = gets.fetch_add(1, Ordering::SeqCst);
+                        let cur_p = if stale_get.load(Ordering::SeqCst) && g_idx == 1 {
+                            "NodeA".to_string()
+                        } else {
+                            p.lock().unwrap().clone()
+                        };
+                        let body = format!(
+                            r#"{{"proxies":{{"Proxy":{{"name":"Proxy","type":"Selector","now":"{cur_p}","all":["NodeA","NodeB"]}}}}}}"#
+                        );
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    } else {
+                        let _ = s
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                            .await;
+                    }
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+
+        let mock_bin = dir.join("mock_mihomo.exe");
+        fs::write(&mock_bin, b"dummy").unwrap();
+        mgr.attach_mock_runtime_for_test(&mock_bin, port, pid).await;
+        mgr.set_test_custom_binary_path(Some(mock_bin.to_string_lossy().to_string()));
+        mgr.set_skip_binary_validation_for_test(true);
+
+        let preset_id = Uuid::new_v4();
+        let make_preset = || ConfigPreset {
+            id: preset_id,
+            name: "PutDrop".into(),
+            default_app_policy: antlane_common::DefaultAppPolicy::Direct,
+            rules: Vec::new(),
+            active_profile_id: Some(pid),
+            active_routing_template_id: None,
+            mihomo_mode: MihomoMode::Rule,
+            group_selections: HashMap::from([("Proxy".to_string(), "NodeB".to_string())]),
+            group_selections_state: GroupSelectionsState::Snapshot,
+            allow_standard_user_switch: true,
+            pending_selection_caller_elevated: Some(true),
+            pending_unverified_groups: vec!["Proxy".to_string()],
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+
+        let life = mgr.lock_lifecycle().await;
+
+        // Part A: Initial PUT mutates Controller A -> B then drops response.
+        let mut preset = make_preset();
+        let out1 = mgr
+            .verify_and_apply_pending_selections_locked(
+                &life,
+                &mut preset,
+                &WslProxyConfig::default(),
+                None,
+                &[],
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(!out1.controller_mutated);
+        assert!(!out1.warnings.is_empty());
+        assert_eq!(put_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(close_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(*proxy_now.lock().unwrap(), "NodeB");
+        assert!(mgr.has_pending_deferred_post_apply(preset_id));
+        assert_eq!(preset.pending_unverified_groups, vec!["Proxy".to_string()]);
+
+        // Round 2 reads B (0 PUTs), verifies, executes DELETE /connections (closes == 1), clears state.
+        drop_put_response.store(false, Ordering::SeqCst);
+        let out2 = mgr
+            .verify_and_apply_pending_selections_locked(
+                &life,
+                &mut preset,
+                &WslProxyConfig::default(),
+                None,
+                &[],
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(out2.made_progress);
+        assert!(out2.controller_mutated);
+        assert!(!out2.post_apply_failed);
+        assert_eq!(put_calls.load(Ordering::SeqCst), 1, "Round 2 must send 0 PUTs");
+        assert_eq!(close_calls.load(Ordering::SeqCst), 1);
+        assert!(!mgr.has_pending_deferred_post_apply(preset_id));
+        assert!(preset.pending_unverified_groups.is_empty());
+
+        // Part B: Read-back retry PUT mutates Controller then drops response.
+        *proxy_now.lock().unwrap() = "NodeB".to_string();
+        put_calls.store(0, Ordering::SeqCst);
+        close_calls.store(0, Ordering::SeqCst);
+        get_calls.store(0, Ordering::SeqCst);
+        drop_put_response.store(true, Ordering::SeqCst);
+        stale_second_get.store(true, Ordering::SeqCst);
+        let mut preset_retry = make_preset();
+        let out3 = mgr
+            .verify_and_apply_pending_selections_locked(
+                &life,
+                &mut preset_retry,
+                &WslProxyConfig::default(),
+                None,
+                &[],
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(!out3.controller_mutated);
+        assert_eq!(put_calls.load(Ordering::SeqCst), 1, "read-back retry PUT must be attempted once");
+        assert_eq!(close_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(*proxy_now.lock().unwrap(), "NodeB");
+        assert!(mgr.has_pending_deferred_post_apply(preset_id));
+        assert_eq!(preset_retry.pending_unverified_groups, vec!["Proxy".to_string()]);
+
+        // Next round reads B (0 PUTs), verifies, executes DELETE /connections (closes == 1), clears state.
+        drop_put_response.store(false, Ordering::SeqCst);
+        stale_second_get.store(false, Ordering::SeqCst);
+        let out4 = mgr
+            .verify_and_apply_pending_selections_locked(
+                &life,
+                &mut preset_retry,
+                &WslProxyConfig::default(),
+                None,
+                &[],
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(out4.made_progress);
+        assert!(out4.controller_mutated);
+        assert!(!out4.post_apply_failed);
+        assert_eq!(put_calls.load(Ordering::SeqCst), 1, "recovery round must send 0 PUTs");
+        assert_eq!(close_calls.load(Ordering::SeqCst), 1);
+        assert!(!mgr.has_pending_deferred_post_apply(preset_id));
+        assert!(preset_retry.pending_unverified_groups.is_empty());
 
         drop(life);
         mgr.detach_mock_runtime_for_test().await;
