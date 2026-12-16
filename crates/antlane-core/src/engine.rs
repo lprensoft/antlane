@@ -21946,4 +21946,142 @@ rules:
         srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn reconcile_pending_selections_transient_readback_failure_defers_disconnect_until_verified_and_handles_unwritable_presets_json() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_reconcile_readback_500_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+
+        let p1 = Uuid::new_v4();
+        let yaml = "proxies:\n  - name: NodeA\n    type: ss\n    server: 198.51.100.1\n    port: 443\n  - name: NodeB\n    type: ss\n    server: 198.51.100.2\n    port: 443\nproxy-groups:\n  - name: Proxy\n    type: select\n    proxies:\n      - NodeA\n      - NodeB\nrules:\n  - MATCH,Proxy\n";
+        write_test_profile(&dir, p1, "Sub1", yaml);
+
+        let engine = AntlaneEngine::new_offline_for_test(cfg_path.clone());
+        {
+            let mut reg = engine.presets.write().unwrap();
+            let a = reg
+                .presets
+                .iter_mut()
+                .find(|p| p.id == DEFAULT_PRESET_ID)
+                .unwrap();
+            a.active_profile_id = Some(p1);
+            a.group_selections = HashMap::from([("Proxy".to_string(), "NodeB".to_string())]);
+            a.group_selections_state = GroupSelectionsState::Snapshot;
+            a.pending_unverified_groups = vec!["Proxy".to_string()];
+            a.pending_selection_caller_elevated = Some(true);
+            save_presets_registry(&presets_path(&cfg_path), &reg).unwrap();
+        }
+
+        let proxy_now = Arc::new(std::sync::Mutex::new("NodeA".to_string()));
+        let put_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let close_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let get_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fail_second_get = Arc::new(std::sync::atomic::AtomicBool::new(true));
+
+        let p_srv = Arc::clone(&proxy_now);
+        let put_srv = Arc::clone(&put_calls);
+        let close_srv = Arc::clone(&close_calls);
+        let get_srv = Arc::clone(&get_calls);
+        let fail_srv = Arc::clone(&fail_second_get);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let p = Arc::clone(&p_srv);
+                let puts = Arc::clone(&put_srv);
+                let closes = Arc::clone(&close_srv);
+                let gets = Arc::clone(&get_srv);
+                let fail_get = Arc::clone(&fail_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    if first_line.starts_with("PUT /proxies/") {
+                        puts.fetch_add(1, Ordering::SeqCst);
+                        if let Some(idx) = req.find("\r\n\r\n") {
+                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&req[idx + 4..]) {
+                                if let Some(name) = v.get("name").and_then(|n| n.as_str()) {
+                                    *p.lock().unwrap() = name.to_string();
+                                }
+                            }
+                        }
+                        let _ = s
+                            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    } else if first_line.starts_with("DELETE /connections") {
+                        closes.fetch_add(1, Ordering::SeqCst);
+                        let _ = s
+                            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    } else if first_line.starts_with("GET /proxies") {
+                        let g_idx = gets.fetch_add(1, Ordering::SeqCst);
+                        if fail_get.load(Ordering::SeqCst) && g_idx == 1 {
+                            let _ = s
+                                .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                .await;
+                        } else {
+                            let cur_p = p.lock().unwrap().clone();
+                            let body = format!(
+                                r#"{{"proxies":{{"Proxy":{{"name":"Proxy","type":"Selector","now":"{cur_p}","all":["NodeA","NodeB"]}}}}}}"#
+                            );
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = s.write_all(resp.as_bytes()).await;
+                        }
+                    } else {
+                        let _ = s
+                            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    }
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+
+        engine.mihomo.attach_mock_runtime_for_test(&cfg_path, port, p1).await;
+
+        // Round 1: PUT A -> B succeeds (204), read-back GET returns 500 -> 0 DELETE /connections
+        let progressed_1 = engine.reconcile_pending_preset_selections_inner().await;
+        assert!(!progressed_1);
+        assert_eq!(put_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(close_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(*proxy_now.lock().unwrap(), "NodeB");
+
+        // Make presets.json unwritable for Round 2 & Round 3
+        let p_path = presets_path(&cfg_path);
+        std::fs::remove_file(&p_path).unwrap();
+        std::fs::create_dir_all(&p_path).unwrap();
+
+        // Round 2: GET sees B (0 PUTs), read-back succeeds -> DELETE /connections == 1, presets.json write fails -> returns false
+        fail_second_get.store(false, Ordering::SeqCst);
+        let progressed_2 = engine.reconcile_pending_preset_selections_inner().await;
+        assert!(!progressed_2, "presets.json save failure must keep returning false for watchdog backoff");
+        assert_eq!(put_calls.load(Ordering::SeqCst), 1, "Round 2 must perform 0 additional PUTs");
+        assert_eq!(close_calls.load(Ordering::SeqCst), 1, "Round 2 must close connections once");
+
+        // Round 3: presets.json still unwritable -> 0 PUTs and 0 additional DELETE /connections
+        let progressed_3 = engine.reconcile_pending_preset_selections_inner().await;
+        assert!(!progressed_3);
+        assert_eq!(put_calls.load(Ordering::SeqCst), 1, "Round 3 must perform 0 additional PUTs");
+        assert_eq!(close_calls.load(Ordering::SeqCst), 1, "Round 3 must perform 0 additional DELETE /connections");
+
+        let _ = std::fs::remove_dir_all(&p_path);
+        engine.mihomo.detach_mock_runtime_for_test().await;
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
