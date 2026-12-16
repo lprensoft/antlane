@@ -11351,6 +11351,11 @@ impl MihomoManager {
     }
 
     #[cfg(test)]
+    pub(crate) fn clear_last_dns_strategy_for_test(&self) {
+        *self.last_dns_strategy.write().unwrap() = None;
+    }
+
+    #[cfg(test)]
     pub(crate) fn candidate_yaml_validation_count(&self) -> u64 {
         self.candidate_yaml_validation_count
             .load(Ordering::Relaxed)
@@ -22070,6 +22075,7 @@ pub(crate) struct PresetMihomoSwitchOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DeferredPostApplyState {
     pub preset_id: Uuid,
+    pub unconfirmed_puts: HashMap<String, String>,
     pub needs_close_connections: bool,
     pub needs_policy_alignment: bool,
 }
@@ -22131,6 +22137,11 @@ impl MihomoManager {
 
     pub(crate) fn clear_pending_deferred_post_apply(&self) {
         *self.pending_deferred_post_apply.write().unwrap() = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_deferred_post_apply_for_test(&self) -> Option<DeferredPostApplyState> {
+        self.pending_deferred_post_apply.read().unwrap().clone()
     }
 
     pub(crate) fn snapshot_local_registries(
@@ -24198,20 +24209,27 @@ impl MihomoManager {
             }
         }
 
-        let mut controller_mutated = false;
-        let mut any_put_failed = false;
+        let mut state = {
+            let guard = self.pending_deferred_post_apply.read().unwrap();
+            match guard.as_ref() {
+                Some(existing) if existing.preset_id == preset.id => existing.clone(),
+                _ => DeferredPostApplyState {
+                    preset_id: preset.id,
+                    unconfirmed_puts: HashMap::new(),
+                    needs_close_connections: false,
+                    needs_policy_alignment: false,
+                },
+            }
+        };
+
         for (group, target_sel) in &groups_to_apply {
-            *self.pending_deferred_post_apply.write().unwrap() = Some(DeferredPostApplyState {
-                preset_id: preset.id,
-                needs_close_connections: true,
-                needs_policy_alignment: true,
-            });
+            state
+                .unconfirmed_puts
+                .insert(group.clone(), target_sel.clone());
+            *self.pending_deferred_post_apply.write().unwrap() = Some(state.clone());
             match select_controller_proxy(port, &secret, group, target_sel).await {
-                Ok(()) => {
-                    controller_mutated = true;
-                }
+                Ok(()) => {}
                 Err(e) => {
-                    any_put_failed = true;
                     warnings.push(format!(
                         "延迟应用策略组「{}」选点 '{}' 失败: {e}",
                         group, target_sel
@@ -24230,7 +24248,9 @@ impl MihomoManager {
 
         let mut verified_applied = false;
         let mut verify_succeeded = true;
+        let mut promoted_any = false;
         if !desired_for_verify.is_empty() {
+            let mut retried_put_groups: Vec<(String, String)> = Vec::new();
             let mut retried_put = false;
             match self
                 .verify_and_retry_controller_selections_with_retry_flag(
@@ -24239,21 +24259,27 @@ impl MihomoManager {
                     cfg.mode,
                     &desired_for_verify,
                     (!caller_elevated).then_some(&writable_groups),
-                    None,
+                    Some(&mut retried_put_groups),
                     Some(&mut retried_put),
                 )
                 .await
             {
                 Ok(verified_snap) => {
                     verified_applied = true;
-                    if retried_put {
-                        controller_mutated = true;
-                        *self.pending_deferred_post_apply.write().unwrap() =
-                            Some(DeferredPostApplyState {
-                                preset_id: preset.id,
-                                needs_close_connections: true,
-                                needs_policy_alignment: true,
-                            });
+                    for (group, expected) in retried_put_groups {
+                        state.unconfirmed_puts.insert(group, expected);
+                    }
+                    for (group, expected) in state.unconfirmed_puts.clone() {
+                        if let Some(vg) = verified_snap.groups.iter().find(|g| g.name == group) {
+                            if !vg.all.is_empty() && vg.now == expected {
+                                state.unconfirmed_puts.remove(&group);
+                                state.needs_close_connections = true;
+                                state.needs_policy_alignment = true;
+                                promoted_any = true;
+                            } else if vg.now != expected {
+                                state.unconfirmed_puts.remove(&group);
+                            }
+                        }
                     }
                     let mut live_selections = self.group_selections.read().unwrap().clone();
                     sync_live_selections_from_snapshot(&mut live_selections, &verified_snap);
@@ -24264,14 +24290,8 @@ impl MihomoManager {
                     );
                 }
                 Err(e) => {
-                    if retried_put {
-                        controller_mutated = true;
-                        *self.pending_deferred_post_apply.write().unwrap() =
-                            Some(DeferredPostApplyState {
-                                preset_id: preset.id,
-                                needs_close_connections: true,
-                                needs_policy_alignment: true,
-                            });
+                    for (group, expected) in retried_put_groups {
+                        state.unconfirmed_puts.insert(group, expected);
                     }
                     verify_succeeded = false;
                     warnings.push(format!("延迟选点回读校验失败: {e}"));
@@ -24306,27 +24326,9 @@ impl MihomoManager {
             preset.pending_selection_caller_elevated = None;
         }
 
-        let needs_post_apply =
-            controller_mutated || self.has_pending_deferred_post_apply(preset.id);
-        let ready_for_post_apply = verified_applied
-            || (desired_for_verify.is_empty()
-                && verify_succeeded
-                && !any_put_failed
-                && self.has_pending_deferred_post_apply(preset.id));
         let mut post_apply_executed = false;
         let mut post_apply_failed = false;
-        if ready_for_post_apply && needs_post_apply {
-            let mut state = {
-                let guard = self.pending_deferred_post_apply.read().unwrap();
-                match guard.as_ref() {
-                    Some(existing) if existing.preset_id == preset.id => existing.clone(),
-                    _ => DeferredPostApplyState {
-                        preset_id: preset.id,
-                        needs_close_connections: true,
-                        needs_policy_alignment: true,
-                    },
-                }
-            };
+        if state.needs_close_connections || state.needs_policy_alignment {
             if state.needs_close_connections {
                 match close_all_controller_connections(port, &secret).await {
                     Ok(()) => {
@@ -24377,8 +24379,138 @@ impl MihomoManager {
                         .await
                     {
                         Ok(()) => {
-                            state.needs_policy_alignment = false;
-                            post_apply_executed = true;
+                            let mut post_reload_verify_desired = desired_for_verify.clone();
+                            let mut pre_verify_err: Option<anyhow::Error> = None;
+                            if post_reload_verify_desired.is_empty() {
+                                match self
+                                    .fetch_controller_proxies_all_groups_with_provider_wait(
+                                        port,
+                                        &secret,
+                                        cfg.mode,
+                                    )
+                                    .await
+                                {
+                                    Ok(live_snap) => {
+                                        let pending_after: HashSet<&str> = preset
+                                            .pending_unverified_groups
+                                            .iter()
+                                            .map(String::as_str)
+                                            .collect();
+                                        if !pending_after
+                                            .contains(PENDING_FULL_SELECTOR_RESTORE_MARKER)
+                                        {
+                                            for g in &live_snap.groups {
+                                                if !is_user_selector_group(g)
+                                                    || pending_after.contains(g.name.as_str())
+                                                {
+                                                    continue;
+                                                }
+                                                if let Some(sel) =
+                                                    preset.group_selections.get(&g.name)
+                                                {
+                                                    post_reload_verify_desired
+                                                        .insert(g.name.clone(), sel.clone());
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Err(err) => {
+                                        pre_verify_err = Some(err);
+                                    }
+                                }
+                            }
+                            let mut post_reload_retried_groups: Vec<(String, String)> = Vec::new();
+                            let mut post_reload_retried_put = false;
+                            let verify_res = match pre_verify_err {
+                                Some(err) => Err(err),
+                                None => {
+                                    self.verify_and_retry_controller_selections_with_retry_flag(
+                                        port,
+                                        &secret,
+                                        cfg.mode,
+                                        &post_reload_verify_desired,
+                                        (!caller_elevated).then_some(&writable_groups),
+                                        Some(&mut post_reload_retried_groups),
+                                        Some(&mut post_reload_retried_put),
+                                    )
+                                    .await
+                                }
+                            };
+                            match verify_res {
+                                Ok(post_reload_snap) => {
+                                    for (group, _) in &post_reload_retried_groups {
+                                        state.unconfirmed_puts.remove(group);
+                                    }
+                                    let mut synced_selections =
+                                        self.group_selections.read().unwrap().clone();
+                                    sync_live_selections_from_snapshot(
+                                        &mut synced_selections,
+                                        &post_reload_snap,
+                                    );
+                                    *self.group_selections.write().unwrap() = synced_selections;
+                                    self.update_cached_proxies_snapshot_if_epoch(
+                                        self.proxies_cache_epoch.load(Ordering::Acquire),
+                                        filter_proxies_snapshot_for_ui(
+                                            post_reload_snap,
+                                            cfg.mode,
+                                        ),
+                                    );
+                                    if post_reload_retried_put {
+                                        match close_all_controller_connections(port, &secret).await
+                                        {
+                                            Ok(()) => {
+                                                state.needs_close_connections = false;
+                                            }
+                                            Err(e) => {
+                                                state.needs_close_connections = true;
+                                                post_apply_failed = true;
+                                                warnings.push(format!(
+                                                    "延迟选点策略重载后清理旧代理连接失败: {e}"
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    state.needs_policy_alignment = false;
+                                    post_apply_executed = true;
+                                }
+                                Err(verify_err) => {
+                                    for (group, expected) in post_reload_retried_groups {
+                                        state.unconfirmed_puts.insert(group, expected);
+                                    }
+                                    warnings.push(format!(
+                                        "延迟选点策略重载后回读校验失败: {verify_err}"
+                                    ));
+                                    post_apply_failed = true;
+                                    if full_restore {
+                                        preset.pending_unverified_groups = vec![
+                                            PENDING_FULL_SELECTOR_RESTORE_MARKER.to_string(),
+                                        ];
+                                    } else {
+                                        for g in post_reload_verify_desired.keys() {
+                                            if !preset
+                                                .pending_unverified_groups
+                                                .iter()
+                                                .any(|x| x == g)
+                                            {
+                                                preset.pending_unverified_groups.push(g.clone());
+                                            }
+                                        }
+                                        if post_reload_verify_desired.is_empty()
+                                            && preset.pending_unverified_groups.is_empty()
+                                        {
+                                            for g in preset.group_selections.keys() {
+                                                preset.pending_unverified_groups.push(g.clone());
+                                            }
+                                        }
+                                        preset.pending_unverified_groups.sort();
+                                        preset.pending_unverified_groups.dedup();
+                                    }
+                                    if !preset.pending_unverified_groups.is_empty() {
+                                        preset.pending_selection_caller_elevated =
+                                            Some(caller_elevated);
+                                    }
+                                }
+                            }
                         }
                         Err(e) => {
                             post_apply_failed = true;
@@ -24389,19 +24521,21 @@ impl MihomoManager {
                     state.needs_policy_alignment = false;
                 }
             }
-            if !state.needs_close_connections && !state.needs_policy_alignment {
-                self.clear_pending_deferred_post_apply();
-            } else {
-                *self.pending_deferred_post_apply.write().unwrap() = Some(state);
-            }
+        }
+        if !state.needs_close_connections
+            && !state.needs_policy_alignment
+            && state.unconfirmed_puts.is_empty()
+        {
+            self.clear_pending_deferred_post_apply();
+        } else {
+            *self.pending_deferred_post_apply.write().unwrap() = Some(state);
         }
         let made_progress = verified_applied
             || preset.group_selections != before_selections
             || preset.group_selections_state != before_state
             || preset.pending_unverified_groups != before_pending
             || preset.pending_selection_caller_elevated != before_elevated;
-        let effective_controller_mutated =
-            (verified_applied && needs_post_apply) || post_apply_executed;
+        let effective_controller_mutated = promoted_any || post_apply_executed;
         Ok(PendingSelectionReconcileOutcome {
             warnings,
             made_progress,
@@ -57166,10 +57300,11 @@ rules:
             *mgr.pending_deferred_post_apply.read().unwrap(),
             Some(DeferredPostApplyState {
                 preset_id,
-                needs_close_connections: true,
-                needs_policy_alignment: true,
+                unconfirmed_puts: HashMap::from([("Proxy".to_string(), "NodeB".to_string())]),
+                needs_close_connections: false,
+                needs_policy_alignment: false,
             }),
-            "pending post-apply marker must be preserved after Round 1 PUT + read-back failure"
+            "pending unconfirmed PUT must be preserved after Round 1 PUT + read-back failure"
         );
         assert_eq!(preset.pending_unverified_groups, vec!["Proxy".to_string()]);
 
@@ -57197,6 +57332,7 @@ rules:
         // Verify switch_preset_runtime_locked preserves pending_deferred_post_apply until presets.json commits
         let stale_state = DeferredPostApplyState {
             preset_id: Uuid::new_v4(),
+            unconfirmed_puts: HashMap::new(),
             needs_close_connections: true,
             needs_policy_alignment: true,
         };
@@ -57936,7 +58072,16 @@ rules:
         assert_eq!(put_calls.load(Ordering::SeqCst), 1);
         assert_eq!(close_calls.load(Ordering::SeqCst), 0);
         assert_eq!(*proxy_now.lock().unwrap(), "NodeB");
-        assert!(mgr.has_pending_deferred_post_apply(preset_id));
+        assert!(!mgr.has_pending_deferred_post_apply(preset_id));
+        assert_eq!(
+            *mgr.pending_deferred_post_apply.read().unwrap(),
+            Some(DeferredPostApplyState {
+                preset_id,
+                unconfirmed_puts: HashMap::from([("Proxy".to_string(), "NodeB".to_string())]),
+                needs_close_connections: false,
+                needs_policy_alignment: false,
+            })
+        );
         assert_eq!(preset.pending_unverified_groups, vec!["Proxy".to_string()]);
 
         // Round 2 reads B (0 PUTs), verifies, executes DELETE /connections (closes == 1), clears state.
@@ -57983,7 +58128,16 @@ rules:
         assert_eq!(put_calls.load(Ordering::SeqCst), 1, "read-back retry PUT must be attempted once");
         assert_eq!(close_calls.load(Ordering::SeqCst), 0);
         assert_eq!(*proxy_now.lock().unwrap(), "NodeB");
-        assert!(mgr.has_pending_deferred_post_apply(preset_id));
+        assert!(!mgr.has_pending_deferred_post_apply(preset_id));
+        assert_eq!(
+            *mgr.pending_deferred_post_apply.read().unwrap(),
+            Some(DeferredPostApplyState {
+                preset_id,
+                unconfirmed_puts: HashMap::from([("Proxy".to_string(), "NodeB".to_string())]),
+                needs_close_connections: false,
+                needs_policy_alignment: false,
+            })
+        );
         assert_eq!(preset_retry.pending_unverified_groups, vec!["Proxy".to_string()]);
 
         // Next round reads B (0 PUTs), verifies, executes DELETE /connections (closes == 1), clears state.
